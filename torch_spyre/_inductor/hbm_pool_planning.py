@@ -310,6 +310,22 @@ def hbm_pool_planning(nodes: list[BaseSchedulerNode]) -> list[BaseSchedulerNode]
         alloc_id for name in fallback_read if (alloc_id := _alloc_id(name)) is not None
     }
 
+    # An opaque initializer materializes its output as a Python-side tensor.
+    # A later mutation can alias that storage without reading it explicitly:
+    # index_put, for example, leaves the untouched rows of full() intact.
+    # Pooling the alias would redirect the writes and all later reads into
+    # uninitialized scratch memory. Preserve the entire allocation, as for
+    # fallback inputs above. SpyreEmptyFallback only allocates storage; its
+    # compiled writers establish the contents, so it remains pool-eligible.
+    fallback_write_alloc_ids = {
+        alloc_id
+        for node in all_flat_nodes
+        if isinstance(node, (FallbackKernel, ExternKernelSchedulerNode))
+        and not isinstance(getattr(node, "node", None), SpyreEmptyFallback)
+        for dep in node.read_writes.writes
+        if (alloc_id := _alloc_id(dep.name)) is not None
+    }
+
     def _is_intermediate(name: str) -> bool:
         buf = V.graph.get_buffer(name)
         if buf is None:
@@ -320,6 +336,7 @@ def hbm_pool_planning(nodes: list[BaseSchedulerNode]) -> list[BaseSchedulerNode]
             and "lx" not in layout.allocation
             and id(layout.allocation) not in io_alloc_ids
             and id(layout.allocation) not in fallback_read_alloc_ids
+            and id(layout.allocation) not in fallback_write_alloc_ids
         )
 
     # Build per-buffer writer-bundle / reader-bundles maps by walking each

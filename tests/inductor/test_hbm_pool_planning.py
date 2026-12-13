@@ -614,6 +614,47 @@ class TestHbmPoolPlanningPerBundle(unittest.TestCase):
 
         self.assertNotIn("hbm_pool", target.get_layout().allocation)
 
+    def test_fallback_output_mutated_in_bundle_is_not_pool_eligible(self):
+        """A compiled mutation must retain an opaque initializer's storage."""
+        target = _make_ftl_buffer("target")
+        initializer = _make_snode_with_rw(
+            "initializer",
+            writes=["target"],
+            reads=[],
+            node_type=ExternKernelSchedulerNode,
+        )
+        mutate = _make_snode_with_rw("mutate", writes=["target"], reads=[])
+        consume = _make_snode_with_rw("consume", writes=[], reads=["target"])
+        bundle = FusedSchedulerNode(MagicMock(), [mutate, consume])
+
+        hbm_pool_planning([initializer, bundle])
+
+        self.assertNotIn("hbm_pool", target.get_layout().allocation)
+
+    def test_alias_of_fallback_output_is_not_pool_eligible(self):
+        """Pooling a mutation alias must preserve its fallback initialization.
+
+        A full() fallback initializes the untouched rows of an index_put
+        destination. Pooling the mutation's shared allocation redirects its
+        writes and consumers into uninitialized scratch memory instead.
+        """
+        target = _make_ftl_buffer("target")
+        alias = _make_ftl_buffer_aliased("alias", alias_of=target)
+        initializer = _make_snode_with_rw(
+            "initializer",
+            writes=["target"],
+            reads=[],
+            node_type=ExternKernelSchedulerNode,
+        )
+        mutate = _make_snode_with_rw("mutate", writes=["alias"], reads=[])
+        consume = _make_snode_with_rw("consume", writes=[], reads=["alias"])
+        bundle = FusedSchedulerNode(MagicMock(), [mutate, consume])
+
+        hbm_pool_planning([initializer, bundle])
+
+        self.assertNotIn("hbm_pool", target.get_layout().allocation)
+        self.assertNotIn("hbm_pool", alias.get_layout().allocation)
+
     def test_aliased_buffer_within_same_bundle_shares_one_merged_live_range(self):
         """Regression test for issue #3980: two buffer *names* that share
         the exact same FixedTiledLayout.allocation dict object -- as
@@ -768,6 +809,32 @@ class TestHbmPoolPlanningPerBundle(unittest.TestCase):
 
 class TestHbmPoolPlanningE2E(InductorTestCase):
     """End-to-end compiled-path tests for hbm_pool threading into codegen."""
+
+    @config.patch({"lx_planning": False})
+    def test_index_put_gather_preserves_fallback_initialized_rows(self):
+        """A partial indexed write retains the full() sentinel in other rows.
+
+        Gathering the result makes the mutated destination an intermediate,
+        unlike returning index_put directly, which already excludes it from
+        pooling as a graph output. This is the RFC48 token-list failure without
+        routing or nested loops. A one-dimensional index needs no 2-D extension.
+        """
+
+        def fn(index, values, read_ids):
+            destination = torch.full(
+                (512, 32), 512, dtype=values.dtype, device=values.device
+            )
+            packed = destination.index_put((index,), values)
+            return packed.index_select(0, read_ids)
+
+        index = torch.arange(64, dtype=torch.int64) * 3
+        values = torch.arange(64, dtype=torch.int32)[:, None].expand(64, 32)
+        read_ids = torch.arange(512, dtype=torch.int64)
+        expected = fn(index, values, read_ids)
+        actual = torch.compile(fn, fullgraph=True)(
+            index.to("spyre"), values.contiguous().to("spyre"), read_ids.to("spyre")
+        ).cpu()
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
     @config.patch({"lx_planning": False})
     def test_bundle_pool_size_threaded_from_hbm_pool_sizes(self):
