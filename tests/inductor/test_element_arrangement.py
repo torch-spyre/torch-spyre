@@ -26,7 +26,6 @@ Tests all 4 conversion cases:
 
 import json
 import math
-import os
 from unittest import mock
 
 import pytest
@@ -1582,10 +1581,6 @@ def test_ea_fp32_to_dl16_slice_d2h(shape, index):
     assert torch.equal(y_dl16[index].cpu(), x_fp32.to(torch.float16)[index])
 
 
-@pytest.mark.skipif(
-    os.environ.get("SPYRE_DISABLE_ASYNC_H2D") != "0",
-    reason="non_blocking copies are blocking unless SPYRE_DISABLE_ASYNC_H2D=0",
-)
 @pytest.mark.parametrize(
     "to_dtype,shape,index",
     [
