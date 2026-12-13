@@ -248,15 +248,24 @@ can split at any entry. The planner takes the largest divisor of `Q` within
 reads lane 0 of its own sticks, so no core reads a padding lane, and no partial
 stick is left for section 3 to guard.
 
-**When it applies.** The index is 1-D int32 with a static entry count, it fills
-fewer sticks than there are cores, and the gather is outside a counted loop. A
-copy in front of a looped gather would have to join the loop. The spread must
-also add cores: the largest divisor of `Q` within `SENCORES` must exceed the
-packed split, which is the stick count, or 1 when the last stick is partial. So
-a prime `Q = 37` keeps its layout and its one core, and so does `Q = 128` at 6
-cores, which splits 4 ways either way. A gather that reads several such indices
-spreads all of them or none, because one left packed would still cap the entry
-dim. Every other index keeps its layout: a longer index, and any scatter index.
+**When it applies.** The index is 1-D int32 with a static entry count and it
+fills fewer sticks than there are cores. The spread must also add cores: the
+largest divisor of `Q` within `SENCORES` must exceed the packed split, which is
+the stick count, or 1 when the last stick is partial. So a prime `Q = 37` keeps
+its layout and its one core, and so does `Q = 128` at 6 cores, which splits 4
+ways either way. A gather that reads several such indices spreads all of them
+or none, because one left packed would still cap the entry dim.
+
+Applies the same way to a gather inside a counted loop when the loop body
+computes the index itself, say a per-token MoE step packing routing ids into a
+stick: the copy joins the gather's loop as a tiled member
+(`insert_restickify_on_node_inputs`'s `place_copy_in_consumer_loops`) instead
+of sitting in front of it, since the index changes every trip
+(`_index_made_each_trip`). Excluded: a longer index, any scatter index, a
+loop-invariant index, and a per-trip slice of a larger index table (left to the
+companion issue, [#7036](https://github.com/torch-spyre/torch-spyre/issues/7036)) --
+for either, the copy would run once per trip on a value that does not actually
+change that way, and joining it as a tiled member miscounts it.
 
 **Cost.** The copy (`_insert_relayout_copy`, a restickify) is two kernels:
 `insert_restickify_padding` first pads the index to 32 sticks per index stick,
