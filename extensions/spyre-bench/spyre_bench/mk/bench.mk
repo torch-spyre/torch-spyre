@@ -6,6 +6,8 @@
 #        bench-verdict | bench-smoke
 
 BENCH ?= spyre-bench
+# The real engine, for the metadata queries a stub cannot answer; see line 3.
+BENCH_MK ?= spyre-bench
 BENCH_DIR ?= benchmarks
 BENCH_CENTRAL ?=
 BENCH_BASE ?=
@@ -57,7 +59,9 @@ export BENCH_PURPOSE BENCH_ENVIRONMENT BENCH_SELECTION BENCH_CASES BENCH_TIER BE
 
 _bench_install = uv pip install 'spyre-bench @ git+https://github.com/torch-spyre/torch-spyre@$(BENCH_ENGINE_REF)\#subdirectory=extensions/spyre-bench'
 # The shared catalog and a leg's BENCH_CENTRAL compose, never replace.
-_bench_shared ?= $(shell $(BENCH) catalogs --path llm 2>/dev/null)
+# BENCH_MK, not BENCH: a stub answers no `catalogs` verb, and silently losing the
+# shared catalog leaves a Project that names one of its Environments unresolvable.
+_bench_shared ?= $(shell $(BENCH_MK) catalogs --path llm 2>/dev/null)
 _bench_central = $(if $(_bench_shared),--central '$(_bench_shared)')$(if $(BENCH_CENTRAL), --central '$(BENCH_CENTRAL)')
 # Soft mode (BENCH_OPTIONAL set, BENCH_REQUIRED empty): never fail on no engine.
 _bench_soft = $(if $(BENCH_REQUIRED),,$(BENCH_OPTIONAL))

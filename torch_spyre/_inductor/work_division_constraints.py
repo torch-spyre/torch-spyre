@@ -69,7 +69,9 @@ from .pass_utils import (
     device_coordinates,
     indirect_forbidden_split_syms,
     is_restickify_coords,
+    is_scan,
     op_read_writes,
+    find_scan_var,
 )
 from .logging_utils import get_inductor_logger
 from .propagate_hints import get_op_hints
@@ -164,6 +166,7 @@ def collect_work_division_constraints(
         qfp8wt_split_domains,
         qfp8wt_matmul_k_split_domains,
         topk_split_domains,
+        scan_split_domains,
         keep_by_index_k_split_constraint,
         keep_by_index_pinned_search_space_vars,
         keep_by_index_search_adjacent_blocked_vars,
@@ -776,6 +779,19 @@ def qfp8wt_matmul_k_split_domains(ctx: WorkDivConstraintContext) -> ConstraintRe
     )
 
 
+def legal_topk_k_splits(k: int) -> frozenset[int]:
+    """Core counts that split ``k`` topk results with at most four per core.
+
+    Shared by the topk and keep_by_index constraints and by ``spyre_topk``,
+    which pads an unsplittable search dim up to a size this accepts.
+    """
+    return frozenset(
+        split
+        for split in divisors(k)
+        if split <= config.sencores and k // split <= TOPK_MAX_K_PER_CORE
+    )
+
+
 def _topk_output_k_var(ctx: WorkDivConstraintContext) -> Symbol | None:
     """Return TopK k var, absent from every input index expression."""
     input_vars = {
@@ -810,11 +826,7 @@ def topk_split_domains(ctx: WorkDivConstraintContext) -> ConstraintResult:
         return ConstraintResult(allowed_splits=allowed_splits)
 
     k_size = concretize_expr(ctx.it_space[k_var])
-    legal_k_splits = frozenset(
-        split
-        for split in divisors(k_size)
-        if split <= config.sencores and k_size // split <= TOPK_MAX_K_PER_CORE
-    )
+    legal_k_splits = legal_topk_k_splits(k_size)
     if not legal_k_splits:
         raise Unsupported(
             f"topk(k={k_size}): no divisor within {config.sencores} cores gives "
@@ -822,6 +834,25 @@ def topk_split_domains(ctx: WorkDivConstraintContext) -> ConstraintResult:
         )
     allowed_splits[k_var] = legal_k_splits
     return ConstraintResult(allowed_splits=allowed_splits)
+
+
+def scan_split_domains(ctx: WorkDivConstraintContext) -> ConstraintResult:
+    """Keep the scanned dim of an ``ir.Scan`` whole on one core.
+
+    A prefix scan carries state along its dim, and the backend does not combine
+    partial scans across cores. The scan var is present in the output index, so
+    it is not in ``ctx.reduction_vars`` (the set ``topk_split_domains`` pins);
+    ``find_scan_var`` names it directly.
+    """
+    if not is_scan(ctx.op):
+        return ConstraintResult()
+    sym = find_scan_var(ctx.op)
+    if sym not in ctx.it_space:
+        raise Unsupported(
+            f"{ctx.op.get_name()} (scan): scan symbol {sym} is not in the "
+            f"iteration space {list(ctx.it_space)}"
+        )
+    return ConstraintResult(allowed_splits={sym: frozenset({1})})
 
 
 def _keep_by_index_axes(ctx: WorkDivConstraintContext) -> set[Symbol] | None:
@@ -867,11 +898,7 @@ def keep_by_index_k_split_constraint(ctx: WorkDivConstraintContext) -> Constrain
     allowed_splits = {}
     for axis in axes:
         size = concretize_expr(ctx.it_space[axis])
-        legal = [
-            split
-            for split in divisors(size)
-            if split <= config.sencores and size // split <= _MAX_K_PER_CORE
-        ]
+        legal = legal_topk_k_splits(size)
         if not legal:
             raise Unsupported(
                 f"keep_by_index(k={size}): no divisor within {config.sencores} "

@@ -35,7 +35,9 @@ call and never rebound; a gha: record or an explicit id is verified, never guess
 
 Tags: `tag_family` (tag_families.yaml) names the artifact by that family's registry tag, else
 by `tag_date`; each full `tag` takes the family its prefix names, else `tag_family` (a tag
-with neither is refused), and replaces the resolved tag of its family.
+with neither is filed under misc), and replaces the resolved tag of its family. A family not in
+tag_families.yaml is accepted as given: it has no registry tag or date template, so its tags
+are named in full.
 """
 
 import base64
@@ -57,7 +59,6 @@ from .registry import (
     dated_tag,
     family_of,
     split_image,
-    tag_families,
     tag_of,
 )
 from .writer import ArtifactWriter, DryRunClient
@@ -326,13 +327,13 @@ def named(resolved_tag: str, tag_family: str, tags=()) -> list:
     """Every (tag, tag_family) an artifact is tagged by.
 
     Each of `tags` (a tag, or a (tag, family) pair) takes the family its prefix names, else
-    the given family, else `tag_family`, else misc (with a warning); an unknown family raises
-    ValueError. One in `tag_family` replaces
+    the given family, else `tag_family`, else misc (with a warning). A family absent from
+    tag_families.yaml is accepted as given and stored as is: artifact_tags.tag_family is not
+    enum-checked, so any new family is created by its first tag. One in `tag_family` replaces
     `resolved_tag`, the tag the registry or the date gave that family; the rest are added.
     A tag in another spelling of its family's prefix is returned under the family's own.
     """
     given = []
-    known = tag_families()
     for t in tags:
         tag, family = (t, "") if isinstance(t, str) else t
         if not tag:
@@ -342,8 +343,6 @@ def named(resolved_tag: str, tag_family: str, tags=()) -> list:
         if not family:
             print(misc_warning(tag), file=sys.stderr)
             family = MISC
-        if family not in known:
-            raise ValueError(f"tag {tag!r}: unknown tag_family {family!r}")
         given.append((tag, family))
     if tag_family and resolved_tag and not any(f == tag_family for _, f in given):
         given.insert(0, (canonical(resolved_tag), tag_family))

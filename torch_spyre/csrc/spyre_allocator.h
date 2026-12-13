@@ -36,6 +36,35 @@ struct ShardViewCtx;
 // Sharding of a tensor's storage: shard i (the i-th equal slice along
 // shard_dim) lives in that shard's own allocation, encoded in the
 // shard-local device layout (shard_device_bytes). Address-free.
+//
+// resize_ / set_ semantics for sharded storage (#5825), enforced against
+// these fields:
+//
+// - resize_ to the same shape is a no-op. Any other shape reallocates as
+//   sharded storage with the same shard_dim and num_shards and a
+//   recomputed shard-local layout, provided the new shape keeps the
+//   tensor's rank, has no zero-sized dim, still divides into non-empty
+//   shards along shard_dim, and the tensor is the whole base (offset 0,
+//   the recorded global shape -- not a view). Two
+//   deliberate deviations from PyTorch's resize_ contract: contents are
+//   UNDEFINED (PyTorch preserves existing elements in flat order and
+//   keeps the storage when shrinking; per-shard allocations cannot honor
+//   either), and only the resized tensor moves to the new storage
+//   (aliases of it keep the old storage and stay valid on it, where
+//   PyTorch's in-place storage growth would carry them along). A sharded
+//   tensor never silently becomes unified storage. Shape admissibility
+//   beyond divisibility (whole sticks, one divided device dim) is the
+//   compiler's check, which fails closed at compile time.
+// - set_ of sharded storage is allowed only onto the storage's exact
+//   recorded geometry: offset 0, sizes == global_shape, contiguous
+//   strides (an omitted stride means contiguous), and the recorded dtype.
+//   Anything else fails closed, as does
+//   setting non-sharded storage onto a sharded tensor (a silent
+//   conversion to unified storage).
+//
+// The shard table, not chunk position in some composite, defines shard
+// identity: shard i backs core i. Nothing may treat sharded storage as
+// one linear pointer or embed live addresses in compiled artifacts.
 struct ShardedStorageInfo {
   int64_t shard_dim;
   uint32_t num_shards;

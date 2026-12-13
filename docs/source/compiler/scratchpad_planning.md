@@ -9,7 +9,7 @@ working on next.
 Scratchpad planning runs by default. The pass is gated by `lx_planning`,
 which has defaulted to `1` since [#2459](https://github.com/torch-spyre/torch-spyre/pull/2459).
 The OR-Tools CP-SAT solver (`config.layout_solver = "cpsat"`) is the
-default. Greedy, first-fit, and best-fit are available as opt-ins;
+default. First-fit and best-fit are available as opt-ins;
 `layout_solver` can also be set from the `LAYOUT_SOLVER` environment
 variable.
 
@@ -176,8 +176,7 @@ Two ordering constraints fix this slot:
   whether adjacent ops have compatible core splits. Incompatible splits
   trigger `core_div_mismatch` and disqualify shared buffers from LX (see
   [Current limitations](#current-limitations)). So without
-  co-optimization, and for the pruned exhaustive search, which seeds its
-  candidates from the committed split, `cost_model_matmul_division` and
+  co-optimization, `cost_model_matmul_division` and
   `work_distribution` run first.
 
   The co-optimizing solve (CP-SAT with ortools, or simulated annealing)
@@ -190,7 +189,7 @@ Two ordering constraints fix this slot:
   - when it pins the op to a fixed division (a hint, indirect access, a
     host buffer, a layout group, an op it cannot enumerate);
   - after the solve, for an op the solve committed no split to;
-  - before the greedy fallback, when the solve fails.
+  - before the placement fallback, when the solve fails.
 
   Every op still ends with a committed split, and a pinned op keeps the one
   the pass would have given it.
@@ -206,29 +205,47 @@ ask one switch, `allocator_plans_span_overflow`, so they agree on who runs it.
 One function in `coarse_tiling.py`, `span_overflow_tilings(graph)`, does the
 work. It runs the planner, which decides which ops tile and groups them into
 loop nests. Each op of a group then gets a menu of the tilings the solve can
-take (`_span_overflow_menu`), in two steps:
+take (`_span_overflow_menu`), in three steps:
 
-1. Generate the candidates (`_span_overflow_candidates`). For now that is the
-   planner's tiling alone; generating every tiling that fits is the next step.
-2. Drop each candidate the solve cannot take. On the op: a restickify, an op
-   the solve pins, an op in a `for_each_tile` region. On the tiling: a
-   reduction-range (K) axis, an axis that lowers to no loop, a tiling the
-   solver's tiling space does not admit (the stick dim), and one that leaves no
-   legal core split per tile.
+1. Check the op. The solve takes no tiling of a restickify, of an op it pins
+   to a fixed core split, or of an op in a `for_each_tile` region.
+2. Generate the candidates (`_span_overflow_candidates`): the planner's tiling
+   first, then the output tilings auto tiling offers the op, with auto
+   tiling's span filter (`_spec_within_read_distance`). Untiled is never a
+   candidate. The planner's tiling stands alone when the filter cannot rank
+   tilings: the op's spans cannot be evaluated, or the untiled op is not shown
+   to overflow.
+3. Drop each candidate the solve cannot take: a reduction-range (K) axis, an
+   axis that lowers to no loop, a tiling the solver's tiling space does not
+   admit (the stick dim), and one that leaves no legal core split per tile.
+
+The per-tile split check is what keeps every choice legal: work division checks
+each split in the tile's frame against the full buffers, including the output
+the copy op writes back.
 
 A group whose every op has a non-empty menu is left to the solve. The menus, a
 dict from op name to tilings, are passed to the allocator
 (`plan_allocation(span_overflow_menus=...)`), which does not store them.
 `_enumerate_core_divisions` offers an op its menu in place of auto tiling's
-options. Each op's candidates are the divisions of each menu tiling's per-tile frame, so
-the solve picks a tiling with the split, and `apply_chosen_tilings` applies it
-after the solve. The cost objective prices a one-tiling menu with its concrete
-tile counts, and a menu of several with the symbolic counts
-`auto_coarse_tiling` uses. Every other group is tiled with the planner's
-tilings right away (`apply_planner_tilings`), so the solve plans the graph the
-pass would have built for those groups. If the solve fails,
-`scratchpad_planning` tiles the groups left to it with the planner's tilings
-before greedy placement.
+options. Each op's candidates are the divisions of each menu tiling's per-tile
+frame, so the solve picks a tiling with the split, and `apply_chosen_tilings`
+applies it after the solve.
+
+The cost objective prices a one-tiling menu with its concrete tile counts, and
+a menu of several with the symbolic counts `auto_coarse_tiling` uses. The
+solver adds the cut copies' traffic, which the expression cannot see. The
+model is flat in the tile count where every input follows the tiled dim, so
+tilings that differ only in their count tie. The allocator adds a tie-break term
+to the objective, `CostParams.extra_tile_tiebreak_ns` for every trip past the
+first (`CoOptimizingAllocator._extra_tile_tiebreak`), so the tie goes to the
+fewest tiles. Like the idle-core term (see
+[co_optimizer.md](co_optimizer.md)), it is too small to outweigh a difference
+the model prices.
+
+Every other group is tiled with the planner's tilings right away
+(`apply_planner_tilings`), so the solve plans the graph the pass would have
+built for those groups. If the solve fails, `scratchpad_planning` tiles the
+groups left to it with the planner's tilings before first-fit placement.
 
 The tiling of a group the solve cannot take now runs after `plan_sharded_hbm`,
 work division and `report_output_layouts`, not before them. Under CP-SAT work
@@ -236,13 +253,11 @@ division only records the ops to divide later, and the ops tiling adds join
 that record. A graph with sharded placements keeps the pass, because the shard
 plan must see every op that reads a sharded buffer, and tiling adds such ops.
 
-Until the generator offers more than the planner's tiling, the solve applies
-the same tiling the pass would have. What changes is when it is applied: the
-solve plans the untiled op with that tiling, where before it planned the
-already-tiled op, so two adjacent groups with equal trip counts can share one
-nest. The planner tiles a 2-D op on its
-stick dim, which the solver's tiling space does not admit, so a 2-D op stays
-with the pass until the candidates include other tilings.
+The planner decides which ops tile; the solve decides how, and its nests need
+not be the planner's groups (`derive_tiling_groups`). An op the planner tiles
+on its stick dim (a 2-D op) or on K goes to the solve only when a tiling of
+another dim (M) fits. The solve tiles M, with a copy-out, without comparing it
+with the planner's tiling, which is not on the menu.
 
 ## Optimizations on softmax
 
@@ -343,10 +358,10 @@ The relevant code lives under `torch_spyre/_inductor/scratchpad/`:
 |---|---|
 | `passes.py` | `ScratchpadOptimizationPass` ABC, `_NameSwapHandler` |
 | `plan_solver.py` | `MemoryPlanSolver` ABC (declarative exclusion via `partition`/`excluded`), `LifetimeBoundBuffer` |
-| `greedy_solver.py` | `GreedyLayoutSolver` |
 | `firstfit_bestfit_solver.py` | `FirstFitLayoutSolver`, `BestFitLayoutSolver` |
 | `ilp_solver_ortools.py` | `CpSatLayoutSolver` (OR-Tools CP-SAT) |
 | `cpsat_expr_printer.py` | `cost_expr_to_cpsat`, lowering the sympy cost expression into the CP-SAT objective |
+| `cpsat_table_lowering.py` | `lower_cost_with_tables`, the cost expression as exact element tables, linear sums and `lin_min`/`lin_max`, under `config.cpsat_table_lowering` |
 | `simulated_annealing.py` | `SimulatedAnnealingLayoutSolver` |
 | `cooling_schedules.py` | cooling schedules for the annealing search |
 | `torch_spyre/csrc/perm_layout_native.cpp` | `NativePermutationLayoutSolver`, the C++ permutation packer |
@@ -428,7 +443,7 @@ solver so it keeps participating in slicing matching and in-place chains: a
 forced-out consumer keeps its producers' residency viable instead of
 orphaning them, and an in-place parent reference always resolves. Honouring
 the verdict is therefore each solver's responsibility, via
-`MemoryPlanSolver.excluded`, and every solver (greedy, first-fit, best-fit,
+`MemoryPlanSolver.excluded`, and every solver (first-fit, best-fit,
 simulated annealing, CP-SAT) routes its exclusions through it.
 
 **Where a check belongs.** Precomputable from the graph ⇒ it lives in
@@ -610,23 +625,9 @@ Once `layout.allocation["lx"]` is set:
 ## Solvers
 
 `config.layout_solver`
-(`"greedy" | "firstfit" | "bestfit" | "cpsat" | "simulated_annealing"`)
+(`"firstfit" | "bestfit" | "cpsat" | "simulated_annealing"`)
 picks the solver; it defaults from the `LAYOUT_SOLVER` environment
 variable (falling back to `"cpsat"`).
-
-### GreedyLayoutSolver
-
-Walks transition points in chronological order. At each point it
-deallocates expired buffers, then for each newly-live buffer:
-
-1. If a declared in-place parent is alive at the previous time step and
-   the child fits in the parent's slot, reuse the parent's address.
-2. Otherwise find a free block. Try address 0, then above the high-water
-   mark, then gaps between live allocations.
-
-It is simple, easy to reason about, and in-place reuse is automatic.
-Decisions are local, though. Placing buffer A at address 0 can block a
-later large buffer C that would have benefited from a low address.
 
 ### FirstFitLayoutSolver and BestFitLayoutSolver
 
@@ -646,8 +647,7 @@ The two solvers differ only in the gap-selection policy:
   after placement.
 
 Both naturally avoid the "buffer at address 0 blocks everything else"
-failure mode of the greedy solver. They are not yet selected by default.
-Once a deeptools dependency clears, first-fit is the expected default.
+failure mode of a single-pass, no-lookahead allocator.
 
 ### CpSatLayoutSolver
 
@@ -659,7 +659,7 @@ tick, letting the in-place child legally share its slot.
 
 It requires the optional `ortools` package
 (`pip install torch-spyre[cpsat]`); when it is missing, the allocator logs
-a warning and falls back to the greedy solver, so a `"cpsat"` request
+a warning and falls back to first-fit placement, so a `"cpsat"` request
 without co-optimization always degrades to a correct plan. Without
 co-optimization the CP-SAT solver only *places* buffers on each op's
 pre-determined core division; with `co_optimizing_lx_planning` it is driven
@@ -693,10 +693,17 @@ Those two modes minimize two different objectives:
   whole expression into the constraint model via `cost_expr_to_cpsat`
   (`_SympyExprToCpSat` in
   `scratchpad/cpsat_expr_printer.py`), so CP-SAT searches it symbolically
-  rather than evaluating it per candidate. When there is no usable
+  rather than evaluating it per candidate. With `config.cpsat_table_lowering`
+  on, `lower_cost_with_tables` (`scratchpad/cpsat_table_lowering.py`) lowers
+  it instead: every cost value computed in floating point before the solve,
+  CP-SAT reading which entry of a table applies, and an expression the tables
+  cannot lower raising `TableLoweringError`. With span-overflow menus (see
+  [Span-overflow tiling in the solve](#span-overflow-tiling-in-the-solve)),
+  the cuts' copy traffic is added, and a tie-break term sends ties between
+  tilings to the fewest tiles. When there is no usable
   expression -- symbolic shapes, a serialized capture, `auto_coarse_tiling`
-  on (the allocator withholds it, the model being flat in tile size), or
-  the lowering raising -- the solve falls back to the ladder above, which
+  on with the printer (the allocator withholds it, the model being flat in
+  tile size), or the printer raising -- the solve falls back to the ladder above, which
   knows no relayout price and therefore pins every relayout copy out. See
   [The co-optimizer](co_optimizer.md#cost-model) for how both production
   solvers consume the same expression, and
@@ -705,8 +712,8 @@ Those two modes minimize two different objectives:
 ### SimulatedAnnealingLayoutSolver
 
 `config.layout_solver = "simulated_annealing"` selects
-`SimulatedAnnealingLayoutSolver`, which takes a first-fit, best-fit, or
-greedy placement as the initial layout and then runs a simulated-annealing
+`SimulatedAnnealingLayoutSolver`, which takes a first-fit or best-fit
+placement as the initial layout and then runs a simulated-annealing
 search over buffer orderings to reduce fragmentation. Each step reinserts a
 buffer and keeps or rejects the new ordering according to a cooling
 schedule, so the search can escape the local minima that trap the
@@ -730,7 +737,7 @@ and disqualifies the shared buffer from LX even when it would have fit.
 treats split choices and LX placement jointly instead of leaving this
 interaction to two independent passes. See [The co-optimizer](co_optimizer.md)
 for why this joint search exists, how its production solvers (CP-SAT and
-simulated annealing), the pruned exhaustive-search fallback, and (for CP-SAT)
+simulated annealing), and (for CP-SAT)
 solver-driven coarse tiling each work, and which decisions -- scratchpad
 placement, work division, and coarse tiling -- it covers today.
 
@@ -796,12 +803,6 @@ mechanism earns trust in production; removing the guard entirely is a follow-up 
 
 ## Current limitations
 
-### Greedy single-pass, no lookahead (default solver)
-
-The greedy solver processes ops in topological order making irrevocable
-placement decisions without considering future ops. First-fit and
-best-fit mitigate this by sorting all buffers up front before placing.
-
 ### No defragmentation
 
 `_find_free_block` can locate holes between allocations but cannot
@@ -816,13 +817,6 @@ shared batch-major `B/M` split for matmuls and reductions. It still never
 flips a matmul's split onto a single dim (to protect compute
 utilization). Remaining gaps:
 
-- **The search is exhaustive and per-leaf cost is high.** It scores the
-  full cross-product of candidates with no pruning; each leaf rebuilds the
-  filtered op view. Adding the reduction `B/M` option makes `mha_4h`
-  converge fully on `B/4·M/8` but pushes the search into the tens of
-  seconds (the per-leaf graph-view rebuild dominates). Hoisting the
-  split-invariant work out of the per-leaf path, or pruning the tree, is
-  needed before this is on by default.
 - **Not every producer reconciles.** A matmul input whose producer is a
   plain pointwise op (e.g. an attention `Q·scale` multiply) is not yet
   offered a split matching how the matmul reads it, so that producer can
@@ -852,19 +846,19 @@ ring transfer instructions in the SuperDSC schedule.
 
 ## Target patterns
 
-The test suite `test_scratchpad_patterns.py` encodes patterns the greedy
-allocator cannot handle (`@expectedFailure`). Each documents a class of
-problem to be solved:
+The test suite `test_scratchpad_patterns.py` encodes patterns the
+placement solvers cannot handle (`@expectedFailure`). Each documents a
+class of problem to be solved:
 
 | Pattern | Problem | What's needed |
 |---|---|---|
-| Simple fragmentation | Greedy places A at addr 0, blocking later large allocation C | Placement aware of future deallocations |
-| Staircase (up/down) | Increasing or decreasing buffer sizes overflow LX under greedy append | Lookahead and placement-order optimization |
+| Simple fragmentation | A single-pass allocator places A at addr 0, blocking later large allocation C | Placement aware of future deallocations |
+| Staircase (up/down) | Increasing or decreasing buffer sizes overflow LX under append-only placement | Lookahead and placement-order optimization |
 | GQ attention | Large/small buffer lifecycle alternation (Q_K, scores vs. max, denominators) | Size-aware packing exploiting lifecycle patterns |
 | MoE MLP | Many buffers of varying sizes and lifetimes, shared hidden state | Stack-like placement with complex lifetime management |
 
-Best-fit and first-fit pass several patterns the greedy solver fails.
-The remaining `@expectedFailure` cases motivate the items in
+Best-fit and first-fit pass several of these patterns. The remaining
+`@expectedFailure` cases motivate the items in
 [Future work](#future-work).
 
 ## Future work
@@ -879,10 +873,6 @@ Current state: pointwise dim-flips, matmul-tiling seeding, cross-matmul
 split transfer, and a shared batch-major `B/M` split offered to matmuls
 and softmax reductions. Planned extensions:
 
-- **Make the search affordable.** Hoist the split-invariant graph-view /
-  mem-usage build out of the per-leaf path (or prune the cross-product)
-  so the exhaustive search does not run into tens of seconds once
-  reductions also carry options.
 - **Offer matmul-input producers a matching split.** A plain pointwise
   producer feeding a matmul should be able to adopt the split the matmul
   reads it with, so that producer pins to LX (closing the gap with the

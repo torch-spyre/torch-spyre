@@ -1543,6 +1543,8 @@ def _score_oracle(s, expr, resident: set[int]) -> int:
             bindings[sym] = division.splits.get(key, 1)
         for key, sym in b.sym_tile_counts.items():
             bindings[sym] = division.tiling.count_for(key)
+        for dim, sym in b.sym_paddings.items():
+            bindings[sym] = b.padding(dim, division.tiling)
     return utils.to_fixed_us(max(0.0, float(expr.xreplace(bindings))) / 1000.0)
 
 

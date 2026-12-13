@@ -151,6 +151,34 @@ class InputTensorSpec(BaseModel):
     def validate_cross_fields(self) -> "InputTensorSpec":
         if self.init == "randint" and self.init_args.high is None:
             raise ValueError("init_args.high is required when init: randint")
+        if self.init == "randperm":
+            if self.init_args.high is None:
+                raise ValueError("init_args.high is required when init: randperm")
+            if not isinstance(self.init_args.low, int) or not isinstance(
+                self.init_args.high, int
+            ):
+                raise ValueError(
+                    f"randperm requires integer bounds, got low={self.init_args.low!r} high={self.init_args.high!r}"
+                )
+            if self.init_args.low >= self.init_args.high:
+                raise ValueError(
+                    f"randperm requires low < high, got low={self.init_args.low} high={self.init_args.high}"
+                )
+            if self.stride is not None:
+                needed = (
+                    self.storage_offset
+                    + sum((s - 1) * st for s, st in zip(self.shape, self.stride))
+                    + 1
+                    if self.shape
+                    else 1
+                )
+            else:
+                needed = self.storage_offset + math.prod(self.shape)
+            available = self.init_args.high - self.init_args.low
+            if needed > available:
+                raise ValueError(
+                    f"randperm requires needed elements ({needed}) <= high - low ({available})"
+                )
         if self.init == "cumsum_offsets" and self.init_args.total is None:
             raise ValueError("init_args.total is required when init: cumsum_offsets")
         if self.init == "full" and self.init_args.fill_value is None:
@@ -413,6 +441,8 @@ class InputTensorSpec(BaseModel):
                 t = make_tensor(
                     *shape, dtype=dtype, device="cpu", low=ia.low, high=ia.high
                 )
+            elif init == "randperm":
+                t = self._randperm_values(ia, math.prod(shape), dtype).reshape(shape)
             else:
                 raise ValueError(f"Unknown init strategy: {init!r}")
 
@@ -448,6 +478,8 @@ class InputTensorSpec(BaseModel):
                             needed, dtype=dtype, device="cpu", low=ia.low, high=ia.high
                         )
                     )
+                elif init == "randperm":
+                    backing.copy_(self._randperm_values(ia, needed, dtype))
             t = torch.as_strided(backing, shape, stride, offset)  # view created after
 
         return t
@@ -478,6 +510,8 @@ class InputTensorSpec(BaseModel):
                 t = torch.ones(shape, dtype=dtype)
             elif init == "randint":
                 t = torch.randint(ia.low, ia.high, shape, dtype=dtype)
+            elif init == "randperm":
+                t = self._randperm_values(ia, math.prod(shape), dtype).reshape(shape)
             elif init == "cumsum_offsets":
                 assert ia.total is not None  # enforced by validate_cross_fields
                 total = ia.total
@@ -513,8 +547,18 @@ class InputTensorSpec(BaseModel):
                     backing.copy_(torch.randn(needed, dtype=dtype))
                 elif init == "randint":
                     backing.copy_(torch.randint(ia.low, ia.high, [needed], dtype=dtype))
+                elif init == "randperm":
+                    backing.copy_(self._randperm_values(ia, needed, dtype))
 
         return t
+
+    @staticmethod
+    def _randperm_values(ia: InputInitArgs, n: int, dtype: torch.dtype) -> torch.Tensor:
+        """Distinct integer values in [low, high) of length n."""
+        assert ia.high is not None
+        low = int(ia.low)
+        high = int(ia.high)
+        return (torch.randperm(high - low)[:n] + low).to(dtype)
 
     def _load_from_file(self) -> torch.Tensor:
         """Load a tensor from disk (.pt, .npy, .safetensors)."""
@@ -1712,6 +1756,18 @@ class FileEntry(BaseModel):
     # OOTTestBase._load_test_suite_config(), which prefers this over
     # test_suite_config.labels when non-empty.
     labels: List[str] = []
+    # Not a real YAML field -- never set by a hand-written config. Populated
+    # by merge_yaml_configs() with the origin config's test_suite_config.global
+    # so each file keeps its own suite's global section in a multi-config
+    # merge. The merged document's top-level global is the UNION of every
+    # source config's lists (superset semantics), which silently widens
+    # supported_dtypes when suites with different dtype support are merged --
+    # e.g. an upstream-beta config (bfloat16/bool/float16/float32/int64)
+    # merged with a model-ops config (all dtypes, for reference comparison)
+    # stops skipping complex/float64/unsigned variants of the beta files
+    # (issues #7039/#7040). OOTTestBase._load_test_suite_config() prefers
+    # this over the merged top-level global when set.
+    suite_global: Optional["GlobalConfig"] = None
     tests: List[TestEntry] = []
 
     @field_validator("unlisted_test_mode")
@@ -1916,6 +1972,12 @@ class GlobalConfig(BaseModel):
         if self.supported_modules is None:
             return None
         return {m.name: m for m in self.supported_modules}
+
+
+# FileEntry.suite_global is annotated as a forward reference because
+# GlobalConfig is defined below FileEntry. Rebuild now that GlobalConfig
+# exists so Pydantic can resolve and validate the field.
+FileEntry.model_rebuild()
 
 
 class TestsBlock(BaseModel):

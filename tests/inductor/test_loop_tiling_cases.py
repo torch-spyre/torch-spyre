@@ -164,11 +164,18 @@ LOWERED = {
 }
 
 
+# The cases the solve would tile another way: a matmul on M, with a copy-out and
+# no accumulator. They check the accumulator, so they stay with the pass.
+PLANNER_ONLY = {"k_tiled_matmul_whose_accumulator_is_a_graph_output"}
+
+
 @pytest.mark.parametrize("case", sorted(LOWERED))
 def test_the_lowering_builds_what_the_case_expects(case):
     fn, make_inputs, limit, groups, added, trips, members = LOWERED[case]
     args = make_inputs()
-    compiled, nodes, violations = _compile_seeing_nodes(fn, args, limit)
+    compiled, nodes, violations = _compile_seeing_nodes(
+        fn, args, limit, in_solve=case not in PLANNER_ONLY
+    )
     assert compiled.groups == groups, compiled.groups
     assert _matches(compiled.added, added), (compiled.added, added)
     assert [(n[2], len(n[3])) for n in nodes] == [(trips, members)], nodes
@@ -211,9 +218,11 @@ def test_a_read_through_a_permuted_view_is_right(dim, count):
     "puts the consumer in the producer's loop",
 )
 def test_a_transposed_consumer_of_a_tiled_producer_is_right():
+    """The bug is in the planner's grouping, so every group stays with the pass
+    here: the solve may tile the case another way."""
     fn = lambda a, b: (a + b).t() * 2  # noqa: E731
     args = [_shaped((4096, 1024), seed) for seed in range(2)]
-    compiled = compile_span_overflow(fn, args, 4 * MB)
+    compiled = compile_span_overflow(fn, args, 4 * MB, in_solve=False)
     reference = fn(*[a.float() for a in args])
     wrong = ((compiled.outputs[0] - reference).abs() > 0.05).float().mean().item()
     assert wrong == 0.0, wrong

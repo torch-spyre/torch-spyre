@@ -31,9 +31,10 @@ mutators raise), so a pass names the anchor with ``insert_after`` / ``move_after
   ``test_graph_editor_placement.py``.
 * ``lx_context_switching``'s restore is not changed. Its target is an extern kernel,
   and a body whose extern kernel reads a value the loop writes is refused at node
-  build. One that reads only a loop-invariant value does reach the bracket, and the
-  compile then fails in ``compute_ancestors`` for a reason that is not the restore's
-  placement (#6217). Not covered here.
+  build. One that reads only a loop-invariant value is moved before the loop by node
+  build (#6704), so the bracket never sees an extern kernel in a body (#6217);
+  ``test_loop_invariant_extern_kernel_in_a_for_each_tile_body`` in
+  ``test_lx_extern_kernel_clobber.py`` pins that on device.
 """
 
 from types import SimpleNamespace
