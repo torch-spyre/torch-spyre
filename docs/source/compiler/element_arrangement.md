@@ -239,11 +239,13 @@ allocated and `dimShape_ = 128`. Host column 96 is in the second pair
   `device_size` `[2, 1, 4, 32]`), and the host copy reads that dim as the
   second stick of the pair. Wider stick dims fill whole pairs without it: 33 to
   64 elements take two FP32 sticks. Such a padded pair is copied only as the
-  whole tensor, to or from a host tensor with its strides. A copy of a slice,
-  one to or from a host view with gaps between rows, and an H2D copy into a
-  view that merges the stick dim with another host dim (`y.view(-1)`) raise
-  instead of being read or written wrong ([#6705][issue-6705],
-  [#6648][issue-6648], [#6932][issue-6932], [#7094][issue-7094]).
+  whole tensor, to or from a host tensor with its strides. A D2H copy of a
+  slice therefore copies the whole tensor and takes the slice on the CPU (see
+  *Known limitations*). An H2D copy into a slice, a copy to or from a host
+  view with gaps between rows, and an H2D copy into a view that merges the
+  stick dim with another host dim (`y.view(-1)`) raise instead of being read
+  or written wrong ([#6705][issue-6705], [#6648][issue-6648],
+  [#6932][issue-6932], [#7094][issue-7094]).
 * **Stick dimension:** the stick dim must be identified unambiguously from the
   tile map, otherwise `Unable to determine the stick dimension for
   DL16_TO_FP32` is raised.

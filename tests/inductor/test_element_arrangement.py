@@ -1251,6 +1251,7 @@ _PADDED_PAIR_SLICES = {
     "select": ((4, 16), lambda y: y[0]),
 }
 _VIEW_OF_PADDED_PAIR = "view of a DL16_TO_FP32 tensor"
+_H2D_INTO_SLICE = "Copying into a slice of a device tensor with element arrangement"
 
 
 def _padded_pair_float32(x):
@@ -1264,16 +1265,19 @@ def _padded_pair_source(shape, src_dtype):
     return _small_int_fp16(shape, 7, base=1).to(src_dtype)
 
 
-# TODO(#6705): read these slices back once the EA shuffle is described for a view.
-@expects_raise
+# TODO(#6705): copy only the slice once the EA shuffle is described for a view.
 @pytest.mark.parametrize("src_dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("view", list(_PADDED_PAIR_SLICES))
-def test_d2h_view_of_padded_pair_raises(view, src_dtype):
-    """A D2H copy of a slice of a padded-pair tensor is refused."""
+def test_d2h_view_of_padded_pair(view, src_dtype):
+    """A D2H copy of a slice of a padded-pair tensor reads back.
+
+    The copy stages the whole allocation, which reads the pair back, and takes
+    the slice on the CPU.
+    """
     shape, take_view = _PADDED_PAIR_SLICES[view]
-    y = _padded_pair_float32(_padded_pair_source(shape, src_dtype))
-    with pytest.raises(RuntimeError, match=_VIEW_OF_PADDED_PAIR):
-        take_view(y).cpu()
+    x = _padded_pair_source(shape, src_dtype)
+    y = _padded_pair_float32(x)
+    assert torch.equal(take_view(y).cpu(), take_view(x.float()))
 
 
 @pytest.mark.parametrize("src_dtype", [torch.float16, torch.bfloat16])
@@ -1413,7 +1417,7 @@ def test_h2d_into_view_of_padded_pair_raises(view, src_dtype):
     """A H2D copy into a slice of a padded-pair tensor is refused."""
     shape, take_view = _PADDED_PAIR_SLICES[view]
     dst = take_view(_padded_pair_float32(_padded_pair_source(shape, src_dtype)))
-    with pytest.raises(RuntimeError, match=_VIEW_OF_PADDED_PAIR):
+    with pytest.raises(RuntimeError, match=_H2D_INTO_SLICE):
         dst.copy_(torch.ones(dst.shape, dtype=torch.float32))
 
 
