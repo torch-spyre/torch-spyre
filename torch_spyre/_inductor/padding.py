@@ -37,10 +37,17 @@ stickification, while every buffer still carries a plain host FixedLayout.
 Padding before stickification means the padded buffer is laid out and, if
 needed, restickified like any user-written F.pad: propagate_spyre_tensor_layouts
 chooses its device layout and finalize_layouts plans a restickify when the
-matmul reads it through a view whose stick dim does not match (a transposed
-nn.Linear weight, issue #4208).  Padding after insert_restickify would instead
-have to grow a restickify output, whose device layout and index expressions
-cannot be reconciled with a larger host extent.
+matmul reads it through a view whose stick dim does not match.  Padding after
+insert_restickify would instead have to grow a restickify output, whose device
+layout and index expressions cannot be reconciled with a larger host extent.
+
+K is never padded inside the stick.  When K is y's innermost host dim (a
+transposed nn.Linear weight, issue #4208), the pass pads a row-major
+``[.., K, N]`` copy of what the matmul reads, so K pads by whole rows and the
+matmul reads the copy with N in the stick.  Padding K in place would put it in
+the padded buffer's stick, and the copy of y's K elements would round up to
+whole sticks, writing y's own padding lanes (garbage when y is restickified
+or computed) over the zero fill: NaN in every output.
 
 Only y is padded; x is left untouched.
 
@@ -514,7 +521,12 @@ def _read_advances_per_trip(op: ComputedBuffer, dep: MemoryDep) -> bool:
 
 
 def _y_read_view(
-    op: ComputedBuffer, y_buf: Buffer, y_dep: MemoryDep, reduction_var, k_val: int
+    op: ComputedBuffer,
+    y_buf: Buffer,
+    y_dep: MemoryDep,
+    reduction_var,
+    k_val: int,
+    k_off_stick: bool = False,
 ) -> tuple[ReinterpretView, int]:
     """The elements of ``y_buf`` the matmul reads, as a view of it, and its K dim.
 
@@ -558,6 +570,13 @@ def _y_read_view(
         if st < reach:
             raise unsupported("whose dims overlap")
         reach += st * (n - 1)
+    if k_off_stick and len(dims) > 1 and dims[-1] == reduction_var:
+        # Keep K out of the innermost dim, where the padded buffer's stick
+        # goes, so K pads by whole rows (see insert_bmm_padding).
+        perm = list(range(len(dims) - 2)) + [len(dims) - 1, len(dims) - 2]
+        dims = [dims[i] for i in perm]
+        size = [size[i] for i in perm]
+        stride = [stride[i] for i in perm]
     layout = FixedLayout(
         y_buf.get_device(),
         y_buf.get_dtype(),
@@ -650,9 +669,25 @@ def insert_bmm_padding(graph: GraphLowering) -> None:
         # in-place padding.
         y_read: ReinterpretView | None = None
         y_read_k_dim = 0
+        k_off_stick = False
         if y_host_k_dim is not None and not _read_advances_per_trip(op, y_dep):
             assert y_buf_tmp is not None
-            if not _k_owns_host_dim(
+            if y_host_k_dim == len(y_h_coords) - 1 and len(y_h_coords) > 1:
+                # K is y's innermost host dim (an nn.Linear weight read as
+                # w.t()), so padding y in place would pad K inside the
+                # stick: the copy of y's K elements rounds up to whole
+                # sticks and carries y's own padding lanes (garbage, for a
+                # restickified or computed y) over the zero fill. Pad a
+                # row-major [.., K, N] copy instead, so K pads by whole rows
+                # and the matmul reads it with N in the stick, as it wants.
+                try:
+                    y_read, y_read_k_dim = _y_read_view(
+                        op, y_buf_tmp, y_dep, reduction_var, k_val, k_off_stick=True
+                    )
+                    k_off_stick = True
+                except Unsupported as e:
+                    logger.debug("insert_bmm_padding: padding y in place: %s", e)
+            if not k_off_stick and not _k_owns_host_dim(
                 y_h_coords[y_host_k_dim],
                 concretize_expr(y_buf_tmp.get_layout().size[y_host_k_dim]),
                 reduction_var,
@@ -722,6 +757,7 @@ def insert_bmm_padding(graph: GraphLowering) -> None:
             dim=y_k_dim,
             insert_before=matmul_fx_node,
             arg_buf=y_src if y_fx_node is None else None,
+            row_major=k_off_stick,
         )
 
         # --- Relocate new ops before the matmul ---
