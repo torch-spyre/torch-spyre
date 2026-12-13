@@ -186,7 +186,13 @@ def test_fused_dedup_tolerates_two_symbolic_readers_of_one_input():
 
 def _matmul(*inputs, out_elems=64, cores=32):
     """A bmm with a tiny output so the read/write turnaround term is identical
-    across the variants compared below (min(R, W) stays W)."""
+    across the variants compared below (min(R, W) stays W).
+
+    The shape fields describe a batch of 32 (1x2 @ 2x2) products split over
+    the batch only, so the matmul compute term can price any core count up to
+    32, symbolic ones included. That term does not depend on the inputs'
+    replication, so it cancels in the differences below.
+    """
     return OpFeatures(
         name="bmm",
         is_reduction=True,
@@ -195,6 +201,11 @@ def _matmul(*inputs, out_elems=64, cores=32):
         dtype_bytes=2,
         args=[ArgTraffic("buf9", "output", False, out_elems), *inputs],
         is_matmul=True,
+        matmul_macs=out_elems * 2,
+        matmul_rows_per_core=1,
+        matmul_cols_per_core=2,
+        matmul_a_bytes=1 * 2 * 2,
+        matmul_b_bytes=2 * 2 * 2,
     )
 
 

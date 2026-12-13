@@ -212,7 +212,7 @@ def test_single_output_matmul_is_priced_by_the_upstream_model(monkeypatch):
         (2048, 4),
         True,
     )
-    ns = _matmul_ns_upstream([record], CostParams(use_bundled_cost_model=False))
+    ns = _matmul_ns_upstream([record], CostParams())
     assert 0 < ns < float("inf")
 
 
@@ -852,29 +852,26 @@ def test_a_mixed_nest_scales_only_the_level_that_re_writes(monkeypatch):
     assert factors["arg1"] == 2  # re-read by the row loop, walked by the inner loop
 
 
-# ------------------- the same work on both matmul models (allocator and report)
+# ------------------- the same work for both callers (allocator and report)
 #
-# The scratchpad allocator prices with ``use_bundled_cost_model=False``: the UPSTREAM
-# model rebuilds per-trip M/N/K axes from the features and calls
-# ``work_division._matmul_execution_cost``. The report (``cost_model_pass``) uses the
-# default BUNDLED model, which reads ``matmul_macs``. Both must charge the work of
-# the whole loop, and neither may multiply a buffer that already spans the trips.
+# The matmul model rebuilds per-trip M/N/K axes from the features and calls
+# ``work_division._matmul_execution_cost``. The scratchpad allocator prices with its
+# own ``_COST_PARAMS``; the report (``cost_model_pass``) uses the default
+# ``CostParams``. Both must charge the work of the whole loop, and neither may
+# multiply a buffer that already spans the trips.
 
 
 def _allocator_compute_ns(feature):
     from torch_spyre._inductor import cost_model
     from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
 
-    assert _COST_PARAMS.use_bundled_cost_model is False
     return cost_model._matmul_ns_upstream([feature], _COST_PARAMS)
 
 
 def _report_compute_ns(feature):
     from torch_spyre._inductor import cost_model
 
-    params = cost_model.CostParams()
-    assert params.use_bundled_cost_model is True
-    return cost_model._matmul_ns_bundled([feature], params)
+    return cost_model._matmul_ns_upstream([feature], cost_model.CostParams())
 
 
 def _passes(feature):

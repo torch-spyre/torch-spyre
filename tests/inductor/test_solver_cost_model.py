@@ -109,7 +109,7 @@ def test_joint_matmul_price_is_independent_of_standalone_preferences(monkeypatch
         matmul_a_bytes=64 * 256 * 2,
         matmul_b_bytes=256 * 128 * 2,
     )
-    params = cost_model.CostParams(use_bundled_cost_model=False)
+    params = cost_model.CostParams()
     before = cost_model.predict_ops([op], params)
     axes = ((16, 8), (64, 1), (128, 1), (256, 1))
     standalone = wd._matmul_split_cost(*axes, 32)
@@ -261,7 +261,7 @@ def _issue_4387_matmul(cores, m_split, n_split, k_split):
 
 @cost_model.config.patch(sencores=32)
 def test_upstream_matmul_price_rejects_an_over_budget_split():
-    params = cost_model.CostParams(use_bundled_cost_model=False)
+    params = cost_model.CostParams()
     priced = cost_model._matmul_ns_upstream([_issue_4387_matmul(32, 4, 4, 2)], params)
     assert priced > 0
     with pytest.raises(RuntimeError, match="infeasible core split"):
@@ -274,7 +274,7 @@ def test_upstream_matmul_price_rejects_a_symbolic_infinity(monkeypatch, infinity
     monkeypatch.setattr(
         cost_model, "_matmul_execution_cost", lambda *args, **kwargs: infinity
     )
-    params = cost_model.CostParams(use_bundled_cost_model=False)
+    params = cost_model.CostParams()
     with pytest.raises(RuntimeError, match="infeasible core split"):
         cost_model._matmul_ns_upstream([_issue_4387_matmul(32, 4, 4, 2)], params)
 
