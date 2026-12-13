@@ -25,7 +25,7 @@ from dataclasses import dataclass
 
 import sympy
 from torch._inductor.dependencies import MemoryDep
-from torch._inductor.ir import ComputedBuffer, Pointwise, Reduction
+from torch._inductor.ir import ComputedBuffer, Pointwise, Reduction, Scan
 from torch._inductor.virtualized import V
 
 from .. import config
@@ -2312,7 +2312,7 @@ def plan_span_overflow_tile(
     if not (
         isinstance(op, ComputedBuffer)
         and isinstance(op.layout, FixedTiledLayout)
-        and isinstance(op.data, (Pointwise, Reduction))
+        and isinstance(op.data, (Pointwise, Scan, Reduction))
     ):
         # TODO: decide whether MutationLayoutSHOULDREMOVE producers need
         # span-overflow planning, or whether they are safe to keep outside this

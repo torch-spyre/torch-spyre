@@ -281,11 +281,6 @@ FLOAT_IDS_AS_INDEX = _xfail(
     "#5847: float32 topk ids cannot index per_expert_scale",
     "tensors used as indices must be long, int, byte or bool",
 )
-FLOAT_IDS_AS_INDEX_EAGER = _xfail(
-    IndexError,
-    "#5847: float32 topk ids cannot index per_expert_scale",
-    "tensors used as indices must be long, int, byte or bool",
-)
 # With #5831 fixed, the compiled grouped_mm sort gets past split_multi_ops and
 # stops at the restickify of its gather (T=12).
 SORT_RESTICKIFY = _xfail(
@@ -293,16 +288,18 @@ SORT_RESTICKIFY = _xfail(
     "#4327: restickify op_spec has 3 args",
     "restickify op_spec has 3 args",
 )
-# At T=1 the tied topk runs, but selects experts outside the tied pool.
-TIED_TOPK_COMPILED = _xfail(
-    AssertionError,
-    "#4639: compiled tied topk selects experts outside the tied pool",
-    r"compiled spyre <-> cpu\[1\] mismatch",
-)
-TIED_TOPK_EAGER = _xfail(
-    AssertionError,
-    "#4639: eager tied topk selects experts outside the tied pool",
-    r"eager spyre <-> cpu\[1\] mismatch",
+# At T=1 the FP32 softmax of a BF16 [1, 128] input stages a DL16_TO_FP32 operand
+# too, and topk of it raises the same refusal as at T=12 (a size-1-stick
+# restickify of a staggered input would drop the stagger and read wrong data).
+# Before that check the T=1 topk compiled and returned wrong expert ids (distinct
+# or tied rows), which this case used to expect as "tied topk selects experts
+# outside the tied pool" (#4639). That expectation is not observable until the
+# refusal is lifted, and it is not shown that #4639 is the same bug.
+TOPK_STICK_INCOMPATIBLE_COMPILED = _xfail(
+    InductorError,
+    "#5856: compiled topk of a DL16_TO_FP32 input raises no mechanism to resolve "
+    "stick incompatibility",
+    "no mechanism to resolve stick incompatibility",
 )
 REPEAT_INTERLEAVE = _xfail(
     NotImplementedError,
@@ -880,8 +877,8 @@ def test_G4_RT_001_batch_routing(execution_mode, T):
     _cases(
         eager=TOPK_STICK_INCOMPATIBLE_EAGER,
         compiled=TOPK_FLOAT_IDS,
-        decode_eager=TOPK_FLOAT_IDS,
         decode_compiled=TOPK_FLOAT_IDS,
+        sentinel="eager-decode1",
     ),
 )
 def test_G4_RT_002_routing_weight_normalization(execution_mode, T):
@@ -983,7 +980,7 @@ def test_G4_RT_003_per_expert_scale(execution_mode, T):
     _cases(
         eager=TOPK_STICK_INCOMPATIBLE_EAGER,
         compiled=FLOAT_IDS_AS_INDEX,
-        decode_eager=FLOAT_IDS_AS_INDEX_EAGER,
+        sentinel="eager-decode1",
     ),
 )
 def test_G4_RT_004_router_from_hidden_states(execution_mode, T):
@@ -1114,7 +1111,6 @@ def test_G4_GM_003_grouped_mm_expert_ffn(execution_mode, T):
             "#692: aten::_index_put_impl_ has no Spyre kernel",
             "aten::_index_put_impl_",
         ),
-        decode_eager=TOPK_FLOAT_IDS,
         compiled=INDIRECT_RESTICKIFY_ARGS,
         decode_compiled=SCATTER_IA_RETILE,
     ),
@@ -1150,7 +1146,7 @@ def test_G4_GM_004_inverse_permute_fp32_combine(execution_mode, T):
 
 @pytest.mark.parametrize(
     ("execution_mode", "T"),
-    _cases(eager=FLOAT_IDS_AS_INDEX_EAGER, compiled=FLOAT_IDS_AS_INDEX),
+    _cases(eager=TOPK_STICK_INCOMPATIBLE_EAGER, compiled=FLOAT_IDS_AS_INDEX),
 )
 def test_G4_GM_005_router_and_grouped_mm_moe(execution_mode, T):
     """Gemma4TextRouter followed by grouped_mm_experts_forward."""
@@ -1270,8 +1266,8 @@ def test_G4_EC_002_empty_expert_segments(execution_mode, T):
     _cases(
         eager=TOPK_STICK_INCOMPATIBLE_EAGER,
         compiled=TOPK_FLOAT_IDS,
-        decode_compiled=TIED_TOPK_COMPILED,
-        decode_eager=TIED_TOPK_EAGER,
+        decode_compiled=TOPK_STICK_INCOMPATIBLE_COMPILED,
+        sentinel="eager-decode1",
     ),
 )
 def test_G4_EC_003_topk_tied_candidates(execution_mode, T):
@@ -1517,7 +1513,7 @@ def _decoder_case(kind, execution_mode, T):
 @pytest.mark.parametrize(
     ("execution_mode", "T"),
     _cases(
-        eager=FLOAT_IDS_AS_INDEX_EAGER,
+        eager=TOPK_STICK_INCOMPATIBLE_EAGER,
         compiled=FLOAT_IDS_AS_INDEX,
         sentinel="eager-decode1",
     ),
@@ -1530,7 +1526,7 @@ def test_G4_E2E_002_decoder_layer_sliding(execution_mode, T):
 @pytest.mark.parametrize(
     ("execution_mode", "T"),
     _cases(
-        eager=FLOAT_IDS_AS_INDEX_EAGER,
+        eager=TOPK_STICK_INCOMPATIBLE_EAGER,
         compiled=FLOAT_IDS_AS_INDEX,
         sentinel="eager-decode1",
     ),

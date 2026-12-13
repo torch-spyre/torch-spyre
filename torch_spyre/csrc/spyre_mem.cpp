@@ -28,8 +28,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cstdlib>
-#include <cstring>
 #include <functional>
 #include <map>
 #include <memory>
@@ -953,6 +951,10 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
     // the copy was silently dropped (#6900).
     {
       const int64_t view_offset = dev_tensor->storage_offset();
+      const char* advice =
+          host2device
+              ? "Update the whole tensor on the CPU and copy it back instead."
+              : "Copy the whole tensor, and take the view on the CPU instead.";
       std::vector<int64_t> split_cpu_sizes, split_cpu_strides;
       std::vector<int64_t> split_dev_sizes, split_dev_strides;
       for (size_t j = 0; j < dev_sizes.size(); j++) {
@@ -973,7 +975,18 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
           if (i < 0) break;
           const int64_t boundary = dma_sizes[i] * dma_strides[i];
           const int64_t fit = boundary / dev_stride;
-          if (fit < 1 || size <= fit) break;
+          if (size <= fit) break;
+          // A stride of more than half the row it falls in has fit == 1: a
+          // split would leave the dim as it is, and the loop would never end
+          // (#6981). Such a dim cannot be split into rows. Copies in both
+          // directions get here: a view whose stride is one of the layout's
+          // own strides passes the D2H staging pre-check.
+          TORCH_CHECK(fit >= 2,
+                      "copies of this view of a Spyre tensor are not supported "
+                      "yet: a dimension of ",
+                      dev_sizes[j], " elements with stride ", dev_strides[j],
+                      " cannot be split into rows of the allocation (",
+                      dma_sizes, "). ", advice);
           TORCH_CHECK(size % fit == 0 && view_offset % boundary < dev_stride,
                       "copies of this view of a Spyre tensor are not supported "
                       "yet: a dimension of ",
@@ -982,9 +995,7 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
                       dma_sizes,
                       ") but does not start at a row boundary or "
                       "cover whole rows (view offset ",
-                      view_offset,
-                      "). Copy the whole tensor, and take the view on the CPU "
-                      "instead.");
+                      view_offset, "). ", advice);
           inner.push_back({fit, dev_stride, cpu_stride});
           size /= fit;
           dev_stride *= fit;
@@ -2574,21 +2585,6 @@ void copy_sharded(const at::Tensor& self, const at::Tensor& dst) {
 
 at::Tensor spyre_copy_from(const at::Tensor& self, const at::Tensor& dst,
                            bool non_blocking) {
-  // Gate async transfers with SPYRE_DISABLE_ASYNC_H2D for debugging and
-  // stabilizing CI. Checked once and cached for performance.
-  // Disabled (off) by default; set SPYRE_DISABLE_ASYNC_H2D=0 to opt-in.
-  static const bool disable_async_h2d = []() {
-    const char* env = std::getenv("SPYRE_DISABLE_ASYNC_H2D");
-    if (!env) {
-      return true;  // Off by default
-    }
-    return std::strcmp(env, "0") != 0;
-  }();
-
-  if (disable_async_h2d) {
-    non_blocking = false;
-  }
-
   // As aten::_copy_from does; the DMA path below has no zero-size transfer.
   if (self.numel() == 0) {
     return dst;
@@ -2727,7 +2723,9 @@ at::Tensor spyre_copy_from(const at::Tensor& self, const at::Tensor& dst,
   }
 
   stream.copyAsync(*copy_from, *copy_to, /*stage_pageable_h2d=*/non_blocking);
-  if (!non_blocking) {
+  // The staging path reads cpu_alloc on the host below, so it must wait for
+  // the DMA even when non_blocking.
+  if (!non_blocking || !non_overlapping_and_dense) {
     stream.synchronize();
   }
 

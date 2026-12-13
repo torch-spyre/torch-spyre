@@ -1764,7 +1764,7 @@ class TestEAShuffle:
         [
             pytest.param(program, shape, id=f"{program}-{shapes2key((shape,))}")
             for program in MIXED_EA_REDUCTIONS
-            for shape in [(2, 32), (2, 64), (4, 128), (64, 256)]
+            for shape in [(2, 32), (2, 60), (2, 64), (2, 124), (4, 128), (64, 256)]
             if not (shape == (2, 32) and program in _STICK_DIM_REDUCTIONS)
         ],
     )
@@ -1787,6 +1787,35 @@ class TestEAShuffle:
                 y.to(DEVICE_NAME),
                 reset_dynamo=True,
             )
+
+    SCAN_PROGRAMS = {
+        "scan": lambda x, y: torch.ops.spyre.non_zero_pos_to_idx(
+            x.to(y.dtype), 0, -1.0
+        ),
+        "scan_fused": lambda x, y: torch.ops.spyre.non_zero_pos_to_idx(
+            x.to(y.dtype) * 2, 0, -1.0
+        )
+        + 1,
+    }
+
+    @_FP16
+    @pytest.mark.parametrize("shape", [(4, 128), (64, 256)], ids=lambda s: str(s))
+    @pytest.mark.parametrize("program", list(SCAN_PROGRAMS))
+    def test_scan_requires_standard_ea(self, program, shape, fp16):
+        """non_zero_pos_to_idx needs a STANDARD input: a staggered one is shuffled."""
+        self._check(self.SCAN_PROGRAMS[program], shape, fp16, reset_dynamo=True)
+
+    @_FP16
+    def test_scan_standard_input_not_shuffled(self, fp16):
+        """A STANDARD scan input needs no shuffle and matches the CPU."""
+
+        def fn(x):
+            return torch.ops.spyre.non_zero_pos_to_idx(x, 0, -1.0)
+
+        x = _small_int_fp16((4, 128), 7).to(fp16)
+        result = _run(fn, x.to(DEVICE_NAME), reset_dynamo=True)
+        assert_ea(result, EA.STANDARD)
+        assert_val(fn, (x,), result)
 
     @pytest.mark.xfail(
         raises=InductorError,
@@ -1861,6 +1890,38 @@ class TestEAValidateOps:
     def test_validate_ops_layernorm_exx2_allowed(self):
         """Layernorm ops legitimately mixing EXX2 pass validation."""
         op = self._make_mock_op(Pointwise, ["buf0", "buf1"], op_name="layernormnorm")
+        graph = self._make_mock_graph([op], {"buf0": EA.STANDARD, "buf1": EA.EXX2})
+        with V.set_graph_handler(graph):
+            validate_ops(graph)
+
+    def test_validate_ops_layernorm_exx2_allowed_inside_spliced_loop(self):
+        """#6612 regression: the layernorm/EXX2 exemption must still resolve
+        the op name correctly when the buffer's origins are polluted the way
+        splice_while_loops leaves them for a for_each_tile/while_loop body.
+
+        _make_mock_op's single-origin set (used above) can't catch this: with
+        only one origin, any "pick an origin" heuristic trivially gets the
+        right answer. Here the op's origins instead mix an enclosing
+        while_loop HOP node (its own graph) with the real layernormnorm node
+        (a different graph), the HOP node sorting first -- the exact shape
+        IRNode.current_origins produces for a HOP's subgraph (ambient/outer
+        context unioned in before the subgraph's own node). _get_op_name must
+        still resolve this to "layernormnorm", not "while_loop".
+        """
+        outer_graph = object()
+        inner_graph = object()
+
+        hop_node = mock.MagicMock()
+        hop_node.graph = outer_graph
+        hop_node.target = mock.MagicMock(spec=torch._ops.HigherOrderOperator)
+        hop_node.target.name.return_value = "while_loop"
+
+        real_node = mock.MagicMock()
+        real_node.graph = inner_graph
+        real_node.target.name.return_value = "spyre::layernormnorm.default"
+
+        op = self._make_mock_op(Pointwise, ["buf0", "buf1"])
+        op.data.origins = [hop_node, real_node]
         graph = self._make_mock_graph([op], {"buf0": EA.STANDARD, "buf1": EA.EXX2})
         with V.set_graph_handler(graph):
             validate_ops(graph)
