@@ -176,6 +176,9 @@ class OpaqueNode(OpNode):
 
     inputs: tuple[InPort, ...]
     out: OutPort | None
+    # The split factors the solve gave an op it does not model, by iteration symbol:
+    # the op has no axes here, but it may still be divided (an in-place update).
+    division: dict[sympy.Symbol, int] | None = None
 
     @classmethod
     def matches(cls, op: "Operation | Buffer") -> bool:

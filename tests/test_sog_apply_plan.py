@@ -17,6 +17,7 @@ and no compile."""
 
 import dataclasses
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import sympy
@@ -25,23 +26,30 @@ from torch.utils._ordered_set import OrderedSet
 
 from torch_spyre._inductor.core_mapping import PerCoreView
 from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
-from torch_spyre._inductor.optimizer.apply_plan import apply_plan
+from torch_spyre._inductor.optimizer import apply_plan as apply_plan_module
+from torch_spyre._inductor.optimizer.apply_plan import (
+    _commit_divisions,
+    apply_plan,
+)
 from torch_spyre._inductor.optimizer.check import RuleViolation
 from torch_spyre._inductor.optimizer.graph import (
-    Axis,
     InPort,
     OutPort,
     SpyreOptimizationGraph,
 )
+from torch_spyre._inductor.work_division import Axis, CoreDivision
 from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
-from torch_spyre._inductor.optimizer.nodes import PointwiseNode
+from torch_spyre._inductor.optimizer.nodes import OpaqueNode, PointwiseNode
 from torch_spyre._inductor.optimizer.read_back_allocation import (
     read_back_allocation,
 )
 from torch_spyre._inductor.optimizer.steps import Restickify
+from torch_spyre._inductor.work_division import _DEFERRED_WORK_DIVISION
+from torch_spyre._inductor.wsr.loop_tiling_lowering import CUT_COPY_OF_ATTR
 
 HARDWARE = dataclasses.replace(SPYRE_V1, cores=4, lx_bytes=1024)
 ROWS = Axis(sympy.Symbol("d0"), sympy.Integer(8))
+REDUCED = Axis(sympy.Symbol("d1"), sympy.Integer(8), reduction=True)
 LOWERING = SimpleNamespace(operations=[], get_output_names=lambda: [])
 
 
@@ -57,7 +65,7 @@ def chain(count=3):
         node = PointwiseNode(
             name=f"n{i}",
             layout=None,
-            axes=(ROWS,),
+            axes=(ROWS, REDUCED),
             out=OutPort(index=sympy.Symbol("i")),
             inputs=ports if i else (),
         )
@@ -67,7 +75,7 @@ def chain(count=3):
     return graph, nodes
 
 
-def operation(name, reads=()):
+def operation(name, reads=(), **attrs):
     deps = inductor_deps.ReadWrites(
         OrderedSet(inductor_deps.MemoryDep(n, sympy.S.Zero, (), ()) for n in reads),
         OrderedSet([inductor_deps.MemoryDep(name, sympy.S.Zero, (), ())]),
@@ -79,10 +87,11 @@ def operation(name, reads=()):
         get_read_writes=lambda: deps,
         get_mutation_names=lambda: [],
         origins=(),
+        **attrs,
     )
 
 
-def lowering_of(graph):
+def lowering_of(graph, *, deferred=()):
     """A lowering with one op per node of ``graph``, each reading the one before."""
     ops = [
         operation(n.name, reads=(f"n{i - 1}",) * bool(i))
@@ -93,7 +102,7 @@ def lowering_of(graph):
         op.name: SimpleNamespace(get_layout=lambda name=op.name: layouts[name])
         for op in ops
     }
-    return SimpleNamespace(
+    lowering = SimpleNamespace(
         operations=ops,
         graph=object(),
         graph_input_names=[],
@@ -102,6 +111,8 @@ def lowering_of(graph):
         get_buffer=buffers.get,
         layouts=layouts,
     )
+    setattr(lowering, _DEFERRED_WORK_DIVISION, set(deferred))
+    return lowering
 
 
 def test_apply_plan_writes_each_resident_nodes_offset_and_view():
@@ -125,6 +136,74 @@ def test_a_plan_that_breaks_a_rule_raises_and_writes_nothing():
         apply_plan(graph, lowering, HARDWARE, {})
     assert [v.rule for v in caught.value.violations] == ["lx_fit"]
     assert lowering.layouts["n0"].allocation == {}
+
+
+def test_every_op_the_solve_divided_is_committed():
+    graph, (first, second, _) = chain()
+    graph.division_is_fixed = False
+    first.core_division = CoreDivision(((ROWS, 2),))
+    second.core_division = CoreDivision(((ROWS, 4),))
+    lowering = lowering_of(graph, deferred={"n1"})
+    for op in lowering.operations:
+        op.iteration_space_ownership = None
+    editor = MagicMock()
+    _commit_divisions(graph, lowering, editor, {})
+    assert [
+        (call.args[0].name, call.args[1])
+        for call in editor.commit_division.call_args_list
+    ] == [("n0", {ROWS.symbol: 2}), ("n1", {ROWS.symbol: 4})]
+    assert getattr(lowering, _DEFERRED_WORK_DIVISION) == set()
+    editor.divide_deferred_ops.assert_called_once_with()
+
+
+def test_an_op_the_graph_does_not_model_is_committed_the_division_it_was_given():
+    graph, _ = chain(count=1)
+    graph.division_is_fixed = False
+    graph.add(OpaqueNode(name="n9", layout=None, inputs=(), out=None))
+    opaque = graph.nodes[-1]
+    opaque.division = {ROWS.symbol: 4, REDUCED.symbol: 1}
+    lowering = lowering_of(graph, deferred={"n9"})
+    lowering.operations.append(operation("n9", iteration_space_ownership=None))
+    editor = MagicMock()
+    _commit_divisions(graph, lowering, editor, {})
+    assert [
+        (c.args[0].name, c.args[1]) for c in editor.commit_division.call_args_list
+    ] == [("n9", {ROWS.symbol: 4, REDUCED.symbol: 1})]
+
+
+def test_an_allocator_that_keeps_the_committed_division_commits_none():
+    graph, (first, _, _) = chain()
+    first.core_division = CoreDivision(((ROWS, 2),))
+    lowering = lowering_of(graph)
+    editor = MagicMock()
+    _commit_divisions(graph, lowering, editor, {})
+    editor.commit_division.assert_not_called()
+
+
+@pytest.mark.parametrize("reads", [("n0",), ("n0", "accum")], ids=["copy", "combine"])
+def test_a_cut_copy_takes_the_output_division_of_the_op_it_drains(reads):
+    # A K tiling's combine also reads the accumulator, which the tiling added too.
+    graph, (source, _, _) = chain()
+    source.core_division = CoreDivision(((ROWS, 2), (REDUCED, 4)))
+    lowering = lowering_of(graph, deferred={"copy_of_n0"})
+    copy = operation("copy_of_n0", reads=reads, iteration_space_ownership=None)
+    lowering.operations.append(copy)
+    editor = MagicMock()
+    _commit_divisions(graph, lowering, editor, {"copy_of_n0": "n0"})
+    ((op, splits),) = [call.args for call in editor.commit_division.call_args_list]
+    assert (op, splits) == (copy, {ROWS.symbol: 2})
+
+
+def test_a_copy_the_graph_planned_keeps_its_own_division(monkeypatch):
+    # The planner tiles some groups before the solve, so the solve planned their copies.
+    graph, (source, _, _) = chain()
+    source.core_division = CoreDivision(((ROWS, 2),))
+    lowering = lowering_of(graph, deferred={"n1"})
+    setattr(lowering.operations[1], CUT_COPY_OF_ATTR, "n0")
+    editor = MagicMock()
+    monkeypatch.setattr(apply_plan_module, "GraphEditor", lambda lowering: editor)
+    apply_plan(graph, lowering, HARDWARE, {})
+    editor.commit_division.assert_not_called()
 
 
 def relayout_plan(*consumers):

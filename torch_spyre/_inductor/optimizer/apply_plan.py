@@ -12,12 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Writes a solved optimization graph into the ``GraphLowering``: the LX views, the
-offsets, the clones that carry them, and the relayout copies. It keeps no map from the builder:
+"""Writes a solved optimization graph into the ``GraphLowering``: the work
+divisions, the LX views, the offsets, the clones that carry them, and the relayout copies. It keeps no map from the builder:
 it finds each op by the node's name."""
 
 from collections.abc import Mapping
 
+import sympy
+from torch._inductor.dependencies import MemoryDep
 from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import ComputedBuffer, Operation
 
@@ -29,6 +31,7 @@ from torch_spyre._inductor.loop_node import all_ops, flat_view
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.pass_utils import (
     _is_matmul_op,
+    _per_core_view_on_buf,
     op_read_writes,
     origin_in_graph,
 )
@@ -42,20 +45,34 @@ from torch_spyre._inductor.scratchpad.boundary_clones import (
     _post_loop_collective_accesses,
     assert_drain_plan_applicable,
 )
+from torch_spyre._inductor.scratchpad.coarse_tiling import (
+    JOINT_TILING_AND_DIVISION_ATTR,
+    splits_on_tile,
+)
 from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
     FirstFitLayoutSolver,
 )
 from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
 from torch_spyre._inductor.scratchpad.lx_relayout import (
+    check_completed_reduction_plans,
     materialize_lx_relayouts,
     partition_footprint,
 )
-from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
+from torch_spyre._inductor.scratchpad.plan_solver import (
+    CoreDivisionAndTiling,
+    LifetimeBoundBuffer,
+)
 from torch_spyre._inductor.optimizer.check import RuleViolation, check_decisions
-from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
+from torch_spyre._inductor.optimizer.graph import InPort, SpyreOptimizationGraph
+from torch_spyre._inductor.work_division import CoreDivision
 from torch_spyre._inductor.optimizer.hardware import Hardware
-from torch_spyre._inductor.optimizer.nodes import OpNode
-from torch_spyre._inductor.optimizer.steps import Step
+from torch_spyre._inductor.optimizer.nodes import (
+    ComputeNode,
+    OpaqueNode,
+    OpNode,
+)
+from torch_spyre._inductor.optimizer.steps import Restickify, Step
+from torch_spyre._inductor.optimizer.tiling import TileSpec
 from torch_spyre._inductor.scratchpad.utils import (
     _is_tiled_advancing,
     _would_produce_lx_back_gap,
@@ -66,6 +83,12 @@ from torch_spyre._inductor.scratchpad.utils import (
     liveness,
     round_up_to_alignment,
 )
+from torch_spyre._inductor.work_division import (
+    deferred_work_division,
+    hard_domain_violation,
+    work_division_splits_are_legal,
+)
+from torch_spyre._inductor.wsr.loop_tiling_lowering import CUT_COPY_OF_ATTR
 
 logger = get_inductor_logger("scratchpad.apply_plan")
 
@@ -78,28 +101,146 @@ def apply_plan(
 ) -> None:
     """Write the plan ``graph`` holds into ``lowering``, in place.
 
-    It first puts on the graph the views LX holds each value under, then checks
-    every decision, and only then writes the offsets, the clones that carry them,
-    and the relayout copies. A plan the check rejects raises ``RuleViolation``,
+    It writes the work divisions first, because the views LX holds each value
+    under follow from them. It then puts those views on the graph, checks every
+    decision, and only then writes the offsets, the clones that carry them, and
+    the relayout copies. A plan the check rejects raises ``RuleViolation``,
     which fails the compile.
     """
     with timing_recorder.stage("stage:Scratchpad:apply_plan"):
+        editor = GraphEditor(lowering)
+        # A group the planner tiled before the solve has copies the graph planned.
+        planned = {entry.name for entry in graph.order}
+        copy_sources = {
+            op.get_name(): getattr(op, CUT_COPY_OF_ATTR)
+            for op in all_ops(lowering.operations)
+            if hasattr(op, CUT_COPY_OF_ATTR) and op.get_name() not in planned
+        }
+        _commit_divisions(graph, lowering, editor, copy_sources)
+        relayout_plans = [s.plan for s in graph.relayouts if s.plan is not None]
+        check_completed_reduction_plans(lowering, relayout_plans)
         if not graph.division_is_fixed:
             # A fixed division's views were read back with the plan.
             _write_views(graph, lowering, drain_plans)
             _stage_collective_outputs(graph, lowering, hardware)
+        _write_read_views(graph, lowering)
         with timing_recorder.stage("stage:Scratchpad:check_plan"):
             violations = check_decisions(graph, hardware)
         if violations:
             raise RuleViolation(violations)
-        _write_offsets_and_clones(graph, lowering, GraphEditor(lowering), drain_plans)
-        materialize_lx_relayouts(
-            lowering, [step.plan for step in graph.relayouts if step.plan is not None]
-        )
+        _write_offsets_and_clones(graph, lowering, editor, drain_plans)
+        materialize_lx_relayouts(lowering, relayout_plans)
 
 
 def _ops_by_name(lowering: GraphLowering) -> dict[str, Operation]:
     return {op.get_name(): op for op in all_ops(lowering.operations)}
+
+
+def _label(core_division: CoreDivision) -> str:
+    """The division as ``CoreDivisionAndTiling.label`` writes it."""
+    return CoreDivisionAndTiling(
+        splits=core_division.by_symbol(),
+        reduction_syms=frozenset(
+            axis.symbol for axis, _ in core_division.factors if axis.reduction
+        ),
+    ).label
+
+
+def _division_commits(
+    graph: SpyreOptimizationGraph,
+    ops: Mapping[str, Operation],
+    deferred: set[str],
+    copy_sources: Mapping[str, str],
+) -> list[tuple[Operation, dict[sympy.Symbol, int], str]]:
+    """The divisions to write, each with a description of the choice it restates,
+    for an error.
+
+    Each op the solve divided takes its division, unless the allocator keeps the
+    committed one. A cut's copy op, which the solve never saw, walks the output of
+    the one op it drains: it takes that op's division over its output, so each
+    core copies the slice it wrote. A K tiling's combine op takes it the same way.
+    """
+    entries = {
+        entry.name: entry
+        for entry in graph.order
+        if isinstance(entry, (ComputeNode, Restickify))
+        and entry.core_division is not None
+    }
+    # An op the graph does not model keeps its division by symbol only.
+    unmodelled = {
+        node.name: node.division
+        for node in graph.nodes
+        if isinstance(node, OpaqueNode) and node.division is not None
+    }
+    commits = []
+    violations = []
+    for name, op in ops.items():
+        source, described = op, ""
+        if name in copy_sources:
+            entry = entries.get(copy_sources[name])
+            if entry is None or entry.core_division is None:
+                continue
+            source = ops[copy_sources[name]]
+            wanted = {
+                axis.symbol: factor
+                for axis, factor in entry.core_division.factors
+                if not axis.reduction
+            }
+            label = f"division {_label(entry.core_division)}"
+        elif graph.division_is_fixed:
+            continue
+        elif name in entries:
+            entry = entries[name]
+            assert entry.core_division is not None
+            wanted = entry.core_division.by_symbol()
+            label = f"division {_label(entry.core_division)}"
+            tiling = getattr(entry, "tiling", None) or TileSpec()
+            described = f"{label}, tiling {tiling.label}, "
+        elif name in unmodelled:
+            wanted, label = unmodelled[name], f"split {unmodelled[name]}"
+        else:
+            continue
+        op_splits = splits_on_tile(source, wanted)
+        if op_splits is None:
+            violations.append(
+                f"{name}: the {label} the solve chose splits a dim its tile no "
+                "longer iterates"
+            )
+            continue
+        if not hasattr(op, "iteration_space_ownership") and name not in deferred:
+            # A fallback op has no iteration space to own; a cut copy was never
+            # offered ownership, so it takes one when its source is split.
+            if not isinstance(op, ComputedBuffer) or not op_splits:
+                continue
+        commits.append((op, op_splits, described))
+    if violations:
+        raise Unsupported("; ".join(violations))
+    return commits
+
+
+def _commit_divisions(
+    graph: SpyreOptimizationGraph,
+    lowering: GraphLowering,
+    editor: GraphEditor,
+    copy_sources: Mapping[str, str],
+) -> None:
+    """Commit each division the solve decided, in the default core order, then
+    divide what the solve left to the work-division passes."""
+    deferred = deferred_work_division(lowering)
+    commits = _division_commits(graph, _ops_by_name(lowering), deferred, copy_sources)
+    for op, op_splits, described in commits:
+        # The solve judged a tiled op's division in the per-tile frame it predicted
+        # for the tiling, so the applied ranges are not judged again.
+        if (
+            isinstance(op, ComputedBuffer)
+            and not getattr(op, JOINT_TILING_AND_DIVISION_ATTR, False)
+            and not work_division_splits_are_legal(op, op_splits)
+        ):
+            raise Unsupported(hard_domain_violation(op, op_splits, described))
+    for op, op_splits, _ in commits:
+        editor.commit_division(op, op_splits)
+        deferred.discard(op.get_name())
+    editor.divide_deferred_ops()
 
 
 def _write_views(
@@ -136,6 +277,52 @@ def _write_views(
             reason = reasons.get(entry.name, "physical ownership was not accepted")
             raise Unsupported(f"{entry.name}: {reason}")
         entry.view = view
+
+
+def _read_dependency(op: ComputedBuffer, port: InPort) -> MemoryDep | None:
+    """The op's read of the port's buffer: the one at the port's index, else the
+    only one (tiling rewrites the index)."""
+    reads = [
+        dep
+        for dep in op_read_writes(op).reads
+        if isinstance(dep, MemoryDep) and dep.name == port.source
+    ]
+    exact = [dep for dep in reads if dep.index == port.index]
+    return exact[0] if exact else reads[0] if len(reads) == 1 else None
+
+
+def _write_read_views(graph: SpyreOptimizationGraph, lowering: GraphLowering) -> None:
+    """Give each restickify step and each consumer port the view it reads its
+    source under, in the division the lowering has now."""
+    ops = _ops_by_name(lowering)
+    cache: dict = {}
+    for step in graph.order:
+        if not isinstance(step, Restickify) or step.name is None:
+            continue
+        op = ops.get(step.name)
+        if not isinstance(op, ComputedBuffer) or step.read_view is not None:
+            continue
+        reads = [dep for dep in op_read_writes(op).reads if isinstance(dep, MemoryDep)]
+        if len(reads) != 1 or reads[0].is_indirect():
+            continue
+        view, partial, representable = _per_core_view_on_buf(
+            op, reads[0], reads[0].name, cache
+        )
+        if representable and not partial:
+            step.read_view = view
+    for node in graph.nodes:
+        op = ops.get(node.name)
+        if not isinstance(op, ComputedBuffer):
+            continue
+        for port in node.in_ports():
+            if port.view is not None or port.edge is None:
+                continue
+            dep = _read_dependency(op, port)
+            if dep is None:
+                continue
+            view, _, representable = _per_core_view_on_buf(op, dep, dep.name, cache)
+            if representable:
+                port.view = view
 
 
 def _stage_collective_outputs(
