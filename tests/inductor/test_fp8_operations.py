@@ -133,6 +133,48 @@ class TestFP8Operations:
             f"{mismatched:.1%} of normal-range values differ from the CPU"
         )
 
+    @pytest.mark.parametrize(
+        "in_shape, out_shape",
+        [((2, 8, 40), (2, 320)), ((1, 32, 20, 20), (1, 32, 400))],
+        ids=["2x8x40_to_2x320", "1x32x20x20_to_1x32x400"],
+    )
+    def test_qfp8ch_of_a_reshape_that_cuts_the_stick_dim(self, in_shape, out_shape):
+        """qfp8ch of a reshape that cuts the stick dim, then dequantize.
+
+        The input's own layout cannot serve the read, so the stick is relocated
+        onto the dim the reshape leaves alone (#6557), and the QFP8CH output keeps
+        that stick. The values match the CPU as for an unreshaped input; an fp8
+        matmul reading such an output is refused by its own layout check.
+        """
+        x = cached_randn(in_shape, scale=1.0, dtype=torch.float16)
+        scale = torch.ones((*out_shape[:-1], 1), dtype=torch.float16)
+
+        def spyre_fn(x, scale):
+            x_fp8 = torch.ops.spyre.qfp8ch(x.reshape(out_shape))
+            verify_fp8_dtype(x_fp8)
+            return torch.ops.spyre.dequantize_fp8_with_scale(x_fp8, scale)
+
+        def pytorch_fn(x, scale):
+            return _fp8_reference_quantize_dequantize(x.reshape(out_shape), scale)
+
+        device_result = _compile_and_run(spyre_fn, (x, scale), DEVICE)
+        # The tolerance and the mismatch bound of test_qfp8ch_basic_conversion.
+        compare_with_pytorch(
+            spyre_fn,
+            pytorch_fn,
+            x,
+            scale,
+            atol=2**-6,
+            rtol=0.125,
+            target=device_result,
+        )
+        reference = pytorch_fn(x, scale)
+        normal = reference.abs() >= 2**-6
+        mismatched = (device_result != reference)[normal].float().mean().item()
+        assert mismatched <= 0.02, (
+            f"{mismatched:.1%} of normal-range values differ from the CPU"
+        )
+
     @pytest.mark.parametrize("shape", [(1, 2, 128), (1, 2, 8)])
     def test_fp8todl16_basic_conversion(self, shape):
         """Test FP8→FP16 dtype conversion with fp8todl16.

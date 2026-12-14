@@ -352,6 +352,8 @@ def _rebuild_view_on_device(x, dtype=None):
     ``eq(t, ne(t, t))``, which reads the view three times and combines it with an
     intermediate, and that is wrong for some views whose reshape cuts the stick dim
     (``(2, 320)`` viewed as ``(2, 8, 40)``).
+    TODO(#7203): every other eager op on such a bool view still takes the
+    ``logical_not`` rebuild and reads wrong values, as on main.
 
     One compiled function per geometry, each with its own code object so dynamo
     gives it its own cache line (see ``_op_frame``).
@@ -501,7 +503,8 @@ def _materialize_cast_input(x, dtype):
     A bool view at offset 0 is rebuilt as float16 on the device, with one
     conversion (``_rebuild_view_on_device(x, dtype=torch.float16)``): the device
     holds a bool as float16 0 / 1, so the copy is exact, and the cast then takes
-    the float16 path. Its ``logical_not`` rebuild is wrong for some such views.
+    the float16 path. Its ``logical_not`` rebuild is wrong for some such views
+    (#7203).
     Inside a compiled graph's fallback the host copy is used instead, as before.
     """
     if not (
