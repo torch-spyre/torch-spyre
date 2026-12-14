@@ -30,13 +30,14 @@ from torch._inductor.exc import InductorError
 
 sys.path.insert(0, os.path.dirname(__file__))
 from indirect_access_common import (  # noqa: E402
+    GATHER_OP_SPEC,
     SCATTER_OP_SPEC,
     iter_sdsc_op_bodies,
     register_multicore_variants,
 )
 from utils_inductor import expects_raise  # noqa: E402
 
-SENCORES = tuple(int(c) for c in os.environ.get("FP32_INDEX_CORES", "32").split(","))
+SENCORES = (1, 2, 4, 32)
 
 _COMPILE_ERRORS = (InductorError, BackendCompilerFailed, RuntimeError)
 
@@ -153,6 +154,42 @@ class _Fp32IndexScenarios:
         r = self.check(kernel, *self._row_store(torch.int32), expect=SCATTER_OP_SPEC)
         self.assertEqual(_index_formats(r.sdsc_jsons), {"SENUINT32"})
 
+    # -- gather: the host dtype is int32, so as_index also feeds a gather -----------------
+    def _table_and_rows(self):
+        """A table whose row m holds m, and 128 distinct rows to gather."""
+        V, D, T = 2048, 64, 128
+        g = torch.Generator().manual_seed(0)
+        # fp16 holds integers up to 2048 exactly; clamp to keep every value exact
+        table = torch.arange(V, dtype=torch.float16).clamp(max=1000)
+        table = table.view(V, 1).expand(V, D).contiguous()
+        rows = torch.randperm(1000, generator=g)[:T]
+        return table, rows
+
+    def test_gather_index_select(self):
+        table, rows = self._table_and_rows()
+
+        def kernel(t, i):
+            return t.index_select(0, as_index(i))
+
+        dev = (table.to("spyre"), rows.to(torch.float32).to("spyre"))
+        r = self.check(kernel, *dev, expect=GATHER_OP_SPEC)
+        self.assertEqual(_index_formats(r.sdsc_jsons), {"IEEE_FP32"})
+        torch._dynamo.reset()
+        out = torch.compile(kernel)(*dev).cpu()
+        self.assertTrue(torch.equal(out, table[rows]))
+
+    def test_gather_getitem(self):
+        table, rows = self._table_and_rows()
+
+        def kernel(t, i):
+            return t[as_index(i)]
+
+        torch._dynamo.reset()
+        out = torch.compile(kernel)(
+            table.to("spyre"), rows.to(torch.float32).to("spyre")
+        ).cpu()
+        self.assertTrue(torch.equal(out, table[rows]))
+
     # -- destination dtype equal to the index's host-independent fp32 format --------
     def test_fp32_destination(self):
         M, N, P = 128, 64, 4
@@ -233,23 +270,67 @@ class _Fp32IndexScenarios:
             rows=int(picked.sum()),
         )
 
-    @expects_raise
-    def test_rfc_b16_2d_index_blocked_by_6719(self):
-        """run_pos [E, 32] (dummy stick): the stride assertion of #6719, int32 too."""
+    @pytest.mark.xfail(
+        strict=True,
+        raises=_COMPILE_ERRORS,
+        reason="#6719: index_put with a 2-D index and a broadcast value",
+    )
+    def test_rfc_b16_2d_index(self):
+        """run_pos [E, 32] (dummy stick), as the RFC writes it.
+
+        Fails on main with "Expected stride is not None", with an int32 index too.
+        """
         E, S = 128, 32
         g = torch.Generator().manual_seed(0)
         picked = torch.rand(E, generator=g) < 0.1
         rp = torch.where(picked, picked.cumsum(0) - 1, torch.full((E,), E))
-        run_pos = rp.view(E, 1).expand(E, S).contiguous().to(torch.float32).to("spyre")
-        src = torch.arange(E, dtype=torch.int32).view(E, 1, 1).to("spyre")
+        run_pos = rp.view(E, 1).expand(E, S).contiguous().to(torch.float32)
+        src = torch.arange(E, dtype=torch.int32).view(E, 1, 1)
+        ref = torch.zeros((E + 1, S), dtype=torch.int32).index_put(
+            (rp,), src.view(E, 1).expand(E, S).contiguous()
+        )
 
         def kernel(src, idx):
             d = torch.zeros((E + 1, S), dtype=torch.int32, device=src.device)
             return d.index_put((as_index(idx),), src)
 
         torch._dynamo.reset()
-        with pytest.raises(_COMPILE_ERRORS, match="Expected stride is not None"):
-            torch.compile(kernel)(src, run_pos)
+        out = torch.compile(kernel)(src.to("spyre"), run_pos.to("spyre")).cpu()
+        rows = int(picked.sum())
+        self.assertTrue(torch.equal(out[:rows], ref[:rows]))
+
+    # -- as_index of a view ----------------------------------------------------------
+    def _view_scatter(self, make_v, read, rows=128):
+        """Scatter ``src`` through ``as_index(read(v))``; ``v`` holds a permutation."""
+        E, S = 128, 32
+        g = torch.Generator().manual_seed(0)
+        perm = torch.randperm(E, generator=g)
+        src = torch.arange(E, dtype=torch.int32).view(E, 1).expand(E, S).contiguous()
+        v = make_v(perm.to(torch.float32))
+
+        def kernel(src, v):
+            d = torch.zeros((E, S), dtype=torch.int32, device=src.device)
+            return d.index_put((as_index(read(v)),), src[:rows])
+
+        self._e2e(kernel, src.to("spyre"), v.to("spyre"), index_pos=1)
+
+    def test_view_column_slice(self):
+        """as_index(v[:, 0]): the B16 decode form."""
+        self._view_scatter(
+            lambda p: p.view(-1, 1).expand(-1, 2).contiguous(), lambda v: v[:, 0]
+        )
+
+    def test_view_row_slice(self):
+        self._view_scatter(lambda p: p, lambda v: v[:64], rows=64)
+
+    def test_view_transpose(self):
+        """as_index(x.t()[:, 0]): an unservable read of the source buffer."""
+        self._view_scatter(
+            lambda p: p.view(1, -1).expand(2, -1).contiguous(), lambda v: v.t()[:, 0]
+        )
+
+    def test_view_flat(self):
+        self._view_scatter(lambda p: p.view(-1, 1), lambda v: v.view(-1))
 
     # -- what is rejected ----------------------------------------------------------------
     @expects_raise
@@ -296,8 +377,6 @@ def test_as_index_cpu():
     assert out.dtype == torch.int32
     assert out.tolist() == [0, 3, 127]
 
-
-from indirect_access_common import IndirectAccessTestCase  # noqa: E402,F401
 
 register_multicore_variants(
     _Fp32IndexScenarios, "TestFp32Index", globals(), counts=SENCORES

@@ -544,7 +544,7 @@ class SpyreKernelOpsHandler(DefaultHandler):
             # A symbolic source extent (a gathered pool reserved with
             # dynamic=) resolves to its declared maximum: a table length
             # bounds the index values, it is never a trip count.
-            self.kernel.indirect_sizes[sym] = indirect_index_range(size)
+            self.kernel.indirect_sizes[sym] = extent
             return sym
         return sympy_index_symbol(str(index_var))
 

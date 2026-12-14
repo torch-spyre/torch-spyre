@@ -1279,16 +1279,26 @@ def _single_arg_op_layout(
             return _typecast_layouts(output, output_dep, dep, in_layout, stl, op)
 
         case spyreop.as_index.default:
-            # Host int32, device format of the (fp32) input. Always STANDARD: an
-            # index is read in order, so a staggered input is shuffled by this
-            # copy (the store emits a shuffle when the arrangements differ).
+            # Host int32, device format of the (fp32) input: superdsc labels the
+            # index from it. A read through a view is laid out as for any
+            # pointwise op; its candidates are int32 on the device, so each is
+            # rebuilt with the input's format. Always STANDARD: an index is read
+            # in order, so a staggered input is shuffled by this copy (the store
+            # emits a shuffle when the arrangements differ).
+            assert stl.device_dtype == DataFormats.IEEE_FP32, (
+                f"spyre.as_index of a {stl.device_dtype} tensor: the index label "
+                f"in superdsc.py needs IEEE_FP32"
+            )
             return [
                 SpyreTensorLayout(
-                    stl.device_size,
-                    stl.stride_map,
+                    out.device_size,
+                    out.stride_map,
                     stl.device_dtype,
-                    forward_valid_elements(stl),
+                    forward_valid_elements(out),
                     ElementArrangement.STANDARD,
+                )
+                for out in _default_pointwise_layout(
+                    stl, dep, in_layout, output, output_dep, aten_op, op
                 )
             ]
 
