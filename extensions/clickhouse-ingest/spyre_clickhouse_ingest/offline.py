@@ -1279,6 +1279,8 @@ def _arch(value: str) -> str:
 
 def write(args, validate_times: bool = True) -> Path:
     """The bundle these `results` flags describe, written to --out (a folder, or a .tgz)."""
+    from .identity import ID_SEP
+
     kind = "vllm" if (args.kind == "vllm" or args.vllm_results_dir) else args.kind
     if getattr(args, "benchmarks_dir", ""):
         kind = "benchmarks"
@@ -1336,9 +1338,15 @@ def write(args, validate_times: bool = True) -> Path:
             else sorted(Path(args.xml_dir or ".").glob("*.xml"))
         )
         extra = []
+    # derive-gha-artifact-id hands `<id>|<base>|` to --artifact-id: that names
+    # a gha: spec, not the one uuid bundle.json's artifact_id takes, so the
+    # record travels as the artifact spec. options.artifact_spec() reads the
+    # flag the same way for the report.xml path -- keep the two in step.
+    given = (args.artifact_id or "").strip()
+    record = ID_SEP in given
     named = {
-        "artifact_id": (args.artifact_id or "").strip(),
-        "artifact": (args.artifact or "").strip(),
+        "artifact_id": "" if record else given,
+        "artifact": (args.artifact or "").strip() or (f"gha:{given}" if record else ""),
     }
     if kind == "bench" and not any(named.values()):
         named["artifact_id"] = bench["artifact_id"]

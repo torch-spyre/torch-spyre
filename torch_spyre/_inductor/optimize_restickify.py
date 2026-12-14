@@ -728,6 +728,8 @@ def compute_future_min_cost(
 def _compute_last_use(operations: list, step_of: "dict[str, int]") -> "dict[str, int]":
     """Return last_use[op_name] = step of its last consumer. Graph outputs are absent;
     callers use .get(name, -1) so absent entries never satisfy > current_step."""
+    # ``step_of`` is program order used as a decision order over layout choices,
+    # not as execution: it is not a runtime lifetime (AGENTS.md, "Loop questions").
     last_use: dict[str, int] = {}
     for op in operations:
         if not hasattr(op, "layouts"):

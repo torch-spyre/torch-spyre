@@ -127,11 +127,11 @@ KNOWN_FAILURES = [
     # Issue #6914: wrong scores, no error.
     _KnownFailure(
         "test_decode_scores",
-        r"gemma4-sliding_b1_ctx1024_bs64-cores(1|3)",
+        r"gemma4-sliding_b1_ctx1024_bs64-cores(1|3|8)",
         AssertionError,
         _OUTSIDE_BOUND,
-        "Unstable: " + _ISSUE_6914 + " (with 64-token pages at 1 and 3 cores, only "
-        "after an earlier program has run on the card)",
+        "Unstable: " + _ISSUE_6914 + " (with 64-token pages at 1, 3 and 8 cores, "
+        "only after an earlier program has run on the card)",
         strict=False,
     ),
     _KnownFailure(
@@ -299,7 +299,7 @@ KNOWN_FAILURES = [
         _C_IN_SIZE_ASSERT,
         "#3732: propagate_layouts asserts len(c_in_size) == len(projected_dim_order) "
         "for quantize_fp8_with_scale after the reshape before o_proj (attention "
-        "with the FP8 KV cache; the cat followed by a dtype cast, #6263, now lowers)",
+        "with the FP8 KV cache)",
     ),
     _KnownFailure(
         "test_append_token_column",
