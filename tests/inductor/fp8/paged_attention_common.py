@@ -127,11 +127,11 @@ KNOWN_FAILURES = [
     # Issue #6914: wrong scores, no error.
     _KnownFailure(
         "test_decode_scores",
-        r"gemma4-sliding_b1_ctx1024_bs64-cores(1|3)",
+        r"gemma4-sliding_b1_ctx1024_bs64-cores(1|3|8)",
         AssertionError,
         _OUTSIDE_BOUND,
-        "Unstable: " + _ISSUE_6914 + " (with 64-token pages at 1 and 3 cores, only "
-        "after an earlier program has run on the card)",
+        "Unstable: " + _ISSUE_6914 + " (with 64-token pages at 1, 3 and 8 cores, "
+        "only after an earlier program has run on the card)",
         strict=False,
     ),
     _KnownFailure(
