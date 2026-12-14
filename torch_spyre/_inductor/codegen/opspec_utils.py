@@ -504,6 +504,19 @@ def core_divisions(
     return divisions, total_cores
 
 
+def _trailing_dim_info(coord: sympy.Expr) -> tuple[str, sympy.Symbol | None]:
+    """``_dim_info`` of the trailing axis, which is never divided.
+
+    A coordinate that cannot be classified there is no reason to refuse: it is
+    taken as a constant, so that it takes no part in the per-symbol counts of
+    ``per_core_extent``.  A classifiable one is counted as on any other axis.
+    """
+    try:
+        return _dim_info(coord)
+    except NotImplementedError:
+        return (_DIM_CONST, None)
+
+
 def per_core_extent(
     arg: TensorArg, divisors: dict[sympy.Symbol, int]
 ) -> tuple[list[int], list[sympy.Symbol | None]]:
@@ -511,9 +524,17 @@ def per_core_extent(
 
     Each device axis carries at most one iteration symbol -- a bare ``c_i`` or an
     outer-stick ``c_i // stick`` -- so at most one divisor applies to it, and the
-    axis' per-core extent is its full extent divided by that divisor.  The
-    trailing axis is the within-stick one and is never divided: a stick is the
-    unit of transfer, so splitting it across cores would split a stick.
+    axis' per-core extent is its full extent divided by that divisor.
+
+    A within-stick axis (``c_i % stick``) is never divided, wherever it sits: a
+    stick is the unit of transfer, so splitting it across cores would split a
+    stick.  The trailing axis is never divided either, whatever its coordinate,
+    which covers a trailing axis that is not classified as within-stick.  A symbol
+    that is cut into an outer-stick and a within-stick axis keeps its whole divisor
+    on the outer one, so the divisors of its axes never multiply to more than the
+    symbol's.  Per symbol, more than one within-stick axis and more than one
+    outer-stick axis are refused: which axis a divisor goes to first would be a
+    choice nothing here makes.
 
     The returned symbol list says which division each axis follows (``None`` for
     an axis no division touches), which is what turns a division into a step
@@ -527,14 +548,30 @@ def per_core_extent(
             f"coordinate(s) for {len(extent)} device axes, so which axis a "
             "divided symbol walks cannot be told"
         )
+    last = len(extent) - 1
+    info: list[tuple[str, sympy.Symbol | None]] = []
+    if divisors:
+        for axis in range(len(extent)):
+            if axis != last:
+                info.append(_dim_info(coords[axis]))
+            else:
+                info.append(_trailing_dim_info(coords[axis]))
+        for kind in (_DIM_WITHIN_STICK, _DIM_OUTER_STICK):
+            symbols_of_kind = [sym for k, sym in info if k == kind]
+            for sym in set(symbols_of_kind):
+                if symbols_of_kind.count(sym) > 1:
+                    raise NotImplementedError(
+                        f"OpSpec work division: {arg.name!r} has more than one "
+                        f"{kind.replace('_', '-')} axis of the symbol {sym}; "
+                        "which of them a division goes to first is not decided"
+                    )
     per_core: list[int] = []
     symbols: list[sympy.Symbol | None] = []
-    last = len(extent) - 1
     for axis, size in enumerate(extent):
         symbol = None
         if divisors and axis != last:
-            kind, symbol = _dim_info(coords[axis])
-            if kind == _DIM_CONST:
+            kind, symbol = info[axis]
+            if kind in (_DIM_CONST, _DIM_WITHIN_STICK):
                 symbol = None
         divisor = divisors.get(symbol, 1) if symbol is not None else 1
         if divisor > 1 and size % divisor:
