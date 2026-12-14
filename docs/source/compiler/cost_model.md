@@ -289,6 +289,12 @@ once rather than once each, and the turnaround and overlap terms are taken over 
 totals. Per-operation prices do not sum to the kernel price, which is why the per-operation
 column is an attribution.
 
+A pointwise operation is priced as memory traffic, with one exception.
+Three operations are limited by the work each core does per element, not by the bytes they move: int32 `mul` (1.87 ns per element per core), int32 `add` (0.43) and float16 `div` (0.44).
+Their time is `elements * ns / cores` until the memory time exceeds it, which was measured at 32 cores for int32 `mul` and at 4 for the other two.
+These are charged on the compute side (`CostParams.pointwise_core_ns_per_elem`), so an operation whose operands all stay in LX is no longer free on any number of cores.
+The other float16 operations measured cost about 0.08 ns per element per core and are memory-bound from 2 cores up; they carry no compute charge.
+
 A matmul input can be loaded separately by each consumer core or loaded once and shared.
 The extractor records the consumer count as `replication` and shared loads as `broadcast`.
 For separate loads, an M split repeats the right-hand input and an N split repeats the

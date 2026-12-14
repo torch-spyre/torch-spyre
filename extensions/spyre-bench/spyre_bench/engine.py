@@ -33,7 +33,7 @@ from pathlib import Path
 import regex as re
 import yaml
 
-from spyre_bench import ingest_adapter, metric_context, pinning_plan, placement, quality
+from spyre_bench import ingest_adapter, metric_context, pinning_plan, placement, quality, throttling
 from spyre_bench.ingest_adapter import IngestUnavailable
 from spyre_bench.placement import parse_cpu_list
 
@@ -351,17 +351,50 @@ LEGACY_TAG_ALIASES = {
 # ingest_adapter.profile_keys). `generic` has no fixed list: the keys are the sorted prop names the block gives.
 INGEST_DISC_KEYS = ("record_type", "config_name", "input_shapes", "run_mode", "kernel_name", "is_total")
 _VLLM_KEYS = ("record_type", "run_mode", "tensor_parallel", "input_len", "output_len")
+_SWEEP_KEYS = _VLLM_KEYS + ("concurrency", "num_prompts", "max_model_len", "max_num_seqs")
+# A profile names a key list, never a product: `kernel` is any op or layer component's list and `serve`
+# any serving engine's, so a second engine reuses one definition. The product spellings stay valid for
+# the catalogs that already carry them. The name itself is not hashed, so an alias moves no id.
 ID_PROFILES = {
+    "kernel": INGEST_DISC_KEYS,
+    "serve": _VLLM_KEYS,
+    "serve-sweep": _SWEEP_KEYS,
     "perf-kernel": INGEST_DISC_KEYS,
     "vllm": _VLLM_KEYS,
-    "vllm-sweep": _VLLM_KEYS + ("concurrency", "num_prompts", "max_model_len", "max_num_seqs"),
+    "vllm-sweep": _SWEEP_KEYS,
 }
 GENERIC_PROFILE = "generic"
 DEFAULT_PROFILE = "perf-kernel"
+# How a profile binds its keys when a definition does not; only keys every producer reads the same way.
+_SERVE_BINDINGS = {
+    "record_type": {"key": "record_type", "value": "model"},
+    "tensor_parallel": {"key": "tensor_parallel", "from": "system.tp"},
+    "input_len": {"key": "input_len", "value": ""},
+    "output_len": {"key": "output_len", "value": ""},
+}
+PROFILE_BINDINGS = {
+    "serve": _SERVE_BINDINGS,
+    "serve-sweep": _SERVE_BINDINGS,
+    "vllm": _SERVE_BINDINGS,
+    "vllm-sweep": _SERVE_BINDINGS,
+}
 ID_SOURCES = ("case.", "system.", "input.")
 TAG_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,62}\Z"
 IDENT_NAME = r"^[a-z0-9_][a-z0-9._@:/-]{0,199}\Z"
 RUN_LEVEL_TAGS = ("tier", "suite", "run")
+
+
+def profile_discriminators(blk):
+    """A block's discriminators in profile order, with the keys it leaves to its profile filled in."""
+    discs = list(blk.get("discriminators", []))
+    profile = blk.get("profile", DEFAULT_PROFILE)
+    fill = PROFILE_BINDINGS.get(profile)
+    if not fill:
+        return discs
+    given = {d.get("key"): d for d in discs}
+    order = ID_PROFILES[profile]
+    done = [given[k] if k in given else dict(fill[k]) for k in order if k in given or k in fill]
+    return done + [d for d in discs if d.get("key") not in order]
 
 
 def check_profile(profile):
@@ -830,10 +863,43 @@ class Registry:
         }
 
 
+# ------------------------------------------------------------- suite bundles
+SUITES_ROOT = Path(__file__).resolve().parent / "suites"
+
+
+def available_suites():
+    """Benchmark bundles this package ships: a directory of Suites and Benchmarks, no Project."""
+    if not SUITES_ROOT.is_dir():
+        return []
+    return sorted(p.name for p in SUITES_ROOT.iterdir() if p.is_dir() and any(p.rglob("*.yaml")))
+
+
+def suite_dir(name, extra=()):
+    """Directory of a bundle: a --suite-dir naming it or holding it, else one this package ships."""
+    for root in [*map(Path, extra), SUITES_ROOT]:
+        for d in ((root,) if root.name == name else ()) + (root / name,):
+            if d.is_dir() and any(d.rglob("*.yaml")):
+                return d
+    return None
+
+
 # ------------------------------------------------------------------ catalog
 class Catalog:
-    def __init__(self, paths, packs=(), central=()):
+    def __init__(self, paths, packs=(), central=(), suites=()):
         self.docs, self.errors = read_docs(paths)
+        # A bundle the Project adopts is just another catalog root: its Benchmarks expand, its Suites
+        # register and the one-Benchmark-per-Suite-folder rule holds exactly as for a local file.
+        self.adopt_defaults, self.slots = {}, {}
+        adopted = self._resolve_adopts(suites)
+        if adopted:
+            bdocs, berr = read_docs(adopted)
+            self.docs += bdocs
+            self.errors += berr
+            self.errors += [
+                f"{d.where}: a benchmark bundle ships Suites and Benchmarks, never a Project"
+                for d in bdocs
+                if d.kind == "Project"
+            ]
         self.errors += [
             f"{p}: expected a catalog directory, not a file" for p in [*paths, *central] if Path(p).is_file()
         ]
@@ -892,6 +958,40 @@ class Catalog:
         self._check_relations()
         self._check_analyses()
         self.errors = dedupe(self.errors)
+
+    # ------------------------------------------------------------- bundles
+    def _resolve_adopts(self, extra):
+        """Bundle directories `Project.spec.adopts` names, recording each one's defaults and slots.
+
+        Runs before the envelope check, so it reads defensively; a malformed or missing Project is
+        left to the usual one-Project error rather than reported twice.
+        """
+        projects = [d for d in self.docs if d.kind == "Project"]
+        if len(projects) != 1:
+            return []
+        dirs = []
+        for i, a in enumerate(projects[0].spec.get("adopts") or []):
+            where = f"{projects[0].where} adopts[{i}]"
+            if not isinstance(a, dict) or not isinstance(a.get("bundle"), str):
+                self.errors.append(f"{where}: needs a bundle name")
+                continue
+            found = suite_dir(a["bundle"], extra)
+            if found is None:
+                self.errors.append(
+                    f"{where}: no benchmark bundle {a['bundle']!r} (ships: "
+                    f"{', '.join(available_suites()) or 'none'}); pass --suite-dir for one of your own"
+                )
+                continue
+            dirs.append(found)
+            for suite, defaults in (a.get("defaults") or {}).items():
+                if suite in self.adopt_defaults:
+                    self.errors.append(f"{where}: defaults for suite {suite!r} given twice")
+                self.adopt_defaults[suite] = defaults
+            for slot, rows in (a.get("slots") or {}).items():
+                if slot in self.slots:
+                    self.errors.append(f"{where}: slot {slot!r} filled twice")
+                self.slots[slot] = rows
+        return dirs
 
     # ------------------------------------------------------------- lookup
     def of(self, kind):
@@ -1383,7 +1483,7 @@ class Catalog:
             elif not re.match(TAG_PATTERN, t):
                 bad.append(f"tags: {t!r} does not match {TAG_PATTERN}")
         profile = blk.get("profile", DEFAULT_PROFILE)
-        discs = blk.get("discriminators", [])
+        discs = profile_discriminators(blk)
         keys = [d.get("key") for d in discs]
         for k in dict.fromkeys(keys):
             nk = norm(k)
@@ -1400,9 +1500,16 @@ class Catalog:
         if not bad and profile == GENERIC_PROFILE and keys != sorted(keys):
             bad.append(f"discriminators: profile generic hashes the sorted prop names; list {sorted(keys)}, not {keys}")
         if not bad and profile in ID_PROFILES and keys != list(ID_PROFILES[profile]):
+            missing = [k for k in ID_PROFILES[profile] if k not in keys]
+            how = (
+                f"so bind {missing} too (use value: '' for an empty one); it fills "
+                f"{sorted(PROFILE_BINDINGS.get(profile, {}))} on its own"
+                if missing
+                else f"not {keys}"
+            )
             bad.append(
-                f"discriminators: profile {profile} hashes exactly {list(ID_PROFILES[profile])} in that order "
-                f"(use value: '' for an empty one), not {keys}: any other list derives an id that producer never writes"
+                f"discriminators: profile {profile} hashes exactly {list(ID_PROFILES[profile])} in that order, "
+                f"{how}: any other list derives an id that producer never writes"
             )
         for n, d in enumerate(discs):
             at = f"discriminators[{n}] ({d.get('key')})"
@@ -1436,10 +1543,27 @@ class Catalog:
                 ok = False
         return ok
 
-    COMMON = ("tier", "groupings", "system", "workload", "environment", "metrics", "env", "run", "profile")
+    COMMON = (
+        "tier",
+        "groupings",
+        "system",
+        "workload",
+        "environment",
+        "metrics",
+        "env",
+        "run",
+        "profile",
+        "identity",
+        "est_hours",
+    )
 
     def common(self, b):
         out = {k: copy.deepcopy(b.spec[k]) for k in self.COMMON if k in b.spec}
+        # A bundle Benchmark carries no command and no ingest identity: those belong to whoever
+        # adopts it, who supplies them once per suite. Anything the Benchmark does set still wins.
+        base = self.adopt_defaults.get(b.path.parent.name)
+        if base:
+            out = merge_patch(copy.deepcopy(base), out)
         if b.meta.get("tags"):
             out["tags"] = list(b.meta["tags"])
         return out
@@ -1467,11 +1591,52 @@ class Catalog:
                 return []
         return out
 
+    def _slot_axis(self, spec, where, axis):
+        """An axis a bundle leaves open and the adopting Project fills: {slot, token, set}.
+
+        The bundle owns the field paths (`set: {workload.model: "{model}"}`), because where a value
+        belongs is portable; the Project supplies flat rows, because which models it has is not.
+        A one-placeholder template keeps the row's own type, so est_hours stays a number.
+        """
+        rows = self.slots.get(spec["slot"])
+        if rows is None:
+            self.errors.append(
+                f"{where}: axis {axis}: no slot {spec['slot']!r} is filled by this Project "
+                f"(filled: {', '.join(sorted(self.slots)) or 'none'})"
+            )
+            return []
+        out = []
+        for n, row in enumerate(rows):
+            at = f"{where}: axis {axis}: slot {spec['slot']}[{n}]"
+            if not isinstance(row, dict):
+                self.errors.append(f"{at}: each row is a mapping of values this axis substitutes")
+                continue
+            patch, bad = {}, False
+            for path, tmpl in (spec.get("set") or {}).items():
+                try:
+                    value = row[tmpl[1:-1]] if re.fullmatch(r"\{[^{}]+\}", str(tmpl)) else str(tmpl).format(**row)
+                except KeyError as e:
+                    self.errors.append(f"{at}: {path}: row has no {e.args[0]!r} (has: {', '.join(sorted(row))})")
+                    bad = True
+                    continue
+                patch = merge_patch(patch, nested(path, value))
+            if bad:
+                continue
+            try:
+                token = str(spec.get("token", "{name}")).format(**row)
+            except KeyError as e:
+                self.errors.append(f"{at}: token needs {e.args[0]!r}")
+                continue
+            out.append({"token": token, "patch": patch})
+        return out
+
     def _matrix(self, b):
         m = b.spec["matrix"]
         axes = []
         for a, vals in m["axes"].items():
-            if isinstance(vals, dict):  # sweep: {path, values|range, token}
+            if isinstance(vals, dict) and "slot" in vals:  # filled by the adopting Project
+                vals = self._slot_axis(vals, b.where, a)
+            elif isinstance(vals, dict):  # sweep: {path, values|range, token}
                 fmt = vals.get("token", a + "{}")
                 vals = [
                     {"token": fmt.format(v), "patch": nested(vals["path"], v)}
@@ -1573,8 +1738,10 @@ class Catalog:
             "analyze": b.spec.get("analyze", []),
             "derived_metrics": b.spec.get("derived_metrics", []),
             "requires_reference": bool(suite.spec.get("requires_reference")),
-            "identity": b.spec.get("identity"),
-            "est_hours": b.spec.get("est_hours"),
+            # From inst, not b.spec: an adopting Project supplies it, and a slot row names the
+            # series per model, so thirty models stay thirty series instead of collapsing into one.
+            "identity": inst.get("identity"),
+            "est_hours": inst.get("est_hours", b.spec.get("est_hours")),
         }
 
     def _add(self, b, name, patch, extra):
@@ -2166,7 +2333,7 @@ class Catalog:
         raw = self._identity(c)["disc"]
         bad = [] if errs is None else errs
         disc, keys = {}, []
-        for n, d in enumerate(blk.get("discriminators", [])):
+        for n, d in enumerate(profile_discriminators(blk)):
             keys.append(d.get("key"))
             if "from" not in d:
                 disc[d.get("key")] = dstr(d.get("value"))
@@ -2425,7 +2592,7 @@ def validity_of(policy, purpose, facts, trust="internal"):
     """(state, reasons): the worst validity any failed gate caps the result at. External trust never earns more than external.
 
     facts: measured, gates_pass, qualified, clean (run.clean.* map), repeats, cv_pct, warmup_discarded, placement,
-    pinning_required, pinning_verified (see placement.validity_facts).
+    pinning_required, pinning_verified (see placement.validity_facts), throttled (see throttling.validity_facts).
     """
     row = policy["purposes"][purpose]
     req, caps = row["requires"], []
@@ -2448,6 +2615,8 @@ def validity_of(policy, purpose, facts, trust="internal"):
     if req.get("placement") == "required" and not facts.get("placement"):
         caps.append(("suspect", "placement_missing"))
     if cap := pinning_cap(facts):
+        caps.append(cap)
+    if cap := throttle_cap({**facts, "throttle_required": req.get("throttle", "any") == "none"}):
         caps.append(cap)
     if trust == "external":
         caps.append(("external", "trust_external"))
@@ -2473,8 +2642,8 @@ def baseline_eligible(policy, row, events=()):
 
 
 def select_baseline(policy, exp, rows, current, events=()):
-    """The prior runs a rolling Expectation compares against: same benchmark, environment and pinning policy, eligible,
-    purpose-filtered, newest first."""
+    """The prior runs a rolling Expectation compares against: same benchmark, environment, pinning policy and profile
+    level, eligible, purpose-filtered, newest first."""
     b = exp["baseline"]
     env = b.get("match", {}).get("environment", "id")
     out = []
@@ -2486,6 +2655,9 @@ def select_baseline(policy, exp, rows, current, events=()):
         ):
             continue
         if r.get("purpose") not in b.get("purposes", []) or not baseline_eligible(policy, r, events):
+            continue
+        # Anchoring an unprofiled run against a profiled one would read the profiler's cost as a regression.
+        if r.get("profile_level", "off") != current.get("profile_level", "off"):
             continue
         if env == "id":
             if not current.get("env_id") or r.get("env_id") != current["env_id"]:
@@ -2514,7 +2686,8 @@ def judge(
 
     Maps onto benchmark_metric_verdicts (baseline_kind, n_baseline, n_current, baseline_value, current_value, delta_pct, worse_pct,
     floor_pct, status, reason, policy_version); pass is the table's `unchanged`. A single run is capped at suspected.
-    reasons: the validity reasons; a placement reason (PINNING_REASONS) always gives suspected, whatever the floor.
+    reasons: the validity reasons; a placement or CPU-bandwidth reason (PINNING_REASONS, THROTTLE_REASONS) always
+    gives suspected, whatever the floor.
     """
     b, sev = exp["baseline"], exp.get("severity", "advisory")
     cur = statistics.median(current)
@@ -2534,9 +2707,9 @@ def judge(
     }
     if not validity_at_least(validity, floor):
         return {**rec, "status": "suspected", "reason": f"validity_{validity}_below_{floor}"}
-    placement_reason = next((r for r in reasons if r in PINNING_REASONS), None)
-    if placement_reason:
-        return {**rec, "status": "suspected", "reason": placement_reason}
+    observed_reason = next((r for r in reasons if r in PINNING_REASONS + THROTTLE_REASONS), None)
+    if observed_reason:
+        return {**rec, "status": "suspected", "reason": observed_reason}
     if b["kind"] == "fixed":
         base, n_base = b["value"], 1
     else:
@@ -2678,7 +2851,8 @@ def labels_match(have, want, patterns):
 def reuse_lookup(rows, events, want, now=None):
     """(row, why): the stored result that satisfies a request, or None and the reason it was rejected.
 
-    want: benchmark_id, subject_id, env_id, labels, repeats, floor, environment (id | {labels: [...]}), max_age, prefer.
+    want: benchmark_id, subject_id, env_id, labels, repeats, floor, environment (id | {labels: [...]}), max_age,
+    prefer, profile_level.
     """
     why = "no_result_for_case"
     for row in sorted(rows, key=lambda r: str(r.get("ts")), reverse=True):
@@ -2686,6 +2860,10 @@ def reuse_lookup(rows, events, want, now=None):
             continue
         why = "different_subject"
         if row["subject_id"] != want["subject_id"]:
+            continue
+        why = "different_profile_level"
+        # The profiler's own cost is in every number, so a profiled run never stands in for an unprofiled request.
+        if row.get("profile_level", "off") != want.get("profile_level", "off"):
             continue
         why = "different_environment"
         env = want["environment"]
@@ -2905,9 +3083,12 @@ def _plan_case(cat, c, env_name, env, request, ov, s, leg, existing, invalidatio
                 ),
                 "max_age": max_age_seconds(cfg["max_age"]) if cfg.get("max_age") is not None else None,
                 "prefer": cfg["mode"] == "prefer",
+                "profile_level": level,
             }
             row, why = reuse_lookup(existing, invalidations, want, now)
-            rec["reuse_key"] = {k: want[k] for k in ("benchmark_id", "subject_id", "env_id", "environment")}
+            rec["reuse_key"] = {
+                k: want[k] for k in ("benchmark_id", "subject_id", "env_id", "environment", "profile_level")
+            }
             if row:
                 rec.update(action="reuse", reason=why, reused_from=row["run_id"])
             elif cfg["mode"] == "only":
@@ -2981,6 +3162,14 @@ def aggregate(repeats, units, statistic="median", outliers="none"):
             "unit": units.get(m, "1"),
         }
     return {"statistic": statistic, "outliers": outliers, "n": len(ok), "metrics": out}
+
+
+def _observed_caps(cat, case, validity, pinning, reps):
+    """validity with every cap the repeats' own observations impose: placement, then CPU bandwidth."""
+    pol = cat.policy_of(case)
+    purpose = validity[2] if validity else None
+    requirement = throttle_requirement(pol.spec if pol else None, purpose)
+    return throttle_capped(pinning_capped(validity, pinning, reps), requirement, reps)
 
 
 def build_result(
@@ -3069,7 +3258,7 @@ def build_result(
             "reused_from": reused_from,
             **_validity_block(
                 cat,
-                validity if case["type"] == "quality" else pinning_capped(validity, pinning, reps),
+                validity if case["type"] == "quality" else _observed_caps(cat, case, validity, pinning, reps),
                 cat.policy_of(case),
             ),
         },
@@ -3077,6 +3266,7 @@ def build_result(
 
 
 PINNING_REASONS = ("pinning_violated", "pinning_unverified")
+THROTTLE_REASONS = ("cpu_throttled",)
 
 
 def pinning_cap(facts):
@@ -3089,9 +3279,19 @@ def pinning_cap(facts):
     return "suspect", "pinning_violated" if seen == "false" else "pinning_unverified"
 
 
-def pinning_capped(validity, pinning, repeats):
-    """validity with the placement cap applied from the repeats' run.exec.* props; unchanged without a request."""
-    cap = pinning_cap(placement.validity_facts(pinning, [r.get("props") for r in repeats]))
+def throttle_cap(facts):
+    """(state, reason) an observed CPU throttle caps the result at, or None.
+
+    Only `true` caps. `unknown` is neutral by design: a host whose cgroup cannot be read keeps the validity it had
+    before bandwidth was ever measured, so adding the observation reclassifies no stored history.
+    """
+    if not facts.get("throttle_required"):
+        return None
+    return ("suspect", "cpu_throttled") if facts.get("throttled") == "true" else None
+
+
+def _capped(validity, cap):
+    """validity with one cap applied; unchanged when there is no cap."""
     if not validity or not cap:
         return validity
     state, reasons, purpose, trust = validity
@@ -3101,6 +3301,25 @@ def pinning_capped(validity, pinning, repeats):
         purpose,
         trust,
     )
+
+
+def pinning_capped(validity, pinning, repeats):
+    """validity with the placement cap applied from the repeats' run.exec.* props; unchanged without a request."""
+    return _capped(validity, pinning_cap(placement.validity_facts(pinning, [r.get("props") for r in repeats])))
+
+
+def throttle_capped(validity, requirement, repeats):
+    """validity with the throttle cap applied from the repeats' run.clean.throttled props.
+
+    requirement is the purpose's `requires.throttle`; only `none` (must not be throttled) caps anything.
+    """
+    return _capped(validity, throttle_cap(throttling.validity_facts(requirement, [r.get("props") for r in repeats])))
+
+
+def throttle_requirement(policy, purpose):
+    """The purpose's `requires.throttle`, or `any` when no policy judges it."""
+    row = ((policy or {}).get("purposes") or {}).get(purpose) or {}
+    return (row.get("requires") or {}).get("throttle", "any")
 
 
 def _validity_block(cat, validity, policy=None):

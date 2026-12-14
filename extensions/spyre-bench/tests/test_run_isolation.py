@@ -944,10 +944,142 @@ class SmallContractTests(unittest.TestCase):
         )
         seen = json.loads(next(out.glob("cases/*/repeat-001/seen.json")).read_text())
         want = {"BENCH_RUN_ID": RUN, "BENCH_CASE": "op_add_fp16", "BENCH_REPEAT": "1", "BENCH_REPEATS": "1", "BENCH_CACHE": "warm",
-                "BENCH_PROFILE_LEVEL": "off", "BENCH_SUBJECT_ID": SUBJECT, "BENCH_QUIET": "1"}  # fmt: skip
+                "BENCH_PROFILE_LEVEL": "off", "BENCH_GC_FREEZE": "0", "BENCH_SUBJECT_ID": SUBJECT, "BENCH_QUIET": "1"}  # fmt: skip
         for name, value in want.items():
             self.assertEqual(seen.get(name), value, name)
         self.assertTrue(seen["BENCH_RAW_DIR"].endswith("/raw") and seen["BENCH_REPEAT_DIR"].endswith("/repeat-001"))
+
+    def test_gc_freeze_is_asked_for_only_while_profiling(self):
+        """Profiler bookkeeping makes GC pauses dominate the window, so a profiled run asks the runner to freeze it."""
+        script = ITMP / "gc_vars.py"
+        script.write_text(
+            "import json, os, sys\nopen(sys.argv[1] + '/seen.json', 'w').write(json.dumps(dict(os.environ)))\n"
+        )
+        for level, want in (("off", "0"), ("light", "1"), ("full", "1")):
+            out = fresh(f"gcfreeze-{level}")
+            plan = one_case_plan(
+                f"gcfreeze-{level}",
+                command=["{python}", str(script), "{repeat_dir}"],
+                repeats=1,
+                profile_level=level,
+            )
+            run_main(plan, out, "--run-id", RUN, "--quiet")
+            seen = json.loads(next(out.glob("cases/*/repeat-001/seen.json")).read_text())
+            self.assertEqual((seen.get("BENCH_PROFILE_LEVEL"), seen.get("BENCH_GC_FREEZE")), (level, want), level)
+
+    def fake_cgroup(self, label, quota="937500 100000", mask="0-63"):
+        """(proc_root, sys_root) describing one pod's cgroup, the limit on the parent slice as a pod's is."""
+        root = fresh(label)
+        proc, sysd = root / "proc", root / "sys"
+        leaf = sysd / "fs/cgroup/kubepods/pod1"
+        leaf.mkdir(parents=True)
+        (sysd / "fs/cgroup/kubepods/cpu.max").write_text(f"{quota}\n")
+        (leaf / "cpu.max").write_text("max 100000\n")
+        (leaf / "cpu.stat").write_text("nr_periods 100\nnr_throttled 7\nthrottled_usec 210000\n")
+        self.stat, self.mask = leaf / "cpu.stat", mask
+        return proc, sysd
+
+    def cgroup_popen(self, proc):
+        """Popen that plants the child's fake /proc entry, as the kernel would have before it ran."""
+        real, mask = subprocess.Popen, self.mask
+
+        def popen(argv, **kw):
+            p = real(argv, **kw)
+            d = proc / str(p.pid)
+            (d / "task").mkdir(parents=True, exist_ok=True)
+            (d / "cgroup").write_text("0::/kubepods/pod1\n")
+            (d / "status").write_text(f"Name:\tx\nCpus_allowed_list:\t{mask}\n")
+            return p
+
+        return popen
+
+    def throttling_case(self, label, periods=10, usec=240000, **changes):
+        """A plan whose command bumps cpu.stat while it runs, the way the kernel does when it throttles."""
+        script = ITMP / f"{label}-cmd.py"
+        script.write_text(
+            "import json, sys\n"
+            "stat, rdir = sys.argv[1], sys.argv[2]\n"
+            f"open(stat, 'w').write('nr_periods 140\\nnr_throttled {periods}\\nthrottled_usec {usec}\\n')\n"
+            "json.dump({'samples': {'llm.batch_latency.mean': [1.0]}}, open(rdir + '/metrics.json', 'w'))\n"
+        )
+        return one_case_plan(
+            label,
+            command=["{python}", str(script), str(self.stat), "{repeat_dir}"],
+            repeats=1,
+            **changes,
+        )
+
+    def bandwidth_run(self, label, **kw):
+        """Run one throttling case against a fake cgroup; returns (exit, stderr, out dir)."""
+        proc, sysd = self.fake_cgroup(label, **kw)
+        out = fresh(f"{label}-out")
+        code, _, err = run_main(
+            self.throttling_case(label),
+            out,
+            "--proc-root",
+            str(proc),
+            "--sys-root",
+            str(sysd),
+            popen=self.cgroup_popen(proc),
+        )
+        return code, err, out
+
+    def bandwidth_of(self, out):
+        return json.loads(next(out.glob("cases/*/repeat-001/status.json")).read_text())["bandwidth"]
+
+    def test_a_throttled_case_records_the_bandwidth_it_got_and_warns(self):
+        """The findings' pod: a 9.375-core quota behind a 64-CPU mask, throttled in periodic freezes."""
+        code, err, out = self.bandwidth_run("throttled")
+        self.assertEqual(code, 0, err)  # a throttled run still produces its number
+        bw = self.bandwidth_of(out)
+        self.assertEqual(bw["run.clean.throttled"], "true")
+        self.assertEqual(bw["run.exec.cpu_quota_cores"], "9.375")
+        self.assertEqual(bw["run.exec.cpu_oversubscribed"], "true")
+        self.assertEqual(bw["run.clean.throttle_periods"], "3")  # 10 - 7, the delta over this case
+        self.assertIn("CPU-throttled in 3 periods", err)
+        self.assertIn("affinity mask is wider than the 9.375-core quota", err)
+        notes = " ".join(manifest(out)["result_notes"].get("op_add_fp16", []))
+        self.assertIn("CPU-throttled", notes)
+
+    def test_an_unthrottled_case_records_the_quota_and_says_nothing(self):
+        proc, sysd = self.fake_cgroup("clean", quota="3200000 100000", mask="0-31")
+        out = fresh("clean-out")
+        code, _, err = run_main(
+            self.throttling_case("clean", periods=7, usec=210000),
+            out,
+            "--proc-root",
+            str(proc),
+            "--sys-root",
+            str(sysd),
+            popen=self.cgroup_popen(proc),
+        )
+        self.assertEqual(code, 0, err)
+        bw = self.bandwidth_of(out)
+        self.assertEqual((bw["run.clean.throttled"], bw["run.exec.cpu_quota_cores"]), ("false", "32"))
+        self.assertEqual(bw["run.exec.cpu_oversubscribed"], "false")  # 32 CPUs visible, 32 paid for
+        self.assertNotIn("CPU-throttled", err)
+        self.assertNotIn("oversubscribe", err)
+
+    def test_the_bandwidth_props_reach_the_repeat_of_the_result(self):
+        _, err, out = self.bandwidth_run("props")
+        props = json.loads(next(out.glob("cases/*/result.json")).read_text())["status"]["repeats"][0]["props"]
+        self.assertEqual(props["run.clean.throttled"], "true", err)
+        self.assertEqual(props["run.exec.cpu_quota_cores"], "9.375")
+        self.assertEqual(props["run.profile_level"], "off")
+
+    def test_a_host_without_cgroups_records_unknown_and_never_warns(self):
+        empty = fresh("nocgroup-roots")
+        self.stat, self.mask = ITMP / "nocgroup.stat", "0-7"
+        out = fresh("nocgroup-out")
+        code, _, err = run_main(
+            self.throttling_case("nocgroup"), out, "--proc-root", str(empty), "--sys-root", str(empty)
+        )
+        self.assertEqual(code, 0, err)
+        bw = self.bandwidth_of(out)
+        self.assertEqual(bw["run.clean.throttled"], "unknown")
+        self.assertEqual(bw["run.exec.cpu_oversubscribed"], "unknown")
+        self.assertNotIn("run.exec.cpu_quota_cores", bw)
+        self.assertNotIn("quota", err)
 
     def test_the_raw_size_warning_boundary(self):
         out = fresh("rawsize")

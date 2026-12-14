@@ -1,0 +1,26 @@
+# yaml-language-server: $schema=../../../core/schemas/resources.schema.json
+apiVersion: bench/v1alpha1
+kind: Benchmark
+metadata:
+  name: pointwise_add
+spec:
+  type: perf
+  level: kernel
+  tier: core
+  system: op-library
+  est_hours: 0.1
+  workload:
+    type: kernel/op
+    op: pointwise_add
+    load:
+      executor: iterations
+      iterations: 100
+      warmup_iterations: 3
+  matrix:
+    name_template: pointwise_add_{shape}
+    axes:
+      shape:
+        - token: prefill
+          patch: {workload: {flags: {input_shapes: '[[1, 512, 4096], [1, 512, 4096]]'}}}
+        - token: decode
+          patch: {workload: {flags: {input_shapes: '[[4, 1, 4096], [4, 1, 4096]]'}}}

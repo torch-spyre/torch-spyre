@@ -59,9 +59,8 @@ def old_engine(tmp_path):
     return f"{sys.executable} {script}"
 
 
-@pytest.mark.parametrize(
-    "target", ["bench-plan", "bench-run", "bench-verdict", "bench-report"]
-)
+# No bench-report: the engine has no `report` verb, so that target never worked and is gone.
+@pytest.mark.parametrize("target", ["bench-plan", "bench-run", "bench-verdict"])
 def test_an_older_engine_is_noticed_and_tolerated(target, old_engine, tmp_path):
     base = [target, f"BENCH={old_engine}", f"BENCH_RESULTS_DIR={tmp_path / 'r'}"]
     out = make(*base, "BENCH_OPTIONAL=1")
@@ -306,6 +305,56 @@ def test_the_runner_labels_are_the_ones_the_perf_job_uses():
         assert label in perf and label in WORKFLOW.read_text()
 
 
+def _labels(job):
+    """One job's runs-on as a single string, whether it is written as a list or an expression."""
+    runs_on = workflow()["jobs"][job]["runs-on"]
+    return " ".join(runs_on) if isinstance(runs_on, list) else runs_on
+
+
+def test_a_caller_named_image_still_asks_for_a_card():
+    """runner_label names an image; asking for it alone matches that image's zero-card pod too."""
+    bench = _labels("bench")
+    assert "inputs.runner_label" in bench
+    for label in ("x86_64", "spyre_pf_x1", "linux"):
+        assert label in bench, f"{label} is not in the bench job's runs-on"
+    # The subject of the rows is the image the bench job ran on, not the standing one.
+    identity = _labels("artifact_identity")
+    assert "inputs.runner_label" in identity and "spyre_pf_x0" in identity
+
+
+def _card_guard_snippet():
+    run = next(s for s in workflow()["jobs"]["bench"]["steps"] if s.get("id") == "run")[
+        "run"
+    ]
+    return "cards=" + run.partition("cards=")[2].split("source ")[0]
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
+@pytest.mark.parametrize(
+    "env,rc",
+    [
+        ({"AIU_WORLD_SIZE": "1"}, 0),
+        ({"AIU_WORLD_SIZE": "2"}, 0),
+        ({"SPYRE_DEVICES": "0"}, 0),
+        ({}, 1),
+        ({"AIU_WORLD_SIZE": "0"}, 1),
+        ({"AIU_WORLD_SIZE": ""}, 1),
+        ({"AIU_WORLD_SIZE": "not-a-number"}, 1),
+    ],
+)
+def test_the_card_guard_passes_only_with_a_device(env, rc, tmp_path):
+    # The snippet also checks the prebaked venv exists (PR 6912), so give it one.
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "activate").write_text("")
+    r = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", _card_guard_snippet()],
+        env={"PATH": os.environ["PATH"], "PREBAKED_VENV_PATH": str(tmp_path), **env},
+        capture_output=True,
+        text=True,
+    )
+    assert r.returncode == rc, r.stdout + r.stderr
+
+
 def test_the_smoke_mode_ingests_nothing_and_needs_no_cards():
     steps = {s.get("id") or s["name"]: s for s in workflow()["jobs"]["bench"]["steps"]}
     for key in ("plan", "run", "collect", "ingest", "verdict"):
@@ -314,6 +363,44 @@ def test_the_smoke_mode_ingests_nothing_and_needs_no_cards():
             or "collect.outputs.ready" in steps[key]["if"]
         ), key
     assert "ubuntu-latest" in workflow()["jobs"]["bench"]["runs-on"]
+
+
+def fragment_targets():
+    """The targets mk/bench.mk stubs out, which is exactly the set the fragment defines."""
+    stub = re.search(
+        r"^(bench-[-\w ]+):$", (ROOT / "mk" / "bench.mk").read_text(), re.M
+    )
+    assert stub, "mk/bench.mk no longer has the graceful-skip rule this test reads"
+    # bench-nightly-smoke is local but recurses into bench-run, so it needs the fragment too.
+    return set(stub[1].split()) | {"bench-nightly-smoke"}
+
+
+# A step that names the engine with BENCH alone still dies in the graceful-skip rule: BENCH is what
+# the target calls, while the fragment that DEFINES the target is found with BENCH_MK (mk/bench.mk).
+# The Plan step had BENCH only and failed with "bench: 'bench-plan' needs spyre-bench".
+@pytest.mark.parametrize(
+    "path",
+    [
+        WORKFLOW,
+        ROOT / ".github" / "workflows" / "bench-on-demand-fork.yml",
+        ROOT / ".github" / "workflows" / "_test_matrix.yaml",
+    ],
+    ids=lambda p: p.name,
+)
+def test_every_bench_target_can_find_the_engine_fragment(path):
+    targets = fragment_targets()
+    checked = 0
+    for job in yaml.load(path.read_text(), Loader=yaml.BaseLoader)["jobs"].values():
+        for step in job.get("steps", []):
+            script = step.get("run", "")
+            if not any(re.search(rf"\bmake\b.*\b{t}\b", script) for t in targets):
+                continue
+            checked += 1
+            assert ".bench-venv/bin:${PATH}" in script or "BENCH_MK=" in script, (
+                f"step {step.get('name')!r} runs a bench target with the engine venv off PATH"
+                " and no BENCH_MK, so mk/bench.mk cannot find the fragment defining it"
+            )
+    assert checked, f"{path.name} runs no bench target; has the workflow moved?"
 
 
 def stub_engine():
@@ -456,10 +543,30 @@ def test_a_bare_validate_and_plan_work_with_the_engine_installed(tmp_path):
     assert (tmp_path / "r" / "plan" / "plan.json").is_file()
 
 
-def test_the_default_environment_is_one_the_catalog_defines():
+def test_the_default_environment_is_the_shared_catalogs_and_mk_agrees():
+    """The card-count Environments live in the catalog the engine ships, not here.
+
+    The catalog defines no Environment of its own, so the name has to resolve in
+    the shared catalog `mk/bench.mk` passes as --central, and the make default
+    has to be that same name or a bare `make bench-run` asks for another box.
+    """
     text = (ROOT / "benchmarks" / "project.yaml").read_text()
-    assert "kind: Environment\nmetadata:\n  name: one-device" in text
-    assert "BENCH_ENVIRONMENT ?= one-device" in (ROOT / "mk" / "bench.mk").read_text()
+    docs = [d for d in yaml.safe_load_all(text) if d]
+    spec = next(d for d in docs if d["kind"] == "Project")["spec"]
+    assert spec["default_environment"] == "spyre-1card"
+    assert [d for d in docs if d["kind"] == "Environment"] == []
+    shared = (
+        ROOT
+        / "extensions"
+        / "spyre-bench"
+        / "spyre_bench"
+        / "catalogs"
+        / "llm"
+        / "environments.yaml"
+    )
+    names = {d["metadata"]["name"] for d in yaml.safe_load_all(shared.read_text())}
+    assert spec["default_environment"] in names, sorted(names)
+    assert "BENCH_ENVIRONMENT ?= spyre-1card" in (ROOT / "mk" / "bench.mk").read_text()
 
 
 def test_the_pre_commit_hook_stays_soft_without_the_engine():

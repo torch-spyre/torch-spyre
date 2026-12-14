@@ -124,7 +124,7 @@ def test_the_catalog_declares_exactly_the_pinned_series(tool):
 def test_every_case_is_an_ingest_identity(tool):
     cases = tool.declared()
     assert cases
-    assert {inp["profile"] for _, inp, _ in cases} == {"perf-kernel"}
+    assert {inp["profile"] for _, inp, _ in cases} == {"kernel"}
     assert {inp["component"] for _, inp, _ in cases} == {"torch-spyre"}
 
 
@@ -132,8 +132,10 @@ def test_a_definition_that_changes_an_id_fails(tool, catalog, tmp_path):
     golden = tmp_path / "golden.tsv"
     assert tool.check(catalog, golden, update=True)[0] == 0
     assert tool.check(catalog, golden)[0] == 0
-    ops = catalog / "ops" / "softmax.yaml"
-    ops.write_text(ops.read_text().replace("value: op_benchmark", "value: other_mode"))
+    project = catalog / "project.yaml"
+    project.write_text(
+        project.read_text().replace("value: op_benchmark", "value: other_mode")
+    )
     code, msgs = tool.check(catalog, golden)
     assert code == 1
     assert any("softmax" in m for m in msgs)
@@ -142,8 +144,8 @@ def test_a_definition_that_changes_an_id_fails(tool, catalog, tmp_path):
 def test_a_model_definition_that_changes_an_id_fails(tool, catalog, tmp_path):
     golden = tmp_path / "golden.tsv"
     assert tool.check(catalog, golden, update=True)[0] == 0
-    models = catalog / "models" / "granite.yaml"
-    models.write_text(models.read_text().replace("value: model}", "value: op}"))
+    project = catalog / "project.yaml"
+    project.write_text(project.read_text().replace("value: model}", "value: op}"))
     code, msgs = tool.check(catalog, golden)
     assert code == 1
     assert any("granite" in m for m in msgs)
@@ -152,9 +154,9 @@ def test_a_model_definition_that_changes_an_id_fails(tool, catalog, tmp_path):
 def test_a_discriminator_the_parser_does_not_write_disagrees_with_the_ingest(
     tool, catalog, tmp_path
 ):
-    ops = catalog / "ops" / "matmul.yaml"
-    ops.write_text(
-        ops.read_text().replace(
+    project = catalog / "project.yaml"
+    project.write_text(
+        project.read_text().replace(
             "{key: config_name, value: ''}", "{key: config_name, value: cfg}"
         )
     )
@@ -168,18 +170,21 @@ def test_a_discriminator_the_parser_does_not_write_disagrees_with_the_ingest(
     [
         (
             (
-                "  est_hours: 0.1\n",
-                "  est_hours: 0.1\n  schedule: {preferred: nightly}\n",
+                "  component: torch-spyre\n",
+                "  component: torch-spyre\n  schedule: {preferred: nightly}\n",
             ),
             "cadence",
         ),
-        (("  est_hours: 0.1\n", ""), "no est_hours"),
-        (("    mode: ingest\n", "    mode: engine\n"), "needs identity"),
+        ((", est_hours: 0.3}", "}"), "no est_hours"),
+        (
+            ("            mode: ingest\n", "            mode: engine\n"),
+            "needs identity",
+        ),
     ],
 )
 def test_cost_and_identity_lint(tool, catalog, edit, expect):
-    ops = catalog / "ops" / "pointwise_add.yaml"
-    ops.write_text(ops.read_text().replace(*edit))
+    project = catalog / "project.yaml"
+    project.write_text(project.read_text().replace(*edit))
     problems = tool.lint(catalog)
     assert any(expect in p for p in problems), problems
 

@@ -9,4 +9,4 @@ spec:
   backend: spyre
   library: torch-spyre
   precision: fp16
-  harness: harness-a
+  harness: kernel-bench

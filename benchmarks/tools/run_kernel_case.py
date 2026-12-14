@@ -51,6 +51,10 @@ NAME = re.compile(
     rf"^perf_(?P<op>.+?)_(?P<metric>{'|'.join(METRICS)})_(?:ms|MB)(?:_(?P<shapes>.+))?$"
 )
 KERNEL_CLASS = "kernel_benchmark"
+# Where the suite's kernel_cost.<pid>.jsonl land, under --suite-dir beside report.xml. Ingested by
+# `make bench-kernel-cost` (spyre_clickhouse_ingest.kernel_cost), not by the perf-kernel profile:
+# these are the cost model's predictions, not rows of the perf report.
+KERNEL_COST_DIR = "kernel_cost"
 # Report metric -> the measurement key the ingest stores it under.
 SAMPLE_KEYS = {
     "wall_clock": "total_duration_ms",
@@ -67,6 +71,21 @@ SAMPLE_KEYS = {
 ZERO_WHEN_UNCAPTURED = ("pt_util_percent", "compile_ms", "runtime_ms")
 
 
+def suite_env(suite_dir):
+    """The suite's environment, with the per-kernel cost sidecar pointed beside its report.
+
+    One sidecar directory for the whole suite, because the suite runs once per --suite-dir and
+    compiles every case's kernels in that one invocation. Its records are keyed by a content hash
+    of the compiled kernel, not by case, so the catalog is folded per key at ingest and does not
+    need splitting here. `BENCH_KERNEL_COST=0` turns it off; the cost is one attribute read per
+    compiled kernel.
+    """
+    env = dict(os.environ)
+    if env.get("BENCH_KERNEL_COST", "1") != "0":
+        env["TORCH_SPYRE_KERNEL_COST_DIR"] = str(suite_dir / KERNEL_COST_DIR)
+    return env
+
+
 def suite_report(suite_dir):
     report = suite_dir / "report.xml"
     if report.is_file():
@@ -76,11 +95,14 @@ def suite_report(suite_dir):
     if finished:
         for xml in sorted(Path(finished).glob("*.xml")):
             shutil.copyfile(xml, suite_dir / xml.name)
+        src = Path(finished) / KERNEL_COST_DIR
+        if src.is_dir():
+            shutil.copytree(src, suite_dir / KERNEL_COST_DIR, dirs_exist_ok=True)
     else:
         cmd = shlex.split(os.environ.get("BENCH_SUITE_CMD", "")) or [
             "make", "-C", str(ROOT), "tests", "TEST_TYPE=perf", f"RESULTS_DIR={suite_dir}",
         ]  # fmt: skip
-        subprocess.run(cmd, check=True)
+        subprocess.run(cmd, check=True, env=suite_env(suite_dir))
     if not report.is_file():
         raise SystemExit(f"the perf suite wrote no {report.name} in {suite_dir}")
     return report
