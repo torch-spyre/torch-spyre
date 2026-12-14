@@ -36,9 +36,9 @@ Geometries come from Granite-3.3/4.1-8B-FP8 (identical attention dims) and the t
 Gemma-4-26B-A4B attention layer types. A K page is [KV, D, BS]: the QFP8WT [K, N]
 matrix has K = head_dim and N = block size, so the token axis is N.
 
-Decode runs one query head per KV head (M = 1). Folding the GQA group into M, or
-expanding a gathered page to every query head, does not compile today (#6437);
-test_gqa_decode in the semantics file records that.
+Decode runs one query head per KV head (M = 1). test_gqa_decode in the semantics
+file covers the other two ways to score a GQA group: folded into M, or with the
+gathered page expanded to every query head.
 
 Generic helpers (_cores, _fp8_exact, _assert_within_bound) come from
 scaled_bmm_common, so both FP8 suites share one error bound.
@@ -149,13 +149,6 @@ KNOWN_FAILURES = [
         _ISSUE_6914,
     ),
     _KnownFailure(
-        "test_per_page_scales",
-        r"gemma4-global-cores32",
-        AssertionError,
-        _OUTSIDE_BOUND,
-        _ISSUE_6914,
-    ),
-    _KnownFailure(
         "test_decode_masking",
         r"gemma4-sliding_ctx1500_win1024-cores32",
         AssertionError,
@@ -230,13 +223,6 @@ KNOWN_FAILURES = [
     # Existing issues.
     _KnownFailure(
         "test_prefill_attention",
-        r".*",
-        InductorError,
-        _PLANNER,
-        _ISSUE_6437 + ", here for M > 1 against a gathered page",
-    ),
-    _KnownFailure(
-        "test_gqa_decode",
         r".*",
         InductorError,
         _PLANNER,

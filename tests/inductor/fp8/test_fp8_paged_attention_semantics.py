@@ -408,8 +408,8 @@ class TestPagedBlockTable:
 
         ``fold`` puts the group in M (Q [1, KV, gqa, D]); ``expand`` expands the
         page to every query head (the repeat_kv form, M = 1). Both are how a GQA
-        model would score a page. With a freshly quantized weight the same shapes
-        compile; with a page from the cache they do not today.
+        model would score a page. The gathered page keeps the cache's QFP8WT
+        arrangement, so M > 1 compiles as with a freshly quantized weight (#6808).
         """
         with expect_known_failure(request):
             geo = GEOMETRIES[geometry]
