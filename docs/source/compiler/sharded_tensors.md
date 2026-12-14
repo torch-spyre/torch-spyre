@@ -412,12 +412,12 @@ implements:
   contiguous one at a storage offset would be clobbered by the
   conversion's zero-fill of the bytes before its offset). A box
   view (below) is copied to the CPU from only the shards it overlaps, and
-  of each only the part inside the box: a view of the shard copied like a
-  view of an unsharded tensor, so the DMA covers the sticks the part spans.
-  Where that path cannot narrow the transfer (a slice that starts inside a
-  stick and crosses into the next, integer types other than 32- and
-  64-bit, or a part whose sticks span the whole shard), the shard is still
-  copied whole. Copies into a box view are rejected.
+  of each only the part inside the box: the part is copied as a view of
+  the shard, so the DMA covers only the sticks it spans where the transfer
+  can be narrowed, and the whole shard where it cannot. A part that starts
+  inside a stick and crosses into the next is copied by staging its shard
+  whole, once, and taking the part from it on the CPU. Copies into a box
+  view are rejected.
 * `fill_sharded` — eager `fill_`/`zero_`, one shard at a time through
   `spyre_shard_view`; it accepts only the whole tensor, so fills of box
   views are rejected.

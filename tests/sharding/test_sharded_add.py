@@ -2587,6 +2587,22 @@ _BOX_TRANSFERS = {
         torch.float16,
         lambda sb, n, v: v.numel() * v.element_size(),
     ),
+    # A column of a padded shard (100 of 128 elements per row used) and of a
+    # uint8 tensor: one 128-byte stick per row, as for the columns above.
+    "padded_column_shard_0": (
+        lambda n: (4 * n, 100),
+        0,
+        lambda t: t[:, -1],
+        torch.float16,
+        lambda sb, n, v: v.numel() * 128,
+    ),
+    "uint8_column_shard_0": (
+        lambda n: (4 * n, 64 * _K),
+        0,
+        lambda t: t[:, -1],
+        torch.uint8,
+        lambda sb, n, v: v.numel() * 128,
+    ),
     # A slice that starts inside a stick and crosses into the next still
     # copies each shard whole.
     "stick_crossing_shard_0": (
@@ -2614,6 +2630,20 @@ def test_box_view_of_sharded_copies_only_its_part(name):
 
     assert torch.equal(got, view(cpu))
     assert nbytes == expected(shard_bytes, n, view(cpu))
+
+
+@requires_emulation
+def test_box_view_of_sharded_converting_copy_copies_only_its_part():
+    # A copy to the CPU that changes the dtype narrows like one that does not.
+    n = num_shards()
+    cpu = _box_source((4 * n, 64 * _K), torch.float16)
+    x = _sharded(cpu, 0, n)
+
+    _, same_dtype_bytes = _d2h_bytes(lambda: x[:, -1].cpu())
+    got, nbytes = _d2h_bytes(lambda: x[:, -1].to("cpu", torch.float32))
+
+    assert torch.equal(got, cpu[:, -1].to(torch.float32))
+    assert nbytes == same_dtype_bytes
 
 
 @requires_emulation
