@@ -95,6 +95,36 @@ def test_recovered_ras_on_a_passing_attempt_still_records_the_event():
     assert len(json.loads(rec["ras_events_json"])) == 1
 
 
+NO_CARD_PROBE_LINE = (
+    'ERRR 12.12.2026 14:14:57.131118 [ras_base.hpp: 81] {"action":"information",'
+    '"category":"configuration","code":"0x35d0","message":"Invalid PCIe device",'
+    '"name":"RAS::PCI::MalformedPCIAddress","severity":"ERROR"}'
+)
+
+
+def test_no_card_probe_ras_on_a_passing_attempt_is_not_recorded():
+    rec = _one(f"=== Attempt 1/3: S ===\n{NO_CARD_PROBE_LINE}\n=== Attempt 1 PASSED\n")
+    assert rec["outcome"] == "passed"
+    assert rec["ras_code"] == ""
+    assert json.loads(rec["ras_events_json"]) == []
+
+
+def test_no_card_probe_ras_does_not_hide_a_real_event_on_a_passing_attempt():
+    rec = _one(
+        f"=== Attempt 1/3: S ===\n{NO_CARD_PROBE_LINE}\n{RAS_LINE}\n=== Attempt 1 PASSED\n"
+    )
+    assert rec["ras_code"] == "0xf40a"
+    assert len(json.loads(rec["ras_events_json"])) == 1
+
+
+def test_no_card_probe_ras_on_a_failing_attempt_is_still_recorded():
+    rec = _one(
+        f"=== Attempt 1/2: S ===\n{NO_CARD_PROBE_LINE}\n=== Attempt 1 FAILED (exit=1)\n"
+    )
+    assert rec["outcome"] == "failed"
+    assert rec["ras_code"] == "0x35d0"
+
+
 def test_ras_on_a_failing_attempt_still_classifies():
     rec = _one(f"=== Attempt 1/2: S ===\n{RAS_LINE}\n=== Attempt 1 FAILED (exit=1)\n")
     assert rec["outcome"] == "failed"
