@@ -409,10 +409,10 @@ def _compile_tiled(
     """
     x = _on_device(x_cpu, pads)
 
-    def chosen(graph, allocation):
+    def chosen(graph, ops):
         return {
             op.get_operation_name(): spec
-            for op in graph.operations
+            for op in ops.values()
             if isinstance(op, ComputedBuffer)
         }
 

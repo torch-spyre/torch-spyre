@@ -617,7 +617,22 @@ def test_a_violation_names_its_rule_subject_and_detail():
     )
 
 
-LOWERING = SimpleNamespace(operations=[], get_output_names=lambda: [])
+def lowering_of(*names):
+    """A lowering that holds one op per name, in order: what ``read_back_allocation``
+    reads of it to group the tiled ops."""
+    return SimpleNamespace(
+        operations=[
+            SimpleNamespace(
+                get_name=lambda name=name: name,
+                get_operation_name=lambda name=name: f"op_{name}",
+            )
+            for name in names
+        ],
+        get_output_names=lambda: [],
+    )
+
+
+LOWERING = lowering_of()
 
 
 def solved(name, address, size=130, **fields):
@@ -767,7 +782,7 @@ def test_read_back_gives_a_restickify_the_tiling_the_solve_chose():
         core_divisions=[CoreDivisionAndTiling(tiling=spec)],
         chosen_division=0,
     )
-    read_back_allocation(graph, HARDWARE, LOWERING, [buffer], [])
+    read_back_allocation(graph, HARDWARE, lowering_of("n0", "r"), [buffer], [])
     assert step.tiling == spec
 
 
@@ -783,7 +798,7 @@ def test_read_back_copies_out_an_output_tile_but_not_a_reduction_tile(axis):
         core_divisions=[CoreDivisionAndTiling(tiling=spec)],
         chosen_division=0,
     )
-    read_back_allocation(graph, HARDWARE, LOWERING, [buffer], [])
+    read_back_allocation(graph, HARDWARE, lowering_of("n0", "n1"), [buffer], [])
     steps = b.inputs[0].edge.steps
     assert [type(step) for step in steps] == ([] if axis.reduction else [CopyOut])
 
