@@ -842,6 +842,8 @@ class TestSpliceWhileLoop(unittest.TestCase):
         before.inputs = []
 
         while_op = mock.Mock()
+        # Not in a loop node: a bare Mock would invent a _loop_chain.
+        while_op._loop_chain = ()
         while_op.mutation_outputs = []
         while_op.carried_inputs = []
         while_op.inputs = []
@@ -878,6 +880,8 @@ class TestSpliceWhileLoop(unittest.TestCase):
         kept = mock.Mock(name="kept")
 
         while_op = mock.Mock()
+        # Not in a loop node: a bare Mock would invent a _loop_chain.
+        while_op._loop_chain = ()
         while_op.mutation_outputs = [mutation]
         while_op.carried_inputs = []
         while_op.inputs = []
@@ -908,6 +912,8 @@ class TestSpliceWhileLoop(unittest.TestCase):
         after.inputs = []
 
         while_op = mock.Mock()
+        # Not in a loop node: a bare Mock would invent a _loop_chain.
+        while_op._loop_chain = ()
         while_op.mutation_outputs = []
         while_op.carried_inputs = []
         while_op.inputs = []
@@ -979,6 +985,8 @@ class TestSpliceWhileLoop(unittest.TestCase):
         producer_op.inputs = []
 
         while_op = mock.Mock()
+        # Not in a loop node: a bare Mock would invent a _loop_chain.
+        while_op._loop_chain = ()
         while_op.mutation_outputs = []
         while_op.carried_inputs = [real_carry_init]
         while_op.inputs = [real_carry_init, real_xs_input]

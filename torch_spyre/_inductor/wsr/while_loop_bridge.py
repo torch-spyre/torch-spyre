@@ -74,7 +74,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..errors import Unsupported
 from ..logging_utils import get_inductor_logger
-from ..loop_node import LoopCarryRecord
+from ..loop_node import LoopCarryRecord, replace_with_ops
 
 if TYPE_CHECKING:
     from torch._inductor import ir
@@ -1707,8 +1707,7 @@ def splice_while_loop(
 
     _transplant_buffer_registrations(graph, while_op.body_subgraph.graph, body_ops)
 
-    idx = graph.operations.index(while_op)
-    graph.operations[idx : idx + 1] = body_ops
+    replace_with_ops(graph.operations, while_op, body_ops)
 
     # Drop this while_op's MultiOutput children -- they read while_op's own
     # (now-removed) buffer positionally. Any real outside consumer of a
