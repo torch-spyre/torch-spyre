@@ -13,7 +13,6 @@
 # limitations under the License.
 
 
-import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
@@ -51,14 +50,7 @@ class WorkSplit:
             )
         )
 
-    def factor(self, axis: Axis) -> int:
-        return next((factor for a, factor in self.factors if a == axis), 1)
-
     def by_symbol(self) -> dict[sympy.Symbol, int]:
         """The factor of each split axis, keyed by its iteration symbol: the form
         the work-division transport and the ownership commit read."""
         return {axis.symbol: factor for axis, factor in self.factors}
-
-    @property
-    def cores_used(self) -> int:
-        return math.prod(factor for _, factor in self.factors)

@@ -19,17 +19,6 @@ import sympy
 from torch_spyre._inductor.scratchpad.sog.graph import Axis, WorkSplit
 
 
-def test_work_split_reports_the_factor_per_axis_and_the_cores_it_uses():
-    rows = Axis(sympy.Symbol("d0"), sympy.Integer(64))
-    cols = Axis(sympy.Symbol("d1"), sympy.Integer(128))
-    depth = Axis(sympy.Symbol("d2"), sympy.Integer(32), reduction=True)
-    split = WorkSplit(((rows, 4), (depth, 2)))
-    assert [split.factor(a) for a in (rows, cols, depth)] == [4, 1, 2]
-    assert split.cores_used == 8
-    assert WorkSplit().cores_used == 1
-    assert {split: 1}[WorkSplit(((rows, 4), (depth, 2)))] == 1
-
-
 def test_a_split_over_axes_keeps_the_factors_above_one_in_axis_order():
     rows = Axis(sympy.Symbol("d0"), sympy.Integer(64))
     cols = Axis(sympy.Symbol("d1"), sympy.Integer(128))
