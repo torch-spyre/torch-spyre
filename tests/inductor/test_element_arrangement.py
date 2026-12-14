@@ -1375,7 +1375,7 @@ def test_padded_pair_written_then_consumed(rows):
     torch.testing.assert_close(out.cpu(), replacement * 2 + 1, atol=1e-6, rtol=1e-6)
 
 
-# TODO(#6648, #6932): copy these once the staging walk follows the padded width.
+# TODO(#6705): copy these once the staging walk follows the padded width.
 @expects_raise
 @pytest.mark.parametrize("direction", ["d2h", "h2d"])
 @pytest.mark.parametrize("width,row_stride", [(16, 32), (16, 48), (32, 64)])
