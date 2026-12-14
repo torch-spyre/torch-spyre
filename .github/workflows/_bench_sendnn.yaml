@@ -81,8 +81,10 @@ jobs:
       - linux
       - ${{ inputs.runner_label }}
     timeout-minutes: 180
-    # Advisory: an unmeasurable comparison is not a failure.
-    continue-on-error: true
+    # Deliberately NOT continue-on-error at the job level. Setup -- fetching a
+    # client, logging in, finding a Ready replica -- is configuration, and a leg
+    # that can never work should be visible rather than a quiet green. Only the
+    # measurement and the recording below are advisory, step by step.
     env:
       OUT: ${{ github.workspace }}/sendnn-results
       BENCH: extensions/spyre-bench/scripts/sendnn_bench.py
@@ -141,10 +143,26 @@ jobs:
           "${CLIENT}" login --token="${OC_TOKEN}" --server="${OC_SERVER}" > /dev/null
           echo "logged in as $("${CLIENT}" whoami)"
 
-      - name: Replica status
+      # Part of setup, so this one is loud: no Ready replica means the Deployment
+      # is scaled to 0 or the image cannot run torch_sendnn, and the leg is
+      # misconfigured rather than merely unlucky. `status` only prints, so ask
+      # `run`'s own picker to assert one by failing here instead of mid-measure.
+      - name: Require a Ready replica
         env:
           OC_BIN: ${{ steps.client.outputs.bin }}
-        run: python3 "${BENCH}" status
+        run: |
+          set -euo pipefail
+          python3 "${BENCH}" status
+          python3 - <<'EOF'
+          import sys
+          sys.path.insert(0, "extensions/spyre-bench/scripts")
+          import sendnn_bench as sb
+          try:
+              print("ready replica:", sb.ready_pod(wait=300))
+          except sb.Fail as e:
+              print(f"::error::{e}")
+              raise SystemExit(1)
+          EOF
 
       - name: Pin the image
         if: ${{ inputs.image != '' }}
@@ -160,6 +178,9 @@ jobs:
       # silently-skipped sendnn stack fails here instead of recording nothing.
       - name: Run the suite on the sendnn stack
         id: run
+        # Advisory: a benchmark that cannot be measured -- a wedged card, a suite
+        # error -- must not turn someone's run red. The summary says what happened.
+        continue-on-error: true
         env:
           OC_BIN: ${{ steps.client.outputs.bin }}
         run: |
