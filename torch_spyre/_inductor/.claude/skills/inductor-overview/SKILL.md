@@ -57,11 +57,11 @@ the loop variable's coefficient in the access's index (read through
 `loop_facts.read_advance`) and `TensorArg.device_tile_advance_expr` — not a standalone flag. (An older
 `per_tile_fixed` boolean duplicated this decision and was removed; if you
 see it mentioned in older docs or history, it's the same "pinned vs.
-advancing" distinction now derived from `loop_info`/
-`device_tile_advance_expr` directly.) `lx` buffers are typically pinned;
+advancing" distinction now derived from the index (`loop_facts.read_advance`)
+and `device_tile_advance_expr` directly.) `lx` buffers are typically pinned;
 `hbm_pool` buffers are ordinary HBM addresses that usually still need
 per-iteration addressing like any other HBM operand — but check
-`loop_info`/`device_tile_advance_expr` for the specific buffer rather than
+`loop_facts.read_advance`/`device_tile_advance_expr` for the specific buffer rather than
 assuming from the allocation kind alone.
 
 ## `WrapperHandler` swaps must account for stride, not just name
@@ -82,6 +82,18 @@ buffer strides differ, falling back to plain `NameSwapHandler` only when
 they don't. Any new pass that swaps a buffer name/identity under a
 consumer's `inner_fn` should check whether this applies — a bare rename
 is only safe when the swap is addressing-equivalent.
+
+## Asking loop questions
+
+The flat order (`graph.operations` in a pass, `all_ops`) is program order, not
+execution count or time. Ordering ("does A come before B") is fine; do not derive
+how often an op runs, which loops two ops share, or a buffer's lifetime from
+positions in it. Ask `loop_queries.LoopProgram` for those (`executions`,
+`shared_loops`, `same_iteration`, `span`, `uses`, `runtime_reads`,
+`live_interval`). Build it from the graph, `LoopProgram(graph)`, once per pass and
+again after an edit; from a list, pass
+`input_names=graph.graph_input_names`. Ask `loop_facts` for what a loop tiles
+and how an access advances (`enclosing_loops`, `read_advance`).
 
 ## Test execution conventions
 

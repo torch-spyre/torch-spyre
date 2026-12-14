@@ -20,6 +20,7 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 import sympy
+import torch
 
 from torch_spyre._inductor import config as _spyre_config
 from torch_spyre._inductor.codegen.compute_ops import SymbolKind
@@ -28,6 +29,7 @@ from torch_spyre._inductor.constants import MAX_POOL_SIZE_BYTES
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.logging_utils import get_inductor_logger
 from torch_spyre._inductor.op_spec import (
+    CountSource,
     LoopSpec,
     OpSpec,
     format_op_spec_list,
@@ -39,6 +41,8 @@ from torch_spyre._inductor.pass_utils import decompose_tiled_count
 
 logger = get_inductor_logger("sdsc_compile")
 sdsc_log = get_inductor_logger("sdsc")
+
+_COUNT_BYTES = torch.float32.itemsize  # a device-read count is one FP32 value
 
 # ---------------------------------------------------------------------------
 # Types
@@ -72,7 +76,7 @@ def _dedup_syms(
     """First-seen canonicalization of symbol indices.
 
     Multiple SDSCs operating on different slices of the same logical tensor
-    (or the same dimension symbol) emit duplicate symbols that must map to one
+    emit duplicate symbols that must map to one
     function parameter. Returns the sym_idx of the first symbol matching each
     distinct ``key``, in first-seen order, and a map from duplicate sym_idx to
     its canonical (first-seen) sym_idx.
@@ -136,6 +140,53 @@ def _merge_loop_symbol_maps(specs, attr: str) -> dict:
     return merged
 
 
+def _count_dims(count) -> set[str]:
+    """The names of the dimensions a loop's trip count varies with."""
+    return {str(sym) for sym in getattr(count, "free_symbols", ())}
+
+
+def _outermost_loop_dims(specs) -> set[str]:
+    """The loop dimensions, by name, whose loops have no other loop around them.
+
+    A symbolic loop's program correction holds one copy of its body's flits per
+    candidate trip, and the launch uploads only the copies the current trip
+    count reaches (``JobPlanStepHostCompute::loopCorrectionPrefix`` in
+    ``csrc/job_plan.cpp``). That is right when the dimension's trip is the
+    outermost index of the copies, so that n trips read the first n of them.
+
+    The backend lays a correction's copies out by every loop it keeps around
+    them, outermost loop first. A loop above the outermost loop over the
+    dimension, if the backend keeps it as a loop, therefore puts its own trips
+    outermost, and a prefix of the correction would send the wrong copies.
+    Whether the backend keeps such a loop is its own choice: it always keeps a
+    loop whose count is symbolic or read from device memory, and it unrolls a
+    constant-count loop or not by its unroll setting and cost model. So a
+    dimension is left out as soon as any loop at all sits above its outermost
+    loop, and nothing here depends on what the backend unrolls.
+
+    Loops below the outermost loop over the dimension, of any kind, only
+    multiply what each of its copies holds, so they do not matter.
+    """
+    dims: set[str] = set()
+    enclosed: set[str] = set()
+
+    def walk(entries, enclosing: list) -> None:
+        for entry in entries:
+            if not isinstance(entry, LoopSpec):
+                continue
+            for dim in _count_dims(entry.count):
+                dims.add(dim)
+                outermost = not any(
+                    dim in _count_dims(loop.count) for loop in enclosing
+                )
+                if outermost and enclosing:
+                    enclosed.add(dim)
+            walk(entry.body, [*enclosing, entry])
+
+    walk(specs, [])
+    return dims - enclosed
+
+
 def generate_bundle(
     kernel_name: str,
     output_dir: str,
@@ -148,9 +199,7 @@ def generate_bundle(
     entries are supported).
 
     HBM tensor addresses are emitted as runtime symbols (``%sym_N``
-    constants) in ``bundle.mlir``. Dimension symbols (from ``mark_dynamic``)
-    always produce
-    ``!sdscbundle.input_arg<index, granularity=G, max_value=M>`` parameters.
+    constants) in ``bundle.mlir``.
 
     Requires ``config.bundle_symbolic_args`` to be True: the SDSC path
     (this function) unconditionally emits symbolic addresses, but
@@ -171,7 +220,7 @@ def generate_bundle(
       body — there is no ``%pool_base_addr`` function parameter.
     - ``True``: emitted as a ``%pool_base_addr: !sdscbundle.input_arg<index>``
       function parameter (ordered first, before any
-      ``kernel_arg_sym_indices``/``dimension_sym_indices`` params) plus an
+      ``kernel_arg_sym_indices`` params) plus an
       ``sdscbundle.input_arg_extract value from %pool_base_addr`` statement
       producing ``%pool`` as the first statement of the bundle body. The
       caller (``SpyreKernel.call_kernel()``) is then responsible for
@@ -238,9 +287,12 @@ def generate_bundle(
     # Pass 2: emit bundle.mlir.
     # -----------------------------------------------------------------------
 
-    # Collect loop bounds and affine maps needed across the whole tree.
+    # Collect loop bounds, their device-read count sources, and affine maps
+    # needed across the whole tree.
     loop_bounds: list[sympy.Expr] = []
-    _collect_loop_bounds(specs_list, loop_bounds)
+    loop_sources: list[CountSource | None] = []
+    loop_parents: list[int | None] = []
+    _collect_loop_bounds(specs_list, loop_bounds, loop_sources, loop_parents)
 
     # Affine map deduplication: stride_key -> map index (0-based).
     # A stride_key is a tuple of stride values in outermost-first level order.
@@ -260,26 +312,43 @@ def generate_bundle(
         specs_list, iter(compiled), [], affine_map_index, affine_map_loop_var_indices
     )
 
+    # A count that moves with its enclosing loops is one more affine access, so
+    # its stride key joins the tensors' map table and its #map is written with
+    # theirs at the top of the module. As for a tensor, a loop it does not move
+    # with (stride 0) is left out of the map; ``moving`` keeps the positions of
+    # the ones it does move with, outermost first.
+    count_maps: list[tuple[str, tuple[int, ...]] | None] = []
+    for src in loop_sources:
+        strides = src.outer_strides if src is not None else ()
+        moving = tuple(level for level, stride in enumerate(strides) if stride)
+        if not moving:
+            count_maps.append(None)
+            continue
+        count_key = tuple(strides[level] for level in moving)
+        if count_key not in affine_map_index:
+            affine_map_index[count_key] = len(affine_map_index)
+        count_maps.append((f"#map_{affine_map_index[count_key]}", moving))
+
     compiled_iter = iter(compiled)
     addr_counter = [0]
 
-    # Flatten symbol kinds from all SDSCs. sym_idx_to_dim_origin records
-    # (sdsc_idx, ordinal) for each dimension symbol to generate its MLIR name.
-    symbol_kinds: list[SymbolKind] = []
-    sym_idx_to_dim_origin: dict[int, tuple[int, int]] = {}
-    for sdsc_idx, (_, _, _, local_kinds, _) in enumerate(compiled):
-        local_dim_ordinal = 0
-        for lk in local_kinds:
-            if lk.is_dimension:
-                local_dim_ordinal += 1
-                sym_idx_to_dim_origin[len(symbol_kinds)] = (
-                    sdsc_idx,
-                    local_dim_ordinal,
-                )
-            symbol_kinds.append(lk)
+    # Flatten symbol kinds from all SDSCs.
+    symbol_kinds: list[SymbolKind] = [
+        lk for (_, _, _, local_kinds, _) in compiled for lk in local_kinds
+    ]
 
     # Determine whether a pool parameter is needed (any pool symbol present).
     has_pool = any(sk.is_pool for sk in symbol_kinds)
+
+    # Only a device-read count in the pool is supported for now, so it is
+    # addressed off %pool, which is only defined (in either pool mode below)
+    # when has_pool is set.
+    if not has_pool and any(src is not None for src in loop_sources):
+        raise Unsupported(
+            "a device-read loop count is only supported from the bundle's pool "
+            "for now, and this bundle has none"
+        )
+    _check_count_sources(loop_bounds, loop_sources, loop_parents, pool_size)
     # Indices of kernel-base symbols that become input_arg parameters.
     # Deduplicated by arg_index: multiple SDSCs operating on different slices of
     # the same logical tensor arg share one function parameter (the first-seen
@@ -312,22 +381,6 @@ def generate_bundle(
         for idx in shard_sym_indices
     }
 
-    # Deduplicate dimension symbols by pytorch_sym (same shape var may appear
-    # in every SDSC with a different local ID).
-    dimension_sym_indices, dimension_dup_canonical = _dedup_syms(
-        symbol_kinds,
-        matches=lambda sk: sk.is_dimension,
-        key=lambda sk: sk.pytorch_sym,
-    )
-    # MLIR name for each canonical dimension symbol, e.g. "%sym_0_1".
-    dim_param_names: dict[int, str] = {
-        sym_idx: (
-            f"%sym_{sym_idx_to_dim_origin[sym_idx][0]}"
-            f"_{sym_idx_to_dim_origin[sym_idx][1]}"
-        )
-        for sym_idx in dimension_sym_indices
-    }
-
     # Loop-bound dimensions come from the SPEC TREE, not from symbol_kinds. That
     # distinction is the whole reason this route exists: symbol_kinds is
     # flattened from the compiled SDSCs above, and a loop dimension never enters
@@ -344,6 +397,9 @@ def generate_bundle(
     loop_dim_ssa: dict[str, str] = {
         sym_name: f"%dim_{sym_name}" for sym_name in loop_dim_bounds
     }
+    # The dimensions whose correction upload the launch may cut to the trip
+    # count: the ones whose loops have no other loop around them.
+    cut_dims = _outermost_loop_dims(specs_list)
 
     with open(os.path.join(output_dir, "bundle.mlir"), "w") as f:
         logger.info(f"Generating {f.name}")
@@ -364,20 +420,16 @@ def generate_bundle(
         #     present: one %pool_base_addr !sdscbundle.input_arg<index>
         #     param, emitted first
         #   - one !sdscbundle.input_arg<index> param per kernel tensor arg
-        #   - one !sdscbundle.input_arg<index, granularity=G, max_value=M> param
-        #     per unique dynamic-shape (mark_dynamic) symbol; emitted whenever
-        #     present.
         # Otherwise (default), pool allocation is emitted in the body as
         # device_mem_allocate, not as a function parameter.
         emit_pool_param = has_pool and _spyre_config.frontend_pool_allocation
         # Built in lock-step with the params list so the two can never diverge.
-        # Order: pool (when frontend_pool_allocation), kernel addresses, dimensions.
+        # Order: pool (when frontend_pool_allocation), kernel addresses, shards.
         param_symbol_kinds: list[SymbolKind] = []
         if (
             emit_pool_param
             or kernel_arg_sym_indices
             or shard_sym_indices
-            or dimension_sym_indices
             or loop_dim_bounds
         ):
             params = []
@@ -391,12 +443,6 @@ def generate_bundle(
             for sym_idx in shard_sym_indices:
                 params.append(
                     f"{shard_names[sym_idx]}_addr: !sdscbundle.input_arg<index>"
-                )
-                param_symbol_kinds.append(symbol_kinds[sym_idx])
-            for sym_idx in dimension_sym_indices:
-                dim_sk = symbol_kinds[sym_idx]
-                params.append(
-                    f"{dim_param_names[sym_idx]}_base: {_dim_input_arg_type(dim_sk)}"
                 )
                 param_symbol_kinds.append(symbol_kinds[sym_idx])
             # Last, so adding a loop dimension never shifts an existing
@@ -429,6 +475,7 @@ def generate_bundle(
                     pytorch_sym=sym_name,
                     arg_index=arg_index,
                     dim_index=dim_index,
+                    outermost_loop=sym_name in cut_dims,
                 )
                 params.append(
                     f"{loop_dim_ssa[sym_name]}_base: {_dim_input_arg_type(dim_kind)}"
@@ -466,14 +513,6 @@ def generate_bundle(
                 f"\t\t{name} = sdscbundle.input_arg_extract value from"
                 f" {name}_addr : !sdscbundle.input_arg<index> -> index\n"
             )
-        for sym_idx in dimension_sym_indices:
-            dim_sk = symbol_kinds[sym_idx]
-            name = dim_param_names[sym_idx]
-            f.write(
-                f"\t\t{name} = sdscbundle.input_arg_extract value from"
-                f" {name}_base : {_dim_input_arg_type(dim_sk)} -> index\n"
-            )
-
         # Before the loop constants on purpose: a symbolic bound IS one of these
         # SSA values, so it has to be in scope by the time the loop setup below
         # refers to it.
@@ -490,9 +529,12 @@ def generate_bundle(
 
         # One LoopLevel per loop, in _collect_loop_bounds order. A concrete count
         # keeps the constant-bound, step-1 form this emitter has always produced;
-        # a symbolic one becomes "to <dim> step <G>". See _loop_level.
+        # a symbolic one becomes "to <dim> step <G>"; a device-read one reads
+        # its bound right before the loop. See _loop_level.
         loop_levels = [
-            _loop_level(lb, lb_idx, loop_dim_ssa)
+            _loop_level(
+                lb, lb_idx, loop_dim_ssa, loop_sources[lb_idx], count_maps[lb_idx]
+            )
             for lb_idx, lb in enumerate(loop_bounds)
         ]
 
@@ -514,8 +556,6 @@ def generate_bundle(
         #                         deduped by (sliced_base_ssa, per_core_offset)
         #   - "pool"            → arith.addi %pool, <pool_offset>
         #                         deduped by pool offset value
-        #   - "dimension"       → skipped; replaced by function parameter above,
-        #                         resolved at use-sites via sym_canonical
         #   - anything else     → arith.constant (non-symbolic path)
         # All kernel sym indices to skip during emission (canonical + duplicates).
         kernel_arg_sym_set = set(kernel_arg_sym_indices) | set(kernel_dup_canonical)
@@ -539,14 +579,6 @@ def generate_bundle(
         sym_canonical.update(
             (dup_idx, shard_names[canon_idx])
             for dup_idx, canon_idx in shard_dup_canonical.items()
-        )
-        # Dimension symbols resolve to their input_arg_extract result.
-        sym_canonical.update(
-            (sym_idx, dim_param_names[sym_idx]) for sym_idx in dimension_sym_indices
-        )
-        sym_canonical.update(
-            (dup_idx, dim_param_names[canon_idx])
-            for dup_idx, canon_idx in dimension_dup_canonical.items()
         )
         # slice_addi_emitted[(arg_index, slice_offset)] → SSA name for sliced base
         slice_addi_emitted: dict[tuple[int, int], str] = {}
@@ -618,7 +650,7 @@ def generate_bundle(
                     )
                     pool_addi_emitted[value] = addi_ssa
                 sym_canonical[sym_idx] = pool_addi_emitted[value]
-            elif sk is not None and (sk.is_dimension or sk.is_shard_kernel):
+            elif sk is not None and sk.is_shard_kernel:
                 continue  # replaced by function parameter; resolved via sym_canonical
             else:
                 f.write(f"\t\t%sym_{sym_idx + 1} = arith.constant {value} : index\n")
@@ -643,6 +675,11 @@ def generate_bundle(
             kernel_sym_to_arg_idx=kernel_sym_to_arg_idx,
             sym_canonical=sym_canonical,
             loop_levels=loop_levels,
+        )
+        # Every per-loop list above is indexed by the order _emit_specs meets the
+        # loops, so it must have written exactly the loops that were collected.
+        assert loop_bound_idx[0] == len(loop_bounds), (
+            f"emitted {loop_bound_idx[0]} loops but collected {len(loop_bounds)}"
         )
 
         f.write("\t\treturn\n")
@@ -757,12 +794,80 @@ def _compile_specs(
 # ---------------------------------------------------------------------------
 
 
-def _collect_loop_bounds(specs: list, bounds: list) -> None:
-    """Collect loop trip counts depth-first (same order as loop var naming)."""
+def _check_count_sources(
+    loop_bounds: list, loop_sources: list, loop_parents: list, pool_size: int
+) -> None:
+    """Refuse a device-read count that lies outside the pool, and one whose
+    address moves with its enclosing loops unless it gives one non-negative
+    stride per enclosing loop, every loop it moves with has a concrete trip
+    count, and the last count it reaches lies inside the pool."""
+    for idx, src in enumerate(loop_sources):
+        if src is None:
+            continue
+        first_end = src.pool_offset + _COUNT_BYTES
+        if first_end > pool_size:
+            raise Unsupported(
+                f"device-read loop count at byte {src.pool_offset} ends at byte "
+                f"{first_end}, past the {pool_size}-byte pool"
+            )
+        if not src.outer_strides:
+            continue
+        if any(stride < 0 for stride in src.outer_strides):
+            raise Unsupported(
+                f"device-read loop count outer_strides={src.outer_strides} "
+                "has a negative stride"
+            )
+        enclosing = _enclosing_loops(idx, loop_parents)
+        if len(src.outer_strides) != len(enclosing):
+            raise Unsupported(
+                f"device-read loop count has {len(src.outer_strides)} "
+                f"outer_strides for {len(enclosing)} enclosing loops; give one "
+                "per enclosing loop, outermost first"
+            )
+        last_end = src.pool_offset + _COUNT_BYTES
+        for loop_idx, stride in zip(enclosing, src.outer_strides):
+            if not stride:
+                continue
+            trips = loop_bounds[loop_idx]
+            if not isinstance(trips, (sympy.Integer, int)):
+                raise Unsupported(
+                    f"device-read loop count steps over a loop of {trips} trips; "
+                    "only a concrete enclosing trip count is supported, since a "
+                    "symbolic loop's variable steps by its tile size, not by one "
+                    "trip"
+                )
+            last_end += stride * (int(trips) - 1)
+        if last_end > pool_size:
+            raise Unsupported(
+                f"device-read loop count for the last trip of its enclosing loops "
+                f"ends at byte {last_end}, past the {pool_size}-byte pool"
+            )
+
+
+def _collect_loop_bounds(
+    specs: list, bounds: list, sources: list, parents: list, parent=None
+) -> None:
+    """Collect each loop's trip count, device-read count source (or None) and
+    directly enclosing loop index (or None) depth-first (same order as loop var
+    naming). One walk fills all three lists, so entry N of each always belongs
+    to the same loop."""
     for entry in specs:
         if isinstance(entry, LoopSpec):
+            idx = len(bounds)
             bounds.append(entry.count)
-            _collect_loop_bounds(entry.body, bounds)
+            sources.append(entry.count_from_buffer)
+            parents.append(parent)
+            _collect_loop_bounds(entry.body, bounds, sources, parents, idx)
+
+
+def _enclosing_loops(idx: int, parents: list) -> list[int]:
+    """The loops around loop ``idx``, outermost first."""
+    chain = []
+    parent = parents[idx]
+    while parent is not None:
+        chain.append(parent)
+        parent = parents[parent]
+    return chain[::-1]
 
 
 # ---------------------------------------------------------------------------
@@ -851,12 +956,24 @@ class LoopLevel:
     loop variable must be divided by. It is exact by construction: a level's
     stride is its per-element step times the tile size, so dividing by the tile
     size leaves the per-element step.
+
+    ``setup`` lines are written once at the top of the bundle. ``pre_loop``
+    lines are written right before this level's ``scf.for``, for a value that
+    only exists once the ops before the loop have run.
+
+    ``count_map``, when set, names the affine map of a device-read count whose
+    address moves with its enclosing loops, and ``count_vars`` the positions of
+    the loops it moves with among them, outermost first. _emit_specs applies the
+    map right before ``pre_loop``, since only it knows those loops' variables.
     """
 
     setup: "tuple[str, ...]"
     bound: str
     step: str
     stride_scale: int
+    pre_loop: "tuple[str, ...]" = ()
+    count_map: str = ""
+    count_vars: "tuple[int, ...]" = ()
 
 
 def _count_scale(count: sympy.Expr) -> int:
@@ -879,11 +996,19 @@ def _loop_level(
     count: sympy.Expr,
     lb_idx: int,
     loop_dim_ssa: "dict[str, str]",
+    source: "CountSource | None" = None,
+    count_map: "tuple[str, tuple[int, ...]] | None" = None,
 ) -> LoopLevel:
     """Pick the ``scf.for`` form for one loop level.
 
     A concrete count keeps the form this emitter has always produced: a constant
     upper bound with step 1, loop variable counting TILES.
+
+    A device-read count (``source`` set) also counts tiles with step 1, but its
+    bound is read from device memory with ``load_value_at_address``. The count
+    may be written by an earlier op in the same bundle, so the read goes in
+    ``pre_loop``, right before the loop, while its address, which is fixed, goes
+    in ``setup`` with the other constants. ``count`` is the static maximum.
 
     A symbolic count becomes ``to <dim> step <G>``, so the loop variable counts
     ELEMENTS along the varying dimension and the device works the trip count out
@@ -904,14 +1029,22 @@ def _loop_level(
         lb_idx: Index used to name this level's SSA values.
         loop_dim_ssa: Symbol name to the SSA value its ``input_arg`` extracted
             to, so a symbolic bound can be wired to its parameter.
+        source: Where a device-read count sits in the pool, or None.
+        count_map: The affine map of a device-read count that moves with its
+            enclosing loops and the positions of the loops it moves with, or
+            None when the count does not move.
 
     Returns:
-        The level's setup lines, bound, step and stride scale.
+        The level's setup lines, pre-loop lines, bound, step and stride scale.
 
     Raises:
         Unsupported: The count is symbolic but not a shape this emitter
-            recognises, or it names a symbol with no ``input_arg`` parameter.
+            recognises, or it names a symbol with no ``input_arg`` parameter, or
+            a device-read count does not match its loop.
     """
+    if source is not None:
+        return _device_read_loop_level(count, lb_idx, source, count_map)
+
     if isinstance(count, (sympy.Integer, int)):
         return LoopLevel(
             setup=(f"%loop_bound_{lb_idx} = arith.constant {int(count)} : index",),
@@ -951,6 +1084,73 @@ def _loop_level(
         bound=dim_ssa,
         step=f"%step_{lb_idx}",
         stride_scale=tile,
+    )
+
+
+def _device_read_loop_level(
+    count: sympy.Expr,
+    lb_idx: int,
+    source: CountSource,
+    count_map: "tuple[str, tuple[int, ...]] | None" = None,
+) -> LoopLevel:
+    """The ``scf.for`` form for a loop whose count is read from device memory.
+
+    Refuses rather than emits whenever the loop and its source disagree, since
+    the backend plans every such loop for ``max_value`` trips. ``count_map``
+    names the affine map of a count that moves with its enclosing loops and the
+    positions of the loops it moves with.
+    """
+    if not isinstance(count, (sympy.Integer, int)):
+        raise Unsupported(
+            f"loop count {count} is symbolic and also read from device memory; "
+            "a loop takes one kind of bound"
+        )
+    if source.max_value <= 0 or source.granularity <= 0:
+        raise Unsupported(
+            "device-read loop count needs a positive max_value and granularity, "
+            f"got max_value={source.max_value}, granularity={source.granularity}"
+        )
+    if int(count) != source.max_value:
+        raise Unsupported(
+            f"device-read loop count has max_value={source.max_value} but the "
+            f"loop is planned for {int(count)} trips; the two must be equal"
+        )
+    if source.max_value % source.granularity:
+        raise Unsupported(
+            f"device-read loop count max_value={source.max_value} is not a "
+            f"multiple of granularity={source.granularity}"
+        )
+    if source.pool_offset < 0:
+        raise Unsupported(
+            f"device-read loop count pool_offset={source.pool_offset} is negative"
+        )
+    offset = f"%cnt_off_{lb_idx} = arith.constant {source.pool_offset} : index"
+    setup: "tuple[str, ...]"
+    map_name, map_vars = count_map if count_map is not None else ("", ())
+    if map_name:
+        # The address moves with the enclosing loops, so only its base is a
+        # constant here; _emit_specs applies the count's map inside them.
+        setup = (
+            offset,
+            f"%cnt_base_{lb_idx} = arith.addi %pool, %cnt_off_{lb_idx} : index",
+        )
+    else:
+        setup = (
+            offset,
+            f"%cnt_addr_{lb_idx} = arith.addi %pool, %cnt_off_{lb_idx} : index",
+        )
+    return LoopLevel(
+        setup=setup,
+        count_map=map_name,
+        count_vars=map_vars,
+        pre_loop=(
+            f"%n_{lb_idx} = sdscbundle.load_value_at_address %cnt_addr_{lb_idx} "
+            f"{{granularity = {source.granularity}, "
+            f"max_value = {source.max_value}}} : index",
+        ),
+        bound=f"%n_{lb_idx}",
+        step="%c1",
+        stride_scale=1,
     )
 
 
@@ -1057,6 +1257,17 @@ def _emit_specs(
             )
             bound = level.bound if level is not None else f"%loop_bound_{lb_idx}"
             step = level.step if level is not None else "%c1"
+            if level is not None and level.count_map:
+                # base + each moving enclosing loop's stride times its variable.
+                # generate_bundle refuses a moving count over a symbolic loop,
+                # so every variable here steps by 1 and counts trips.
+                count_args = ", ".join(loop_vars[v] for v in level.count_vars)
+                f.write(
+                    f"{tab}%cnt_addr_{lb_idx} = affine.apply {level.count_map}"
+                    f"({count_args})[%cnt_base_{lb_idx}]\n"
+                )
+            for line in level.pre_loop if level is not None else ():
+                f.write(f"{tab}{line}\n")
             f.write(f"{tab}scf.for {loop_var} = %c0 to {bound} step {step} {{\n")
             _emit_specs(
                 entry.body,
@@ -1149,22 +1360,12 @@ def _emit_specs(
 
 
 def _extract_symbol_ids(sdsc_json: dict) -> list[int]:
-    """Extract all negative symbol IDs from an SDSC JSON, dimension IDs first.
-
-    Dimension IDs (``dimToSymbolMapping_``) have lower-magnitude negatives than
-    HBM address IDs, so scanning them first keeps ``ids`` sorted naturally.
-    """
+    """Extract all negative symbol IDs from an SDSC JSON."""
     ids: list[int] = []
     seen: set[int] = set()
     for top_val in sdsc_json.values():
         for dsc_entry in top_val.get("dscs_", []):
             for op_val in dsc_entry.values():
-                for dim_syms in op_val.get("dimToSymbolMapping_", {}).values():
-                    for v in dim_syms:
-                        sym_id = int(v)
-                        if sym_id < 0 and sym_id not in seen:
-                            ids.append(sym_id)
-                            seen.add(sym_id)
                 for node in op_val.get("scheduleTree_", []):
                     # NOTE: "hbm" is an sdsc component field and is
                     # distinct from and NOT to be confused with the internal

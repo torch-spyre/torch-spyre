@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Union
 
 from torch._dynamo.guards import GuardBuilder
 
+from torch_spyre._runtime import ensure_runtime_initialized
 from torch_spyre.constants import DEVICE_NAME
 
 if TYPE_CHECKING:
@@ -102,6 +103,15 @@ def _parse_dynamic_spec(dynamic, size) -> _DynamicSpec:
     # call's concrete size, because the declaration is a contract the
     # compiler and every later call will rely on, not just a fact about
     # today's tensor.
+    # TODO(#6996): accept min=0 once the device loop can run zero trips.
+    if isinstance(dim_min, int) and not isinstance(dim_min, bool) and dim_min == 0:
+        raise ValueError(
+            f"dynamic={{{dim}: ...}}: min=0 is not supported: a declared size must "
+            "be at least 1 (a for_each_tile over it would still run one trip at "
+            "size 0, because the device loop tests its count only after the first "
+            "trip). To walk no tiles, pass a statically empty tensor: for_each_tile "
+            "runs no loop over zero tiles."
+        )
     for name, value in (
         ("min", dim_min),
         ("max", dim_max),
@@ -144,23 +154,17 @@ def _parse_dynamic_spec(dynamic, size) -> _DynamicSpec:
 
 
 def _parse_dynamic_to_args(self, args, kwargs):
-    """Validate a ``.to(..., dynamic=...)`` call and return its target dtype.
+    """Validate a ``.to(..., dynamic=...)`` call; return (dtype, non_blocking).
 
     dynamic= only makes sense for the initial host-to-device copy, so raise
     unless this is an eager CPU -> "spyre" transfer. The returned dtype is
     None when the caller didn't ask for a conversion. Parsed with torch's own
-    ``.to()`` parser so dtype is honoured whether it is passed positionally or
-    by keyword. A non-default memory_format is rejected; non_blocking is
-    accepted (the transfer is always synchronous).
+    ``.to()`` parser so dtype and non_blocking are honoured whether they are
+    passed positionally or by keyword. A non-default memory_format is rejected.
     """
     import torch
 
-    # non_blocking is a hint: the transfer below is always synchronous, which
-    # is a valid way to honour non_blocking=True, so it is accepted and
-    # deliberately not forwarded.
-    device, dtype, _non_blocking, memory_format = torch._C._nn._parse_to(
-        *args, **kwargs
-    )
+    device, dtype, non_blocking, memory_format = torch._C._nn._parse_to(*args, **kwargs)
     message = (
         'dynamic= is only supported for CPU -> "spyre" transfers, e.g. '
         f"{_DYNAMIC_USAGE_HINT}"
@@ -176,10 +180,47 @@ def _parse_dynamic_to_args(self, args, kwargs):
             f"dynamic= does not support memory_format={memory_format}; "
             "only the default memory format is supported"
         )
-    return dtype
+    return dtype, non_blocking
 
 
-def _reserve_and_copy(src, spec: _DynamicSpec, allocate) -> "torch.Tensor":
+def _layout_to_non_blocking(args, kwargs) -> bool:
+    """``non_blocking`` of a ``.to(..., device_layout=...)`` call.
+
+    Parsed with torch's own ``.to()`` parser, as on the ``dynamic=`` path. That
+    parser rejects ``copy``, which a host-to-device transfer satisfies either
+    way, so a ``copy`` keyword is dropped first.
+    """
+    import torch
+
+    kwargs = {key: value for key, value in kwargs.items() if key != "copy"}
+    return torch._C._nn._parse_to(*args, **kwargs)[2]
+
+
+def _layout_dst_stride(src, device_layout) -> tuple[int, ...]:
+    """Host strides of the ``dst`` of ``src.to(device_layout=...)``.
+
+    An expanded device ``src`` gets dense strides, as ``empty_like``, unless the
+    layout stores the broadcast (a 0 in ``stride_map`` on a device dim of size
+    > 1): then ``dst`` keeps the 0 strides so its host view matches the layout.
+    A host ``src`` keeps its strides: the host-to-device copy reads it through
+    them.
+    """
+    import torch
+
+    stride = src.stride()
+    if src.device.type == "cpu":
+        return stride
+    if not any(st == 0 and n > 1 for n, st in zip(src.size(), stride)):
+        return stride
+    layout = zip(device_layout.device_size, device_layout.stride_map)
+    if any(st == 0 and n > 1 for n, st in layout):
+        return stride
+    return torch.empty_like(src, device="meta").stride()
+
+
+def _reserve_and_copy(
+    src, spec: _DynamicSpec, allocate, non_blocking: bool = False
+) -> "torch.Tensor":
     """Allocate at the ceiling, copy the real data in, mark the dim dynamic.
 
     The shared body of the two reserved transfers. ``allocate(size, stride,
@@ -193,10 +234,8 @@ def _reserve_and_copy(src, spec: _DynamicSpec, allocate) -> "torch.Tensor":
     # dispatcher path that ordinarily self-inits the runtime (via the H2D
     # stream pool inside spyre_copy_from -> getCurrentStream). On a fresh
     # process this can be the very first device op, so the runtime must be
-    # brought up explicitly here first -- same idiom as manual_seed/CCL-backend/
-    # profiler init elsewhere in this package.
-    if not torch.spyre.is_initialized():
-        torch.spyre._impl._lazy_init()
+    # brought up explicitly here first.
+    ensure_runtime_initialized()
 
     # Local import, same lazy-import convention as the rest of this file
     # (see _UNSET above): torch_spyre._C is a native extension module and
@@ -204,7 +243,7 @@ def _reserve_and_copy(src, spec: _DynamicSpec, allocate) -> "torch.Tensor":
     from torch_spyre._C import copy_tensor
 
     dst = allocate(src.size(), src.stride(), src.dtype)
-    copy_tensor(src, dst, non_blocking=False)
+    copy_tensor(src, dst, non_blocking=non_blocking)
 
     # mark_dynamic must run eagerly, before any compile, so Dynamo treats
     # `dim` as symbolic from the first trace.
@@ -222,7 +261,9 @@ def _reserve_and_copy(src, spec: _DynamicSpec, allocate) -> "torch.Tensor":
     return dst
 
 
-def _transfer_reserved(src, spec: _DynamicSpec) -> "torch.Tensor":
+def _transfer_reserved(
+    src, spec: _DynamicSpec, non_blocking: bool = False
+) -> "torch.Tensor":
     """Reserve at the ceiling with the layout derived from the shape."""
     from torch_spyre._C import spyre_empty_reserved
 
@@ -231,10 +272,12 @@ def _transfer_reserved(src, spec: _DynamicSpec) -> "torch.Tensor":
             size, stride, dtype, spec.dim, spec.min, spec.max, spec.granularity
         )
 
-    return _reserve_and_copy(src, spec, allocate)
+    return _reserve_and_copy(src, spec, allocate, non_blocking)
 
 
-def _transfer_reserved_with_layout(src, spec: _DynamicSpec, device_layout):
+def _transfer_reserved_with_layout(
+    src, spec: _DynamicSpec, device_layout, non_blocking: bool = False
+):
     """``_transfer_reserved`` with the device layout given instead of derived.
 
     The layout describes the buffer at ``max``, so the reserved host dimension
@@ -258,7 +301,7 @@ def _transfer_reserved_with_layout(src, spec: _DynamicSpec, device_layout):
             spec.granularity,
         )
 
-    return _reserve_and_copy(src, spec, allocate)
+    return _reserve_and_copy(src, spec, allocate, non_blocking)
 
 
 def _sharding_key(tensor) -> tuple | None:
@@ -266,7 +309,10 @@ def _sharding_key(tensor) -> tuple | None:
 
     Part of guards and the FX graph cache key: a sharded input compiles to a
     non-unified kernel, so it must never reuse an unsharded kernel (or one
-    with another sharding), and vice versa.
+    with another sharding), and vice versa. A ``Replicate()``-tagged tensor
+    has its own signature, so its placement is part of what a kernel was
+    compiled for and a replicated tensor never shares an entry with a plain
+    unified one.
     """
     import torch
 
@@ -279,6 +325,10 @@ def _sharding_key(tensor) -> tuple | None:
         return None
     from torch_spyre import _C
 
+    if _C._spyre_is_replicated(tensor):
+        # (kind, copies): one unified copy today; a per-core replica would be
+        # a different copy count, hence a different key.
+        return ("replicate", 1)
     if not _C._spyre_is_sharded(tensor):
         return None
     info = _C._spyre_sharding_info(tensor)
@@ -291,6 +341,7 @@ def _patch_tensor_for_spyre():
     if getattr(torch.Tensor, "_spyre_tensor_patched", False):
         return
 
+    from torch._subclasses.functional_tensor import FunctionalTensor
     from torch.utils._device import _device_constructors
 
     _device_constructors()  # warm the cache with the original torch.empty
@@ -334,7 +385,7 @@ def _patch_tensor_for_spyre():
 
     def spyre_to(self, *args, device_layout=None, dynamic=None, **kwargs):
         if dynamic is not None:
-            dtype = _parse_dynamic_to_args(self, args, kwargs)
+            dtype, non_blocking = _parse_dynamic_to_args(self, args, kwargs)
             spec = _parse_dynamic_spec(dynamic, self.size())
             # Convert on the host first: the reserved buffer is allocated
             # and filled at the dtype the caller asked for.
@@ -342,17 +393,22 @@ def _patch_tensor_for_spyre():
             if device_layout is not None:
                 # The caller's layout describes the buffer at the declared
                 # max; it is checked against the declaration, not derived.
-                return _transfer_reserved_with_layout(src, spec, device_layout)
-            return _transfer_reserved(src, spec)
+                return _transfer_reserved_with_layout(
+                    src, spec, device_layout, non_blocking
+                )
+            return _transfer_reserved(src, spec, non_blocking)
         if device_layout is None:
             # During Dynamo tracing this wrapper is an allow_in_graph leaf: keep
             # the operation device-local so Inductor sees and lowers the dtype
             # conversion. The host-staged path below is only for real eager
             # tensors; introducing CPU copies while tracing would put
-            # DeviceCopy nodes into the compiled graph.
+            # DeviceCopy nodes into the compiled graph. A FunctionalTensor is
+            # AOTAutograd tracing outside Dynamo: aot_compile runs the backend
+            # after the Dynamo trace has ended, so is_compiling() is False there.
             if (
                 torch.compiler.is_compiling()
                 or isinstance(self, torch._subclasses.FakeTensor)
+                or isinstance(self, FunctionalTensor)
                 or torch._is_functional_tensor(self)
             ):
                 return orig_to(self, *args, **kwargs)
@@ -433,16 +489,28 @@ def _patch_tensor_for_spyre():
             if device is not None:
                 device = torch.device(device)
 
+            # spyre_empty_with_layout is a direct pybind11 call that bypasses
+            # the ATen dispatcher path (which self-inits the runtime via the
+            # stream pool). On a fresh process this can be the very first Spyre
+            # device op, so bring up the runtime explicitly first (issue #6129).
+            ensure_runtime_initialized()
+
             from torch_spyre._C import spyre_empty_with_layout
 
             dst = spyre_empty_with_layout(
-                self.size(), self.stride(), dtype, device_layout, device=device
+                self.size(),
+                _layout_dst_stride(self, device_layout),
+                dtype,
+                device_layout,
+                device=device,
             )
 
             if self.device.type == "cpu":
                 from torch_spyre._C import copy_tensor
 
-                copy_tensor(self, dst, non_blocking=False)
+                copy_tensor(
+                    self, dst, non_blocking=_layout_to_non_blocking(args, kwargs)
+                )
                 return dst
             else:  # device to device copy
                 # If device_layout is the same as self and copy is not True, return self
@@ -503,6 +571,12 @@ def _patch_tensor_for_spyre():
             # layout_opt is omitted; c10::Layout has no pybind11 type caster,
             # so py_empty_with_layout drops that parameter and always uses
             # the default (Strided).
+            # empty_with_layout is a direct pybind11 call that bypasses the
+            # ATen dispatcher path (which self-inits the runtime via the
+            # stream pool). On a fresh process this can be the very first Spyre
+            # device op, so bring up the runtime explicitly first (issue #6129).
+            ensure_runtime_initialized()
+
             from torch_spyre._C import empty_with_layout
 
             return empty_with_layout(
@@ -530,6 +604,12 @@ def _patch_tensor_for_spyre():
     # ``orig_to`` semantics for them).
     torch._dynamo.allow_in_graph(torch.Tensor.to)
     torch.empty = spyre_empty
+    # AOTAutogradCache finds a graph's call targets by import path; publish both
+    # wrappers at module level so graphs that call them can be cached (see
+    # torch_spyre._inductor._allow_tensor_wrapper_caching).
+    for wrapper in (spyre_to, spyre_empty):
+        wrapper.__qualname__ = wrapper.__name__
+        globals()[wrapper.__name__] = wrapper
 
     # ── Optimal weight loading (issue #1339) ──────────────
     # Patch dim_order=[1,0] transfer + nn.Module.to override (issue #1339).
@@ -550,6 +630,25 @@ def _patch_tensor_for_spyre():
 
     _original_TENSOR_MATCH = GuardBuilder.TENSOR_MATCH
 
+    def _layout_guard_of(value):
+        """The check of what TENSOR_MATCH does not compare, or None if there is none.
+
+        The layout, storage offset (#3770), sharding (a sharded input compiles to a
+        non-unified kernel) and dynamic= reservation (the layout only reflects max).
+        None for a value that is not a Spyre tensor, or is a fake one, which has no
+        layout. Raises, as device_tensor_layout() does, for a Spyre tensor without a
+        SpyreTensorLayout.
+        """
+        if (
+            not isinstance(value, torch.Tensor)
+            or value.device.type != DEVICE_NAME
+            or isinstance(value, torch._subclasses.FakeTensor)
+        ):
+            return None
+        from torch_spyre._C import _spyre_layout_guard
+
+        return _spyre_layout_guard(value)
+
     def _spyre_TENSOR_MATCH(self, guard, value=None):
         # run original TENSOR_MATCH
         _original_TENSOR_MATCH(self, guard, value=value)
@@ -560,41 +659,17 @@ def _patch_tensor_for_spyre():
         if isinstance(value, torch.utils.weak.TensorWeakRef):
             value = value()
 
-        if value is None:
+        layout_guard = _layout_guard_of(value)
+        if layout_guard is None:
             return
 
-        # not a Spyre tensor → skip
-        if value.device.type != DEVICE_NAME:
-            return
-
-        # get layout safely
-        expected_layout = value.device_tensor_layout()
-        if expected_layout is None:
-            return
-
-        # Guard on storage_offset to prevent graph reuse across different offsets (#3770)
-        expected_offset = value.storage_offset()
-        # Sharded storage compiles to a different (non-unified) kernel.
-        expected_sharding = _sharding_key(value)
-        # The declared (min, max, granularity): the layout only reflects max.
-        expected_reserved = _reserved_dims_key(value)
-
-        # add lambda guard on tensor's child manager
-        # same node as TENSOR_MATCH!
+        # On the same node as TENSOR_MATCH. A C++ callable rather than a lambda:
+        # Dynamo checks it for every guarded Spyre tensor, weights included, on
+        # every call of a compiled function.
         tensor_guard_manager = self.get_guard_manager(guard)
         tensor_guard_manager.add_lambda_guard(
-            lambda x: (
-                x.device.type != DEVICE_NAME
-                or (
-                    x.device_tensor_layout() == expected_layout
-                    and x.storage_offset() == expected_offset
-                    and _sharding_key(x) == expected_sharding
-                    and _reserved_dims_key(x) == expected_reserved
-                )
-            ),
-            [
-                f"SpyreTensorLayout({guard.name}) == {expected_layout} and storage_offset == {expected_offset} and sharding == {expected_sharding} and reserved_dims == {expected_reserved}"
-            ],
+            layout_guard,
+            [f"SpyreTensorLayout({guard.name}) == {layout_guard!r}"],
             guard.user_stack,
         )
 
@@ -609,12 +684,11 @@ def _patch_tensor_for_spyre():
     # torch.compiler.nested_compile_region would abort once this patch is
     # installed.
     #
-    # Register a spec under our name that mirrors stock TENSOR_MATCH's
-    # metadata check AND additionally compares SpyreTensorLayout, matching
-    # what the runtime lambda guard above actually enforces — so a subgraph
-    # is only reused when both the standard tensor metadata and the device
-    # layout still match. Guarded behind availability so older torch without
-    # the reuse machinery is unaffected.
+    # Register a spec under our name that runs stock TENSOR_MATCH's metadata
+    # check and then the same layout guard object the runtime guard above
+    # adds, so the two cannot disagree on what a subgraph may be reused for.
+    # Guarded behind availability so older torch without the reuse machinery
+    # is unaffected.
     try:
         from torch._dynamo.guards import (
             GUARD_VALUE_DISPATCH,
@@ -627,43 +701,14 @@ def _patch_tensor_for_spyre():
     else:
 
         def _spyre_tensor_reuse_metadata(guard, value):
-            # Metadata including storage_offset for Spyre tensors (mirrors
-            # extract_tensor_metadata, plus offset awareness for #3770)
-            layout = None
-            offset = None
-            if getattr(value, "device", None) is not None and (
-                value.device.type == DEVICE_NAME
-            ):
-                layout = value.device_tensor_layout()
-                offset = value.storage_offset()
-            return (
-                extract_tensor_metadata(value),
-                layout,
-                offset,
-                _sharding_key(value),
-                _reserved_dims_key(value),
-            )
+            return extract_tensor_metadata(value), _layout_guard_of(value)
 
         def _spyre_tensor_reuse_eval(value, metadata):
-            (
-                base_metadata,
-                expected_layout,
-                expected_offset,
-                expected_sharding,
-                expected_reserved,
-            ) = metadata
-            if not isinstance(value, torch.Tensor):
-                return False
-            if extract_tensor_metadata(value) != base_metadata:
-                return False
-            # Spyre tensors must match both layout and offset (#3770)
-            if value.device.type != DEVICE_NAME:
-                return expected_layout is None and expected_offset is None
+            base_metadata, layout_guard = metadata
             return (
-                value.device_tensor_layout() == expected_layout
-                and value.storage_offset() == expected_offset
-                and _sharding_key(value) == expected_sharding
-                and _reserved_dims_key(value) == expected_reserved
+                isinstance(value, torch.Tensor)
+                and extract_tensor_metadata(value) == base_metadata
+                and (layout_guard is None or layout_guard(value))
             )
 
         _spyre_reuse_spec = GuardCheckSpec(
@@ -696,6 +741,12 @@ def _patch_tensor_for_spyre():
     # from one fused QKV projection and captured whole by an outer for_each_tile.
     # ──────────────────────────────────────────────────────────────────────────
     _patch_scan_input_aliasing()
+    # ──────── while_loop writes to additional inputs (pytorch#195393) ────────
+    # Keeps a loop whose only effect is writing a captured tensor, such as
+    # for_each_tile(out=...)'s destination, and orders later reads after it.
+    # Remove in torch 2.15: https://github.com/pytorch/pytorch/pull/195393
+    # ──────────────────────────────────────────────────────────────────────────
+    _patch_while_loop_additional_input_mutation()
 
     # ── Safetensors Spyre-aware loading (monkey-patch) ──────────────────────
     # Monkey-patches the three public Python entry points to support
@@ -821,6 +872,12 @@ def _patch_scan_input_aliasing() -> bool:
     aliasing for ``scan``; Dynamo's still rejects it when an aliased input requires
     grad, and input-output and output-output aliasing stay rejected.
 
+    torch 2.14 lets ``scan`` mutate captured inputs under ``no_grad``, so aliased
+    inputs are no longer read-only by construction. Dynamo's check therefore also
+    keeps rejecting an aliased pair when either input is mutated: functionalization
+    treats the two as independent, and a write through one would not be seen
+    through the other (upstream rejects the same case since pytorch/pytorch#199688).
+
     Carries need no extra check: neither stock Inductor nor torch-spyre's loop
     lowering (``_carry_real_input_is_private``) writes a carry's storage in place
     while anything else can read it.
@@ -870,6 +927,13 @@ def _patch_scan_input_aliasing() -> bool:
             return original_has_aliasing(self)
         storages = hop_vars.get_tensor_storages
         example = hop_utils._collect_fake_inputs
+        # A mutated input is only safe if nothing else views its storage:
+        # functionalization treats subgraph inputs as independent, so a write
+        # through one view would not be seen through another. torch 2.14 lets
+        # scan mutate captured inputs under no_grad, so such a pair must still be
+        # rejected (as upstream does since pytorch/pytorch#199688).
+        mutated_idx = set(self.has_input_mutation().mutated_input_indices)
+        mutated = {n for i, n in enumerate(self.graph.nodes) if i in mutated_idx}
 
         input_storages = {}
         for node in self.graph.nodes:
@@ -881,6 +945,13 @@ def _patch_scan_input_aliasing() -> bool:
             for storage in storages(value):
                 if storage in input_storages:
                     first = input_storages[storage]
+                    if first in mutated or node in mutated:
+                        msg = (
+                            "Input-to-input aliasing with input mutation detected "
+                            f"at nodes {first} and {node}: a write through one "
+                            "would not be seen through the other"
+                        )
+                        return output_graph.AliasingInfo(True, msg)
                     if not (value.requires_grad or example([first])[0].requires_grad):
                         continue
                     msg = (
@@ -956,6 +1027,74 @@ def _patch_scan_input_aliasing() -> bool:
     tracer_cls.has_aliasing = has_aliasing
     hop_vars.check_aliasing_and_input_mutation = check_aliasing_and_input_mutation
     hop_utils._check_alias_and_mutation = _check_alias_and_mutation
+    return True
+
+
+def _patch_while_loop_additional_input_mutation() -> bool:
+    """Declare a while_loop's writes to its additional inputs (pytorch/pytorch#195393).
+
+    torch 2.14's ``WhileLoop.create`` gives a ``MutationOutput`` only to a carried
+    input the body writes. An additional input the body writes, such as the
+    destination ``for_each_tile(out=...)`` passes through ``scan``'s input
+    mutation, gets none. The scheduler then drops a loop whose outputs are unused,
+    and does not order later reads of that input after the loop. Both silently
+    give wrong results. This registers a ``MutationOutput`` for every additional
+    input the body mutates, as torch 2.15 does.
+
+    Only on torch 2.14: 2.13's scan cannot mutate its inputs, and 2.15 has the fix.
+    Returns whether the patch is active. Idempotent.
+
+    TODO: remove in torch 2.15, which ships the upstream fix,
+    https://github.com/pytorch/pytorch/pull/195393. TestWhileLoopMutationBackportProbe
+    in tests/inductor/test_for_each_tile.py XPASSes then.
+    """
+    import functools
+
+    import torch
+
+    release = tuple(int(p) for p in torch.__version__.split("+")[0].split(".")[:2])
+    if release != (2, 14):
+        return False
+
+    from torch._higher_order_ops.utils import check_input_alias_and_mutation
+    from torch._inductor import ir
+    from torch._inductor.virtualized import V
+
+    if getattr(ir.WhileLoop.create, "_spyre_additional_mutation_patched", False):
+        return True
+    original_create = ir.WhileLoop.create.__func__
+
+    @functools.wraps(original_create)
+    def create(cls, cond_fn, body_fn, carried_inputs, additional_inputs, *args, **kw):
+        first_new_op = len(V.graph.operations)
+        outputs = original_create(
+            cls, cond_fn, body_fn, carried_inputs, additional_inputs, *args, **kw
+        )
+        loops = [
+            op
+            for op in V.graph.operations[first_new_op:]
+            if isinstance(op, ir.WhileLoop)
+        ]
+        if len(loops) != 1:
+            raise AssertionError(
+                f"expected WhileLoop.create to register one WhileLoop, got {loops}"
+            )
+        (loop,) = loops
+        if not loop.additional_inputs:
+            return outputs
+        fx_node = V.graph.current_node
+        fake_inputs = [x.meta["val"] for x in (*fx_node.args[-2], *fx_node.args[-1])]
+        mutated = check_input_alias_and_mutation(body_fn.graph.module, fake_inputs)[3]
+        num_carried = len(loop.carried_inputs)
+        for idx in sorted(set(mutated)):
+            # 2.14 already registers a mutated carry.
+            if idx >= num_carried:
+                inp = loop.additional_inputs[idx - num_carried]
+                loop.mutation_outputs.append(ir.MutationOutput(inp.layout, inp, loop))
+        return outputs
+
+    create._spyre_additional_mutation_patched = True  # type: ignore[attr-defined]
+    ir.WhileLoop.create = classmethod(create)
     return True
 
 

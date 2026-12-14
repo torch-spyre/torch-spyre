@@ -66,12 +66,16 @@ INPLACE_SCALAR = [
     (aten.add_, "Scalar", 2.0),
     (aten.sub_, "Scalar", 1.5),
     (aten.div_, "Scalar", 4.0),
+    (aten.fmod_, "Scalar", 3.0),
+    (aten.remainder_, "Scalar", 3.0),
 ]
 INPLACE_TENSOR = [
     (aten.mul_, "Tensor"),
     (aten.add_, "Tensor"),
     (aten.sub_, "Tensor"),
     (aten.div_, "Tensor"),
+    (aten.fmod_, "Tensor"),
+    (aten.remainder_, "Tensor"),
 ]
 
 
@@ -186,6 +190,26 @@ def test_floor_divide_tensor_inplace_has_spyre_kernel():
     )
 
 
+MOD_INPLACE_OPS = [
+    aten.fmod_.Tensor,
+    aten.fmod_.Scalar,
+    aten.remainder_.Tensor,
+    aten.remainder_.Scalar,
+]
+
+
+@pytest.mark.parametrize("op", MOD_INPLACE_OPS, ids=lambda o: o.name())
+def test_mod_inplace_has_spyre_kernel(op):
+    """``fmod_``/``remainder_`` are registered explicitly, not derived.
+
+    Their functional ops are decompositions, not ``COMPILED_OPS``, so
+    :func:`_spyre_kernel_ops` never includes them. Without the explicit
+    registration ``x.fmod_(y)`` fails with "Could not run
+    'aten::fmod.Tensor_out' ... 'spyre' backend".
+    """
+    assert torch._C._dispatch_has_kernel_for_dispatch_key(op.name(), "PrivateUse1")
+
+
 @pytest.mark.parametrize("op", _spyre_kernel_ops(), ids=lambda o: o.name())
 def test_inplace_op_has_spyre_kernel(op):
     """Each derived in-place overload must have a Spyre (PrivateUse1) kernel.
@@ -237,7 +261,14 @@ def test_relu_inplace_is_not_a_compiled_kernel():
     """
     from torch_spyre.ops import eager
 
-    inplace = [op for op in eager.COMPILED_OPS if str(op).endswith("_")]
+    def is_inplace(op):
+        # A dunder op is in-place only in its __i*__ form: __lshift__ is not.
+        name = getattr(op, "overloadpacket", op).__name__
+        if name.startswith("__") and name.endswith("__"):
+            return name.startswith("__i")
+        return name.endswith("_")
+
+    inplace = [op for op in eager.COMPILED_OPS if is_inplace(op)]
     assert not inplace, (
         f"in-place ops must not be in COMPILED_OPS (found {inplace}); a compiled "
         "in-place kernel bakes its write address and can overwrite a live buffer"
@@ -304,17 +335,7 @@ def test_inplace_tensor_operand(packet):
     [
         None,
         "floor",
-        # 'trunc' fails in the *functional* div kernel, independently of any
-        # in-place wrapper. The in-place kernel inherits that gap; it does not
-        # introduce it.
-        # ``raises`` names the expected failure, not bare ``Exception``: these
-        # xfails must not double as a blanket licence for this path to break
-        # some other way. A wrong *value* or a failure in the derivation or
-        # ``copy_`` wrapper raises something else and still fails the suite,
-        # while ``strict=True`` catches the day the kernel starts working.
-        pytest.param(
-            "trunc", marks=pytest.mark.xfail(raises=RuntimeError, strict=True)
-        ),
+        "trunc",
     ],
     ids=lambda m: str(m),
 )
@@ -326,10 +347,6 @@ def test_div_rounding_mode(rounding_mode, scalar_operand):
 
     These take a kwarg-only ``rounding_mode``; the kernel forwards ``**kwargs``
     to the functional op, and nothing else in this module exercises that path.
-    ``None`` and ``floor`` are supported by the backend today; ``trunc`` is
-    strict-xfail on the specific compile error so this starts passing (and tells
-    us) once the functional kernel gains support, while any *other* failure on
-    this path still fails the suite.
     """
     op = "div_"
     torch.manual_seed(4)
@@ -342,6 +359,32 @@ def test_div_rounding_mode(rounding_mode, scalar_operand):
 
     ref = _apply(op, base.clone(), other, rounding_mode=rounding_mode)
     torch.testing.assert_close(dev.to("cpu").float(), ref.float(), atol=ATOL, rtol=0)
+
+
+@pytest.mark.parametrize("method", ["fmod_", "remainder_", "__imod__"])
+@pytest.mark.parametrize("scalar_operand", [True, False], ids=["Scalar", "Tensor"])
+def test_mod_inplace_values(method, scalar_operand):
+    """``fmod_``, ``remainder_`` and ``%=`` mutate ``self`` with exact values.
+
+    fmod takes the sign of ``self`` and remainder the sign of ``other``, so both
+    operands mix signs. Integer-valued fp16 inputs keep the result exact.
+    """
+    gen = torch.Generator().manual_seed(7)
+    base = torch.randint(-100, 101, (8, 64), generator=gen).to(DTYPE)
+    if scalar_operand:
+        other = -3.0
+        dev_other = other
+    else:
+        sign = torch.randint(0, 2, (8, 64), generator=gen) * 2 - 1
+        other = (torch.randint(2, 11, (8, 64), generator=gen) * sign).to(DTYPE)
+        dev_other = other.to(DEVICE)
+
+    dev = base.to(DEVICE)
+    returned = getattr(dev, method)(dev_other)
+
+    ref = getattr(base.clone(), method)(other)
+    assert returned.data_ptr() == dev.data_ptr()  # true in-place, not a copy
+    torch.testing.assert_close(dev.to("cpu"), ref, atol=0, rtol=0)
 
 
 def test_div_rounding_mode_matches_functional_op():

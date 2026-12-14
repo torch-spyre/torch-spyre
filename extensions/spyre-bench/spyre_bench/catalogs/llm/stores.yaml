@@ -1,0 +1,27 @@
+# yaml-language-server: $schema=../../core/schemas/resources.schema.json
+# Where the shared vLLM benchmark bytes live. A definition names a variable, never a value: the
+# address and the credential are the launcher's business, so the same declaration works on a CI
+# runner, a dev pod and an air-gapped lab.
+apiVersion: bench/v1alpha1
+kind: Store
+metadata:
+  name: spyre-datasets
+  description: the curated dataset repository holding the recorded traces
+spec:
+  type: core/artifactory
+  endpoint: {env: ARTIFACTORY_BASE_URL}
+  root: {env: ARTIFACTORY_DATASETS_PATH}
+  auth: {mode: token, refs: [{env: ARTIFACTORY_TOKEN}]}
+  visibility: internal
+---
+# Where a repository's vendored question files are read from. A definition names a variable, never a
+# value: the same declaration works in any checkout, and each adopter's make target exports the
+# variable. `.` would have meant "wherever the caller happens to stand".
+apiVersion: bench/v1alpha1
+kind: Store
+metadata: {name: eval-checkout, description: "files tracked in the adopting repository, relative to its checkout root"}
+spec:
+  type: core/filesystem
+  path: {env: BENCH_CHECKOUT_ROOT}
+  auth: {mode: none}
+  visibility: public

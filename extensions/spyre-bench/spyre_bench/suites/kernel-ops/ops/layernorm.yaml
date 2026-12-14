@@ -1,0 +1,24 @@
+# yaml-language-server: $schema=../../../core/schemas/resources.schema.json
+apiVersion: bench/v1alpha1
+kind: Benchmark
+metadata:
+  name: layernorm
+spec:
+  type: perf
+  level: kernel
+  tier: core
+  system: op-library
+  est_hours: 0.1
+  workload:
+    type: kernel/op
+    op: layernorm
+    load:
+      executor: iterations
+      iterations: 100
+      warmup_iterations: 3
+  matrix:
+    name_template: layernorm_{shape}
+    axes:
+      shape:
+        - token: prefill
+          patch: {workload: {flags: {input_shapes: '[[1, 512, 4096]]'}}}

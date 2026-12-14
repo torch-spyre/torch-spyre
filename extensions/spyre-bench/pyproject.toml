@@ -30,7 +30,7 @@ dev = [
     "jsonschema>=4",
 ]
 
-# Core schemas and packs are data read from the package directory at run time.
+# Core schemas, packs and shared catalogs are data read from the package directory at run time.
 [tool.setuptools]
 packages = ["spyre_bench"]
 
@@ -43,6 +43,14 @@ spyre_bench = [
     "packs/index.yaml",
     "packs/*/pack.yaml",
     "packs/*/schemas/*.json",
+    # Shared resource declarations a product catalog resolves against; see `spyre-bench catalogs`.
+    "catalogs/*/*.yaml",
+    # Benchmark bundles a catalog adopts: the Suite doc at the bundle root, the Benchmarks in their
+    # Suite folder. Without these an installed wheel ships no benchmarks; see `spyre-bench suites`.
+    "suites/*/*.yaml",
+    "suites/*/*/*.yaml",
+    # The generic bench-* Make targets a repo -includes; see `spyre-bench mk`.
+    "mk/*.mk",
     "ondemand_policy.json",
 ]
 

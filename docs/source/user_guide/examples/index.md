@@ -16,6 +16,7 @@ common Torch-Spyre use cases.
 | `mul.py` | Element-wise multiplication on Spyre |
 | `softplus.py` | Computing softplus activation on Spyre |
 | `for_each_tile.py` | Tiling a computation into a loop with `for_each_tile` (a map over M, a split-K carry) |
+| `dynamic_shapes.py` | One compiled graph for a tensor whose row count changes from call to call (see [Dynamic Shapes](../dynamic_shapes.md)) |
 | `profile_ops.py` | Measuring one operation's device time with the PyTorch profiler (see [the cost model](../../compiler/cost_model.md)) |
 | `run_cost_model_sweep.py` | Re-measuring every configuration in the cost-model database |
 | `attention.py` | Scaled dot-product attention from matmul and softmax (compile-only) |
@@ -42,6 +43,7 @@ common Torch-Spyre use cases.
 | `distributed/reduce.py` | Reduce collective on Spyre |
 | `distributed/compiled/broadcast_demo_multirank.py` | Multi-rank broadcast walkthrough with pre- and post-broadcast computation |
 | `distributed/compiled/all_gather_demo_multirank.py` | Multi-rank all-gather walkthrough |
+| `distributed/compiled/all_to_all_demo_multirank.py` | Multi-rank all-to-all with uneven splits, where the output's dim 0 differs from the input's |
 | `distributed/compiled/all_reduce_demo_multirank.py` | Multi-rank allreduce via `torch.compile`'s plan/run collective ops |
 | `distributed/compiled/all_reduce_demo_multicalls_multirank.py` | Multi-rank allreduce with multiple compiled calls sharing one plan |
 | `distributed/compiled/all_reduce_coalesced_demo_multirank.py` | Multi-rank coalesced allreduce, decomposed into per-tensor allreduce plans |
