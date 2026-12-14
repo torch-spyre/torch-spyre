@@ -527,3 +527,42 @@ def _drained_accesses(
         for name, plan in drain_plans.items()
         if plan.collective is not None
     }
+
+
+def assert_drain_plan_applicable(graph: GraphLowering, plan: DrainPlan) -> None:
+    """Fail-fast checks for a planned drain the solver committed to LX.
+
+    Reaching this function means the pre-solve plan was accepted and the solver
+    chose the storage resident, so every fact below must hold; a failure is an
+    internal error, not a decline (all refusal happens before the solve, in
+    :func:`validated_drain_plans`, and the HBM fallback simply never gets here).
+    """
+
+    if plan.anchor_op not in graph.operations:
+        raise AssertionError(
+            f"drain plan for {plan.storage_name}: lowered anchor "
+            f"{plan.anchor_op.get_name()} is no longer in graph.operations; "
+            "the plan was validated pre-solve, so this is an internal error"
+        )
+    if getattr(plan.loop_origin, "graph", None) is not graph.graph:
+        raise AssertionError(
+            f"drain plan for {plan.storage_name}: retained FX loop origin "
+            f"{plan.loop_origin} is not in the current lowering graph"
+        )
+    storage_op = graph.get_buffer(plan.storage_name)
+    update_op = next(
+        (op for op in all_ops(graph.operations) if op.name == plan.update_name), None
+    )
+    if update_op is None:
+        raise AssertionError(
+            f"drain plan for {plan.storage_name}: tagged update "
+            f"{plan.update_name} is missing from graph.operations"
+        )
+    if (
+        getattr(storage_op, "iteration_space_ownership", None) is None
+        or getattr(update_op, "iteration_space_ownership", None) is None
+    ):
+        raise AssertionError(
+            f"drain plan for {plan.storage_name}: committed physical "
+            "ownership is missing on the storage or its update"
+        )

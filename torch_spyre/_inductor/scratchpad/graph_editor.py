@@ -255,6 +255,23 @@ class GraphEditor:
         else:
             return False
 
+    def set_allocation(
+        self,
+        buffer: TensorBox | ComputedBuffer,
+        address: int,
+        lx_view: PerCoreView | None,
+    ) -> None:
+        """Place the buffer in LX at ``address``, sliced across cores as
+        ``lx_view``."""
+        if lx_view is None:
+            raise RuntimeError(
+                f"LX placement for {buffer.get_name()} has no accepted physical "
+                "ownership"
+            )
+        layout = buffer.get_layout()
+        layout.allocation["lx"] = address
+        layout.lx_view = lx_view
+
     def change_graph_output(
         self, old: ComputedBuffer | TensorBox, new: ComputedBuffer | TensorBox
     ) -> None:

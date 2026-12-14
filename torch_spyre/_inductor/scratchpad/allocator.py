@@ -25,7 +25,6 @@ from typing import TYPE_CHECKING, Any, Callable, cast, NamedTuple, Optional
 
 import sympy
 from torch._inductor.ir import (
-    TensorBox,
     ComputedBuffer,
     MutationLayoutSHOULDREMOVE,
     Operation,
@@ -101,6 +100,7 @@ from torch_spyre._inductor.scratchpad.boundary_clones import (
     _hoisted_input_clone_entry,
     _multi_output_extern_kernel_in_live_range,
     _post_loop_collective_accesses,
+    assert_drain_plan_applicable,
     validated_drain_plans,
 )
 from torch_spyre._inductor.optimizer.check import RuleViolation, check_decisions
@@ -483,84 +483,6 @@ def _read_after_mutation(graph: GraphLowering, name: str, uses: list[int]) -> bo
         except (AttributeError, NotImplementedError):
             continue
     return bool(mutators) and any(u > mutators[0] and u not in mutators for u in uses)
-
-
-def _assert_drain_plan_committed(
-    graph: GraphLowering,
-    storage_buffer: LifetimeBoundBuffer,
-    buffers_by_name: Mapping[str, LifetimeBoundBuffer],
-    op_by_name: dict[str, Operation],
-    plan: DrainPlan,
-) -> None:
-    """Fail-fast checks for a planned drain the solver committed to LX.
-
-    Reaching this function means the pre-solve plan was accepted and the
-    solver chose the storage resident, so every fact below must hold; a
-    failure is an internal error, not a decline (all refusal happens before
-    the solve, in :func:`validated_drain_plans`, and the HBM fallback simply
-    never gets here).  The ownership check recomputes the carry edge's
-    admitted ``(storage, update)`` division pairs from the chosen divisions --
-    the same geometry ``constrain_residency`` gated on -- so a resident
-    storage whose update does not actually match its slicing can never emit a
-    drain.
-    """
-
-    if plan.anchor_op not in graph.operations:
-        raise AssertionError(
-            f"drain plan for {plan.storage_name}: lowered anchor "
-            f"{plan.anchor_op.get_name()} is no longer in graph.operations; "
-            "the plan was validated pre-solve, so this is an internal error"
-        )
-    if getattr(plan.loop_origin, "graph", None) is not graph.graph:
-        raise AssertionError(
-            f"drain plan for {plan.storage_name}: retained FX loop origin "
-            f"{plan.loop_origin} is not in the current lowering graph"
-        )
-    storage_op = graph.get_buffer(plan.storage_name)
-    update_op = op_by_name.get(plan.update_name)
-    if update_op is None:
-        raise AssertionError(
-            f"drain plan for {plan.storage_name}: tagged update "
-            f"{plan.update_name} is missing from graph.operations"
-        )
-    if (
-        getattr(storage_op, "iteration_space_ownership", None) is None
-        or getattr(update_op, "iteration_space_ownership", None) is None
-    ):
-        raise AssertionError(
-            f"drain plan for {plan.storage_name}: committed physical "
-            "ownership is missing on the storage or its update"
-        )
-    update_buffer = buffers_by_name.get(plan.update_name)
-    if not isinstance(storage_buffer, CoreDivisionBuffer) or not isinstance(
-        update_buffer, CoreDivisionBuffer
-    ):
-        raise AssertionError(
-            f"drain plan for {plan.storage_name}: storage or update is not a "
-            "core-division solver buffer"
-        )
-    if storage_buffer.chosen_division is None or update_buffer.chosen_division is None:
-        raise AssertionError(
-            f"drain plan for {plan.storage_name}: solver left the storage or "
-            "update division unchosen"
-        )
-    edge = CoOptimizingAllocator._loop_carry_update_edge(
-        update_op, op_by_name, {}, graph=graph
-    )
-    pairs = (
-        edge.match_pairs(
-            storage_buffer.core_divisions,
-            update_buffer.core_divisions,
-        )
-        if edge is not None
-        else []
-    )
-    if (storage_buffer.chosen_division, update_buffer.chosen_division) not in pairs:
-        raise AssertionError(
-            f"drain plan for {plan.storage_name}: committed divisions "
-            f"({storage_buffer.chosen_division}, "
-            f"{update_buffer.chosen_division}) are not an admitted carry pair"
-        )
 
 
 class ScratchpadOptimizationPass(ABC):
@@ -2039,10 +1961,6 @@ class ScratchpadAllocator:
         buffer_users = get_buffer_users(graph)
         graph_editor = GraphEditor(graph)
         drain_plans = self._validated_drain_plans
-        op_by_name = (
-            {op.name: op for op in all_ops(graph.operations)} if drain_plans else {}
-        )
-        buffers_by_name = {buf.name: buf for buf in buffers} if drain_plans else {}
         # Whether any input clone may be hoisted. Push inserts clones and rewires
         # their readers; it never adds a loop, so a graph with no loop here has
         # none later and no clone can be hoisted.
@@ -2086,7 +2004,7 @@ class ScratchpadAllocator:
                 )
                 if hoist_before is not None:
                     _clear_loop_membership_metadata(new_buffer)
-                self._set_one_allocation(new_buffer, b.address, b.lx_view)
+                graph_editor.set_allocation(new_buffer, b.address, b.lx_view)
 
             elif b.name in outputs:
                 drain_plan = drain_plans.get(b.name)
@@ -2097,9 +2015,7 @@ class ScratchpadAllocator:
                     # every fact it relies on must still hold here: a missing
                     # anchor or ownership is an internal error, never a late
                     # fallback that would return the pre-loop value.
-                    _assert_drain_plan_committed(
-                        graph, b, buffers_by_name, op_by_name, drain_plan
-                    )
+                    assert_drain_plan_applicable(graph, drain_plan)
                     new_buffer = graph_editor.push_allocation_with_clone(
                         buf,
                         [],
@@ -2124,7 +2040,7 @@ class ScratchpadAllocator:
                     new_buffer = graph_editor.push_allocation_with_clone(
                         buf, buffer_users[b.name], input=False
                     )
-                self._set_one_allocation(buf, b.address, b.lx_view)
+                graph_editor.set_allocation(buf, b.address, b.lx_view)
                 graph_editor.change_graph_output(buf, new_buffer)
 
             else:
@@ -2148,9 +2064,7 @@ class ScratchpadAllocator:
                     # The collective needs an HBM operand: give it a post-loop
                     # copy of the resident carry, exactly like the graph-output
                     # drain above, and leave the carry itself in LX.
-                    _assert_drain_plan_committed(
-                        graph, b, buffers_by_name, op_by_name, drain_plan
-                    )
+                    assert_drain_plan_applicable(graph, drain_plan)
                     drained = graph_editor.push_allocation_with_clone(
                         buf,
                         [],
@@ -2163,7 +2077,7 @@ class ScratchpadAllocator:
                     graph_editor.replace_post_loop_accesses(
                         drain_plan.post_loop_accesses, b.name, drained
                     )
-                self._set_one_allocation(buf, b.address, b.lx_view)
+                graph_editor.set_allocation(buf, b.address, b.lx_view)
 
         # Keep graph mutation last and in pre-scheduling: solver retries require
         # the original graph, and post-grad no-op elimination has already run.
@@ -2190,20 +2104,6 @@ class ScratchpadAllocator:
             violations = check_decisions(self._optimization_graph, self._hardware)
         if violations:
             raise RuleViolation(violations)
-
-    def _set_one_allocation(
-        self,
-        buf: TensorBox | ComputedBuffer,
-        address: int,
-        lx_view: PerCoreView | None,
-    ) -> None:
-        if lx_view is None:
-            raise RuntimeError(
-                f"LX placement for {buf.get_name()} has no accepted physical ownership"
-            )
-        layout = buf.get_layout()
-        layout.allocation["lx"] = address
-        layout.lx_view = lx_view
 
 
 def report_unmatched_ops(unmatched: Sequence[tuple[str, str]]) -> None:
@@ -3266,6 +3166,59 @@ def commit_lx_views(
         buffer.lx_view = view
 
 
+def _assert_drain_division_pairs(
+    graph: GraphLowering,
+    storage_buffer: LifetimeBoundBuffer,
+    buffers_by_name: Mapping[str, LifetimeBoundBuffer],
+    plan: DrainPlan,
+) -> None:
+    """A planned drain the solver committed to LX has an admitted carry pair.
+
+    The check recomputes the carry edge's admitted ``(storage, update)`` division
+    pairs from the chosen divisions -- the same geometry ``constrain_residency``
+    gated on -- so a resident storage whose update does not actually match its
+    slicing can never emit a drain. A failure is an internal error: all refusal
+    happens before the solve, in :func:`validated_drain_plans`.
+    """
+    update_buffer = buffers_by_name.get(plan.update_name)
+    if not isinstance(storage_buffer, CoreDivisionBuffer) or not isinstance(
+        update_buffer, CoreDivisionBuffer
+    ):
+        raise AssertionError(
+            f"drain plan for {plan.storage_name}: storage or update is not a "
+            "core-division solver buffer"
+        )
+    if storage_buffer.chosen_division is None or update_buffer.chosen_division is None:
+        raise AssertionError(
+            f"drain plan for {plan.storage_name}: solver left the storage or "
+            "update division unchosen"
+        )
+    op_by_name = {op.name: op for op in all_ops(graph.operations)}
+    update_op = op_by_name.get(plan.update_name)
+    if update_op is None:
+        raise AssertionError(
+            f"drain plan for {plan.storage_name}: tagged update "
+            f"{plan.update_name} is missing from graph.operations"
+        )
+    edge = CoOptimizingAllocator._loop_carry_update_edge(
+        update_op, op_by_name, {}, graph=graph
+    )
+    pairs = (
+        edge.match_pairs(
+            storage_buffer.core_divisions,
+            update_buffer.core_divisions,
+        )
+        if edge is not None
+        else []
+    )
+    if (storage_buffer.chosen_division, update_buffer.chosen_division) not in pairs:
+        raise AssertionError(
+            f"drain plan for {plan.storage_name}: committed divisions "
+            f"({storage_buffer.chosen_division}, "
+            f"{update_buffer.chosen_division}) are not an admitted carry pair"
+        )
+
+
 def log_solver_decisions(graph: GraphLowering, allocation: Sequence[Any]) -> None:
     """Dump what the joint solve actually decided, per buffer.
 
@@ -3952,6 +3905,11 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             accepted_lx_relayouts,
             drained_readers=_drained_accesses(self._validated_drain_plans),
         )
+        by_name = {b.name: b for b in allocation}
+        for name, plan in self._validated_drain_plans.items():
+            storage = by_name.get(name)
+            if storage is not None and storage.address is not None:
+                _assert_drain_division_pairs(graph, storage, by_name, plan)
         self._stage_collective_outputs(graph, allocation, accepted_lx_relayouts)
         log_solver_decisions(graph, allocation)
         self._warn_spilled_carries(allocation)
