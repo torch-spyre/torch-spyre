@@ -47,7 +47,8 @@ LOWERING = SimpleNamespace(operations=[], get_output_names=lambda: [])
 
 def chain(count=3):
     """``count`` pointwise nodes where node i reads node i-1."""
-    graph = SpyreOptimizationGraph()
+    # A fixed division: apply_plan writes no views and stages nothing.
+    graph = SpyreOptimizationGraph(division_is_fixed=True)
     nodes = []
     for i in range(count):
         ports = (
@@ -166,16 +167,7 @@ def test_a_relayout_into_a_restickify_no_node_reads_is_still_held():
     assert [step.plan for step in graph.relayouts] == [plan]
 
 
-def test_read_back_records_the_handoff_and_the_staged_drain_on_the_node():
+def test_read_back_records_the_in_place_handoff_on_the_input():
     graph, (a, b, _) = chain()
-    read_back_allocation(
-        graph,
-        HARDWARE,
-        LOWERING,
-        [],
-        [],
-        handoffs={"n0": "n1"},
-        collective_stages={"n1": (operation("all_reduce"), operation("wait"))},
-    )
+    read_back_allocation(graph, HARDWARE, LOWERING, [], [], handoffs={"n0": "n1"})
     assert (a.handoff_child, b.handoff_child) == ("n1", None)
-    assert (a.drain_readers, b.drain_readers) == ((), ("all_reduce", "wait"))

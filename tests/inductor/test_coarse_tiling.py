@@ -9464,9 +9464,9 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
         self,
         extra_reader=False,
         *,
-        placed=(),
+        placed=None,
+        reads=("input",),
         span=64,
-        real_gaps=False,
         in_loop=None,
         extern_after=False,
     ):
@@ -9475,17 +9475,16 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
         ``extern_after`` puts an extern kernel after the collective and a
         repointable reader of the result after that, and runs the real extern
         check."""
+        import dataclasses
         from contextlib import nullcontext
-
-        from torch_spyre._inductor.loop_node import LoopNode
-        from torch_spyre._inductor.loop_queries import LoopProgram
 
         from torch._inductor.ir import ComputedBuffer
 
         from torch_spyre._inductor.ir import FixedTiledLayout
-        from torch_spyre._inductor.scratchpad import allocator as allocator_module
-        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-        from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
+        from torch_spyre._inductor.loop_node import LoopNode
+        from torch_spyre._inductor.loop_queries import LoopProgram
+        from torch_spyre._inductor.optimizer import apply_plan as apply_plan_module
+        from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
 
         def access(name, reads=(), writes=()):
             deps = inductor_deps.ReadWrites(
@@ -9509,7 +9508,7 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
         producer.layout = MagicMock(spec=FixedTiledLayout)
         producer.origins = ()
         producer.get_read_writes.return_value = access(
-            "result", writes=("result",)
+            "result", reads=reads, writes=("result",)
         ).get_read_writes()
         collective = access("all_reduce", reads=("result",))
         operations = [inserted, producer, collective]
@@ -9539,118 +9538,109 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
             else op
             for op in operations
         ]
-        buffer = LifetimeBoundBuffer("result", 64, [0, 1])
-        allocator = CoOptimizingAllocator.__new__(CoOptimizingAllocator)
-        allocator.size = 1024
-        gap_solver = MagicMock()
-        gap_solver.alignment = 64
-        gap_solver._pick_gap.return_value = SimpleNamespace(start=0)
+        node = _resident_node("result", None)
+        sog = _resident_graph(*(placed or [_resident_node("input", 512)]), node)
+        hardware = dataclasses.replace(SPYRE_V1, lx_bytes=1024, alignment=64)
         with (
-            allocator_module.config.patch(lx_collective_output_staging=True),
+            apply_plan_module.config.patch(lx_collective_output_staging=True),
             patch.object(
-                allocator_module, "clone_at_graph_boundaries", return_value=True
+                apply_plan_module, "clone_at_graph_boundaries", return_value=True
             ),
             patch.object(
-                allocator_module, "_is_matmul_op", side_effect=lambda op: op is producer
+                apply_plan_module,
+                "_is_matmul_op",
+                side_effect=lambda op: op is producer,
             ),
-            patch.object(allocator_module, "_is_tiled_advancing", return_value=False),
+            patch.object(apply_plan_module, "_is_tiled_advancing", return_value=False),
             patch.object(
-                allocator_module,
+                apply_plan_module,
                 "LoopProgram",
                 side_effect=lambda g: LoopProgram(entries, input_names=()),
             ),
             patch.object(
-                allocator_module.GraphEditor,
+                apply_plan_module.GraphEditor,
                 "collective_operand_name",
                 side_effect=lambda op: "result" if op is collective else None,
             ),
-            patch.object(allocator_module, "origin_in_graph", return_value=object()),
+            patch.object(apply_plan_module, "origin_in_graph", return_value=object()),
             patch.object(
-                allocator_module,
+                apply_plan_module,
                 "_extern_kernel_in_live_range",
                 **(
-                    {"wraps": allocator_module._extern_kernel_in_live_range}
+                    {"wraps": apply_plan_module._extern_kernel_in_live_range}
                     if extern_after
                     else {"return_value": False}
                 ),
             ) as external,
             patch.object(
-                allocator_module.GraphEditor,
+                apply_plan_module.GraphEditor,
                 "is_repointable_access",
                 return_value=True,
             )
             if extern_after
             else nullcontext(),
             patch.object(
-                allocator_module,
+                apply_plan_module,
                 "_collective_stage_storage_is_private",
                 return_value=True,
             ),
             patch.object(
-                allocator_module, "buffer_not_read_in_full", return_value=False
+                apply_plan_module, "buffer_not_read_in_full", return_value=False
             ),
             patch.object(
-                allocator_module, "_would_produce_lx_back_gap", return_value=False
+                apply_plan_module, "_would_produce_lx_back_gap", return_value=False
             ) as gap,
             patch.object(
-                allocator_module,
+                apply_plan_module,
                 "get_ncores_for_buffers",
                 return_value=({}, {}, {"result": object()}),
             ) as views,
-            patch.object(allocator_module, "partition_footprint", return_value=span),
-            nullcontext()
-            if real_gaps
-            else patch.object(
-                allocator_module, "FirstFitLayoutSolver", return_value=gap_solver
-            ),
+            patch.object(apply_plan_module, "partition_footprint", return_value=span),
         ):
-            allocator._stage_collective_outputs(
-                graph, [*placed, buffer], [SimpleNamespace(consumer_names=("result",))]
-            )
-        self.assertEqual(buffer.uses, [0, 1])
-        return allocator, buffer, graph, collective, external, gap, views
+            apply_plan_module._stage_collective_outputs(sog, graph, hardware)
+        return node, graph, collective, external, gap, views
 
     def test_staging_switch_declines_before_placement(self):
-        from torch_spyre._inductor.scratchpad import allocator as allocator_module
-        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-        from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
+        import dataclasses
 
-        allocator = CoOptimizingAllocator.__new__(CoOptimizingAllocator)
-        allocator.size = 1024
-        allocator._collective_output_stages = {"stale": object()}
-        held = LifetimeBoundBuffer("held", 128, [0], address=64)
+        from torch_spyre._inductor.optimizer import apply_plan as apply_plan_module
+        from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
+
+        held = _resident_node("held", 64)
+        sog = _resident_graph(held)
         with (
-            allocator_module.config.patch(lx_collective_output_staging=False),
-            patch.object(allocator_module, "liveness", return_value={}) as live,
-            patch.object(allocator_module, "FirstFitLayoutSolver") as gaps,
+            apply_plan_module.config.patch(lx_collective_output_staging=False),
+            patch.object(apply_plan_module, "liveness", return_value={}) as live,
             patch.object(
-                allocator_module, "clone_at_graph_boundaries", return_value=True
+                apply_plan_module, "clone_at_graph_boundaries", return_value=True
             ) as clone,
         ):
             self.assertFalse(
-                allocator_module.config.save_config_portable()[
+                apply_plan_module.config.save_config_portable()[
                     "lx_collective_output_staging"
                 ]
             )
-            allocator._stage_collective_outputs(
-                SimpleNamespace(get_output_names=lambda: []), [held], []
+            apply_plan_module._stage_collective_outputs(
+                sog,
+                SimpleNamespace(get_output_names=lambda: []),
+                dataclasses.replace(SPYRE_V1, lx_bytes=1024),
             )
-        self.assertEqual(allocator._collective_output_stages, {})
-        self.assertEqual(held.address, 64)
+        self.assertEqual(held.offset, 64)
+        self.assertEqual(held.drain_readers, ())
         live.assert_not_called()
-        gaps.assert_not_called()
         clone.assert_not_called()
-        with allocator_module.config.patch(lx_collective_output_staging=True):
+        with apply_plan_module.config.patch(lx_collective_output_staging=True):
             self.assertTrue(
-                allocator_module.config.save_config_portable()[
+                apply_plan_module.config.save_config_portable()[
                     "lx_collective_output_staging"
                 ]
             )
 
     def test_inserted_operation_does_not_hide_eligible_stage(self):
-        allocator, buffer, graph, collective, external, gap, views = self._run_stage()
-        self.assertEqual(allocator._collective_output_stages, {"result": (collective,)})
-        self.assertEqual(buffer.address, 0)
+        node, graph, collective, external, gap, views = self._run_stage()
+        self.assertEqual(node.drain_readers, ("all_reduce",))
+        self.assertTrue(node.resident)
+        self.assertEqual(node.offset, 0)
         external.assert_called_once_with(graph, (1, 2), excluded_op=collective)
         gap.assert_called_once_with(graph, "result", [1, 2])
         views.assert_called_once()
@@ -9663,11 +9653,9 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
             _extern_kernel_in_live_range,
         )
 
-        allocator, buffer, graph, collective, external, *_ = self._run_stage(
-            extern_after=True
-        )
-        self.assertEqual(allocator._collective_output_stages["result"][0], collective)
-        self.assertEqual(buffer.address, 0)
+        node, graph, collective, external, *_ = self._run_stage(extern_after=True)
+        self.assertEqual(node.drain_readers[0], "all_reduce")
+        self.assertEqual(node.offset, 0)
         external.assert_called_once_with(graph, (1, 2), excluded_op=collective)
         # The buffer's whole range, to the late reader, reaches the extern kernel.
         self.assertTrue(
@@ -9676,84 +9664,50 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
 
     def test_an_op_inside_a_loop_body_is_not_staged(self):
         # The loop-free twin is staged, so the declines below can fail.
-        allocator, buffer, _, collective, *_ = self._run_stage()
-        self.assertEqual(allocator._collective_output_stages, {"result": (collective,)})
-        self.assertEqual(buffer.address, 0)
+        node, *_ = self._run_stage()
+        self.assertEqual(node.drain_readers, ("all_reduce",))
+        self.assertEqual(node.offset, 0)
         for in_loop in ("producer", "consumer"):
             with self.subTest(in_loop=in_loop):
-                allocator, buffer, _, _, external, gap, views = self._run_stage(
-                    in_loop=in_loop
-                )
-                self.assertEqual(allocator._collective_output_stages, {})
-                self.assertIsNone(buffer.address)
+                node, _, _, external, gap, views = self._run_stage(in_loop=in_loop)
+                self.assertEqual(node.drain_readers, ())
+                self.assertFalse(node.resident)
                 external.assert_not_called()
                 gap.assert_not_called()
                 views.assert_not_called()
 
     def test_new_current_reader_prevents_stage(self):
-        allocator, buffer, _, _, external, gap, views = self._run_stage(
-            extra_reader=True
-        )
-        self.assertEqual(allocator._collective_output_stages, {})
-        self.assertIsNone(buffer.address)
+        node, _, _, external, gap, views = self._run_stage(extra_reader=True)
+        self.assertEqual(node.drain_readers, ())
+        self.assertFalse(node.resident)
         external.assert_not_called()
         gap.assert_not_called()
         views.assert_not_called()
 
     def test_real_gap_solver_keeps_stages_disjoint_or_declines(self):
-        from torch_spyre._inductor.scratchpad.plan_solver import (
-            LifetimeBoundBuffer,
-            RelayoutCopyBuffer,
-        )
-
-        out, reduction = sympy.symbols("out reduction", integer=True)
         placed = [
-            CoreDivisionBuffer(
-                "split_k",
-                512,
-                [90],
-                address=0,
-                core_divisions=[
-                    CoreDivisionAndTiling(
-                        splits={out: 2, reduction: 4},
-                        reduction_syms=frozenset({reduction}),
-                    )
-                ],
-                chosen_division=0,
-            ),
-            RelayoutCopyBuffer(
-                "__spyre_lx_relayout__:copy",
-                128,
-                [91],
-                address=384,
-                core_divisions=[CoreDivisionAndTiling()],
-                chosen_division=0,
-            ),
-            LifetimeBoundBuffer("late", 256, [92], address=768),
+            _resident_node("split_k", 0),
+            _resident_node("copy", 384),
+            _resident_node("late", 768),
         ]
-        # Reduction cores retain the full output part. Lifetimes do not
-        # overlap the candidate, but staging must still avoid every span.
-        self.assertEqual(placed[0].per_core_size(0), 256)
+        for node, footprint in zip(placed, (256, 128, 256)):
+            node.footprint = footprint
         spans = ((0, 256), (384, 512), (768, 1024))
         for span in (256, 384):
             with self.subTest(span=span):
-                allocator, staged, _, collective, *_ = self._run_stage(
-                    placed=placed,
-                    span=span,
-                    real_gaps=True,
+                staged, _, collective, *_ = self._run_stage(
+                    placed=placed, reads=("late",), span=span
                 )
-                self.assertEqual([b.address for b in placed], [0, 384, 768])
+                self.assertEqual([n.offset for n in placed], [0, 384, 768])
                 if span == 384:
-                    self.assertIsNone(staged.address)
-                    self.assertEqual(allocator._collective_output_stages, {})
+                    self.assertFalse(staged.resident)
+                    self.assertEqual(staged.drain_readers, ())
                 else:
-                    self.assertEqual(staged.address, 512)
-                    self.assertEqual(
-                        allocator._collective_output_stages, {"result": (collective,)}
-                    )
+                    self.assertEqual(staged.offset, 512)
+                    self.assertEqual(staged.drain_readers, ("all_reduce",))
                     for start, end in spans:
                         self.assertTrue(
-                            staged.address + span <= start or end <= staged.address
+                            staged.offset + span <= start or end <= staged.offset
                         )
 
     def test_stage_push_rewrites_a_captured_matmul_collective(self):

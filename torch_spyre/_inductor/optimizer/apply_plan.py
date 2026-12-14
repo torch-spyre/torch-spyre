@@ -12,30 +12,62 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Writes a solved optimization graph into the ``GraphLowering``: the offsets, the
-clones that carry them, and the relayout copies. It keeps no map from the builder:
+"""Writes a solved optimization graph into the ``GraphLowering``: the LX views, the
+offsets, the clones that carry them, and the relayout copies. It keeps no map from the builder:
 it finds each op by the node's name."""
 
 from collections.abc import Mapping
 
 from torch._inductor.graph import GraphLowering
-from torch._inductor.ir import Operation
+from torch._inductor.ir import ComputedBuffer, Operation
 
-from torch_spyre._inductor import timing_recorder
-from torch_spyre._inductor.loop_node import all_ops
+from torch_spyre._inductor import config, timing_recorder
+from torch_spyre._inductor.errors import Unsupported
+from torch_spyre._inductor.ir import FixedTiledLayout
+from torch_spyre._inductor.logging_utils import get_inductor_logger
+from torch_spyre._inductor.loop_node import all_ops, flat_view
 from torch_spyre._inductor.loop_queries import LoopProgram
+from torch_spyre._inductor.pass_utils import (
+    _is_matmul_op,
+    op_read_writes,
+    origin_in_graph,
+)
 from torch_spyre._inductor.scratchpad.boundary_clones import (
     DrainPlan,
     _clear_loop_membership_metadata,
+    _collective_stage_storage_is_private,
+    _drained_accesses,
+    _extern_kernel_in_live_range,
     _hoisted_input_clone_entry,
+    _post_loop_collective_accesses,
     assert_drain_plan_applicable,
 )
+from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
+    FirstFitLayoutSolver,
+)
 from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
-from torch_spyre._inductor.scratchpad.lx_relayout import materialize_lx_relayouts
+from torch_spyre._inductor.scratchpad.lx_relayout import (
+    materialize_lx_relayouts,
+    partition_footprint,
+)
+from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
 from torch_spyre._inductor.optimizer.check import RuleViolation, check_decisions
 from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
 from torch_spyre._inductor.optimizer.hardware import Hardware
-from torch_spyre._inductor.scratchpad.utils import get_buffer_users
+from torch_spyre._inductor.optimizer.nodes import OpNode
+from torch_spyre._inductor.optimizer.steps import Step
+from torch_spyre._inductor.scratchpad.utils import (
+    _is_tiled_advancing,
+    _would_produce_lx_back_gap,
+    buffer_not_read_in_full,
+    clone_at_graph_boundaries,
+    get_buffer_users,
+    get_ncores_for_buffers,
+    liveness,
+    round_up_to_alignment,
+)
+
+logger = get_inductor_logger("scratchpad.apply_plan")
 
 
 def apply_plan(
@@ -46,11 +78,16 @@ def apply_plan(
 ) -> None:
     """Write the plan ``graph`` holds into ``lowering``, in place.
 
-    It checks every decision first, and only then writes the offsets, the clones
-    that carry them, and the relayout copies. A plan the check rejects raises
-    ``RuleViolation``, which fails the compile.
+    It first puts on the graph the views LX holds each value under, then checks
+    every decision, and only then writes the offsets, the clones that carry them,
+    and the relayout copies. A plan the check rejects raises ``RuleViolation``,
+    which fails the compile.
     """
     with timing_recorder.stage("stage:Scratchpad:apply_plan"):
+        if not graph.division_is_fixed:
+            # A fixed division's views were read back with the plan.
+            _write_views(graph, lowering, drain_plans)
+            _stage_collective_outputs(graph, lowering, hardware)
         with timing_recorder.stage("stage:Scratchpad:check_plan"):
             violations = check_decisions(graph, hardware)
         if violations:
@@ -63,6 +100,188 @@ def apply_plan(
 
 def _ops_by_name(lowering: GraphLowering) -> dict[str, Operation]:
     return {op.get_name(): op for op in all_ops(lowering.operations)}
+
+
+def _write_views(
+    graph: SpyreOptimizationGraph,
+    lowering: GraphLowering,
+    drain_plans: Mapping[str, DrainPlan],
+) -> None:
+    """Give each resident node and step the view LX holds it under, where the
+    plan has none yet."""
+    open_entries = [
+        entry for entry in graph.order if entry.resident and entry.view is None
+    ]
+    if not open_entries:
+        return
+    # A solver-fired relayout source stays resident under its committed view while
+    # the consumer it feeds will read the shuffled copy under another. The judge
+    # runs before the copy exists, where that consumer still reads the source, so
+    # it reports the pair as a mismatch. The plan carries the source view the solve
+    # committed, so it is authoritative here.
+    source_views = {
+        step.plan.source_name: step.plan.source_view
+        for step in graph.relayouts
+        if step.plan is not None
+    }
+    # Likewise a drained carry's post-loop accesses still read the carry here; the
+    # clones below repoint them at the drain, so they do not constrain the carry.
+    _, reasons, views = get_ncores_for_buffers(
+        lowering, drained_readers=_drained_accesses(drain_plans)
+    )
+    for entry in open_entries:
+        assert entry.name is not None
+        view = source_views.get(entry.name) or views.get(entry.name)
+        if view is None:
+            reason = reasons.get(entry.name, "physical ownership was not accepted")
+            raise Unsupported(f"{entry.name}: {reason}")
+        entry.view = view
+
+
+def _stage_collective_outputs(
+    graph: SpyreOptimizationGraph, lowering: GraphLowering, hardware: Hardware
+) -> None:
+    """Use otherwise unused frontend LX for a matmul's collective drain.
+
+    A matmul with an LX operand can still need backend scratch for its HBM
+    result. Producing that result in a separate frontend allocation and
+    draining it once gives the backend more room for its streaming inputs,
+    without changing either reservation or the collective's HBM traffic.
+
+    This conservative completion moves no chosen allocation and uses only gaps
+    unused for the *entire graph*, including all relayout copies. Stages also
+    have distinct addresses from each other. Thus it needs no lifetime
+    relaxation, in-place alias, synthetic spill saving, or backend reservation
+    hint. No free gap means no change. Only a fresh, untiled matmul result
+    whose first consumer is a bare in-place collective qualifies.  The
+    collective's result lives in its operand, so its wait and every later
+    reader move onto the drain with it (see
+    :func:`_post_loop_collective_accesses`); a reader before the collective, an
+    unrepointable access, an alias or a graph output retains HBM.
+    """
+    if not config.lx_collective_output_staging or not clone_at_graph_boundaries():
+        return
+    # Chosen tilings can insert operations after the solve. Read current graph
+    # positions: not the solve's program, the graph has been edited since it was
+    # built.
+    program = LoopProgram(lowering)
+    current_uses = liveness(program)
+    gaps = FirstFitLayoutSolver([], hardware.lx_bytes)
+    held: list[OpNode | Step] = [*graph.order, *graph.relayouts]
+    placed: list[LifetimeBoundBuffer] = []
+    for index, entry in enumerate(held):
+        if not entry.resident:
+            continue
+        if entry.footprint is None:
+            logger.debug(
+                "collective output staging stopped: %s has no chosen division",
+                getattr(entry, "name", None),
+            )
+            return
+        placed.append(
+            LifetimeBoundBuffer(str(index), entry.footprint, [0], address=entry.offset)
+        )
+
+    outputs = set(lowering.get_output_names())
+    candidates: dict[str, tuple[Operation, ...]] = {}
+    nodes = {node.name: node for node in graph.nodes}
+    copy_readers = {
+        name
+        for step in graph.relayouts
+        if step.plan is not None
+        for name in step.plan.consumer_names
+    }
+    resident_names = {entry.name for entry in graph.order if entry.resident}
+    operations = flat_view(lowering.operations)
+    for name, node in nodes.items():
+        uses = current_uses.get(name, [])
+        if node.resident is not False or name in outputs or len(uses) < 2:
+            continue
+        op, consumer = (operations[i] for i in uses[:2])
+        accesses = _post_loop_collective_accesses(
+            lowering, name, [operations[i] for i in uses[1:]], op
+        )
+        if (
+            not accesses
+            # The collective must be the first access after the producer:
+            # an earlier reader would need the un-drained value in LX.
+            or accesses[0] is not consumer
+            or not isinstance(op, ComputedBuffer)
+            or op.get_name() != name
+            or not _is_matmul_op(op)
+            or not isinstance(op.layout, FixedTiledLayout)
+        ):
+            continue
+        if (
+            program.loops_of(op)
+            or program.loops_of(consumer)
+            or _is_tiled_advancing(op)
+            or GraphEditor.collective_operand_name(consumer) != name
+            or origin_in_graph(op.origins, lowering.graph) is None
+            or origin_in_graph(consumer.origins, lowering.graph) is None
+        ):
+            continue
+        # The collective and every later access read the HBM drain, so the
+        # LX value lives only from the producer to the collective.
+        lx_uses = uses[:2]
+        # A deliberate position-derived sub-range, not the live interval: the
+        # producer-to-collective stretch, both outside every loop.
+        if _extern_kernel_in_live_range(
+            lowering, (lx_uses[0], lx_uses[-1]), excluded_op=consumer
+        ):
+            continue
+        if not _collective_stage_storage_is_private(lowering, op, accesses):
+            continue
+        if buffer_not_read_in_full(lowering, name) or _would_produce_lx_back_gap(
+            lowering, name, lx_uses
+        ):
+            continue
+        if name not in copy_readers and not any(
+            dep.name in resident_names for dep in op_read_writes(op).reads
+        ):
+            continue
+        candidates[name] = accesses
+    if not candidates:
+        return
+    _, _, views = get_ncores_for_buffers(
+        lowering,
+        drained_readers={
+            name: {op.get_name() for op in accesses}
+            for name, accesses in candidates.items()
+        },
+    )
+    for name, accesses in candidates.items():
+        collective = accesses[0]
+        view = views.get(name)
+        if view is None:
+            # The ownership judge also rejects K-split writers: only the
+            # last reduction cores hold the complete result.
+            logger.debug(
+                "collective output staging skipped: %s has no accepted ownership",
+                name,
+            )
+            continue
+        try:
+            span = partition_footprint(lowering.get_buffer(name).layout, view)
+        except (ValueError, TypeError):
+            continue
+        scratch = LifetimeBoundBuffer(name, span, [0])
+        gap = gaps._pick_gap(gaps._build_gaps(scratch, placed), span)
+        if gap is None:
+            continue
+        scratch.address = round_up_to_alignment(gap.start, gaps.alignment)
+        placed.append(scratch)
+        node = nodes[name]
+        node.resident, node.offset, node.view = True, scratch.address, view
+        node.footprint = round_up_to_alignment(span, hardware.alignment)
+        node.drain_readers = tuple(op.get_name() for op in accesses)
+        logger.debug(
+            "collective output stage: %s LX [%d, %d), HBM drain before %s",
+            name,
+            scratch.address,
+            scratch.address + span,
+            collective.get_name(),
+        )
 
 
 def _write_offsets_and_clones(

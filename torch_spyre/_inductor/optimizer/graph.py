@@ -115,7 +115,9 @@ class SpyreOptimizationGraph:
 
     ``order`` holds the nodes and the pinned steps that were already ops, in program
     order. ``cuts`` holds the positions in ``order`` where the solve cut a loop nest.
-    ``relayouts`` holds each relayout copy the solve chose, once. The edges it
+    ``division_is_fixed`` says the planner kept every work division as committed, so
+    it plans no drain and stages no collective output. ``relayouts`` holds each
+    relayout copy the solve chose, once. The edges it
     serves carry it too, but a copy into a restickify whose output no node reads is
     on no edge, because that restickify is on none.
     """
@@ -124,6 +126,7 @@ class SpyreOptimizationGraph:
     order: list["OpNode | Step"] = field(default_factory=list)
     data_edges: list[DataEdge] = field(default_factory=list)
     cuts: set[int] = field(default_factory=set)
+    division_is_fixed: bool = False
     relayouts: list[Relayout] = field(default_factory=list)
     _steps: dict["OpNode | Step", int] = field(default_factory=dict, repr=False)
 
