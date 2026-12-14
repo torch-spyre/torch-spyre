@@ -815,10 +815,14 @@ def _detach(operations: "list[ir.Operation] | OpsView", op: ir.Operation) -> Non
 def replace_op(
     operations: "list[ir.Operation] | OpsView", old: ir.Operation, new: ir.Operation
 ) -> None:
-    """Put ``new`` where ``old`` is, in whichever list holds ``old``.
+    """Put ``new`` where ``old`` is, in whichever list holds ``old``:
+    ``replace_with_ops`` with one new op.
 
-    Raises ``ValueError`` if ``old`` is not in ``operations``, or if ``new`` is an
-    extern kernel and ``old`` is in a loop body (an extern cannot run there).
+    When ``new`` has another name and ``old`` sits in a node, ``old`` is
+    forgotten (its nodes' tiling entry and its chain go); a ``new`` of the same
+    name takes the entry over. Raises ``ValueError`` if ``old`` is not in
+    ``operations``, or if ``new`` is an extern kernel and ``old`` is in a loop
+    body (an extern cannot run there).
     """
     replace_with_ops(operations, old, [new])
 
@@ -829,13 +833,17 @@ def replace_with_ops(
     new_ops: Sequence[ir.Operation],
 ) -> None:
     """Put ``new_ops``, in order, where ``old`` is, in whichever list holds
-    ``old``; each new op is placed as ``replace_op`` places ``new``.
+    ``old``. The new ops join the nodes that enclose ``old`` (each new op's
+    ``loop_member``, if any, gives its tiling there).
 
-    An empty ``new_ops`` removes ``old``. When no new op takes ``old``'s name,
-    ``old`` is forgotten as ``remove_op`` forgets it (its nodes' tiling entry
-    and its chain); a new op of that name takes the entry over. Raises
-    ``ValueError`` if ``old`` is not in ``operations``, or if any new op is an
-    extern kernel and ``old`` is in a loop body; nothing is changed then.
+    ``old`` may be a :class:`LoopNode`; replacing a nested node by its body
+    moves those ops into the enclosing loop, keeping their entries there. Every
+    leaf op of ``old`` that is not among the new ops is forgotten as
+    ``remove_op`` forgets it (its nodes' tiling entries and its chain), unless a
+    new op takes its name, which takes the entries over. An empty ``new_ops``
+    removes ``old``. Raises ``ValueError`` if ``old`` is not in ``operations``,
+    or if any new op is an extern kernel and ``old`` is in a loop body; nothing
+    is changed then.
     """
     new_ops = list(new_ops)
     if not new_ops:
@@ -846,17 +854,21 @@ def replace_with_ops(
     if lst is not real:
         for new in new_ops:
             _refuse_extern_in_body(new)
+    # Where ``old`` sits, not ``old._loop_chain``: a node has no chain of its own.
+    chain = tuple(_enclosing_chain(real, old) or ())
     lst[i : i + 1] = new_ops
-    chain = tuple(getattr(old, "_loop_chain", ()))
-    # Only an op in a node has an entry to forget.
-    if (
-        chain
-        and not isinstance(old, LoopNode)
-        and all(new.get_name() != old.get_name() for new in new_ops)
-    ):
-        for node in chain:
-            node.tiling.pop(old.get_name(), None)
-        old._loop_chain = ()  # type: ignore[attr-defined]
+    kept = {id(leaf) for leaf in all_ops(new_ops)}
+    # A new op can take over only entries that outlive ``old``: those in the
+    # nodes enclosing it. Outside every node there are none.
+    taken = {leaf.get_name() for leaf in all_ops(new_ops) if chain}
+    for leaf in all_ops([old]):
+        leaf_chain = getattr(leaf, "_loop_chain", ())
+        # Only an op in a node has an entry to forget.
+        if id(leaf) in kept or not leaf_chain or leaf.get_name() in taken:
+            continue
+        for node in leaf_chain:
+            node.tiling.pop(leaf.get_name(), None)
+        leaf._loop_chain = ()  # type: ignore[attr-defined]
     for new in new_ops:
         _set_chain(new, chain)
         _fill_tiling(new, overwrite=True)

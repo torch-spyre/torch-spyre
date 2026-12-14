@@ -693,6 +693,40 @@ class TestManyOpEdits(unittest.TestCase):
         self.assertEqual(n.tiling["a"], ((1,), ()))
         self.assertEqual(new._loop_chain, (n,))
 
+    def _built_nested(self):
+        # outer[b, inner[c, d]], built through collapse: c tiles dim 1 at the
+        # outer level, and the lowering's record is spent (the nodes hold it).
+        b = _Op("b", (0,), [4])
+        c, d = _Op("c", (0, 0), [4, 2]), _Op("d", (0, 0), [4, 2])
+        c.loop_member.loop_tiled_dims = [[1], [2]]
+        graph = _graph([b, c, d])
+        collapse(graph)
+        (outer,) = graph.operations
+        inner = outer.body[1]
+        self.assertFalse(hasattr(c, "loop_member"))  # PRECONDITION
+        return graph, outer, inner, (b, c, d)
+
+    def test_replacing_a_nested_node_by_its_body_keeps_the_ops_in_the_outer_loop(
+        self,
+    ):
+        graph, outer, inner, (b, c, d) = self._built_nested()
+        replace_with_ops(graph.operations, inner, list(inner.body))
+        self.assertEqual(outer.body, [b, c, d])
+        self.assertEqual(c._loop_chain, (outer,))
+        self.assertEqual(d._loop_chain, (outer,))
+        # The record is gone, so the outer level's entry is the only source left.
+        self.assertEqual(outer.tiling["c"], ((1,), ()))
+
+    def test_replacing_a_nested_node_forgets_the_ops_it_drops(self):
+        graph, outer, inner, (b, c, d) = self._built_nested()
+        p = _Op("p")
+        replace_with_ops(graph.operations, inner, [p])
+        self.assertEqual(outer.body, [b, p])
+        self.assertEqual(p._loop_chain, (outer,))
+        self.assertEqual((c._loop_chain, d._loop_chain), ((), ()))
+        self.assertNotIn("c", outer.tiling)
+        self.assertNotIn("d", outer.tiling)
+
     def test_replace_with_no_ops_removes_the_old_one(self):
         a, w = _Op("a"), _Op("w")
         ops = [a, w]

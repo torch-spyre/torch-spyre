@@ -1724,10 +1724,10 @@ def splice_while_loop(
     # no `_while_loop_parent` attribute exists anywhere on the real IR.
     # MutationOutput is a Buffer, not an Operation, and so can never appear
     # in graph.operations at all -- only MultiOutput needs handling here.
+    # while_op itself is already out of the list, so it is never asked about.
     remove_ops(
         graph.operations,
-        lambda op: op is not while_op
-        and while_op in (getattr(op, "inputs", None) or ()),
+        lambda op: while_op in (getattr(op, "inputs", None) or ()),
     )
 
     # The while_op's MutationOutputs declare its body's writes to inputs, e.g.
