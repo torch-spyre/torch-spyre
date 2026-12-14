@@ -243,7 +243,7 @@ allocated and `dimShape_ = 128`. Host column 96 is in the second pair
   one to or from a host view with gaps between rows, and an H2D copy into a
   view that merges the stick dim with another host dim (`y.view(-1)`) raise
   instead of being read or written wrong ([#6705][issue-6705],
-  [#6648][issue-6648], [#6932][issue-6932], [#7094][issue-7094]).
+  [#7094][issue-7094]).
 * **Stick dimension:** the stick dim must be identified unambiguously from the
   tile map, otherwise `Unable to determine the stick dimension for
   DL16_TO_FP32` is raised.
@@ -443,17 +443,22 @@ STANDARD, even when the op has a single operand.
     state.
   * An H2D copy into a slice mostly fails in the data conversion
     (`output_dimwise_ea_ extent ... exceeds output buffer capacity`).
+  * With an odd stick count (for example a `(4, 68)` result, 3 FP32 sticks), a
+    `DL16_TO_FP32` slice that cuts a row or an outer dim (`y[4:]`, a flat
+    slice) is rejected before any device work, in both directions. A slice
+    confined to the stick dim (`y[:, 8:40]`) is still copied. See
+    [#7081][issue-7081].
 
   `generate_dci` rejects, with a `RuntimeError`, only the copies known to fail:
   a D2H copy whose entries would reach past their coordinate space, a D2H copy
-  of a `DL16_TO_FP32` stick-dim slice that touches part of a stick pair, and any
-  H2D copy into a slice of a `QFP8CH` tensor. Other slice copies of
-  `DL16_TO_FP32` and `FP32_TO_DL16` tensors behave as before, including the
-  `DL16_TO_FP32` row slices that return wrong values. Copy the whole tensor
-  instead.
+  of a `DL16_TO_FP32` stick-dim slice that touches part of a stick pair, a copy
+  to or from a `DL16_TO_FP32` slice with an odd stick count that cuts a row or
+  an outer dim, and any H2D copy into a slice of a `QFP8CH` tensor. Other slice
+  copies of `DL16_TO_FP32` and `FP32_TO_DL16` tensors behave as before,
+  including the even-stick-count `DL16_TO_FP32` row slices that return wrong
+  values. Copy the whole tensor instead.
 
 [issue-5556]: https://github.com/torch-spyre/torch-spyre/issues/5556
-[issue-6648]: https://github.com/torch-spyre/torch-spyre/issues/6648
 [issue-6705]: https://github.com/torch-spyre/torch-spyre/issues/6705
-[issue-6932]: https://github.com/torch-spyre/torch-spyre/issues/6932
+[issue-7081]: https://github.com/torch-spyre/torch-spyre/issues/7081
 [issue-7094]: https://github.com/torch-spyre/torch-spyre/issues/7094

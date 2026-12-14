@@ -556,16 +556,16 @@ auto get_device_stride_infos(
           "valid_elements[{0}] == 1: ",
           stl.toString());
       // TODO(#6705): a slice of such a tensor needs the EA shuffle described
-      // for the slice, not the whole tensor. TODO(#6648, #6932): a host view
-      // with gaps between rows needs a staging walk at the padded width. Until
-      // then such a copy is refused rather than written or read back wrong. (A
-      // D2H copy of an expanded view moves the whole allocation and expands it
-      // on the host, so it is whole.)
+      // for the slice, not the whole tensor, and a host view with gaps between
+      // rows needs the pair dim's stride rescaled to the padded staging walk.
+      // Until then such a copy is refused rather than written or read back
+      // wrong. (A D2H copy of an expanded view moves the whole allocation and
+      // expands it on the host, so it is whole.)
       TORCH_CHECK(whole_dense_copy,
                   "Copies of a view of a DL16_TO_FP32 tensor whose stick dim "
                   "fits one float32 stick, or of such a tensor to or from a "
                   "host view with other strides, are not supported yet "
-                  "(#6705, #6648, #6932): the EA shuffle describes the whole "
+                  "(#6705): the EA shuffle describes the whole "
                   "tensor in dense order. Copy the whole tensor to or from a "
                   "host tensor with the device tensor's strides and take the "
                   "view on the host instead.");
