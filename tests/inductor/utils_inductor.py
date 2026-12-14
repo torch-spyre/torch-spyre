@@ -27,6 +27,12 @@ import regex as re
 from torch._inductor.utils import run_and_get_code
 
 import torch_spyre.execution.async_compile as async_compile_module
+from torch_spyre._C import (
+    SpyreTensorLayout,
+    reinterpret_tensor_with_layout,
+)
+from torch_spyre.constants import DEVICE_NAME
+
 import unittest
 from typing import Any, TYPE_CHECKING
 
@@ -34,7 +40,17 @@ if TYPE_CHECKING:
     from torch_spyre._inductor.work_division import OpSplitSpace
     from torch_spyre._inductor.wsr.enumerate_tilings import TilingSpace
 
-DEVICE = torch.device("spyre")
+# A string, not ``torch.device("spyre")``: that call fails until the backend has
+# registered the device, and conftests import this module in the xdist
+# controller, which runs with autoload off (#6672).
+DEVICE = DEVICE_NAME
+
+try:
+    from ortools.sat.python import cp_model as _cp_model  # noqa: F401
+
+    HAS_ORTOOLS = True
+except ImportError:
+    HAS_ORTOOLS = False
 
 
 def _make_generator(*args) -> torch.Generator:
@@ -86,6 +102,23 @@ def cached_randn(
 
 
 @functools.lru_cache(maxsize=None)
+def cached_randint(
+    shape,
+    differentiation=None,
+    low=0,
+    high=512,
+    dtype=torch.int32,
+):
+    """Return a cached integer tensor with the given shape and dtype.
+
+    Uses a stable seed derived from the arguments so results are identical
+    across processes regardless of PYTHONHASHSEED.
+    """
+    gen = _make_generator(shape, differentiation, low, high, dtype)
+    return torch.randint(low, high, shape, dtype=dtype, generator=gen)
+
+
+@functools.lru_cache(maxsize=None)
 def cached_xavier(
     shape,
     differentiation=None,
@@ -106,6 +139,13 @@ def dl16_round(t: torch.Tensor) -> torch.Tensor:
     exact match.
     """
     return t.bfloat16().float()
+
+
+def assert_layout_equal(
+    tc: unittest.TestCase, actual: SpyreTensorLayout, expected: SpyreTensorLayout
+) -> None:
+    """Assert two SpyreTensorLayouts are equal, valid_elements included."""
+    tc.assertEqual(actual, expected)
 
 
 @functools.lru_cache(maxsize=None)
@@ -450,10 +490,18 @@ def shapes2key(shapes):
 
 
 # cases: Tuple of cases. Each case is defined by shapes of tensors
-def make_param_dict(cases, rand_type="randn"):
+def make_param_dict(cases, rand_type="randn", dtype=torch.float16):
     return {
-        shapes2key(shapes): init_helper(shapes, rand_type=rand_type) for shapes in cases
+        shapes2key(shapes): init_helper(shapes, dtype=dtype, rand_type=rand_type)
+        for shapes in cases
     }
+
+
+def _safe_test_name(name: str) -> str:
+    # PyTorch >= 2.14 rejects generated test names containing "." (pytorch#192648),
+    # since unittest.TestLoader.loadTestsFromName splits on it. Param keys built
+    # from floats (e.g. "alpha_0.5") are spelled with "p" instead ("alpha_0p5").
+    return name.replace(".", "p")
 
 
 # ParameterizedTestMeta injects parameterized test methods
@@ -504,6 +552,8 @@ def make_param_dict(cases, rand_type="randn"):
 # - If parameterization is not needed for a concrete test case,
 #   simply implement it in TestOps without adding an item
 #   to PARAMS. It will be executed by unittests.
+# - Any "." in a materialized name is replaced with "p"
+#   (e.g. "alpha_0.5" -> "alpha_0p5"); see _safe_test_name.
 def _generated_names(cases):
     """The case names one PARAMS item can be addressed by: ``case`` or ``op_case``."""
     ops = cases.get("ops_dict") or {}
@@ -643,7 +693,9 @@ class ParameterizedTestMeta(type):
                                 )
                             return test
 
-                        test_name = f"{test_name_prefix}_{op_name}_{test_case}"
+                        test_name = _safe_test_name(
+                            f"{test_name_prefix}_{op_name}_{test_case}"
+                        )
                         assert test_name not in namespace, (
                             f"Test name conflict: {test_name}"
                         )
@@ -720,7 +772,7 @@ class ParameterizedTestMeta(type):
                             )
                         return test
 
-                    test_name = f"{test_name_prefix}_{test_case}"
+                    test_name = _safe_test_name(f"{test_name_prefix}_{test_case}")
                     assert test_name not in namespace, (
                         f"Test name conflict: {test_name}"
                     )
@@ -801,7 +853,7 @@ def _compile_and_run(
     if compile:
         comp_func = torch.compile(fn, backend=backend)
 
-        if source_check is not None and device == "spyre":
+        if source_check is not None and device.type == "spyre":
             result, source_codes = run_and_get_code(
                 comp_func, *device_args, **device_kwargs
             )
@@ -1045,8 +1097,8 @@ def capture_backend_output_dirs():
     output_dirs = []
     get_output_dir = async_compile_module.get_output_dir
 
-    def capture(kernel_name):
-        output_dir = get_output_dir(kernel_name)
+    def capture(kernel_name, sdsc_bundle_dir_prefix=None):
+        output_dir = get_output_dir(kernel_name, sdsc_bundle_dir_prefix)
         output_dirs.append(Path(output_dir))
         return output_dir
 
@@ -1118,6 +1170,20 @@ def opspec_summaries(source: str) -> list[dict[str, Any]]:
             }
         )
     return summaries
+
+
+def try_reinterpret_host_shape(t_dev: torch.Tensor, size: list[int]) -> torch.Tensor:
+    """Reinterpret existing tensor with another shape
+
+    This function creates a canonical STL for a given shape and
+    creates a view to an existing tensor with that shape. It should
+    only be used for testing purposes, for example to inspect the
+    contents of padding, as it can result in invalid memory access.
+    """
+    stl = SpyreTensorLayout(size, t_dev.dtype)
+    stride = torch.empty(size).stride()
+    view = reinterpret_tensor_with_layout(t_dev, size, list(stride), 0, stl)
+    return view
 
 
 def ir_input_loader(name: str, size: list[int]) -> Callable:
@@ -1194,3 +1260,102 @@ def patch_row_major_out_coords() -> Any:
         "torch_spyre._inductor.scratchpad.coarse_tiling.op_out_coords",
         side_effect=lambda op: list(next(iter(op.get_read_writes().writes)).var_names),
     )
+
+
+class patch_tiling_helper:
+    """Patch a helper that lives in ``loop_tiling_common`` and is re-exported.
+
+    ``coarse_tile`` re-exports the helpers it moved to ``loop_tiling_common``
+    (and, for ``op_read_writes`` and friends, the ``pass_utils`` functions they
+    both import).  A moved function looks a global up in its *new* module, so a
+    patch on ``coarse_tile.<name>`` alone no longer reaches it and the test can
+    pass vacuously.  This patches the same mock into both modules, so callers
+    that stayed in ``coarse_tile`` and callers that moved are both covered.
+
+    Pass ``common_only=True`` for a name that no function left in
+    ``coarse_tile`` uses (``reduction_loop_vars``, ``_loop_var_to_ranges_pos``).
+
+    Usable as a context manager (yielding the mock) or via ``start``/``stop``.
+    """
+
+    _MODULES = (
+        "torch_spyre._inductor.wsr.loop_tiling_common",
+        "torch_spyre._inductor.wsr.coarse_tile",
+    )
+
+    def __init__(self, name: str, *, common_only: bool = False, **mock_kwargs: Any):
+        from unittest.mock import MagicMock
+
+        self._mock = MagicMock(**mock_kwargs)
+        modules = self._MODULES[:1] if common_only else self._MODULES
+        self._patchers = [
+            mock_patch(f"{module}.{name}", new=self._mock) for module in modules
+        ]
+
+    def start(self) -> Any:
+        started = []
+        try:
+            for patcher in self._patchers:
+                patcher.start()
+                started.append(patcher)
+        except BaseException:
+            for patcher in reversed(started):
+                patcher.stop()
+            raise
+        return self._mock
+
+    def stop(self) -> None:
+        for patcher in reversed(self._patchers):
+            patcher.stop()
+
+    def __enter__(self) -> Any:
+        return self.start()
+
+    def __exit__(self, *exc_info: Any) -> None:
+        self.stop()
+
+
+def loop_member_view(op):
+    """The loop facts of ``op`` as a ``LoopMember``, read from the nodes around it
+    (``enclosing_loops``), or ``None`` for an op in no loop.
+
+    The lowering's ``op.loop_member`` is spent when the nodes are built (stage
+    9.4.3), so a test that inspects an op after the pipeline asks the nodes."""
+    from torch_spyre._inductor.loop_facts import enclosing_loops, strict_loop_vars
+    from torch_spyre._inductor.loop_node import LoopMember
+
+    levels = enclosing_loops(op)
+    if not levels:
+        return None
+    return LoopMember(
+        loop_group_id=levels[-1].group_path,
+        loop_count=[level.trip_count for level in levels],
+        loop_tiled_dims=[list(level.tiled_dims) for level in levels],
+        loop_tiled_reduction_dims=[
+            list(level.tiled_reduction_dims) for level in levels
+        ],
+        strict_loop_vars=strict_loop_vars(op),
+    )
+
+
+def total_core_split(source: str) -> int:
+    """Return the product of split factors in the emitted ``iteration_space``.
+
+    Co-optimization spreads the work division across several ``c`` dims rather
+    than loading all cores onto ``c0``, so the total core usage is the product
+    of the per-dim split factors (e.g. ``c0:(256, 2), c1:(128, 4), c2:(512, 4)``
+    uses ``2 * 4 * 4 == 32`` cores).
+
+    Reads the first ``iteration_space`` in ``source``, i.e. the first kernel;
+    pass a source with one kernel or slice it first.
+    """
+    match = re.search(r"iteration_space=\{([^}]*)\}", source)
+    assert match, "no iteration_space found in emitted source"
+    factors = [
+        int(f) for f in re.findall(r"sympify\('\d+'\),\s*(\d+)\)", match.group(1))
+    ]
+    assert factors, f"no split factors found in {match.group(1)!r}"
+    product = 1
+    for f in factors:
+        product *= f
+    return product

@@ -40,6 +40,8 @@ METRICS = {
     "compile_ms.mean_ms": "compile_ms",
     "compiler_ms.mean_ms": "compile_ms",
     "runtime_ms.mean_ms": "runtime_ms",
+    # Its own key, not a `runtime_ms` alias: see _PERF_NAME_RE in results.py.
+    "runtime_launch_ms.mean_ms": "runtime_launch_ms",
     "mem_size.MB": "mem_size_mb",
     "mem_size_MB.mean_ms": "mem_size_mb",
     "pt_util%": "pt_util_percent",
@@ -104,7 +106,9 @@ def run_utc(started_at: str) -> str:
     return ts.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def write(client, db: str, run_id: str, path: Path, run_props: dict) -> int:
+def write(
+    client, db: str, run_id: str, path: Path, run_props: dict, row_props=None
+) -> int:
     """benchmarks + benchmark_runs for one report; nothing when this run already has it."""
     from .results import _bench_entries
     from .writer import BenchmarkWriter
@@ -118,5 +122,5 @@ def write(client, db: str, run_id: str, path: Path, run_props: dict) -> int:
     for e in entries:
         e["run_props"] = run_props
     return BenchmarkWriter.insert(
-        client, db, COMPONENT, run_id, entries, REPORT_KIND, path.name
+        client, db, COMPONENT, run_id, entries, REPORT_KIND, path.name, row_props
     )

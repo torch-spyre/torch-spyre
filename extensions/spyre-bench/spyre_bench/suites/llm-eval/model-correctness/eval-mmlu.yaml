@@ -1,0 +1,45 @@
+# yaml-language-server: $schema=../../../core/schemas/resources.schema.json
+# MMLU is zero-shot, which is the whole difference from eval-gsm8k and the reason each task is its
+# own Benchmark: `num_fewshot` is a discriminator, so it cannot be a per-suite default.
+apiVersion: bench/v1alpha1
+kind: Benchmark
+metadata:
+  name: eval-mmlu
+  description: MMLU accuracy of the model under test, over the first fifty questions.
+spec:
+  type: quality
+  level: service
+  system: lm-eval-target
+  workload:
+    type: llm/lm-eval
+    inputs: [{name: tasks, dataset: mmlu, subset: first-50, expect: {records: 50}}]
+    eval: {task: mmlu, num_fewshot: 0, limit: 50}
+  metrics:
+    required: [llm.eval.exact_match]
+    headline: [llm.eval.exact_match]
+  run:
+    cache: warm
+    repeats: 1
+    timeout: 90m
+  identity:
+    mode: ingest
+    profile: generic
+    discriminators:
+      - {key: dataset, value: mmlu}
+      - {key: harness, from: case.flags.eval_harness}
+      - {key: model, from: case.flags.eval_model}
+      - {key: num_fewshot, value: 0}
+      - {key: num_questions, value: 50}
+      - {key: record_type, value: quality}
+      - {key: task, value: mmlu}
+  matrix:
+    name_template: eval_mmlu_{model}_l50
+    axes:
+      model:
+        slot: eval_models
+        token: '{name}'
+        set:
+          tier: '{tier}'
+          est_hours: '{est_hours}'
+          workload.flags.eval_model: '{model}'
+          identity.name: eval_mmlu_{name}_l50

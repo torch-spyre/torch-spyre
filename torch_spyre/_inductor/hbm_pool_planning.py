@@ -26,8 +26,9 @@ from torch_spyre._C import get_device_size_in_bytes
 from .constants import MAX_POOL_SIZE_BYTES, INTERMEDIATES_SEGMENT
 from .ir import FixedTiledLayout, SpyreEmptyFallback
 from .logging_utils import get_inductor_logger
+from .scheduled_queries import ScheduledProgram
 from .scheduler import CountedLoopSchedulerNode
-from . import config
+from . import config, loop_checker
 
 logger = get_inductor_logger("HBM_POOL_PLANNING")
 
@@ -122,60 +123,65 @@ def _compute_size_bytes(name: str) -> int:
     return _align_up(size_bytes, _HBM_ALLOCATION_ALIGNMENT_BYTES)
 
 
-def _compute_live_ranges(
+def _bundle_live_ranges(
     nodes: list[BaseSchedulerNode],
     pool_candidates: set[str],
     alloc_id_of: "Callable[[str], int | None]",
 ) -> dict[str, tuple[int, int]]:
-    """Return {buf_name: (start_step, end_step)} for each pool candidate.
+    """Return {buf_name: (first_slot, last_slot)} for each pool candidate.
 
-    start_step: timestep of the node that writes the buffer.
-    end_step: last timestep at which any node reads the buffer.
+    The lifetime is ``ScheduledProgram.storage_live_interval`` over ``nodes``
+    (inclusive program slots), the same answer a pass before scheduling gets
+    from ``LoopProgram``: a loop's body ops are slots of their own, a value born
+    outside a loop or carried round its back edge is live over the whole loop,
+    a loop reads its count buffer on every trip, and a buffer written tile by
+    tile is live over the outermost loop its write advances in. Names that
+    share one storage (``alloc_id_of``, the ``layout.allocation`` an in-place
+    alias shares) get the same interval, so the caller allocates the group once.
 
-    Two or more candidate names can share the same underlying
-    FixedTiledLayout.allocation dict object -- see `_alloc_id` -- when a
-    MutationLayoutSHOULDREMOVE retarget (e.g. the copy-in/retarget/copy-back
-    sequence enforce_indirect_access_layout.py's
-    _insert_mutation_relayout_copy inserts for a non-compliant scatter
-    destination) makes one op's layout literally *be* another buffer's
-    layout instance. Since they are truly one physical storage location,
-    their live range must be the union of every aliased name's individual
-    range -- not each name's own range in isolation -- or the allocator
-    could place another buffer's block on top of storage one of the
-    aliased names still needs. Every name in such a group gets the exact
-    same merged (start, end) here so the caller can allocate it once (via
-    `alloc_id_of`) using a range that is safe for every alias.
+    A candidate with no interval is live over the whole bundle. A program that
+    cannot answer (the schedule and the loop membership disagree: a compiler
+    bug, raised while the program is built or, for a loop-depth mismatch, at
+    its first buffer query) raises under the loop checks
+    (``loop_checker.checking_enabled``: pytest or ``TORCH_SPYRE_CHECK_LOOPS=1``).
+    Otherwise every candidate is live at once, so nothing shares bytes, and the
+    compile goes on with a warning.
     """
-    start: dict[str, int] = {}
-    end: dict[str, int] = {}
+    try:
+        return _program_live_ranges(nodes, pool_candidates, alloc_id_of)
+    except (RuntimeError, AssertionError) as e:
+        if loop_checker.checking_enabled():
+            raise
+        logger.warning(
+            "hbm_pool_planning: no loop program for the bundle (%s); its %d "
+            "pool candidate(s) share no bytes",
+            e,
+            len(pool_candidates),
+        )
+        return {name: (0, 0) for name in pool_candidates}
 
-    for idx, node in enumerate(nodes):
-        rw = node.read_writes
-        for dep in rw.writes:
-            if dep.name in pool_candidates:
-                start[dep.name] = idx
-        for dep in rw.reads:
-            if dep.name in pool_candidates:
-                end[dep.name] = idx
 
+def _program_live_ranges(
+    nodes: list[BaseSchedulerNode],
+    pool_candidates: set[str],
+    alloc_id_of: "Callable[[str], int | None]",
+) -> dict[str, tuple[int, int]]:
+    """``_bundle_live_ranges`` without the fallback: every query that can raise
+    (the build, and the buffer index the first interval query builds) runs
+    here."""
+    program = ScheduledProgram(nodes, alloc_id_of=alloc_id_of)
+    whole = (0, len(program.ops()) - 1)
     live_ranges: dict[str, tuple[int, int]] = {}
     for name in pool_candidates:
-        if name in start:
-            live_ranges[name] = (start[name], end.get(name, len(nodes) + 1))
-
-    # Merge ranges within each alias group (same id(layout.allocation)).
-    group_range: dict[int, tuple[int, int]] = {}
-    for name, (s, e) in live_ranges.items():
-        alloc_id = alloc_id_of(name)
-        if alloc_id is None:
-            continue
-        gs, ge = group_range.get(alloc_id, (s, e))
-        group_range[alloc_id] = (min(gs, s), max(ge, e))
-    for name in live_ranges:
-        alloc_id = alloc_id_of(name)
-        if alloc_id is not None and alloc_id in group_range:
-            live_ranges[name] = group_range[alloc_id]
-
+        interval = program.storage_live_interval(name)
+        if interval is None:
+            logger.debug(
+                "hbm_pool_planning: %s has no interval in the program -- live "
+                "over the bundle",
+                name,
+            )
+            interval = whole
+        live_ranges[name] = interval
     return live_ranges
 
 
@@ -238,8 +244,8 @@ def hbm_pool_planning(nodes: list[BaseSchedulerNode]) -> list[BaseSchedulerNode]
     # FusedSchedulerNode wrapping several SchedulerNodes/CountedLoopScheduler
     # Nodes (or a CountedLoopSchedulerNode -- a FusedSchedulerNode subclass --
     # wrapping a counted-loop body).  Flatten both so individual ops are
-    # visible at distinct timesteps for written/read detection and live-range
-    # analysis.  FusedSchedulerNode.get_nodes() returns self.snodes verbatim
+    # visible for written/read detection (lifetimes come from
+    # _bundle_live_ranges).  FusedSchedulerNode.get_nodes() returns self.snodes verbatim
     # (not recursively flattened), so the recursion below handles nesting of
     # arbitrary depth.
     def _iter_all_nodes(
@@ -354,9 +360,25 @@ def hbm_pool_planning(nodes: list[BaseSchedulerNode]) -> list[BaseSchedulerNode]
     # whole allocation when any name on it is read outside its writer.
     alloc_id_reader_bundles: dict[int, set[str]] = {}
 
+    def _count_reads(node_list: list[BaseSchedulerNode]):
+        """The buffers counted loops read their trip count from (a LoopNode's
+        ``count_source``): the loop reads it, no node of its body does."""
+        for n in node_list:
+            if isinstance(n, FusedSchedulerNode):
+                loop_node = getattr(n, "loop_node", None)
+                source = getattr(loop_node, "count_source", None)
+                if source is not None:
+                    yield source.buffer
+                yield from _count_reads(n.get_nodes())
+
     for bundle in nodes:
         bundle_name = bundle.get_name()
         bundle_flat = list(_iter_all_nodes([bundle]))
+        for name in _count_reads([bundle]):
+            if name not in graph_inputs:
+                buffer_reader_bundles.setdefault(name, set()).add(bundle_name)
+                if (alloc_id := _alloc_id(name)) is not None:
+                    alloc_id_reader_bundles.setdefault(alloc_id, set()).add(bundle_name)
         bundle_non_kernel = [
             n for n in bundle_flat if not isinstance(n, _kernel_arg_types)
         ]
@@ -444,11 +466,28 @@ def hbm_pool_planning(nodes: list[BaseSchedulerNode]) -> list[BaseSchedulerNode]
 
     V.graph.hbm_pool_sizes = {}
 
-    # Sort by start step so the allocator processes tensors in execution
-    # order.  Tie-break on (end_step, name) for determinism:
+    # Sort by start slot so the allocator processes tensors in execution
+    # order.  Tie-break on (end slot, name) for determinism:
     def _alloc_sort_key(item: tuple[str, tuple[int, int]]) -> tuple[int, int, str]:
         name, (start, end) = item
         return (start, end, name)
+
+    # A cat/pad output buffer is an empty NopKernelSchedulerNode whose storage the
+    # copy kernels (MutationLayoutSHOULDREMOVE aliases) write into; they share the
+    # nop's layout.allocation dict. The nop itself is never a pool candidate, so map
+    # each nop by that dict's id: when the dict is pooled below, the nop's own
+    # standalone allocation becomes dead and is dropped. Nops are top-level nodes
+    # (never inside a bundle), so this scans all flat nodes once.
+    nop_names_by_alloc_id: dict[int, list[str]] = {}
+    for snode in all_flat_nodes:
+        if not isinstance(snode, NopKernelSchedulerNode):
+            continue
+        for out in snode.get_outputs():
+            nop_name = out.get_name()
+            aid = _alloc_id(nop_name)
+            if aid is None or aid in io_alloc_ids:
+                continue
+            nop_names_by_alloc_id.setdefault(aid, []).append(nop_name)
 
     for bundle in nodes:
         bundle_name = bundle.get_name()
@@ -464,39 +503,26 @@ def hbm_pool_planning(nodes: list[BaseSchedulerNode]) -> list[BaseSchedulerNode]
         if not bundle_candidates:
             continue
 
-        # Use the bundle's own direct, unflattened children here (not the
-        # recursively-flattened list used above for candidate
-        # identification). A CountedLoopSchedulerNode's merged read/write
-        # set (see ReadWrites.merge_list) drops any buffer the loop both
-        # writes and reads internally -- a loop-carried accumulator has no
-        # visible read at all from this node's perspective. _compute_live_
-        # ranges then falls back to `len(nodes) + 1` for such a buffer's
-        # end_step, conservatively keeping it live through the rest of the
-        # bundle, rather than the buggy alternative: fully flattening into
-        # the loop body would expose its one internal read as an ordinary
-        # timestep, ending its live range there and letting the allocator
-        # free and reuse its offset for a different, still-live buffer
-        # (e.g. the loop's own per-iteration scratch tile).
-        #
-        # This opacity relies on `bundle` being a FusedSchedulerNode whose
-        # `get_nodes()` returns *other* nodes (the loop appearing as one
-        # timestep among siblings). When spyre_fuse_nodes has no fusible
-        # neighbors to group a loop with, `_make_fused` returns the bare
-        # CountedLoopSchedulerNode itself as the top-level bundle -- in that
-        # case `bundle.get_nodes()` returns the loop's own internal snodes,
-        # bypassing the opacity entirely. Guard against that by treating a
-        # bare loop bundle as a single opaque timestep.
+        # The timeline is the program's slots over the bundle's own children
+        # (ScheduledProgram flattens fused nodes and gives a loop's body ops
+        # slots of their own). A loop-carried value, a value born before a
+        # loop and a loop's count buffer are live over the whole loop by the
+        # loop rules, so a body temporary is live only over its own uses and
+        # can share bytes with a later one. When spyre_fuse_nodes has nothing
+        # to fuse a loop with, `_make_fused` returns the bare
+        # CountedLoopSchedulerNode as the bundle; its get_nodes() would be the
+        # loop's body without the loop, so it is passed as `[bundle]`.
         if isinstance(bundle, CountedLoopSchedulerNode):
             live_range_nodes = [bundle]
         else:
             live_range_nodes = bundle.get_nodes()
-        live_ranges = _compute_live_ranges(
+        live_ranges = _bundle_live_ranges(
             live_range_nodes, bundle_candidates, _alloc_id
         )
         sorted_bufs = sorted(live_ranges.items(), key=_alloc_sort_key)
 
         # Two or more candidate names can resolve to the same
-        # id(layout.allocation) (see _alloc_id / _compute_live_ranges) --
+        # id(layout.allocation) (see _alloc_id / _bundle_live_ranges) --
         # they are one physical storage location sharing one merged live
         # range, and must be allocated exactly once. Group by alloc_id
         # here (preserving sorted_bufs's (start, end, name) order for the
@@ -518,14 +544,14 @@ def hbm_pool_planning(nodes: list[BaseSchedulerNode]) -> list[BaseSchedulerNode]
 
         allocator = Allocator(MAX_POOL_SIZE_BYTES)
 
-        # Track (end_step, offset, size) so we can free blocks promptly.
+        # Track (end slot, offset, size) so we can free blocks promptly.
         pending_frees: list[tuple[int, int, int]] = []
         overflowed = 0
 
         for rep_name in alloc_order:
             start, end = live_ranges[rep_name]
             grouped_names = alloc_groups[rep_name]
-            # Free any blocks whose live range ended before this start step.
+            # Free any blocks whose live range ended before this start slot.
             still_live = []
             for entry in pending_frees:
                 e, off, sz = entry
@@ -595,6 +621,23 @@ def hbm_pool_planning(nodes: list[BaseSchedulerNode]) -> list[BaseSchedulerNode]
                     # V.graph.removed_buffers before iterating, so adding the
                     # name here keeps it out of codegen entirely.
                     V.graph.removed_buffers.add(name)
+
+            # A nop sharing this (now pooled) allocation dict -- the output buffer
+            # of a cat/pad -- has its storage relocated into the pool by the write
+            # above, so its own wrapper allocation would be dead. removed_buffers
+            # (not should_allocate) drops both its AllocateLine and any
+            # FreeIfNotReusedLine at wrapper plan time. This is safe here: kernel
+            # load()/store() already ran in prepare_spyre_kernels, and pooled
+            # layouts never reach KernelArgs.input/output.
+            for nop_name in nop_names_by_alloc_id.get(id(layout.allocation), ()):
+                V.graph.removed_buffers.add(nop_name)
+                logger.debug(
+                    "hbm_pool_planning: bundle=%s  nop %s shares pooled allocation "
+                    "of %s -- dropping its standalone allocation",
+                    bundle_name,
+                    nop_name,
+                    rep_name,
+                )
 
         peak = allocator.get_peak_usage()
         pool_extent = allocator.get_pool_end()

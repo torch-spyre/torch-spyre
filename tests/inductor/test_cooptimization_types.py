@@ -85,11 +85,7 @@ class _NoOpSolver(CoreDivisionLayoutSolver):
         return False
 
     @classmethod
-    def replans_after_tiling(cls) -> bool:
-        return False
-
-    @classmethod
-    def linear_cost_only(cls) -> bool:
+    def ranks_auto_tilings_by_cost(cls) -> bool:
         return False
 
     def plan_layout(self, log_lx_usage=False):

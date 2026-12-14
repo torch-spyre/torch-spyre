@@ -106,8 +106,8 @@ def test_the_excess_follows_a_candidate_tile_count():
     excess = _loop_repeated_read_excess_ns(
         [_carry_reader(resident=False, loop_factor=tiles)], p
     )
-    assert excess.subs(tiles, 1) == 0
-    assert excess.subs(tiles, TRIPS) == _loop_repeated_read_excess_ns(
+    assert excess.xreplace({tiles: 1}) == 0
+    assert excess.xreplace({tiles: TRIPS}) == _loop_repeated_read_excess_ns(
         [_carry_reader(resident=False)], p
     )
 
@@ -128,8 +128,8 @@ def test_extractor_shares_a_loop_repeated_replicated_matmul_operand(monkeypatch)
     captured: dict = {}
     real = cmp.extract_op_features
 
-    def spy(op):
-        feats = real(op)
+    def spy(op, program=None):
+        feats = real(op, program=program)
         captured[op.get_name()] = feats
         return feats
 
@@ -220,7 +220,7 @@ def test_burst_excess_follows_a_symbolic_split():
     p = CostParams()
     stick = p.transport_dma_word_bytes
     expr = _read_burst_excess_ns([_streamed(64 * stick / split)], p)
-    assert float(expr.subs(split, 32)) > float(expr.subs(split, 1))
+    assert float(expr.xreplace({split: 32})) > float(expr.xreplace({split: 1}))
 
 
 @pytest.mark.parametrize("broadcast", [False, True])
@@ -248,7 +248,7 @@ def test_burst_price_agrees_before_and_after_replication_is_chosen(broadcast):
                 concrete = dataclasses.replace(op, args=[op.args[0], concrete_arg])
                 expected = float(_read_burst_excess_ns([concrete], p))
                 actual = float(
-                    expr.subs(
+                    expr.xreplace(
                         {replication: replicas, split: divisor, resident: int(is_lx)}
                     )
                 )
@@ -261,7 +261,10 @@ def test_burst_price_agrees_before_and_after_replication_is_chosen(broadcast):
 
 def test_cpsat_keeps_the_burst_price_when_replication_resolves_to_one():
     cp_model = pytest.importorskip("ortools.sat.python.cp_model")
-    from torch_spyre._inductor.scratchpad.cpsat_expr_printer import _SympyExprToCpSat
+    from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
+        COST_SCALE,
+        lower_cost_with_tables,
+    )
 
     replication, split = sympy.symbols(
         "split_bmm_m split_bmm_n", integer=True, positive=True
@@ -278,7 +281,7 @@ def test_cpsat_keeps_the_burst_price_when_replication_resolves_to_one():
         split.name: model.new_int_var(1, 8, split.name),
         resident.name: model.new_bool_var(resident.name),
     }
-    model.minimize(_SympyExprToCpSat(model, variables, {}).convert(expr))
+    model.minimize(lower_cost_with_tables(model, variables, {}, expr, cap=8192))
     solver = cp_model.CpSolver()
     for replicas, divisor, is_lx in ((1, 1, 0), (1, 8, 0), (2, 8, 0), (1, 8, 1)):
         fixed = model.clone()
@@ -297,14 +300,14 @@ def test_cpsat_keeps_the_burst_price_when_replication_resolves_to_one():
         concrete = dataclasses.replace(op, args=[op.args[0], concrete_arg])
         expected = float(_read_burst_excess_ns([concrete], p))
         assert solver.solve(fixed) == cp_model.OPTIMAL
-        assert solver.objective_value == pytest.approx(expected, abs=1)
+        assert solver.objective_value / COST_SCALE == pytest.approx(expected, abs=1)
 
 
 # ------------------------------------------------- stick-plane run geometry
 
 
 def test_stick_plane_geometry_measures_the_source_burst():
-    from torch_spyre._inductor import dump_cost_model as dcm
+    from torch_spyre._inductor import cost_features as dcm
 
     b, h, s, d = sympy.symbols("b h s d", integer=True, nonnegative=True)
     # Granite's interleaved query [B, S, H, D] as the device stores it:
@@ -409,7 +412,7 @@ def test_batch_split_cost_follows_symbolic_splits(monkeypatch):
     rate = CostParams().mm_batch_split_ns_per_step
 
     def at(b0, b1, m):
-        return float(expr.subs({s0: b0, s1: b1, sm: m}))
+        return float(expr.xreplace({s0: b0, s1: b1, sm: m}))
 
     assert at(1, 1, 32) == pytest.approx(0, abs=1e-6)
     assert at(4, 2, 2) == pytest.approx(rate * 8 * 2)

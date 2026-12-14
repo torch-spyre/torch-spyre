@@ -1,0 +1,48 @@
+# yaml-language-server: $schema=../../../core/schemas/resources.schema.json
+# Requests against a running server, replaying the cics trace.
+# One Benchmark per trace: a list element cannot be patched by a dotted path,
+# and which trace is replayed is part of what is measured.
+# The ingest records input_len and output_len empty here, because a trace's
+# requests are not one shape.
+apiVersion: bench/v1alpha1
+kind: Benchmark
+metadata:
+  name: serve-cics
+  description: Replay of the cics trace against a running server.
+spec:
+  type: perf
+  level: service
+  system: from-slot
+  workload:
+    type: llm/serve
+    flags: {bench_type: serve}
+    endpoint: /v1/completions
+    load: {executor: closed, concurrency: 4, requests: 100}
+    inputs: [{name: prompts, dataset: trace-cics}]
+    sampling: {ignore_eos: true}
+  context:
+    length_mode: dataset
+    token_basis: tokenizer
+    ttft_def: send_to_first_token
+    itl_def: token_gap
+  run:
+    cache: warm
+  identity:
+    mode: ingest
+    profile: serve
+    discriminators:
+      - {key: run_mode, value: serve}
+  matrix:
+    name_template: '{case}'
+    axes:
+      case:
+        slot: decoder_serve_cics
+        token: '{name}'
+        set:
+          tier: '{tier}'
+          est_hours: '{est_hours}'
+          system: '{system}'
+          environment: '{environment}'
+          workload.load.concurrency: '{concurrency}'
+          workload.load.requests: '{requests}'
+          identity.name: '{name}'

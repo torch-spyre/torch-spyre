@@ -13,7 +13,14 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  *
- * Portions derived from libkineto AIU plugin.
+ * Portions derived from the libkineto AIU plugin, formerly at
+ * libkineto/src/plugin/aiupti in https://github.com/pytorch/kineto
+ * (last present at commit 44196e07; removed in pytorch/kineto#1366):
+ *
+ *     Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * Those portions are licensed under the BSD 3-Clause License; see
+ * LICENSE in that repository for the full license text.
  */
 #pragma once
 
@@ -63,9 +70,6 @@ class AiuptiActivityProfilerSession
   void popUserCorrelationId() override;
 
  private:
-  void checkTimestampOrder(const libkineto::ITraceActivity* act1);
-  void removeCorrelatedPtiActivities(const libkineto::ITraceActivity* act1);
-  bool outOfRange(const libkineto::ITraceActivity& act);
   int64_t getMappedQueueId(uint64_t sycl_queue_id);
   const libkineto::ITraceActivity* linkedCpuActivity(uint64_t externalId);
   const libkineto::ITraceActivity* linkedActivity(
@@ -77,6 +81,8 @@ class AiuptiActivityProfilerSession
                             libkineto::ActivityLogger* logger);
   void handleMemcpyActivity(const AIUpti_ActivityMemcpy* activity,
                             libkineto::ActivityLogger* logger);
+  void handleMemcpyPtoPActivity(const AIUpti_ActivityMemcpyPtoP* activity,
+                                libkineto::ActivityLogger* logger);
   void handleMemsetActivity(const AIUpti_ActivityMemset* activity,
                             libkineto::ActivityLogger* logger);
   void handleMemoryActivity(const AIUpti_ActivityMemory* activity,
@@ -91,8 +97,6 @@ class AiuptiActivityProfilerSession
   static std::vector<std::array<unsigned char, 16>> deviceUUIDs_;
   static std::vector<std::string> correlateRuntimeOps_;
 
-  int64_t captureWindowStartTime_{0};
-  int64_t captureWindowEndTime_{0};
   int64_t profilerStartTs_{0};
   int64_t profilerEndTs_{0};
   std::unordered_map<int64_t, int64_t> cpuCorrelationMap_;
@@ -102,8 +106,6 @@ class AiuptiActivityProfilerSession
   // Stay unique when multiple captures from this session share an export.
   int64_t nextSubmissionFlowId_{int64_t{1} << 32};
   std::unordered_map<int64_t, int64_t> userCorrelationMap_;
-  std::unordered_map<int64_t, const libkineto::ITraceActivity*>
-      correlatedPtiActivities_;
   std::map<std::pair<int64_t, int64_t>, std::vector<int64_t>> activeThreadMap_;
   std::vector<std::string> errors_;
 
