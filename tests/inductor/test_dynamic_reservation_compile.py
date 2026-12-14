@@ -329,7 +329,7 @@ CAT_EDGE_PAIRS = tuple(zip(CAT_ROWS, reversed(CAT_ROWS))) + (
     (CAT_MAX, CAT_MAX),
 )
 # bf16 results against an fp32 reference: the measured max error is 0.016.
-CAT_ATOL = CAT_RTOL = 5e-2
+CAT_ATOL = CAT_RTOL = 1e-2
 
 
 def tiled_matmul(x, w, lo, hi):
@@ -362,6 +362,8 @@ def one_loop_per_input(a1, a2, w):
 
 
 # Experiments C (both inputs declared) and D (only the first declared) of #6745.
+# TODO(#6949): a start offset set by a declared size is refused today; when
+# support lands, turn this into a positive test.
 CAT_REFUSED_CASES = ("both_declared", "one_declared")
 
 
@@ -399,10 +401,13 @@ def test_a_cat_on_the_host_with_the_combined_tensor_declared():
     w = w_cpu.to(DEVICE)
     compiled = torch.compile(loop_over_combined, fullgraph=True)
 
+    kernels_after_first_call = None
     for r1, r2 in CAT_EDGE_PAIRS:
         host = torch.cat((a1_cpu[:r1], a2_cpu[:r2]), dim=0)
         x = host.to(DEVICE, dynamic={0: CAT_COMBINED_SPEC})
         out = compiled(x, w).cpu().float()
+        if kernels_after_first_call is None:
+            kernels_after_first_call = _kernel_cache_entries()
         torch.testing.assert_close(
             out,
             torch.matmul(host.float(), w_cpu.float()),
@@ -415,6 +420,8 @@ def test_a_cat_on_the_host_with_the_combined_tensor_declared():
         loop_over_combined.__code__
     )
     assert len(entries) == 1
+    # No kernel is compiled again for a new size.
+    assert _kernel_cache_entries() == kernels_after_first_call
 
 
 def test_one_loop_per_declared_input_with_the_outputs_joined_after():
@@ -432,11 +439,14 @@ def test_one_loop_per_declared_input_with_the_outputs_joined_after():
     w = w_cpu.to(DEVICE)
     compiled = torch.compile(one_loop_per_input, fullgraph=True)
 
+    kernels_after_first_call = None
     for index, r1 in enumerate(CAT_ROWS):
         r2 = CAT_ROWS[-1 - index]
         a1.resize_((r1, CAT_FEATURES))
         a2.resize_((r2, CAT_FEATURES))
         out1, out2 = compiled(a1, a2, w)
+        if kernels_after_first_call is None:
+            kernels_after_first_call = _kernel_cache_entries()
         out = torch.cat((out1.cpu(), out2.cpu())).float()
         host = torch.cat((a1_cpu[:r1], a2_cpu[:r2]), dim=0)
         torch.testing.assert_close(
@@ -451,3 +461,5 @@ def test_one_loop_per_declared_input_with_the_outputs_joined_after():
         one_loop_per_input.__code__
     )
     assert len(entries) == 1
+    # No kernel is compiled again for a new size.
+    assert _kernel_cache_entries() == kernels_after_first_call
