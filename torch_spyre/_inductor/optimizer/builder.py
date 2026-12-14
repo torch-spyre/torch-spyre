@@ -13,7 +13,6 @@
 # limitations under the License.
 
 from collections.abc import Iterable
-from typing import TYPE_CHECKING
 
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.graph import GraphLowering
@@ -39,6 +38,7 @@ from torch_spyre._inductor.pass_utils import (
     try_device_coordinates,
 )
 from torch_spyre._inductor.loop_queries import LoopProgram
+from torch_spyre._inductor.scratchpad.boundary_clones import validated_drain_plans
 from torch_spyre._inductor.optimizer.flags import PortFact, common, union
 from torch_spyre._inductor.optimizer.graph import (
     DataEdge,
@@ -78,9 +78,6 @@ from torch_spyre._inductor.work_division_constraints import (
     _direct_read_source_dep,
     overlapping_coordinate_extents,
 )
-
-if TYPE_CHECKING:
-    from torch_spyre._inductor.scratchpad.allocator import DrainPlan
 
 # Reads these ops make through dedicated window fields, not overlapping coordinates.
 _WINDOWED_OPS = frozenset({*CONV_OPS, *POOL_OPS})
@@ -399,9 +396,7 @@ class _Build:
         )
 
     def _set_deferred_writes(self) -> None:
-        from torch_spyre._inductor.scratchpad.allocator import validated_drain_plans
-
-        plans: dict[str, DrainPlan] = validated_drain_plans(
+        plans = validated_drain_plans(
             self.lowering,
             division_is_fixed=self.division_is_fixed,
             program=LoopProgram(self.lowering),
