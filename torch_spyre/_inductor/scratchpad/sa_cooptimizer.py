@@ -1993,7 +1993,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         term, and be paid for afterwards in the traffic residency frees.
 
         Only the per-tile scratch is sized: an escaping op's companion never
-        enters LX (``coarse_tiling.apply_chosen_tilings``).
+        enters LX (``optimizer.apply_plan``).
 
         Clamped non-negative so the packer never sees a negative size from the
         ``mem_usage`` ``-1`` sentinel; what stops an unsized buffer from looking
@@ -2387,7 +2387,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         op that drains one tile into it per iteration, and repoints every outside
         consumer and any graph output at it (``wsr/coarse_tile.py``). None of
         that is in the features: they were extracted from the untiled graph,
-        before ``_post_solve`` applies anything, so the search sees the per-tile
+        before ``apply_plan`` applies anything, so the search sees the per-tile
         shrink and neither the copy nor the outside consumers' HBM reads. It
         therefore over-values tiling by a quantity that does not fall with the
         tile count.

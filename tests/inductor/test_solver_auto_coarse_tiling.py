@@ -70,12 +70,13 @@ from torch_spyre._inductor.optimizer.graph import (
     OutPort,
     SpyreOptimizationGraph,
 )
-from torch_spyre._inductor.optimizer.nodes import OpaqueNode
+from torch_spyre._inductor.optimizer import read_back_allocation
+from torch_spyre._inductor.optimizer.nodes import ComputeNode, OpaqueNode
 from torch_spyre._inductor.optimizer.steps import Relayout
 from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.scratchpad.utils import get_ncores_for_buffers
 from torch_spyre._inductor.wsr import for_each_tile
-from torch_spyre._inductor.loop_node import flat_view, top_level
+from torch_spyre._inductor.loop_node import top_level
 
 sys.path.insert(0, os.path.dirname(__file__))
 from test_scratchpad_use import _ParameterizedScratchpadMeta  # noqa: E402
@@ -948,7 +949,7 @@ class DiscoveryReadDistanceTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # Loop nests follow tile ownership, not TileSpec equality
 # ---------------------------------------------------------------------------
-_CHOSEN_TILINGS = "torch_spyre._inductor.scratchpad.coarse_tiling.chosen_tilings"
+_CHOSEN_TILINGS = "torch_spyre._inductor.optimizer.apply_plan._chosen_tilings"
 _D0_BY_4 = TileSpec((TileAxis(host_dim=0, count=4),))
 _D1_BY_4 = TileSpec((TileAxis(host_dim=1, count=4),))
 _D0_BY_2 = TileSpec((TileAxis(host_dim=0, count=2),))
@@ -1065,25 +1066,27 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         """Compile ``fn`` as though the solve had tiled every op ``d0:4``.
 
         Bypasses the solve's own pairing, so what is left to split an
-        out-of-step group is ``apply_tilings`` itself. The solve is offered no
-        tiling: it places every buffer untiled, and a tiling it chose itself
-        would place each buffer at that tiling's footprint, which ``d0:4``
-        then does not fit.
+        out-of-step group is ``apply_tilings`` itself. The tiling is forced where
+        the solve's plan is read onto the graph, so the graph's cuts follow it.
+        The solve is offered no tiling: it places every buffer untiled, and a
+        tiling it chose itself would place each buffer at that tiling's
+        footprint, which ``d0:4`` then does not fit.
         """
+        read_buffer = read_back_allocation._read_buffer
 
-        def chosen(graph, allocation):
-            return {
-                op.get_operation_name(): _D0_BY_4
-                for op in flat_view(graph.operations)
-                if isinstance(op, ComputedBuffer)
-            }
+        def tiled_d0(entry, buffer, alignment):
+            tiled = read_buffer(entry, buffer, alignment)
+            if not isinstance(entry, ComputeNode):
+                return tiled
+            entry.tiling = _D0_BY_4
+            return True
 
         def offered(alloc, op, max_cores):
             return [TileSpec()]
 
         with (
             patch.object(CoOptimizingAllocator, "_tiling_candidates", offered),
-            patch(_CHOSEN_TILINGS, chosen),
+            patch.object(read_back_allocation, "_read_buffer", tiled_d0),
         ):
             return self._compile(fn, args)
 
@@ -1151,10 +1154,10 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         x = torch.randn(64, 64, 128, dtype=torch.float16)
         y = torch.randn(64, 64, 128, dtype=torch.float16)
 
-        def chosen(graph, allocation):
+        def chosen(graph, ops):
             return {
                 op.get_operation_name(): _D1_BY_4
-                for op in flat_view(graph.operations)
+                for op in ops.values()
                 if isinstance(op, ComputedBuffer) and not _reads_graph_inputs_only(op)
             }
 
@@ -1179,10 +1182,10 @@ class TileOwnershipGroupingTests(unittest.TestCase):
             (TileAxis(host_dim=0, count=2), TileAxis(host_dim=1, count=2))
         )
 
-        def chosen(graph, allocation):
+        def chosen(graph, ops):
             return {
                 op.get_operation_name(): nested
-                for op in flat_view(graph.operations)
+                for op in ops.values()
                 if isinstance(op, ComputedBuffer)
             }
 
@@ -1214,7 +1217,7 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         # divided, so the untiled consumer reads a buffer of the size it
         # expects. The enumerator does not offer this tiling, so the menu
         # offers it alone: the solve then picks a division the tile can state,
-        # which forcing ``chosen_tilings`` after the solve would not.
+        # which forcing a tiling after the solve would not.
         x = torch.randn(1, 64, 2048, dtype=torch.float16)
         y = torch.randn(1, 64, 2048, dtype=torch.float16)
         unit_tile = TileSpec((TileAxis(host_dim=1, count=64),))
@@ -1642,10 +1645,10 @@ class PaddedBufferTilingTests(unittest.TestCase):
         )
         x = x_cpu.to(device=DEVICE_NAME, device_layout=stl)
 
-        def chosen(graph, allocation):
+        def chosen(graph, ops):
             return {
                 op.get_operation_name(): spec
-                for op in flat_view(graph.operations)
+                for op in ops.values()
                 if isinstance(op, ComputedBuffer)
             }
 

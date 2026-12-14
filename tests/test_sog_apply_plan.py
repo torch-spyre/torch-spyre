@@ -22,13 +22,17 @@ from unittest.mock import MagicMock
 import pytest
 import sympy
 from torch._inductor import dependencies as inductor_deps
+from torch._inductor.ir import ComputedBuffer, Pointwise
 from torch.utils._ordered_set import OrderedSet
 
 from torch_spyre._inductor.core_mapping import PerCoreView
 from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
 from torch_spyre._inductor.optimizer import apply_plan as apply_plan_module
 from torch_spyre._inductor.optimizer.apply_plan import (
+    _apply_tilings,
+    _assert_same_ops,
     _commit_divisions,
+    _name_copy_outs,
     apply_plan,
 )
 from torch_spyre._inductor.optimizer.check import RuleViolation
@@ -41,10 +45,15 @@ from torch_spyre._inductor.work_division import Axis, CoreDivision
 from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
 from torch_spyre._inductor.optimizer.nodes import OpaqueNode, PointwiseNode
 from torch_spyre._inductor.optimizer.read_back_allocation import (
+    _read_cuts,
     read_back_allocation,
 )
-from torch_spyre._inductor.optimizer.steps import Restickify
-from torch_spyre._inductor.work_division import _DEFERRED_WORK_DIVISION
+from torch_spyre._inductor.optimizer.steps import CopyOut, Restickify
+from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
+from torch_spyre._inductor.work_division import (
+    _DEFERRED_WORK_DIVISION,
+    deferred_work_division,
+)
 from torch_spyre._inductor.wsr.loop_tiling_lowering import CUT_COPY_OF_ATTR
 
 HARDWARE = dataclasses.replace(SPYRE_V1, cores=4, lx_bytes=1024)
@@ -115,13 +124,26 @@ def lowering_of(graph, *, deferred=()):
     return lowering
 
 
+def test_a_graph_built_from_another_lowering_is_refused():
+    graph, _ = chain()
+    lowering = lowering_of(graph)
+    _assert_same_ops(graph, lowering)
+    lowering.operations.reverse()
+    with pytest.raises(AssertionError, match="not built from this lowering"):
+        _assert_same_ops(graph, lowering)
+    lowering.operations.reverse()
+    lowering.operations.append(operation("inserted"))
+    with pytest.raises(AssertionError, match="inserted"):
+        _assert_same_ops(graph, lowering)
+
+
 def test_apply_plan_writes_each_resident_nodes_offset_and_view():
     graph, (a, b, c) = chain()
     view = PerCoreView((), (), num_cores=1)
     a.resident, a.offset, a.footprint, a.view = True, 0, 128, view
     b.resident, c.resident = False, False
     lowering = lowering_of(graph)
-    apply_plan(graph, lowering, HARDWARE, {})
+    apply_plan(graph, lowering, HARDWARE)
     assert lowering.layouts["n0"].allocation == {"lx": 0}
     assert lowering.layouts["n0"].lx_view is view
     assert lowering.layouts["n1"].allocation == {}
@@ -133,7 +155,7 @@ def test_a_plan_that_breaks_a_rule_raises_and_writes_nothing():
     a.resident, a.offset, a.footprint, a.view = True, 1024, 128, view
     lowering = lowering_of(graph)
     with pytest.raises(RuleViolation) as caught:
-        apply_plan(graph, lowering, HARDWARE, {})
+        apply_plan(graph, lowering, HARDWARE)
     assert [v.rule for v in caught.value.violations] == ["lx_fit"]
     assert lowering.layouts["n0"].allocation == {}
 
@@ -202,7 +224,7 @@ def test_a_copy_the_graph_planned_keeps_its_own_division(monkeypatch):
     setattr(lowering.operations[1], CUT_COPY_OF_ATTR, "n0")
     editor = MagicMock()
     monkeypatch.setattr(apply_plan_module, "GraphEditor", lambda lowering: editor)
-    apply_plan(graph, lowering, HARDWARE, {})
+    apply_plan(graph, lowering, HARDWARE)
     editor.commit_division.assert_not_called()
 
 
@@ -250,3 +272,101 @@ def test_read_back_records_the_in_place_handoff_on_the_input():
     graph, (a, b, _) = chain()
     read_back_allocation(graph, HARDWARE, LOWERING, [], [], handoffs={"n0": "n1"})
     assert (a.handoff_child, b.handoff_child) == ("n1", None)
+
+
+def test_each_copy_out_must_match_one_inserted_copy():
+    graph, (source, consumer, _) = chain()
+    step = CopyOut(resident=False, position=0)
+    consumer.inputs[0].edge.steps.append(step)
+    copy = operation("copy_of_n0", reads=("n0",), **{CUT_COPY_OF_ATTR: "n0"})
+    # An op the tiling adds that names no op it drains is not a cut copy.
+    fill = operation("fill_n1")
+    assert _name_copy_outs(graph, [fill, copy], []) == {"copy_of_n0": "n0"}
+    assert step.name == "copy_of_n0"
+    with pytest.raises(AssertionError, match="tiling inserted copies of"):
+        _name_copy_outs(graph, [fill], [])
+    with pytest.raises(AssertionError, match="two cut copies"):
+        _name_copy_outs(
+            graph,
+            [copy, operation("again", reads=("n0",), **{CUT_COPY_OF_ATTR: "n0"})],
+            [],
+        )
+
+
+def test_a_copy_with_no_step_is_a_graph_output_with_no_crossing_edge():
+    graph, _ = chain()
+    copy = operation("copy_of_n2", reads=("n2",), **{CUT_COPY_OF_ATTR: "n2"})
+    assert _name_copy_outs(graph, [copy], ["n2"]) == {"copy_of_n2": "n2"}
+    with pytest.raises(AssertionError, match="does not copy out"):
+        _name_copy_outs(graph, [copy], [])
+    # A restickify no node reads is on no edge, and may be what the copy feeds.
+    graph.add_pinned_step(Restickify(name="r", pinned=True, position=1))
+    assert _name_copy_outs(graph, [copy], []) == {"copy_of_n2": "n2"}
+
+
+def test_the_copy_of_a_tiled_restickify_needs_no_step():
+    graph, _ = chain(1)
+    spec = TileSpec((TileAxis(host_dim=0, count=2),))
+    step = Restickify(name="r", pinned=True, position=1, tiling=spec)
+    graph.add_pinned_step(step)
+    # Every restickify on an edge, so none is dangling.
+    graph.data_edges.append(SimpleNamespace(steps=[step], src=None))
+    copy = operation("copy_of_r", reads=("r",), **{CUT_COPY_OF_ATTR: "r"})
+    assert _name_copy_outs(graph, [copy], []) == {"copy_of_r": "r"}
+    step.tiling = TileSpec()
+    with pytest.raises(AssertionError, match="does not copy out"):
+        _name_copy_outs(graph, [copy], [])
+
+
+def test_the_combine_of_a_reduction_tiling_needs_no_step():
+    # It drains the tile into the accumulator, so the graph copies nothing out.
+    graph, (source, _, _) = chain()
+    combine = operation("combine_n0", reads=("n0", "accum"), **{CUT_COPY_OF_ATTR: "n0"})
+    source.tiling = TileSpec((TileAxis(host_dim=0, count=2, is_reduction=True),))
+    assert _name_copy_outs(graph, [combine], []) == {"combine_n0": "n0"}
+    source.tiling = TileSpec((TileAxis(host_dim=0, count=2),))
+    with pytest.raises(AssertionError, match="does not copy out"):
+        _name_copy_outs(graph, [combine], [])
+
+
+def test_the_fill_of_a_reduction_tiling_is_left_to_work_division(monkeypatch):
+    # The fill runs before the loop. The combine runs in it, and takes a split from
+    # the plan.
+    graph, (source, _, _) = chain()
+    source.tiling = TileSpec((TileAxis(host_dim=0, count=2, is_reduction=True),))
+    lowering = lowering_of(graph)
+    for op in lowering.operations:
+        op.get_operation_name = op.get_name
+
+    def added(name, **attrs):
+        op = MagicMock(spec=ComputedBuffer, data=MagicMock(spec=Pointwise), **attrs)
+        op.get_name.return_value = name
+        return op
+
+    fill = added("fill_n0")
+    combine = added("combine_n0", **{CUT_COPY_OF_ATTR: "n0"})
+    monkeypatch.setattr(
+        apply_plan_module,
+        "apply_tilings",
+        lambda choices, lowering: lowering.operations.extend([fill, combine]),
+    )
+    monkeypatch.setattr(apply_plan_module, "is_looped", lambda op: op is combine)
+    assert _apply_tilings(graph, lowering) == {"combine_n0": "n0"}
+    assert deferred_work_division(lowering) == {"fill_n0"}
+
+
+@pytest.mark.parametrize("same_group", [True, False])
+def test_a_producer_copies_out_when_its_first_reader_leaves_its_loop_group(
+    same_group,
+):
+    """A restickify on the edge reads the producer's value, not the node at the
+    edge's end."""
+    spec = TileSpec((TileAxis(host_dim=0, count=2),))
+    graph, (producer, consumer) = chain(2)
+    producer.tiling = spec
+    step = Restickify(name="r", pinned=True, position=0)
+    consumer.inputs[0].edge.steps.append(step)
+    group_of = {"n0": 0, "r": 0 if same_group else 1, "n1": 1}
+    _read_cuts(graph, {"n0"}, set(), group_of)
+    copied = [s for s in consumer.inputs[0].edge.steps if isinstance(s, CopyOut)]
+    assert len(copied) == (0 if same_group else 1)

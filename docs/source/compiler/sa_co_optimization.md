@@ -295,13 +295,12 @@ Its price term is summed directly over the resident copies rather than compiled 
 
 ## The apply round
 
-`CoOptimizingAllocator._post_solve` runs `apply_chosen_tilings` on the chosen `TileSpec`s
-before the divisions are committed, so the ownership is built against the already-tiled op, the
-same apply the CP-SAT solve uses. `check_priced_footprints` then checks that each tiled buffer's
-applied per-core footprint is the one it was placed at, and `apply_plan` restates each
-tiled op's splits on the symbols its tile iterates, refusing with `Unsupported`
-only a split above 1 on an axis the tiling squeezed away; a copy-out takes the division of the op
-it drains. The anneal's placement stands, and the companion buffers the apply mints stay in HBM.
+`apply_plan` applies the chosen `TileSpec`s before it commits the divisions, so the ownership
+is built against the already-tiled op, the same apply the CP-SAT solve uses. It then checks that
+each resident tiled op's applied per-core footprint fits the one it was placed at, and restates
+each tiled op's splits on the symbols its tile iterates, refusing with `Unsupported` only a split
+above 1 on an axis the tiling squeezed away; a copy-out takes the division of the op it drains.
+The anneal's placement stands, and the companion buffers the apply mints stay in HBM.
 A refusal from the apply raises: it is a defect in `OpSplitSpace.admits`, not a graph to route
 around.
 

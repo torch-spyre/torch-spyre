@@ -69,6 +69,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionAndTiling,
     SolveError,
 )
+from torch_spyre._inductor.optimizer import apply_plan as apply_plan_module
 from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.wsr import span_overflow_hint_analysis
 from torch_spyre._inductor.wsr.coarse_tile import reject_nested_loops
@@ -183,6 +184,7 @@ def compile_span_overflow(fn, args, limit_bytes, *, in_solve=True):
     with (
         mock.patch.object(coarse_tiling, "tile_groups", spy),
         mock.patch.object(coarse_tiling, "apply_tilings", solve_applies),
+        mock.patch.object(apply_plan_module, "apply_tilings", solve_applies),
         mock.patch.object(coarse_tiling, "_span_overflow_menu", record_kept),
         contextlib.nullcontext() if in_solve else in_pass,
         span_limit(limit_bytes),
@@ -734,37 +736,6 @@ def _reads(*names):
     return SimpleNamespace(
         reads=[SimpleNamespace(name=name) for name in names], writes=[]
     )
-
-
-def test_a_k_tilings_fill_is_left_to_work_division():
-    """The fill op runs before the loop, and nothing in the solve's plan divides
-    it. The combine runs in the loop and takes a split from the plan."""
-    from torch._inductor.ir import ComputedBuffer, Pointwise
-
-    def added(name):
-        op = MagicMock(spec=ComputedBuffer, data=MagicMock(spec=Pointwise))
-        op.get_name.return_value = name
-        return op
-
-    graph = SimpleNamespace(operations=[_stand_in("buf0")])
-    setattr(graph, work_division._DEFERRED_WORK_DIVISION, set())
-    new_ops = [added("coarse_tile_fill_buf0"), added("coarse_tile_combine_buf0")]
-
-    def apply(choices, graph):
-        graph.operations[:0] = new_ops
-
-    with (
-        mock.patch.object(
-            coarse_tiling, "chosen_tilings", lambda graph, planned: {"buf0": _K}
-        ),
-        mock.patch.object(coarse_tiling, "apply_tilings", apply),
-        mock.patch.object(
-            coarse_tiling, "is_looped", lambda op: "combine" in op.get_name()
-        ),
-    ):
-        assert coarse_tiling.apply_chosen_tilings(graph, [])
-
-    assert work_division.deferred_work_division(graph) == {"coarse_tile_fill_buf0"}
 
 
 def test_span_overflow_tiling_refuses_ops_on_sharded_storage():

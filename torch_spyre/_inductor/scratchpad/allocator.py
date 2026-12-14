@@ -73,7 +73,6 @@ from torch_spyre._inductor.work_division_constraints import (
     JOINT_TILING_AND_DIVISION_ATTR,
 )
 from torch_spyre._inductor.scratchpad.plan_solver import (
-    ceil_div,
     cost_expr_record,
     CoreDivisionAndTiling,
     CoreDivisionBuffer,
@@ -138,7 +137,6 @@ from torch_spyre._inductor.scratchpad.graph_editor import (
 from torch_spyre._inductor.scratchpad.coarse_tiling import (
     MAX_SEARCH_TILE_DEPTH,
     SpanOverflowTilings,
-    apply_chosen_tilings,
     apply_planner_tilings,
     span_overflow_tilings,
 )
@@ -810,17 +808,16 @@ class ScratchpadAllocator:
         """Run pre-passes, assign LX addresses to eligible buffers, then run post-passes.
 
         This is a template method: the skeleton (pre-passes ->
-        generate buffers -> solve -> commit -> record reasons ->
-        push -> log -> post-passes) is fixed, while subclasses override the
+        generate buffers -> solve -> apply -> record reasons ->
+        log -> post-passes) is fixed, while subclasses override the
         ``_prepare_buffers`` / ``_solve`` / ``_post_solve`` /
-        ``_record_spill_reasons`` hooks to swap in their buffer type, solver
-        call, and post-solve commit. The base hooks implement the
-        fixed-division, placement-only flow.
+        ``_get_spill_reasons`` hooks to swap in their buffer type, solver
+        call, and post-solve checks. The base hooks implement the
+        fixed-division, placement-only flow. ``_apply_allocation`` is shared:
+        it is the only step that writes the plan into ``graph``.
 
-        Subclasses override hooks, never this body. A solve that must act on its
-        own result -- coarse tiling applies the tilings it selected -- does so
-        in ``_post_solve`` rather than by copying the skeleton: a copy silently
-        misses every later change to the shared steps (it already did, on
+        Subclasses override hooks, never this body: a copy silently misses
+        every later change to the shared steps (it already did, on
         ``_solve``'s arity).
 
         Args:
@@ -976,7 +973,7 @@ class ScratchpadAllocator:
         accepted_lx_relayouts: Sequence[LXRelayoutPlan],
     ) -> None:
         """Hook run after the solve and the relayout finalization, before the
-        plan is applied. Base: nothing to commit."""
+        plan is applied. Base: nothing to check."""
 
     def _apply_allocation(
         self,
@@ -998,12 +995,7 @@ class ScratchpadAllocator:
                 allocation, set(graph.graph_input_names)
             ),
         )
-        apply_plan(
-            self._optimization_graph,
-            graph,
-            self._hardware,
-            self._validated_drain_plans,
-        )
+        apply_plan(self._optimization_graph, graph, self._hardware)
         # The logs read residency off the solver's buffers, so record on them what
         # collective output staging placed.
         staged = {n.name: n for n in self._optimization_graph.nodes if n.drain_readers}
@@ -2768,7 +2760,7 @@ def _uneven_tile_sizes(
     does not divide the output range it tiles (#741 stage 2). Each tile is
     ``ceil(extent / count)`` long, which ``size / count`` would understate;
     the bytes are read off the tile layout ``predict_frame`` predicts, the one
-    the apply builds, so ``check_priced_footprints`` agrees with them.
+    the apply builds, so ``apply_plan``'s footprint check agrees with them.
     """
     sizes: dict[TileSpec, int] = {}
     for tiling in _solvable_tilings(buffer):
@@ -2824,70 +2816,6 @@ def _uneven_padded_extents(
             int(device_layout.device_size[device_dim]),
         )
     return extents
-
-
-def check_priced_footprints(
-    graph: GraphLowering, allocation: Sequence[CoreDivisionBuffer]
-) -> None:
-    """Every tiled buffer's applied per-core footprint fits the one it was
-    placed at, or this raises.
-
-    The solve divides the buffer's *total* size by
-    ``output_partition * output_tile_count`` -- or, for an uneven tiling, the
-    predicted tile by ``output_partition`` (``tile_sizes``); the apply divides
-    the op's ranges per dim and rebuilds the device layout through
-    ``_resize_device_layout``. Those agree only if resizing divides the
-    device byte size exactly. That is plausible: ``build_tiling_space`` never
-    tiles the stick dim, and the one stick-dim tiling a span-overflow menu
-    holds is the planner's, which ``_post_tile_stick_alignment_error`` keeps to
-    whole sticks. But per-dim device padding could re-round. An
-    applied footprint *larger* than the priced one would overlap whatever
-    was packed above this buffer's LX interval; a smaller one only leaves
-    part of the interval unused, so it is logged rather than refused.
-    """
-    for buffer in allocation:
-        if buffer.chosen_division is None:
-            continue
-        division = buffer.core_divisions[buffer.chosen_division]
-        tiling = division.tiling
-        if tiling.is_untiled:
-            continue
-        layout = graph.get_buffer(buffer.name).layout
-        device_layout = getattr(layout, "device_layout", None)
-        if device_layout is None:
-            raise Unsupported(
-                f"{buffer.name}: tiled as {tiling.label} but carries no device "
-                "layout to check the applied footprint against"
-            )
-        partition = division.output_partition
-        applied = ceil_div(get_device_size_in_bytes(device_layout), partition)
-        priced = buffer.per_core_size(buffer.chosen_division)
-        if applied < priced:
-            logger.debug(
-                "%s: applied per-core footprint %d bytes under tiling %s is "
-                "below the %d it was placed at",
-                buffer.name,
-                applied,
-                tiling.label,
-                priced,
-            )
-        elif applied > priced:
-            if tiling in buffer.tile_sizes:
-                how = (
-                    f"a predicted tile of {buffer.tile_sizes[tiling]} bytes "
-                    f"over {partition} cores"
-                )
-            else:
-                how = (
-                    f"{buffer.size} bytes over {partition} cores x "
-                    f"{tiling.output_tile_count} tiles"
-                )
-            raise Unsupported(
-                f"{buffer.name}: placed at a per-core footprint of {priced} "
-                f"bytes under tiling {tiling.label} ({how}), but the applied "
-                f"graph gives {applied}; its LX address is spaced for a "
-                "footprint the graph does not have"
-            )
 
 
 def _assert_drain_division_pairs(
@@ -3612,11 +3540,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         allocation: Sequence[Any],
         accepted_lx_relayouts: Sequence[LXRelayoutPlan],
     ) -> None:
-        """Put the tilings the joint solve chose onto the graph, and check each
-        drain it committed to LX against the carry's division pairs, before the
-        plan is applied."""
-        apply_chosen_tilings(graph, allocation)
-        check_priced_footprints(graph, allocation)
+        """Check each drain the solve committed to LX against the carry's
+        division pairs, before anything is written."""
         by_name = {b.name: b for b in allocation}
         for name, plan in self._validated_drain_plans.items():
             storage = by_name.get(name)
@@ -4781,7 +4706,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         """Whether the solver this allocator feeds picks coarse tilings that
         this allocator applies: off the split space of a solver that generates
         its divisions. CP-SAT takes its tilings off the menu instead
-        (``tilings_from_menu()``); ``apply_chosen_tilings`` applies either.
+        (``tilings_from_menu()``); ``apply_plan`` applies either.
         """
         assert self.layout_planning is not None
         return (
@@ -4865,7 +4790,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         not have -- is skipped. There is no single-base LX broadcast, so the
         cores without a local copy would read stale scratchpad; the same
         predicate rejects the buffer in ``get_ncores_for_buffers``, and by then
-        the division is committed and ``_post_solve`` can only raise. This is
+        the division is committed and ``apply_plan`` can only raise. This is
         the whole broadcast defense on this edge: unlike a producer-consumer
         edge, a clone has no write-view of its own for
         ``ResidencyEdge.match_pairs`` to compare against, since the clone's

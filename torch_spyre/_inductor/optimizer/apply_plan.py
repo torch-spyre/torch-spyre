@@ -12,21 +12,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Writes a solved optimization graph into the ``GraphLowering``: the work
-divisions, the LX views, the offsets, the clones that carry them, and the relayout copies. It keeps no map from the builder:
-it finds each op by the node's name."""
+"""Writes a solved optimization graph into the ``GraphLowering``. It is the only
+writer of the lowering after the solve, and keeps no map from the builder: it finds
+each op by the node's name."""
 
-from collections.abc import Mapping
+import math
+from collections.abc import Collection, Mapping, Sequence
 
 import sympy
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.graph import GraphLowering
-from torch._inductor.ir import ComputedBuffer, Operation
+from torch._inductor.ir import ComputedBuffer, Operation, Pointwise, Reduction
 
+from torch_spyre._C import get_device_size_in_bytes
 from torch_spyre._inductor import config, timing_recorder
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.ir import FixedTiledLayout
 from torch_spyre._inductor.logging_utils import get_inductor_logger
+from torch_spyre._inductor.loop_facts import is_looped
 from torch_spyre._inductor.loop_node import all_ops, flat_view
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.pass_utils import (
@@ -44,9 +47,10 @@ from torch_spyre._inductor.scratchpad.boundary_clones import (
     _hoisted_input_clone_entry,
     _post_loop_collective_accesses,
     assert_drain_plan_applicable,
+    validated_drain_plans,
 )
 from torch_spyre._inductor.scratchpad.coarse_tiling import (
-    JOINT_TILING_AND_DIVISION_ATTR,
+    apply_tilings,
     splits_on_tile,
 )
 from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
@@ -68,10 +72,11 @@ from torch_spyre._inductor.work_division import CoreDivision
 from torch_spyre._inductor.optimizer.hardware import Hardware
 from torch_spyre._inductor.optimizer.nodes import (
     ComputeNode,
+    InputNode,
     OpaqueNode,
     OpNode,
 )
-from torch_spyre._inductor.optimizer.steps import Restickify, Step
+from torch_spyre._inductor.optimizer.steps import CopyOut, Restickify, Step
 from torch_spyre._inductor.optimizer.tiling import TileSpec
 from torch_spyre._inductor.scratchpad.utils import (
     _is_tiled_advancing,
@@ -88,34 +93,35 @@ from torch_spyre._inductor.work_division import (
     hard_domain_violation,
     work_division_splits_are_legal,
 )
+from torch_spyre._inductor.work_division_constraints import (
+    JOINT_TILING_AND_DIVISION_ATTR,
+)
 from torch_spyre._inductor.wsr.loop_tiling_lowering import CUT_COPY_OF_ATTR
 
 logger = get_inductor_logger("scratchpad.apply_plan")
 
 
 def apply_plan(
-    graph: SpyreOptimizationGraph,
-    lowering: GraphLowering,
-    hardware: Hardware,
-    drain_plans: Mapping[str, DrainPlan],
+    graph: SpyreOptimizationGraph, lowering: GraphLowering, hardware: Hardware
 ) -> None:
     """Write the plan ``graph`` holds into ``lowering``, in place.
 
-    It writes the work divisions first, because the views LX holds each value
-    under follow from them. It then puts those views on the graph, checks every
-    decision, and only then writes the offsets, the clones that carry them, and
-    the relayout copies. A plan the check rejects raises ``RuleViolation``,
-    which fails the compile.
+    It writes the coarse tilings and the work divisions first, because the views
+    LX holds each value under follow from the committed divisions. It then puts
+    those views on the graph, checks every decision, and only then writes the
+    offsets, the clones that carry them, and the relayout copies. A plan the check
+    rejects raises ``RuleViolation``, which fails the compile.
     """
     with timing_recorder.stage("stage:Scratchpad:apply_plan"):
+        _assert_same_ops(graph, lowering)
+        # A fixed division plans no drain.
+        drain_plans: dict[str, DrainPlan] = {}
+        if not graph.division_is_fixed:
+            drain_plans = validated_drain_plans(
+                lowering, division_is_fixed=False, program=LoopProgram(lowering)
+            )
         editor = GraphEditor(lowering)
-        # A group the planner tiled before the solve has copies the graph planned.
-        planned = {entry.name for entry in graph.order}
-        copy_sources = {
-            op.get_name(): getattr(op, CUT_COPY_OF_ATTR)
-            for op in all_ops(lowering.operations)
-            if hasattr(op, CUT_COPY_OF_ATTR) and op.get_name() not in planned
-        }
+        copy_sources = _apply_tilings(graph, lowering)
         _commit_divisions(graph, lowering, editor, copy_sources)
         relayout_plans = [s.plan for s in graph.relayouts if s.plan is not None]
         check_completed_reduction_plans(lowering, relayout_plans)
@@ -132,8 +138,173 @@ def apply_plan(
         materialize_lx_relayouts(lowering, relayout_plans)
 
 
+def _assert_same_ops(graph: SpyreOptimizationGraph, lowering: GraphLowering) -> None:
+    """Refuse a graph built from another lowering, or from one a pass changed."""
+    lowered = [op.get_name() for op in all_ops(lowering.operations)]
+    planned = [entry.name for entry in graph.order if not isinstance(entry, InputNode)]
+    if lowered != planned:
+        raise AssertionError(
+            "the optimization graph was not built from this lowering: its ops are "
+            f"{planned}, the lowering's are {lowered}"
+        )
+
+
 def _ops_by_name(lowering: GraphLowering) -> dict[str, Operation]:
     return {op.get_name(): op for op in all_ops(lowering.operations)}
+
+
+def _tiled_entries(graph: SpyreOptimizationGraph) -> list[ComputeNode | Restickify]:
+    """The nodes, and the restickifies, the solve chose a tiling for. A node in a
+    loop already has that loop's tiling."""
+    return [
+        entry
+        for entry in graph.order
+        if isinstance(entry, (ComputeNode, Restickify))
+        and entry.name is not None
+        and entry.tiling is not None
+        and not entry.tiling.is_untiled
+        and not getattr(entry, "loop_path", ())
+    ]
+
+
+def _chosen_tilings(
+    graph: SpyreOptimizationGraph, ops: Mapping[str, Operation]
+) -> dict[str, TileSpec]:
+    """The tiling the solve chose for each op, by operation name (the key
+    ``apply_tilings`` consumes)."""
+    choices = {}
+    for entry in _tiled_entries(graph):
+        assert entry.name is not None and entry.tiling is not None
+        choices[ops[entry.name].get_operation_name()] = entry.tiling
+    return choices
+
+
+def _apply_tilings(
+    graph: SpyreOptimizationGraph, lowering: GraphLowering
+) -> dict[str, str]:
+    """Apply the tilings the solve chose. Returns the op each cut copy drains, by
+    the copy's name; each copy gives its name to the graph's ``CopyOut`` steps it
+    stands for. A K tiling's fill runs before the loop and no choice of the solve
+    divides it, so it joins the ops left to the work-division passes."""
+    ops = _ops_by_name(lowering)
+    choices = _chosen_tilings(graph, ops)
+    if not choices:
+        return {}
+    for name, spec in choices.items():
+        logger.debug("chosen_tiling: %s -> %s", name, spec.label)
+    # The copy of a tiled graph output becomes the output, so read the names first.
+    outputs = set(lowering.get_output_names())
+    try:
+        apply_tilings(choices, lowering)
+    except Unsupported as exc:
+        chosen = ", ".join(
+            f"{name}={spec.label}" for name, spec in sorted(choices.items())
+        )
+        exc.add_note(f"auto_coarse_tiling chose: {chosen}")
+        raise
+    after = _ops_by_name(lowering)
+    assert len(after) >= len(ops), "coarse tiling apply must not drop operations"
+    added = [op for name, op in after.items() if name not in ops]
+    deferred_work_division(lowering).update(
+        op.get_name()
+        for op in added
+        if not is_looped(op)
+        and isinstance(op, ComputedBuffer)
+        and isinstance(op.data, (Pointwise, Reduction))
+    )
+    copy_sources = _name_copy_outs(graph, added, outputs)
+    _check_tiled_footprints(graph, lowering)
+    return copy_sources
+
+
+def _name_copy_outs(
+    graph: SpyreOptimizationGraph, added: Sequence[Operation], outputs: Collection[str]
+) -> dict[str, str]:
+    """Match the cut copies among the ops the tiling inserted to the graph's
+    ``CopyOut`` steps, and give each step its copy's name.
+
+    Every producer the graph copies out has a copy. A copy with no step drains a
+    graph output or a tiled restickify, which has no edge of its own, or feeds a
+    restickify whose output no node reads, which is on no edge. The combine of a
+    tiling along a reduction axis has none either: that tiling copies nothing out.
+    """
+    drained: dict[str, Operation] = {}
+    for op in added:
+        source = getattr(op, CUT_COPY_OF_ATTR, None)
+        if source is None:
+            continue
+        assert source not in drained, f"{source} has two cut copies"
+        drained[source] = op
+    copy_outs: dict[str, list[CopyOut]] = {}
+    for edge in graph.data_edges:
+        steps = [step for step in edge.steps if isinstance(step, CopyOut)]
+        if steps:
+            assert edge.src.node is not None
+            copy_outs.setdefault(edge.src.node.name, []).extend(steps)
+    assert set(copy_outs) <= set(drained), (
+        f"the graph copies out {sorted(copy_outs)}, the tiling inserted copies of "
+        f"{sorted(drained)}"
+    )
+    stepless = {
+        entry.name
+        for entry in _tiled_entries(graph)
+        if isinstance(entry, Restickify)
+        or (entry.tiling is not None and not entry.tiling.is_clean)
+    }
+    unexplained = set(drained) - set(copy_outs) - set(outputs) - stepless
+    on_an_edge = {step for edge in graph.data_edges for step in edge.steps}
+    dangling = any(
+        isinstance(entry, Restickify) and entry not in on_an_edge
+        for entry in graph.order
+    )
+    assert not unexplained or dangling, (
+        f"the tiling copied out {sorted(unexplained)}, which the graph does not "
+        "copy out"
+    )
+    for source, steps in copy_outs.items():
+        for step in steps:
+            step.name = drained[source].get_name()
+    return {op.get_name(): source for source, op in drained.items()}
+
+
+def _check_tiled_footprints(
+    graph: SpyreOptimizationGraph, lowering: GraphLowering
+) -> None:
+    """Every resident tiled op's applied per-core footprint fits the one it was
+    placed at, or this raises.
+
+    The solve divides the buffer's total size by the output partition times the
+    tile count, or for an uneven tiling the predicted tile by the partition; the
+    apply divides the op's ranges per dim and rebuilds the device layout. The two
+    agree when resizing divides the device bytes exactly, which per-dim padding
+    could break. A tile on the stick dim holds whole sticks, so it cannot. An
+    applied footprint larger than the placed one would overlap whatever was
+    packed above it.
+    """
+    for node in _tiled_entries(graph):
+        if not node.resident:
+            continue
+        assert node.name is not None and node.tiling is not None
+        assert node.footprint is not None and node.core_division is not None
+        device_layout = getattr(
+            lowering.get_buffer(node.name).layout, "device_layout", None
+        )
+        if device_layout is None:
+            raise Unsupported(
+                f"{node.name}: tiled as {node.tiling.label} but carries no device "
+                "layout to check the applied footprint against"
+            )
+        partition = math.prod(
+            factor for axis, factor in node.core_division.factors if not axis.reduction
+        )
+        applied = -(-get_device_size_in_bytes(device_layout) // partition)
+        if applied > node.footprint:
+            raise Unsupported(
+                f"{node.name}: placed at a per-core footprint of {node.footprint} "
+                f"bytes under tiling {node.tiling.label} over {partition} cores, "
+                f"but the applied graph gives {applied}; its LX address is spaced "
+                "for a footprint the graph does not have"
+            )
 
 
 def _label(core_division: CoreDivision) -> str:

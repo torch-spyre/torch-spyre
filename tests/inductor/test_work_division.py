@@ -5103,37 +5103,41 @@ class TestCoOptimizingAllocator(unittest.TestCase):
     def test_a_tiling_the_applied_graph_outgrew_is_refused(self):
         """A tiled buffer's applied footprint must fit the one it was placed at."""
         spec = TileSpec((TileAxis(0, 4),))
-        buf = CoreDivisionBuffer(
+        node = PointwiseNode(
             name="buf0",
-            size=1024,
-            uses=[0, 1],
-            first_use_is_read=False,
-            in_place_parents=[],
-            residency_reason=None,
-            core_divisions=[CoreDivisionAndTiling(tiling=spec)],
-            chosen_division=0,
+            layout=None,
+            axes=(),
+            out=OutPort(),
+            inputs=(),
+            tiling=spec,
+            core_division=CoreDivision(),
+            resident=True,
+            offset=0,
+            footprint=256,
         )
-        graph = SimpleNamespace(
+        graph = SpyreOptimizationGraph()
+        graph.add(node)
+        lowering = SimpleNamespace(
             get_buffer=lambda name: SimpleNamespace(
                 layout=SimpleNamespace(device_layout=object())
             )
         )
-        # Priced at 1024 bytes over 1 core x 4 tiles = 256; a smaller applied
+        # Placed at 256 bytes (1024 over 1 core x 4 tiles); a smaller applied
         # footprint fits the interval.
         for applied in (256, 128):
             with patch.object(
-                allocator_module, "get_device_size_in_bytes", return_value=applied
+                apply_plan_module, "get_device_size_in_bytes", return_value=applied
             ):
-                allocator_module.check_priced_footprints(graph, [buf])
+                apply_plan_module._check_tiled_footprints(graph, lowering)
         # The graph kept the full extent: the address is spaced for a quarter of
         # what will be written there.
         with (
             patch.object(
-                allocator_module, "get_device_size_in_bytes", return_value=1024
+                apply_plan_module, "get_device_size_in_bytes", return_value=1024
             ),
             self.assertRaises(Unsupported) as caught,
         ):
-            allocator_module.check_priced_footprints(graph, [buf])
+            apply_plan_module._check_tiled_footprints(graph, lowering)
         self.assertIn("buf0", str(caught.exception))
 
 
@@ -5381,7 +5385,6 @@ class TestTiledSplitsAfterAUnitTile(unittest.TestCase):
             )
             op.operation_name = op.name
             op.iteration_space_ownership = None
-            before = list(iteration_space_from_op(op))
             graph = MagicMock(operations=[op])
             axes = tuple(
                 Axis(sym, extent) for sym, extent in iteration_space_from_op(op).items()
@@ -5400,25 +5403,15 @@ class TestTiledSplitsAfterAUnitTile(unittest.TestCase):
                     tiling=tiling,
                 )
             )
-            allocation = [
-                CoreDivisionBuffer(
-                    name=op.name,
-                    size=2 * math.prod(sizes),
-                    uses=[0],
-                    core_divisions=[
-                        CoreDivisionAndTiling(
-                            splits={
-                                before[p]: f for p, f in splits_by_position.items()
-                            },
-                            tiling=tiling,
-                        )
-                    ],
-                    chosen_division=0,
-                )
-            ]
             with patch.object(coarse_tiling, "tile_groups", post_stickify(tiling)):
-                coarse_tiling.apply_chosen_tilings(graph, allocation)
-                yield SimpleNamespace(graph=graph, solved=solved, op=op)
+                copy_sources = apply_plan_module._apply_tilings(solved, graph)
+                yield SimpleNamespace(
+                    graph=graph,
+                    solved=solved,
+                    op=op,
+                    editor=MagicMock(),
+                    copy_sources=copy_sources,
+                )
 
     @staticmethod
     def _by_extent(op, splits):
@@ -5428,13 +5421,12 @@ class TestTiledSplitsAfterAUnitTile(unittest.TestCase):
         return {int(extents[sym]): factor for sym, factor in splits.items()}
 
     def _committed(self, applied, copy_sources=None):
-        editor = MagicMock()
         apply_plan_module._commit_divisions(
-            applied.solved, applied.graph, editor, copy_sources or {}
+            applied.solved, applied.graph, applied.editor, copy_sources or {}
         )
         return {
             c.args[0].get_name(): self._by_extent(c.args[0], c.args[1])
-            for c in editor.commit_division.call_args_list
+            for c in applied.editor.commit_division.call_args_list
         }
 
     def test_splits_follow_their_axes_past_a_squeezed_dim(self):
