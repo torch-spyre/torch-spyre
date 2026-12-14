@@ -195,7 +195,6 @@ from collections.abc import Mapping, Sequence
 
 import regex
 import sympy
-from sympy.utilities.lambdify import implemented_function
 from sympy.logic.boolalg import SOPform
 
 from .work_division import (
@@ -211,6 +210,7 @@ from .work_division import (
     piecewise,
 )
 from . import config
+from .scratchpad.symbolics import sym
 
 
 @dataclasses.dataclass
@@ -346,11 +346,11 @@ class ArgTraffic:
         if self.broadcast or self.replication == 1:
             return 0
         loads = self.elems * self.loop_factor * self.replication * (1 - self.is_lx)
-        if isinstance(self.replication, sympy.Basic):
+        if isinstance(self.replication, sym.Basic):
             # A candidate can choose no replication. Keep that same case in the
             # symbolic price; otherwise ordinary partitioned reads pay the much
             # lower per-core replica rate merely because the split was undecided.
-            loads *= sympy.Piecewise((0, sympy.Eq(self.replication, 1)), (1, True))
+            loads *= sym.piecewise((0, sym.Eq(self.replication, 1)), (1, True))
         return loads
 
     @property
@@ -1130,23 +1130,23 @@ def _op_cols(o) -> float:
 
 def _is_sym(*vals) -> bool:
     """True if any value is a sympy expression rather than a number."""
-    return any(isinstance(v, sympy.Basic) and not v.is_number for v in vals)
+    return any(isinstance(v, sym.Basic) and not v.is_number for v in vals)
 
 
 def _eq(a, b):
     """``a == b``, as a sympy ``Eq`` only when either side is symbolic."""
-    return sympy.Eq(a, b) if _is_sym(a, b) else a == b
+    return sym.Eq(a, b) if _is_sym(a, b) else a == b
 
 
 def _ge(a, b):
     """``a >= b``, as a sympy ``Ge`` only when either side is symbolic."""
-    return sympy.Ge(a, b) if _is_sym(a, b) else a >= b
+    return sym.Ge(a, b) if _is_sym(a, b) else a >= b
 
 
 def _piecewise_fold(expr):
-    """``sympy.piecewise_fold(expr)`` when ``expr`` is symbolic; a number is
+    """``sym.piecewise_fold(expr)`` when ``expr`` is symbolic; a number is
     returned unchanged."""
-    return sympy.piecewise_fold(expr) if _is_sym(expr) else expr
+    return sym.piecewise_fold(expr) if _is_sym(expr) else expr
 
 
 def _select(flag, if_true, if_false):
@@ -1157,8 +1157,8 @@ def _select(flag, if_true, if_false):
     ``lambdify`` directly. Both arms are evaluated eagerly, so the unused one
     must be safe to compute (e.g. ``underfill_eff`` returns 1.0 for
     ``rows <= 0``)."""
-    if isinstance(flag, sympy.Basic) and flag not in (sympy.true, sympy.false):
-        return sympy.Piecewise((if_true, flag), (if_false, True))
+    if isinstance(flag, sym.Basic) and flag not in (sym.true, sym.false):
+        return sym.piecewise((if_true, flag), (if_false, True))
     return if_true if flag else if_false
 
 
@@ -1370,7 +1370,7 @@ def _matmul_mac_peak(o, params: "CostParams") -> float:
             else params.bmm_3d2d_mac_peak_hi_ns
         )
     b, a_def, b_def = _bmm_layout_pair(o)
-    if isinstance(o.cores, sympy.Basic):
+    if isinstance(o.cores, sym.Basic):
         # TODO: make symbolic
         return params.mac_peak_per_core_ns
     if b < params.bmm_default_min_batch or o.cores < params.bmm_default_min_cores:
@@ -1543,12 +1543,26 @@ def _replicated_operand_reads(ops: list, p: "CostParams") -> tuple:
     return total_bytes, ns
 
 
+class ImplementedFunctionBase(sympy.Function):
+    """A function whose numeric value is its class's ``_imp_``, as for one made
+    by ``sympy.utilities.lambdify.implemented_function``, but a subclass rather
+    than an undefined function: symengine keeps the sympy class of a subclass,
+    so the CP-SAT printer still finds ``_imp_`` on a symengine objective. Both
+    sympy's printer and the symengine one dispatch a subclass to
+    ``_SympyExprToCpSat._print_ImplementedFunctionBase`` by its ``Base``
+    suffix. ``lambdify`` and ``evalf`` call ``_imp_`` as they do for an
+    implemented function."""
+
+
+_implemented_functions: dict[str, type[ImplementedFunctionBase]] = {}
+
+
 def _decode_delivery_price(weight_bytes, p: "CostParams"):
     """A decode weight's delivery price as a functor of the work division: an
-    implemented function (``sympy.utilities.lambdify.implemented_function``) of the
-    op's M split, K split and core count whose ``_imp_`` is the ns to stream
-    ``weight_bytes`` at the delivery rate of that ``(m, k, cores)`` beyond their
-    time at the peak, clamped at zero and rounded to an integer.
+    :class:`ImplementedFunctionBase` of the op's M split, K split and core count
+    whose ``_imp_`` is the ns to stream ``weight_bytes`` at the delivery rate of
+    that ``(m, k, cores)`` beyond their time at the peak, clamped at zero and
+    rounded to an integer.
 
     As a Piecewise over the splits the price took ~30 s to rewrite and lower per
     matmul; as a functor each engine evaluates it at the divisions it considers:
@@ -1564,9 +1578,14 @@ def _decode_delivery_price(weight_bytes, p: "CostParams"):
     # lambdify prints the name as a Python identifier.
     tag = regex.sub(r"\W", "_", f"{weight_bytes}_{p.bw_peak_gbps!r}")
     name = f"decode_delivery_price_{tag}"
-    return implemented_function(
-        sympy.Function(name, integer=True, nonnegative=True), price
-    )
+    function = _implemented_functions.get(name)
+    if function is None:
+        function = _implemented_functions[name] = type(
+            name,
+            (ImplementedFunctionBase,),
+            {"_imp_": staticmethod(price), "is_integer": True, "is_nonnegative": True},
+        )
+    return function
 
 
 def _decode_weight(op) -> tuple | None:
@@ -1643,7 +1662,7 @@ def _decode_weight_delivery_excess(ops: list, p: "CostParams"):
         else:
             is_lx = int(arg.is_lx) if isinstance(arg.is_lx, bool) else arg.is_lx
             price = _decode_delivery_price(full, p)
-            excess = (1 - is_lx) * price(m_split, k_split, cores)
+            excess = (1 - is_lx) * sym.implemented(price, m_split, k_split, cores)
         if arg.is_graph_boundary:
             external[arg.name] = (
                 max(external[arg.name], excess) if arg.name in external else excess
@@ -1752,11 +1771,11 @@ def _partitioned_operand_terms(ops: list, p: "CostParams"):
                 ):
                     continue
                 if (
-                    isinstance(arg.replication, sympy.Basic)
+                    isinstance(arg.replication, sym.Basic)
                     and arg.replication.free_symbols
                 ):
-                    partitioned = sympy.Piecewise(
-                        (1, sympy.Eq(arg.replication, 1)), (0, True)
+                    partitioned = sym.piecewise(
+                        (1, sym.Eq(arg.replication, 1)), (0, True)
                     )
                 elif arg.replication == 1:
                     partitioned = 1
@@ -2103,7 +2122,7 @@ def _reduction_bw_cores_factor(cores, p):
     with `cores` active cores. Piecewise-linear in log2(cores) over the measured anchor
     table; 1.0 at cores>=32 (or unknown) so the cores=32 gold path is unchanged."""
     g = p.red_bw_cores_g
-    if isinstance(cores, sympy.Basic):
+    if isinstance(cores, sym.Basic):
         # TODO: make symbolic
         return 1.0
     if cores is None or cores >= 32:
@@ -2299,7 +2318,7 @@ def _matmul_batch_split_ns(ops: list, p: CostParams):
         if axes is None:
             continue
         (batch, batch_split), (m_extent, m_split), *_ = axes
-        batch = sympy.sympify(batch)
+        batch = sym.sympify(batch)
         if not batch.is_Integer or batch <= 1:
             continue
         m_max = max(1, int(m_extent) // max(1, p.mm_batch_split_min_m_rows))
@@ -2308,14 +2327,14 @@ def _matmul_batch_split_ns(ops: list, p: CostParams):
         trip = max(1, getattr(o, "loop_trip", 1) or 1)
 
         def log2(value):
-            if isinstance(value, sympy.Basic) and value.free_symbols:
-                return sympy.log(value) / math.log(2)
+            if isinstance(value, sym.Basic) and value.free_symbols:
+                return sym.log(value) / math.log(2)
             return math.log2(max(1, int(value)))
 
         b_steps, m_steps = log2(batch_split), log2(m_split)
         forgone = math.log2(m_max) - m_steps
-        if isinstance(b_steps, sympy.Basic) or isinstance(forgone, sympy.Basic):
-            steps = sympy.Min(b_steps, sympy.Max(0, forgone))
+        if isinstance(b_steps, sym.Basic) or isinstance(forgone, sym.Basic):
+            steps = sym.min(b_steps, sym.max(0, forgone))
         else:
             steps = min(b_steps, max(0.0, forgone))
         total += rate * trip * steps
@@ -2350,7 +2369,7 @@ def _matmul_ns_bundled(ops: list, p: CostParams) -> float:
         if o.is_matmul:
             m_dev = o.matmul_rows_per_core * o.matmul_m_split
             n_dev = o.matmul_cols_per_core * o.matmul_n_split
-            if isinstance(m_dev, sympy.Basic) or isinstance(n_dev, sympy.Basic):
+            if isinstance(m_dev, sym.Basic) or isinstance(n_dev, sym.Basic):
                 # TODO: make symbolic
                 continue
             if m_dev >= n_dev:  # M is the longer output dim
@@ -2381,10 +2400,10 @@ def _lazy_min(r, w):
     of the objective (the CP-SAT table lowering, ``lambdify``, ``evalf``) handles the
     unevaluated node; numeric inputs take the plain ``min``.
     """
-    if isinstance(r, sympy.Basic) or isinstance(w, sympy.Basic):
+    if isinstance(r, sym.Basic) or isinstance(w, sym.Basic):
         if getattr(r, "free_symbols", None) or getattr(w, "free_symbols", None):
-            return sympy.Min(r, w, evaluate=False)
-        return sympy.Min(r, w)
+            return sym.lazy_min(r, w)
+        return sym.min(r, w)
     return min(r, w)
 
 
@@ -2524,10 +2543,10 @@ def _dma_request_excess_ns(
             return requests <= limit
         # Each affine run branch is a static coefficient times one split.
         # Tighten the comparison to an integer split bound before CP-SAT.
-        coefficient, split = requests.as_coeff_Mul()
+        coefficient, split = sym.as_coeff_Mul(requests)
         if split.is_Symbol and coefficient > 0:
-            return sympy.Le(split, sympy.floor(limit / coefficient))
-        return sympy.Le(requests, limit)
+            return sym.Le(split, sym.floor(limit / coefficient))
+        return sym.Le(requests, limit)
 
     def for_run(requests):
         branches = []
@@ -2560,9 +2579,12 @@ def _dma_request_excess_ns(
     # Price each physical run branch separately. This avoids a reciprocal
     # of a decision, conditional comparisons of conditional expressions, and
     # nested fixed-point time Max nodes. Values remain in ns throughout.
-    if isinstance(raw_requests, sympy.Piecewise):
-        return sympy.Piecewise(
-            *((for_run(value), condition) for value, condition in raw_requests.args)
+    if isinstance(raw_requests, sym.Piecewise):
+        return sym.piecewise(
+            *(
+                (for_run(value), condition)
+                for value, condition in sym.piecewise_pairs(raw_requests)
+            )
         )
     return for_run(raw_requests)
 
@@ -2741,7 +2763,7 @@ def _read_burst_excess_ns(ops: list, p: "CostParams"):
             run = getattr(arg, "read_run_bytes", None)
             if arg.role != "input" or run is None:
                 continue
-            replication = sympy.sympify(arg.replication)
+            replication = sym.sympify(arg.replication)
             if not arg.broadcast and replication.is_number and replication != 1:
                 continue
             payload = arg.elems * op.dtype_bytes
@@ -2749,7 +2771,7 @@ def _read_burst_excess_ns(ops: list, p: "CostParams"):
             # a candidate-tiled arg keeps its full extent: drop the per-tile LX
             # size (`dump_cost_model._per_tile_elems`) so the count is concrete.
             if _is_sym(arg.is_lx):
-                payload = sympy.sympify(payload).xreplace({arg.is_lx: 0})
+                payload = sym.sympify(payload).xreplace({arg.is_lx: 0})
             if payload <= 0:
                 continue
             requests = _piecewise_fold(payload / run)
@@ -2774,13 +2796,13 @@ def _read_burst_excess_ns(ops: list, p: "CostParams"):
                 tiers.append((ns, floor, cap, threshold, _eq(op.cores, cores)))
 
             def at_most(value, limit):
-                coefficient, split = value.as_coeff_Mul()
+                coefficient, split = sym.as_coeff_Mul(value)
                 if split.is_Symbol and coefficient > 0:
-                    return sympy.Le(split, sympy.floor(limit / coefficient))
-                return sympy.Le(value, limit)
+                    return sym.Le(split, sym.floor(limit / coefficient))
+                return sym.Le(value, limit)
 
             def for_run(value):
-                concrete = not isinstance(value, sympy.Basic) or not value.free_symbols
+                concrete = not isinstance(value, sym.Basic) or not value.free_symbols
                 if concrete:
                     v = builtins.min(
                         builtins.max(float(value), min_requests), max_requests
@@ -2792,7 +2814,7 @@ def _read_burst_excess_ns(ops: list, p: "CostParams"):
                     elif floor == cap:
                         priced = floor
                     else:
-                        priced = sympy.Piecewise(
+                        priced = sym.piecewise(
                             (floor, at_most(value, threshold)),
                             (value * ns - byte_time, at_most(value, max_requests)),
                             (cap, True),
@@ -2800,9 +2822,12 @@ def _read_burst_excess_ns(ops: list, p: "CostParams"):
                     branches.append((priced, at_cores))
                 return piecewise(*branches, (0, True))
 
-            if isinstance(requests, sympy.Piecewise):
-                excess = sympy.Piecewise(
-                    *((for_run(value), condition) for value, condition in requests.args)
+            if isinstance(requests, sym.Piecewise):
+                excess = sym.piecewise(
+                    *(
+                        (for_run(value), condition)
+                        for value, condition in sym.piecewise_pairs(requests)
+                    )
                 )
             else:
                 excess = for_run(requests)
@@ -2836,9 +2861,9 @@ def _topk_outer_bw_cases(o, p: CostParams) -> list[tuple] | None:
     steps = sorted(rates.items(), reverse=True)
     if not _is_sym(o.cores):
         rate = next((r for least, r in steps if o.cores >= least), steps[-1][1])
-        return [(rate, sympy.true)]
-    cases = [(rate, sympy.Ge(o.cores, least)) for least, rate in steps[:-1]]
-    return cases + [(steps[-1][1], sympy.true)]
+        return [(rate, sym.true)]
+    cases = [(rate, sym.Ge(o.cores, least)) for least, rate in steps[:-1]]
+    return cases + [(steps[-1][1], sym.true)]
 
 
 def _eff_bw(o, p: CostParams):
@@ -2877,18 +2902,18 @@ def _eff_bw_cases(o, p: CostParams) -> list[tuple]:
     """
     pat = getattr(o, "hbm_pattern", "")
     if pat == "restickify" or pat == "reduce_outer":
-        return _topk_outer_bw_cases(o, p) or [(_eff_bw(o, p), sympy.true)]
+        return _topk_outer_bw_cases(o, p) or [(_eff_bw(o, p), sym.true)]
     undecided = list(dict.fromkeys(a.is_lx for a in o.args if _is_sym(a.is_lx)))
     if not undecided:
         decided = [
             dataclasses.replace(a, is_lx=bool(a.is_lx))
-            if isinstance(a.is_lx, sympy.Basic)
+            if isinstance(a.is_lx, sym.Basic)
             else a
             for a in o.args
         ]
-        return [(_eff_bw(dataclasses.replace(o, args=decided), p), sympy.true)]
+        return [(_eff_bw(dataclasses.replace(o, args=decided), p), sym.true)]
     if len(undecided) > _EFF_BW_MAX_UNDECIDED:
-        return [(None, sympy.true)]
+        return [(None, sym.true)]
     groups: dict = {}
     for bits in itertools.product((0, 1), repeat=len(undecided)):
         value = dict(zip(undecided, bits))
@@ -2903,7 +2928,7 @@ def _eff_bw_cases(o, p: CostParams) -> list[tuple]:
             list(bits)
         )
     if len(groups) == 1:
-        return [(next(iter(groups)), sympy.true)]
+        return [(next(iter(groups)), sym.true)]
     # Minimize each group's assignments over sympy placeholders (SOPform is
     # sympy's), then spell the result in the active algebra: a placeholder is
     # its residency at 1, its negation the residency at 0.
@@ -2912,12 +2937,12 @@ def _eff_bw_cases(o, p: CostParams) -> list[tuple]:
 
     def spelled(cond):
         if isinstance(cond, sympy.And):
-            return sympy.And(*(spelled(c) for c in cond.args))
+            return sym.And(*(spelled(c) for c in cond.args))
         if isinstance(cond, sympy.Or):
-            return sympy.Or(*(spelled(c) for c in cond.args))
+            return sym.Or(*(spelled(c) for c in cond.args))
         if isinstance(cond, sympy.Not):
-            return sympy.Eq(residency[cond.args[0]], 0)
-        return sympy.Eq(residency[cond], 1)
+            return sym.Eq(residency[cond.args[0]], 0)
+        return sym.Eq(residency[cond], 1)
 
     return [(bw, spelled(SOPform(flags, minterms))) for bw, minterms in groups.items()]
 
@@ -2927,7 +2952,7 @@ def _cases_piecewise(cases: list[tuple]):
     for one case, else a Piecewise whose last arm is the default."""
     if len(cases) == 1:
         return cases[0][0]
-    return sympy.Piecewise(*cases[:-1], (cases[-1][0], True))
+    return sym.piecewise(*cases[:-1], (cases[-1][0], True))
 
 
 def predict_ops(ops: list, params: CostParams | None = None) -> float:
@@ -2981,7 +3006,7 @@ def predict_ops(ops: list, params: CostParams | None = None) -> float:
             per_op_mem += _cases_piecewise(priced)
     # The override, when it applies, replaces the whole bundle-level model below,
     # so a residency-dependent override selects between the two.
-    override_always = any(cond == sympy.true for cond in override)
+    override_always = any(cond == sym.true for cond in override)
     # Only the fused-reduction branch below raises this; every other path leaves it at 0
     # so the `max()` at `mem_t` is a no-op for them.
     if override_always:
@@ -3037,7 +3062,7 @@ def predict_ops(ops: list, params: CostParams | None = None) -> float:
     else:
         mem = _peak_mem_ns(r, w, p)
     if override and not override_always:
-        mem = sympy.Piecewise((per_op_mem, sympy.Or(*override)), (mem, True))
+        mem = sym.piecewise((per_op_mem, sym.Or(*override)), (mem, True))
     # Replace the stores' peak-rate charge with the writing cores' limited rate.
     mem = mem + _store_core_excess_ns(ops, p)
     # Sharing slows delivery of these same reads; it does not add HBM bytes.

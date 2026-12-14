@@ -93,6 +93,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     build_relayout_copy,
     relayout_copy_name,
 )
+from torch_spyre._inductor.scratchpad import symbolics
 from torch_spyre._inductor.scratchpad.residency_rules import buffer_residency_reason
 from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
     BestFitLayoutSolver,
@@ -3876,6 +3877,26 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         program: LoopProgram,
         span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
     ) -> Sequence[Any]:
+        # The solver's symbols, the features and the objective are all built in
+        # the library the solver lowers (``objective_algebra``): symengine for
+        # CP-SAT, where sympy's evaluated Piecewise and relational nodes were
+        # most of the pricing time.
+        with symbolics.use_algebra(solver.objective_algebra()):
+            return self._solve_in_algebra(
+                solver,
+                graph,
+                program=program,
+                span_overflow_menus=span_overflow_menus,
+            )
+
+    def _solve_in_algebra(
+        self,
+        solver: MemoryPlanSolver,
+        graph: GraphLowering,
+        *,
+        program: LoopProgram,
+        span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
+    ) -> Sequence[Any]:
         assert isinstance(solver, CoreDivisionLayoutSolver)
         if (
             config.auto_coarse_tiling
@@ -3982,8 +4003,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             bundle_terms = predict_bundles(
                 pricing_ops, op_features, params=_COST_PARAMS
             )
-            cost_expr = sympy.sympify(sum(term for _, term in bundle_terms))
-        except (ValueError, RuntimeError, TypeError) as e:
+            cost_expr = symbolics.sym.sympify(sum(term for _, term in bundle_terms))
+        except (ValueError, RuntimeError, TypeError, symbolics.SympifyError) as e:
             logger.warning(
                 "cost objective unavailable (%s: %s); the solver falls back to its "
                 "own objective",
@@ -4013,7 +4034,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 (b for b in solver.buffers if isinstance(b, RelayoutCopyBuffer)),
                 key=lambda b: b.name,
             ):
-                cost_expr = cost_expr + copy.cost_term()
+                cost_expr = cost_expr + symbolics.sym.sympify(copy.cost_term())
             # Last, the tie-break: plans the terms above price equally are
             # ranked by how many cores their ops use.
             core_tiebreak = self._idle_core_tiebreak(
@@ -4096,8 +4117,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         to choose contributes nothing."""
         per_core = _COST_PARAMS.idle_core_tiebreak_ns
         if per_core <= 0:
-            return sympy.Integer(0)
-        return sympy.sympify(
+            return symbolics.sym.Integer(0)
+        return symbolics.sym.sympify(
             sum(
                 per_core * (config.sencores - buf.sym_cores)
                 for buf in buffers
@@ -4121,8 +4142,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         constant, or nothing."""
         per_trip = _COST_PARAMS.extra_tile_tiebreak_ns
         if per_trip <= 0:
-            return sympy.Integer(0)
-        return sympy.sympify(
+            return symbolics.sym.Integer(0)
+        return symbolics.sym.sympify(
             sum(
                 per_trip * (count - 1)
                 for buf in buffers
@@ -4194,7 +4215,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 if not axis.is_reduction and axis.host_dim in buffer.padded_extents:
                     _, device = buffer.padded_extents[axis.host_dim]
                     padded = buffer.padded_extent(axis.host_dim, only)
-                    sym_padding[var] = sympy.Rational(padded, device)
+                    sym_padding[var] = symbolics.sym.Rational(padded, device)
         elif menu is not None or config.auto_coarse_tiling:
             for (host_dim, is_reduction), symbol in buffer.sym_tile_counts.items():
                 spec = TileSpec((TileAxis(host_dim, 1, is_reduction),))

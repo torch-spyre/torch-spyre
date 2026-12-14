@@ -59,6 +59,7 @@ from .lx_read_contracts import (
     has_partial_read,
     local_read_certificate,
 )
+from .scratchpad.symbolics import sym
 from .pass_utils import (
     PerCoreView,
     SchedNodeArg,
@@ -1991,11 +1992,11 @@ def _resolve_work_div_hint(
     loop_var_dims = getattr(op, "work_div_loop_info", {})
     splits: dict[Symbol, int] = {}
     for name, split in dim_to_split.items():
-        for sym in it_space:
-            if sym in splits:
+        for var in it_space:
+            if var in splits:
                 continue
-            if name in loop_var_dims.get(sym, []):
-                splits[sym] = split
+            if name in loop_var_dims.get(var, []):
+                splits[var] = split
                 break
     return splits if splits else None
 
@@ -2023,37 +2024,37 @@ def _apply_user_hint(
     splits: dict[Symbol, int] = {}
     cores_used = 1
     loop_var_dims = getattr(op, "work_div_loop_info", {})
-    for sym, split_val in user_splits.items():
+    for var, split_val in user_splits.items():
         # bool is an int subclass in Python, but it is not a meaningful split.
         if isinstance(split_val, bool) or not isinstance(split_val, (int, Integer)):
             raise Unsupported(
                 f"work_division_hint: {op_name} split value {split_val!r} "
-                f"for dim {sym} must be an integer."
+                f"for dim {var} must be an integer."
             )
         split = int(split_val)
         if split < 1:
             raise Unsupported(
                 f"work_division_hint: {op_name} split value {split!r} "
-                f"for dim {sym} must be positive."
+                f"for dim {var} must be positive."
             )
-        if sym not in it_space_adjusted:
+        if var not in it_space_adjusted:
             raise Unsupported(
-                f"work_division_hint: {op_name} dim {sym} is not in the "
+                f"work_division_hint: {op_name} dim {var} is not in the "
                 f"work-division iteration space."
             )
-        if split > 1 and sym in blocked:
+        if split > 1 and var in blocked:
             raise Unsupported(
-                f"work_division_hint: {op_name} cannot split constrained dim {sym}."
+                f"work_division_hint: {op_name} cannot split constrained dim {var}."
             )
-        if sym in allowed_splits and split not in allowed_splits[sym]:
+        if var in allowed_splits and split not in allowed_splits[var]:
             raise Unsupported(
-                f"work_division_hint: {op_name} dim {sym} legal splits are "
-                f"{sorted(allowed_splits[sym])}."
+                f"work_division_hint: {op_name} dim {var} legal splits are "
+                f"{sorted(allowed_splits[var])}."
             )
-        if split < min_splits.get(sym, 1):
+        if split < min_splits.get(var, 1):
             raise Unsupported(
-                f"work_division_hint: {op_name} dim {sym} must split at least "
-                f"{min_splits[sym]} ways for the hardware memory-span limit."
+                f"work_division_hint: {op_name} dim {var} must split at least "
+                f"{min_splits[var]} ways for the hardware memory-span limit."
             )
 
         next_cores = cores_used * split
@@ -2062,21 +2063,21 @@ def _apply_user_hint(
                 "work_division_hint: %s skipping named dim(s) %s (split=%s) "
                 "because cores would be %s, exceeding SENCORES=%s",
                 op_name,
-                loop_var_dims.get(sym, []),
+                loop_var_dims.get(var, []),
                 split,
                 next_cores,
                 max_cores,
             )
             continue
 
-        dim_size = concretize_expr(it_space_adjusted[sym])
+        dim_size = concretize_expr(it_space_adjusted[var])
         if dim_size % split != 0:
             raise Unsupported(
-                f"work_division_hint: {op_name} dim {sym} size={dim_size} "
+                f"work_division_hint: {op_name} dim {var} size={dim_size} "
                 f"is not evenly divisible by split={split}."
             )
 
-        splits[sym] = split
+        splits[var] = split
         cores_used = next_cores
 
     coord_vars = {
@@ -2086,7 +2087,7 @@ def _apply_user_hint(
         if isinstance(v, Symbol)
     }
     reduction_vars_to_split = {
-        sym for sym, split in splits.items() if split > 1 and sym not in coord_vars
+        var for var, split in splits.items() if split > 1 and var not in coord_vars
     }
     if len(reduction_vars_to_split) > 1:
         raise Unsupported(
@@ -2096,14 +2097,14 @@ def _apply_user_hint(
         )
 
     conflicting_domains = {
-        sym: allowed
-        for sym, allowed in allowed_splits.items()
-        if splits.get(sym, 1) not in allowed
+        var: allowed
+        for var, allowed in allowed_splits.items()
+        if splits.get(var, 1) not in allowed
     }
     below_span_floor = {
-        sym: minimum
-        for sym, minimum in min_splits.items()
-        if splits.get(sym, 1) < minimum
+        var: minimum
+        for var, minimum in min_splits.items()
+        if splits.get(var, 1) < minimum
     }
     if conflicting_domains or below_span_floor:
         raise Unsupported(
@@ -2354,7 +2355,7 @@ def _minmax(sympy_fn, builtin_fn, args, kwargs):
         args = (values,)
     else:
         values = args
-    if "key" not in kwargs and any(isinstance(a, sympy.Basic) for a in values):
+    if "key" not in kwargs and any(isinstance(a, sym.Basic) for a in values):
         return sympy_fn(*values)
     return builtin_fn(*args, **kwargs)
 
@@ -2364,21 +2365,23 @@ def max(*args, **kwargs):
     a sympy expression (whose truth-valued comparisons the builtin can't
     resolve), otherwise defers to the builtin -- including its ``key``/
     ``default`` kwargs. Both ``max(a, b)`` and ``max([a, b])`` are supported."""
-    return _minmax(sympy.Max, builtins.max, args, kwargs)
+    # sym.max, not sym.Max: under symengine only the former drops what the
+    # symbols' assumptions settle (max(1, split) is split), as sympy.Max does.
+    return _minmax(sym.max, builtins.max, args, kwargs)
 
 
 def min(*args, **kwargs):
     """``min`` counterpart of :func:`max`; see its docstring."""
-    return _minmax(sympy.Min, builtins.min, args, kwargs)
+    return _minmax(sym.min, builtins.min, args, kwargs)
 
 
 def log2(arg):
     """``log2`` counterpart of :func:`max`; see its docstring."""
-    if isinstance(arg, sympy.Basic):
-        if isinstance(arg, sympy.Rational):
-            return sympy.log(arg.n(), 2.0)
+    if isinstance(arg, sym.Basic):
+        if isinstance(arg, sym.Rational):
+            return sym.log(arg.n(), 2.0)
         else:
-            return sympy.log(arg, 2.0)
+            return sym.log(arg, 2.0)
     return math.log2(arg)
 
 
@@ -2387,23 +2390,23 @@ def piecewise(*args):
     API: each argument is an ``(expr, cond)`` pair, evaluated in order.
     Arms whose condition is already false are dropped, and a condition that is
     already true ends the list, so a decided condition selects its value
-    without building a sympy node. Dispatches to ``sympy.Piecewise`` when a
+    without building a symbolic node. Dispatches to ``sym.piecewise`` when a
     remaining condition is symbolic, otherwise returns the evaluated value. The
     last ``cond`` must be a catch-all (e.g. ``True``) so the non-symbolic loop
     always returns."""
     kept = []
     for value, cond in args:
-        if cond is False or cond is sympy.false:
+        if cond is False or cond is sym.false:
             continue
-        if cond is True or cond is sympy.true:
+        if cond is True or cond is sym.true:
             if not kept:
                 return value
             kept.append((value, True))
             break
         kept.append((value, cond))
 
-    if any(isinstance(cond, sympy.Basic) for _expr, cond in kept):
-        return sympy.Piecewise(*kept)
+    if any(isinstance(cond, sym.Basic) for _expr, cond in kept):
+        return sym.piecewise(*kept)
     for expr, cond in kept:
         if cond:
             return expr
@@ -2415,8 +2418,8 @@ def isinf(value) -> bool:
     or a sympy expression sympy can *decide* is infinite (``oo``, ``zoo``),
     ``False`` for a finite value or an expression whose finiteness is
     undecidable (``is_infinite`` is ``None``, e.g. a cost over symbolic splits)."""
-    if isinstance(value, sympy.Basic):
-        return value.is_infinite is True
+    if isinstance(value, sym.Basic):
+        return sym.is_infinite(value)
     return math.isinf(value)
 
 
@@ -2486,7 +2489,7 @@ def _in_decode_delivery_scope(
     return (
         shared_weight
         and operand_bytes == _DTYPE_BYTES
-        and not isinstance(M, sympy.Basic)
+        and not isinstance(M, (sympy.Basic, sym.Basic))
         and 1 < M <= _DECODE_MAX_ROWS
         and B == 1
     )
@@ -2514,12 +2517,12 @@ def _matmul_multicast_penalty(consumers):
     budget. Tabulate that finite domain: fractional symbolic powers cannot
     be passed directly to CP-SAT. Numeric callers use the same formula.
     """
-    if isinstance(consumers, sympy.Basic) and consumers.free_symbols:
-        return sympy.Piecewise(
+    if isinstance(consumers, sym.Basic) and consumers.free_symbols:
+        return sym.piecewise(
             *(
                 (
                     (degree / _COHORT_LIMIT) ** _COHORT_PENALTY_EXPONENT,
-                    sympy.Eq(consumers, degree),
+                    sym.Eq(consumers, degree),
                 )
                 for degree in range(_COHORT_LIMIT + 1, config.sencores + 1)
             ),

@@ -137,6 +137,7 @@ them with `PARAMS`, and `pr-review` checks them.
 | `SPYRE_SA_COOPT_STEPS_PER_BUFFER` | SA co-optimizer anneal steps per division decision, per restart, capped at 50000 in total (default 200) |
 | `SPYRE_SA_COOPT_PARALLEL` | Run the SA co-optimizer's restarts in forked child processes, up to one per CPU of this rank's share; the result is the same (default 1) |
 | `SPYRE_SA_COOPT_PARALLEL_TIMEOUT_SECONDS` | Seconds a forked SA co-optimizer restart worker may run before its restarts run again in the compiling process (default 600; non-positive disables) |
+| `SPYRE_USE_SYMENGINE` | Build and lower the CP-SAT cost objective in symengine when symengine>=0.16 is installed; `0` keeps it in sympy (default 1) |
 | `TORCH_LOGS="+inductor"` | Verbose Inductor logging |
 | `TORCH_COMPILE_DEBUG=1` | Dump Inductor debug artifacts |
 | `TORCH_SPYRE_DOWNCAST_WARN=0` | Suppress int64→int32 downcast warnings |

@@ -144,6 +144,7 @@ from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
     TableLoweringError,
     lower_cost_with_tables,
 )
+from torch_spyre._inductor.scratchpad import symbolics
 from torch_spyre._inductor.scratchpad.lx_relayout import ChosenRelayout
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionBuffer,
@@ -506,7 +507,7 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars[CoreDivisionBuffer
         cp_core_divs: dict = {}
         cp_core_divs_raw: dict = {}
         for key, symbol in b.sym_core_divs.items():
-            assert isinstance(symbol, sympy.Symbol)
+            assert isinstance(symbol, symbolics.sym.Symbol)
             raw = [cd.splits.get(key, 1) for cd in b.core_divisions]
             cp_var = m.new_int_var(1, config.sencores, f"{symbol.name}")
             m.add_element(self.division, raw, cp_var)
@@ -698,6 +699,20 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
     @classmethod
     def ranks_auto_tilings_by_cost(cls) -> bool:
         return False
+
+    def objective_algebra(self) -> symbolics._Algebra:
+        """symengine when ``config.use_symengine`` is set and symengine is
+        available: the cost model builds the objective faster there
+        (``symbolics``), and the table lowering walks it as it is. One instance
+        per solver, shared by the allocator and the table lowering."""
+        algebra = getattr(self, "_objective_algebra", None)
+        if algebra is None:
+            if config.use_symengine and symbolics.available:
+                algebra = symbolics.SymengineAlgebra()
+            else:
+                algebra = symbolics.SympyAlgebra()
+            self._objective_algebra = algebra
+        return algebra
 
     def __init__(
         self,
@@ -914,7 +929,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
 
             product = []
             for key, symbol in t.buffer.sym_core_divs.items():
-                assert isinstance(symbol, sympy.Symbol)
+                assert isinstance(symbol, symbolics.sym.Symbol)
                 sym_map[symbol.name] = t.cp_core_divs[key]
                 buffer_map[symbol.name] = (t, t.cp_core_divs_raw[key])
                 product.append(symbol.name)
@@ -931,9 +946,10 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 buffer_map[symbol.name] = (t, t.cp_paddings_raw[dim])
 
         try:
-            cp_cost = lower_cost_with_tables(
-                model, sym_map, buffer_map, cost_expr, cap=config.cpsat_table_cap
-            )
+            with symbolics.use_algebra(self.objective_algebra()):
+                cp_cost = lower_cost_with_tables(
+                    model, sym_map, buffer_map, cost_expr, cap=config.cpsat_table_cap
+                )
             if extra_ns is not None:
                 # The tables count COST_SCALE units per ns.
                 cp_cost = cp_cost + COST_SCALE * extra_ns
@@ -983,7 +999,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 "objective_used": False,
             }
             return None
-        except (RuntimeError, TypeError, ValueError) as exc:
+        except (RuntimeError, TypeError, ValueError, symbolics.SympifyError) as exc:
             logger.warning(
                 "[CP-SAT layout solver] cannot linearize the sympy expr: %s", exc
             )

@@ -21,6 +21,8 @@ import itertools
 import math
 import sympy
 from torch_spyre._inductor.logging_utils import get_inductor_logger
+from torch_spyre._inductor.scratchpad import symbolics
+from torch_spyre._inductor.scratchpad.symbolics import sym
 
 from enum import Enum
 
@@ -195,7 +197,7 @@ class LifetimeBoundBuffer:
 
     @property
     def sym_is_lx(self) -> sympy.Symbol:
-        return sympy.Symbol(f"is_lx_{self.name}", integer=True, nonnegative=True)
+        return sym.symbol(f"is_lx_{self.name}", integer=True, nonnegative=True)
 
 
 @dataclass(frozen=True)
@@ -506,7 +508,7 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
         keys = unique(itertools.chain.from_iterable(cd.splits for cd in core_divs))
 
         return {
-            key: sympy.Symbol(f"split_{self.name}_{key}", integer=True, positive=True)
+            key: sym.symbol(f"split_{self.name}_{key}", integer=True, positive=True)
             for key in keys
         }
 
@@ -533,7 +535,7 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
         if space is not None and space.tiling is not None:
             keys.update(dict.fromkeys((dim, False) for dim in space.tiling.output_dims))
         return {
-            (dim, is_red): sympy.Symbol(
+            (dim, is_red): sym.symbol(
                 f"tile_{self.name}_{'r' if is_red else 'o'}{dim}",
                 integer=True,
                 positive=True,
@@ -549,7 +551,7 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
         counts (:attr:`sym_tile_counts`) are. The cost model scales the op's
         output work by ``1 + padding / device extent``."""
         return {
-            dim: sympy.Symbol(
+            dim: sym.symbol(
                 f"padding_{self.name}_o{dim}", integer=True, nonnegative=True
             )
             for dim in self.padded_extents
@@ -561,7 +563,7 @@ def division_symbol(buffer_name: str) -> sympy.Symbol:
     :attr:`CoreDivisionBuffer.sym_division`). One constructor so a term built
     from a buffer's *name* (a relayout copy pricing its source) and the
     engine's binding built from the buffer agree on name and assumptions."""
-    return sympy.Symbol(f"division_{buffer_name}", integer=True, nonnegative=True)
+    return sym.symbol(f"division_{buffer_name}", integer=True, nonnegative=True)
 
 
 class RelayoutCharge(sympy.Function):
@@ -636,17 +638,19 @@ def solved_bindings(buffers: Sequence["LifetimeBoundBuffer"]) -> dict:
             continue
         bindings[buf.sym_division] = chosen
         splits = divisions[chosen].splits
-        for key, sym in buf.sym_core_divs.items():
-            bindings[sym] = splits.get(key, 1)
+        for key, var_sym in buf.sym_core_divs.items():
+            bindings[var_sym] = splits.get(key, 1)
         tiling = divisions[chosen].tiling
-        for key, sym in buf.sym_tile_counts.items():
-            bindings[sym] = tiling.count_for(key)
-        for dim, sym in buf.sym_paddings.items():
-            bindings[sym] = buf.padding(dim, tiling)
+        for key, var_sym in buf.sym_tile_counts.items():
+            bindings[var_sym] = tiling.count_for(key)
+        for dim, var_sym in buf.sym_paddings.items():
+            bindings[var_sym] = buf.padding(dim, tiling)
     return bindings
 
 
 def _evaluate(expr: sympy.Expr, bindings: dict) -> float | None:
+    # In sympy, whatever library ``expr`` and the bindings' symbols are in.
+    bindings = {sympy.sympify(k): v for k, v in bindings.items()}
     try:
         return float(sympy.sympify(expr).xreplace(bindings).evalf())
     except (TypeError, ValueError, AttributeError):
@@ -1139,6 +1143,17 @@ class MemoryPlanSolver(ABC):
         With it off the allocator builds the expression for every joint
         solver, whatever this answers: the tilings of a span-overflow menu are
         priced by it."""
+
+    def objective_algebra(self) -> "symbolics._Algebra":
+        """The symbolic library the allocator builds this solver's symbols,
+        features and cost expression in: ``CoOptimizingAllocator._solve`` runs
+        under ``symbolics.use_algebra(solver.objective_algebra())``. sympy here,
+        the library every engine takes. An engine that overrides it takes the
+        cost expression in that library, plus sympy terms converted to it
+        (``RelayoutCopyBuffer.cost_term``), and returns the same instance on
+        every call: a symengine algebra carries the assumptions of the
+        symbols it created."""
+        return symbolics.SympyAlgebra()
 
     _CAPABILITIES = (
         "supports_paired_buffers",

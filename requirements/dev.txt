@@ -132,6 +132,8 @@ setuptools-scm==10.2.3
     # via torch-spyre
 six==1.17.0
     # via python-dateutil
+symengine==0.16.0
+    # via torch-spyre
 sympy==1.14.0
     # via torch
 torch==2.14.1 ; sys_platform == 'darwin'
