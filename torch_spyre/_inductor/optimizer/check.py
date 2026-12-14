@@ -52,6 +52,21 @@ class Violation:
     detail: str
 
 
+class RuleViolation(Exception):
+    """A plan the check rejected. It means a bug in the planner, so nothing catches
+    it."""
+
+    def __init__(self, violations: list[Violation]) -> None:
+        self.violations = violations
+        super().__init__(
+            f"the LX plan breaks {len(violations)} rule(s):\n"
+            + "\n".join(
+                f"  {violation.rule} on {violation.subject}: {violation.detail}"
+                for violation in violations
+            )
+        )
+
+
 Check = Callable[[SpyreOptimizationGraph, Hardware], list[Violation]]
 
 
@@ -100,10 +115,12 @@ def _split_holders(
             yield entry, subject
 
 
-def _is_chosen_tiled(node: OpNode) -> bool:
-    """A tiling the solve chose, not one a ``for_each_tile`` loop wrote."""
+def _is_chosen_tiled(node: OpNode | Step) -> bool:
+    """A tiling the solve chose, not one a ``for_each_tile`` loop wrote. A step has
+    no ``loop_path``: only the solve tiles it."""
     tiling = getattr(node, "tiling", None)
-    return tiling is not None and not tiling.is_untiled and not node.loop_path
+    loop_path = getattr(node, "loop_path", ())
+    return tiling is not None and not tiling.is_untiled and not loop_path
 
 
 def _split_in_domain(
@@ -235,7 +252,7 @@ def _boxes(graph: SpyreOptimizationGraph) -> list[Box]:
     for entry, subject, _, _ in _resident_boxes(graph):
         if getattr(entry, "writes_into", None) is not None:
             continue
-        if isinstance(entry, OpNode) and _is_chosen_tiled(entry):
+        if _is_chosen_tiled(entry):
             continue
         start, end = _interval(graph, entry)
         boxes.append(Box(entry, subject, start, end))
@@ -246,8 +263,8 @@ def _lx_no_overlap(
     graph: SpyreOptimizationGraph, hardware: Hardware
 ) -> list[Violation]:
     """Two boxes live at the same time hold different addresses, except an in-place
-    pair, which hands one over to the other. A node the solve tiled is left out: the
-    solver gives its tiles lifetimes the graph does not export."""
+    pair, which hands one over to the other. A node or step the solve tiled is left
+    out: the solver gives its tiles lifetimes the graph does not export."""
     handed_over = {
         frozenset((id(_inplace_source(edge)), id(edge.dst.node)))
         for edge in _in_place_edges(graph)

@@ -902,9 +902,13 @@ def test_committed_core_division_reads_the_ownership_and_leaves_a_deferred_op_op
     axes = tuple(
         Axis(symbol, extent) for symbol, extent in iteration_space_from_op(op).items()
     )
-    assert committed_core_division(op, axes, set()) == CoreDivision()
+    assert committed_core_division(op, axes, set(), True) == CoreDivision()
     op.iteration_space_ownership = make_iteration_space_ownership(
         op, {axes[0].symbol: 2}
     )
-    assert committed_core_division(op, axes, set()) == CoreDivision(((axes[0], 2),))
-    assert committed_core_division(op, axes, {"add"}) is None
+    assert committed_core_division(op, axes, set(), True) == CoreDivision(
+        ((axes[0], 2),)
+    )
+    assert committed_core_division(op, axes, {"add"}, True) is None
+    # Under co-optimization the solve decides it, whatever is committed.
+    assert committed_core_division(op, axes, set(), False) is None

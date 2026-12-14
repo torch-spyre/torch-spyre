@@ -22,6 +22,7 @@ from torch_spyre._inductor.ir import FixedTiledLayout
 
 if TYPE_CHECKING:
     from torch_spyre._inductor.work_division import Axis, CoreDivision
+    from torch_spyre._inductor.optimizer.tiling import TileSpec
 
 
 class Memory(Enum):
@@ -95,6 +96,9 @@ class Restickify(Step):
     axes: tuple["Axis", ...] = ()
     core_division: "CoreDivision | None" = None
     split_domain: "dict[Axis, tuple[int, ...]] | None" = None
+    # The coarse tiling the solve gave the op. The SA co-optimizer may tile a
+    # restickify; ``None`` until the plan is read.
+    tiling: "TileSpec | None" = None
     # How the op slices what it reads: a core-sliced resident source is safe to
     # read when this is the source's own partition.
     read_view: PerCoreView | None = None
