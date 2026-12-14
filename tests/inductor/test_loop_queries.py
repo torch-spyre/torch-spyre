@@ -19,7 +19,7 @@ from types import SimpleNamespace
 import pytest
 import sympy
 import torch
-from torch._inductor.dependencies import MemoryDep, ReadWrites
+from torch._inductor.dependencies import MemoryDep, ReadWrites, StarDep
 from torch._inductor.ir import (
     Buffer,
     ExternKernel,
@@ -727,6 +727,59 @@ def test_a_member_whose_loop_depth_is_not_its_placement_raises():
     p = LoopProgram([_Op("pre"), _node("n0", [_Op("k"), w], trip=2)], input_names=())
     with pytest.raises(RuntimeError, match=r"w: 2 loop level\(s\).* 1 loop"):
         p.live_interval("OUT")
+
+
+def test_depth_exemption_skips_the_check():
+    # The same mismatch, exempted: the adapter over scheduled nodes exempts an
+    # allocation-only op the schedule placed outside the loops it belongs to.
+    w = _Op("w", gid=(0, 1), counts=[2, 3], writes=["OUT"], advance={1: 64})
+    p = LoopProgram(
+        [_Op("pre"), _node("n0", [_Op("k"), w], trip=2)],
+        input_names=(),
+        exempt_from_depth_check=lambda op: op is w,
+    )
+    assert p.live_interval("OUT") == (2, 2)
+
+
+# An adapter can supply the accesses the engine reads.
+def _with_extra_read(extra_op, name):
+    def accesses(op):
+        rw = op.get_read_writes()
+        if op is not extra_op:
+            return rw
+        return ReadWrites(
+            OrderedSet([*rw.reads, StarDep(name)]), rw.writes, rw.index_exprs
+        )
+
+    return accesses
+
+
+def test_accesses_hook_adds_a_read():
+    a, b, c = _Op("a", writes=["buf0"]), _Op("b", reads=["buf0"]), _Op("c")
+    plain = LoopProgram([a, b, c], input_names=())
+    assert plain.live_interval("buf0") == (0, 1)
+    p = LoopProgram([a, b, c], input_names=(), accesses=_with_extra_read(c, "buf0"))
+    assert p.live_interval("buf0")[1] == p.slot(c)
+    assert p.uses("buf0") == [0, 1, 2]
+
+
+def test_accesses_hook_read_inside_a_loop_widens():
+    # The hook's read goes through the engine's rules: a value born outside and
+    # read inside a loop lives for the whole loop.
+    a, k, m = _Op("a", writes=["c"]), _Op("k"), _Op("m")
+    p = LoopProgram(
+        [a, _node("n0", [k, m], trip=4)],
+        input_names=(),
+        accesses=_with_extra_read(k, "c"),
+    )
+    assert p.live_interval("c") == (0, 2)
+
+
+def test_accesses_hook_defaults_to_op_read_writes():
+    tree = [_Op("a"), _node("n0", [_Op("b", reads=["a"]), _Op("c", reads=["b"])])]
+    p = LoopProgram(tree, input_names=())
+    q = LoopProgram(tree, input_names=(), accesses=lambda op: op.get_read_writes())
+    assert all(p.live_interval(n) == q.live_interval(n) for n in ("a", "b", "c"))
 
 
 def test_check_current_passes_on_an_unchanged_graph(monkeypatch):
