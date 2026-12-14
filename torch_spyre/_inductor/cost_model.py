@@ -251,7 +251,7 @@ class ArgTraffic:
     has_partitioning_candidate: bool = False
     # This arg's traffic crosses the GRAPH boundary, so LX residency cannot remove it:
     # a read of a graph input, or the externally-visible write of a graph output. The
-    # scratchpad planner pins such a buffer by CLONING it (allocator._push_allocation),
+    # scratchpad planner pins such a buffer by CLONING it (optimizer.apply_plan),
     # and the clone still performs this transfer. For a graph output it stays in the
     # producer's write even when ``is_lx``; for a graph input the reader is served
     # from LX and the clone's load is ``clone_in_elems``. A property of the (tensor,
@@ -3502,7 +3502,7 @@ def group_features_by_bundle(
 def charge_boundary_reads_once(bundles: list) -> list:
     """Charge each graph input's clone-in load to the FIRST bundle that reads it.
 
-    Pinning a graph input inserts ONE clone (``allocator._push_allocation``) that loads it
+    Pinning a graph input inserts ONE clone (``optimizer.apply_plan``) that loads it
     from HBM once for the whole graph; every reader is then served from LX. Within a
     bundle ``_clone_in_bytes`` already de-duplicates, so keeping the clone-in charge in
     the first reading bundle and clearing it in the rest prices exactly that one load, for
