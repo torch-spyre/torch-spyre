@@ -41,7 +41,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from torch._inductor.exc import InductorError, LoweringException
+from torch._inductor.exc import InductorError
 from utils_inductor import compare_with_cpu, cached_randn, expects_raise, strict_xfail
 
 torch.manual_seed(0xAFFE)
@@ -2465,7 +2465,6 @@ class TestSplitAligned:
 class TestSplitUnaligned:
     """2D–5D inputs with unaligned output innermost dimension."""
 
-    @expects_raise
     @pytest.mark.parametrize("consumer", CONSUMERS)
     def test_split_2d_unaligned_result_trailing(self, execution_mode, dtype, consumer):
         """[8,130]→split(65,dim=-1)→[8,65] × 2. Inner changes 130→65; 65%64=1. Both consumers."""
@@ -2474,21 +2473,7 @@ class TestSplitUnaligned:
             dtype=dtype,
             differentiation=f"split_2d_unaligned_trailing_{dtype}",
         )
-        if execution_mode == "eager":
-            # TODO: Close #5383 and convert to positive test when eager copy_from_d2d supports unaligned storage_offset
-            with pytest.raises(
-                (InductorError, LoweringException),
-                match=r"Unsupported: (Spyre backend does not support: )?(spyre::)?copy_from_d2d of a sliced view requires a stick-aligned storage_offset",
-            ):
-                _compare_modes(
-                    execution_mode,
-                    lambda t: torch.stack(
-                        [_apply_consumer(c, consumer) for c in t.split(65, dim=-1)]
-                    ),
-                    x,
-                )
-            return
-        if execution_mode == "compiled" and consumer == "sum_last":
+        if consumer == "sum_last":
             # Each output element is a 65-element fp16 sum over a mid-stick
             # slice, which the sparse layout serves one element per stick: the
             # device accumulates sequentially and errs by a few ulps of the
@@ -2514,7 +2499,6 @@ class TestSplitUnaligned:
             x,
         )
 
-    @expects_raise
     @pytest.mark.parametrize("consumer", CONSUMERS)
     def test_split_3d_unaligned_trailing(self, execution_mode, dtype, consumer):
         """[4,32,140]→split(70,dim=-1)→[4,32,70] × 2. Inner 70; 70%64=6. Both consumers."""
@@ -2523,20 +2507,6 @@ class TestSplitUnaligned:
             dtype=dtype,
             differentiation=f"split_3d_unaligned_trailing_{dtype}",
         )
-        if execution_mode == "eager":
-            # TODO: Close #5383 and convert to positive test when eager copy_from_d2d supports unaligned storage_offset
-            with pytest.raises(
-                (InductorError, LoweringException),
-                match=r"Unsupported: (Spyre backend does not support: )?(spyre::)?copy_from_d2d of a sliced view requires a stick-aligned storage_offset",
-            ):
-                _compare_modes(
-                    execution_mode,
-                    lambda t: torch.stack(
-                        [_apply_consumer(c, consumer) for c in t.split(70, dim=-1)]
-                    ),
-                    x,
-                )
-            return
         _compare_modes(
             execution_mode,
             lambda t: torch.stack(
@@ -2545,7 +2515,6 @@ class TestSplitUnaligned:
             x,
         )
 
-    @expects_raise
     @pytest.mark.parametrize("consumer", CONSUMERS)
     def test_split_4d_unaligned_inner(self, execution_mode, dtype, consumer):
         """[1,16,32,130]→split(65,dim=-1)→[1,16,32,65] × 2. Inner 65 unaligned. Both consumers."""
@@ -2554,20 +2523,6 @@ class TestSplitUnaligned:
             dtype=dtype,
             differentiation=f"split_4d_unaligned_inner_{dtype}",
         )
-        if execution_mode == "eager":
-            # TODO: Close #5383 and convert to positive test when eager copy_from_d2d supports unaligned storage_offset
-            with pytest.raises(
-                (InductorError, LoweringException),
-                match=r"Unsupported: (Spyre backend does not support: )?(spyre::)?copy_from_d2d of a sliced view requires a stick-aligned storage_offset",
-            ):
-                _compare_modes(
-                    execution_mode,
-                    lambda t: torch.stack(
-                        [_apply_consumer(c, consumer) for c in t.split(65, dim=-1)]
-                    ),
-                    x,
-                )
-            return
         x = cached_randn(
             (1, 16, 32, 130),
             dtype=dtype,
@@ -2602,7 +2557,7 @@ class TestSplitUnaligned:
 class TestUnalignedChunkIntoCatCompiled:
     """Compiled forms of a chunk that starts inside a stick written into a cat on
     another dim, besides the ``stack`` of split chunks above (#5216). Compiled
-    only: the eager side of these views is #5383."""
+    only."""
 
     def test_cat_dim0_of_split_chunks(self, dtype):
         """[8,130]→split(65,dim=-1)→cat(dim=0)→[16,65]. Second chunk starts at 65."""
@@ -2902,18 +2857,13 @@ class TestSplitSize1:
             (4, 32, 2), dtype=dtype, differentiation=f"split_3d_trailing_size1_{dtype}"
         )
         if execution_mode == "eager":
-            # TODO: Convert to positive test when eager copy_from_d2d supports unaligned storage_offset (#5383)
-            with pytest.raises(
-                (InductorError, LoweringException),
-                match=r"Unsupported: (Spyre backend does not support: )?(spyre::)?copy_from_d2d of a sliced view requires a stick-aligned storage_offset",
-            ):
-                _compare_modes(
-                    execution_mode,
-                    lambda t: torch.stack(
-                        [_apply_consumer(c, consumer) for c in t.split(1, dim=-1)]
-                    ),
-                    x,
-                )
+            _compare_modes(
+                execution_mode,
+                lambda t: torch.stack(
+                    [_apply_consumer(c, consumer) for c in t.split(1, dim=-1)]
+                ),
+                x,
+            )
         else:
             if consumer == "pointwise":
                 # TODO: Convert to positive test once fixed; split(1) chunks of a size-2 stick dim (#6435)

@@ -79,6 +79,7 @@ from ..pass_utils import (
     iteration_space_from_op,
     op_read_writes,
     replace_computed_buffer_body,
+    set_inner_fn,
     try_device_coordinates,
 )
 from ..ir import FixedTiledLayout
@@ -1345,7 +1346,8 @@ def _patch_consumers(
             with read_through, V.set_ops_handler(handler):
                 return _orig(*args)
 
-        object.__setattr__(consumer.data, "inner_fn", new_inner_fn)
+        # Through set_inner_fn: a Scan loads via inner_fns, which must follow.
+        set_inner_fn(consumer.data, new_inner_fn)
         new_consumer = replace_computed_buffer_body(
             consumer,
             consumer.data,

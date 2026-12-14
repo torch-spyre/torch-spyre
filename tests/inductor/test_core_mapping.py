@@ -13,9 +13,11 @@
 # limitations under the License.
 
 import dataclasses
+from fractions import Fraction
 from functools import partial
 import logging
 import math
+import random
 from types import SimpleNamespace
 from unittest import mock
 
@@ -45,6 +47,7 @@ from torch_spyre._inductor.core_mapping import (
     finalize_tensor_work_divisions,
     matmul_reduction_dim,
     select_unique_partition_division,
+    transfer_edges,
 )
 from torch_spyre._inductor.op_spec import (
     OpSpec,
@@ -157,6 +160,63 @@ def test_owner_slots_must_be_concrete_integers(slot):
 
     with pytest.raises(ValueError, match="non-integral"):
         _core_slices(view, 2)
+
+
+def _pairwise_transfer_edges(source_splits, destination_splits, source, destination):
+    """One core pair at a time: slot ``a`` of ``n`` covers ``[a/n, (a+1)/n)``."""
+
+    def interval(slice_, splits, dim):
+        slot, split = slice_.get(dim, 0), splits.get(dim, 1)
+        return Fraction(slot, split), Fraction(slot + 1, split)
+
+    dims = source_splits.keys() | destination_splits.keys()
+    edges = set()
+    for s_core, s_slice in source.items():
+        for d_core, d_slice in destination.items():
+            if all(
+                max(lo_s, lo_d) < min(hi_s, hi_d)
+                for dim in dims
+                for (lo_s, hi_s), (lo_d, hi_d) in [
+                    (
+                        interval(s_slice, source_splits, dim),
+                        interval(d_slice, destination_splits, dim),
+                    )
+                ]
+            ):
+                edges.add((s_core, d_core))
+    return edges
+
+
+def _random_owner_map(rng, splits, all_dims, num_cores):
+    owners = {}
+    for core in range(num_cores):
+        # A row may omit any dimension (slot 0), split or not.
+        row = {dim: rng.randrange(splits.get(dim, 1)) for dim in all_dims}
+        owners[core] = {dim: v for dim, v in row.items() if rng.random() < 0.8}
+    return owners
+
+
+def test_transfer_edges_matches_pairwise_reference():
+    rng = random.Random(6632)
+    names = ("a", "b", "c")
+    for _ in range(2000):
+        all_dims = names[: rng.randint(0, 3)]
+        # Either side may leave a dimension out of its splits.
+        source_splits = {d: rng.randint(1, 6) for d in all_dims if rng.random() < 0.8}
+        destination_splits = {
+            d: rng.randint(1, 6) for d in all_dims if rng.random() < 0.8
+        }
+        source = _random_owner_map(rng, source_splits, all_dims, rng.randint(0, 9))
+        destination = _random_owner_map(
+            rng, destination_splits, all_dims, rng.randint(0, 9)
+        )
+        # Completed-reduction copies read from only some source cores.
+        source = {c: row for c, row in source.items() if rng.random() < 0.7}
+        assert transfer_edges(
+            source_splits, destination_splits, source, destination
+        ) == _pairwise_transfer_edges(
+            source_splits, destination_splits, source, destination
+        ), (source_splits, destination_splits, source, destination)
 
 
 def test_owner_evaluation_reuse_keeps_domain_and_range_checks():
