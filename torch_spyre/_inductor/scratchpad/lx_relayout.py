@@ -1801,6 +1801,13 @@ def collect_lx_relayout_plans(
             ownership_override=(ownership_overrides or {}).get(source_name),
         )
         source_num_cores = _op_num_cores(producer)
+        # This discovery runs only under a paired-buffer solver (the unit
+        # tests' stub) or the non-co-optimizing anchor pass; no production
+        # solver supports paired buffers since #6951, so this collector and
+        # the completed-reduction offers it makes here are pending removal
+        # with the rest of the dead machinery (#7152). The co-optimizing
+        # path's own discovery (_completed_reduction_for_div) and the
+        # commit-time check (check_completed_reduction_plans) stay live.
         reduction = (
             completed_reduction_on_buf(producer, write, source_name)
             if partial

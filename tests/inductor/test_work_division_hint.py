@@ -2469,7 +2469,11 @@ def _compile_with_lx_copies(fn, args, *, cores, **config_overrides):
     # A consumer that gathers every finished piece onto one core is no longer
     # listed: the co-optimizing solver prices that copy above the single HBM
     # read it would save, and spills -- a legal plan, not a lost copy. The
-    # removed greedy path forced the copy regardless of price (#6951).
+    # removed greedy path forced the copy regardless of price (#6951). The
+    # route itself stays legal (derive_completed_reduction_routes serves it),
+    # but the solver cannot choose it for a pointwise consumer: the gather
+    # cost and the HBM read it would save both scale with the result size, so
+    # their ratio is fixed by the fan-in and never favors the copy.
     ids=[
         "two-cores",
         "replicated",
