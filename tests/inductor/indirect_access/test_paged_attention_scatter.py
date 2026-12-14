@@ -84,11 +84,6 @@ SCATTER_REDUCE_MISSING = (
     NotImplementedError,
     r"Could not run 'aten::scatter_reduce\.two_out'",
 )
-# TODO(#4414): eager index_fill_ (``aten::index_fill_``).
-INDEX_FILL_MISSING = (
-    NotImplementedError,
-    r"Could not run 'aten::index_fill_\.int_Scalar'",
-)
 # TODO(#4361): compiled scatter_reduce_ lowers to ``aten.scatter_reduce_.two``, a
 # mutating fallback with no Spyre kernel; Spyre rejects it during layout propagation.
 SCATTER_REDUCE_COMPILE_MISSING = (
@@ -1386,17 +1381,7 @@ def test_beam_search_copy_surviving_beam_kv_pages(mode):
         (1024 * PAGE_SIZE, [10, 20, 30, 40]),
     ],
 )
-@pytest.mark.parametrize(
-    "mode",
-    [
-        "eager",
-        _compile_xfail(
-            InductorError,
-            "compiled index_fill_ store of a Constant is unsupported, #4472",
-        ),
-    ],
-)
-@expects_raise
+@pytest.mark.parametrize("mode", MODES)
 def test_slot_invalidation_and_rollback(mode, N, slots_list):
     """Parametrized index_fill_ zeroing for freed pages and speculative decode rollback."""
     slots = torch.tensor(slots_list, dtype=torch.int64)
@@ -1406,7 +1391,6 @@ def test_slot_invalidation_and_rollback(mode, N, slots_list):
         _index_fill_kv_kernel,
         [key_init, val_init, slots, 0.0],
         mode,
-        eager_missing=INDEX_FILL_MISSING,
     )
 
 
