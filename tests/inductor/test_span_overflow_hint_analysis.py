@@ -2283,8 +2283,8 @@ class TestSpanOverflowPointwisePlannerAndAdapter(InductorTestCase):
 
         with (
             patch(
-              "torch_spyre._inductor.wsr.span_overflow_hint_analysis.indirect_load_subs_from_op",
-              return_value=({}, {sympy.Symbol("indirect0"): 8})
+                "torch_spyre._inductor.wsr.span_overflow_hint_analysis.indirect_load_subs_from_op",
+                return_value=({}, {sympy.Symbol("indirect0"): 8}),
             ),
             patch.object(
                 soha,

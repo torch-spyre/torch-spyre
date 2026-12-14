@@ -60,7 +60,6 @@ from .pass_utils import (
     AlignmentAccess,
     _build_indirect_store_subs,
     _scatter_index_buf_names_ordered,
-    _find_scatter_index_buf_names,
     _fixed_read_layout,
     build_operation_alignment_inputs,
     concretize_expr,

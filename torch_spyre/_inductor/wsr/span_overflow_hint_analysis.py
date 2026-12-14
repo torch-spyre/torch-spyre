@@ -40,7 +40,6 @@ from ..pass_utils import (
     host_coordinates,
     indirect_load_subs_from_op,
     indirect_access_subs_from_op,
-    indirect_info_from_op,
     op_out_coords,
 )
 from ..work_division import MAX_SPAN_BYTES, fits_span_without_tiling
