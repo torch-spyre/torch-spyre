@@ -165,8 +165,9 @@ relies on the same model: its lifetimes (`buffer_lifetimes` in
 `torch_spyre/_inductor/scratchpad/utils.py`) come from the same engine, and it
 reuses LX bytes inside a loop body the same way.
 
-A program that cannot be built over a bundle (the schedule and the loop
-membership disagree, a compiler bug) raises under the loop checks (pytest, or
+A program that cannot answer for a bundle (the schedule and the loop
+membership disagree, a compiler bug, whether it surfaces while the program is
+built or at its first buffer query) raises under the loop checks (pytest, or
 `TORCH_SPYRE_CHECK_LOOPS=1`). Otherwise the pool logs a warning and keeps every
 candidate of that bundle live at once, so none of them share bytes.
 

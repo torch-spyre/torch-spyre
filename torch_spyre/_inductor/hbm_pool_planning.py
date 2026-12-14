@@ -140,13 +140,15 @@ def _bundle_live_ranges(
     alias shares) get the same interval, so the caller allocates the group once.
 
     A candidate with no interval is live over the whole bundle. A program that
-    cannot be built (the schedule and the loop membership disagree: a compiler
-    bug) raises under the loop checks (``loop_checker.checking_enabled``: pytest
-    or ``TORCH_SPYRE_CHECK_LOOPS=1``). Otherwise every candidate is live at
-    once, so nothing shares bytes, and the compile goes on with a warning.
+    cannot answer (the schedule and the loop membership disagree: a compiler
+    bug, raised while the program is built or, for a loop-depth mismatch, at
+    its first buffer query) raises under the loop checks
+    (``loop_checker.checking_enabled``: pytest or ``TORCH_SPYRE_CHECK_LOOPS=1``).
+    Otherwise every candidate is live at once, so nothing shares bytes, and the
+    compile goes on with a warning.
     """
     try:
-        program = ScheduledProgram(nodes, alloc_id_of=alloc_id_of)
+        return _program_live_ranges(nodes, pool_candidates, alloc_id_of)
     except (RuntimeError, AssertionError) as e:
         if loop_checker.checking_enabled():
             raise
@@ -157,6 +159,17 @@ def _bundle_live_ranges(
             len(pool_candidates),
         )
         return {name: (0, 0) for name in pool_candidates}
+
+
+def _program_live_ranges(
+    nodes: list[BaseSchedulerNode],
+    pool_candidates: set[str],
+    alloc_id_of: "Callable[[str], int | None]",
+) -> dict[str, tuple[int, int]]:
+    """``_bundle_live_ranges`` without the fallback: every query that can raise
+    (the build, and the buffer index the first interval query builds) runs
+    here."""
+    program = ScheduledProgram(nodes, alloc_id_of=alloc_id_of)
     whole = (0, len(program.ops()) - 1)
     live_ranges: dict[str, tuple[int, int]] = {}
     for name in pool_candidates:
