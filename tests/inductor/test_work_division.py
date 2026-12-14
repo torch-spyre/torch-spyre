@@ -3861,7 +3861,6 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                     allocator, "_cd_parent_relayouts", side_effect=lambda *a, **k: {}
                 )
             )
-            stack.enter_context(patch.object(allocator, "_set_one_allocation"))
             editor_cls = stack.enter_context(
                 patch.object(allocator_module, "GraphEditor")
             )
@@ -3889,6 +3888,12 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             # commit_divisions would record the committed ownership here.
             for op in graph.operations:
                 op.iteration_space_ownership = object()
+            # _post_solve checks the drained carry pairs ahead of the push.
+            for name, plan in plans.items():
+                if solved[name].address is not None:
+                    allocator_module._assert_drain_division_pairs(
+                        graph, solved[name], solved, plan
+                    )
             allocator._push_allocation(graph, list(solved.values()), [])
         return plans, {b.name: b for b in built}, solved, editor_cls
 

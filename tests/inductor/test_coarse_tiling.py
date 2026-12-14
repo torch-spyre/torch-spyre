@@ -8974,10 +8974,10 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
 
     def test_missing_drain_anchor_raises_instead_of_falling_back(self):
         """After LX is committed there is no late decline."""
-        from torch_spyre._inductor.scratchpad.allocator import (
-            _assert_drain_plan_committed,
+        from torch_spyre._inductor.scratchpad.boundary_clones import (
+            DrainPlan,
+            assert_drain_plan_applicable,
         )
-        from torch_spyre._inductor.scratchpad.boundary_clones import DrainPlan
 
         plan = DrainPlan(
             storage_name="buf2",
@@ -8987,7 +8987,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         )
         graph = SimpleNamespace(operations=[], graph=object())
         with self.assertRaisesRegex(AssertionError, "no longer in graph.operations"):
-            _assert_drain_plan_committed(graph, None, {}, {}, plan)
+            assert_drain_plan_applicable(graph, plan)
 
     def _isolation_plan(self):
         from torch_spyre._inductor.scratchpad.boundary_clones import DrainPlan
@@ -9029,9 +9029,8 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             patch.object(allocator_module, "GraphEditor") as graph_editor_cls,
             patch.object(allocator_module, "materialize_lx_relayouts"),
             patch.object(
-                allocator_module, "_assert_drain_plan_committed"
+                allocator_module, "assert_drain_plan_applicable"
             ) as check_committed,
-            patch.object(allocator, "_set_one_allocation"),
         ):
             editor = graph_editor_cls.return_value
             editor.push_allocation_with_clone.return_value = clone
@@ -9137,8 +9136,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             ),
             patch.object(allocator_module, "GraphEditor") as graph_editor_cls,
             patch.object(allocator_module, "materialize_lx_relayouts"),
-            patch.object(allocator_module, "_assert_drain_plan_committed"),
-            patch.object(allocator, "_set_one_allocation"),
+            patch.object(allocator_module, "assert_drain_plan_applicable"),
         ):
             editor = graph_editor_cls.return_value
             editor.push_allocation_with_clone.return_value = clone
@@ -10601,7 +10599,6 @@ class TestHoistedInputClone(unittest.TestCase):
             ),
             patch.object(allocator_module, "GraphEditor") as graph_editor_cls,
             patch.object(allocator_module, "materialize_lx_relayouts"),
-            patch.object(allocator, "_set_one_allocation") as set_alloc,
         ):
             editor = graph_editor_cls.return_value
             editor.push_allocation_with_clone.return_value = clone
@@ -10611,7 +10608,7 @@ class TestHoistedInputClone(unittest.TestCase):
             clone=clone,
             source=source,
             lx_view=lx_view,
-            set_alloc=set_alloc,
+            set_alloc=editor.set_allocation,
         )
 
     def _push_two_inputs(self, path):
@@ -10664,7 +10661,6 @@ class TestHoistedInputClone(unittest.TestCase):
             patch.object(
                 allocator_module, "_hoisted_input_clone_entry", recording_entry
             ),
-            patch.object(allocator, "_set_one_allocation"),
         ):
             editor = graph_editor_cls.return_value
             editor.push_allocation_with_clone.return_value = SimpleNamespace()
