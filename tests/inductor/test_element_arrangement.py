@@ -31,6 +31,7 @@ from unittest import mock
 import pytest
 import sympy
 import torch
+from torch._dynamo.exc import BackendCompilerFailed
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.exc import InductorError
 from torch._inductor.ir import ComputedBuffer, Pointwise
@@ -1990,11 +1991,14 @@ class TestEAShuffle:
     }
 
     @_FP16
+    @pytest.mark.parametrize(
+        "ea", [EA.DL16_TO_FP32, EA.FP32_TO_DL16], ids=["dl16_to_fp32", "fp32_to_dl16"]
+    )
     @pytest.mark.parametrize("shape", [(4, 128), (64, 256)], ids=lambda s: str(s))
     @pytest.mark.parametrize("program", list(SCAN_PROGRAMS))
-    def test_scan_requires_standard_ea(self, program, shape, fp16):
+    def test_scan_requires_standard_ea(self, program, shape, fp16, ea):
         """non_zero_pos_to_idx needs a STANDARD input: a staggered one is shuffled."""
-        self._check(self.SCAN_PROGRAMS[program], shape, fp16, reset_dynamo=True)
+        self._check(self.SCAN_PROGRAMS[program], shape, fp16, ea=ea, reset_dynamo=True)
 
     @_FP16
     def test_scan_standard_input_not_shuffled(self, fp16):
@@ -2007,6 +2011,28 @@ class TestEAShuffle:
         result = _run(fn, x.to(DEVICE_NAME), reset_dynamo=True)
         assert_ea(result, EA.STANDARD)
         assert_val(fn, (x,), result)
+
+    @_FP16
+    @pytest.mark.parametrize("shape", [(4, 128), (64, 256)], ids=lambda s: str(s))
+    def test_scan_after_downcast_routed_ids(self, shape, fp16):
+        """Routed token IDs built exactly from a scan after a downcast (#6875).
+
+        MoE routing scans membership weights positionally after a staggering
+        FP32-to-FP16 conversion and offsets the positions by an expert base
+        (#6875 review). The weights hold zeros (unselected tokens), so only the
+        selected ones are numbered; the base lies beyond fp16's exact integer
+        range (2048), so the routed IDs are built in fp32 from the scan
+        positions, as the application stack does. Every value is an integer,
+        exact in each dtype on the path, so the comparison is exact.
+        """
+        weights = _small_int_fp16(shape, 7).float()
+
+        def fn(w):
+            scan = torch.ops.spyre.non_zero_pos_to_idx(w.to(fp16), 0, -1.0)
+            return scan.float() + 4096.0
+
+        result = _run(fn, weights.to(DEVICE_NAME), reset_dynamo=True)
+        assert_val(fn, (weights,), result)
 
     @_FP16
     @pytest.mark.parametrize(
