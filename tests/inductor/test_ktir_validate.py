@@ -1684,9 +1684,14 @@ class TestAnOperandReadThroughAnIndexTensor(unittest.TestCase):
     """A gather: the table is read at the rows the index tensor holds.
 
     The index is no operand of the op, so the role split, the arity and the
-    format of the op all leave it out.  What else an op may do with an index
-    tensor is refused by ``validated_roles``.
+    format of the op all leave it out; the table's access is an ``IndexedAccess``
+    that says which view dim is read through it.  The plan stops there: nothing here
+    reaches a dialect.
     """
+
+    @staticmethod
+    def _planned(spec):
+        return ktir.build_kernel_plan([spec])
 
     def test_the_index_is_not_an_input(self):
         roles = ktir.validated_roles(make_gather_spec())
@@ -1730,6 +1735,153 @@ class TestAnOperandReadThroughAnIndexTensor(unittest.TestCase):
 
     def test_an_ordinary_op_has_no_indirect_operand(self):
         self.assertEqual(ktir.validated_roles(make_op_spec()).indirect, {})
+
+    def test_the_plan_is_one_generic_step_over_the_outputs_tile(self):
+        plan = self._planned(make_gather_spec())
+        [step] = plan.steps
+        self.assertIs(step.surface, ktir.Surface.GENERIC)
+        self.assertFalse(step.broadcast)
+        self.assertEqual(step.indexing.maps, ((0, 1, 2), (0, 1, 2)))
+        [(buffer_id, access)] = step.ins
+        self.assertEqual(buffer_id, "table")
+        # The tile is the output's, in the table's axis order: the entries lead.
+        self.assertEqual(access.extent, step.out.extent)
+        self.assertEqual(access.extent, (32, 4, 64))
+
+    def test_the_record_names_the_view_dim_and_where_each_dim_goes(self):
+        [step] = self._planned(make_gather_spec()).steps
+        [(_, access)] = step.ins
+        self.assertIsInstance(access, ktir.IndexedAccess)
+        self.assertEqual(access.dim, 0)
+        self.assertEqual(access.index_access.extent, (1, 1, 32))
+        self.assertEqual(access.index_access.buffer.buf_id, "idx")
+        self.assertEqual((access.index_size, access.buffer.elem_bytes), (32, 2))
+        # The table is the whole table, so no level is folded into its own view;
+        # the index view is the one that takes the cores' start.
+        self.assertEqual(access.entries, 32)
+
+    def test_the_output_is_viewed_in_the_tables_axis_order(self):
+        """Its device is ``[4, 32, 64]`` (sticks, entries, lanes); the tile leads
+        with the entries, so the output is viewed as ``[32, 4, 64]``."""
+        [step] = self._planned(make_gather_spec()).steps
+        layout = step.out.buffer.layout
+        self.assertEqual(layout.extent, (32, 4, 64))
+        self.assertEqual(layout.strides, (64, 2048, 1))
+
+    def test_the_view_is_the_tables_not_the_tiles(self):
+        [step] = self._planned(make_gather_spec()).steps
+        [(_, access)] = step.ins
+        self.assertEqual(access.buffer.layout.extent, (64, 4, 64))
+        self.assertEqual(access.buffer.layout.strides, (256, 64, 1))
+
+    def test_the_index_has_a_parameter_slot_of_its_own(self):
+        plan = self._planned(make_gather_spec())
+        self.assertEqual(
+            [slot.buffer.buf_id for slot in plan.parameters], ["idx", "table", "out"]
+        )
+
+    def test_a_buffer_knows_the_size_of_its_element(self):
+        """The element size is the buffer's own, from its device dtype: the index
+        is a four-byte format and the table and the output are two-byte ones."""
+        [step] = self._planned(make_gather_spec()).steps
+        [(_, table)] = step.ins
+        self.assertEqual(table.buffer.elem_bytes, 2)
+        self.assertEqual(step.out.buffer.elem_bytes, 2)
+        self.assertEqual(table.index_access.buffer.elem_bytes, 4)
+
+    def test_the_forms_take_one_stick_or_an_even_number_of_sticks(self):
+        """``IndirectFormPlan.check_index_window`` on its own."""
+        index_arg = make_gather_spec(entries=64, cores=2).args[0]
+        for window in [(32,), (2, 32), (4, 32)]:
+            ktir.IndirectFormPlan.check_index_window(index_arg, window)
+
+    def test_the_forms_refuse_an_odd_number_of_sticks_above_one(self):
+        index_arg = make_gather_spec(entries=96).args[0]
+        with self.assertRaises(NotImplementedError) as ctx:
+            ktir.IndirectFormPlan.check_index_window(index_arg, (3, 32))
+        self.assertIn("one stick or an even number", str(ctx.exception))
+
+    def test_the_forms_refuse_a_window_that_is_not_whole_sticks(self):
+        index_arg = make_gather_spec().args[0]
+        with self.assertRaises(NotImplementedError) as ctx:
+            ktir.IndirectFormPlan.check_index_window(index_arg, (2, 16))
+        self.assertIn("does not end in the 32 entries", str(ctx.exception))
+
+    def test_an_indexed_access_cannot_step_along_its_indexed_dim(self):
+        """Where an entry lands along the dim is the index value, which no
+        coefficient can state."""
+        [step] = self._planned(make_gather_spec()).steps
+        [(_, table)] = step.ins
+        with self.assertRaises(AssertionError):
+            dataclasses.replace(table, index_coeffs=((1, 0),) + table.index_coeffs[1:])
+
+    def test_the_forms_keep_the_output_axes_in_the_tables_order(self):
+        self.assertEqual(
+            ktir.IndirectFormPlan.output_order([(1,), (0,), (2,)]), (1, 0, 2)
+        )
+
+    def test_a_table_dim_over_two_anchor_axes_contributes_both(self):
+        self.assertEqual(
+            ktir.IndirectFormPlan.output_order([(1, 2), (0,), (3,)]), (1, 2, 0, 3)
+        )
+
+    def test_two_sticks_of_entries_on_a_core_split_the_entry_axis(self):
+        """The index's window is ``(2, 32)``, so the output's entry axis is cut into
+        the index's own two axes and the table walks both: the tile is the window
+        followed by the table's other dims, and the output is viewed in it."""
+        [step] = self._planned(make_gather_spec(entries=64)).steps
+        [(_, table)] = step.ins
+        self.assertEqual(table.window, (2, 32))
+        self.assertEqual(table.entries, 64)
+        self.assertEqual(table.extent, (2, 32, 4, 64))
+        self.assertEqual(step.out.extent, (2, 32, 4, 64))
+        # The same bytes as the unsplit ``[4, 64, 64]`` output.
+        self.assertEqual(step.out.buffer.layout.extent, (2, 32, 4, 64))
+        self.assertEqual(step.out.buffer.layout.strides, (2048, 64, 4096, 1))
+        # The table's steps are per view dim, not per tile axis.
+        self.assertEqual(len(table.index_coeffs), 3)
+
+    def test_a_gather_on_several_cores_is_refused(self):
+        spec = make_gather_spec(entries=64, cores=2)
+        with self.assertRaises(NotImplementedError) as ctx:
+            ktir.build_kernel_plan([spec])
+        self.assertIn("one core only", str(ctx.exception))
+
+    def test_a_gather_with_an_arg_in_a_fused_arrangement_is_refused(self):
+        """The strides of a fused buffer are in fused elements, which the byte
+        conversion of a start or a base does not follow."""
+        spec = make_gather_spec()
+        args = [
+            dataclasses.replace(arg, element_arrangement=ElementArrangement.EXX2)
+            if arg.name == "table"
+            else arg
+            for arg in spec.args
+        ]
+        with self.assertRaises(NotImplementedError) as ctx:
+            ktir.validated_roles(dataclasses.replace(spec, args=args))
+        self.assertIn("fused element arrangement", str(ctx.exception))
+
+    def test_a_gather_on_one_core_is_not_gated(self):
+        [step] = ktir.build_kernel_plan([make_gather_spec(entries=64)]).steps
+        self.assertTrue(step.ins)
+
+    def test_an_odd_number_of_sticks_on_a_core_is_refused(self):
+        """One stick or an even number of them per core is what the backend takes."""
+        with self.assertRaises(NotImplementedError) as ctx:
+            ktir.build_kernel_plan([make_gather_spec(entries=96)])
+        self.assertIn("one stick or an even number", str(ctx.exception))
+
+    def test_entries_that_are_not_whole_index_sticks_are_refused(self):
+        spec = make_gather_spec(entries=16, index_size=[1, 1, 32])
+        with self.assertRaises(NotImplementedError) as ctx:
+            ktir.build_kernel_plan([spec])
+        self.assertIn("not a multiple of 32", str(ctx.exception))
+
+    def test_an_index_of_another_length_than_the_output_is_refused(self):
+        spec = make_gather_spec(entries=64, index_size=[1, 1, 32])
+        with self.assertRaises(NotImplementedError) as ctx:
+            ktir.build_kernel_plan([spec])
+        self.assertIn("holds 32 entries but the output walks 64", str(ctx.exception))
 
     def test_a_reduction_over_an_indirect_operand_is_refused(self):
         spec = make_gather_spec(op="sum", is_reduction=True)
@@ -1788,6 +1940,31 @@ class TestAnOperandReadThroughAnIndexTensor(unittest.TestCase):
         self.assertIn(
             "the index tensor 'idx' of an indirect read is 2 args", str(ctx.exception)
         )
+
+    def test_an_index_that_does_not_lay_its_entries_out_as_a_run_is_refused(self):
+        c0 = sympy.Symbol("c0")
+        spec = make_gather_spec(
+            entries=64,
+            index_coords=[sympy.Integer(0), sympy.Mod(c0, 2), sympy.floor(c0 / 2)],
+        )
+        with self.assertRaises(NotImplementedError) as ctx:
+            ktir.build_kernel_plan([spec])
+        self.assertIn("does not lay its entries out as one run", str(ctx.exception))
+
+    def test_an_index_of_a_float_format_is_refused(self):
+        """Its values are addresses, so the view of it has to be an integer."""
+        spec = make_gather_spec(index_dtype=FP16)
+        with self.assertRaises(NotImplementedError) as ctx:
+            ktir.build_kernel_plan([spec])
+        self.assertIn("an index has to be an integer format", str(ctx.exception))
+
+    def test_an_index_read_on_another_dim_than_the_first_is_refused(self):
+        c1 = sympy.Symbol("c1")
+        stick, lane = sympy.floor(c1 / 64), sympy.Mod(c1, 64)
+        spec = make_gather_spec(value_coords=[stick, IndirectAccess("idx"), lane])
+        with self.assertRaises(NotImplementedError) as ctx:
+            ktir.build_kernel_plan([spec])
+        self.assertIn("only the first device dim", str(ctx.exception))
 
     def test_an_index_the_op_does_not_carry_is_refused(self):
         c1 = sympy.Symbol("c1")
@@ -1848,7 +2025,8 @@ class TestAPayloadWithNoNamedOpGetsAGeneric(unittest.TestCase):
         self.assertEqual(step.indexing.maps, ((0, 1, 2), (0, 1, 2)))
 
     def test_a_copy_with_a_second_input_is_refused_by_arity(self):
-        """``identity`` takes one input, whatever else the spec lists."""
+        """What an op with an index operand meets until the index is taken out of
+        its inputs: ``identity`` takes one, whatever else the spec lists."""
         with self.assertRaises(NotImplementedError) as ctx:
             ktir.build_kernel_plan([make_op_spec("identity", inputs=2)])
         self.assertIn("'identity' expects 1 inputs, got 2", str(ctx.exception))

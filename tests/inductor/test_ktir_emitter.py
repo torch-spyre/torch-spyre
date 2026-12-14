@@ -28,6 +28,7 @@ import unittest
 from test_ktir_validate import (
     make_broadcast_op_spec,
     make_chained_op_specs,
+    make_gather_spec,
     make_nested_op_spec,
     make_onstick_sum_specs,
     make_op_spec,
@@ -630,6 +631,109 @@ module {
     _mlir_ktdp_available(),
     "mlir_ktdp with the func/arith/linalg/scf/tensor dialect bindings is not installed",
 )
+class TestIndirectAccessEmission(unittest.TestCase):
+    """A gather: the table read through an indirect tile built over the index.
+
+    The golden is the form validated on the device (``gather_ref.mlir`` in the
+    work trail): the table's base divided into elements and nothing else's, the
+    index as one flat run of entries, and a tile whose entries lead, stored
+    through an output viewed in that order.
+    """
+
+    EXPECTED_GATHER_KTIR = """\
+#map = affine_map<(d0, d1, d2) -> (d0, d1, d2)>
+#set = affine_set<(d0, d1, d2) : (d0 >= 0, -d0 + 63 >= 0, d1 >= 0, -d1 + 3 >= 0, d2 >= 0, -d2 + 63 >= 0)>
+#set1 = affine_set<(d0) : (d0 >= 0, -d0 + 31 >= 0)>
+#set2 = affine_set<(d0, d1, d2) : (d0 >= 0, -d0 + 31 >= 0, d1 >= 0, -d1 + 3 >= 0, d2 >= 0, -d2 + 63 >= 0)>
+module {
+  func.func @ktir_fused_gather_0(%arg0: index, %arg1: index, %arg2: index) attributes {grid = [1]} {
+    %c0 = arith.constant 0 : index
+    %c2 = arith.constant 2 : index
+    %0 = arith.divsi %arg1, %c2 : index
+    %1 = ktdp.construct_memory_view %0, sizes: [64, 4, 64], strides: [256, 64, 1] {coordinate_set = #set, memory_space = #ktdp.memory_space<global>} : memref<64x4x64xf16>
+    %2 = ktdp.construct_memory_view %arg0, sizes: [32], strides: [1] {coordinate_set = #set1, memory_space = #ktdp.memory_space<global>} : memref<32xi32>
+    %3 = ktdp.construct_indirect_access_tile intermediate_variables(%arg3, %arg4, %arg5) %1[ind(%2[%c0 + %arg3]), (%c0 + %arg4), (%c0 + %arg5)] {variables_space_order = #map, variables_space_set = #set2} : memref<64x4x64xf16>, memref<32xi32> -> !ktdp.access_tile<32x4x64xindex>
+    %4 = ktdp.load %3 : <32x4x64xindex> -> tensor<32x4x64xf16>
+    %5 = tensor.empty() : tensor<32x4x64xf16>
+    %6 = linalg.generic {indexing_maps = [#map, #map], iterator_types = ["parallel", "parallel", "parallel"]} ins(%4 : tensor<32x4x64xf16>) outs(%5 : tensor<32x4x64xf16>) {
+    ^bb0(%in: f16, %out: f16):
+      %9 = spyreop.identity %in : f16
+      linalg.yield %9 : f16
+    } -> tensor<32x4x64xf16>
+    %7 = ktdp.construct_memory_view %arg2, sizes: [32, 4, 64], strides: [64, 2048, 1] {coordinate_set = #set2, memory_space = #ktdp.memory_space<global>} : memref<32x4x64xf16>
+    %8 = ktdp.construct_access_tile %7[%c0, %c0, %c0] {access_tile_order = #map, access_tile_set = #set2} : memref<32x4x64xf16> -> !ktdp.access_tile<32x4x64xindex>
+    ktdp.store %6, %8 : tensor<32x4x64xf16>, <32x4x64xindex>
+    return
+  }
+}
+"""
+
+    def test_gather_golden(self):
+        from torch_spyre._inductor.codegen.ktir import generate_ktir
+
+        emitted = generate_ktir("ktir_fused_gather_0", [make_gather_spec()])
+        self.assertEqual(emitted, self.EXPECTED_GATHER_KTIR)
+
+    def test_only_the_tables_base_is_converted_to_elements(self):
+        """The index and the output take their bases as passed."""
+        from torch_spyre._inductor.codegen.ktir import generate_ktir
+
+        emitted = generate_ktir("ktir_fused_gather_0", [make_gather_spec()])
+        self.assertEqual(emitted.count("arith.divsi"), 1)
+        self.assertIn("arith.divsi %arg1, %c2", emitted)
+
+    def test_a_baked_base_is_already_in_elements_and_is_not_divided(self):
+        from torch_spyre._inductor.codegen.ktir import generate_ktir
+
+        emitted = generate_ktir(
+            "ktir_fused_gather_0", [make_gather_spec(baked=True)], bake_addresses=True
+        )
+        self.assertNotIn("arith.divsi", emitted)
+        self.assertIn("ktdp.construct_indirect_access_tile", emitted)
+
+    # 64 entries on one core: two sticks of the index.  The index is viewed as its
+    # own window, two rows of 32 entries, the indirect subscript has one bare
+    # variable per row axis, and the output is viewed with its entry axis cut the
+    # same way (the form the probe ran on the device).
+    EXPECTED_TWO_STICK_GATHER_KTIR = """\
+#map = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>
+#set = affine_set<(d0, d1, d2) : (d0 >= 0, -d0 + 63 >= 0, d1 >= 0, -d1 + 3 >= 0, d2 >= 0, -d2 + 63 >= 0)>
+#set1 = affine_set<(d0, d1) : (d0 >= 0, -d0 + 1 >= 0, d1 >= 0, -d1 + 31 >= 0)>
+#set2 = affine_set<(d0, d1, d2, d3) : (d0 >= 0, -d0 + 1 >= 0, d1 >= 0, -d1 + 31 >= 0, d2 >= 0, -d2 + 3 >= 0, d3 >= 0, -d3 + 63 >= 0)>
+module {
+  func.func @ktir_fused_gather_0(%arg0: index, %arg1: index, %arg2: index) attributes {grid = [1]} {
+    %c0 = arith.constant 0 : index
+    %c2 = arith.constant 2 : index
+    %0 = arith.divsi %arg1, %c2 : index
+    %1 = ktdp.construct_memory_view %0, sizes: [64, 4, 64], strides: [256, 64, 1] {coordinate_set = #set, memory_space = #ktdp.memory_space<global>} : memref<64x4x64xf16>
+    %2 = ktdp.construct_memory_view %arg0, sizes: [2, 32], strides: [32, 1] {coordinate_set = #set1, memory_space = #ktdp.memory_space<global>} : memref<2x32xi32>
+    %3 = ktdp.construct_indirect_access_tile intermediate_variables(%arg3, %arg4, %arg5, %arg6) %1[ind(%2[%c0 + %arg3, %c0 + %arg4]), (%c0 + %arg5), (%c0 + %arg6)] {variables_space_order = #map, variables_space_set = #set2} : memref<64x4x64xf16>, memref<2x32xi32> -> !ktdp.access_tile<2x32x4x64xindex>
+    %4 = ktdp.load %3 : <2x32x4x64xindex> -> tensor<2x32x4x64xf16>
+    %5 = tensor.empty() : tensor<2x32x4x64xf16>
+    %6 = linalg.generic {indexing_maps = [#map, #map], iterator_types = ["parallel", "parallel", "parallel", "parallel"]} ins(%4 : tensor<2x32x4x64xf16>) outs(%5 : tensor<2x32x4x64xf16>) {
+    ^bb0(%in: f16, %out: f16):
+      %9 = spyreop.identity %in : f16
+      linalg.yield %9 : f16
+    } -> tensor<2x32x4x64xf16>
+    %7 = ktdp.construct_memory_view %arg2, sizes: [2, 32, 4, 64], strides: [2048, 64, 4096, 1] {coordinate_set = #set2, memory_space = #ktdp.memory_space<global>} : memref<2x32x4x64xf16>
+    %8 = ktdp.construct_access_tile %7[%c0, %c0, %c0, %c0] {access_tile_order = #map, access_tile_set = #set2} : memref<2x32x4x64xf16> -> !ktdp.access_tile<2x32x4x64xindex>
+    ktdp.store %6, %8 : tensor<2x32x4x64xf16>, <2x32x4x64xindex>
+    return
+  }
+}
+"""
+
+    def test_two_stick_gather_golden(self):
+        from torch_spyre._inductor.codegen.ktir import generate_ktir
+
+        emitted = generate_ktir("ktir_fused_gather_0", [make_gather_spec(entries=64)])
+        self.assertEqual(emitted, self.EXPECTED_TWO_STICK_GATHER_KTIR)
+
+
+@unittest.skipUnless(
+    _mlir_ktdp_available(),
+    "mlir_ktdp with the func/arith/linalg/scf/tensor dialect bindings is not installed",
+)
 class TestIntrinsicPayloadEmission(unittest.TestCase):
     """A ``spyreop`` intrinsic (``sqrt``) over the whole [16, 512, 64] tile.
 
@@ -714,6 +818,8 @@ module {
             ("reciprocal", "spyreop.reciprocal"),
             # The one pair where the handler name and the op differ.
             ("gelufwd", "spyreop.gelu"),
+            # A copy: the same generic around the payload that returns its input.
+            ("identity", "spyreop.identity"),
             # Not ``layernormscale``: its operand is a fused pair, so its text
             # differs by more than the op name.  TestFusedElementTypeEmission.
         ):
@@ -731,8 +837,9 @@ module {
                 )
 
     def test_a_plain_copy_keeps_the_element_type_of_its_operand(self):
-        """``identity`` as a clone or a copy lowers to it: the payload returns its
-        input, so the element type of the tile is the operand's, whatever it is."""
+        """``identity`` with no indirect operand, as a clone or a copy lowers to it:
+        the payload returns its input, so the element type of the tile is the
+        operand's, whatever it is."""
         from torch_spyre._inductor.codegen.ktir import generate_ktir
 
         for dtype, printed in (
