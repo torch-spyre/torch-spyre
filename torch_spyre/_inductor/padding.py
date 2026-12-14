@@ -234,7 +234,6 @@ def _pad_iteration_space(
 
 
 def pad_iteration_space(
-    op: Operation,
     it_space: dict[Symbol, Expr],
     output_coords: Sequence[Expr],
     output_valid_elements: Mapping[tuple[int, ...], int],
@@ -256,7 +255,6 @@ def pad_iteration_space(
     extents.
 
     Args:
-        op: The operation whose iteration space we're padding.
         it_space: Extent of each iteration var, in elements.
         output_coords: The output's device coordinates, one per device dim; the
             last is the in-stick coordinate.

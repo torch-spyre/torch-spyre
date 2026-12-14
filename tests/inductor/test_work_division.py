@@ -1283,7 +1283,6 @@ class TestAdjustItSpaceForPadding(unittest.TestCase):
     def setUp(self):
         self.rows, self.cols = _isym("d0"), _isym("d1")
         self.it_space = {self.rows: sympy.Integer(7), self.cols: sympy.Integer(64)}
-        self.op_no_loop = SimpleNamespace()
 
     def _dep(self, name, padded_rows=None):
         """A ``[7, 64]`` access over (rows, cols), its row dim padded if asked."""
@@ -1294,28 +1293,11 @@ class TestAdjustItSpaceForPadding(unittest.TestCase):
 
     def test_padded_input_and_output_grow_rows(self):
         result = adjust_it_space_for_padding(
-            self.op_no_loop, self.it_space, [self._dep("x", 8)], self._dep("out", 8)
+            self.it_space, [self._dep("x", 8)], self._dep("out", 8)
         )
         self.assertEqual(result, {self.rows: 8, self.cols: 64})
         # A copy: the caller's iteration space is untouched.
         self.assertEqual(self.it_space[self.rows], 7)
-
-    def test_op_in_counted_loop_grows_rows(self):
-        # As in test_padded_input_and_output_grow_rows: the enclosing loop
-        # changes nothing. The rows here are untiled; a tiled dim arrives at
-        # the tile's size, without padding, so it has nothing to grow into.
-        op_in_loop = SimpleNamespace(
-            loop_member=LoopMember(
-                loop_group_id=(0,),
-                loop_count=[2],
-                loop_tiled_dims=[[]],
-                loop_tiled_reduction_dims=[[]],
-            )
-        )
-        result = adjust_it_space_for_padding(
-            op_in_loop, self.it_space, [self._dep("x", 8)], self._dep("out", 8)
-        )
-        self.assertEqual(result, {self.rows: 8, self.cols: 64})
 
     def test_other_vars_keep_extent_and_order(self):
         # k stands in for a reduction var: in it_space, in no output coordinate.
@@ -1323,7 +1305,7 @@ class TestAdjustItSpaceForPadding(unittest.TestCase):
         it_space = {self.rows: sympy.Integer(7), k: sympy.Integer(32)}
         it_space[self.cols] = sympy.Integer(64)
         result = adjust_it_space_for_padding(
-            self.op_no_loop, it_space, [self._dep("x", 8)], self._dep("out", 8)
+            it_space, [self._dep("x", 8)], self._dep("out", 8)
         )
         self.assertEqual(list(result), [self.rows, k, self.cols])
         self.assertEqual(result[k], 32)
@@ -1332,20 +1314,19 @@ class TestAdjustItSpaceForPadding(unittest.TestCase):
     def test_unpadded_output_keeps_rows(self):
         # Iterating to 8 would write past the output's allocation.
         result = adjust_it_space_for_padding(
-            self.op_no_loop, self.it_space, [self._dep("x", 8)], self._dep("out")
+            self.it_space, [self._dep("x", 8)], self._dep("out")
         )
         self.assertEqual(result, self.it_space)
 
     def test_disagreeing_padding_keeps_rows(self):
         result = adjust_it_space_for_padding(
-            self.op_no_loop, self.it_space, [self._dep("x", 8)], self._dep("out", 16)
+            self.it_space, [self._dep("x", 8)], self._dep("out", 16)
         )
         self.assertEqual(result, self.it_space)
 
     def test_broadcast_input_does_not_constrain(self):
         bias = _tensor_dep("bias", (64,), (self.cols,))
         result = adjust_it_space_for_padding(
-            self.op_no_loop,
             self.it_space,
             [self._dep("x", 8), bias],
             self._dep("out", 8),
@@ -1365,7 +1346,6 @@ class TestAdjustItSpaceForPadding(unittest.TestCase):
             layout=_fixed_tiled_layout((9, 64)),
         )
         result = adjust_it_space_for_padding(
-            self.op_no_loop,
             self.it_space,
             [self._dep("x", 8), shifted],
             self._dep("out", 8),
@@ -1383,7 +1363,7 @@ class TestAdjustItSpaceForPadding(unittest.TestCase):
         )
         it_space = {c: sympy.Integer(64), r: sympy.Integer(7)}
         self.assertEqual(
-            adjust_it_space_for_padding(self.op_no_loop, it_space, [x], out),
+            adjust_it_space_for_padding(it_space, [x], out),
             it_space,
         )
 
@@ -1391,7 +1371,7 @@ class TestAdjustItSpaceForPadding(unittest.TestCase):
         s0 = _isym("s0")
         it_space = {self.rows: s0, self.cols: sympy.Integer(64)}
         result = adjust_it_space_for_padding(
-            self.op_no_loop, it_space, [self._dep("x", 8)], self._dep("out", 8)
+            it_space, [self._dep("x", 8)], self._dep("out", 8)
         )
         self.assertEqual(result, it_space)
 
@@ -1399,11 +1379,11 @@ class TestAdjustItSpaceForPadding(unittest.TestCase):
         # Some callers build iteration spaces with Python ints, not sympy.
         it_space = {self.rows: 7, self.cols: 64}
         grown = adjust_it_space_for_padding(
-            self.op_no_loop, it_space, [self._dep("x", 8)], self._dep("out", 8)
+            it_space, [self._dep("x", 8)], self._dep("out", 8)
         )
         self.assertEqual(grown, {self.rows: 8, self.cols: 64})
         kept = adjust_it_space_for_padding(
-            self.op_no_loop, it_space, [self._dep("x", 8)], self._dep("out")
+            it_space, [self._dep("x", 8)], self._dep("out")
         )
         self.assertEqual(kept, it_space)
 
@@ -1412,9 +1392,7 @@ class TestAdjustItSpaceForPadding(unittest.TestCase):
         # grow padding: that would overwrite the rest of the buffer.
         out_dep = _tensor_dep("out", (8, 64), (self.rows, self.cols))
         in_dep = self._dep("x", 8)
-        result = adjust_it_space_for_padding(
-            self.op_no_loop, self.it_space, [in_dep], out_dep
-        )
+        result = adjust_it_space_for_padding(self.it_space, [in_dep], out_dep)
         self.assertEqual(result[self.rows], 7)
 
     def test_unknown_valid_elements_keeps_rows(self):
@@ -1425,9 +1403,7 @@ class TestAdjustItSpaceForPadding(unittest.TestCase):
             _tensor_dep("out", (7, 64), (self.rows, self.cols)), self.rows, 8, {}
         )
         in_dep = self._dep("x", 8)
-        result = adjust_it_space_for_padding(
-            self.op_no_loop, self.it_space, [in_dep], out_dep
-        )
+        result = adjust_it_space_for_padding(self.it_space, [in_dep], out_dep)
         self.assertEqual(result[self.rows], 7)
 
 
