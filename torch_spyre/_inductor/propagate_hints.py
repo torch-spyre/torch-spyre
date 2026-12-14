@@ -96,10 +96,20 @@ def get_id():
     dead code elimination because the counter is not
     used for any computation. The counter is thread
     local.
+
+    With no active Dynamo trace (aot_compile runs the
+    graph's leaves again after the trace) it returns 0.
+    That id is never used.
     """
 
-    tx = InstructionTranslator.current_tx()
-    assert tx is not None
+    try:
+        tx = InstructionTranslator.current_tx()
+    except AttributeError:  # no Dynamo trace is active on this thread
+        tx = None
+    if tx is None:
+        # The graph's own call of this leaf, run after the trace (aot_compile calls
+        # the backend then). The id was taken during the trace; this one is unused.
+        return 0, torch.empty(0, device="cpu")
 
     counter = getattr(tx, "__spyre_hint_counter", 0)
     setattr(tx, "__spyre_hint_counter", counter + 1)

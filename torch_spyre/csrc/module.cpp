@@ -42,6 +42,7 @@
 
 #include "job_plan.h"
 #include "kernel_provenance_registry.h"
+#include "layout_guard.h"
 
 #ifdef USE_SPYRE_CCL
 #include <pybind11/chrono.h>
@@ -329,6 +330,7 @@ PYBIND11_MODULE(_C, m) {
 
   // Register the native scratchpad layout packer accelerator.
   torch_spyre::scratchpad::register_perm_layout_native(m);
+  spyre::register_layout_guard(m);
 
   py::enum_<spyre::ElementArrangement>(m, "ElementArrangement")
       .value("STANDARD", spyre::ElementArrangement::STANDARD)
@@ -1221,6 +1223,11 @@ PYBIND11_MODULE(_C, m) {
       "Allocate an uninitialized sharded Spyre tensor.");
   m.def("_spyre_is_sharded", &spyre::spyre_is_sharded, py::arg("tensor"),
         "Whether a tensor's storage is sharded storage.");
+  m.def("_spyre_mark_replicated", &spyre::spyre_mark_replicated,
+        py::arg("tensor"),
+        "Tag a unified Spyre tensor's storage with the Replicate() placement.");
+  m.def("_spyre_is_replicated", &spyre::spyre_is_replicated, py::arg("tensor"),
+        "Whether a tensor's storage carries the Replicate() placement.");
   m.def(
       "_spyre_sharding_info",
       [](const at::Tensor& tensor) {

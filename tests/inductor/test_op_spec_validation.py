@@ -1005,5 +1005,51 @@ class TestMatmulStick(unittest.TestCase):
         )
 
 
+class TestCountNonZeroStick(unittest.TestCase):
+    """count_non_zero_* use the topk stick rule: the reduction dim and the kept
+    size-1 output dim may not be in the stick."""
+
+    OPS = ("count_non_zero_round_up", "count_non_zero_div_ceil")
+
+    def test_surviving_stick_passes(self):
+        for op in self.OPS:
+            with self.subTest(op=op):
+                validate_op_specs(
+                    [
+                        _make_topk_op_spec(
+                            op, sympy.Mod(_C_STICK, 64), sympy.Mod(_C_STICK, 64)
+                        )
+                    ],
+                    stage=STICK_STAGE,
+                )
+
+    def test_reduction_dim_in_stick_raises(self):
+        for op in self.OPS:
+            with self.subTest(op=op):
+                with self.assertRaises(OpSpecValidationError) as ctx:
+                    validate_op_specs(
+                        [
+                            _make_topk_op_spec(
+                                op, sympy.Mod(_C_FEAT, 64), sympy.Mod(_C_STICK, 64)
+                            )
+                        ],
+                        stage=STICK_STAGE,
+                    )
+                self.assertIn("reduction or k dimension", str(ctx.exception))
+
+    def test_kept_output_dim_in_stick_raises(self):
+        for op in self.OPS:
+            with self.subTest(op=op):
+                with self.assertRaises(OpSpecValidationError):
+                    validate_op_specs(
+                        [
+                            _make_topk_op_spec(
+                                op, sympy.Mod(_C_STICK, 64), sympy.Mod(_C_K, 64)
+                            )
+                        ],
+                        stage=STICK_STAGE,
+                    )
+
+
 if __name__ == "__main__":
     unittest.main()

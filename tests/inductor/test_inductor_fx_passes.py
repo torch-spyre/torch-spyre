@@ -32,7 +32,7 @@ from torch._inductor.ir import (
 )
 from torch._inductor.virtualized import V
 
-from torch_spyre._inductor.pass_utils import _repoint_mutation_targets
+from torch_spyre._inductor.pass_utils import _repoint_direct_references
 from utils_inductor import (
     ParameterizedTestMeta,
     cached_randn,
@@ -260,14 +260,14 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         assert _raw_to_squeezed_pos(op) == {1: 0, 2: 1}
 
 
-class TestRepointMutationTargets(unittest.TestCase):
-    """Unit tests for ``pass_utils._repoint_mutation_targets``.
+class TestRepointDirectReferences(unittest.TestCase):
+    """Unit tests for ``pass_utils._repoint_direct_references``.
 
     Regression coverage for issue #3944/#3945: reconstructing a
     ``ComputedBuffer`` (``replace_computed_buffer_body``,
     ``redirect_computed_buffer_reads``) must not leave a mutation op's
     ``MutationLayoutSHOULDREMOVE.target`` pointing at the orphaned
-    pre-reconstruction object. These tests exercise ``_repoint_mutation_targets``
+    pre-reconstruction object. These tests exercise ``_repoint_direct_references``
     directly against real IR objects, independent of any particular pass
     that calls it, so the fix stays pinned even if coarse-tiling (the pass
     that originally exposed the bug) is refactored away.
@@ -309,9 +309,66 @@ class TestRepointMutationTargets(unittest.TestCase):
         mutation_layout = MutationLayoutSHOULDREMOVE(old_buf)
         mut_op = SimpleNamespace(layout=mutation_layout)
 
-        _repoint_mutation_targets([mut_op], old_buf, new_buf)
+        _repoint_direct_references([mut_op], old_buf, new_buf)
 
         self.assertIs(mutation_layout.target, new_buf)
+
+    def test_target_inside_a_loop_body_repointed(self):
+        """A mutation op in a LoopNode body is found too, as is an extern
+        kernel there that Spyre does not run itself (here a CPU one)."""
+        from torch._inductor.ir import ExternKernel
+
+        from torch_spyre._inductor.loop_node import LoopNode
+
+        old_buf = self._make_buffer("old")
+        new_buf = self._make_buffer("new")
+        mutation_layout = MutationLayoutSHOULDREMOVE(old_buf)
+        mut_op = SimpleNamespace(layout=mutation_layout)
+        extern = ExternKernel.__new__(ExternKernel)
+        extern.inputs = [TensorBox(StorageBox(old_buf))]
+        loop = LoopNode("loop0", [mut_op, extern], induction=None, trip_count=2)
+
+        _repoint_direct_references([loop], old_buf, new_buf)
+
+        self.assertIs(mutation_layout.target, new_buf)
+        self.assertIs(extern.inputs[0].data.data, new_buf)
+
+    def test_input_viewing_the_buffer_directly_repointed(self):
+        """An extern kernel input ``ReinterpretView(data=old_buf)``, as
+        ``padding`` builds: views are frozen dataclasses, so the link must be
+        written with ``object.__setattr__``."""
+        from torch._inductor.ir import ExternKernel, ReinterpretView
+
+        old_buf = self._make_buffer("old")
+        new_buf = self._make_buffer("new")
+        view = ReinterpretView(data=old_buf, layout=old_buf.get_layout())
+        extern = ExternKernel.__new__(ExternKernel)
+        extern.inputs = [view]
+
+        _repoint_direct_references([extern], old_buf, new_buf)
+
+        self.assertIs(extern.inputs[0], view)
+        self.assertIs(view.data, new_buf)
+
+    def test_input_inside_a_nested_list_repointed(self):
+        """``InputsKernel.inputs`` may hold a list of inputs: a bare and a
+        boxed reference in it are both repointed, and the rest kept."""
+        from torch._inductor.ir import ExternKernel
+
+        old_buf = self._make_buffer("old")
+        new_buf = self._make_buffer("new")
+        other_buf = self._make_buffer("other")
+        boxed = TensorBox(StorageBox(old_buf))
+        extern = ExternKernel.__new__(ExternKernel)
+        extern.inputs = [[old_buf, other_buf, boxed]]
+
+        _repoint_direct_references([extern], old_buf, new_buf)
+
+        (inner,) = extern.inputs
+        self.assertIs(inner[0], new_buf)
+        self.assertIs(inner[1], other_buf)
+        self.assertIs(inner[2], boxed)
+        self.assertIs(boxed.data.data, new_buf)
 
     def test_boxed_target_repointed(self):
         """target wrapped as TensorBox(StorageBox(old_buf))."""
@@ -321,7 +378,7 @@ class TestRepointMutationTargets(unittest.TestCase):
         mutation_layout = MutationLayoutSHOULDREMOVE(wrapped_target)
         mut_op = SimpleNamespace(layout=mutation_layout)
 
-        _repoint_mutation_targets([mut_op], old_buf, new_buf)
+        _repoint_direct_references([mut_op], old_buf, new_buf)
 
         # The wrapper object identity itself is untouched -- only the
         # innermost slot holding old_buf is repointed.
@@ -336,7 +393,7 @@ class TestRepointMutationTargets(unittest.TestCase):
         mutation_layout = MutationLayoutSHOULDREMOVE(other_buf)
         mut_op = SimpleNamespace(layout=mutation_layout)
 
-        _repoint_mutation_targets([mut_op], old_buf, new_buf)
+        _repoint_direct_references([mut_op], old_buf, new_buf)
 
         self.assertIs(mutation_layout.target, other_buf)
 
@@ -348,7 +405,7 @@ class TestRepointMutationTargets(unittest.TestCase):
 
         # Must not raise even though `plain_op.layout` isn't a
         # MutationLayoutSHOULDREMOVE.
-        _repoint_mutation_targets([plain_op], old_buf, new_buf)
+        _repoint_direct_references([plain_op], old_buf, new_buf)
 
         self.assertIs(plain_op.layout, old_buf.layout)
 
