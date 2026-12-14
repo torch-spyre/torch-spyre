@@ -136,8 +136,10 @@ void _startRuntime() {
   //   2. LOCAL_RANK env var — set by torchrun per process
   //   3. 0 — single-device / non-torchrun default
   //
-  // tls_idx is initialised to parse_local_rank() at thread-local init time
-  // in spyre_guard.cpp (covering cases 2 and 3 automatically). The if/else
+  // On this thread tls_idx is initialised to parse_local_rank() at
+  // thread-local init time in spyre_guard.cpp (covering cases 2 and 3
+  // automatically); threads first used after the runtime started are seeded
+  // from runtimeDevice() instead. The if/else
   // here only distinguishes "tls_idx is non-zero (either from TLS init or
   // from a set_device() call)" from "tls_idx is zero". There is no way at
   // this point to distinguish a set_device() call from a LOCAL_RANK-seeded

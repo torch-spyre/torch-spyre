@@ -329,7 +329,7 @@ to pick the device for the current process:
 
 | Variable | Effect |
 |---|---|
-| `LOCAL_RANK` | Per-process rank set by `torchrun`; used to select the device for each child process (defaults to 0 if unset) |
+| `LOCAL_RANK` | Per-process rank set by `torchrun`; used to select the device for each child process (defaults to 0 if unset). A thread first used after the runtime started gets the runtime's card instead |
 
 Loading the backend reads none of the rank variables (`RANK`, `WORLD_SIZE`,
 `LOCAL_RANK`, `LOCAL_WORLD_SIZE`) and does not start the device runtime, so it
