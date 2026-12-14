@@ -978,6 +978,46 @@ class TestInsertPaddingIR(unittest.TestCase):
         expected = torch.einsum("emk,enk->emn", x_cpu.float(), w_cpu.float())
         torch.testing.assert_close(expected, result.cpu().float(), atol=0.1, rtol=0.1)
 
+    def test_matmul_transposed_tile_view_restickify_pads_for_each_tile(
+        self,
+    ) -> None:
+        """A matmul on a transposed, batch-collapsed view of a for_each_tile tile.
+
+        ``t.reshape(...).transpose(1, 2)`` makes one matmul operand a restickify
+        whose own input resolves to a plain graph-input read (no producer
+        ComputedBuffer), so insert_restickify_padding clones it to pad the read
+        window.  That clone's value never varies by trip, but it was being placed
+        next to its loop-local consumer -- inside the loop body -- with no loop
+        membership recorded, and LoopSchedulerNode._check_members correctly
+        refused to compile it (#6484).
+        """
+        dtype = torch.float16
+        tiles, tile_size, H, S, D = 2, 4, 32, 11, 256
+
+        x_cpu = torch.randn(tiles * tile_size, H, S * D, dtype=dtype)
+
+        def body(t: torch.Tensor) -> torch.Tensor:
+            q = t.reshape(tile_size, H, S, D).transpose(1, 2)
+            return torch.matmul(q, q.transpose(-1, -2))
+
+        def fn(x: torch.Tensor) -> torch.Tensor:
+            def tile_body(_, ops):
+                return None, body(ops[0])
+
+            return for_each_tile(
+                tile_body, (x,), dims=(0,), tile_size=tile_size, out_dim=0
+            )[1]
+
+        _, result = self.compile_and_run(fn, (x_cpu.to("spyre"),))
+        ref = torch.cat(
+            [
+                body(x_cpu[i : i + tile_size])
+                for i in range(0, tiles * tile_size, tile_size)
+            ],
+            dim=0,
+        )
+        torch.testing.assert_close(ref, result.cpu(), atol=0.1, rtol=0.1)
+
     def test_padded_read_step_shared_by_two_dims_is_rejected(self) -> None:
         """A per-trip step that two non-trivial dims of y could own is an error.
 
