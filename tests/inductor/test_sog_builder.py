@@ -116,7 +116,9 @@ def builds(monkeypatch):
 
     monkeypatch.setattr(Builder, "build", recording_build)
     # The plan is not read onto the graph, so each test sees what the builder made.
-    monkeypatch.setattr(allocator_module, "read_back_allocation", lambda *args: None)
+    monkeypatch.setattr(
+        allocator_module, "read_back_allocation", lambda *args, **kwargs: None
+    )
     return recorded
 
 

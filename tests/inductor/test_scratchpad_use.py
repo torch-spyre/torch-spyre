@@ -758,7 +758,7 @@ class TestCloneAtGraphBoundaries(
 ):
     """End-to-end tests for clone insertion at graph input/output boundaries.
 
-    The allocator now inserts clone ops on-demand inside _push_allocation rather than
+    The allocator now inserts clone ops on-demand inside apply_plan rather than
     as a separate pre-scheduling pass.  These tests verify that:
     - graph inputs read by multiple ops get a clone that lands in LX
     - graph outputs that are also read inside the graph get a clone (for the HBM return

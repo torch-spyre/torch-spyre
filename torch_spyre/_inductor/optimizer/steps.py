@@ -21,6 +21,7 @@ from torch_spyre._inductor.core_mapping import PerCoreView
 from torch_spyre._inductor.ir import FixedTiledLayout
 
 if TYPE_CHECKING:
+    from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
     from torch_spyre._inductor.work_division import Axis, CoreDivision
     from torch_spyre._inductor.optimizer.tiling import TileSpec
 
@@ -128,6 +129,9 @@ class Relayout(Step):
     CHANGES = frozenset({"view"})
     # Lets a completed-reduction route read only the last core of each K group.
     reduction_split: int | None = None
+    # What materializing the copy needs: the source it reads, the consumers it
+    # serves, and both ends' views, addresses and footprints.
+    plan: "LXRelayoutPlan | None" = None
 
     def accepts(
         self, layout: FixedTiledLayout, view: PerCoreView | None, memory: Memory

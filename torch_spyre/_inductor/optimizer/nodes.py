@@ -98,6 +98,11 @@ class OpNode(ABC):
     view: PerCoreView | None = None
     live_from: int | None = None
     live_until: int | None = None
+    # The ops that read this value's HBM drain, the collective first, when the
+    # value is staged in LX and drained once before them.
+    drain_readers: tuple[str, ...] = ()
+    # For a graph input: the node that took its LX address in place.
+    handoff_child: str | None = None
 
     def in_ports(self) -> tuple[InPort, ...]:
         """Every in port, in operand order."""
