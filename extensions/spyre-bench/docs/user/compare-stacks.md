@@ -15,6 +15,19 @@ from the ingest's derivation over component, name and discriminators, and `backe
 is the engine's declared comparison axis, which is never hashed. So the two stacks
 are two rows of one benchmark, not two benchmarks.
 
+## Who owns what
+
+This repo owns the workload (`deploy/sendnn/`, the orchestrator, the catalog).
+**spyre-frameworks owns the quota, the Kueue queues and the claim shapes** — the
+split its own docs draw for every non-CI card user. So the Deployment uses the
+shared `spyre-x1` claim template and carries `kueue.x-k8s.io/queue-name: dev`,
+both published into `torch-spyre-cicd` from there.
+
+That label is not optional. A card pod without it is invisible to Kueue, which
+then over-admits CI quota against cards that are really taken; `policy.yaml` sets
+`non_ci_cards: 0`, so nothing allows for one. Raising `replicas` is a quota
+conversation with the frameworks owners, not a local edit.
+
 ## Running the old stack
 
 The pod holds a card while it is up, so bring it up for a campaign and put it down
