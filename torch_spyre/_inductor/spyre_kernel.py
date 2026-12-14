@@ -734,9 +734,9 @@ def _committed_layout_addresses_default_bytes(
     valid-element groups through the permutation. A restickify that keeps
     the host strides contiguous and the groups natural but merges or
     splits device dims is not a permutation (its device footprint can
-    exceed the chunk: the #7121 review's [32, 64] mock spans 8192 device
-    bytes where the default holds 4096), and the host-side checks alone
-    cannot catch it.
+    exceed the chunk: a [32, 64] fp16 restickify with a 64-slot dim at
+    stride 64 spans 8192 device bytes where the default's chunk holds
+    4096), and the host-side checks alone cannot catch it.
     """
     stl = layout.device_layout
     if (
@@ -926,10 +926,12 @@ def _non_unified_shard_bytes(name: str, layout: FixedTiledLayout) -> int:
             )
     elif not _layout_addresses_same_bytes(layout.device_layout, default):
         raise Unsupported(
-            f"{name}: a sharded tensor that leaves the graph (a graph output, "
-            f"a graph input, or a mutation alias) is read back through the "
-            f"default layout of its shard-local shape, so its committed "
-            f"layout must be that default layout; got {layout.device_layout}"
+            f"{name}: a sharded tensor that leaves the graph (a graph "
+            f"output, a graph input, a mutation alias, or an extern "
+            f"reader's operand -- a collective or a host fallback) is read "
+            f"back through the default layout of its shard-local shape, so "
+            f"its committed layout must be that default layout; got "
+            f"{layout.device_layout}"
         )
     return placement.shard_device_bytes
 

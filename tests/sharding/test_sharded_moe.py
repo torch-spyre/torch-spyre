@@ -503,20 +503,24 @@ def test_batch_sharded_bmm_admits_a_replica_walking_the_shard_dim(launched):
     no per-core shard boundaries to misread, so each core slicing its
     batch slice of it through the unified address model is ordinary
     addressing. The 3-D dispatch form: a batched routing matrix
-    A_b [E, T, F] Replicate()d against expert-major activations
-    y_e [E, F, d] Shard(0), each token gathering its routed experts'
-    rows. Bit-exact against CPU at 8 and 16 shards (a 0/1 routing
-    matrix and +-1 activations keep every partial sum exact)."""
+    A_b [E, T, W] Replicate()d against expert-major activations
+    y_e [E, W, d] Shard(0), each token gathering its routed experts'
+    rows. The routing matrix VARIES PER EXPERT (the column index depends
+    on the batch index e), so a core reading the wrong batch slice of
+    the replica produces wrong values -- the batch slice is the one
+    thing this relaxation must get right. Bit-exact against CPU at 8
+    and 16 shards (a 0/1 routing matrix and +-1 activations keep every
+    partial sum exact)."""
     n = num_shards()
-    f_per_shard, t, d = 128, 64, 64
-    e = f_per_shard * n
-    y_e_cpu = _sign((e, f_per_shard, d), seed=2)
+    experts_per_shard, t, w, d = 4, 64, 128, 64
+    e = experts_per_shard * n
+    y_e_cpu = _sign((e, w, d), seed=2)
     y_e = _sharded(y_e_cpu, 0, n)
-    a_cpu = torch.zeros(e, t, f_per_shard, dtype=torch.float16)
+    a_cpu = torch.zeros(e, t, w, dtype=torch.float16)
     a_cpu[
         torch.arange(e).unsqueeze(1),
         torch.arange(t),
-        (torch.arange(t) * 2) % f_per_shard,
+        (torch.arange(t) * 2 + 5 * torch.arange(e).unsqueeze(1)) % w,
     ] = 1.0
     a_b = torch.spyre.to_sharded(a_cpu, Replicate())
 

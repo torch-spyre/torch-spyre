@@ -1041,8 +1041,8 @@ def test_committed_layout_addresses_default_bytes():
 
 
 def test_non_unified_shard_bytes_boundary():
-    """The chunk-addressing gate's boundary split (the #7121 review's
-    final blocker): the same permuted committed layout is ADMITTED on an
+    """The chunk-addressing gate's boundary split: the same permuted
+    committed layout is ADMITTED on an
     internal intermediate (every reader is a kernel in this graph, and
     kernels address the buffer through the committed layout) and REJECTED
     on a buffer that leaves the graph -- the wrapper allocates a sharded

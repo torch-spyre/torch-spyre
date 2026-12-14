@@ -159,8 +159,13 @@ everything outside it fails at compile time with a specific message:
   fp16 first.
   `to_sharded(x, Replicate())` declares such an operand explicitly: one
   unified copy, tagged `Replicate()` on its storage (see
-  [`to_sharded`](#to_sharded)). A plain `.to("spyre")` tensor is accepted
-  the same way. Placements combine in a pointwise op as follows:
+  [`to_sharded`](#to_sharded)). For pointwise ops a plain `.to("spyre")`
+  tensor is accepted the same way; the matmul forms whose other operand
+  walks the shard dim are the exception — the routing-matrix `mm` and the
+  batch-sharded `bmm` with a `Replicate()`d batched operand require the
+  explicit tag, and a plain tensor there is rejected at compile time with
+  a message naming the `Replicate()`d form. Placements combine in a
+  pointwise op as follows:
 
   | Operands | Result |
   | --- | --- |
@@ -204,9 +209,18 @@ everything outside it fails at compile time with a specific message:
   bundle `input_arg`).
 * Each sharded input must be a base tensor (`check_sharded_input` in
   `sharded_hbm.py`) whose kernel-argument layout is the shard-local
-  `SpyreTensorLayout`, and the committed device layout must be the default
-  global one — a restickified or otherwise relaid tensor cannot use chunk
-  addressing (`_non_unified_shard_bytes` in `spyre_kernel.py`).
+  `SpyreTensorLayout`. The committed device layout depends on who reads
+  the buffer (`_non_unified_shard_bytes` in `spyre_kernel.py`): a buffer
+  that leaves the graph — a graph output or input, a mutation alias, or
+  an extern reader's operand — must carry the default layout itself, up
+  to size-1 device dims, because the host and extern readers see the
+  default layout's bytes; an internal intermediate whose every reader is
+  a kernel in the same graph may instead commit a *permutation* of the
+  default (the same device dims, sizes, strides and valid-element
+  groups, reordered — what `nonstick_dim_order`'s matmul perf reorder
+  produces). A restickified or otherwise relaid tensor — device dims
+  that are not the default's, reordered — cannot use chunk addressing
+  under either rule.
 * In-place writes into sharded storage are rejected, and so are in-place
   writes of sharded data into an unsharded tensor (`b.add_(x_sharded)` with
   `b` a replica): replicas are read-only.

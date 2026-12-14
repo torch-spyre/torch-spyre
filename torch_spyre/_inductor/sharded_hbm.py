@@ -1048,16 +1048,21 @@ def _plan_shard_local_reduction(
         if shard_sym in dep.index.free_symbols:
             # A REPLICATED operand may walk the shard dim in a matmul whose
             # shard dim is kept: a batch-sharded bmm with a Replicate()d
-            # batched operand -- the 3-D dispatch form, a batched routing
-            # matrix [E, T, F] against expert-major activations [E, F, d]
-            # Shard(0) (test_batch_sharded_bmm_admits_a_replica_walking_
-            # the_shard_dim; the MoE combine does NOT come through here --
-            # it plans as a cross-shard reduction over the contraction).
-            # A replica is ONE unified copy, and each core reading its own
-            # slice of it through the unified address model is ordinary
-            # addressing -- there are no per-core shard boundaries in it
-            # to misread, which is what this check guards for plain
-            # unified operands. A plain operand keeps the rejection.
+            # batched operand -- the MoE combine's bmm(A_b, y_e) with the
+            # per-expert token masks [E, T, W] Replicate()d against the
+            # batch-sharded y_e (test_moe_block_with_device_combine_
+            # matches_cpu; traced with fresh caches: the combine's bmm
+            # takes this branch, and its .sum(0) is the cross-shard ring
+            # on top, not a substitute for it), and the standalone 3-D
+            # dispatch form, a batched routing matrix [E, T, F] against
+            # expert-major activations [E, F, d] Shard(0)
+            # (test_batch_sharded_bmm_admits_a_replica_walking_the_shard_
+            # dim). A replica is ONE unified copy, and each core reading
+            # its own slice of it through the unified address model is
+            # ordinary addressing -- there are no per-core shard
+            # boundaries in it to misread, which is what this check
+            # guards for plain unified operands. A plain operand keeps
+            # the rejection.
             # (This check runs only with the shard dim KEPT in every read:
             # the reduced case returned or raised above, so the split
             # divides a batch dim here, not a contraction.)
