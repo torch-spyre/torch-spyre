@@ -23,6 +23,7 @@ from typing import Any
 from torch._inductor.graph import GraphLowering
 
 from torch_spyre._inductor.loop_node import all_ops
+from torch_spyre._inductor.scratchpad.coarse_tiling import derive_tiling_groups
 from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
 from torch_spyre._inductor.scratchpad.plan_solver import (
     RELAYOUT_COPY_PREFIX,
@@ -210,26 +211,55 @@ def _read_relayouts(
                         port.edge.steps.append(step)
 
 
+def _loop_groups(
+    graph: SpyreOptimizationGraph, lowering: GraphLowering, tiled: set[str]
+) -> dict[str, int]:
+    """The loop group the apply will put each tiled op in, by op name: the groups
+    ``derive_tiling_groups`` forms from the chosen tilings, which split a nest where
+    a consumer does not read its producer tile by tile."""
+    if not tiled:
+        return {}
+    ops = {op.get_name(): op for op in all_ops(lowering.operations)}
+    choices = {}
+    for entry in graph.order:
+        if entry.name in tiled and isinstance(entry, (ComputeNode, Restickify)):
+            assert entry.tiling is not None
+            choices[ops[entry.name].get_operation_name()] = entry.tiling
+    return {
+        op.get_name(): index
+        for index, (group_ops, _) in enumerate(derive_tiling_groups(lowering, choices))
+        for op in group_ops
+    }
+
+
+def _first_reader(edge: DataEdge) -> str | None:
+    """The op that reads the producer's value off ``edge``: the first restickify on
+    it that is an op, else the node at its end."""
+    for step in edge.steps:
+        if isinstance(step, Restickify) and step.name is not None:
+            return step.name
+    return None if edge.dst.node is None else edge.dst.node.name
+
+
 def _read_cuts(
-    graph: SpyreOptimizationGraph, tiled: set[str], outputs: set[str]
+    graph: SpyreOptimizationGraph,
+    tiled: set[str],
+    outputs: set[str],
+    group_of: Mapping[str, int],
 ) -> None:
-    """A cut is where a chosen tiling ends: a tiled node read by a node of another
-    nest, or written out as a graph output. Each edge across one copies out, unless
+    """A cut is where a chosen tiling ends: a tiled node read by an op of another
+    loop group, or written out as a graph output. Each edge across one copies out, unless
     the tiling is along a reduction axis."""
     for node in graph.nodes:
         if node.name not in tiled or not isinstance(node, ComputeNode):
             continue
         assert node.tiling is not None
-        nest = node.tiling.level_counts
+        group = group_of[node.name]
         out = node.out_port()
         crossing = [
             edge
             for edge in (out.edges if out is not None else ())
-            if not (
-                isinstance(edge.dst.node, ComputeNode)
-                and edge.dst.node.tiling is not None
-                and edge.dst.node.tiling.level_counts == nest
-            )
+            if group_of.get(_first_reader(edge) or "") != group
         ]
         # The lowering copies a tile out only when it is not along a reduction
         # axis: a reduction tile accumulates in place.
@@ -289,7 +319,12 @@ def read_back_allocation(
             tiled.add(buffer.name)
     _read_tiled_domains(graph, lowering, tiled)
     _read_relayouts(graph, accepted_relayouts, hardware.alignment)
-    _read_cuts(graph, tiled, set(lowering.get_output_names()))
+    _read_cuts(
+        graph,
+        tiled,
+        set(lowering.get_output_names()),
+        _loop_groups(graph, lowering, tiled),
+    )
     _read_in_place(graph, allocation)
     for node in graph.nodes:
         node.handoff_child = (handoffs or {}).get(node.name)

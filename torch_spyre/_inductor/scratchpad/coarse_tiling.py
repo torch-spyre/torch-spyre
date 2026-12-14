@@ -72,7 +72,6 @@ from ..wsr.coarse_tile import (
 from ..wsr.coarse_tile_span_overflow import span_overflow_groups
 from ..wsr.loop_tiling_lowering import tile_groups
 from ..wsr.span_overflow_hint_analysis import _layout_has_static_span_metadata
-from .plan_solver import CoreDivisionBuffer
 from ..optimizer.tiling import TileAxis, TileSpec
 from .utils import buffer_not_read_in_full
 
@@ -841,65 +840,6 @@ def apply_tilings(choices: Mapping[str, TileSpec], graph: GraphLowering) -> None
             setattr(op, JOINT_TILING_AND_DIVISION_ATTR, True)
 
 
-def chosen_tilings(
-    graph: GraphLowering, planned: Sequence[CoreDivisionBuffer]
-) -> dict[str, TileSpec]:
-    """The non-empty tiling the solve's plan carries for each op, keyed by
-    operation name (the key :func:`apply_tilings` and
-    :func:`derive_tiling_groups` consume)."""
-    op_by_name = {op.name: op for op in all_ops(graph.operations)}
-    choices: dict[str, TileSpec] = {}
-    for buf in planned:
-        op = op_by_name.get(buf.name)
-        if op is None or buf.chosen_division is None:
-            continue
-        cd = buf.core_divisions[buf.chosen_division]
-        if not cd.tiling.is_untiled:
-            choices[op.get_operation_name()] = cd.tiling
-    return choices
-
-
-def apply_chosen_tilings(
-    graph: GraphLowering, planned: Sequence[CoreDivisionBuffer]
-) -> bool:
-    """Apply the coarse tilings ``planned`` carries; whether any was.
-
-    A K tiling's fill op runs before the loop, and nothing in the solve's plan
-    divides it, so it joins the ops whose work division is still to do.
-    """
-    from ..work_division import deferred_work_division
-
-    choices = chosen_tilings(graph, planned)
-    if not choices:
-        return False
-    for name, spec in choices.items():
-        logger.debug("chosen_tiling: %s -> %s", name, spec.label)
-    op_count = len(graph.operations)
-    before = {op.get_name() for op in all_ops(graph.operations)}
-    try:
-        apply_tilings(choices, graph)
-    except Unsupported as exc:
-        chosen = ", ".join(
-            f"{name}={spec.label}" for name, spec in sorted(choices.items())
-        )
-        exc.add_note(f"auto_coarse_tiling chose: {chosen}")
-        raise
-    assert len(graph.operations) >= op_count, (
-        "coarse tiling apply must not drop operations"
-    )
-    # Before work division nothing is deferred, and this updates a set nobody
-    # keeps, as in ``apply_planner_tilings``.
-    deferred_work_division(graph).update(
-        op.get_name()
-        for op in all_ops(graph.operations)
-        if op.get_name() not in before
-        and not is_looped(op)
-        and isinstance(op, ComputedBuffer)
-        and isinstance(op.data, (Pointwise, Reduction))
-    )
-    return True
-
-
 def splits_on_tile(
     op: Operation, splits: Mapping[sympy.Symbol, int]
 ) -> Optional[dict[sympy.Symbol, int]]:
@@ -930,7 +870,7 @@ def splits_on_tile(
 # planner instead, before the allocator reads the graph (span_overflow_tilings,
 # called by allocator._plan_span_overflow). Each op of a planner group gets a
 # menu: the tilings of it the solve can take. The solve picks one tiling from
-# each menu, and apply_chosen_tilings applies it after the solve. A group the
+# each menu, and apply_plan applies it after the solve. A group the
 # solve cannot take is tiled before the solve with the planner's tilings
 # (apply_planner_tilings), as the pass would have tiled it.
 # --------------------------------------------------------------------------

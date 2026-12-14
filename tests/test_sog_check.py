@@ -619,9 +619,15 @@ def test_a_violation_names_its_rule_subject_and_detail():
 
 def lowering_of(*names):
     """A lowering that holds one op per name, in order: what ``read_back_allocation``
-    reads of one."""
+    reads of it to group the tiled ops."""
     return SimpleNamespace(
-        operations=[SimpleNamespace(get_name=lambda name=name: name) for name in names],
+        operations=[
+            SimpleNamespace(
+                get_name=lambda name=name: name,
+                get_operation_name=lambda name=name: f"op_{name}",
+            )
+            for name in names
+        ],
         get_output_names=lambda: [],
     )
 
