@@ -713,7 +713,11 @@ def _committed_layout_addresses_default_bytes(
     device dims and valid-element groups keeps each chunk's byte count
     (the same dims with the same sizes and strides). The
     ``nonstick_dim_order`` pass produces exactly such permutations (the
-    matmul perf reorder swaps a non-stick dim into the stick slot). This
+    matmul perf reorder swaps a non-stick dim into the stick slot), and
+    real graphs hit it: the mlp_3d expert chain's activation intermediate
+    ([16, 64, 256] commits [16, 4, 64, 64] where the default is
+    [64, 4, 16, 64]; test_mlp_3d_expert_chain_matches_cpu fails closed
+    without this admission). This
     predicate does NOT claim a permutation preserves each element's
     device offset -- whether it does depends on the hardware addressing
     convention (stride_map walks vs row-major over device_size), which

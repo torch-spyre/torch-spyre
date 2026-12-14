@@ -181,7 +181,12 @@ def test_mlp_3d_expert_chain_matches_cpu(launched):
     """The batched-expert form: x [E*n, T, d], W1 [E*n, d, F], W2 [E*n, F, d]
     all Shard(0) -- each core runs its own experts' two GEMMs, with the
     activation carried between them on a sharded intermediate (#6631). The
-    result stays sharded on the expert dim, ready for the combine."""
+    result stays sharded on the expert dim, ready for the combine. The
+    activation's committed layout is a device-dim permutation of its
+    default (nonstick_dim_order's matmul perf reorder), so this test is
+    the e2e exercise of the chunk-addressing permutation admission for
+    internal intermediates: without it the graph fails closed at the
+    layout gate."""
     n = num_shards()
     experts_per_shard, t, d = 2, 64, 64
     e = experts_per_shard * n
@@ -488,6 +493,40 @@ def test_batch_sharded_bmm_rejects_a_plain_operand_walking_the_shard_dim():
 
     with pytest.raises(RuntimeError, match="its index walks the shard dim"):
         torch.compile(lambda a, b: torch.bmm(a, b), dynamic=False)(x, w)
+
+
+@requires_emulation
+def test_batch_sharded_bmm_admits_a_replica_walking_the_shard_dim(launched):
+    """The positive side of the relaxation the rejection above pins: a
+    Replicate()d batched operand of a batch-sharded bmm whose read index
+    walks the shard dim is admitted. A replica is ONE unified copy with
+    no per-core shard boundaries to misread, so each core slicing its
+    batch slice of it through the unified address model is ordinary
+    addressing. The 3-D dispatch form: a batched routing matrix
+    A_b [E, T, F] Replicate()d against expert-major activations
+    y_e [E, F, d] Shard(0), each token gathering its routed experts'
+    rows. Bit-exact against CPU at 8 and 16 shards (a 0/1 routing
+    matrix and +-1 activations keep every partial sum exact)."""
+    n = num_shards()
+    f_per_shard, t, d = 128, 64, 64
+    e = f_per_shard * n
+    y_e_cpu = _sign((e, f_per_shard, d), seed=2)
+    y_e = _sharded(y_e_cpu, 0, n)
+    a_cpu = torch.zeros(e, t, f_per_shard, dtype=torch.float16)
+    a_cpu[
+        torch.arange(e).unsqueeze(1),
+        torch.arange(t),
+        (torch.arange(t) * 2) % f_per_shard,
+    ] = 1.0
+    a_b = torch.spyre.to_sharded(a_cpu, Replicate())
+
+    y = torch.compile(lambda a, z: torch.bmm(a, z), dynamic=False)(a_b, y_e)
+
+    assert len(launched) == 1, launched
+    assert torch.spyre.is_sharded(y)
+    info = torch.spyre.sharding_info(y)
+    assert info.placement == Shard(0) and info.num_shards == n
+    assert torch.equal(y.cpu(), torch.bmm(a_cpu, y_e_cpu))
 
 
 @requires_emulation

@@ -39,9 +39,16 @@ allocation. Sharded tensors are the smallest faithful implementation of that mod
   `mm`/`bmm` to one two-loader reduction, so every matmul shape the
   planner admits is a shard-local reduction with the same contract:
   exactly one pinned split, one core per shard, and a result whose
-  placement the planner records. Four shapes are admitted today:
+  placement the planner records. Six shapes are admitted today:
   *batch-sharded bmm* (#6174): both operands `Shard(0)` with the same
-  shard count, core *c* multiplies shard *c* of each, result `Shard(0)`;
+  shard count, core *c* multiplies shard *c* of each, result `Shard(0)`
+  — and one operand may instead be `Replicate()`d and walk the shard dim
+  (the 3-D MoE dispatch form: a batched routing matrix `A_b` `[E, T, F]`
+  `Replicate()`d against expert-major activations `y_e` `[E, F, d]`
+  `Shard(0)`; a replica is one unified copy with no per-core shard
+  boundaries, so each core slicing its batch slice of it is ordinary
+  unified addressing — a plain operand walking the shard dim stays
+  rejected);
   *row-sharded mm* (#6177): `x` `[T, d]` `Shard(0)` with a plain weight
   every core reads whole, result `Shard(0)`; *column-parallel mm*
   (#6176): `W` `[K, N]` `Shard(1)` with `x` `[M, K]` a plain or
@@ -54,7 +61,12 @@ allocation. Sharded tensors are the smallest faithful implementation of that mod
   multiplies its own slices into a partial result, the partials are
   combined across cores (as for split-K of an ordinary matmul), and the
   result is an ordinary unsharded tensor (see the placement rules below
-  for the weight-storage caveat). The
+  for the weight-storage caveat) — and the other operand may instead be
+  `Replicate()`d (the MoE routing-matrix form: a host-built 0/1 routing
+  matrix `A` `[T, F]` `Replicate()`d against `y_e` `[F, d]` `Shard(0)`;
+  core *c* multiplies its K slice against its slice of the one unified
+  replica copy and the ring combines the partials, so the result is
+  ordinary). The
   gate admits the output's last dim for 2-D, 3-D batched, and 4-D
   operands (measured: plain `x` `[B, T, d]` with `W` `[B, d, out]`
   `Shard(2)`, and the 4-D equivalent, both bit-exact); higher ranks are

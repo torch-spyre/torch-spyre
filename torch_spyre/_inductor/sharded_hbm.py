@@ -1047,11 +1047,16 @@ def _plan_shard_local_reduction(
     for dep in unsharded_reads:
         if shard_sym in dep.index.free_symbols:
             # A REPLICATED operand may walk the shard dim in a matmul whose
-            # shard dim is kept (batch-sharded bmm, the MoE combine's token
-            # mask): a replica is ONE unified copy, and each core reading
-            # its own slice of it through the unified address model is
-            # ordinary addressing -- there are no per-core shard boundaries
-            # in it to misread, which is what this check guards for plain
+            # shard dim is kept: a batch-sharded bmm with a Replicate()d
+            # batched operand -- the 3-D dispatch form, a batched routing
+            # matrix [E, T, F] against expert-major activations [E, F, d]
+            # Shard(0) (test_batch_sharded_bmm_admits_a_replica_walking_
+            # the_shard_dim; the MoE combine does NOT come through here --
+            # it plans as a cross-shard reduction over the contraction).
+            # A replica is ONE unified copy, and each core reading its own
+            # slice of it through the unified address model is ordinary
+            # addressing -- there are no per-core shard boundaries in it
+            # to misread, which is what this check guards for plain
             # unified operands. A plain operand keeps the rejection.
             # (This check runs only with the shard dim KEPT in every read:
             # the reduced case returned or raised above, so the split
