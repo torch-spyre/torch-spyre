@@ -161,6 +161,8 @@ CASE_INDEX: dict[str, tuple[str, ...]] = {
     # Tiled on one dim, split on another.
     "X1": (
         _M + "TestTiledBesideASplit::test_x1_padded_dim_beside_the_tiled_one",
+        _M + "TestTiledBesideASplit::test_x1_unpadded_operand_keeps_the_extent",
+        _M + "TestTiledBesideASplit::test_x1_broadcast_bias",
         _T + "test_tiles_beside_a_padded_dim",
         _T + "test_tiles_beside_a_padded_dim_the_size_of_another",
     ),
@@ -392,12 +394,14 @@ def _compile_tiled(
     pads: dict[int, int] | None,
     spec: TileSpec,
     *,
+    others: Sequence[torch.Tensor] = (),
     sencores: int = 4,
     solver: str = "cpsat",
 ):
-    """Compile ``fn`` on ``x_cpu`` (device dims ``pads`` padded) with every op
-    forced to tiling ``spec``; check it against CPU exactly and return the
-    output, the generated source and the tiling applied.
+    """Compile ``fn`` on ``x_cpu`` (device dims ``pads`` padded), then
+    ``others`` in their default, unpadded layouts, with every op forced to
+    tiling ``spec``; check it against CPU exactly and return the output, the
+    generated source and the tiling applied.
 
     The forced tiling keeps the core split the solve chose for the untiled op,
     so a tile must still be large enough for that split.
@@ -418,8 +422,8 @@ def _compile_tiled(
     ):
         out, codes = _compile(
             fn,
-            [x],
-            [x_cpu],
+            [x, *(_on_device(o) for o in others)],
+            [x_cpu, *others],
             sencores=sencores,
             co_optimizing_lx_planning=True,
             auto_coarse_tiling=True,
@@ -949,6 +953,22 @@ def _doubled_tile(*dims: str) -> list[Kernel]:
     return [("mul", *dims), ("identity", *dims)]
 
 
+def _add(t, u):
+    """``t + u``: one ``add`` kernel."""
+    return t + u
+
+
+def _added_tile(*dims: str) -> list[Kernel]:
+    """The kernels of one tile of ``_add``: the ``add`` and its copy-out."""
+    return [("add", *dims), ("identity", *dims)]
+
+
+_OUTPUT_DROPS_PADDING = (
+    "TODO(#741) stage 1 item 1 (#7220): with a second input, the add's output "
+    "gets a fresh layout without t's padding, so the 61 does not grow, in a "
+    "tile loop or out of one: each tile is 2/2 x 61/1 on 2 cores"
+)
+
 # A chain of three ops plus the copy-out of its last.
 _CT4 = _TiledCase(
     fn=_chain,
@@ -1128,6 +1148,47 @@ class TestTiledBesideASplit:
         _check_one_nest(tiling, (2,))
         _check_kernels(codes, _doubled_tile("2/2", "64/2", "64/1"))
         _check_layout(out, [64, 1, 4, 64], {(0,): 61, (1, 3): 64, (2,): 4})
+
+    @_NEEDS_ORTOOLS
+    @pytest.mark.parametrize(
+        "shape",
+        [
+            pytest.param((4, 61, 64), id="same_shape"),
+            pytest.param((61, 64), id="broadcast_over_the_tiled_dim"),
+        ],
+    )
+    def test_x1_unpadded_operand_keeps_the_extent(self, shape):
+        """X1 plus an unpadded operand: ``t + u``, ``u`` holding only the 61
+        rows on the device.
+
+        Growing the 61 to 64 inside the tile loop would read past ``u``, so
+        each tile keeps its 61 rows, which do not split: 2 cores.
+        """
+        _, codes, tiling = _compile_tiled(
+            _add,
+            _quarters(4, 61, 64),
+            {0: 64},
+            _tile(0, 2),
+            others=[_quarters(*shape, seed=742)],
+        )
+        _check_one_nest(tiling, (2,))
+        _check_kernels(codes, _added_tile("2/2", "61/1", "64/1"))
+
+    @_NEEDS_ORTOOLS
+    def test_x1_broadcast_bias(self, request):
+        """X1 plus a ``[64]`` bias: ``t + b``. The bias does not read the 61,
+        so it does not stop the 61 growing: each tile should split 64/2 beside
+        the tile's 2 rows, as in X1."""
+        strict_xfail(request, _SplitMismatch, _OUTPUT_DROPS_PADDING)
+        _, codes, tiling = _compile_tiled(
+            _add,
+            _quarters(4, 61, 64),
+            {0: 64},
+            _tile(0, 2),
+            others=[_quarters(64, seed=742)],
+        )
+        _check_one_nest(tiling, (2,))
+        _check_kernels(codes, _added_tile("2/2", "64/2", "64/1"))
 
     @pytest.mark.parametrize("solver", _SOLVERS)
     @pytest.mark.parametrize("sencores", [4, 8])
