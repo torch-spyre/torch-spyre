@@ -731,16 +731,20 @@ Environment Variables
      - Wall-clock budget for one CP-SAT solve (default ``60``; ``0``
        disables the limit). Applies separately to each optimization phase.
        A timeout may return a feasible plan without proving optimality.
-   * - ``CPSAT_TABLE_LOWERING``
-     - Lower the CP-SAT cost objective from exact element tables
-       (``scratchpad/cpsat_table_lowering.py``) instead of the CP-SAT
-       printer (default ``0``). An objective the tables cannot lower raises
-       ``TableLoweringError``, with no fallback: no handler catches it, so
-       the compile fails. With it on, the cost expression of auto coarse
-       tiling is lowered too
    * - ``CPSAT_TABLE_CAP``
-     - The largest table the table lowering makes, in entries
-       (``config.cpsat_table_cap``; default ``8192``)
+     - The largest table, in entries, that the table lowering of the CP-SAT
+       cost objective (``scratchpad/cpsat_table_lowering.py``) makes
+       (``config.cpsat_table_cap``; default ``8192``). By default an
+       objective that needs a larger table is refused with
+       ``TableLoweringError``, which fails the compile: raise the cap, or
+       set ``CPSAT_TABLE_LOWERING_FALLBACK``
+   * - ``CPSAT_TABLE_LOWERING_FALLBACK``
+     - What a CP-SAT solve does when the table lowering refuses its cost
+       objective, for a table past ``CPSAT_TABLE_CAP`` or a node it has no
+       lowering for (``config.cpsat_table_lowering_fallback``; default
+       ``0``). ``0`` fails the compile with ``TableLoweringError``. ``1``
+       logs a warning that names the refusal and solves by the
+       lexicographic ladder objective instead, which prices no relayout
    * - ``HBM_POOL_PLANNING``
      - Enable HBM-pool planning for intermediates not in LX
        (default ``1``)

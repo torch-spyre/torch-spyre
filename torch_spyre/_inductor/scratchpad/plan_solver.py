@@ -257,7 +257,7 @@ class CoreDivision:
 class CoreDivisionBuffer(LifetimeBoundBuffer):
     """A :class:`LifetimeBoundBuffer` carrying the joint core-division metadata
 
-    The placement-only solvers (greedy/first-fit/best-fit) never look at these
+    The placement-only solvers (first-fit/best-fit) never look at these
     fields, so they stay on this subclass rather than the shared base.
     """
 
@@ -340,10 +340,12 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
         """How far :meth:`padded_extent` runs past the device extent: 0 unless
         ``tiling`` divides output range ``host_dim`` unevenly, and then less
         than the tile count, since ``count * ceil(extent / count) < extent +
-        count`` and the device extent holds the range. That bound is why the
-        cost model's symbol (:attr:`sym_paddings`) is this rather than the
-        padded extent: a CP-SAT product over the padded extent of a long dim
-        passes the solver's integer bound."""
+        count`` and the device extent holds the range. The cost model's symbol
+        (:attr:`sym_paddings`) is this rather than the padded extent. That was
+        chosen for the bound, when CP-SAT multiplied solver variables and a
+        product over the padded extent of a long dim passed its integer bound;
+        the table lowering computes the term in floating point before the
+        solve and needs no such bound."""
         _, device = self.padded_extents[host_dim]
         return self.padded_extent(host_dim, tiling) - device
 
@@ -463,9 +465,9 @@ class RelayoutCharge(sympy.Function):
     5789 copies made a 39,948-term objective and 183 to 305 s of rewriting
     before the solver saw it. As a single function node the term is opaque to
     the rewrite passes and each engine lowers it in its own vocabulary: CP-SAT
-    as one ``element`` lookup plus a charge reified on residency
-    (``_SympyExprToCpSat._print_RelayoutCharge``), ``lambdify`` through
-    :meth:`_imp_`. The table is indexed by the source's division index and an
+    as one list on the source's division gated by residency
+    (``TableLowering._print_RelayoutCharge`` in ``cpsat_table_lowering.py``),
+    ``lambdify`` through :meth:`_imp_`. The table is indexed by the source's division index and an
     index past its end reads 0 (an unpriced division, which the engine forbids
     while the copy is resident anyway).
 

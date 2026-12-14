@@ -566,15 +566,15 @@ class PatternTests:
         k + 2*k + ... + N*k + N*k = k * N * (N + 1) / 2 + N * k = k * N * (N + 3) / 2, so we choose
         k such that this is just less than the available scratchpad size.
 
-        The greedy allocator will always allocate the next buffer just after all other buffers,
-        because no gap is big enough for the current size. So it uses
+        A naive next-fit allocator will always allocate the next buffer just after all
+        other buffers, because no gap is big enough for the current size. So it uses
         2 * (k + 2*k + ... + N*k) = k * N * (N + 1) or roughly 2 times more."""
         N = 7
         k = (2 * AVAILABLE_LX_SIZE) // (N * (N + 3))
         k = (k // 128) * 128  # round down to a multiple of the stick size
 
-        # This only works if the greedy allocator uses more than fits in the scratchpad, so we
-        # assert that here.
+        # This only works if a naive next-fit allocator uses more than fits in the
+        # scratchpad, so we assert that here.
         self.assertGreater(k * N * (N + 1), AVAILABLE_LX_SIZE)
 
         buffers = make_buffer_registry(
@@ -610,15 +610,15 @@ class PatternTests:
         """Allocate 1+N*2 buffers of sizes k, N*k, N*k, (N-1)*k, (N-1)*k, ..., 2*k, 2*k, k, k.
         After an odd-numbered buffer (>1) is allocated, free the previous even-numbered buffer.
         This creates an easier "staircase" pattern of allocations than in
-        `make_staircase_pattern`. Still, the greedy allocator will prefer to allocate
+        `make_staircase_pattern`. Still, a naive next-fit allocator will prefer to allocate
         buffers at the end if it can't allocate them at address 0. So we first allocate one small
         buffer at the start which will block address 0. In the optimal case, the maximum scratchpad
         usage is k + N*k + (N-1)*k + ... + 2*k + k + k = k * (4 + N * (N + 1)) / 2, so we choose k
         such that this is just less than the available scratchpad size.
 
-        The greedy allocator will always allocate the next buffer just after all other buffers,
-        up until the point where it reaches the top of available memory and starts looking for gaps.
-        The total usage is less clear to analyze."""
+        A naive next-fit allocator will always allocate the next buffer just after all other
+        buffers, up until the point where it reaches the top of available memory and starts
+        looking for gaps. The total usage is less clear to analyze."""
         N = 5
         k = (2 * AVAILABLE_LX_SIZE) // (4 + N * (N + 1))
         k = (k // 128) * 128  # round down to a multiple of the stick size

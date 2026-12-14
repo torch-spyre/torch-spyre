@@ -69,6 +69,7 @@ except ImportError:
 
 Ts = TypeVarTuple("Ts")
 
+
 # One buffer's entry in an allocation fingerprint (keyed by buffer name):
 #   (location, size_bytes, (output_splits, reduction_splits))
 # where each split list is a sorted tuple of (iteration_space_stride, factor).
@@ -1874,7 +1875,7 @@ class TestFamilyCapabilities(unittest.TestCase):
     _NAMES = (
         "generates_divisions",
         "tilings_from_menu",
-        "linear_cost_only",
+        "ranks_auto_tilings_by_cost",
     )
 
     def test_production_families(self):
@@ -1885,12 +1886,12 @@ class TestFamilyCapabilities(unittest.TestCase):
             SAFamily: {
                 "generates_divisions": True,
                 "tilings_from_menu": False,
-                "linear_cost_only": False,
+                "ranks_auto_tilings_by_cost": True,
             },
             OrToolsFamily: {
                 "generates_divisions": False,
                 "tilings_from_menu": True,
-                "linear_cost_only": True,
+                "ranks_auto_tilings_by_cost": False,
             },
         }
         for cls, answers in expected.items():

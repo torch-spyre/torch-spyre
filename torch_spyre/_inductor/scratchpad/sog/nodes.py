@@ -59,6 +59,7 @@ from torch_spyre._inductor.pass_utils import (
     direct_read_source_dep,
     find_matmul_generated_var,
     find_reduction_var,
+    find_scan_var,
     get_matmul_n_size,
     host_coordinates,
     identify_matmul_inputs,
@@ -69,6 +70,7 @@ from torch_spyre._inductor.pass_utils import (
     shared_indirect_data_syms,
     input_layout_for_operation,
     is_cpu_host_buffer,
+    is_scan,
     iteration_space_from_op,
     op_read_writes,
 )
@@ -530,6 +532,30 @@ class PointwiseNode(ComputeNode):
             ),
             "direct_read": direct_read_source_dep(op),
             "loop_trips": _loop_trips(op),
+        }
+
+
+@dataclass(eq=False, kw_only=True)
+class ScanNode(PointwiseNode):
+    """A prefix scan: it reads and writes as a pointwise op does, and the dim it
+    runs along stays on one core."""
+
+    RESTRICTIONS = PointwiseNode.RESTRICTIONS | Restriction.SCAN_AXIS_UNSPLIT
+    # The iteration var of the scanned dim, or the ``Unsupported`` that deriving it
+    # raised.
+    scan_syms: "frozenset[sympy.Symbol] | Unsupported" = frozenset()
+
+    @classmethod
+    def matches(cls, op: "Operation | Buffer") -> bool:
+        return is_scan(op)
+
+    @classmethod
+    def operands_from_ir(
+        cls, op: ComputedBuffer, axes: dict[sympy.Symbol, Axis]
+    ) -> dict[str, Any]:
+        return {
+            **super().operands_from_ir(op, axes),
+            "scan_syms": _derived(lambda scan: {find_scan_var(scan)}, op),
         }
 
 

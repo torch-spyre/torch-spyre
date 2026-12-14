@@ -453,7 +453,7 @@ def _count_time_limited_solves() -> None:
 def _hook_time_limited_solves(cls: type) -> None:
     """Wrap ``cls._solve_and_record``, the one way the CP-SAT solver solves, to count
     the solves that stopped at their time limit and warn about each; once per class.
-    A solver class without it (the greedy fallback) is left alone."""
+    A solver class without it (the firstfit fallback) is left alone."""
     solve = getattr(cls, "_solve_and_record", None)
     if solve is None or getattr(solve, "_counts_time_limited", False):
         return

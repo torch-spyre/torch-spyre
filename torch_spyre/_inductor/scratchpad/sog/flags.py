@@ -46,6 +46,7 @@ class Restriction(Flag):
     DIRECT_READ_SOURCE_UNSPLIT = auto()  # a prospective direct read keeps whole
     # sticks on every core
     COARSE_TILE_LOCAL_UNSPLIT = auto()  # a dim a coarse-tile loop tiles stays whole
+    SCAN_AXIS_UNSPLIT = auto()  # the dim a scan runs along stays on one core
     TOPK_SPLITS = auto()  # the reduction axes stay unsplit; the K axis splits only
     # in the factors that leave a core few enough results
 

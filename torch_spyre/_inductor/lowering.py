@@ -28,7 +28,8 @@ import torch
 import torch._inductor.ir as ir
 import torch._inductor.lowering as lowering
 from torch._inductor.ir import Pointwise, Reduction, StorageBox
-from torch._inductor.virtualized import V
+from torch._inductor.codegen.common import BackendFeature
+from torch._inductor.virtualized import V, ops
 from torch.utils._ordered_set import OrderedSet
 
 import torch_spyre._inductor.customops  # noqa: F401
@@ -50,6 +51,8 @@ from .constants import (
     FP16_COUNT_NON_ZERO_MAX_REDUCED,
     FP16_MIN,
     MAXPOOL2D_OP,
+    NON_ZERO_POS_TO_IDX_MAX_LEN,
+    NON_ZERO_POS_TO_IDX_MAX_LEN_FP32,
     DEVICE_NAME,
     DLFLOAT16_MAX,
     FP8_E4M3FN_MAX,
@@ -903,6 +906,83 @@ def _topk_reduction_kwargs(x, k, dim):
     )
 
 
+@contextmanager
+def _scan_feature_enabled():
+    """Let ``ir.Scan.create`` run for this lowering only.
+
+    ``Scan.create`` returns ``None`` unless the backend advertises
+    ``BackendFeature.SCAN``. Advertising it for the whole graph would let stock
+    lowerings such as ``cumprod`` and ``logcumsumexp`` build scans that Spyre
+    cannot emit. Today they fall back to aten, so the feature is switched on
+    only while this op's scan is built.
+    """
+    graph = V.graph
+    original = graph.has_feature
+    had_override = "has_feature" in vars(graph)
+
+    def has_feature(device, feature):
+        return feature == BackendFeature.SCAN or original(device, feature)
+
+    graph.has_feature = has_feature  # type: ignore[method-assign]
+    try:
+        yield
+    finally:
+        # Put back the earlier instance override, or drop ours so the class
+        # method shows through again.
+        if had_override:
+            graph.has_feature = original  # type: ignore[method-assign]
+        else:
+            del graph.has_feature
+
+
+@register_spyre_lowering(torch.ops.spyre.non_zero_pos_to_idx)
+def lower_non_zero_pos_to_idx(x, dim, padval):
+    """Lower to a plain ``ir.Scan`` along ``dim``; the output keeps x's shape.
+
+    The scan axis is carried by the scan symbol in the load/store index; see
+    ``pass_utils.scan_axis`` / ``find_scan_var`` for how the passes recover it.
+    """
+
+    def combine_fn(a_tuple, b_tuple):
+        (a,) = a_tuple
+        (b,) = b_tuple
+        return (ops.non_zero_pos_to_idx(a, b, padval),)
+
+    axis = lowering._validate_dim(x, dim)
+    scan_len = x.get_size()[axis]
+    if not isinstance(scan_len, (int, sympy.Integer)):
+        raise Unsupported(f"non_zero_pos_to_idx: dynamic scan dim size {scan_len}")
+    # The counter lives in the input dtype, so the limit is the largest integer
+    # that dtype holds exactly on the device: 1024 in fp16 (DL16), 2**24 in fp32.
+    is_fp32 = x.get_dtype() == torch.float32
+    max_len = (
+        NON_ZERO_POS_TO_IDX_MAX_LEN_FP32 if is_fp32 else NON_ZERO_POS_TO_IDX_MAX_LEN
+    )
+    if scan_len > max_len:
+        raise Unsupported(
+            f"non_zero_pos_to_idx: scan dim of size {scan_len} exceeds "
+            f"{max_len}, the largest exact counter in {x.get_dtype()}"
+        )
+    kwargs = lowering._make_scan_inner(x, axis=axis, dtype=None)
+    with _scan_feature_enabled():
+        (result,) = ir.Scan.create(
+            **kwargs, combine_fn=combine_fn, can_fallback_to_aten=False
+        )
+    # ``Scan.create`` realizes a scan into a ComputedBuffer holding the ``Scan``.
+    # Two other results are rejected. For a length-1 scan dim it returns a
+    # ``Pointwise`` that copies the input, which is the wrong answer here (a
+    # non-zero element must become 0 and a zero one ``padval``), and it is not
+    # lowered as ``where(x != 0, 0, padval)`` yet. A ``SplitScan`` is not a
+    # single scan.
+    scan = getattr(getattr(getattr(result, "data", None), "data", None), "data", None)
+    if type(scan) is not ir.Scan:
+        raise Unsupported(
+            f"non_zero_pos_to_idx: dim {dim} of size {x.get_size()} did not lower "
+            f"to a single scan"
+        )
+    return result
+
+
 @register_spyre_lowering(torch.ops.spyre.topkvalue)
 def lower_topkvalue(x, k, dim):
     result = Reduction.create(
@@ -1553,6 +1633,78 @@ def lower_mean_default(x, *, dtype=None):
     return lower_mean(x, axis=axis, keepdim=False, dtype=dtype)
 
 
+def _lower_sum_impl(x, axis, keepdim, dtype=None):
+    """Lower sum over ``axis``, accumulating in ``comp_dtype``.
+
+    bool/int32/int64 inputs accumulate in fp32 (INT_TO_FLOAT). fp32 holds integers
+    exactly only up to 2**24, so an int32/int64 input with an element or a running
+    sum above 2**24 that fp32 cannot represent gives an inexact result (#6683).
+    A bool sum is a count, so it is exact while the element count stays below 2**24.
+    """
+    comp_dtype = _promoted_dtype(x, kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT)
+    # When the caller requests a wider float output dtype (e.g. fp16.sum(dtype=fp32)),
+    # widen comp_dtype so the accumulation runs in that wider type rather than reducing
+    # in fp16 and upcasting only after.  This avoids large precision loss on fp16 inputs
+    # (max abs err ~50 on (8, 4096) inputs when reduced in fp16).
+    if dtype is not None and dtype.is_floating_point:
+        comp_dtype = torch.promote_types(comp_dtype, dtype)
+
+    if dtype is not None:
+        result_dtype = dtype
+    elif not x.get_dtype().is_floating_point:
+        result_dtype = torch.int64
+    else:
+        result_dtype = x.get_dtype()
+
+    if x.get_dtype() != comp_dtype:
+        x_comp = to_dtype(x, comp_dtype)
+        origin = x.get_origin_node() if isinstance(x, ir.IRNode) else None
+        _ensure_synthetic_origin(
+            x_comp,
+            torch.ops.prims.convert_element_type.default,
+            () if origin is None else (origin,),
+        )
+        x_comp.realize()
+    else:
+        x_comp = x
+
+    kwargs = lowering._make_reduction_inner(
+        x_comp,
+        axis=axis,
+        keepdims=keepdim,
+        dtype=comp_dtype,
+        override_return_dtype=None,
+    )
+    result = Reduction.create(
+        reduction_type="sum",
+        input_node=x_comp,
+        **kwargs,
+    )
+    result.realize()
+
+    if comp_dtype != result_dtype:
+        skip_trunc = not x.get_dtype().is_floating_point
+        return to_dtype(result, result_dtype, skip_trunc=skip_trunc)
+    return result
+
+
+@register_spyre_lowering(torch.ops.aten.sum.dim_IntList, type_promotion_kind=None)
+def lower_sum_dim(x, dim=None, keepdim=False, *, dtype=None):
+    if dim is None:
+        axis = list(range(len(x.get_size())))
+    elif isinstance(dim, int):
+        axis = [dim]
+    else:
+        axis = list(dim)
+    return _lower_sum_impl(x, axis=axis, keepdim=keepdim, dtype=dtype)
+
+
+@register_spyre_lowering(torch.ops.aten.sum.default, type_promotion_kind=None)
+def lower_sum_default(x, *, dtype=None):
+    axis = list(range(len(x.get_size())))
+    return _lower_sum_impl(x, axis=axis, keepdim=False, dtype=dtype)
+
+
 @register_spyre_lowering(torch.ops.spyre.gelu)
 def lower_gelu(x, approximate="none"):
     pw = Pointwise.create(
@@ -2013,6 +2165,11 @@ def _validate_reoffset_supported(layout, offset) -> None:
     ``offset % elems_per_stick == 0`` yet still miscompiles, and detecting it
     would require the base-storage layout that is unavailable here. It stays a
     documented known limitation (``test_column_slice_inner_offset``).
+
+    The eager dispatcher applies the same rule up front
+    (``_d2d_offset_is_stick_aligned`` in ``torch_spyre/ops/eager.py``) to
+    route an unaligned source view through the host instead of reaching this
+    rejection; keep the two in step.
     """
     try:
         off = int(offset)
@@ -2448,18 +2605,6 @@ def lower_cat(inputs, dim=0):
         )
         lowering.mutate_to(sliced_output, input_tensor)
         offset += input_tensor.get_size()[dim]
-
-    # Workaround pending #6263: patch_env cannot recover the env entry for this
-    # buffer (it is not in name_to_users), so the lookup in split_multi_ops fails
-    # with "No FX node for bufN" when a fused body loads the cat result directly.
-    # Register a dummy node here instead. Remove when #6263 is resolved.
-    fx_graph = V.graph.graph
-    first_compute_node = next(n for n in fx_graph.nodes if n.op != "placeholder")
-    with fx_graph.inserting_before(first_compute_node):
-        fx_node = fx_graph.create_node("call_function", torch.ops.aten.cat.default, ())
-    with V.fake_mode:
-        fx_node.meta["val"] = ir.ir_node_to_tensor(output)
-    V.graph.env[fx_node] = output
 
     return output
 

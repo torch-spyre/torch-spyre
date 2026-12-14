@@ -65,7 +65,7 @@ The `torch_spyre.*` namespace is only for the `TORCH_LOGS` environment variable.
 | Variable | Effect |
 |---|---|
 | `SENCORES=<1..32>` | Number of Spyre cores to target (default 32) |
-| `SPYRE_DEVICE_AGNOSTIC_CACHE=1` | Key a graph on the current card without the device index, and have its generated code allocate on the card of the process that loads it, so processes on different cards (TP ranks) share one FX graph cache entry. Assumes one card per process. A graph that names another card keeps its device in the key, and code that still names a card is not cached. Off by default |
+| `SPYRE_DEVICE_AGNOSTIC_CACHE=1` | Key a graph on the current card without the device index, and have its generated code allocate on the card of the process that loads it, so processes on different cards (TP ranks) share one FX graph cache entry. Assumes one card per process and `torch._inductor.config.wrap_inductor_compiled_regions` off. A graph that names another card keeps its device in the key, and code that still names a card is not cached. Off by default |
 
 ## Declared-range checks
 

@@ -167,9 +167,11 @@ class Family(Protocol):
         ...
 
     @classmethod
-    def linear_cost_only(cls) -> bool:
-        """Minimizes only a cost expression that lowers to linear terms, so the
-        objective must avoid the cost model's fractional powers."""
+    def ranks_auto_tilings_by_cost(cls) -> bool:
+        """Ranks the tilings of the ``auto_coarse_tiling`` search by the cost
+        expression it is handed. A family that answers False ranks them by an
+        objective of its own, so with ``auto_coarse_tiling`` on the allocator
+        builds it none."""
         ...
 
     def encode(

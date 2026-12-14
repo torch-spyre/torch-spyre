@@ -28,6 +28,7 @@ from torch._inductor.ir import (
     Operation,
     Pointwise,
     Reduction,
+    Scan,
 )
 
 from torch_spyre._inductor import config
@@ -762,7 +763,7 @@ class DivisionMenus:
             return [self._upstream_core_division(graph, op)]
 
         if not isinstance(op, ComputedBuffer) or not isinstance(
-            op.data, (Pointwise, Reduction)
+            op.data, (Pointwise, Scan, Reduction)
         ):
             return fixed(), False
         tilings: Sequence[TileSpec]

@@ -61,6 +61,7 @@ from torch_spyre._inductor.scratchpad.sog.nodes import (
     GatherNode,
     MatmulNode,
     PointwiseNode,
+    ScanNode,
     ReductionNode,
     ScatterNode,
     TopKNode,
@@ -232,6 +233,26 @@ def _indirect_access_unsplit(
             raise syms
         unsplit |= syms
     return ConstraintResult(allowed_splits={s: frozenset({1}) for s in unsplit})
+
+
+def _scan_axis_unsplit(node: SplitHolder, frame: DivisionFrame) -> ConstraintResult:
+    """Keep the scanned dim of an ``ir.Scan`` whole on one core.
+
+    A prefix scan carries state along its dim, and the backend does not combine
+    partial scans across cores. The scan var is present in the output index, so
+    it is not in ``frame.reduction_vars``; the node names it directly.
+    """
+    assert isinstance(node, ScanNode)
+    syms = node.scan_syms
+    if isinstance(syms, Unsupported):
+        raise syms
+    missing = [s for s in syms if s not in frame.it_space]
+    if missing:
+        raise Unsupported(
+            f"{node.name} (scan): scan symbol {missing[0]} is not in the "
+            f"iteration space {list(frame.it_space)}"
+        )
+    return ConstraintResult(allowed_splits={s: frozenset({1}) for s in syms})
 
 
 def _topk_splits(node: SplitHolder, frame: DivisionFrame) -> ConstraintResult:
@@ -753,6 +774,7 @@ SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.OVERLAPPING_WINDOW_UNSPLIT: _overlapping_window_unsplit,
     Restriction.MULTI_AXIS_REDUCTION_UNSPLIT: _multi_axis_reduction_unsplit,
     Restriction.RESTICKIFY_PADDING_UNSPLIT: _restickify_padding_unsplit,
+    Restriction.SCAN_AXIS_UNSPLIT: _scan_axis_unsplit,
     Restriction.TOPK_SPLITS: _topk_splits,
     Restriction.KEEP_BY_INDEX_K_SPLIT: _keep_by_index_k_split,
     Restriction.KEEP_BY_INDEX_SEARCH_UNSPLIT: _keep_by_index_search_unsplit,

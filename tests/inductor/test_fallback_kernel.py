@@ -390,7 +390,7 @@ class TestInGraphCpuComputedBuffers(unittest.TestCase):
     ops (no dtype change / no scalar-int constants) so the ONLY thing under test
     is "CPU pointwise ComputedBuffer in a Spyre graph".
 
-    Both scratchpad allocators are covered: the default greedy allocator (which
+    Both scratchpad allocators are covered: the default allocator (which
     filters ops through `_op_output_good_for_lx_reuse` -> the gate fix) and the
     co-optimizing allocator (`co_optimizing_lx_planning`), whose `_search`
     footprint accounting reads `.device_layout` over every buffer -> the

@@ -25,9 +25,6 @@ here, and nothing else spells these names. A buffer is named by its op's buffer 
   iteration symbols.
 * ``tile_<buffer>_<r|o><dim>``: the chosen tile count on one host dim, ``r`` for a
   reduction axis and ``o`` for an output axis.
-
-The CP-SAT printer adds ``_division_of_<division symbol>`` and ``_product_<splits>``
-for its own lowering; they are not cost symbols.
 """
 
 import sympy

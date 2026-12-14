@@ -62,11 +62,13 @@ constraint model:
   or reduce its core count. Op shape is not yet visible to the solver, so this is
   a proxy for balance rather than a full cost model.
 * **Cost objective.** Given a ``cost_expr`` (the co-optimizing default), the
-  solve minimizes it instead (``_lower_cost_expr``); the ladder above runs only
-  when it cannot be lowered. The cuts' copy traffic, which the expression cannot
-  see, is added in ns. Ties between tilings go to the fewest tiles through a
-  small term the cost function adds to the expression
-  (``CostParams.extra_tile_tiebreak_ns``).
+  solve minimizes it instead (``_lower_cost_expr``), lowered from tables
+  (``cpsat_table_lowering.py``). An expression the tables refuse fails the
+  compile with ``TableLoweringError``, unless
+  ``config.cpsat_table_lowering_fallback`` is on: the ladder above then runs in
+  its place. The cuts' copy traffic, which the expression cannot see, is added
+  in ns. Ties between tilings go to the fewest tiles through a small term the
+  cost function adds to the expression (``CostParams.extra_tile_tiebreak_ns``).
 
 After the solve, ``_justify`` slides each in-place-merged placement unit down to
 the lowest free address, squeezing out float gaps the search leaves. It coarsens
@@ -124,7 +126,11 @@ else:
         _CP_MODEL_IMPORT_ERROR = str(exc)
 
 from torch_spyre._inductor import config, timing_recorder
-from torch_spyre._inductor.scratchpad.cpsat_expr_printer import cost_expr_to_cpsat
+from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
+    COST_SCALE,
+    TableLoweringError,
+    lower_cost_with_tables,
+)
 from torch_spyre._inductor.scratchpad.lx_relayout import ChosenRelayout
 from torch_spyre._inductor.scratchpad.plan_solver import BufferType
 from torch_spyre._inductor.scratchpad.sog.decode_solution import decode_solution
@@ -540,8 +546,7 @@ class _CoreDivisionBufferWithCpVars:
 
         # How far an uneven tiling runs the op past the device extent, tied to
         # the division index the same way. The padding, not the padded extent:
-        # it stays below the tile count, so the printer's products over it stay
-        # within CP-SAT's bound (``CoreDivisionBuffer.padding``).
+        # it is what the cost model's term reads (``CoreDivisionBuffer.padding``).
         cp_paddings: dict = {}
         cp_paddings_raw: dict = {}
         for dim, symbol in b.sym_paddings.items():
@@ -734,9 +739,8 @@ class OrToolsFamily:
         return True
 
     @classmethod
-    def linear_cost_only(cls) -> bool:
-        """The CP-SAT printer's limit, not the table lowering's."""
-        return not config.cpsat_table_lowering
+    def ranks_auto_tilings_by_cost(cls) -> bool:
+        return False
 
     def __init__(
         self,
@@ -855,7 +859,22 @@ class OrToolsFamily:
         # unless the joint solve is choosing tilings.
         enc.tile_terms = self._tile_count_terms(enc)
         self._register_symbols(enc)
-        if cost_expr is not None:
+        if cost_expr is not None and config.auto_coarse_tiling:
+            # Under auto coarse tiling this solver ranks tilings by its ladder
+            # (``ranks_auto_tilings_by_cost`` is False, so the allocator builds
+            # it no cost). One handed in all the same is set aside: a cost solve
+            # that succeeds skips the ladder. The cost model does price a tiling
+            # (the underfill of a smaller tile, the re-reads of an operand the
+            # loop does not advance), but it ranks tilings unlike the ladder,
+            # and no device measurement yet says which is right. Given the cost,
+            # this solve left the MLP and SwiGLU of
+            # test_solver_auto_coarse_tiling untiled and spilled buffers the
+            # ladder keeps resident.
+            logger.debug(
+                "[CP-SAT layout solver] cost objective set aside: under "
+                "auto_coarse_tiling the ladder ranks tilings"
+            )
+        elif cost_expr is not None:
             self._lower_cost_expr(enc, cost_expr)
         return enc
 
@@ -900,29 +919,16 @@ class OrToolsFamily:
         enc.cut_traffic = self._cut_traffic_terms(enc)
         try:
             with enc.rule("objective", UNATTRIBUTED):
-                if config.cpsat_table_lowering:
-                    from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
-                        COST_SCALE,
-                        lower_cost_with_tables,
-                    )
-
-                    # A TableLoweringError is none of the types caught below.
-                    cp_cost = lower_cost_with_tables(
-                        enc.model,
-                        enc.symbols,
-                        enc.buffer_map,
-                        cost_expr,
-                        cap=config.cpsat_table_cap,
-                    )
-                    # The tables count COST_SCALE units per ns.
-                    units_per_ns = COST_SCALE
-                else:
-                    cp_cost = cost_expr_to_cpsat(
-                        enc.model, enc.symbols, enc.buffer_map, cost_expr
-                    )
-                    units_per_ns = 1
+                cp_cost = lower_cost_with_tables(
+                    enc.model,
+                    enc.symbols,
+                    enc.buffer_map,
+                    cost_expr,
+                    cap=config.cpsat_table_cap,
+                )
                 if enc.cut_traffic:
-                    cp_cost = cp_cost + units_per_ns * self._ns_per_unit() * sum(
+                    # The tables count COST_SCALE units per ns.
+                    cp_cost = cp_cost + COST_SCALE * self._ns_per_unit() * sum(
                         enc.cut_traffic
                     )
             if not isinstance(cp_cost, (int, float)):
@@ -930,6 +936,26 @@ class OrToolsFamily:
                 # if the cost is constant, we use any solution
                 enc.model.minimize(cp_cost)
             enc.priced = True
+        except TableLoweringError as exc:
+            # The tables refused the expression: a table past
+            # ``config.cpsat_table_cap``, or a node with no lowering. By default
+            # that fails the compile. With
+            # ``config.cpsat_table_lowering_fallback`` on, the ladder solves
+            # instead: ``lower_cost_with_tables`` left the model as it was.
+            if not config.cpsat_table_lowering_fallback:
+                raise
+            node = "none named" if exc.node is None else str(exc.node)
+            if len(node) > 500:
+                node = node[:500] + "..."
+            logger.warning(
+                "[CP-SAT layout solver] the table lowering refused the cost "
+                "objective: %s (node: %s). config.cpsat_table_lowering_fallback "
+                "(CPSAT_TABLE_LOWERING_FALLBACK=1) is on, so this solve falls "
+                "back to the ladder objective, which prices no relayout",
+                exc.reason,
+                node,
+            )
+            enc.cost_error = str(exc)
         except (RuntimeError, TypeError, ValueError) as exc:
             logger.warning(
                 "[CP-SAT layout solver] cannot linearize the sympy expr: %s", exc
@@ -1696,8 +1722,9 @@ class OrToolsFamily:
     ) -> bool:
         """Whether the optimum ``solver`` holds is the only one over the plan's
         decision variables (residency, merges, served relayouts and division,
-        not placement). False when a different plan costs the same, or when the
-        probe ends without proving either way.
+        not placement). False when a different plan costs the same to within one
+        unit of the objective, or when the probe ends without proving either
+        way. The objective is in ``COST_SCALE`` units, so one unit is 1/1024 ns.
         """
         decision = [v for sb in enc.tensors.values() for v in sb.decision_variables()]
         probe = enc.model.clone()
@@ -1721,7 +1748,8 @@ class OrToolsFamily:
             return False  # probe ran out of time we cannot prove uniqueness
         best, runner_up = solver.ObjectiveValue(), probe_solver.ObjectiveValue()
         if round(runner_up) <= round(best):
-            return False  # a different plan costs the same to within 1
+            # A different plan costs the same to within 1 unit, 1/COST_SCALE ns.
+            return False
         return True  # another plan was found that is worse than the best one
 
     def _ns_per_unit(self) -> float:
@@ -1789,8 +1817,8 @@ class OrToolsFamily:
         solver = cp_model.CpSolver()
         if settings.time_limit_seconds:
             solver.parameters.max_time_in_seconds = float(settings.time_limit_seconds)
-        # Presolve runs on every model, priced or not: the lin_max proxy
-        # variables (see _SympyExprToCpSat._lin_max_operand) removed the
+        # Presolve runs on every model, priced or not: a lin_max operand behind a
+        # variable of its own (ExtremeRealization in cpsat_table_lowering) removed the
         # subset-sum domain work that let it consume the budget, and without it
         # the LNS workers on a priced model can run out of memory. The copy-count
         # threshold remains as an opt-in escape hatch (off by default).
@@ -1850,10 +1878,7 @@ class OrToolsFamily:
             )
 
         if enc.priced:
-            # Only reached with auto_coarse_tiling off: the allocator withholds the
-            # expression when tiling is a solver axis, because the cost model is
-            # flat in tile size and cut count. Otherwise a successful cost solve
-            # returns here and the ladder is skipped.
+            # A successful cost solve returns here and the ladder is skipped.
             if not solved("cost", objective=True):
                 return no_plan()
             if enc.cut_traffic:
