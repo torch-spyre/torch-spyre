@@ -92,12 +92,14 @@ from torch_spyre._inductor.scratchpad.allocator import (
     CoreDivision,
     ScratchpadAllocator,
 )
-from torch_spyre._inductor.scratchpad.exhaustive_search import ExhaustiveSearchSolver
 from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
-from torch_spyre._inductor.scratchpad.greedy_solver import GreedyLayoutSolver
+from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
+    FirstFitLayoutSolver,
+)
 from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionBuffer,
+    CoreDivisionLayoutSolver,
     LifetimeBoundBuffer,
     TileAxis,
     TileSpec,
@@ -161,9 +163,40 @@ from torch_spyre._inductor.wsr.enumerate_tilings import (
     enumerate_tile_options,
 )
 
+
 # A solver class for allocator tests that never solve: never built, only asked
-# for its capabilities.
-_UNBUILT_SOLVER = ExhaustiveSearchSolver.wrapping(GreedyLayoutSolver)
+# for its capabilities. Answers the joint minimum -- it chooses core divisions
+# and nothing else.
+class _UnbuiltJointSolver(CoreDivisionLayoutSolver):
+    @classmethod
+    def supports_paired_buffers(cls) -> bool:
+        return False
+
+    @classmethod
+    def decides_lx_relayouts(cls) -> bool:
+        return False
+
+    @classmethod
+    def generates_divisions(cls) -> bool:
+        return False
+
+    @classmethod
+    def chooses_tilings(cls) -> bool:
+        return False
+
+    @classmethod
+    def tilings_from_menu(cls) -> bool:
+        return False
+
+    @classmethod
+    def ranks_auto_tilings_by_cost(cls) -> bool:
+        return False
+
+    def plan_layout_and_core_divisions(self, cost_expr=None):
+        raise AssertionError("this solver is never built")
+
+
+_UNBUILT_SOLVER = _UnbuiltJointSolver
 
 
 def _isym(name):
@@ -226,7 +259,7 @@ def _residency_graph(producer, output_names=()):
 
 class TestLoopCarryLxEligibility(unittest.TestCase):
     def setUp(self):
-        self.allocator = ScratchpadAllocator(GreedyLayoutSolver, 2**20)
+        self.allocator = ScratchpadAllocator(FirstFitLayoutSolver, 2**20)
 
     def test_shared_residency_facts_are_lazy_and_local_to_one_check(self):
         from torch_spyre._inductor.scratchpad.allocator import _BufferResidencyChecks
@@ -706,7 +739,7 @@ class TestEmptyLxEligibility(unittest.TestCase):
         graph = SimpleNamespace(
             try_get_buffer=lambda _name: SimpleNamespace(layout=empty)
         )
-        allocator = ScratchpadAllocator(GreedyLayoutSolver, 2**20)
+        allocator = ScratchpadAllocator(FirstFitLayoutSolver, 2**20)
         with patch.object(
             allocator_module, "clone_at_graph_boundaries", return_value=True
         ):
@@ -740,7 +773,7 @@ class TestEmptyLxEligibility(unittest.TestCase):
 class TestMutatedInputLxEligibility(unittest.TestCase):
     def test_input_written_in_place_is_not_cloned(self):
         """Both planners refuse to clone a graph input the graph writes in place."""
-        allocator = ScratchpadAllocator(GreedyLayoutSolver, 2**20)
+        allocator = ScratchpadAllocator(FirstFitLayoutSolver, 2**20)
         nonempty = SimpleNamespace(
             try_get_buffer=lambda _name: SimpleNamespace(
                 layout=_fixed_tiled_layout((64, 64))
@@ -4413,7 +4446,9 @@ class TestCoOptimizingAllocator(unittest.TestCase):
             ),
             patch.object(allocator, "_enumerate_core_divisions") as enumerate_divs,
         ):
-            divisions = allocator._division_map(graph).divisions
+            divisions = allocator._division_map(
+                graph, program=LoopProgram(graph)
+            ).divisions
 
         self.assertEqual(divisions[op.name], [fixed])
         enumerate_divs.assert_not_called()
@@ -4514,7 +4549,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
                 side_effect=lambda _op, splits: splits == safe,
             ) as is_legal,
         ):
-            division_map = allocator._division_map(graph)
+            division_map = allocator._division_map(graph, program=LoopProgram(graph))
             divisions = division_map.divisions[op.name]
 
         self.assertEqual(divisions, [CoreDivision(splits={m: 8})])
@@ -4618,7 +4653,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
                 return_value=True,
             ),
         ):
-            division_map = allocator._division_map(graph)
+            division_map = allocator._division_map(graph, program=LoopProgram(graph))
 
         self.assertEqual(
             division_map.divisions[op.name],
@@ -4627,7 +4662,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
 
     def test_a_division_the_tiled_graph_cannot_state_is_unsupported(self):
         # The tilings are applied by then, so a SolveError would send the
-        # greedy fallback onto a graph the solve rewrote.
+        # first-fit fallback onto a graph the solve rewrote.
         violation = "buf0: the division d0:4 splits a dim its tile no longer iterates"
         with (
             patch.object(
@@ -4726,7 +4761,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
                 AssertionError, r"over_budget_out: .*over the 32-core budget"
             ),
         ):
-            allocator._division_map(graph)
+            allocator._division_map(graph, program=LoopProgram(graph))
 
     def test_a_tiling_the_applied_graph_outgrew_is_refused(self):
         """A tiled buffer's applied footprint must fit the one it was placed at."""
@@ -4770,9 +4805,8 @@ class TestDeferredWorkDivision(unittest.TestCase):
 
     def test_solve_decides_work_division_matches_select_allocator(self):
         """The predicate holds exactly where ``select_allocator`` builds a
-        ``CoOptimizingAllocator`` that chooses every split itself: not the
-        pruned exhaustive search, which seeds its menus from the committed
-        split, and never when LX planning is off or the config is refused."""
+        ``CoOptimizingAllocator`` that chooses every split itself, and never
+        when LX planning is off or the config is refused."""
         from torch_spyre._inductor.scratchpad import ilp_solver_ortools
 
         # Forcing ortools absent covers the cpsat fallback on every host; the
@@ -4780,29 +4814,26 @@ class TestDeferredWorkDivision(unittest.TestCase):
         ortools_states = (
             (False, True) if ilp_solver_ortools.cp_model is not None else (False,)
         )
-        solvers = ("greedy", "bestfit", "firstfit", "simulated_annealing", "cpsat")
+        solvers = ("bestfit", "firstfit", "simulated_annealing", "cpsat")
         cases = itertools.product(
             (True, False),
             (True, False),
             # "bogus" is unknown: select_allocator's ValueError to raise.
             (*solvers, "bogus"),
-            (True, False),
             ortools_states,
         )
-        for lx_planning, co_optimizing, solver, exhaustive, ortools in cases:
+        for lx_planning, co_optimizing, solver, ortools in cases:
             with (
                 self.subTest(
                     lx_planning=lx_planning,
                     co_optimizing=co_optimizing,
                     solver=solver,
-                    allow_exhaustive_search=exhaustive,
                     ortools=ortools,
                 ),
                 allocator_module.config.patch(
                     lx_planning=lx_planning,
                     co_optimizing_lx_planning=co_optimizing,
                     layout_solver=solver,
-                    allow_exhaustive_search=exhaustive,
                     _cpsat_warn_on_cost_expr=False,
                 ),
                 ExitStack() as stack,
@@ -5258,8 +5289,9 @@ class TestFp8MatmulConsumerAlignment(unittest.TestCase):
                 side_effect=lambda op, *_: aligned if op.name == "mul" else None,
             ) as align,
         ):
+            graph = MagicMock(operations=list(ops.values()))
             division_map = self.allocator._division_map(
-                MagicMock(operations=list(ops.values()))
+                graph, program=LoopProgram(graph)
             )
         self.assertEqual(
             division_map.divisions,

@@ -18,7 +18,8 @@ Each case of ``test_loop_scheduler_review`` is compiled on the device exactly as
 that file compiles it, and at the hand-off (``passes._hand_off_loop_nodes``, where
 ``graph.operations`` is the real nested list) two answers are computed for every
 buffer: the model's ``live_interval`` and ``uses``, and today's
-``calculate_liveness`` with ``counted_loop_lifetime_overrides`` applied. They must
+``calculate_liveness`` with ``counted_loop_lifetime_overrides`` applied (both
+now live in the test oracle ``legacy_loop_lifetimes``). They must
 agree, except where :func:`classified` names a difference the design expects: the
 model answers *execution*, today's liveness answers *membership* (the design's
 "Three relations, kept apart"). A classified difference must still be the one its
@@ -49,14 +50,14 @@ from torch_spyre._inductor.loop_node import LoopNode, OpsView
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.pass_utils import op_read_writes
 from torch_spyre._inductor.scratchpad.lx_context_switching import _is_lx_resident
-from torch_spyre._inductor.scratchpad.utils import (
-    calculate_liveness,
-    counted_loop_lifetime_overrides,
-)
 
 from for_each_tile_fixtures import (
     paged_gather_kv_inputs,
     paged_gather_kv_one_hinted_fn,
+)
+from legacy_loop_lifetimes import (
+    calculate_liveness,
+    counted_loop_lifetime_overrides,
 )
 from test_loop_queries import _Alloc, _mutation, _Op, _storage, _U
 from test_loop_scheduler_review import (
