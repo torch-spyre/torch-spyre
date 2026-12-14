@@ -708,12 +708,18 @@ class TestCoreDivisionCases:
         """CD10: ``2 * t`` on 448 elements (7 sticks) padded to 8 sticks, on 8
         cores.
 
-        TODO(#741) stage 3: the stick dim is not grown, so it splits 448/7, 7
-        of 8 cores; the output keeps the 8 sticks. Once it grows, expect 512/8.
+        The stick dim stays on one core: split 7 ways, the 896-byte read
+        becomes 7 one-stick DMA requests in place of one burst, and the burst
+        price outweighs the compute the other cores would take (on device the
+        1-core kernel measures 1.82 us, the 7-core one 1.89 us). The output
+        keeps the 8 sticks.
+
+        TODO(#741) stage 3: the stick dim is not grown; once it grows, the
+        split is 512/1 for the same reason.
         """
         x = _quarters(448)
         out, codes = _compile(_double, [_on_device(x, {0: 8})], [x], sencores=8)
-        _check_kernels(codes, [("mul", "448/7")])
+        _check_kernels(codes, [("mul", "448/1")])
         _check_layout(out, [8, 64], {(0, 1): 448})
 
     def test_cd11_restickify_of_a_padded_input(self):
