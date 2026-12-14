@@ -72,7 +72,9 @@ from torch_spyre._inductor.loop_node import (
     inherit_loop_membership,
     record_member,
     remove_op,
+    remove_ops,
     replace_op,
+    replace_with_ops,
     request_loop_nodes,
     top_level_entry,
     walk_ops,
@@ -623,6 +625,76 @@ class TestAccessors(unittest.TestCase):
         b = _Op("b")
         outer = _node("outer", [b])
         self.assertEqual(list(walk_ops(OpsView([outer]))), [(b, (outer,))])
+
+
+class TestManyOpEdits(unittest.TestCase):
+    """``replace_with_ops`` and ``remove_ops``: many ops in one helper call."""
+
+    def test_replace_with_ops_puts_the_ops_where_the_old_one_was(self):
+        a, w, z = _Op("a"), _Op("w"), _Op("z")
+        b1, b2 = _Op("b1"), _Op("b2")
+        ops = [a, w, z]
+        replace_with_ops(ops, w, [b1, b2])
+        self.assertEqual(_names(ops), ["a", "b1", "b2", "z"])
+
+    def test_replace_with_ops_in_a_body_keeps_the_new_ops_in_that_loop(self):
+        m = _Op("m", gid=(0,), counts=[4])
+        n = _node("n", [m])
+        ops = [n]
+        p = _Op("p", gid=(0,), counts=[4])
+        q = _Op("q", gid=(0,), counts=[4])
+        replace_with_ops(ops, m, [p, q])
+        self.assertEqual(_names(n.body), ["p", "q"])
+        self.assertEqual([loops for _, loops in walk_ops(ops)], [(n,), (n,)])
+
+    def test_replace_with_ops_refuses_an_extern_in_a_body(self):
+        # As replace_op does: nothing is changed.
+        a = _Op("a")
+        node = _node("n0", [a])
+        with self.assertRaisesRegex(ValueError, "cannot run in a loop body"):
+            replace_with_ops([node], a, [_Op("p"), _Extern("ext")])
+        self.assertEqual(node.body, [a])
+
+    def test_replace_with_no_ops_removes_the_old_one(self):
+        a, w = _Op("a"), _Op("w")
+        ops = [a, w]
+        replace_with_ops(ops, w, [])
+        self.assertEqual(_names(ops), ["a"])
+
+    def test_replace_with_ops_of_an_absent_op_raises(self):
+        with self.assertRaises(ValueError):
+            replace_with_ops([_Op("a")], _Op("x"), [_Op("y")])
+
+    def test_remove_ops_takes_selected_ops_from_every_list_in_program_order(self):
+        a, b, c, d = _Op("a"), _Op("b"), _Op("c"), _Op("d")
+        n = _node("n", [b, c])
+        ops = [a, n, d]
+        removed = remove_ops(ops, lambda op: op.get_name() in {"c", "a", "d"})
+        self.assertEqual(_names(removed), ["a", "c", "d"])
+        self.assertEqual(ops, [n])
+        self.assertEqual(_names(n.body), ["b"])
+
+    def test_remove_ops_leaves_an_emptied_node_and_never_asks_about_a_node(self):
+        b = _Op("b")
+        n = _node("n", [b])
+        asked = []
+
+        def select(op):
+            asked.append(op)
+            return True
+
+        ops = [n]
+        remove_ops(ops, select)
+        self.assertEqual(ops, [n])
+        self.assertEqual(n.body, [])
+        self.assertEqual(asked, [b])
+
+    def test_remove_ops_through_a_view_drops_its_cache(self):
+        a, b = _Op("a"), _Op("b")
+        view = OpsView([a, b])
+        self.assertEqual(len(view), 2)
+        remove_ops(view, lambda op: op is b)
+        self.assertEqual(list(view), [a])
 
 
 class TestOpsViewCrossingNodes(unittest.TestCase):

@@ -48,7 +48,14 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
-from collections.abc import Iterable, Iterator, Mapping, MutableSequence
+from collections.abc import (
+    Callable,
+    Iterable,
+    Iterator,
+    Mapping,
+    MutableSequence,
+    Sequence,
+)
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -528,7 +535,10 @@ def in_building_loop() -> bool:
 #   * ``move_before`` / ``move_after`` take an op that is already in the graph (a
 #     freshly lowered op was appended at the top level by
 #     ``GraphLowering.register_operation``) out of its list and apply the same rule;
-#   * ``remove_op`` removes an op from whichever list holds it.
+#   * ``remove_op`` removes an op from whichever list holds it, and
+#     ``remove_ops`` every op a predicate selects;
+#   * ``replace_op`` puts one op where another is, and ``replace_with_ops``
+#     several.
 #
 # ``OpsView.append`` stays for the one caller that cannot choose, op registration.
 
@@ -806,6 +816,53 @@ def replace_op(
     _fill_tiling(new, overwrite=True)
     _drop_spent_records(new)
     _take_donor_tiling(new)
+
+
+def replace_with_ops(
+    operations: "list[ir.Operation] | OpsView",
+    old: ir.Operation,
+    new_ops: Sequence[ir.Operation],
+) -> None:
+    """Put ``new_ops``, in order, where ``old`` is, in whichever list holds
+    ``old``; each new op is placed as ``replace_op`` places ``new``.
+
+    An empty ``new_ops`` removes ``old``. Raises ``ValueError`` if ``old`` is not
+    in ``operations``, or if any new op is an extern kernel and ``old`` is in a
+    loop body; nothing is changed then.
+    """
+    new_ops = list(new_ops)
+    if not new_ops:
+        remove_op(operations, old)
+        return
+    real = _real_list(operations)
+    lst, i = _holder(real, old)
+    if lst is not real:
+        for new in new_ops:
+            _refuse_extern_in_body(new)
+    lst[i : i + 1] = new_ops
+    chain = tuple(getattr(old, "_loop_chain", ()))
+    for new in new_ops:
+        _set_chain(new, chain)
+        _fill_tiling(new, overwrite=True)
+        _drop_spent_records(new)
+        _take_donor_tiling(new)
+
+
+def remove_ops(
+    operations: "list[ir.Operation] | OpsView",
+    select: Callable[[ir.Operation], bool],
+) -> list[ir.Operation]:
+    """Remove every leaf op for which ``select`` is true, from whichever list
+    holds it, and return them in program order.
+
+    ``select`` is asked about each leaf op (never a ``LoopNode``) before any is
+    removed. A ``LoopNode`` whose body this empties stays; removing it is the
+    caller's decision.
+    """
+    chosen = [op for op in all_ops(_real_list(operations)) if select(op)]
+    for op in chosen:
+        remove_op(operations, op)
+    return chosen
 
 
 def top_level_entry(
