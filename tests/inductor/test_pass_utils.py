@@ -164,8 +164,10 @@ def test_scatter_index_discovery_preserves_load_order_after_wrapping():
             "new_rows",
             "new_columns",
         ]
-        subs = pass_utils._build_indirect_store_subs(scatter)
+        subs, sizes = pass_utils._build_indirect_store_subs(scatter)
     assert [value.base.name for value in subs.values()] == ["new_rows", "new_columns"]
+    # Each symbol is sized by its own indirect_indexing() call.
+    assert [sizes[sym] for sym in subs] == [192, 128]
 
 
 def _layout_state_marked_op():

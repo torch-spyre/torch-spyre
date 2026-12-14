@@ -4574,7 +4574,11 @@ def propagate_mutation_layouts(
             ):
                 n.node.layout = real
             else:
-                rw = n.read_writes
+                # The op's own (pre-scheduler) deps, not ``n.read_writes``: the
+                # scheduler renames loop vars and rebuilds indirect symbols, so
+                # its deps would not match the indirect sizes compute_layouts
+                # recovers from ``n.node``.
+                rw = op_read_writes(n.node)
                 output_dep = next(iter(rw.writes))
                 args = _get_prop_args(_resolve_none_layout_reads(rw.reads))
                 output = _clean_mutation_op_output_layout(n.node)

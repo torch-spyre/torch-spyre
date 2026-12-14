@@ -282,9 +282,13 @@ which merges:
 
 * `_build_indirect_load_subs` — re-executes `inner_fn` with `_IndirectIndexFinder`
   to learn which buffer's **load** produced each indirect index (gather);
-* `_build_indirect_store_subs` — recovers the scatter index buffer from the
-  `Scatter.output_indexer` closure (via `_find_scatter_index_buf_names`) and maps
+* `_build_indirect_store_subs` — recovers the scatter index buffers from the
+  `Scatter.output_indexer` closure (via `_scatter_index_buf_names_ordered`) and maps
   each indirect symbol in the **write** dep to it (scatter).
+
+Each also returns the valid range of every indirect symbol, taken from the size
+argument of the `indirect_indexing()` call that produced it (in `inner_fn` for a
+gather, in `output_indexer` for a scatter).
 
 Both map an indirect symbol to `IndirectAccess(name)`, which `device_coordinates`
 substitutes into the shared table's coordinates.

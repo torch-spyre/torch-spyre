@@ -985,14 +985,11 @@ class _ScatterScenarios:
     def test_scatter_1d_fp32_below_one_stick_unsupported(self):
         """out.scatter_(0, index, src) on a 1-D fp32 tensor of 5 elements.
 
-        The indexed coordinate is the stick, so the destination is re-tiled to
-        one entry per stick (copy-in, scatter, copy-back). The re-tile needs the
-        scattered dim's size, which the op alone cannot supply, so
-        nonstick_dim_order passes it in; without it the compile fails earlier
-        with 'cannot re-tile: no size-1 stick target'.
-
-        The copy-back is a restickify written into a mutation target, which
-        insert_restickify_padding cannot pad, so the compile is rejected there.
+        The indexed coordinate is the stick: the scatter row symbol, sized by
+        its indirect_indexing() call, lands on the destination's stick while
+        src's stick is its own loop var. optimize_restickify finds no
+        restickify that moves src's elements onto the scattered rows, so the
+        compile is rejected there.
         """
         x = torch.zeros(5, dtype=torch.float32).to("spyre")
         index = torch.tensor([1, 3], dtype=torch.int64).to("spyre")
@@ -1003,13 +1000,14 @@ class _ScatterScenarios:
             out.scatter_(0, i, s)
             return out
 
-        # TODO(#6163): the copy-back restickify cannot be padded in place. Once
-        # insert_restickify_padding restickifies into a fresh stick-multiple
-        # buffer and copies it into the target, turn this into a positive test
-        # that compares with the CPU result via _assert_compiled_matches_cpu.
+        # TODO: restickify planning has no edge from a stick to scattered rows
+        # on the destination's stick. Once it does, the copy-back restickify
+        # into the mutation target still cannot be padded in place (#6163);
+        # with both fixed, turn this into a positive test that compares with
+        # the CPU result via _assert_compiled_matches_cpu.
         with pytest.raises(
             InductorError,
-            match="restickify written into a slice of another buffer",
+            match="No mechanism to scatter elements from one stick to multiple sticks",
         ):
             torch.compile(kernel, dynamic=False)(x, index, src)
 

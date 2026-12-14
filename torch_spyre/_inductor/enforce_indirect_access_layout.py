@@ -77,66 +77,27 @@ logger = get_inductor_logger("enforce_indirect_access_layout")
 
 
 def _scatter_access_subs_and_sizes(
-    scatter_op: ComputedBuffer, coord_layout, write_dep: MemoryDep
+    scatter_op: ComputedBuffer, write_dep: MemoryDep
 ) -> tuple[dict, dict]:
     """Build access substitutions and sizes for scatter op index symbols.
 
-    _build_indirect_store_subs keys its result by the scatter index symbol
-    itself (e.g. tmp0 in `d1 + 1024*tmp0`), mapping it to the index buffer's
-    IndexedBase access. Extract the actual scatter index symbols from
-    write_dep.index (symbols that appear in the write but NOT in write_dep's
-    loop ranges) and build IndirectAccess mappings for each one.
-
-    ``coord_layout`` must be the layout that write_dep's coordinates will
-    actually be computed against (the scatter's output when checking the
-    op's own device layout; the mutation target's layout when checking
-    destination compliance against a possibly-different target layout) --
-    sizing against a different buffer's strides can silently mismatch or
-    misresolve a symbol's size.
-
-    For each scatter symbol, compute its device dimension via device_coordinates
-    to find the corresponding size in coord_layout.device_size.
+    Restricts ``_build_indirect_store_subs`` to the scatter index symbols that
+    appear in ``write_dep.index`` (symbols that are not loop ranges), mapping
+    each to an ``IndirectAccess`` marker and to the valid range its
+    ``indirect_indexing()`` call carries. ``write_dep`` must come from
+    ``scatter_op``'s own read_writes so its symbols match.
     Returns ({sym: IndirectAccess(...)}, {sym: size}).
     """
-
-    store_subs = _build_indirect_store_subs(scatter_op)
-
-    # Extract the actual scatter index symbols from write_dep.index.
-    # These are symbols that appear in the write but NOT in write_dep.ranges.
-    all_syms = write_dep.index.free_symbols
-    loop_syms = set(write_dep.ranges.keys())
-    scatter_syms = all_syms - loop_syms
-
+    store_subs, store_sizes = _build_indirect_store_subs(scatter_op)
+    scatter_syms = write_dep.index.free_symbols - set(write_dep.ranges.keys())
     access_subs: dict = {
         sym: IndirectAccess(sympy.Symbol(store_subs[sym].base.name))
         for sym in scatter_syms
         if sym in store_subs and hasattr(store_subs[sym], "base")
     }
-
-    # Compute device coordinates to find the actual device dimension for each
-    # scatter symbol, then look up its size from coord_layout.device_size.
-    # Symbol sizes come from the layout the write index was built against: for
-    # a mutation through a view, that is the view's layout, not the allocation.
-    op_layout = getattr(scatter_op, "layout", None)
-    size_layout = coord_layout
-    if isinstance(op_layout, MutationLayoutSHOULDREMOVE):
-        size_layout = op_layout.target.get_layout()
-
-    sizes: dict[sympy.Symbol, int] = {}
-    if size_layout.size and size_layout.stride:
-        # For each scatter symbol, find which host dimension it multiplies
-        # (by matching the stride of that dimension in size_layout.stride).
-        for sym in access_subs:
-            # Extract the coefficient of this symbol in write_dep.index
-            coeff = write_dep.index.coeff(sym)
-            if coeff is not None:
-                # Find which host dimension has this stride
-                for dim_idx, stride in enumerate(size_layout.stride):
-                    if stride == coeff:
-                        if 0 <= dim_idx < len(size_layout.size):
-                            sizes[sym] = size_layout.size[dim_idx]
-                        break
-
+    sizes = {
+        sym: size for sym, size in (store_sizes or {}).items() if sym in access_subs
+    }
     return access_subs, sizes
 
 
@@ -246,7 +207,7 @@ def _scatter_alignment_inputs(
     output_layout = _output_real_layout(op)
     if not isinstance(output_layout, FixedTiledLayout):
         return None
-    _, indirect_sizes = _scatter_access_subs_and_sizes(op, output_layout, write_dep)
+    _, indirect_sizes = _scatter_access_subs_and_sizes(op, write_dep)
 
     accesses: list[AlignmentAccess] = []
     for dep in read_writes.reads:
