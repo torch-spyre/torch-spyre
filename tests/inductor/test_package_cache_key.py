@@ -32,10 +32,6 @@ import torch_spyre
 from torch_spyre._inductor import config, package_key, passes
 
 
-def _noop_pass(graph) -> None:
-    pass
-
-
 @pytest.fixture(autouse=True)
 def _fresh_key_cache():
     """Compute the key afresh around every test.
@@ -123,7 +119,8 @@ def test_key_changes_when_a_non_pass_file_changes(monkeypatch):
     assert package_key.torch_spyre_key() != unpatched
 
 
-# CustomPreSchedulingPasses builds its own pass list; the others take one.
+# Every pipeline class builds its own pass list; uuid() hashes those
+# passes' source files, so the real constructors need no device.
 _PIPELINE_CLASSES = (
     passes.CustomPreGradPasses,
     passes.CustomPrePasses,
@@ -140,11 +137,7 @@ _PIPELINE_CLASSES = (
 def test_uuid_includes_the_package_key(pipeline_cls, monkeypatch):
     """Every pipeline's uuid() must fold in torch_spyre_key, so an edit
     anywhere in the package invalidates the Inductor caches for all of them."""
-    pipeline = (
-        pipeline_cls()
-        if pipeline_cls is passes.CustomPreSchedulingPasses
-        else pipeline_cls([_noop_pass])
-    )
+    pipeline = pipeline_cls()
     assert package_key.torch_spyre_key() in pipeline.uuid()
     with monkeypatch.context() as m:
         m.setattr(passes, "torch_spyre_key", lambda: "package-key-one")
