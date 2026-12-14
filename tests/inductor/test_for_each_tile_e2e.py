@@ -122,6 +122,8 @@ from for_each_tile_fixtures import (
     gather_by_body_packed_index_tiled_reference,
     gather_by_loop_invariant_index_tiled_fn,
     gather_by_loop_invariant_index_tiled_reference,
+    layer_norm_row_tiled_fn,
+    layer_norm_row_tiled_reference,
     matmul_x_yt_nested_fn,
     matmul_x_yt_tile_m_fn,
     matmul_x_yt_tile_n_fn,
@@ -335,6 +337,28 @@ class TestForEachTileE2E(_DynamoResetTestCase):
                         actual.float(), expected, atol=0.005, rtol=0.02
                     )
                     torch.testing.assert_close(inputs[2].cpu(), initial, atol=0, rtol=0)
+
+    @expects_raise
+    def test_rejects_scan_without_scalar_outputs(self):
+        """#6544: torch.compile(fn) with no fullgraph builds a ShapeEnv that never
+        sets allow_scalar_outputs, so for_each_tile's loop index can't be read as a
+        scalar later. This is now a clear Unsupported naming fullgraph=True instead
+        of a raw DataDependentOutputException from deep inside Inductor.
+        """
+        from torch._inductor.exc import InductorError
+
+        def body(carry, tiles):
+            (tile,) = tiles
+            return carry, tile * 2
+
+        def fn(x):
+            _, out = for_each_tile(body, (x,), dims=0, tile_size=4, out_dim=0)
+            return out
+
+        x = torch.randn(8, 4, dtype=torch.float16).to(DEVICE_NAME)
+        compiled = torch.compile(fn)  # fullgraph defaults to False
+        with self.assertRaisesRegex(InductorError, "fullgraph=True"):
+            compiled(x)
 
     @expects_raise
     def test_scatter_carry_rejects_interleaved_multi_stick_indices(self):
@@ -1327,6 +1351,40 @@ class TestForEachTilePointwiseE2E(_DynamoResetTestCase):
         # corrupt stick groups after the first with an error far exceeding
         # fp16 rounding noise on random inputs in [0, 1).
         torch.testing.assert_close(out.cpu().float(), ref, atol=0.02, rtol=0.1)
+
+    def _check_layer_norm_row_tiled(self, rows, cols, tile_size):
+        X = cached_randn((rows, cols))
+        weight = cached_randn((cols,), differentiation=1) + 1.0
+        bias = cached_randn((cols,), differentiation=2) * 0.1
+        X_spyre, weight_spyre, bias_spyre = (
+            X.to(DEVICE_NAME),
+            weight.to(DEVICE_NAME),
+            bias.to(DEVICE_NAME),
+        )
+        ref = layer_norm_row_tiled_reference(X.float(), weight.float(), bias.float())
+
+        compiled = torch.compile(
+            layer_norm_row_tiled_fn, backend="inductor", fullgraph=True
+        )
+        out = compiled(X_spyre, weight_spyre, bias_spyre, tile_size)
+
+        # Uses the class's ATOL=RTOL=0.1 default: layer_norm's output isn't
+        # bounded like softmax's, so it keeps that rather than a tighter atol.
+        torch.testing.assert_close(
+            out.cpu().float(), ref, atol=self.ATOL, rtol=self.RTOL
+        )
+
+    def test_layer_norm_row_tiled_small(self):
+        """#6612: F.layer_norm inside a for_each_tile body used to fail to
+        compile -- see layer_norm_row_tiled_fn's docstring for the mechanism.
+        """
+        self._check_layer_norm_row_tiled(ROWS, COLS, tile_size=2)
+
+    def test_layer_norm_row_tiled_multi_stick(self):
+        """Same as test_layer_norm_row_tiled_small, at a tile_size spanning
+        multiple sticks/row -- see test_softmax_row_tiled_multi_stick.
+        """
+        self._check_layer_norm_row_tiled(STICK_ROWS, STICK_COLS, tile_size=128)
 
     def test_reshape_sum_tiled_multi_stick(self):
         """Issue #6407 shape class: the reduce axis only exists in a reshaped
