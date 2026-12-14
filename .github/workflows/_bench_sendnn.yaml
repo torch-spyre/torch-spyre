@@ -52,10 +52,15 @@ on:
         type: string
         default: on-demand
       runner_label:
-        description: Image label of the runner. Needs a cluster client on PATH, and no card.
+        description: Image label of the runner. No card; a client is fetched if absent.
         required: false
         type: string
         default: image_ingest
+      oc_version:
+        description: OpenShift client to fetch when the image has none; `stable` tracks latest.
+        required: false
+        type: string
+        default: stable
 
 permissions:
   contents: read
@@ -92,19 +97,34 @@ jobs:
           sparse-checkout-cone-mode: false
 
       # No workflow here has needed a client before; name the gap early.
-      - name: Find a cluster client
+      # The ingest pool runs the stock ghcr.io/actions/actions-runner image, which
+      # carries curl, tar, git and python3 but no cluster client -- so fetch one
+      # into RUNNER_TEMP, the same way push-to-clickhouse.yaml fetches gh. No root
+      # and no image change needed; egress works from this pool, which those
+      # workflows already rely on.
+      - name: Find or fetch a cluster client
         id: client
+        env:
+          OC_VERSION: ${{ inputs.oc_version }}
         run: |
           set -euo pipefail
           for bin in oc kubectl; do
             if command -v "$bin" > /dev/null 2>&1; then
               echo "bin=$bin" >> "$GITHUB_OUTPUT"
-              echo "using $bin ($("$bin" version --client 2>&1 | head -1))"
+              echo "using the image's $bin ($("$bin" version --client 2>&1 | head -1))"
               exit 0
             fi
           done
-          echo "::error::neither oc nor kubectl is on this runner (${{ inputs.runner_label }}). Add a client to that image, or point runner_label at one that has it."
-          exit 1
+          # github.com and the mirror both 403 intermittently from this pool.
+          CURL_RETRY=(--retry 5 --retry-delay 5 --retry-all-errors)
+          url="https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/${OC_VERSION}/openshift-client-linux.tar.gz"
+          echo "no client in the image; fetching oc ${OC_VERSION}"
+          curl -fsSL "${CURL_RETRY[@]}" "$url" -o "${RUNNER_TEMP}/oc.tar.gz"
+          mkdir -p "${RUNNER_TEMP}/oc"
+          tar -xzf "${RUNNER_TEMP}/oc.tar.gz" -C "${RUNNER_TEMP}/oc" oc
+          echo "${RUNNER_TEMP}/oc" >> "${GITHUB_PATH}"
+          echo "bin=oc" >> "$GITHUB_OUTPUT"
+          "${RUNNER_TEMP}/oc/oc" version --client | head -1
 
       - name: Log in to the cluster
         env:
