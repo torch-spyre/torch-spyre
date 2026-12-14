@@ -365,7 +365,7 @@ class TestMaterializeUnalignedScatterSourceSkipsDense(unittest.TestCase):
                 eial, "_resolve_mutation_target", return_value=("dst", None)
             ),
             mock.patch.object(
-                eial, "_find_scatter_index_buf_names", return_value=set()
+                eial, "_scatter_index_buf_names_ordered", return_value=[]
             ),
         ):
             with self.assertRaises(UnalignedStickSplit) as raised:

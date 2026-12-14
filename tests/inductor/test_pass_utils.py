@@ -164,7 +164,7 @@ def test_scatter_index_discovery_preserves_load_order_after_wrapping():
             "new_rows",
             "new_columns",
         ]
-        subs, _ = pass_utils._build_indirect_store_subs(scatter)
+        subs = pass_utils._build_indirect_store_subs(scatter)
     assert [value.base.name for value in subs.values()] == ["new_rows", "new_columns"]
 
 

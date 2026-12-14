@@ -1542,11 +1542,8 @@ def _build_indirect_store_subs(
         for i, sym in enumerate(scatter_index_syms)
     }
 
-    # The valid range for a scatter-index symbol isn't recoverable here (it's
-    # the mutation target's scattered-dim size, not visible from op alone).
-    # Return None, matching indirect_info_from_op's documented convention:
-    # sizes=None tells compute_coordinates to skip unknown symbols silently
-    # rather than raising Unsupported or misreading a fabricated size.
+    # Sizes are not returned: a scatter row's valid range is the destination's
+    # extent along the scattered dim; see indirect_store_sizes().
     return subs
 
 
@@ -1569,11 +1566,17 @@ def indirect_info_from_op(
     from torch._inductor.ir import Scatter
 
     # For scatter ops, extract info from the write side instead of reads.
+    sizes: dict[sympy.Symbol, int] | None
     if isinstance(op.data, Scatter):
         subs = _build_indirect_store_subs(op)
-        eff = _effective_output_layout(op)
-        write = next(iter(op.get_read_writes().writes))
-        sizes: dict[Any, int] | None = indirect_store_sizes(write, eff)
+        # Deliberately None, not indirect_store_sizes(): callers pass deps that
+        # need not come from this op's own read_writes (e.g. a scheduler node's
+        # renormalized write dep, whose row symbol is a different sympy Symbol
+        # with the same name). A sizes dict keyed by our symbol would make
+        # compute_coordinates raise Unsupported on theirs; None makes it skip.
+        # Callers that need the row extent call indirect_store_sizes() with
+        # the exact dep they convert.
+        sizes = None
     else:
         subs, sizes = _build_indirect_load_subs(op)
     names: set[str] = set()
@@ -1777,12 +1780,11 @@ def indirect_access_subs_from_op(
 def indirect_load_subs_from_op(
     op: ComputedBuffer,
 ) -> "tuple[dict[sympy.Symbol, sympy.Expr], dict[sympy.Symbol, int] | None]":
-    """Find indirect accesses in scatter writes only.
+    """Find indirect accesses in gather reads only.
 
-    This is the write-only version of `indirect_access_subs_from_op`. Marks
-    the scatter destination's row dimension as IndirectAccess so it stays at a
-    shared base address across cores (same treatment as gather value tables).
-    Returns empty for non-scatter operations.
+    This is the read-only version of `indirect_access_subs_from_op`. Returns
+    ({sym: IndirectAccess(index_buf)}, {sym: valid index range}) for each
+    indirect symbol in the op's reads, or ({}, None) when it has none.
     """
     load_subs_raw, sizes = _build_indirect_load_subs(op)
     return _wrap_indirect_subs(load_subs_raw), sizes
