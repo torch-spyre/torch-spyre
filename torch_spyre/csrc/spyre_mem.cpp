@@ -226,8 +226,9 @@ struct EaPairBoundary {
   // Stride of every host dim (PyTorch order) inside the padded staging
   // buffer: dense row-major over the host sizes with the stick dim widened
   // to padded_width, except that a broadcast (stride-0) host dim keeps
-  // stride 0. The boundary dcsi walks the staging side with these, and the
-  // caller uses them for the main dcsi_'s walk over the staging buffer.
+  // stride 0 (stride-0 sources are not supported, #6543). The boundary dcsi
+  // walks the staging side with these, and the caller uses them for the
+  // main dcsi_'s walk over the staging buffer.
   std::vector<int64_t> staging_strides;
   DataConversionStrideInfo boundary_dcsi;
 };
@@ -238,12 +239,13 @@ struct EaPairBoundary {
  * for D2H). It covers every host dim: the host side is walked with the host
  * view's own strides, which may be gapped, outer-gapped, transposed or
  * strided, and the staging side with the dense padded strides. Any
- * non-overlapping host view of the right shape with non-negative strides
+ * non-overlapping host view of the right shape with positive strides
  * therefore transfers correctly. Outside that envelope the copy is not
  * correct and not always rejected: a negative-stride view maps to no
- * device dimension in get_dim_map and is silently ignored, PyTorch itself
- * refuses D2H into an expanded (stride-0) view, and overlapping
- * as_strided views are undefined. The stick host dim is copied at its
+ * device dimension in get_dim_map and is silently ignored, an H2D copy
+ * from an expanded (stride-0) source is not supported (#6543) and PyTorch
+ * itself refuses D2H into one, and overlapping as_strided views are
+ * undefined. The stick host dim is copied at its
  * valid width and the pad region of each staging row is left to the
  * caller's zero fill.
  *
@@ -392,7 +394,8 @@ void ea_shuffle(const SpyreTensorLayout& stl, int64_t device_elem_stride,
       // Strides of the staging buffer, which holds the host sizes densely
       // with the stick dim widened to padded_width. A broadcast host dim
       // keeps stride 0 on both sides of the boundary so the staging walk
-      // stays consistent with the main dcsi_'s.
+      // stays consistent with the main dcsi_'s; such sources are still not
+      // supported (#6543).
       boundary.staging_strides.assign(host_sizes.size(), 0);
       int64_t dense_stride = 1;
       for (int i = static_cast<int>(host_sizes.size()) - 1; i > -1; i--) {
