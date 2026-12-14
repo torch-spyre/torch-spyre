@@ -13,7 +13,7 @@
 # limitations under the License.
 
 """Decodes the plan today's allocator produced onto the optimization graph, so the
-check can judge it. It goes when the last solver becomes a family; it writes only
+check can judge it, and a plan it rejects fails the compile. It goes when the last solver becomes a family; it writes only
 the fields the builder left undecided."""
 
 import math
@@ -109,7 +109,7 @@ def _read_buffer(
     ):
         split, tiling = _core_division(entry, buffer)
         _fill(entry, core_division=split)
-        if isinstance(entry, ComputeNode) and entry.tiling is None:
+        if entry.tiling is None:
             entry.tiling = tiling
             tiled = not tiling.is_untiled
     return tiled
@@ -260,7 +260,8 @@ def _read_cuts(
     graph: SpyreOptimizationGraph, tiled: set[str], outputs: set[str]
 ) -> None:
     """A cut is where a chosen tiling ends: a tiled node read by a node of another
-    nest, or written out as a graph output. Each edge across one copies out."""
+    nest, or written out as a graph output. Each edge across one copies out, unless
+    the tiling is along a reduction axis."""
     for node in graph.nodes:
         if node.name not in tiled or not isinstance(node, ComputeNode):
             continue
@@ -276,7 +277,9 @@ def _read_cuts(
                 and edge.dst.node.tiling.level_counts == nest
             )
         ]
-        for edge in crossing:
+        # The lowering copies a tile out only when it is not along a reduction
+        # axis: a reduction tile accumulates in place.
+        for edge in crossing if node.tiling.is_clean else ():
             edge.steps.append(CopyOut(resident=False, position=len(edge.steps)))
         if crossing or node.name in outputs:
             graph.cuts.add(graph.step(node))
@@ -317,7 +320,12 @@ def read_back_allocation(
         if buffer.name.startswith((RELAYOUT_COPY_PREFIX, _RELAYOUT_DESTINATION_PREFIX)):
             continue
         entry = entries.get(buffer.name)
-        if entry is not None and _read_buffer(entry, buffer, hardware.alignment):
+        if entry is None:
+            # A placement with nothing to hold it would be lost.
+            assert buffer.address is None, (
+                f"{buffer.name}: placed in LX, but the graph has no node or step"
+            )
+        elif _read_buffer(entry, buffer, hardware.alignment):
             tiled.add(buffer.name)
     _read_tiled_domains(graph, lowering, tiled)
     _read_views(graph, lowering)

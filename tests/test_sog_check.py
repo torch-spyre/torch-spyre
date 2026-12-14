@@ -34,6 +34,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
 )
 from torch_spyre._inductor.optimizer.check import (
     ALWAYS,
+    RuleViolation,
     Violation,
     check_decisions,
 )
@@ -616,7 +617,16 @@ def test_a_violation_names_its_rule_subject_and_detail():
     )
 
 
-LOWERING = SimpleNamespace(operations=[], get_output_names=lambda: [])
+def lowering_of(*names):
+    """A lowering that holds one op per name, in order: what ``read_back_allocation``
+    reads of one."""
+    return SimpleNamespace(
+        operations=[SimpleNamespace(get_name=lambda name=name: name) for name in names],
+        get_output_names=lambda: [],
+    )
+
+
+LOWERING = lowering_of()
 
 
 def solved(name, address, size=130, **fields):
@@ -722,3 +732,73 @@ def test_read_back_does_not_mark_an_edge_that_goes_through_a_copy_as_in_place():
     (edge,) = graph.data_edges
     assert [type(step) for step in edge.steps] == [Relayout]
     assert edge.in_place is False
+
+
+def test_the_message_of_a_rule_violation_lists_every_violation():
+    violations = [Violation("a", "n0", "first"), Violation("b", "n1", "second")]
+    message = str(RuleViolation(violations))
+    assert "2 rule(s)" in message
+    assert "a on n0: first" in message and "b on n1: second" in message
+
+
+def test_lx_no_overlap_leaves_out_a_restickify_the_solve_tiled():
+    graph = SpyreOptimizationGraph()
+    source = graph.add(
+        InputNode(name="src", layout=tiled_layout([4, 128]), out=OutPort())
+    )
+    step = graph.add_pinned_step(Restickify(name="r", pinned=True, position=1))
+    port = InPort(name="in0", operand=0, index=sympy.Symbol("i"), source="src")
+    node = PointwiseNode(
+        name="use",
+        layout=tiled_layout([4, 128]),
+        axes=(),
+        out=OutPort(),
+        inputs=(port,),
+    )
+    graph.add(node)
+    graph.connect(source.out, port).steps.append(step)
+    placed(source, 0)
+    placed(step, 0)
+    assert "lx_no_overlap" in rules(check_decisions(graph, HARDWARE))
+    step.tiling = TileSpec((TileAxis(0, 2),))
+    assert "lx_no_overlap" not in rules(check_decisions(graph, HARDWARE))
+
+
+def test_read_back_gives_a_restickify_the_tiling_the_solve_chose():
+    graph, _ = chain(1)
+    step = Restickify(name="r", pinned=True, position=1, axes=(ROWS,))
+    graph.add_pinned_step(step)
+    spec = TileSpec((TileAxis(0, 2),))
+    buffer = CoreDivisionBuffer(
+        "r",
+        256,
+        [0, 1],
+        core_divisions=[CoreDivisionAndTiling(tiling=spec)],
+        chosen_division=0,
+    )
+    read_back_allocation(graph, HARDWARE, LOWERING, [buffer], [])
+    assert step.tiling == spec
+
+
+@pytest.mark.parametrize("axis", [ROWS, REDUCED], ids=["output", "reduction"])
+def test_read_back_copies_out_an_output_tile_but_not_a_reduction_tile(axis):
+    graph, (a, b) = chain(2)
+    a.tiling = None
+    spec = TileSpec((TileAxis(0, 2, is_reduction=axis.reduction),))
+    buffer = CoreDivisionBuffer(
+        "n0",
+        256,
+        [0, 1],
+        core_divisions=[CoreDivisionAndTiling(tiling=spec)],
+        chosen_division=0,
+    )
+    read_back_allocation(graph, HARDWARE, lowering_of("n0", "n1"), [buffer], [])
+    steps = b.inputs[0].edge.steps
+    assert [type(step) for step in steps] == ([] if axis.reduction else [CopyOut])
+
+
+def test_read_back_refuses_to_drop_a_placement_the_graph_cannot_hold():
+    graph, _ = chain(1)
+    read_back_allocation(graph, HARDWARE, LOWERING, [solved("gone", None)], [])
+    with pytest.raises(AssertionError, match="gone: placed in LX"):
+        read_back_allocation(graph, HARDWARE, LOWERING, [solved("gone", 0)], [])
