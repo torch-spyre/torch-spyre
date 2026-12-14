@@ -48,11 +48,12 @@ class SpyreDeviceFault(Exception):
 
 
 @pytest.fixture(autouse=True)
-def lx_plan_reports(monkeypatch):
-    """Fail a test whose compile commits an LX plan the check reports on.
+def unmatched_op_reports(monkeypatch):
+    """Fail a test whose compile plans LX over an op no node class matches.
 
-    Production only logs the report. A test that means to provoke one requests this
-    fixture and clears the list.
+    Production only logs a warning. A test that means to provoke one requests this
+    fixture and clears the list. A plan that breaks a rule needs no fixture: it
+    raises ``RuleViolation``.
     """
     found: list = []
     allocator = sys.modules.get("torch_spyre._inductor.scratchpad.allocator")
@@ -62,16 +63,16 @@ def lx_plan_reports(monkeypatch):
         except ImportError:
             yield found
             return
-    report = allocator.report_plan_violations
+    report = allocator.report_unmatched_ops
 
-    def record(violations):
-        found.extend(violations)
-        report(violations)
+    def record(unmatched):
+        found.extend(unmatched)
+        report(unmatched)
 
-    monkeypatch.setattr(allocator, "report_plan_violations", record)
+    monkeypatch.setattr(allocator, "report_unmatched_ops", record)
     yield found
-    assert not found, "the LX plan check reported: " + "; ".join(
-        f"{v.rule} on {v.subject}: {v.detail}" for v in found[:10]
+    assert not found, "no node class matches: " + "; ".join(
+        f"{name} ({kind})" for name, kind in found[:10]
     )
 
 

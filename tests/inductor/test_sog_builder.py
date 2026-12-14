@@ -41,9 +41,6 @@ from torch_spyre._inductor.optimizer.nodes import (
     ScatterNode,
 )
 from torch_spyre._inductor.optimizer import hardware as hardware_module
-from torch_spyre._inductor.optimizer.read_back_allocation import (
-    read_back_allocation,
-)
 from torch_spyre._inductor.optimizer.steps import Restickify
 from torch_spyre._inductor.work_division import (
     _core_division,
@@ -388,16 +385,14 @@ def test_every_in_port_with_a_source_has_its_edge(builds):
 
 
 def test_an_op_no_node_class_matches_is_opaque_and_reported(
-    builds, monkeypatch, lx_plan_reports
+    builds, monkeypatch, unmatched_op_reports
 ):
     monkeypatch.setitem(
         hardware_module.NODE_CLASSES,
         "spyre_v1",
         tuple(c for c in hardware_module.SHARED_NODE_CLASSES if c is not PointwiseNode),
     )
-    # Let the plan reach the report: the fixture above stubs the read back.
-    monkeypatch.setattr(allocator_module, "read_back_allocation", read_back_allocation)
     build = compile_and_build(builds, lambda a, b: a + b, rand(64, 128), rand(64, 128))
     assert [type(n).__name__ for n in build.graph.nodes][-1] == "OpaqueNode"
-    assert "unmatched_op" in {v.rule for v in lx_plan_reports}
-    lx_plan_reports.clear()
+    assert unmatched_op_reports
+    unmatched_op_reports.clear()

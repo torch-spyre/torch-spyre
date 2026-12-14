@@ -17,7 +17,7 @@ import logging
 import math
 import time
 from abc import ABC, abstractmethod
-from collections import Counter, defaultdict
+from collections import defaultdict
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import cached_property
@@ -103,7 +103,7 @@ from torch_spyre._inductor.scratchpad.boundary_clones import (
     _post_loop_collective_accesses,
     validated_drain_plans,
 )
-from torch_spyre._inductor.optimizer.check import Violation, check_decisions
+from torch_spyre._inductor.optimizer.check import RuleViolation, check_decisions
 from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
 from torch_spyre._inductor.optimizer.hardware import HARDWARE, Hardware
 from torch_spyre._inductor.optimizer.read_back_allocation import (
@@ -879,7 +879,6 @@ class ScratchpadAllocator:
         # The graph and card of the plan being made, set by plan_allocation.
         self._optimization_graph: SpyreOptimizationGraph | None = None
         self._hardware: Hardware | None = None
-        self._unmatched_ops: list[tuple[str, str]] = []
 
     @staticmethod
     def _planned_lx_buffer_names(
@@ -950,7 +949,7 @@ class ScratchpadAllocator:
             self._optimization_graph = builder.build(
                 graph, division_is_fixed=self._division_is_fixed
             )
-            self._unmatched_ops = builder.unmatched
+            report_unmatched_ops(builder.unmatched)
         buffers = self._prepare_buffers(
             graph,
             program=program,
@@ -2033,7 +2032,7 @@ class ScratchpadAllocator:
         - A buffer that is neither a graph input nor a graph output gets the LX allocation assigned
         to itself.  If it is a loop carry whose drain plan names a collective, a post-loop clone C
         is also inserted and the collective is made to read C."""
-        self._report_plan_violations(graph, buffers, accepted_lx_relayouts)
+        self._check_plan(graph, buffers, accepted_lx_relayouts)
         outputs = set(graph.get_output_names())
         inputs = set(graph.graph_input_names)
 
@@ -2170,14 +2169,14 @@ class ScratchpadAllocator:
         # the original graph, and post-grad no-op elimination has already run.
         materialize_lx_relayouts(graph, accepted_lx_relayouts)
 
-    def _report_plan_violations(
+    def _check_plan(
         self,
         graph: GraphLowering,
         buffers: Sequence[LifetimeBoundBuffer],
         accepted_lx_relayouts: Sequence[LXRelayoutPlan],
     ) -> None:
-        """Read the plan onto the optimization graph and report what the check
-        finds, along with each op no node class matched."""
+        """Read the plan onto the optimization graph and check it. A plan that
+        breaks a rule raises ``RuleViolation``."""
         if self._optimization_graph is None or self._hardware is None:
             return
         with timing_recorder.stage("stage:Scratchpad:check_plan"):
@@ -2188,12 +2187,9 @@ class ScratchpadAllocator:
                 buffers,
                 accepted_lx_relayouts,
             )
-            violations = [
-                Violation("unmatched_op", name, f"no node class matches {kind}")
-                for name, kind in self._unmatched_ops
-            ]
-            violations += check_decisions(self._optimization_graph, self._hardware)
-        report_plan_violations(violations)
+            violations = check_decisions(self._optimization_graph, self._hardware)
+        if violations:
+            raise RuleViolation(violations)
 
     def _set_one_allocation(
         self,
@@ -2210,24 +2206,12 @@ class ScratchpadAllocator:
         layout.lx_view = lx_view
 
 
-def report_plan_violations(violations: Sequence[Violation]) -> None:
-    """Log what the plan check found. Production does not fail on it; the test
-    suites replace this to fail the test."""
-    if not violations:
-        return
-    by_rule = Counter(violation.rule for violation in violations)
-    logger.warning(
-        "LX plan check found %d violations: %s",
-        len(violations),
-        ", ".join(f"{rule} x{count}" for rule, count in sorted(by_rule.items())),
-    )
-    for violation in violations:
-        logger.debug(
-            "LX plan check: %s on %s: %s",
-            violation.rule,
-            violation.subject,
-            violation.detail,
-        )
+def report_unmatched_ops(unmatched: Sequence[tuple[str, str]]) -> None:
+    """Warn for each op no node class matched; the plan keeps its output in HBM.
+    Production does not fail on it; the test suites replace this to fail the
+    test."""
+    for name, kind in unmatched:
+        logger.warning("LX planning: no node class matches %s (%s)", name, kind)
 
 
 def _lx_planning_size() -> int:

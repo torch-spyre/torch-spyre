@@ -114,11 +114,12 @@ def reads_overlapping_window(layout: FixedTiledLayout, dep: MemoryDep) -> bool:
 
 
 def committed_core_division(
-    op: Operation, axes: tuple[Axis, ...], deferred: set[str]
+    op: Operation, axes: tuple[Axis, ...], deferred: set[str], division_is_fixed: bool
 ) -> CoreDivision | None:
-    """The division the work-division pass committed for ``op``; ``None`` while the
-    solve still owns it."""
-    if op.get_name() in deferred:
+    """The division the work-division pass committed for ``op``, pinned only where
+    the allocator keeps it (``division_is_fixed``); ``None`` where the solve decides
+    it, as for every op under co-optimization or while the op is deferred."""
+    if not division_is_fixed or op.get_name() in deferred:
         return None
     ownership = getattr(op, "iteration_space_ownership", None)
     slices = {} if ownership is None else ownership.work_slices
@@ -201,8 +202,8 @@ class Builder:
     def build(
         self, lowering: GraphLowering, *, division_is_fixed: bool = False
     ) -> SpyreOptimizationGraph:
-        """``division_is_fixed`` is the allocator's: a drain is planned only when the
-        solve chooses the division."""
+        """``division_is_fixed`` is the allocator's: the committed work divisions are
+        pinned, and a drain is planned only when the solve chooses the division."""
         with V.set_graph_handler(lowering):
             state = _Build(self, lowering, division_is_fixed)
             graph = state.run()
@@ -284,7 +285,9 @@ class _Build:
         node.loop_path = counted_loop_path(op)
         node.stick = self._stick(node)
         if isinstance(node, ComputeNode):
-            node.core_division = committed_core_division(op, node.axes, self.deferred)
+            node.core_division = committed_core_division(
+                op, node.axes, self.deferred, self.division_is_fixed
+            )
             node.split_domain = split_domain(op, node.axes)
             node.tiling = loop_tiling(op)
             if is_loop_carry_update(op):
@@ -306,7 +309,9 @@ class _Build:
             write_stick_axis=stick_axis(op, _write(op), by_symbol),
             name=op.get_name(),
             axes=axes,
-            core_division=committed_core_division(op, axes, self.deferred),
+            core_division=committed_core_division(
+                op, axes, self.deferred, self.division_is_fixed
+            ),
             split_domain=split_domain(op, axes),
             pinned=True,
             position=depth,
