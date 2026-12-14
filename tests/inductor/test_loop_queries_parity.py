@@ -19,13 +19,21 @@ the device exactly as that file compiles it. At the hand-off
 (``passes._hand_off_loop_nodes``, where ``graph.operations`` is the real nested
 list) a program is built over every graph, and for every buffer:
 
+- ``uses`` is the slots of the ops whose reads or writes name it, found by a
+  walk over the ops apart from the program's index;
 - every slot that accesses it (``uses``) lies inside its ``live_interval``;
+- a buffer made before a loop (a graph input, or first used before it) that an op
+  in the loop reads is live over the whole loop, and a carry is live over the innermost loop that
+  holds its update (the value must survive the back edge);
+- the interval lies inside the hull of the uses, the advancing spans, the spans of
+  every loop holding a read and of every node listing it as a carry, so an
+  interval that widens past every reason to is caught;
 - every loop a write of it advances in (:func:`advancing_spans`, read with
   ``loop_facts``' affine reading rather than the program's own check) lies inside
   its ``live_interval``, so earlier tiles survive the later trips;
-- a buffer written tile by tile is not LX-resident: the allocator refuses it for
-  LX (it is a mutation target or alias), and the HBM pool merges aliases where LX
-  does not.
+- a buffer written tile by tile is not LX-resident: the allocator's ``advancing``
+  residency rule refuses it (an LX address cannot advance per tile), so it stays
+  in HBM, where the pool merges aliases.
 
 The hand-off is after the pass loop, so the graphs include what LX planning added
 (clones, pad buffers, relayouts). ``test_scheduled_queries_parity`` imports the
@@ -42,6 +50,7 @@ from torch._inductor.ir import MutationLayoutSHOULDREMOVE
 from torch_spyre._inductor import config
 from torch_spyre._inductor import passes as ts_passes
 from torch_spyre._inductor.loop_facts import _index_advance, is_looped
+from torch_spyre._inductor.loop_node import LoopNode
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.pass_utils import op_read_writes
 from torch_spyre._inductor.scratchpad.lx_context_switching import _is_lx_resident
@@ -115,24 +124,64 @@ def _storages_written_through(op) -> list[str]:
     return names
 
 
+def _nodes(entries):
+    for entry in entries:
+        if isinstance(entry, LoopNode):
+            yield entry
+            yield from _nodes(entry.body)
+
+
 def _answers(graph) -> dict:
-    """For every buffer some op of ``graph`` names, or a graph input: its
-    ``live_interval``, ``uses``, advancing spans and LX residency."""
+    """For every buffer some op of ``graph`` names, or a graph input: the
+    program's ``live_interval`` and ``uses``, and, found apart from the program's
+    index (from ``op_read_writes``, its loops and spans, and the nodes' carry
+    records), the slots that name it, the spans it must be live over, the spans
+    it may be widened to, and its LX residency."""
     program = LoopProgram(graph)
-    names = set(program.input_names())
+    inputs = set(program.input_names())
+    names = set(inputs)
+    named: dict[str, set[int]] = {}
+    read_loops: dict[str, list] = {}
     for op in program.ops():
         rw = op_read_writes(op)
-        names |= {d.name for d in rw.reads | rw.writes}
+        for name in {d.name for d in rw.reads | rw.writes}:
+            named.setdefault(name, set()).add(program.slot(op))
+        for name in {d.name for d in rw.reads}:
+            read_loops.setdefault(name, []).extend(program.loops_of(op))
+        names |= set(named)
         names |= set(_storages_written_through(op))
-    return {
-        name: {
+    by_name = {op.get_name(): op for op in program.ops()}
+    carry_must: dict[str, list] = {}
+    carry_may: dict[str, list] = {}
+    for node in _nodes(graph.operations):
+        for carry in node.carries:
+            carry_may.setdefault(carry.storage_name, []).append(program.span(node))
+            update = by_name.get(carry.update_name)
+            if update is not None and program.loops_of(update):
+                carry_must.setdefault(carry.storage_name, []).append(
+                    program.span(program.loops_of(update)[-1])
+                )
+    answers = {}
+    for name in sorted(names):
+        uses = sorted(named.get(name, ()))
+        reads = [s for s in map(program.span, read_loops.get(name, ())) if s]
+        spans = advancing_spans(program, name)
+        # A graph input exists before every slot; anything else from its first use.
+        born = -1 if name in inputs else (uses[0] if uses else None)
+        must = [s for s in reads if born is not None and born < s[0]]
+        must += [s for s in carry_must.get(name, ()) if s]
+        may = [(u, u) for u in uses] + spans + reads
+        may += [s for s in carry_may.get(name, ()) if s]
+        answers[name] = {
             "interval": program.live_interval(name),
             "uses": program.uses(name),
-            "spans": advancing_spans(program, name),
+            "named": uses,
+            "spans": spans,
+            "must": must,
+            "hull": (min(s[0] for s in may), max(s[1] for s in may)) if may else None,
             "resident": _is_lx_resident(graph, name),
         }
-        for name in sorted(names)
-    }
+    return answers
 
 
 _RESULTS: dict[str, list[dict]] = {}
@@ -166,6 +215,45 @@ def _covers(interval, lo, hi) -> bool:
 
 
 @pytest.mark.parametrize("case", sorted(_CASES))
+def test_uses_are_the_slots_whose_ops_name_the_buffer(case):
+    differ = {
+        f"{i}:{name}": (a["uses"], a["named"])
+        for i, graph in enumerate(_at_hand_off(case))
+        for name, a in graph.items()
+        if a["uses"] != a["named"]
+    }
+    assert not differ, f"uses differ from the ops that name the buffer: {differ}"
+
+
+@pytest.mark.parametrize("case", sorted(_CASES))
+def test_live_interval_covers_every_loop_a_value_must_survive(case):
+    """A read inside a loop of a value made before it, and a carry, keep the value
+    live over that loop: each trip reads it again."""
+    uncovered = {
+        f"{i}:{name}": (a["interval"], a["must"])
+        for i, graph in enumerate(_at_hand_off(case))
+        for name, a in graph.items()
+        if any(not _covers(a["interval"], lo, hi) for lo, hi in a["must"])
+    }
+    assert not uncovered, f"reads or carries outside the live interval: {uncovered}"
+    assert any(a["must"] for graph in _at_hand_off(case) for a in graph.values()), (
+        "no buffer of this case is read in a loop it was made before"
+    )
+
+
+@pytest.mark.parametrize("case", sorted(_CASES))
+def test_live_interval_widens_only_for_a_use_a_read_a_carry_or_an_advance(case):
+    wider = {
+        f"{i}:{name}": (a["interval"], a["hull"])
+        for i, graph in enumerate(_at_hand_off(case))
+        for name, a in graph.items()
+        if a["interval"] is not None
+        and (a["hull"] is None or not _covers(a["hull"], *a["interval"]))
+    }
+    assert not wider, f"live intervals wider than any reason: {wider}"
+
+
+@pytest.mark.parametrize("case", sorted(_CASES))
 def test_live_interval_covers_every_use(case):
     outside = {
         f"{i}:{name}": (a["interval"], a["uses"])
@@ -189,9 +277,10 @@ def test_live_interval_covers_every_advancing_write_loop(case):
 
 @pytest.mark.parametrize("case", sorted(_CASES))
 def test_advancing_write_buffers_stay_out_of_lx(case):
-    """A buffer written tile by tile is a mutation target or alias, which the
-    allocator refuses for LX, so it stays in HBM. Correctness of mutation aliases
-    rests on that refusal: the HBM pool merges aliases, and LX does not.
+    """A buffer written tile by tile stays in HBM: the allocator's ``advancing``
+    residency rule refuses it, since an LX address cannot advance per tile. The
+    correctness of a mutation alias written that way rests on the refusal too: the
+    HBM pool merges aliases, and LX does not.
 
     A positive control makes the pin non-vacuous: where a case has such a buffer,
     some buffer of the same graphs is LX-resident, so ``_is_lx_resident`` is live
