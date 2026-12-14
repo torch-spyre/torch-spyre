@@ -456,6 +456,13 @@ belongs inside a loop body or beside the node. `append` (what
 level, and `hoist_to_front` moves ops to the head of the graph across node
 boundaries on purpose.
 
+A pass names how it iterates. `flat_view(graph.operations)` is the flat view, for a
+pass that does not care which loops an op runs in; it returns the pass's own view, so
+an op a helper inserts while the pass iterates is seen. `walk_ops(graph.operations)`
+yields each leaf op with the `LoopNode`s around it, outermost first, for a pass that
+does care. Either order is program order: how often an op runs, and when, are
+questions for `LoopProgram` (see Reading loop facts).
+
 ### The edit helpers
 
 Every structural edit names where the op goes, with a helper from `loop_node.py`:
@@ -466,7 +473,9 @@ Every structural edit names where the op goes, with a helper from `loop_node.py`
 | `move_before`, `move_after` | the same for an op already in the graph (it keeps its recorded tiling) |
 | `insert_at_start(node, op)`, `insert_on_back_edge(node, op)` | first entry of the body (runs every trip, before the rest), or the end of the body (the point a carry copy needs) |
 | `replace_op(ops, old, new)` | put `new` where `old` is; it takes `old`'s chain and its own stamp's tiling |
+| `replace_with_ops(ops, old, new_ops)` | put `new_ops`, in order, where `old` is, each placed as `replace_op` places `new`; no ops removes `old` |
 | `remove_op(ops, op)` | remove from whichever list holds it, and forget its tiling |
+| `remove_ops(ops, select)` | remove every leaf op `select` picks, each as `remove_op` does; returns them in program order, and leaves an emptied node in place |
 | `hoist_to_front(ops)` | move ops out of any loop to the head of the graph |
 | `top_level_entry(ops, op)` | the entry of the top-level list that holds `op`: the op itself, or the outermost node around it |
 

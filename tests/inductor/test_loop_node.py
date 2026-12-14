@@ -638,14 +638,23 @@ class TestManyOpEdits(unittest.TestCase):
         self.assertEqual(_names(ops), ["a", "b1", "b2", "z"])
 
     def test_replace_with_ops_in_a_body_keeps_the_new_ops_in_that_loop(self):
-        m = _Op("m", gid=(0,), counts=[4])
-        n = _node("n", [m])
-        ops = [n]
-        p = _Op("p", gid=(0,), counts=[4])
-        q = _Op("q", gid=(0,), counts=[4])
-        replace_with_ops(ops, m, [p, q])
-        self.assertEqual(_names(n.body), ["p", "q"])
-        self.assertEqual([loops for _, loops in walk_ops(ops)], [(n,), (n,)])
+        # A built node (through collapse), so each op has its loop chain and the
+        # node holds its tiling: the new ops must take both, as replace_op's does.
+        a, b = _Op("a", (0,), [4]), _Op("b", (0,), [4])
+        graph = _graph([_Op("pre"), a, b])
+        collapse(graph)
+        n = next(o for o in graph.operations if isinstance(o, LoopNode))
+        p, q = _Op("p", (0,), [4]), _Op("q", (0,), [4])
+        p.loop_member.loop_tiled_dims = [[0]]
+        q.loop_member.loop_tiled_reduction_dims = [[1]]
+        replace_with_ops(graph.operations, a, [p, q])
+        self.assertEqual(_names(n.body), ["p", "q", "b"])
+        self.assertEqual(p._loop_chain, (n,))
+        self.assertEqual(q._loop_chain, (n,))
+        self.assertEqual(n.tiling["p"], ((0,), ()))
+        self.assertEqual(n.tiling["q"], ((), (1,)))
+        self.assertFalse(hasattr(p, "loop_member"))
+        self.assertFalse(hasattr(q, "loop_member"))
 
     def test_replace_with_ops_refuses_an_extern_in_a_body(self):
         # As replace_op does: nothing is changed.

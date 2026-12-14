@@ -327,6 +327,10 @@ def flat_view(
     ``OpsView`` comes back as itself, so an op a helper inserts while the
     pass iterates is seen; a plain list (a graph with no loop) comes back
     as itself too. Edit through the ``loop_node`` helpers, never the view.
+
+    Flat order is program order, not execution count or time: ask
+    ``loop_queries.LoopProgram`` how often an op runs, which loops two ops
+    share, or when a buffer is live.
     """
     return operations
 
@@ -337,6 +341,10 @@ def walk_ops(
 ) -> Iterator[tuple[ir.Operation, tuple["LoopNode", ...]]]:
     """Each leaf op with the ``LoopNode``s that enclose it, outermost first,
     in program order: for a pass that needs to know which loops an op is in.
+
+    A generator over the real nested lists: take ``list(walk_ops(...))``
+    before editing them. Program order is not execution count or time; ask
+    ``loop_queries.LoopProgram`` for those.
     """
     if isinstance(operations, OpsView):
         operations = operations.real
