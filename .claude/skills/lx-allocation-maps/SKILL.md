@@ -13,49 +13,20 @@ agent. Only the final experiment Markdown interpretation is agent-authored.
 
 ## Important semantics
 
-- A capture record is one allocator solve / compiled graph, **not** one runtime
-  invocation. This skill covers static allocation capture and is not the place to
-  collect runtime invocation counts or profiler traces. Do not infer call counts
-  from allocation records.
-- Plotted lifetimes and addresses are the frontend planner's static solve. They
-  do not show emitted bundle instruction order, runtime occupancy, HBM traffic,
-  or a model-wide peak across graphs.
-- The plotted watermark is the highest resident buffer end address at an
-  allocator tick, not the sum of resident buffer sizes. New CP-SAT captures
-  use `solver_slot` time: graph operation `i` writes in slot `2*i`, and a
-  coarse-tiling cut's optional copy runs at `2*i+1`. The plotted half-open
-  lifetime `[start_time, end_time)` is the solver-selected placement box; it
-  may differ from the buffer's original operation-index lifetime when coarse
-  tiling changes the schedule. `uses` records graph access at `2*i`, not copy
-  instructions. Older captures used operation index `i`; fixed-division
-  relayout captures can use operation `2*i+1` with a transfer at `2*i`.
-  Always read `allocation_time_unit` and `timeline[].allocation_tick`.
-  The first use of a computed buffer is its producing write, not necessarily
-  a read. A plot dot is one recorded access, not every emitted load.
-- Capture distinguishes host tensor shape, dtype, and strides from physical
-  `SpyreTensorLayout` where available: `device_size`, `stride_map`,
-  `device_dtype`, `element_arrangement`, and `valid_elements`. Unknown/symbolic
-  values remain explicit; a synthetic relayout destination does not inherit
-  its source's physical layout. `logical_size_bytes` is a legacy field holding
-  the solver's total buffer footprint, **not** `numel * dtype.itemsize`; use
-  `logical_tensor_bytes` for host logical bytes when available. The captured
-  `reserved_size_bytes` is the selected division's candidate per-core LX
-  footprint; it represents actual LX reservation only when an LX address was
-  assigned.
-- `capacity_bytes` is the frontend allocator's available range for that compile
-  configuration, not necessarily the physical 2 MiB LX size.
-- These scripts instrument the CP-SAT solve's slot-span extraction and
-  `CoOptimizingAllocator._post_solve`. They capture the joint-placement
-  allocator, not placement-only `ScratchpadAllocator` solves.
-- The hook gathers FX source metadata and writes JSON during compilation. That
-  adds compile-time and disk overhead; **never include hook-enabled timings in a
-  latency comparison**. For timing, use a separate hook-free run with matching
-  compiled cache policy.
-- The capture hook is loaded only for the child command: `capture.py` prepends its
-  own directory to `PYTHONPATH`. Do not install `sitecustomize.py` globally or
-  in a model environment.
-- Capture reads AOT context from PyTorch internals and imports Spyre Inductor
-  internals. Use the same Python environment and checkout used to compile.
+Read `tools/lx_planning/allocation_maps/README.md` before interpreting records. It defines capture and time-unit semantics, metadata and size fields, nonresident and relayout limits, viewer controls, and the related LX planning tools.
+
+- A record is one allocator solve for one compiled graph, not one runtime
+  invocation. Do not infer request counts from allocation records.
+- Plots show static frontend placement only. They do not establish emitted
+  bundle placement, runtime LX occupancy, HBM traffic, or numerical correctness.
+- `global_watermark_bytes` is the highest resident buffer end address, not the
+  sum of buffer sizes. Nonresident does not prove HBM placement.
+- Read `allocation_time_unit` and `timeline[].allocation_tick`; lifetimes and
+  uses can use solver slots rather than graph-operation indices.
+- The hook patches private allocator and CP-SAT methods. Check its patch points
+  and the signature regression test when those modules change.
+- Capture files may contain source paths, graph names, tensor shapes and layout
+  metadata. Review them before sharing.
 
 ## Manual CLI workflow
 
@@ -161,9 +132,21 @@ processes/configurations cannot be mistaken for one capture set.
   compile/allocation environment values;
 - `capture/command.log`: target stdout and stderr.
 
-If the script never triggers `CoOptimizingAllocator` or does not compile, no
-allocation JSONL will be produced. Check the command log and process marker;
-do not report an empty capture as a valid zero-allocation result.
+For a command that spawns several Python processes, parse every
+`allocations.<pid>.jsonl` separately. `parse.py` accepts one capture file at a
+time; give each process a separate output directory so one summary does not
+overwrite another:
+
+```bash
+for capture in "$RUN"/capture/allocations.*.jsonl; do
+  pid=${capture##*.}
+  pid=${pid%.jsonl}
+  python "$TOOLS/parse.py" "$capture" --output-dir "$RUN/parsed-$pid"
+done
+```
+
+Inspect each `processes.<pid>.jsonl` for `capture_failed`. A successful target
+command alone does not show that every process wrote a complete capture.
 
 ### 2. Parse and validate the raw records
 
@@ -228,75 +211,8 @@ strip uses a separate repeating palette keyed to operation type. The operation
 ledger includes active resident buffers, operation watermark, FX source files,
 code, and operation names where available.
 
-#### Inspecting tensor metadata and the interactive map
-
-The JSONL buffer entries preserve the legacy `logical_size_bytes` field as the
-solver buffer size, and include `allocated_size_bytes` with the same meaning.
-`logical_tensor_bytes` is the host shape × dtype itemsize when concretely
-available; `reserved_size_bytes` is the per-core LX footprint of the selected
-division. Do not equate these three numbers. The details view shows one
-**Reason** when spill and residency reasons match; distinct values are labeled
-**Solver outcome** and **LX eligibility**. Host shape/dtype/strides and
-structured Spyre layout may be unavailable. These are **planner pre-commit**
-layouts, not guaranteed to be the final emitted bundle layout. An explicit
-unknown is not proof of any particular layout. Synthetic relayout copies carry
-source metadata separately and do not claim their source as destination layout.
-
-Open the interactive HTML map locally: operation/tick position is the x-axis,
-LX address is the y-axis. `Fit full graph` fits the complete timeline into the
-map viewport. The slider and `+`/`−` buttons preserve the viewport center; with
-the pointer over the plot, **W/S** zoom in/out around the pointer's horizontal
-position and **A/D** pan left/right. Both plots are displayed at full height
-and scroll horizontally only; there is no vertical scrollbar.
-The separate nonresident **graph-buffer** plot shares the same allocator-tick
-x-axis and zoom: up-arrows mark producer operations and down-arrows mark
-consumer operations when operation metadata exists. Otherwise, small dots mark
-recorded reference/use ticks; a larger outlined dot marks lifetime start. The thin
-line spans the half-open lifetime; the y-axis is log₂ solver footprint bytes. A
-hollow point in the bottom gutter means the solver footprint is unknown or
-nonpositive; it does not imply a zero-sized tensor or establish HBM allocation.
-Select an arrow, use dot, or outlined lifetime-start point to inspect its buffer.
-Click/focus the plot pane to enable keyboard controls. Modified browser
-shortcuts and typing in controls are not intercepted.
-Buffers with a known empty `consumer_op_indices` list are omitted from the
-nonresident plot and table because the graph records no consuming op for them.
-The omitted count is shown; entries remain in raw capture. Unknown (`null`) consumer
-metadata is retained rather than treated as an empty list.
-`RelayoutCopyBuffer` candidates: a copy without an LX address means its
-LX-to-LX shuffle was **not selected**, not that a shuffle spilled to HBM.
-These rejected candidates remain in the raw JSONL for solver analysis but
-are excluded from the nonresident plot, table and operation-linked lists;
-the viewer reports their omitted count separately. This is distinct from the
-known-empty-consumer filter above. Selected LX relayout copies are shown by
-default in the LX map, with a checkbox to hide them; they are solver planning
-entries, not additional graph operations.
-
-The `-1` solver-size sentinel means the allocator could not compute an LX
-placement footprint (for example, a mutation alias or a buffer without a fixed
-Spyre device layout); it is not a measurement of the buffer's logical or
-physical size. `logical_tensor_bytes` may still be known, and a captured
-`device_size` may be present for some entries. A nonresident planner record
-means only that this solve did not assign an LX address. Downstream codegen
-later assigns ordinary HBM arguments or an `hbm_pool` offset to eligible tensor
-arguments, but these pre-commit records do not capture that final allocation
-key/address. Therefore neither a positive size nor an unsized record alone
-proves a real HBM allocation; inspect final bundle `allocation` metadata for
-HBM/HBM-pool placement. Neither establishes measured runtime HBM traffic.
-The searchable/filterable companion table is sorted lexicographically by its
-operation-links text (then by buffer name) and has a bounded-height region
-with independent vertical scrolling and sticky column headers. The details panel
-can be collapsed entirely to free the column; a compact `Show selected details`
-button reopens it. When open, it is capped at the plot panel's height; long
-selections scroll vertically inside the details text without stretching the plots
-row. Detail fields with unknown or null values are hidden.
-Generated HTML has pre-rendered charts, log-size y-labels, numeric x-axes
-and table rows even when local JavaScript is disabled; hover/focus tooltips,
-zoom and filtering require JavaScript.
-Use the operation ledger for FX source context and JSONL for downstream analysis. Both plots show static frontend planning only:
-nonresident points do not prove measured HBM traffic.
-Older captures without added metadata remain inspectable with unknown
-fields shown as unavailable.
-
+The interactive map, nonresident-buffer view, searchable table, details panel
+and keyboard controls are described in `tools/lx_planning/allocation_maps/README.md`.
 
 ### 4. Agent-authored Markdown report — agent-dependent
 

@@ -12,7 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Run a model/compile command while recording every CP-SAT LX allocation."""
+"""Run a model/compile command with an isolated startup hook.
+
+The hook lives in ``hook/`` so other allocation tools are not importable
+through the child's ``PYTHONPATH``.
+"""
 
 from __future__ import annotations
 
@@ -43,7 +47,7 @@ def main() -> None:
 
     output_dir = args.output_dir.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
-    hook_dir = Path(__file__).resolve().parent
+    hook_dir = Path(__file__).resolve().parent / "hook"
     env = os.environ.copy()
     env["SPYRE_GRAPH_CAPTURE_DIR"] = str(output_dir)
     existing_pythonpath = env.get("PYTHONPATH", "")

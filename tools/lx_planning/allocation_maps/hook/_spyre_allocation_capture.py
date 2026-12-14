@@ -534,9 +534,9 @@ def _capture_pre_commit(allocator, graph, allocation, accepted_lx_relayouts):
         stream.flush()
 
 
-def _capture_post_solve(allocator, graph, allocation, accepted_lx_relayouts):
+def _capture_post_solve(self, graph, allocation, accepted_lx_relayouts):
     try:
-        _capture_pre_commit(allocator, graph, allocation, accepted_lx_relayouts)
+        _capture_pre_commit(self, graph, allocation, accepted_lx_relayouts)
     except Exception:  # noqa: BLE001 - log capture errors; never break compilation
         # Inspection is best effort, but an omitted record must be visible.
         with _LOCK, _STATUS_PATH.open("a", encoding="utf-8") as stream:
@@ -550,7 +550,7 @@ def _capture_post_solve(allocator, graph, allocation, accepted_lx_relayouts):
                 )
                 + "\n"
             )
-    return _ORIGINAL_POST_SOLVE(allocator, graph, allocation, accepted_lx_relayouts)
+    return _ORIGINAL_POST_SOLVE(self, graph, allocation, accepted_lx_relayouts)
 
 
 allocator_module.CoOptimizingAllocator._post_solve = _capture_post_solve
