@@ -371,6 +371,24 @@ class Buffer:
     pool_offset: int | None = None
 
 
+def _core_steps(
+    index_coeffs: Sequence[Sequence[int]], strides: Sequence[int], levels: int
+) -> tuple[int, ...]:
+    """The step each of the first ``levels`` levels takes along a buffer, in elements.
+
+    ``index_coeffs[dim][level]`` is the step the level takes along view dim
+    ``dim``; weighed by the buffer's stride of the dim and summed over the dims it
+    is the step the level takes along the buffer.  The first ``levels`` levels are
+    the work divisions, each indexed by the core's place in the grid.  This is the
+    one place the weighing is written: a core window and the index view both come
+    from it.
+    """
+    return tuple(
+        sum(int(index_coeffs[d][level]) * int(strides[d]) for d in range(len(strides)))
+        for level in range(levels)
+    )
+
+
 @dataclasses.dataclass(frozen=True)
 class AccessBase:
     """The fields every access has: what a tile covers and how it is placed.
@@ -415,12 +433,12 @@ _AccessT = TypeVar("_AccessT", bound=AccessBase)
 def _promote(access: AccessBase, kind: type[_AccessT], **extra: Any) -> _AccessT:
     """``access`` as a record of another kind: the shared fields, plus ``extra``.
 
-    ``dataclasses.replace`` keeps the class, so it cannot make an indexed access of
-    a plain one; this copies the fields of ``AccessBase`` once.
+    ``dataclasses.replace`` keeps the class, so it cannot make a window or an
+    indexed access of a plain one; this copies the fields of ``AccessBase`` once.
 
-    The kinds are sibling records over one shared base, so that a record cannot be
-    two kinds at once and ``assert_never`` flags a forgotten kind; that is why the
-    fields are copied and not held.  Composition (each kind
+    The kinds are sibling records over one shared base, so that "indirect and
+    windowed" cannot be represented and ``assert_never`` flags a forgotten kind;
+    that is why the fields are copied and not held.  Composition (each kind
     holding an ``AccessBase``) was not taken: every ``access.extent`` and
     ``access.index_coeffs`` read in the emitter and the tests would become
     ``access.base.extent``, which contradicts the sum-type design, and a
@@ -444,6 +462,33 @@ class PlainAccess(AccessBase):
     """
 
     buffer: Buffer | None = None  # None for an internal (threaded) buffer
+
+
+@dataclasses.dataclass(frozen=True)
+class WindowedAccess(AccessBase):
+    """An access made through one core's *window* of its buffer.
+
+    The view covers the core's own share (``extent``, with the buffer's strides)
+    and its base is displaced by the core's start, with the tile indexed by the
+    loops alone.  It is the form of the tiles of a divided step that reads through
+    an index and is not the indirect one (catalogue: output and direct sources as
+    core windows).
+
+    ``base_levels`` is how many leading levels of ``index_coeffs`` -- the work
+    divisions -- are folded into the base; the tile's index is built from the
+    remaining columns.  The start is the sum of each folded level's ``base_steps``
+    times the core's index at that level.
+    """
+
+    buffer: Buffer
+    base_levels: int
+
+    @property
+    def base_steps(self) -> tuple[int, ...]:
+        """The step each folded level takes along the buffer, in elements."""
+        return _core_steps(
+            self.index_coeffs, self.buffer.layout.strides, self.base_levels
+        )
 
 
 def _tile_axes(view_dim: int, dim: int, width: int) -> tuple[int, ...]:
@@ -472,15 +517,21 @@ class IndexedAccess(AccessBase):
     the placement every access has in ``index_coeffs``.
 
     ``index_access`` is the index tensor's own access: its buffer, its per-core
-    tile.  The index is read through a flat view of its buffer (``entries``
-    entries, stride one); the table is viewed whole.  The output is viewed in the
-    table's axis order, so the two tiles line up without a transpose.  The backend
-    reasons for these forms are in the catalogue above ``IndirectFormPlan``.
+    tile and the start of that tile in its ``index_coeffs``.  The index is read
+    through a flat view of this core's slice of its buffer (``entries`` entries,
+    stride one) whose base is displaced by ``index_steps``, this core's start along
+    the whole buffer (``index_size`` entries).  ``base_levels`` is how many leading
+    levels, the work divisions, that start counts, as for ``WindowedAccess``; the
+    table itself is the whole table on every core.  The output is viewed in the
+    table's axis order, so the two tiles line up without a transpose.  The
+    backend reasons for these forms are in the catalogue above
+    ``IndirectFormPlan``.
     """
 
     buffer: Buffer
     dim: int
     index_access: PlainAccess
+    base_levels: int
 
     def __post_init__(self) -> None:
         if self.index_access.buffer is None:
@@ -515,10 +566,23 @@ class IndexedAccess(AccessBase):
             lambda a, b: a * b, [int(e) for e in self.index_buffer.layout.extent], 1
         )
 
+    @property
+    def index_steps(self) -> tuple[int, ...]:
+        """The step each core level takes along the index buffer, in elements."""
+        return _core_steps(
+            self.index_access.index_coeffs,
+            self.index_buffer.layout.strides,
+            self.base_levels,
+        )
+
+    def moved_by(self, level: int) -> bool:
+        """Whether stepping ``level`` moves the tile, or the index that places it."""
+        return super().moved_by(level) or self.index_access.moved_by(level)
+
 
 # The family: every record that is an access.  ``Access`` is what annotations
 # that mean "any access" say; a ``match`` names the variants.
-Access: TypeAlias = PlainAccess | IndexedAccess
+Access: TypeAlias = PlainAccess | WindowedAccess | IndexedAccess
 
 
 def _indexed_access(
@@ -527,6 +591,7 @@ def _indexed_access(
     *,
     dim: int,
     index_access: PlainAccess,
+    base_levels: int,
 ) -> IndexedAccess:
     """The access of a table read through an index, from its plain access.
 
@@ -549,6 +614,7 @@ def _indexed_access(
         buffer=view_access.buffer,
         dim=dim,
         index_access=index_access,
+        base_levels=base_levels,
     )
 
 
@@ -1646,10 +1712,11 @@ def _buffer(
 class PlanOptions:
     """Everything the caller chooses about one emission, in one value.
 
-    Neither field is a capability switch: what the kernel *does* comes from the
-    OpSpec contract (its ``LoopSpec``s are its loops), so it is not the caller's
-    to pick.  What is left is how to spell what the contract does not decide, and
-    what the surrounding wrapper is going to do.
+    What the kernel *does* comes from the OpSpec contract (its ``LoopSpec``s are
+    its loops), so it is not the caller's to pick.  What is left is how to spell
+    what the contract does not decide, what the surrounding wrapper is going to
+    do, and, for ``indirect_multicore``, whether to accept a request the backend
+    may get wrong.
 
     ``bake_addresses`` emits each base as an ``arith.constant`` in elements
     instead of a func argument, because ``ktdp.load`` requires a static memref
@@ -1663,10 +1730,17 @@ class PlanOptions:
     tensor arguments.  It decides whether the signature opens with a pool slot, and
     so whether a pooled intermediate is emittable at all.  The caller reads it from
     config; nothing here reads config or the environment.
+
+    ``indirect_multicore`` accepts a gather over more than one core.  It is exact
+    only with a backend that gives each tile its own indirect-address buffer, and
+    silently wrong without one, so the plan refuses it unless the caller states
+    that the backend has it.  Nothing states it today, so the refusal stands; the
+    option is where the multi-core form is exercised by the plan and emitter tests.
     """
 
     bake_addresses: bool = False
     frontend_pool_allocation: bool = False
+    indirect_multicore: bool = False
 
 
 def _divisions(specs: Sequence[Any]) -> tuple[list[Any], tuple[Division, ...]]:
@@ -1767,8 +1841,10 @@ class ParamSlot:
 #   ---------------------------  ----------------------------------  ----------------------------  -------------------------  ---------------------------
 #   anchor in the table's axis   dbo-opt rejected the other order    the scheduler accepts it      ``output_order``           ``indirect_tile``
 #   order                        (expand_shape at the store)
-#   index as a window, a bare    a start in the subscript is         the backend accepts one       --                         ``entry_view``,
-#   subscript                    refused                                                                                      ``indirect_tile``
+#   index as a per-core          a start in the subscript is         the backend accepts one       ``IndexedAccess.index_steps`` ``entry_view``,
+#   window, a bare subscript     refused                                                                                      ``indirect_tile``
+#   output and direct sources    a start together with a loop        the backend accepts it        ``windowed``               ``window_view``,
+#   as core windows              variable is refused                                                                          ``WindowedAccess.base_levels``
 #   table base in elements       the indirect source's symbolic      the byte-address fix lands    --                         ``table_view``,
 #                                start is read differently                                                                      ``base_in_elements``
 #   the index as a window of     the backend rejects a window of     the backend lifts it          ``check_index_window``,    ``entry_view``,
@@ -1776,8 +1852,15 @@ class ParamSlot:
 #                                an odd number of sticks above                                     ``split_entry_axis``
 #                                one; one stick (flat, 1-D) and
 #                                an even number of sticks pass
+#   a core's start along the     a start in a direct subscript is    the backend accepts it        ``check_division``         --
+#   entry axes only              refused
 #
-# The address-unit rule of the forms, a base taken in elements, is
+# A core's start along a buffer is derived, in ONE place (``_core_steps``, from an
+# access's coefficients and the buffer's strides: ``WindowedAccess.base_steps`` and
+# ``IndexedAccess.index_steps``) and applied in ONE place
+# (``IndirectFormEmit.displaced_base``), which also decides the address units of
+# it: bytes where a base is an address argument, elements where it is baked.  The
+# other unit rule of the forms, a base taken in elements, is
 # ``IndirectFormEmit.base_in_elements``.
 
 
@@ -1794,11 +1877,15 @@ class IndirectFormPlan:
     Each method is one row of it, and goes when the row's condition holds:
 
     * ``output_order``: the anchor in the table's axis order;
-    * ``check_index_window``: the index as a window of whole sticks, no unit dim.
+    * ``windowed``: the output and direct sources as core windows;
+    * ``check_index_window``: the index as a window of whole sticks, no unit dim;
+    * ``check_division``: a core's start along the entry axes only.
 
     The class goes when its rows do.  The conditions are not commitments, and a
     limit may belong to the hardware and not to the backend build (the rule of
-    ``check_index_window`` may), in which case it stays.  The emit half is
+    ``check_index_window`` may), in which case it stays.  Lifting
+    ``check_division`` is not only a deletion: a core's start along another axis
+    needs a displaced table base, which is new code.  The emit half is
     ``IndirectFormEmit``.
     """
 
@@ -1839,6 +1926,38 @@ class IndirectFormPlan:
                 "number of them per core"
             )
 
+    @staticmethod
+    def check_division(arg: TensorArg, rows: Sequence[Sequence[int]]) -> None:
+        """Refuse a work division of an axis other than the entry axes.
+
+        ``rows[level][dim]`` is the step of the anchor along each table dim other
+        than the indirect one.  A core's start along such a dim would be a map
+        operand of the indirect tile's direct subscript, which the backend refuses
+        (an operand has to be a loop iterator or a constant); the entry axes are
+        the only ones a start can be taken along, because it goes into the window
+        of the index.
+        """
+        if any(coeff for row in rows for coeff in row):
+            raise NotImplementedError(
+                f"OpSpec->KTIR: operand {arg.name!r} is addressed through an index "
+                "tensor and the work division splits an axis other than the "
+                "entry axis; only a division of the entries is supported"
+            )
+
+    @staticmethod
+    def windowed(access: PlainAccess, levels: int) -> WindowedAccess:
+        """``access`` made through the core's window of its buffer.
+
+        ``levels`` is the number of work divisions, the leading levels of the
+        access; the caller asks only where there is a division, because with none
+        there is no core start to move.  The reason is the catalogue row "output
+        and direct sources as core windows".
+        """
+        assert access.buffer is not None, "a window of a buffer with no view"
+        return _promote(
+            access, WindowedAccess, buffer=access.buffer, base_levels=levels
+        )
+
 
 class IndirectFormEmit:
     """The emit half of the forms the backend forces on a gather.
@@ -1852,10 +1971,12 @@ class IndirectFormEmit:
     shrinks with the rows of the table above, and moves onto ``KtirBuilder`` as an
     ordinary method, like ``access_tile``, when it is otherwise empty:
 
+    * ``window_view`` goes with the core-window row (and ``WindowedAccess`` with
+      it);
     * ``table_view`` and ``base_in_elements`` go with the table-base row, the table
       view then being the plain ``view``;
-    * ``entry_view`` goes with the index-window rows; an ordinary view of the index
-      stays;
+    * ``entry_view`` and ``displaced_base`` go with the index-window rows; an
+      ordinary view of the index stays;
     * ``indirect_tile`` simplifies but its core stays: it is the gather emission
       itself (``ktdp.construct_indirect_access_tile``), and only its subscript form,
       index window and axis order are forced by the backend.  It mixes the feature
@@ -1871,16 +1992,54 @@ class IndirectFormEmit:
     def __init__(self, builder: KtirBuilder):
         self._b = builder
 
+    def displaced_base(self, base, steps: Sequence[int], elem_bytes: int):
+        """``base`` displaced by this core's start along a buffer.
+
+        The start is the sum of each of ``steps`` times the core's index at its
+        level.  A base that is an address argument is a byte address, so the start
+        is converted with ``elem_bytes``; a baked base is in elements and takes it
+        as it is.  Only the leading levels, the work divisions, are displaced, and
+        they are the first induction variables.  This is where the address units
+        of a displacement are decided.
+        """
+        b = self._b
+        scale = 1 if b.plan.options.bake_addresses else elem_bytes
+        for step, iv in zip(steps, b.env.ivs()):
+            if step:
+                start = b.val(arith.MulIOp(iv, b.icst_index(step * scale)))
+                base = b.val(arith.AddIOp(base, start))
+        return base
+
     def base_in_elements(self, base, elem_bytes: int):
         """A base address in elements, for a view that takes it so.
 
         A baked base is already in elements; an address argument is in bytes and
-        is divided by ``elem_bytes``.
+        is divided by ``elem_bytes``.  The other address-unit rule of the forms is
+        ``displaced_base``.
         """
         b = self._b
         if b.plan.options.bake_addresses:
             return base
         return b.val(arith.DivSIOp(base, b.icst_index(elem_bytes)))
+
+    def window_view(self, stage: int, access: WindowedAccess):
+        """``stage``'s view of this core's window of ``access``'s buffer.
+
+        The view covers the core's own share (the access's extent, with the
+        buffer's strides) and its base is the buffer's base displaced by the
+        window's start; the tile built on it is indexed by the loops alone.  One
+        view per (stage, buffer), like ``KtirBuilder.view``.
+        """
+        b = self._b
+        buffer = access.buffer
+        key, view = b.cached_view_key(stage, buffer)
+        if view is None:
+            base = self.displaced_base(
+                b.bases[buffer.buf_id], access.base_steps, buffer.elem_bytes
+            )
+            window = Layout(extent=access.extent, strides=buffer.layout.strides)
+            view = b.views[key] = b.memory_view(base, buffer, window)
+        return view
 
     def table_view(self, stage: int, buffer: Buffer):
         """``stage``'s view of a table an indirect access reads, base in elements.
@@ -1902,8 +2061,9 @@ class IndirectFormEmit:
         the index: ``(32,)`` for one stick, ``(sticks, 32)`` for more.  The plan
         checked that entry ``e`` sits at position ``e`` of its buffer, so the
         subscript of an indirect tile is the entry number in the window's own axes.
-        The view covers the ``entries`` entries and the subscript is the entry number
-        alone (catalogue: index as a window, a bare subscript).
+        The view covers this core's ``entries`` entries and its base is displaced by
+        the core's start along the buffer (``displaced_base``); the start is not in
+        the subscript (catalogue: index as a per-core window, a bare subscript).
         """
         b = self._b
         buffer = access.index_buffer
@@ -1912,7 +2072,10 @@ class IndirectFormEmit:
             flat = Layout(
                 extent=access.window, strides=tuple(row_major_strides(access.window))
             )
-            view = b.views[key] = b.memory_view(b.bases[buffer.buf_id], buffer, flat)
+            base = self.displaced_base(
+                b.bases[buffer.buf_id], access.index_steps, buffer.elem_bytes
+            )
+            view = b.views[key] = b.memory_view(base, buffer, flat)
         return view
 
     def indirect_tile(self, access: IndexedAccess, stage: int, *, store: bool):
@@ -2309,11 +2472,13 @@ class KernelPlan:
                 "tensor inside a loop; an indirect read is not supported in a "
                 "loop yet"
             )
-        if roles.indirect and self.grid[0] > 1:
+        if roles.indirect and self.grid[0] > 1 and not self.options.indirect_multicore:
             raise NotImplementedError(
                 f"OpSpec->KTIR: op {spec.op!r} reads an operand through an index "
-                f"tensor on {self.grid[0]} cores; an indirect read is supported on "
-                "one core only (SENCORES=1)"
+                f"tensor on {self.grid[0]} cores; a multi-core gather is exact "
+                "only with a backend that gives each tile its own indirect-address "
+                "buffer, and silently reads the wrong rows without one; run on "
+                "one core (SENCORES=1)"
             )
         if roles.indirect:
             roles = self._split_entries(roles)
@@ -2408,13 +2573,18 @@ class KernelPlan:
         for position, arg in enumerate((*inputs, out)):
             if buf_id(arg) in roles.indirect:
                 continue  # built below, from the output's access
-            access = self._access_of(
+            plain = self._access_of(
                 arg,
                 levels,
                 head=_reads_stick_head(arg),
                 unfused=position in recipe.unfused,
                 order=order if buf_id(arg) == buf_id(anchor) else None,
             )
+            access: Access = plain
+            if roles.indirect and self.divisions and plain.buffer is not None:
+                # The tiles of a divided indirect step that are not the indirect
+                # one are made through the core's window of their buffer.
+                access = IndirectFormPlan.windowed(plain, len(self.divisions))
             earlier = accesses.get(buf_id(arg))
             if earlier is not None and earlier.elems != access.elems:
                 # Two accesses to one buffer at two element types WITHIN ONE STAGE.
@@ -2762,6 +2932,7 @@ class KernelPlan:
             )
             for level in range(depth)
         ]
+        IndirectFormPlan.check_division(arg, rows)
         view_extent = tuple(
             entries if view_dim == dim else anchor_access.extent[tile_axis(view_dim)]
             for view_dim in views
@@ -2777,6 +2948,7 @@ class KernelPlan:
             anchor_access.extent,
             dim=dim,
             index_access=index,
+            base_levels=len(self.divisions),
         )
 
 
@@ -4045,22 +4217,23 @@ class KtirBuilder:
             view = self.views[key] = self.memory_view(self.bases[buffer.buf_id], buffer)
         return view
 
-    def tile_indices(self, access: AccessBase) -> list:
-        """The per-dim index of ``access``'s tile.
+    def tile_indices(self, access: AccessBase, in_base: int) -> list:
+        """The per-dim index of ``access``'s tile, from the levels not in its base.
 
         ``sum_l coeffs[i][l] * iv_l`` over the induction variables of the loops this
         builder has open -- the record holds the coefficients, the open loops supply
         the variables, and the two line up because the plan derived one coefficient
-        per enclosing level.  A ``* 1`` is not emitted, and an empty sum is the
-        function-entry ``%c0`` rather than a fresh zero, so a dim no level walks
-        indexes the view with the one zero.
+        per enclosing level.  The first ``in_base`` levels are already in the view's
+        base and are not counted again.  A ``* 1`` is not emitted, and an empty sum
+        is the function-entry ``%c0`` rather than a fresh zero, so a dim no level
+        walks indexes the view with the one zero.
         """
-        ivs = self.env.ivs()
+        ivs = self.env.ivs()[in_base:]
         indices = []
         for coeffs in access.index_coeffs:
             terms = [
                 iv if coeff == 1 else self.val(arith.MulIOp(iv, self.icst_index(coeff)))
-                for coeff, iv in zip(coeffs, ivs, strict=True)
+                for coeff, iv in zip(coeffs[in_base:], ivs, strict=True)
                 if coeff
             ]
             indices.append(
@@ -4075,11 +4248,15 @@ class KtirBuilder:
     def access_tile(self, access: Access, stage: int, *, store: bool):
         """``ktdp.construct_access_tile`` for ``access``, into ``stage``'s view.
 
-        Each kind of access names its own view.  The index is built before the
-        view, which is the order the ops come out in.  ``store`` is whether the tile
-        is stored through, which only an indexed access reads.
+        Each kind of access names its own view and how many leading levels are
+        already in that view's base (``tile_indices`` counts the rest).  The index
+        is built before the view, which is the order the ops come out in.  ``store``
+        is whether the tile is stored through, which only an indexed access reads.
         """
         match access:
+            case WindowedAccess():
+                indices = self.tile_indices(access, access.base_levels)
+                view = self.forms.window_view(stage, access)
             case IndexedAccess():
                 return self.forms.indirect_tile(access, stage, store=store)
             case PlainAccess():
@@ -4087,7 +4264,7 @@ class KtirBuilder:
                 # tile: reaching here without one is a plan bug, not an unsupported
                 # request.
                 assert access.buffer is not None, "access tile of a buffer with no view"
-                indices = self.tile_indices(access)
+                indices = self.tile_indices(access, 0)
                 view = self.view(stage, access.buffer)
             case _:
                 assert_never(access)
