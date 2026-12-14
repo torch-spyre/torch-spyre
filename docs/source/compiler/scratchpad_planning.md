@@ -253,7 +253,7 @@ the output, a fill op that writes the reduction's identity into it once before
 the loop, and a combine op in the loop that adds each trip's partial result to
 it. The solver prices that traffic per trip
 (`CpSatLayoutSolver._k_tile_traffic_terms`). After the solve, the combine takes
-the split of the op it drains, as a copy op does (`planned_splits`), and the
+the split of the op it drains, as a copy op does (`apply_plan`), and the
 fill is left to work division (`apply_chosen_tilings`).
 
 Every other group is tiled with the planner's tilings right away

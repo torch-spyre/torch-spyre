@@ -53,7 +53,6 @@ from unittest.mock import MagicMock
 
 import pytest
 import regex as re
-import sympy
 import torch
 from torch._inductor.exc import InductorError
 from torch._inductor.utils import run_and_get_code
@@ -735,55 +734,6 @@ def _reads(*names):
     return SimpleNamespace(
         reads=[SimpleNamespace(name=name) for name in names], writes=[]
     )
-
-
-def test_a_k_tilings_combine_takes_the_split_of_the_op_it_drains():
-    """A copy op reads only the op it drains, and a K tiling's combine also reads
-    the accumulator, which the apply added too. Both take the drained op's output
-    split. An added op that reads another planned op too takes none, whether the
-    solve divided that op or not (``buf2``)."""
-    from torch_spyre._inductor.scratchpad.plan_solver import CoreDivisionAndTiling
-    from torch_spyre._inductor.work_division_constraints import (
-        JOINT_TILING_AND_DIVISION_ATTR,
-    )
-
-    x, k = sympy.symbols("x k")
-    divisions = {
-        "buf0": CoreDivisionAndTiling(
-            splits={x: 2, k: 2}, reduction_syms=frozenset({k})
-        ),
-        "buf1": CoreDivisionAndTiling(splits={x: 4}),
-    }
-    planned = [
-        SimpleNamespace(name=name, core_divisions=[division], chosen_division=0)
-        for name, division in divisions.items()
-    ]
-    planned.append(SimpleNamespace(name="buf2", chosen_division=None))
-    reads = {
-        "buf0": _reads(),
-        "buf1": _reads("buf0"),
-        "combine": _reads("buf0", "accum"),
-        "copy": _reads("buf1"),
-        "both": _reads("buf0", "buf1"),
-        "undivided": _reads("buf0", "buf2"),
-    }
-    ops = [_stand_in(name) for name in reads]
-    for op in ops[2:]:
-        setattr(op, JOINT_TILING_AND_DIVISION_ATTR, True)
-    with mock.patch.object(
-        coarse_tiling, "op_read_writes", lambda op: reads[op.get_name()]
-    ):
-        splits, violations = coarse_tiling.planned_splits(
-            SimpleNamespace(operations=ops), planned
-        )
-
-    assert violations == []
-    assert splits == {
-        "buf0": {x: 2, k: 2},
-        "buf1": {x: 4},
-        "combine": {x: 2},
-        "copy": {x: 4},
-    }
 
 
 def test_a_k_tilings_fill_is_left_to_work_division():

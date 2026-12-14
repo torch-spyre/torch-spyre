@@ -35,6 +35,7 @@ from torch_spyre._inductor.scratchpad import coarse_tiling
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.loop_node import flat_view, top_level
 from torch_spyre._inductor.wsr.loop_tiling_lowering import (
+    CUT_COPY_OF_ATTR,
     LoopTilingGroup,
     LoopTilingPlan,
     OpTiling,
@@ -303,6 +304,9 @@ def test_the_inserted_buffers_are_registered_as_operations(case):
         assert issued is not None, "no registration stamped the issued-name set"
         live = {op.get_operation_name() for op in all_ops(graph.operations)}
         for name, buf in synthetic.items():
+            # The op that drains a tile names it; a fill drains nothing.
+            drains = None if "_fill_" in name else "buf0"
+            assert getattr(buf, CUT_COPY_OF_ATTR, None) == drains, name
             if name not in live:
                 unregistered.append((name, "missing from graph.operations"))
             if graph.name_to_op.get(name) is not buf:

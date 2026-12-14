@@ -15,6 +15,7 @@
 from collections.abc import Sequence
 from typing import Any
 
+import sympy
 from torch.fx import Node
 from torch.fx.graph import Graph
 from torch._inductor.dependencies import MemoryDep
@@ -58,6 +59,7 @@ from torch_spyre._inductor.loop_node import (
 )
 from torch_spyre._inductor.op_spec import TensorWorkDivision
 from torch_spyre._inductor.pass_utils import origin_in_graph, inner_fn_fields
+from torch_spyre._inductor.work_division import divide_deferred_ops
 
 # Stands in for the name an LX input clone gets when it is registered, so that
 # its loop can be examined before the graph is edited.
@@ -254,6 +256,15 @@ class GraphEditor:
             return True
         else:
             return False
+
+    def commit_division(self, op: Operation, splits: dict[sympy.Symbol, int]) -> None:
+        """Give ``op`` the work division ``splits``, in the default core order."""
+        commit_iteration_space_ownership(op, splits)
+
+    def divide_deferred_ops(self) -> None:
+        """Divide the ops whose work division was left to the solve and no decision
+        reached."""
+        divide_deferred_ops(self.lowering)
 
     def set_allocation(
         self,

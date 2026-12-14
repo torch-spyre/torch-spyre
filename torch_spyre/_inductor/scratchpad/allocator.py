@@ -38,7 +38,6 @@ from torch._inductor.graph import GraphLowering
 
 from torch_spyre._inductor.pass_utils import (
     PerCoreView,
-    commit_iteration_space_ownership,
     concretize_expr,
     indirect_info_from_op,
     is_cpu_host_buffer,
@@ -57,13 +56,12 @@ from torch_spyre._inductor.work_division import (
     ResidencyEdge,
     build_op_split_space,
     build_residency_edge,
-    deferred_work_division,
     divide_deferred_op,
     divide_deferred_ops,
     enumerate_work_division_candidates,
     has_resolved_work_div_hint,
     span_floors,
-    work_division_context_for_op,
+    hard_domain_violation,
     work_division_splits_are_legal,
     _core_division,
     _completed_reduction_for_div,
@@ -142,7 +140,6 @@ from torch_spyre._inductor.scratchpad.coarse_tiling import (
     SpanOverflowTilings,
     apply_chosen_tilings,
     apply_planner_tilings,
-    planned_splits,
     span_overflow_tilings,
 )
 from torch_spyre._inductor.ir import FixedTiledLayout
@@ -174,7 +171,6 @@ from torch_spyre._inductor.scratchpad.lx_relayout import (
     _unsupported_relayout_transition_reason,
     collect_lx_relayout_plans,
     materialized_lx_relayouts,
-    check_completed_reduction_plans,
     FiredRelayoutGroup,
     core_domain_rejection,
     completed_reduction_pair_price,
@@ -2263,42 +2259,15 @@ def _legal_fixed_division(
     ):
         logger.debug("keep upstream division for %s: %s", op.name, reason)
         return fixed
-    raise Unsupported(_hard_domain_violation(op, division.splits, division, "fixed"))
+    assert isinstance(op, ComputedBuffer), "only a ComputedBuffer has hard domains"
+    described = f"division {division.label}, tiling {division.tiling.label}, "
+    raise Unsupported(hard_domain_violation(op, division.splits, described, "fixed"))
 
 
 def _split_option_is_legal(op: Operation, splits: dict[sympy.Symbol, int]) -> bool:
     """Return whether symbol-keyed splits satisfy hard domains."""
     return not isinstance(op, ComputedBuffer) or work_division_splits_are_legal(
         op, splits
-    )
-
-
-def _hard_domain_violation(
-    op: Operation,
-    splits: dict[sympy.Symbol, int],
-    division: Optional[CoreDivisionAndTiling],
-    split_kind: str = "chosen",
-) -> str:
-    """The ``Unsupported`` message for ``splits`` failing ``op``'s hard domains."""
-    assert isinstance(op, ComputedBuffer), "only a ComputedBuffer has hard domains"
-    ctx = work_division_context_for_op(op)
-    assert ctx is not None, "an op with no context passes every hard domain"
-    failed = []
-    if not ctx.obeys_op_constraints(splits):
-        failed.append("op constraints")
-    if not ctx.meets_span_floors(splits):
-        failed.append(f"span floors {ctx.span_min_splits}")
-    if not ctx.representable_by_index_coeff(splits):
-        failed.append("scheduler coefficient-keyed transport")
-    chosen = (
-        f"division {division.label}, tiling {division.tiling.label}, "
-        if division is not None
-        else ""
-    )
-    return (
-        f"{op.name}: {split_kind} split {splits} violates hard domain "
-        f"(fails {' and '.join(failed)}; {chosen}"
-        f"ranges {[str(r) for r in op.data.ranges]})"
     )
 
 
@@ -2790,76 +2759,6 @@ def _intern_view_group(groups: dict[object, int], view: PerCoreView) -> int:
     return index
 
 
-def commit_divisions(
-    graph: GraphLowering,
-    allocation: Sequence[CoreDivisionBuffer],
-) -> None:
-    """Commit the solver's chosen symbol-keyed division onto every op.
-
-    The solver optimizes a core division for all buffers, not just resident
-    ones: a resident producer and its consumers are pinned by
-    ``_CoreDivisionBufferWithCpVars.constrain_residency`` to one shared
-    slicing (so those commits are mutually consistent), while a spilled
-    buffer is free of that gate -- its accesses round-trip through HBM,
-    which re-slices on load -- so it takes its most parallel candidate.
-    Committing the spilled buffers' divisions too lets the joint solve
-    optimize work division across the whole graph, not only the LX-resident
-    region.
-
-    Runs on the tiled graph, where ``planned_splits`` restates each
-    division. One it cannot restate raises ``Unsupported``, not
-    ``SolveError``: the tilings are already applied, so the placement
-    fallback in ``scratchpad_planning`` would replan a graph it did not
-    see.
-
-    An op whose work division was left to this solve (``defer_work_division``)
-    counts as divided by the work-division pass: committing here decides it.
-    """
-    splits, violations = planned_splits(graph, allocation)
-    if violations:
-        raise Unsupported("; ".join(violations))
-    chosen = {
-        buf.name: buf.core_divisions[buf.chosen_division]
-        for buf in allocation
-        if buf.chosen_division is not None
-    }
-    deferred = deferred_work_division(graph)
-    commits: list[tuple[Operation, dict[sympy.Symbol, int]]] = []
-    for op in all_ops(graph.operations):
-        op_splits = splits.get(op.name)
-        if op_splits is None:
-            continue
-        if not hasattr(op, "iteration_space_ownership") and op.name not in deferred:
-            # The guard (#4062) means "only refine a division the
-            # work-division pass established", and its real subjects are the
-            # fallback ops (SpyreConstantFallback / SpyreEmptyFallback):
-            # they carry no iteration space to own, and the solver leaves
-            # their splits empty, so both tests below skip them.
-            #
-            # An op ``apply_tilings`` synthesises is a different case. It
-            # is created *after* the work-division pass, so it was never
-            # offered ownership -- not deliberately denied it. A cut's copy
-            # has to read the tile as its producer slices it, so mint
-            # ownership for it and let the division land.
-            if not isinstance(op, ComputedBuffer) or not op_splits:
-                continue
-        # The solve judged a tiled op's division with
-        # WorkDivisionContext.is_legal before choosing it: hard domains and
-        # span floors in the per-tile frame it predicted for the tiling, and
-        # the scheduler transport on the op's full frame. Do not re-check it
-        # on the resized ranges of the op the apply built.
-        if not getattr(
-            op, JOINT_TILING_AND_DIVISION_ATTR, False
-        ) and not _split_option_is_legal(op, op_splits):
-            raise Unsupported(
-                _hard_domain_violation(op, op_splits, chosen.get(op.name))
-            )
-        commits.append((op, op_splits))
-    for op, op_splits in commits:
-        commit_iteration_space_ownership(op, op_splits)
-        deferred.discard(op.name)
-
-
 def _uneven_tile_sizes(
     op: ComputedBuffer, buffer: CoreDivisionBuffer
 ) -> dict[TileSpec, int]:
@@ -3049,7 +2948,7 @@ def log_solver_decisions(graph: GraphLowering, allocation: Sequence[Any]) -> Non
 
     The solve's own output is otherwise invisible: the spill log reports
     residency but not the chosen division or tiling, and nothing reports
-    whether that choice survived ``commit_divisions``. Pairing this against the
+    whether that choice survived ``apply_plan``. Pairing this against the
     emitted ``OpSpec`` work slices is how a decided-but-discarded division
     shows up.
     """
@@ -3713,17 +3612,11 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         allocation: Sequence[Any],
         accepted_lx_relayouts: Sequence[LXRelayoutPlan],
     ) -> None:
-        """Put what the joint solve chose onto the graph: tilings, then core
-        divisions, then LX views.
-        """
+        """Put the tilings the joint solve chose onto the graph, and check each
+        drain it committed to LX against the carry's division pairs, before the
+        plan is applied."""
         apply_chosen_tilings(graph, allocation)
         check_priced_footprints(graph, allocation)
-        commit_divisions(graph, allocation)
-        # Work division left to this solve (``defer_work_division``): an op the
-        # solve committed no division to keeps the split the pass would have
-        # given it, exactly as when the pass ran up front.
-        divide_deferred_ops(graph)
-        check_completed_reduction_plans(graph, accepted_lx_relayouts)
         by_name = {b.name: b for b in allocation}
         for name, plan in self._validated_drain_plans.items():
             storage = by_name.get(name)
