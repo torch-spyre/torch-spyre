@@ -27,15 +27,12 @@ import sympy
 from torch._inductor.ir import (
     TensorBox,
     ComputedBuffer,
-    ExternKernel,
-    FallbackKernel,
     MutationLayoutSHOULDREMOVE,
     Operation,
     Pointwise,
     Reduction,
     ReinterpretView,
     Scan,
-    _CollectiveKernel,
 )
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.graph import GraphLowering
@@ -96,7 +93,13 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
 from torch_spyre._inductor.optimizer.builder import Builder
 from torch_spyre._inductor.scratchpad.boundary_clones import (
     DrainPlan,
+    _clear_loop_membership_metadata,
+    _collective_accesses_buffer,
+    _collective_stage_storage_is_private,
     _drained_accesses,
+    _extern_kernel_in_live_range,
+    _hoisted_input_clone_entry,
+    _multi_output_extern_kernel_in_live_range,
     _post_loop_collective_accesses,
     validated_drain_plans,
 )
@@ -117,7 +120,6 @@ from torch_spyre._inductor.scratchpad.simulated_annealing import (
 )
 from torch_spyre._inductor.scratchpad.sa_cooptimizer import SaCoOptimizingSolver
 from torch_spyre._inductor.scratchpad.utils import (
-    storage_has_single_writer,
     round_up_to_alignment,
     clone_at_graph_boundaries,
     mem_usage_by_buf,
@@ -134,7 +136,6 @@ from torch_spyre._inductor.scratchpad.utils import (
     _get_buffer_user_deps,
     _would_produce_lx_back_gap,
     OP_OUTPUT_NOT_GOOD_FOR_LX_REUSE,
-    loop_entry,
     buffer_lifetimes,
 )
 from torch_spyre._inductor.scratchpad.graph_editor import (
@@ -150,7 +151,7 @@ from torch_spyre._inductor.scratchpad.coarse_tiling import (
     planned_splits,
     span_overflow_tilings,
 )
-from torch_spyre._inductor.ir import FixedTiledLayout, SpyreEmptyFallback
+from torch_spyre._inductor.ir import FixedTiledLayout
 from torch_spyre._inductor.constants import (
     BATCH_MATMUL_FP8_OP,
     KEEP_BY_INDEX_OP,
@@ -384,95 +385,6 @@ def _mutation_target_names(graph: GraphLowering) -> set[str]:
     }
 
 
-def _extern_kernel_in_live_range(
-    graph: GraphLowering,
-    span: tuple[int, int] | None,
-    *,
-    excluded_op: Operation | None = None,
-) -> bool:
-    """True if an opaque extern kernel runs at any point while the buffer is live.
-
-    ``span`` is the inclusive slot range the buffer is live over, ``None`` when
-    it is unused. Slots are program slots: the flat positions of
-    ``graph.operations``, which is what this scans. For a residency check it is the program's
-    :meth:`LoopProgram.live_interval`, which covers the next trip of every loop
-    the buffer crosses; a caller that needs a narrower stretch passes it.
-
-    The LX scratchpad is a fixed per-core resource shared by *every* compiled
-    Spyre program, and it is not threaded through the generated wrapper as a
-    tensor -- a resident buffer is handed from one kernel launch to the next by
-    its LX offset alone. An extern kernel is opaque: its body can launch other
-    compiled programs (a nested ``torch.compile``, or any eager op, which
-    torch-spyre compiles standalone via ``compile_once``), and those programs
-    allocate the same LX offsets. A buffer left resident across such a call is
-    therefore silently overwritten, and its consumer reads the other program's
-    data.
-
-    Being *accessed by* the extern kernel is the narrow case (already fatal,
-    since the value must be a real HBM tensor to be passed to it); merely being
-    live *across* one is equally fatal and is not visible from the
-    buffer's accesses alone.
-    """
-    if span is None:
-        return False
-    operations = flat_view(graph.operations)
-    return any(
-        isinstance(operations[i], ExternKernel)
-        and not isinstance(operations[i], SpyreEmptyFallback)
-        and operations[i] is not excluded_op
-        for i in range(span[0], span[1] + 1)
-    )
-
-
-def _multi_output_extern_kernel_in_live_range(
-    graph: GraphLowering, span: tuple[int, int] | None
-) -> bool:
-    """True if a genuinely multi-output FallbackKernel runs while the buffer is live.
-
-    ``span`` is as for :func:`_extern_kernel_in_live_range`: the inclusive
-    slots the buffer is live over (the program's interval, covering the next
-    trip of every loop it crosses), or ``None`` when it is unused.
-
-    ``LxContextSwitchingPass`` (lx_context_switching.py's ``_select_bracket_targets``)
-    does not bracket multi-output FallbackKernels -- WeakDep target resolution in
-    ``_order_around_bracket`` is only confirmed correct for single-output kernels --
-    so a buffer whose only risky crossing is one of those gets no dump/restore
-    protection from the pass. Unlike the single-output case, this check runs
-    unconditionally (not gated on config.enable_lx_context_switching): the flag
-    only chooses between the old guard and the new pass for cases the new pass
-    actually handles, and this is not one of them.
-    """
-    if span is None:
-        return False
-    operations = flat_view(graph.operations)
-    for i in range(span[0], span[1] + 1):
-        op = operations[i]
-        if not isinstance(op, FallbackKernel):
-            continue
-        outputs = getattr(op, "outputs", None)
-        if outputs is not None and len(outputs) > 1:
-            return True
-    return False
-
-
-def _collective_accesses_buffer(graph: GraphLowering, uses: list[int]) -> bool:
-    """True if a collective or a wait reads or reduces the buffer in place.
-
-    Collectives run in spyre-comms on the buffer's HBM storage. With
-    config.enable_lx_context_switching on, the extern guard is off and
-    ``LxContextSwitchingPass`` skips collectives, so nothing else keeps such a
-    buffer out of LX: the wrapper then names a buffer it never allocated
-    (torch-spyre#6563). A validated drain plan, which repoints the collective at
-    an HBM copy, is the one exception (see the residency rule).
-
-    Only the ops that access the buffer matter, not its whole live range as in
-    :func:`_extern_kernel_in_live_range`: a collective never uses LX, so one that
-    runs while the buffer is resident cannot overwrite it.
-    """
-    operations = flat_view(graph.operations)
-    return any(isinstance(operations[i], _CollectiveKernel) for i in uses)
-
-
 def _loop_carry_mutation_target(
     op: Operation, op_by_name: Mapping[str, Operation]
 ) -> Optional[str]:
@@ -490,24 +402,6 @@ def _loop_carry_mutation_target(
     ):
         return None
     return record.storage_name
-
-
-def _collective_stage_storage_is_private(
-    graph: GraphLowering,
-    producer: Operation,
-    moved: Operation | Sequence[Operation],
-) -> bool:
-    """Prove a drain will observe the sole producer's final value.
-
-    Liveness dependencies alone do not find every writer: a ComputedBuffer
-    mutation can name its own write while its layout targets another buffer.
-    ``moved`` (the collective, and the accesses that follow it) is repointed
-    onto the drain with its mutations and aliases; any other mutation, alias or
-    extra writer makes this transformation unsafe.
-    """
-    if not isinstance(moved, Sequence):
-        moved = (moved,)
-    return storage_has_single_writer(graph, producer, transferred_mutations=moved)
 
 
 def _is_coarse_tiled(op: Any) -> bool:
@@ -573,25 +467,6 @@ def _extend_drained_lifetimes(
         live_ranges[planned_name] = (start, max(end, graph_end))
 
 
-def _clear_loop_membership_metadata(op: Operation) -> None:
-    """Drop loop/carry metadata from a clone placed outside its counted loop.
-
-    ``copy_op_metadata`` copies the storage's (drain) or the first consumer's
-    (input clone) attributes onto the clone, but a post-loop drain and a
-    hoisted pre-loop input clone are neither loop members nor carries: a
-    surviving loop membership would keep the clone in the counted loop at
-    scheduling time and give it another op's per-read tile
-    advance in codegen (``_index_tile_advance``), and the records would
-    misclassify it in ``_build_cd_bound_buffers``.  Only the two drain branches
-    and the hoisted-input branch of ``_push_allocation`` call this; every other
-    clone keeps today's metadata-copy behavior.
-    """
-
-    for attr in ("loop_member", "_loop_carry_record", "_member_like"):
-        if hasattr(op, attr):
-            delattr(op, attr)
-
-
 def _read_after_mutation(graph: GraphLowering, name: str, uses: list[int]) -> bool:
     """Whether an op reads graph input ``name`` after another op mutates it.
 
@@ -608,93 +483,6 @@ def _read_after_mutation(graph: GraphLowering, name: str, uses: list[int]) -> bo
         except (AttributeError, NotImplementedError):
             continue
     return bool(mutators) and any(u > mutators[0] and u not in mutators for u in uses)
-
-
-def _hoisted_input_clone_entry(
-    graph: GraphLowering,
-    name: str,
-    users: Sequence[Operation],
-    *,
-    program: LoopProgram,
-    handoff_child: Optional[str] = None,
-) -> Optional[Operation]:
-    """Where an LX clone of graph input ``name`` may run once, before its loop.
-
-    An input clone copies the whole input (``clone_lowering`` over the input's
-    full ranges), never a per-trip window: each consumer keeps its own index,
-    tile advance included, and only the buffer it names changes.  So when the
-    first consumer runs inside a counted loop, re-running the clone on every
-    trip rewrites the same LX bytes with the same values; it can run once
-    before the loop.  The input's lifetime (:func:`buffer_lifetimes`, from
-    ``live_interval``) already reserves its LX address from that loop's entry
-    to its end, so the move changes no address, no lifetime and no capacity --
-    only how often the HBM read happens.
-
-    ``program`` is the loop program of ``graph`` as it is now (built after the
-    last push edit); where the clone goes (the loop, its entry and end) is its
-    answer.  A stale ``program`` raises ``RuntimeError`` while the loop checks
-    are on.
-
-    ``handoff_child`` is the solved buffer that took the input's LX address in
-    place (:func:`_in_place_handoff_children`), or ``None``.  The input's
-    lifetime covers its loop, so only such a child can reuse its bytes while
-    the loop runs.  A merged child that runs in a loop overwrites them on trip
-    1: a per-trip clone re-copies the input after it, a once-only clone would
-    leave trip 2 reading the child's bytes.  This is a question about the
-    solve's answer, so it is asked of the allocation, not re-derived from the
-    graph: the co-optimizing ``_post_solve`` inserts ops after the solve, so
-    the graph push sees is not the one the solve priced (#7053).
-
-    Returns the loop's entry operation (:func:`loop_entry`), or ``None`` (clone
-    stays where it is today) when the first consumer runs in no loop, when any
-    operation mutates the input (a per-trip clone would then observe the
-    writes), or when an opaque extern kernel runs between the loop entry and
-    the first consumer (the clone's LX bytes would be live across it, which
-    the residency gate only checked from the first use on), or when
-    ``handoff_child`` runs in any loop of ``program``, or is not in it (a
-    post-solve edit replaced its op, so where it runs is unknown).  Any loop,
-    conservatively: a merged child in a later loop than the clone's would not
-    make the hoist itself unsafe, since no clone re-copies the input in that
-    loop whether or not it is hoisted; the check does not tell the loops
-    apart.
-    A multi-output fallback anywhere in the outer loop's span also prevents
-    hoisting: it can run before the loop and overwrite the clone's LX bytes,
-    and context switching does not bracket it.
-    """
-    program.check_current(graph, where="_hoisted_input_clone_entry")
-    if not users:
-        return None
-    outer = program.outermost(users[0])
-    if outer is None:
-        return None
-    entry = loop_entry(program, users[0])
-    assert entry is not None  # users[0] runs in ``outer``
-    for op in program.ops():
-        try:
-            if name in op.get_mutation_names():
-                return None
-        except NotImplementedError:
-            return None
-    span = program.span(outer)
-    assert span is not None  # users[0] runs in ``outer``
-    start, end = span
-    first_use = program.slot(users[0])
-    # A deliberate sub-range, loop entry to first consumer, in slots of the
-    # program built after the last push edit: the clone is live from the entry,
-    # and the residency gate checked only from the first use on.
-    if _extern_kernel_in_live_range(graph, (start, first_use)):
-        return None
-    # A deliberate sub-range, loop entry to the outer loop's last op, in slots
-    # of the program built after the last push edit (as above).
-    if _multi_output_extern_kernel_in_live_range(graph, (start, end)):
-        return None
-    if handoff_child is not None:
-        child_op = next(
-            (op for op in program.ops() if op.get_name() == handoff_child), None
-        )
-        if child_op is None or program.outermost(child_op) is not None:
-            return None
-    return entry
 
 
 def _assert_drain_plan_committed(

@@ -3414,7 +3414,9 @@ class TestDrainMaterialization(unittest.TestCase):
 
         from torch._inductor.scheduler import Scheduler, SchedulerNode
         from torch_spyre._inductor.loop_facts import counted_loop_path
-        from torch_spyre._inductor.scratchpad import allocator as allocator_module
+        from torch_spyre._inductor.scratchpad import (
+            boundary_clones as boundary_clones_module,
+        )
         from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
 
         graph = self._spliced_graph()
@@ -3457,7 +3459,7 @@ class TestDrainMaterialization(unittest.TestCase):
                 after_fx=plan.loop_origin,
                 lower_anchor=plan.anchor_op,
             )
-        allocator_module._clear_loop_membership_metadata(drain)
+        boundary_clones_module._clear_loop_membership_metadata(drain)
 
         # Lowered order: immediately after the loop's last member.
         anchor_index = graph.operations.index(plan.anchor_op)
@@ -6835,7 +6837,9 @@ class TestHoistedInputCloneOnRealGraph(unittest.TestCase):
 
         from torch._inductor.scheduler import Scheduler
         from torch_spyre._inductor.pass_utils import PerCoreView, op_read_writes
-        from torch_spyre._inductor.scratchpad import allocator as allocator_module
+        from torch_spyre._inductor.scratchpad import (
+            boundary_clones as boundary_clones_module,
+        )
         from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
         from torch_spyre._inductor.scratchpad.utils import (
             get_buffer_users,
@@ -6864,13 +6868,13 @@ class TestHoistedInputCloneOnRealGraph(unittest.TestCase):
             # loop entry either way.
             last = users[name][-1]
             self.assertIs(
-                allocator_module._hoisted_input_clone_entry(
+                boundary_clones_module._hoisted_input_clone_entry(
                     graph, name, users[name], program=program, handoff_child=None
                 ),
                 entry,
             )
             self.assertIs(
-                allocator_module._hoisted_input_clone_entry(
+                boundary_clones_module._hoisted_input_clone_entry(
                     graph,
                     name,
                     users[name],
@@ -6894,7 +6898,7 @@ class TestHoistedInputCloneOnRealGraph(unittest.TestCase):
                 lx_view=PerCoreView((), (), num_cores=1),
                 lower_before=entry,
             )
-            allocator_module._clear_loop_membership_metadata(clone)
+            boundary_clones_module._clear_loop_membership_metadata(clone)
 
             # Lowered order: immediately before the loop entry, outside it.
             self.assertIs(graph.operations[graph.operations.index(entry) - 1], clone)
