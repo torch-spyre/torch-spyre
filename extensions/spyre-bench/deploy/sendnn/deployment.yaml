@@ -83,8 +83,14 @@ spec:
         runAsNonRoot: true
         seccompProfile:
           type: RuntimeDefault
+      # An API key from IBM Cloud account 12, "AIU AIU Publish's Account"
+      # (5d41d56ee39a4fd89657fcc7f00d41bc) -- that account owns
+      # icr.io/ibmaiu_internal. The namespace's pre-existing
+      # wxpe-cicd-aiu-internal is ETE13's and was revoked on 2026-12-10.
+      # Create with --docker-server=icr.io (host-scoped, not path-scoped):
+      # see spyre-frameworks images/README.md, "Usage Guide".
       imagePullSecrets:
-        - name: wxpe-cicd-aiu-internal
+        - name: sendnn-icr-pull
       # The shared template spyre-frameworks publishes into this namespace, not
       # one of our own: it owns the claim shapes and the quota behind them.
       resourceClaims:
