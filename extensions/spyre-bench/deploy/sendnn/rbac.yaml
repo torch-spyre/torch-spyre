@@ -1,0 +1,52 @@
+# Least-privilege identity for the sendnn leg: find a Ready replica and exec
+# into it. It never creates, deletes or scales a pod.
+#
+#   oc apply -f rbac.yaml
+#   oc create token sendnn-bench -n torch-spyre-cicd --duration=2160h
+#
+# Its own account rather than a grant to the ARC runner, whose account is named
+# arc-runners-gha-rs-no-permission -- widening that would widen every workflow.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sendnn-bench
+  namespace: torch-spyre-cicd
+  labels:
+    app: sendnn-bench
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: sendnn-bench-exec
+  namespace: torch-spyre-cicd
+  labels:
+    app: sendnn-bench
+rules:
+  # list, because a Deployment's pod names are generated.
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list]
+  # Also covers `oc cp`, which is implemented as exec + tar.
+  - apiGroups: [""]
+    resources: [pods/exec]
+    verbs: [create]
+  # So a leg that found no Ready replica can say why, not just that.
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: sendnn-bench-exec
+  namespace: torch-spyre-cicd
+  labels:
+    app: sendnn-bench
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: sendnn-bench-exec
+subjects:
+  - kind: ServiceAccount
+    name: sendnn-bench
+    namespace: torch-spyre-cicd
