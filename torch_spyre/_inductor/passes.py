@@ -33,6 +33,7 @@ except ImportError:
 
 
 from torch._inductor.graph import GraphLowering
+from torch._inductor import ir
 from torch._inductor.ir import MultiOutput, Operation
 from torch._inductor.scheduler import BaseSchedulerNode
 
@@ -120,6 +121,7 @@ from .dedup_constants import dedup_and_promote_constants
 from .read_copy_elision import elide_proven_read_copies
 from .materialize_hinted_views import materialize_hinted_views
 from .wsr.loop_tiling_lowering import tile_groups
+from .precision_cast_barriers import drop_precision_cast_barriers
 from .dump_cost_model import dump_cost_model
 
 # The module as well as the names: ``LAST_REPORT`` is per-thread storage resolved
@@ -329,6 +331,9 @@ class CustomPostPasses(_SpyreGraphPassPipeline):
                 strided_stick_slice_to_index_select,
                 mm_to_bmm_pass.apply,
                 bmm_unflatten_pass.apply,
+                # Last, so it also clears marks that an earlier post-grad pass
+                # copied onto a node it created.
+                drop_precision_cast_barriers,
             ]
         )
 
@@ -788,11 +793,13 @@ class CustomPreSchedulingPasses:
             event.meta.update(COUNTERS.since(pass_counts))
 
         # Opt-in, to name the pass that broke the order once the check after the
-        # last pass has said that one did. Outside the pass's region and its
+        # last pass has said that one did, or that left an op holding a buffer
+        # it replaced. Outside the pass's region and its
         # counter deltas, so neither is charged for the check.
         if config.validate_every_pass:
             with timing_recorder.stage(f"validate:{pipeline}:{pass_name}"):
                 check_operation_order(all_ops(graph.operations), pass_name)
+                check_buffer_references(graph, pass_name)
 
         if logger.isEnabledFor(logging.INFO):
             logger.info(
@@ -912,4 +919,75 @@ def check_final_operation_order(operations: Iterable[Operation], pipeline: str) 
             "rerun with SPYRE_VALIDATE_EVERY_PASS=1 (or "
             "torch_spyre._inductor.config.validate_every_pass = True), which "
             "checks the order after every pass and names the one that broke it."
+        )
+
+
+def _buffer_under(node: object) -> ir.Buffer | None:
+    """The buffer under ``node``'s ``TensorBox``/``StorageBox``/view wrappers."""
+    while isinstance(node, ir.IRNode) and not isinstance(node, ir.Buffer):
+        node = getattr(node, "data", None)
+    return node if isinstance(node, ir.Buffer) else None
+
+
+def stale_buffer_references(graph: GraphLowering) -> list[str]:
+    """One line per extern kernel input, mutation target or ``WhileLoop``
+    carry that is a buffer the graph has since replaced under the same name:
+    the references ``pass_utils._repoint_direct_references`` repoints.
+
+    A pass that rebuilds a buffer as a new object must repoint every op that
+    holds the old one; an op it misses keeps the old object, whose layout no
+    later pass updates (spyre-inference#1942). Graph inputs and constants are
+    not in ``name_to_buffer`` and are not checked.
+    """
+    current = graph.name_to_buffer
+    problems: list[str] = []
+
+    def label(op: Operation) -> str:
+        for get in ("get_name", "get_operation_name"):
+            try:
+                return f"{getattr(op, get)()} ({type(op).__name__})"
+            except Exception:  # noqa: BLE001 - an unnamed op is still reported
+                continue
+        return type(op).__name__
+
+    def check(op: Operation, role: str, node: object, seen: set[int]) -> None:
+        buf = _buffer_under(node)
+        if buf is None or id(buf) in seen:
+            return
+        name = buf.get_name()
+        if name in current and current[name] is not buf:
+            seen.add(id(buf))
+            problems.append(f"{label(op)} {role} is an old copy of {name}")
+
+    for op in all_ops(graph.operations):
+        # Each stale object once per op: a WhileLoop's ``inputs`` repeats its
+        # carries, so the carries go first and name the role.
+        seen: set[int] = set()
+        if isinstance(op, ir.WhileLoop):
+            for attr in ("carried_inputs", "additional_inputs"):
+                for inp in getattr(op, attr, None) or ():
+                    check(op, attr, inp, seen)
+        if isinstance(op, ir.InputsKernel):
+            for inp in op.inputs or ():
+                # An entry may itself be a list of inputs.
+                for item in inp if isinstance(inp, (list, tuple)) else (inp,):
+                    check(op, "input", item, seen)
+        layout = getattr(op, "layout", None)
+        if isinstance(layout, ir.MutationLayoutSHOULDREMOVE):
+            check(op, "mutation target", layout.target, seen)
+    return problems
+
+
+def check_buffer_references(graph: GraphLowering, pass_name: str) -> None:
+    """Raise :class:`InvalidGraphError` if an op holds a buffer the graph has
+    replaced after the pass ``pass_name``.
+
+    Runs after every pre-scheduling pass when ``config.validate_every_pass`` is
+    on, next to :func:`check_operation_order`.
+    """
+    problems = stale_buffer_references(graph)
+    if problems:
+        raise InvalidGraphError(
+            f"after pre-scheduling pass {pass_name}: an op holds a buffer the "
+            "graph has replaced:\n  " + "\n  ".join(problems)
         )

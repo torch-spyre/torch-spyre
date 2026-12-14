@@ -561,16 +561,16 @@ When any planner selects a K-split, the compiler permutes physical
 core IDs so the cores collaborating on the K reduction occupy adjacent
 ring positions. The permutation is implemented in
 `core_to_slice_mapping` in `core_mapping.py`, invoked from
-`pass_utils.py` with a `contiguous_dim` argument, and gated by the
-`core_id_k_fast_emission` config flag (checked in `pass_utils.py` and
-`spyre_kernel.py`). It drops PSUM accumulation hops from
+`pass_utils.py` and `spyre_kernel.py` with a `contiguous_dim` argument.
+It drops PSUM accumulation hops from
 `m × n` to 1, which is what makes cross-core K reductions cheap at
-runtime. The flag `SPYRE_CORE_ID_K_FAST_EMISSION` (default on)
-controls this codegen-side permutation. The name is legacy from when
-k-fast was also a planner. The permutation runs whenever any planner
+runtime. The permutation runs whenever any planner
 picks a K-split. It takes K as the matmul's last loop. Alignment can add
 range-1 loops after K, for example for a batch-1 matmul in a `for_each_tile`
 body. `simplify_op_spec` moves these batch loops to the front, so K stays last.
+Split plain reductions (`K_FAST_REDUCTION_OPS`: sum, mean, max, min, prod,
+exx2, absmax and quantscalepertokenfp8) get the same order unless
+`SPYRE_K_FAST_PLAIN_REDUCTIONS=0`.
 
 :::{figure} ../_static/images/work-division/core-id-k-mapping.svg
 :alt: Default core order places the two K slices of one output tile four cores apart; contiguous_dim on K places them on adjacent cores.

@@ -321,9 +321,15 @@ The rules that matter when writing the block (the [reference](../README.md#inges
 - **Pick the profile of the producer that writes your rows.** `kernel` is the kernel-report producer (six keys),
   `serve` and `serve-sweep` the serving-benchmark producer, `generic` the bundle upload path. A profile names a key
   list, not a product, so every operator component shares `kernel` and every serving engine shares `serve`;
-  `perf-kernel`, `vllm` and `vllm-sweep` are the older spellings of the same lists and still work. The block must list *exactly*
-  that profile's keys, in its order; use `value: ""` for a key the producer leaves absent. Any other list derives an id
-  nothing ever writes.
+  `perf-kernel`, `vllm` and `vllm-sweep` are the older spellings of the same lists and still work. The completed block
+  holds *exactly* that profile's keys, in its order; use `value: ""` for a key the producer leaves absent. Any other
+  list derives an id nothing ever writes.
+- **Bind only the keys that pick out your shape.** A profile also says how its keys are bound when every producer binds
+  them the same way, and fills those in for you: under `serve`, `record_type` is `model` and `tensor_parallel` is the
+  System's `tp`, so a trace Benchmark writes one line, `{key: run_mode, value: serve}`. Binding a key yourself replaces
+  the profile's binding whole, so `{key: input_len, from: case.shape.input_len}` is all it takes to override one. A key
+  the profile does not bind is still yours to state — the block is rejected while one is missing, so nothing is hashed
+  from a default you did not choose.
 - A discriminator is a literal `value` or a `from` naming a `case.*`, `system.*` or `input.*` identity value. List
   values need `join`. Quote numbers that YAML would turn into floats.
 - `component` and `name` default to the Project's component and the Benchmark name; they must be lower-case.

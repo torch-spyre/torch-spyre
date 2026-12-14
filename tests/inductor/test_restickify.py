@@ -1615,6 +1615,89 @@ def test_restickify_edge_cost_is_the_larger_side(graph, grows, sparse_ratio):
             assert big == sparse_ratio * small, (in_bytes, tgt_bytes)
 
 
+def test_size1_restickify_target_is_only_paired_with_a_synthetic_output():
+    """A size-1 restickify target is feasible only for a synthetic-stick output.
+
+    ``view(8, 768).topk`` can only reach the size-1 target, via the synthetic
+    output candidate (#5850). The guard is consulted for it and accepts the
+    pairing; were it to reject, the edge would be infeasible and the compile
+    would fail, rather than run a size-1 input into a real-stick output, which
+    returns wrong data.
+    """
+    from torch_spyre._inductor import optimize_restickify as opt
+
+    def fn(x):
+        return x.view(8, 768).topk(8, dim=-1)
+
+    x = torch.randn(2, 3072, dtype=torch.float16)
+    guard = opt.EdgeCostMap._size1_target_pairs_with_synthetic_output
+    verdicts = []
+
+    def recording(self, in_stl, tgt, target_stl):
+        verdicts.append(guard(self, in_stl, tgt, target_stl))
+        return verdicts[-1]
+
+    with patch.object(
+        opt.EdgeCostMap, "_size1_target_pairs_with_synthetic_output", recording
+    ):
+        _compile_and_run(fn, [x], DEVICE)
+    assert verdicts and all(verdicts), verdicts
+
+    with patch.object(
+        opt.EdgeCostMap,
+        "_size1_target_pairs_with_synthetic_output",
+        lambda self, in_stl, tgt, target_stl: False,
+    ):
+        with pytest.raises(InductorError, match="no mechanism to resolve stick"):
+            _compile_and_run(fn, [x], DEVICE)
+
+
+def test_size1_restickify_target_is_infeasible_from_a_staggered_input():
+    """A size-1 target built from a staggered input is infeasible, per input layout.
+
+    The size-1 restickify target is built STANDARD, so from a DL16_TO_FP32 input
+    (an fp16 -> fp32 cast on device) it would drop the stagger and read wrong
+    data (#5856). One candidate set can hold a STANDARD and a staggered input
+    that share the synthetic output, so the guard must tell them apart: the same
+    size-1 target and output are feasible from the STANDARD input and not from
+    the staggered one.
+    """
+    from torch_spyre._C import ElementArrangement
+    from torch_spyre._inductor import optimize_restickify as opt
+
+    guard = opt.EdgeCostMap._size1_target_pairs_with_synthetic_output
+    consulted = []
+
+    def recording(self, in_stl, tgt, target_stl):
+        verdict = guard(self, in_stl, tgt, target_stl)
+        consulted.append((self, in_stl, tgt, target_stl, verdict))
+        return verdict
+
+    def fn(x):
+        return torch.topk(x.float(), 16)
+
+    x = torch.randn(512, dtype=torch.float16)
+    with patch.object(
+        opt.EdgeCostMap, "_size1_target_pairs_with_synthetic_output", recording
+    ):
+        with pytest.raises(InductorError, match="no mechanism to resolve stick"):
+            _compile_and_run(fn, [x], DEVICE)
+
+    staggered = [
+        c for c in consulted if c[1].element_arrangement.name == "DL16_TO_FP32"
+    ]
+    assert staggered, "the guard was not consulted for the staggered input"
+    assert not any(c[4] for c in staggered), [c[4] for c in staggered]
+
+    # The same size-1 target and synthetic output, from a STANDARD input of the
+    # same shape, are feasible.
+    edge_map, staggered_stl, tgt, target_stl, _ = staggered[0]
+    standard_stl = SpyreTensorLayout([512], torch.float16)
+    assert standard_stl.element_arrangement == ElementArrangement.STANDARD
+    assert guard(edge_map, standard_stl, tgt, target_stl)
+    assert not guard(edge_map, staggered_stl, tgt, target_stl)
+
+
 def _stale_read_writes_memos(run, prefill_before=()):
     """Run ``run()`` and, after every pre-scheduling pass, compare each memoized
     op_read_writes entry with a fresh extraction. Returns ``(checked, stale)``:
@@ -2662,15 +2745,27 @@ def test_broadcast_copy_eager(dtype, fn):
     compare_with_cpu(fn, x, atol=0, rtol=0, run_eager=True, run_compile=False)
 
 
-# An offset that's not a whole stick is rejected before the broadcast.
-@expects_raise
+# A source that starts inside a stick is staged through the host, then broadcast
+# on the device like an aligned one (#4329).
+UNALIGNED_BROADCAST_COPY = {
+    "new_stick": lambda x: _copy_into(x[1:65].unsqueeze(1), 64, 8),
+    "fewer_dims": lambda x: _copy_into(x[3:11], 64, 8),
+    "scalar": lambda x: _copy_into(x[5], 64, 8),
+}
+
+
+@pytest.mark.filterwarnings(
+    "ignore::torch_spyre.ops.warning_types.HostStagedCopyWarning"
+)
 @pytest.mark.parametrize(
     "dtype", [torch.int32, torch.float16], ids=lambda d: str(d).split(".")[-1]
 )
-def test_broadcast_copy_unaligned_slice_rejected(dtype):
-    x = _arange(128, dtype=dtype).to(DEVICE)
-    with pytest.raises(InductorError, match="stick-aligned storage_offset"):
-        _copy_into(x[1:65].unsqueeze(1), 64, 8)
+@pytest.mark.parametrize(
+    "fn", UNALIGNED_BROADCAST_COPY.values(), ids=UNALIGNED_BROADCAST_COPY.keys()
+)
+def test_broadcast_copy_unaligned_slice_eager(dtype, fn):
+    x = _arange(128, dtype=dtype)
+    compare_with_cpu(fn, x, atol=0, rtol=0, run_eager=True, run_compile=False)
 
 
 @pytest.mark.parametrize(

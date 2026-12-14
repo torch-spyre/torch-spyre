@@ -167,7 +167,7 @@ def _geometry_violations(buffers, capacity, alignment):
     human-readable strings (empty == the layout is realizable).
 
     Derived from the returned buffers alone -- lifetimes off ``uses`` and
-    ``lifetime_end_override``, per-core footprints off ``size`` and the chosen
+    ``lifetime``, per-core footprints off ``size`` and the chosen
     division's ``output_partition`` -- so it shares no code with the packer
     whose output it judges. That is the point:
     ``test_probe_walk_leaves_the_packer_consistent`` compares the incremental
@@ -201,15 +201,18 @@ def _geometry_violations(buffers, capacity, alignment):
     # alignment and capacity checks above still covered it.
     live = [b for b in resident if b.uses]
 
+    def start(b):
+        return min(b.uses[0], b.lifetime[0] if b.lifetime else b.uses[0])
+
     def end(b):
-        return max(b.uses[-1] + 1, b.lifetime_end_override or 0)
+        return max(b.uses[-1] + 1, b.lifetime[1] if b.lifetime else 0)
 
     for i, bi in enumerate(live):
         for bj in live[i + 1 :]:
-            # Lifetimes are the half-open [uses[0], end), re-derived here rather
-            # than taken from the buffer's own properties; ``end`` extends to a
-            # counted loop's end when the buffer carries that override.
-            if not (bi.uses[0] < end(bj) and bj.uses[0] < end(bi)):
+            # Lifetimes are the half-open [start, end), re-derived here rather
+            # than taken from the buffer's own properties; both widen to a
+            # counted loop's bounds when the buffer carries a lifetime.
+            if not (start(bi) < end(bj) and start(bj) < end(bi)):
                 continue
             lo_i, hi_i = bi.address, bi.address + footprint[bi.name]
             lo_j, hi_j = bj.address, bj.address + footprint[bj.name]
@@ -315,11 +318,11 @@ class GeometricValidityTest(TestCase):
         b.address = 896  # aligned and clear of a, but [896, 1152) exceeds 1024
         self.assertEqual(len(_geometry_violations([a, b], cap, 128)), 1)
 
-    def test_lifetime_end_override_keeps_buffers_apart(self):
+    def test_extended_lifetime_end_keeps_buffers_apart(self):
         """A buffer a counted loop keeps alive past its last use (the loop body
         re-runs) must not donate its bytes to one that starts after that use."""
         a = self._placed("a", 512, (0, 1), None)
-        a.lifetime_end_override = 4
+        a.lifetime = (0, 4)
         b = self._placed("b", 512, (2, 3), None)
         out = SaCoOptimizingSolver([a, b], 1024, 128).plan_layout_and_core_divisions()
         self.assertTrue(all(buf.address is not None for buf in out))
@@ -1562,6 +1565,27 @@ class CostExprScoringTest(TestCase):
         )
         self.assertEqual(solver._score_fn([tiled], frozenset()), 0)
 
+    def test_the_padding_symbol_drives_the_score(self):
+        # An uneven count runs the last tile into padding (#741 stage 2): the
+        # buffer's padding symbol binds to count * ceil(extent / count) less the
+        # device extent under the chosen config's tiling, and to 0 where the
+        # count divides the range or the axis is untiled.
+        buf = _cdbuf("A", [], {})
+        buf.division_space = _two_axis_space(tiling=_tiling_space({0: [2, 3]}))
+        buf.padded_extents = {0: (10, 10)}
+        solver = SaCoOptimizingSolver([buf], 1 << 30, 128)
+        (sym,) = buf.sym_paddings.values()
+        solver.plan_layout_and_core_divisions(sym * 10)
+        self.assertIsNotNone(solver._score_fn)
+        expected = {TileSpec(): 0, _tile(2): 0, _tile(3): 2}
+        for tiling, extent in expected.items():
+            with self.subTest(tiling=tiling):
+                config = _config(CoreDivision(splits={_AXIS_0: 2}, tiling=tiling))
+                self.assertEqual(
+                    solver._score_fn([config], frozenset()),
+                    utils.to_fixed_us(extent * 10 / 1000),
+                )
+
     def test_a_space_without_tilings_declares_no_tile_symbol(self):
         # Every engine but this one, and this one with auto_coarse_tiling off.
         plain = _cdbuf("A", [], {})
@@ -1798,6 +1822,11 @@ _TILE_2 = TileSpec((TileAxis(host_dim=0, count=2),))
 _TILE_4 = TileSpec((TileAxis(host_dim=0, count=4),))
 
 
+def _tile(count):
+    """One output level of ``count`` tiles on host dim 0."""
+    return TileSpec((TileAxis(host_dim=0, count=count),))
+
+
 class TilingBoundaryResidencyTest(TestCase):
     """``SaCoOptimizingSolver._read_across_a_tiling_boundary``."""
 
@@ -1865,6 +1894,18 @@ class TilingInTheConfigTest(TestCase):
         self.assertEqual(solver._per_core_size(0, tiled), 128)
         # And the two are different *choices*, not one division seen twice.
         self.assertNotEqual(untiled, tiled)
+
+    def test_an_uneven_tiling_takes_its_footprint_from_the_tile_size(self):
+        """An uneven count's tiles are ``ceil(extent / count)`` long (#741
+        stage 2), so ``size / count`` would understate the footprint: the
+        packer sees the predicted tile (``tile_sizes``) over the partition."""
+        buf = _cdbuf("A", [], {}, divisions=_TWO_AXIS_MENU)  # size 1024
+        buf.tile_sizes = {_tile(3): 400}
+        solver = _primed([buf], 1 << 30)
+        space = _two_axis_space(tiling=_tiling_space({0: [3]}))
+        source = _GeneratedDivisions(space, solver._sources[0].seed())
+        tiled = source.config_for(space.division({_AXIS_0: 2}, _tile(3)))
+        self.assertEqual(solver._per_core_size(0, tiled), 200)
 
     def test_the_flip_alphabet_gains_the_tile_levels(self):
         space = _two_axis_space(tiling=_tiling_space())
@@ -2588,6 +2629,21 @@ class CompanionBufferPricingTest(TestCase):
         solver = _run_solver("ABC", parents={"B": ["A"], "C": ["A"]})
         solver.chosen[0] = _tiled(solver, 0)
         self.assertEqual(solver._companion_bytes(set()), 2 * self.SIZE)
+
+    def test_an_uneven_tiling_copies_out_its_padding(self):
+        # 4 tiles of 3 over a range of 10 pad the full buffer to 12 rows (#741),
+        # and the copy moves all of them; each outside reader reads only its own
+        # 10.
+        padded = math.ceil(self.SIZE * 12 / 10)
+        for resident, expected in (
+            ({0}, padded + 2 * self.SIZE),
+            (set(), 2 * padded),
+        ):
+            with self.subTest(resident=bool(resident)):
+                solver = _run_solver("ABC", parents={"B": ["A"], "C": ["A"]})
+                solver._bufs[0].padded_extents = {0: (10, 10)}
+                solver.chosen[0] = _tiled(solver, 0)
+                self.assertEqual(solver._companion_bytes(resident), expected)
 
     def test_a_resident_tiled_graph_output_pays_nothing(self):
         # The copy's write IS the externally visible write, which the model

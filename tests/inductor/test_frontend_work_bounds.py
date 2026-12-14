@@ -78,6 +78,7 @@ from torch_spyre._inductor import config as ts_inductor_config
 from torch_spyre._inductor import pass_counters
 from torch_spyre._inductor.pass_counters import (
     DEVICE_COORDINATES,
+    DEVICE_COORDINATES_REQUESTS,
     READ_WRITES_EXTRACTIONS,
     READ_WRITES_MISSES,
     READ_WRITES_REQUESTS,
@@ -92,8 +93,12 @@ MAX_MISSES_PER_OP = 4.0
 #: See the module docstring for calibration.
 #: Re-measure legitimate work increases before adjusting these limits.
 MAX_EXTRACTIONS_PER_OP = {"matmul_chain": 150.0, "elementwise_chain": 175.0}
-#: Measured 57-58 here. Unmemoized, so the count is the work.
-MAX_DEVICE_COORDS_PER_OP = 100.0
+#: Counts constructions only (the cost-feature memo's misses and every direct
+#: caller), so the count is the work. Measured 21.3-24.5 with that memo and
+#: 48.9-49.5 with it bypassed (measured on #6827 over main ``c310c3bf``),
+#: so a caller that bypasses it fails the bound. The table above predates the memo
+#: (57-58).
+MAX_DEVICE_COORDS_PER_OP = 40.0
 
 
 def _workload(shape: str):
@@ -249,7 +254,8 @@ class TestFrontendWorkBounds(TestCase):
 
     @parametrize("shape", WORKLOADS)
     def test_coordinate_construction_is_bounded(self, shape: str) -> None:
-        """Device coordinates are unmemoized, so their count is their cost."""
+        """Device-coordinate constructions are counted, not asks, so their count
+        is their cost. The cost-feature memo's hits are not constructions."""
         deltas, ops = self._counts(shape)
         coords = deltas.get(DEVICE_COORDINATES, 0)
         self.assertGreater(
@@ -263,8 +269,10 @@ class TestFrontendWorkBounds(TestCase):
             coords / ops,
             MAX_DEVICE_COORDS_PER_OP,
             f"{shape}: coordinate construction reached {coords / ops:.1f} per "
-            f"operation against a bound of {MAX_DEVICE_COORDS_PER_OP}. Nothing "
-            "memoizes these, so the count is the work.",
+            f"operation against a bound of {MAX_DEVICE_COORDS_PER_OP}. Only "
+            "constructions are counted, so the count is the work. The usual "
+            "cause is a caller of device_coordinates repeating work, or a "
+            "cost-feature caller bypassing _read_device_coordinates.",
         )
 
 
@@ -283,8 +291,11 @@ def _calibrate() -> None:
         READ_WRITES_EXTRACTIONS,
         DEVICE_COORDINATES,
         READ_WRITES_REQUESTS,
+        DEVICE_COORDINATES_REQUESTS,
     )
-    head = " ".join(f"{k.split('.')[-1]:>14}" for k in keys)
+    # The two "requests" counters are told apart by their full names.
+    labels = [k if k == DEVICE_COORDINATES_REQUESTS else k.split(".")[-1] for k in keys]
+    head = " ".join(f"{label:>14}" for label in labels)
     print(f"{'workload':<20} {'ops':>5} {head}")
     for shape in WORKLOADS:
         deltas, ops = _counted_compile(*_workload(shape))

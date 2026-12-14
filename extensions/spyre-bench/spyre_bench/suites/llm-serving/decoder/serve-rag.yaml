@@ -1,0 +1,54 @@
+# yaml-language-server: $schema=../../../core/schemas/resources.schema.json
+# Requests against a running server, replaying the RAG prompt set.
+# One Benchmark per trace: a list element cannot be patched by a dotted path.
+# The records carry no output length, so every request shares one; ignore_eos
+# then fixes the token count the per-token latencies are averaged over.
+apiVersion: bench/v1alpha1
+kind: Benchmark
+metadata:
+  name: serve-rag
+  description: Replay of the RAG prompt set against a running server.
+spec:
+  type: perf
+  level: service
+  system: from-slot
+  workload:
+    type: llm/serve
+    flags: {bench_type: serve}
+    endpoint: /v1/chat/completions
+    output_len: 2048
+    load: {executor: closed, concurrency: 5, requests: 16}
+    inputs: [{name: prompts, dataset: trace-rag}]
+    sampling: {temperature: 0, ignore_eos: true}
+  context:
+    length_mode: dataset
+    token_basis: tokenizer
+    ttft_def: send_to_first_token
+    itl_def: token_gap
+  run:
+    cache: warm
+  # serve-sweep: the name carries the concurrency and the ingest reads that
+  # token. Keys no token spells hash empty, as in the rows already stored.
+  identity:
+    mode: ingest
+    profile: serve-sweep
+    discriminators:
+      - {key: run_mode, value: serve}
+      - {key: concurrency, from: case.load.concurrency}
+      - {key: num_prompts, value: ""}
+      - {key: max_model_len, value: ""}
+      - {key: max_num_seqs, value: ""}
+  matrix:
+    name_template: '{case}'
+    axes:
+      case:
+        slot: decoder_serve_rag
+        token: '{name}'
+        set:
+          tier: '{tier}'
+          est_hours: '{est_hours}'
+          system: '{system}'
+          environment: '{environment}'
+          workload.load.concurrency: '{concurrency}'
+          workload.load.requests: '{requests}'
+          identity.name: '{name}'

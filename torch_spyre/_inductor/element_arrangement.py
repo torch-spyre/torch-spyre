@@ -20,13 +20,15 @@ raises Unsupported when not compatible. It runs after
 
 ``insert_ea_shuffle`` runs after ``finalize_layouts`` commits the layouts and
 after ``insert_restickify``. It finds the ops that mix STANDARD and
-staggered operands and not broadcast (layout propagation case 3.3) and inserts a
-shuffle op for each EA mismatched operand. The committed output EA is retained,
-so layouts are not re-propagated. It first marks all such ops, then inserts the
-shuffles.
+staggered operands and not broadcast (layout propagation case 3.3), and the
+copies from a DL16_TO_FP32 operand into a mutation target short of whole stick
+pairs, and inserts a shuffle op for each EA mismatched operand. The committed
+output EA is retained, so layouts are not re-propagated. It first marks all such
+ops, then inserts the shuffles.
 """
 
 import sympy
+import torch
 
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.graph import GraphLowering
@@ -35,12 +37,13 @@ from torch._inductor.ir import (
     MutationLayoutSHOULDREMOVE,
     Pointwise,
     Reduction,
+    Scan,
     Scatter,
     StorageBox,
     TensorBox,
 )
 from torch._inductor.virtualized import V
-from torch_spyre._C import DataFormats, ElementArrangement, SpyreTensorLayout
+from torch_spyre._C import ElementArrangement, SpyreTensorLayout
 
 from .constants import STAGGERED_EAS, is_ea_compatible
 from .errors import Unsupported
@@ -51,8 +54,8 @@ from .loop_node import move_before
 from .pass_utils import (
     drop_loop_terms,
     indirect_info_from_op,
+    is_scan,
     is_topk,
-    origin_in_graph,
     place_copy_in_consumer_loops,
     redirect_computed_buffer_reads,
 )
@@ -205,9 +208,10 @@ def _insert_shuffle_op(
     The copy is an ``aten.clone`` lowered from the buffer itself (one FX node
     can lower to several buffers, so the FX node is not a reliable source). Its
     layout is the committed input layout with the EA changed, because a shuffle
-    only reorders elements within sticks, padded to whole stick pairs when either
-    side is ``DL16_TO_FP32`` so both sides have the same device size. Codegen emits a ``shuffle`` because
+    only reorders elements within sticks. Codegen emits a ``shuffle`` because
     input and output arrangements differ. The copy is tagged ``ea_shuffle``.
+    ``insert_staggered_ea_padding`` pads it to whole write groups, like any copy
+    out of ``DL16_TO_FP32``.
     """
     from .lowering import clone as lower_clone
 
@@ -234,16 +238,6 @@ def _insert_shuffle_op(
     if src_name not in shuffle_buf.get_read_names():
         raise _fail("the copy does not read it")
     shuffle_buf.layout = _with_ea(src_layout, target_ea)
-    if EA.DL16_TO_FP32 in (src_layout.device_layout.element_arrangement, target_ea):
-        # insert_staggered_ea_padding pads the DL16_TO_FP32 side to whole stick
-        # pairs; the shuffle only reorders within sticks, so both sides must match.
-        from .padding import _pad_upcast_output
-
-        _pad_upcast_output(
-            shuffle_buf,
-            shuffle_buf.layout,
-            DataFormats.SEN169_FP16.elems_per_stick(),
-        )
     shuffle_buf.ea_shuffle = True  # type: ignore[attr-defined]
     if isinstance(src, ComputedBuffer):
         decompose_provenance(
@@ -273,20 +267,36 @@ def _insert_shuffle_op(
 # ---------------------------------------------------------------------------
 def _get_op_name(op) -> str:
     """Extract the operation name from a node for validation."""
-    if not hasattr(op.data, "origins") or not op.data.origins:
+    origins = getattr(op.data, "origins", None)
+    if not origins:
         return ""
 
-    # Prefer the origin in the current lowering graph (subgraph-safe); fall back
-    # to an arbitrary origin when no graph context is available. That fallback
-    # may yield a parent-graph node for a subgraph buffer, which is safe *here*
-    # because this function only extracts a name string and never inserts into
-    # or mutates a graph. Do not gate graph-mutating logic on the result.
-    gl = V.graph
-    origin_node = None
-    if hasattr(gl, "graph"):
-        origin_node = origin_in_graph(op.data.origins, gl.graph)
-    if origin_node is None:
-        origin_node = next(iter(op.data.origins))
+    # A buffer lowered inside a HOP's subgraph (a ``while_loop`` body from
+    # for_each_tile, or a reused invoke_subgraph / nested_compile_region)
+    # inherits the ambient origins of the enclosing lowering context -- the
+    # HOP call node itself and its subgraph get_attr nodes, which all live in
+    # the *parent* graph -- in addition to its own subgraph's compute node.
+    # Matching against the current lowering graph (``V.graph``) is not a safe
+    # way to pick the real one out: after splicing, the parent graph that
+    # holds the HOP *is* the current lowering graph, while the subgraph's own
+    # compute node still points at its original (pre-splice) graph object, so
+    # a graph-identity match would select the enclosing HOP node instead.
+    # Skip origins whose graph holds a HOP call and take the first of what
+    # remains; when every origin belongs to such a graph (no subgraph node
+    # survived, or there was no HOP at all -- the common, non-loop case),
+    # fall back to the first origin overall. That matches what the non-loop
+    # case has always resolved to: the old origin_in_graph's own fallback was
+    # also the first origin. Taking the *last* candidate instead broke that
+    # case -- a reshape fused right after a layer_norm picks the reshape's
+    # own node as last, not the layernormnorm node that produced the EXX2
+    # buffer, so the EXX2 exemption below stopped matching.
+    hop_graphs = {
+        n.graph
+        for n in origins
+        if isinstance(getattr(n, "target", None), torch._ops.HigherOrderOperator)
+    }
+    candidates = [n for n in origins if n.graph not in hop_graphs]
+    origin_node = (candidates or list(origins))[0]
 
     target = getattr(origin_node, "target", None)
     if target and hasattr(target, "name"):
@@ -393,6 +403,41 @@ def _shuffle_targets_with_reason(
     return targets, "mixed_ea_needs_shuffle"
 
 
+def _copies_into_partial_stick_pair(
+    graph: GraphLowering, op, stls: dict[str, SpyreTensorLayout]
+) -> bool:
+    """True if ``op`` copies a DL16_TO_FP32 operand into a mutation target that
+    ends inside a write group (``write_group_elems``), e.g. at an odd FP32 stick.
+
+    Such a copy un-staggers whole stick pairs, so it writes past the target. A
+    buffer the op owns is padded to whole pairs instead
+    (``insert_staggered_ea_padding``), but a mutation target, e.g. a graph input
+    written by ``copy_``, cannot be: the operand is shuffled into a padded buffer
+    first, and the op copies the sticks the target holds.
+    """
+    from .padding import write_group_elems, write_group_shortfall
+
+    if not isinstance(op.data, Pointwise) or len(stls) != 1:
+        return False
+    if not isinstance(op.get_layout(), MutationLayoutSHOULDREMOVE):
+        return False
+    (stl,) = stls.values()
+    if stl.element_arrangement != EA.DL16_TO_FP32 or _is_broadcast(stl):
+        return False
+    out_layout = _committed_layout(graph, op.get_name())
+    if (
+        out_layout is None
+        or out_layout.device_layout.element_arrangement != EA.STANDARD
+    ):
+        return False
+    out_stl = out_layout.device_layout
+    group_elems = write_group_elems(
+        (stl.element_arrangement, out_stl.element_arrangement),
+        (stl.device_size[-1], out_stl.device_size[-1]),
+    )
+    return write_group_shortfall(op, out_layout, group_elems) is not None
+
+
 def _without_constants(
     graph: GraphLowering, stls: dict[str, SpyreTensorLayout]
 ) -> dict[str, SpyreTensorLayout]:
@@ -414,7 +459,7 @@ def _mark_mismatched_ea(
     for op in graph.operations:
         if not (
             isinstance(op, ComputedBuffer)
-            and isinstance(op.data, (Pointwise, Reduction))
+            and isinstance(op.data, (Pointwise, Scan, Reduction))
         ):
             continue
         out_stl = _committed_stl(graph, op.get_name())
@@ -435,18 +480,35 @@ def _mark_mismatched_ea(
         in_str = ", ".join(_get_compact_buf_info(graph, n, s) for n, s in stls.items())
         stls_no_const = _without_constants(graph, stls)
 
-        if is_topk(op):
+        if is_topk(op) or is_scan(op):
+            # topk and scan (non_zero_pos_to_idx) only accept STANDARD inputs.
+            kind = "topk" if is_topk(op) else "scan"
             targets = {
                 n: EA.STANDARD
                 for n, s in stls_no_const.items()
                 if s.element_arrangement != EA.STANDARD
             }
-            reason = "topk_requires_STANDARD" if targets else "topk_already_STANDARD"
+            reason = (
+                f"{kind}_requires_STANDARD" if targets else f"{kind}_already_STANDARD"
+            )
             _log_ea_decision(
                 op_name, op_type, out_shape, out_ea, in_str, targets, reason
             )
             if targets:
                 marked.append((op, targets))
+            continue
+        if _copies_into_partial_stick_pair(graph, op, stls_no_const):
+            targets = {name: EA.STANDARD for name in stls_no_const}
+            _log_ea_decision(
+                op_name,
+                op_type,
+                out_shape,
+                out_ea,
+                in_str,
+                targets,
+                "output_holds_partial_stick_pair",
+            )
+            marked.append((op, targets))
             continue
         if len(stls) < 2:
             continue
