@@ -67,10 +67,12 @@ defaults:
 jobs:
   sendnn:
     name: sendnn-stack benchmarks (advisory)
-    # No card: it belongs to the sendnn pod. x0 is the repo's card-free set.
+    # No card: it belongs to the sendnn pod, so this asks for none. The ingest
+    # pool carries no spyre_pf label at all ("cardless ingest pool ... isolated"
+    # in its values file), so adding spyre_pf_x0 here matches no runner and the
+    # job queues for ever -- those labels belong to the card-image pools.
     runs-on:
       - x86_64
-      - spyre_pf_x0
       - linux
       - ${{ inputs.runner_label }}
     timeout-minutes: 180
