@@ -2634,15 +2634,18 @@ def test_box_view_of_sharded_copies_only_its_part(name):
 
 @requires_emulation
 def test_box_view_of_sharded_converting_copy_copies_only_its_part():
-    # A copy to the CPU that changes the dtype narrows like one that does not.
+    # A copy to the CPU that changes the dtype narrows like one that does not:
+    # it moves one stick column of each shard, as column_shard_0 does.
     n = num_shards()
     cpu = _box_source((4 * n, 64 * _K), torch.float16)
     x = _sharded(cpu, 0, n)
+    shard_bytes = torch.spyre.sharding_info(x).shard_device_bytes
 
     _, same_dtype_bytes = _d2h_bytes(lambda: x[:, -1].cpu())
     got, nbytes = _d2h_bytes(lambda: x[:, -1].to("cpu", torch.float32))
 
     assert torch.equal(got, cpu[:, -1].to(torch.float32))
+    assert nbytes == n * shard_bytes // _K
     assert nbytes == same_dtype_bytes
 
 
