@@ -832,7 +832,8 @@ Environment Variables
      - Emit a native conv2d SDSC (``opFuncName="conv2d"`` on the ``pt``
        unit) instead of the im2col + matmul decomposition. Off by default
        (``0``); the decomposition remains the default path and the fallback
-       for grouped, transposed, or non-fp16 cases
+       for grouped, transposed, or non-fp16 cases. Despite the name, it also
+       lowers conv1d (3D input)
    * - ``SPYRE_INDUCTOR_DISABLE_CONV2D_SPATIAL_SPLIT``
      - For a strided direct-lowered conv2d, forbid splitting the output
        spatial dims across cores so each core computes whole spatial rows

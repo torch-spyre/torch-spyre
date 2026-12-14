@@ -110,7 +110,8 @@ def pool_allocated_by_frontend() -> bool:
 # Emit a native conv2d SDSC (opFuncName="conv2d" on the "pt" unit) instead of
 # the im2col+matmul decomposition (conv2d_via_bmm_decomp). Off by default: the
 # decomposition remains the default path and the fallback for cases the direct
-# lowering does not yet support (grouped/transposed/non-fp16).
+# lowering does not yet support (grouped/transposed/non-fp16). Despite the name,
+# it also lowers conv1d (3D input).
 conv2d_direct_lowering: bool = os.environ.get("SPYRE_CONV2D_DIRECT", "0") == "1"
 
 # Allow the pool lowering to accept a geometrically unsafe shape: batch > 1
