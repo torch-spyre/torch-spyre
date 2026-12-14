@@ -42,7 +42,7 @@ defaults:
     shell: bash
 
 env:
-  BENCH_ENVIRONMENT: one-device
+  BENCH_ENVIRONMENT: spyre-1card
   PREBAKED_VENV_PATH: /home/senuser/.venv
   RUNNER_SETUP_SCRIPT: /etc/profile.d/ibm-aiu-setup.sh
   BENCH_INVOKER: gha
