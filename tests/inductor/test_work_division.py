@@ -85,6 +85,7 @@ from torch_spyre._inductor.loop_node import LoopCarryRecord
 from torch_spyre._inductor.pass_utils import copy_op_metadata
 from torch_spyre._inductor.pass_utils import PerCoreView, SchedNodeArg, op_read_writes
 from torch_spyre._inductor.scratchpad import allocator as allocator_module
+from torch_spyre._inductor.scratchpad import boundary_clones as boundary_clones_module
 from torch_spyre._inductor.scratchpad import coarse_tiling as coarse_tiling_module
 from torch_spyre._inductor.scratchpad import lx_relayout
 from torch_spyre._inductor.scratchpad.allocator import (
@@ -3614,7 +3615,11 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                 {"side_effect": lambda op: op.get_name() == "matmul"},
             ),
         ]:
-            for module in (allocator_module, work_division_module):
+            for module in (
+                allocator_module,
+                boundary_clones_module,
+                work_division_module,
+            ):
                 if hasattr(module, target):
                     stack.enter_context(patch.object(module, target, **kwargs))
         return stack
@@ -3830,6 +3835,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             for target, kwargs in (
                 ("utils.op_read_writes", {"side_effect": lambda op: self.rw[op]}),
                 ("allocator.clone_at_graph_boundaries", {"return_value": True}),
+                ("boundary_clones.clone_at_graph_boundaries", {"return_value": True}),
                 ("allocator.mem_usage_by_buf", {"return_value": mem_usage}),
                 ("allocator.materialize_lx_relayouts", {}),
             ):
