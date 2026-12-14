@@ -62,6 +62,7 @@ from torch._inductor.ir import (
 )
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
+from torch.utils._sympy.symbol import SymT, symbol_is_type
 
 from torch_spyre._C import SpyreTensorLayout
 
@@ -78,6 +79,7 @@ from ..pass_utils import (
     iteration_space_from_op,
     op_read_writes,
     replace_computed_buffer_body,
+    set_inner_fn,
     try_device_coordinates,
 )
 from ..ir import FixedTiledLayout
@@ -453,7 +455,9 @@ def _has_indirect_access(op: ComputedBuffer) -> bool:
     read_writes = op_read_writes(op)
     return any(
         isinstance(dep, MemoryDep)
-        and any(str(s).startswith(("indirect", "tmp")) for s in dep.index.free_symbols)
+        and any(
+            symbol_is_type(s, (SymT.INDIRECT, SymT.TMP)) for s in dep.index.free_symbols
+        )
         for dep in (*read_writes.reads, *read_writes.writes)
     )
 
@@ -1342,7 +1346,8 @@ def _patch_consumers(
             with read_through, V.set_ops_handler(handler):
                 return _orig(*args)
 
-        object.__setattr__(consumer.data, "inner_fn", new_inner_fn)
+        # Through set_inner_fn: a Scan loads via inner_fns, which must follow.
+        set_inner_fn(consumer.data, new_inner_fn)
         new_consumer = replace_computed_buffer_body(
             consumer,
             consumer.data,

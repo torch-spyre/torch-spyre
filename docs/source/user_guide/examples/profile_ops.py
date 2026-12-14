@@ -883,9 +883,9 @@ def _relayout_workload():
 
     Whether a relayout fired is checked after the compile (``_check_relayout``): a run
     whose relayout count is not what its divisions ask for is reported FAILED rather
-    than stored under a label that says otherwise. That also catches an `off` run
-    whose solve failed: the greedy fallback plans relayouts under
-    SPYRE_LX_PLANNER_RELAYOUT, which this flag does not gate.
+    than stored under a label that says otherwise. An `off` run whose solve failed
+    still passes it: the first-fit fallback plans no LX relayouts, because no
+    placement-only solver supports paired buffers.
     """
     import torch_spyre._inductor.wsr.propagate_named_dims as pnd
     from torch._inductor.codecache import FxGraphCache

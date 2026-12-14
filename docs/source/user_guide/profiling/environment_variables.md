@@ -65,6 +65,7 @@ The `torch_spyre.*` namespace is only for the `TORCH_LOGS` environment variable.
 | Variable | Effect |
 |---|---|
 | `SENCORES=<1..32>` | Number of Spyre cores to target (default 32) |
+| `SPYRE_DEVICE_AGNOSTIC_CACHE=1` | Key a graph on the current card without the device index, and have its generated code allocate on the card of the process that loads it, so processes on different cards (TP ranks) share one FX graph cache entry. Assumes one card per process and `torch._inductor.config.wrap_inductor_compiled_regions` off. A graph that names another card keeps its device in the key, and code that still names a card is not cached. Off by default |
 
 ## Declared-range checks
 
@@ -329,6 +330,23 @@ to pick the device for the current process:
 | Variable | Effect |
 |---|---|
 | `LOCAL_RANK` | Per-process rank set by `torchrun`; used to select the device for each child process (defaults to 0 if unset) |
+
+Loading the backend reads none of the rank variables (`RANK`, `WORLD_SIZE`,
+`LOCAL_RANK`, `LOCAL_WORLD_SIZE`) and does not start the device runtime, so it
+does not open the card. This holds for both ways of loading it: `import torch`
+with backend autoload on, and, with `TORCH_DEVICE_BACKEND_AUTOLOAD=0`,
+`import torch_spyre` followed by `torch_spyre._autoload()` (the import alone
+does not load the backend then). The variables are read when the runtime
+starts, at the first device operation or at `init_process_group` with the
+`spyreccl` backend, and again by spyre-comms when that process group is
+created.
+
+A launcher therefore only has to set the variables before either of those. It
+does not need `TORCH_DEVICE_BACKEND_AUTOLOAD=0` to delay the load, nor to keep
+a parent process that loads the backend off the card;
+`tests/distributed/test_rank_env.py` checks this. Such a parent must still
+avoid device operations, including `torch.manual_seed`, which seeds the Spyre
+generator and so starts the runtime.
 
 Set by the OpenShift AIU operator (or manually); not read directly by
 torch-spyre's device-enumeration code:
