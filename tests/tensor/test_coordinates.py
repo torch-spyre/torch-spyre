@@ -2640,10 +2640,14 @@ class TestSliceOfMergedDimAlignment(TestCase):
         size, coords, _ = self._coords(self.PADDED, start, length)
         it_space = {self.c0: (sympy.Integer(2), 1), self.c1: (sympy.Integer(length), 1)}
         out = {
+            "elems_per_stick": 64,
             "size": [length, 1, 2, 64],
             "coordinates": [self.c1, sympy.S.Zero, self.c0, sympy.S.Zero],
         }
-        return align_tensors(it_space, [{"size": size, "coordinates": coords}, out])
+        return align_tensors(
+            it_space,
+            [{"size": size, "coordinates": coords, "elems_per_stick": 64}, out],
+        )
 
     def test_fused_offset_counts_inner_elements(self):
         size, coords, ranges = self._coords(self.DENSE, 64, 256)
@@ -2677,8 +2681,13 @@ class TestSliceOfMergedDimAlignment(TestCase):
         # address 16*z + c1 + 24 and must not be rejected.
         c1, c2 = self.c1, sympy.Symbol("c2", integer=True, nonnegative=True)
         it_space = {c1: (sympy.Integer(256), 1), c2: (sympy.Integer(64), 1)}
-        dense = {"size": [320, 1, 64], "coordinates": [c1 + 24, sympy.S.Zero, c2]}
+        dense = {
+            "elems_per_stick": 64,
+            "size": [320, 1, 64],
+            "coordinates": [c1 + 24, sympy.S.Zero, c2],
+        }
         split = {
+            "elems_per_stick": 64,
             "size": [16, 16, 64],
             "coordinates": [sympy.Mod(c1, 16), sympy.floor(c1 / 16), c2],
         }
@@ -2694,10 +2703,12 @@ class TestSliceOfMergedDimAlignment(TestCase):
         v = sympy.Symbol("v", integer=True, nonnegative=True)
         it_space = {v: (sympy.Integer(100), 1)}
         stick = {
+            "elems_per_stick": 64,
             "size": [2, 64],
             "coordinates": [sympy.floor(v / 64), sympy.Mod(v, 64)],
         }
         split = {
+            "elems_per_stick": 64,
             "size": [16, 7, 64],
             "coordinates": [sympy.Mod(v, 16), sympy.floor(v / 16), sympy.S.Zero],
         }
