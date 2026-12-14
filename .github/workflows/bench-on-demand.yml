@@ -510,9 +510,10 @@ jobs:
 
   # The old (sendnn) stack's half of the comparison.
   #
-  # Keyed off the selection name, not a new input: a Selection is the right
-  # noun and the dispatch list is already long. Needs no card -- the
-  # benchmark runs in a sendnn pod that holds its own.
+  # Keyed off a `sendnn-*` selection name rather than a new input, since the
+  # dispatch list is already long. The name is a routing label here: this leg
+  # runs the perf suite directly and resolves no catalog. Needs no card --
+  # the benchmark runs in a sendnn pod that holds its own.
   sendnn:
     name: sendnn-stack benchmarks (advisory)
     needs: [artifact_identity]

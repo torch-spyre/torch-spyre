@@ -14,7 +14,7 @@ on:
   workflow_call:
     inputs:
       selection:
-        description: The sendnn Selection that asked for this run; recorded, not resolved here.
+        description: Label for the run, recorded in the summary. No catalog resolves it.
         required: false
         type: string
         default: sendnn-core

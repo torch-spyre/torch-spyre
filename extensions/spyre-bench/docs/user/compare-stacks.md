@@ -17,7 +17,7 @@ are two rows of one benchmark, not two benchmarks.
 
 ## Who owns what
 
-This repo owns the workload (`deploy/sendnn/`, the orchestrator, the catalog).
+This repo owns the workload (`deploy/sendnn/` and the orchestrator).
 **spyre-frameworks owns the quota, the Kueue queues and the claim shapes** — the
 split its own docs draw for every non-CI card user. So the Deployment uses the
 shared `spyre-x1` claim template and carries `kueue.x-k8s.io/queue-name: dev`,
@@ -82,17 +82,22 @@ skew; nothing bounds host variance. Treat a few percent as noise.
 
 ## Which stack a row came from
 
-Three independent markers, in increasing order of how much they assume:
+Two independent markers, both set by the ingest from the report itself:
 
-| Marker | Set by |
+| Marker | Value for the old stack |
 |---|---|
-| `benchmark_runs.backend` | the ingest, from the report's metric |
-| `props['report_kind']` | the ingest (`perf-suite-sendnn-txt` for the old stack) |
-| `props['system.backend']` | spyre-bench, from the `System` in `benchmarks-sendnn/` |
+| `benchmark_runs.backend` | `sendnn` |
+| `props['report_kind']` | `perf-suite-sendnn-txt` |
 
-The first is a column and part of the table's sort key, so prefer it for queries.
-The third is only present on runs that went through the `benchmarks-sendnn/`
-catalog, which is what makes a spyre-bench run self-describing.
+Prefer `backend` for queries: it is a real column and part of the table's sort key
+(`ORDER BY (component, run_id, benchmark_id, backend)`), and it is what the
+comparison view joins on. `report_kind` is independent provenance — which producer
+format the row came from — so the two agreeing is a useful cross-check.
+
+There is deliberately no second spyre-bench catalog for the old stack. A `System`
+with `backend: sendnn` would also put the stack in `props['system.backend']`, but
+it would need its own catalog root — a catalog is read recursively and holds
+exactly one Project — and the column above already answers the question.
 
 ## Scope
 
