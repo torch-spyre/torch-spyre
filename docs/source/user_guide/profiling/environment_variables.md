@@ -96,8 +96,9 @@ TORCH_SPYRE_TIMING=1 TORCH_SPYRE_TIMING_OUT=/tmp/rec.json python3 my_model.py
 
 ### Compile timings in a profiler trace
 
-With `TORCH_SPYRE_TIMING_TRACE=1`, every region in the tables below is also a
-span in a running `torch.profiler` trace. A span has the same name as its
+With `TORCH_SPYRE_TIMING_TRACE=1`, the regions in the tables below are also
+spans in a running `torch.profiler` trace, apart from the two exceptions
+listed after the example. A span has the same name as its
 region (`pipeline:...`, `pass:...`, `stage:...`), uses category `cpu_op`, and
 sits on the row of the thread that compiles. It nests under PyTorch's own
 `... (dynamo_timed)` compile spans, so one trace shows the compile and the
@@ -151,7 +152,17 @@ prof.export_chrome_trace("trace.json")
   `stage:torch:entire_frame_compile` appears as
   `_compile.compile_inner (dynamo_timed)`). A few mirrored phases, such as the
   compiled-autograd ones, have no span at all.
-- With no profiler recording, the setting adds nothing to a compile.
+- `stage:SpyreAsyncCompile:backend_compile` is not a span either. When the
+  backend runs in this process (one compile thread, or the KTIR path), its
+  call already has a `dbo-opt:<kernel>` span, with or without this setting.
+  With more than one compile thread, Inductor's worker processes run the
+  backend, so neither is in the trace; the time the compile spends waiting
+  for them is PyTorch's `async_compile.wait (dynamo_timed)` span.
+- With no profiler recording, the setting adds nothing measurable to a
+  compile. While one records, each span's open and close is counted in the
+  enclosing region's `inclusive_ns` and `self_ns`, so compare a JSON record
+  taken with spans only against another taken with spans; for a baseline,
+  record without a profiler.
 
 Each event carries `inclusive_ns` and `self_ns` (inclusive minus direct
 children), so a pipeline total and its per-pass breakdown can be read from

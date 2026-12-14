@@ -379,7 +379,8 @@ def _warn_span_failure(name: str, exc: BaseException) -> None:
         return
     _span_failure_warned = True
     logger.warning(
-        "timing region %s not added to the profiler trace: %s: %s",
+        "timing region %s not added to the profiler trace: %s: %s "
+        "(further span failures in this process are not reported)",
         name,
         type(exc).__name__,
         exc,
@@ -543,13 +544,18 @@ def stage(name: str, **meta: Any) -> ContextManager[_Event]:
 
     With ``timing_trace`` on and a profiler recording, the region is also a span
     of the same name in the profiler trace, whether or not ``timing`` is on.
+    ``BACKEND_COMPILE_EVENT`` is the exception: its call sites already open a
+    ``dbo-opt:<kernel>`` span of their own, in every trace, so a second span
+    for the same region would only repeat it.
     """
     region: ContextManager[_Event] = (
         RECORDER.stage(name, **meta) if config.timing else _NULL_REGION
     )
-    # The profiler flag is read first: it is a plain module attribute, while a
-    # config read costs ~1 us, so a compile nobody is profiling pays nothing more.
-    if is_trace_enabled():
+    # is_trace_enabled reads the profiler flag, a plain module attribute, before
+    # config.timing_trace, a config read of ~1 us. With no profiler recording, a
+    # region costs that call and attribute read more than it did before spans,
+    # and never reads the setting or builds a span.
+    if is_trace_enabled() and name != BACKEND_COMPILE_EVENT:
         return _profiler_span(region, name, meta)
     return region
 

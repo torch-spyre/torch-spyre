@@ -824,12 +824,65 @@ class TestProfilerSpans:
             # A span that never opened is never closed.
             span.__exit__.assert_not_called()
 
-    def test_graph_pipeline_pass_spans_are_named_without_a_record(self, tmp_path):
+    def test_a_real_span_that_fails_to_open_leaves_nothing_open(self, monkeypatch):
+        """A real profiler span, not a mock, that raises as it opens.
+
+        stage() never passes an int wider than int64, so the span is built here
+        directly: one that raises in __enter__ must leave no half-open span for
+        the next region to nest under, and is not closed, since closing a span
+        that never opened trips an internal assert in the profiler.
+        """
+        monkeypatch.setattr(timing_recorder, "_span_failure_warned", False)
+        with (
+            config.patch({"timing": True, "timing_trace": True}),
+            patch.object(timing_recorder.logger, "warning") as warning,
+            _profiling(record_shapes=True) as prof,
+        ):
+            bad = timing_recorder._ProfilerSpan(
+                timing_recorder.RECORDER.stage("pass:P:bad"),
+                torch._C._profiler._RecordFunctionFast(
+                    "pass:P:bad", (), {"wide": 2**70}
+                ),
+                "pass:P:bad",
+            )
+            with bad:
+                pass
+            with timing_recorder.stage("pass:P:after"):
+                pass
+        # The premise: the profiler really refused the span as it opened.
+        assert warning.call_count == 1
+        spans = _spans(prof)
+        assert set(spans) == {"pass:P:after"}
+        assert spans["pass:P:after"].cpu_parent is None
+        assert set(_by_name(timing_recorder.RECORDER)) == {"pass:P:bad", "pass:P:after"}
+        assert all(event.is_closed for event in timing_recorder.RECORDER.events)
+
+    def test_the_backend_compile_has_no_span_of_its_own(self):
+        """Its call sites already open a dbo-opt:<kernel> span; one is enough."""
+        with config.patch({"timing": True, "timing_trace": True}):
+            with _profiling() as prof:
+                with timing_recorder.stage(
+                    timing_recorder.BACKEND_COMPILE_EVENT, kernel="k", tool="dbo-opt"
+                ):
+                    pass
+        assert _spans(prof) == {}
+        assert set(_by_name(timing_recorder.RECORDER)) == {
+            timing_recorder.BACKEND_COMPILE_EVENT
+        }
+
+    @pytest.mark.parametrize(
+        "pipeline_name", ["CustomPreGradPasses", "CustomPrePasses", "CustomPostPasses"]
+    )
+    def test_graph_pipeline_pass_spans_are_named_without_a_record(
+        self, tmp_path, pipeline_name
+    ):
         """With only the trace on, graph-pipeline passes still get their own
         names and their input_nodes args, not an empty name per pass, and the
-        output counts only the JSON record keeps are not taken."""
-        from torch_spyre._inductor.passes import CustomPrePasses
+        output counts only the JSON record keeps are not taken. Every graph
+        pipeline is checked, since each is a separate span name in a trace."""
+        from torch_spyre._inductor import passes
 
+        pipeline_class = getattr(passes, pipeline_name)
         graph = MagicMock()
         graph.nodes = _CountingNodes([MagicMock(), MagicMock()])
 
@@ -839,7 +892,7 @@ class TestProfilerSpans:
         def second_pass(g):
             pass
 
-        pipeline = CustomPrePasses.__new__(CustomPrePasses)
+        pipeline = pipeline_class.__new__(pipeline_class)
         pipeline.passes = [first_pass, second_pass]
 
         with (
@@ -852,11 +905,12 @@ class TestProfilerSpans:
         ):
             pipeline(graph)
 
-        first = _pass_event(CustomPrePasses, "first_pass")
-        second = _pass_event(CustomPrePasses, "second_pass")
+        first = _pass_event(pipeline_class, "first_pass")
+        second = _pass_event(pipeline_class, "second_pass")
         spans = _spans(prof)
-        assert set(spans) == {"pipeline:CustomPrePasses", first, second}
-        assert spans[first].cpu_parent is spans["pipeline:CustomPrePasses"]
+        pipeline_span = f"pipeline:{pipeline_name}"
+        assert set(spans) == {pipeline_span, first, second}
+        assert spans[first].cpu_parent is spans[pipeline_span]
         (second_event,) = _trace_events(prof, tmp_path, second)
         assert second_event["args"]["input_nodes"] == 3
         assert timing_recorder.RECORDER.events == ()
