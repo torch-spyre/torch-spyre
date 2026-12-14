@@ -193,9 +193,10 @@ lx_extended_ownership: bool = os.getenv("SPYRE_LX_EXTENDED_OWNERSHIP", "1").lowe
 # offer it no relayout candidates, so an edge whose views differ spills to HBM, and
 # nothing else about the plan changes; unlike SPYRE_LX_PLANNER_RELAYOUT=0, which
 # also turns off restickify residency and fused-axis views. It does not gate the
-# greedy fallback after a failed solve, which plans relayouts under
-# SPYRE_LX_PLANNER_RELAYOUT. For measuring what a relayout is worth (the cost-model
-# sweep's `relayout` op) and for tests that need the spill side of an edge.
+# first-fit fallback after a failed solve, which plans no LX relayouts: no
+# placement-only solver supports paired buffers. For measuring what a relayout is
+# worth (the cost-model sweep's `relayout` op) and for tests that need the spill
+# side of an edge.
 lx_solver_relayout: bool = os.getenv("SPYRE_LX_SOLVER_RELAYOUT", "1").lower() in (
     "1",
     "true",
@@ -218,7 +219,7 @@ lx_solver_relayout_groups_per_edge: int = int(
 # super-linearly in the number of free copy residency literals (measured on the
 # spyre_attn decode graph: 16 copies 5 s, 64 copies 13 s, 160 copies 40 s, 312
 # copies past the 120 s limit). Constant-binding single-division copies and the
-# cost printer's lin_max proxy variables removed that cost, and a priced model
+# table lowering's lin_max operand variables removed that cost, and a priced model
 # searched without presolve can exhaust memory in the LNS workers. Kept as an
 # escape hatch for a graph where presolve still outlives the time limit.
 lx_solver_relayout_presolve_max_copies: int = int(
@@ -236,11 +237,6 @@ sencores: int = int(os.getenv("SENCORES", "32"))
 # on the device: see spyre_kernel._check_sen1p5_matmul_inputs.
 sen1p5: bool = os.environ.get("SENARCH", "").lower() == "sen1p5"
 
-# Symbolic-dim knobs consumed by compute_granularity in pass_utils.py.
-# The pointwise work-division PR (#2499) wires that helper into the
-# compilation pipeline; until then these knobs are read only by the
-# helper and its unit tests. See #2284, #2287 for the design.
-
 # Cap on bucket count (= max_size / granularity): the number of candidate
 # iterations of a loop over a declared dimension, one correction slot each.
 # 256 covers a 32K context at 128 tokens per page with granularity 1. Nothing
@@ -256,11 +252,6 @@ max_buckets: int = int(os.getenv("MAX_BUCKETS", "256"))
 # enforcing it at the reservation means a future caller can't quietly drop
 # below it.
 min_reserved_dim_size: int = int(os.getenv("MIN_RESERVED_DIM_SIZE", "8"))
-
-# Soft floor on the auto-derived granularity when mark_dynamic(min=...)
-# is not provided. Keeps the picked granularity from collapsing to a
-# very small divisor when max_size has many of them.
-min_default_granularity: int = int(os.getenv("MIN_DEFAULT_GRANULARITY", "4"))
 
 
 def reservation_violations(
@@ -425,12 +416,11 @@ enable_reduction_tiling: bool = (
     os.environ.get("SPYRE_INDUCTOR_ENABLE_REDUCTION_TILING", "1") == "1"
 )
 
-# For K-split matmuls, permute physical core IDs so the cores collaborating on a
-# K reduction land on adjacent ring positions, cutting PSUM chain hops from m*n
-# to 1. The split itself is chosen by the cost-model planner; this only reorders
-# cores at SDSC emission. Set SPYRE_CORE_ID_K_FAST_EMISSION=0 to disable.
-core_id_k_fast_emission: bool = (
-    os.environ.get("SPYRE_CORE_ID_K_FAST_EMISSION", "1") == "1"
+# Give split plain reductions (K_FAST_REDUCTION_OPS) the K-fast core order of
+# split-K matmuls: the cores that share one output slice get adjacent core IDs.
+# This only reorders cores; the planner picks the split.
+k_fast_plain_reductions: bool = (
+    os.environ.get("SPYRE_K_FAST_PLAIN_REDUCTIONS", "1") == "1"
 )
 
 # When True (default), HBM tensor addresses are emitted as runtime symbols
@@ -448,7 +438,6 @@ sdsc_cache: bool = os.environ.get("SPYRE_INDUCTOR_SDSC_CACHE", "1") == "1"
 
 # Layout solver class used by default in scratchpad.allocator.ScratchpadAllocator.
 # Options:
-#  "greedy":       GreedyLayoutSolver,
 #  "bestfit":      BestFitLayoutSolver,
 #  "firstfit":     FirstFitLayoutSolver,
 #  "simulated_annealing":  SimulatedAnnealingLayoutSolver, or -- when
@@ -459,33 +448,56 @@ sdsc_cache: bool = os.environ.get("SPYRE_INDUCTOR_SDSC_CACHE", "1") == "1"
 #              LX placement, minimizing HBM transfer traffic) (default).
 #
 # For "cpsat" and "simulated_annealing" the value names a solver *family* whose
-# joint-ness is selected by ``co_optimizing_lx_planning``; for the gap-based
-# solvers, co-optimization instead requires wrapping them in
-# ExhaustiveSearchSolver -- see ``allow_exhaustive_search`` below, which gates
-# that wrapping.
+# joint-ness is selected by ``co_optimizing_lx_planning``; the placement-only
+# solvers cannot co-optimize (see ``co_optimizing_lx_planning`` below). The
+# joint "simulated_annealing" solver's search effort is set by
+# ``sa_coopt_restarts`` and ``sa_coopt_steps_per_buffer`` below.
 
-layout_solver: Literal[
-    "greedy", "bestfit", "firstfit", "cpsat", "simulated_annealing"
-] = os.environ.get("LAYOUT_SOLVER", "cpsat")  # type: ignore[assignment]
+layout_solver: Literal["bestfit", "firstfit", "cpsat", "simulated_annealing"] = (
+    os.environ.get("LAYOUT_SOLVER", "cpsat")  # type: ignore[assignment]
+)
 
 # co_optimizing_lx_planning requires a layout_solver whose solver is natively
 # core-division-capable ("cpsat" with ortools installed, or
-# "simulated_annealing"). Every other combination -- "greedy"/"bestfit"/
-# "firstfit", or "cpsat" without ortools -- can only participate in
-# co-optimization by wrapping the placement-only solver in
-# ExhaustiveSearchSolver, an expensive DFS over core-division candidates.
-# That is opt-in: select_allocator() raises ValueError for such a combination
-# unless this is explicitly set. Set ALLOW_EXHAUSTIVE_SEARCH=1 to opt in.
-allow_exhaustive_search: bool = os.environ.get("ALLOW_EXHAUSTIVE_SEARCH", "0") == "1"
+# "simulated_annealing"). Every other combination -- "bestfit"/"firstfit", or
+# "cpsat" without ortools -- raises ValueError in select_allocator(); set
+# co_optimizing_lx_planning=False to use placement-only solving.
 
 # Wall-clock budget for one CP-SAT solve, in seconds. This applies to the cost
 # objective or to each phase of the fallback lexicographic objective, not the
 # whole compilation. A timeout can return a feasible plan without proving
 # optimality; without an incumbent it raises SolveError and scratchpad_planning
-# falls back to greedy placement. Override for difficult graphs; 0 disables
+# falls back to first-fit placement. Override for difficult graphs; 0 disables
 # the limit.
 cpsat_time_limit_seconds: float = float(
     os.environ.get("CPSAT_TIME_LIMIT_SECONDS", "60")
+)
+
+# The largest table, in entries, the CP-SAT cost objective's table lowering
+# (``scratchpad/cpsat_table_lowering.py``) makes.
+cpsat_table_cap: int = int(os.environ.get("CPSAT_TABLE_CAP", "8192"))
+
+# What a CP-SAT solve does when the table lowering refuses its cost objective: a
+# table past ``cpsat_table_cap``, or a node it has no lowering for. Off (the
+# default), the refusal fails the compile with ``TableLoweringError``. On, the
+# solve logs a warning and falls back to its lexicographic ladder objective, which
+# prices no relayout. Set CPSAT_TABLE_LOWERING_FALLBACK=1 to unblock a graph the
+# tables refuse without a code change.
+cpsat_table_lowering_fallback: bool = (
+    os.environ.get("CPSAT_TABLE_LOWERING_FALLBACK", "0") == "1"
+)
+
+# Independent SA co-optimizer anneals per solve (layout_solver
+# "simulated_annealing" with co_optimizing_lx_planning). Each starts from the
+# same seed state with seed sa_cooptimizer._SEED + k; the lowest-energy plan
+# wins, ties to the lowest seed, so the result is still reproducible. Must be
+# at least 1. (#4857)
+sa_coopt_restarts: int = int(os.environ.get("SPYRE_SA_COOPT_RESTARTS", "1"))
+
+# Anneal steps per buffer that carries a division decision, per restart; capped
+# by sa_cooptimizer._MAX_STEPS. Must be at least 1.
+sa_coopt_steps_per_buffer: int = int(
+    os.environ.get("SPYRE_SA_COOPT_STEPS_PER_BUFFER", "200")
 )
 
 
@@ -544,8 +556,10 @@ validate_op_specs: bool = os.environ.get("SPYRE_VALIDATE_OP_SPECS", "1") == "1"
 # Check that graph.operations is topologically ordered after every
 # pre-scheduling pass, not only after the last one. The check after the last
 # pass always runs and catches any pass that breaks the order; this one names
-# the pass that did. Off by default because it re-extracts the read set of
-# every operation after every pass. Set SPYRE_VALIDATE_EVERY_PASS=1 to enable.
+# the pass that did. Also checks that no op holds a buffer a pass replaced
+# without repointing it (spyre-inference#1942). Off by default because it
+# re-extracts the read set of every operation after every pass. Set
+# SPYRE_VALIDATE_EVERY_PASS=1 to enable.
 validate_every_pass: bool = os.environ.get("SPYRE_VALIDATE_EVERY_PASS", "0") == "1"
 
 # Solver-driven coarse tiling: let the co-optimizing solve choose a coarse
@@ -603,6 +617,9 @@ lx_same_tile_group_relayout: bool = (
 lx_collective_output_staging: bool = (
     os.environ.get("SPYRE_LX_COLLECTIVE_OUTPUT_STAGING", "1") == "1"
 )
+
+# Share FX graph cache entries between processes on different Spyre cards (TP ranks).
+device_agnostic_cache: bool = os.environ.get("SPYRE_DEVICE_AGNOSTIC_CACHE", "0") == "1"
 
 # Settings left out of the Inductor FX graph cache key. This module is the Spyre
 # backend's ``device_custom_config``, so ``save_config_portable`` puts every

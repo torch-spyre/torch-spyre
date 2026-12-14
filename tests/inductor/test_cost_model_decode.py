@@ -41,6 +41,7 @@ from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
 
 import torch_spyre._inductor.cost_features as dcm
+from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._C import DataFormats, SpyreTensorLayout
 from torch_spyre._inductor import work_division as wd
 from torch_spyre._inductor.cost_model import ArgTraffic
@@ -154,6 +155,76 @@ def test_plain_matmul_b1_unchanged(monkeypatch):
     )
     assert rows_per_core == 128 and cols_per_core == 256  # 1024/8, 1024/4
     assert (m_split, n_split) == (8, 4)
+
+
+def _single_output_matmul(monkeypatch, write_index=None):
+    """[1, K] @ [K, 1], K=2048 split 4: the write index is the constant 0, so no
+    iteration var is an output var (issue 6911, ``mm_3``)."""
+    d0 = sympy.Symbol("d0", positive=True, integer=True)
+    _patch(monkeypatch, {d0: 2048}, {d0: 4})
+    index = sympy.Integer(0) if write_index is None else write_index
+    return _FakeOp(index, d0, {"d0": 4})
+
+
+def test_single_output_matmul_keeps_its_operand_bytes(monkeypatch):
+    op = _single_output_matmul(monkeypatch)
+    macs, rows, cols, a_bytes, b_bytes, k_split, m_split, n_split = (
+        dcm._matmul_features(op, 1, 2)
+    )
+    assert macs == 2048
+    assert (a_bytes, b_bytes) == (2048 * 2, 2048 * 2)
+    assert (rows, cols) == (1, 1)
+    assert (m_split, n_split, k_split) == (1, 1, 4)
+
+
+def test_single_output_matmul_is_priced_by_the_upstream_model(monkeypatch):
+    """The upstream model raised "unresolvable axes" for this op."""
+    from torch_spyre._inductor.cost_model import (
+        CostParams,
+        _matmul_axes_for_split_cost,
+        _matmul_ns_upstream,
+    )
+
+    op = _single_output_matmul(monkeypatch)
+    macs, rows, cols, a_bytes, b_bytes, k_split, m_split, n_split = (
+        dcm._matmul_features(op, 1, 2)
+    )
+    record = SimpleNamespace(
+        name="mm_3",
+        is_matmul=True,
+        matmul_macs=macs,
+        matmul_m_split=m_split,
+        matmul_n_split=n_split,
+        reduction_cores=k_split,
+        matmul_rows_per_core=rows,
+        matmul_cols_per_core=cols,
+        matmul_a_bytes=a_bytes,
+        matmul_b_bytes=b_bytes,
+        dtype_bytes=2,
+        out_elems=1,
+        cores=4,
+        args=[],
+    )
+    assert _matmul_axes_for_split_cost(record) == (
+        (1, 1),
+        (1, 1),
+        (1, 1),
+        (2048, 4),
+        True,
+    )
+    ns = _matmul_ns_upstream([record], CostParams(use_bundled_cost_model=False))
+    assert 0 < ns < float("inf")
+
+
+def test_a_write_index_on_an_outer_loop_var_is_not_taken_as_single_output(
+    monkeypatch,
+):
+    """``out[u0]`` (u0 outside the iteration space) is not a constant index: keep
+    the zeros instead of inventing M = N = 1."""
+    u0 = sympy.Symbol("u0", positive=True, integer=True)
+    op = _single_output_matmul(monkeypatch, write_index=u0)
+    _, _, _, a_bytes, b_bytes, _, _, _ = dcm._matmul_features(op, 1, 2)
+    assert (a_bytes, b_bytes) == (0, 0)
 
 
 CACHE_ROWS, CACHE_COLS = 65536, 128  # buf15's [65536, 128] fp16 cache
@@ -1210,7 +1281,13 @@ def _allocator_features(
     }
     with V.set_graph_handler(graph or _StubGraph()):
         return CoOptimizingAllocator._extract_op_features(
-            None, None, "buf1", buffers, is_lx or {}, op=op
+            None,
+            None,
+            "buf1",
+            buffers,
+            is_lx or {},
+            program=LoopProgram([op], input_names=()),
+            op=op,
         )
 
 

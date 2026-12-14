@@ -1,0 +1,69 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/torch-spyre/torch-spyre/main/extensions/spyre-bench/spyre_bench/schemas/resources.schema.json
+# Per purpose: the gates a result must pass to earn `valid`, and the validity floor
+# an Environment may only tighten. Missing a gate caps the validity; it never fails
+# the run, so the number is always recorded and always says what it is worth.
+#
+# `throttle: none` is set on the purposes whose numbers get defended or become
+# baselines. A run the kernel throttled for CPU bandwidth is capped at `suspect`
+# there, which also keeps it from anchoring a series: a 23.6s throttled run must not
+# become the baseline that an 18.3s healthy run is then read as an improvement on.
+# An unreadable cgroup records `unknown` and caps nothing, so hosts where bandwidth
+# cannot be observed keep the validity they would have had.
+#
+# `pr`, `investigate` and `on-demand` leave it `any`. Shared CI and hand-driven dev
+# pods are throttled often, are never baselines, and the readings plus the run's own
+# warnings are the useful signal there rather than a lowered validity.
+apiVersion: bench/v1alpha1
+kind: ValidityPolicy
+metadata:
+  name: torch-spyre-default
+  description: default purposes as typed gates for the torch-spyre perf catalog
+spec:
+  applies_to: [perf]
+  purposes:
+    pr:
+      description: 'ordinary CI on shared nodes: usable for a PR check, never a baseline'
+      floor: shared_env
+      requires: {qualification: any, clean: any, min_repeats: 1, throttle: any}
+      baseline: false
+      reference: false
+    on-demand:
+      description: a run someone asked for by hand, to look at rather than to defend
+      floor: suspect
+      requires: {qualification: any, clean: any, min_repeats: 1, throttle: any}
+      baseline: false
+      reference: false
+    investigate:
+      description: 'deliberately permissive: whatever a question needs, never a baseline'
+      floor: suspect
+      requires: {qualification: any, clean: any, min_repeats: 1, throttle: any}
+      baseline: false
+      reference: false
+    nightly:
+      description: the rolling series; baselines come from here, so bandwidth is gated
+      floor: shared_env
+      requires: {qualification: current, clean: any, min_repeats: 3, throttle: none}
+      baseline: true
+      reference: false
+    weekly:
+      floor: shared_env
+      requires: {qualification: current, clean: any, min_repeats: 5, throttle: none}
+      baseline: true
+      reference: false
+    release:
+      floor: valid
+      requires: {qualification: current, clean: clean, min_repeats: 5, throttle: none}
+      baseline: true
+      reference: true
+    reference:
+      description: 'numbers others are compared against: every gate at its strictest'
+      floor: valid
+      requires: {qualification: current, clean: enforced, min_repeats: 5, throttle: none}
+      baseline: true
+      reference: true
+    qualification:
+      description: A/A probe runs that create qualification rows; they cannot require what they establish
+      floor: unqualified_env
+      requires: {qualification: any, clean: clean, min_repeats: 5, throttle: none}
+      baseline: false
+      reference: false

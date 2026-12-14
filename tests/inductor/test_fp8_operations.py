@@ -53,14 +53,6 @@ FP16_SAFE_LARGE_VALUE = (
 )
 MIXED_SIGNS_SCALE = 100.0  # Scale factor to test moderate value ranges with mixed positive/negative values
 
-# A stick-unaligned FP8 conversion accesses beyond its buffers today, which a tight
-# device allocation turns into a page fault, so these cases are collected but never
-# run (--runxfail would run them). Remove the mark when unaligned conversions are
-# supported.
-_UNALIGNED_FP8 = pytest.mark.xfail(
-    run=False, reason="#3999: stick-unaligned FP8 conversion is not supported yet"
-)
-
 # FVT Section 11: Granite FP8 activation widths, non-stick-multiple widths, ranks 1-4.
 PER_TOKEN_MODEL_SHAPES = [
     ("SBPT-01", (1, 64, 4096)),
@@ -141,9 +133,7 @@ class TestFP8Operations:
             f"{mismatched:.1%} of normal-range values differ from the CPU"
         )
 
-    @pytest.mark.parametrize(
-        "shape", [(1, 2, 128), pytest.param((1, 2, 8), marks=_UNALIGNED_FP8)]
-    )
+    @pytest.mark.parametrize("shape", [(1, 2, 128), (1, 2, 8)])
     def test_fp8todl16_basic_conversion(self, shape):
         """Test FP8→FP16 dtype conversion with fp8todl16.
 
@@ -204,7 +194,7 @@ class TestFP8Operations:
             ((1, 2, 128), 1.0, 0.0, 5.0),
             ((1, 2, 128), 2.0, 0.0, 1.0),
             ((1, 2, 128), 2.0, 0.0, 5.0),
-            pytest.param((1, 2, 32), 1.0, 0.0, 1.0, marks=_UNALIGNED_FP8),
+            ((1, 2, 32), 1.0, 0.0, 1.0),
         ],
     )
     def test_quantize_dequantize_fp8_small_range(
