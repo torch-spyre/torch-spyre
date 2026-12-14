@@ -87,11 +87,71 @@ nothing here reports how long a kernel takes on device.
 |---|---|
 | `TORCH_SPYRE_TIMING=1` | Record structured frontend compile timings (default off) |
 | `TORCH_SPYRE_TIMING_OUT=path/rec.json` | Write the record to `path/rec.<pid>.json` at process exit. Empty keeps events in memory only |
+| `TORCH_SPYRE_TIMING_TRACE=1` | Also show each timed region as a span in a `torch.profiler` trace (default off). Independent of `TORCH_SPYRE_TIMING` |
 
 ```bash
 TORCH_SPYRE_TIMING=1 TORCH_SPYRE_TIMING_OUT=/tmp/rec.json python3 my_model.py
 # -> /tmp/rec.<pid>.json
 ```
+
+### Compile timings in a profiler trace
+
+With `TORCH_SPYRE_TIMING_TRACE=1`, every region in the tables below is also a
+span in a running `torch.profiler` trace. A span has the same name as its
+region (`pipeline:...`, `pass:...`, `stage:...`), uses category `cpu_op`, and
+sits on the row of the thread that compiles. It nests under PyTorch's own
+`... (dynamo_timed)` compile spans, so one trace shows the compile and the
+kernels it produced:
+
+```python
+import os
+os.environ["TORCH_SPYRE_TIMING_TRACE"] = "1"  # or set it in the shell
+
+import torch
+from torch.profiler import ProfilerActivity, profile
+
+model = torch.nn.Sequential(
+    torch.nn.Linear(128, 256), torch.nn.ReLU(), torch.nn.Linear(256, 128)
+).half().to("spyre").eval()
+x = torch.randn(2, 128, dtype=torch.float16, device="spyre")
+compiled = torch.compile(model)
+
+activities = [ProfilerActivity.CPU, ProfilerActivity.PrivateUse1]
+with torch.no_grad(), profile(activities=activities) as prof:
+    compiled(x)  # the first call compiles; profile it
+prof.export_chrome_trace("trace.json")
+```
+
+- Spans appear only for compiles that run while the profiler records. A
+  `schedule` that skips the first steps misses the compile, and a warm cache
+  skips the passes entirely, so profile the first call of a cold compile
+  (`TORCHINDUCTOR_FORCE_DISABLE_CACHES=1`).
+- This does not need `TORCH_SPYRE_TIMING`. Set both to get the trace and the
+  JSON record from one run.
+- The metadata a region starts with, such as `kernel` on per-kernel stages and
+  `input_operations` / `input_nodes` on passes, becomes span `args` only with
+  `profile(record_shapes=True)`, as the profiler requires. What a region adds
+  when it ends (`output_operations`, `output_nodes`, the analysis-call counts)
+  is in the JSON record only. Values the profiler cannot hold (an int wider
+  than 64 bits, `nan`, `inf`, a sympy expression) are passed as strings, and
+  `None` is left out. In strings, control characters become spaces, `"`
+  becomes `'` and `\` becomes `/`, because the profiler writes string args
+  into the trace without escaping them.
+- By default only the thread that started the profiler records spans, as for
+  every `torch.profiler` span: a region timed on another thread is in the JSON
+  record but not in the trace, unless the profiler was started with
+  `experimental_config=torch._C._profiler._ExperimentalConfig(profile_all_threads=True)`.
+  Compiles run on the calling thread.
+- Work in Inductor's compile worker processes is not in the trace, because the
+  profiler records this process only. With Inductor's default in-process
+  compile, the frontend passes all run in this process.
+- `stage:torch:*` regions are not repeated as Spyre spans. Most of those phases
+  are already in the trace as PyTorch's own `<key> (dynamo_timed)` spans, under
+  PyTorch's name for the phase rather than the record's (for example,
+  `stage:torch:entire_frame_compile` appears as
+  `_compile.compile_inner (dynamo_timed)`). A few mirrored phases, such as the
+  compiled-autograd ones, have no span at all.
+- With no profiler recording, the setting adds nothing to a compile.
 
 Each event carries `inclusive_ns` and `self_ns` (inclusive minus direct
 children), so a pipeline total and its per-pass breakdown can be read from

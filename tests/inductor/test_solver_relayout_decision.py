@@ -418,6 +418,7 @@ _KEPT_OUT_OF_THE_CACHE_KEY = {
     "backend_compile_timeout_seconds": lambda value: value + 1,
     "timing": lambda value: not value,
     "timing_out": lambda value: value + ".other",
+    "timing_trace": lambda value: not value,
     "dump_cost_expr_file": lambda value: value + ".other",
     "kernel_cost_dir": lambda value: value + "/other",
     "spyre_kernel_cache": lambda value: not value,
@@ -451,7 +452,7 @@ def test_each_cache_key_ignore_prefix_matches_only_known_settings():
     assert matched == {
         "num_cpus": ["num_cpus"],
         "backend_compile_timeout_seconds": ["backend_compile_timeout_seconds"],
-        "timing": ["timing", "timing_out"],
+        "timing": ["timing", "timing_out", "timing_trace"],
         "dump_cost_expr_file": ["dump_cost_expr_file"],
         "kernel_cost_dir": ["kernel_cost_dir"],
         "spyre_kernel_cache": ["spyre_kernel_cache"],
