@@ -959,7 +959,7 @@ def _can_rewrite_fresh_scatter_output(
     # Codegen obtains the physical layout from the live backing buffer (as does
     # parallel_precompile._output_specs), retaining the view's sizes/strides.
     for out in V.graph.graph_outputs:
-        if out.get_name() != name:
+        if not out.has_tensor_output() or out.get_name() != name:
             continue
         while isinstance(out, (TensorBox, StorageBox)):
             out = out.data

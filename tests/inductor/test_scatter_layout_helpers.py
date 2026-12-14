@@ -35,9 +35,11 @@ from torch._inductor.ir import (
     FixedLayout,
     InputBuffer,
     MutationLayoutSHOULDREMOVE,
+    NoneAsConstantBuffer,
     Pointwise,
     ReinterpretView,
     Scatter,
+    ShapeAsConstantBuffer,
     StorageBox,
     TensorBox,
 )
@@ -545,6 +547,13 @@ class TestFreshScatterOutput(unittest.TestCase):
         self.assertEqual(list(dest.get_stride()), [128, 1])
         self.assertIs(self.graph.graph_outputs[0].get_layout(), dest.layout)
         self.assertIs(scatter.layout.get_buffer(), dest)
+
+    def test_constant_none_and_shape_outputs_do_not_block_the_rewrite(self):
+        _, scatter, _ = self.make()
+        self.graph.graph_outputs.extend(
+            [NoneAsConstantBuffer(), ShapeAsConstantBuffer(expr=sympy.Integer(17))]
+        )
+        self.assertEqual(self.decide(scatter).kind, "producer_rewrite")
 
     def test_nonconstant_output_keeps_copy(self):
         _, scatter, _ = self.make(nonconstant=True)
