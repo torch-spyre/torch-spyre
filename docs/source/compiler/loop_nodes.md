@@ -473,7 +473,7 @@ Every structural edit names where the op goes, with a helper from `loop_node.py`
 | `move_before`, `move_after` | the same for an op already in the graph (it keeps its recorded tiling) |
 | `insert_at_start(node, op)`, `insert_on_back_edge(node, op)` | first entry of the body (runs every trip, before the rest), or the end of the body (the point a carry copy needs) |
 | `replace_op(ops, old, new)` | put `new` where `old` is; it takes `old`'s chain and its own stamp's tiling |
-| `replace_with_ops(ops, old, new_ops)` | put `new_ops`, in order, where `old` is, each placed as `replace_op` places `new`; no ops removes `old` |
+| `replace_with_ops(ops, old, new_ops)` | put `new_ops`, in order, where `old` is, each placed as `replace_op` places `new`; `old`'s tiling is forgotten unless a new op takes its name, and no ops removes `old` |
 | `remove_op(ops, op)` | remove from whichever list holds it, and forget its tiling |
 | `remove_ops(ops, select)` | remove every leaf op `select` picks, each as `remove_op` does; returns them in program order, and leaves an emptied node in place |
 | `hoist_to_front(ops)` | move ops out of any loop to the head of the graph |

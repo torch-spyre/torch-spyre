@@ -597,6 +597,12 @@ class TestAccessors(unittest.TestCase):
         view = OpsView(real)
         self.assertIs(flat_view(view), view)
 
+    def test_flat_view_refuses_a_plain_list_that_holds_a_loop(self):
+        # Only the pass runner's OpsView flattens; a nested list would hand the
+        # caller LoopNodes instead of leaf ops.
+        with self.assertRaisesRegex(ValueError, "walk_ops"):
+            flat_view([_Op("a"), _node("n", [_Op("b")])])
+
     def test_flat_view_of_a_plain_list_is_the_list(self):
         ops = [_Op("a"), _Op("b")]
         self.assertIs(flat_view(ops), ops)
@@ -663,6 +669,29 @@ class TestManyOpEdits(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cannot run in a loop body"):
             replace_with_ops([node], a, [_Op("p"), _Extern("ext")])
         self.assertEqual(node.body, [a])
+
+    def _built(self):
+        a, b = _Op("a", (0,), [4]), _Op("b", (0,), [4])
+        graph = _graph([_Op("pre"), a, b])
+        collapse(graph)
+        n = next(o for o in graph.operations if isinstance(o, LoopNode))
+        return graph, n, a
+
+    def test_replace_with_ops_forgets_the_old_op_when_no_new_op_takes_its_name(self):
+        # As remove_op does: no stale tiling entry under a name no op holds.
+        graph, n, a = self._built()
+        self.assertIn("a", n.tiling)
+        replace_with_ops(graph.operations, a, [_Op("p", (0,), [4])])
+        self.assertNotIn("a", n.tiling)
+        self.assertEqual(a._loop_chain, ())
+
+    def test_replace_with_ops_keeps_the_entry_a_new_op_takes_by_name(self):
+        graph, n, a = self._built()
+        new = _Op("a", (0,), [4])
+        new.loop_member.loop_tiled_dims = [[1]]
+        replace_with_ops(graph.operations, a, [new, _Op("p", (0,), [4])])
+        self.assertEqual(n.tiling["a"], ((1,), ()))
+        self.assertEqual(new._loop_chain, (n,))
 
     def test_replace_with_no_ops_removes_the_old_one(self):
         a, w = _Op("a"), _Op("w")

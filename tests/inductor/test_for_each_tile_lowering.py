@@ -2261,6 +2261,32 @@ class TestSpliceWhileLoops(unittest.TestCase):
         self.assertEqual(list(lowering._MARKER_MAPS), [id(graph.operations)])
         self.assertEqual(groups, {(0,), (1,)})
 
+    def test_every_nested_loops_markers_are_found_through_the_live_list(self):
+        """Two inner loops in one outer loop: each splice edits graph.operations in
+        place, so both inner loops' maps share the one key lookup_marker_dim reads.
+
+        A map holds only the consumers of its own loop's group, so merging them
+        cannot let one loop's marker answer for another loop's op.
+        """
+        from torch._inductor.virtualized import V
+
+        from torch_spyre._inductor.wsr import for_each_tile_lowering as lowering
+
+        (X, Y), _ref = matmul_inputs()
+        graph = self._run_graph(nested_two_inner_loops_shared_init_fn, (X, Y))
+        lowering.clear_marker_maps()
+        with V.set_graph_handler(graph):
+            lowering.splice_while_loops(graph)
+            live = lowering._MARKER_MAPS.get(id(graph.operations), {})
+            by_name = {op.get_name(): op for op in all_ops(graph.operations)}
+            groups = {
+                loop_member_view(by_name[name]).loop_group_id
+                for name, _dep in live
+                if name in by_name
+            }
+        self.assertEqual(list(lowering._MARKER_MAPS), [id(graph.operations)])
+        self.assertEqual(groups, {(0, 1), (0, 2)})
+
     def test_two_loops_sharing_init_get_independent_buffers(self):
         """Two loops sharing one in-graph init must not write the same buffer."""
         from torch._inductor import ir

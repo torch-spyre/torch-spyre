@@ -326,12 +326,19 @@ def flat_view(
     ``for op in flat_view(graph.operations)`` says it is loop-blind. An
     ``OpsView`` comes back as itself, so an op a helper inserts while the
     pass iterates is seen; a plain list (a graph with no loop) comes back
-    as itself too. Edit through the ``loop_node`` helpers, never the view.
+    as itself too. A plain list that holds a ``LoopNode`` raises ``ValueError``:
+    only the pass runner's view flattens, so iterate it with ``walk_ops`` or
+    ``all_ops``. Edit through the ``loop_node`` helpers, never the view.
 
     Flat order is program order, not execution count or time: ask
     ``loop_queries.LoopProgram`` how often an op runs, which loops two ops
     share, or when a buffer is live.
     """
+    if not isinstance(operations, OpsView) and has_loop_nodes(operations):
+        raise ValueError(
+            "flat_view of a list that holds LoopNodes would yield the nodes, not "
+            "their ops: iterate it with walk_ops or all_ops"
+        )
     return operations
 
 
@@ -813,17 +820,7 @@ def replace_op(
     Raises ``ValueError`` if ``old`` is not in ``operations``, or if ``new`` is an
     extern kernel and ``old`` is in a loop body (an extern cannot run there).
     """
-    real = _real_list(operations)
-    lst, i = _holder(real, old)
-    if lst is not real:
-        _refuse_extern_in_body(new)
-    lst[i] = new
-    _set_chain(new, tuple(getattr(old, "_loop_chain", ())))
-    # ``new`` may reuse ``old``'s name (replace_computed_buffer_body does) with a
-    # different stamp; its stamp is the authority.
-    _fill_tiling(new, overwrite=True)
-    _drop_spent_records(new)
-    _take_donor_tiling(new)
+    replace_with_ops(operations, old, [new])
 
 
 def replace_with_ops(
@@ -834,9 +831,11 @@ def replace_with_ops(
     """Put ``new_ops``, in order, where ``old`` is, in whichever list holds
     ``old``; each new op is placed as ``replace_op`` places ``new``.
 
-    An empty ``new_ops`` removes ``old``. Raises ``ValueError`` if ``old`` is not
-    in ``operations``, or if any new op is an extern kernel and ``old`` is in a
-    loop body; nothing is changed then.
+    An empty ``new_ops`` removes ``old``. When no new op takes ``old``'s name,
+    ``old`` is forgotten as ``remove_op`` forgets it (its nodes' tiling entry
+    and its chain); a new op of that name takes the entry over. Raises
+    ``ValueError`` if ``old`` is not in ``operations``, or if any new op is an
+    extern kernel and ``old`` is in a loop body; nothing is changed then.
     """
     new_ops = list(new_ops)
     if not new_ops:
@@ -849,6 +848,15 @@ def replace_with_ops(
             _refuse_extern_in_body(new)
     lst[i : i + 1] = new_ops
     chain = tuple(getattr(old, "_loop_chain", ()))
+    # Only an op in a node has an entry to forget.
+    if (
+        chain
+        and not isinstance(old, LoopNode)
+        and all(new.get_name() != old.get_name() for new in new_ops)
+    ):
+        for node in chain:
+            node.tiling.pop(old.get_name(), None)
+        old._loop_chain = ()  # type: ignore[attr-defined]
     for new in new_ops:
         _set_chain(new, chain)
         _fill_tiling(new, overwrite=True)
