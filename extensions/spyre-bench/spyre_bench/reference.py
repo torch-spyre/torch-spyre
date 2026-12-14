@@ -1428,7 +1428,7 @@ def cmd_compare(a, st):
         source = st.reference_values(a.reference, version)
         if not source:
             raise UsageError(f"no stored values for reference {a.reference!r} version {a.version}")
-    cat = cliutil.open_catalog(a.catalog, a.central, a.pack, required=False, implicit=False)
+    cat = cliutil.open_catalog(a.catalog, a.central, a.pack, required=False, implicit=False, suites=a.suite_dir)
     report = compare_to_reference(
         results, source, a.tolerance_pct, cat.reg.metrics if cat else None, pairs(a.run_context, "--run-context")
     )

@@ -21,7 +21,8 @@ nested loop), so a loop is a structural unit from the first pass after the splic
 and records the loop's facts in the node (group id, trip count, induction variable,
 carries, each member's tiled dims, ``strict_loop_vars``) and the chain of nodes
 around each leaf op (``_loop_chain``).  The record is then deleted from every op a
-node holds: after the build the nodes are the only owner of the facts, and a pass
+node holds, and from each Spyre extern kernel of the loop, which runs outside it
+(below): after the build the nodes are the only owner of the facts, and a pass
 that adds an op to a loop says what it tiles with :func:`record_member`.
 
 A node's body is the span from the loop's first member to its last.  An op that
@@ -962,7 +963,6 @@ def _wrap(
     inductions: Mapping[int, sympy.Symbol],
     counter: list[int],
     only: frozenset[int] | None = None,
-    moved: list[ir.Operation] | None = None,
 ) -> list[ir.Operation]:
     """Wrap runs of ``ops`` sharing a ``loop_group_id`` prefix of length
     ``depth + 1`` (and extending ``prefix``) into ``LoopNode``s, recursively.
@@ -982,10 +982,9 @@ def _wrap(
     before the OUTERMOST node, the ops moved out of one loop in their program
     order (:func:`_place_before_loop`, which refuses one that reads a buffer the
     loop writes).  A depth-0 span holds its nested loops' ops too, so only the
-    depth-0 call filters; a deeper call never sees such an op.  The depth-0 call
-    appends what it moved to ``moved``, for :func:`_record_node_facts` to spend
-    the records.  :func:`expand` does not restore a moved op's original
-    position: the moved order is the program.
+    depth-0 call filters; a deeper call never sees such an op.
+    :func:`expand` does not restore a moved op's original position: the moved
+    order is the program.
     """
     out: list[ir.Operation] = []
     i = 0
@@ -1024,8 +1023,6 @@ def _wrap(
         node.carries = _carries_of(node.body)
         if depth == 0:
             _place_before_loop(out, node, hoisted)
-            if moved is not None:
-                moved.extend(hoisted)
         out.append(node)
         i = last + 1
     return out
@@ -1063,12 +1060,11 @@ def build_pending_loop_nodes(graph: Any) -> None:
     operations = graph.operations
     assert not isinstance(operations, OpsView), "needs the real list"
     existing = sum(1 for _ in _nodes_in(operations))
-    moved: list[ir.Operation] = []
     with building_loop():
         operations[:] = _wrap(
-            list(operations), 0, (), pending, [existing], frozenset(pending), moved
+            list(operations), 0, (), pending, [existing], frozenset(pending)
         )
-        _record_node_facts(operations, moved)
+        _record_node_facts(operations)
 
 
 def _nodes_in(operations: Iterable[ir.Operation]) -> Iterator["LoopNode"]:
@@ -1078,13 +1074,11 @@ def _nodes_in(operations: Iterable[ir.Operation]) -> Iterator["LoopNode"]:
             yield from _nodes_in(op.body)
 
 
-def _record_node_facts(
-    operations: list[ir.Operation], moved: Iterable[ir.Operation] = ()
-) -> None:
+def _record_node_facts(operations: list[ir.Operation]) -> None:
     """Fill every node's per-member tiling and every leaf's node chain, after the
     nodes were built from the ops' ``loop_member``, then drop that record from the
-    ops the nodes hold and from the ops ``_wrap`` moved before a node (``moved``):
-    those run once, outside every loop, so their record is spent too."""
+    ops the nodes hold and from the extern kernels of those loops left outside them
+    (:func:`_spend_extern_records`)."""
     for entry in operations:
         _set_chain(entry, ())
         _fill_tiling(entry)
@@ -1116,8 +1110,32 @@ def _record_node_facts(
         for leaf in all_ops(node.body):
             if hasattr(leaf, "loop_member"):
                 del leaf.loop_member  # type: ignore[attr-defined]
-    for op in moved:
-        if hasattr(op, "loop_member"):
+    # Outermost nodes only: a path's first entry names an outermost loop, and a
+    # nested loop's group index can repeat an outer one's.
+    fresh = {id(n) for n in new}
+    _spend_extern_records(
+        operations,
+        {
+            op.group_id
+            for op in operations
+            if isinstance(op, LoopNode) and id(op) in fresh
+        },
+    )
+
+
+def _spend_extern_records(operations: list[ir.Operation], built: set[Any]) -> None:
+    """Drop ``loop_member`` from each top-level op that :func:`runs_once_outside_loops`
+    and whose record names an outermost loop in ``built``. Such an op runs once,
+    outside the loop, so the nodes own the facts and its record is spent: whether
+    ``_wrap`` moved it out of the span or it sat before the first member or after
+    the last, where no span reaches it (#7044). An extern of a loop this build did
+    not wrap (``build_pending_loop_nodes``) keeps its record for that loop's build.
+    """
+    for op in operations:
+        if isinstance(op, LoopNode) or not runs_once_outside_loops(op):
+            continue
+        path = counted_loop_path(op, include_extern=True)
+        if path and path[0] in built:
             del op.loop_member  # type: ignore[attr-defined]
 
 
@@ -1134,12 +1152,9 @@ def collapse(
     assert not isinstance(operations, OpsView), "collapse needs the real list"
     if not any(_group_path(op) for op in operations):
         return
-    moved: list[ir.Operation] = []
     with building_loop():
-        operations[:] = _wrap(
-            list(operations), 0, (), inductions or {}, [0], None, moved
-        )
-        _record_node_facts(operations, moved)
+        operations[:] = _wrap(list(operations), 0, (), inductions or {}, [0], None)
+        _record_node_facts(operations)
 
 
 def expand(graph: Any) -> None:

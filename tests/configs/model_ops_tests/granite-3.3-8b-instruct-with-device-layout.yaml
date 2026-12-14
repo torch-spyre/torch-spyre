@@ -81,13 +81,16 @@ test_suite_config:
       tests:
         - names:
             - TestSpyreModelOps::test_model_ops_db
-          mode: xfail
+          mode: mandatory_success
           tags:
             - model__granite-3.3-8b-instruct-with-device-layout
           edits:
             ops:
               include:
                 - name: torch.nn.functional.embedding
+                  mode: xfail_strict
+                  raises: IndexError
+                  reason: "the recorded indices are drawn up to 2**31-1, past the table's rows (no issue yet; #6937)"
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -160,6 +163,9 @@ test_suite_config:
                     - constant
                     - torch.add.1
                 - name: torch.getitem
+                  mode: xfail_strict
+                  raises: TypeError
+                  reason: 'the recorded inputs hold only the tensor, so the op is called without its index (no issue yet; #6937)'
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -224,6 +230,9 @@ test_suite_config:
                     - constant
                     - torch.Tensor.expand.1
                 - name: torch.getitem
+                  mode: xfail_strict
+                  raises: TypeError
+                  reason: 'the recorded inputs hold only the tensor, so the op is called without its index (no issue yet; #6937)'
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -287,6 +296,9 @@ test_suite_config:
                     - constant
                     - torch.Tensor.to.1
                 - name: torch.getitem
+                  mode: xfail_strict
+                  raises: TypeError
+                  reason: 'the recorded inputs hold only the tensor, so the op is called without its index (no issue yet; #6937)'
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -757,6 +769,9 @@ test_suite_config:
                     - constant
                     - torch.mul.5
                 - name: torch.getitem
+                  mode: xfail_strict
+                  raises: TypeError
+                  reason: 'the recorded inputs hold only the tensor, so the op is called without its index (no issue yet; #6937)'
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -854,6 +869,9 @@ test_suite_config:
                     - constant
                     - torch.mul.6
                 - name: torch.getitem
+                  mode: xfail_strict
+                  raises: TypeError
+                  reason: 'the recorded inputs hold only the tensor, so the op is called without its index (no issue yet; #6937)'
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -1146,6 +1164,9 @@ test_suite_config:
                     - constant
                     - torch.add.6
                 - name: torch.nn.functional.linear
+                  mode: xfail_strict
+                  raises: AssertionError
+                  reason: 91 of 524800 elements of the bf16 matmul over 41 non-stick-aligned rows are off by up to 8.0 (#4342)
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -1206,6 +1227,9 @@ test_suite_config:
                     - constant
                     - torch.mul.7
                 - name: torch.nn.functional.linear
+                  mode: xfail_strict
+                  raises: AssertionError
+                  reason: 39 of 167936 elements of the bf16 matmul over 41 non-stick-aligned rows are off by up to 32.0 (#4342)
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -1357,6 +1381,9 @@ test_suite_config:
                     - constant
                     - torch.add.12_spyre
                 - name: torch.add
+                  mode: xfail_strict
+                  raises: AssertionError
+                  reason: 'arg0 declares a device layout and arg1 does not; 97% of the bf16 sum is wrong (no issue yet; #6937)'
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -1409,6 +1436,9 @@ test_suite_config:
                     - constant
                     - torch.add.14_spyre
                 - name: torch.getitem
+                  mode: xfail_strict
+                  raises: TypeError
+                  reason: 'the recorded inputs hold only the tensor, so the op is called without its index (no issue yet; #6937)'
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -1424,6 +1454,9 @@ test_suite_config:
                     - constant
                     - torch.getitem.6
                 - name: torch.nn.functional.linear
+                  mode: xfail_strict
+                  raises: torch._inductor.exc.InductorError
+                  reason: a restickify of the whole [49159, 4096] weight needs a per-core span of 384.5 MB, over the 256 MB limit (#6882)
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -1463,6 +1496,9 @@ test_suite_config:
                     - constant
                     - torch.truediv.1_spyre
                 - name: torch.nn.functional.embedding
+                  mode: xfail_strict
+                  raises: IndexError
+                  reason: "the recorded indices are drawn up to 2**31-1, past the table's rows (no issue yet; #6937)"
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -1544,6 +1580,9 @@ test_suite_config:
                     - constant
                     - torch.add.16
                 - name: torch.getitem
+                  mode: xfail_strict
+                  raises: TypeError
+                  reason: 'the recorded inputs hold only the tensor, so the op is called without its index (no issue yet; #6937)'
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -1561,6 +1600,9 @@ test_suite_config:
                     - constant
                     - torch.getitem.7
                 - name: torch.getitem
+                  mode: xfail_strict
+                  raises: TypeError
+                  reason: 'the recorded inputs hold only the tensor, so the op is called without its index (no issue yet; #6937)'
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -1625,6 +1667,9 @@ test_suite_config:
                     - constant
                     - torch.Tensor.expand.4
                 - name: torch.getitem
+                  mode: xfail_strict
+                  raises: TypeError
+                  reason: 'the recorded inputs hold only the tensor, so the op is called without its index (no issue yet; #6937)'
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -2082,6 +2127,9 @@ test_suite_config:
                     - constant
                     - torch.mul.12
                 - name: torch.getitem
+                  mode: xfail_strict
+                  raises: TypeError
+                  reason: 'the recorded inputs hold only the tensor, so the op is called without its index (no issue yet; #6937)'
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -2179,6 +2227,9 @@ test_suite_config:
                     - constant
                     - torch.mul.13
                 - name: torch.getitem
+                  mode: xfail_strict
+                  raises: TypeError
+                  reason: 'the recorded inputs hold only the tensor, so the op is called without its index (no issue yet; #6937)'
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -2254,6 +2305,9 @@ test_suite_config:
                     - constant
                     - torch.add.19_spyre
                 - name: torch.cat
+                  mode: xfail_strict
+                  raises: RuntimeError
+                  reason: 'the recorded operands disagree outside dim 0 (41 vs 1), so the CPU reference itself raises (no issue yet; #6937)'
                   sample_inputs_func:
                     args:
                       - tensor_list:
@@ -2275,6 +2329,9 @@ test_suite_config:
                     - constant
                     - torch.cat.8
                 - name: torch.getitem
+                  mode: xfail_strict
+                  raises: TypeError
+                  reason: 'the recorded inputs hold only the tensor, so the op is called without its index (no issue yet; #6937)'
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -2540,6 +2597,9 @@ test_suite_config:
                     - constant
                     - torch.mul.14
                 - name: torch.nn.functional.linear
+                  mode: xfail_strict
+                  raises: AssertionError
+                  reason: 5 of 4096 elements of the bf16 matmul over 41 non-stick-aligned rows are off by up to 32.0 (#4342)
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -2743,6 +2803,9 @@ test_suite_config:
                     - constant
                     - torch.add.29_spyre
                 - name: torch.getitem
+                  mode: xfail_strict
+                  raises: TypeError
+                  reason: 'the recorded inputs hold only the tensor, so the op is called without its index (no issue yet; #6937)'
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -2758,6 +2821,9 @@ test_suite_config:
                     - constant
                     - torch.getitem.13
                 - name: torch.nn.functional.linear
+                  mode: xfail_strict
+                  raises: torch._inductor.exc.InductorError
+                  reason: a restickify of the whole [49159, 4096] weight needs a per-core span of 384.5 MB, over the 256 MB limit (#6882)
                   sample_inputs_func:
                     args:
                       - tensor:

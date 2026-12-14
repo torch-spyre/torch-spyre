@@ -1,0 +1,29 @@
+# yaml-language-server: $schema=../../core/schemas/resources.schema.json
+# Model-level layer timings: a whole model or one block, measured in prefill, decode and generate.
+#
+# One Benchmark serves every adopter. Which models exist is not portable, so the model axis is a
+# slot the adopting Project fills; everything else -- the config and mode grid, the field paths those
+# values land on -- is. An adopting Project supplies the rows, the load and the command:
+#
+#   spec:
+#     adopts:
+#       - bundle: model-layer
+#         defaults:
+#           models:
+#             run: {command: [...]}
+#             identity: {mode: ingest, profile: kernel, discriminators: [...]}
+#             workload: {load: {executor: iterations, iterations: 5}}
+#         slots:
+#           models:
+#             - {name: gpt2, model: gpt2, tier: sanity, est_hours: 1.0}
+#
+# `load` is deliberately not in the Benchmark: torch-spyre measures 20 iterations and hf-adapters 5,
+# so how hard to push is the adopter's call while what to measure is not.
+apiVersion: bench/v1alpha1
+kind: Suite
+metadata:
+  name: models
+  description: Model-level benchmarks (a full model or one block), one series per model name.
+spec:
+  type: perf
+  pr_selectable: true

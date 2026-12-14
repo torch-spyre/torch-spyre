@@ -750,6 +750,23 @@ class TestSpyreTensorLayout(TestCase):
         # Once this is implemented, this test should pass.
         self.assertEqual(x_expanded.contiguous(), x_dev.cpu())
 
+    def test_to_spyre_layout_explicit_expanded_d2d(self):
+        """A device-to-device copy into a layout that stores the broadcast.
+
+        ``dst`` keeps the 0 strides to match the layout, and the compiled copy
+        rejects writing through them.
+        TODO: make this a positive test when ``copy_from_d2d`` supports it.
+        """
+        x_stl = SpyreTensorLayout(
+            [1, 512, 64],
+            [60, 0, 1],
+            get_device_dtype(torch.float16),
+            _valid_elements_from_host([1, 60], [60, 1], [1, 512, 64], [60, 0, 1]),
+        )
+        x = torch.rand(1, 60, dtype=torch.float16).to("spyre").expand(512, 60)
+        with self.assertRaisesRegex(RuntimeError, "refers to a single memory location"):
+            x.to("spyre", device_layout=x_stl, copy=True)
+
     def _assert_d2h_bytes(self, prof, expected):
         with TemporaryFileName(mode="w+") as trace_path:
             prof.export_chrome_trace(trace_path)

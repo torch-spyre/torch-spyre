@@ -94,6 +94,7 @@ from torch_spyre._C import (
     spyre_empty_with_layout,
 )
 from torch_spyre._inductor.logging_utils import get_inductor_logger
+from torch_spyre._runtime import ensure_runtime_initialized
 from torch_spyre.constants import DEVICE_NAME
 
 logger = get_inductor_logger("model_utils")
@@ -109,10 +110,7 @@ _MAX_UPLOAD_THREADS = 16
 
 def _ensure_spyre_runtime() -> None:
     """Ensure Spyre runtime is up before calling DMA helpers from _C."""
-    spyre = getattr(torch, DEVICE_NAME)
-    if spyre.is_initialized():
-        return
-    torch.empty(0, dtype=torch.float16, device=DEVICE_NAME)
+    ensure_runtime_initialized()
 
 
 def _validate_target_dtype(dtype: torch.dtype) -> None:

@@ -30,6 +30,8 @@ from sympy import Eq, Mod, Piecewise, Symbol, floor
 
 from torch_spyre._inductor.cost_model import OpFeatures, relayout_ns
 from torch_spyre._inductor.cost_features import governing_run_split
+from torch_spyre._inductor.loop_node import LoopNode
+from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.pass_utils import PerCoreView
 from torch_spyre._inductor.scratchpad import lx_relayout
 from torch_spyre._inductor.scratchpad.allocator import _intern_view_group
@@ -357,7 +359,11 @@ def test_coarse_tiled_endpoints_are_declined_at_the_edge_gate():
     # No graph: the loop-info and layout checks precede its first use.
     for prod_info, cons_info in rejected:
         prod, cons = probe(prod_info), probe(cons_info)
-        assert solver_relayout_edge_context(None, prod, cons, "buf0", {}) is None
+        program = LoopProgram([prod, cons], input_names=())
+        assert (
+            solver_relayout_edge_context(None, prod, cons, "buf0", {}, program=program)
+            is None
+        )
         assert not type(prod).layout_accessed and not type(cons).layout_accessed, (
             "a cross-group endpoint reached checks past the loop_member gate"
         )
@@ -369,7 +375,11 @@ def test_coarse_tiled_endpoints_are_declined_at_the_edge_gate():
         (tiled((0, 1)), tiled((0, 1))),
     ]:
         prod, cons = probe(prod_info), probe(cons_info)
-        assert solver_relayout_edge_context(None, prod, cons, "buf0", {}) is None
+        program = LoopProgram([prod, cons], input_names=())
+        assert (
+            solver_relayout_edge_context(None, prod, cons, "buf0", {}, program=program)
+            is None
+        )
         assert type(prod).layout_accessed
 
 
@@ -713,6 +723,13 @@ def _pointwise(ranges=(8,)):
     )
 
 
+def _supported(producer, consumer):
+    """The consumer rule under a program that holds just the two ops."""
+    return lx_relayout._relayout_consumer_kind_supported(
+        producer, consumer, program=LoopProgram([producer, consumer], input_names=())
+    )
+
+
 def test_a_sum_takes_a_relayout_only_from_a_loop_carry(monkeypatch):
     """The sum after a counted loop reads every core group's part of the
     loop's carry, so the solver may offer it a relayout copy. Another
@@ -728,7 +745,7 @@ def test_a_sum_takes_a_relayout_only_from_a_loop_carry(monkeypatch):
     update = _consumer("buf_update", carry_of="buf52")  # the record's other end
     plain = _consumer("buf7")
     one_loop = LoopMember(loop_group_id=(0,), loop_count=[4], loop_tiled_dims=[[]])
-    supported = lx_relayout._relayout_consumer_kind_supported
+    supported = _supported
     assert supported(carry, total)
     assert not supported(plain, total)
     assert not supported(update, total)
@@ -741,23 +758,132 @@ def test_a_sum_takes_a_relayout_only_from_a_loop_carry(monkeypatch):
     assert not supported(carry, _consumer("extern"))
 
 
-def test_a_sum_that_the_loop_facts_put_in_a_loop_takes_no_relayout(monkeypatch):
-    """The rule asks ``counted_loop_path`` (the loop-facts read API) whether
-    the sum runs in a loop, not ``loop_member``. A sum with no ``loop_member``
-    that the loop facts put in a loop, as they will when loop membership
-    moves off the op (#5863), takes no copy."""
+def test_a_sum_the_program_puts_in_a_loop_takes_no_relayout():
+    """The rule asks the program which loops the sum runs in, not
+    ``loop_member``. A sum that has no ``loop_member`` but sits in a built
+    loop body runs in the loop and takes no copy."""
     carry = _consumer("buf52", carry_of="buf52")
     in_loop = _consumer("in_loop", _reduction("sum"))
     after = _consumer("after", _reduction("sum"))
     assert in_loop.loop_member is None and after.loop_member is None
-    monkeypatch.setattr(
-        lx_relayout,
-        "counted_loop_path",
-        lambda op, include_extern=False: (0,) if op is in_loop else (),
+    program = LoopProgram(
+        [carry, LoopNode("n0", [in_loop], induction=None, trip_count=4), after],
+        input_names=(),
     )
     supported = lx_relayout._relayout_consumer_kind_supported
-    assert not supported(carry, in_loop)
-    assert supported(carry, after)
+    assert not supported(carry, in_loop, program=program)
+    assert supported(carry, after, program=program)
+
+
+def test_a_post_loop_sum_of_a_carry_is_a_supported_consumer():
+    """A sum with no loops in the program that reads carry storage."""
+    carry = _consumer("buf52", carry_of="buf52")
+    total = _consumer("sum", _reduction("sum"))
+    program = LoopProgram(
+        [LoopNode("n0", [_consumer("k")], induction=None, trip_count=4), carry, total],
+        input_names=(),
+    )
+    assert program.loops_of(total) == ()
+    assert lx_relayout._relayout_consumer_kind_supported(carry, total, program=program)
+
+
+def _gate_end(name, gid=None, counts=None):
+    """A ComputedBuffer that passes every edge check but the loop gate, with a
+    ``loop_member`` for the loop group path ``gid`` when given."""
+    import torch
+    from torch._inductor.ir import ComputedBuffer
+    from torch.spyre import SpyreTensorLayout
+
+    from torch_spyre._inductor.ir import FixedTiledLayout
+    from torch_spyre._inductor.loop_node import LoopMember
+
+    size = [8, 64]
+    layout = FixedTiledLayout(
+        torch.device("cpu"),
+        torch.float16,
+        size,
+        [64, 1],
+        SpyreTensorLayout(size, torch.float16),
+    )
+    op = ComputedBuffer(name=name, layout=layout, data=_pointwise(size))
+    if gid is not None:
+        op.loop_member = LoopMember(
+            loop_group_id=gid,
+            loop_count=list(counts),
+            loop_tiled_dims=[[] for _ in gid],
+            loop_tiled_reduction_dims=[[] for _ in gid],
+        )
+    else:
+        op.loop_member = None
+    op.origins = []
+    return op
+
+
+def _reaches_the_consumer_rule(monkeypatch, ops, producer, consumer, place=None):
+    """Whether ``solver_relayout_edge_context`` lets the edge past the loop
+    gate, seen as a call of the next check, ``_relayout_consumer_kind_supported``
+    (a stub that declines). ``ops`` are collapsed into built loop nodes first;
+    ``place`` may then add an op to the built body."""
+    from torch_spyre._inductor.loop_node import collapse
+
+    graph = SimpleNamespace(operations=list(ops), graph_input_names=[])
+    collapse(graph, inductions={})
+    if place is not None:
+        place(next(o for o in graph.operations if isinstance(o, LoopNode)))
+    program = LoopProgram(graph.operations, input_names=())
+    reached = []
+    monkeypatch.setattr(lx_relayout, "_single_write", lambda op, name: object())
+    monkeypatch.setattr(lx_relayout, "_is_activation_source", lambda *a: True)
+    monkeypatch.setattr(lx_relayout, "origin_in_graph", lambda *a: object())
+    monkeypatch.setattr(lx_relayout, "_supported_consumer_layout", lambda *a: True)
+    monkeypatch.setattr(
+        lx_relayout,
+        "_relayout_consumer_kind_supported",
+        lambda *args, **kwargs: reached.append(True),
+    )
+    with config.patch({"lx_same_tile_group_relayout": True}):
+        context = lx_relayout.solver_relayout_edge_context(
+            SimpleNamespace(graph=object()),
+            producer,
+            consumer,
+            producer.get_name(),
+            {},
+            program=program,
+        )
+    assert context is None  # the stubbed consumer rule declines
+    return bool(reached), program
+
+
+def test_same_tile_group_needs_the_same_iteration(monkeypatch):
+    """Two members of one nest at different depths do not run in the same
+    iteration, so the gate stops them. Two members of one leaf loop pass it
+    (the stubbed consumer rule after the gate is reached)."""
+    deep, shallow = _gate_end("deep", (0, 0), [2, 4]), _gate_end("shallow", (0,), [2])
+    reached, program = _reaches_the_consumer_rule(
+        monkeypatch, [shallow, deep], shallow, deep
+    )
+    assert not reached
+    assert not program.same_iteration(shallow, deep)
+    a, b = _gate_end("a", (0,), [4]), _gate_end("b", (0,), [4])
+    reached, program = _reaches_the_consumer_rule(monkeypatch, [a, b], a, b)
+    assert reached and program.same_iteration(a, b)
+
+
+def test_same_tile_group_refuses_a_non_member_in_the_body(monkeypatch):
+    """An LX clone placed in a built body runs in the consumer's iteration
+    (``program.same_iteration``), but it is no member of the loop: the
+    membership guard stops it."""
+    member, consumer = _gate_end("m", (0,), [4]), _gate_end("c", (0,), [4])
+    clone = _gate_end("clone")
+
+    def place(node):
+        node.body.insert(0, clone)
+
+    reached, program = _reaches_the_consumer_rule(
+        monkeypatch, [member, consumer], clone, consumer, place
+    )
+    assert program.same_iteration(clone, consumer)
+    assert not reached
 
 
 def test_an_edge_needs_an_fx_origin_at_both_ends(monkeypatch):
@@ -796,14 +922,19 @@ def test_an_edge_needs_an_fx_origin_at_both_ends(monkeypatch):
     monkeypatch.setattr(
         lx_relayout,
         "_relayout_consumer_kind_supported",
-        lambda producer, consumer: asked.append((producer, consumer)),
+        lambda producer, consumer, **kwargs: asked.append((producer, consumer)),
     )
     graph = SimpleNamespace(graph=fx_graph)
 
     def reaches_the_consumer_rule(producer, consumer):
         asked.clear()
         context = lx_relayout.solver_relayout_edge_context(
-            graph, producer, consumer, "buf0", {}
+            graph,
+            producer,
+            consumer,
+            "buf0",
+            {},
+            program=LoopProgram([producer, consumer], input_names=()),
         )
         assert context is None  # the stub of the consumer rule declines
         assert asked in ([], [(producer, consumer)])
