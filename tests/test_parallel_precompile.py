@@ -565,60 +565,26 @@ def _graph_with_collective():
 
 
 @spyre_config.patch(device_agnostic_cache=True)
-@pytest.mark.parametrize("written_before_the_pool", [True, False])
-def test_ranks_load_a_graph_with_a_collective_only_from_an_older_entry(
-    monkeypatch, written_before_the_pool
-):
-    """Another rank may write the entry while this rank's pool runs; loaded then, the
-    graph would run its collective on this rank alone while the others run stand-ins."""
+@pytest.mark.parametrize("owner", [True, False])
+def test_ranks_never_load_a_graph_with_a_collective_in_place(monkeypatch, owner):
+    """Whether another rank has written the entry yet varies by rank; loaded on one
+    rank, the graph would run its collective there while the others run stand-ins."""
     calls = []
     monkeypatch.setattr(
         spyre_inductor, "_spyre_inner_compile", lambda *a, **k: calls.append(1)
     )
     monkeypatch.setattr(pp, "_fx_cache_key", lambda *a, **k: "k")
     monkeypatch.setattr(pp, "_fx_cache_has", lambda key: True)
-    monkeypatch.setattr(
-        pp, "_fx_cache_written_before", lambda key, when: written_before_the_pool
-    )
-    with pp.fork_inner_compiles(1, ranks=(pp._owner("k", 2), 2)) as pool:
+    rank = pp._owner("k", 2) if owner else 1 - pp._owner("k", 2)
+    with pp.fork_inner_compiles(1, ranks=(rank, 2)) as pool:
         out = spyre_inductor._spyre_inner_compile(_graph_with_collective(), [])
         plain = spyre_inductor._spyre_inner_compile(
             _graph_with_outputs(((1,), torch.float32)), []
         )
     # A graph without a collective is loaded from any entry, as without ranks.
-    assert plain is None
-    if written_before_the_pool:
-        assert out is None and pool.submitted == 0 and calls == [1, 1]
-    else:
-        assert isinstance(out, pp._StandIn) and pool.submitted == 1 and calls == [1]
-
-
-@spyre_config.patch(device_agnostic_cache=True)
-def test_ranks_compare_entry_ages_with_the_callers_time(monkeypatch):
-    whens = []
-    monkeypatch.setattr(spyre_inductor, "_spyre_inner_compile", lambda *a, **k: None)
-    monkeypatch.setattr(pp, "_fx_cache_key", lambda *a, **k: "k")
-    monkeypatch.setattr(pp, "_fx_cache_has", lambda key: True)
-    monkeypatch.setattr(
-        pp, "_fx_cache_written_before", lambda key, when: whens.append(when) or True
-    )
-    with pp.fork_inner_compiles(1, ranks=(pp._owner("k", 2), 2), opened=12.5):
-        spyre_inductor._spyre_inner_compile(_graph_with_collective(), [])
-    assert whens == [12.5]
-
-
-def test_the_entry_age_probe_reads_the_cache(monkeypatch, tmp_path):
-    from torch._inductor.codecache import FxGraphCache
-
-    monkeypatch.setattr(
-        FxGraphCache, "_get_tmp_dir_for_key", lambda key: str(tmp_path / key)
-    )
-    assert not pp._fx_cache_written_before(None, time.time())
-    assert not pp._fx_cache_written_before("missing", time.time())
-    (tmp_path / "k").mkdir()
-    (tmp_path / "k" / "entry").write_text("")
-    assert pp._fx_cache_written_before("k", time.time() + 1)
-    assert not pp._fx_cache_written_before("k", time.time() - 60)
+    assert plain is None and calls == [1]
+    assert isinstance(out, pp._StandIn)
+    assert (pool.submitted, pool.left) == ((1, 0) if owner else (0, 1))
 
 
 def test_an_in_flight_temp_file_is_not_a_cache_entry(monkeypatch, tmp_path):
@@ -630,6 +596,5 @@ def test_an_in_flight_temp_file_is_not_a_cache_entry(monkeypatch, tmp_path):
     (tmp_path / "k").mkdir()
     (tmp_path / "k" / ".123.456.tmp").write_text("")
     assert not pp._fx_cache_has("k")
-    assert not pp._fx_cache_written_before("k", time.time() + 1)
     (tmp_path / "k" / "entry").write_text("")
     assert pp._fx_cache_has("k")

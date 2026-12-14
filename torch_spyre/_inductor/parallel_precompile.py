@@ -562,7 +562,6 @@ class _Pool:
         self.submitted = 0
         self.time_limited = 0
         self.left = 0
-        self.opened = time.time()
 
     @staticmethod
     def _kill(pid: int) -> None:
@@ -759,16 +758,6 @@ def _fx_cache_entries(key: str) -> list[os.DirEntry]:
         return [entry for entry in entries if not entry.name.startswith(".")]
 
 
-def _fx_cache_written_before(key: Optional[str], when: float) -> bool:
-    if key is None:
-        return False
-    try:
-        mtimes = [entry.stat().st_mtime for entry in _fx_cache_entries(key)]
-        return bool(mtimes) and max(mtimes) < when
-    except Exception:
-        return False
-
-
 def _fx_cache_has(key: Optional[str]) -> bool:
     if key is None:
         return False
@@ -942,7 +931,6 @@ def fork_inner_compiles(
     timeout_s: float = 300.0,
     placeholders: bool = False,
     ranks: Optional[tuple[int, int]] = None,
-    opened: Optional[float] = None,
 ):
     """Run each Spyre inner compile in a forked child, at most ``workers`` at once.
 
@@ -956,9 +944,8 @@ def fork_inner_compiles(
 
     ``ranks=(rank, world)`` compiles only the graphs whose key hashes to ``rank``
     (needs ``config.device_agnostic_cache``); the caller barriers the ranks before the
-    pool and before the second run. A graph with a collective is then loaded only from
-    an entry older than ``opened``, which the caller takes before that first barrier
-    (default: when the pool opens), so no other rank's pool can have written it.
+    pool and before the second run. A graph with a collective is then never loaded in
+    place: its owner compiles it in a child and the other ranks run stand-ins.
     """
     import torch_spyre._inductor as spyre_inductor
     from torch_spyre._inductor import config as spyre_config
@@ -977,8 +964,6 @@ def fork_inner_compiles(
 
     original = spyre_inductor._spyre_inner_compile
     pool = _Pool(max(1, workers), timeout_s, placeholders)
-    if opened is not None:
-        pool.opened = opened
 
     def inner_compile(*args: Any, **kwargs: Any) -> Any:
         if _aot_reuse_on():
@@ -999,9 +984,9 @@ def fork_inner_compiles(
             key, held = None, _fx_cache_holds(*args, **kwargs)
         gm = kwargs.get("gm", args[0] if args else None)
         if held and ranks is not None and _has_collective(gm):
-            # Another rank may have just written it: loading it here would run the
-            # collective while the other ranks run a stand-in, and hang.
-            held = _fx_cache_written_before(key, pool.opened)
+            # Whether another rank has written it yet varies by rank: a rank loading it
+            # would run the collective while the others run stand-ins, and hang.
+            held = False
         if held:
             # A graph AOTAutograd would not cache (it bypasses graphs that call
             # torch-spyre's Tensor.to) reaches the inner compile on every start, and
