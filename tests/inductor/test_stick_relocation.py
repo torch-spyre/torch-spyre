@@ -563,13 +563,17 @@ class TestStickRelocation(unittest.TestCase):
 
     @expects_raise
     def test_cat_of_reshapes_of_offset_views_is_rejected(self):
-        # A reshape that cuts the stick dim of an offset view reads wrong values
-        # through a relocated or sparse layout (the offset-view defect: main is
-        # wrong for x[1].reshape(1, 8, -1) * 2 too). Such a cat was refused before
-        # #6163 and still is, rather than compiling to wrong values (4800 of 4800
-        # for the first case, 3200 of 4800 for the second). A cat off the stick
-        # dim is refused later, by the padding pass. TODO: a positive test once a
-        # reshape of an offset view is read right.
+        # A reshape that cuts the stick dim of an offset view, copied into the cat
+        # buffer through a relocated or sparse layout, reads wrong values (4800
+        # of 4800 for the first case, 3200 of 4800 for the second, before the
+        # refusal). Such a cat was refused before #6163 and still is. Every case,
+        # the cat off the stick dim included, is refused by the per-piece offset
+        # check (_refuse_unservable_offset_source) with device_coordinates' own
+        # error, before the padding pass. Main refuses the cat off the stick dim
+        # only there ("restickify written into a slice"), so here lifting a
+        # padding refusal (#6558) does not reach it.
+        # TODO: a positive test once the copy into the cat buffer accounts for
+        # the offset.
         def offset_view(*shape):
             return torch.randn(2, *shape, dtype=torch.float16).to("spyre")[1]
 
@@ -607,13 +611,7 @@ class TestStickRelocation(unittest.TestCase):
                 torch.compiler.reset()
                 with (
                     inductor_config.patch(force_disable_caches=True),
-                    pytest.raises(
-                        InductorError,
-                        match=(
-                            "stick expression|storage offset its layout cannot"
-                            "|writes a restickify into a slice"
-                        ),
-                    ),
+                    pytest.raises(InductorError, match="Unexpected stick expression"),
                 ):
                     torch.compile(fn, dynamic=False)(a, b)
 

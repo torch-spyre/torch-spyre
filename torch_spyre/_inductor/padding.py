@@ -1275,7 +1275,8 @@ def _pad_restickify_output(op: Operation, graph: GraphLowering) -> None:
 
     Raises ``Unsupported`` for a sliced output: it writes only part of the
     old-stick device dim of a base tensor whose layout we do not own, so there is
-    no room to widen the dim (see the TODO below for how it could be supported).
+    no room to widen the dim. ``_split_sliced_restickify`` handles the sliced
+    outputs it can before this runs.
     """
     assert isinstance(op, ComputedBuffer)
     in_dep, _in_buf, in_layout = _restickify_input(op, graph)
@@ -1304,8 +1305,11 @@ def _pad_restickify_output(op: Operation, graph: GraphLowering) -> None:
     # rows around them belong to other slice positions.  We cannot pad such an output
     # -- growing the dim would overwrite a neighbour's rows.
     #
-    # TODO: support this by restickifying into a fresh temp buffer sized to a stick
-    # multiple, then cloning that buffer into the slice.
+    # ``_split_sliced_restickify`` runs first: it restickifies such an output into
+    # a fresh buffer and copies that into the slice, and refuses the copy-backs it
+    # cannot split (#6730). What still reaches here is a sliced output it leaves
+    # alone, one whose coordinates it cannot probe or that it does not take for a
+    # restickify into a slice.
     host_dim_size = _written_extent(stl, write_dep, device_dim, old_sym)
     if host_dim_size < unpadded_dim_size:
         raise Unsupported(

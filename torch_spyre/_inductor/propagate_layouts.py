@@ -3353,6 +3353,9 @@ def _fresh_allocation_layout(
     name = op.get_name()
     _refuse_unservable_offset_source(writers, name)
     if _every_source_read_unservable(writers, name):
+        # TODO(#6558): one element per stick costs 64x the dense memory (86 MB
+        # for a [1, 80, 8400] fp16 cat); densify once a restickify can build a
+        # stick dim from two device dims.
         return sparse_stl_from_host(op.get_layout())
     stl = generic_layout(op)
     source_eas: set[ElementArrangement] = set()
@@ -3388,11 +3391,17 @@ def _refuse_unservable_offset_source(writers: list[ComputedBuffer], name: str) -
     read that starts at a storage offset and that its layout cannot serve.
 
     Such a read (``x[1].reshape(1, 8, -1)``, a reshape that cuts the stick dim
-    of an offset view) is copied through a relocated or sparse layout, which
-    gives wrong values (also on main for ``x[1].reshape(1, 8, -1) * 2``). Before
-    #6163 a ``torch.cat`` of it was refused, and it still is, whether every
-    piece is such a read or only one. ``device_coordinates`` raises the error it
-    raised then; the second raise is for a read it does not reject.
+    of an offset view) would be copied into the cat buffer through a relocated
+    or sparse layout that does not account for its offset, which gives wrong
+    values. Before #6163 a ``torch.cat`` of it was refused, and it still is,
+    whether every piece is such a read or only one.
+    ``device_coordinates`` raises its own error first, "Unexpected stick
+    expression"; the second raise is for a read it does not reject.
+
+    Only the first candidate layout is checked: it is the one the copy reads
+    through, as in ``_find_alt_target_stl``. ``_every_source_read_unservable``
+    asks about every candidate instead, because the sparse allocation is right
+    only when none of them serves the read.
     """
     for writer in writers:
         reads = [
@@ -3441,9 +3450,8 @@ def _read_starts_at_an_offset(arg: PropArg) -> bool:
     an offset view (``x[1]``), or a read offset in the graph.
 
     A reshape that cuts the stick dim of such a read gives wrong values when
-    copied through a relocated or sparse layout (the existing offset-view defect,
-    also wrong on main for a plain ``x.reshape(1, 8, -1) * 2``). Before #6163 a
-    ``torch.cat`` of it was refused, and it still is: neither the sparse
+    copied into a cat buffer through a relocated or sparse layout. Before #6163
+    a ``torch.cat`` of it was refused, and it still is: neither the sparse
     allocation nor the first-candidate fallback below is taken for it.
     """
     if concretize_expr(arg.layout.offset) != 0:
