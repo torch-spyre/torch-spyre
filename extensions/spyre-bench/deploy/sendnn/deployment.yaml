@@ -1,0 +1,161 @@
+# Warm sendnn-stack benchmark pods: the old stack's half of the comparison.
+#
+# The new stack runs on GHA card runners; the old stack had nowhere to run.
+#
+#   oc apply -f rbac.yaml -f deployment.yaml
+#   oc get pods -n torch-spyre-cicd -l app=sendnn-bench   # want READY 1/1
+#
+# A Deployment, not a Job per run: the image is large and a wedged pod should
+# cost a retry. It holds two cards, so `sendnn_bench.py down` ends a campaign.
+#
+# Cards come from DRA. Every ibm.com/spyre_pf* node resource here reports 0
+# allocatable, so a device-plugin request would stay Pending for ever.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: sendnn-bench-suite
+  namespace: torch-spyre-cicd
+  labels:
+    app: sendnn-bench
+spec:
+  # RWX because both replicas mount it; the only class in this namespace.
+  accessModes: [ReadWriteMany]
+  storageClassName: nfs-client-ess
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: sendnn-bench-spyre
+  namespace: torch-spyre-cicd
+  labels:
+    app: sendnn-bench
+spec:
+  spec:
+    devices:
+      requests:
+        - name: spyre
+          exactly:
+            deviceClassName: spyre-pf
+            allocationMode: ExactCount
+            count: 1
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sendnn-bench
+  namespace: torch-spyre-cicd
+  labels:
+    app: sendnn-bench
+spec:
+  # Failover, not parallelism: the workflow serialises, and a second card
+  # measuring at the same time would perturb the first.
+  replicas: 2
+  selector:
+    matchLabels:
+      app: sendnn-bench
+  # Each replica holds a card, so a rollout must never overlap them.
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: sendnn-bench
+        termination-mode: manual
+    spec:
+      serviceAccountName: sendnn-bench
+      # Spread, so one unhealthy node cannot take out both replicas.
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app: sendnn-bench
+      schedulerName: spyre-scheduler
+      # No runAsUser: restricted-v2 assigns one. A pod needing a writable
+      # $HOME would simply never go Ready.
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      imagePullSecrets:
+        - name: wxpe-cicd-aiu-internal
+      resourceClaims:
+        - name: spyre
+          resourceClaimTemplateName: sendnn-bench-spyre
+      volumes:
+        - name: dev-shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Gi
+        # Scratch for one run; the report is copied out at the end.
+        - name: bench-work
+          emptyDir: {}
+        # The checkout, copied in once by `provision`. On a PVC because its
+        # host github.ibm.com is unreachable here, so a lost copy is not
+        # re-clonable.
+        - name: suite
+          persistentVolumeClaim:
+            claimName: sendnn-bench-suite
+      containers:
+        - name: sendnn
+          # Move with `oc set image`; the readiness probe judges the tag. v1.2.2
+          # is the one known to import torch_sendnn cleanly.
+          image: icr.io/ibmaiu_internal/1.0/x86_64/release/spyre:v1.3.2
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: FLEX_COMPUTE
+              value: SENTIENT
+            - name: FLEX_DEVICE
+              value: PF
+            - name: BENCH_WORK
+              value: /tmp/bench
+          resources:
+            claims:
+              - name: spyre
+            # Requests equal limits, so it cannot be evicted mid-measurement.
+            limits:
+              cpu: 9375m
+              memory: 72944150Ki
+              ephemeral-storage: 56832503Ki
+            requests:
+              cpu: '4'
+              memory: 72944150Ki
+              ephemeral-storage: 56832503Ki
+          volumeMounts:
+            - name: dev-shm
+              mountPath: /dev/shm
+            - name: bench-work
+              mountPath: /tmp/bench
+            - name: suite
+              mountPath: /opt/bench/suite
+          # Load-bearing: the suite silently drops the sendnn stack when
+          # torch_sendnn will not import, so a broken pod must not be Ready.
+          readinessProbe:
+            exec:
+              command:
+                - bash
+                - -lc
+                - >-
+                  source /etc/profile.d/ibm-aiu-setup.sh >/dev/null 2>&1 || true;
+                  test -n "${AIU_DEVICE_0:-}" &&
+                  python3 -c 'import torch_sendnn' 2>/dev/null
+            initialDelaySeconds: 20
+            periodSeconds: 30
+            timeoutSeconds: 15
+            failureThreshold: 3
+          # No livenessProbe: never restart underneath a measurement.
+          command:
+            - bash
+            - -c
+            - |
+              source /etc/profile.d/ibm-aiu-setup.sh 2>/dev/null || true
+              echo "[sendnn-bench] AIU_DEVICE_0=${AIU_DEVICE_0:-unset}"
+              python3 -c 'import torch_sendnn; print("[sendnn-bench] ok", torch_sendnn.__file__)' \
+                || echo "[sendnn-bench] torch_sendnn does NOT import; staying NotReady"
+              tail -f /dev/null

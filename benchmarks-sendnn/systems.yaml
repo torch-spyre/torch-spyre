@@ -1,0 +1,15 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/torch-spyre/torch-spyre/main/extensions/spyre-bench/spyre_bench/core/schemas/resources.schema.json
+apiVersion: bench/v1alpha1
+kind: System
+metadata:
+  name: op-library
+  description: The sendnn operator library; what benchmarks/ measures, on the old stack.
+spec:
+  type: kernel/op-library
+  # The point of this file. `backend` is the engine's comparison axis and is never
+  # hashed, so it records the stack without starting a separate history.
+  backend: sendnn
+  # Free to be honest: in ingest identity mode no System field reaches the id.
+  library: sendnn
+  precision: fp16
+  harness: kernel-bench

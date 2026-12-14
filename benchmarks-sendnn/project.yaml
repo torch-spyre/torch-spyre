@@ -1,0 +1,96 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/torch-spyre/torch-spyre/main/extensions/spyre-bench/spyre_bench/core/schemas/resources.schema.json
+#
+# The sendnn (old stack) twin of ../benchmarks: same Benchmarks, same stored ids, a
+# different stack underneath, so the two compare. See docs/user/compare-stacks.md.
+#
+# A sibling directory because a Catalog takes exactly one Project and reads its path
+# recursively, and `adopts` refuses one suite twice.
+apiVersion: bench/v1alpha1
+kind: Project
+metadata:
+  name: torch-spyre-sendnn
+spec:
+  # Load-bearing: the ingest derives the id from component + name + discriminators,
+  # so keeping this `torch-spyre` is what puts a sendnn run on the SAME benchmark_id.
+  component: torch-spyre
+  packs:
+    - name: kernel
+      version: '0.2'
+    - name: spyre
+      version: '0.2'
+  adopts:
+    - bundle: kernel-ops
+      version: '0.1'
+      defaults:
+        ops:
+          run:
+            est: 10m
+            # The report comes from the pod: sendnn_bench.py runs the suite there and
+            # fetches it, BENCH_SENDNN_FROM names the directory, this reads one section.
+            command:
+              - python3
+              - benchmarks-sendnn/tools/run_sendnn_case.py
+              - --op
+              - '{benchmark}'
+              - --shape
+              - '{case.flags.input_shapes}'
+              - --raw-dir
+              - '{raw_dir}'
+              - --repeat-dir
+              - '{repeat_dir}'
+          # Must stay byte-identical to ../benchmarks/project.yaml; tests assert it.
+          identity:
+            mode: ingest
+            profile: kernel
+            discriminators:
+              - {key: record_type, value: op}
+              - {key: config_name, value: ''}
+              - {key: input_shapes, from: case.flags.input_shapes}
+              - {key: run_mode, value: op_benchmark}
+              - {key: kernel_name, value: ''}
+              - {key: is_total, value: ''}
+  default_suites:
+    - ops
+  # What the case needs, not what allocated it: the pod has its own DRA claim.
+  default_environment: spyre-1card
+  validity_policy: torch-spyre-default
+  visibility: public
+  series_labels:
+    - env.label.device.count
+---
+apiVersion: bench/v1alpha1
+kind: Selection
+metadata:
+  name: sendnn-smoke
+  description: One case, to prove the pod and the report path work. Never ingested.
+spec:
+  cases:
+    - matmul_prefill-n4096
+  run:
+    repeats_min: 1
+---
+apiVersion: bench/v1alpha1
+kind: Selection
+metadata:
+  name: sendnn-core
+  description: The old stack's half of the default operator set; pairs with ops-core.
+spec:
+  selector:
+    suites:
+      - ops
+    groupings:
+      tier:
+        at_most: core
+---
+apiVersion: bench/v1alpha1
+kind: Selection
+metadata:
+  name: sendnn-extended
+  description: Every declared operator on the old stack; pairs with ops-extended.
+spec:
+  selector:
+    suites:
+      - ops
+    groupings:
+      tier:
+        at_most: extended

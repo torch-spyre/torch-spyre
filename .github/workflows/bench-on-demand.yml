@@ -149,7 +149,9 @@ jobs:
   bench:
     name: On-demand op benchmarks (advisory)
     needs: [artifact_identity]
-    if: ${{ !cancelled() }}
+    # A `sendnn-*` selection lives in the sendnn catalog, not this one, so the
+    # job below takes those; running them here would fail to resolve.
+    if: ${{ !cancelled() && !startsWith(inputs.selection, 'sendnn') }}
     # smoke wins (hosted, card-free); otherwise a one-card runner of the image the caller named. The
     # label set always stays complete: runner_label is the image label, and asking for it alone matches
     # that image's zero-card pod just as readily -- which is how every op case came back
@@ -505,6 +507,28 @@ jobs:
             echo "- validate: ${VALIDATE_OUTCOME:-n/a}; collect: ${COLLECT_OUTCOME:-n/a}; ingest requested: ${DO_INGEST}"
             echo "- plan: ${PLAN_OUTCOME:-n/a}; run: ${RUN_OUTCOME:-n/a}; ingest: ${INGEST_OUTCOME:-n/a}; verdict: ${VERDICT_OUTCOME:-n/a}"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # The old (sendnn) stack's half of the comparison.
+  #
+  # Keyed off the selection name, not a new input: a Selection is the right
+  # noun and the dispatch list is already long. Needs no card -- the
+  # benchmark runs in a sendnn pod that holds its own.
+  sendnn:
+    name: sendnn-stack benchmarks (advisory)
+    needs: [artifact_identity]
+    # `smoke` stubs the torch-spyre path and has no sendnn meaning.
+    if: ${{ !cancelled() && !inputs.smoke && startsWith(inputs.selection, 'sendnn') }}
+    uses: ./.github/workflows/_bench_sendnn.yaml
+    secrets: inherit
+    with:
+      selection: ${{ inputs.selection }}
+      scope: ${{ inputs.selection == 'sendnn-models' && 'models' || 'ops' }}
+      clickhouse_env: ${{ inputs.clickhouse_env || 'dev' }}
+      ingest: ${{ inputs.ingest }}
+      purpose: ${{ inputs.purpose || 'on-demand' }}
+      # No artifact_id on purpose: the subject is the sendnn IMAGE, so
+      # artifact_identity's record would key the rows to the wrong artifact. The
+      # reusable workflow reads vars.SENDNN_ARTIFACT_ID instead.
 
   # Counts-only answer on the pull request. Trusted code only: nothing from the PR head is checked out here.
   report:

@@ -106,6 +106,12 @@ repos:
         language: system
         files: ^(benchmarks/.*\.ya?ml|mk/bench\.mk)$
         pass_filenames: false
+      - id: bench-validate-sendnn
+        name: Validate sendnn benchmark definitions
+        entry: make -s bench-validate BENCH_OPTIONAL=1 BENCH_DIR=benchmarks-sendnn
+        language: system
+        files: ^(benchmarks-sendnn/.*\.ya?ml|mk/bench\.mk)$
+        pass_filenames: false
       # Keep `suggestion` last
       - id: suggestion
         name: Suggestion
