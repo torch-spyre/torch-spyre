@@ -368,10 +368,14 @@ In both cases the index sets the parallelism:
   `SENCORES` sticks or more, such as `Q = 1000`, still runs on one core. Lifting
   the cap is future work.
 
-* **Multi-index scatter is not divided.** When the destination index is built
-  from more than one index tensor, `_build_indirect_store_subs` cannot
-  unambiguously map each indirect symbol to its source buffer, so it returns no
-  subs and the op stays unsplit (correct, serial).
+* **A scatter whose index symbols cannot be paired is rejected.**
+  `_build_indirect_store_subs` pairs each indirect symbol of the write with its
+  own `indirect_indexing()` call in `output_indexer`, which also works when the
+  index is built from several index tensors, or from one tensor loaded twice.
+  When the symbols cannot be paired (an index that is not a load, or a count
+  mismatch), it returns placeholder subs with unknown sizes, and work division
+  and the layout alignment check raise `Unsupported` rather than plan a
+  destination whose rows they cannot size (`require_indirect_store_sizes`).
 
 ## Implementation
 

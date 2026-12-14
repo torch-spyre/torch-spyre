@@ -1579,7 +1579,7 @@ class ScratchpadAllocator:
             consumer = graph.operations[u]
             if not isinstance(consumer, ComputedBuffer):
                 continue
-            index_names, _, _ = indirect_info_from_op(consumer)
+            index_names, _, _ = indirect_info_from_op(consumer, resolve_sizes=False)
             if name in index_names:
                 return True
             reads = op_read_writes(consumer).reads

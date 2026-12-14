@@ -70,6 +70,7 @@ from .pass_utils import (
     iteration_space_with_splits,
     op_read_writes,
     per_trip_index,
+    require_indirect_store_sizes,
 )
 from .views import AlignmentInputs, UnalignedStickSplit, align_tensors_pure
 
@@ -87,17 +88,21 @@ def _scatter_access_subs_and_sizes(
     ``indirect_indexing()`` call carries. ``write_dep`` must come from
     ``scatter_op``'s own read_writes so its symbols match.
     Returns ({sym: IndirectAccess(...)}, {sym: size}).
+
+    Raises:
+        Unsupported: the scatter's index symbols cannot be paired with their
+            index loads, so its rows cannot be sized
+            (``require_indirect_store_sizes``).
     """
     store_subs, store_sizes = _build_indirect_store_subs(scatter_op)
+    store_sizes = require_indirect_store_sizes(scatter_op, store_subs, store_sizes)
     scatter_syms = write_dep.index.free_symbols - set(write_dep.ranges.keys())
     access_subs: dict = {
         sym: IndirectAccess(sympy.Symbol(store_subs[sym].base.name))
         for sym in scatter_syms
         if sym in store_subs and hasattr(store_subs[sym], "base")
     }
-    sizes = {
-        sym: size for sym, size in (store_sizes or {}).items() if sym in access_subs
-    }
+    sizes = {sym: size for sym, size in store_sizes.items() if sym in access_subs}
     return access_subs, sizes
 
 

@@ -33,6 +33,7 @@ from torch.utils._ordered_set import OrderedSet
 from torch_spyre._C import ElementArrangement, SpyreTensorLayout, get_device_dtype
 
 import torch_spyre._inductor.pass_utils as pass_utils
+from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.propagate_layouts import PropArg
 from torch_spyre._inductor.patches import _unique_operation_names
 from torch_spyre._inductor.pass_utils import (
@@ -168,6 +169,127 @@ def test_scatter_index_discovery_preserves_load_order_after_wrapping():
     assert [value.base.name for value in subs.values()] == ["new_rows", "new_columns"]
     # Each symbol is sized by its own indirect_indexing() call.
     assert [sizes[sym] for sym in subs] == [192, 128]
+
+
+def _synthetic_scatter(indexer):
+    """A [192, 128] fp32 Scatter over [32, 64] values with ``indexer``."""
+    scatter = ComputedBuffer(
+        name="scatter",
+        layout=FixedLayout(torch.device("cpu"), torch.float32, [192, 128], [128, 1]),
+        data=Scatter(
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+            ranges=[32, 64],
+            inner_fn=lambda index: V.ops.load("values", index[0] * 64 + index[1]),
+            output_indexer=indexer,
+        ),
+    )
+    scatter.operation_name = "scatter_op"
+    graph = types.SimpleNamespace(
+        sizevars=SizeVarAllocator(),
+        name_to_buffer={"scatter": scatter},
+        name_to_op={"scatter_op": scatter},
+    )
+    return scatter, graph
+
+
+def test_scatter_store_subs_size_each_load_of_a_repeated_index_buffer():
+    """Two indices loaded from one buffer are two symbols, each with its size.
+
+    Dependency extraction dedupes the two identical reads of ``rows`` but
+    keeps one symbol per indirect_indexing() call, so pairing has to follow
+    the calls, not the deduped reads.
+    """
+
+    def indexer(index):
+        row, _ = index
+        first = V.ops.indirect_indexing(V.ops.load("rows", row), 192, check=False)
+        second = V.ops.indirect_indexing(V.ops.load("rows", row), 128, check=False)
+        return [first, second]
+
+    scatter, graph = _synthetic_scatter(indexer)
+    with V.set_graph_handler(graph):
+        subs, sizes = pass_utils._build_indirect_store_subs(scatter)
+        assert pass_utils._scatter_index_buf_names_ordered(scatter) == ["rows"]
+    ordered = sorted(subs, key=lambda sym: sym.name)
+    assert [subs[sym].base.name for sym in ordered] == ["rows", "rows"]
+    assert [sizes[sym] for sym in ordered] == [192, 128]
+
+
+def test_unpaired_scatter_has_unknown_sizes_and_is_rejected_for_planning():
+    """An index that is not a load cannot be paired with an index buffer.
+
+    The op is still marked as a scatter (placeholder subs), its sizes are
+    None rather than a guess, and a planner that needs them is refused.
+    """
+
+    def indexer(index):
+        row, col = index
+        position = V.ops.index_expr(row, torch.int64)
+        return [V.ops.indirect_indexing(position, 192, check=False), col]
+
+    scatter, graph = _synthetic_scatter(indexer)
+    with V.set_graph_handler(graph):
+        subs, sizes = pass_utils._build_indirect_store_subs(scatter)
+        marker_subs, _ = pass_utils.indirect_store_subs_from_op(
+            scatter, resolve_sizes=False
+        )
+    assert [value.base.name for value in subs.values()] == ["scatter_idx_0"]
+    assert sizes is None
+    assert list(marker_subs) == list(subs)
+    with pytest.raises(Unsupported, match="cannot pair its index symbols"):
+        pass_utils.require_indirect_store_sizes(scatter, subs, sizes)
+
+
+def test_store_subs_skip_size_resolution_when_not_requested(monkeypatch):
+    """Marker-only callers never resolve a size, so they cannot hit its refusal."""
+
+    def indexer(index):
+        row, col = index
+        return [V.ops.indirect_indexing(V.ops.load("rows", row), 192), col]
+
+    def refuse(size):
+        raise Unsupported(f"indirect index range {size}")
+
+    scatter, graph = _synthetic_scatter(indexer)
+    monkeypatch.setattr(pass_utils, "indirect_index_range", refuse)
+    with V.set_graph_handler(graph):
+        subs, sizes = pass_utils.indirect_store_subs_from_op(
+            scatter, resolve_sizes=False
+        )
+        assert list(pass_utils.indirect_access_subs_from_op(scatter)) == list(subs)
+        with pytest.raises(Unsupported, match="indirect index range"):
+            pass_utils.indirect_store_subs_from_op(scatter)
+    assert len(subs) == 1 and sizes is None
+
+
+def test_store_subs_ignore_a_non_scatter_write():
+    """A free symbol in a Pointwise write index is not a scatter row.
+
+    The symbolic stride puts ``s0`` in the write index without making it a
+    loop range, which is all the store builder's symbol test looks at.
+    """
+    stride = sympy.Symbol("s0", integer=True, positive=True)
+    op = ComputedBuffer(
+        name="pointwise",
+        layout=FixedLayout(torch.device("cpu"), torch.float32, [8], [stride]),
+        data=Pointwise(
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+            inner_fn=lambda index: V.ops.load("x", index[0]),
+            ranges=[8],
+        ),
+    )
+    op.operation_name = "pointwise_op"
+    graph = types.SimpleNamespace(
+        sizevars=SizeVarAllocator(),
+        name_to_buffer={"pointwise": op},
+        name_to_op={"pointwise_op": op},
+    )
+    with V.set_graph_handler(graph):
+        (write,) = op.get_read_writes().writes
+        assert stride in write.index.free_symbols
+        assert pass_utils._build_indirect_store_subs(op) == ({}, None)
 
 
 def _layout_state_marked_op():
