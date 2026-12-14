@@ -3516,7 +3516,7 @@ class TestTryProveForEachTile(unittest.TestCase):
         cases = (
             ({"fill": 1}, "fill value is 1, not 0"),
             ({"size": (1,)}, "not a scalar fill"),
-            ({"dtype": torch.int32}, "not the int64"),
+            ({"dtype": torch.int16}, "not the int64"),
         )
         for wrapped in (False, True):
             for kwargs, reason in cases:
