@@ -34,12 +34,13 @@ something to build on.
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Sequence
 
 import sympy
 from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 
-from torch_spyre._inductor.op_spec import OpSpec, TensorArg
+from torch_spyre._inductor.op_spec import IndirectAccess, OpSpec, TensorArg
 
 __all__ = [
     "PARALLEL",
@@ -47,10 +48,14 @@ __all__ = [
     "align_reshape_plan",
     "buf_id",
     "core_divisions",
+    "entries_run_in_order",
+    "entry_window",
+    "indirect_operand_axes",
     "per_core_extent",
     "placeholder_axes",
     "reduction_indexing",
     "row_major_strides",
+    "split_entry_axis",
 ]
 
 
@@ -323,6 +328,211 @@ def operand_indexing(
             "output's, which needs a transpose (restickify) rather than a map"
         )
     return tuple(row)
+
+
+def indirect_operand_axes(
+    in_coords: Sequence[sympy.Expr],
+    in_extent: Sequence[int],
+    out_coords: Sequence[sympy.Expr],
+    out_extent: Sequence[int],
+    entry_symbol: sympy.Symbol,
+) -> tuple[tuple[int, ...], ...]:
+    """The output axes each axis of an indirectly read operand walks.
+
+    One entry per *operand* axis, like ``operand_indexing``, but the axes may come
+    in any order: an indirect read is addressed axis by axis through the index, so
+    reordering them costs nothing, where a pointwise operand would need a
+    transpose.  The operand's tile is the output's tile, so every axis the output
+    walks has to be walked by exactly one operand axis.
+
+    Each entry is the tuple of output axes the operand axis walks, in output
+    order: one axis for an ordinary axis, none for an axis at a constant
+    coordinate over one element, and one or more for the indirect axis.
+
+    The indirect axis (an ``IndirectAccess`` coordinate) walks the output axes of
+    ``entry_symbol``, the iteration symbol the index tensor's own coordinates are
+    written in: one entry of the index per step along it.  That is one bare axis,
+    or, where the entries run over more than one stick of the index, an outer-stick
+    axis followed by a within-stick one (the index's own two axes); any other
+    combination is refused.  Its extent is not compared, because the operand's
+    extent there is the table's row count and the output's is the entry count.
+    Every other axis is matched by ``_dim_info`` classification, as in
+    ``operand_indexing``, and must have the extent of the output axis it matches.
+
+    Refuses, rather than guessing, an operand axis that matches no output axis, a
+    matched axis of another extent, and an output axis no operand axis walks (a
+    broadcast of the gathered rows), unless that axis is itself a constant unit
+    placeholder.
+    """
+    out_info = [_dim_info(coord) for coord in out_coords]
+    row: list[tuple[int, ...]] = []
+    used: set[int] = set()
+    for axis, coord in enumerate(in_coords):
+        size: int | None
+        is_indirect = isinstance(coord, IndirectAccess)
+        if is_indirect:
+            info, size = (_DIM_BARE, entry_symbol), None
+        else:
+            info, size = _dim_info(coord), int(in_extent[axis])
+            if info == (_DIM_CONST, None):
+                if size != 1:
+                    raise NotImplementedError(
+                        f"OpSpec alignment: operand device axis {axis} is a "
+                        f"constant coordinate over {size} elements, so it walks no "
+                        "iteration dim and yet carries more than the one element a "
+                        "constant subscript reads"
+                    )
+                row.append(())
+                continue
+        candidates = [o for o in range(len(out_coords)) if o not in used]
+        if is_indirect:
+            claimed = [o for o in candidates if out_info[o][1] == entry_symbol]
+            kinds = [out_info[o][0] for o in claimed]
+            if kinds not in ([_DIM_BARE], [_DIM_OUTER_STICK, _DIM_WITHIN_STICK]):
+                raise NotImplementedError(
+                    f"OpSpec alignment: the entries of indirectly read operand "
+                    f"device axis {axis} run over output axes {claimed} of kinds "
+                    f"{kinds}; only one bare axis, or an outer-stick axis followed "
+                    "by a within-stick one, is supported"
+                )
+            used.update(claimed)
+            row.append(tuple(claimed))
+            continue
+        found = next((o for o in candidates if out_info[o] == info), None)
+        if found is None:
+            raise NotImplementedError(
+                f"OpSpec alignment: indirectly read operand device axis {axis} "
+                f"({coord!r}) matches no output device axis, so there is no "
+                "iteration dim for it to walk; aligning it needs a transpose "
+                "(restickify)"
+            )
+        if size is not None and int(out_extent[found]) != size:
+            raise NotImplementedError(
+                f"OpSpec alignment: indirectly read operand device axis {axis} "
+                f"runs {size} elements against the output axis {found}'s "
+                f"{int(out_extent[found])}; an indirect tile reads the whole axis, "
+                "not a stretch of it"
+            )
+        used.add(found)
+        row.append((found,))
+    for axis in range(len(out_coords)):
+        if axis in used:
+            continue
+        if out_info[axis][0] == _DIM_CONST and int(out_extent[axis]) == 1:
+            continue
+        raise NotImplementedError(
+            f"OpSpec alignment: output device axis {axis} is walked by no axis of "
+            "the indirectly read operand, so the gathered rows would be broadcast "
+            "along it; that is not supported"
+        )
+    return tuple(row)
+
+
+def entries_run_in_order(
+    coords: Sequence[sympy.Expr],
+    device_size: Sequence[int],
+    entry_symbol: sympy.Symbol,
+) -> bool:
+    """Whether the entries of a 1-D tensor sit in its buffer in the order they run.
+
+    Entry ``e`` is the value of ``entry_symbol``; its position in the buffer is the
+    sum of each device coordinate times the row-major stride of its device dim.
+    The answer is true when that position is ``e`` itself, for every ``e`` -- so a
+    flat view over the buffer reads entry ``e`` at offset ``e``.
+
+    Proved on the expression, not tried entry by entry: the coordinates are written
+    with ``floor`` and ``Mod`` (a stick index and a lane), and
+    ``32*floor(e/32) + Mod(e, 32) - e`` rewrites to zero.  torch's ``FloorDiv`` and
+    ``ModularIndexing`` are put into that form first.  What the proof cannot show it
+    answers false for, so an unfamiliar layout is refused and not trusted.
+    """
+    strides = row_major_strides([int(s) for s in device_size])
+    position = sum(
+        _floor_form(sympy.sympify(coord)) * stride
+        for coord, stride in zip(coords, strides)
+    )
+    return sympy.simplify((position - entry_symbol).rewrite(sympy.floor)) == 0
+
+
+def window_dims(extent: Sequence[int]) -> tuple[int, ...]:
+    """``extent`` with its unit dims dropped: the dims an index window spans."""
+    return tuple(size for size in extent if size != 1)
+
+
+def entry_window(
+    index_arg: TensorArg, divisors: dict[sympy.Symbol, int]
+) -> tuple[int, ...]:
+    """One core's tile of an index tensor, with its unit dims dropped.
+
+    ``(32,)`` for one stick of entries, ``(sticks, 32)`` for more: the index's own
+    device axes after the work division (``per_core_extent``), which is where the
+    outer-stick axis is cut across cores.  The index states it already
+    (``[1, entries / 32, 32]`` over ``[0, floor(c0 / 32), Mod(c0, 32)]``), so
+    nothing about the entries is counted anywhere else.
+
+    Refuses a window of more than two dims, which no index layout produces today.
+    """
+    extent, _symbols = per_core_extent(index_arg, divisors)
+    window = window_dims(extent)
+    if len(window) > 2:
+        raise NotImplementedError(
+            f"OpSpec->KTIR: index tensor {index_arg.name!r} is read through a "
+            f"window of {len(window)} dims {window}; only one stick of entries or "
+            "a number of sticks is supported"
+        )
+    return window
+
+
+def split_entry_axis(arg: TensorArg, symbol: sympy.Symbol, stick: int) -> TensorArg:
+    """``arg`` with its axis of the bare ``symbol`` cut into sticks of ``stick``.
+
+    The axis ``c`` of ``n`` entries becomes the outer-stick axis ``floor(c/stick)``
+    of ``n / stick`` followed by the within-stick axis ``Mod(c, stick)`` of
+    ``stick``: the two axes the index tensor of the same entries already has.  Same
+    buffer and same bytes -- the row-major strides of the two axes are those of the
+    one they replace -- so only the rank and the coordinates change, as in
+    ``_squeezed``.  An arg with no such axis is returned as it is.
+
+    Refuses, rather than guessing, more than one axis of the symbol and an extent
+    that is not whole sticks.
+    """
+    axes = [i for i, coord in enumerate(arg.device_coordinates) if coord == symbol]
+    if not axes:
+        return arg
+    if len(axes) > 1:
+        raise NotImplementedError(
+            f"OpSpec->KTIR: {arg.name!r} has {len(axes)} device axes that are the "
+            f"bare symbol {symbol}; the entries are cut at only one of them"
+        )
+    [axis] = axes
+    size = int(arg.device_size[axis])
+    if size % stick:
+        raise NotImplementedError(
+            f"OpSpec->KTIR: device axis {axis} of {arg.name!r} holds {size} "
+            f"entries, which is not a whole number of {stick}-entry sticks of "
+            "the index"
+        )
+    sizes = list(arg.device_size)
+    coords = list(arg.device_coordinates)
+    sizes[axis : axis + 1] = [size // stick, stick]
+    coords[axis : axis + 1] = [sympy.floor(symbol / stick), sympy.Mod(symbol, stick)]
+    return dataclasses.replace(arg, device_size=sizes, device_coordinates=coords)
+
+
+def _floor_form(expr: sympy.Expr) -> sympy.Expr:
+    """``expr`` with torch's index functions spelled as ``floor`` and ``Mod``."""
+    expr = expr.replace(
+        lambda e: isinstance(e, FloorDiv),
+        lambda e: sympy.floor(e.args[0] / e.args[1]),
+    )
+
+    def modular(e):
+        base, divisor, modulus = e.args
+        # ``floor`` of a symbol over one is not the symbol to sympy, which does not
+        # know the symbol is an integer, so a divisor of one is left out.
+        return sympy.Mod(base if divisor == 1 else sympy.floor(base / divisor), modulus)
+
+    return expr.replace(lambda e: isinstance(e, ModularIndexing), modular)
 
 
 def placeholder_axes(
