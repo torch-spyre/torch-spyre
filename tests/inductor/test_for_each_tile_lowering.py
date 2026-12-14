@@ -56,6 +56,8 @@ from for_each_tile_fixtures import (
     PAGE_LQ,
     capture_post_grad_while_loop,
     matmul_inputs,
+    nested_forwarded_carry_fn,
+    nested_forwarded_carry_old_value_fn,
     nested_split_m_then_k_fn,
     nested_split_m_then_k_reference,
     nested_two_inner_loops_shared_init_fn,
@@ -71,8 +73,13 @@ from for_each_tile_fixtures import (
     two_loops_shared_init_fn,
 )
 from torch_spyre._inductor.loop_carries import apply_loop_carries
-from torch_spyre._inductor.loop_facts import output_advance, read_advance
-from torch_spyre._inductor.loop_node import all_ops, expand
+from torch_spyre._inductor.loop_facts import (
+    counted_loop_path,
+    output_advance,
+    read_advance,
+)
+from torch_spyre._inductor.loop_node import OpsView, all_ops, expand
+from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.wsr.for_each_tile_lowering import (
     try_prove_for_each_tile,
 )
@@ -1653,6 +1660,50 @@ class TestCarryRealInputOwnership(unittest.TestCase):
 
 
 class TestSpliceWhileLoops(unittest.TestCase):
+    def test_nested_reduction_result_survives_splicing_and_deadcode(self):
+        from torch_spyre._inductor.wsr.for_each_tile_lowering import splice_while_loops
+
+        values = torch.ones(3, 4, 32, 64)
+        counts = torch.ones(3, 1, 32)
+        init = torch.zeros(32, 64)
+        graph = self._run_graph(nested_forwarded_carry_fn, (values, counts, init))
+        with V.set_graph_handler(graph):
+            splice_while_loops(graph)
+            operations = list(all_ops(graph.operations))
+            names = {op.get_name() for op in operations} | set(graph.graph_inputs)
+            self.assertTrue(set(graph.get_output_names()) <= names)
+            self.assertFalse(
+                any(getattr(op, "_nested_carry_forward", False) for op in operations),
+                "a shared-storage carry needs no outer handoff copy",
+            )
+            self.assertTrue(
+                any(
+                    getattr(op, "_loop_carry_record", None) is not None
+                    and (member := loop_member_view(op)) is not None
+                    and member.loop_group_id == (0, 1)
+                    for op in operations
+                )
+            )
+
+    def test_nested_reduction_private_copy_handoff_stays_in_outer_loop(self):
+        from torch_spyre._inductor.wsr.for_each_tile_lowering import splice_while_loops
+
+        graph = self._run_graph(
+            nested_forwarded_carry_old_value_fn,
+            (torch.ones(3, 4, 32, 64), torch.ones(3, 1, 32), torch.zeros(32, 64)),
+        )
+        with V.set_graph_handler(graph):
+            splice_while_loops(graph)
+            copies = [
+                op
+                for op in all_ops(graph.operations)
+                if getattr(op, "_nested_carry_forward", False)
+            ]
+            self.assertEqual(len(copies), 1)
+            self.assertEqual(loop_member_view(copies[0]).loop_group_id, (0,))
+            names = {op.get_name() for op in all_ops(graph.operations)}
+            self.assertTrue(set(graph.get_output_names()) <= names)
+
     @staticmethod
     def _advances(reader, record, source_name, copy_name):
         """Per-level advance (in elements) of the consumer's read of the staged copy,
@@ -1716,8 +1767,8 @@ class TestSpliceWhileLoops(unittest.TestCase):
             graph.run(*placeholders)
         return graph
 
-    def _rewrite_counter_constant(self, while_op, which, mapping):
-        """Rewrite constants in a real loop's counter init ('init') or step ('step')."""
+    def _rewrite_counter_constant(self, while_op, which, mapping, carry=0):
+        """Rewrite constants in a counter carry's init ('init') or step ('step')."""
         from torch._inductor.ops_handler import WrapperHandler
 
         from torch_spyre._inductor.wsr.for_each_tile_lowering import (
@@ -1729,9 +1780,9 @@ class TestSpliceWhileLoops(unittest.TestCase):
                 return super().constant(mapping.get(value, value), dtype)
 
         buf = _unwrap_to_buffer(
-            while_op.carried_inputs[0]
+            while_op.carried_inputs[carry]
             if which == "init"
-            else while_op.body_subgraph.graph.graph_outputs[0]
+            else while_op.body_subgraph.graph.graph_outputs[carry]
         )
         data = buf.data
         original = data.inner_fn
@@ -1888,6 +1939,159 @@ class TestSpliceWhileLoops(unittest.TestCase):
             for op in tiled_ops:
                 info = loop_member_view(op)
                 self.assertEqual(info.loop_group_id, (0,))
+
+    # The tile extent ``_into_caller_tensor`` uses for each out_dim.
+    INTO_EXTENT = {0: 64, 1: 32}
+
+    def _into_caller_tensor(self, out_dim=0, reverse=False):
+        """``X @ Y`` tiled along ``out_dim`` with ``out=dest``, lowered to IR."""
+        from torch_spyre._inductor.wsr.for_each_tile import for_each_tile
+
+        def fn(X, Y, dest):
+            def body(_, ops):
+                x, y = ops
+                return None, x @ y
+
+            for_each_tile(
+                body,
+                (X, Y),
+                dims=(0, None) if out_dim == 0 else (None, 1),
+                tile_size=self.INTO_EXTENT[out_dim],
+                out_dim=out_dim,
+                out=dest,
+                reverse=reverse,
+            )
+
+        (X, Y), _ref = matmul_inputs()
+        with torch.no_grad():
+            return self._run_graph(fn, (X, Y, torch.zeros(X.shape[0], Y.shape[1])))
+
+    def test_out_dim_int_write_advances_one_tile_per_trip(self):
+        """``out_dim=int`` writes at the step counter, which equals the loop variable.
+
+        The counter starts at 0 and steps by 1, so the spliced write is no Scatter but
+        a Pointwise whose index moves by one 64-row tile of the destination per trip.
+        """
+        from torch._inductor import ir
+
+        from torch_spyre._inductor.wsr.for_each_tile_lowering import (
+            splice_while_loops,
+        )
+
+        graph = self._into_caller_tensor()
+        with V.set_graph_handler(graph):
+            splice_while_loops(graph)
+            expand(graph)
+            writes = [
+                op
+                for op in graph.operations
+                if isinstance(
+                    getattr(op, "layout", None), ir.MutationLayoutSHOULDREMOVE
+                )
+            ]
+            self.assertEqual(len(writes), 1, writes)
+            (write,) = writes
+            self.assertIsInstance(write.data, ir.Pointwise)
+            self.assertIn(write.layout.get_buffer().get_name(), graph.graph_inputs)
+            (dep,) = write.get_read_writes().writes
+        (loop_var,) = [s for s in dep.index.free_symbols if s.name.startswith("u")]
+        columns = write.layout.real_layout().size[-1]
+        self.assertEqual(dep.index.coeff(loop_var), 64 * columns)
+
+    def test_out_dim_int_with_reverse_is_refused(self):
+        """Under ``reverse=True`` the position is computed from the counter: refused."""
+        from torch_spyre._inductor.errors import Unsupported
+        from torch_spyre._inductor.wsr.for_each_tile_lowering import (
+            splice_while_loops,
+        )
+
+        graph = self._into_caller_tensor(reverse=True)
+        with (
+            V.set_graph_handler(graph),
+            self.assertRaisesRegex(
+                Unsupported, r"reverse=True, which is not supported"
+            ),
+        ):
+            splice_while_loops(graph)
+
+    @staticmethod
+    def _counter_write(graph):
+        """The loop, its ``out_dim=int`` write, and the carry that write reads."""
+        from torch._inductor import ir
+
+        from torch_spyre._inductor.wsr.for_each_tile_lowering import (
+            _counter_indexed_writes,
+        )
+
+        (while_op,) = [op for op in graph.operations if isinstance(op, ir.WhileLoop)]
+        ((op, (carry,)),) = _counter_indexed_writes(while_op)
+        return while_op, op, carry
+
+    def test_out_dim_int_write_position_is_extent_times_counter(self):
+        """Tile ``i`` is written at ``extent * counter + row`` along ``out_dim``.
+
+        The frontend computes those rows in separate body buffers, which the
+        evaluation follows back to the counter. Every other dim is written in place.
+        """
+        import sympy
+
+        from torch_spyre._inductor.wsr.for_each_tile_lowering import (
+            _index_buffers,
+            _scatter_position,
+        )
+
+        for out_dim, extent in self.INTO_EXTENT.items():
+            with self.subTest(out_dim=out_dim):
+                graph = self._into_caller_tensor(out_dim=out_dim)
+                with V.set_graph_handler(graph):
+                    while_op, op, _ = self._counter_write(graph)
+                    buffers = _index_buffers(while_op.body_subgraph.graph)
+                    index, position, recorder = _scatter_position(op.data, buffers)
+                self.assertEqual(recorder.unexpected, [])
+                ((_, _, counter),) = recorder.loads
+                expected = list(index)
+                expected[out_dim] = extent * counter + index[out_dim]
+                self.assertEqual([sympy.expand(e) for e in position], expected)
+
+    def test_out_dim_int_write_that_may_not_fit_is_refused(self):
+        """A write the destination does not provably hold for every trip is refused.
+
+        Spyre does not bounds-check the write. Told it runs one trip more than the
+        destination has tiles for, the loop's write is no longer lowered.
+        """
+        from torch_spyre._inductor.wsr.for_each_tile_lowering import (
+            _counter_write_dim,
+            try_prove_for_each_tile,
+        )
+
+        graph = self._into_caller_tensor()
+        with V.set_graph_handler(graph):
+            while_op, op, carry = self._counter_write(graph)
+            trips = try_prove_for_each_tile(while_op).trip_count
+            self.assertEqual(_counter_write_dim(while_op, op, carry, trips), (0, None))
+            dim, why = _counter_write_dim(while_op, op, carry, trips + 1)
+        self.assertIsNone(dim)
+        self.assertIn("less than the", why)
+
+    def test_counter_proofs_cover_the_step_counter_carry(self):
+        """The init and step proofs hold for the frontend's own counter carry too.
+
+        The ``out_dim=int`` write reads that counter, not the loop's. Stepped by 2
+        it no longer equals the loop variable, and the step proof says so.
+        """
+        from torch_spyre._inductor.wsr.for_each_tile_lowering import (
+            _counter_init_failure,
+            _counter_step_failure,
+        )
+
+        graph = self._into_caller_tensor()
+        with V.set_graph_handler(graph):
+            while_op, _, carry = self._counter_write(graph)
+            self.assertNotEqual(carry, 0)
+            self.assertIsNone(_counter_init_failure(while_op, carry))
+            self.assertIsNone(_counter_step_failure(while_op, carry))
+            self._rewrite_counter_constant(while_op, "step", {1: 2}, carry=carry)
+            self.assertIn("by 2, not 1", _counter_step_failure(while_op, carry))
 
     def test_private_in_graph_fill_keeps_single_buffer(self):
         """A compiler-owned in-graph `torch.zeros` fill is not copied."""
@@ -2719,7 +2923,24 @@ class TestDrainMaterialization(unittest.TestCase):
     _run_graph = TestSpliceWhileLoops._run_graph
 
     @staticmethod
-    def _validate(graph):
+    def _program(graph):
+        """The program the allocator would build for the spliced graph.
+
+        The fixture expands its LoopNodes (``expand``) for the flat-list editors
+        these tests drive, but each member keeps the nodes it sits in
+        (``_loop_chain``). The allocator sees the nodes, so the program is built
+        from the top-level entries: each member's outermost node, once.
+        """
+        entries = []
+        for op in graph.operations:
+            chain = getattr(op, "_loop_chain", ())
+            entry = chain[0] if chain else op
+            if not any(e is entry for e in entries):
+                entries.append(entry)
+        return LoopProgram(entries, input_names=graph.graph_input_names)
+
+    @classmethod
+    def _validate(cls, graph, program=None):
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
 
         # The validator reads op read/writes, which need an active graph
@@ -2727,7 +2948,9 @@ class TestDrainMaterialization(unittest.TestCase):
         # production call site inside _prepare_buffers.
         with V.set_graph_handler(graph):
             return allocator_module.validated_drain_plans(
-                graph, division_is_fixed=False
+                graph,
+                division_is_fixed=False,
+                program=cls._program(graph) if program is None else program,
             )
 
     @staticmethod
@@ -2873,9 +3096,8 @@ class TestDrainMaterialization(unittest.TestCase):
         plan = plans[storage.get_name()]
         self.assertIsInstance(plan, DrainPlan)
         self.assertEqual(plan.update_name, update.get_name())
-        self.assertEqual(plan.loop_group, (0,))
         self.assertIs(plan.loop_origin, record.loop_origin)
-        # The anchor is the last operation of the loop's group subtree.
+        # The anchor is the last operation of the update's loop span.
         expected_anchor = None
         for op in graph.operations:
             loop_member = loop_member_view(op)
@@ -2883,6 +3105,54 @@ class TestDrainMaterialization(unittest.TestCase):
                 expected_anchor = op
         self.assertIsNotNone(expected_anchor)
         self.assertIs(plan.anchor_op, expected_anchor)
+
+    def test_drain_plan_anchor_is_the_last_op_of_the_update_s_loop(self):
+        from types import SimpleNamespace
+
+        from torch._inductor.dependencies import ReadWrites
+        from torch.utils._ordered_set import OrderedSet
+
+        graph = self._spliced_graph()
+        storage, update, _record = self._carry_parts(graph)
+        # In the real graph the update is the loop's last op, so a plan that
+        # anchored on the update would pass. Put an op after it, in the update's
+        # loop body and in the flat list, so the two differ.
+        node = update._loop_chain[-1]
+        self.assertIs(node.body[-1], update, "fixture: the update closes the loop")
+        trailing = SimpleNamespace(
+            name="trailing_stub",
+            get_name=lambda: "trailing_stub",
+            get_read_writes=lambda: ReadWrites(
+                OrderedSet(), OrderedSet(), OrderedSet()
+            ),
+            get_origins=lambda: OrderedSet(),
+            origins=OrderedSet(),
+            _loop_chain=update._loop_chain,
+        )
+        node.body.append(trailing)
+        graph.operations.insert(graph.operations.index(update) + 1, trailing)
+        program = self._program(graph)
+        (loop,) = program.loops_of(update)
+        self.assertIs(program.ops()[program.span(loop)[1]], trailing)
+        plan = self._validate(graph, program)[storage.get_name()]
+        self.assertIs(plan.anchor_op, trailing)
+        self.assertIsNot(plan.anchor_op, update)
+
+    def test_no_drain_plan_for_an_update_two_levels_deep(self):
+        graph = self._spliced_graph()
+        storage, update, _record = self._carry_parts(graph)
+        program = self._program(graph)
+        self.assertIn(storage.get_name(), self._validate(graph, program))
+        real_loops_of = program.loops_of
+
+        # The update's loop nested in another. (The nodes own the loop facts, so
+        # the variant is made at the program the plan asks, not on the op.)
+        def nested(op):
+            loops = real_loops_of(op)
+            return loops + loops if op is update else loops
+
+        with mock.patch.object(program, "loops_of", nested):
+            self.assertEqual(self._validate(graph, program), {})
 
     def test_plan_declines_every_unproven_variant(self):
         import dataclasses
@@ -2922,16 +3192,7 @@ class TestDrainMaterialization(unittest.TestCase):
             broken = dataclasses.replace(record, storage_name="not_the_storage")
             with mock.patch.object(storage, "_loop_carry_record", broken):
                 self.assertEqual(self._validate(graph), {})
-        with self.subTest("nested loop level"):
-            from torch_spyre._inductor.loop_facts import counted_loop_path
-
-            # The update sits two loops deep. (The nodes own the loop facts, so the
-            # variant is made at the accessor the plan asks, not on the op.)
-            def nested_path(op):
-                return (0, 0) if op is update else counted_loop_path(op)
-
-            with mock.patch.object(allocator_module, "_access_group_path", nested_path):
-                self.assertEqual(self._validate(graph), {})
+        # An update two loops deep: test_no_drain_plan_for_an_update_two_levels_deep.
         with self.subTest("storage is itself a loop member"):
             from torch_spyre._inductor.loop_node import LoopMember
 
@@ -2972,7 +3233,9 @@ class TestDrainMaterialization(unittest.TestCase):
                 self.assertEqual(self._validate(graph), {})
         with self.subTest("fixed division"):
             self.assertEqual(
-                allocator_module.validated_drain_plans(graph, division_is_fixed=True),
+                allocator_module.validated_drain_plans(
+                    graph, division_is_fixed=True, program=self._program(graph)
+                ),
                 {},
             )
         with self.subTest("extra in-loop reader of the storage"):
@@ -3600,6 +3863,7 @@ class TestPassPipelineRegistration(unittest.TestCase):
         )
         from torch_spyre._inductor.wsr.for_each_tile_lowering import (
             splice_while_loops,
+            split_multi_ops_in_while_loop_bodies,
         )
 
         pipeline = CustomPreSchedulingPasses()
@@ -3610,8 +3874,14 @@ class TestPassPipelineRegistration(unittest.TestCase):
         # trip count / max extent. Reversing the order would make
         # splice_while_loops see Dynamo's loose default range instead of the
         # declared one.
+        #
+        # split_multi_ops_in_while_loop_bodies runs between the two: it must
+        # still see each WhileLoop's own (not yet spliced) body_subgraph.graph,
+        # so it has to run before splice_while_loops flattens it away -- see
+        # that function's own docstring.
         self.assertIs(pipeline.passes[0], apply_reserved_dims_contract)
-        self.assertIs(pipeline.passes[1], splice_while_loops)
+        self.assertIs(pipeline.passes[1], split_multi_ops_in_while_loop_bodies)
+        self.assertIs(pipeline.passes[2], splice_while_loops)
 
 
 def test_tile_dim_marker_lowering_produces_distinct_operation():
@@ -4334,6 +4604,429 @@ class TestConsumeTileDimMarkers(unittest.TestCase):
             MarkerResolution.INLINE_ERASED,
             "with both consumers inlined, the marker no longer needs to be "
             "materialized",
+        )
+        self.assertNotIn(marker_op, graph.operations)
+        self.assertNotIn(marker_op, group_ops)
+
+    def test_marker_with_single_consumer_two_load_sites_retain_advances(self):
+        """Issue #6479's shape: one marker, ONE ComputedBuffer consumer that
+        reads it from TWO load sites within its own body (``tile +
+        tile.T``'s self-transpose add) -- distinct from the two-SEPARATE-
+        consumer shape test_marker_with_two_computed_buffer_consumers_
+        retain_advances (directly above) pins. Elementwise rather than
+        gram_tile_fn's self-matmul (issue #6479's own literal shape,
+        exercised end to end on a real device in test_for_each_tile_e2e.py)
+        because a matmul lowers as a StarDep-shaped ExternKernelOut on this
+        class's CPU-only _run_graph fixture -- see
+        symmetric_self_add_tile_fn's own docstring in
+        for_each_tile_fixtures.py -- and so cannot reach the
+        ComputedBuffer/_inline_marker_into_consumer branch this bug lives
+        in without a real Spyre-device compile.
+
+        _consume_tile_dim_markers used to collect one `consumers` entry per
+        matching READ rather than per op, so this op's single consumer got
+        queued twice; the second pass then handed
+        _inline_marker_into_consumer a stale object reference the first
+        pass had already swapped out of `operations`, crashing with "is not
+        in the operations list". A separate, now-relaxed assertion used to
+        reject this shape earlier still, requiring exactly one newly-inlined
+        read per consumer. The contract this pins: exactly one consumer op
+        is found (not two), and after erasure that one consumer keeps BOTH
+        post-inline reads -- each still carrying the marker's own per-trip
+        advance term -- with both entered into marker_map.
+        """
+        from torch._inductor import ir
+        from torch._inductor.dependencies import MemoryDep
+
+        from torch_spyre._inductor.wsr.for_each_tile_lowering import (
+            MarkerResolution,
+            _body_loop_var,
+            _consume_tile_dim_markers,
+            _marker_resolution,
+            _stacking_carry_indices,
+            try_prove_for_each_tile,
+        )
+        from torch_spyre._inductor.wsr.while_loop_bridge import (
+            carry_bindings_for,
+            splice_while_loop,
+        )
+
+        from for_each_tile_fixtures import symmetric_self_add_tile_fn
+
+        # Square tiles (64x64): tile.transpose(0, 1) must match tile's own
+        # shape for the elementwise add to be valid.
+        args = (torch.randn(256, 64),)
+        graph = self._run_graph(lambda X: symmetric_self_add_tile_fn(X, 64), args)
+
+        while_ops = [op for op in graph.operations if isinstance(op, ir.WhileLoop)]
+        self.assertEqual(len(while_ops), 1)
+        while_op = while_ops[0]
+
+        result = try_prove_for_each_tile(while_op)
+        self.assertTrue(result.accepted)
+        loop_var = _body_loop_var(while_op)
+        self.assertIsNotNone(loop_var)
+
+        with V.set_graph_handler(graph):
+            carries = carry_bindings_for(
+                while_op, _stacking_carry_indices(while_op, loop_var)
+            )
+            group_ops = splice_while_loop(
+                graph, while_op, carries, trip_count=result.trip_count
+            )
+
+            markers = [
+                op
+                for op in group_ops
+                if getattr(op, "tile_marker_dim", None) is not None
+            ]
+            self.assertEqual(
+                len(markers),
+                1,
+                "fixture assumption violated: only the tiled input is "
+                f"tiled here, so exactly one marker is expected; got {markers!r}",
+            )
+            marker_op = markers[0]
+            marker_name = marker_op.get_name()
+
+            marker_reads = [
+                d for d in marker_op.get_read_writes().reads if isinstance(d, MemoryDep)
+            ]
+            self.assertEqual(len(marker_reads), 1)
+            marker_input_name = marker_reads[0].name
+            marker_own_index = marker_reads[0].index
+            self.assertIn(
+                loop_var,
+                marker_own_index.free_symbols,
+                "fixture assumption violated: expected the marker's own "
+                f"read index to carry the per-trip advance ({loop_var}); "
+                f"got {marker_own_index!r}",
+            )
+
+            consumer_names = {
+                op.get_name()
+                for op in group_ops
+                if isinstance(op, ir.ComputedBuffer)
+                and op is not marker_op
+                and any(
+                    isinstance(d, MemoryDep) and d.name == marker_name
+                    for d in op.get_read_writes().reads
+                )
+            }
+            self.assertEqual(
+                len(consumer_names),
+                1,
+                "fixture assumption violated: the self-matmul must lower "
+                "to a single consumer op reading the marker twice, not two "
+                f"separate consumer ops; got {sorted(consumer_names)}",
+            )
+            (consumer_name,) = consumer_names
+
+            # The single consumer reads the marker from two distinct load
+            # sites (plain + transposed) BEFORE erasure -- the shape this
+            # test exists to pin.
+            pre_consumer = next(o for o in group_ops if o.get_name() == consumer_name)
+            pre_marker_reads = [
+                d
+                for d in pre_consumer.get_read_writes().reads
+                if isinstance(d, MemoryDep) and d.name == marker_name
+            ]
+            self.assertEqual(
+                len(pre_marker_reads),
+                2,
+                "fixture assumption violated: expected the self-matmul to "
+                f"read the marker from two load sites; got {pre_marker_reads!r}",
+            )
+
+            marker_map = _consume_tile_dim_markers(group_ops, graph.operations)
+
+            consumer = next(o for o in group_ops if o.get_name() == consumer_name)
+            post_reads = [
+                d
+                for d in consumer.get_read_writes().reads
+                if isinstance(d, MemoryDep) and d.name == marker_input_name
+            ]
+
+        self.assertEqual(
+            len(post_reads),
+            2,
+            "both load sites must survive erasure as two distinct "
+            f"post-inline reads of the marker's input; got {post_reads!r}",
+        )
+        for read in post_reads:
+            self.assertEqual(
+                read.index.coeff(loop_var),
+                marker_own_index.coeff(loop_var),
+                "a post-inline read lost or altered the marker's own "
+                f"per-trip advance term ({loop_var}) -- got {read.index!r}, "
+                f"marker's own index is {marker_own_index!r}.",
+            )
+
+        mapped_entries = [
+            (name, dep) for name, dep in marker_map if name == consumer_name
+        ]
+        self.assertEqual(
+            len(mapped_entries),
+            2,
+            "marker_map must hold one entry per load site for the single "
+            f"consumer; got {mapped_entries!r}",
+        )
+
+        self.assertEqual(
+            _marker_resolution(marker_op),
+            MarkerResolution.INLINE_ERASED,
+            "with the marker's sole consumer fully inlined, the marker no "
+            "longer needs to be materialized",
+        )
+        self.assertNotIn(marker_op, graph.operations)
+        self.assertNotIn(marker_op, group_ops)
+
+    def test_lookup_marker_dim_picks_first_load_site_on_disagreement(self):
+        """A self-contraction's two mapped reads can resolve to DIFFERENT
+        positions -- both correct, since the loop advances both of the
+        op's own output coordinates (issue #6479) -- so lookup_marker_dim
+        must return the first one that resolves, not raise.
+
+        Same fixture/shape as test_marker_with_single_consumer_two_load_
+        sites_retain_advances above (symmetric_self_add_tile_fn's ``tile +
+        tile.T``, the CPU-reachable stand-in for gram_tile_fn's self-matmul
+        -- see that test's docstring for why the real matmul can't be
+        unit-tested here). The plain read advances dim 0 (rows); the
+        transposed read advances dim 1 (cols) instead. `.reads` is an
+        OrderedSet filled in load order, and for this fixture's body
+        (``tile + tile.T``) the plain read is the first load site, so
+        position 0 is the deterministic answer here -- this pins that, so
+        a future change to read order would show up here rather than only
+        in the slower e2e suite.
+        """
+        from torch._inductor import ir
+        from torch._inductor.dependencies import MemoryDep
+
+        from torch_spyre._inductor.wsr.for_each_tile_lowering import (
+            _body_loop_var,
+            _consume_tile_dim_markers,
+            _stacking_carry_indices,
+            lookup_marker_dim,
+            try_prove_for_each_tile,
+        )
+        from torch_spyre._inductor.wsr.while_loop_bridge import (
+            carry_bindings_for,
+            splice_while_loop,
+        )
+
+        from for_each_tile_fixtures import symmetric_self_add_tile_fn
+
+        args = (torch.randn(256, 64),)
+        graph = self._run_graph(lambda X: symmetric_self_add_tile_fn(X, 64), args)
+
+        while_op = next(op for op in graph.operations if isinstance(op, ir.WhileLoop))
+        result = try_prove_for_each_tile(while_op)
+        self.assertTrue(result.accepted)
+        loop_var = _body_loop_var(while_op)
+        self.assertIsNotNone(loop_var)
+
+        with V.set_graph_handler(graph):
+            carries = carry_bindings_for(
+                while_op, _stacking_carry_indices(while_op, loop_var)
+            )
+            group_ops = splice_while_loop(
+                graph, while_op, carries, trip_count=result.trip_count
+            )
+            marker_op = next(
+                op
+                for op in group_ops
+                if getattr(op, "tile_marker_dim", None) is not None
+            )
+            marker_name = marker_op.get_name()
+            consumer_name = next(
+                op.get_name()
+                for op in group_ops
+                if isinstance(op, ir.ComputedBuffer)
+                and op is not marker_op
+                and any(
+                    isinstance(d, MemoryDep) and d.name == marker_name
+                    for d in op.get_read_writes().reads
+                )
+            )
+
+            _consume_tile_dim_markers(group_ops, graph.operations)
+
+            consumer = next(o for o in group_ops if o.get_name() == consumer_name)
+            result = lookup_marker_dim(consumer, loop_var)
+
+        self.assertEqual(
+            result,
+            (0, False),
+            "lookup_marker_dim must deterministically resolve to the plain "
+            "read's position (0), the first load site in .reads' own "
+            f"order; got {result!r}",
+        )
+
+    def test_marker_with_mixed_consumed_and_retained_load_sites(self):
+        """A single consumer reading one marker from two load sites that
+        classify DIFFERENTLY: ``tile - tile[:1]`` retains the tiled axis on
+        the plain read but consumes it (slices to a constant row) on the
+        ``[:1]`` read -- distinct from test_marker_with_single_consumer_
+        two_load_sites_retain_advances directly above, where both sites of
+        the self-add stay tiled.
+
+        _inline_marker_into_consumer used to return one `consumed` flag for
+        the WHOLE op (`all(...)` over every captured load-site coordinate),
+        so the op's one non-constant coordinate (the plain read) made
+        BOTH newly-inlined reads enter marker_map -- including the `[:1]`
+        read, whose own coordinate is a constant and should be omitted the
+        same way consumed_row_fn's single-load-site read already is (see
+        test_consumed_marker_axis_does_not_resolve_tiled_position). Both
+        reads happen to carry the SAME per-trip advance coefficient here,
+        so entering the consumed one does not read as obviously wrong
+        without checking which read it actually maps to.
+
+        The contract this pins: both load sites still survive erasure as
+        two distinct post-inline reads (inlining itself is unaffected), but
+        marker_map holds exactly ONE entry for this consumer -- the
+        retained (plain) read -- not two.
+        """
+        from torch._inductor import ir
+        from torch._inductor.dependencies import MemoryDep
+
+        from torch_spyre._inductor.wsr.for_each_tile_lowering import (
+            MarkerResolution,
+            _body_loop_var,
+            _consume_tile_dim_markers,
+            _marker_resolution,
+            _stacking_carry_indices,
+            try_prove_for_each_tile,
+        )
+        from torch_spyre._inductor.wsr.while_loop_bridge import (
+            carry_bindings_for,
+            splice_while_loop,
+        )
+
+        from for_each_tile_fixtures import mixed_consumed_and_retained_tile_fn
+
+        args = (torch.randn(256, 64),)
+        graph = self._run_graph(
+            lambda X: mixed_consumed_and_retained_tile_fn(X, 64), args
+        )
+
+        while_ops = [op for op in graph.operations if isinstance(op, ir.WhileLoop)]
+        self.assertEqual(len(while_ops), 1)
+        while_op = while_ops[0]
+
+        result = try_prove_for_each_tile(while_op)
+        self.assertTrue(result.accepted)
+        loop_var = _body_loop_var(while_op)
+        self.assertIsNotNone(loop_var)
+
+        with V.set_graph_handler(graph):
+            carries = carry_bindings_for(
+                while_op, _stacking_carry_indices(while_op, loop_var)
+            )
+            group_ops = splice_while_loop(
+                graph, while_op, carries, trip_count=result.trip_count
+            )
+
+            markers = [
+                op
+                for op in group_ops
+                if getattr(op, "tile_marker_dim", None) is not None
+            ]
+            self.assertEqual(
+                len(markers),
+                1,
+                "fixture assumption violated: only the tiled input is "
+                f"tiled here, so exactly one marker is expected; got {markers!r}",
+            )
+            marker_op = markers[0]
+            marker_name = marker_op.get_name()
+
+            marker_reads = [
+                d for d in marker_op.get_read_writes().reads if isinstance(d, MemoryDep)
+            ]
+            self.assertEqual(len(marker_reads), 1)
+            marker_input_name = marker_reads[0].name
+            marker_own_index = marker_reads[0].index
+            self.assertIn(
+                loop_var,
+                marker_own_index.free_symbols,
+                "fixture assumption violated: expected the marker's own "
+                f"read index to carry the per-trip advance ({loop_var}); "
+                f"got {marker_own_index!r}",
+            )
+
+            consumer_names = {
+                op.get_name()
+                for op in group_ops
+                if isinstance(op, ir.ComputedBuffer)
+                and op is not marker_op
+                and any(
+                    isinstance(d, MemoryDep) and d.name == marker_name
+                    for d in op.get_read_writes().reads
+                )
+            }
+            self.assertEqual(
+                len(consumer_names),
+                1,
+                "fixture assumption violated: tile - tile[:1] must lower "
+                "to a single consumer op reading the marker twice, not two "
+                f"separate consumer ops; got {sorted(consumer_names)}",
+            )
+            (consumer_name,) = consumer_names
+
+            # The single consumer reads the marker from two distinct load
+            # sites (plain + row-0-broadcast) BEFORE erasure.
+            pre_consumer = next(o for o in group_ops if o.get_name() == consumer_name)
+            pre_marker_reads = [
+                d
+                for d in pre_consumer.get_read_writes().reads
+                if isinstance(d, MemoryDep) and d.name == marker_name
+            ]
+            self.assertEqual(
+                len(pre_marker_reads),
+                2,
+                "fixture assumption violated: expected tile - tile[:1] to "
+                f"read the marker from two load sites; got {pre_marker_reads!r}",
+            )
+
+            marker_map = _consume_tile_dim_markers(group_ops, graph.operations)
+
+            consumer = next(o for o in group_ops if o.get_name() == consumer_name)
+            post_reads = [
+                d
+                for d in consumer.get_read_writes().reads
+                if isinstance(d, MemoryDep) and d.name == marker_input_name
+            ]
+
+        self.assertEqual(
+            len(post_reads),
+            2,
+            "both load sites must survive erasure as two distinct "
+            f"post-inline reads of the marker's input; got {post_reads!r}",
+        )
+        mapped_entries = [
+            (name, dep) for name, dep in marker_map if name == consumer_name
+        ]
+        self.assertEqual(
+            len(mapped_entries),
+            1,
+            "marker_map must hold exactly one entry for this consumer -- "
+            "the retained (plain) read -- not one per load site, since the "
+            f"[:1] read's own coordinate is consumed; got {mapped_entries!r}",
+        )
+        ((_, mapped_dep),) = mapped_entries
+        self.assertEqual(
+            mapped_dep.index,
+            marker_own_index,
+            "the one entry marker_map keeps must be the retained (plain) "
+            f"read, not the consumed [:1] read; got {mapped_dep.index!r}, "
+            f"expected {marker_own_index!r}",
+        )
+
+        self.assertEqual(
+            _marker_resolution(marker_op),
+            MarkerResolution.INLINE_ERASED,
+            "with the marker's sole consumer fully inlined, the marker no "
+            "longer needs to be materialized",
         )
         self.assertNotIn(marker_op, graph.operations)
         self.assertNotIn(marker_op, group_ops)
@@ -6008,7 +6701,10 @@ class TestHoistedInputCloneOnRealGraph(unittest.TestCase):
 
     _run_graph = TestSpliceWhileLoops._run_graph
 
-    def _spliced_graph(self):
+    def _spliced_graph(self, *, as_push_sees_it=False):
+        """The spliced graph, flattened by ``expand``; or, with
+        ``as_push_sees_it``, kept nested and shown as the flat ``OpsView``
+        a pre-scheduling pass (the allocator's push among them) works on."""
         from torch_spyre._inductor.wsr.for_each_tile_lowering import (
             splice_while_loops,
         )
@@ -6017,7 +6713,10 @@ class TestHoistedInputCloneOnRealGraph(unittest.TestCase):
         graph = self._run_graph(split_m_fn, (X, Y))
         with V.set_graph_handler(graph):
             splice_while_loops(graph)
-            expand(graph)
+            if as_push_sees_it:
+                graph.operations = OpsView(graph.operations)
+            else:
+                expand(graph)
         return graph
 
     @staticmethod
@@ -6055,35 +6754,46 @@ class TestHoistedInputCloneOnRealGraph(unittest.TestCase):
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
         from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
         from torch_spyre._inductor.scratchpad.utils import (
-            counted_loop_entry,
-            counted_loop_group_path,
             get_buffer_users,
+            loop_entry,
         )
 
-        graph = self._spliced_graph()
+        # The program sees a loop only in its node: an expanded graph's ops
+        # keep their chain but no node holds them.
+        graph = self._spliced_graph(as_push_sees_it=True)
         with V.set_graph_handler(graph):
             users = get_buffer_users(graph)
             in_loop_inputs = [
                 name
                 for name in graph.graph_input_names
-                if users.get(name) and counted_loop_group_path(users[name][0])
+                if users.get(name) and counted_loop_path(users[name][0])
             ]
             self.assertTrue(in_loop_inputs, "fixture must read an input in its loop")
             name = in_loop_inputs[0]
-            entry = counted_loop_entry(graph.operations, users[name][0])
-            # The gate declines exactly when the input's last reader is its
-            # outermost loop's last member (that reader could take the clone's
-            # slot in place); otherwise it returns the loop entry.  The
-            # placement below is checked at the loop entry either way.
+            program = LoopProgram(graph)
+            entry = loop_entry(program, users[name][0])
+            # With no solved child at the input's address the gate returns the
+            # loop entry.  Had the solve merged the input's last reader into its
+            # slot, the gate declines exactly when that reader runs in a loop
+            # (it would overwrite the clone on trip 1).  No solve runs here, so
+            # both answers are asked; the placement below is checked at the
+            # loop entry either way.
             last = users[name][-1]
-            last_outer = counted_loop_group_path(last)[:1]
-            ends_loop = bool(last_outer) and not any(
-                counted_loop_group_path(op)[:1] == last_outer
-                for op in graph.operations[graph.operations.index(last) + 1 :]
+            self.assertIs(
+                allocator_module._hoisted_input_clone_entry(
+                    graph, name, users[name], program=program, handoff_child=None
+                ),
+                entry,
             )
             self.assertIs(
-                allocator_module._hoisted_input_clone_entry(graph, name, users[name]),
-                None if ends_loop else entry,
+                allocator_module._hoisted_input_clone_entry(
+                    graph,
+                    name,
+                    users[name],
+                    program=program,
+                    handoff_child=last.get_name(),
+                ),
+                None if program.outermost(last) is not None else entry,
             )
             box = self._tile_input(graph, name)
             user_names = {u.get_name() for u in users[name]}
@@ -6104,7 +6814,10 @@ class TestHoistedInputCloneOnRealGraph(unittest.TestCase):
 
             # Lowered order: immediately before the loop entry, outside it.
             self.assertIs(graph.operations[graph.operations.index(entry) - 1], clone)
-            self.assertEqual(counted_loop_group_path(clone), ())
+            self.assertEqual(counted_loop_path(clone), ())
+            # Outside every loop, not at the head of the body (where it would run
+            # every trip and still sit right before the entry).
+            self.assertIsNone(LoopProgram(graph).outermost(clone))
             # The clone reads only the input.
             self.assertEqual({d.name for d in op_read_writes(clone).reads}, {name})
             # Consumers read the clone with exactly the indices they used for
@@ -6141,8 +6854,8 @@ class TestHoistedInputCloneOnRealGraph(unittest.TestCase):
                 snode.max_order = order
 
         clone_node = next(n for n in snodes if getattr(n, "node", None) is clone)
-        self.assertEqual(counted_loop_group_path(clone), ())
-        members = [n for n in snodes if counted_loop_group_path(n.node)]
+        self.assertEqual(counted_loop_path(clone), ())
+        members = [n for n in snodes if counted_loop_path(n.node)]
         self.assertTrue(members)
         # In lowered order the clone is before every loop member, so a node
         # wrapping the loop's members starts after it and leaves it outside.
@@ -6170,7 +6883,6 @@ class TestHoistedInputCloneOnRealGraph(unittest.TestCase):
         )
         from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
         from torch_spyre._inductor.scratchpad.utils import (
-            counted_loop_group_path,
             get_buffer_users,
         )
 
@@ -6180,7 +6892,7 @@ class TestHoistedInputCloneOnRealGraph(unittest.TestCase):
             name = next(
                 name
                 for name in graph.graph_input_names
-                if users.get(name) and counted_loop_group_path(users[name][0])
+                if users.get(name) and counted_loop_path(users[name][0])
             )
             box = self._tile_input(graph, name)
             core_id = sympy.Symbol("core_id")

@@ -14,7 +14,6 @@
 
 import pytest
 import unittest
-import warnings
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -33,13 +32,7 @@ from torch._inductor.ir import (
 )
 from torch._inductor.virtualized import V
 
-from torch_spyre._inductor import config as spyre_config
-from torch_spyre._inductor.errors import Unsupported
-from torch_spyre._inductor.pass_utils import (
-    _repoint_mutation_targets,
-    compute_granularity,
-    compute_max_size,
-)
+from torch_spyre._inductor.pass_utils import _repoint_direct_references
 from utils_inductor import (
     ParameterizedTestMeta,
     cached_randn,
@@ -267,120 +260,14 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         assert _raw_to_squeezed_pos(op) == {1: 0, 2: 1}
 
 
-class TestPassUtils(unittest.TestCase):
-    """Unit tests for helpers in ``torch_spyre._inductor.pass_utils``."""
-
-    @staticmethod
-    def _mock_v(lower=None, upper=None, optimization_hint=None):
-        """Build a mock ``V`` whose ShapeEnv reports the given bounds.
-
-        ``optimization_hint`` is wired only when provided; tests that should
-        never reach the hint fallback can omit it (any accidental call would
-        raise ``AttributeError`` and fail the test loudly).
-        """
-        shape_env = SimpleNamespace(
-            bound_sympy=lambda _e: SimpleNamespace(lower=lower, upper=upper)
-        )
-        sizevars = SimpleNamespace(shape_env=shape_env)
-        if optimization_hint is not None:
-            sizevars.optimization_hint = lambda _e: optimization_hint
-        return SimpleNamespace(graph=SimpleNamespace(sizevars=sizevars))
-
-    def test_compute_max_size(self):
-        # Branches that never touch V.graph
-        assert compute_max_size(42) == 42
-        assert compute_max_size(sympy.Integer(7)) == 7
-        assert compute_max_size(sympy.Integer(3) + sympy.Integer(4)) == 7
-
-        s = sympy.Symbol("s0", integer=True, positive=True)
-
-        # Finite ShapeEnv upper bound is recorded, return it.
-        # ``optimization_hint`` is wired to a deliberately wrong value so a
-        # regression that falls through to the hint would fail loudly.
-        mock_v = self._mock_v(upper=sympy.Integer(576), optimization_hint=9999)
-        with patch("torch_spyre._inductor.pass_utils.V", mock_v):
-            assert compute_max_size(s) == 576
-
-        # No usable upper bound (sympy.oo) -- fall back to optimization_hint.
-        mock_v = self._mock_v(upper=sympy.oo, optimization_hint=64)
-        with patch("torch_spyre._inductor.pass_utils.V", mock_v):
-            assert compute_max_size(s) == 64
-
-        # Edge case: the ``finite_upper_or_none`` predicate filters
-        # non-positive bounds (``int(vr.upper) > 0``). Zero upper must
-        # fall through to optimization_hint just like sympy.oo does.
-        mock_v = self._mock_v(upper=sympy.Integer(0), optimization_hint=42)
-        with patch("torch_spyre._inductor.pass_utils.V", mock_v):
-            assert compute_max_size(s) == 42
-
-    def test_compute_granularity_user_min_happy_path(self):
-        expr = sympy.Symbol("s0", integer=True, positive=True)
-        mock_v = self._mock_v(sympy.Integer(16), sympy.Integer(512))
-        with patch("torch_spyre._inductor.pass_utils.V", mock_v):
-            assert compute_granularity(expr, max_size=512) == 16
-
-    def test_compute_granularity_user_min_not_a_divisor_raises(self):
-        expr = sympy.Symbol("s0", integer=True, positive=True)
-        mock_v = self._mock_v(sympy.Integer(7), sympy.Integer(512))
-        with patch("torch_spyre._inductor.pass_utils.V", mock_v):
-            with self.assertRaises(Unsupported) as cm:
-                compute_granularity(expr, max_size=512)
-        assert "must divide max" in str(cm.exception)
-
-    def test_compute_granularity_user_min_exceeds_bucket_cap_raises(self):
-        expr = sympy.Symbol("s0", integer=True, positive=True)
-        # min=4, max=512 -> 128 buckets > a cap of 32. The cap is pinned so the
-        # test does not depend on the configured default (#6432).
-        mock_v = self._mock_v(sympy.Integer(4), sympy.Integer(512))
-        with (
-            patch("torch_spyre._inductor.pass_utils.V", mock_v),
-            spyre_config.patch(max_buckets=32),
-        ):
-            with self.assertRaises(Unsupported) as cm:
-                compute_granularity(expr, max_size=512)
-        msg = str(cm.exception)
-        assert "buckets" in msg and "max_buckets" in msg
-
-    def test_compute_granularity_default_with_warning(self):
-        # lower=2 (PyTorch default) -> "no min"; smallest divisor of 1024
-        # >= 4 with 1024/d <= 32 is 32. The cap is pinned at 32 for the test.
-        expr = sympy.Symbol("s0", integer=True, positive=True)
-        mock_v = self._mock_v(sympy.Integer(2), sympy.Integer(1024))
-        with (
-            patch("torch_spyre._inductor.pass_utils.V", mock_v),
-            spyre_config.patch(max_buckets=32),
-        ):
-            with warnings.catch_warnings(record=True) as w:
-                warnings.simplefilter("always")
-                granularity = compute_granularity(expr, max_size=1024)
-        assert granularity == 32
-        assert any("defaulting granularity" in str(x.message) for x in w)
-
-    def test_compute_granularity_hint_fallback_emits_warning(self):
-        # No finite upper bound -> max came from optimization_hint; helper warns.
-        # The cap is pinned at 32 so the divisor the test expects does not move
-        # with the configured default (#6432).
-        expr = sympy.Symbol("s0", integer=True, positive=True)
-        mock_v = self._mock_v(sympy.Integer(2), sympy.oo)
-        with (
-            patch("torch_spyre._inductor.pass_utils.V", mock_v),
-            spyre_config.patch(max_buckets=32),
-        ):
-            with warnings.catch_warnings(record=True) as w:
-                warnings.simplefilter("always")
-                granularity = compute_granularity(expr, max_size=1024)
-        assert granularity == 32
-        assert any("came from optimization_hint" in str(x.message) for x in w)
-
-
-class TestRepointMutationTargets(unittest.TestCase):
-    """Unit tests for ``pass_utils._repoint_mutation_targets``.
+class TestRepointDirectReferences(unittest.TestCase):
+    """Unit tests for ``pass_utils._repoint_direct_references``.
 
     Regression coverage for issue #3944/#3945: reconstructing a
     ``ComputedBuffer`` (``replace_computed_buffer_body``,
     ``redirect_computed_buffer_reads``) must not leave a mutation op's
     ``MutationLayoutSHOULDREMOVE.target`` pointing at the orphaned
-    pre-reconstruction object. These tests exercise ``_repoint_mutation_targets``
+    pre-reconstruction object. These tests exercise ``_repoint_direct_references``
     directly against real IR objects, independent of any particular pass
     that calls it, so the fix stays pinned even if coarse-tiling (the pass
     that originally exposed the bug) is refactored away.
@@ -422,9 +309,66 @@ class TestRepointMutationTargets(unittest.TestCase):
         mutation_layout = MutationLayoutSHOULDREMOVE(old_buf)
         mut_op = SimpleNamespace(layout=mutation_layout)
 
-        _repoint_mutation_targets([mut_op], old_buf, new_buf)
+        _repoint_direct_references([mut_op], old_buf, new_buf)
 
         self.assertIs(mutation_layout.target, new_buf)
+
+    def test_target_inside_a_loop_body_repointed(self):
+        """A mutation op in a LoopNode body is found too, as is an extern
+        kernel there that Spyre does not run itself (here a CPU one)."""
+        from torch._inductor.ir import ExternKernel
+
+        from torch_spyre._inductor.loop_node import LoopNode
+
+        old_buf = self._make_buffer("old")
+        new_buf = self._make_buffer("new")
+        mutation_layout = MutationLayoutSHOULDREMOVE(old_buf)
+        mut_op = SimpleNamespace(layout=mutation_layout)
+        extern = ExternKernel.__new__(ExternKernel)
+        extern.inputs = [TensorBox(StorageBox(old_buf))]
+        loop = LoopNode("loop0", [mut_op, extern], induction=None, trip_count=2)
+
+        _repoint_direct_references([loop], old_buf, new_buf)
+
+        self.assertIs(mutation_layout.target, new_buf)
+        self.assertIs(extern.inputs[0].data.data, new_buf)
+
+    def test_input_viewing_the_buffer_directly_repointed(self):
+        """An extern kernel input ``ReinterpretView(data=old_buf)``, as
+        ``padding`` builds: views are frozen dataclasses, so the link must be
+        written with ``object.__setattr__``."""
+        from torch._inductor.ir import ExternKernel, ReinterpretView
+
+        old_buf = self._make_buffer("old")
+        new_buf = self._make_buffer("new")
+        view = ReinterpretView(data=old_buf, layout=old_buf.get_layout())
+        extern = ExternKernel.__new__(ExternKernel)
+        extern.inputs = [view]
+
+        _repoint_direct_references([extern], old_buf, new_buf)
+
+        self.assertIs(extern.inputs[0], view)
+        self.assertIs(view.data, new_buf)
+
+    def test_input_inside_a_nested_list_repointed(self):
+        """``InputsKernel.inputs`` may hold a list of inputs: a bare and a
+        boxed reference in it are both repointed, and the rest kept."""
+        from torch._inductor.ir import ExternKernel
+
+        old_buf = self._make_buffer("old")
+        new_buf = self._make_buffer("new")
+        other_buf = self._make_buffer("other")
+        boxed = TensorBox(StorageBox(old_buf))
+        extern = ExternKernel.__new__(ExternKernel)
+        extern.inputs = [[old_buf, other_buf, boxed]]
+
+        _repoint_direct_references([extern], old_buf, new_buf)
+
+        (inner,) = extern.inputs
+        self.assertIs(inner[0], new_buf)
+        self.assertIs(inner[1], other_buf)
+        self.assertIs(inner[2], boxed)
+        self.assertIs(boxed.data.data, new_buf)
 
     def test_boxed_target_repointed(self):
         """target wrapped as TensorBox(StorageBox(old_buf))."""
@@ -434,7 +378,7 @@ class TestRepointMutationTargets(unittest.TestCase):
         mutation_layout = MutationLayoutSHOULDREMOVE(wrapped_target)
         mut_op = SimpleNamespace(layout=mutation_layout)
 
-        _repoint_mutation_targets([mut_op], old_buf, new_buf)
+        _repoint_direct_references([mut_op], old_buf, new_buf)
 
         # The wrapper object identity itself is untouched -- only the
         # innermost slot holding old_buf is repointed.
@@ -449,7 +393,7 @@ class TestRepointMutationTargets(unittest.TestCase):
         mutation_layout = MutationLayoutSHOULDREMOVE(other_buf)
         mut_op = SimpleNamespace(layout=mutation_layout)
 
-        _repoint_mutation_targets([mut_op], old_buf, new_buf)
+        _repoint_direct_references([mut_op], old_buf, new_buf)
 
         self.assertIs(mutation_layout.target, other_buf)
 
@@ -461,7 +405,7 @@ class TestRepointMutationTargets(unittest.TestCase):
 
         # Must not raise even though `plain_op.layout` isn't a
         # MutationLayoutSHOULDREMOVE.
-        _repoint_mutation_targets([plain_op], old_buf, new_buf)
+        _repoint_direct_references([plain_op], old_buf, new_buf)
 
         self.assertIs(plain_op.layout, old_buf.layout)
 

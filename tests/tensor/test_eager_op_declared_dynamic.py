@@ -32,6 +32,11 @@ from torch.fx.experimental.symbolic_shapes import ConstraintViolationError
 from torch.testing._internal.common_utils import run_tests, TestCase
 
 import torch_spyre  # noqa: F401
+from torch_spyre._inductor.constants import (
+    FP8_E4M3FN_MAX,
+    FP8_E4M3FN_MIN,
+    QUANTSCALEPERTOKENFP8_CLIP_MIN,
+)
 from torch_spyre import _C
 from torch_spyre._inductor.wsr import for_each_tile
 from torch_spyre.ops.eager import (
@@ -45,16 +50,11 @@ DEVICE = torch.device("spyre")
 DECLARATION = {0: {"min": 8, "max": 128, "granularity": 8}}
 COLS = 64
 SIZES = [128, 64, 32, 128]  # the last repeats a size: a cache hit, not a new trace
-MARKS = ("_dynamo_dynamic_indices", "_dynamo_dynamic_range")
 
 
-def _declared(rows):
-    cpu = torch.rand(rows, COLS, dtype=torch.float16)
-    return cpu, cpu.to(DEVICE, dynamic=DECLARATION)
-
-
-def _is_marked(t):
-    return any(getattr(t, name, None) for name in MARKS)
+def _declared(rows, dtype=torch.float16, cols=COLS, declaration=DECLARATION):
+    cpu = torch.rand(rows, cols, dtype=dtype)
+    return cpu, cpu.to(DEVICE, dynamic=declaration)
 
 
 class TestCloneDeclaredDynamic(TestCase):
@@ -102,7 +102,7 @@ class TestCloneDeclaredDynamic(TestCase):
         _, x = _declared(128)
         y = x.clone()
         self.assertIn(0, x._dynamo_dynamic_indices)
-        self.assertFalse(_is_marked(y))
+        self.assertFalse(_has_dynamo_marks(y))
 
 
 class TestOtherEagerOpsOnDeclaredTensor(TestCase):
@@ -197,6 +197,80 @@ class TestOtherEagerOpsOnDeclaredTensor(TestCase):
                     F.gelu(x).cpu(), F.gelu(cpu), rtol=1e-2, atol=1e-2
                 )
                 self.assertIn(0, x._dynamo_dynamic_indices)
+
+
+class TestFp8OpsOnDeclaredTensor(TestCase):
+    """The fp8 custom ops (#6490). Their ``compile_once`` did not pass
+    ``dynamic=False``, so they compiled with plain ``torch.compile``, which
+    keeps the marks: on a declared input, quantscalepertokenfp8 and
+    dequantize_fp8_with_scale failed with ``InductorError: ... iteration space
+    has size s33``, and both quantize ops with ``InductorError: ... symbolic
+    stick dim d0 is not supported yet``.
+
+    The rows are 128 wide, one full fp8 stick: a narrower fp8 row is
+    stick-unaligned, which is not supported yet (#3999).
+    """
+
+    DECLARATION = {0: {"min": 16, "max": 64, "granularity": 16}}
+    COLS = 128
+    SIZES = [64, 32, 16, 64]
+
+    def _declared(self, rows):
+        cpu = torch.randn(rows, self.COLS, dtype=torch.float16)
+        return cpu, cpu.to(DEVICE, dynamic=self.DECLARATION)
+
+    def test_quantscalepertokenfp8_matches_cpu(self) -> None:
+        for rows in self.SIZES:
+            with self.subTest(rows=rows):
+                cpu, x = self._declared(rows)
+                scale = torch.ops.spyre.quantscalepertokenfp8(x)
+                self.assertIn(0, x._dynamo_dynamic_indices)
+                self.assertFalse(_has_dynamo_marks(scale))
+                expected = (
+                    cpu.float().abs().amax(dim=-1, keepdim=True) / FP8_E4M3FN_MAX
+                ).clamp(min=QUANTSCALEPERTOKENFP8_CLIP_MIN)
+                # Each per-token scale is amax / 448, about 0.005 to 0.01, so a
+                # fixed atol would be loose; compare relatively. The device
+                # rounds three times in DLFloat16, about 0.3% error in all.
+                torch.testing.assert_close(
+                    scale.cpu().float(), expected, atol=0, rtol=2**-8
+                )
+
+    def test_quantize_dequantize_roundtrip_matches_cpu(self) -> None:
+        # Read back through dequantize on the device: an fp8 result has no
+        # direct host check (test_fp8_operations.py does the same). The fp8
+        # tensor that dequantize gets is marked by hand, as .to(dynamic=) would.
+        scale_cpu = torch.ones(1, dtype=torch.float16)
+        scale = scale_cpu.to(DEVICE)
+        for rows in self.SIZES:
+            with self.subTest(rows=rows):
+                cpu, x = self._declared(rows)
+                q = torch.ops.spyre.quantize_fp8_with_scale(x, scale)
+                self.assertIn(0, x._dynamo_dynamic_indices)
+                self.assertFalse(_has_dynamo_marks(q))
+                torch._dynamo.mark_dynamic(q, 0, min=16, max=64)
+                out = torch.ops.spyre.dequantize_fp8_with_scale(q, scale)
+                self.assertIn(0, q._dynamo_dynamic_indices)
+                expected = (cpu / scale_cpu).clamp(FP8_E4M3FN_MIN, FP8_E4M3FN_MAX).to(
+                    torch.float8_e4m3fn
+                ).to(torch.float16) * scale_cpu
+                # The device rounds to DLFloat16 before FP8, so a value next to
+                # a midpoint can land one E4M3 step (12.5%) away, and FP8
+                # subnormals (below 2**-6) differ (test_qfp8ch_basic_conversion).
+                torch.testing.assert_close(out.cpu(), expected, atol=2**-6, rtol=0.125)
+
+    def test_quantize_weight_returns_fp8(self) -> None:
+        # The qfp8wt layout cannot be read back for a value check, see
+        # test_quantize_weight_fp8_with_scale_eager_mode_dtype_only.
+        scale = torch.ones(1, dtype=torch.float16).to(DEVICE)
+        for rows in self.SIZES:
+            with self.subTest(rows=rows):
+                _, w = self._declared(rows)
+                q = torch.ops.spyre.quantize_weight_fp8_with_scale(w, scale)
+                self.assertEqual(q.dtype, torch.float8_e4m3fn)
+                self.assertEqual(tuple(q.shape), (rows, self.COLS))
+                self.assertIn(0, w._dynamo_dynamic_indices)
+                self.assertFalse(_has_dynamo_marks(q))
 
 
 class TestUserCompileStaysStrict(TestCase):
@@ -306,15 +380,85 @@ class TestEagerOpOnCompiledDeclaredOutput(TestCase):
         self.assertTrue(_has_dynamo_marks(out))
         self._assert_plus_one(out, ref)
 
-    def test_float_at_the_maximum_matches_cpu(self) -> None:
-        # Goes through to_dtype_d2d. Only at the maximum: below it the
-        # conversion crashes (#6728).
-        ref, out = self._output(TILED_MAX)
-        y = out.float()
-        self.assertEqual(y.dtype, torch.float32)
+    def test_float_matches_cpu(self) -> None:
+        # Goes through to_dtype_d2d, at the maximum and below it (#6728).
+        for rows in (TILED_MAX, TILED_MIN):
+            with self.subTest(rows=rows):
+                ref, out = self._output(rows)
+                y = out.float()
+                self.assertEqual(y.dtype, torch.float32)
+                torch.testing.assert_close(
+                    y.cpu(), ref, rtol=DLFLOAT16_ONE_ROUNDING_RTOL, atol=0
+                )
+
+
+class TestDtypeConversionBelowMax(TestCase):
+    """A dtype conversion of a declared tensor holding fewer rows than its
+    maximum, after ``resize_`` (#6728) or transferred below it (#6774). Before
+    the fix its result kept the layout of the maximum, and the copy to the host
+    crashed with SIGSEGV, or returned NaN once the tensor had been converted at
+    its maximum. Read back as ``.float().cpu()``, as the issues do.
+    """
+
+    # (source, target): the casts of #6774, at its 128 columns and maximum of 512
+    # rows. With a maximum of 128 the fp32 -> fp16 cast read back correctly even
+    # before the fix, though its result kept the layout of the maximum.
+    CAST_DECLARATION = {0: {"min": 64, "max": 512, "granularity": 64}}
+    CAST_COLS = 128
+    CAST_SIZES = [512, 128, 64, 512]
+    CASTS = [
+        (torch.float16, torch.float32),
+        (torch.bfloat16, torch.float32),
+        (torch.float32, torch.float16),
+    ]
+
+    def _check(self, got, cpu):
+        # Each case rounds once to DLFLOAT16: fp16 on the upload, or fp32 on the
+        # cast to fp16. bf16 and the reads back are exact. An fp32 value below
+        # 2**-14 lands on fp16's subnormal grid, spaced 2**-24 apart.
         torch.testing.assert_close(
-            y.cpu(), ref, rtol=DLFLOAT16_ONE_ROUNDING_RTOL, atol=0
+            got.cpu(), cpu.float(), rtol=DLFLOAT16_ONE_ROUNDING_RTOL, atol=2**-24
         )
+
+    def test_float_below_max_matches_cpu(self) -> None:
+        for rows in SIZES:
+            with self.subTest(rows=rows):
+                cpu, x = _declared(DECLARATION[0]["max"])
+                x.resize_(rows, COLS)
+                self._check(x.float(), cpu[:rows])
+
+    def test_to_float32_below_max_matches_cpu(self) -> None:
+        for rows in SIZES:
+            with self.subTest(rows=rows):
+                cpu, x = _declared(DECLARATION[0]["max"])
+                x.resize_(rows, COLS)
+                self._check(x.to(torch.float32), cpu[:rows])
+
+    def test_float_of_one_tensor_across_sizes(self) -> None:
+        # SIZES starts at the maximum, the order that returned NaN.
+        cpu, x = _declared(DECLARATION[0]["max"])
+        for rows in SIZES:
+            with self.subTest(rows=rows):
+                x.resize_(rows, COLS)
+                self._check(x.float(), cpu[:rows])
+
+    def test_cast_of_tensor_transferred_below_max_matches_cpu(self) -> None:
+        # A tensor moved at fewer rows than its maximum reserves the maximum too,
+        # without any resize_ (#6774).
+        for src, dst in self.CASTS:
+            for rows in self.CAST_SIZES:
+                with self.subTest(src=src, dst=dst, rows=rows):
+                    cpu, x = _declared(rows, src, self.CAST_COLS, self.CAST_DECLARATION)
+                    self._check(x.to(dst).float(), cpu.float())
+
+    def test_cast_of_resized_tensor_matches_cpu(self) -> None:
+        top = self.CAST_DECLARATION[0]["max"]
+        for src, dst in self.CASTS:
+            for rows in self.CAST_SIZES:
+                with self.subTest(src=src, dst=dst, rows=rows):
+                    cpu, x = _declared(top, src, self.CAST_COLS, self.CAST_DECLARATION)
+                    x.resize_(rows, self.CAST_COLS)
+                    self._check(x.to(dst).float(), cpu[:rows].float())
 
 
 class TestStaticShapeCall(TestCase):

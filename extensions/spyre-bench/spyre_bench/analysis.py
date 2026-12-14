@@ -443,9 +443,10 @@ def main(argv=None):
     ap.add_argument("--results", required=True, action="append", help="Results JSON or a run output directory")
     ap.add_argument("--pack", action="append", default=[])
     ap.add_argument("--central", action="append", default=[])
+    ap.add_argument("--suite-dir", action="append", default=[], help="extra benchmark bundle directory")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
-    cat = engine.Catalog([a.catalog], a.pack, a.central)
+    cat = engine.Catalog([a.catalog], a.pack, a.central, a.suite_dir)
     if cat.errors:
         print("\n".join(cat.errors), file=sys.stderr)
         return 2

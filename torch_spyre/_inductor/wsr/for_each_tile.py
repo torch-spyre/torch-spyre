@@ -35,7 +35,10 @@ import torch
 import torch._prims_common as utils
 from torch._higher_order_ops.scan import scan, scan_op
 from torch.fx.experimental.proxy_tensor import get_proxy_mode
-from torch.fx.experimental.symbolic_shapes import statically_known_true
+from torch.fx.experimental.symbolic_shapes import (
+    has_static_value,
+    statically_known_true,
+)
 from torch._subclasses.fake_tensor import is_fake
 from torch.multiprocessing.reductions import StorageWeakRef
 from torch.utils._pytree import (
@@ -43,6 +46,7 @@ from torch.utils._pytree import (
     tree_flatten,
     tree_flatten_with_path,
     tree_leaves,
+    tree_map,
     tree_map_with_path,
     tree_unflatten,
 )
@@ -133,16 +137,17 @@ DimSpec = Union[int, None, Gather, Slice]  # noqa: UP007  # needs runtime presen
 
 @dataclass(frozen=True)
 class _OutSpec:
-    """Where each step scatters its output tiles when the caller passes `out=`.
+    """Where each step writes its output tiles when the caller passes `out=`.
 
-    `leaves` are the caller's destination leaves in flattened order, `dims` the
-    canonical axis each is scattered along, and `index` the Gather index table,
-    `[n]` or `[n, rows]`.
+    `leaves` are the caller's destination leaves in flattened order, and `dims` the
+    canonical axis each one is written along: the axis the tiles are laid along for
+    `out_dim=int`, or scattered along for `out_dim=Gather`. `index` is the Gather
+    index table, `[n]` or `[n, rows]`, and `None` for `out_dim=int`.
     """
 
     leaves: tuple[torch.Tensor, ...]
     dims: tuple[int, ...]
-    index: torch.Tensor
+    index: torch.Tensor | None = None
 
 
 def _check_combine_graph(gm: torch.fx.GraphModule, name: str) -> None:
@@ -487,45 +492,43 @@ def _normalize_out(out, out_dim, num_tiles) -> _OutSpec:
         raise ValueError(
             "for_each_tile() out must be a tensor or a non-empty pytree of tensors"
         )
-    if isinstance(out_dim, int) and not isinstance(out_dim, bool):
-        # TODO: a follow-up PR adds out= with out_dim=int, where step i writes
-        # narrow(d, i*extent, extent) of out.
-        raise NotImplementedError(
-            "for_each_tile() out= supports out_dim=Gather(axis, index) only so far; "
-            "for an int out_dim, leave out=None and use the returned output"
-        )
-    if not isinstance(out_dim, Gather):
+    index = None
+    if isinstance(out_dim, Gather):
+        index = out_dim.index
+        if not isinstance(index, torch.Tensor) or index.ndim not in (1, 2):
+            shape = tuple(index.shape) if isinstance(index, torch.Tensor) else None
+            raise ValueError(
+                "for_each_tile() out_dim=Gather index must be a [trip count] or "
+                f"[trip count, rows] tensor, got {shape or type(index)}"
+            )
+        if index.dtype not in (torch.int32, torch.int64):
+            raise ValueError(
+                "for_each_tile() out_dim=Gather index must be int32 or int64, got "
+                f"{index.dtype}"
+            )
+        if not index.is_contiguous():
+            raise ValueError(
+                "for_each_tile() out_dim=Gather index must be contiguous, got "
+                f"strides {tuple(index.stride())}; pass index.contiguous()"
+            )
+        if index.shape[0] != num_tiles:
+            raise ValueError(
+                f"for_each_tile() out_dim=Gather index has {index.shape[0]} rows "
+                f"for {num_tiles} tiles"
+            )
+        axis = out_dim.axis
+    elif isinstance(out_dim, int) and not isinstance(out_dim, bool):
+        axis = out_dim
+    else:
         raise ValueError(
-            "for_each_tile() out= needs out_dim=Gather(axis, index), the rows each "
-            f"step's tiles are scattered to, got out_dim={out_dim!r}"
-        )
-    index = out_dim.index
-    if not isinstance(index, torch.Tensor) or index.ndim not in (1, 2):
-        shape = tuple(index.shape) if isinstance(index, torch.Tensor) else None
-        raise ValueError(
-            "for_each_tile() out_dim=Gather index must be a [trip count] or "
-            f"[trip count, rows] tensor, got {shape or type(index)}"
-        )
-    if index.dtype not in (torch.int32, torch.int64):
-        raise ValueError(
-            "for_each_tile() out_dim=Gather index must be int32 or int64, got "
-            f"{index.dtype}"
-        )
-    if not index.is_contiguous():
-        raise ValueError(
-            "for_each_tile() out_dim=Gather index must be contiguous, got "
-            f"strides {tuple(index.stride())}; pass index.contiguous()"
-        )
-    if index.shape[0] != num_tiles:
-        raise ValueError(
-            f"for_each_tile() out_dim=Gather index has {index.shape[0]} rows "
-            f"for {num_tiles} tiles"
+            "for_each_tile() out= needs out_dim=, an int axis the tiles are laid "
+            f"along or a Gather(axis, index) to scatter them, got out_dim={out_dim!r}"
         )
 
     dims = []
     for path, leaf in leaves_with_path:
         try:
-            dim = utils.canonicalize_dim(leaf.ndim, out_dim.axis, wrap_scalar=False)
+            dim = utils.canonicalize_dim(leaf.ndim, axis, wrap_scalar=False)
         except IndexError as exc:
             raise IndexError(
                 f"for_each_tile() out_dim={out_dim} is invalid for out"
@@ -552,14 +555,24 @@ def _check_gather_rows(index: torch.Tensor, size: int, what: str) -> None:
         )
 
 
-def _write_out_tiles(spec: _OutSpec, targets, y, dest_rows) -> None:
-    """Scatter one step's output tiles into the caller's destinations, in place.
+def _write_out_tiles(
+    spec: _OutSpec, targets, y, step, dest_rows, num_tiles, reverse
+) -> None:
+    """Write one step's output tiles into the caller's destinations, in place.
 
-    `targets` are the destination leaves as the body sees them (lifted operands) and
-    `dest_rows` is this step's row of the out_dim=Gather index, the destination rows
-    its tiles are written to. Each write is one `index_copy_` on the target
-    itself: through a `narrow`/`select` of it, Inductor would copy the destination
-    region on every step.
+    `targets` are the `out` leaves as the body sees them (lifted operands). With
+    out_dim=Gather, `dest_rows` is this step's row of the index, the destination
+    rows its tiles are written to. With out_dim=int it is `None`: step `i` writes a
+    tile of extent `e` at `[i*e, (i+1)*e)` along the dim, so the leaf must be at
+    least `num_tiles * e` long there, and anything past that is left alone. That
+    is checked by the write itself (and on Spyre when the loop is lowered): a check
+    here would make the body take the trip count as an input.
+
+    Each write is one `index_copy_` on the target itself: through a `narrow` or
+    `unflatten` of it, Inductor would copy the destination on every step. Nor may a
+    tensor in the body have the trip count as a size: tracing the body checks each
+    tensor's contiguity, which guards that size on != 1, and a trip count of 1 then
+    compiles a second graph.
     """
     tiles = tree_leaves(y)
     if len(tiles) != len(targets):
@@ -567,7 +580,6 @@ def _write_out_tiles(spec: _OutSpec, targets, y, dest_rows) -> None:
             f"for_each_tile() out has {len(targets)} leaves but the body returns "
             f"{len(tiles)} output tiles"
         )
-    dest_rows = dest_rows.reshape(-1)
     for k, (target, tile, dim) in enumerate(zip(targets, tiles, spec.dims)):
         if not isinstance(tile, torch.Tensor):
             raise ValueError(
@@ -578,13 +590,20 @@ def _write_out_tiles(spec: _OutSpec, targets, y, dest_rows) -> None:
                 f"for_each_tile() output tile {k} has dtype {tile.dtype} but out "
                 f"leaf {k} has dtype {target.dtype}"
             )
-        expected = _tile_size_vector(target.shape, dim, dest_rows.shape[0])
+        if dest_rows is None:
+            extent = tile.shape[dim] if tile.ndim == target.ndim else 1
+            # Under reverse=True step k visits tile n-1-k.
+            first = (num_tiles - 1 - step if reverse else step) * extent
+            pos = first.reshape(1) + torch.arange(extent, device=step.device)
+        else:
+            pos = dest_rows.reshape(-1)
+        expected = _tile_size_vector(target.shape, dim, pos.shape[0])
         if tuple(tile.shape) != expected:
             raise ValueError(
                 f"for_each_tile() output tile {k} has shape {tuple(tile.shape)}, but "
                 f"out leaf {k} takes tiles of shape {expected}"
             )
-        target.index_copy_(dim, dest_rows, tile)
+        target.index_copy_(dim, pos, tile)
 
 
 def _movedim(t: torch.Tensor, src: int, dst: int) -> torch.Tensor:
@@ -690,6 +709,24 @@ def _stacked_to_full(ys: torch.Tensor, dim: int) -> torch.Tensor:
     return _movedim(ys, 0, dim).flatten(dim, dim + 1)
 
 
+def _zero_tile_walk(init, out_dim, out):
+    """``for_each_tile`` over a static count of zero tiles: no loop to run.
+
+    Decided at trace time, so nothing reaches the device, whose loop always runs a
+    first trip. The carry is a copy of ``init`` (a scan's carry never aliases its
+    init), and an ``out=`` destination is returned as it is. Stacked output tiles
+    (``out_dim`` without ``out``) have no tile to take a shape from, and are refused.
+    """
+    if out_dim is not None and out is None:
+        raise ValueError(
+            "for_each_tile() over zero tiles has no output tile to stack along "
+            "out_dim; pass the destination as out= (returned unchanged), or carry "
+            "the result through init="
+        )
+    carry = None if init is None else tree_map(torch.clone, init)
+    return carry, out
+
+
 def for_each_tile(
     body,
     operands,
@@ -723,37 +760,46 @@ def for_each_tile(
         tile_size: the tile's size along each tiled axis for every plain ``int d`` dims
             entry. The loop's trip count is derived: ``shape[dim] // tile_size`` per
             such sliced operand, ``shape[dim] // extent`` per ``Slice``, ``len(index)``
-            per gathered one. All of them must agree.
+            per gathered one. All of them must agree. A static count of zero runs no
+            loop at all: the carry is a copy of ``init`` and ``out`` is left as it is
+            (see ``_zero_tile_walk``). A count that is zero only at run time is not
+            supported (see ``active_count``).
         init: carry init (tensor or pytree of tensors); ``None`` means no carry.
         out_dim: ``int d`` lays step ``i``'s tile at ``narrow(d, i*extent, extent)``
-            of each returned output leaf. Output tiles may be a tensor or a
-            pytree of tensors. ``None`` means the body emits no tile. With ``out``,
-            ``out_dim`` is ``Gather(axis, index)``: step ``i``'s tile is then
-            written at the rows ``index[i]`` names along ``axis``, where
-            ``index`` is ``[trip count]`` (one row per step) or ``[trip count,
-            rows]`` (``rows`` rows per step). A row named more than once is
-            written once per mention, in no defined order, so it is well defined
-            only if every such write carries the same value.
+            of each returned output leaf, or of ``out``. Output tiles may be a
+            tensor or a pytree of tensors. ``None`` means the body emits no tile.
+            With ``out``, ``out_dim`` may also be ``Gather(axis, index)``: step
+            ``i``'s tile is then written at the rows ``index[i]`` names along
+            ``axis``, where ``index`` is ``[trip count]`` (one row per step) or
+            ``[trip count, rows]`` (``rows`` rows per step). A row named more than
+            once is written once per mention, in no defined order, so it is well
+            defined only if every such write carries the same value.
         out: the caller's destination for the output tiles, a tensor or a pytree of
             tensors whose leaves match the body's output tiles in flattened order.
-            Each step writes its tiles into it in place, so no stacked output is
-            materialized, and ``out`` itself is returned. Each leaf has the tile's
-            shape except along the Gather axis, which must hold every row the
-            index names. An eager call checks that, for this index and for an
-            input ``Gather``'s, and raises ``IndexError``. A compiled graph does
-            not on Spyre: there an out-of-range row reads or writes out of
-            bounds, so check the index before uploading it. The leaves must not
-            share storage with an operand or with each other. Requires grad mode to be disabled, and is not
-            supported in a decomposition (see the tracing contract). ``None``
-            (the default) returns a new output tensor instead.
+            Each step writes its tiles into it in place, so no stacked or folded
+            output is materialized, and ``out`` itself is returned. Each leaf has
+            the tile's shape except along ``out_dim``. For ``int d`` it is at least
+            ``trip count * extent`` long, and anything past that is left alone; for
+            ``Gather``, it must hold every row the index names.
+            An eager call checks that, for this index and for an input
+            ``Gather``'s, and raises ``IndexError``. A compiled graph does not on
+            Spyre: there an out-of-range row reads or writes out of bounds, so
+            check the index before uploading it. The leaves must not share storage
+            with an operand or with each other. Requires grad mode to be disabled,
+            and is not supported in a decomposition (see the tracing contract). On
+            Spyre, ``out_dim=int`` does not support ``reverse``.
+            ``None`` (the default) returns a new output tensor instead.
         reverse: visit tiles high to low. The output still lands in natural order.
         active_count: a device tensor whose first value (FP32, a whole number)
             is how many tiles actually run, read on the device right before the
             loop: on Spyre the loop stops after that many trips (at least one,
-            at most the static trip count). The loop is still written for the
+            at most the static trip count: the device loop runs its first trip
+            before it tests the count, so a count of zero still runs one). The loop is still written for the
             static trip count, which is what runs on CPU, so trips past the
             count must be harmless there (a pad row read, a sink row written).
-            Needs a static trip count and ``reverse=False``. The count must be
+            Needs a static trip count and ``reverse=False``, and with ``out``,
+            ``out_dim=Gather``: an int ``out_dim`` writes those trips' tiles into
+            ``out`` on CPU, where Spyre leaves it alone. The count must be
             written on the device in the same kernel as the loop: a count passed
             straight from the host is a kernel input, which is not supported yet,
             so compute it with one device op (``active_count=cnt.abs()``).
@@ -799,8 +845,6 @@ def for_each_tile(
         if fake_mode is not None:
             fake_mode.allow_scalar_outputs = True
     specs, num_tiles = _normalize_in_specs(operands, dims, tile_size)
-    if num_tiles == 0:
-        raise ValueError("for_each_tile() requires at least one tile")
     if not isinstance(reverse, bool):
         raise TypeError("for_each_tile() reverse must be a bool")
     if active_count is not None:
@@ -828,6 +872,15 @@ def for_each_tile(
             raise ValueError(
                 "for_each_tile() active_count runs the first tiles only, which "
                 "reverse=True would not"
+            )
+        if (
+            out is not None
+            and isinstance(out_dim, int)
+            and not isinstance(out_dim, bool)
+        ):
+            raise ValueError(
+                "for_each_tile() active_count with out= and an int out_dim would "
+                "write past the count on CPU; use out_dim=Gather with a sink row"
             )
         if not isinstance(num_tiles, int):
             raise ValueError(
@@ -873,9 +926,13 @@ def for_each_tile(
         for k, (o, s) in enumerate(zip(operands, specs)):
             if s.kind is Kind.GATHER:
                 _check_gather_rows(s.index, o.shape[s.dim], f"dims[{k}]=Gather index")
-        if out_spec is not None:
+        if out_spec is not None and out_spec.index is not None:
             rows = min(t.shape[d] for t, d in zip(out_spec.leaves, out_spec.dims))
             _check_gather_rows(out_spec.index, rows, "out_dim=Gather index")
+
+    # TODO(#6996): also run no trip for a count that is zero only at run time.
+    if isinstance(num_tiles, int) and num_tiles == 0:
+        return _zero_tile_walk(init, out_dim, out)
 
     map_mode = init is None
     out_index = out_spec.index if out_spec is not None else None
@@ -910,10 +967,16 @@ def for_each_tile(
     # trip count and an `aten.copy_` in the innermost body graph.
     # Fixed upstream by https://github.com/pytorch/pytorch/pull/197832 (torch 2.15):
     # TestSingleFlatOutputScanProbe in tests/inductor/test_for_each_tile.py XPASSes
-    # then. Remove this counter and map mode's second scalar with it.
+    # then. Remove the counter where it only pads, and map mode's second scalar.
+    #
+    # With out= and an int out_dim, a reduction level carries the counter too: it is
+    # the position step i writes its tile at.
     init_leaves = [] if map_mode else tree_leaves(init)
     emits_ys = out_dim is not None and out_spec is None
-    count_mode = not map_mode and not emits_ys and len(init_leaves) == 1
+    writes_at_counter = out_spec is not None and out_spec.index is None
+    count_mode = not map_mode and (
+        writes_at_counter or (not emits_ys and len(init_leaves) == 1)
+    )
     if count_mode:
         scan_init = (_step_counter(init_leaves[0]), init)
 
@@ -944,6 +1007,7 @@ def for_each_tile(
     def combine_fn(carry, sliced, lifted):
         # In map mode, the step counter is the whole carry (with out=, its first
         # leaf).
+        step = None
         if count_mode:
             step, carry = carry
         elif map_mode:
@@ -967,7 +1031,10 @@ def for_each_tile(
             out_leaves = lifted[
                 len(lifted_idx) : len(lifted_idx) + len(out_spec.leaves)
             ]
-            _write_out_tiles(out_spec, out_leaves, y, sliced[out_index_leaf])
+            dest_rows = None if out_index_leaf is None else sliced[out_index_leaf]
+            _write_out_tiles(
+                out_spec, out_leaves, y, step, dest_rows, num_tiles, reverse
+            )
         if map_mode:
             next_carry = step + 1 if pad is None else (step + 1, pad + 1)
         elif count_mode:
@@ -1018,6 +1085,13 @@ def for_each_tile(
                 f"for_each_tile() out_dim={out_dim} is invalid for output"
                 f"{keystr(path)} with tile rank {rank}: {exc}"
             ) from exc
+        if dim != 0 and not has_static_value(y.shape[0]):
+            raise NotImplementedError(
+                f"for_each_tile() out_dim={out_dim} is not supported with a symbolic "
+                "trip count; pass a destination as out=, which takes any out_dim, "
+                "or return the tile with that axis first, use out_dim=0, and "
+                "movedim the result after the loop"
+            )
         return _stacked_to_full(y, dim)
 
     out = tree_map_with_path(stack_output, ys)

@@ -81,13 +81,17 @@ test_suite_config:
       tests:
         - names:
             - TestSpyreModelOps::test_model_ops_db
-          mode: xfail
+          mode: mandatory_success
           tags:
             - model__gpt-oss-20b
           edits:
             ops:
               include:
                 - name: torch.nn.functional.embedding
+                  mode: xfail_strict
+                  raises: torch._inductor.exc.InductorError
+                  reason: 'a restickify of the whole [201088, 2880] vocab table needs a per-core span of 276.152 MB, over the 256 MB limit (#6882, device
+                    side #4218)'
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -1022,7 +1026,7 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.int64
                           device: cuda:0
-                          init: randint
+                          init: randperm
                           init_args:
                             high: 128
                       - tensor:
@@ -1055,7 +1059,7 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.int64
                           device: cuda:0
-                          init: randint
+                          init: randperm
                           init_args:
                             high: 128
                       - tensor:
@@ -1601,6 +1605,9 @@ test_suite_config:
                     - bf16operation
                     - torch.nn.functional.linear.4
                 - name: torch.topk
+                  mode: xfail_strict
+                  raises: AssertionError
+                  reason: topk returns its indices as torch.bfloat16 instead of torch.int64 (#6324)
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -1735,6 +1742,9 @@ test_suite_config:
                     - constant
                     - torch.clamp.1
                 - name: torch.getitem
+                  mode: xfail_strict
+                  raises: torch._inductor.exc.InductorError
+                  reason: the expert gather's [44, 2880, 5760] operand needs a per-core span of 1392.188 MB, over the 256 MB limit (#4219)
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -1985,6 +1995,9 @@ test_suite_config:
                     - constant
                     - torch.add.7
                 - name: torch.getitem
+                  mode: xfail_strict
+                  raises: torch._inductor.exc.InductorError
+                  reason: the expert gather's [44, 2880, 2880] operand needs a per-core span of 696.094 MB, over the 256 MB limit (#4219)
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -2231,7 +2244,7 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.int64
                           device: cuda:0
-                          init: randint
+                          init: randperm
                           init_args:
                             high: 2048
                       - tensor:
@@ -2264,7 +2277,7 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.int64
                           device: cuda:0
-                          init: randint
+                          init: randperm
                           init_args:
                             high: 2048
                       - tensor:
@@ -2587,6 +2600,9 @@ test_suite_config:
                     - constant
                     - torch.getitem.16
                 - name: torch.nn.functional.linear
+                  mode: xfail_strict
+                  raises: torch._inductor.exc.InductorError
+                  reason: a restickify of the whole [201088, 2880] weight needs a per-core span of 552.305 MB, over the 256 MB limit (#6882)
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -2611,6 +2627,10 @@ test_suite_config:
                     - constant
                     - torch.nn.functional.linear.5
                 - name: torch.nn.functional.embedding
+                  mode: xfail_strict
+                  raises: torch._inductor.exc.InductorError
+                  reason: 'a restickify of the whole [201088, 2880] vocab table needs a per-core span of 276.152 MB, over the 256 MB limit (#6882, device
+                    side #4218)'
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -3435,7 +3455,7 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.int64
                           device: cuda:0
-                          init: randint
+                          init: randperm
                           init_args:
                             high: 128
                       - tensor:
@@ -3468,7 +3488,7 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.int64
                           device: cuda:0
-                          init: randint
+                          init: randperm
                           init_args:
                             high: 128
                       - tensor:
@@ -3887,6 +3907,9 @@ test_suite_config:
                     - bf16operation
                     - torch.nn.functional.linear.9
                 - name: torch.topk
+                  mode: xfail_strict
+                  raises: AssertionError
+                  reason: topk returns its indices as torch.bfloat16 instead of torch.int64 (#6324)
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -4505,7 +4528,7 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.int64
                           device: cuda:0
-                          init: randint
+                          init: randperm
                           init_args:
                             high: 2048
                       - tensor:
@@ -4538,7 +4561,7 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.int64
                           device: cuda:0
-                          init: randint
+                          init: randperm
                           init_args:
                             high: 2048
                       - tensor:
@@ -4788,6 +4811,9 @@ test_suite_config:
                     - constant
                     - torch.getitem.29
                 - name: torch.nn.functional.linear
+                  mode: xfail_strict
+                  raises: torch._inductor.exc.InductorError
+                  reason: a restickify of the whole [201088, 2880] weight needs a per-core span of 552.305 MB, over the 256 MB limit (#6882)
                   sample_inputs_func:
                     args:
                       - tensor:

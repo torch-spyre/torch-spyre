@@ -91,6 +91,10 @@ import torch_spyre  # noqa: F401  registers the "spyre" device
 import torch_spyre._inductor.config as spyre_config
 from torch_spyre._C import get_spyre_tensor_layout
 from torch_spyre._inductor.wsr import for_each_tile
+from torch_spyre._inductor.wsr.propagate_named_dims import (
+    declare_tensor_dim,
+    name_tensor_dims,
+)
 from torch_spyre.constants import DEVICE_NAME
 from torch_spyre.execution.kernel_cache import get_cache_root_dir
 
@@ -475,6 +479,94 @@ class TestAStartOffsetOnTheDeclaredDim(unittest.TestCase):
                 msg=f"at {rows} rows",
             )
         self.assertEqual(counters["stats"]["unique_graphs"], 1)
+
+
+def _tiled_gelu_rows_last(x, out_dim):
+    _bounded(x.shape[0])
+
+    def body(_carry, tiles):
+        (tile,) = tiles
+        y = torch.nn.functional.gelu(tile)
+        return None, (y.t() if out_dim == 1 else y)
+
+    _carry, out = for_each_tile(body, (x,), dims=(0,), tile_size=TILE, out_dim=out_dim)
+    return out if out_dim == 1 else out.movedim(0, 1)
+
+
+class TestNonZeroOutDim(unittest.TestCase):
+    def setUp(self):
+        torch._dynamo.reset()
+        torch.manual_seed(0)
+
+    @expects_raise
+    def test_a_non_zero_out_dim_is_refused(self):
+        y = _declare(torch.randn(MAX_ROWS, COLS, dtype=torch.float16))
+        y.resize_((ROWS, COLS))
+        compiled = torch.compile(
+            lambda x: _tiled_gelu_rows_last(x, 1), backend="inductor", fullgraph=True
+        )
+
+        with pytest.raises(Exception, match="not supported with a symbolic trip"):
+            compiled(y)
+
+    def test_out_dim_zero_then_movedim_is_right_at_every_size(self):
+        x = torch.randn(MAX_ROWS, COLS, dtype=torch.float16)
+        y = _declare(x)
+        compiled = torch.compile(
+            lambda x: _tiled_gelu_rows_last(x, 0), backend="inductor", fullgraph=True
+        )
+        for rows in SIZES:
+            if y.size(0) != rows:
+                y.resize_((rows, COLS))
+            torch.testing.assert_close(
+                compiled(y).cpu().float(),
+                torch.nn.functional.gelu(x[:rows].float()).t(),
+                atol=ATOL,
+                rtol=RTOL,
+                msg=f"at {rows} rows",
+            )
+
+
+def _tiled_gelu_scaled(x, scale):
+    rows = x.shape[0]
+    torch._check(rows >= MIN_ROWS)
+    torch._check(rows <= MAX_ROWS)
+    torch._check(rows % TILE == 0)
+
+    def body(_carry, tiles):
+        (tile,) = tiles
+        return None, torch.nn.functional.gelu(tile) * scale
+
+    _carry, out = for_each_tile(body, (x,), dims=(0,), tile_size=TILE, out_dim=0)
+    return out
+
+
+class TestNamedInputWithASymbolicTripCount(unittest.TestCase):
+    """A named input turns on named-dim propagation, which must accept the
+    walk's symbolic trip count as the size of its unnamed loop variable."""
+
+    def setUp(self):
+        torch._dynamo.reset()
+        torch.manual_seed(0)
+
+    def test_the_numbers_are_right_at_every_size(self):
+        x = torch.randn(MAX_ROWS, COLS, dtype=torch.float16)
+        scale = torch.rand(COLS, dtype=torch.float16) + 0.5
+        y = _declare(x)
+        s = scale.to(DEVICE_NAME)
+        declare_tensor_dim("C", COLS)
+        name_tensor_dims(s, ["C"])
+        compiled = torch.compile(_tiled_gelu_scaled, backend="inductor", fullgraph=True)
+        for rows in SIZES:
+            if y.size(0) != rows:
+                y.resize_((rows, COLS))
+            torch.testing.assert_close(
+                compiled(y, s).cpu().float(),
+                torch.nn.functional.gelu(x[:rows].float()) * scale.float(),
+                atol=ATOL,
+                rtol=RTOL,
+                msg=f"at {rows} rows",
+            )
 
 
 if __name__ == "__main__":

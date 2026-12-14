@@ -351,17 +351,50 @@ LEGACY_TAG_ALIASES = {
 # ingest_adapter.profile_keys). `generic` has no fixed list: the keys are the sorted prop names the block gives.
 INGEST_DISC_KEYS = ("record_type", "config_name", "input_shapes", "run_mode", "kernel_name", "is_total")
 _VLLM_KEYS = ("record_type", "run_mode", "tensor_parallel", "input_len", "output_len")
+_SWEEP_KEYS = _VLLM_KEYS + ("concurrency", "num_prompts", "max_model_len", "max_num_seqs")
+# A profile names a key list, never a product: `kernel` is any op or layer component's list and `serve`
+# any serving engine's, so a second engine reuses one definition. The product spellings stay valid for
+# the catalogs that already carry them. The name itself is not hashed, so an alias moves no id.
 ID_PROFILES = {
+    "kernel": INGEST_DISC_KEYS,
+    "serve": _VLLM_KEYS,
+    "serve-sweep": _SWEEP_KEYS,
     "perf-kernel": INGEST_DISC_KEYS,
     "vllm": _VLLM_KEYS,
-    "vllm-sweep": _VLLM_KEYS + ("concurrency", "num_prompts", "max_model_len", "max_num_seqs"),
+    "vllm-sweep": _SWEEP_KEYS,
 }
 GENERIC_PROFILE = "generic"
 DEFAULT_PROFILE = "perf-kernel"
+# How a profile binds its keys when a definition does not; only keys every producer reads the same way.
+_SERVE_BINDINGS = {
+    "record_type": {"key": "record_type", "value": "model"},
+    "tensor_parallel": {"key": "tensor_parallel", "from": "system.tp"},
+    "input_len": {"key": "input_len", "value": ""},
+    "output_len": {"key": "output_len", "value": ""},
+}
+PROFILE_BINDINGS = {
+    "serve": _SERVE_BINDINGS,
+    "serve-sweep": _SERVE_BINDINGS,
+    "vllm": _SERVE_BINDINGS,
+    "vllm-sweep": _SERVE_BINDINGS,
+}
 ID_SOURCES = ("case.", "system.", "input.")
 TAG_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,62}\Z"
 IDENT_NAME = r"^[a-z0-9_][a-z0-9._@:/-]{0,199}\Z"
 RUN_LEVEL_TAGS = ("tier", "suite", "run")
+
+
+def profile_discriminators(blk):
+    """A block's discriminators in profile order, with the keys it leaves to its profile filled in."""
+    discs = list(blk.get("discriminators", []))
+    profile = blk.get("profile", DEFAULT_PROFILE)
+    fill = PROFILE_BINDINGS.get(profile)
+    if not fill:
+        return discs
+    given = {d.get("key"): d for d in discs}
+    order = ID_PROFILES[profile]
+    done = [given[k] if k in given else dict(fill[k]) for k in order if k in given or k in fill]
+    return done + [d for d in discs if d.get("key") not in order]
 
 
 def check_profile(profile):
@@ -830,10 +863,43 @@ class Registry:
         }
 
 
+# ------------------------------------------------------------- suite bundles
+SUITES_ROOT = Path(__file__).resolve().parent / "suites"
+
+
+def available_suites():
+    """Benchmark bundles this package ships: a directory of Suites and Benchmarks, no Project."""
+    if not SUITES_ROOT.is_dir():
+        return []
+    return sorted(p.name for p in SUITES_ROOT.iterdir() if p.is_dir() and any(p.rglob("*.yaml")))
+
+
+def suite_dir(name, extra=()):
+    """Directory of a bundle: a --suite-dir naming it or holding it, else one this package ships."""
+    for root in [*map(Path, extra), SUITES_ROOT]:
+        for d in ((root,) if root.name == name else ()) + (root / name,):
+            if d.is_dir() and any(d.rglob("*.yaml")):
+                return d
+    return None
+
+
 # ------------------------------------------------------------------ catalog
 class Catalog:
-    def __init__(self, paths, packs=(), central=()):
+    def __init__(self, paths, packs=(), central=(), suites=()):
         self.docs, self.errors = read_docs(paths)
+        # A bundle the Project adopts is just another catalog root: its Benchmarks expand, its Suites
+        # register and the one-Benchmark-per-Suite-folder rule holds exactly as for a local file.
+        self.adopt_defaults, self.slots = {}, {}
+        adopted = self._resolve_adopts(suites)
+        if adopted:
+            bdocs, berr = read_docs(adopted)
+            self.docs += bdocs
+            self.errors += berr
+            self.errors += [
+                f"{d.where}: a benchmark bundle ships Suites and Benchmarks, never a Project"
+                for d in bdocs
+                if d.kind == "Project"
+            ]
         self.errors += [
             f"{p}: expected a catalog directory, not a file" for p in [*paths, *central] if Path(p).is_file()
         ]
@@ -892,6 +958,40 @@ class Catalog:
         self._check_relations()
         self._check_analyses()
         self.errors = dedupe(self.errors)
+
+    # ------------------------------------------------------------- bundles
+    def _resolve_adopts(self, extra):
+        """Bundle directories `Project.spec.adopts` names, recording each one's defaults and slots.
+
+        Runs before the envelope check, so it reads defensively; a malformed or missing Project is
+        left to the usual one-Project error rather than reported twice.
+        """
+        projects = [d for d in self.docs if d.kind == "Project"]
+        if len(projects) != 1:
+            return []
+        dirs = []
+        for i, a in enumerate(projects[0].spec.get("adopts") or []):
+            where = f"{projects[0].where} adopts[{i}]"
+            if not isinstance(a, dict) or not isinstance(a.get("bundle"), str):
+                self.errors.append(f"{where}: needs a bundle name")
+                continue
+            found = suite_dir(a["bundle"], extra)
+            if found is None:
+                self.errors.append(
+                    f"{where}: no benchmark bundle {a['bundle']!r} (ships: "
+                    f"{', '.join(available_suites()) or 'none'}); pass --suite-dir for one of your own"
+                )
+                continue
+            dirs.append(found)
+            for suite, defaults in (a.get("defaults") or {}).items():
+                if suite in self.adopt_defaults:
+                    self.errors.append(f"{where}: defaults for suite {suite!r} given twice")
+                self.adopt_defaults[suite] = defaults
+            for slot, rows in (a.get("slots") or {}).items():
+                if slot in self.slots:
+                    self.errors.append(f"{where}: slot {slot!r} filled twice")
+                self.slots[slot] = rows
+        return dirs
 
     # ------------------------------------------------------------- lookup
     def of(self, kind):
@@ -1383,7 +1483,7 @@ class Catalog:
             elif not re.match(TAG_PATTERN, t):
                 bad.append(f"tags: {t!r} does not match {TAG_PATTERN}")
         profile = blk.get("profile", DEFAULT_PROFILE)
-        discs = blk.get("discriminators", [])
+        discs = profile_discriminators(blk)
         keys = [d.get("key") for d in discs]
         for k in dict.fromkeys(keys):
             nk = norm(k)
@@ -1400,9 +1500,16 @@ class Catalog:
         if not bad and profile == GENERIC_PROFILE and keys != sorted(keys):
             bad.append(f"discriminators: profile generic hashes the sorted prop names; list {sorted(keys)}, not {keys}")
         if not bad and profile in ID_PROFILES and keys != list(ID_PROFILES[profile]):
+            missing = [k for k in ID_PROFILES[profile] if k not in keys]
+            how = (
+                f"so bind {missing} too (use value: '' for an empty one); it fills "
+                f"{sorted(PROFILE_BINDINGS.get(profile, {}))} on its own"
+                if missing
+                else f"not {keys}"
+            )
             bad.append(
-                f"discriminators: profile {profile} hashes exactly {list(ID_PROFILES[profile])} in that order "
-                f"(use value: '' for an empty one), not {keys}: any other list derives an id that producer never writes"
+                f"discriminators: profile {profile} hashes exactly {list(ID_PROFILES[profile])} in that order, "
+                f"{how}: any other list derives an id that producer never writes"
             )
         for n, d in enumerate(discs):
             at = f"discriminators[{n}] ({d.get('key')})"
@@ -1436,10 +1543,27 @@ class Catalog:
                 ok = False
         return ok
 
-    COMMON = ("tier", "groupings", "system", "workload", "environment", "metrics", "env", "run", "profile")
+    COMMON = (
+        "tier",
+        "groupings",
+        "system",
+        "workload",
+        "environment",
+        "metrics",
+        "env",
+        "run",
+        "profile",
+        "identity",
+        "est_hours",
+    )
 
     def common(self, b):
         out = {k: copy.deepcopy(b.spec[k]) for k in self.COMMON if k in b.spec}
+        # A bundle Benchmark carries no command and no ingest identity: those belong to whoever
+        # adopts it, who supplies them once per suite. Anything the Benchmark does set still wins.
+        base = self.adopt_defaults.get(b.path.parent.name)
+        if base:
+            out = merge_patch(copy.deepcopy(base), out)
         if b.meta.get("tags"):
             out["tags"] = list(b.meta["tags"])
         return out
@@ -1467,11 +1591,52 @@ class Catalog:
                 return []
         return out
 
+    def _slot_axis(self, spec, where, axis):
+        """An axis a bundle leaves open and the adopting Project fills: {slot, token, set}.
+
+        The bundle owns the field paths (`set: {workload.model: "{model}"}`), because where a value
+        belongs is portable; the Project supplies flat rows, because which models it has is not.
+        A one-placeholder template keeps the row's own type, so est_hours stays a number.
+        """
+        rows = self.slots.get(spec["slot"])
+        if rows is None:
+            self.errors.append(
+                f"{where}: axis {axis}: no slot {spec['slot']!r} is filled by this Project "
+                f"(filled: {', '.join(sorted(self.slots)) or 'none'})"
+            )
+            return []
+        out = []
+        for n, row in enumerate(rows):
+            at = f"{where}: axis {axis}: slot {spec['slot']}[{n}]"
+            if not isinstance(row, dict):
+                self.errors.append(f"{at}: each row is a mapping of values this axis substitutes")
+                continue
+            patch, bad = {}, False
+            for path, tmpl in (spec.get("set") or {}).items():
+                try:
+                    value = row[tmpl[1:-1]] if re.fullmatch(r"\{[^{}]+\}", str(tmpl)) else str(tmpl).format(**row)
+                except KeyError as e:
+                    self.errors.append(f"{at}: {path}: row has no {e.args[0]!r} (has: {', '.join(sorted(row))})")
+                    bad = True
+                    continue
+                patch = merge_patch(patch, nested(path, value))
+            if bad:
+                continue
+            try:
+                token = str(spec.get("token", "{name}")).format(**row)
+            except KeyError as e:
+                self.errors.append(f"{at}: token needs {e.args[0]!r}")
+                continue
+            out.append({"token": token, "patch": patch})
+        return out
+
     def _matrix(self, b):
         m = b.spec["matrix"]
         axes = []
         for a, vals in m["axes"].items():
-            if isinstance(vals, dict):  # sweep: {path, values|range, token}
+            if isinstance(vals, dict) and "slot" in vals:  # filled by the adopting Project
+                vals = self._slot_axis(vals, b.where, a)
+            elif isinstance(vals, dict):  # sweep: {path, values|range, token}
                 fmt = vals.get("token", a + "{}")
                 vals = [
                     {"token": fmt.format(v), "patch": nested(vals["path"], v)}
@@ -1573,8 +1738,10 @@ class Catalog:
             "analyze": b.spec.get("analyze", []),
             "derived_metrics": b.spec.get("derived_metrics", []),
             "requires_reference": bool(suite.spec.get("requires_reference")),
-            "identity": b.spec.get("identity"),
-            "est_hours": b.spec.get("est_hours"),
+            # From inst, not b.spec: an adopting Project supplies it, and a slot row names the
+            # series per model, so thirty models stay thirty series instead of collapsing into one.
+            "identity": inst.get("identity"),
+            "est_hours": inst.get("est_hours", b.spec.get("est_hours")),
         }
 
     def _add(self, b, name, patch, extra):
@@ -2166,7 +2333,7 @@ class Catalog:
         raw = self._identity(c)["disc"]
         bad = [] if errs is None else errs
         disc, keys = {}, []
-        for n, d in enumerate(blk.get("discriminators", [])):
+        for n, d in enumerate(profile_discriminators(blk)):
             keys.append(d.get("key"))
             if "from" not in d:
                 disc[d.get("key")] = dstr(d.get("value"))
