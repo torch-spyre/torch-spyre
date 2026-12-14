@@ -316,7 +316,10 @@ def elide_loop_carry_self_copies(graph: GraphLowering) -> None:
             )
             for other in operations
             if other is not op
-        ) or any(out.get_name() == op.get_name() for out in graph.graph_outputs):
+        ) or any(
+            out.has_tensor_output() and out.get_name() == op.get_name()
+            for out in graph.graph_outputs
+        ):
             continue
         mutations = [
             other

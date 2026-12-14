@@ -34,9 +34,11 @@ from torch._inductor.ir import (
     FixedLayout,
     InputBuffer,
     MutationLayoutSHOULDREMOVE,
+    NoneAsConstantBuffer,
     Pointwise,
     ReinterpretView,
     Scatter,
+    ShapeAsConstantBuffer,
     StorageBox,
     TensorBox,
 )
@@ -462,6 +464,16 @@ class TestElideBoundCarrySelfCopy(_CarryGraph):
         self.assertIs(node.body[0].carries[0], record)
         self.assertIs(update._loop_carry_record, record)
         self.assertEqual(record.update_name, "update")
+
+    def test_constant_none_and_shape_outputs_do_not_block_elision(self):
+        _, clone, _, node = self.make()
+        self.graph.graph_outputs = [
+            NoneAsConstantBuffer(),
+            ShapeAsConstantBuffer(expr=sympy.Integer(8)),
+        ]
+        elide_loop_carry_self_copies(self.graph)
+        self.assertNotIn(clone, node.body[0].body)
+        self.assertIn("clone", self.graph.removed_buffers)
 
     def test_keeps_copy_with_live_graph_output_alias(self):
         _, clone, _, node = self.make()
