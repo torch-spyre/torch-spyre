@@ -25,6 +25,7 @@
 #include <spyrecode-host-functions/sendataconvert/sen_data_convert.h>
 #include <util/sendefs/sendefs.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>     // std::getenv
 #include <filesystem>  // NOLINT(build/c++17)
@@ -122,7 +123,7 @@ static void init_from_env() {
   }
 }
 
-std::atomic<int> g_runtime_device{-1};
+static std::atomic<int> g_runtime_device{-1};
 
 int runtimeDevice() {
   return g_runtime_device.load();

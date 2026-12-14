@@ -169,8 +169,8 @@ static c10::DeviceIndex parse_local_rank_safe() noexcept {
   }
 }
 
-// A thread first used after the runtime started starts on its card: the stream
-// pool holds that one card, so LOCAL_RANK naming another would fail every op.
+// A thread first used after the runtime started gets its card, the only one
+// the stream pool holds. One used before keeps LOCAL_RANK: tls_idx is set once.
 static c10::DeviceIndex initial_device_index() noexcept {
   const int card = runtimeDevice();
   return card >= 0 ? static_cast<c10::DeviceIndex>(card)
