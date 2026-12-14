@@ -217,10 +217,11 @@ every division scores identically and the search has nothing left to optimize on
 side that traffic term is the first level of the lexicographic ladder in
 [CpSatLayoutSolver](scratchpad_planning.md#cpsatlayoutsolver), whose later levels break the
 remaining ties by cut count, parallelism, division balance and tile count; CP-SAT also takes
-that ladder when `cost_expr_to_cpsat` cannot lower the expression, and whenever
-`auto_coarse_tiling` is on with the printer, since the allocator then withholds the expression
-(the model is flat in tile size and cut count). With `config.cpsat_table_lowering` the allocator
-hands it over, and the table lowering raises rather than falling back.
+that ladder whenever `auto_coarse_tiling` is on, since it then ranks tilings by the ladder and
+the allocator builds it no expression (the model ranks tilings unlike the ladder, unmeasured
+on the device). An expression the table lowering cannot lower raises `TableLoweringError`
+rather than falling back, unless `config.cpsat_table_lowering_fallback`
+(`CPSAT_TABLE_LOWERING_FALLBACK=1`) is on: the solve then warns and takes the ladder.
 
 :::{warning}
 Even when the expression survives, parts of the model go quiet. Both engines price the *same*
@@ -298,12 +299,17 @@ choose a coarse tiling as part of the joint search, which is a separate, newer e
 
 At a high level: both solvers decide tiling jointly with LX placement and work division, but
 rank it differently. CP-SAT does so in the *same* constraint model, just ranked by a different
-objective. When `auto_coarse_tiling` is on,
-`cost_expr` is dropped and residency, division, and tiling are all still decided together, but
-now ranked by an ordered sequence of tie-breaks instead: HBM traffic first, then fewest
-tiling cuts, then parallelism, then division shape, then tile count, each one only resolving
-ties the step before leaves open. Simulated annealing picks a tiling jointly with division too,
-through `OpSplitSpace`, and keeps ranking by `cost_expr`, which prices the tiling through its
+objective. When `auto_coarse_tiling` is on, CP-SAT uses no `cost_expr`: a cost solve would
+replace the ladder below, so the solver says it ranks these tilings itself
+(`ranks_auto_tilings_by_cost()` is False), the allocator builds it no expression, and one
+handed in anyway is set aside. The model does price a tiling, through the underfill
+of a smaller tile and the re-reads of an operand the loop does not advance, but it ranks
+tilings unlike the ladder, and no device measurement yet says which is right; it has no fixed
+per-iteration charge. Residency, division, and tiling are all still decided together, but
+ranked by an ordered sequence of tie-breaks instead: HBM traffic first, then fewest tiling
+cuts, then parallelism, then division shape, then tile count, each one only resolving ties the
+step before leaves open. Simulated annealing picks a tiling jointly with division too, through
+`OpSplitSpace`, and keeps ranking by `cost_expr`, which prices the tiling through its
 tile-count symbols: the loop reaches the price mainly through the operands it re-reads, beside
 the residency the tiling makes possible. Either way there is one solve: once it picks a tiling,
 the graph is physically rewritten to apply it, the divisions the solve chose are committed onto
@@ -367,15 +373,13 @@ hardware.
 `cost_expr` once, then score each candidate by substituting its guess and evaluating. The two
 solvers differ in what "substitute and evaluate" compiles down to:
 
-- **CP-SAT (symbolic all the way through)**: `_minimize_cost_expr`
+- **CP-SAT (tabulated once, then searched)**: `_minimize_cost_expr`
   (`scratchpad/ilp_solver_ortools.py`) maps each sympy symbol straight onto a native OR-Tools
   decision variable (`sym_map[t.buffer.sym_is_lx.name] = t.in_buffer`, and similarly for
-  `sym_core_divs`), then hands the whole expression, still unevaluated, to the constraint model
-  as the objective to minimize via `cost_expr_to_cpsat(...)`
-  (`scratchpad/cpsat_expr_printer.py`), or via `lower_cost_with_tables(...)`
-  (`scratchpad/cpsat_table_lowering.py`) under `config.cpsat_table_lowering`. CP-SAT never
-  evaluates `cost_expr` in Python; the printer hands it the symbolic constraint space, and the
-  table lowering exact tables of values computed before the solve.
+  `sym_core_divs`), then hands the whole expression to the constraint model
+  as the objective to minimize via `lower_cost_with_tables(...)`
+  (`scratchpad/cpsat_table_lowering.py`), which computes the expression's values at the
+  decisions' candidates before the solve and hands CP-SAT exact tables of them.
 - **Simulated annealing (compiled, then evaluated numerically per move)**: `_build_score_fn`
   (`scratchpad/sa_cooptimizer.py`) instead compiles `cost_expr` once via `sympy.lambdify` into
   a plain Python function of `(chosen, resident)`, and calls that function fresh for every

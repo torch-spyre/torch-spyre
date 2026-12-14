@@ -186,7 +186,7 @@ class _UnbuiltJointSolver(CoreDivisionLayoutSolver):
         return False
 
     @classmethod
-    def linear_cost_only(cls) -> bool:
+    def ranks_auto_tilings_by_cost(cls) -> bool:
         return False
 
     def plan_layout_and_core_divisions(self, cost_expr=None):
