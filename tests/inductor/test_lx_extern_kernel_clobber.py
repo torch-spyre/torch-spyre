@@ -53,8 +53,8 @@ import torch_spyre  # noqa: F401
 from torch._inductor.ir import ExternKernel
 from torch_spyre._inductor.ir import SpyreEmptyFallback
 from torch_spyre._inductor.scratchpad import allocator as allocator_module
-from torch_spyre._inductor.scratchpad.allocator import (
-    ScratchpadAllocator,
+from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
+from torch_spyre._inductor.scratchpad.boundary_clones import (
     _extern_kernel_in_live_range,
 )
 from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
