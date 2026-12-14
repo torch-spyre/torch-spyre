@@ -776,7 +776,7 @@ def test_read_back_gives_a_restickify_the_tiling_the_solve_chose():
         core_divisions=[CoreDivisionAndTiling(tiling=spec)],
         chosen_division=0,
     )
-    read_back_allocation(graph, HARDWARE, LOWERING, [buffer], [])
+    read_back_allocation(graph, HARDWARE, lowering_of("n0", "r"), [buffer], [])
     assert step.tiling == spec
 
 

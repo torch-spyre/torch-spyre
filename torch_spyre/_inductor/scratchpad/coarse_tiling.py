@@ -744,7 +744,7 @@ def apply_tilings(choices: Mapping[str, TileSpec], graph: GraphLowering) -> None
     (or all-untiled) ``choices`` it is a no-op and the op count is unchanged --
     which is what keeps it inert while ``auto_coarse_tiling`` is off.
 
-    For :func:`planned_splits`, each op it tiled is stamped with
+    For ``apply_plan``, each op it tiled is stamped with
     ``symbols_on_tile``, the symbol each of its iteration symbols became, and
     each op it tiled or added to a nest with ``JOINT_TILING_AND_DIVISION_ATTR``.
     """
@@ -829,7 +829,7 @@ def apply_tilings(choices: Mapping[str, TileSpec], graph: GraphLowering) -> None
                 symbol: now[dim] for dim, symbol in was.items() if dim in now
             }
     # The solve ties the divisions of a nest together edge by edge, so
-    # ``commit_divisions`` takes them as chosen for these ops, where
+    # ``apply_plan`` takes them as chosen for these ops, where
     # ``coarse_tile_local_dim_split_domains`` would keep a tiled dim whole on
     # every core. The same holds for a cut's copy op, which has to read the
     # tile as its producer slices it.
@@ -921,53 +921,6 @@ def splits_on_tile(
         for symbol, factor in splits.items()
         if symbol in on_tile
     }
-
-
-def planned_splits(
-    graph: GraphLowering, planned: Sequence[CoreDivisionBuffer]
-) -> tuple[dict[str, dict[sympy.Symbol, int]], list[str]]:
-    """The core division each op of ``graph`` takes from the solve's plan, as
-    split factors keyed by the symbols the op iterates now, and one line for
-    each division that cannot be stated on its op.
-
-    A cut's copy op, which the solve never saw, walks the output of the one op
-    it drains: it takes that op's division over its output, so each core
-    copies the slice it wrote. A K tiling's combine op takes it the same way. It
-    also reads the accumulator, which the solve never saw either.
-    """
-    chosen = {
-        buf.name: buf.core_divisions[buf.chosen_division]
-        for buf in planned
-        if buf.chosen_division is not None
-    }
-    planned_names = {buf.name for buf in planned}
-    ops = {op.get_name(): op for op in all_ops(graph.operations)}
-    splits: dict[str, dict[sympy.Symbol, int]] = {}
-    violations: list[str] = []
-    for name, op in ops.items():
-        if name in chosen:
-            source, division, wanted = op, chosen[name], chosen[name].splits
-        elif name not in planned_names and getattr(
-            op, JOINT_TILING_AND_DIVISION_ATTR, False
-        ):
-            reads = {dep.name for dep in op_read_writes(op).reads}
-            drains = reads & chosen.keys()
-            if len(drains) != 1 or (reads - drains) & planned_names:
-                continue
-            (drained,) = drains
-            source, division = ops[drained], chosen[drained]
-            wanted = division.output_splits
-        else:
-            continue
-        on_tile = splits_on_tile(source, wanted)
-        if on_tile is None:
-            violations.append(
-                f"{name}: the division {division.label} the solve chose "
-                "splits a dim its tile no longer iterates"
-            )
-            continue
-        splits[name] = on_tile
-    return splits, violations
 
 
 # --------------------------------------------------------------------------

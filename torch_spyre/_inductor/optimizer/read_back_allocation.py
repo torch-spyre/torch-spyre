@@ -20,12 +20,9 @@ import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from torch._inductor.dependencies import MemoryDep
 from torch._inductor.graph import GraphLowering
-from torch._inductor.ir import ComputedBuffer
 
 from torch_spyre._inductor.loop_node import all_ops
-from torch_spyre._inductor.pass_utils import _per_core_view_on_buf, op_read_writes
 from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
 from torch_spyre._inductor.scratchpad.plan_solver import (
     RELAYOUT_COPY_PREFIX,
@@ -33,14 +30,10 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     LifetimeBoundBuffer,
 )
 from torch_spyre._inductor.optimizer.builder import split_domain
-from torch_spyre._inductor.optimizer.graph import (
-    DataEdge,
-    InPort,
-    SpyreOptimizationGraph,
-)
+from torch_spyre._inductor.optimizer.graph import DataEdge, SpyreOptimizationGraph
 from torch_spyre._inductor.work_division import CoreDivision
 from torch_spyre._inductor.optimizer.hardware import Hardware
-from torch_spyre._inductor.optimizer.nodes import ComputeNode, OpNode
+from torch_spyre._inductor.optimizer.nodes import ComputeNode, OpaqueNode, OpNode
 from torch_spyre._inductor.optimizer.steps import (
     CopyOut,
     Relayout,
@@ -105,6 +98,14 @@ def _read_buffer(
     if (
         isinstance(buffer, CoreDivisionBuffer)
         and buffer.chosen_division is not None
+        and isinstance(entry, OpaqueNode)
+    ):
+        division = buffer.core_divisions[buffer.chosen_division]
+        assert division.tiling.is_untiled, f"the solve tiled {entry.name}, not modelled"
+        _fill(entry, division=dict(division.splits))
+    elif (
+        isinstance(buffer, CoreDivisionBuffer)
+        and buffer.chosen_division is not None
         and isinstance(entry, (ComputeNode, Restickify))
     ):
         split, tiling = _core_division(entry, buffer)
@@ -113,56 +114,6 @@ def _read_buffer(
             entry.tiling = tiling
             tiled = not tiling.is_untiled
     return tiled
-
-
-def _read_dependency(op: ComputedBuffer, port: InPort) -> MemoryDep | None:
-    """The op's read of the port's buffer: the one at the port's index, else the
-    only one (tiling rewrites the index)."""
-    reads = [
-        dep
-        for dep in op_read_writes(op).reads
-        if isinstance(dep, MemoryDep) and dep.name == port.source
-    ]
-    exact = [dep for dep in reads if dep.index == port.index]
-    return exact[0] if exact else reads[0] if len(reads) == 1 else None
-
-
-def _read_restickify_views(
-    graph: SpyreOptimizationGraph, ops: dict[str, Any], cache: dict
-) -> None:
-    for step in graph.order:
-        if not isinstance(step, Restickify) or step.name is None:
-            continue
-        op = ops.get(step.name)
-        if not isinstance(op, ComputedBuffer) or step.read_view is not None:
-            continue
-        reads = [dep for dep in op_read_writes(op).reads if isinstance(dep, MemoryDep)]
-        if len(reads) != 1 or reads[0].is_indirect():
-            continue
-        view, partial, representable = _per_core_view_on_buf(
-            op, reads[0], reads[0].name, cache
-        )
-        if representable and not partial:
-            step.read_view = view
-
-
-def _read_views(graph: SpyreOptimizationGraph, lowering: GraphLowering) -> None:
-    ops = {op.get_name(): op for op in all_ops(lowering.operations)}
-    cache: dict = {}
-    _read_restickify_views(graph, ops, cache)
-    for node in graph.nodes:
-        op = ops.get(node.name)
-        if not isinstance(op, ComputedBuffer):
-            continue
-        for port in node.in_ports():
-            if port.view is not None or port.edge is None:
-                continue
-            dep = _read_dependency(op, port)
-            if dep is None:
-                continue
-            view, _, representable = _per_core_view_on_buf(op, dep, dep.name, cache)
-            if representable:
-                port.view = view
 
 
 def _read_in_place(
@@ -299,7 +250,7 @@ def _read_tiled_domains(
         return
     ops = {op.get_name(): op for op in all_ops(lowering.operations)}
     for entry in graph.order:
-        if entry.name in tiled and isinstance(entry, ComputeNode):
+        if entry.name in tiled and isinstance(entry, (ComputeNode, Restickify)):
             assert entry.tiling is not None
             entry.split_domain = split_domain(ops[entry.name], entry.axes, entry.tiling)
 
@@ -314,8 +265,9 @@ def read_back_allocation(
     handoffs: Mapping[str, str] | None = None,
 ) -> None:
     """Write the solver's plan onto ``graph``: residency, address, size and view per
-    buffer, the chosen division and tiling, the in-place edges, the consumers'
-    read views, the relayouts and the cuts.
+    buffer, the chosen division and tiling, the in-place edges, the relayouts and
+    the cuts. It reads the lowering before ``apply_plan`` edits it; the views that
+    follow from the committed divisions are ``apply_plan``'s to read.
 
     ``handoffs`` maps a graph input to the buffer that took its address in
     place."""
@@ -336,7 +288,6 @@ def read_back_allocation(
         elif _read_buffer(entry, buffer, hardware.alignment):
             tiled.add(buffer.name)
     _read_tiled_domains(graph, lowering, tiled)
-    _read_views(graph, lowering)
     _read_relayouts(graph, accepted_relayouts, hardware.alignment)
     _read_cuts(graph, tiled, set(lowering.get_output_names()))
     _read_in_place(graph, allocation)
