@@ -135,10 +135,21 @@ jobs:
           CLIENT: ${{ steps.client.outputs.bin }}
         run: |
           set -euo pipefail
+          # Trim whitespace: a secret pasted through the web form keeps its
+          # trailing newline, and `oc login` then dies with the unhelpful
+          # `not a valid URL: parse "***\n": invalid control character in URL`,
+          # which masking makes impossible to read. Cheap to strip, and the
+          # alternative is every future re-paste hitting the same wall.
+          OC_TOKEN="$(printf '%s' "${OC_TOKEN}" | tr -d '[:space:]')"
+          OC_SERVER="$(printf '%s' "${OC_SERVER}" | tr -d '[:space:]')"
           if [ -z "${OC_TOKEN}" ] || [ -z "${OC_SERVER}" ]; then
             echo "::error::OC_SENDNN_TOKEN and OC_SERVER are not set. Mint one with: oc create token sendnn-bench -n torch-spyre-cicd (see extensions/spyre-bench/deploy/sendnn/rbac.yaml)."
             exit 1
           fi
+          case "${OC_SERVER}" in
+            https://*) ;;
+            *) echo "::error::OC_SERVER must be an https:// URL; got something else (value masked). Expected https://api.torch-cicd.spyre.res.ibm.com:6443"; exit 1 ;;
+          esac
           # This account can only read pods and exec; it cannot take a card.
           "${CLIENT}" login --token="${OC_TOKEN}" --server="${OC_SERVER}" > /dev/null
           echo "logged in as $("${CLIENT}" whoami)"
