@@ -452,6 +452,7 @@ def test_shared_classes_are_ordered_specific_before_broad():
         "KeepByIndexNode",
         "WindowedReductionNode",
         "ReductionNode",
+        "ScanNode",
         "PointwiseNode",
     ]
 
