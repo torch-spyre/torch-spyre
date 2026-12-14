@@ -309,6 +309,37 @@ def all_ops(operations: Iterable[ir.Operation]) -> Iterator[ir.Operation]:
             yield op
 
 
+def flat_view(
+    operations: "list[ir.Operation] | OpsView",
+) -> "list[ir.Operation] | OpsView":
+    """Every leaf op, in program order, for a pass that does not care which
+    loops an op runs in.
+
+    Naming the flat iteration is the point: a pass that writes
+    ``for op in flat_view(graph.operations)`` says it is loop-blind. An
+    ``OpsView`` comes back as itself, so an op a helper inserts while the
+    pass iterates is seen; a plain list (a graph with no loop) comes back
+    as itself too. Edit through the ``loop_node`` helpers, never the view.
+    """
+    return operations
+
+
+def walk_ops(
+    operations: "list[ir.Operation] | OpsView",
+    enclosing: tuple["LoopNode", ...] = (),
+) -> Iterator[tuple[ir.Operation, tuple["LoopNode", ...]]]:
+    """Each leaf op with the ``LoopNode``s that enclose it, outermost first,
+    in program order: for a pass that needs to know which loops an op is in.
+    """
+    if isinstance(operations, OpsView):
+        operations = operations.real
+    for op in operations:
+        if isinstance(op, LoopNode):
+            yield from walk_ops(op.body, (*enclosing, op))
+        else:
+            yield op, enclosing
+
+
 def has_loop_nodes(operations: Iterable[ir.Operation]) -> bool:
     return any(isinstance(op, LoopNode) for op in operations)
 

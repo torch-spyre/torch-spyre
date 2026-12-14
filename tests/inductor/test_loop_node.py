@@ -60,6 +60,7 @@ from torch_spyre._inductor.loop_node import (
     building_loop,
     collapse,
     expand,
+    flat_view,
     in_building_loop,
     insert_after,
     insert_at_start,
@@ -74,6 +75,7 @@ from torch_spyre._inductor.loop_node import (
     replace_op,
     request_loop_nodes,
     top_level_entry,
+    walk_ops,
 )
 
 
@@ -583,6 +585,44 @@ class TestOpsView(unittest.TestCase):
                 flat.remove(op)
         self.assertEqual(seen_view, seen_list)
         self.assertEqual(list(view), flat)
+
+
+class TestAccessors(unittest.TestCase):
+    """``flat_view`` and ``walk_ops``: a pass names how it iterates the ops."""
+
+    def test_flat_view_of_a_view_is_that_view(self):
+        real = [_Op("a"), _node("n", [_Op("b")])]
+        view = OpsView(real)
+        self.assertIs(flat_view(view), view)
+
+    def test_flat_view_of_a_plain_list_is_the_list(self):
+        ops = [_Op("a"), _Op("b")]
+        self.assertIs(flat_view(ops), ops)
+
+    def test_flat_view_sees_an_op_inserted_by_a_helper_while_iterating(self):
+        a, b, c = _Op("a"), _Op("b"), _Op("c")
+        view = OpsView([a, _node("n", [b])])
+        seen = []
+        for op in flat_view(view):
+            seen.append(op.get_name())
+            if op is b:
+                insert_after(view, b, c)
+        self.assertEqual(seen, ["a", "b", "c"])
+
+    def test_walk_ops_yields_each_leaf_with_its_loops_outermost_first(self):
+        a, b, c = _Op("a"), _Op("b"), _Op("c")
+        inner = _node("inner", [c])
+        outer = _node("outer", [b, inner])
+        got = [
+            (op.get_name(), [n.get_name() for n in loops])
+            for op, loops in walk_ops([a, outer])
+        ]
+        self.assertEqual(got, [("a", []), ("b", ["outer"]), ("c", ["outer", "inner"])])
+
+    def test_walk_ops_of_a_view_walks_the_real_list(self):
+        b = _Op("b")
+        outer = _node("outer", [b])
+        self.assertEqual(list(walk_ops(OpsView([outer]))), [(b, (outer,))])
 
 
 class TestOpsViewCrossingNodes(unittest.TestCase):
