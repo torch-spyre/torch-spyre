@@ -2014,10 +2014,6 @@ CASES: tuple[Case, ...] = (
         _make_gemma4_attn_inputs,
         op="attention",
         n_dyn=6,
-        skip_reason=(
-            "device page fault (kills the process) in index_copy_ into a KV "
-            "block in for_each_tile, #7169"
-        ),
     ),
     Case(
         "gemma4_moe",
@@ -2042,10 +2038,6 @@ CASES: tuple[Case, ...] = (
         op="matmul",
         n_dyn=4,
         chunked_reference=True,
-        skip_reason=(
-            "device fault (kills the process) in index_copy_ into a KV block in "
-            "for_each_tile, as in gemma4_attention, #7169"
-        ),
     ),
     Case(
         "gemma4_vision_pool_proj",
