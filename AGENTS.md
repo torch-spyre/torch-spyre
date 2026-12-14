@@ -132,7 +132,7 @@ them with `PARAMS`, and `pr-review` checks them.
 | `SENCORES` | Number of Spyre cores (1–32, default 32) |
 | `LX_PLANNING=1` | Enable LX scratchpad memory planning |
 | `HBM_POOL_PLANNING=1` | Enable HBM-pool planning for intermediates not in LX |
-| `LAYOUT_SOLVER` | LX layout solver: `greedy`, `firstfit`, `bestfit`, `cpsat` (default), `simulated_annealing` |
+| `LAYOUT_SOLVER` | LX layout solver: `firstfit`, `bestfit`, `cpsat` (default), `simulated_annealing` |
 | `SPYRE_SA_COOPT_RESTARTS` | SA co-optimizer restarts per solve; the best wins (default 1) |
 | `SPYRE_SA_COOPT_STEPS_PER_BUFFER` | SA co-optimizer anneal steps per division decision, per restart, capped at 50000 in total (default 200) |
 | `SPYRE_SA_COOPT_PARALLEL` | Run the SA co-optimizer's restarts in forked child processes, up to one per CPU of this rank's share; the result is the same (default 1) |
@@ -187,7 +187,9 @@ how often an op runs, which loops two ops share, or when a buffer is live from
 positions in it. Ask `LoopProgram` in `torch_spyre/_inductor/loop_queries.py`
 (`executions`, `shared_loops`, `span`, `uses`, `live_interval`), built from the
 graph once per pass (and again after an edit), not once per query. Ask
-`loop_facts` for what a loop tiles and how an access advances.
+`loop_facts` for what a loop tiles and how an access advances. A pass after fusion,
+on scheduler nodes, asks `ScheduledProgram` in
+`torch_spyre/_inductor/scheduled_queries.py`, which answers from the same engine.
 
 ## Skills
 

@@ -1008,8 +1008,8 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         return False
 
     @classmethod
-    def linear_cost_only(cls) -> bool:
-        return False
+    def ranks_auto_tilings_by_cost(cls) -> bool:
+        return True
 
     def __init__(
         self,
@@ -2307,8 +2307,8 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         ff_bufs = self._lifetime_buffers(sizes)
         # FirstFit rejects an in-place child larger than its parent outright; the
         # packer instead skips such a pair per move, as sizes change with the
-        # division. Drop those pairs for the seed pass only, as
-        # ExhaustiveSearchSolver does (an unsized parent clamps to 0 here).
+        # division. Drop those pairs for the seed pass only (an unsized parent
+        # clamps to 0 here).
         for b in ff_bufs:
             child_size = sizes[self._name_to_idx[b.name]]
             b.in_place_parents = [
