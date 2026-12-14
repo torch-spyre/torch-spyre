@@ -205,8 +205,9 @@ class SpyreTensorLayout {
    *
    * valid_elements is validated here, too: it is never empty (the valid
    * extents of every layout are known), keys are disjoint, strictly
-   * increasing, in-range dimension tuples, and each count is between 0 and the
-   * product of the group's device extents.
+   * increasing, in-range dimension tuples that together cover every device
+   * dimension exactly once, and each count is between 0 and the product of the
+   * group's device extents.
    */
   void validate_shape() const {
     TORCH_CHECK(!device_size.empty(),
@@ -274,6 +275,15 @@ class SpyreTensorLayout {
                   c10::ArrayRef<int64_t>(device_dim_indices),
                   "] = ", element_count, " exceeds the ", device_space,
                   " positions of those device dimensions (device_size=",
+                  c10::ArrayRef<int64_t>(device_size), ")");
+    }
+    // The keys partition the device dimensions: each appears in exactly one
+    // key (disjointness is checked above, coverage here).
+    for (size_t i = 0; i < seen.size(); ++i) {
+      TORCH_CHECK(seen[i] != 0, "Invalid SpyreTensorLayout: device dimension ",
+                  i,
+                  " is not in any key of valid_elements; the keys must cover "
+                  "every device dimension (device_size=",
                   c10::ArrayRef<int64_t>(device_size), ")");
     }
   }

@@ -318,6 +318,38 @@ class TestSpyreTensorLayout(TestCase):
         with self.assertRaisesRegex(RuntimeError, "valid_elements is empty"):
             SpyreTensorLayout(*geometry, {})
 
+    def test_partial_valid_elements_rejected(self):
+        # The keys partition the device dims: a map that leaves one out is invalid.
+        geometry = ([4, 512, 64], [64, 256, 1], get_device_dtype(torch.float16))
+        with self.assertRaisesRegex(RuntimeError, "device dimension 1 is not in any"):
+            SpyreTensorLayout(*geometry, {(0, 2): 256})
+        with self.assertRaisesRegex(RuntimeError, "multiple keys"):
+            SpyreTensorLayout(*geometry, {(0, 2): 256, (1, 2): 512})
+
+    def _load_state(self, state):
+        loaded = SpyreTensorLayout.__new__(SpyreTensorLayout)
+        loaded.__setstate__(state)
+        return loaded
+
+    def test_legacy_pickles_rejected_explicitly(self):
+        stl = SpyreTensorLayout([512, 256], torch.float16)
+        _, device_size, stride_map, dtype, arrangement, valid = stl.__getstate__()
+        message = "valid_elements is required. Recreate the layout"
+        legacy = {
+            1: (1, device_size, [0] * len(device_size), stride_map, dtype),
+            2: (2, device_size, stride_map, dtype),
+            3: (3, device_size, stride_map, dtype, arrangement),
+        }
+        for version, state in legacy.items():
+            with self.subTest(version=version):
+                with self.assertRaisesRegex(ValueError, message):
+                    self._load_state(state)
+        for version in (4, 5):
+            with self.subTest(version=version):
+                state = (version, device_size, stride_map, dtype, arrangement, {})
+                with self.assertRaisesRegex(ValueError, message):
+                    self._load_state(state)
+
     def test_equals_ignoring_valid_elements_compares_everything_else(self):
         valid_elements = {(0, 2): 256, (1,): 512}
         fp16 = get_device_dtype(torch.float16)

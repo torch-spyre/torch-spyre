@@ -617,6 +617,16 @@ PYBIND11_MODULE(_C, m) {
           },
           [](py::tuple t) {  // __setstate__
             int32_t version = t[0].cast<int32_t>();
+            // A layout's valid extents are always known, so a pickle that
+            // lacks them cannot be loaded. Re-pickling is impossible without
+            // loading, so the layout has to be rebuilt by its creator.
+            auto reject_no_valid_elements = [](int32_t v, const char* why) {
+              return py::value_error(
+                  "Invalid SpyreTensorLayout pickle v" + std::to_string(v) +
+                  ": " + why +
+                  "; valid_elements is required. Recreate the layout with "
+                  "valid_elements and serialize it again");
+            };
             if (version == 1) {
               // Version 1 had: (version, device_size, dim_map, stride_map,
               // device_dtype) — discard dim_map
@@ -624,18 +634,16 @@ PYBIND11_MODULE(_C, m) {
                 throw py::value_error(
                     "Invalid SpyreTensorLayout pickle v1: wrong tuple size");
               }
-              return spyre::SpyreTensorLayout(t[1].cast<std::vector<int64_t>>(),
-                                              t[3].cast<std::vector<int64_t>>(),
-                                              t[4].cast<DataFormats>(), {});
+              throw reject_no_valid_elements(version,
+                                             "it has no valid_elements");
             } else if (version == 2) {
               // Version 2: (version, device_size, stride_map, device_dtype)
               if (t.size() != 4) {
                 throw py::value_error(
                     "Invalid SpyreTensorLayout pickle v2: wrong tuple size");
               }
-              return spyre::SpyreTensorLayout(t[1].cast<std::vector<int64_t>>(),
-                                              t[2].cast<std::vector<int64_t>>(),
-                                              t[3].cast<DataFormats>(), {});
+              throw reject_no_valid_elements(version,
+                                             "it has no valid_elements");
             } else if (version == 3) {
               // Version 3: (version, device_size, stride_map, device_dtype,
               // element_arrangement) — stride_map may contain legacy -1
@@ -644,12 +652,8 @@ PYBIND11_MODULE(_C, m) {
                 throw py::value_error(
                     "Invalid SpyreTensorLayout pickle v3: wrong tuple size");
               }
-              // v3 carries no valid_elements, and a layout's valid extents are
-              // always known. Re-pickle the layout to load it.
-              throw py::value_error(
-                  "Invalid SpyreTensorLayout pickle v3: it has no "
-                  "valid_elements; "
-                  "pickle the layout again to load it");
+              throw reject_no_valid_elements(version,
+                                             "it has no valid_elements");
             } else if (version == 4 || version == 5) {
               // Version 4: (version, device_size, stride_map, device_dtype,
               // element_arrangement, valid_elements); stride_map may contain
@@ -660,10 +664,16 @@ PYBIND11_MODULE(_C, m) {
                                       std::to_string(version) +
                                       ": wrong tuple size");
               }
+              auto valid_elements =
+                  t[5].cast<std::map<std::vector<int64_t>, int64_t>>();
+              if (valid_elements.empty()) {
+                throw reject_no_valid_elements(
+                    version, "the saved valid_elements is empty");
+              }
               return spyre::SpyreTensorLayout(
                   t[1].cast<std::vector<int64_t>>(),
                   t[2].cast<std::vector<int64_t>>(), t[3].cast<DataFormats>(),
-                  t[5].cast<std::map<std::vector<int64_t>, int64_t>>(),
+                  std::move(valid_elements),
                   t[4].cast<spyre::ElementArrangement>());
             } else {
               throw py::value_error(

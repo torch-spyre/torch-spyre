@@ -410,7 +410,7 @@ def restickify_valid_elements(
     stick_dim = len(stl.device_size) - 1
     old_stick_key = next((k for k in stl.valid_elements if stick_dim in k), None)
     if old_stick_key is None:
-        raise ValueError(
+        raise Unsupported(
             f"valid_elements has no stick group for device dim {stick_dim}: {stl}"
         )
     if old_sd_outer_dim == new_sd_outer_dim:
@@ -3214,7 +3214,7 @@ def compute_size1_restickify_layout(
         stick_dim = len(stl.device_size) - 1
         old_stick_key = next((k for k in stl.valid_elements if stick_dim in k), None)
         if old_stick_key is None:
-            raise ValueError(
+            raise Unsupported(
                 f"valid_elements has no stick group for device dim {stick_dim}"
             )
         new_ve = {
