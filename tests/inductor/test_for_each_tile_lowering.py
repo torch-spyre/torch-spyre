@@ -2235,6 +2235,32 @@ class TestSpliceWhileLoops(unittest.TestCase):
                 "no graph input may be used as an in-place mutation target",
             )
 
+    def test_every_sibling_loops_markers_are_found_through_the_live_list(self):
+        """Each loop's marker map is keyed by the list lookup_marker_dim reads.
+
+        splice_while_loops edits graph.operations in place, so the map of the
+        first of two sibling loops is not left under the id of a list a later
+        splice replaced.
+        """
+        from torch._inductor.virtualized import V
+
+        from torch_spyre._inductor.wsr import for_each_tile_lowering as lowering
+
+        (X, Y), _ref = matmul_inputs()
+        graph = self._run_graph(two_loops_shared_init_fn, (X, Y))
+        lowering.clear_marker_maps()
+        with V.set_graph_handler(graph):
+            lowering.splice_while_loops(graph)
+            live = lowering._MARKER_MAPS.get(id(graph.operations), {})
+            by_name = {op.get_name(): op for op in all_ops(graph.operations)}
+            groups = {
+                loop_member_view(by_name[name]).loop_group_id
+                for name, _dep in live
+                if name in by_name
+            }
+        self.assertEqual(list(lowering._MARKER_MAPS), [id(graph.operations)])
+        self.assertEqual(groups, {(0,), (1,)})
+
     def test_two_loops_sharing_init_get_independent_buffers(self):
         """Two loops sharing one in-graph init must not write the same buffer."""
         from torch._inductor import ir

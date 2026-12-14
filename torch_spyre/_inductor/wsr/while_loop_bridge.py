@@ -74,7 +74,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..errors import Unsupported
 from ..logging_utils import get_inductor_logger
-from ..loop_node import LoopCarryRecord, replace_with_ops
+from ..loop_node import LoopCarryRecord, remove_ops, replace_with_ops
 
 if TYPE_CHECKING:
     from torch._inductor import ir
@@ -1709,7 +1709,7 @@ def splice_while_loop(
 
     replace_with_ops(graph.operations, while_op, body_ops)
 
-    # Drop this while_op's MultiOutput children -- they read while_op's own
+    # Remove this while_op's MultiOutput children -- they read while_op's own
     # (now-removed) buffer positionally. Any real outside consumer of a
     # mutated ACCUMULATOR carry was already patched, above in
     # _rewire_accumulator_output, to read the carry's real initial buffer
@@ -1724,11 +1724,11 @@ def splice_while_loop(
     # no `_while_loop_parent` attribute exists anywhere on the real IR.
     # MutationOutput is a Buffer, not an Operation, and so can never appear
     # in graph.operations at all -- only MultiOutput needs handling here.
-    graph.operations = [
-        op
-        for op in graph.operations
-        if op is while_op or while_op not in (getattr(op, "inputs", None) or ())
-    ]
+    remove_ops(
+        graph.operations,
+        lambda op: op is not while_op
+        and while_op in (getattr(op, "inputs", None) or ()),
+    )
 
     # The while_op's MutationOutputs declare its body's writes to inputs, e.g.
     # for_each_tile(out=...)'s destination. The spliced body op that does the
