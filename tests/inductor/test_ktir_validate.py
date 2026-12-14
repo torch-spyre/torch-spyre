@@ -853,7 +853,7 @@ class TestPlanOptions(unittest.TestCase):
     def test_options_are_the_spelling_and_the_wrapper_s_own_behaviour(self):
         self.assertEqual(
             sorted(f.name for f in dataclasses.fields(ktir.PlanOptions)),
-            ["bake_addresses", "frontend_pool_allocation"],
+            ["bake_addresses", "frontend_pool_allocation", "indirect_multicore"],
         )
 
 
@@ -1691,7 +1691,7 @@ class TestAnOperandReadThroughAnIndexTensor(unittest.TestCase):
 
     @staticmethod
     def _planned(spec):
-        return ktir.build_kernel_plan([spec])
+        return ktir.build_kernel_plan([spec], ktir.PlanOptions(indirect_multicore=True))
 
     def test_the_index_is_not_an_input(self):
         roles = ktir.validated_roles(make_gather_spec())
@@ -1780,6 +1780,74 @@ class TestAnOperandReadThroughAnIndexTensor(unittest.TestCase):
             [slot.buffer.buf_id for slot in plan.parameters], ["idx", "table", "out"]
         )
 
+    def test_two_cores_take_their_own_slice_of_the_index(self):
+        """Dividing the entries over two cores gives each its 32 of the 64: the
+        access keeps the whole index, the entries one core gathers, and the step
+        one core takes along the index, which the emitter puts in the base of the
+        index view."""
+        [step] = self._planned(make_gather_spec(entries=64, cores=2)).steps
+        [(_, access)] = step.ins
+        self.assertEqual(
+            (
+                access.index_size,
+                access.entries,
+                access.index_steps,
+                access.index_buffer.elem_bytes,
+                access.base_levels,
+            ),
+            (64, 32, (32,), 4, 1),
+        )
+
+    def test_a_divided_gather_is_made_through_the_cores_window_of_its_output(self):
+        """The loops a gather walks its output tile with would add a core's start
+        to a loop variable, which the backend takes in no form, so the output (and
+        any direct source) is made through the core's window of its buffer: the
+        start is in the view's base.  The indirect read has a window of its own
+        (the index view), and the table is the whole table on every core."""
+        [step] = self._planned(make_gather_spec(entries=64, cores=2)).steps
+        self.assertIsInstance(step.out, ktir.WindowedAccess)
+        self.assertEqual(
+            (step.out.base_levels, step.out.base_steps, step.out.buffer.elem_bytes),
+            (1, (2048,), 2),
+        )
+        [(_, table)] = step.ins
+        self.assertNotIsInstance(table, ktir.WindowedAccess)
+
+    def test_a_gather_on_one_core_has_no_window(self):
+        """With no core to take a share, the output is the whole view as before."""
+        [step] = self._planned(make_gather_spec()).steps
+        self.assertIsInstance(step.out, ktir.PlainAccess)
+
+    def test_the_forms_make_a_window_of_a_plain_access(self):
+        """``IndirectFormPlan.windowed`` on its own: it promotes a plain access to
+        the core's window with the division levels folded into the base."""
+        [step] = self._planned(make_gather_spec(entries=64, cores=2)).steps
+        plain = ktir.PlainAccess(
+            extent=step.out.extent,
+            index_coeffs=step.out.index_coeffs,
+            elems=step.out.elems,
+            buffer=step.out.buffer,
+        )
+        windowed = ktir.IndirectFormPlan.windowed(plain, 1)
+        self.assertEqual(windowed, step.out)
+        self.assertEqual(windowed.base_levels, 1)
+
+    def test_the_kinds_of_access_are_not_equal_to_each_other(self):
+        """Equality is by record kind: a window of an access is not the access,
+        although every field they share is the same."""
+        [step] = self._planned(make_gather_spec(entries=64, cores=2)).steps
+        window = step.out
+        plain = ktir.PlainAccess(
+            extent=window.extent,
+            index_coeffs=window.index_coeffs,
+            elems=window.elems,
+            buffer=window.buffer,
+        )
+        self.assertNotEqual(plain, window)
+        # ``Access`` names the family, so both are one.
+        self.assertIsInstance(plain, ktir.Access)
+        self.assertIsInstance(window, ktir.Access)
+
     def test_a_buffer_knows_the_size_of_its_element(self):
         """The element size is the buffer's own, from its device dtype: the index
         is a four-byte format and the table and the output are two-byte ones."""
@@ -1807,6 +1875,23 @@ class TestAnOperandReadThroughAnIndexTensor(unittest.TestCase):
             ktir.IndirectFormPlan.check_index_window(index_arg, (2, 16))
         self.assertIn("does not end in the 32 entries", str(ctx.exception))
 
+    def test_a_core_start_weighs_each_dims_step_by_its_stride(self):
+        """``_core_steps``: the step a level takes along a buffer is the sum over
+        the dims of its step along the dim times the dim's stride, per leading
+        level."""
+        coeffs = [[32, 0], [0, 1], [0, 0]]  # [view dim][level]
+        self.assertEqual(ktir._core_steps(coeffs, (64, 4096, 1), 2), (2048, 4096))
+        # Only the leading levels are taken.
+        self.assertEqual(ktir._core_steps(coeffs, (64, 4096, 1), 1), (2048,))
+
+    def test_an_indexed_access_is_moved_by_the_cores_that_move_its_index(self):
+        """The table is the whole table on every core, so a division of the
+        entries moves it only through the index that places it."""
+        [step] = self._planned(make_gather_spec(entries=64, cores=2)).steps
+        [(_, table)] = step.ins
+        self.assertFalse(ktir.AccessBase.moved_by(table, 0))
+        self.assertTrue(table.moved_by(0))
+
     def test_an_indexed_access_cannot_step_along_its_indexed_dim(self):
         """Where an entry lands along the dim is the index value, which no
         coefficient can state."""
@@ -1814,6 +1899,14 @@ class TestAnOperandReadThroughAnIndexTensor(unittest.TestCase):
         [(_, table)] = step.ins
         with self.assertRaises(AssertionError):
             dataclasses.replace(table, index_coeffs=((1, 0),) + table.index_coeffs[1:])
+
+    def test_the_forms_refuse_a_step_along_a_direct_dim(self):
+        """``IndirectFormPlan.check_division`` on its own."""
+        table = make_gather_spec().args[1]
+        ktir.IndirectFormPlan.check_division(table, [(0, 0, 0)])
+        with self.assertRaises(NotImplementedError) as ctx:
+            ktir.IndirectFormPlan.check_division(table, [(0, 1, 0)])
+        self.assertIn("other than the entry axis", str(ctx.exception))
 
     def test_the_forms_keep_the_output_axes_in_the_tables_order(self):
         self.assertEqual(
@@ -1824,6 +1917,18 @@ class TestAnOperandReadThroughAnIndexTensor(unittest.TestCase):
         self.assertEqual(
             ktir.IndirectFormPlan.output_order([(1, 2), (0,), (3,)]), (1, 2, 0, 3)
         )
+
+    def test_a_division_of_another_axis_than_the_entries_is_refused(self):
+        """A core's start along a direct dim would have to go into the direct
+        subscript of the indirect tile, which the backend refuses; only a division
+        of the entry axis is supported."""
+        c0, c1 = sympy.symbols("c0 c1")
+        spec = dataclasses.replace(
+            make_gather_spec(), iteration_space={c0: (32, 1), c1: (256, 2)}
+        )
+        with self.assertRaises(NotImplementedError) as ctx:
+            ktir.build_kernel_plan([spec], ktir.PlanOptions(indirect_multicore=True))
+        self.assertIn("other than the entry axis", str(ctx.exception))
 
     def test_two_sticks_of_entries_on_a_core_split_the_entry_axis(self):
         """The index's window is ``(2, 32)``, so the output's entry axis is cut into
@@ -1841,11 +1946,25 @@ class TestAnOperandReadThroughAnIndexTensor(unittest.TestCase):
         # The table's steps are per view dim, not per tile axis.
         self.assertEqual(len(table.index_coeffs), 3)
 
-    def test_a_gather_on_several_cores_is_refused(self):
+    def test_the_entries_over_two_sticks_are_divided_on_the_outer_stick_axis(self):
+        """Four sticks over two cores: two sticks each, the divisor on the
+        outer-stick axis only."""
+        [step] = self._planned(make_gather_spec(entries=128, cores=2)).steps
+        [(_, table)] = step.ins
+        self.assertEqual(table.window, (2, 32))
+        self.assertEqual(step.out.extent, (2, 32, 4, 64))
+        self.assertTrue(table.moved_by(0))
+        self.assertTrue(step.out.moved_by(0))
+
+    def test_a_gather_on_several_cores_is_refused_unless_the_option_is_set(self):
+        """Exact only with a per-tile indirect-address buffer in the backend, and
+        silently wrong without one: the refusal says to run on one core."""
         spec = make_gather_spec(entries=64, cores=2)
         with self.assertRaises(NotImplementedError) as ctx:
             ktir.build_kernel_plan([spec])
-        self.assertIn("one core only", str(ctx.exception))
+        self.assertIn("SENCORES=1", str(ctx.exception))
+        plan = ktir.build_kernel_plan([spec], ktir.PlanOptions(indirect_multicore=True))
+        self.assertEqual(plan.grid, (2,))
 
     def test_a_gather_with_an_arg_in_a_fused_arrangement_is_refused(self):
         """The strides of a fused buffer are in fused elements, which the byte
