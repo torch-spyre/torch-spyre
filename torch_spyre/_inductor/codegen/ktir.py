@@ -56,10 +56,23 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import enum
+
+# Products use functools.reduce, not math.prod: in this module ``math`` is the MLIR
+# math-dialect handle and must not be shadowed by the standard library module.
 import functools
 import logging
 from collections.abc import Callable, Iterator, Sequence
-from typing import TYPE_CHECKING, Any, ClassVar, NoReturn, TypeAlias, assert_never
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    NoReturn,
+    TypeAlias,
+    TypeVar,
+    assert_never,
+)
+
+import sympy
 
 from torch_spyre._C import DataFormats, ElementArrangement
 from torch_spyre._inductor.codegen.compute_ops import num_bytes
@@ -69,11 +82,16 @@ from torch_spyre._inductor.codegen.opspec_utils import (
     align_reshape_plan,
     buf_id,
     core_divisions,
+    entries_run_in_order,
+    entry_window,
+    indirect_operand_axes,
     operand_indexing,
     per_core_extent,
     placeholder_axes,
     reduction_indexing,
     row_major_strides,
+    split_entry_axis,
+    window_dims,
 )
 from torch_spyre._inductor.constants import (
     ABSMAX_OP,
@@ -87,7 +105,13 @@ from torch_spyre._inductor.indirect_access import (
     is_index_tensor,
 )
 from torch_spyre._inductor.logging_utils import get_inductor_logger
-from torch_spyre._inductor.op_spec import LoopSpec, OpSpec, TensorArg, UnimplementedOp
+from torch_spyre._inductor.op_spec import (
+    IndirectAccess,
+    LoopSpec,
+    OpSpec,
+    TensorArg,
+    UnimplementedOp,
+)
 from torch_spyre._inductor.pass_utils import coeff_through_floor
 
 # The module's one logger, and the reason it has one is ``PlanFusion``: a table
@@ -335,6 +359,10 @@ class Buffer:
     elems: ElemTypes
     layout: Layout
     base_elements: int | None  # ELEMENTS for the baked form; None => func arg
+    # BYTES of one element of the stored buffer, from its device dtype.  Like
+    # ``elems`` it is a fact of how THIS access views the buffer, and it is what
+    # turns a start in elements into a byte offset where a base is an address.
+    elem_bytes: int
     space: str = "HBM"
     # BYTES from the start of the kernel's HBM pool, exactly as memory planning
     # wrote it (``allocation["hbm_pool"]``); None for a buffer that is not in the
@@ -381,6 +409,29 @@ class AccessBase:
         return any(row[level] for row in self.index_coeffs)
 
 
+_AccessT = TypeVar("_AccessT", bound=AccessBase)
+
+
+def _promote(access: AccessBase, kind: type[_AccessT], **extra: Any) -> _AccessT:
+    """``access`` as a record of another kind: the shared fields, plus ``extra``.
+
+    ``dataclasses.replace`` keeps the class, so it cannot make an indexed access of
+    a plain one; this copies the fields of ``AccessBase`` once.
+
+    The kinds are sibling records over one shared base, so that a record cannot be
+    two kinds at once and ``assert_never`` flags a forgotten kind; that is why the
+    fields are copied and not held.  Composition (each kind
+    holding an ``AccessBase``) was not taken: every ``access.extent`` and
+    ``access.index_coeffs`` read in the emitter and the tests would become
+    ``access.base.extent``, which contradicts the sum-type design, and a
+    classmethod on ``AccessBase`` would be this code moved.  ``extra`` is checked
+    when the constructor runs, so a keyword the kind does not have raises
+    ``TypeError`` at once.
+    """
+    shared = {f.name: getattr(access, f.name) for f in dataclasses.fields(AccessBase)}
+    return kind(**shared, **extra)
+
+
 @dataclasses.dataclass(frozen=True)
 class PlainAccess(AccessBase):
     """One (OpSpec, TensorArg) access; sole input to an access tile.
@@ -395,9 +446,110 @@ class PlainAccess(AccessBase):
     buffer: Buffer | None = None  # None for an internal (threaded) buffer
 
 
+def _tile_axes(view_dim: int, dim: int, width: int) -> tuple[int, ...]:
+    """The tile axes of an indexed access that table dim ``view_dim`` walks.
+
+    The indirect dim ``dim`` walks the ``width`` axes of the index's window, and
+    every other dim one axis, placed after them if it is past ``dim``: the one map
+    from a view dim to its tile axes, which the plan and the emitter both go
+    through.
+    """
+    if view_dim == dim:
+        return tuple(range(dim, dim + width))
+    return (view_dim if view_dim < dim else view_dim + width - 1,)
+
+
+@dataclasses.dataclass(frozen=True)
+class IndexedAccess(AccessBase):
+    """An access with one view dim addressed through an index tensor.
+
+    ``dim`` is the view dim addressed through the index.  Where an entry lands
+    along it is the index value, which no coefficient can state, so the
+    ``index_coeffs`` row for ``dim`` is zero.  The tile is the index's ``window``
+    followed by the table's other dims in the table's own order: ``extent`` is the
+    tile's axes and ``index_coeffs`` has one row per view dim, the same list only
+    for a one-dim window.  "Indexed" means addressed through an index tensor, not
+    the placement every access has in ``index_coeffs``.
+
+    ``index_access`` is the index tensor's own access: its buffer, its per-core
+    tile.  The index is read through a flat view of its buffer (``entries``
+    entries, stride one); the table is viewed whole.  The output is viewed in the
+    table's axis order, so the two tiles line up without a transpose.  The backend
+    reasons for these forms are in the catalogue above ``IndirectFormPlan``.
+    """
+
+    buffer: Buffer
+    dim: int
+    index_access: PlainAccess
+
+    def __post_init__(self) -> None:
+        if self.index_access.buffer is None:
+            raise AssertionError("an indexed access whose index has no buffer")
+        if any(self.index_coeffs[self.dim]):
+            raise AssertionError(
+                f"an indexed access steps along its indexed dim {self.dim}, "
+                "which only the index value can state"
+            )
+
+    @property
+    def index_buffer(self) -> Buffer:
+        """The index tensor's buffer."""
+        buffer = self.index_access.buffer
+        assert buffer is not None  # checked when the record is built
+        return buffer
+
+    @property
+    def window(self) -> tuple[int, ...]:
+        """The index's tile with its unit dims dropped: ``(32,)`` or ``(sticks, 32)``."""
+        return window_dims(self.index_access.extent)
+
+    @property
+    def entries(self) -> int:
+        """The entries one core reads: what its tile of the index holds."""
+        return functools.reduce(lambda a, b: a * b, self.window, 1)
+
+    @property
+    def index_size(self) -> int:
+        """The entries of the whole index buffer."""
+        return functools.reduce(
+            lambda a, b: a * b, [int(e) for e in self.index_buffer.layout.extent], 1
+        )
+
+
 # The family: every record that is an access.  ``Access`` is what annotations
 # that mean "any access" say; a ``match`` names the variants.
-Access: TypeAlias = PlainAccess
+Access: TypeAlias = PlainAccess | IndexedAccess
+
+
+def _indexed_access(
+    view_access: PlainAccess,
+    tile_extent: Sequence[int],
+    *,
+    dim: int,
+    index_access: PlainAccess,
+) -> IndexedAccess:
+    """The access of a table read through an index, from its plain access.
+
+    ``view_access`` is the plain access built over the table's view dims, with
+    the rank of the table's device layout; ``tile_extent`` is the tile's axes,
+    which are the anchor's.  They differ in rank once the index window spans
+    several sticks: the tile then has more axes than the table has view dims (the
+    window's axes stand in for the one indirect dim), so ``_access_of``, which ties
+    the rank of ``index_coeffs`` to the rank of ``extent`` and asserts it is the
+    layout's, cannot build the record in one step.  The plain access is built from
+    the view's extent, and its ``extent`` is then replaced by the tile's, while
+    ``index_coeffs`` stays per view dim (see ``IndexedAccess``).  Both records are
+    frozen and the intermediate one does not leave this function.
+    """
+    assert view_access.buffer is not None, "an indexed access of a table with no view"
+    tile = dataclasses.replace(view_access, extent=tuple(tile_extent))
+    return _promote(
+        tile,
+        IndexedAccess,
+        buffer=view_access.buffer,
+        dim=dim,
+        index_access=index_access,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1071,6 +1223,22 @@ class IndirectRole:
 
 
 @dataclasses.dataclass(frozen=True)
+class AnchorMatch:
+    """How the axes of an indirectly read operand match the anchor's.
+
+    ``dim`` is the table dim read through the index, ``entry_symbol`` the iteration
+    symbol that drives it (the one the index's own coordinates run over), and
+    ``order`` the anchor device axis each table dim walks, which is also the order
+    the anchor is viewed in.  ``KernelPlan._indirect_plan`` derives it before any
+    access is built, and ``_indirect_access`` reads it without deriving it again.
+    """
+
+    dim: int
+    entry_symbol: sympy.Symbol
+    order: tuple[int, ...]
+
+
+@dataclasses.dataclass(frozen=True)
 class Roles:
     """The args of one spec by what they are to the op.
 
@@ -1448,6 +1616,7 @@ def _buffer(
             # No parameter of its own and no baked constant: ``open_kernel``
             # builds its base as the pool's plus this offset.
             base_elements=None,
+            elem_bytes=num_bytes(arg.device_dtype),
             space="HBM",
             pool_offset=pool_offset,
         )
@@ -1468,6 +1637,7 @@ def _buffer(
         # from func arguments and never reads ``allocation["hbm"]``, whose units
         # differ between the two forms.
         base_elements=_base_address_elements(arg) if bake_addresses else None,
+        elem_bytes=num_bytes(arg.device_dtype),
         space="HBM",
     )
 
@@ -1580,6 +1750,236 @@ class ParamSlot:
 
     kind: SlotKind
     buffer: Buffer | None = None
+
+
+# ---------------------------------------------------------------------------
+# The forms the backend forces on a gather
+# ---------------------------------------------------------------------------
+#
+# A gather is emitted in the forms the backend takes, which are not the plainest
+# way to say it.  Each form is a decision of the plan and a way of building it, so
+# each is owned by one method of ``IndirectFormPlan`` and one of
+# ``IndirectFormEmit``, and this table is the one place that says why it is there
+# and when it can go.  A limit of the emitter's own (a loop around a gather,
+# scatter, a float index) is not a form and is not here.
+#
+#   form                         backend reason                      can go when                   plan                       emit
+#   ---------------------------  ----------------------------------  ----------------------------  -------------------------  ---------------------------
+#   anchor in the table's axis   dbo-opt rejected the other order    the scheduler accepts it      ``output_order``           ``indirect_tile``
+#   order                        (expand_shape at the store)
+#   index as a window, a bare    a start in the subscript is         the backend accepts one       --                         ``entry_view``,
+#   subscript                    refused                                                                                      ``indirect_tile``
+#   table base in elements       the indirect source's symbolic      the byte-address fix lands    --                         ``table_view``,
+#                                start is read differently                                                                      ``base_in_elements``
+#   the index as a window of     the backend rejects a window of     the backend lifts it          ``check_index_window``,    ``entry_view``,
+#   whole sticks, no unit dim    one row, ``[1, 32]``, and one of                                  ``entry_window``,          ``indirect_tile``
+#                                an odd number of sticks above                                     ``split_entry_axis``
+#                                one; one stick (flat, 1-D) and
+#                                an even number of sticks pass
+#
+# The address-unit rule of the forms, a base taken in elements, is
+# ``IndirectFormEmit.base_in_elements``.
+
+
+class IndirectFormPlan:
+    """The plan half of the forms the backend forces on a gather.
+
+    Each method decides one form from records the plan has already derived, and
+    returns what the plan then records; it holds no state, hence the static
+    methods.
+
+    A removable scaffold, and a deliberate deviation from the style rule (no
+    ``staticmethod``; module-level functions): the methods are grouped so that the
+    table above is the single answer to "where is this backend limit handled".
+    Each method is one row of it, and goes when the row's condition holds:
+
+    * ``output_order``: the anchor in the table's axis order;
+    * ``check_index_window``: the index as a window of whole sticks, no unit dim.
+
+    The class goes when its rows do.  The conditions are not commitments, and a
+    limit may belong to the hardware and not to the backend build (the rule of
+    ``check_index_window`` may), in which case it stays.  The emit half is
+    ``IndirectFormEmit``.
+    """
+
+    @staticmethod
+    def output_order(axes: Sequence[tuple[int, ...]]) -> tuple[int, ...]:
+        """The order the anchor is viewed in: the anchor axes each table dim walks.
+
+        The entries then lead the tile, which is the form the scheduler accepts
+        for a gather (it rejects the tile in the output's own order at the store),
+        and no transpose is needed.  ``axes`` has no empty tuple left: a table dim
+        at a constant coordinate was refused by the caller.  A table dim that walks
+        several anchor axes (the entries over more than one stick of the index)
+        contributes them together, in order.
+        """
+        return tuple(a for walked in axes for a in walked)
+
+    @staticmethod
+    def check_index_window(index_arg: TensorArg, window: Sequence[int]) -> None:
+        """Refuse a core's window of the index the backend does not take.
+
+        The window is whole sticks of the index with no unit dim: ``(32,)`` for
+        one stick, ``(sticks, 32)`` for more.  The backend rejects a window of one
+        row, ``(1, 32)``, and an odd number of sticks above one; one stick and an
+        even number pass.
+        """
+        lanes = int(index_arg.device_size[-1])
+        if window[-1:] != (lanes,):
+            raise NotImplementedError(
+                f"OpSpec->KTIR: each core's window of {index_arg.name!r} is "
+                f"{tuple(window)}, which does not end in the {lanes} entries of one "
+                "stick of the index"
+            )
+        sticks = window[0] if len(window) > 1 else 1
+        if sticks > 1 and sticks % 2:
+            raise NotImplementedError(
+                f"OpSpec->KTIR: each core gathers {sticks} sticks of "
+                f"{index_arg.name!r}; the backend takes one stick or an even "
+                "number of them per core"
+            )
+
+
+class IndirectFormEmit:
+    """The emit half of the forms the backend forces on a gather.
+
+    Built by the ``KtirBuilder`` it serves, whose values it needs (the core's
+    indices, the bases, the views already built, the bake option); it adds no
+    state of its own.  ``KtirBuilder.access_tile`` is the one caller.
+
+    A collaborator of the builder on purpose: it reaches into the builder for its
+    live values and facilities, and a separate module would be circular.  It
+    shrinks with the rows of the table above, and moves onto ``KtirBuilder`` as an
+    ordinary method, like ``access_tile``, when it is otherwise empty:
+
+    * ``table_view`` and ``base_in_elements`` go with the table-base row, the table
+      view then being the plain ``view``;
+    * ``entry_view`` goes with the index-window rows; an ordinary view of the index
+      stays;
+    * ``indirect_tile`` simplifies but its core stays: it is the gather emission
+      itself (``ktdp.construct_indirect_access_tile``), and only its subscript form,
+      index window and axis order are forced by the backend.  It mixes the feature
+      with its forms, separated by the table and by comments and not by structure.
+
+    The conditions are not commitments, and a limit that belongs to the hardware
+    stays (see ``IndirectFormPlan``).  The view cache is written at each view site
+    (``KtirBuilder.cached_view_key`` gives the key and the cached view); a
+    ``cached_view`` that takes a build callable would remove the direct writes to
+    ``KtirBuilder.views`` if that coupling is revisited.
+    """
+
+    def __init__(self, builder: KtirBuilder):
+        self._b = builder
+
+    def base_in_elements(self, base, elem_bytes: int):
+        """A base address in elements, for a view that takes it so.
+
+        A baked base is already in elements; an address argument is in bytes and
+        is divided by ``elem_bytes``.
+        """
+        b = self._b
+        if b.plan.options.bake_addresses:
+            return base
+        return b.val(arith.DivSIOp(base, b.icst_index(elem_bytes)))
+
+    def table_view(self, stage: int, buffer: Buffer):
+        """``stage``'s view of a table an indirect access reads, base in elements.
+
+        The catalogue row "table base in elements" says why; ``base_in_elements``
+        does the conversion.
+        """
+        b = self._b
+        key, view = b.cached_view_key(stage, buffer)
+        if view is None:
+            base = self.base_in_elements(b.bases[buffer.buf_id], buffer.elem_bytes)
+            view = b.views[key] = b.memory_view(base, buffer)
+        return view
+
+    def entry_view(self, stage: int, access: IndexedAccess):
+        """``stage``'s view of the index tensor as one run of entries.
+
+        The index's window with row-major strides, whatever the device layout of
+        the index: ``(32,)`` for one stick, ``(sticks, 32)`` for more.  The plan
+        checked that entry ``e`` sits at position ``e`` of its buffer, so the
+        subscript of an indirect tile is the entry number in the window's own axes.
+        The view covers the ``entries`` entries and the subscript is the entry number
+        alone (catalogue: index as a window, a bare subscript).
+        """
+        b = self._b
+        buffer = access.index_buffer
+        key, view = b.cached_view_key(stage, buffer)
+        if view is None:
+            flat = Layout(
+                extent=access.window, strides=tuple(row_major_strides(access.window))
+            )
+            view = b.views[key] = b.memory_view(b.bases[buffer.buf_id], buffer, flat)
+        return view
+
+    def indirect_tile(self, access: IndexedAccess, stage: int, *, store: bool):
+        """``ktdp.construct_indirect_access_tile`` for an access through an index.
+
+        ``store`` is whether the tile is stored through and not loaded from.  It is
+        there for a future scatter implementation and is not read today.
+
+        One intermediate variable per axis of the tile, over the tile's extent in
+        the order of its axes.  Each dim of the table is subscripted by the loop
+        starts along it plus the variable of its own axis; the indirect dim's
+        subscript indexes the index view instead, with one variable per axis of the
+        index's window, and the value read there is the row.  A start is ``%c0``
+        plus ``coeff * iv`` over the ivs the builder has open, as in
+        ``access_tile``, written into the subscript's affine map with the ivs as
+        captured variables.
+        """
+        b = self._b
+        sizes = list(access.extent)
+        rank = len(sizes)
+        views = len(access.index_coeffs)
+        width = len(access.window)
+        ivs = b.env.ivs()
+        captured = [b.c0, *ivs]
+        n = len(captured)
+
+        def term(steps: Sequence[int], axis: int):
+            expr = ir.AffineExpr.get_dim(0)
+            for level, coeff in enumerate(steps):
+                if coeff:
+                    expr = expr + ir.AffineExpr.get_dim(1 + level) * int(coeff)
+            return expr + ir.AffineExpr.get_dim(n + axis)
+
+        def subscript(exprs: Sequence[Any]):
+            return ir.AffineMapAttr.get(ir.AffineMap.get(n + rank, 0, list(exprs)))
+
+        # The indirect dim's subscript has one bare variable per axis of the index's
+        # window and indexes the index view: this core's start along the index is in
+        # the base of the index view (``entry_view``), and a start in the subscript
+        # is refused by the backend.  Every other dim is subscripted by the loop
+        # starts along it plus the variable of its own tile axis.
+        maps = []
+        for view_dim, coeffs in enumerate(access.index_coeffs):
+            axes = _tile_axes(view_dim, access.dim, width)
+            if view_dim == access.dim:
+                maps.append(subscript([term((), axis) for axis in axes]))
+            else:
+                maps.append(subscript([term(coeffs, axes[0])]))
+        kinds = [ir.BoolAttr.get(view_dim == access.dim) for view_dim in range(views)]
+        order = ir.AffineMapAttr.get(ir.AffineMap.get_identity(rank))
+        result = ktdp.construct_indirect_access_tile(
+            result=ktdp.AccessTileType.get(sizes, ir.IndexType.get()),
+            base=self.table_view(stage, access.buffer),
+            per_dim_subscript_kinds=ir.ArrayAttr.get(kinds),
+            per_dim_subscript_maps=ir.ArrayAttr.get(maps),
+            indirect_memrefs=[self.entry_view(stage, access)],
+            captured_variables=captured,
+            symbol_operands=[],
+            variables_space_set=b.coord_set(sizes),
+            variables_space_order=order,
+        )
+        # The op's hidden region holds the intermediate variables as block
+        # arguments, which the builder leaves for its caller to open.
+        block = result.owner.regions[0].blocks.append(*[b.index_t] * rank)
+        with ir.InsertionPoint(block):
+            ktdp.RegionTerminatorOp()
+        return b.val(result)
 
 
 class KernelPlan:
@@ -1867,11 +2267,6 @@ class KernelPlan:
         """
         roles = validated_roles(spec)
         out, inputs = roles.out, roles.inputs
-        if roles.indirect:
-            raise NotImplementedError(
-                f"OpSpec->KTIR: op {spec.op!r} reads an operand through an index "
-                "tensor; an indirect read is not supported yet"
-            )
         dtype = dtype_of(spec)
         recipe = KtirBuilder.RECIPES[spec.op]
         for arg in inputs:
@@ -1908,6 +2303,21 @@ class KernelPlan:
                 # the lane axis is reduced on the way in and kept on the way out.
                 indexing = Indexing(iters=iters, maps=(in_map, out_map))
         levels = _levels(spec, loops)
+        if roles.indirect and levels:
+            raise NotImplementedError(
+                f"OpSpec->KTIR: op {spec.op!r} reads an operand through an index "
+                "tensor inside a loop; an indirect read is not supported in a "
+                "loop yet"
+            )
+        if roles.indirect and self.grid[0] > 1:
+            raise NotImplementedError(
+                f"OpSpec->KTIR: op {spec.op!r} reads an operand through an index "
+                f"tensor on {self.grid[0]} cores; an indirect read is supported on "
+                "one core only (SENCORES=1)"
+            )
+        if roles.indirect:
+            roles = self._split_entries(roles)
+            out, inputs = roles.out, roles.inputs
         broadcast = False
         if not spec.is_reduction:
             # A read of a statistic is squeezed the way its PRODUCER's output was,
@@ -1961,6 +2371,10 @@ class KernelPlan:
             # ARM is chosen on it and the surface is chosen from the arm; what needs
             # the accesses is ``_broadcast_surface``, whose map rows are about TILE
             # extents, and that call stays below them.
+            #
+            # Not asked of an operand read through an index: its tile is the
+            # output's by construction, so there is nothing to align, and its
+            # coordinates carry the index read, which alignment cannot classify.
             broadcast = any(
                 align_reshape_plan(
                     list(arg.device_coordinates),
@@ -1970,6 +2384,7 @@ class KernelPlan:
                 )
                 is not None
                 for arg in inputs
+                if buf_id(arg) not in roles.indirect
             )
         # The op's spelling, chosen ONCE, from the whole request: the format, plus
         # whether an operand is broadcast (never, for a reduction, whose shape comes
@@ -1979,13 +2394,26 @@ class KernelPlan:
         # Positions are the inputs in operand order and then the result, which is
         # what ``Recipe.unfused`` names: the element type an access reads a buffer
         # AT is the op's business, not the buffer's arrangement (see ``unfused``).
+        # An operand read through an index has the table's axis order for its tile,
+        # and the output is viewed in that order so that the two line up.
+        anchor = roles.anchor
+        matches = {
+            bid: self._indirect_plan(
+                next(arg for arg in inputs if buf_id(arg) == bid), role.index, anchor
+            )
+            for bid, role in roles.indirect.items()
+        }
+        order = next((match.order for match in matches.values()), None)
         accesses: dict[str, Access] = {}
         for position, arg in enumerate((*inputs, out)):
+            if buf_id(arg) in roles.indirect:
+                continue  # built below, from the output's access
             access = self._access_of(
                 arg,
                 levels,
                 head=_reads_stick_head(arg),
                 unfused=position in recipe.unfused,
+                order=order if buf_id(arg) == buf_id(anchor) else None,
             )
             earlier = accesses.get(buf_id(arg))
             if earlier is not None and earlier.elems != access.elems:
@@ -2002,6 +2430,18 @@ class KernelPlan:
                     "in one stage are not supported"
                 )
             accesses[buf_id(arg)] = access
+        # The indirect accesses are built after the loop above because their tile
+        # mirrors the anchor's access (``Roles.anchor``), which has to exist by now.
+        for position, arg in enumerate(inputs):
+            if buf_id(arg) in roles.indirect:
+                accesses[buf_id(arg)] = self._indirect_access(
+                    arg,
+                    roles.indirect[buf_id(arg)].index,
+                    accesses[buf_id(anchor)],
+                    levels,
+                    matches[buf_id(arg)],
+                    unfused=position in recipe.unfused,
+                )
         if not spec.is_reduction:
             # The two shapes a pointwise op can take, on the same bit that chose
             # the arm: the arm says what can be spelled, ``broadcast`` says what
@@ -2058,6 +2498,8 @@ class KernelPlan:
         *,
         head: bool = False,
         unfused: bool = False,
+        tile: tuple[Sequence[int], Sequence[Sequence[int]]] | None = None,
+        order: Sequence[int] | None = None,
     ) -> PlainAccess:
         """``arg``'s access at this depth, registering its buffer on the way.
 
@@ -2079,8 +2521,24 @@ class KernelPlan:
         ``unfused`` is the recipe's word that THIS operand reads the buffer at its
         plain element type although the buffer holds fused statistics -- the mean
         out of the head of a pair's stick, as ``f16``.
+
+        ``tile`` is ``(extent, rows)`` for a caller that knows the tile better than
+        the work division does -- an operand read through an index, whose tile is
+        the output's -- and replaces what ``_divide`` would derive from ``arg``.
+
+        ``order`` views the buffer with its device dims in that order: dim ``i`` of
+        the access is device dim ``order[i]`` of the buffer, in the view, the tile
+        and the steps alike.  It is the way an op whose tile is not in the buffer's
+        own axis order reads or writes the buffer without a transpose, and it
+        asks for no loop levels, whose steps are solved against the device order.
         """
         layout, q = _solve_layout(arg, levels)
+        if order is not None:
+            assert not levels, "a permuted view under loop levels"
+            layout = Layout(
+                extent=tuple(layout.extent[o] for o in order),
+                strides=tuple(layout.strides[o] for o in order),
+            )
         elems = ElemTypes.of(arg.device_dtype, None if unfused else _arrangement(arg))
         buffer = None
         if not is_threaded(arg):
@@ -2103,10 +2561,244 @@ class KernelPlan:
             )
             self.buffers.setdefault(buf_id(arg), buffer)
         # The divisions are the outermost levels, so their steps come first.
-        extent, rows = _divide(arg, self._symbols, self._divisors)
+        if tile is not None:
+            extent, rows = tile
+        else:
+            extent, rows = _divide(arg, self._symbols, self._divisors)
+            if order is not None:
+                extent = tuple(extent[o] for o in order)
+                rows = [tuple(row[o] for o in order) for row in rows]
         if head:
             extent = (*extent[:-1], 1)
         return _access(arg, extent, [*rows, *q], layout, elems, buffer)
+
+    def _split_entries(self, roles: Roles) -> Roles:
+        """``roles`` with the entry axis of every arg that carries it cut into sticks.
+
+        An index of more than one stick per core is read through a window of two
+        dims, ``(sticks, 32)``, and the gathered rows have to be walked the same
+        way: every arg of the step that has an axis of the entry symbol on its own
+        (the output of a gather, the source of a scatter) gets that axis cut into
+        the outer-stick and within-stick axes the index already has.  The table
+        (an index read) and the index itself carry none, so they come back as they
+        are.  Same buffers and same bytes, so only the ranks change; the iteration
+        symbols and the work divisions are not touched, because the divided symbol
+        is the same one.  With a window of one stick nothing is rewritten.
+
+        The rewrite is by what an arg carries and not by its role, so no arg of
+        the step is left with the bare entry symbol for a later alignment to
+        misread.
+        """
+        indexes = {buf_id(role.index): role.index for role in roles.indirect.values()}
+        if len(indexes) != 1:
+            raise NotImplementedError(
+                "OpSpec->KTIR: an op reads through more than one index tensor "
+                f"({sorted(indexes)}); one index per step is supported"
+            )
+        [index_arg] = indexes.values()
+        window = entry_window(index_arg, self._divisors)
+        if len(window) < 2:
+            return roles
+        symbol = _entry_symbol(index_arg)
+        return Roles(
+            out=split_entry_axis(roles.out, symbol, window[-1]),
+            inputs=[split_entry_axis(arg, symbol, window[-1]) for arg in roles.inputs],
+            indirect=roles.indirect,
+        )
+
+    def _indirect_plan(
+        self, arg: TensorArg, index_arg: TensorArg, anchor: TensorArg
+    ) -> AnchorMatch:
+        """The ``AnchorMatch`` of an operand read through ``index_arg``.
+
+        ``order`` is also how the anchor is viewed (``_access_of``): the entries
+        then lead the tile and no transpose is needed (catalogue: anchor in the
+        table's axis order).
+
+        Everything here is a fact about the coordinates, so it comes before any
+        access is built.  Refuses what the first form of the read does not cover,
+        each by what it is: other than one bare indirect coordinate, one that is
+        not on the first device dim, an index of a format that is not an integer,
+        an index over other than one iteration symbol, an operand of another rank
+        than the anchor (the output of a gather), a table dim at a constant coordinate.
+        """
+        coords = list(arg.device_coordinates)
+        bare = [i for i, c in enumerate(coords) if isinstance(c, IndirectAccess)]
+        nested = [
+            i
+            for i, c in enumerate(coords)
+            if hasattr(c, "has") and c.has(IndirectAccess)
+        ]
+        if len(bare) != 1 or nested != bare:
+            raise NotImplementedError(
+                f"OpSpec->KTIR: operand {arg.name!r} reads through an index in "
+                f"device dims {nested}, of which {bare} are an index read on its "
+                "own; an indirect read is one bare index read on one dim"
+            )
+        [dim] = bare
+        if dim != 0:
+            raise NotImplementedError(
+                f"OpSpec->KTIR: operand {arg.name!r} reads through an index on "
+                f"device dim {dim}; only the first device dim is supported"
+            )
+        # The entries run over as many output axes as the index's window has dims,
+        # so the output has the window's dims less one more axes than the table.
+        window = entry_window(index_arg, self._divisors)
+        expected = len(coords) + max(len(window) - 1, 0)
+        if expected != len(anchor.device_coordinates):
+            raise NotImplementedError(
+                f"OpSpec->KTIR: operand {arg.name!r} has {len(coords)} device "
+                f"dims against the output's {len(anchor.device_coordinates)}; an "
+                "indirectly read operand has the output's rank, plus the index's "
+                "window dims less one"
+            )
+        if index_arg.device_dtype not in _INTEGER_FORMATS:
+            raise NotImplementedError(
+                f"OpSpec->KTIR: index tensor {index_arg.name!r} is "
+                f"{index_arg.device_dtype.name}; an index has to be an integer "
+                f"format ({sorted(f.name for f in _INTEGER_FORMATS)})"
+            )
+        entry_symbol = _entry_symbol(index_arg)
+        axes = indirect_operand_axes(
+            coords,
+            [int(s) for s in arg.device_size],
+            list(anchor.device_coordinates),
+            [int(s) for s in anchor.device_size],
+            entry_symbol,
+        )
+        if () in axes:
+            raise NotImplementedError(
+                f"OpSpec->KTIR: operand {arg.name!r} has a device dim at a constant "
+                "coordinate; an indirect read of a table with one is not supported"
+            )
+        return AnchorMatch(dim, entry_symbol, IndirectFormPlan.output_order(axes))
+
+    def _indirect_access(
+        self,
+        arg: TensorArg,
+        index_arg: TensorArg,
+        anchor_access: AccessBase,
+        levels: Sequence[Level],
+        match: AnchorMatch,
+        *,
+        unfused: bool,
+    ) -> IndexedAccess:
+        """The access of an operand addressed through ``index_arg``.
+
+        The operand's tile is the anchor's (``Roles.anchor``: the output of a
+        gather): one row of the table per entry of the index, so the value moved
+        has the anchor's extents and the op needs no alignment.  ``anchor_access``
+        is already viewed in the table's axis order (``_indirect_plan``), so the
+        tile is taken from it as it is -- which makes the work division the
+        anchor's -- and so are the steps per level of every
+        view dim but the indirect one.  That one has no step: where an entry lands
+        in the table is the index value, and the entry's start lives in the
+        index's own access.
+
+        The index is registered here, which gives it its parameter slot and view,
+        because it is in no operand list for anything else to register it.
+
+        Refuses an entry count that is not whole sticks of the index or that
+        differs from the anchor's, an index laid out other than as one run of
+        entries, and one that is produced inside the kernel.
+        """
+        dim, entry_symbol = match.dim, match.entry_symbol
+        index = self._access_of(index_arg, levels)
+        if index.buffer is None:
+            raise NotImplementedError(
+                f"OpSpec->KTIR: index tensor {index_arg.name!r} is produced inside "
+                "the kernel; an index has to be a buffer the kernel is passed"
+            )
+        window = window_dims(index.extent)
+        # The output walks the entries along the window's own axes, leading from
+        # the indirect dim on (``output_order``).
+        walked = tuple(anchor_access.extent[dim : dim + len(window)])
+        entries = functools.reduce(lambda a, b: a * b, walked, 1)
+        # The last device dim of any arg is one stick: as many elements as fit it.
+        lanes = int(index_arg.device_size[-1])
+        if entries % lanes:
+            raise NotImplementedError(
+                f"OpSpec->KTIR: each core gathers {entries} entries of "
+                f"{index_arg.name!r}, which is not a multiple of {lanes}, one "
+                "stick of the index; a partial stick of entries is not supported"
+            )
+        if walked != window:
+            held = functools.reduce(lambda a, b: a * b, window, 1)
+            raise NotImplementedError(
+                f"OpSpec->KTIR: each core's tile of {index_arg.name!r} holds "
+                f"{held} entries but the output walks {entries} along the axes "
+                f"they run over (index tile {window}, output {walked}); an index "
+                "that is padded or split differently from the output is not "
+                "supported"
+            )
+        # The entries are read as one run through the index's buffer, so entry
+        # ``e`` has to sit at position ``e`` of it; a layout that scatters them
+        # is not supported.
+        if not entries_run_in_order(
+            index_arg.device_coordinates, index_arg.device_size, entry_symbol
+        ):
+            raise NotImplementedError(
+                f"OpSpec->KTIR: index tensor {index_arg.name!r} does not lay its "
+                f"entries out as one run: its device coordinates "
+                f"{list(index_arg.device_coordinates)} over {list(index_arg.device_size)}"
+                " do not put entry e at position e of its buffer; only an index "
+                "laid out as one run of entries is supported"
+            )
+        depth = len(anchor_access.index_coeffs[0]) if anchor_access.index_coeffs else 0
+        IndirectFormPlan.check_index_window(index_arg, window)
+
+        # The tile has the window's axes where the table has the one indirect dim,
+        # so a table dim past it sits further along the tile.
+        def tile_axis(view_dim: int) -> int:
+            return _tile_axes(view_dim, dim, len(window))[0]
+
+        views = range(len(arg.device_coordinates))
+        rows = [
+            tuple(
+                0
+                if view_dim == dim
+                else anchor_access.index_coeffs[tile_axis(view_dim)][level]
+                for view_dim in views
+            )
+            for level in range(depth)
+        ]
+        view_extent = tuple(
+            entries if view_dim == dim else anchor_access.extent[tile_axis(view_dim)]
+            for view_dim in views
+        )
+        access = self._access_of(arg, levels, unfused=unfused, tile=(view_extent, rows))
+        if access.buffer is None:
+            raise NotImplementedError(
+                f"OpSpec->KTIR: table {arg.name!r} is produced inside the kernel; "
+                "an indirectly read operand has to be a buffer the kernel is passed"
+            )
+        return _indexed_access(
+            access,
+            anchor_access.extent,
+            dim=dim,
+            index_access=index,
+        )
+
+
+def _entry_symbol(index_arg: TensorArg) -> sympy.Symbol:
+    """The one iteration symbol an index tensor's coordinates run over.
+
+    Refuses an index over more than one: only a one-dimensional host index is
+    supported.
+    """
+    symbols = {
+        symbol
+        for coord in index_arg.device_coordinates
+        for symbol in getattr(coord, "free_symbols", ())
+    }
+    if len(symbols) != 1:
+        raise NotImplementedError(
+            f"OpSpec->KTIR: index tensor {index_arg.name!r} runs over "
+            f"{len(symbols)} iteration symbols; only a one-dimensional index "
+            "is supported"
+        )
+    [symbol] = symbols
+    return symbol
 
 
 def _base_address_elements(arg: TensorArg) -> int:
@@ -2606,6 +3298,24 @@ def validated_roles(spec: OpSpec) -> Roles:
             "tensor; the read has to be an 'identity' of its own, so an op that "
             "computes on the gathered rows is not supported"
         )
+    # An access made through a window or an index converts a core's start or a
+    # table base from elements to bytes with ``Buffer.elem_bytes``, which is the
+    # size of the plain dtype.  A buffer in a fused arrangement (``EXX2``: a mean
+    # and a mean of squares as one element) has its strides in fused elements,
+    # which that size does not follow.  The arg is checked here and not at the
+    # access, because an access made with ``unfused`` reads the buffer at the plain
+    # element type and hides the arrangement.  No gather reaches this today: the
+    # fused arrangements come from the layernorm statistics pair.
+    if indirect:
+        for arg in spec.args:
+            if _arrangement(arg) is ElementArrangement.EXX2:
+                raise NotImplementedError(
+                    f"OpSpec->KTIR: op {spec.op!r} reads an operand through an "
+                    f"index tensor and {arg.name!r} is in a fused element "
+                    "arrangement; the strides of a fused buffer are in fused "
+                    "elements, which the conversion of a core's start or a "
+                    "table's base to bytes does not account for"
+                )
     # Arity is a property of the op, not of the format it is asked for, so this
     # needs no arm and cannot be wrong about which spelling the request reaches.
     arity = KtirBuilder.RECIPES[spec.op].arity
@@ -2999,6 +3709,8 @@ class KtirBuilder:
         self.bases: dict[str, Any] = {}
         self.c0 = None
         self._text: str | None = None
+        # The forms the backend forces on a gather; the one place that builds them.
+        self.forms = IndirectFormEmit(self)
 
     @classmethod
     def create(cls, plan: KernelPlan) -> KtirBuilder:
@@ -3258,21 +3970,23 @@ class KtirBuilder:
 
     # -- ktdp shapes -------------------------------------------------------
 
-    def memory_view(self, base, buffer: Buffer):
+    def memory_view(self, base, buffer: Buffer, layout: Layout | None = None):
         """``ktdp.construct_memory_view`` for one buffer, at base address ``base``.
 
         Extent and strides come from ``buffer.layout``, the record ``_layout``
         derived, so the view says what the plan says, in whole element counts.
+        ``layout`` replaces it for a view of the same memory under another shape.
         """
+        layout = layout or buffer.layout
         # An empty extent is a buffer registered to hold a parameter position and
         # nothing else (``KernelPlan.dropped``).  It has no shape to view, so a
         # caller reaching here has lost track of which buffers it may describe.
-        assert buffer.layout.extent, (
+        assert layout.extent, (
             f"{buffer.buf_id} is declared but not described; no view may be built "
             "for it"
         )
-        sizes = [int(e) for e in buffer.layout.extent]
-        strides = [int(s) for s in buffer.layout.strides]
+        sizes = [int(e) for e in layout.extent]
+        strides = [int(s) for s in layout.strides]
         memref_t = ir.MemRefType.get(sizes, self.named_type(buffer.elems.storage))
         # The ``memory_space`` builder takes the tablegen-generated
         # ``MemorySpaceKind``, not a
@@ -3358,13 +4072,16 @@ class KtirBuilder:
             )
         return indices
 
-    def access_tile(self, access: Access, stage: int):
+    def access_tile(self, access: Access, stage: int, *, store: bool):
         """``ktdp.construct_access_tile`` for ``access``, into ``stage``'s view.
 
         Each kind of access names its own view.  The index is built before the
-        view, which is the order the ops come out in.
+        view, which is the order the ops come out in.  ``store`` is whether the tile
+        is stored through, which only an indexed access reads.
         """
         match access:
+            case IndexedAccess():
+                return self.forms.indirect_tile(access, stage, store=store)
             case PlainAccess():
                 # A threaded buffer has no view, and the plan gives it no access to
                 # tile: reaching here without one is a plan bug, not an unsupported
@@ -3405,7 +4122,10 @@ class KtirBuilder:
             list(access.extent), self.named_type(access.elems.value)
         )
         return self.val(
-            ktdp.load(result=tensor_t, access_tile=self.access_tile(access, stage))
+            ktdp.load(
+                result=tensor_t,
+                access_tile=self.access_tile(access, stage, store=False),
+            )
         )
 
     def result(self, buf_id: str, access: Access | None, value, stage: int) -> None:
@@ -3418,7 +4138,10 @@ class KtirBuilder:
         if access is None:
             self.env.bind_produced(buf_id, value)
         else:
-            ktdp.store(data_tile=value, access_tile=self.access_tile(access, stage))
+            ktdp.store(
+                data_tile=value,
+                access_tile=self.access_tile(access, stage, store=True),
+            )
 
     # -- compute -----------------------------------------------------------
     #
@@ -3757,8 +4480,9 @@ class KtirBuilder:
         ),
         # A copy: every element of the one operand is written to the output
         # unchanged.  Copies differ in how the operand is read, not in the op: the
-        # same ``identity`` is a plain copy and a relayout (the operand's device
-        # axes in another order).
+        # same ``identity`` is a plain copy, a relayout (the operand's device axes
+        # in another order) and a gather (the operand addressed through an index
+        # tensor).
         #
         # A PAYLOAD like the ``spyreop`` intrinsics above, so it lands on
         # ``Surface.GENERIC``: the generic states how the operand is indexed and
