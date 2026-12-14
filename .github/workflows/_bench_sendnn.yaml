@@ -1,0 +1,314 @@
+name: _bench_sendnn
+
+# The sendnn (old stack) half of the torch-spyre vs sendnn comparison.
+#
+# The new stack runs on this repo's GHA card runners. The old stack had
+# nowhere, so its numbers only ever arrived by hand. This leg is that gap.
+#
+# Reusable and called from bench-on-demand.yml, so callers outside this
+# repo need no change. It can also be dispatched alone, for a cadence.
+#
+# The measurement happens inside a long-lived sendnn pod, so this needs
+# no card -- only a self-hosted runner that can reach the cluster API.
+on:
+  workflow_call:
+    inputs:
+      selection:
+        description: Label for the run, recorded in the summary. No catalog resolves it.
+        required: false
+        type: string
+        default: sendnn-core
+      scope:
+        description: ops (the torch-spyre half) or models (the hf-adapters half).
+        required: false
+        type: string
+        default: ops
+      image:
+        description: Pin this sendnn image before running; empty leaves the Deployment's own.
+        required: false
+        type: string
+        default: ''
+      artifact_id:
+        description: >
+          Override the artifact the rows hang off. Normally left empty: the leg registers the
+          image it actually ran, by digest, so the subject follows the image without anyone
+          maintaining a variable.
+        required: false
+        type: string
+        default: ''
+      clickhouse_env:
+        description: dev (default) or prod.
+        required: false
+        type: string
+        default: dev
+      ingest:
+        description: Record the rows. false measures and reports only.
+        required: false
+        type: boolean
+        default: true
+      purpose:
+        description: Recorded on the rows so a scheduled run can be told from an ad-hoc one.
+        required: false
+        type: string
+        default: on-demand
+      runner_label:
+        description: Image label of the runner. No card; a client is fetched if absent.
+        required: false
+        type: string
+        default: image_ingest
+      oc_version:
+        description: OpenShift client to fetch when the image has none; `stable` tracks latest.
+        required: false
+        type: string
+        default: stable
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  sendnn:
+    name: sendnn-stack benchmarks (advisory)
+    # No card: it belongs to the sendnn pod, so this asks for none. The ingest
+    # pool carries no spyre_pf label at all ("cardless ingest pool ... isolated"
+    # in its values file), so adding spyre_pf_x0 here matches no runner and the
+    # job queues for ever -- those labels belong to the card-image pools.
+    runs-on:
+      - x86_64
+      - linux
+      - ${{ inputs.runner_label }}
+    timeout-minutes: 180
+    # Deliberately NOT continue-on-error at the job level. Setup -- fetching a
+    # client, logging in, finding a Ready replica -- is configuration, and a leg
+    # that can never work should be visible rather than a quiet green. Only the
+    # measurement and the recording below are advisory, step by step.
+    env:
+      OUT: ${{ github.workspace }}/sendnn-results
+      BENCH: extensions/spyre-bench/scripts/sendnn_bench.py
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v5.0.0
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github
+            extensions/spyre-bench
+            extensions/clickhouse-ingest
+          sparse-checkout-cone-mode: false
+
+      # No workflow here has needed a client before; name the gap early.
+      # The ingest pool runs the stock ghcr.io/actions/actions-runner image, which
+      # carries curl, tar, git and python3 but no cluster client -- so fetch one
+      # into RUNNER_TEMP, the same way push-to-clickhouse.yaml fetches gh. No root
+      # and no image change needed; egress works from this pool, which those
+      # workflows already rely on.
+      - name: Find or fetch a cluster client
+        id: client
+        env:
+          OC_VERSION: ${{ inputs.oc_version }}
+        run: |
+          set -euo pipefail
+          for bin in oc kubectl; do
+            if command -v "$bin" > /dev/null 2>&1; then
+              echo "bin=$bin" >> "$GITHUB_OUTPUT"
+              echo "using the image's $bin ($("$bin" version --client 2>&1 | head -1))"
+              exit 0
+            fi
+          done
+          # github.com and the mirror both 403 intermittently from this pool.
+          CURL_RETRY=(--retry 5 --retry-delay 5 --retry-all-errors)
+          url="https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/${OC_VERSION}/openshift-client-linux.tar.gz"
+          echo "no client in the image; fetching oc ${OC_VERSION}"
+          curl -fsSL "${CURL_RETRY[@]}" "$url" -o "${RUNNER_TEMP}/oc.tar.gz"
+          mkdir -p "${RUNNER_TEMP}/oc"
+          tar -xzf "${RUNNER_TEMP}/oc.tar.gz" -C "${RUNNER_TEMP}/oc" oc
+          echo "${RUNNER_TEMP}/oc" >> "${GITHUB_PATH}"
+          echo "bin=oc" >> "$GITHUB_OUTPUT"
+          "${RUNNER_TEMP}/oc/oc" version --client | head -1
+
+      - name: Log in to the cluster
+        env:
+          OC_TOKEN: ${{ secrets.OC_SENDNN_TOKEN }}
+          OC_SERVER: ${{ secrets.OC_SERVER }}
+          CLIENT: ${{ steps.client.outputs.bin }}
+        run: |
+          set -euo pipefail
+          # Trim whitespace: a secret pasted through the web form keeps its
+          # trailing newline, and `oc login` then dies with the unhelpful
+          # `not a valid URL: parse "***\n": invalid control character in URL`,
+          # which masking makes impossible to read. Cheap to strip, and the
+          # alternative is every future re-paste hitting the same wall.
+          OC_TOKEN="$(printf '%s' "${OC_TOKEN}" | tr -d '[:space:]')"
+          OC_SERVER="$(printf '%s' "${OC_SERVER}" | tr -d '[:space:]')"
+          if [ -z "${OC_TOKEN}" ] || [ -z "${OC_SERVER}" ]; then
+            echo "::error::OC_SENDNN_TOKEN and OC_SERVER are not set. Mint one with: oc create token sendnn-bench -n torch-spyre-cicd (see extensions/spyre-bench/deploy/sendnn/rbac.yaml)."
+            exit 1
+          fi
+          case "${OC_SERVER}" in
+            https://*) ;;
+            *) echo "::error::OC_SERVER must be an https:// URL; got something else (value masked). Expected https://api.torch-cicd.spyre.res.ibm.com:6443"; exit 1 ;;
+          esac
+          # This account can only read pods and exec; it cannot take a card.
+          "${CLIENT}" login --token="${OC_TOKEN}" --server="${OC_SERVER}" > /dev/null
+          echo "logged in as $("${CLIENT}" whoami)"
+
+      # Part of setup, so this one is loud: no Ready replica means the Deployment
+      # is scaled to 0 or the image cannot run torch_sendnn, and the leg is
+      # misconfigured rather than merely unlucky. `status` only prints, so ask
+      # `run`'s own picker to assert one by failing here instead of mid-measure.
+      - name: Require a Ready replica
+        env:
+          OC_BIN: ${{ steps.client.outputs.bin }}
+        run: |
+          set -euo pipefail
+          python3 "${BENCH}" status
+          python3 - <<'EOF'
+          import sys
+          sys.path.insert(0, "extensions/spyre-bench/scripts")
+          import sendnn_bench as sb
+          try:
+              print("ready replica:", sb.ready_pod(wait=300))
+          except sb.Fail as e:
+              print(f"::error::{e}")
+              raise SystemExit(1)
+          EOF
+
+      - name: Pin the image
+        if: ${{ inputs.image != '' }}
+        env:
+          OC_BIN: ${{ steps.client.outputs.bin }}
+          CLIENT: ${{ steps.client.outputs.bin }}
+        run: |
+          set -euo pipefail
+          # A write the Role does not grant, so it fails loudly by design.
+          "${CLIENT}" set image deployment/sendnn-bench "sendnn=${{ inputs.image }}" -n torch-spyre-cicd
+
+      # The orchestrator picks a Ready replica and refuses an empty report, so a
+      # silently-skipped sendnn stack fails here instead of recording nothing.
+      - name: Run the suite on the sendnn stack
+        id: run
+        # Advisory: a benchmark that cannot be measured -- a wedged card, a suite
+        # error -- must not turn someone's run red. The summary says what happened.
+        continue-on-error: true
+        env:
+          OC_BIN: ${{ steps.client.outputs.bin }}
+        run: |
+          set -euo pipefail
+          case "${{ inputs.scope }}" in
+            ops)    scope=--ops-only ;;
+            models) scope=--hf-only ;;
+            *) echo "::error::scope must be ops or models, not '${{ inputs.scope }}'"; exit 1 ;;
+          esac
+          python3 "${BENCH}" run "${scope}" --out "${OUT}" --wait 600
+
+      # The subject of a sendnn run is the image it ran, which no pipeline of ours
+      # built -- hence origin upstream. `ensure` resolves an existing record and
+      # only registers when there is none, so this is idempotent and the id tracks
+      # the image instead of a variable someone has to remember to update.
+      - name: Register the sendnn image as the subject
+        id: subject
+        if: ${{ inputs.ingest && inputs.artifact_id == '' && steps.run.outputs.image != '' }}
+        continue-on-error: true
+        uses: ./.github/actions/v2-artifact
+        with:
+          artifact: image:${{ steps.run.outputs.image }};component=torch-spyre;name=sendnn
+          arch: x86_64
+          origin: upstream
+          prop: |
+            stack=sendnn
+          clickhouse-v2-host: ${{ fromJSON(inputs.clickhouse_env == 'prod' && toJSON(secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST) || toJSON(secrets.CLICKHOUSE_V2_HOST_DEV
+            || secrets.CLICKHOUSE_HOST_DEV)) }}
+          clickhouse-v2-port: ${{ fromJSON(inputs.clickhouse_env == 'prod' && toJSON(secrets.CLICKHOUSE_V2_PORT || secrets.CLICKHOUSE_PORT) || toJSON(secrets.CLICKHOUSE_V2_PORT_DEV
+            || secrets.CLICKHOUSE_PORT_DEV)) }}
+          clickhouse-v2-user: ${{ fromJSON(inputs.clickhouse_env == 'prod' && toJSON(secrets.CLICKHOUSE_V2_USER) || toJSON(secrets.CLICKHOUSE_V2_USER_DEV))
+            }}
+          clickhouse-v2-pass: ${{ fromJSON(inputs.clickhouse_env == 'prod' && toJSON(secrets.CLICKHOUSE_V2_PASSWORD) || toJSON(secrets.CLICKHOUSE_V2_PASSWORD_DEV))
+            }}
+          clickhouse-db-v2: ${{ fromJSON(inputs.clickhouse_env == 'prod' && toJSON(secrets.CLICKHOUSE_DB_V2) || toJSON(secrets.CLICKHOUSE_DB_V2_DEV)) }}
+
+      - name: Ingest into ClickHouse (${{ inputs.clickhouse_env }})
+        id: ingest
+        if: ${{ inputs.ingest && steps.run.outputs.report != '' && (inputs.artifact_id || steps.subject.outputs.artifact-id) != '' }}
+        continue-on-error: true
+        uses: ./.github/actions/ingest-xml-to-clickhouse
+        with:
+          # Routes through sendnn.py: same id, backend='sendnn'.
+          sendnn-report: ${{ steps.run.outputs.report }}
+          # The suite's start; the 7-day pairing window uses it.
+          triggered-at: ${{ steps.run.outputs.triggered-at }}
+          workflow: bench-sendnn
+          branch: ${{ github.ref_name }}
+          sha: ${{ github.sha }}
+          gha-run-id: ${{ github.run_id }}
+          run-attempt: ${{ github.run_attempt }}
+          # sendnn.py fixes this at torch-spyre; stated to match.
+          component: torch-spyre
+          trigger-type: perf
+          purpose: ${{ inputs.purpose }}
+          platform: x86_64
+          artifact-id: ${{ inputs.artifact_id || steps.subject.outputs.artifact-id }}
+          torch-spyre-dir: ${{ github.workspace }}
+          clickhouse-v2-host: ${{ fromJSON(inputs.clickhouse_env == 'prod' && toJSON(secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST) || toJSON(secrets.CLICKHOUSE_V2_HOST_DEV
+            || secrets.CLICKHOUSE_HOST_DEV)) }}
+          clickhouse-v2-port: ${{ fromJSON(inputs.clickhouse_env == 'prod' && toJSON(secrets.CLICKHOUSE_V2_PORT || secrets.CLICKHOUSE_PORT) || toJSON(secrets.CLICKHOUSE_V2_PORT_DEV
+            || secrets.CLICKHOUSE_PORT_DEV)) }}
+          clickhouse-v2-user: ${{ fromJSON(inputs.clickhouse_env == 'prod' && toJSON(secrets.CLICKHOUSE_V2_USER) || toJSON(secrets.CLICKHOUSE_V2_USER_DEV))
+            }}
+          clickhouse-v2-pass: ${{ fromJSON(inputs.clickhouse_env == 'prod' && toJSON(secrets.CLICKHOUSE_V2_PASSWORD) || toJSON(secrets.CLICKHOUSE_V2_PASSWORD_DEV))
+            }}
+          clickhouse-db-v2: ${{ fromJSON(inputs.clickhouse_env == 'prod' && toJSON(secrets.CLICKHOUSE_DB_V2) || toJSON(secrets.CLICKHOUSE_DB_V2_DEV)) }}
+
+      # From the report, not the database, so it survives the ingest being off.
+      - name: Summarise
+        if: ${{ always() && steps.run.outputs.report != '' }}
+        env:
+          REPORT: ${{ steps.run.outputs.report }}
+          SECTIONS: ${{ steps.run.outputs.sections }}
+          INGEST_OUTCOME: ${{ steps.ingest.outcome }}
+          HAVE_ARTIFACT: ${{ (inputs.artifact_id || steps.subject.outputs.artifact-id) != '' }}
+        run: |
+          # Say why nothing was recorded; otherwise it reads like a failed run.
+          if [ -n "${INGEST_OUTCOME}" ]; then
+            ingested="${INGEST_OUTCOME} (${{ inputs.clickhouse_env }})"
+          elif [ "${{ inputs.ingest }}" != "true" ]; then
+            ingested='not requested'
+          elif [ "${HAVE_ARTIFACT}" != "true" ]; then
+            ingested='skipped — the image could not be registered as a subject'
+          else
+            ingested='skipped — no report'
+          fi
+          {
+            echo "### sendnn-stack benchmarks"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| selection | \`${{ inputs.selection }}\` |"
+            echo "| scope | ${{ inputs.scope }} |"
+            echo "| sections measured | ${SECTIONS:-0} |"
+            echo "| started | \`${{ steps.run.outputs.triggered-at }}\` |"
+            echo "| ingested | ${ingested} |"
+            echo
+            echo "Rows land at \`backend='sendnn'\` on torch-spyre's own benchmark ids."
+            echo "The comparison is \`v_benchmark_backend_compare\` where \`pairing = 'cross_run'\`;"
+            echo "it pairs a torch-spyre run with the newest sendnn run **within 7 days**, so this"
+            echo "leg has to run at least weekly or the comparison rows quietly disappear."
+            echo
+            echo "<details><summary>Version info the suite recorded</summary>"
+            echo
+            echo '```'
+            sed -n '/Version Info/,/^=\{10,\}$/p' "${REPORT}" | head -25
+            echo '```'
+            echo
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sendnn-results-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.OUT }}
+          if-no-files-found: warn
+          retention-days: 14

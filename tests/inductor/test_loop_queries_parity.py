@@ -59,7 +59,8 @@ from legacy_loop_lifetimes import (
     calculate_liveness,
     counted_loop_lifetime_overrides,
 )
-from test_loop_queries import _Alloc, _mutation, _Op, _storage, _U
+from loop_stub_ops import _Op, _U
+from test_loop_queries import _Alloc, _mutation, _storage
 from test_loop_scheduler_review import (
     _CASES as _REVIEW_CASES,
     _compile,

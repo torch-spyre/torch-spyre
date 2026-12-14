@@ -36,87 +36,9 @@ from torch_spyre._inductor.loop_node import (
     OpsView,
 )
 from torch_spyre._inductor.loop_queries import LoopProgram
-from torch_spyre._inductor.propagate_hints import DimHint
 from torch_spyre._inductor.pass_utils import trip_count_estimate
 
-
-_U = [sympy.Symbol(f"u{i}", integer=True, nonnegative=True) for i in range(3)]
-
-
-def _dep(name):
-    """``"x@512"`` is a second dep on ``x`` with a different index."""
-    base, _, off = name.partition("@")
-    return MemoryDep(base, sympy.Integer(int(off or 0)), (), ())
-
-
-class _Op:
-    """A stub op: a name, reads/writes and an optional ``loop_member``."""
-
-    def __init__(
-        self,
-        name,
-        gid=None,
-        counts=None,
-        reads=(),
-        writes=None,
-        advance=None,
-        index=None,
-        hints=None,
-        strict=False,
-        device="cpu",
-    ):
-        """``advance`` is the loop variable of each level that the write index
-        moves with (``{level: step}``); the op then lists a ``DimHint`` per level.
-        ``index`` replaces the write index, ``hints`` keeps only that many hints
-        (a variable/depth mismatch), ``strict`` marks the loop-tiling lowering."""
-        self._device = device
-        self._name = name
-        if gid is not None:
-            self.loop_member = LoopMember(
-                loop_group_id=tuple(gid),
-                loop_count=list(counts),
-                loop_tiled_dims=[[] for _ in gid],
-                loop_tiled_reduction_dims=[[] for _ in gid],
-                strict_loop_vars=strict,
-            )
-        self._reads = [_dep(r) for r in reads]
-        self._writes = [_dep(w) for w in (writes if writes is not None else [name])]
-        if gid is not None:
-            self.dim_hints = [
-                DimHint(
-                    dim_names=[f"d{i}"],
-                    split_count=1,
-                    loop_var=_U[i],
-                    is_reduction=False,
-                    loop_var_range=n,
-                )
-                for i, n in enumerate(counts)
-            ][:hints]
-            if advance:
-                index = sum((_U[i] * step for i, step in advance.items()), start=0)
-            if index is not None:
-                first = self._writes[0]
-                self._writes[0] = MemoryDep(first.name, index, (), ())
-
-    def get_name(self):
-        return self._name
-
-    def get_operation_name(self):
-        return self._name
-
-    def get_device(self):
-        return torch.device(self._device)
-
-    def get_outputs(self):
-        return [self]
-
-    def get_read_writes(self):
-        return ReadWrites(
-            OrderedSet(self._reads), OrderedSet(self._writes), OrderedSet()
-        )
-
-    def __repr__(self):
-        return f"_Op({self._name})"
+from loop_stub_ops import _dep, _Op, _U
 
 
 class _Extern(ExternKernel):
