@@ -72,6 +72,7 @@ from torch._inductor.ir import (
     FixedLayout,
     InputBuffer,
     MutationLayoutSHOULDREMOVE,
+    Pointwise,
     Reduction,
     ReinterpretView,
     Scatter,
@@ -94,7 +95,8 @@ from .insert_restickify import (
     _fixed_tiled,
     RestickifyArgInfo,
 )
-from .ir import FixedTiledLayout
+from .ir import FixedTiledLayout, SpyreConstantFallback
+from .loop_queries import LoopProgram
 from . import config
 from .logging_utils import get_inductor_logger
 from .op_spec import IndirectAccess
@@ -917,10 +919,140 @@ def _apply_gather_ia_constraints(
             pinned_dims.setdefault(buf.get_name(), set()).update(pinned)
 
 
+def _can_rewrite_fresh_scatter_output(
+    buf: ComputedBuffer,
+    required_stl: SpyreTensorLayout,
+    program: LoopProgram,
+) -> bool:
+    """Permit a fresh full fill to choose its scatter layout, even as an output.
+
+    This chooses the allocation/fill layout; it must never relabel initialized
+    caller storage. Only a full pointwise fill from scalar constants, before
+    every loop, without storage aliases is admitted. Output row prefixes are
+    allowed; other views are rejected. All accesses to its storage
+    must be understood and accept the same indirect axis at device position 0.
+    Unknown accesses and incompatible axes keep the copy-in/copy-back path.
+    """
+    name = buf.get_name()
+    layout = buf.get_layout()
+    if (
+        name in V.graph.graph_inputs
+        or isinstance(layout, MutationLayoutSHOULDREMOVE)
+        or not isinstance(buf.data, Pointwise)
+        or list(buf.data.ranges) != list(layout.size)
+        or layout.offset != 0
+        or not _is_dense_contiguous(list(layout.size), list(layout.stride))
+        or program.loops_of(buf)
+        or buf.get_inputs_that_alias_output()
+    ):
+        return False
+    reads = buf.get_read_writes().reads
+    if not reads or any(
+        not isinstance(dep, MemoryDep)
+        or not isinstance(V.graph.get_buffer(dep.name), SpyreConstantFallback)
+        for dep in reads
+    ):
+        return False
+
+    # Output views carry logical metadata separately. Admit only an offset-free
+    # prefix of rows with the same strides: e.g. drop the padded sentinel row.
+    # Codegen obtains the physical layout from the live backing buffer (as does
+    # parallel_precompile._output_specs), retaining the view's sizes/strides.
+    for out in V.graph.graph_outputs:
+        if out.get_name() != name:
+            continue
+        while isinstance(out, (TensorBox, StorageBox)):
+            out = out.data
+        if isinstance(out, ReinterpretView):
+            view = out.get_layout()
+            base = out.data
+            while isinstance(base, (TensorBox, StorageBox)):
+                base = base.data
+            if (
+                base is not buf
+                or not isinstance(view, FixedLayout)
+                or isinstance(view, FixedTiledLayout)
+                or view.offset != 0
+                or view.dtype != layout.dtype
+                or list(view.stride) != list(layout.stride)
+                or len(view.size) != len(layout.size)
+                or not view.size
+                or list(view.size[1:]) != list(layout.size[1:])
+                or not V.graph.sizevars.statically_known_leq(0, view.size[0])
+                or not V.graph.sizevars.statically_known_leq(
+                    view.size[0], layout.size[0]
+                )
+            ):
+                return False
+        elif out is not buf:
+            return False
+
+    for other in program.ops():
+        if other is buf:
+            continue
+        try:
+            rw = other.get_read_writes()
+            aliases = other.get_inputs_that_alias_output()
+        except Exception:  # noqa: BLE001
+            # A proof cannot ignore an operation whose accesses are unknown.
+            return False
+        if name in aliases:
+            return False
+        reads = [dep for dep in rw.reads if dep.name == name]
+        mutation = (
+            isinstance(getattr(other, "layout", None), MutationLayoutSHOULDREMOVE)
+            and other.layout.get_buffer().get_name() == name
+        )
+        if not reads and not mutation:
+            continue
+        if not isinstance(other, ComputedBuffer):
+            return False
+        try:
+            if mutation:
+                target = other.layout.target
+                while isinstance(target, (TensorBox, StorageBox)):
+                    target = target.data
+                if target is not buf:
+                    return False  # a view/offset or unresolved storage alias
+                if isinstance(other.data, Scatter):
+                    writes = list(rw.writes)
+                    if len(writes) != 1 or not isinstance(writes[0], MemoryDep):
+                        return False
+                    write_subs, write_sizes = _scatter_access_subs_and_sizes(
+                        other, layout, writes[0]
+                    )
+                    coords = device_coordinates(required_stl, writes[0], write_sizes)
+                    indirect = [
+                        i
+                        for i, coord in enumerate(coords)
+                        if coord.xreplace(write_subs).has(IndirectAccess)
+                    ]
+                    if indirect != [0]:
+                        return False
+                elif not isinstance(other.data, Pointwise):
+                    return False
+            _, read_subs, read_sizes = indirect_info_from_op(other)
+            for dep in reads:
+                if not isinstance(dep, MemoryDep):
+                    return False
+                coords = device_coordinates(required_stl, dep, read_sizes, op=other)
+                indirect = [
+                    i
+                    for i, coord in enumerate(coords)
+                    if coord.xreplace(read_subs).has(IndirectAccess)
+                ]
+                if indirect and indirect != [0]:
+                    return False
+        except Unsupported:
+            return False
+    return True
+
+
 def _apply_scatter_ia_constraint(
     op: ComputedBuffer,
     output_names: set[str],
     pinned_dims: dict[str, set[int]],
+    program: LoopProgram,
 ) -> None:
     """Apply the scatter-IA constraint for a mutation scatter op.
 
@@ -953,7 +1085,14 @@ def _apply_scatter_ia_constraint(
     if (
         dest_stl is not None
         and _is_permutation_of(dest_stl, new_stl)
-        and _can_mutate_producer_in_place(dest_buf, output_names)
+        and (
+            _can_mutate_producer_in_place(dest_buf, output_names)
+            or (
+                isinstance(dest_buf, ComputedBuffer)
+                and dest_buf.get_name() in output_names
+                and _can_rewrite_fresh_scatter_output(dest_buf, new_stl, program)
+            )
+        )
     ):
         V.graph.nonstick_deferred.append(
             _DeferredReorder(op, dest_buf.get_name(), new_stl, "producer_rewrite")
@@ -977,6 +1116,7 @@ def _apply_correctness_constraints(
     pinned_dims: dict[str, set[int]] = {}
     seen: set[tuple[str, str]] = set()
     output_names = set(graph.get_output_names())
+    program = LoopProgram(graph)
     # Backward walk: consumers are visited before their producers, so all
     # downstream constraints are recorded before a producer's layout is rotated.
     for op in reversed(graph.operations):
@@ -991,7 +1131,7 @@ def _apply_correctness_constraints(
         if isinstance(op.data, Scatter) and isinstance(
             op.layout, MutationLayoutSHOULDREMOVE
         ):
-            _apply_scatter_ia_constraint(op, output_names, pinned_dims)
+            _apply_scatter_ia_constraint(op, output_names, pinned_dims, program)
     return pinned_dims
 
 

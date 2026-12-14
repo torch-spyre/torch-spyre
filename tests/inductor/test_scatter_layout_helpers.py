@@ -22,15 +22,30 @@ Tests the core layout-checking logic in nonstick_dim_order.py:
 """
 
 import unittest
+from dataclasses import replace
 from unittest import mock
 
 import sympy
 import torch
 from torch._inductor.dependencies import MemoryDep, ReadWrites
-from torch._inductor.ir import FixedLayout
+from torch import fx
+from torch._inductor.graph import GraphLowering
+from torch._inductor.ir import (
+    ComputedBuffer,
+    FixedLayout,
+    InputBuffer,
+    MutationLayoutSHOULDREMOVE,
+    Pointwise,
+    ReinterpretView,
+    Scatter,
+    StorageBox,
+    TensorBox,
+)
+from torch._inductor.virtualized import V
 
 from torch_spyre._C import ElementArrangement, SpyreTensorLayout, get_device_dtype
 from torch_spyre._inductor import enforce_indirect_access_layout as eial
+from torch_spyre._inductor import nonstick_dim_order as ndo
 from torch_spyre._inductor.enforce_indirect_access_layout import (
     _dense_scatter_source_stl,
 )
@@ -42,7 +57,9 @@ from torch_spyre._inductor.nonstick_dim_order import (
     _retile_entry_per_stick,
 )
 from torch_spyre._inductor.errors import Unsupported
-from torch_spyre._inductor.ir import FixedTiledLayout
+from torch_spyre._inductor.ir import FixedTiledLayout, SpyreConstantFallback
+from torch_spyre._inductor.loop_node import LoopNode
+from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.op_spec import IndirectAccess
 from torch_spyre._inductor.views import UnalignedStickSplit
 from torch_spyre._inductor.work_division import MAX_SPAN_BYTES
@@ -405,6 +422,245 @@ class TestMaterializeUnalignedScatterSourceSkipsDense(unittest.TestCase):
             self.HOST_SIZE, self.HOST_STRIDE, torch.float16, [1, 0]
         )
         self.assertEqual(self._alignment_attempts(transposed), 2)
+
+
+class TestFreshScatterOutput(unittest.TestCase):
+    """Use real IR to check both the permitted rewrite and conservative copies."""
+
+    def setUp(self):
+        self.graph = GraphLowering(fx.symbolic_trace(lambda: None))
+        ctx = V.set_graph_handler(self.graph)
+        ctx.__enter__()
+        self.addCleanup(ctx.__exit__, None, None, None)
+        self.graph.operations = []
+        self.graph.graph_outputs = []
+        self.graph.nonstick_deferred = []
+        self.device = torch.device("spyre")
+        self.size = [17, 128]  # includes a non-stick-aligned sentinel token row
+        self.current = SpyreTensorLayout(
+            [2, 17, 64],
+            [64, 128, 1],
+            get_device_dtype(torch.float16),
+            {(0, 2): 128, (1,): 17},
+        )
+
+    def register(self, buf):
+        buf.operation_name = buf.get_name()
+        self.graph.name_to_buffer[buf.get_name()] = buf
+        self.graph.name_to_op[buf.get_name()] = buf
+        return buf
+
+    def input(self, name, size):
+        buf = InputBuffer(
+            name=name, layout=FixedLayout(self.device, torch.float16, size)
+        )
+        self.graph.name_to_buffer[name] = buf
+        self.graph.graph_inputs[name] = TensorBox(StorageBox(buf))
+        return buf
+
+    def pointwise(self, name, inner_fn, size):
+        return self.register(
+            ComputedBuffer(
+                name=name,
+                layout=FixedLayout(self.device, torch.float16, size),
+                data=Pointwise(
+                    device=self.device,
+                    dtype=torch.float16,
+                    inner_fn=inner_fn,
+                    ranges=size,
+                ),
+            )
+        )
+
+    def make(self, *, nonconstant=False, column_gather=False):
+        constant = SpyreConstantFallback(
+            torch.ops.spyre.constant.default, 0, torch.float16, self.device
+        )
+        self.input("values", [8, 128])
+        self.input("indices", [8])
+        if nonconstant:
+            self.input("initial", self.size)
+        dest = self.pointwise(
+            "dest",
+            lambda i: V.ops.load(
+                "initial" if nonconstant else constant.get_name(),
+                128 * i[0] + i[1] if nonconstant else 0,
+            ),
+            self.size,
+        )
+        dest.committed_stl = self.current
+        gather = self.pointwise(
+            "gather",
+            lambda i: V.ops.load(
+                "dest",
+                (
+                    128 * i[0]
+                    + V.ops.indirect_indexing(V.ops.load("indices", i[1]), 128)
+                    if column_gather
+                    else 128 * V.ops.indirect_indexing(V.ops.load("indices", i[0]), 17)
+                    + i[1]
+                ),
+            ),
+            [8, 8] if column_gather else [8, 128],
+        )
+        scatter = self.register(
+            ComputedBuffer(
+                name="scatter",
+                layout=MutationLayoutSHOULDREMOVE(dest),
+                data=Scatter(
+                    device=self.device,
+                    dtype=torch.float16,
+                    inner_fn=lambda i: V.ops.load("values", 128 * i[0] + i[1]),
+                    ranges=[8, 128],
+                    output_indexer=lambda i: [
+                        V.ops.indirect_indexing(V.ops.load("indices", i[0]), 17),
+                        i[1],
+                    ],
+                ),
+            )
+        )
+        inner = LoopNode("inner", [gather, scatter], induction=None, trip_count=2)
+        outer = LoopNode("outer", [inner], induction=None, trip_count=3)
+        self.graph.operations = [constant, dest, outer]
+        self.graph.graph_outputs = [TensorBox(StorageBox(dest))]
+        return dest, scatter, inner
+
+    def decide(self, scatter):
+        ndo._apply_scatter_ia_constraint(scatter, {"dest"}, {}, LoopProgram(self.graph))
+        self.assertEqual(len(self.graph.nonstick_deferred), 1)
+        return self.graph.nonstick_deferred[0]
+
+    def test_fresh_output_uses_one_allocation_layout_and_keeps_output_metadata(self):
+        dest, scatter, _ = self.make()
+        entry = self.decide(scatter)
+        self.assertEqual(entry.kind, "producer_rewrite")
+        self.assertEqual(list(entry.required_stl.device_size), [17, 2, 64])
+        self.assertEqual(dest.committed_stl, self.current)  # deferred, not relabeled
+        dest.layout = FixedTiledLayout(
+            self.device, torch.float16, self.size, [128, 1], self.current
+        )
+        ndo.reorder_nonstick_dims_mutation(self.graph)
+        self.assertEqual(dest.layout.device_layout, entry.required_stl)
+        self.assertEqual(list(dest.get_size()), self.size)
+        self.assertEqual(list(dest.get_stride()), [128, 1])
+        self.assertIs(self.graph.graph_outputs[0].get_layout(), dest.layout)
+        self.assertIs(scatter.layout.get_buffer(), dest)
+
+    def test_nonconstant_output_keeps_copy(self):
+        _, scatter, _ = self.make(nonconstant=True)
+        self.assertEqual(self.decide(scatter).kind, "copy")
+
+    def test_fill_inside_loop_keeps_copy(self):
+        dest, scatter, inner = self.make()
+        self.graph.operations.remove(dest)
+        inner.body.insert(0, dest)
+        self.assertEqual(self.decide(scatter).kind, "copy")
+
+    def test_partial_fill_keeps_copy(self):
+        dest, scatter, _ = self.make()
+        dest.data = replace(dest.data, ranges=[16, 128])
+        self.assertEqual(self.decide(scatter).kind, "copy")
+
+    def test_conflicting_gather_axis_keeps_copy(self):
+        _, scatter, _ = self.make(column_gather=True)
+        self.assertEqual(self.decide(scatter).kind, "copy")
+
+    def test_conflicting_scatter_axis_keeps_copy(self):
+        dest, scatter, inner = self.make()
+        other = self.register(
+            ComputedBuffer(
+                name="column_scatter",
+                layout=MutationLayoutSHOULDREMOVE(dest),
+                data=Scatter(
+                    device=self.device,
+                    dtype=torch.float16,
+                    inner_fn=lambda i: V.ops.load("values", 128 * i[0] + i[1]),
+                    ranges=[8, 8],
+                    output_indexer=lambda i: [
+                        i[0],
+                        V.ops.indirect_indexing(V.ops.load("indices", i[1]), 128),
+                    ],
+                ),
+            )
+        )
+        inner.body.append(other)
+        self.assertEqual(self.decide(scatter).kind, "copy")
+
+    def test_output_prefix_view_preserves_logical_metadata(self):
+        dest, scatter, _ = self.make()
+        view = ReinterpretView(
+            data=StorageBox(dest),
+            layout=FixedLayout(self.device, torch.float16, [16, 128], [128, 1]),
+        )
+        self.graph.graph_outputs = [view]
+        entry = self.decide(scatter)
+        self.assertEqual(entry.kind, "producer_rewrite")
+        dest.layout = FixedTiledLayout(
+            self.device, torch.float16, self.size, [128, 1], self.current
+        )
+        ndo.reorder_nonstick_dims_mutation(self.graph)
+        from torch_spyre._inductor.parallel_precompile import _output_specs
+
+        spec = _output_specs(self.graph)[0]
+        self.assertEqual(spec[0], "view")
+        self.assertEqual(spec[1:6], (self.size, [128, 1], [16, 128], [128, 1], 0))
+        self.assertEqual(spec[-1], repr(entry.required_stl))
+
+    def test_output_transpose_keeps_copy(self):
+        dest, scatter, _ = self.make()
+        self.graph.graph_outputs = [
+            ReinterpretView(
+                data=StorageBox(dest),
+                layout=FixedLayout(self.device, torch.float16, [128, 17], [1, 128]),
+            )
+        ]
+        self.assertEqual(self.decide(scatter).kind, "copy")
+
+    def test_output_offset_keeps_copy(self):
+        dest, scatter, _ = self.make()
+        self.graph.graph_outputs = [
+            ReinterpretView(
+                data=StorageBox(dest),
+                layout=FixedLayout(
+                    self.device, torch.float16, [16, 128], [128, 1], offset=128
+                ),
+            )
+        ]
+        self.assertEqual(self.decide(scatter).kind, "copy")
+
+    def test_mutation_view_keeps_copy(self):
+        dest, scatter, _ = self.make()
+        scatter.layout = MutationLayoutSHOULDREMOVE(
+            ReinterpretView(
+                data=StorageBox(dest),
+                layout=FixedLayout(self.device, torch.float16, self.size),
+            )
+        )
+        self.assertEqual(self.decide(scatter).kind, "copy")
+
+    def test_unknown_reader_keeps_copy(self):
+        _, scatter, inner = self.make()
+        with mock.patch.object(
+            inner.body[0], "get_read_writes", side_effect=RuntimeError("unknown")
+        ):
+            self.assertEqual(self.decide(scatter).kind, "copy")
+
+    def test_alias_keeps_copy(self):
+        _, scatter, inner = self.make()
+        with mock.patch.object(
+            inner.body[0], "get_inputs_that_alias_output", return_value=["dest"]
+        ):
+            self.assertEqual(self.decide(scatter).kind, "copy")
+
+    def test_caller_owned_destination_keeps_copy(self):
+        dest, scatter, _ = self.make()
+        caller = self.input("caller", self.size)
+        caller.layout = FixedTiledLayout(
+            self.device, torch.float16, self.size, [128, 1], self.current
+        )
+        scatter.layout = MutationLayoutSHOULDREMOVE(caller)
+        self.assertEqual(self.decide(scatter).kind, "copy")
+        self.assertEqual(caller.layout.device_layout, self.current)
 
 
 if __name__ == "__main__":
