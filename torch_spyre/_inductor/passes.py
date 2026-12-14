@@ -33,6 +33,7 @@ except ImportError:
 
 
 from torch._inductor.graph import GraphLowering
+from torch._inductor import ir
 from torch._inductor.ir import MultiOutput, Operation
 from torch._inductor.scheduler import BaseSchedulerNode
 
@@ -55,9 +56,13 @@ from .temp_passes import (
     mm_to_bmm_pass,
     strided_stick_slice_to_index_select,
 )
-from .wsr.coarse_tile import reject_nested_loops, validate_coarse_tile_groups
+from .wsr.coarse_tile import validate_coarse_tile_groups
 from .wsr.coarse_tile_span_overflow import span_overflow_groups
-from .wsr.for_each_tile_lowering import clear_marker_maps, splice_while_loops
+from .wsr.for_each_tile_lowering import (
+    clear_marker_maps,
+    splice_while_loops,
+    split_multi_ops_in_while_loop_bodies,
+)
 from . import config
 from .propagate_hints import (
     collect_spyre_hints,
@@ -80,6 +85,7 @@ from .insert_restickify import (
     validate_no_restickify_on_mutation_targets,
 )
 from .enforce_indirect_access_layout import enforce_indirect_access_layout
+from .fold_shared_indirect_dims import fold_shared_indirect_dims
 from .hbm_pool_planning import hbm_pool_planning
 from .sharded_hbm import plan_sharded_hbm
 from .work_division import (
@@ -90,8 +96,10 @@ from .work_division import (
 from .pass_utils import format_operations, finalize_work_division_for_scheduler
 from .scratchpad.allocator import (
     scratchpad_planning,
+    solve_decides_span_overflow_tiling,
     solve_decides_work_division,
 )
+from .scratchpad.coarse_tiling import apply_planner_tilings
 from .scratchpad.lx_relayout import anchor_lx_relayout_ownership
 from .fusion import sink_collective_waits, spyre_fuse_nodes
 from .scheduler import (
@@ -101,20 +109,19 @@ from .constants import DEVICE_NAME
 from .deadcode_elimination import deadcode_elimination
 from .loop_carries import apply_loop_carries
 from .loop_checker import check_loops
-from .loop_facts import counted_loop_path
 from .loop_node import (
     OpsView,
     all_ops,
     build_pending_loop_nodes,
     expand,
     has_loop_nodes,
-    request_loop_nodes,
 )
 from . import loop_scheduler
 from .dedup_constants import dedup_and_promote_constants
 from .read_copy_elision import elide_proven_read_copies
 from .materialize_hinted_views import materialize_hinted_views
 from .wsr.loop_tiling_lowering import tile_groups
+from .precision_cast_barriers import drop_precision_cast_barriers
 from .dump_cost_model import dump_cost_model
 
 # The module as well as the names: ``LAST_REPORT`` is per-thread storage resolved
@@ -324,6 +331,9 @@ class CustomPostPasses(_SpyreGraphPassPipeline):
                 strided_stick_slice_to_index_select,
                 mm_to_bmm_pass.apply,
                 bmm_unflatten_pass.apply,
+                # Last, so it also clears marks that an earlier post-grad pass
+                # copied onto a node it created.
+                drop_precision_cast_barriers,
             ]
         )
 
@@ -390,6 +400,7 @@ def _runs(*passes: Callable) -> Callable[[Callable], Callable]:
     span_overflow_groups,
     validate_coarse_tile_groups,
     tile_groups,
+    apply_planner_tilings,
 )
 def _maybe_coarse_tile_span_overflow(graph: GraphLowering) -> None:
     """Span-overflow coarse tiling only.  Runs POST-stickification.
@@ -402,39 +413,20 @@ def _maybe_coarse_tile_span_overflow(graph: GraphLowering) -> None:
     committed every op's device layout by this point, so a read-copy here
     would only produce an HBM-to-HBM copy with no layout-reconciliation
     benefit.
+
+    With span-overflow hints off (the default) only ops taking part in an
+    indirect access are planned; see ``span_overflow_groups``.  That is why the
+    hints flag is not checked here: ``solve_decides_span_overflow_tiling``
+    already returns False while it is set, so this pass keeps those ops.
+
+    Under CP-SAT (``solve_decides_span_overflow_tiling``) the pass does nothing:
+    ``scratchpad_planning`` runs the planner instead, before the solve, so that
+    the solve picks the tilings.
     """
-    if config.ignore_span_overflow_hints:
+    if solve_decides_span_overflow_tiling(graph):
         return
     groups, dim_hint_assignments = span_overflow_groups(graph)
-    if not groups:
-        return
-    # span_overflow_groups is a pure planning step: it decides each op's
-    # dim_hints but does not set them.  Apply them now, before
-    # validate_coarse_tile_groups/tile_groups run, since dim_hints is an input
-    # those consume (the plan's hint lookups), not something they produce.
-    for op, dim_hints in dim_hint_assignments:
-        op.dim_hints = dim_hints  # type: ignore[attr-defined]
-    # Compute offset to avoid loop_group_id collision with any groups already
-    # stamped by splice_while_loops (for_each_tile).
-    # E.g. if those used groups 0 and 1, span-overflow groups start at 2.
-    used_ids = [
-        counted_loop_path(op, include_extern=True)[0]
-        for op in graph.operations
-        if counted_loop_path(op, include_extern=True)
-    ]
-    group_idx_offset = max(used_ids, default=-1) + 1
-    op_order = {id(op): idx for idx, op in enumerate(graph.operations)}
-    groups.sort(key=lambda group: op_order.get(id(group[0][0]), len(op_order)))
-    validate_coarse_tile_groups(groups)
-    reject_nested_loops(groups, "span-overflow coarse tiling")
-    request_loop_nodes(
-        graph,
-        tile_groups(
-            graph,
-            groups=groups,
-            group_idx_offset=group_idx_offset,
-        ),
-    )
+    apply_planner_tilings(graph, groups, dim_hint_assignments)
 
 
 @_runs(cost_model_matmul_division, work_distribution)
@@ -559,9 +551,21 @@ class CustomPreSchedulingPasses:
             # reads size bounds sees the declared range.
             apply_reserved_dims_contract,
             #
+            # Split any fused multi-op body (e.g. lower_trunc's floor(abs(x)))
+            # inside each for_each_tile WhileLoop's own body_subgraph.graph
+            # while that body's FX graph is still intact. Must run before
+            # splice_while_loops, below -- see that function's own docstring.
+            split_multi_ops_in_while_loop_bodies,
+            #
             # Convert for_each_tile WhileLoops bodies into inlined IR with loop_infos
             splice_while_loops,
             deadcode_elimination,
+            #
+            # Fold a loop dim that both reads a gather index and addresses the
+            # gathered tensor into the index (#4840). Runs before named dims and
+            # stickification so its new arange/add ops are handled like any
+            # user-written op.
+            fold_shared_indirect_dims,
             #
             # Named-dimension propagation (pre-stickification)
             # Resolves spyre_hint(work_div=...) names onto loop variables from
@@ -642,7 +646,8 @@ class CustomPreSchedulingPasses:
             #
             # Working Set Reduction (device-layout-aware, post-stickification)
             # These passes require FixedTiledLayout.device_layout (device_size,
-            # stride_map, elems_per_stick) for physical span arithmetic.
+            # stride_map, elems_per_stick) for physical span arithmetic. Under
+            # CP-SAT the planner runs in LX planning instead (see the pass).
             _maybe_coarse_tile_span_overflow,
             #
             # Core Division
@@ -788,11 +793,13 @@ class CustomPreSchedulingPasses:
             event.meta.update(COUNTERS.since(pass_counts))
 
         # Opt-in, to name the pass that broke the order once the check after the
-        # last pass has said that one did. Outside the pass's region and its
+        # last pass has said that one did, or that left an op holding a buffer
+        # it replaced. Outside the pass's region and its
         # counter deltas, so neither is charged for the check.
         if config.validate_every_pass:
             with timing_recorder.stage(f"validate:{pipeline}:{pass_name}"):
                 check_operation_order(all_ops(graph.operations), pass_name)
+                check_buffer_references(graph, pass_name)
 
         if logger.isEnabledFor(logging.INFO):
             logger.info(
@@ -912,4 +919,75 @@ def check_final_operation_order(operations: Iterable[Operation], pipeline: str) 
             "rerun with SPYRE_VALIDATE_EVERY_PASS=1 (or "
             "torch_spyre._inductor.config.validate_every_pass = True), which "
             "checks the order after every pass and names the one that broke it."
+        )
+
+
+def _buffer_under(node: object) -> ir.Buffer | None:
+    """The buffer under ``node``'s ``TensorBox``/``StorageBox``/view wrappers."""
+    while isinstance(node, ir.IRNode) and not isinstance(node, ir.Buffer):
+        node = getattr(node, "data", None)
+    return node if isinstance(node, ir.Buffer) else None
+
+
+def stale_buffer_references(graph: GraphLowering) -> list[str]:
+    """One line per extern kernel input, mutation target or ``WhileLoop``
+    carry that is a buffer the graph has since replaced under the same name:
+    the references ``pass_utils._repoint_direct_references`` repoints.
+
+    A pass that rebuilds a buffer as a new object must repoint every op that
+    holds the old one; an op it misses keeps the old object, whose layout no
+    later pass updates (spyre-inference#1942). Graph inputs and constants are
+    not in ``name_to_buffer`` and are not checked.
+    """
+    current = graph.name_to_buffer
+    problems: list[str] = []
+
+    def label(op: Operation) -> str:
+        for get in ("get_name", "get_operation_name"):
+            try:
+                return f"{getattr(op, get)()} ({type(op).__name__})"
+            except Exception:  # noqa: BLE001 - an unnamed op is still reported
+                continue
+        return type(op).__name__
+
+    def check(op: Operation, role: str, node: object, seen: set[int]) -> None:
+        buf = _buffer_under(node)
+        if buf is None or id(buf) in seen:
+            return
+        name = buf.get_name()
+        if name in current and current[name] is not buf:
+            seen.add(id(buf))
+            problems.append(f"{label(op)} {role} is an old copy of {name}")
+
+    for op in all_ops(graph.operations):
+        # Each stale object once per op: a WhileLoop's ``inputs`` repeats its
+        # carries, so the carries go first and name the role.
+        seen: set[int] = set()
+        if isinstance(op, ir.WhileLoop):
+            for attr in ("carried_inputs", "additional_inputs"):
+                for inp in getattr(op, attr, None) or ():
+                    check(op, attr, inp, seen)
+        if isinstance(op, ir.InputsKernel):
+            for inp in op.inputs or ():
+                # An entry may itself be a list of inputs.
+                for item in inp if isinstance(inp, (list, tuple)) else (inp,):
+                    check(op, "input", item, seen)
+        layout = getattr(op, "layout", None)
+        if isinstance(layout, ir.MutationLayoutSHOULDREMOVE):
+            check(op, "mutation target", layout.target, seen)
+    return problems
+
+
+def check_buffer_references(graph: GraphLowering, pass_name: str) -> None:
+    """Raise :class:`InvalidGraphError` if an op holds a buffer the graph has
+    replaced after the pass ``pass_name``.
+
+    Runs after every pre-scheduling pass when ``config.validate_every_pass`` is
+    on, next to :func:`check_operation_order`.
+    """
+    problems = stale_buffer_references(graph)
+    if problems:
+        raise InvalidGraphError(
+            f"after pre-scheduling pass {pass_name}: an op holds a buffer the "
+            "graph has replaced:\n  " + "\n  ".join(problems)
         )

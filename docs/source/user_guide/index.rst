@@ -12,6 +12,7 @@ debugging, and worked examples.
    running_hf_models
    supported_operations
    tensors_and_layouts
+   dynamic_shapes
    profiling/index
    debugging/index
    examples/index

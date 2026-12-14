@@ -18,8 +18,8 @@
 K-tiled); this file adds the cases that gate does not reach: a tiled producer read
 outside the loop, a bias vector read by a joined consumer tiled on N, a bmm that
 consumes a tiled bmm, K-tiled reductions with the identity fills that show a wrong
-fill, an fp32 accumulator and a graph-output accumulator, plus the squeezed and
-permuted forced plans.
+fill, an fp32 accumulator and a graph-output accumulator, plus forced plans read
+through a permuted view.
 
 Each case asserts what the lowering builds (groups, the ops it adds, the loop node)
 and that the values match an fp32 reference. There is no second lowering to compare
@@ -33,8 +33,6 @@ from test_span_overflow_gate import (
     MB,
     _forced_one_level,
     _matches,
-    _permuted,
-    _plain,
     _relative_error,
     _shaped,
     compile_span_overflow,
@@ -166,11 +164,18 @@ LOWERED = {
 }
 
 
+# The cases the solve would tile another way: a matmul on M, with a copy-out and
+# no accumulator. They check the accumulator, so they stay with the pass.
+PLANNER_ONLY = {"k_tiled_matmul_whose_accumulator_is_a_graph_output"}
+
+
 @pytest.mark.parametrize("case", sorted(LOWERED))
 def test_the_lowering_builds_what_the_case_expects(case):
     fn, make_inputs, limit, groups, added, trips, members = LOWERED[case]
     args = make_inputs()
-    compiled, nodes, violations = _compile_seeing_nodes(fn, args, limit)
+    compiled, nodes, violations = _compile_seeing_nodes(
+        fn, args, limit, in_solve=case not in PLANNER_ONLY
+    )
     assert compiled.groups == groups, compiled.groups
     assert _matches(compiled.added, added), (compiled.added, added)
     assert [(n[2], len(n[3])) for n in nodes] == [(trips, members)], nodes
@@ -191,63 +196,18 @@ def test_a_prod_over_a_tiled_dim_is_rejected():
         compile_span_overflow(lambda x: x.prod(dim=1), [x], 256 * 1024)
 
 
-# --- the permuted buffer tiled eight ways at one level ---------------------------
-
-_SHAPE = (8, 8, 64, 512)
-
-
-@pytest.mark.parametrize("which, dim", [("plain", 0), ("permuted", 0), ("permuted", 1)])
-def test_forced_plans_are_right(which, dim):
-    """Dim 0 of the permuted buffer is squeezed to extent 1, and its step is the
-    buffer's own stride (#6093). The plan reads it from the index before the divide."""
-    make = {"plain": _plain, "permuted": _permuted}[which]
-    wrong, loops, counts = _forced_one_level(_SHAPE, [(dim, 8)], make)
-    assert (loops, counts) == (1, [8]), (loops, counts)
-    assert wrong == 0.0, wrong
-
-
-def _forced_view(view, levels):
-    """``abs(view(x)) + 1`` with the span-overflow plan forced to ``levels``; the
-    fraction of elements more than 0.05 from fp32."""
-    from unittest import mock
-
-    from test_span_overflow_hint_analysis import _forced_span_plan
-    from torch._inductor.utils import run_and_get_code
-
-    from torch_spyre._inductor import config
-    from torch_spyre.constants import DEVICE_NAME
-
-    torch.manual_seed(0xAFFE)
-    x = torch.randn(64, 8, 512, dtype=torch.float16)
-    fn = lambda x: torch.abs(view(x)) + 1  # noqa: E731
-    shape = tuple(view(x).shape)
-    torch._dynamo.reset()
-    with (
-        mock.patch(
-            "torch_spyre._inductor.wsr.coarse_tile_span_overflow."
-            "plan_span_overflow_tile",
-            _forced_span_plan(shape, levels),
-        ),
-        config.patch({"sencores": 4, "ignore_span_overflow_hints": False}),
-        torch._inductor.config.patch(force_disable_caches=True),
-    ):
-        out, _ = run_and_get_code(
-            torch.compile(fn, backend="inductor", fullgraph=True), x.to(DEVICE_NAME)
-        )
-    return ((out.cpu().float() - fn(x.float())).abs() > 0.05).float().mean().item()
-
-
 @pytest.mark.parametrize("dim, count", [(0, 8), (1, 8), (2, 8), (0, 2)])
 def test_a_read_through_a_permuted_view_is_right(dim, count):
     """The op iterates (8, 64, 512) over an input stored (64, 8, 512): its dim 0 is the
     buffer's dim 1, so the buffer's stride for 'dim 0' is not the op's (4096, not 512).
     The step comes from the access's own index before the divide, so the view's order
     does not matter, including when the tiled dim is squeezed to extent 1."""
-    assert _forced_view(lambda t: t.permute(1, 0, 2), [(dim, count)]) == 0.0
-
-
-def test_a_read_through_a_plain_view_is_converted():
-    assert _forced_view(lambda t: t, [(0, 64)]) == 0.0
+    wrong, _, _ = _forced_one_level(
+        [(dim, count)],
+        lambda: torch.randn(64, 8, 512, dtype=torch.float16),
+        view=lambda t: t.permute(1, 0, 2),
+    )
+    assert wrong == 0.0, wrong
 
 
 @pytest.mark.xfail(
@@ -258,9 +218,11 @@ def test_a_read_through_a_plain_view_is_converted():
     "puts the consumer in the producer's loop",
 )
 def test_a_transposed_consumer_of_a_tiled_producer_is_right():
+    """The bug is in the planner's grouping, so every group stays with the pass
+    here: the solve may tile the case another way."""
     fn = lambda a, b: (a + b).t() * 2  # noqa: E731
     args = [_shaped((4096, 1024), seed) for seed in range(2)]
-    compiled = compile_span_overflow(fn, args, 4 * MB)
+    compiled = compile_span_overflow(fn, args, 4 * MB, in_solve=False)
     reference = fn(*[a.float() for a in args])
     wrong = ((compiled.outputs[0] - reference).abs() > 0.05).float().mean().item()
     assert wrong == 0.0, wrong

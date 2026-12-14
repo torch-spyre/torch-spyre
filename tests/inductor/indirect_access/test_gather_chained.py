@@ -41,15 +41,17 @@ _SCATTER_ADD_EAGER = rejection(
     "aten::scatter_add.out is not registered on Spyre.",
     r"Could not run 'aten::scatter_add.out'",
 )
-_SLICE_OFFSET_ALIGNMENT = rejection(
-    5383,
-    "compile copy_from_d2d of a sliced view requires a stick-aligned storage_offset.",
-    r"copy_from_d2d of a sliced view requires a stick-aligned storage_offset",
-)
 _POINTWISE_NO_LAYOUT = rejection(
     6388,
     "compile RoPE: cos/sin gathered from a cache and sliced feed pointwise ops: Multi-arg pointwise has no supported output layout.",
     r"Multi-arg pointwise .*no supported output layout found",
+)
+_DIAGONAL_COPY = rejection(
+    6969,
+    "compile gather: the test copies the .diagonal() of the result to the CPU, and "
+    "copies of a diagonal view are not supported yet (they used to return wrong values "
+    "silently). The gather values themselves still differ from CPU (#4327).",
+    r"spans several rows of the allocation",
 )
 _GATHER_STICK_MISMATCH = (
     4327,
@@ -66,11 +68,6 @@ _SCATTER_STICK = (
     4395,
     "compile gather followed by scatter_add produces numerical mismatch vs CPU.",
     r"compiled spyre <-> cpu\S* mismatch\s+Tensor-likes are not (?:close|equal)!",
-)
-_CHUNK_REDUCE_MUTATION = rejection(
-    4754,
-    "compile chunk reduce: no offset-free alternative stick dim for mutation target.",
-    r"no offset-free alternative stick dim for mutation target",
 )
 
 
@@ -291,12 +288,6 @@ class TestGatherComposedChainsAndEndToEndPipelines:
     @gap_one_core
     def test_chunk_then_reduce(self, execution_mode):
         """Gather + chunk + per-chunk sum reduction; each quarter summed independently."""
-        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4754
-        _xfail_existing(
-            execution_mode,
-            eager=_CHUNK_REDUCE_MUTATION,
-            compiled=_CHUNK_REDUCE_MUTATION,
-        )
         x = cached_randn((64, 256), differentiation="chnk06", dtype=torch.float16)
         idx = torch.randint(0, 64, (32,), dtype=torch.int64)
         compare_mode(
@@ -313,7 +304,6 @@ class TestGatherComposedChainsAndEndToEndPipelines:
     def test_rope_gather_mul(self, execution_mode):
         """Gather cos[pos] * q + sin[pos] * rotate90(q) RoPE pattern."""
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4399
-        _xfail_existing(execution_mode, eager=_SLICE_OFFSET_ALIGNMENT)
         cos = cached_randn((4096, 64), differentiation="chnk07c", dtype=torch.float16)
         sin = cached_randn((4096, 64), differentiation="chnk07s", dtype=torch.float16)
         q = cached_randn((32, 64), differentiation="chnk07q", dtype=torch.float16)
@@ -335,7 +325,6 @@ class TestGatherComposedChainsAndEndToEndPipelines:
     def test_gather_unbind_stack(self, execution_mode):
         """Gather + unbind + stack at new axis."""
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4399
-        _xfail_existing(execution_mode, eager=_SLICE_OFFSET_ALIGNMENT)
         x = cached_randn((64, 4, 32), differentiation="chnk08", dtype=torch.float16)
         idx = torch.randint(0, 64, (16,), dtype=torch.int64)
         compare_mode(
@@ -492,7 +481,7 @@ class TestGatherComposedChainsAndEndToEndPipelines:
         _xfail_existing(
             execution_mode,
             eager=_GATHER_EAGER,
-            compiled=_GATHER_STICK_MISMATCH,
+            compiled=_DIAGONAL_COPY,
         )
         probs = cached_randn((16, 512), differentiation="e2e11", dtype=torch.float16)
         draft_tok = torch.randint(0, 512, (5,), dtype=torch.int64)
@@ -531,11 +520,7 @@ class TestGatherComposedChainsAndEndToEndPipelines:
         """NeoX rotate-half RoPE applied to both Q and K after position gather."""
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4399
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/6388
-        _xfail_existing(
-            execution_mode,
-            eager=_SLICE_OFFSET_ALIGNMENT,
-            compiled=_POINTWISE_NO_LAYOUT,
-        )
+        _xfail_existing(execution_mode, compiled=_POINTWISE_NO_LAYOUT)
         cos_sin = cached_randn(
             (4096, 128), differentiation="ropi02", dtype=torch.float16
         )
@@ -566,7 +551,6 @@ class TestGatherComposedChainsAndEndToEndPipelines:
     def test_rope_interleaved_separate_cos_sin_caches(self, execution_mode):
         """Interleaved RoPE with separate cos/sin caches; both gathered then applied to Q and K."""
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4399
-        _xfail_existing(execution_mode, eager=_SLICE_OFFSET_ALIGNMENT)
         cos = cached_randn((2048, 64), differentiation="ropi03c", dtype=torch.float16)
         sin = cached_randn((2048, 64), differentiation="ropi03s", dtype=torch.float16)
         q = cached_randn((32, 64), differentiation="ropi03q", dtype=torch.float16)

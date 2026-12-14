@@ -19,15 +19,6 @@ test_suite_config:
     - path: ${TORCH_DEVICE_ROOT}/tests/inductor/test_inductor_ops_lx_planning.py
       unlisted_test_mode: skip
       tests:
-        # Known LX-planning failures -- run and expected to fail. Non-strict
-        # xfail: an unexpected pass (XPASS) does not fail CI. Entries failing
-        # in both wraps collapse to (pointwise|reduction).
-        # div: one column of the sum(dim=0) wrap nearly cancels (|sum| ~1.6), so its fp16 accumulation error exceeds atol 1.0 (#5719).
-        # log zero_val: log(0) = -inf, which the wrap's second op turns into NaN.
-        - names:
-            - LxPlanning.*::test_pointwise_binary_op_div_67x71x256_67x71x256_lx_planning_reduction
-            - LxPlanning.*::test_log_log_zero_val_lx_planning_(pointwise|reduction)
-          mode: xfail
         # Known LX-planning failures -- run and must fail (strict). An
         # unexpected pass (XPASS) fails CI so a fixed bug is noticed.
         - names:

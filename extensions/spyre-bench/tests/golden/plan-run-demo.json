@@ -44,8 +44,8 @@
  "cases": [
   {
    "name": "op_add_fp16",
-   "benchmark_id": "672395a8-8622-53b7-8613-02fb0a4b222b",
-   "series_key": "7c8e8134-0b09-523a-aaed-df29e4cb57ae",
+   "benchmark_id": "347c748b-0907-53bc-8647-b0dc58c8a583",
+   "series_key": "df22c186-f40e-51e0-9b8a-9a1d33fbb832",
    "run_props": {
     "run.tier": "sanity",
     "run.suite.ops": "true",
@@ -60,7 +60,7 @@
    "level": "kernel",
    "workload_type": "kernel/op",
    "environment": "ref-1card",
-   "runner": "harness-a",
+   "runner": null,
    "repeats": 3,
    "cache": "warm",
    "profile_level": "off",
@@ -123,8 +123,8 @@
   },
   {
    "name": "op_mul_fp16",
-   "benchmark_id": "dadd42dd-6cd8-5a1b-9be8-42974dc022c4",
-   "series_key": "f807050f-2a9d-5f8c-80ec-525ececd758d",
+   "benchmark_id": "697960d2-dad6-51ca-868c-b8f16e0b96f9",
+   "series_key": "4cb6def3-b0fd-5fb9-9719-086e98596a77",
    "run_props": {
     "run.tier": "core",
     "run.suite.ops": "true",
@@ -139,7 +139,7 @@
    "level": "kernel",
    "workload_type": "kernel/op",
    "environment": "ref-1card",
-   "runner": "harness-a",
+   "runner": null,
    "repeats": 2,
    "cache": "warm",
    "profile_level": "off",

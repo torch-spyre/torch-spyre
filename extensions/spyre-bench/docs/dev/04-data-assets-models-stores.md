@@ -260,7 +260,7 @@ spec:
 
 A Model names its weight assets by role (`weights`, `tokenizer`, `config`, `adapter`). `model_id` is the hash of the set
 of (role, `asset_id`) pairs, so bumping a revision is a new benchmark. A System refers to a Model by name through its
-type's `model` field (the `llm/vllm` type declares it as a reference to a Model, so the id, not the name, is hashed).
+type's `model` field (the `llm/engine` type declares it as a reference to a Model, so the id, not the name, is hashed).
 
 ## Using the data in a Workload
 

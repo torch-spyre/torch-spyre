@@ -4,7 +4,8 @@ apiVersion: bench/v1alpha1
 kind: System
 metadata: {name: demo-llm-a-tp4-fp16}
 spec:
-  type: llm/vllm
+  type: llm/engine
+  engine: vllm
   backend: spyre
   token: demoa
   model: demo-llm-a

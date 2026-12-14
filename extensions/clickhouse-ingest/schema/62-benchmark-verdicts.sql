@@ -13,6 +13,7 @@ SELECT * FROM values(
     ('total_duration_ms',       'blocking',      false, 3),
     ('spyre_ms',                'advisory',      false, 3),
     ('runtime_ms',              'advisory',      false, 3),
+    ('runtime_launch_ms',       'advisory',      false, 3),
     ('compile_ms',              'advisory',      false, 5),
     ('pt_util_percent',         'advisory',      true,  3),
     ('cpu_ms',                  'informational', false, 5),

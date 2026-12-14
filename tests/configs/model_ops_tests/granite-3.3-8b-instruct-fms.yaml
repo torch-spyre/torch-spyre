@@ -81,7 +81,7 @@ test_suite_config:
       tests:
         - names:
             - TestSpyreModelOps::test_model_ops_db
-          mode: xfail
+          mode: mandatory_success
           tags:
             - model__granite-3.3-8b-instruct-fms
           edits:
@@ -582,6 +582,10 @@ test_suite_config:
                     - constant
                     - torch.unsqueeze.4
                 - name: torch.Tensor.expand
+                  mode: xfail_strict
+                  raises: AssertionError
+                  reason: 'the expanded permuted-stride bf16 view reads back wrong for 96.6% of its elements; passed in run 47151348603 and has failed in
+                    the three runs since (no issue yet; #6937)'
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -2089,6 +2093,9 @@ test_suite_config:
                     - tensorsoncpu
                     - torch.to.3
                 - name: torch.nn.functional.linear
+                  mode: xfail_strict
+                  raises: torch._inductor.exc.InductorError
+                  reason: a restickify of the whole [49159, 4096] weight needs a per-core span of 384.5 MB, over the 256 MB limit (#6882)
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -2594,6 +2601,9 @@ test_suite_config:
                     - constant
                     - torch.transpose.4
                 - name: torch.cat
+                  mode: xfail_strict
+                  raises: RuntimeError
+                  reason: 'the recorded operands disagree outside dim 0 (64 vs 1), so the CPU reference itself raises (no issue yet; #6937)'
                   sample_inputs_func:
                     args:
                       - tensor_list:
@@ -4158,6 +4168,9 @@ test_suite_config:
                     - tensorsoncpu
                     - torch.to.6
                 - name: torch.nn.functional.linear
+                  mode: xfail_strict
+                  raises: torch._inductor.exc.InductorError
+                  reason: a restickify of the whole [49159, 4096] weight needs a per-core span of 384.5 MB, over the 256 MB limit (#6882)
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -4214,6 +4227,9 @@ test_suite_config:
                     - constant
                     - torch.truediv.2
                 - name: torch.cat
+                  mode: xfail_strict
+                  raises: RuntimeError
+                  reason: 'the recorded operands disagree outside dim 0 (65 vs 1), so the CPU reference itself raises (no issue yet; #6937)'
                   sample_inputs_func:
                     args:
                       - tensor_list:
@@ -5631,6 +5647,9 @@ test_suite_config:
                     is_causal: false
                     scale: 0.0078125
                 - name: torch.cat
+                  mode: xfail_strict
+                  raises: RuntimeError
+                  reason: 'the recorded operands disagree outside dim 0 (66 vs 1), so the CPU reference itself raises (no issue yet; #6937)'
                   sample_inputs_func:
                     args:
                       - tensor_list:
@@ -7048,6 +7067,9 @@ test_suite_config:
                     is_causal: false
                     scale: 0.0078125
                 - name: torch.cat
+                  mode: xfail_strict
+                  raises: RuntimeError
+                  reason: 'the recorded operands disagree outside dim 0 (67 vs 1), so the CPU reference itself raises (no issue yet; #6937)'
                   sample_inputs_func:
                     args:
                       - tensor_list:
@@ -8465,6 +8487,9 @@ test_suite_config:
                     is_causal: false
                     scale: 0.0078125
                 - name: torch.cat
+                  mode: xfail_strict
+                  raises: RuntimeError
+                  reason: 'the recorded operands disagree outside dim 0 (68 vs 1), so the CPU reference itself raises (no issue yet; #6937)'
                   sample_inputs_func:
                     args:
                       - tensor_list:
@@ -9882,6 +9907,9 @@ test_suite_config:
                     is_causal: false
                     scale: 0.0078125
                 - name: torch.cat
+                  mode: xfail_strict
+                  raises: RuntimeError
+                  reason: 'the recorded operands disagree outside dim 0 (69 vs 1), so the CPU reference itself raises (no issue yet; #6937)'
                   sample_inputs_func:
                     args:
                       - tensor_list:
@@ -11299,6 +11327,9 @@ test_suite_config:
                     is_causal: false
                     scale: 0.0078125
                 - name: torch.cat
+                  mode: xfail_strict
+                  raises: RuntimeError
+                  reason: 'the recorded operands disagree outside dim 0 (70 vs 1), so the CPU reference itself raises (no issue yet; #6937)'
                   sample_inputs_func:
                     args:
                       - tensor_list:
@@ -12716,6 +12747,9 @@ test_suite_config:
                     is_causal: false
                     scale: 0.0078125
                 - name: torch.cat
+                  mode: xfail_strict
+                  raises: RuntimeError
+                  reason: 'the recorded operands disagree outside dim 0 (71 vs 1), so the CPU reference itself raises (no issue yet; #6937)'
                   sample_inputs_func:
                     args:
                       - tensor_list:
@@ -12860,6 +12894,9 @@ test_suite_config:
                     is_causal: false
                     scale: 0.0078125
                 - name: torch.cat
+                  mode: xfail_strict
+                  raises: RuntimeError
+                  reason: 'the recorded operands disagree outside dim 0 (72 vs 1), so the CPU reference itself raises (no issue yet; #6937)'
                   sample_inputs_func:
                     args:
                       - tensor_list:
@@ -13012,6 +13049,9 @@ test_suite_config:
                     is_causal: false
                     scale: 0.0078125
                 - name: torch.cat
+                  mode: xfail_strict
+                  raises: RuntimeError
+                  reason: 'the recorded operands disagree outside dim 0 (73 vs 1), so the CPU reference itself raises (no issue yet; #6937)'
                   sample_inputs_func:
                     args:
                       - tensor_list:
@@ -13164,6 +13204,9 @@ test_suite_config:
                     is_causal: false
                     scale: 0.0078125
                 - name: torch.cat
+                  mode: xfail_strict
+                  raises: RuntimeError
+                  reason: 'the recorded operands disagree outside dim 0 (74 vs 1), so the CPU reference itself raises (no issue yet; #6937)'
                   sample_inputs_func:
                     args:
                       - tensor_list:
@@ -13316,6 +13359,9 @@ test_suite_config:
                     is_causal: false
                     scale: 0.0078125
                 - name: torch.cat
+                  mode: xfail_strict
+                  raises: RuntimeError
+                  reason: 'the recorded operands disagree outside dim 0 (75 vs 1), so the CPU reference itself raises (no issue yet; #6937)'
                   sample_inputs_func:
                     args:
                       - tensor_list:
@@ -13468,6 +13514,9 @@ test_suite_config:
                     is_causal: false
                     scale: 0.0078125
                 - name: torch.cat
+                  mode: xfail_strict
+                  raises: RuntimeError
+                  reason: 'the recorded operands disagree outside dim 0 (76 vs 1), so the CPU reference itself raises (no issue yet; #6937)'
                   sample_inputs_func:
                     args:
                       - tensor_list:
@@ -13620,6 +13669,9 @@ test_suite_config:
                     is_causal: false
                     scale: 0.0078125
                 - name: torch.cat
+                  mode: xfail_strict
+                  raises: RuntimeError
+                  reason: 'the recorded operands disagree outside dim 0 (77 vs 1), so the CPU reference itself raises (no issue yet; #6937)'
                   sample_inputs_func:
                     args:
                       - tensor_list:
@@ -13772,6 +13824,9 @@ test_suite_config:
                     is_causal: false
                     scale: 0.0078125
                 - name: torch.cat
+                  mode: xfail_strict
+                  raises: RuntimeError
+                  reason: 'the recorded operands disagree outside dim 0 (78 vs 1), so the CPU reference itself raises (no issue yet; #6937)'
                   sample_inputs_func:
                     args:
                       - tensor_list:

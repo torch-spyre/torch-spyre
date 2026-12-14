@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""spyre-bench command line: validate, explain, ids, plan, run, upload, ondemand, verdict, accept, reference, invalidate, analyze, dataset, catalogs, query, gen-schemas."""
+"""spyre-bench command line: validate, explain, ids, plan, run, upload, ondemand, verdict, accept, reference, invalidate, analyze, dataset, catalogs, suites, mk, query, gen-schemas."""
 
 import sys
 
@@ -46,6 +46,8 @@ VERBS = {
         "add, list and check datasets: store staging plus Dataset/Asset definitions",
     ),
     "catalogs": ("spyre_bench.catalog_path", "the shared catalogs this package ships, and where to find them"),
+    "suites": ("spyre_bench.suite_path", "the benchmark bundles this package ships, for Project.spec.adopts"),
+    "mk": ("spyre_bench.mk_path", "the Make fragment this package ships, for a repo to -include"),
     "query": ("spyre_bench.query", "read stored results: overview, suites, one benchmark's series, compare"),
     "gen-schemas": ("spyre_bench.gen_schemas", "regenerate (or --check) the core JSON Schemas"),
 }

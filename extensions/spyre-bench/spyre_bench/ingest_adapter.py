@@ -53,7 +53,12 @@ HINT = (
     "install the ingest from a checkout: uv pip install 'extensions/spyre-bench[ingest]' or uv run --extra ingest "
     "(the extra is not installable from a package index); or vendor INGEST_MODULE (docs/README.md)"
 )
+# Generic profile names and the product spellings they replace resolve to the same ingest constant, so
+# the key list (and every id derived from it) is identical either way. See engine.ID_PROFILES.
 PROFILE_SOURCES = {
+    "kernel": ("spyre_clickhouse_ingest.results", "_V2_BENCH_ID_KEYS"),
+    "serve": ("spyre_clickhouse_ingest.vllm", "BENCH_ID_KEYS"),
+    "serve-sweep": ("spyre_clickhouse_ingest.vllm", "SWEEP_ID_KEYS"),
     "perf-kernel": ("spyre_clickhouse_ingest.results", "_V2_BENCH_ID_KEYS"),
     "vllm": ("spyre_clickhouse_ingest.vllm", "BENCH_ID_KEYS"),
     "vllm-sweep": ("spyre_clickhouse_ingest.vllm", "SWEEP_ID_KEYS"),
