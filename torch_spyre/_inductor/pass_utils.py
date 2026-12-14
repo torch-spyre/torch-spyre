@@ -3934,7 +3934,6 @@ def compute_size1_restickify_target(
     scattered dim's size from the op alone, and without it the indirect
     symbol is dropped from the coordinates.
     """
-
     # Local import avoids circular dependency (propagate_layouts imports pass_utils).
     from .propagate_layouts import PropArg  # noqa: PLC0415
 

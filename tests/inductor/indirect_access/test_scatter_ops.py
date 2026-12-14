@@ -88,16 +88,6 @@ _SR_TWO = rejection(
     r"Could not run 'aten::scatter_reduce.two_out'",
 )
 
-# The scatter's destination is re-tiled so its stick sits on a size-1 dim; the
-# copy-back into the destination is then a restickify whose input is elided, which
-# needs a gap dim on the destination itself, and insert_restickify_padding cannot
-# pad a buffer written in place. TODO(#6163): restickify into a fresh buffer first.
-_SLICED_RESTICKIFY = rejection(
-    6163,
-    "compile scatter-family write (index_fill_ / scatter / scatter_reduce): the copy-back out of the re-tiled destination cannot be padded in place.",
-    r"insert_restickify_padding: restickify written into a slice of another buffer",
-)
-
 
 def _router_index(T, E, K, seed=0):
     g = torch.Generator().manual_seed(seed)

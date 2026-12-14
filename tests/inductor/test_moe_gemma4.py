@@ -270,9 +270,7 @@ INDIRECT_RESTICKIFY_ARGS = _xfail(
     "restickify of an indirect store keeps its index arg in op_spec",
     "restickify op_spec has 3 args",
 )
-# With the scatter re-tile fixed, the decode combine gets to restickify padding,
-# where the restickify writes into a slice of another buffer.
-SLICED_RESTICKIFY_PADDING = _xfail(
+SCATTER_IA_RETILE = _xfail(
     InductorError,
     "insert_restickify_padding cannot pad a restickify written into a slice of "
     "another buffer (scatter-IA index buffer re-tiling)",
@@ -1114,7 +1112,7 @@ def test_G4_GM_003_grouped_mm_expert_ffn(execution_mode, T):
             "aten::_index_put_impl_",
         ),
         compiled=INDIRECT_RESTICKIFY_ARGS,
-        decode_compiled=SLICED_RESTICKIFY_PADDING,
+        decode_compiled=SCATTER_IA_RETILE,
     ),
 )
 def test_G4_GM_004_inverse_permute_fp32_combine(execution_mode, T):
