@@ -556,6 +556,7 @@ class _KnownFailure(NamedTuple):
 _SCHEDULER_FAILURE = "sbf-run-scheduler-on-sdsc: failed on program"
 _NO_STICK_MECHANISM = "no mechanism to resolve stick incompatibility"
 _OUTSIDE_BOUND = "elements outside"
+_NO_QFP8WT_WEIGHT = "has no QFP8WT weight operand"
 
 # Order matters: a case takes the first entry that matches it (first match wins),
 # both in _expect_known_failure and in _cases' pruning. Put narrower patterns
@@ -610,9 +611,9 @@ _KNOWN_FAILURES = [
         r"(3d_pv_32x64x64x128|4d_prefill_pv_1x32x64x64x128"
         r"|4d_global_prefill_pv_1x16x(12x12|24x24)x512)-cores\d+",
         InductorError,
-        "StopIteration",
-        "#6437: [fp8] scaled_bmm: P@V with sub-stick K raises StopIteration in "
-        "_cost_model_matmul_planner (no QFP8WT input)",
+        _NO_QFP8WT_WEIGHT,
+        "#6437: [fp8] scaled_bmm: P@V with sub-stick K has no QFP8WT input, so "
+        "_cost_model_matmul_planner rejects it",
     ),
     _KnownFailure(
         "test_boundary",

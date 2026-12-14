@@ -91,9 +91,9 @@ _NO_DIM_MAPPING = "Could not find any suitable dimension mapping"
 _STICK_MULTIPLE = "Expect parameter value is multiple of stick size"
 _NO_CANDIDATE = "There must be at least one valid candidate"
 _SPLATTING = "No system in place for splatting of data formats with <16b"
-# Both errors below have an empty message, so the fragment comes from the
-# traceback: the function that raises StopIteration, and the failing assert.
-_PLANNER = "_cost_model_matmul_planner"
+_PLANNER = "has no QFP8WT weight operand"
+# This assert has an empty message, so the fragment comes from the traceback:
+# the failing source line.
 _C_IN_SIZE_ASSERT = "len(c_in_size) == len(projected_dim_order)"
 
 _ISSUE_6914 = (
@@ -109,8 +109,7 @@ _ISSUE_6918 = (
     "and the core count is high"
 )
 _ISSUE_6437 = (
-    "#6437: [fp8] scaled_bmm: StopIteration in _cost_model_matmul_planner "
-    "(no QFP8WT input)"
+    "#6437: [fp8] scaled_bmm: _cost_model_matmul_planner finds no QFP8WT input"
 )
 _ISSUE_2831 = (
     "#2831: FP8 _scaled_mm fails for K not a multiple of 128 "
