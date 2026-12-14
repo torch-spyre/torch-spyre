@@ -51,21 +51,55 @@ namespace py = pybind11;
 namespace spyre {
 
 /*
+ * Whether device dim `j` is padding the compiler added, holding no host
+ * element: a non-stick dim with stride_map 0 that records one valid element.
+ * The padding pass records that; the geometry alone could also be a dim of
+ * data, and a layout with unknown valid elements ({}) has no padding dim.
+ */
+auto is_padding_dim(const SpyreTensorLayout& stl, int j) -> bool {
+  const int device_rank = stl.stride_map.size();
+  if (j >= device_rank - 1 || stl.device_size[j] <= 1 ||
+      stl.stride_map[j] != 0) {
+    return false;
+  }
+  const auto valid = stl.valid_elements.find({j});
+  return valid != stl.valid_elements.end() && valid->second == 1;
+}
+
+/*
+ * Device dim that counts the sticks of the stick dim.
+ *
+ * The default layout is [..., stick count, rows, stick], so the stick count is
+ * the second dim outside the stick. Padding dims are skipped on the way out:
+ * a size-1 restickify's gap dim can sit just outside the stick. When fewer
+ * than two data dims sit outside the stick, the position rank - 3 (or 0) is
+ * kept.
+ */
+auto stick_count_dim_index(const SpyreTensorLayout& stl) -> int {
+  const int device_rank = stl.stride_map.size();
+  int data_dims = 0;
+  for (int j = device_rank - 2; j >= 0; j--) {
+    if (is_padding_dim(stl, j)) continue;
+    if (++data_dims == 2) return j;
+  }
+  return device_rank > 2 ? device_rank - 3 : 0;
+}
+
+/*
  * CPU stride for a dimension.
  *
  * @param sizes: dimension sizes of the CPU tensor
  * @param strides: dimension strides of the CPU tensor
- * @param device_sizes: dimension sizes of dev tensor
- * @param stride_map: mapping of strides of the CPU tensor to sizes of dev
- *                    tensor
+ * @param stl: SpyreTensorLayout of dev tensor
  * @return index in `strides` that the `stride_map` value corresponds to.
  */
 auto get_dim_map(c10::IntArrayRef sizes, c10::IntArrayRef strides,
-                 c10::IntArrayRef device_sizes, c10::IntArrayRef stride_map)
-    -> std::vector<int> {
+                 const SpyreTensorLayout& stl) -> std::vector<int> {
+  const std::vector<int64_t>& device_sizes = stl.device_size;
+  const std::vector<int64_t>& stride_map = stl.stride_map;
   const int host_rank = strides.size();
   const int device_rank = stride_map.size();
-  const int stick_dim_index = device_rank > 2 ? device_rank - 3 : 0;
+  const int stick_dim_index = stick_count_dim_index(stl);
 
   std::vector<int64_t> max_stride_le(device_rank, 0);
   std::vector<int> dim_map(device_rank, -1);
@@ -102,17 +136,15 @@ auto get_dim_map(c10::IntArrayRef sizes, c10::IntArrayRef strides,
  *
  * @param sizes: dimension sizes of the CPU tensor
  * @param strides: dimension strides of the CPU tensor
- * @param device_sizes: dimension sizes of dev tensor
- * @param stride_map: mapping of strides of the CPU tensor to sizes of dev
- *                    tensor
+ * @param stl: SpyreTensorLayout of dev tensor
  * @return ordered indices (from back-to-front) in `stride_map` that the
  *         `strides` value corresponds to
  */
 auto get_tile_map(c10::IntArrayRef sizes, c10::IntArrayRef strides,
-                  c10::IntArrayRef device_sizes, c10::IntArrayRef stride_map)
+                  const SpyreTensorLayout& stl)
     -> std::vector<std::vector<int>> {
-  const std::vector<int> dim_map =
-      get_dim_map(sizes, strides, device_sizes, stride_map);
+  const std::vector<int> dim_map = get_dim_map(sizes, strides, stl);
+  c10::IntArrayRef stride_map = stl.stride_map;
 
   const int host_rank = strides.size();
   const int device_rank = stride_map.size();
@@ -440,8 +472,7 @@ auto get_device_stride_infos(
     bool whole_dense_copy,
     std::vector<deeptools::perdim_element_arrangement>& dimwise_ea,
     EaPairBoundary& ea_boundary) -> std::vector<DataConversionStrideInfo> {
-  std::vector<std::vector<int>> tile_map =
-      get_tile_map(sizes, strides, stl.device_size, stl.stride_map);
+  std::vector<std::vector<int>> tile_map = get_tile_map(sizes, strides, stl);
 
   const int host_rank = strides.size();
   const int device_rank = stl.stride_map.size();
@@ -887,7 +918,7 @@ auto to_host_stride_map(const SpyreTensorLayout& stl,
     -> std::vector<int64_t> {
   const int host_rank = dev_strides.size();
   const std::vector<std::vector<int>> tile_map =
-      get_tile_map(dev_sizes, dev_strides, stl.device_size, stl.stride_map);
+      get_tile_map(dev_sizes, dev_strides, stl);
 
   std::vector<int64_t> host_stride_map = stl.stride_map;
   for (int i = 0; i < host_rank; i++) {
@@ -1292,7 +1323,7 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
 
     // Pass 2: Compute missing values (tiles) using dst_stride_map values.
     const std::vector<std::vector<int>> tile_map =
-        get_tile_map(dma_sizes, dma_strides, stl.device_size, stl.stride_map);
+        get_tile_map(dma_sizes, dma_strides, stl);
 
     for (int i = 0; i < dma_rank; i++) {
       for (const int& j : tile_map[i]) {
@@ -2290,10 +2321,12 @@ at::Tensor& spyre_set_storage(at::Tensor& result, at::Storage storage,
                   info.global_shape, ", contiguous, offset 0, dtype ",
                   info.dtype, " (got shape ", size, ", strides ", stride,
                   ", offset ", storage_offset, ")");
+      // Validate before mutating, the same ordering as
+      // spyre_set_source_tensor: a dtype round-trip RESULT has no device
+      // layout and must be rejected before at::cpu::set_ rebinds it. The
+      // rebind keeps the same TensorImpl, so the pointer stays valid after.
+      auto* impl = spyre_impl_or_reject(result, "set_", kSetAdvice);
       auto& out = at::cpu::set_(result, storage, storage_offset, size, stride);
-      // The tensor's device layout describes one shard; a plain (unified)
-      // tensor set onto sharded storage takes it over now.
-      auto* impl = spyre_impl_or_reject(out, "set_", kSetAdvice);
       // A plain tensor can carry a max reservation (spyre_empty_reserved*/
       // spyre_empty_with_layout) and still take sharded storage here. The
       // reserved_dims map describes the old unified allocation, and must not
@@ -2302,6 +2335,8 @@ at::Tensor& spyre_set_storage(at::Tensor& result, at::Storage storage,
       // set_.source_Tensor path re-copies the source's reservation after
       // this call.
       impl->reserved_dims.clear();
+      // The tensor's device layout describes one shard; a plain (unified)
+      // tensor set onto sharded storage takes it over now.
       std::vector<int64_t> shard_size = info.global_shape;
       shard_size[info.shard_dim] /= info.num_shards;
       impl->spyre_layout = SpyreTensorLayout(shard_size, info.dtype);
@@ -2627,8 +2662,9 @@ void copy_sharded(const at::Tensor& self, const at::Tensor& dst) {
       for (int64_t i = 0; i < info.num_shards; ++i) {
         shard_views.push_back(spyre_shard_view(sharded, i));
         const at::Tensor& shard = shard_views.back();
-        at::Tensor host_slice =
-            (host2device ? host_src : host).narrow(dim, i * extent, extent);
+        // host_src is host itself unless H2D materialized a dense copy, so
+        // it names the right source in both directions.
+        at::Tensor host_slice = host_src.narrow(dim, i * extent, extent);
         if (host2device) {
           stream.copyAsync(host_slice, shard);
           continue;
@@ -2754,8 +2790,7 @@ at::Tensor spyre_copy_from(const at::Tensor& self, const at::Tensor& dst,
       } else if (dma_numel > self.numel()) {
         auto stl = spyre_impl->spyre_layout;
         const std::vector<std::vector<int>> tile_map =
-            get_tile_map(spyre_impl->dma_sizes, spyre_impl->dma_strides,
-                         stl.device_size, stl.stride_map);
+            get_tile_map(spyre_impl->dma_sizes, spyre_impl->dma_strides, stl);
         // Iterate through each dimension in self and ensure it either is found
         // in dma_strides or is a valid view of a stride in dma_strides.
         //
@@ -2966,9 +3001,9 @@ const at::Tensor& spyre_resize_(
                 info.global_shape.size(), " (its shard dim ", info.shard_dim,
                 " names an axis of that rank); requested shape ", size_int,
                 " has rank ", rank);
-    TORCH_CHECK(rank > 0 && info.shard_dim < rank,
-                "resize_ of a sharded Spyre tensor to shape ", size_int,
-                " leaves its shard dim ", info.shard_dim, " out of range");
+    // The rank check above pins rank == the global rank, and shard_dim is
+    // always inside the global rank, so shard_dim is in range here by
+    // construction -- no separate bounds check is needed.
     TORCH_CHECK(size_int[info.shard_dim] > 0 &&
                     size_int[info.shard_dim] % info.num_shards == 0,
                 "resize_ of a sharded Spyre tensor to shape ", size_int,
@@ -3001,7 +3036,9 @@ const at::Tensor& spyre_resize_(
     // The old shard storage may still receive an in-flight device write.
     // Replacing it below drops the last reference and frees it (the
     // allocator has no deferred-free machinery), so wait for the stream
-    // first -- the same idiom the D2H staging copy uses.
+    // first -- the same idiom the D2H staging copy uses. The wait covers
+    // the CURRENT stream only (the one every copy and kernel in this file
+    // submits to), not a device-wide sync.
     getCurrentStream(self.device()).synchronize();
     self_impl->set_storage_keep_dtype(c10::Storage(std::move(storage_impl)));
     self_impl->set_sizes_contiguous(size_int);
