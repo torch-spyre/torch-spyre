@@ -431,7 +431,9 @@ def ops_in_offset_mutation_component(
             successors.setdefault(dep.name, set()).add(op.name)
         layout = getattr(op, "layout", None)
         if isinstance(layout, MutationLayoutSHOULDREMOVE):
-            target = layout.target.get_name()
+            # The name MutationLayoutSHOULDREMOVE itself marks mutated: the
+            # target unwrapped to its Buffer.
+            target = layout.get_buffer().get_name()
             successors.setdefault(op.name, set()).add(target)
             successors.setdefault(target, set()).add(op.name)
 
