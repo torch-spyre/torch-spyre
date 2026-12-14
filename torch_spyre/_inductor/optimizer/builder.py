@@ -219,7 +219,7 @@ class _Build:
         self.factory = builder.ops
         self.lowering = lowering
         self.division_is_fixed = division_is_fixed
-        self.graph = SpyreOptimizationGraph()
+        self.graph = SpyreOptimizationGraph(division_is_fixed=division_is_fixed)
         self.leaf_ops = list(all_ops(lowering.operations))
         self.op_of = {op.get_name(): op for op in self.leaf_ops}
         self.deferred = deferred_work_division(lowering)
