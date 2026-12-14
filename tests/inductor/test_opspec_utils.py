@@ -268,6 +268,83 @@ class TestPerCoreExtent(unittest.TestCase):
         with self.assertRaises(NotImplementedError):
             per_core_extent(arg, {d1: 7})
 
+    def test_a_bare_trailing_axis_is_never_divided(self):
+        """The trailing axis keeps its extent whatever its coordinate is."""
+        d0, d1, d2 = sympy.symbols("d0 d1 d2")
+        arg = self._arg([16, 512, 64], [d0, d1, d2])
+        self.assertEqual(
+            per_core_extent(arg, {d2: 2}), ([16, 512, 64], [None, None, None])
+        )
+
+    def test_an_unclassifiable_trailing_coordinate_is_tolerated(self):
+        """The trailing axis is never divided, so a coordinate of no known form
+        there (several symbols, or an offset) neither refuses nor takes part in the
+        counts: the other axes divide as usual."""
+        d0, d1 = sympy.symbols("d0 d1")
+        for trailing in (d0 + d1, 2 * d0 + 1):
+            arg = self._arg([2, 64], [sympy.floor(d0 / 64), trailing])
+            self.assertEqual(per_core_extent(arg, {d0: 2}), ([1, 64], [d0, None]))
+
+    def test_an_unclassifiable_coordinate_off_the_trailing_axis_is_refused(self):
+        d0, d1 = sympy.symbols("d0 d1")
+        arg = self._arg([2, 64], [2 * d0 + 1, sympy.Mod(d1, 64)])
+        with self.assertRaises(NotImplementedError):
+            per_core_extent(arg, {d1: 2})
+
+    def test_a_within_stick_axis_in_the_middle_is_never_divided(self):
+        """An entry axis cut into outer and within-stick axes: the divisor goes to
+        the outer one, the within-stick one keeps its stick."""
+        c0, c1 = sympy.symbols("c0 c1")
+        arg = self._arg(
+            [4, 4, 32, 64],
+            [
+                sympy.floor(c1 / 64),
+                sympy.floor(c0 / 32),
+                sympy.Mod(c0, 32),
+                sympy.Mod(c1, 64),
+            ],
+        )
+        self.assertEqual(
+            per_core_extent(arg, {c0: 2}),
+            ([4, 2, 32, 64], [None, c0, None, None]),
+        )
+
+    def test_a_divisor_the_outer_axis_cannot_absorb_is_refused(self):
+        """It is not passed on to the within-stick axis, which would split a
+        stick."""
+        c0, c1 = sympy.symbols("c0 c1")
+        arg = self._arg(
+            [4, 2, 32, 64],
+            [
+                sympy.floor(c1 / 64),
+                sympy.floor(c0 / 32),
+                sympy.Mod(c0, 32),
+                sympy.Mod(c1, 64),
+            ],
+        )
+        with self.assertRaises(NotImplementedError):
+            per_core_extent(arg, {c0: 4})
+
+    def test_two_within_stick_axes_of_one_symbol_are_refused(self):
+        c0 = sympy.Symbol("c0")
+        arg = self._arg(
+            [2, 32, 32],
+            [sympy.floor(c0 / 32), sympy.Mod(c0, 32), sympy.Mod(c0, 32)],
+        )
+        with self.assertRaises(NotImplementedError) as ctx:
+            per_core_extent(arg, {c0: 2})
+        self.assertIn("within-stick", str(ctx.exception))
+
+    def test_two_outer_stick_axes_of_one_symbol_are_refused(self):
+        c0, c1 = sympy.symbols("c0 c1")
+        arg = self._arg(
+            [4, 2, 64],
+            [sympy.floor(c0 / 32), sympy.floor(c0 / 64), sympy.Mod(c1, 64)],
+        )
+        with self.assertRaises(NotImplementedError) as ctx:
+            per_core_extent(arg, {c0: 2})
+        self.assertIn("outer-stick", str(ctx.exception))
+
 
 class TestPlaceholderAxes(unittest.TestCase):
     """Which output axes stand in for something the op does not write.
