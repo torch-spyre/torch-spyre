@@ -59,7 +59,7 @@ import enum
 import functools
 import logging
 from collections.abc import Callable, Iterator, Sequence
-from typing import TYPE_CHECKING, Any, ClassVar, NoReturn
+from typing import TYPE_CHECKING, Any, ClassVar, NoReturn, TypeAlias, assert_never
 
 from torch_spyre._C import DataFormats, ElementArrangement
 from torch_spyre._inductor.codegen.compute_ops import num_bytes
@@ -280,7 +280,7 @@ class Division:
     index comes from an ``scf.for``, a division's comes from this core's place in
     the grid -- ``(compute_tile_id // inner) % div`` -- so the two differ only in
     where the index value is read, and the plan carries them in one ordered list
-    (divisions first, outermost) whose coefficients ``Access.index_coeffs``
+    (divisions first, outermost) whose coefficients ``AccessBase.index_coeffs``
     holds.
 
     ``symbol`` is the iteration symbol's name, kept for messages only: emission
@@ -338,8 +338,8 @@ class Buffer:
 
 
 @dataclasses.dataclass(frozen=True)
-class Access:
-    """One (OpSpec, TensorArg) access; sole input to an access tile.
+class AccessBase:
+    """The fields every access has: what a tile covers and how it is placed.
 
     ``extent`` is the tile's own extent: ``device_size``, divided by whatever
     work division splits an axis across cores.  The *buffer* extent grows back
@@ -363,15 +363,35 @@ class Access:
     arrangement unless the recipe says the operand reads the buffer unfused
     (``Recipe.unfused``), which is why it is passed in rather than read off the arg.
 
-    ``buffer`` is what the access is a tile *of*, so a record carries its own way
-    back to the view; ``None`` for an internal (threaded) buffer, which has no
-    view because it never reaches memory.
+    Not built directly: ``Access`` is the family of the records that add to it.
     """
 
     extent: tuple[int, ...]
     index_coeffs: tuple[tuple[int, ...], ...]  # [view dim][level]
     elems: ElemTypes
+
+    def moved_by(self, level: int) -> bool:
+        """Whether stepping ``level`` moves this access's tile."""
+        return any(row[level] for row in self.index_coeffs)
+
+
+@dataclasses.dataclass(frozen=True)
+class PlainAccess(AccessBase):
+    """One (OpSpec, TensorArg) access; sole input to an access tile.
+
+    The tile is indexed by every level, and the view is the whole buffer's.
+
+    ``buffer`` is what the access is a tile *of*, so a record carries its own way
+    back to the view; ``None`` for an internal (threaded) buffer, which has no
+    view because it never reaches memory.
+    """
+
     buffer: Buffer | None = None  # None for an internal (threaded) buffer
+
+
+# The family: every record that is an access.  ``Access`` is what annotations
+# that mean "any access" say; a ``match`` names the variants.
+Access: TypeAlias = PlainAccess
 
 
 # ---------------------------------------------------------------------------
@@ -429,7 +449,7 @@ class Indexing:
     output.  Zero and not an arbitrary constant, because a tile is placed by its
     access indices and an operand axis that walks nothing is read at the tile's own
     origin; a non-zero offset would be an addressing decision, and addressing is
-    ``Access.index_coeffs``' business.
+    ``AccessBase.index_coeffs``' business.
 
     A row is otherwise a bare dim index per position, which is every map in scope
     and not every map there is: a *linearised* map such as
@@ -1171,7 +1191,7 @@ def _access(
     layout: Layout,
     elems: ElemTypes,
     buffer: Buffer | None = None,
-) -> Access:
+) -> PlainAccess:
     """The access record for one ``(OpSpec, TensorArg)``.
 
     ``extent`` is the per-core tile extent and ``rows`` is one step vector per
@@ -1194,7 +1214,7 @@ def _access(
             f"access rank {len(extent)} != buffer rank {len(layout.extent)}"
         )
     index_coeffs = tuple(tuple(int(row[i]) for row in rows) for i in range(len(extent)))
-    return Access(
+    return PlainAccess(
         extent=extent,
         index_coeffs=index_coeffs,
         elems=elems,
@@ -1900,9 +1920,8 @@ class KernelPlan:
         # duplicating each other rather than sharing.  An *input* may legitimately
         # not follow one (every core reads the same operand), which is why this
         # asks the output only.
-        out_coeffs = accesses[buf_id(out)].index_coeffs
         for level, division in enumerate(self.divisions):
-            if not any(row[level] for row in out_coeffs):
+            if not accesses[buf_id(out)].moved_by(level):
                 raise NotImplementedError(
                     f"OpSpec->KTIR: work division splits {division.symbol} across "
                     f"{division.div} cores, but no device axis of the output "
@@ -1942,7 +1961,7 @@ class KernelPlan:
         *,
         head: bool = False,
         unfused: bool = False,
-    ) -> Access:
+    ) -> PlainAccess:
         """``arg``'s access at this depth, registering its buffer on the way.
 
         The buffer record is built here and handed to the access, so the record
@@ -2799,7 +2818,7 @@ class ScopeStack:
     def ivs(self) -> list:
         """The index of every open level, outermost-first.
 
-        What ``Access.index_coeffs`` is zipped against: one coefficient per
+        What ``AccessBase.index_coeffs`` is zipped against: one coefficient per
         enclosing level, in the same order the plan derived them -- the core
         portions of the work divisions first, then one induction variable per
         enclosing loop.
@@ -3140,6 +3159,16 @@ class KtirBuilder:
             )
         )
 
+    def cached_view_key(self, stage: int, buffer: Buffer):
+        """The key of ``stage``'s view of ``buffer`` in ``views``, and the view.
+
+        The view is ``None`` on a miss: the caller builds it and stores it at the
+        key.  The key is one per (stage, buffer), the constraint ``view`` records,
+        so every site that caches a view takes it from here.
+        """
+        key = (stage, buffer.buf_id)
+        return key, self.views.get(key)
+
     def view(self, stage: int, buffer: Buffer):
         """``stage``'s memory view of ``buffer``, emitted at first use in it.
 
@@ -3156,22 +3185,21 @@ class KtirBuilder:
         emits dominates every tile that reads it -- including inside a loop body,
         where the whole stage lives.
         """
-        key = (stage, buffer.buf_id)
-        if key not in self.views:
-            self.views[key] = self.memory_view(self.bases[buffer.buf_id], buffer)
-        return self.views[key]
+        key, view = self.cached_view_key(stage, buffer)
+        if view is None:
+            view = self.views[key] = self.memory_view(self.bases[buffer.buf_id], buffer)
+        return view
 
-    def access_tile(self, access: Access, stage: int):
-        """``ktdp.construct_access_tile`` for ``access``, into ``stage``'s view.
+    def tile_indices(self, access: AccessBase) -> list:
+        """The per-dim index of ``access``'s tile.
 
-        The per-dim index is ``sum_l coeffs[i][l] * iv_l`` over the induction
-        variables of the loops this builder has open -- the record holds the
-        coefficients, the open loops supply the variables, and the two line up
-        because the plan derived one coefficient per enclosing level.  A ``* 1``
-        is not emitted, and an empty sum is the function-entry ``%c0`` rather than
-        a fresh zero, so a dim no level walks indexes the view with the one zero.
+        ``sum_l coeffs[i][l] * iv_l`` over the induction variables of the loops this
+        builder has open -- the record holds the coefficients, the open loops supply
+        the variables, and the two line up because the plan derived one coefficient
+        per enclosing level.  A ``* 1`` is not emitted, and an empty sum is the
+        function-entry ``%c0`` rather than a fresh zero, so a dim no level walks
+        indexes the view with the one zero.
         """
-        sizes = list(access.extent)
         ivs = self.env.ivs()
         indices = []
         for coeffs in access.index_coeffs:
@@ -3187,14 +3215,30 @@ class KtirBuilder:
                 if terms
                 else self.c0
             )
+        return indices
+
+    def access_tile(self, access: Access, stage: int):
+        """``ktdp.construct_access_tile`` for ``access``, into ``stage``'s view.
+
+        Each kind of access names its own view.  The index is built before the
+        view, which is the order the ops come out in.
+        """
+        match access:
+            case PlainAccess():
+                # A threaded buffer has no view, and the plan gives it no access to
+                # tile: reaching here without one is a plan bug, not an unsupported
+                # request.
+                assert access.buffer is not None, "access tile of a buffer with no view"
+                indices = self.tile_indices(access)
+                view = self.view(stage, access.buffer)
+            case _:
+                assert_never(access)
+        sizes = list(access.extent)
         identity = ir.AffineMapAttr.get(ir.AffineMap.get_identity(len(sizes)))
-        # A threaded buffer has no view, and the plan gives it no access to tile:
-        # reaching here without one is a plan bug, not an unsupported request.
-        assert access.buffer is not None, "access tile of a buffer with no view"
         return self.val(
             ktdp.construct_access_tile(
                 result=ktdp.AccessTileType.get(sizes, ir.IndexType.get()),
-                base=self.view(stage, access.buffer),
+                base=view,
                 # How the view is indexed, and the order of the tile's own axes.
                 # Both identity: the tile covers the view one-to-one.
                 base_map=identity,
