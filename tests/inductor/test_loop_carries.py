@@ -22,6 +22,8 @@ storage. No Spyre device is needed.
 """
 
 import unittest
+from dataclasses import replace
+from unittest.mock import patch
 
 import sympy
 import torch
@@ -34,15 +36,19 @@ from torch._inductor.ir import (
     MutationLayoutSHOULDREMOVE,
     Pointwise,
     ReinterpretView,
+    Scatter,
     StorageBox,
     TensorBox,
 )
 from torch._inductor.virtualized import V
 
 from torch_spyre._inductor.deadcode_elimination import deadcode_elimination
-from torch_spyre._inductor.loop_carries import apply_loop_carries
+from torch_spyre._inductor.loop_carries import (
+    apply_loop_carries,
+    elide_loop_carry_self_copies,
+)
 from torch_spyre._inductor.loop_node import LoopCarryRecord
-from torch_spyre._inductor.loop_node import LoopNode
+from torch_spyre._inductor.loop_node import LoopNode, OpsView
 from torch_spyre._inductor.pass_utils import redirect_computed_buffer_reads
 
 
@@ -312,6 +318,194 @@ class TestPureWindow(_CarryGraph):
         writes = {dep.name for dep in node.get_read_writes().writes}
         self.assertIn("storage", writes)
         self.assertIn("upd", writes)
+
+
+class TestElideBoundCarrySelfCopy(_CarryGraph):
+    """Real-IR proof checks, including nested metadata and rejected aliases."""
+
+    def make(
+        self, *, aliased=False, shifted=False, multiple=False, different_loop=False
+    ):
+        self._input("x")
+        self._input("values")
+        storage = self._op("storage", ["x"])
+        other = self._op("other", ["x"])
+        clone = self._op("clone", ["other" if aliased else "storage"])
+        if shifted:
+            clone.data = replace(
+                clone.data, inner_fn=lambda index: V.ops.load("storage", index[0] + 1)
+            )
+        record = LoopCarryRecord("storage", "clone", None)
+        storage._loop_carry_record = record
+        clone._loop_carry_record = record
+        clone.layout = MutationLayoutSHOULDREMOVE(storage)
+
+        def scatter(name):
+            op = ComputedBuffer(
+                name=name,
+                layout=MutationLayoutSHOULDREMOVE(storage),
+                data=Scatter(
+                    device=torch.device("cpu"),
+                    dtype=torch.float32,
+                    inner_fn=lambda index: V.ops.load("values", index[0]),
+                    ranges=[8],
+                    output_indexer=lambda index: [index[0]],
+                ),
+            )
+            op.operation_name = name
+            self.graph.name_to_buffer[name] = op
+            self.graph.name_to_op[name] = op
+            return op
+
+        update = scatter("update")
+        body = [clone, update]
+        if multiple:
+            body.append(scatter("update2"))
+        if different_loop:
+            node = LoopNode(
+                "outer",
+                [
+                    LoopNode(
+                        "a", [clone], induction=None, trip_count=4, carries=[record]
+                    ),
+                    LoopNode("b", [update], induction=None, trip_count=4),
+                ],
+                induction=None,
+                trip_count=2,
+            )
+        else:
+            node = LoopNode(
+                "outer",
+                [
+                    LoopNode(
+                        "inner", body, induction=None, trip_count=4, carries=[record]
+                    )
+                ],
+                induction=None,
+                trip_count=2,
+            )
+        self.graph.operations = [storage, other, node]
+        self.graph.graph_outputs = []
+        return storage, clone, update, node
+
+    def test_removes_self_copy_and_repairs_nested_carry_record(self):
+        storage, clone, update, node = self.make()
+        elide_loop_carry_self_copies(self.graph)
+        self.assertEqual([o.get_name() for o in node.body[0].body], ["update"])
+        self.assertEqual(node.body[0].carries[0].update_name, "update")
+        self.assertEqual(storage._loop_carry_record.update_name, "update")
+        self.assertIs(update._loop_carry_record, storage._loop_carry_record)
+        self.assertIn("clone", self.graph.removed_buffers)
+        elide_loop_carry_self_copies(self.graph)
+        self.assertIn("clone", self.graph.removed_buffers)
+
+    def test_keeps_copy_from_different_storage(self):
+        _, clone, _, node = self.make(aliased=True)
+        elide_loop_carry_self_copies(self.graph)
+        self.assertIn(clone, node.body[0].body)
+
+    def test_keeps_copy_with_different_address_mapping(self):
+        _, clone, _, node = self.make(shifted=True)
+        elide_loop_carry_self_copies(self.graph)
+        self.assertIn(clone, node.body[0].body)
+
+    def test_keeps_copy_when_update_is_ambiguous(self):
+        _, clone, _, node = self.make(multiple=True)
+        elide_loop_carry_self_copies(self.graph)
+        self.assertIn(clone, node.body[0].body)
+
+    def test_keeps_copy_for_a_different_loop(self):
+        _, clone, _, node = self.make(different_loop=True)
+        elide_loop_carry_self_copies(self.graph)
+        self.assertIn(clone, node.body[0].body)
+
+    def test_keeps_copy_with_a_live_alias_reader(self):
+        _, clone, _, node = self.make()
+        reader = self._op("reader", ["clone"])
+        node.body[0].body.insert(1, reader)
+        elide_loop_carry_self_copies(self.graph)
+        self.assertIn(clone, node.body[0].body)
+
+    def test_keeps_copy_when_alias_reader_is_unknown(self):
+        _, clone, update, node = self.make()
+        with patch.object(
+            update, "get_read_writes", side_effect=RuntimeError("unknown")
+        ):
+            elide_loop_carry_self_copies(self.graph)
+        self.assertIn(clone, node.body[0].body)
+
+    def test_binding_then_elision_redirects_readers_and_graph_output(self):
+        storage, clone, update, node = self.make()
+        clone.layout = _layout()
+        reader = self._op("reader", ["clone"])
+        node.body[0].body.insert(1, reader)
+        self.graph.graph_outputs = [TensorBox(StorageBox(clone))]
+        apply_loop_carries(self.graph)
+        elide_loop_carry_self_copies(self.graph)
+        self.assertEqual(
+            [o.get_name() for o in node.body[0].body], ["reader", "update"]
+        )
+        self.assertEqual(self._reads(self._by_name("reader")), {"storage"})
+        self.assertEqual(self.graph.graph_outputs[0].get_name(), "storage")
+        self.assertEqual(storage._loop_carry_record.update_name, "update")
+        self.assertIs(update.layout.get_buffer(), storage)
+        # A second binding pass must find the surviving declared update.
+        apply_loop_carries(self.graph)
+
+    def test_repairs_shared_outer_and_inner_records_through_flat_view(self):
+        storage, _, update, node = self.make()
+        node.carries = node.body[0].carries
+        self.graph.operations = OpsView(self.graph.operations)
+        elide_loop_carry_self_copies(self.graph)
+        record = storage._loop_carry_record
+        self.assertIs(node.carries[0], record)
+        self.assertIs(node.body[0].carries[0], record)
+        self.assertIs(update._loop_carry_record, record)
+        self.assertEqual(record.update_name, "update")
+
+    def test_keeps_copy_with_live_graph_output_alias(self):
+        _, clone, _, node = self.make()
+        self.graph.graph_outputs = [TensorBox(StorageBox(clone))]
+        elide_loop_carry_self_copies(self.graph)
+        self.assertIn(clone, node.body[0].body)
+
+    def test_keeps_copy_when_mutation_precedes_identity(self):
+        _, clone, update, node = self.make()
+        node.body[0].body = [update, clone]
+        elide_loop_carry_self_copies(self.graph)
+        self.assertIn(clone, node.body[0].body)
+
+    def test_keeps_copy_with_another_pointwise_mutation(self):
+        storage, clone, _, node = self.make()
+        other = self._op("another_write", ["storage"])
+        other.layout = MutationLayoutSHOULDREMOVE(storage)
+        node.body[0].body.append(other)
+        elide_loop_carry_self_copies(self.graph)
+        self.assertIn(clone, node.body[0].body)
+
+    def test_keeps_copy_with_partial_range(self):
+        _, clone, _, node = self.make()
+        clone.data = replace(clone.data, ranges=[7])
+        elide_loop_carry_self_copies(self.graph)
+        self.assertIn(clone, node.body[0].body)
+
+    def test_keeps_copy_with_different_dtype(self):
+        _, clone, _, node = self.make()
+        clone.data = replace(clone.data, dtype=torch.float16)
+        elide_loop_carry_self_copies(self.graph)
+        self.assertIn(clone, node.body[0].body)
+
+    def test_keeps_nonidentity_update(self):
+        _, clone, _, node = self.make()
+        clone.data = self._op("sum", ["storage", "values"]).data
+        elide_loop_carry_self_copies(self.graph)
+        self.assertIn(clone, node.body[0].body)
+
+    def test_keeps_copy_with_conflicting_scatter_record(self):
+        _, clone, update, node = self.make()
+        update._loop_carry_record = LoopCarryRecord("storage", "update")
+        elide_loop_carry_self_copies(self.graph)
+        self.assertIn(clone, node.body[0].body)
 
 
 if __name__ == "__main__":
