@@ -2745,15 +2745,27 @@ def test_broadcast_copy_eager(dtype, fn):
     compare_with_cpu(fn, x, atol=0, rtol=0, run_eager=True, run_compile=False)
 
 
-# An offset that's not a whole stick is rejected before the broadcast.
-@expects_raise
+# A source that starts inside a stick is staged through the host, then broadcast
+# on the device like an aligned one (#4329).
+UNALIGNED_BROADCAST_COPY = {
+    "new_stick": lambda x: _copy_into(x[1:65].unsqueeze(1), 64, 8),
+    "fewer_dims": lambda x: _copy_into(x[3:11], 64, 8),
+    "scalar": lambda x: _copy_into(x[5], 64, 8),
+}
+
+
+@pytest.mark.filterwarnings(
+    "ignore::torch_spyre.ops.warning_types.HostStagedCopyWarning"
+)
 @pytest.mark.parametrize(
     "dtype", [torch.int32, torch.float16], ids=lambda d: str(d).split(".")[-1]
 )
-def test_broadcast_copy_unaligned_slice_rejected(dtype):
-    x = _arange(128, dtype=dtype).to(DEVICE)
-    with pytest.raises(InductorError, match="stick-aligned storage_offset"):
-        _copy_into(x[1:65].unsqueeze(1), 64, 8)
+@pytest.mark.parametrize(
+    "fn", UNALIGNED_BROADCAST_COPY.values(), ids=UNALIGNED_BROADCAST_COPY.keys()
+)
+def test_broadcast_copy_unaligned_slice_eager(dtype, fn):
+    x = _arange(128, dtype=dtype)
+    compare_with_cpu(fn, x, atol=0, rtol=0, run_eager=True, run_compile=False)
 
 
 @pytest.mark.parametrize(

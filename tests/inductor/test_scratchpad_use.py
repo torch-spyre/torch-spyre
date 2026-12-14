@@ -1710,7 +1710,7 @@ class TestSolverCapabilities(unittest.TestCase):
         "generates_divisions",
         "chooses_tilings",
         "tilings_from_menu",
-        "linear_cost_only",
+        "ranks_auto_tilings_by_cost",
     )
 
     def _answers(self, cls) -> dict[str, bool]:
@@ -1742,13 +1742,13 @@ class TestSolverCapabilities(unittest.TestCase):
                 "decides_lx_relayouts": True,
                 "generates_divisions": True,
                 "chooses_tilings": True,
+                "ranks_auto_tilings_by_cost": True,
             },
             CpSatLayoutSolver: {
                 **joint,
                 "decides_lx_relayouts": True,
                 "chooses_tilings": True,
                 "tilings_from_menu": True,
-                "linear_cost_only": True,
             },
         }
         for cls, answers in expected.items():
@@ -1776,8 +1776,10 @@ class TestSolverCapabilities(unittest.TestCase):
         type("Placement", (MemoryPlanSolver,), placement(**all_false))
 
         missing = placement(**all_false)
-        del missing["linear_cost_only"]
-        with self.assertRaisesRegex(TypeError, "must answer linear_cost_only"):
+        del missing["ranks_auto_tilings_by_cost"]
+        with self.assertRaisesRegex(
+            TypeError, "must answer ranks_auto_tilings_by_cost"
+        ):
             type("Missing", (MemoryPlanSolver,), missing)
         for implied in ("decides_lx_relayouts", "generates_divisions"):
             with (
@@ -1794,14 +1796,18 @@ class TestSolverCapabilities(unittest.TestCase):
 
         joint = placement(**all_false)
         joint["plan_layout_and_core_divisions"] = lambda self, cost_expr=None: []
-        with self.assertRaisesRegex(
-            TypeError, "tilings_from_menu\\(\\) requires chooses_tilings"
-        ):
-            type(
-                "WithoutTilings",
-                (CoreDivisionLayoutSolver,),
-                {**joint, "tilings_from_menu": classmethod(lambda cls: True)},
-            )
+        for implied in ("tilings_from_menu", "ranks_auto_tilings_by_cost"):
+            with (
+                self.subTest(implied=implied),
+                self.assertRaisesRegex(
+                    TypeError, f"{implied}\\(\\) requires chooses_tilings"
+                ),
+            ):
+                type(
+                    "WithoutTilings",
+                    (CoreDivisionLayoutSolver,),
+                    {**joint, implied: classmethod(lambda cls: True)},
+                )
         with self.assertRaisesRegex(TypeError, "chooses_core_divisions"):
             type(
                 "JointThatDenies",

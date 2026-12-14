@@ -35,10 +35,6 @@ from utils_inductor import expects_raise
 
 F = torch.nn.functional
 
-# The read whose float16 argmax index, of at most 32 elements, the host copy
-# refuses (test_argmax_over_a_dense_reshaped_read_readback_rejected).
-_DENSE_READ_ARGMAX = ("merge (1,32,20,20) (dense)", "argmax")
-
 # A dense relocation measured at most 2x the input on these shapes; the sparse
 # layout measured 64x and more. 8x separates the two with room on either side.
 DENSE_MAX_MEMORY_RATIO = 8.0
@@ -234,9 +230,6 @@ class TestStickRelocation(unittest.TestCase):
                 with self.subTest(f"{read_name} {kind}"):
                     whole = _reduce_after(view, kind)
                     torch.compiler.reset()
-                    if (read_name, kind) == _DENSE_READ_ARGMAX:
-                        # Its index does not read back yet; see the test below.
-                        continue
                     with inductor_config.patch(force_disable_caches=True):
                         out = torch.compile(whole, dynamic=False)(x.to("spyre")).cpu()
                     torch.spyre.synchronize()
@@ -258,21 +251,6 @@ class TestStickRelocation(unittest.TestCase):
                         torch.testing.assert_close(
                             out.float(), ref.float(), atol=5e-2, rtol=1e-2
                         )
-
-    @expects_raise
-    def test_argmax_over_a_dense_reshaped_read_readback_rejected(self):
-        # TODO(#6685): check the index, as above, once the host copy restores a
-        # float16 index of at most 32 elements, whose stick pair is completed by
-        # padding.
-        torch.manual_seed(0)
-        x = torch.randn(1, 32, 20, 20, dtype=torch.float16).abs() + 0.05
-        whole = _reduce_after(lambda a: a.reshape(1, 32, 400), "argmax")
-        torch.compiler.reset()
-        with (
-            inductor_config.patch(force_disable_caches=True),
-            pytest.raises(RuntimeError, match=r"requires whole stick pairs"),
-        ):
-            torch.compile(whole, dynamic=False)(x.to("spyre")).cpu()
 
     def test_prod_does_not_relocate_onto_the_reduced_dim(self):
         # prod cannot reduce along the stick dim (backend #4409), and the widest
@@ -449,15 +427,13 @@ class TestStickRelocation(unittest.TestCase):
             with self.subTest(name):
                 _compile_and_measure(fn, shape, dtype=dtype)
 
-    @expects_raise
     def test_stick_size_change_after_reshape_onto_a_sub_stick_dim(self):
         # #6557 where the only dim the reshape leaves alone has at most 32
-        # elements (the issue's other reproducer is the first case). The
-        # conversion now compiles; it raised "no supported output layout". Its
-        # fp32 result then fits in a single fp32 stick, which the DL16_TO_FP32
-        # read-back rejects, as it does for an unreshaped 4x32 .float() in
-        # test_inductor_ops.py. Which layout served the read is pinned host-side
-        # by TestTypecastOfUnservableRead in tests/tensor/test_coordinates.py.
+        # elements (the issue's other reproducer is the first case). Its fp32
+        # result fits in a single fp32 stick on an outer host dim, whose pair
+        # is completed by padding; the host copy restores and applies it in
+        # both directions. Which layout served the read is pinned host-side by
+        # TestTypecastOfUnservableRead in tests/tensor/test_coordinates.py.
         cases = {
             "(2,8,40) to (2,320)": ((2, 8, 40), lambda x: x.reshape(2, 320).float()),
             "(1,32,20,20) to (1,32,400)": (
@@ -467,15 +443,36 @@ class TestStickRelocation(unittest.TestCase):
         }
         for name, (shape, fn) in cases.items():
             with self.subTest(name):
-                x = torch.randn(*shape, dtype=torch.float16)
-                torch.compiler.reset()
-                with inductor_config.patch(force_disable_caches=True):
-                    out = torch.compile(fn, dynamic=False)(x.to("spyre"))
-                torch.spyre.synchronize()
-                self.assertEqual(out.dtype, torch.float32)
-                self.assertEqual(out.shape, fn(x).shape)
-                with pytest.raises(RuntimeError, match="requires whole stick pairs"):
-                    out.cpu()
+                out, ref = _upcast_random_values(shape, fn)
+                _check_padded_pair_copies(out, ref)
+
+    _ODD_STICKS_ON_AN_OUTER_HOST_DIM = {
+        "(96,8,40) to (96,320)": ((96, 8, 40), lambda x: x.reshape(96, 320).float()),
+        "(2,96,8,40) to (2,96,320)": (
+            (2, 96, 8, 40),
+            lambda x: x.reshape(2, 96, 320).float(),
+        ),
+    }
+
+    def test_odd_stick_count_on_an_outer_host_dim(self):
+        # The reshape puts the float32 stick on host dim 0 (96 elements: 3
+        # sticks, padded to a whole pair), so the copy slices or expands the
+        # padded width across rows of the host tensor, D2H and H2D.
+        for name, (shape, fn) in self._ODD_STICKS_ON_AN_OUTER_HOST_DIM.items():
+            with self.subTest(name):
+                out, ref = _upcast_random_values(shape, fn)
+                _check_padded_pair_copies(out, ref)
+
+    @expects_raise
+    def test_odd_stick_count_on_an_outer_host_dim_into_gapped_host_view_raises(self):
+        # TODO(#6648, #6932): positive once the pair boundary walks a host view
+        # with gaps between rows at its own strides.
+        for name, (shape, fn) in self._ODD_STICKS_ON_AN_OUTER_HOST_DIM.items():
+            with self.subTest(name):
+                out, ref = _upcast_random_values(shape, fn)
+                gapped = torch.zeros(*ref.shape[:-1], 2 * ref.shape[-1])
+                with pytest.raises(RuntimeError, match="odd number of sticks"):
+                    gapped[..., : ref.shape[-1]].copy_(out)
 
     def test_stick_size_change_after_reshape_with_no_free_dim(self):
         # #6557 for a reshape that leaves no dim alone: no dim can take the
@@ -538,6 +535,28 @@ class TestStickRelocation(unittest.TestCase):
                             for s in shapes
                         ]
                     )
+
+
+def _upcast_random_values(shape, fn):
+    """A compiled float16 to float32 ``fn`` on random values, and its CPU result."""
+    torch.manual_seed(0)
+    x = torch.randn(*shape, dtype=torch.float16)
+    torch.compiler.reset()
+    with inductor_config.patch(force_disable_caches=True):
+        out = torch.compile(fn, dynamic=False)(x.to("spyre"))
+    torch.spyre.synchronize()
+    return out, fn(x)
+
+
+def _check_padded_pair_copies(out, ref):
+    """Read ``out`` back (D2H), then write distinct float32 values into it (H2D)
+    and read them back."""
+    # The device holds the float16 input in DLFloat16, one rounding step from it.
+    torch.testing.assert_close(out.cpu(), ref, atol=5e-3, rtol=5e-3)
+    # Float32 values written into a float32 tensor come back exactly.
+    new_values = ref.flip(-1).contiguous() + 0.5
+    out.copy_(new_values)
+    torch.testing.assert_close(out.cpu(), new_values, atol=0, rtol=0)
 
 
 def _check_values_on_host(fn, shape, dtype):
