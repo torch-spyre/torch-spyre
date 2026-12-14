@@ -94,7 +94,7 @@ from .errors import Unsupported
 from .ir import FixedTiledLayout
 from .logging_utils import get_inductor_logger
 from .loop_facts import enclosing_loops, is_looped, read_advances_anywhere
-from .loop_node import move_before, record_member, top_level_entry
+from .loop_node import LoopNode, move_before, record_member, top_level_entry
 from .op_spec import IndirectAccess
 from .pass_utils import (
     concretize_expr,
@@ -106,6 +106,7 @@ from .pass_utils import (
     host_coordinates,
     identify_matmul_inputs,
     is_restickify_coords,
+    join_consumer_loops,
     loop_induction_symbols,
     lower_pad_sequence,
     op_read_writes,
@@ -1403,16 +1404,24 @@ def _clone_input_for_padding(
         orig_stl=in_layout.device_layout,
         insert_before=next(iter(op.origins)),
     )
-    # ``op`` may itself be a loop member reading loop-local data through an
-    # advancing (per-trip) index -- e.g. the restickify of a for_each_tile
-    # body's tile operand.  The clone's own value never varies by trip (it is a
-    # whole, padded copy of in_buf), so it must run ONCE, before the outermost
-    # loop that encloses op, not become a counted-loop member that re-runs it
-    # every trip.  ``top_level_entry`` is the documented way to place a
-    # run-once op "beside this entry, not beside the anchor" when the anchor
-    # sits inside a loop; it returns ``op`` itself when ``op`` is not in one,
-    # so the ordinary top-level-graph-input case is unaffected (#6484).
-    _move_ops_before(graph.operations, new_ops, top_level_entry(graph.operations, op))
+    # The clone's value is loop-invariant, so run it once before op's loop
+    # instead of letting it become an unmembered body op (#6484).
+    anchor = top_level_entry(graph.operations, op)
+    hoisting = isinstance(anchor, LoopNode)
+    if hoisting:
+        # Unsound if the loop writes in_buf in place (e.g. a carry update):
+        # fall back to a per-trip copy beside op, registered with it.
+        loop_rw = anchor.get_read_writes()
+        loop_writes = {d.name for d in loop_rw.writes} | {
+            buf.get_name() for buf in anchor.get_outputs()
+        }
+        if in_dep.name in loop_writes:
+            anchor = op
+            hoisting = False
+    _move_ops_before(graph.operations, new_ops, anchor)
+    if not hoisting:
+        # No-op if op is in no loop; else registers the fallback above.
+        join_consumer_loops(clone_buf, op, tiled=False)
     # The clone of a sliced input starts at 0, not at the offset: shift op's reads.
     clone_read = next(
         r for r in op_read_writes(clone_buf).reads if getattr(r, "name", None)
@@ -1490,6 +1499,14 @@ def _pad_restickify_input(op: Operation, graph: GraphLowering) -> None:
         dim_size = concretize_expr(in_layout.device_layout.device_size[device_dim])
         padded_dim_size = _restickify_input_required_extent(
             coord, in_dep.ranges, out_stick_sym, dtype
+        )
+        # Also validate the physical (device) coordinate: a flattened device
+        # axis can need its own re-base copy even when the host one doesn't.
+        device_coord = device_coordinates(in_layout.device_layout, in_dep, op=op)[
+            device_dim
+        ]
+        _restickify_input_required_extent(
+            device_coord, in_dep.ranges, out_stick_sym, dtype
         )
         if padded_dim_size <= dim_size:
             return
