@@ -166,9 +166,14 @@ runs:
         # tree, so dropping the source package here makes the wheel the only
         # importable torch_spyre. tests/ (oot_framework, configs, test files) is
         # untouched; no test imports from the source package.
+        #
+        # Keep torch_spyre/csrc: tests/profiler/test_trace_export.py compiles the
+        # profiler translation units from it. With torch_spyre/__init__.py gone,
+        # the leftover directory is at most a namespace-package portion, which
+        # never wins over the wheel's regular package during import.
         if [[ -d torch_spyre ]]; then
-          echo "Removing checked-out torch_spyre/ source package (wheel is authoritative)"
-          rm -rf torch_spyre
+          echo "Removing checked-out torch_spyre/ source package except csrc/ (wheel is authoritative)"
+          find torch_spyre -mindepth 1 -maxdepth 1 ! -name csrc -exec rm -rf {} +
         fi
 
         uv pip show torch

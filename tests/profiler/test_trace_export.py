@@ -31,6 +31,8 @@ def native_traces(tmp_path_factory):
         unavailable = "Spyre profiler support is disabled"
     elif not os.environ.get("RUNTIME_INSTALL_DIR"):
         unavailable = "Requires the native build environment (RUNTIME_INSTALL_DIR)"
+    elif missing := [str(path) for path in _native_sources() if not path.exists()]:
+        unavailable = f"Missing native profiler sources: {', '.join(missing)}"
     if unavailable:
         # mandatory_success selects tests; it does not reject fixture skips.
         # GHA clears CI, and the OOT runner sets PYTORCH_TEST_CONFIG.
@@ -204,35 +206,52 @@ def test_capture_state_does_not_leak(native_traces, prefix):
     assert lookups[1]["origin"] in lookups[1]["lookups"]
 
 
+_CSRC = Path(__file__).resolve().parents[2] / "torch_spyre/csrc"
+
+
+def _native_sources():
+    # CI installs the prebuilt wheel and keeps only torch_spyre/csrc from the
+    # checkout, so these must be read from the source tree, not the package.
+    return [
+        Path(__file__).with_name("native_trace_fixture.cpp"),
+        *(
+            _CSRC / "profiler" / name
+            for name in (
+                "AiuptiActivityApi.cpp",
+                "AiuptiActivityProfiler.cpp",
+                "AiuptiActivityHandlers.cpp",
+            )
+        ),
+        _CSRC / "kernel_provenance_registry.cpp",
+    ]
+
+
+def _nlohmann_include(runtime):
+    # setup.py downloads json.hpp into SHARED_DEPS_DIR at build time, which a
+    # wheel-only test job never runs. The runtime bundles its own copy.
+    external = Path(os.environ.get("SHARED_DEPS_DIR", _CSRC / "external"))
+    pinned = external / "nlohmann/include"
+    if (pinned / "nlohmann/json.hpp").exists():
+        return pinned
+    return runtime / "include/common/json/include"
+
+
 def _capture_native_traces(output):
     import torch
     from torch.utils.cpp_extension import load
 
-    root = Path(__file__).resolve().parents[2]
-    csrc = root / "torch_spyre/csrc"
+    csrc = _CSRC
     runtime = Path(os.environ["RUNTIME_INSTALL_DIR"])
     aiupti = Path(os.environ.get("LIBAIUPTI_INSTALL_DIR") or runtime)
-    external = Path(os.environ.get("SHARED_DEPS_DIR", csrc / "external"))
     fixture = load(
         name="spyre_native_trace_fixture",
-        sources=[
-            str(Path(__file__).with_name("native_trace_fixture.cpp")),
-            *(
-                str(csrc / "profiler" / name)
-                for name in (
-                    "AiuptiActivityApi.cpp",
-                    "AiuptiActivityProfiler.cpp",
-                    "AiuptiActivityHandlers.cpp",
-                )
-            ),
-            str(csrc / "kernel_provenance_registry.cpp"),
-        ],
+        sources=[str(path) for path in _native_sources()],
         extra_include_paths=[
             str(csrc),
             str(csrc / "profiler"),
             str(runtime / "include"),
             str(aiupti / "include"),
-            str(external / "nlohmann/include"),
+            str(_nlohmann_include(runtime)),
             str(Path(torch.__file__).parent / "include/kineto"),
         ],
         extra_cflags=[
