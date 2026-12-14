@@ -3570,6 +3570,18 @@ class KtirBuilder:
             arity=2,
             arms=Arm(kind=BindingKind.PAYLOAD, binding=lambda: spyreop.realdiv),
         ),
+        # A copy: every element of the one operand is written to the output
+        # unchanged.  Copies differ in how the operand is read, not in the op: the
+        # same ``identity`` is a plain copy and a relayout (the operand's device
+        # axes in another order).
+        #
+        # A PAYLOAD like the ``spyreop`` intrinsics above, so it lands on
+        # ``Surface.GENERIC``: the generic states how the operand is indexed and
+        # the payload returns its input.
+        "identity": Recipe(
+            arity=1,
+            arms=Arm(kind=BindingKind.PAYLOAD, binding=lambda: spyreop.identity),
+        ),
     }
 
     # -- emission surfaces -------------------------------------------------

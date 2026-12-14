@@ -730,6 +730,23 @@ module {
                     self.EXPECTED_SQRT_KTIR,
                 )
 
+    def test_a_plain_copy_keeps_the_element_type_of_its_operand(self):
+        """``identity`` as a clone or a copy lowers to it: the payload returns its
+        input, so the element type of the tile is the operand's, whatever it is."""
+        from torch_spyre._inductor.codegen.ktir import generate_ktir
+
+        for dtype, printed in (
+            (DataFormats.IEEE_FP32, "f32"),
+            (DataFormats.IEEE_INT32, "i32"),
+        ):
+            with self.subTest(dtype=printed):
+                emitted = generate_ktir(
+                    "ktir_fused_identity_0",
+                    [make_op_spec("identity", inputs=1, dtype=dtype)],
+                )
+                self.assertIn(f"spyreop.identity %in : {printed}", emitted)
+                self.assertNotIn("f16", emitted)
+
     def test_softplus_carries_its_beta_and_threshold(self):
         """An intrinsic with scalar arguments: softplus's ``beta``/``threshold``
         are read from ``op_info["constants"]`` onto the step and printed on the op,

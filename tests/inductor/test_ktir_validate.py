@@ -1634,6 +1634,7 @@ class TestAPayloadWithNoNamedOpGetsAGeneric(unittest.TestCase):
             "reciprocal",
             "gelufwd",
             "softplus",
+            "identity",
         ):
             with self.subTest(op=op):
                 recipe = ktir.KtirBuilder.RECIPES[op]
@@ -1650,6 +1651,34 @@ class TestAPayloadWithNoNamedOpGetsAGeneric(unittest.TestCase):
         # destination are read one element at a time in the same order.
         self.assertEqual(step.indexing.iters, ("parallel",) * 3)
         self.assertEqual(step.indexing.maps, ((0, 1, 2), (0, 1, 2)))
+
+    def test_a_plain_copy_plans_as_a_generic_of_identity_maps(self):
+        """``identity`` reaches the same step shape as any unary payload."""
+        plan = ktir.build_kernel_plan([make_op_spec("identity", inputs=1)])
+        [step] = plan.steps
+        self.assertEqual(step.op, "identity")
+        self.assertIs(step.surface, ktir.Surface.GENERIC)
+        self.assertEqual(step.indexing.maps, ((0, 1, 2), (0, 1, 2)))
+
+    def test_a_copy_with_a_second_input_is_refused_by_arity(self):
+        """``identity`` takes one input, whatever else the spec lists."""
+        with self.assertRaises(NotImplementedError) as ctx:
+            ktir.build_kernel_plan([make_op_spec("identity", inputs=2)])
+        self.assertIn("'identity' expects 1 inputs, got 2", str(ctx.exception))
+
+    def test_a_copy_that_permutes_device_axes_is_refused_by_alignment(self):
+        """A relayout is an ``identity`` whose operand orders the same axes
+        differently from its output; registering the op does not make it plan."""
+        d0, d1, d2 = sympy.symbols("d0:3")
+        spec = make_op_spec(
+            "identity",
+            inputs=1,
+            sizes=[[8, 8, 64], [8, 8, 64]],
+            coords_per_arg=[[d1, d0, d2], [d0, d1, d2]],
+        )
+        with self.assertRaises(NotImplementedError) as ctx:
+            ktir.build_kernel_plan([spec])
+        self.assertIn("transpose", str(ctx.exception))
 
     def test_a_scalar_argument_is_read_at_plan_time(self):
         """softplus's two scalars land on the step, so emission derives nothing.
