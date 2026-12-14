@@ -443,6 +443,9 @@ def _compute_coordinates_uncached(
     size = [int(s) for s in size]
     stride = [int(s) for s in stride]
 
+    # A constant index (a rank-0 access) may arrive as a bare int; the code
+    # below relies on the sympy API (``free_symbols``, ``xreplace``).
+    index = sympy.sympify(index)
     # Convert ModularIndexing expressions to sympy.Mod before processing
     index = convert_modular_indexing(index)
     repeat_info = find_repeat_vars([index], var_ranges)
@@ -1058,25 +1061,28 @@ def normalize_coordinates(
             and fused_term.den == term.mod
             # Fusing *across* a placeholder must not change the address that
             # any (dim, coordinate) pair encodes.  It provably does not when
-            # the pair is densely packed (``den == term.den * term.dim_size``),
-            # the inner term skips no elements (``num == 1``), and the outer
-            # term carries no offset -- the outer offset counts in units of the
-            # outer ``den`` and is not rescaled when ``den`` shrinks on fusion.
-            # Adjacent terms keep the historical predicate unchanged.
+            # the pair is densely packed (``den == term.den * term.dim_size``)
+            # and the inner term skips no elements (``num == 1``); the outer
+            # offset is then rescaled exactly below.  Adjacent terms keep the
+            # historical predicate unchanged, but their outer offset is
+            # rescaled below too: the rescale applies to both kinds of fusion.
             and (
                 not skipped_placeholder
-                or (
-                    term.num == 1
-                    and fused_term.offset == 0
-                    and fused_term.den == term.den * term.dim_size
-                )
+                or (term.num == 1 and fused_term.den == term.den * term.dim_size)
             )
         ):
-            # fuse terms
+            # fuse terms.  The outer offset counts outer steps, each of
+            # fused_term.den // term.den inner steps (the inner digit's extent),
+            # so it is rescaled into inner steps before the two add:
+            # floor(c/40) + 1 and Mod(c, 40) + 24 fuse into c + 64, not c + 25
+            # (issue #6795).
+            inner_extent = cast(sympy.Expr, fused_term.den) // cast(
+                sympy.Expr, term.den
+            )
+            fused_term.offset = fused_term.offset * inner_extent + term.offset
             fused_term.num = term.num
             fused_term.den = term.den
             fused_term.dim_size *= term.dim_size
-            fused_term.offset += term.offset
         else:
             if fused_term.dim_size > 1 or fused_term.var is not None:
                 fused_terms.append(fused_term)
@@ -1224,6 +1230,131 @@ def _check_multi_dim_stick_terms(
             )
 
 
+def _collect_splits(
+    all_terms: list[list[Term]],
+    stick_counts: list[int],
+    repeat_info: dict,
+    splits: dict,
+) -> None:
+    """Add the split points (den and mod) of every term in ``all_terms`` to
+    ``splits``, leaving out the stick sizes of each tensor's trailing stick run.
+
+    A variable's stick sizes come from its trailing stick-run terms. Their
+    den/mod are the stick's own extent, not split points. This covers every
+    stick dim of the tensor (a QFP8WT weight has one per dim), not only the
+    innermost one.
+    """
+    for i, terms in enumerate(all_terms):
+        own_sizes: dict[sympy.Symbol, set[int]] = {}
+        for term in terms[len(terms) - stick_counts[i] :]:
+            if term.var is not None:
+                own_sizes.setdefault(term.var, set()).add(int(term.dim_size))
+        for term in terms:
+            if term.var is None:
+                continue
+            # Only constant terms have den/mod None, and they have var None.
+            assert term.den is not None and term.mod is not None
+            own = own_sizes.get(term.var, set())
+            if int(term.den) not in own:
+                splits.setdefault(term.var, set()).add(term.den)
+            if int(term.mod) not in own or term.var in repeat_info.keys():
+                splits.setdefault(term.var, set()).add(term.mod)
+
+
+def _split_coverage_error(
+    splits: dict,
+    var_ranges: dict,
+    indirect_sizes: "dict[sympy.Symbol, int] | None",
+) -> "str | None":
+    """Why the loops cut from a variable's splits would not reach every value
+    of the variable, or ``None`` when they do.
+
+    Each segment of a split chain becomes a loop of ``split[i + 1] // split[i]``
+    iterations, so a boundary that does not divide the next one drops the last,
+    partial group: ``reshape(2, 320)[:, :256]`` over a 40-wide dim splits ``c1``
+    at ``{1, 40, 256}`` into 40 x 6 = 240 iterations and never touches the last
+    16 elements (issue #6795).
+    """
+    for var, split in splits.items():
+        if len(split) < 2:
+            continue
+        if var in var_ranges:
+            var_range = var_ranges[var]
+        elif indirect_sizes is not None and var in indirect_sizes:
+            var_range = indirect_sizes[var]
+        else:
+            continue
+        try:
+            points = [int(s) for s in sorted(split)]
+            var_range = int(var_range)
+        except (TypeError, ValueError):
+            continue  # a symbolic or unbounded split cannot be checked
+        covered = points[0]
+        for low, high in zip(points, points[1:]):
+            covered *= high // low
+        if covered < min(var_range, points[-1]):
+            return (
+                f"variable {var} (range {var_range}) splits at {points}, whose "
+                f"loops reach only {covered} of its values: a boundary that does "
+                "not divide the next one leaves a partial group"
+            )
+    return None
+
+
+def _offset_wrap_error(
+    terms: list[Term],
+    var_ranges: dict,
+    repeat_info: dict,
+) -> "str | None":
+    """Why a non-stick term that wraps and carries an offset cannot be read, or
+    ``None`` when no term does.
+
+    A coordinate ``Mod(v, m) + o`` built from a linear index (``v + 64`` read
+    over a 40-wide dim gives ``Mod(c1, 40) + 24``) needs the carry of
+    ``Mod(v + o, m)``: past ``m - o`` it should wrap into the next dim, but it
+    runs into the padding of this one instead (issue #6795).  A repeat variable
+    is exempt: there the index itself holds ``Mod(v, m) + o``, which is exact.
+    The stick term is left to ``_check_stick_expr_supported``.
+    """
+    for term in terms[:-1]:
+        if (
+            term.var is None
+            or term.mod is None
+            or term.var in repeat_info
+            or not isinstance(term.offset, (int, sympy.Integer))
+            or term.offset == 0
+            or term.var not in var_ranges
+        ):
+            continue
+        try:
+            wraps = int(term.mod) < int(var_ranges[term.var])
+        except (TypeError, ValueError):
+            continue  # symbolic modulus or range
+        if wraps:
+            return (
+                f"coordinate of {term.var} wraps at {term.mod} below its range "
+                f"{var_ranges[term.var]} and has offset {term.offset}; the carry "
+                "into the next dim cannot be expressed"
+            )
+    return None
+
+
+def _alignment_error(
+    all_terms: list[list[Term]],
+    splits: dict,
+    var_ranges: dict,
+    repeat_info: dict,
+    indirect_sizes: "dict[sympy.Symbol, int] | None",
+) -> "str | None":
+    """Why these terms cannot be aligned without reading the wrong elements
+    (issue #6795), or ``None`` when they can."""
+    for terms in all_terms:
+        error = _offset_wrap_error(terms, var_ranges, repeat_info)
+        if error is not None:
+            return error
+    return _split_coverage_error(splits, var_ranges, indirect_sizes)
+
+
 def align_tensors_pure(
     inputs: AlignmentInputs,
 ) -> tuple[
@@ -1308,6 +1439,7 @@ def align_tensors_pure(
                 all_vars[term.var] = None
 
     splits: dict[sympy.Symbol, sympy.Expr] = {var: set() for var in all_vars}
+    _collect_splits(all_terms, stick_counts, repeat_info, splits)
 
     # per tensor, per variable: the stick sizes of its trailing stick run
     stick_extents: list[dict[sympy.Symbol, set[int]]] = []
@@ -1317,21 +1449,6 @@ def align_tensors_pure(
             if term.var is not None:
                 extents.setdefault(term.var, set()).add(int(term.dim_size))
         stick_extents.append(extents)
-
-    for i, terms in enumerate(all_terms):
-        # A variable's stick sizes come from its trailing stick-run terms. Their
-        # den/mod are the stick's own extent, not split points, so they are left
-        # out of the split table. This covers every stick dim of the tensor (a
-        # QFP8WT weight has one per dim), not only the innermost one.
-        stick_sizes_of = stick_extents[i]
-        for num, den, var, mod, dim_size, offset in [astuple(term) for term in terms]:
-            if var is None:
-                continue
-            own = stick_sizes_of.get(var, set())
-            if int(den) not in own:
-                splits[var].add(den)
-            if int(mod) not in own or var in repeat_info.keys():
-                splits[var].add(mod)
 
     # Insert restored size-1 dimensions with offset/gap to the other tensors
     for var in new_vars:
@@ -1374,6 +1491,12 @@ def align_tensors_pure(
                     int(boundary),
                     int(physical_stick_size),
                 )
+
+    # After the stick-split check, so a caller that recovers from
+    # UnalignedStickSplit (_materialize_unaligned_scatter_source) still sees it.
+    error = _alignment_error(all_terms, splits, var_ranges, repeat_info, indirect_sizes)
+    if error is not None:
+        raise Unsupported(error)
 
     # create new vars, var ranges, and work division for each variable
     # with one var per segment (split[i], split[i+1])
@@ -1466,6 +1589,13 @@ def align_tensors_pure(
             if low == high:
                 size.append(dim_size)
                 coordinates.append(var + offset)
+            elif splits[var][low] == den:
+                # ``offset`` counts steps of this term's dim, each ``den``
+                # elements of ``var``; the segments below divide elements.
+                # Without this, floor(c1/40) + 1 lost its row: 1 // 40 == 0
+                # (issue #6795).  The outer stick dim (low forced to 0) keeps
+                # its offset in sticks for the adjustment after the loop.
+                offset *= den
             for i in reversed(range(low, high)):
                 if i == splits[var].index(mod) - 1:
                     # upper bound of iteration range is dim_size * den

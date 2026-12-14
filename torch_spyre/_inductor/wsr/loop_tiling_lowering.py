@@ -44,6 +44,7 @@ from torch._inductor.ir import (
     Operation,
     Pointwise,
     Reduction,
+    Scan,
     StorageBox,
     TensorBox,
 )
@@ -566,7 +567,7 @@ def _facts(
     for member in members:
         name = member.get_operation_name()
         tiled = tiling[name]
-        if not isinstance(member.data, (Pointwise, Reduction)) or (
+        if not isinstance(member.data, (Pointwise, Scan, Reduction)) or (
             tiled and tiled.in_reduction and not isinstance(member.data, Reduction)
         ):
             raise Unsupported(

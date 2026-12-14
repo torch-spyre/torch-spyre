@@ -728,10 +728,14 @@ def fn(x, routing):
 ```
 
 - The loop runs the first `cnt[0, 0]` tiles, at least one and at most its
-  static trip count; a larger value runs every tile, a value below one runs one.
+  static trip count; a larger value runs every tile, a value below one runs one,
+  since the device loop tests its count only after the first trip. A walk that
+  may run no trip at all needs a statically empty operand instead.
 - The loop is still written for its static trip count, which is what runs on
   CPU and in eager mode. Trips past the count must therefore be harmless: read a
-  pad row and write to a row nobody reads.
+  pad row and write to a row nobody reads. With `out=`, use `out_dim=Gather`
+  and send those trips to a sink row; an int `out_dim` is refused, because on
+  CPU it would write them into `out`.
 - In a nested loop the count may move with the outer loops: each outer trip can
   read its own row, as in `for_each_tile(outer, (x, cnt), dims=(0, Slice(0, 1)),
   ...)` with an inner loop passed `active_count=` the outer tile of `cnt`.

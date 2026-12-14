@@ -65,7 +65,7 @@ A complete script, with a second function that carries a running sum, is in
 | Change the size between calls | `y.resize_(...)`, or a new tensor moved with the same `dynamic=` | a size outside the declared range |
 | Compute over the declared dimension | a `for_each_tile` loop over it | a plain op on the declared tensor outside a loop |
 | Use the size as a number | pass the count in as a small device tensor | `x.shape[0]` in arithmetic, or as a start offset |
-| Put the declared axis somewhere else in the output | `out_dim=0`, then `movedim` after the loop | `out_dim` other than 0 |
+| Put the declared axis somewhere else in the output | `out_dim=0`, then `movedim` after the loop, or a destination passed as `out=` | `out_dim` other than 0 without `out=` |
 | Join declared tensors | join on the host and declare the result, or one loop per input | `torch.cat` of declared tensors in the graph |
 
 ## Compiling
@@ -147,6 +147,23 @@ Keeping `count` in step with the tensor's size is the caller's job.
   _carry, out = for_each_tile(body, (x,), dims=(0,), tile_size=G, out_dim=0)
   return out.movedim(0, 1)            # [rows, C] -> [C, rows]
   ```
+
+  Or pass a destination with `out=`, which takes any `out_dim` and writes each
+  tile into it in place. Size it for the declared maximum; the columns past the
+  tiles keep their value:
+
+  ```python
+  def linear(x, w, dest):             # w: [N, K], N declared; dest: [M, max N]
+      def body(_carry, ops):
+          a, b = ops
+          return None, a @ b.T          # [M, G]
+
+      for_each_tile(body, (x, w), dims=(None, 0), tile_size=G, out_dim=1, out=dest)
+      return dest
+  ```
+
+  `out=` needs grad mode disabled; see
+  [Writing into a caller-owned output](../compiler/working_set_reduction.md#writing-into-a-caller-owned-output-out).
 
 - Keep the tile's rows as the outer axis of what the body returns. A body that
   changes the axes above them, with `tile.unsqueeze(0)` or
@@ -267,11 +284,15 @@ tile of 256.
 
 ## Not Supported Yet
 
+- A declared size of 0 (`min=0`): the device loop runs its first trip before it
+  tests the count. Walk a statically empty tensor instead; `for_each_tile` runs no
+  loop over zero tiles.
 - A declared dimension other than 0, or more than one declared dimension per
   tensor.
 - The declared size used as a value: in arithmetic, or as a start offset.
 - An op over the declared size outside a loop, such as `torch.cat`.
-- `out_dim` other than 0, and a new axis above the tile's rows in the body.
+- `out_dim` other than 0 without `out=`, and a new axis above the tile's rows in
+  the body.
 - A declared size that is produced on the device.
 - An eager dtype conversion of a declared tensor below its maximum. Clone it
   first.

@@ -46,10 +46,13 @@ from .constants import (
     CONV_OPS,
     DEPTHWISE_CONV_REDUCTION_OPS,
     IDENTITY_OP,
+    K_FAST_REDUCTION_OPS,
     MATMUL_REDUCTION_OPS,
+    NON_ZERO_POS_TO_IDX_OP,
     POOL_OPS,
     RESTICKIFY_OP,
     RESTICKIFY_SUPPORTED_DEVICE_DTYPES,
+    SCAN_OPS,
     SEGMENT_OFFSETS,
     TWO_INPUT_REDUCTION_OPS,
     SHUFFLE_OP,
@@ -62,8 +65,10 @@ from .core_mapping import (
     finalize_tensor_work_divisions,
     matmul_reduction_dim,
     remap_work_division,
+    split_reduction_dim,
     work_division_from_view,
 )
+from .device_agnostic import device_expr
 from .errors import Unsupported
 from .lx_read_contracts import (
     LocalReadEmission,
@@ -83,6 +88,7 @@ from .pass_utils import (
     op_read_writes,
     max_trip_count,
     require_declared_count,
+    find_scan_var,
     symbolic_count_bounds,
     with_shape_env_replacements,
     iteration_space,
@@ -308,6 +314,10 @@ class SpyreOpFuncs:
         return PointwiseOp("log", [x])
 
     @staticmethod
+    def log1p(x):
+        return PointwiseOp("log1p", [x])
+
+    @staticmethod
     def logical_and(x, y):
         return PointwiseOp("mul", [x, y])
 
@@ -371,6 +381,14 @@ class SpyreOpFuncs:
         # ir_node.data.op_info (the SpyreReduction), not from ReductionOp.op_info.
         _ = scale_ub
         return ReductionOp("quantscalepertokenfp8", [x])
+
+    @staticmethod
+    def non_zero_pos_to_idx(x, carry, padval):
+        # Combiner of the ``spyre::non_zero_pos_to_idx`` scan. ``scan`` below
+        # reads the op name and constants from the combiner and emits one op over
+        # the whole scan dim; the combiner is never expanded into a loop.
+        op_info = {"constants": {"padval": padval}}
+        return PointwiseOp(NON_ZERO_POS_TO_IDX_OP, [x, carry], op_info)
 
     @staticmethod
     def relu(x):
@@ -544,7 +562,20 @@ class SpyreKernelOpsHandler(DefaultHandler):
         ],
         values: tuple[RValue, ...],
     ) -> tuple[RValue, ...]:
-        raise NotImplementedError
+        """Lower ``ir.Scan`` to one op over the whole scan dim (no loop).
+
+        The scan axis is not an argument here: ``ir.Scan`` splices the scan
+        symbol into the load and store indices, so the op's iteration space
+        carries it. The combiner only names the scan (``SCAN_OPS``).
+        """
+        if len(values) != 1:
+            raise Unsupported(f"scan with {len(values)} inputs")
+        (combined,) = combine_fn(values, values)
+        # ``ops.<name>(...)`` in the combiner returns an OpsValue wrapper.
+        combined = getattr(combined, "value", combined)
+        if not isinstance(combined, PointwiseOp) or combined.op not in SCAN_OPS:
+            raise Unsupported(f"unsupported scan combiner {combined}")
+        return (PointwiseOp(combined.op, list(values), combined.op_info),)
 
 
 def _tile_advance_expr_from_dep(
@@ -664,7 +695,7 @@ def _non_unified_shard_bytes(name: str, layout: FixedTiledLayout) -> int:
     return placement.shard_device_bytes
 
 
-# TODO(#6175): share one symbol finder with sharded_hbm._plain_pointwise_index
+# TODO(#7023): share one symbol finder with sharded_hbm._plain_pointwise_index
 # (and fold _reduced_input_dims in) when the matmul work shapes it.
 def _non_unified_shard_dim(
     name: str,
@@ -1610,6 +1641,15 @@ class SpyreKernel(Kernel[CSEVariable]):
                     raise Unsupported(f"unexpected argument {input} to {value.op}")
             args.append(self.create_tensor_arg(False, real_dst_name, dst))
             op_info.update(value.op_info)
+            if value.op in SCAN_OPS:
+                # Name of the scanned iteration symbol (a string, so it survives
+                # op-spec cloning and serializes like other op_info values).
+                op_info["scan_dim"] = str(
+                    find_scan_var(
+                        self.current_node.node,  # type: ignore[arg-type]
+                        self.current_node.read_writes,
+                    )
+                )
             self.op_specs.append(
                 self.create_op_spec(
                     value.op, False, args, op_info, self.indirect_var_names()
@@ -1980,7 +2020,7 @@ class SpyreKernel(Kernel[CSEVariable]):
                 f"SpyreTensorLayout(device_size=[{self.pool_size}], "
                 f"stride_map=[1], device_dtype=DataFormats.SENINT8, "
                 f"valid_elements={{(0,): {self.pool_size}}}), "
-                f"device=torch.device('{device}'))"
+                f"device={device_expr(device)})"
             )
             call_args.append(pool_var_name)
 
@@ -2491,13 +2531,30 @@ _STAGGER_RUN_ELEMS = 4
 
 
 def _check_staggered_reduction_reads_live_elements(op_spec: OpSpec) -> None:
-    """Refuse a reduction over a staggered stick dim ending past a group's first run.
+    """Refuse a staggered stick-dim reduction unless within 4 of a multiple of 64.
 
-    A staggered write group (``write_group_elems``) interleaves runs of
-    ``_STAGGER_RUN_ELEMS`` elements across its sticks, and a reduction over the
-    stick dim iterates only the live elements. That reads them all when the last
-    group holds no more than its first run, which stays in place; past it, the
-    reduction reads part of the live elements and part of the padding.
+    Issue #4014: Staggered arrangements interleave 4-element runs within 64-element
+    blocks:
+      - ``DL16_TO_FP32`` (DL16 -> FP32 conversion):
+          Input: elements 0..63 on stick 0 (1 DL16 stick of 64 elements).
+          Output: elements 0..3 on stick 0, 4..7 on stick 1, 8..11 on stick 0,
+                  12..15 on stick 1, ... (2 FP32 sticks of 32 elements).
+      - ``FP32_TO_DL16`` (FP32 -> DL16 conversion):
+          Input: elements 0..31 on stick 0, 32..63 on stick 1 (2 FP32 sticks).
+          Output: elements 0..3, 32..35, 4..7, 36..39, ... on stick 0
+                  (1 DL16 stick of 64 elements).
+
+    When reducing over the stick dimension, the backend applies a single tail-interval
+    coordinate mask at the end of the allocation to exclude padding:
+      - Safe: ``extent % 64 <= 4`` or ``extent % 64 >= 60``
+        (i.e. ``min(r, 64 - r) <= 4`` where ``r = extent % 64``).
+        All padding elements are placed contiguously at the very end of the physical
+        allocation, so the backend's single tail mask correctly excludes them.
+      - Unsafe: ``5 <= extent % 64 <= 59``.
+        The 4-element interleaving places padding lanes internally before valid lanes
+        (for example, missing elements in the second half leave padding holes while the
+        first half still has valid elements). A single tail mask cannot mask internal
+        holes without corrupting valid data.
     """
     if not op_spec.is_reduction:
         return
@@ -2520,13 +2577,15 @@ def _check_staggered_reduction_reads_live_elements(op_spec: OpSpec) -> None:
         group_elems = write_group_elems(
             {arg.element_arrangement}, [arg.device_size[-1]]
         )
-        if extent.is_Integer and extent % group_elems > _STAGGER_RUN_ELEMS:
-            # TODO(#4014): reduce over the live lanes of a staggered stick.
-            raise Unsupported(
-                f"{op_spec.op} over a stick dim of {extent} elements of a "
-                f"{arg.element_arrangement.name} input, which holds them in "
-                f"groups of {group_elems}"
-            )
+        if extent.is_Integer:
+            rem = extent % group_elems
+            if min(rem, group_elems - rem) > _STAGGER_RUN_ELEMS:
+                # TODO(#4014): reduce over the live lanes of a staggered stick.
+                raise Unsupported(
+                    f"{op_spec.op} over a stick dim of {extent} elements of a "
+                    f"{arg.element_arrangement.name} input, which holds them in "
+                    f"groups of {group_elems}"
+                )
 
 
 def _arg_eps(arg: TensorArg) -> int:
@@ -2840,13 +2899,21 @@ def _finalize_core_mapping(
 ) -> None:
     """Assign physical cores from an OpSpec's final aligned dimensions."""
 
-    contiguous_dim = (
-        next(reversed(op_spec.iteration_space))
-        if op_spec.iteration_space
-        and op_spec.op in MATMUL_REDUCTION_OPS
-        and _spyre_config.core_id_k_fast_emission
-        else None
-    )
+    contiguous_dim = None
+    plain = _spyre_config.k_fast_plain_reductions and op_spec.op in K_FAST_REDUCTION_OPS
+    if op_spec.iteration_space:
+        if op_spec.op in MATMUL_REDUCTION_OPS:
+            contiguous_dim = next(reversed(op_spec.iteration_space))
+        elif plain:
+            # The planner's rule (pass_utils._k_fast_dim), so the two maps agree.
+            output = next(arg for arg in op_spec.args if not arg.is_input)
+            indexed = {
+                symbol
+                for coordinate in output.device_coordinates
+                for symbol in sympy.sympify(coordinate).free_symbols
+            }
+            splits = {dim: split for dim, (_, split) in op_spec.iteration_space.items()}
+            contiguous_dim = split_reduction_dim(splits, indexed)
     op_spec.core_id_to_work_slice = derive_operation_mapping(
         op_spec.iteration_space,
         [arg.work_division for arg in op_spec.args] if use_tensor_constraints else (),
