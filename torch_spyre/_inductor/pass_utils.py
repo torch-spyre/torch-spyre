@@ -4291,6 +4291,7 @@ def lower_pad_sequence(
     orig_stl: SpyreTensorLayout | None = None,
     fill_value: float = 0.0,
     arg_buf: Optional[Buffer | ReinterpretView] = None,
+    row_major: bool = False,
 ) -> tuple[Buffer, list[Operation]]:
     """Lower an IR-level pad sequence that extends a buffer along one dimension.
 
@@ -4332,7 +4333,12 @@ def lower_pad_sequence(
     ``arg_buf`` may also be a ``ReinterpretView`` of a buffer, to pad that view
     rather than the whole buffer; the padded buffer then has the view's shape.
     ``insert_bmm_padding`` passes the part of y a matmul reads when y's buffer does
-    not hold K as one whole dim.
+    not hold K as one whole dim, or when K is its innermost host dim.
+
+    The padded buffer's host strides keep the source's stride order, unless
+    ``row_major`` is set: the padded buffer is then row-major, so its last dim
+    is the stick whatever the source's order.  ``insert_bmm_padding`` uses it
+    to keep K off the stick.
 
     Deduplication of identical constants across multiple pad calls happens later
     at the IR level via dedup_and_promote_constants.
@@ -4440,7 +4446,13 @@ def lower_pad_sequence(
         for i in range(len(padded_core))
         if not (original_stride_core[i] == 0 and padded_core[i] > 1)
     ]
-    order_fastest_first = sorted(real_dims, key=lambda i: original_stride_core[i])
+    # ``row_major`` lays the padded buffer out row-major instead, so its
+    # stick is the last dim whatever the source's stride order.
+    order_fastest_first = (
+        real_dims[::-1]
+        if row_major
+        else sorted(real_dims, key=lambda i: original_stride_core[i])
+    )
     core_stride = [0] * len(padded_core)
     running = 1
     for i in order_fastest_first:
