@@ -625,8 +625,7 @@ class TestImplicitPromotion(unittest.TestCase):
 
     # bool and integer inputs sum in fp32 (_lower_sum_impl), so dtype=float32 skips the
     # cast back. Aligned shapes and sums far below 2**24, so the result is an exact
-    # count: compare with no tolerance. (An unaligned bool is rejected, #4014; see
-    # test_inductor_ops.py.)
+    # count: compare with no tolerance. (Unaligned bools are in test_inductor_ops.py.)
     def test_sum_bool_with_dtype_fp32(self):
         """torch.sum(bool, dtype=fp32) — exact count."""
         x = (
@@ -701,14 +700,11 @@ class TestImplicitPromotion(unittest.TestCase):
 
         self.compare_with_cpu(fn, x, atol=0, rtol=0, run_eager=False)
 
-    # TODO(#4014): becomes a positive test when the unaligned staggered reduction
-    # is fixed. The fp32 -> fp16 cast gives an FP32_TO_DL16 input, so this covers
-    # the other staggered arrangement than the DL16_TO_FP32 bool sums in
-    # test_inductor_ops.py.
-    @_rejected(r"sum over a stick dim of 100 elements of a FP32_TO_DL16 input", "#4014")
-    def test_sum_unaligned_fp32_to_fp16_1d_rejected(self):
-        """sum of an unaligned fp32 -> fp16 cast, (100,): FP32_TO_DL16 guard."""
-        # Integer-valued, so a wrong count would show as a wrong sum.
+    # The fp32 -> fp16 cast gives an FP32_TO_DL16 input, so this covers the other
+    # staggered arrangement than the DL16_TO_FP32 bool sums in test_inductor_ops.py.
+    # Integer-valued and below 1024, so the sum is exact.
+    def test_sum_unaligned_fp32_to_fp16_1d(self):
+        """sum of an unaligned fp32 -> fp16 cast, (100,): FP32_TO_DL16."""
         x = utils_inductor.cached_randint(
             (100,), differentiation="fp32dl16_1d", low=1, high=5, dtype=torch.float32
         )
@@ -716,12 +712,10 @@ class TestImplicitPromotion(unittest.TestCase):
         def fn(t):
             return torch.sum(t.to(torch.float16))
 
-        self.compare_with_cpu(fn, x, run_eager=False)
+        self.compare_with_cpu(fn, x, atol=0, rtol=0, run_eager=False)
 
-    # TODO(#4014): as above. (4, 100) has two reduction variables, so this also
-    # checks that the guard considers all of them for FP32_TO_DL16.
-    @_rejected(r"sum over a stick dim of 100 elements of a FP32_TO_DL16 input", "#4014")
-    def test_sum_unaligned_fp32_to_fp16_2d_rejected(self):
+    # (4, 100) has two reduction variables, one of them along the stick.
+    def test_sum_unaligned_fp32_to_fp16_2d(self):
         """sum of an unaligned fp32 -> fp16 cast, (4, 100): two reduction vars."""
         x = utils_inductor.cached_randint(
             (4, 100), differentiation="fp32dl16_2d", low=1, high=5, dtype=torch.float32
