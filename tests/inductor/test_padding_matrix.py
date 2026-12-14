@@ -1118,17 +1118,15 @@ class TestTiledBesideASplit:
         """X1: ``2 * t`` on ``[4, 61, 64]``, the 61 padded to 64, tiled 2 ways
         on the 4, 4 cores.
 
-        TODO(#741) stage 2, growing a padded dim inside a tile loop:
-        ``pad_iteration_space`` skips an op inside a tile loop, so the padded
-        61 is not split (61/1) and each tile uses 2 cores, on its 2 rows of
-        the 4. Once that is lifted, expect the 64 to split too.
+        Inside the tile loop the padded 61 grows to 64 and splits 64/2 beside
+        the tile's 2 rows (2/2), so each tile uses all 4 cores.
         """
         # Device dims [d1, sticks, d0, 64].
         out, codes, tiling = _compile_tiled(
             _double, _quarters(4, 61, 64), {0: 64}, _tile(0, 2)
         )
         _check_one_nest(tiling, (2,))
-        _check_kernels(codes, _doubled_tile("2/2", "61/1", "64/1"))
+        _check_kernels(codes, _doubled_tile("2/2", "64/2", "64/1"))
         _check_layout(out, [64, 1, 4, 64], {(0,): 61, (1, 3): 64, (2,): 4})
 
     @pytest.mark.parametrize("solver", _SOLVERS)
@@ -1163,10 +1161,10 @@ class TestTiledBesideASplit:
         "spec,kernels",
         [
             pytest.param(
-                _tile(0, 2), _doubled_tile("4/2", "61/1", "64/1"), id="tile_the_7"
+                _tile(0, 2), _doubled_tile("4/2", "64/2", "64/1"), id="tile_the_7"
             ),
             pytest.param(
-                _tile(1, 4), _doubled_tile("7/1", "16/2", "64/1"), id="tile_the_61"
+                _tile(1, 4), _doubled_tile("8/2", "16/2", "64/1"), id="tile_the_61"
             ),
         ],
     )
@@ -1174,10 +1172,10 @@ class TestTiledBesideASplit:
         """X3: ``2 * t`` on ``[7, 61, 64]``, padded to ``[8, 64, 64]``, 4
         cores, one padded dim tiled unevenly and the other not.
 
-        TODO(#741) stage 2, growing a padded dim inside a tile loop: the
-        untiled padded dim is not split inside the tile loop. Tiling the 7 two ways leaves the 61 at 61/1; tiling the
-        61 four ways leaves the 7 at 7/1. Either way each tile uses 2 of the 4
-        cores, where the untiled op splits the 64 4 ways
+        Inside the tile loop the untiled padded dim grows and splits with the
+        tiled one: tiling the 7 two ways splits the 61's 64 rows 64/2 beside
+        4/2; tiling the 61 four ways splits the 7's 8 rows 8/2 beside 16/2.
+        Either way each tile uses all 4 cores, as the untiled op does
         (``test_x3_untiled``).
         """
         # Device dims [d1, sticks, d0, 64].

@@ -268,15 +268,10 @@ def pad_iteration_space(
     Returns:
         A new dict with the same keys, in the same order.
     """
-    # Inside a tile loop, _resize_device_layout has shrunk each tiled dim to the
-    # tile, which drops its padding, but an untiled padded dim keeps its padded
-    # device extent (#6824). This guard keeps that dim at its valid extent
-    # instead of growing it, so a padded dim is not split across cores inside a
-    # tile loop. Growing it would stay inside the device extent; lifting the
-    # guard is #741 work and needs a test where the split matters.
-    if enclosing_loops(op):
-        return dict(it_space)
-
+    # An op in a tile loop pads like any other. _resize_device_layout has shrunk
+    # each tiled dim to the tile, which drops its padding, so a tiled dim does
+    # not grow; an untiled padded dim keeps its padded device extent (#6824)
+    # and grows within it.
     return _pad_iteration_space(
         it_space, output_coords, output_valid_elements, accesses
     )

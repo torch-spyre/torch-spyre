@@ -1300,10 +1300,10 @@ class TestAdjustItSpaceForPadding(unittest.TestCase):
         # A copy: the caller's iteration space is untouched.
         self.assertEqual(self.it_space[self.rows], 7)
 
-    def test_op_in_counted_loop_keeps_extent(self):
-        # The same deps grow rows in test_padded_input_and_output_grow_rows;
-        # only the enclosing loop differs. Unreachable end to end today
-        # (_resize_device_layout refuses a padded buffer), so pin it here.
+    def test_op_in_counted_loop_grows_rows(self):
+        # As in test_padded_input_and_output_grow_rows: the enclosing loop
+        # changes nothing. The rows here are untiled; a tiled dim arrives at
+        # the tile's size, without padding, so it has nothing to grow into.
         op_in_loop = SimpleNamespace(
             loop_member=LoopMember(
                 loop_group_id=(0,),
@@ -1315,8 +1315,7 @@ class TestAdjustItSpaceForPadding(unittest.TestCase):
         result = adjust_it_space_for_padding(
             op_in_loop, self.it_space, [self._dep("x", 8)], self._dep("out", 8)
         )
-        self.assertEqual(result[self.rows], 7)
-        self.assertEqual(result, self.it_space)
+        self.assertEqual(result, {self.rows: 8, self.cols: 64})
 
     def test_other_vars_keep_extent_and_order(self):
         # k stands in for a reduction var: in it_space, in no output coordinate.
