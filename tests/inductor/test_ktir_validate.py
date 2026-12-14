@@ -42,6 +42,7 @@ from torch_spyre._inductor.codegen import ktir
 from torch_spyre._inductor.constants import MAX_POOL_SIZE_BYTES, STAGGERED_EAS
 from torch_spyre._inductor.op_spec import (
     CountSource,
+    IndirectAccess,
     LoopSpec,
     OpSpec,
     TensorArg,
@@ -186,6 +187,74 @@ def make_op_spec(
         op_info=op_info or {},
         tiled_symbols=tiled or [],
         tiled_symbol_trip_counts=trips or {},
+    )
+
+
+def make_gather_spec(
+    *,
+    entries: int = 32,
+    cores: int = 1,
+    index_size: list | None = None,
+    index_dtype: DataFormats = DataFormats.IEEE_INT32,
+    index_coords: list | None = None,
+    value_coords: list | None = None,
+    out_coords: list | None = None,
+    op: str = "identity",
+    is_reduction: bool = False,
+    baked: bool = False,
+) -> OpSpec:
+    """A gather as the frontend describes it: the index, the table, the output.
+
+    ``out[e, :] = table[index[e], :]`` over a ``[64, 256]`` fp16 table whose device
+    layout is ``[64, 4, 64]`` (rows, sticks, lanes), with the output laid out
+    ``[4, entries, 64]`` -- so the entry axis is second in the output and the
+    indirect axis first in the table, which is the order the real capture has.  The
+    index is int32, whose stick is 32 lanes, so ``entries`` is a number of lanes of
+    it and the index is ``[1, entries / 32, 32]``.
+
+    Each coordinate list can be replaced by keyword, for a test about one of them;
+    ``baked`` gives every buffer an address, for the form that writes them as
+    constants.
+    """
+    c0, c1 = sympy.symbols("c0 c1")
+    sticks = max(entries // 32, 1)
+    index = TensorArg(
+        is_input=True,
+        arg_index=0,
+        device_dtype=index_dtype,
+        device_size=index_size or [1, sticks, 32],
+        device_coordinates=index_coords
+        or [sympy.Integer(0), sympy.floor(c0 / 32), sympy.Mod(c0, 32)],
+        allocation={"hbm": 0 << 34 if baked else None},
+        name="idx",
+    )
+    table = TensorArg(
+        is_input=True,
+        arg_index=1,
+        device_dtype=FP16,
+        device_size=[64, 4, 64],
+        device_coordinates=value_coords
+        or [IndirectAccess("idx"), sympy.floor(c1 / 64), sympy.Mod(c1, 64)],
+        allocation={"hbm": 1 << 34 if baked else None},
+        name="table",
+    )
+    out = TensorArg(
+        is_input=False,
+        arg_index=2,
+        device_dtype=FP16,
+        device_size=[4, entries, 64],
+        device_coordinates=out_coords or [sympy.floor(c1 / 64), c0, sympy.Mod(c1, 64)],
+        allocation={"hbm": 2 << 34 if baked else None},
+        name="out",
+    )
+    return OpSpec(
+        op=op,
+        is_reduction=is_reduction,
+        iteration_space={c0: (entries, cores), c1: (256, 1)},
+        args=[index, table, out],
+        op_info={},
+        tiled_symbols=[],
+        tiled_symbol_trip_counts={},
     )
 
 
@@ -1609,6 +1678,124 @@ class TestAnOutputLaneIsNotATranspose(unittest.TestCase):
         with self.assertRaises(NotImplementedError) as ctx:
             ktir.build_kernel_plan(specs)
         self.assertIn("transpose", str(ctx.exception))
+
+
+class TestAnOperandReadThroughAnIndexTensor(unittest.TestCase):
+    """A gather: the table is read at the rows the index tensor holds.
+
+    The index is no operand of the op, so the role split, the arity and the
+    format of the op all leave it out.  What else an op may do with an index
+    tensor is refused by ``validated_roles``.
+    """
+
+    def test_the_index_is_not_an_input(self):
+        roles = ktir.validated_roles(make_gather_spec())
+        self.assertEqual([arg.name for arg in roles.inputs], ["table"])
+        self.assertEqual(roles.out.name, "out")
+        self.assertEqual(roles.indirect["table"].index.name, "idx")
+        self.assertFalse(roles.indirect["table"].table_is_output)
+
+    def test_the_anchor_is_the_output_of_a_gather(self):
+        roles = ktir.validated_roles(make_gather_spec())
+        self.assertIs(roles.anchor, roles.out)
+        # An ordinary op has no table, and nothing asks; it is the output too.
+        plain = ktir.validated_roles(make_op_spec())
+        self.assertIs(plain.anchor, plain.out)
+
+    def test_the_anchor_is_the_source_when_the_table_is_the_output(self):
+        """A scatter is refused by ``validated_roles`` today, so its roles are
+        built by hand: the output is the table and the one operand is the source."""
+        index, table, out = make_gather_spec().args
+        scatter = ktir.Roles(
+            out=out,
+            inputs=[table],
+            indirect={"out": ktir.IndirectRole(index, table_is_output=True)},
+        )
+        self.assertIs(scatter.anchor, table)
+
+    def test_an_indirect_output_is_recorded_before_it_is_refused(self):
+        """``_split_roles`` is pure and says what the spec is; ``validated_roles``
+        is what refuses a scatter, so the refusal is one condition."""
+        c1 = sympy.Symbol("c1")
+        spec = make_gather_spec(
+            out_coords=[sympy.floor(c1 / 64), IndirectAccess("idx"), sympy.Mod(c1, 64)]
+        )
+        _outputs, _inputs, indirect = ktir._split_roles(spec)
+        self.assertTrue(indirect["out"].table_is_output)
+        self.assertFalse(indirect["table"].table_is_output)
+
+    def test_the_fusion_matcher_does_not_count_the_index_either(self):
+        _out, inputs = ktir._roles(make_gather_spec())
+        self.assertEqual([arg.name for arg in inputs], ["table"])
+
+    def test_an_ordinary_op_has_no_indirect_operand(self):
+        self.assertEqual(ktir.validated_roles(make_op_spec()).indirect, {})
+
+    def test_a_reduction_over_an_indirect_operand_is_refused(self):
+        spec = make_gather_spec(op="sum", is_reduction=True)
+        with self.assertRaises(NotImplementedError) as ctx:
+            ktir.build_kernel_plan([spec])
+        self.assertIn("reads an operand through an index tensor", str(ctx.exception))
+
+    def test_an_op_that_computes_on_an_indirect_operand_is_refused(self):
+        """The gather is an ``identity`` of its own; its consumer is another spec."""
+        spec = make_gather_spec(op="add")
+        with self.assertRaises(NotImplementedError) as ctx:
+            ktir.build_kernel_plan([spec])
+        self.assertIn("reads an operand through an index tensor", str(ctx.exception))
+        self.assertIn("'identity' of its own", str(ctx.exception))
+
+    def test_an_indirect_write_is_refused(self):
+        c1 = sympy.Symbol("c1")
+        spec = make_gather_spec(
+            out_coords=[sympy.floor(c1 / 64), IndirectAccess("idx"), sympy.Mod(c1, 64)]
+        )
+        with self.assertRaises(NotImplementedError) as ctx:
+            ktir.build_kernel_plan([spec])
+        self.assertIn("indirect write", str(ctx.exception))
+
+    def test_the_table_read_plainly_in_the_same_op_is_refused(self):
+        """``table[idx] + table``: one buffer, two views of it in one stage."""
+        c0, c1 = sympy.symbols("c0 c1")
+        spec = make_gather_spec(op="add")
+        index, table, out = spec.args
+        plain = dataclasses.replace(
+            table,
+            device_coordinates=[c0, sympy.floor(c1 / 64), sympy.Mod(c1, 64)],
+        )
+        spec = dataclasses.replace(spec, args=[index, table, plain, out])
+        with self.assertRaises(NotImplementedError) as ctx:
+            ktir.build_kernel_plan([spec])
+        self.assertIn(
+            "the table 'table' of an indirect read is 2 args", str(ctx.exception)
+        )
+
+    def test_the_table_read_twice_through_the_index_is_refused(self):
+        spec = make_gather_spec(op="add")
+        index, table, out = spec.args
+        spec = dataclasses.replace(spec, args=[index, table, table, out])
+        with self.assertRaises(NotImplementedError) as ctx:
+            ktir.build_kernel_plan([spec])
+        self.assertIn("is 2 args", str(ctx.exception))
+
+    def test_the_index_named_as_the_output_is_refused(self):
+        spec = make_gather_spec()
+        index, table, out = spec.args
+        out = dataclasses.replace(out, name="idx")
+        spec = dataclasses.replace(spec, args=[index, table, out])
+        with self.assertRaises(NotImplementedError) as ctx:
+            ktir.build_kernel_plan([spec])
+        self.assertIn(
+            "the index tensor 'idx' of an indirect read is 2 args", str(ctx.exception)
+        )
+
+    def test_an_index_the_op_does_not_carry_is_refused(self):
+        c1 = sympy.Symbol("c1")
+        stick, lane = sympy.floor(c1 / 64), sympy.Mod(c1, 64)
+        spec = make_gather_spec(value_coords=[IndirectAccess("elsewhere"), stick, lane])
+        with self.assertRaises(NotImplementedError) as ctx:
+            ktir.build_kernel_plan([spec])
+        self.assertIn("exactly one index tensor", str(ctx.exception))
 
 
 class TestAPayloadWithNoNamedOpGetsAGeneric(unittest.TestCase):

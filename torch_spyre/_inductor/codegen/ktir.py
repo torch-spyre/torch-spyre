@@ -80,6 +80,12 @@ from torch_spyre._inductor.constants import (
     MAX_POOL_SIZE_BYTES,
     STAGGERED_EAS,
 )
+from torch_spyre._inductor.indirect_access import (
+    get_index_load_names,
+    get_index_tensor_for_value,
+    has_index_load,
+    is_index_tensor,
+)
 from torch_spyre._inductor.logging_utils import get_inductor_logger
 from torch_spyre._inductor.op_spec import LoopSpec, OpSpec, TensorArg, UnimplementedOp
 from torch_spyre._inductor.pass_utils import coeff_through_floor
@@ -528,8 +534,11 @@ def dtype_of(spec: OpSpec) -> DataFormats:
     first, or any integer operand) would emit an intrinsic for the wrong type on
     the rest.  Mixed formats are refused here, in the plan, rather than being
     carried into emission where the choice is no longer visible.
+
+    An index tensor is not an operand of the op: it is read for its values, as
+    addresses, so its format is not the op's.
     """
-    formats = {arg.device_dtype for arg in spec.args}
+    formats = {arg.device_dtype for arg in spec.args if not is_index_tensor(arg, spec)}
     if len(formats) != 1:
         raise NotImplementedError(
             f"OpSpec->KTIR: {spec.op!r} mixes device formats "
@@ -1046,6 +1055,83 @@ def _reduce_surface(
     )
 
 
+@dataclasses.dataclass(frozen=True)
+class IndirectRole:
+    """What an arg addressed through an index tensor is, besides an input or output.
+
+    ``index`` is the index tensor's arg.  ``table_is_output`` says which side the
+    addressed buffer (the table) is on: an input is read through the index (a
+    gather), the output is written through it (a scatter).  The scatter side is
+    there for a future scatter implementation and nothing builds it today: the
+    role validation refuses an indirect output.
+    """
+
+    index: TensorArg
+    table_is_output: bool
+
+
+@dataclasses.dataclass(frozen=True)
+class Roles:
+    """The args of one spec by what they are to the op.
+
+    ``inputs`` are the operands, which is what the recipe's arity counts: an index
+    tensor is read for the addresses it holds, not computed on, so it is in no list
+    but ``indirect``.  ``indirect`` maps the buffer id of an arg addressed through
+    an index to that index's role, and is empty for an ordinary op.  Keyed by buffer
+    id and not by arg because later steps replace an operand by a rewritten copy.
+    """
+
+    out: TensorArg
+    inputs: list[TensorArg]
+    indirect: dict[str, IndirectRole]
+
+    @property
+    def anchor(self) -> TensorArg:
+        """The arg whose tile an indirectly addressed arg's tile mirrors.
+
+        The access of the op's direct side that carries the entries: its extent,
+        its division and the axis order it is viewed in are the table's.  The
+        output when the table is an input (a gather); the sole operand when the
+        table is the output (a scatter).  The output for an ordinary op, where
+        there is no table and nothing asks.
+        """
+        # The scatter branch is there for a future scatter implementation; the role
+        # validation refuses an indirect output, so it is not taken today.
+        if any(role.table_is_output for role in self.indirect.values()):
+            [source] = self.inputs
+            return source
+        return self.out
+
+
+def _split_roles(
+    spec: OpSpec,
+) -> tuple[list[TensorArg], list[TensorArg], dict[str, IndirectRole]]:
+    """``(outputs, inputs, indirect)`` for ``spec``; pure, and never raises on shape.
+
+    The one place the args are told apart, shared by readers that cannot all ask
+    for the same validation: ``validated_roles`` (which adds the refusals and the
+    arity), ``_roles`` (the fusion matcher, which declines) and ``_reduction_nest``
+    (which runs on prospective fusion survivors, before any recipe is asked).  The
+    index tensors of a gather are taken out of ``inputs`` here, so none of them
+    counts the index as an operand.
+
+    An arg whose coordinates name an index tensor the spec does not carry is
+    left out of ``indirect``; ``validated_roles`` refuses it.
+    """
+    outputs = [arg for arg in spec.args if not arg.is_input]
+    inputs = [
+        arg for arg in spec.args if arg.is_input and not is_index_tensor(arg, spec)
+    ]
+    indirect: dict[str, IndirectRole] = {}
+    for arg in (*inputs, *outputs):
+        index = get_index_tensor_for_value(spec, arg)
+        if index is not None:
+            indirect[buf_id(arg)] = IndirectRole(
+                index, table_is_output=not arg.is_input
+            )
+    return outputs, inputs, indirect
+
+
 def _reduction_nest(
     spec: OpSpec,
 ) -> tuple[TensorArg, tuple[str, ...], tuple[int, ...], tuple[int, ...]]:
@@ -1064,8 +1150,13 @@ def _reduction_nest(
     Every reduction in scope is unary, so a non-unary one is refused here rather
     than unpacked.
     """
-    inputs = [arg for arg in spec.args if arg.is_input]
-    outputs = [arg for arg in spec.args if not arg.is_input]
+    outputs, inputs, indirect = _split_roles(spec)
+    if indirect:
+        raise NotImplementedError(
+            f"OpSpec->KTIR: reduction {spec.op!r} reads an operand through an "
+            "index tensor; a reduction over an indirectly read operand is not "
+            "supported yet"
+        )
     if len(inputs) != 1 or len(outputs) != 1:
         raise NotImplementedError(
             f"OpSpec->KTIR: reduction {spec.op!r} takes {len(inputs)} input(s) and "
@@ -1774,7 +1865,13 @@ class KernelPlan:
         access is built from, so a view and the tiles into it cannot disagree, and
         emission has nothing left to derive.
         """
-        out, inputs = validated_roles(spec)
+        roles = validated_roles(spec)
+        out, inputs = roles.out, roles.inputs
+        if roles.indirect:
+            raise NotImplementedError(
+                f"OpSpec->KTIR: op {spec.op!r} reads an operand through an index "
+                "tensor; an indirect read is not supported yet"
+            )
         dtype = dtype_of(spec)
         recipe = KtirBuilder.RECIPES[spec.op]
         for arg in inputs:
@@ -2177,8 +2274,7 @@ def _roles(spec: OpSpec) -> tuple[TensorArg, list[TensorArg]] | None:
     it in.  Returns None rather than raising: this is a matcher, and a spec whose
     roles it cannot read is a spec it declines.
     """
-    inputs = [arg for arg in spec.args if arg.is_input]
-    outputs = [arg for arg in spec.args if not arg.is_input]
+    outputs, inputs, _indirect = _split_roles(spec)
     if len(outputs) != 1:
         return None
     return outputs[0], inputs
@@ -2453,17 +2549,62 @@ def _apply(fusion: PlanFusion, specs: Sequence[Any], i: int) -> OpSpec | None:
     return fused
 
 
-def validated_roles(spec: OpSpec) -> tuple[TensorArg, list[TensorArg]]:
-    """``(output, inputs)`` for ``spec``, or raise.  Pure; shared with the plan walk.
+def validated_roles(spec: OpSpec) -> Roles:
+    """The ``Roles`` of ``spec``, or raise.  Pure; shared with the plan walk.
 
     Handlers call this instead of re-deriving the roles, so the arity and
-    single-output rejections have exactly one implementation.
+    single-output rejections have exactly one implementation.  The index tensor of
+    an indirect read is not an input, so the arity is that of the operands.
     """
-    inputs = [a for a in spec.args if a.is_input]
-    outputs = [a for a in spec.args if not a.is_input]
+    outputs, inputs, indirect = _split_roles(spec)
     if len(outputs) != 1:
         raise NotImplementedError(
             f"OpSpec->KTIR: expected exactly one output, got {len(outputs)}"
+        )
+    if has_index_load(outputs[0]):
+        raise NotImplementedError(
+            f"OpSpec->KTIR: output {outputs[0].name!r} of {spec.op!r} is written "
+            "through an index tensor; an indirect write (a scatter) is not "
+            "supported yet"
+        )
+    for arg in inputs:
+        names = get_index_load_names(arg)
+        if names and (buf_id(arg) not in indirect or len(names) != 1):
+            raise NotImplementedError(
+                f"OpSpec->KTIR: operand {arg.name!r} of {spec.op!r} reads through "
+                f"{sorted(names)}, which must be exactly one index tensor of the "
+                "op"
+            )
+    if len(indirect) > 1:
+        raise NotImplementedError(
+            f"OpSpec->KTIR: {spec.op!r} reads {len(indirect)} operands through "
+            "index tensors; one indirect operand per op is supported"
+        )
+    # A buffer read through an index is viewed in elements and the index as one
+    # flat run, and a stage has one view per buffer, so neither buffer may also be
+    # another arg of the op: a plain read of the table, a second read through the
+    # index, or either one as the output would share the wrong view.
+    for table_id, role in indirect.items():
+        for what, link in (("table", table_id), ("index tensor", buf_id(role.index))):
+            uses = [arg.name for arg in spec.args if buf_id(arg) == link]
+            if len(uses) > 1:
+                raise NotImplementedError(
+                    f"OpSpec->KTIR: the {what} {link!r} of an indirect read is "
+                    f"{len(uses)} args of {spec.op!r}; reading or writing the same "
+                    "buffer in another way in the same op is not supported"
+                )
+    # The read through an index is an op of its own: the gathered rows are the
+    # op's whole input and its output is the same tile, which is what an indirect
+    # operand's tile is built from (``Roles.anchor``).  An op that computes on the
+    # rows as one of several operands, or reduces them, would need a tile of its
+    # own and an alignment against its other operands, which nothing derives; the
+    # frontend does not hand one over (the gather is an ``identity`` and its
+    # consumer a spec of its own), so it is refused and not guessed at.
+    if indirect and spec.op != "identity":
+        raise NotImplementedError(
+            f"OpSpec->KTIR: op {spec.op!r} reads an operand through an index "
+            "tensor; the read has to be an 'identity' of its own, so an op that "
+            "computes on the gathered rows is not supported"
         )
     # Arity is a property of the op, not of the format it is asked for, so this
     # needs no arm and cannot be wrong about which spelling the request reaches.
@@ -2472,7 +2613,7 @@ def validated_roles(spec: OpSpec) -> tuple[TensorArg, list[TensorArg]]:
         raise NotImplementedError(
             f"OpSpec->KTIR: {spec.op!r} expects {arity} inputs, got {len(inputs)}"
         )
-    return outputs[0], inputs
+    return Roles(out=outputs[0], inputs=inputs, indirect=indirect)
 
 
 # ---------------------------------------------------------------------------
