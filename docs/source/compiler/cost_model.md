@@ -382,19 +382,20 @@ separate re-read pricing.
 ### Ownership of single-pass reused-operand delivery
 
 For a reused matmul input, the stream estimate overlaps the existing sharing and
-short-burst charges. Compose each reader's complete excess over bytes/peak as
-`max(sharing + burst, stream)` before aggregating ownership: a shared boundary
-input pays the maximum complete excess among its readers; internal reads add.
-The stream correction then subtracts the sharing and burst totals already charged
-for those reads. Readers without a stream estimate still participate in their
-boundary input's maximum with their existing charges. Unrelated reads are unchanged.
+short-burst charges. Every reader keeps its short-burst charge, which the burst
+term sums over the readers of an input. Each reader's remaining excess over
+bytes/peak is `max(sharing, stream - burst)`, and ownership aggregates that: a
+shared boundary input pays the maximum among its readers once; internal reads add.
+The stream correction then subtracts the sharing total already charged for those
+reads. Readers without a stream estimate still participate in their boundary
+input's maximum with their sharing charge. Unrelated reads are unchanged.
 
 For example, two `64x768 @ 768x768` matmuls sharing a weight use eight-way and
 sixteen-way M splits. Both complete delivery excesses are 13.217 us, although the
 sixteen-way reader already pays 5.362 us in sharing. The shared load pays 13.217 us.
 Taking separate maxima of sharing and stream remainder would incorrectly charge
-18.579 us. The correction can be negative when it removes duplicate short-burst
-charges; the complete delivery charge remains the maximum of the readers' prices.
+18.579 us. With short runs, each reader also pays its own burst charge, whether or
+not another reader of the input is priced by the stream estimate.
 
 ### DMA requests of a loop matmul's operand reads
 

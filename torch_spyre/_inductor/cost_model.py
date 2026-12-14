@@ -290,7 +290,7 @@ class ArgTraffic:
     # the loop-request law. None leaves the general burst estimate in charge.
     read_tile_elems: int | None = None
     # A batched matmul operand's run inside ONE batch element, which the kernel
-    # loads one at a time (``cost_features._read_run_bytes(per_batch=True)``):
+    # loads one at a time (``cost_features._read_runs_bytes(include_batch=True)``):
     # a cache-position-first value cache [S, H, D] is one run across all heads
     # but D elements per head. None for a matmul with no batch dim, where the
     # run is ``read_run_bytes``, or when not provable.
@@ -859,7 +859,8 @@ class CostParams:
     # an 8-row GEMM's 2 x 16 and 32 x 1 splits the wrong way (58.4 / 62.1 us).
     # 256 KiB is deliberately below the fitted range: it keeps that activation
     # (8x smaller) out while still pricing operands down to a quarter of the
-    # smallest fitted one.
+    # smallest fitted one. Nothing between 256 KiB and 1 MiB was measured; the
+    # price there is the fit extrapolated, to be checked at the next calibration.
     mm_stream_min_bytes: int = 1 << 18
     # Most multiply-accumulates per operand element for which a short run is
     # priced as such; a more reused operand is priced as if read in full bursts.
@@ -1859,14 +1860,22 @@ def _reused_operand_stream_excess_ns(ops: list, p: "CostParams"):
     that is not a shared load keeps ``_replicated_operand_reads``. Single-pass
     bundles only, and operands of at least ``mm_stream_min_bytes``. A
     candidate tile count keeps the single-pass condition symbolic, so its
-    untiled candidate pays the same stream price as the concrete op.
+    untiled candidate pays the same stream price as the concrete op (a decode
+    weight aside, below).
 
     A small-M shared decode weight already pays the calibrated delivery term
     of ``_decode_weight_delivery_excess``; leave that operand to that term.
-    Compose each reader's sharing, burst and stream charges first, then apply
-    ownership: a boundary input pays its largest complete charge once; internal
-    reads stay additive. Subtract the existing sharing and burst aggregates only
-    after this maximum, since different readers may dominate those aggregates.
+    That exclusion, like the delivery term, needs a concrete single pass: under
+    a candidate tile count the weight's untiled candidate pays the stream price
+    here and no delivery price, where the concrete op pays the delivery price.
+    A known gap.
+
+    Every reader keeps its short-burst charge, as ``_read_burst_excess_ns``
+    sums them. Compose each reader's sharing charge with what its stream adds
+    beyond its burst first, then apply ownership: a boundary input pays the
+    largest of those once; internal reads stay additive. Subtract the existing
+    sharing aggregate only after this maximum, since different readers may
+    dominate it.
     """
     gbps = p.mm_stream_gbps_per_core
     unicast = p.mm_stream_unicast_ns_per_request
@@ -1911,22 +1920,24 @@ def _reused_operand_stream_excess_ns(ops: list, p: "CostParams"):
     bursts = [(arg, price) for arg, price in _read_burst_terms(ops, p) if affected(arg)]
     sharing_by_arg = {id(arg): price for arg, price in sharing}
     burst_by_arg = {id(arg): price for arg, price in bursts}
+    # Each reader keeps its own burst charge, as _read_burst_excess_ns sums
+    # them for every reader of an input; only what the stream adds beyond its
+    # reader's burst competes with sharing for the ownership maximum.
     composed = _owned_total(
         (
             arg,
             max(
-                sharing_by_arg.get(id(arg), 0) + burst_by_arg.get(id(arg), 0),
-                stream_by_arg.get(id(arg), 0),
+                sharing_by_arg.get(id(arg), 0),
+                stream_by_arg.get(id(arg), 0) - burst_by_arg.get(id(arg), 0),
             ),
         )
         for op in ops
         for arg in op.args
         if affected(arg)
     )
-    # Subtract the actual existing aggregates, not per-reader remainders:
-    # sharing uses ownership maxima; the burst term sums its individual reads.
-    # This correction can be negative when it removes duplicate burst charges.
-    excess = composed - _owned_total(sharing) - sum(price for _, price in bursts)
+    # Subtract the actual sharing aggregate (an ownership maximum), not
+    # per-reader remainders: different readers may dominate the two.
+    excess = composed - _owned_total(sharing)
     return _select(single_pass, excess, 0.0)
 
 

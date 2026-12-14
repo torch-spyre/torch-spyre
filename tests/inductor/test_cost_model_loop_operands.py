@@ -415,6 +415,42 @@ def test_uncalibrated_core_counts_take_the_next_lower_burst_rate():
         assert float(expr.xreplace({split: cores})) == pytest.approx(float(at(cores)))
 
 
+def test_a_one_burst_read_stays_on_one_core():
+    """``2 * t`` on 448 fp16 elements (test_padding_matrix CD10): one core reads
+    its 896 bytes in one burst, seven cores in seven one-stick requests. The
+    burst price makes one core the cheaper plan, as on device (1.82 us against
+    1.89 us); without it the two tie on compute and bytes and the idle-core
+    tiebreak picks seven."""
+    p = CostParams()
+    stick = p.transport_dma_word_bytes
+    elems = 448
+
+    def double(cores):
+        arg = ArgTraffic(
+            name="buf0",
+            role="input",
+            is_lx=False,
+            elems=elems,
+            read_run_bytes=elems * 2 // cores,
+        )
+        out = ArgTraffic(name="buf1", role="output", is_lx=False, elems=elems)
+        return OpFeatures(
+            name="mul",
+            is_reduction=False,
+            out_elems=elems,
+            cores=cores,
+            dtype_bytes=2,
+            args=[out, arg],
+        )
+
+    assert double(7).args[1].read_run_bytes == stick
+    assert predict_ops([double(7)], p) > predict_ops([double(1)], p)
+    unpriced = dataclasses.replace(p, transport_dma_ns_per_request={})
+    assert predict_ops([double(7)], unpriced) == pytest.approx(
+        predict_ops([double(1)], unpriced)
+    )
+
+
 def _decode_pv(cores, replication, *, reuse=2, loop_factor=1, run=256):
     """A decode GQA P@V: the value cache, reused by ``reuse`` query rows, read
     as ``run``-byte rows of one head (a cache-position-first cache)."""
@@ -625,6 +661,16 @@ def _combined_stream_charge(ops, p):
     )
 
 
+def _owned_expected(readers, prices, boundary, p):
+    """The combined charge of ``readers`` of one weight, from each one's own
+    price: internal reads add; a boundary input pays every reader's burst and,
+    once, the largest of what each reader pays beyond its burst."""
+    if not boundary:
+        return sum(prices)
+    bursts = [float(_read_burst_excess_ns([op], p)) for op in readers]
+    return sum(bursts) + max(price - b for price, b in zip(prices, bursts))
+
+
 @pytest.mark.parametrize("boundary", [False, True])
 @pytest.mark.parametrize("splits", [(8, 8), (8, 16), (16, 8), (16, 16)])
 @pytest.mark.parametrize("runs", [(None, None), (128, 256), (256, 128)])
@@ -640,7 +686,7 @@ def test_stream_composes_shared_input_charges_before_ownership(boundary, splits,
     for residency in product((0, 1), repeat=2):
         concrete = _shared_gemm_readers(splits, boundary, residency, runs)
         prices = [float(_combined_stream_charge([op], p)) for op in concrete]
-        expected = max(prices) if boundary else sum(prices)
+        expected = _owned_expected(concrete, prices, boundary, p)
         for readers in (concrete, list(reversed(concrete))):
             assert float(_combined_stream_charge(readers, p)) == pytest.approx(expected)
         assert float(expr.subs(dict(zip(residents, residency)))) == pytest.approx(
@@ -666,7 +712,7 @@ def test_stream_composition_includes_a_reader_without_stream_pricing(boundary):
     ops[1].is_matmul = False
     prices = [float(_combined_stream_charge([op], p)) for op in ops]
     assert prices[1] > prices[0] > 0
-    expected = max(prices) if boundary else sum(prices)
+    expected = _owned_expected(ops, prices, boundary, p)
     assert float(_combined_stream_charge(ops, p)) == pytest.approx(expected)
     unrelated = _shared_gemm_readers((16,), True, (False,), (128,))[0]
     unrelated.args[2].name = "other_weight"
@@ -738,7 +784,7 @@ def test_cpsat_composes_shared_stream_splits_and_residency(boundary, runs):
                 [8 if i == 0 else 16 for i in indices], boundary, residency, runs
             )
             prices = [float(_combined_stream_charge([op], p)) for op in concrete]
-            expected = max(prices) if boundary else sum(prices)
+            expected = _owned_expected(concrete, prices, boundary, p)
             assert solver.solve(fixed) == cp_model.OPTIMAL
             assert solver.objective_value / COST_SCALE == pytest.approx(
                 expected, abs=1e-2

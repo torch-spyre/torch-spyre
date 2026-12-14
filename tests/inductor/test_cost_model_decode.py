@@ -1479,7 +1479,7 @@ def test_operand_geometry_declines_an_indirect_bank_index(monkeypatch):
     feature = _features(monkeypatch, op, space, **kwargs)
     read = _read(feature, "arg1")
     with V.set_graph_handler(graph):
-        previous_run = dcm._read_run_bytes(op, bank, _ONE_STICK)
+        previous_run, _ = dcm._read_runs_bytes(op, bank, _ONE_STICK)
     assert (read.read_run_bytes, read.read_tile_elems) == (previous_run, None)
 
 
@@ -1493,7 +1493,8 @@ def test_operand_geometry_needs_a_menu_for_symbolic_stick_splits(monkeypatch):
         "arg0",
     )
     with V.set_graph_handler(graph):
-        previous_run = dcm._read_run_bytes(op, op.get_read_writes().reads[0], splits)
+        read_dep = op.get_read_writes().reads[0]
+        previous_run, _ = dcm._read_runs_bytes(op, read_dep, splits)
     assert (unknown.read_run_bytes, unknown.read_tile_elems) == (previous_run, None)
     assert proven.read_run_bytes is not None
     assert proven.read_tile_elems == _T * _K

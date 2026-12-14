@@ -76,6 +76,7 @@ from torch._inductor.utils import run_and_get_code
 from torch_spyre._C import SpyreTensorLayout
 from torch_spyre._inductor import config as ts_inductor_config
 from torch_spyre._inductor import passes as ts_passes
+from torch_spyre._inductor.propagate_hints import spyre_hint
 from torch_spyre._inductor.scratchpad import allocator
 from torch_spyre._inductor.scratchpad import utils as scratchpad_utils
 from torch_spyre._inductor.scratchpad.plan_solver import TileAxis, TileSpec
@@ -705,21 +706,21 @@ class TestCoreDivisionCases:
         _check_layout(out, [1, 64, 64], _row_valid(64, 64))
 
     def test_cd10_pointwise_padded_past_the_next_stick(self):
-        """CD10: ``2 * t`` on 448 elements (7 sticks) padded to 8 sticks, on 8
-        cores.
+        """CD10: ``2 * t`` on 448 elements (7 sticks) padded to 8 sticks, split
+        7 ways over 8 cores by a hint: unhinted, the cost model keeps a read
+        this small on one core (``test_cost_model_loop_operands``).
 
-        The stick dim stays on one core: split 7 ways, the 896-byte read
-        becomes 7 one-stick DMA requests in place of one burst, and the burst
-        price outweighs the compute the other cores would take (on device the
-        1-core kernel measures 1.82 us, the 7-core one 1.89 us). The output
-        keeps the 8 sticks.
-
-        TODO(#741) stage 3: the stick dim is not grown; once it grows, the
-        split is 512/1 for the same reason.
+        TODO(#741) stage 3: the stick dim is not grown, so it splits 448/7, 7
+        of 8 cores; the output keeps the 8 sticks. Once it grows, expect 512/8.
         """
+
+        def hinted_double(t):
+            with spyre_hint(named_dims=["S"], work_div={"S": 7}):
+                return 2 * t
+
         x = _quarters(448)
-        out, codes = _compile(_double, [_on_device(x, {0: 8})], [x], sencores=8)
-        _check_kernels(codes, [("mul", "448/1")])
+        out, codes = _compile(hinted_double, [_on_device(x, {0: 8})], [x], sencores=8)
+        _check_kernels(codes, [("mul", "448/7")])
         _check_layout(out, [8, 64], {(0, 1): 448})
 
     def test_cd11_restickify_of_a_padded_input(self):

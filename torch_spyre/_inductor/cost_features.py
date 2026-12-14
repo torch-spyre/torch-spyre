@@ -890,11 +890,6 @@ def _batch_symbols(op, rw, it_space) -> set:
     }
 
 
-def _read_run_bytes(op, read, work_slices=None, per_batch=False):
-    runs = _read_runs_bytes(op, read, work_slices, include_batch=per_batch)
-    return runs[1 if per_batch else 0]
-
-
 def _read_runs_bytes(op, read, work_slices=None, *, include_batch=False):
     """Plain and per-batch contiguous read runs in bytes, or None if unproven.
 
