@@ -81,7 +81,7 @@ def _before_tile_groups(before):
 
     The pass keeps every group here, so each op takes the planner's tiling and
     the graph is still undivided. Under CP-SAT the solve would otherwise take
-    some groups (``bmm_output_tiled``) and pick their tilings itself."""
+    most groups and pick their tilings itself."""
     original = coarse_tiling.tile_groups
 
     def spy(graph, groups, group_idx_offset=0):
@@ -229,11 +229,12 @@ def test_a_group_holding_an_op_with_loop_info_is_refused():
         )
         return original(graph, groups=groups, group_idx_offset=group_idx_offset)
 
+    # The planner's group is the one handed to the lowering here.
     with (
         mock.patch.object(coarse_tiling, "tile_groups", spy),
         pytest.raises(Exception, match="existing loop_member"),
     ):
-        compile_span_overflow(*case_inputs("pointwise_copy_out"))
+        compile_span_overflow(*case_inputs("pointwise_copy_out"), in_solve=False)
 
 
 @pytest.mark.parametrize("case", ["pointwise_copy_out", "pointwise_chain"])
@@ -263,7 +264,8 @@ def test_the_new_lowering_stamps_strict_loop_info_and_no_stored_lists(case):
 @expects_raise
 def test_an_inexpressible_group_raises():
     """A group the plan cannot lower raises ``Unsupported``; nothing else runs in its
-    place."""
+    place. Only a K tile has a carry, and the solve would tile this matmul on M, so
+    the group stays with the pass."""
     with (
         mock.patch(
             "torch_spyre._inductor.wsr.loop_tiling_lowering._plan_carries",
@@ -271,7 +273,7 @@ def test_an_inexpressible_group_raises():
         ),
         pytest.raises(Exception, match="carry cannot be declared"),
     ):
-        compile_span_overflow(*case_inputs("matmul_k_tiled"))
+        compile_span_overflow(*case_inputs("matmul_k_tiled"), in_solve=False)
 
 
 def _allocator_post_call_state():
@@ -576,7 +578,7 @@ def test_a_trip_count_that_does_not_divide_the_tiled_range_is_refused():
             "of buf0, and that range is not one non-stick device dim",
         ),
     ):
-        compile_span_overflow(*case_inputs("pointwise_copy_out"))
+        compile_span_overflow(*case_inputs("pointwise_copy_out"), in_solve=False)
 
 
 @expects_raise
@@ -631,8 +633,10 @@ def test_both_callers_tile_through_tile_groups():
 
         return spy
 
+    # The pass keeps the group, so it is the planner's tilings that reach the
+    # lowering here: the solve could take this 2-D case on M.
     with mock.patch.object(coarse_tiling, "tile_groups", recording("planner")):
-        compile_span_overflow(*case_inputs("pointwise_copy_out"))
+        compile_span_overflow(*case_inputs("pointwise_copy_out"), in_solve=False)
 
     from test_solver_auto_coarse_tiling import TileAxis, TileSpec
 
@@ -844,9 +848,11 @@ def test_two_reductions_in_one_group_declare_two_carries_and_are_right():
         return LoopTilingPlan((merged,))
 
     x = _shaped((64, 8192), 1)
+    # The carries come from the planner's tiling of the reduction dim, so every
+    # group stays with the pass: the solve takes no tile of a reduction dim.
     with _with_plan(merge):
         compiled, carries = _compile_seeing_carries(
-            lambda x: (x.sum(dim=1), x.amax(dim=1)), [x], 256 * 1024
+            lambda x: (x.sum(dim=1), x.amax(dim=1)), [x], 256 * 1024, in_solve=False
         )
     ((_, records),) = carries
     assert len(records) == 2, carries

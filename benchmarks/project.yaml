@@ -74,24 +74,13 @@ spec:
   default_suites:
     - ops
     - models
-  default_environment: one-device
+  # spyre-1card comes from the shared catalog the engine ships, where the
+  # card-count Environments live so several products name one definition.
+  # `spyre-bench catalogs --path llm` is the directory; mk/bench.mk passes it.
+  default_environment: spyre-1card
   visibility: public
   series_labels:
     - env.label.device.count
----
-apiVersion: bench/v1alpha1
-kind: Environment
-metadata:
-  name: one-device
-  description: One accelerator device; the placer decides where.
-spec:
-  devices:
-    requests:
-      - name: cards
-        device_class: spyre/pf
-        count: 1
-  labels:
-    device.count: 1
 ---
 apiVersion: bench/v1alpha1
 kind: Selection

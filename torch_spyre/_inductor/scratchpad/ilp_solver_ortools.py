@@ -61,6 +61,14 @@ constraint model over :class:`CoreDivisionBuffer`s:
   refines the division the allocator commits -- it can never spill a buffer or
   reduce its core count. Op shape is not yet visible to the solver, so this is a
   proxy for balance rather than a full cost model.
+* **Cost objective.** Given a ``cost_expr`` (the co-optimizing default), the
+  solve minimizes it instead (``_minimize_cost_expr``), lowered from tables
+  (``cpsat_table_lowering.py``). An expression the tables refuse fails the
+  compile with ``TableLoweringError``, unless
+  ``config.cpsat_table_lowering_fallback`` is on: the ladder above then runs in
+  its place. The cuts' copy traffic, which the expression cannot see, is added
+  in ns. Ties between tilings go to the fewest tiles through a small term the
+  allocator adds to the expression (``CostParams.extra_tile_tiebreak_ns``).
 
 After the solve, ``_justify`` slides each in-place-merged placement unit down to
 the lowest free address, squeezing out float gaps the search leaves. It coarsens
@@ -131,7 +139,11 @@ else:
         cp_model = None
         _CP_MODEL_IMPORT_ERROR = str(exc)
 
-from torch_spyre._inductor.scratchpad.cpsat_expr_printer import cost_expr_to_cpsat
+from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
+    COST_SCALE,
+    TableLoweringError,
+    lower_cost_with_tables,
+)
 from torch_spyre._inductor.scratchpad.lx_relayout import ChosenRelayout
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionBuffer,
@@ -520,8 +532,7 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars[CoreDivisionBuffer
 
         # How far an uneven tiling runs the op past the device extent, tied to
         # the division index the same way. The padding, not the padded extent:
-        # it stays below the tile count, so the printer's products over it stay
-        # within CP-SAT's bound (``CoreDivisionBuffer.padding``).
+        # it is what the cost model's term reads (``CoreDivisionBuffer.padding``).
         cp_paddings: dict = {}
         cp_paddings_raw: dict = {}
         for dim, symbol in b.sym_paddings.items():
@@ -685,9 +696,8 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         return True
 
     @classmethod
-    def linear_cost_only(cls) -> bool:
-        """The CP-SAT printer's limit, not the table lowering's."""
-        return not config.cpsat_table_lowering
+    def ranks_auto_tilings_by_cost(cls) -> bool:
+        return False
 
     def __init__(
         self,
@@ -702,7 +712,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 "The 'cpsat' layout solver requires the 'ortools' package, which "
                 f"could not be imported ({_CP_MODEL_IMPORT_ERROR or 'not installed'}). "
                 "Install it with 'pip install ortools' "
-                "or select a different layout_solver (e.g. 'greedy')."
+                "or select a different layout_solver (e.g. 'firstfit')."
             )
         super().__init__(buffers, size, alignment)
         # What the last solve cost and returned, for the cost-expression dump.
@@ -711,6 +721,9 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         # contract does not change. Empty until a solve, so a reader can tell
         # "not recorded" from "no solve".
         self.last_solve_stats: dict = {}
+        # What the last cost solve added to ``cost_expr``, in ns (see
+        # ``off_expression_ns``).
+        self._off_expression: dict[str, float] = {}
         # The solver works in alignment-sized units so every offset it picks is
         # automatically aligned; plan_layout scales sizes/offsets in and out.
         self._capacity_units = self.limit // self.alignment
@@ -720,6 +733,11 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             else time_limit_seconds
         )
         self._bottom_justify = bottom_justify
+
+    def off_expression_ns(self) -> dict[str, float]:
+        """The cut copies' HBM traffic, in ns, that the last cost solve added to
+        ``cost_expr`` for the plan it chose. Empty when it added none."""
+        return dict(self._off_expression)
 
     def plan_layout(self, log_lx_usage: bool = False) -> list[LifetimeBoundBuffer]:
         """Place buffers on their already-fixed core divisions (placement-only).
@@ -839,8 +857,9 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
     ) -> bool:
         """Whether the optimum ``solver`` holds is the only one over the plan's
         decision variables (residency, merges, served relayouts and division,
-        not placement). False when a different plan costs the same, or when the
-        probe ends without proving either way.
+        not placement). False when a different plan costs the same to within one
+        unit of the objective, or when the probe ends without proving either
+        way. The objective is in ``COST_SCALE`` units, so one unit is 1/1024 ns.
         """
         decision = [v for sb in tensors.values() for v in sb.decision_variables()]
         probe = model.clone()
@@ -864,7 +883,8 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             return False  # probe ran out of time we cannot prove uniqueness
         best, runner_up = solver.ObjectiveValue(), probe_solver.ObjectiveValue()
         if round(runner_up) <= round(best):
-            return False  # a different plan costs the same to within 1
+            # A different plan costs the same to within 1 unit, 1/COST_SCALE ns.
+            return False
         return True  # another plan was found that is worse than the best one
 
     def _minimize_cost_expr(
@@ -873,7 +893,13 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         solver: "cp_model.CpSolver",
         tensors: dict[str, _LifetimeBufferWithCpVars],
         cost_expr: sympy.Expr,
+        extra_ns: Optional["cp_model.LinearExprT"] = None,
     ) -> Optional["cp_model.CpSolverStatus"]:
+        """Minimize ``cost_expr``, lowered onto the model from tables, plus
+        ``extra_ns`` (a term already built on the model). An expression the
+        tables refuse raises ``TableLoweringError``; with
+        ``config.cpsat_table_lowering_fallback`` on it returns ``None`` instead,
+        and the caller solves by the ladder."""
         sym_map = {}
         buffer_map = {}
         for t in tensors.values():
@@ -905,17 +931,12 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 buffer_map[symbol.name] = (t, t.cp_paddings_raw[dim])
 
         try:
-            if config.cpsat_table_lowering:
-                from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
-                    lower_cost_with_tables,
-                )
-
-                # A TableLoweringError is none of the types caught below.
-                cp_cost = lower_cost_with_tables(
-                    model, sym_map, buffer_map, cost_expr, cap=config.cpsat_table_cap
-                )
-            else:
-                cp_cost = cost_expr_to_cpsat(model, sym_map, buffer_map, cost_expr)
+            cp_cost = lower_cost_with_tables(
+                model, sym_map, buffer_map, cost_expr, cap=config.cpsat_table_cap
+            )
+            if extra_ns is not None:
+                # The tables count COST_SCALE units per ns.
+                cp_cost = cp_cost + COST_SCALE * extra_ns
             if not isinstance(cp_cost, (int, float)):
                 # if the cost is non-constant, we minimize it
                 # if the cost is constant, we use any solution
@@ -936,6 +957,32 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                     "optimal solution"
                 )
             return status
+        except TableLoweringError as exc:
+            # The tables refused the expression: a table past
+            # ``config.cpsat_table_cap``, or a node with no lowering. By default
+            # that fails the compile. With
+            # ``config.cpsat_table_lowering_fallback`` on, the caller solves by
+            # the ladder instead: ``lower_cost_with_tables`` left the model as
+            # it was.
+            if not config.cpsat_table_lowering_fallback:
+                raise
+            node = "none named" if exc.node is None else str(exc.node)
+            if len(node) > 500:
+                node = node[:500] + "..."
+            logger.warning(
+                "[CP-SAT layout solver] the table lowering refused the cost "
+                "objective: %s (node: %s). config.cpsat_table_lowering_fallback "
+                "(CPSAT_TABLE_LOWERING_FALLBACK=1) is on, so this solve falls "
+                "back to the ladder objective, which prices no relayout",
+                exc.reason,
+                node,
+            )
+            self.last_solve_stats = {
+                "status": "TABLE_LOWERING_REFUSED",
+                "error": str(exc),
+                "objective_used": False,
+            }
+            return None
         except (RuntimeError, TypeError, ValueError) as exc:
             logger.warning(
                 "[CP-SAT layout solver] cannot linearize the sympy expr: %s", exc
@@ -1273,7 +1320,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
           the tile alive, along with the copy op when the buffer is cut.
         - An untiled buffer read by a tiled op is read again on every iteration
           of that op's nest, so it stays alive until the nest ends
-          (``loop_lifetime_overrides`` of the applied graph's program). An input
+          (``buffer_lifetimes`` of the applied graph's program). An input
           clone read by a tiled op may also be hoisted to the nest's entry, so
           its ``start`` reaches back to that op's ``nest_start``.
 
@@ -1350,6 +1397,10 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         matches SA, whose objective charges that write at the padded size
         through the extractor's ``out_pad``. A consumer outside the nest reads
         only its own extent of the padded buffer: ``size``.
+
+        The cost objective adds the same terms, in ns: ``cost_expr`` is built
+        from the untiled graph and cannot see them. They match the annealer's
+        ``SaCoOptimizingSolver._companion_charges``.
         """
 
         def bytes_if(size: Any, lit: Any, name: str) -> Any:
@@ -1415,6 +1466,13 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 ).only_enforce_if(outside.negated())
                 terms.append(b.size * outside)
         return terms
+
+    def _ns_per_unit(self) -> float:
+        """HBM time, in ns, of one alignment unit (the unit of buffer sizes here),
+        at the cost model's bandwidth."""
+        from torch_spyre._inductor.scratchpad import utils
+
+        return self.alignment * 1000.0 / utils.hbm_bytes_per_us()
 
     def _solve_and_record(
         self,
@@ -1486,8 +1544,8 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         solver = cp_model.CpSolver()
         if self._time_limit_seconds:
             solver.parameters.max_time_in_seconds = float(self._time_limit_seconds)
-        # Presolve runs on every model, priced or not: the lin_max proxy
-        # variables (see _SympyExprToCpSat._lin_max_operand) removed the
+        # Presolve runs on every model, priced or not: a lin_max operand behind a
+        # variable of its own (ExtremeRealization in cpsat_table_lowering) removed the
         # subset-sum domain work that let it consume the budget, and without it
         # the LNS workers on a priced model can run out of memory. The copy-count
         # threshold remains as an opt-in escape hatch (off by default).
@@ -1540,6 +1598,9 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         status = None
         core_terms = None
         occupancy: Optional[int] = None
+        # The cuts' copy traffic, built once for whichever objective runs.
+        cut_traffic: Optional[list] = None
+        self._off_expression = {}
 
         def _solve_stage(stage: str) -> int:
             result = self._solve_and_record(solver, model)
@@ -1550,12 +1611,38 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 )
             return result
 
+        if cost_expr is not None and config.auto_coarse_tiling:
+            # Under auto coarse tiling this solver ranks tilings by the ladder
+            # below (``ranks_auto_tilings_by_cost`` is False, so the allocator
+            # builds it no cost). One handed in all the same is set aside: a
+            # cost solve that succeeds skips the ladder. The cost model does
+            # price a tiling (the underfill of a smaller tile, the re-reads of
+            # an operand the loop does not advance), but it ranks tilings unlike
+            # the ladder, and no device measurement yet says which is right.
+            # Given the cost, this solve left the MLP and SwiGLU of
+            # test_solver_auto_coarse_tiling untiled and spilled buffers the
+            # ladder keeps resident.
+            logger.debug(
+                "[CP-SAT layout solver] cost objective set aside: under "
+                "auto_coarse_tiling the ladder ranks tilings"
+            )
+            cost_expr = None
         if cost_expr is not None:
-            # Only reached with auto_coarse_tiling off: the allocator withholds the
-            # expression when tiling is a solver axis, because the cost model is
-            # flat in tile size and cut count. Unchanged behaviour otherwise --
-            # a successful cost solve returns here and the ladder is skipped.
-            status = self._minimize_cost_expr(model, solver, tensors, cost_expr)
+            # A successful cost solve returns here and the ladder is skipped.
+            #
+            # Tilings reach this objective only on the span-overflow menus. The
+            # expression cannot see the copy a cut adds, nor the outside readers'
+            # reads of the full buffer, so that traffic is added in ns. With no
+            # tiling on any menu there is no cut, and nothing changes.
+            cut_traffic = self._cut_traffic_terms(model, tensors, children_of)
+            cut_ns = self._ns_per_unit() * sum(cut_traffic) if cut_traffic else None
+            status = self._minimize_cost_expr(
+                model, solver, tensors, cost_expr, extra_ns=cut_ns
+            )
+            if status is not None and cut_traffic:
+                self._off_expression = {
+                    "cut copies": self._ns_per_unit() * solver.Value(sum(cut_traffic))
+                }
 
         if status is None:
             # Fallback discipline: the traffic objective below knows no relayout
@@ -1569,7 +1656,9 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             hbm_terms = [
                 sb.spill_cost() * (1 - sb.in_buffer) for sb in tensors.values()
             ]
-            hbm_terms += self._cut_traffic_terms(model, tensors, children_of)
+            if cut_traffic is None:
+                cut_traffic = self._cut_traffic_terms(model, tensors, children_of)
+            hbm_terms += cut_traffic
             status = cp_model.INFEASIBLE
             if hbm_terms:
                 model.minimize(sum(hbm_terms))

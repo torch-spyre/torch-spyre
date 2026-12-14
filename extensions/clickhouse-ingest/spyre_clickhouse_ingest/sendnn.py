@@ -40,6 +40,8 @@ METRICS = {
     "compile_ms.mean_ms": "compile_ms",
     "compiler_ms.mean_ms": "compile_ms",
     "runtime_ms.mean_ms": "runtime_ms",
+    # Its own key, not a `runtime_ms` alias: see _PERF_NAME_RE in results.py.
+    "runtime_launch_ms.mean_ms": "runtime_launch_ms",
     "mem_size.MB": "mem_size_mb",
     "mem_size_MB.mean_ms": "mem_size_mb",
     "pt_util%": "pt_util_percent",
