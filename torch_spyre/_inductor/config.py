@@ -470,9 +470,10 @@ layout_solver: Literal["bestfit", "firstfit", "cpsat", "simulated_annealing"] = 
 # coarse-tiling discovery can omit it when the solver chooses tilings using a
 # linear cost. Without an expression, or when the table lowering refuses it
 # and cpsat_table_lowering_fallback is on, CpSatLayoutSolver._run solves a
-# lexicographic ladder instead (residency, cut count, parallelism, division
-# shape, tile count). Each stage that runs gets the
-# full budget, so a graph that times out in every stage takes a multiple of it.
+# lexicographic ladder instead, in stages named as the time-limit warning names
+# them: residency, cut tiebreak, parallelism, division shape, tile count. Each
+# stage that runs gets the full budget, so a graph that times out in every
+# stage takes a multiple of it.
 # A solve that times out with an incumbent returns that feasible but unproven
 # plan and logs a warning; one without an incumbent raises SolveError, and
 # scratchpad_planning falls back to first-fit placement. Raise it for graphs

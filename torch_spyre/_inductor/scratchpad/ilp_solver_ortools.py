@@ -109,6 +109,7 @@ below are written once against whichever wrapper ``_wrap`` chose.
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from functools import cache
@@ -1519,8 +1520,15 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             status = solver.Solve(model)
         event.meta["status"] = solver.StatusName(status)
         event.meta["solver_wall_s"] = round(solver.WallTime(), 3)
+        # With the limit disabled, _run leaves max_time_in_seconds at CP-SAT's
+        # default, inf: only a finite, positive value is a limit.
         limit_s = solver.parameters.max_time_in_seconds
-        if status == cp_model.FEASIBLE and limit_s:
+        limited = math.isfinite(limit_s) and limit_s > 0
+        # FEASIBLE can only mean the time limit stopped the search: no
+        # solution, conflict or deterministic limit is set, nor
+        # stop_after_first_solution, and nothing calls StopSearch. Adding one
+        # of those would make this message wrong.
+        if status == cp_model.FEASIBLE and limited:
             logger.warning(
                 "[CP-SAT layout solver] the %s solve hit the %gs time limit "
                 "(%.2fs) and returned a feasible plan not proven optimal; raise "
@@ -1535,7 +1543,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             "solve_s": round(solver.WallTime(), 3),
             "variables": len(model.proto.variables),
             "constraints": len(model.proto.constraints),
-            "limit_s": limit_s or None,
+            "limit_s": limit_s if limited else None,
             "objective_used": objective,
         }
         return status

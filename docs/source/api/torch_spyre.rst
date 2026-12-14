@@ -734,7 +734,9 @@ Environment Variables
        a cost objective, or in its place under
        ``CPSAT_TABLE_LOWERING_FALLBACK``). A solve that stops at the limit
        with an incumbent returns a feasible plan not proven optimal and logs a
-       warning.
+       warning naming the solve: ``cost objective``, or the ladder stage
+       (``residency``, ``cut tiebreak``, ``parallelism``, ``division shape``,
+       ``tile count``).
    * - ``CPSAT_TABLE_CAP``
      - The largest table, in entries, that the table lowering of the CP-SAT
        cost objective (``scratchpad/cpsat_table_lowering.py``) makes

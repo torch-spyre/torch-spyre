@@ -2565,7 +2565,14 @@ class SolveStatsTest(TestCase):
 
     def test_an_unlimited_or_proven_solve_does_not_warn(self):
         solver = CpSatLayoutSolver(self._bufs(), 1 << 20)
-        for status, limit_s in [(cp_model.OPTIMAL, 2.0), (cp_model.FEASIBLE, 0.0)]:
+        # With the limit disabled, _run leaves CP-SAT's default, inf; 0.0 is
+        # kept as a second disabled value.
+        cases = [
+            (cp_model.OPTIMAL, 2.0),
+            (cp_model.FEASIBLE, float("inf")),
+            (cp_model.FEASIBLE, 0.0),
+        ]
+        for status, limit_s in cases:
             with self.subTest(status=status, limit_s=limit_s):
                 with self.assertNoLogs(
                     "torch_spyre._inductor.scratchpad.ilp_solver_ortools", "WARNING"
@@ -2573,6 +2580,25 @@ class SolveStatsTest(TestCase):
                     solver._solve_and_record(
                         self._stopped_solver(status, limit_s), cp_model.CpModel()
                     )
+                if status == cp_model.FEASIBLE:
+                    self.assertIsNone(solver.last_solve_stats["limit_s"])
+
+    def test_the_ladder_names_each_stage_it_solves(self):
+        """Each ladder stage passes its name to ``_solve_and_record``, so the
+        time-limit warning says which stage stopped."""
+        stages = []
+        record = CpSatLayoutSolver._solve_and_record
+
+        def spy(self, solver, model, **kwargs):
+            stages.append(kwargs.get("stage"))
+            return record(self, solver, model, **kwargs)
+
+        with unittest.mock.patch.object(
+            CpSatLayoutSolver, "_solve_and_record", autospec=True, side_effect=spy
+        ):
+            CpSatLayoutSolver(self._bufs(), 1 << 20).plan_layout_and_core_divisions()
+        # These buffers have no cut or tile terms, so those stages do not run.
+        self.assertEqual(stages, ["residency", "parallelism", "division shape"])
 
 
 @unittest.skipUnless(_HAS_ORTOOLS, "cpsat placement unit tests need ortools")
