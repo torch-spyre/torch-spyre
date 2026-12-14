@@ -199,6 +199,20 @@ class TestAllToAll(TestCase):
         with self.assertRaisesRegex(RuntimeError, "zero-size .* splits"):
             dist.all_to_all_single(out, x, splits, splits)
 
+    def test_list_rejects_empty_dim0(self):
+        # An empty first output used to reach a division by its row count
+        # (SIGFPE) before all_to_all_single could reject the zero split.
+        # torch.empty, not torch.zeros: Spyre cannot fill an empty tensor, and
+        # the values do not matter because the call raises first.
+        g = self.comm_size
+        outputs = [torch.empty((0, 64), dtype=torch.float16, device=DEVICE)] + [
+            torch.empty((1, 64), dtype=torch.float16, device=DEVICE)
+            for _ in range(g - 1)
+        ]
+        inputs = [torch.empty_like(out) for out in outputs]
+        with self.assertRaisesRegex(RuntimeError, "empty dim 0"):
+            dist.all_to_all(outputs, inputs)
+
 
 if __name__ == "__main__":
     run_tests()

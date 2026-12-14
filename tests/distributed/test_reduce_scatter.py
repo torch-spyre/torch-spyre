@@ -175,6 +175,26 @@ class TestReduceScatter(TestCase):
                 out.cpu(), self._expected(c, torch.float16), rtol=0, atol=0
             )
 
+    def test_coalescing_manager_validates_before_starting(self):
+        # The second pair is invalid. Every pair is checked before any transfer
+        # starts, so the first output is never written.
+        g = self.comm_size
+        x0 = self._input(self.comm_rank, (64,), torch.float16).to(DEVICE)
+        out0 = torch.zeros(64, dtype=torch.float16, device=DEVICE)
+        x1 = torch.zeros(g * 32, dtype=torch.float16, device=DEVICE)
+        out1 = torch.zeros(32, dtype=torch.float16, device=DEVICE)
+        with self.assertRaisesRegex(RuntimeError, "must be a multiple of the stick"):
+            with dist.distributed_c10d._coalescing_manager():
+                dist.reduce_scatter_tensor(out0, x0)
+                dist.reduce_scatter_tensor(out1, x1)
+        dist.barrier()
+        self.assertEqual(out0.cpu(), torch.zeros(64, dtype=torch.float16))
+        # The group is still usable.
+        dist.reduce_scatter_tensor(out0, x0)
+        self.assertEqual(
+            out0.cpu(), self._expected((64,), torch.float16), rtol=0, atol=0
+        )
+
     def test_rejects_unaligned_1d_chunk(self):
         x = torch.zeros(self.comm_size * 32, dtype=torch.float16, device=DEVICE)
         out = torch.zeros(32, dtype=torch.float16, device=DEVICE)

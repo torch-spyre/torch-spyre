@@ -17,6 +17,7 @@ coalesced all_gather forms on the spyreccl backend (not the compiled path; see
 ``test_all_gather_compiled.py``)."""
 
 import os
+from datetime import timedelta
 
 import pytest
 import torch
@@ -204,6 +205,49 @@ class TestAllGatherSingle(TestCase):
         )
         work.wait()
         self.assertTrue(work.is_completed())
+
+    def test_get_future_after_completion(self):
+        # A completed work resolves its future at once, with no waiter thread.
+        shape = (3, 100)
+        x = _unique_rank_input(self.comm_rank, shape, torch.float16).to(DEVICE)
+        out = self._output(shape, torch.float16)
+        work = dist.all_gather_into_tensor(out, x, async_op=True)
+        work.wait()
+        fut = work.get_future()
+        self.assertTrue(fut.done())
+        fut.wait()
+        self.assertEqual(
+            out.cpu(), self._expected(shape, torch.float16), rtol=0, atol=0
+        )
+
+    def test_timed_wait_after_get_future(self):
+        # The future's waiter thread must not block a timed wait() on the work.
+        shape = (3, 100)
+        x = _unique_rank_input(self.comm_rank, shape, torch.float16).to(DEVICE)
+        out = self._output(shape, torch.float16)
+        work = dist.all_gather_into_tensor(out, x, async_op=True)
+        fut = work.get_future()
+        self.assertTrue(work.wait(timeout=timedelta(seconds=60)))
+        fut.wait()
+        self.assertTrue(work.is_completed())
+        self.assertEqual(
+            out.cpu(), self._expected(shape, torch.float16), rtol=0, atol=0
+        )
+
+    def test_coalescing_manager_validates_before_starting(self):
+        # The second pair is invalid; it raises before any transfer starts,
+        # and the group stays usable.
+        x = _unique_rank_input(self.comm_rank, (64,), torch.float16).to(DEVICE)
+        out = self._output((64,), torch.float16)
+        bad = torch.zeros(64 * (self.comm_size + 1), dtype=torch.float16, device=DEVICE)
+        with self.assertRaisesRegex(RuntimeError, "all_gather_single: expected"):
+            with dist.distributed_c10d._coalescing_manager():
+                dist.all_gather_into_tensor(out, x)
+                dist.all_gather_into_tensor(bad, x)
+        dist.all_gather_into_tensor(out, x)
+        self.assertEqual(
+            out.cpu(), self._expected((64,), torch.float16), rtol=0, atol=0
+        )
 
     def test_rejects_wrong_output_size(self):
         x = torch.zeros(64, dtype=torch.float16, device=DEVICE)

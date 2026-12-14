@@ -120,11 +120,40 @@ SpyreCCLBackend::~SpyreCCLBackend() {
 }
 
 void SpyreCCLBackend::shutdown() {
+  stop_future_waiters();
   // Release this backend's single reference exactly once, whether we get here
   // from destroy_process_group() or from the destructor.
   if (library_ref_held_.exchange(false)) {
     spyre_comms::finalize_library();
   }
+}
+
+namespace {
+// How often a getFuture() waiter polls its work.
+constexpr auto kFutureWaiterPoll = std::chrono::microseconds(100);
+// How long shutdown() waits for the waiters to exit. A waiter exits within one
+// poll unless it is running the completion steps or the future's callbacks.
+constexpr auto kFutureWaiterStopTimeout = std::chrono::seconds(10);
+// True on a getFuture() waiter thread, whose future callbacks may shut the
+// backend down; shutdown() must not wait for that thread to exit.
+thread_local bool on_future_waiter_thread = false;
+}  // namespace
+
+void SpyreCCLBackend::stop_future_waiters() {
+  auto& waiters = *future_waiters_;
+  std::unique_lock<std::mutex> lock(waiters.mutex);
+  waiters.stopping = true;
+  const int self = on_future_waiter_thread ? 1 : 0;
+  if (!waiters.cv.wait_for(lock, kFutureWaiterStopTimeout,
+                           [&]() { return waiters.active <= self; })) {
+    SPYRE_RUNTIME_WARNING()
+        << "# [Spyre CCL]: shutdown: " << waiters.active - self
+        << " get_future() waiter thread(s) did not exit";
+  }
+}
+
+c10::intrusive_ptr<SpyreCCLWork> SpyreCCLBackend::make_work(OpType op_type) {
+  return c10::make_intrusive<SpyreCCLWork>(op_type, future_waiters_);
 }
 
 /* **********************************************
@@ -542,9 +571,9 @@ std::vector<at::Tensor> SpyreCCLBackend::make_rank_buffers(
 /* **********************************************
  * Interface functions
  ********************************************** */
-c10::intrusive_ptr<Work> SpyreCCLBackend::allgather(
-    std::vector<std::vector<at::Tensor>>& outputTensors,
-    std::vector<at::Tensor>& inputTensors, const AllgatherOptions& opts) {
+void SpyreCCLBackend::check_allgather(
+    const std::vector<std::vector<at::Tensor>>& outputTensors,
+    const std::vector<at::Tensor>& inputTensors) {
   if (static_cast<int>(outputTensors.size()) != 1) {
     std::string _err_msg =
         "[" + getBackendName() +
@@ -558,7 +587,7 @@ c10::intrusive_ptr<Work> SpyreCCLBackend::allgather(
         "[" + getBackendName() +
         "]: Incorrect output list size. The list size should be exactly " +
         std::to_string(group_context_->getSize()) +
-        " Actual: " + std::to_string(outputTensors.size());
+        " Actual: " + std::to_string(outputTensors[0].size());
     TORCH_CHECK(false, _err_msg);
   }
   // check_single_tensor enforces logical contiguity here, before either the
@@ -566,13 +595,34 @@ c10::intrusive_ptr<Work> SpyreCCLBackend::allgather(
   // logical order (for example, a zero-offset slice with step 2).
   check_vector_tensor(inputTensors, 1, 1);
 
-  auto input = inputTensors[0];
+  const auto& input = inputTensors[0];
   spyre::check_collective_device(input);
+  TORCH_INTERNAL_ASSERT(
+      c10::multiply_integers(spyre::get_spyre_tensor_sizes(input)) >=
+          input.numel(),
+      "Collective input exceeds its device descriptor extent");
+}
+
+void SpyreCCLBackend::check_all_gather_single(const at::Tensor& outputBuffer,
+                                              const at::Tensor& inputBuffer) {
+  check_single_tensor(outputBuffer);
+  check_single_tensor(inputBuffer);
+  check_dim0_concat(outputBuffer, inputBuffer, "all_gather_single");
+  // Unlike the list allgather, accept no view whose device descriptor covers
+  // more than the tensor. This also covers every check_allgather() check of
+  // the inner allgather, whose outputs are per-rank buffers made like
+  // inputBuffer.
+  spyre::check_collective_storage(inputBuffer);
+}
+
+c10::intrusive_ptr<Work> SpyreCCLBackend::allgather(
+    std::vector<std::vector<at::Tensor>>& outputTensors,
+    std::vector<at::Tensor>& inputTensors, const AllgatherOptions& opts) {
+  check_allgather(outputTensors, inputTensors);
+
+  auto input = inputTensors[0];
   const auto descriptor_numel =
       c10::multiply_integers(spyre::get_spyre_tensor_sizes(input));
-  TORCH_INTERNAL_ASSERT(
-      descriptor_numel >= input.numel(),
-      "Collective input exceeds its device descriptor extent");
 
   std::vector<spyre_comms::Tensor> output_tensors;
   for (auto& outputTensor : outputTensors[0]) {
@@ -620,8 +670,7 @@ c10::intrusive_ptr<Work> SpyreCCLBackend::allgather(
     prepare_tensor(input, &input_tensor);
   }
 
-  c10::intrusive_ptr<SpyreCCLWork> work =
-      c10::make_intrusive<SpyreCCLWork>(OpType::ALLGATHER);
+  c10::intrusive_ptr<SpyreCCLWork> work = make_work(OpType::ALLGATHER);
   work->keep_alive_.push_back(input);
   work->add_schedule(group_context_->allgather(output_tensors, input_tensor));
   if (!opts.asyncOp) {
@@ -633,12 +682,7 @@ c10::intrusive_ptr<Work> SpyreCCLBackend::allgather(
 c10::intrusive_ptr<Work> SpyreCCLBackend::all_gather_single(
     at::Tensor& outputBuffer, at::Tensor& inputBuffer,
     const AllgatherOptions& opts) {
-  check_single_tensor(outputBuffer);
-  check_single_tensor(inputBuffer);
-  check_dim0_concat(outputBuffer, inputBuffer, "all_gather_single");
-  // Unlike the list allgather, accept no view whose device descriptor covers
-  // more than the tensor.
-  spyre::check_collective_storage(inputBuffer);
+  check_all_gather_single(outputBuffer, inputBuffer);
 
   // spyre-comms' single-buffer allgather places rank r's input in the r-th
   // contiguous slab of the flat device output. Under the default stick layout
@@ -676,9 +720,13 @@ c10::intrusive_ptr<Work> SpyreCCLBackend::allgather_coalesced(
               "]: allgather_coalesced expects one output list per input; got ",
               outputTensorLists.size(), " output lists for ",
               inputTensors.size(), " inputs");
+  // Validate every pair before any transfer starts (see check_allgather).
+  for (size_t i = 0; i < inputTensors.size(); i++) {
+    check_allgather({outputTensorLists[i]}, {inputTensors[i]});
+  }
   // spyre-comms has no coalesced allgather: issue one allgather per input and
   // complete them as one work.
-  auto work = c10::make_intrusive<SpyreCCLWork>(OpType::ALLGATHER_COALESCED);
+  auto work = make_work(OpType::ALLGATHER_COALESCED);
   AllgatherOptions start_opts = opts;
   start_opts.asyncOp = true;
   for (size_t i = 0; i < inputTensors.size(); i++) {
@@ -700,10 +748,13 @@ c10::intrusive_ptr<Work> SpyreCCLBackend::all_gather_single_coalesced(
               "]: all_gather_single_coalesced expects one output per input; "
               "got ",
               outputs.size(), " outputs for ", inputs.size(), " inputs");
+  // Validate every pair before any transfer starts (see check_allgather).
+  for (size_t i = 0; i < inputs.size(); i++) {
+    check_all_gather_single(outputs[i], inputs[i]);
+  }
   // spyre-comms has no coalesced allgather: issue one all_gather_single per
   // input and complete them as one work.
-  auto work = c10::make_intrusive<SpyreCCLWork>(
-      OpType::ALLGATHER_INTO_TENSOR_COALESCED);
+  auto work = make_work(OpType::ALLGATHER_INTO_TENSOR_COALESCED);
   AllgatherOptions start_opts = opts;
   start_opts.asyncOp = true;
   for (size_t i = 0; i < inputs.size(); i++) {
@@ -724,8 +775,7 @@ c10::intrusive_ptr<Work> SpyreCCLBackend::allreduce(
   spyre_comms::Tensor tensor;
   prepare_tensor(tensors[0], &tensor);
 
-  c10::intrusive_ptr<SpyreCCLWork> work =
-      c10::make_intrusive<SpyreCCLWork>(OpType::ALLREDUCE);
+  c10::intrusive_ptr<SpyreCCLWork> work = make_work(OpType::ALLREDUCE);
   work->add_schedule(
       group_context_->allreduce(tensor, convert_reduce_op_type(opts.reduceOp)));
   if (!opts.asyncOp) {
@@ -743,7 +793,7 @@ c10::intrusive_ptr<Work> SpyreCCLBackend::allreduce_coalesced(
   }
   // spyre-comms has no coalesced allreduce: issue one allreduce per tensor and
   // complete them as one work.
-  auto work = c10::make_intrusive<SpyreCCLWork>(OpType::ALLREDUCE_COALESCED);
+  auto work = make_work(OpType::ALLREDUCE_COALESCED);
   AllreduceOptions start_opts = opts;
   start_opts.asyncOp = true;
   for (auto& tensor : tensors) {
@@ -776,6 +826,12 @@ c10::intrusive_ptr<Work> SpyreCCLBackend::alltoall(
                   "sizes past dim 0 of the first output (",
                   like.scalar_type(), ", ", like.sizes(), "); got ",
                   tensor.scalar_type(), ", ", tensor.sizes());
+      // Also keeps the row arithmetic below from dividing by zero.
+      TORCH_CHECK(tensor.size(0) > 0, "[", getBackendName(),
+                  "]: alltoall: tensors with an empty dim 0 are not supported "
+                  "yet (spyre-comms alltoallw crashes on zero-size splits); "
+                  "got ",
+                  tensor.sizes());
       (list == &outputTensors ? output_rows : input_rows)
           .push_back(tensor.size(0));
     }
@@ -841,6 +897,10 @@ c10::intrusive_ptr<Work> SpyreCCLBackend::all_to_all_single(
           outputBuffer.sizes().slice(1) == inputBuffer.sizes().slice(1),
       prefix, ": input and output must have the same sizes past dim 0; got ",
       inputBuffer.sizes(), " and ", outputBuffer.sizes());
+  // dim0_row_device_bytes divides the whole device allocation into rows, so a
+  // view whose descriptor covers more than the tensor would give wrong splits.
+  spyre::check_collective_storage(inputBuffer);
+  spyre::check_collective_storage(outputBuffer);
 
   const int64_t group_size = group_context_->getSize();
   // dist.all_to_all_single passes None split sizes as empty vectors, which
@@ -915,8 +975,7 @@ c10::intrusive_ptr<Work> SpyreCCLBackend::all_to_all_single(
   const auto input_splits =
       spyre::to_alltoall_splits(to_elems(input_rows), "input");
 
-  c10::intrusive_ptr<SpyreCCLWork> work =
-      c10::make_intrusive<SpyreCCLWork>(OpType::ALLTOALL_BASE);
+  c10::intrusive_ptr<SpyreCCLWork> work = make_work(OpType::ALLTOALL_BASE);
   // Note: alltoallw takes (output, input).
   work->add_schedule(group_context_->alltoallw(output_tensor, input_tensor,
                                                output_splits, input_splits));
@@ -927,8 +986,7 @@ c10::intrusive_ptr<Work> SpyreCCLBackend::all_to_all_single(
 }
 
 c10::intrusive_ptr<Work> SpyreCCLBackend::barrier(const BarrierOptions& opts) {
-  c10::intrusive_ptr<SpyreCCLWork> work =
-      c10::make_intrusive<SpyreCCLWork>(OpType::BARRIER);
+  c10::intrusive_ptr<SpyreCCLWork> work = make_work(OpType::BARRIER);
   work->add_schedule(group_context_->barrier());
   if (!opts.asyncOp) {
     work->wait();
@@ -939,8 +997,7 @@ c10::intrusive_ptr<Work> SpyreCCLBackend::barrier(const BarrierOptions& opts) {
 c10::intrusive_ptr<Work> SpyreCCLBackend::broadcast(
     std::vector<at::Tensor>& tensors, const BroadcastOptions& opts) {
   check_vector_tensor(tensors, 1, 1);
-  c10::intrusive_ptr<SpyreCCLWork> work =
-      c10::make_intrusive<SpyreCCLWork>(OpType::BROADCAST);
+  c10::intrusive_ptr<SpyreCCLWork> work = make_work(OpType::BROADCAST);
 
   spyre_comms::Tensor tensor;
   prepare_tensor(tensors[0], &tensor);
@@ -988,8 +1045,7 @@ c10::intrusive_ptr<Work> SpyreCCLBackend::gather(
     }
   }
 
-  c10::intrusive_ptr<SpyreCCLWork> work =
-      c10::make_intrusive<SpyreCCLWork>(OpType::GATHER);
+  c10::intrusive_ptr<SpyreCCLWork> work = make_work(OpType::GATHER);
   work->add_schedule(
       group_context_->gather(output_tensors, input_tensor, opts.rootRank));
   if (!opts.asyncOp) {
@@ -1043,8 +1099,7 @@ c10::intrusive_ptr<Work> SpyreCCLBackend::reduce(
   spyre_comms::Tensor tensor;
   prepare_tensor(tensors[0], &tensor);
 
-  c10::intrusive_ptr<SpyreCCLWork> work =
-      c10::make_intrusive<SpyreCCLWork>(OpType::REDUCE);
+  c10::intrusive_ptr<SpyreCCLWork> work = make_work(OpType::REDUCE);
   work->add_schedule(group_context_->reduce(
       tensor, convert_reduce_op_type(opts.reduceOp), opts.rootRank));
   if (!opts.asyncOp) {
@@ -1131,8 +1186,8 @@ c10::intrusive_ptr<Work> SpyreCCLBackend::reduce_scatter(
   return reduce_scatter_single(outputTensors[0], packed, opts);
 }
 
-c10::intrusive_ptr<Work> SpyreCCLBackend::reduce_scatter_single(
-    at::Tensor& outputBuffer, at::Tensor& inputBuffer,
+SpyreCCLBackend::ReduceScatterPlan SpyreCCLBackend::plan_reduce_scatter_single(
+    at::Tensor& outputBuffer, const at::Tensor& inputBuffer,
     const ReduceScatterOptions& opts) {
   check_single_tensor(outputBuffer);
   check_single_tensor(inputBuffer);
@@ -1151,26 +1206,37 @@ c10::intrusive_ptr<Work> SpyreCCLBackend::reduce_scatter_single(
 
   // Receive straight into outputBuffer when it has the slab's layout.
   at::Tensor result = slab_receiver(outputBuffer, staged);
-  const bool direct = result.is_same(outputBuffer);
   spyre::check_reduce_scatter_output_tiles(result, staged_stl, group_size);
+  return {outputBuffer, staged, result};
+}
 
+c10::intrusive_ptr<SpyreCCLWork> SpyreCCLBackend::start_reduce_scatter_single(
+    const ReduceScatterPlan& plan, const ReduceScatterOptions& opts) {
   spyre_comms::Tensor input_tensor;
-  prepare_tensor(staged, &input_tensor);
+  prepare_tensor(plan.staged, &input_tensor);
   spyre_comms::Tensor output_tensor;
-  prepare_tensor(result, &output_tensor);
+  prepare_tensor(plan.result, &output_tensor);
 
-  c10::intrusive_ptr<SpyreCCLWork> work =
-      c10::make_intrusive<SpyreCCLWork>(OpType::REDUCE_SCATTER);
-  work->keep_alive_.push_back(staged);
-  if (!direct) {
-    work->keep_alive_.push_back(result);
-    work->on_complete_.emplace_back([output = outputBuffer, result]() mutable {
-      output.copy_(result.view(output.sizes()));
-    });
+  c10::intrusive_ptr<SpyreCCLWork> work = make_work(OpType::REDUCE_SCATTER);
+  work->keep_alive_.push_back(plan.staged);
+  if (!plan.result.is_same(plan.output)) {
+    work->keep_alive_.push_back(plan.result);
+    work->on_complete_.emplace_back(
+        [output = plan.output, result = plan.result]() mutable {
+          output.copy_(result.view(output.sizes()));
+        });
   }
   // Note: spyre-comms reduce_scatter takes (input, output).
   work->add_schedule(group_context_->reduce_scatter(
       input_tensor, output_tensor, convert_reduce_op_type(opts.reduceOp)));
+  return work;
+}
+
+c10::intrusive_ptr<Work> SpyreCCLBackend::reduce_scatter_single(
+    at::Tensor& outputBuffer, at::Tensor& inputBuffer,
+    const ReduceScatterOptions& opts) {
+  auto work = start_reduce_scatter_single(
+      plan_reduce_scatter_single(outputBuffer, inputBuffer, opts), opts);
   if (!opts.asyncOp) {
     work->wait();
   }
@@ -1184,19 +1250,19 @@ c10::intrusive_ptr<Work> SpyreCCLBackend::reduce_scatter_single_coalesced(
               "]: reduce_scatter_single_coalesced expects one output per "
               "input; got ",
               outputs.size(), " outputs for ", inputs.size(), " inputs");
-  // Validate every tensor before any transfer starts.
-  for (const auto& input : inputs) {
-    check_reduction(input, "Reduce_scatter_coalesced", opts.reduceOp);
+  // Validate and stage every pair before any transfer starts: a bad tensor
+  // must raise before this rank starts any transfer, or the peers that passed
+  // wait on a transfer that this rank never completes.
+  std::vector<ReduceScatterPlan> plans;
+  plans.reserve(inputs.size());
+  for (size_t i = 0; i < inputs.size(); i++) {
+    plans.push_back(plan_reduce_scatter_single(outputs[i], inputs[i], opts));
   }
   // spyre-comms has no coalesced reduce_scatter: issue one
   // reduce_scatter_single per input and complete them as one work.
-  auto work = c10::make_intrusive<SpyreCCLWork>(
-      OpType::REDUCE_SCATTER_TENSOR_COALESCED);
-  ReduceScatterOptions start_opts = opts;
-  start_opts.asyncOp = true;
-  for (size_t i = 0; i < inputs.size(); i++) {
-    work->absorb(*c10::static_intrusive_pointer_cast<SpyreCCLWork>(
-        reduce_scatter_single(outputs[i], inputs[i], start_opts)));
+  auto work = make_work(OpType::REDUCE_SCATTER_TENSOR_COALESCED);
+  for (const auto& plan : plans) {
+    work->absorb(*start_reduce_scatter_single(plan, opts));
   }
   if (!opts.asyncOp) {
     work->wait();
@@ -1250,8 +1316,7 @@ c10::intrusive_ptr<Work> SpyreCCLBackend::scatter(
   spyre_comms::Tensor output_tensor;
   prepare_tensor(result, &output_tensor);
 
-  c10::intrusive_ptr<SpyreCCLWork> work =
-      c10::make_intrusive<SpyreCCLWork>(OpType::SCATTER);
+  c10::intrusive_ptr<SpyreCCLWork> work = make_work(OpType::SCATTER);
   work->keep_alive_.push_back(staged);
   if (!direct) {
     work->keep_alive_.push_back(result);
@@ -1279,8 +1344,7 @@ c10::intrusive_ptr<Work> SpyreCCLBackend::send(std::vector<at::Tensor>& tensors,
   spyre_comms::Tensor tensor;
   prepare_tensor(tensors[0], &tensor);
 
-  c10::intrusive_ptr<SpyreCCLWork> work =
-      c10::make_intrusive<SpyreCCLWork>(OpType::SEND);
+  c10::intrusive_ptr<SpyreCCLWork> work = make_work(OpType::SEND);
   work->add_schedule(group_context_->send(tensor, dstRank, tag));
   return work;
 }
@@ -1296,8 +1360,7 @@ c10::intrusive_ptr<Work> SpyreCCLBackend::recv(std::vector<at::Tensor>& tensors,
   spyre_comms::Tensor tensor;
   prepare_tensor(tensors[0], &tensor);
 
-  c10::intrusive_ptr<SpyreCCLWork> work =
-      c10::make_intrusive<SpyreCCLWork>(OpType::RECV);
+  c10::intrusive_ptr<SpyreCCLWork> work = make_work(OpType::RECV);
   work->add_schedule(group_context_->recv(tensor, srcRank, tag));
   return work;
 }
@@ -1317,10 +1380,14 @@ c10::intrusive_ptr<Backend> SpyreCCLBackend::createSpyreCCLBackend(
 /***********************************************
  * Wrapper Work for the Sypre Collective Library
  ***********************************************/
-SpyreCCLWork::SpyreCCLWork(OpType opType)
+SpyreCCLWork::SpyreCCLWork(OpType opType,
+                           std::shared_ptr<SpyreCCLFutureWaiters> waiters)
     : Work(-1, opType),
       future_(c10::make_intrusive<at::ivalue::Future>(
-          c10::ListType::create(c10::TensorType::get()))) {}
+          c10::ListType::create(c10::TensorType::get()))),
+      waiters_(std::move(waiters)) {
+  TORCH_INTERNAL_ASSERT(waiters_ != nullptr);
+}
 
 void SpyreCCLWork::add_schedule(
     std::unique_ptr<spyre_comms::WorkSchedule> schedule) {
@@ -1371,12 +1438,9 @@ void SpyreCCLWork::finish() {
 }
 
 bool SpyreCCLWork::isCompleted() {
-  // Non-blocking: if the future's waiter thread holds the lock, it is still
-  // waiting, so the work is not complete yet.
-  std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
-  if (!lock.owns_lock()) {
-    return false;
-  }
+  // Never blocks for long: no thread holds mutex_ while it waits on the
+  // device (see wait()).
+  std::lock_guard<std::mutex> lock(mutex_);
   if (!completed_) {
     try {
       completed_ =
@@ -1400,56 +1464,122 @@ bool SpyreCCLWork::isCompleted() {
 }
 
 bool SpyreCCLWork::isSuccess() const {
+  std::lock_guard<std::mutex> lock(mutex_);
   return exception_ == nullptr;
 }
 
 bool SpyreCCLWork::wait(std::chrono::milliseconds timeout) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (!completed_) {
-    try {
-      if (timeout == kUnsetTimeout || timeout == kNoTimeout) {
-        // No deadline: block until the device signals completion.
-        for (auto& schedule : work_schedules_) {
-          schedule->wait();
-        }
-      } else {
-        // Timed wait: poll query() until completion or deadline, then throw
-        // on timeout to match the c10d::Work base-class contract.
-        auto deadline = std::chrono::steady_clock::now() + timeout;
-        for (auto& schedule : work_schedules_) {
-          while (!schedule->query()) {
-            if (std::chrono::steady_clock::now() >= deadline) {
-              TORCH_CHECK(false, "[SpyreCCL]: Operation timed out!");
-            }
-            std::this_thread::sleep_for(std::chrono::microseconds(100));
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (completed_) {
+      if (exception_ != nullptr) {
+        std::rethrow_exception(exception_);
+      }
+      finish();
+      return true;
+    }
+  }
+  // Wait without mutex_: WorkSchedule::wait() and query() are thread-safe, so
+  // this can run alongside the getFuture() waiter thread, and isCompleted()
+  // does not block behind either.
+  try {
+    if (timeout == kUnsetTimeout || timeout == kNoTimeout) {
+      // No deadline: block until the device signals completion.
+      for (auto& schedule : work_schedules_) {
+        schedule->wait();
+      }
+    } else {
+      // Timed wait: poll query() until completion or deadline, then throw
+      // on timeout to match the c10d::Work base-class contract.
+      auto deadline = std::chrono::steady_clock::now() + timeout;
+      for (auto& schedule : work_schedules_) {
+        while (!schedule->query()) {
+          if (std::chrono::steady_clock::now() >= deadline) {
+            TORCH_CHECK(false, "[SpyreCCL]: Operation timed out!");
           }
+          std::this_thread::sleep_for(std::chrono::microseconds(100));
         }
       }
     }
-    catch (...) {
+  }
+  catch (...) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (exception_ == nullptr) {
       exception_ = std::current_exception();
-      std::rethrow_exception(exception_);
     }
-    completed_ = true;
+    throw;
   }
 
   // Assemble outputs and resolve the future so any getFuture()
-  // chain-continuations are unblocked.
+  // chain-continuations are unblocked. Another thread may have done it first.
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (exception_ != nullptr) {
+    std::rethrow_exception(exception_);
+  }
+  completed_ = true;
   finish();
   return true;
 }
 
 c10::intrusive_ptr<c10::ivalue::Future> SpyreCCLWork::getFuture() {
   std::call_once(future_waiter_started_, [this]() {
+    try {
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (exception_ != nullptr) {
+          future_->setErrorIfNeeded(exception_);
+          return;
+        }
+      }
+      // Already complete: isCompleted() has resolved the future, so there is
+      // nothing to wait for.
+      if (isCompleted()) {
+        return;
+      }
+    }
+    catch (...) {
+      future_->setErrorIfNeeded(std::current_exception());
+      return;
+    }
+    auto waiters = waiters_;
+    {
+      std::lock_guard<std::mutex> lock(waiters->mutex);
+      if (waiters->stopping) {
+        future_->setErrorIfNeeded(std::make_exception_ptr(std::runtime_error(
+            "[SpyreCCL]: get_future() called after the process group was "
+            "shut down, before the work completed")));
+        return;
+      }
+      waiters->active++;
+    }
     // The thread holds a reference, so the work outlives the caller's handle.
     auto self = c10::intrusive_ptr<SpyreCCLWork>::reclaim_copy(this);
-    std::thread([self]() {
+    std::thread([self, waiters]() mutable {
+      on_future_waiter_thread = true;
       try {
-        self->wait();
+        // Poll rather than block in WorkSchedule::wait(), so that shutdown()
+        // can stop this thread when the work never completes (an unmatched
+        // send or recv, or an aborted job).
+        while (!self->isCompleted()) {
+          if (waiters->stopping) {
+            throw std::runtime_error(
+                "[SpyreCCL]: the process group was shut down before the work "
+                "completed");
+          }
+          std::this_thread::sleep_for(kFutureWaiterPoll);
+        }
       }
       catch (...) {
         self->future_->setErrorIfNeeded(std::current_exception());
       }
+      // Drop the work, and the device buffers it keeps alive, before
+      // shutdown() can see this thread as gone.
+      self.reset();
+      {
+        std::lock_guard<std::mutex> lock(waiters->mutex);
+        waiters->active--;
+      }
+      waiters->cv.notify_all();
     }).detach();
   });
   return future_;

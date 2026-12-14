@@ -20,6 +20,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <exception>
 #include <functional>
 #include <memory>
@@ -61,6 +62,19 @@ class SpyreCCLNotSupportedException : public std::runtime_error {
                                 const std::string& operation_name)
       : std::runtime_error("[" + backend_name + "]: The \"" + operation_name +
                            "\" operation is not supported.") {}
+};
+
+class SpyreCCLWork;
+
+// State a backend shares with the getFuture() waiter threads of its works.
+// shutdown() sets `stopping` and waits for `active` to reach zero, so that no
+// waiter keeps a work (and the device buffers it holds) alive past shutdown,
+// even when the work never completes.
+struct SpyreCCLFutureWaiters {
+  std::atomic<bool> stopping{false};
+  std::mutex mutex;
+  std::condition_variable cv;
+  int active = 0;  // guarded by `mutex`
 };
 
 /***********************************************
@@ -231,6 +245,36 @@ class SpyreCCLBackend : public c10d::Backend {
   // True while this backend holds one initialize_library() reference that has
   // not yet been released by finalize_library().
   std::atomic<bool> library_ref_held_{false};
+  std::shared_ptr<SpyreCCLFutureWaiters> future_waiters_ =
+      std::make_shared<SpyreCCLFutureWaiters>();
+
+  [[nodiscard]] c10::intrusive_ptr<SpyreCCLWork> make_work(OpType op_type);
+  // Stop the getFuture() waiter threads of this backend's works and wait for
+  // them to exit.
+  void stop_future_waiters();
+
+  // The checks allgather() and all_gather_single() make before any transfer
+  // starts. The coalesced forms run them on every input first: a bad tensor
+  // must raise before this rank starts any transfer, or the peers that passed
+  // wait on a transfer that this rank never completes.
+  void check_allgather(
+      const std::vector<std::vector<at::Tensor>>& outputTensors,
+      const std::vector<at::Tensor>& inputTensors);
+  void check_all_gather_single(const at::Tensor& outputBuffer,
+                               const at::Tensor& inputBuffer);
+
+  // reduce_scatter_single, validated and staged but not started.
+  struct ReduceScatterPlan {
+    at::Tensor output;  // the caller's output
+    at::Tensor staged;  // the staged input that spyre-comms reads
+    at::Tensor result;  // receives this rank's slab: `output` or a temporary
+  };
+  // Runs every check, then stages the input. Starts no transfer.
+  [[nodiscard]] ReduceScatterPlan plan_reduce_scatter_single(
+      at::Tensor& outputBuffer, const at::Tensor& inputBuffer,
+      const ReduceScatterOptions& opts);
+  [[nodiscard]] c10::intrusive_ptr<SpyreCCLWork> start_reduce_scatter_single(
+      const ReduceScatterPlan& plan, const ReduceScatterOptions& opts);
 
   [[nodiscard]] spyre_comms::TensorInfo getTensorInfo(const at::Tensor& input);
   void prepare_tensor(const at::Tensor& input_tensor,
@@ -255,7 +299,7 @@ class SpyreCCLWork : public Work {
   friend class SpyreCCLBackend;
 
  public:
-  SpyreCCLWork(OpType opType);
+  SpyreCCLWork(OpType opType, std::shared_ptr<SpyreCCLFutureWaiters> waiters);
   [[nodiscard]] bool isCompleted() override;
   [[nodiscard]] bool isSuccess() const override;
   [[nodiscard]] bool wait(
@@ -273,13 +317,22 @@ class SpyreCCLWork : public Work {
   void finish();
 
   c10::intrusive_ptr<c10::ivalue::Future> future_;
-  // getFuture() starts one thread that waits for the work and completes the
-  // future: callers such as dist.all_gather_coalesced(async_op=True) return
-  // only the future, and nothing else would drive it to completion.
+  // Unless the work is already complete, getFuture() starts one thread that
+  // polls it and completes the future: callers such as
+  // dist.all_gather_coalesced(async_op=True) return only the future, and
+  // nothing else would drive it to completion. The completion steps
+  // (on_complete_) and the future's callbacks then run on that thread, not
+  // the caller's, unless the caller's wait() or isCompleted() sees completion
+  // first. The thread polls rather than blocks so that the backend's
+  // shutdown() can stop it (see SpyreCCLFutureWaiters).
   std::once_flag future_waiter_started_;
-  // Serializes wait(), isCompleted() and finish() between that thread and the
-  // caller.
-  std::mutex mutex_;
+  std::shared_ptr<SpyreCCLFutureWaiters> waiters_;
+  // Guards completed_, exception_, keep_alive_ and on_complete_, and
+  // serializes finish(). Never held while blocking on the device:
+  // spyre-comms WorkSchedule::wait() and query() are thread-safe, so the
+  // waiter thread and a caller can wait at the same time, and a caller's
+  // timed wait() keeps its deadline.
+  mutable std::mutex mutex_;
   // Tensors whose device addresses spyre-comms borrows but the caller does
   // not own: materialized inputs (allgather's cloned views), staged copies
   // (reduce_scatter), per-rank buffers and packed tensors. Released once the
