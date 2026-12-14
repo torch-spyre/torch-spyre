@@ -2007,6 +2007,16 @@ class TestPaddedInputCoreDivision(unittest.TestCase):
         return run_and_get_code(torch.compile(f, dynamic=False), x)
 
     @staticmethod
+    def _quarters(*shape: int, seed: int = 0) -> torch.Tensor:
+        """Multiples of 1/4 in [-30, 30], with at most 7 significant bits.
+
+        They are exact in dl16, and so are small multiples and sums of a few of
+        them, so a test on them can compare with CPU at ``atol=rtol=0``.
+        """
+        gen = torch.Generator().manual_seed(seed)
+        return (torch.randint(-120, 121, shape, generator=gen) / 4).half()
+
+    @staticmethod
     def _padded_rows_input(
         rows: int, padded_rows: int, x_cpu: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, torch.Tensor, list[int]]:
@@ -2070,10 +2080,9 @@ class TestPaddedInputCoreDivision(unittest.TestCase):
             patch.object(scratchpad_utils, "clone_at_graph_boundaries", lambda: False),
             ts_inductor_config.patch(sencores=sencores, lx_planning=True),
         ):
-            gen = torch.Generator().manual_seed(0)
-            k = torch.randint(-120, 121, (rows, 64), generator=gen)
-            x_cpu = (k / 4).half()
-            x_cpu, x_spyre, ds = self._padded_rows_input(rows, padded_rows, x_cpu)
+            x_cpu, x_spyre, ds = self._padded_rows_input(
+                rows, padded_rows, self._quarters(rows, 64)
+            )
 
             def f(t):
                 return 2 * t + 1
@@ -2116,10 +2125,9 @@ class TestPaddedInputCoreDivision(unittest.TestCase):
             patch.object(scratchpad_utils, "clone_at_graph_boundaries", lambda: False),
             ts_inductor_config.patch(sencores=sencores, lx_planning=True),
         ):
-            gen = torch.Generator().manual_seed(0)
-            k = torch.randint(-120, 121, (rows, 64), generator=gen)
-            x_cpu = (k / 4).half()
-            x_cpu, x_spyre, ds = self._padded_rows_input(rows, padded_rows, x_cpu)
+            x_cpu, x_spyre, ds = self._padded_rows_input(
+                rows, padded_rows, self._quarters(rows, 64)
+            )
 
             def f(t):
                 y = 2 * t
@@ -2158,9 +2166,9 @@ class TestPaddedInputCoreDivision(unittest.TestCase):
         The input values are multiples of 1/4 that stay exact in dl16 through
         ``3 * t``, so the comparison with CPU uses ``atol=rtol=0``.
         """
-        gen = torch.Generator().manual_seed(0)
-        x_cpu = (torch.randint(-120, 121, (rows, 64), generator=gen) / 4).half()
-        x_cpu, x_spyre, ds = self._padded_rows_input(rows, padded_rows, x_cpu)
+        x_cpu, x_spyre, ds = self._padded_rows_input(
+            rows, padded_rows, self._quarters(rows, 64)
+        )
 
         _RecordLayouts.drain()
         with (
@@ -2200,6 +2208,159 @@ class TestPaddedInputCoreDivision(unittest.TestCase):
             torch.testing.assert_close(out.cpu(), x_cpu * 2, atol=0.0, rtol=0.0)
             self.assertEqual(out.device_tensor_layout().device_size, ds)
             self.assertEqual(total_core_split(source_codes[0]), sencores)
+
+    @parametrize("rows,padded_rows,sencores", [(61, 64, 4), (251, 256, 8)])
+    def test_broadcast_operand_output_keeps_padding(
+        self, rows, padded_rows, sencores
+    ) -> None:
+        """``t + b``, ``b`` one row of 64 broadcast over ``t``'s padded rows.
+
+        ``b`` is not laid out like the output, so the output's layout is built
+        from its host size. It still takes ``t``'s padded rows, which ``b``,
+        not reading the rows, does not constrain, and the add splits them as
+        ``2 * t`` does (#741 stage 1 item 1).
+        """
+        with ts_inductor_config.patch("sencores", sencores):
+            x_cpu, x_spyre, ds = self._padded_rows_input(
+                rows, padded_rows, self._quarters(rows, 64)
+            )
+            b_cpu = self._quarters(64, seed=1)
+            out, source_codes = run_and_get_code(
+                torch.compile(torch.add, dynamic=False), x_spyre, b_cpu.to("spyre")
+            )
+
+            torch.testing.assert_close(out.cpu(), x_cpu + b_cpu, atol=0.0, rtol=0.0)
+            stl = out.device_tensor_layout()
+            self.assertEqual(stl.device_size, ds)
+            self.assertEqual(stl.valid_elements, {(0, 2): 64, (1,): rows})
+            self.assertEqual(total_core_split(source_codes[0]), sencores)
+
+    @parametrize("rows,padded_rows,sencores", [(61, 64, 4), (251, 256, 8)])
+    def test_reduction_over_another_dim_keeps_padding(
+        self, rows, padded_rows, sencores
+    ) -> None:
+        """``t.sum(1)`` on ``[rows, 3, 64]`` with the rows padded.
+
+        The sum builds its output layout from its host size, ``[rows, 64]``.
+        The rows survive the reduction, so the output takes their padding and
+        the sum splits the padded rows, reducing only the 3 (#741 stage 1 item
+        1; stage 3's reductions over a non-padded dim).
+
+        Each output is a sum of three multiples of 1/4 no larger than 30 in
+        magnitude, exact in dl16, so the comparison uses ``atol=rtol=0``.
+        """
+        x_cpu = self._quarters(rows, 3, 64)
+        base = SpyreTensorLayout([rows, 3, 64], torch.float16)
+        ds = list(base.device_size)
+        self.assertEqual(ds, [3, 1, rows, 64])  # [k, sticks, rows, 64]
+        ds[2] = padded_rows
+        stl = SpyreTensorLayout(
+            ds, base.stride_map, base.device_dtype, base.valid_elements
+        )
+        x_spyre = x_cpu.to(device="spyre", device_layout=stl)
+        with ts_inductor_config.patch("sencores", sencores):
+            out, source_codes = self._compile_and_run(x_spyre, lambda t: t.sum(1))
+
+            torch.testing.assert_close(
+                out.cpu(), x_cpu.float().sum(1).half(), atol=0.0, rtol=0.0
+            )
+            out_stl = out.device_tensor_layout()
+            self.assertEqual(out_stl.device_size, [1, padded_rows, 64])
+            self.assertEqual(out_stl.valid_elements, {(0, 2): 64, (1,): rows})
+            self.assertEqual(total_core_split(source_codes[0]), sencores)
+
+    @parametrize("rows,padded_rows,sencores", [(61, 64, 4), (251, 256, 8)])
+    def test_two_padded_operands_keep_padding(
+        self, rows, padded_rows, sencores
+    ) -> None:
+        """``t + u``, both with their rows padded to the same extent: the output
+        takes the padding they agree on and the add splits the padded rows."""
+        with ts_inductor_config.patch("sencores", sencores):
+            t_cpu, t_spyre, ds = self._padded_rows_input(
+                rows, padded_rows, self._quarters(rows, 64)
+            )
+            u_cpu, u_spyre, _ = self._padded_rows_input(
+                rows, padded_rows, self._quarters(rows, 64, seed=1)
+            )
+            out, source_codes = run_and_get_code(
+                torch.compile(torch.add, dynamic=False), t_spyre, u_spyre
+            )
+
+            torch.testing.assert_close(out.cpu(), t_cpu + u_cpu, atol=0.0, rtol=0.0)
+            stl = out.device_tensor_layout()
+            self.assertEqual(stl.device_size, ds)
+            self.assertEqual(stl.valid_elements, {(0, 2): 64, (1,): rows})
+            self.assertEqual(total_core_split(source_codes[0]), sencores)
+
+    def test_reduction_over_a_carried_padded_dim_skips_the_padding(self) -> None:
+        """A reduction over the rows of an output that took ``t``'s padding.
+
+        ``y = t + b`` takes ``t``'s padded rows and computes them, so ``y``'s
+        padding holds values, unlike a graph input's. ``(y * 0 + 1).sum(0)``
+        counts the rows it reduces: it must count the 61 real ones, not the 64
+        device rows.
+        """
+
+        def f(t, b):
+            y = t + b
+            return y, (y * 0 + 1).sum(0)
+
+        rows, padded_rows = 61, 64
+        with ts_inductor_config.patch("sencores", 4):
+            x_cpu, x_spyre, ds = self._padded_rows_input(
+                rows, padded_rows, self._quarters(rows, 64)
+            )
+            b_cpu = self._quarters(64, seed=1)
+            (y, count), _ = run_and_get_code(
+                torch.compile(f, dynamic=False), x_spyre, b_cpu.to("spyre")
+            )
+
+            # The setup holds only if y took the padding.
+            self.assertEqual(y.device_tensor_layout().device_size, ds)
+            torch.testing.assert_close(y.cpu(), x_cpu + b_cpu, atol=0.0, rtol=0.0)
+            torch.testing.assert_close(
+                count.cpu(), torch.full((64,), float(rows)).half(), atol=0.0, rtol=0.0
+            )
+
+    def test_loop_carry_init_keeps_the_host_extent(self) -> None:
+        """A loop carry whose init, ``t + b``, would take ``t``'s padding.
+
+        The loop body updates the carry in place, inside the loop, where
+        ``pad_iteration_space`` does not grow it. So the init, which is the
+        carry's storage, keeps the host extent rather than holding padding rows
+        that no trip writes.
+
+        ``t + b`` and four rows of ``w`` added to it are multiples of 1/4 no
+        larger than 180 in magnitude, exact in dl16, so the comparison uses
+        ``atol=rtol=0``.
+        """
+
+        def f(t, b, w):
+            def body(carry, tiles):
+                (w_row,) = tiles
+                return carry + w_row, None
+
+            return for_each_tile(body, (w,), dims=0, tile_size=1, init=t + b)[0]
+
+        rows, padded_rows = 61, 64
+        with ts_inductor_config.patch("sencores", 4):
+            x_cpu, x_spyre, _ = self._padded_rows_input(
+                rows, padded_rows, self._quarters(rows, 64)
+            )
+            b_cpu = self._quarters(64, seed=1)
+            w_cpu = self._quarters(4, 64, seed=2)
+            out, _ = run_and_get_code(
+                torch.compile(f, dynamic=False, fullgraph=True),
+                x_spyre,
+                b_cpu.to("spyre"),
+                w_cpu.to("spyre"),
+            )
+
+            expected = x_cpu + b_cpu + w_cpu.float().sum(0).half()
+            torch.testing.assert_close(out.cpu(), expected, atol=0.0, rtol=0.0)
+            stl = out.device_tensor_layout()
+            self.assertEqual(stl.device_size, [1, rows, 64])
+            self.assertEqual(stl.valid_elements, {(0, 2): 64, (1,): rows})
 
 
 if __name__ == "__main__":

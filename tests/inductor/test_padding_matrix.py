@@ -618,10 +618,9 @@ class TestCoreDivisionCases:
     def test_cd5_sum_over_the_stick_dim(self):
         """CD5: a row-wise sum on 61 rows padded to 64, 4 cores.
 
-        TODO(#741) stage 3: the sum's output gets a fresh, unpadded layout, so
-        the rows cannot grow and stay 61/1; the cores go to the 128 columns
-        (128/2). Once the output keeps the padding, expect the rows to split
-        64/4.
+        The sum builds its output layout from its host size, and takes the
+        input's padded rows (``carry_input_padding``), so the rows grow and
+        split 64/4.
         """
         x = _quarters(61, 128)
         _assert_exact_in_dl16(x, torch.ones(128, 1))
@@ -631,8 +630,8 @@ class TestCoreDivisionCases:
             [x],
             sencores=4,
         )
-        _check_kernels(codes, [("sum", "61/1", "128/2")])
-        _check_layout(out, [1, 1, 61, 64], {(0,): 1, (1, 3): 1, (2,): 61})
+        _check_kernels(codes, [("sum", "64/4", "128/1")])
+        _check_layout(out, [1, 1, 64, 64], {(0,): 1, (1, 3): 1, (2,): 61})
 
     def test_cd6_sum_over_the_padded_rows(self):
         """CD6: a sum over 61 rows padded to 64, 4 cores.
@@ -759,17 +758,45 @@ class TestCoreDivisionCases:
 
         A pointwise op can take its input's orientation, so it reads ``t``
         transposed and no restickify runs. The output, ``[128, 61]`` in
-        ``t``'s orientation, gets a fresh unpadded layout, which drops the
-        padding; the 61 stay 61/1 and the cores go to the 128 (128/2).
-
-        TODO(#741) stage 3: an output that keeps its input's padding.
+        ``t``'s orientation, gets a layout built from its host size, which
+        takes ``t``'s padded rows (``carry_input_padding``). The rows grow to
+        64, and the cost model splits them and the 128 two ways each.
         """
         x = _quarters(61, 128)
         out, codes = _compile(
             lambda t: t.t() * 2, [_on_device(x, {_ROWS: 64})], [x], sencores=4
         )
-        _check_kernels(codes, [("mul", "61/1", "128/2")])
-        _check_layout(out, [2, 61, 64], _row_valid(61, 128))
+        _check_kernels(codes, [("mul", "64/2", "128/2")])
+        _check_layout(out, [2, 64, 64], _row_valid(61, 128))
+
+    @expects_raise
+    @pytest.mark.parametrize("pads", [None, {0: 64}], ids=["unpadded", "padded"])
+    def test_cd11_stick_move_onto_merged_carried_rows_is_refused(self, pads):
+        """CD11's neighbour: ``t.sum(2).reshape(244, 64).t() @ w``, ``t``
+        ``[4, 61, 3, 64]`` with its 61 rows padded to 64 or not.
+
+        The sum takes ``t``'s padded rows (``carry_input_padding``). The matmul
+        contracts over the 244, which the sum's output holds as ``Mod(k, 61)``
+        on the rows and ``floor(k/61)`` on the 4, so the stick would have to
+        move to the rows. 61 rows are not a whole number of sticks, padded or
+        not, so the matmul is refused the same way both times. Sizing the rows
+        by their device extent let the padded case through to a later, less
+        specific error.
+
+        TODO: restickifying onto a dim that is not a whole number of sticks is
+        not supported; when it is, this test must become a positive one.
+        """
+        x, w = _quarters(4, 61, 3, 64), _quarters(244, 64, seed=1)
+        with pytest.raises(
+            InductorError,
+            match="batchmatmul: cannot restickify any input layout of .* to carry",
+        ):
+            _compile(
+                lambda t, v: t.sum(2).reshape(244, 64).t() @ v,
+                [_on_device(x, pads), _on_device(w)],
+                [x, w],
+                sencores=4,
+            )
 
     def test_cd12_too_small_to_split(self):
         """CD12 (negative): ``2 * t`` on 7 rows padded to 8, 8 cores. The op
@@ -971,12 +998,6 @@ def _added_tile(*dims: str) -> list[Kernel]:
     return [("add", *dims), ("identity", *dims)]
 
 
-_OUTPUT_DROPS_PADDING = (
-    "TODO(#741) stage 1 item 1 (#7220): with a second input, the add's output "
-    "gets a fresh layout without t's padding, so the 61 does not grow, in a "
-    "tile loop or out of one: each tile is 2/2 x 61/1 on 2 cores"
-)
-
 # A chain of three ops plus the copy-out of its last.
 _CT4 = _TiledCase(
     fn=_chain,
@@ -1130,6 +1151,35 @@ class TestCoarseTilingCases:
         )
         _check_layout(out, [1, 64], {(0, 1): 64})
 
+    @_NEEDS_ORTOOLS
+    def test_tiled_reduction_keeps_carried_padding(self):
+        """A sum over the 4 of ``[4, 61, 64]``, the 61 padded to 64, the
+        reduction tiled 2 ways.
+
+        The sum's output, ``[61, 64]``, takes the input's padded rows during
+        layout propagation (#741 stage 1 item 1). Coarse tiling runs after
+        propagation, and the fill, the partial sum and the combine that write
+        its accumulator all take that padded layout. All three grow to the 64
+        rows, the sum and the combine inside the tile loop too (#741 stage 2).
+        All three split them 4 ways.
+        """
+        # Device dims [d1, sticks, d0, 64].
+        out, codes, tiling = _compile_tiled(
+            lambda t: t.sum(0),
+            _quarters(4, 61, 64),
+            {0: 64},
+            _tile(0, 2, reduction=True),
+        )
+        _check_kernels(
+            codes,
+            [
+                ("identity", "64/4", "64/1"),
+                ("sum", "64/4", "64/1", "2/1"),
+                ("add", "64/4", "64/1"),
+            ],
+        )
+        _check_layout(out, [1, 64, 64], _row_valid(61))
+
 
 # ===========================================================================
 # Tiled on one dim, split on another
@@ -1183,12 +1233,12 @@ class TestTiledBesideASplit:
         _check_kernels(codes, _added_tile("2/2", "61/1", "64/1"))
 
     @_NEEDS_ORTOOLS
-    def test_x1_broadcast_bias(self, request):
+    def test_x1_broadcast_bias(self):
         """X1 plus a ``[64]`` bias: ``t + b``. The bias does not read the 61,
-        so it does not stop the 61 growing: each tile should split 64/2 beside
-        the tile's 2 rows, as in X1."""
-        strict_xfail(request, _SplitMismatch, _OUTPUT_DROPS_PADDING)
-        _, codes, tiling = _compile_tiled(
+        so it does not stop the 61 growing. The add's output, built from its
+        host size, takes ``t``'s padded rows (``carry_input_padding``), so each
+        tile splits 64/2 beside the tile's 2 rows, as in X1."""
+        out, codes, tiling = _compile_tiled(
             _add,
             _quarters(4, 61, 64),
             {0: 64},
@@ -1197,6 +1247,7 @@ class TestTiledBesideASplit:
         )
         _check_one_nest(tiling, (2,))
         _check_kernels(codes, _added_tile("2/2", "64/2", "64/1"))
+        _check_layout(out, [64, 1, 4, 64], {(0,): 61, (1, 3): 64, (2,): 4})
 
     @pytest.mark.parametrize("solver", _SOLVERS)
     @pytest.mark.parametrize("sencores", [4, 8])

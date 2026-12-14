@@ -96,6 +96,7 @@ from .ir import (
     SpyreArangeFallback,
 )
 from .loop_node import OpsView, all_ops, flat_view, remove_op
+from .padding import carry_input_padding
 from .pass_utils import (
     collapse_valid_elements,
     compute_restickify_target_layout,
@@ -1157,6 +1158,7 @@ def _default_pointwise_layout(
 
     c_size = [concretize_expr(s) for s in output.size]
     c_stride = [concretize_expr(s) for s in output.stride]
+    original_stl = stl
     in_device_coords = try_device_coordinates(stl, dep, None)
     if in_device_coords is None:
         # As in _reduction_layout: a dense relocation of the stick serves the
@@ -1210,6 +1212,13 @@ def _default_pointwise_layout(
             stick_expr,
             out_dtype_for_layout,
         )
+    # Those layouts are built from the host size. Carry the padding of the input
+    # as it stands. When the input was relocated, ``dep`` cannot be coordinatized
+    # on ``original_stl``, so this changes nothing.
+    output_stls = [
+        carry_input_padding(op, out_stl, output_dep, [(original_stl, dep)])
+        for out_stl in output_stls
+    ]
     # A pointwise op keeps each element where it was, so its output holds the
     # input's staggered arrangement even when the access is not an identity (e.g.
     # a narrow). Left STANDARD, insert_ea_shuffle sees nothing to reorder and a
@@ -2544,6 +2553,9 @@ def _multi_arg_pointwise_layouts(
     results: list[SpyreTensorLayout] = []
     output_ndim = len(output.size)
 
+    # Every candidate of every operand: a dim grows only if they all agree.
+    padding_reads = [(stl, arg.dep) for arg in args for stl in arg.layouts]
+
     def _try_stick_dim(stick_dim) -> SpyreTensorLayout | None:
         dim_order = _compute_dim_order(stick_dim, c_size, out_coords)
         if _is_supported_pointwise_layout(
@@ -2557,8 +2569,14 @@ def _multi_arg_pointwise_layouts(
             stick_size,
             op,
         ):
-            return SpyreTensorLayout(
-                c_size, c_stride, out_dtype_for_layout, dim_order, output_ea
+            # Built from the host size: carry the padding the inputs share.
+            return carry_input_padding(
+                op,
+                SpyreTensorLayout(
+                    c_size, c_stride, out_dtype_for_layout, dim_order, output_ea
+                ),
+                output_dep,
+                padding_reads,
             )
         return None
 
@@ -2717,10 +2735,15 @@ def _reduction_layouts(
     (one element per stick), as in ``_topk_layouts``.
     """
     arg = args[0]
-    layouts = []
+    layouts: list[SpyreTensorLayout] = []
     for stl in arg.layouts:
+        # A reduced dim is not an output coordinate, so only the dims the
+        # reduction keeps can take the input's padding.
         layouts.extend(
-            _reduction_layout_from_stl(op, output, output_dep, arg.dep, arg.layout, stl)
+            carry_input_padding(op, out_stl, output_dep, [(stl, arg.dep)])
+            for out_stl in _reduction_layout_from_stl(
+                op, output, output_dep, arg.dep, arg.layout, stl
+            )
         )
     non_stick_only = op.data.reduction_type in REDUCTIONS_NON_STICK_DIM_ONLY
     if (

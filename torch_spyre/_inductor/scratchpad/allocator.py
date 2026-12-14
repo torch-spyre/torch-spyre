@@ -125,7 +125,6 @@ from torch_spyre._inductor.scratchpad.utils import (
     OP_OUTPUT_NOT_GOOD_FOR_LX_REUSE,
     loop_entry,
     buffer_lifetimes,
-    is_loop_carry_storage as _is_loop_carry_storage,
 )
 from torch_spyre._inductor.scratchpad.graph_editor import (
     GraphEditor,
@@ -154,7 +153,12 @@ from torch_spyre._inductor.loop_facts import (
     enclosing_loops,
     is_looped,
 )
-from torch_spyre._inductor.loop_node import LoopCarryRecord, all_ops, flat_view
+from torch_spyre._inductor.loop_node import (
+    LoopCarryRecord,
+    all_ops,
+    flat_view,
+    is_loop_carry_storage as _is_loop_carry_storage,
+)
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.read_copy_elision import ReadCopyElisionRecord
 from torch_spyre._inductor.padding import is_restickify_op
