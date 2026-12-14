@@ -103,6 +103,9 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionLayoutSolver,
     LifetimeBoundBuffer,
 )
+from torch_spyre._inductor.optimizer import apply_plan as apply_plan_module
+from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
+from torch_spyre._inductor.optimizer.nodes import OpaqueNode
 from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.scratchpad.utils import (
     is_empty_tiled_layout,
@@ -3837,7 +3840,6 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                 ("allocator.clone_at_graph_boundaries", {"return_value": True}),
                 ("boundary_clones.clone_at_graph_boundaries", {"return_value": True}),
                 ("allocator.mem_usage_by_buf", {"return_value": mem_usage}),
-                ("allocator.materialize_lx_relayouts", {}),
             ):
                 stack.enter_context(
                     patch(f"torch_spyre._inductor.scratchpad.{target}", **kwargs)
@@ -3888,13 +3890,28 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             # commit_divisions would record the committed ownership here.
             for op in graph.operations:
                 op.iteration_space_ownership = object()
-            # _post_solve checks the drained carry pairs ahead of the push.
             for name, plan in plans.items():
                 if solved[name].address is not None:
                     allocator_module._assert_drain_division_pairs(
                         graph, solved[name], solved, plan
                     )
-            allocator._push_allocation(graph, list(solved.values()), [])
+            sog = SpyreOptimizationGraph()
+            for buffer in solved.values():
+                sog.add(
+                    OpaqueNode(
+                        name=buffer.name,
+                        layout=None,
+                        inputs=(),
+                        out=None,
+                        resident=buffer.address is not None,
+                        offset=buffer.address,
+                        footprint=buffer.size,
+                        view=buffer.lx_view,
+                    )
+                )
+            apply_plan_module._write_offsets_and_clones(
+                sog, graph, editor_cls.return_value, plans
+            )
         return plans, {b.name: b for b in built}, solved, editor_cls
 
     def test_carry_read_gate_decides_whether_the_post_loop_drain_is_emitted(self):
