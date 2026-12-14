@@ -352,7 +352,7 @@ The key elements of metadata are:
 - `stride_map`: a vector of the same length as `device_size` giving the host stride for each device dimension (0 for synthetic, padded, or broadcast dimensions).
 - `device_dtype`: the datatype of the Tensor.
 - `element_arrangement`: how elements are packed within a stick. Defaults to `STANDARD` and appears in the `repr` only when it is non-standard.
-- `valid_elements`: a map from each group of device dimensions to its valid (non-padded) element count, so padded dimensions carry their true logical extent. It is always shown in the `repr`.
+- `valid_elements`: a map from each group of device dimensions to its valid (non-padded) element count, so padded dimensions carry their true logical extent. It is always shown in the `repr`. It is required: its keys must cover every device dimension exactly once, and an empty or partial map is rejected. Pickles written before it was required (versions 1-3, or any version with an empty map) cannot be loaded; recreate the layout with `valid_elements` and pickle it again.
 
 As a concrete example, run the following program:
 

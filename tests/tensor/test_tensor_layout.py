@@ -300,17 +300,55 @@ class TestSpyreTensorLayout(TestCase):
         geometry = ([4, 512, 64], [64, 256, 1], get_device_dtype(torch.float16))
         populated = SpyreTensorLayout(*geometry, {(0, 2): 256, (1,): 512})
         padded = SpyreTensorLayout(*geometry, {(0, 2): 200, (1,): 7})
-        unknown = SpyreTensorLayout(*geometry, {})
+        partial = SpyreTensorLayout(*geometry, {(0, 2): 64, (1,): 1})
 
         # Without this the assertions below would hold vacuously.
         self.assertNotEqual(populated.valid_elements, padded.valid_elements)
-        self.assertEqual(unknown.valid_elements, {})
+        self.assertNotEqual(populated.valid_elements, partial.valid_elements)
 
         self.assertTrue(populated.equals_ignoring_valid_elements(populated))
-        for name, other in [("padded", padded), ("unknown", unknown)]:
+        for name, other in [("padded", padded), ("partial", partial)]:
             with self.subTest(other=name):
                 self.assertTrue(populated.equals_ignoring_valid_elements(other))
                 self.assertTrue(other.equals_ignoring_valid_elements(populated))
+
+    def test_empty_valid_elements_rejected(self):
+        # Valid extents are always known: an empty valid_elements is invalid.
+        geometry = ([4, 512, 64], [64, 256, 1], get_device_dtype(torch.float16))
+        with self.assertRaisesRegex(RuntimeError, "valid_elements is empty"):
+            SpyreTensorLayout(*geometry, {})
+
+    def test_partial_valid_elements_rejected(self):
+        # The keys partition the device dims: a map that leaves one out is invalid.
+        geometry = ([4, 512, 64], [64, 256, 1], get_device_dtype(torch.float16))
+        with self.assertRaisesRegex(RuntimeError, "device dimension 1 is not in any"):
+            SpyreTensorLayout(*geometry, {(0, 2): 256})
+        with self.assertRaisesRegex(RuntimeError, "multiple keys"):
+            SpyreTensorLayout(*geometry, {(0, 2): 256, (1, 2): 512})
+
+    def _load_state(self, state):
+        loaded = SpyreTensorLayout.__new__(SpyreTensorLayout)
+        loaded.__setstate__(state)
+        return loaded
+
+    def test_legacy_pickles_rejected_explicitly(self):
+        stl = SpyreTensorLayout([512, 256], torch.float16)
+        _, device_size, stride_map, dtype, arrangement, valid = stl.__getstate__()
+        message = "valid_elements is required. Recreate the layout"
+        legacy = {
+            1: (1, device_size, [0] * len(device_size), stride_map, dtype),
+            2: (2, device_size, stride_map, dtype),
+            3: (3, device_size, stride_map, dtype, arrangement),
+        }
+        for version, state in legacy.items():
+            with self.subTest(version=version):
+                with self.assertRaisesRegex(ValueError, message):
+                    self._load_state(state)
+        for version in (4, 5):
+            with self.subTest(version=version):
+                state = (version, device_size, stride_map, dtype, arrangement, {})
+                with self.assertRaisesRegex(ValueError, message):
+                    self._load_state(state)
 
     def test_equals_ignoring_valid_elements_compares_everything_else(self):
         valid_elements = {(0, 2): 256, (1,): 512}
@@ -347,11 +385,11 @@ class TestSpyreTensorLayout(TestCase):
         populated = SpyreTensorLayout(*geometry, {(0, 2): 256, (1,): 512})
         same = SpyreTensorLayout(*geometry, {(0, 2): 256, (1,): 512})
         padded = SpyreTensorLayout(*geometry, {(0, 2): 200, (1,): 7})
-        unknown = SpyreTensorLayout(*geometry, {})
+        partial = SpyreTensorLayout(*geometry, {(0, 2): 64, (1,): 1})
 
         self.assertEqual(populated, same)
         self.assertEqual(hash(populated), hash(same))
-        for name, other in [("padded", padded), ("unknown", unknown)]:
+        for name, other in [("padded", padded), ("partial", partial)]:
             with self.subTest(other=name):
                 # Same geometry, so only valid_elements tells them apart.
                 self.assertTrue(populated.equals_ignoring_valid_elements(other))
@@ -1656,14 +1694,14 @@ class TestSpyreTensorLayout(TestCase):
         self.assertEqual(list(stl.stride_map), [32, 0, 1])
         self.assertEqual(list(stl.device_size), [2, 1, 32])
 
-    def test_stl_v3_pickle_minus_one_loads_as_zero(self):
-        """A v3 pickle written before the -1 -> 0 switch still loads, with 0."""
+    def test_stl_v3_pickle_rejected(self):
+        """A v3 pickle carries no valid_elements, which every layout must have."""
         fp16_df = get_device_dtype(torch.float16)
         restored = SpyreTensorLayout.__new__(SpyreTensorLayout)
-        restored.__setstate__(
-            (3, [2, 1, 32], [32, -1, 1], fp16_df, ElementArrangement.STANDARD)
-        )
-        self.assertEqual(list(restored.stride_map), [32, 0, 1])
+        with self.assertRaisesRegex(ValueError, "pickle v3"):
+            restored.__setstate__(
+                (3, [2, 1, 32], [32, -1, 1], fp16_df, ElementArrangement.STANDARD)
+            )
 
     def test_stl_v4_pickle_minus_one_loads_as_zero(self):
         """A v4 pickle written before the -1 -> 0 switch still loads, with 0."""
@@ -2008,8 +2046,6 @@ class TestComputeValidElements(TestCase):
     @parametrize(
         "device_size, valid_elements",
         [
-            # {} (valid extents unknown) stays accepted: the v1-v3 pickles load with it.
-            ([4, 512, 64], {}),
             ([4, 512, 64], {(0, 2): 256, (1,): 512}),
             ([4, 512, 64], {(0, 2): 200, (1,): 7}),
             ([4, 512, 64], {(0, 2): 0, (1,): 0}),

@@ -205,12 +205,6 @@ def _pad_iteration_space(
         for coord in coords
     ):
         return dict(it_space)
-    # If valid_elements is an empty mapping, we can't tell padding from live
-    # data, so we don't grow. (This would happen, anyway, because of the per-dim
-    # check, but this states the rule outright.)
-    if not output_valid_elements:
-        return dict(it_space)
-
     candidates = {
         sym
         for coord in output_coords[:-1]
@@ -247,8 +241,7 @@ def pad_iteration_space(
     other var, including reduction vars, keeps its extent. See
     :func:`_padded_extent` for when a candidate grows. A candidate also needs
     the output to be valid up to exactly the op's extent on that dim. Rows valid
-    beyond it are live data, not padding. Unknown (`{}`) ``valid_elements`` pads
-    nothing.
+    beyond it are live data, not padding.
 
     Work division calls this through
     :func:`~torch_spyre._inductor.work_division.adjust_it_space_for_padding`;
