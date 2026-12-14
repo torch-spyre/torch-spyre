@@ -52,7 +52,8 @@ DEPLOYMENT = "deployment/sendnn-bench"
 WORK = "/tmp/bench"
 SUITE_DIR = "/opt/bench/suite/spyre-perf-suite"
 OUT_DIR = f"{WORK}/out"
-# --stacks sendnn names the report after the stack (run_benchmark.py).
+# Asked for by name. The suite's `_sendnn` suffix applies only to its default
+# path; an explicit --report is used verbatim, so we name it ourselves.
 REPORT = "report_sendnn.txt"
 SUITE_LOG = "suite.log"
 # Without this the runtime refuses with CFGERR and sees no card.
@@ -262,7 +263,7 @@ def cmd_run(a):
         f"source {PROFILE} >/dev/null 2>&1 || true; "
         f"rm -rf {OUT_DIR} && mkdir -p {OUT_DIR} && "
         f"{entry} --no-experimental --stacks sendnn {scope} {extra} "
-        f"--report {OUT_DIR}/report.txt 2>&1 | tee {OUT_DIR}/{SUITE_LOG}; "
+        f"--report {OUT_DIR}/{REPORT} 2>&1 | tee {OUT_DIR}/{SUITE_LOG}; "
         f"exit ${{PIPESTATUS[0]}}"
     )
     log(f"running on {pod} (this holds the card until it finishes)")
