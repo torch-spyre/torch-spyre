@@ -30,10 +30,9 @@ on:
         default: ''
       artifact_id:
         description: >
-          Artifact the rows hang off -- the sendnn image, registered by digest. Defaults to
-          vars.SENDNN_ARTIFACT_ID, which is where it belongs: it moves only when the image tag
-          does. With neither, the leg measures and reports but records nothing, because the
-          ingest would have no artifact to attach a verdict to.
+          Override the artifact the rows hang off. Normally left empty: the leg registers the
+          image it actually ran, by digest, so the subject follows the image without anyone
+          maintaining a variable.
         required: false
         type: string
         default: ''
@@ -150,9 +149,34 @@ jobs:
           esac
           python3 "${BENCH}" run "${scope}" --out "${OUT}" --wait 600
 
+      # The subject of a sendnn run is the image it ran, which no pipeline of ours
+      # built -- hence origin upstream. `ensure` resolves an existing record and
+      # only registers when there is none, so this is idempotent and the id tracks
+      # the image instead of a variable someone has to remember to update.
+      - name: Register the sendnn image as the subject
+        id: subject
+        if: ${{ inputs.ingest && inputs.artifact_id == '' && steps.run.outputs.image != '' }}
+        continue-on-error: true
+        uses: ./.github/actions/v2-artifact
+        with:
+          artifact: image:${{ steps.run.outputs.image }};component=torch-spyre;name=sendnn
+          arch: x86_64
+          origin: upstream
+          prop: |
+            stack=sendnn
+          clickhouse-v2-host: ${{ fromJSON(inputs.clickhouse_env == 'prod' && toJSON(secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST) || toJSON(secrets.CLICKHOUSE_V2_HOST_DEV
+            || secrets.CLICKHOUSE_HOST_DEV)) }}
+          clickhouse-v2-port: ${{ fromJSON(inputs.clickhouse_env == 'prod' && toJSON(secrets.CLICKHOUSE_V2_PORT || secrets.CLICKHOUSE_PORT) || toJSON(secrets.CLICKHOUSE_V2_PORT_DEV
+            || secrets.CLICKHOUSE_PORT_DEV)) }}
+          clickhouse-v2-user: ${{ fromJSON(inputs.clickhouse_env == 'prod' && toJSON(secrets.CLICKHOUSE_V2_USER) || toJSON(secrets.CLICKHOUSE_V2_USER_DEV))
+            }}
+          clickhouse-v2-pass: ${{ fromJSON(inputs.clickhouse_env == 'prod' && toJSON(secrets.CLICKHOUSE_V2_PASSWORD) || toJSON(secrets.CLICKHOUSE_V2_PASSWORD_DEV))
+            }}
+          clickhouse-db-v2: ${{ fromJSON(inputs.clickhouse_env == 'prod' && toJSON(secrets.CLICKHOUSE_DB_V2) || toJSON(secrets.CLICKHOUSE_DB_V2_DEV)) }}
+
       - name: Ingest into ClickHouse (${{ inputs.clickhouse_env }})
         id: ingest
-        if: ${{ inputs.ingest && steps.run.outputs.report != '' && (inputs.artifact_id || vars.SENDNN_ARTIFACT_ID) != '' }}
+        if: ${{ inputs.ingest && steps.run.outputs.report != '' && (inputs.artifact_id || steps.subject.outputs.artifact-id) != '' }}
         continue-on-error: true
         uses: ./.github/actions/ingest-xml-to-clickhouse
         with:
@@ -170,7 +194,7 @@ jobs:
           trigger-type: perf
           purpose: ${{ inputs.purpose }}
           platform: x86_64
-          artifact-id: ${{ inputs.artifact_id || vars.SENDNN_ARTIFACT_ID }}
+          artifact-id: ${{ inputs.artifact_id || steps.subject.outputs.artifact-id }}
           torch-spyre-dir: ${{ github.workspace }}
           clickhouse-v2-host: ${{ fromJSON(inputs.clickhouse_env == 'prod' && toJSON(secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST) || toJSON(secrets.CLICKHOUSE_V2_HOST_DEV
             || secrets.CLICKHOUSE_HOST_DEV)) }}
@@ -189,7 +213,7 @@ jobs:
           REPORT: ${{ steps.run.outputs.report }}
           SECTIONS: ${{ steps.run.outputs.sections }}
           INGEST_OUTCOME: ${{ steps.ingest.outcome }}
-          HAVE_ARTIFACT: ${{ (inputs.artifact_id || vars.SENDNN_ARTIFACT_ID) != '' }}
+          HAVE_ARTIFACT: ${{ (inputs.artifact_id || steps.subject.outputs.artifact-id) != '' }}
         run: |
           # Say why nothing was recorded; otherwise it reads like a failed run.
           if [ -n "${INGEST_OUTCOME}" ]; then
@@ -197,7 +221,7 @@ jobs:
           elif [ "${{ inputs.ingest }}" != "true" ]; then
             ingested='not requested'
           elif [ "${HAVE_ARTIFACT}" != "true" ]; then
-            ingested='skipped — no sendnn artifact id (set the SENDNN_ARTIFACT_ID repo variable)'
+            ingested='skipped — the image could not be registered as a subject'
           else
             ingested='skipped — no report'
           fi
