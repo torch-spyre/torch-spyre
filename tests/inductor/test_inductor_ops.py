@@ -589,12 +589,8 @@ ALL_DTYPES = [
 
 ALL_DTYPE_PAIRS = [(src, dst) for src in ALL_DTYPES for dst in ALL_DTYPES if src != dst]
 
-# Message of the guard in spyre_kernel.py that rejects a sum over an unaligned
-# staggered stick dim (#4014).
-_STAGGERED_SUM_REJECTED = "which holds them in groups of 64"
-
 TO_DTYPE_OP_SHAPES_UNALIGNED = [
-    (100,),  # 1D unaligned; staggered sums are rejected (#4014)
+    (100,),  # 1D unaligned, past the first run of a stick: shuffled before a sum
     (68,),  # 1D unaligned, 4 past a stick: one tail run of padding, so it is correct
     (60,),  # 1D unaligned, 4 short of a stick
     (65,),  # 1D unaligned, 1 past a stick
@@ -1874,8 +1870,16 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     .bfloat16()
                     .half(),
                 ),
+                # In the domain, so that the sum over dim 0 in the LX reduction
+                # copy is finite and compares values, not NaN.
                 "wide_fp16": (
-                    (cached_randn((256,), differentiation="log1p_wide_fp16") * 4)
+                    (
+                        cached_randn(
+                            (256,), abs=True, differentiation="log1p_wide_fp16"
+                        )
+                        * 4
+                        - 0.99
+                    )
                     .bfloat16()
                     .half(),
                 ),
@@ -1893,10 +1897,15 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     .half(),
                 ),
                 # No +inf: DLFloat16 holds it as its largest value, so log1p(+inf)
-                # is finite on device, as log(+inf) is.
+                # is finite on device, as log(+inf) is. The row of zeros keeps
+                # each value in its own column of the LX reduction copy's sum over
+                # dim 0, so a NaN does not hide the other columns.
                 "special_fp16": (
                     torch.tensor(
-                        [0.0, -0.0, -1.0, -1.5, -math.inf, math.nan],
+                        [
+                            [0.0, -0.0, -1.0, -1.5, -math.inf, math.nan],
+                            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                        ],
                         dtype=torch.float16,
                     ),
                 ),
@@ -8625,15 +8634,12 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 "bool_1d": (cached_randint((64,), high=2) > 0,),
                 "bool_2d": (cached_randint((67, 256), high=2) > 0,),
                 # Unaligned bool: the bool→fp32 upcast produces a staggered
-                # DL16_TO_FP32 tensor; the compiler rejects (Unsupported) a
-                # reduction of a staggered input whose stick-dim size is not within
-                # 4 of a multiple of 64, because the backend returns a wrong
-                # result (#4014).
+                # DL16_TO_FP32 tensor whose stick-dim size is not within 4 of a
+                # multiple of 64, so it is shuffled to STANDARD before the sum.
                 "bool_1d_unaligned": (cached_randint((100,), high=2) > 0,),
                 "bool_2d_unaligned": (cached_randint((1, 855), high=2) > 0,),
-                # Full sum() of a 2-D tensor has two reduction variables, and the
-                # guard checks the stick-dim size of the reduced stick. 100 is
-                # unsafe, so this is rejected too.
+                # Full sum() of a 2-D tensor has two reduction variables, one of
+                # them along the stick.
                 "bool_2d_unaligned_multi": (cached_randint((4, 100), high=2) > 0,),
                 # Same problem from an fp16 compare intermediate (not a host
                 # bool, but still fp16-backed → DL16_TO_FP32 after upcast).
@@ -8644,14 +8650,6 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 "int32_2d": (cached_randint((67, 256), dtype=torch.int32),),
                 "int64_1d": (cached_randint((64,), dtype=torch.int64),),
                 "int64_2d": (cached_randint((67, 256), dtype=torch.int64),),
-            },
-            # TODO(#4014): unaligned staggered inputs raise Unsupported until the
-            # backend masking bug is fixed; then these become positive tests.
-            "expect_raise": {
-                "sum_bool_1d_unaligned": _STAGGERED_SUM_REJECTED,
-                "sum_bool_2d_unaligned": _STAGGERED_SUM_REJECTED,
-                "sum_bool_2d_unaligned_multi": _STAGGERED_SUM_REJECTED,
-                "sum_bool_2d_unaligned_cmp": _STAGGERED_SUM_REJECTED,
             },
         },
         # Float sums use default tolerance (fp16/fp32 results are not exact).
@@ -15655,8 +15653,8 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         elif beta * x.max() <= -2.0:
             # Every output here is below 0.13, under the default atol of 0.1, so an
             # all-zero result would pass. Bound the error relative to the value
-            # instead: 2% covers fp16 rounding of e^x and of log1p.
-            self.compare_with_cpu(fn, x, atol=1e-7, rtol=2e-2)
+            # instead: 1% covers fp16 rounding of e^x and of log1p.
+            self.compare_with_cpu(fn, x, atol=1e-7, rtol=1e-2)
         else:
             self.compare_with_cpu(fn, x)
 

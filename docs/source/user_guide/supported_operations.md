@@ -20,6 +20,14 @@ is a host library function (`torch_spyre.ops.fft` / `ifft` / `fft2` / `ifft2` /
 matmul on device, while the complex packing and the fp16 casts stay on the
 host. `torch.fft.*` itself is not supported on the device (it is complex).
 
+Stateless seeded random numbers on the device come from two library functions,
+used around and inside a compiled graph:
+`torch_spyre.ops.stateless_rng_keys(seeds, offsets)` builds the key tensor of
+one call on the host (move it with `.to("spyre")`), and
+`torch_spyre.ops.stateless_uniform(keys, cols)` returns `[len(seeds), cols]`
+float32 uniforms in (0, 1) inside the graph. Element `[r, j]` depends only on
+`seeds[r]`, `offsets[r]` and `j`, so a row draws the same numbers in any batch.
+
 ## Operations Table
 
 | Operation | Eager | Compiled | Execution | Notes |

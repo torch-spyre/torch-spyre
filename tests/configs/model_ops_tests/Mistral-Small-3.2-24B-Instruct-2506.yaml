@@ -1799,9 +1799,6 @@ test_suite_config:
                     - constant
                     - torch.eq.1
                 - name: torch.sum
-                  mode: xfail_strict
-                  raises: torch._inductor.exc.InductorError
-                  reason: summing the host bool [1, 855] is rejected. stick-dim size 855 is not within 4 of a multiple of 64 (#4014)
                   sample_inputs_func:
                     args:
                       - tensor:
