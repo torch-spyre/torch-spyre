@@ -345,12 +345,11 @@ _SCAN_HOP_NAME = "torch.ops.higher_order.scan"
 # every cached graph that has a ``scan`` in it.
 _SCAN_CACHE_SALT = "torch-spyre-scan-v1"
 
-# torch-spyre's ``Tensor.to``, ``torch.empty`` and ``torch.full`` wrappers as
-# PyTorch's cache checks see them (``_patch_tensor_for_spyre`` publishes them under these names).
+# torch-spyre's ``Tensor.to`` and ``torch.empty`` wrappers as PyTorch's cache checks
+# see them (``_patch_tensor_for_spyre`` publishes them under these names).
 _TENSOR_WRAPPER_NAMES = (
     "torch_spyre._monkey_patch.spyre_to",
     "torch_spyre._monkey_patch.spyre_empty",
-    "torch_spyre._monkey_patch.spyre_full",
 )
 
 

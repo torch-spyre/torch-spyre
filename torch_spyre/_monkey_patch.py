@@ -612,9 +612,37 @@ def _patch_tensor_for_spyre():
         globals()[wrapper.__name__] = wrapper
 
     orig_full = torch.full
+    # The torch.full kwargs that torch.empty also takes.
+    _FULL_EMPTY_KWARGS = {"dtype", "device", "layout", "requires_grad", "pin_memory"}
+    # The torch.full kwargs that device_layout= handles or rejects by name; any other
+    # one (``names=``, ...) would be dropped, so it is refused.
+    _FULL_LAYOUT_KWARGS = _FULL_EMPTY_KWARGS | {"out"}
+
+    def _full_dtype_from_tensor(fill_value):
+        """The dtype torch.full gives a constant filled from a tensor: bool, int64,
+        or the default float or complex dtype, whatever the tensor's own dtype."""
+        from torch._prims_common import dtype_to_type, type_to_dtype
+
+        return type_to_dtype(dtype_to_type(fill_value.dtype))
 
     def spyre_full(size, fill_value, *, device_layout=None, **kwargs):
         if device_layout is None:
+            # While compiling, Dynamo rewrites torch.full(size, tensor) as empty +
+            # fill_, so the tensor is not read with .item().  Its handler is looked up
+            # by the torch.full that exists when Dynamo first builds its handler
+            # table, which is after this patch, so it is keyed on this wrapper and
+            # never matches.  Do the same rewrite here (as Dynamo does, a Parameter is
+            # left alone).
+            if (
+                isinstance(fill_value, torch.Tensor)
+                and not isinstance(fill_value, torch.nn.Parameter)
+                and torch.compiler.is_compiling()
+                and kwargs.keys() <= _FULL_EMPTY_KWARGS
+                and not kwargs.get("requires_grad")
+            ):
+                if kwargs.get("dtype") is None:
+                    kwargs["dtype"] = _full_dtype_from_tensor(fill_value)
+                return orig_empty(size, **kwargs).fill_(fill_value.detach())
             return orig_full(size, fill_value, **kwargs)
         from torch_spyre._C import SpyreTensorLayout
 
@@ -623,9 +651,18 @@ def _patch_tensor_for_spyre():
                 "torch.full device_layout= must be a SpyreTensorLayout, "
                 f"got {type(device_layout).__name__}"
             )
-        unsupported = [
+        if not isinstance(fill_value, (bool, int, float)):
+            raise TypeError(
+                "torch.full with device_layout= needs a Python bool, int or float "
+                f"fill_value, got {type(fill_value).__name__}"
+            )
+        kwargs = {k: v for k, v in kwargs.items() if v is not None}
+        unsupported = [k for k in kwargs if k not in _FULL_LAYOUT_KWARGS]
+        unsupported += [
             k for k in ("out", "requires_grad", "pin_memory") if kwargs.get(k)
         ]
+        if kwargs.get("layout", torch.strided) != torch.strided:
+            unsupported.append("layout")
         if unsupported:
             raise TypeError(
                 f"torch.full with device_layout= does not support {unsupported}"
@@ -649,15 +686,11 @@ def _patch_tensor_for_spyre():
             device_layout,
         )
 
-    # allow_in_graph keeps Dynamo from tracing into spyre_full, so it stays a leaf of
-    # the graph; AOTAutograd/Inductor still trace into it and see the
-    # torch.ops.spyre.full_with_layout call.  The SpyreTensorLayout argument is a
-    # constant opaque type (see customops._register_stl_as_constant).
-    torch._dynamo.allow_in_graph(spyre_full)
+    # Unlike spyre_to, spyre_full is not allow_in_graph: Dynamo inlines it, so a graph
+    # holds the torch.ops.spyre.full_with_layout call (the SpyreTensorLayout argument
+    # is a constant opaque type, see customops._register_stl_as_constant) and no
+    # wrapper that the AOTAutograd cache would need to know.
     torch.full = spyre_full
-    # Published at module level for the same reason as spyre_to and spyre_empty.
-    spyre_full.__qualname__ = spyre_full.__name__
-    globals()[spyre_full.__name__] = spyre_full
 
     # ── Optimal weight loading (issue #1339) ──────────────
     # Patch dim_order=[1,0] transfer + nn.Module.to override (issue #1339).

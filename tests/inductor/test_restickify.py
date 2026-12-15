@@ -29,12 +29,12 @@ import pytest
 from unittest.mock import patch
 
 import torch
+from torch._dynamo.exc import TorchRuntimeError
 from torch._inductor.virtualized import V
 from torch.spyre import SpyreTensorLayout
 
 import torch_spyre._inductor.optimize_restickify as _optimize_restickify
 from torch_spyre._inductor import config
-from torch._dynamo.exc import TorchRuntimeError
 from torch._inductor.exc import InductorError
 from utils_inductor import _compile_and_run, compare_with_cpu, expects_raise
 
@@ -1157,8 +1157,8 @@ def test_full_with_layout_plus_xt():
 
 
 def test_full_with_layout_int_fill_value():
-    """Integer fill value with device_layout= — dtype defaults to float16, value silently
-    cast to float.  Correctness: result should equal torch.full(..., 1, dtype=float16)."""
+    """Integer fill value with device_layout=: dtype defaults to float16 and the value
+    is cast to float.  The result should equal torch.full(..., 1, dtype=float16)."""
 
     def fn(x):
         c = torch.full(
@@ -1175,7 +1175,7 @@ def test_full_with_layout_int_fill_value():
 
 @expects_raise
 def test_full_with_layout_unsupported_dtype():
-    """dtype=int32 with device_layout= must raise TypeError at the monkey-patch layer."""
+    """dtype=int32 with device_layout= raises TypeError at the monkey-patch layer."""
     with pytest.raises(TypeError, match="only supports float16 and float32"):
         torch.full(
             (S, S),
@@ -1297,6 +1297,57 @@ def test_full_with_layout_mismatched_consumer():
     compare_with_cpu(fn, x, target=spyre_result, run_eager=False)
 
 
+@pytest.mark.parametrize(
+    "make_fill, kwargs",
+    [
+        (lambda x: x.sum(), {"dtype": torch.float32}),
+        (lambda x: x.sum(), {}),
+        (lambda x: (x.sum() > 0), {}),
+        (lambda x: x.sum().to(torch.int32), {}),
+        (lambda x: x.sum().to(torch.int32), {"dtype": None}),
+        (lambda x: x.sum().half(), {}),
+        (lambda x: x.sum().to(torch.uint8), {}),
+    ],
+    ids=[
+        "float_dtype",
+        "float_infer",
+        "bool_infer",
+        "int32_infer",
+        "dtype_none",
+        "half_infer",
+        "uint8_infer",
+    ],
+)
+def test_full_tensor_fill_value_compiles_fullgraph(make_fill, kwargs):
+    """torch.full(size, tensor) still compiles in one graph, with eager's dtype:
+    Dynamo rewrites it as empty + fill_ only for the original torch.full, so the
+    patched one must not hide it."""
+
+    def fn(x):
+        return torch.full((4, 64), make_fill(x), **kwargs)
+
+    x = torch.randn(4, 64)
+    expected = fn(x)
+    torch._dynamo.reset()
+    out = torch.compile(fn, backend="eager", fullgraph=True)(x)
+    assert out.dtype == expected.dtype
+    torch.testing.assert_close(out, expected)
+
+
+@expects_raise
+def test_full_with_layout_unsupported_names():
+    """A kwarg device_layout= would silently drop is rejected."""
+    with pytest.raises(TypeError, match="does not support"):
+        torch.full(
+            (S, S),
+            0.5,
+            dtype=torch.float16,
+            device="spyre",
+            names=("a", "b"),
+            device_layout=SpyreTensorLayout([S, S], [S, 1], torch.float16, [1, 0]),
+        )
+
+
 @expects_raise
 def test_full_with_layout_dtype_mismatch():
     """A fp16 layout with dtype=float32 is rejected: empty_with_layout would not
@@ -1329,7 +1380,8 @@ def test_full_with_layout_dtype_mismatch_compiled():
 
 
 @expects_raise
-def test_full_with_layout_unsupported_kwargs():
+@pytest.mark.parametrize("kwarg", [{"requires_grad": True}, {"pin_memory": True}])
+def test_full_with_layout_unsupported_kwargs(kwarg):
     """kwargs that device_layout= would silently drop are rejected."""
     with pytest.raises(TypeError, match="does not support"):
         torch.full(
@@ -1337,7 +1389,21 @@ def test_full_with_layout_unsupported_kwargs():
             0.5,
             dtype=torch.float16,
             device="spyre",
-            requires_grad=True,
+            **kwarg,
+            device_layout=SpyreTensorLayout([S, S], [S, 1], torch.float16, [1, 0]),
+        )
+
+
+@expects_raise
+def test_full_with_layout_tensor_fill_value():
+    """A tensor fill_value with device_layout= is rejected rather than read with
+    .item()."""
+    with pytest.raises(TypeError, match="needs a Python bool, int or float"):
+        torch.full(
+            (S, S),
+            torch.tensor(0.5),
+            dtype=torch.float16,
+            device="spyre",
             device_layout=SpyreTensorLayout([S, S], [S, 1], torch.float16, [1, 0]),
         )
 
