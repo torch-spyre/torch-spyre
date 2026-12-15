@@ -1378,6 +1378,7 @@ def extract_op_features(
     stands_in_for: Optional[Operation] = None,
     is_lx: Optional[Mapping[str, bool]] = None,
     sym_tiling: Optional[Mapping] = None,
+    sym_padding: Optional[Mapping] = None,
     candidate_work_slices: Optional[Sequence[Mapping[sympy.Symbol, int]]] = None,
 ) -> OpFeatures:
     """Build OpFeatures for one ComputedBuffer op (best-effort).
@@ -1393,6 +1394,15 @@ def extract_op_features(
     ``sym_tiling`` is a candidate coarse tiling of the (untiled) op during LX
     planning: loop variable -> trip count, concrete or the solver's symbols, as
     ``work_slices`` is for the core split (see :func:`_candidate_tiling`).
+    ``sym_padding`` goes with it: output loop variable -> how much further
+    than the device extent the candidate tiling runs the op along the dim it
+    tiles, a ratio of at least 1, concrete or ``1 + padding / device extent``
+    over the solver's padding symbols (``CoreDivisionBuffer.sym_paddings``),
+    which stay small enough for CP-SAT's products. A count that does not
+    divide its range makes every tile ``ceil(extent / count)`` long, so the
+    last runs into padding (#741 stage 2): the op computes and writes that much
+    more output. Its reads need no such scaling, since a source it advances
+    through must already hold the padded extent, and is priced at its own.
     Otherwise the op's committed loops supply the tiling flags (membership,
     ``enclosing_loops``) and ``program`` the trip count
     (``LoopProgram.executions_estimate``); the caller builds it from the operations
@@ -1537,8 +1547,11 @@ def extract_op_features(
             # tiles. Not loop_trip, which also counts reduction tiles.
             rows = rows / output_tiles
         else:
-            # full-buffer alloc: per-tile slice is rows / loop_trip
-            rows = rows / loop_trip * (1 - out_is_lx) + rows * out_is_lx
+            # full-buffer alloc: per-tile slice is rows / loop_trip. A bool
+            # residency must enter as 0/1: a dynamic row count is a sympy
+            # Symbol, which does not multiply with a Python bool.
+            lx = int(out_is_lx) if isinstance(out_is_lx, bool) else out_is_lx
+            rows = rows / loop_trip * (1 - lx) + rows * lx
         # `loop_trip > 1` is guaranteed by the branch condition; `_row_split` can in
         # principle return 0 if a split map ever records one, and this term is a
         # diagnostic -- a ZeroDivisionError here would take down a compile for a number
@@ -1576,6 +1589,10 @@ def extract_op_features(
     if not is_reduction and (sym_tiling or loop_trip == 1) and out_is_lx is not True:
         out_write_elems = _indirect_write_elems(op, out_elems)
 
+    # The padding an uneven candidate tiling computes and writes past the
+    # output's device extent (see ``sym_padding`` above).
+    out_pad = _tile_count(_write_index, sym_padding)
+
     args: list = []
     # Against the op's BUFFER name (and its mutation target), not the operation
     # name the output arg carries. ``None`` means unstamped, not "not a
@@ -1601,7 +1618,7 @@ def extract_op_features(
             is_lx=out_is_lx,
             # `dims`/`logical` stay the destination's: they describe the buffer
             # this write lands in, while `elems` counts the bytes it moves.
-            elems=write_elems,
+            elems=write_elems * out_pad,
             dims=list(out_dims),
             logical=[int(s) if isinstance(s, sympy.Integer) else s for s in out_size],
             loop_factor=out_factor,
@@ -1750,6 +1767,7 @@ def extract_op_features(
         compute_op=_compute_op(op, is_reduction or is_matmul),
         is_reduction=is_reduction,
         out_elems=out_elems,
+        out_pad=out_pad,
         cores=cores,
         dtype_bytes=dtype_bytes,
         args=args,
