@@ -29,20 +29,32 @@ Variants of a case:
   behaviour with a ``TODO(#741)`` naming the stage that changes it.
 - **auto**: the same op on an unpadded input, so padding has to come from the
   compiler. A core-division auto variant compiles but does not split; it is a
-  strict xfail, which fails with the ``AssertionError`` of its split check. A
-  coarse-tiling auto variant keeps the forced tiling, and is refused today
-  because the last tile would read past the input; it asserts that refusal
-  (``@expects_raise``), and becomes a positive test when the pad copy lands.
+  strict xfail that must fail with ``_SplitMismatch``, the error of its kernel
+  check, so a wrong value or any other failure still fails it. It checks only
+  the kernels that compute the case, which must end the kernel list: the copy
+  that pads a graph input may come before them. A coarse-tiling auto variant
+  keeps the forced tiling, and is refused today because the last tile would
+  read past the input; it asserts that refusal (``@expects_raise``), and
+  becomes a positive test when the pad copy lands.
 - **control**: the same op on an extent that already divides, unpadded. Both
   solvers must leave it unpadded.
 
-Each kernel is checked by its iteration space as codegen emits it: the extent
-of every dim and the total core split. Comparing every kernel also checks that
-the compile added no pad or copy kernels.
+Each kernel is checked as codegen emits it: its op, and the extent and core
+split of every dim of its iteration space, written *extent/split* as in
+#7064. Comparing every kernel also checks that the compile added no pad or
+copy kernels, and no kernel runs outside an OpSpec (an eager fallback or an
+extern kernel).
 
-All inputs are multiples of 1/4 in [-1, 1), and every value the ops compute is
-exact in fp16 and dl16, so outputs are compared with CPU with
-``atol=rtol=0``.
+Every setting a case depends on (LX and HBM-pool planning, co-optimization,
+coarse tiling, the solver) is set by the test, at its default unless the case
+says otherwise, so the environment variables behind them cannot change a
+result.
+
+Inputs are multiples of 1/4 in [-1, 1) (``_quarters``) or, for the sums and
+matmuls, integers in {-1, 0, 1} (``_signs``). Every value the ops compute is
+exact in fp16 and dl16, so outputs are compared with CPU with ``atol=rtol=0``;
+for a sum or a matmul, ``_assert_exact_in_dl16`` bounds every partial sum, in
+any order of accumulation.
 """
 
 import dataclasses
@@ -87,10 +99,8 @@ try:
 except ImportError:
     _HAS_ORTOOLS = False
 
-_CPSAT = pytest.param(
-    "cpsat",
-    marks=pytest.mark.skipif(not _HAS_ORTOOLS, reason="cpsat needs ortools"),
-)
+_NEEDS_ORTOOLS = pytest.mark.skipif(not _HAS_ORTOOLS, reason="cpsat needs ortools")
+_CPSAT = pytest.param("cpsat", marks=_NEEDS_ORTOOLS)
 _SA = "simulated_annealing"
 # The environment overlay of #7064: both co-optimizing solvers.
 _SOLVERS = [_CPSAT, _SA]
@@ -112,14 +122,20 @@ CASE_INDEX: dict[str, tuple[str, ...]] = {
     "CD3": (_P + "test_pointwise_output_keeps_valid_elements",),
     "CD4": (_P + "test_padded_input_read_twice_is_cloned_into_lx",),
     "CD5": (_M + "TestCoreDivisionCases::test_cd5_sum_over_the_stick_dim",),
-    "CD6": (_P + "test_row_reduction_reader_keeps_padded_intermediate_out_of_lx",),
+    "CD6": (
+        _M + "TestCoreDivisionCases::test_cd6_sum_over_the_padded_rows",
+        _P + "test_row_reduction_reader_keeps_padded_intermediate_out_of_lx",
+    ),
     "CD7": (_M + "TestCoreDivisionCases::test_cd7_matmul_padded_on_m",),
     "CD8": (_M + "TestCoreDivisionCases::test_cd8_matmul_padded_on_n",),
     "CD9": (_M + "TestCoreDivisionCases::test_cd9_matmul_padded_on_k",),
     "CD10": (
         _M + "TestCoreDivisionCases::test_cd10_pointwise_padded_past_the_next_stick",
     ),
-    "CD11": (_M + "TestCoreDivisionCases::test_cd11_transpose_of_a_padded_input",),
+    "CD11": (
+        _M + "TestCoreDivisionCases::test_cd11_restickify_of_a_padded_input",
+        _M + "TestCoreDivisionCases::test_cd11_transposed_read_needs_no_restickify",
+    ),
     "CD12": (_M + "TestCoreDivisionCases::test_cd12_too_small_to_split",),
     "CD13": (_M + "TestCoreDivisionCases::test_cd13_no_growth_into_live_rows",),
     "CD14": (_M + "TestCoreDivisionCases::test_cd14_gather_is_not_grown",),
@@ -171,28 +187,36 @@ def test_case_index():
     exists, so a rename cannot leave the index pointing nowhere.
 
     ``instantiate_parametrized_tests`` replaces a parametrized method with one
-    per parameter set (``test_x`` becomes ``test_x_rows_61_...``); any of those
-    counts as ``test_x``.
+    per parameter set (``test_x`` becomes ``test_x_rows_61_...``), each made
+    with ``functools.wraps``, so it keeps ``test_x`` as its ``__name__``. A
+    test whose name only starts with ``test_x`` does not count.
     """
     for case, node_ids in CASE_INDEX.items():
         for node_id in node_ids:
             file, *path = node_id.split("::")
             obj = importlib.import_module(file.removesuffix(".py"))
             for name in path:
-                found = hasattr(obj, name) or any(
-                    attr.startswith(f"{name}_") for attr in dir(obj)
-                )
-                assert found, f"{case}: {node_id} does not exist"
-                obj = getattr(obj, name, None)
+                if hasattr(obj, name):
+                    obj = getattr(obj, name)
+                    continue
+                instances = [
+                    attr
+                    for attr in dir(obj)
+                    if getattr(getattr(obj, attr), "__name__", None) == name
+                ]
+                assert instances, f"{case}: {node_id} does not exist"
+                obj = None
 
 
 _NO_SOLVER_PADS = (
     "TODO(#741) stages 6-7: the solvers do not choose padding yet, so the "
-    "unpadded rows stay 61 and do not split"
+    "unpadded rows keep their extent and do not split"
 )
 
 
 def _tile(dim: int, count: int, *, reduction: bool = False) -> TileSpec:
+    """Host dim ``dim`` tiled ``count`` ways, as a reduction tile axis if
+    ``reduction``."""
     return TileSpec((TileAxis(host_dim=dim, count=count, is_reduction=reduction),))
 
 
@@ -202,10 +226,50 @@ def _tile(dim: int, count: int, *, reduction: bool = False) -> TileSpec:
 
 
 def _quarters(*shape: int, seed: int = 741) -> torch.Tensor:
-    """Multiples of 1/4 in [-1, 1): exact in fp16 and dl16 through the adds,
-    small multiplies, sums and matmuls the cases run."""
+    """Multiples of 1/4 in [-1, 1): exact in fp16 and dl16 through the adds and
+    small multiplies the cases run."""
     gen = torch.Generator().manual_seed(seed)
     return (torch.randint(-4, 4, shape, generator=gen) / 4).half()
+
+
+def _signs(*shape: int, seed: int = 741) -> torch.Tensor:
+    """Integers in {-1, 0, 1}, for the sums and matmuls: see
+    ``_assert_exact_in_dl16``."""
+    gen = torch.Generator().manual_seed(seed)
+    return torch.randint(-1, 2, shape, generator=gen).half()
+
+
+# dl16, Spyre's on-device format, has 10 significant bits (fp16 has 11).
+_DL16_SIGNIFICANT_BITS = 10
+
+
+def _assert_exact_in_dl16(a: torch.Tensor, b: torch.Tensor) -> None:
+    """Every partial sum of ``a @ b``, in any order of accumulation, is exact in
+    dl16.
+
+    ``a`` and ``b`` hold multiples of a step (1 or 1/4), so every product is a
+    multiple of the product of their steps, and every partial sum of the K
+    products of an output is a multiple of it no larger than K * max|a| *
+    max|b|. A multiple of a power of two is exact in dl16 when it is at most
+    2**10 steps. A sum over a dim is the case of ``b`` all ones.
+
+    The bound does not depend on the seed or on how the device orders the
+    accumulation, so a failure here means the inputs changed, not the padding.
+    """
+
+    def step(t):
+        for s in (1.0, 0.25):
+            if torch.equal(t.float() / s, (t.float() / s).round()):
+                return s
+        raise AssertionError(f"not a multiple of 1/4: {t}")
+
+    k = a.shape[-1]
+    assert b.shape[-2] == k, (a.shape, b.shape)
+    bound = k * a.abs().max().item() * b.abs().max().item()
+    steps = bound / (step(a) * step(b))
+    assert steps <= 2**_DL16_SIGNIFICANT_BITS, (
+        f"a partial sum may reach {bound}, {steps} steps: not exact in dl16"
+    )
 
 
 def _on_device(x_cpu: torch.Tensor, pads: dict[int, int] | None = None):
@@ -229,41 +293,52 @@ def _on_device(x_cpu: torch.Tensor, pads: dict[int, int] | None = None):
 # What the compile did
 # ---------------------------------------------------------------------------
 
-# One kernel: the extent of each iteration dim (c0, c1, ...) and the product of
-# their core splits.
-Kernel = tuple[tuple[int, ...], int]
+# One kernel: its OpSpec's op, then "extent/split" for each dim of its
+# iteration space (c0, c1, ...), e.g. ("mul", "64/4", "64/1").
+Kernel = tuple[str, ...]
 
-_SPACE = re.compile(r"iteration_space=\{([^}]*)\}")
+# Fields between op= and iteration_space= (is_reduction=...) hold no braces.
+_OP_SPEC = re.compile(r"op='([^']+)',[^{}]*?iteration_space=\{([^}]*)\}")
 _DIM = re.compile(r"sympify\('c(\d+)'\): \(sympify\('(\d+)'\),\s*(\d+)\)")
+# Ways a compiled graph can run work outside an OpSpec.
+_NOT_OP_SPECS = ("_run_compiled_fallback(", "extern_kernels.")
 
 
-def _spaces(codes: Sequence[str]) -> list[dict[int, tuple[int, int]]]:
-    """Every emitted kernel's iteration space, ``{c index: (extent, split)}``."""
-    spaces = []
-    for source in codes:
-        for match in _SPACE.finditer(source):
-            dims = {int(c): (int(e), int(s)) for c, e, s in _DIM.findall(match[1])}
-            assert dims, f"unparsed iteration space {match[1]!r}"
-            spaces.append(dims)
-    return spaces
+class _SplitMismatch(AssertionError):
+    """The kernels differ from the expected ones. The auto variants' strict
+    xfails expect this error and no other."""
 
 
 def _kernels(codes: Sequence[str]) -> list[Kernel]:
-    return [
-        (
-            tuple(space[c][0] for c in sorted(space)),
-            math.prod(split for _, split in space.values()),
-        )
-        for space in _spaces(codes)
-    ]
+    """Every OpSpec in ``codes``, in order, as a ``Kernel``. Fails if any work
+    runs outside an OpSpec."""
+    for source in codes:
+        for marker in _NOT_OP_SPECS:
+            assert marker not in source, f"{marker} in the compiled graph"
+    kernels = []
+    for source in codes:
+        specs = _OP_SPEC.findall(source)
+        assert len(specs) == source.count("iteration_space="), "unparsed OpSpec"
+        for op, space in specs:
+            dims = {int(c): f"{e}/{s}" for c, e, s in _DIM.findall(space)}
+            assert dims, f"unparsed iteration space {space!r}"
+            kernels.append((op, *(dims[c] for c in sorted(dims))))
+    return kernels
 
 
 def _check_kernels(codes: Sequence[str], expected: Sequence[Kernel]) -> None:
-    spaces = _spaces(codes)
-    assert _kernels(codes) == list(expected), (
-        f"kernels (extents, total split) {_kernels(codes)}, expected "
-        f"{list(expected)}; iteration spaces {{c: (extent, split)}}: {spaces}"
-    )
+    """The compile emitted exactly the kernels ``expected``, in order."""
+    kernels = _kernels(codes)
+    if kernels != list(expected):
+        raise _SplitMismatch(f"kernels {kernels}, expected {list(expected)}")
+
+
+def _check_kernels_end_with(codes: Sequence[str], expected: Sequence[Kernel]):
+    """The compile's last kernels are ``expected``, in order. Kernels before
+    them, such as the copy that pads a graph input, are allowed."""
+    kernels = _kernels(codes)
+    if kernels[len(kernels) - len(expected) :] != list(expected):
+        raise _SplitMismatch(f"kernels {kernels}, expected to end with {expected}")
 
 
 def _check_layout(out: torch.Tensor, device_size, valid_elements) -> None:
@@ -281,16 +356,29 @@ def _check_exact(out: torch.Tensor, ref: torch.Tensor) -> None:
 # ---------------------------------------------------------------------------
 
 
+# The settings the cases depend on, at their defaults: set here so that the
+# environment variables behind them (LX_PLANNING, CO_OPTIMIZING_LX_PLANNING,
+# HBM_POOL_PLANNING, AUTO_COARSE_TILING, LAYOUT_SOLVER) cannot change a case.
+_SETTINGS = {
+    "lx_planning": True,
+    "co_optimizing_lx_planning": True,
+    "hbm_pool_planning": True,
+    "auto_coarse_tiling": False,
+    "layout_solver": "cpsat",
+}
+
+
 def _compile(fn: Callable, args: Sequence, cpu_args: Sequence, **config):
-    """Compile and run ``fn`` on ``args`` under ``config``; check it against CPU
-    exactly and return the output and the generated source.
+    """Compile and run ``fn`` on ``args`` under ``_SETTINGS`` updated with
+    ``config``; check it against CPU exactly and return the output and the
+    generated source.
 
     ``run_and_get_code`` resets Dynamo, so every call compiles afresh.
     """
     with (
         torch.no_grad(),
         t_inductor_config.patch(force_disable_caches=True),
-        ts_inductor_config.patch(config),
+        ts_inductor_config.patch({**_SETTINGS, **config}),
     ):
         out, codes = run_and_get_code(torch.compile(fn, dynamic=False), *args)
     # The reference runs in fp32; every value it computes is exact in fp16.
@@ -363,71 +451,98 @@ def _row_valid(rows: int, cols: int = 64) -> dict:
 
 
 def _double(t):
+    """The pointwise op of most cases: one ``mul`` kernel."""
     return 2 * t
 
 
+# The sizes of CD1 and CD2: (rows, rows padded, cores).
+_CD_SIZES = [
+    pytest.param((61, 64, 4), id="61_in_64_on_4"),
+    pytest.param((251, 256, 8), id="251_in_256_on_8"),
+]
+
+# TODO(#741) stage 6: a graph input's layout is fixed, so padding it takes a
+# copy. The CD1 and CD2 auto variants allow that copy before the kernels they
+# check. For one pointwise op the copy may cost more than the split saves, and
+# pricing may then rightly leave the rows unpadded: decide these variants'
+# outcome then.
+
+
 class TestCD1PointwiseOverlay:
-    """CD1: ``2 * t`` on 61 rows, 4 cores. Padded to 64, it splits 64/4.
+    """CD1: ``2 * t`` on 61 rows on 4 cores, or 251 on 8. Padded to 64 (256),
+    it splits 64/4 (256/8).
 
     The manual case at its default solver is
     ``TestPaddedInputCoreDivision.test_pointwise_splits_padded_rows`` in
     ``test_padding.py``; this is its environment overlay.
     """
 
-    _SPLIT = [((64, 64), 4)]
+    @staticmethod
+    def _split(padded, cores) -> list[Kernel]:
+        return [("mul", f"{padded}/{cores}", "64/1")]
 
+    @pytest.mark.parametrize("size", _CD_SIZES)
     @pytest.mark.parametrize("solver", _SOLVERS)
-    def test_manual(self, solver):
-        x = _quarters(61, 64)
+    def test_manual(self, solver, size):
+        rows, padded, cores = size
+        x = _quarters(rows, 64)
         out, codes = _compile(
             _double,
-            [_on_device(x, {_ROWS: 64})],
+            [_on_device(x, {_ROWS: padded})],
             [x],
-            sencores=4,
+            sencores=cores,
             layout_solver=solver,
         )
-        _check_kernels(codes, self._SPLIT)
-        _check_layout(out, [1, 64, 64], _row_valid(61))
+        _check_kernels(codes, self._split(padded, cores))
+        _check_layout(out, [1, padded, 64], _row_valid(rows))
 
     @pytest.mark.parametrize("coarse_tiling", [False, True])
+    @pytest.mark.parametrize("size", _CD_SIZES)
     @pytest.mark.parametrize("solver", _SOLVERS)
-    def test_auto(self, request, solver, coarse_tiling):
-        strict_xfail(request, AssertionError, _NO_SOLVER_PADS)
-        x = _quarters(61, 64)
+    def test_auto(self, request, solver, size, coarse_tiling):
+        """CD1 on an unpadded input: the solver must choose to pad. See the
+        stage 6 TODO above ``TestCD1PointwiseOverlay``."""
+        strict_xfail(request, _SplitMismatch, _NO_SOLVER_PADS)
+        rows, padded, cores = size
+        x = _quarters(rows, 64)
         _, codes = _compile(
             _double,
             [_on_device(x)],
             [x],
-            sencores=4,
+            sencores=cores,
             layout_solver=solver,
             auto_coarse_tiling=coarse_tiling,
         )
-        _check_kernels(codes, self._SPLIT)
+        _check_kernels_end_with(codes, self._split(padded, cores))
 
+    @pytest.mark.parametrize("size", _CD_SIZES)
     @pytest.mark.parametrize("solver", _SOLVERS)
-    def test_control(self, solver):
-        x = _quarters(64, 64)
+    def test_control(self, solver, size):
+        _, padded, cores = size
+        x = _quarters(padded, 64)
         out, codes = _compile(
-            _double, [_on_device(x)], [x], sencores=4, layout_solver=solver
+            _double, [_on_device(x)], [x], sencores=cores, layout_solver=solver
         )
-        _check_kernels(codes, self._SPLIT)
-        _check_layout(out, [1, 64, 64], _row_valid(64))
+        _check_kernels(codes, self._split(padded, cores))
+        _check_layout(out, [1, padded, 64], _row_valid(padded))
 
 
 class TestCD2ChainOverlay:
-    """CD2: ``2 * t + 1`` on 61 rows, 4 cores. The intermediate ``2 * t``
-    inherits the padding, both ops split 64/4, and the intermediate stays in
-    LX.
+    """CD2: ``2 * t + 1`` on 61 rows on 4 cores, or 251 on 8. The intermediate
+    ``2 * t`` inherits the padding, both ops split 64/4 (256/8), and the
+    intermediate stays in LX.
 
     The manual case at its default solver is
     ``TestPaddedInputCoreDivision.test_pointwise_intermediates_land_in_lx`` in
     ``test_padding.py``; this is its environment overlay.
     """
 
-    _SPLIT = [((64, 64), 4)] * 2
+    @staticmethod
+    def _split(padded, cores) -> list[Kernel]:
+        return [(op, f"{padded}/{cores}", "64/1") for op in ("mul", "add")]
 
     @staticmethod
-    def _run(x_cpu, pads, solver, **config):
+    def _run(x_cpu, pads, solver, cores, **config):
         _RecordLayouts.drain()
         # One intermediate only: no boundary clones of the input or output.
         with (
@@ -439,14 +554,18 @@ class TestCD2ChainOverlay:
                 lambda t: 2 * t + 1,
                 [_on_device(x_cpu, pads)],
                 [x_cpu],
-                sencores=4,
-                lx_planning=True,
+                sencores=cores,
                 layout_solver=solver,
                 **config,
             )
+        # In program order: a copy that pads the input comes before 2 * t.
         intermediates = [r for r in _RecordLayouts.drain().values() if not r.is_output]
+        return out, codes, intermediates
+
+    @staticmethod
+    def _only(intermediates):
         assert len(intermediates) == 1, intermediates
-        return out, codes, intermediates[0]
+        return intermediates[0]
 
     @staticmethod
     def _check_in_lx(intermediate, device_size):
@@ -454,49 +573,81 @@ class TestCD2ChainOverlay:
         assert "lx" in intermediate.allocation, "LX planning left it in HBM"
         assert "lx" in intermediate.final_allocation, "demoted out of LX"
 
+    @pytest.mark.parametrize("size", _CD_SIZES)
     @pytest.mark.parametrize("solver", _SOLVERS)
-    def test_manual(self, solver):
-        _, codes, intermediate = self._run(_quarters(61, 64), {_ROWS: 64}, solver)
-        _check_kernels(codes, self._SPLIT)
-        self._check_in_lx(intermediate, [1, 64, 64])
+    def test_manual(self, solver, size):
+        rows, padded, cores = size
+        _, codes, intermediates = self._run(
+            _quarters(rows, 64), {_ROWS: padded}, solver, cores
+        )
+        _check_kernels(codes, self._split(padded, cores))
+        self._check_in_lx(self._only(intermediates), [1, padded, 64])
 
     @pytest.mark.parametrize("coarse_tiling", [False, True])
+    @pytest.mark.parametrize("size", _CD_SIZES)
     @pytest.mark.parametrize("solver", _SOLVERS)
-    def test_auto(self, request, solver, coarse_tiling):
-        strict_xfail(request, AssertionError, _NO_SOLVER_PADS)
-        _, codes, intermediate = self._run(
-            _quarters(61, 64), None, solver, auto_coarse_tiling=coarse_tiling
+    def test_auto(self, request, solver, size, coarse_tiling):
+        """CD2 on an unpadded input: the solver must choose to pad. See the
+        stage 6 TODO above ``TestCD1PointwiseOverlay``."""
+        strict_xfail(request, _SplitMismatch, _NO_SOLVER_PADS)
+        rows, padded, cores = size
+        _, codes, intermediates = self._run(
+            _quarters(rows, 64), None, solver, cores, auto_coarse_tiling=coarse_tiling
         )
-        _check_kernels(codes, self._SPLIT)
-        self._check_in_lx(intermediate, [1, 64, 64])
+        _check_kernels_end_with(codes, self._split(padded, cores))
+        self._check_in_lx(intermediates[-1], [1, padded, 64])
 
+    @pytest.mark.parametrize("size", _CD_SIZES)
     @pytest.mark.parametrize("solver", _SOLVERS)
-    def test_control(self, solver):
-        _, codes, intermediate = self._run(_quarters(64, 64), None, solver)
-        _check_kernels(codes, self._SPLIT)
-        self._check_in_lx(intermediate, [1, 64, 64])
+    def test_control(self, solver, size):
+        _, padded, cores = size
+        _, codes, intermediates = self._run(_quarters(padded, 64), None, solver, cores)
+        _check_kernels(codes, self._split(padded, cores))
+        self._check_in_lx(self._only(intermediates), [1, padded, 64])
 
 
+@_NEEDS_ORTOOLS
 class TestCoreDivisionCases:
     """Core-division cases of #7064 without an overlay, on cpsat."""
 
     def test_cd5_sum_over_the_stick_dim(self):
         """CD5: a row-wise sum on 61 rows padded to 64, 4 cores.
 
-        TODO(#741) stage 3: the sum's output gets a fresh, unpadded layout
-        (stage 1 item 1), so the rows cannot grow and stay 61/1; the cores go
-        to the 128 columns (128/2). Once the output keeps the padding, expect
-        the rows to split 64/4.
+        TODO(#741) stage 3: the sum's output gets a fresh, unpadded layout, so
+        the rows cannot grow and stay 61/1; the cores go to the 128 columns
+        (128/2). Once the output keeps the padding, expect the rows to split
+        64/4.
         """
         x = _quarters(61, 128)
+        _assert_exact_in_dl16(x, torch.ones(128, 1))
         out, codes = _compile(
             lambda t: t.sum(1, keepdim=True),
             [_on_device(x, {_ROWS: 64})],
             [x],
             sencores=4,
         )
-        _check_kernels(codes, [((61, 128), 2)])
+        _check_kernels(codes, [("sum", "61/1", "128/2")])
         _check_layout(out, [1, 1, 61, 64], {(0,): 1, (1, 3): 1, (2,): 61})
+
+    def test_cd6_sum_over_the_padded_rows(self):
+        """CD6: a sum over 61 rows padded to 64, 4 cores.
+
+        TODO(#741) stage 4: a reduction never grows into padding, whose
+        contents are not the sum's identity (0), so the rows stay 61/1. The 64
+        columns are one stick, so the sum runs on one core. Once the padding
+        holds 0, the rows may grow and split 64/4.
+
+        The other half of CD6, that such a reader keeps a padded intermediate
+        out of LX, is ``test_row_reduction_reader_keeps_padded_intermediate_
+        out_of_lx`` in ``test_padding.py``.
+        """
+        x = _signs(61, 64)
+        _assert_exact_in_dl16(x.t(), torch.ones(61, 1))
+        out, codes = _compile(
+            lambda t: t.sum(0), [_on_device(x, {_ROWS: 64})], [x], sencores=4
+        )
+        _check_kernels(codes, [("sum", "64/1", "61/1")])
+        _check_layout(out, [1, 64], {(0, 1): 64})
 
     def test_cd7_matmul_padded_on_m(self):
         """CD7: ``a @ b`` with ``a``'s 61 rows (M) padded to 64, 4 cores.
@@ -504,14 +655,15 @@ class TestCoreDivisionCases:
         TODO(#741) stage 3: the matmul's output is fresh and unpadded, so M
         stays 61/1; the cores go to N (128/2). Once M may grow, expect 64/4.
         """
-        a, b = _quarters(61, 128), _quarters(128, 128, seed=742)
+        a, b = _signs(61, 128), _signs(128, 128, seed=742)
+        _assert_exact_in_dl16(a, b)
         out, codes = _compile(
             lambda x, y: x @ y,
             [_on_device(a, {_ROWS: 64}), _on_device(b)],
             [a, b],
             sencores=4,
         )
-        _check_kernels(codes, [((61, 128, 128), 2)])
+        _check_kernels(codes, [("batchmatmul", "61/1", "128/2", "128/1")])
         _check_layout(out, [2, 61, 64], _row_valid(61, 128))
 
     def test_cd8_matmul_padded_on_n(self):
@@ -522,14 +674,15 @@ class TestCoreDivisionCases:
         (``adjust_it_space_for_sticks``), so N splits 448/7, 7 of 8 cores, and
         the output is unpadded. Once it grows, expect 512/8.
         """
-        a, w = _quarters(64, 128), _quarters(128, 448, seed=742)
+        a, w = _signs(64, 128), _signs(128, 448, seed=742)
+        _assert_exact_in_dl16(a, w)
         out, codes = _compile(
             lambda x, y: x @ y,
             [_on_device(a), _on_device(w, {_STICKS: 8})],
             [a, w],
             sencores=8,
         )
-        _check_kernels(codes, [((64, 448, 128), 7)])
+        _check_kernels(codes, [("batchmatmul", "64/1", "448/7", "128/1")])
         _check_layout(out, [7, 64, 64], _row_valid(64, 448))
 
     def test_cd9_matmul_padded_on_k(self):
@@ -537,17 +690,19 @@ class TestCoreDivisionCases:
         operands, 4 cores.
 
         TODO(#741) stage 4: a reduction never grows into padding, whose
-        contents are not zero, so K stays 448 and the cores go to M and N.
+        contents are not zero, so K stays 448/1. N is one stick, so the cores
+        go to M (64/4).
         """
-        a, w = _quarters(64, 448), _quarters(448, 128, seed=742)
+        a, w = _signs(64, 448), _signs(448, 64, seed=742)
+        _assert_exact_in_dl16(a, w)
         out, codes = _compile(
             lambda x, y: x @ y,
             [_on_device(a, {_STICKS: 8}), _on_device(w, {_ROWS: 512})],
             [a, w],
             sencores=4,
         )
-        _check_kernels(codes, [((64, 128, 448), 4)])
-        _check_layout(out, [2, 64, 64], _row_valid(64, 128))
+        _check_kernels(codes, [("batchmatmul", "64/4", "64/1", "448/1")])
+        _check_layout(out, [1, 64, 64], _row_valid(64, 64))
 
     def test_cd10_pointwise_padded_past_the_next_stick(self):
         """CD10: ``2 * t`` on 448 elements (7 sticks) padded to 8 sticks, on 8
@@ -558,21 +713,50 @@ class TestCoreDivisionCases:
         """
         x = _quarters(448)
         out, codes = _compile(_double, [_on_device(x, {0: 8})], [x], sencores=8)
-        _check_kernels(codes, [((448,), 7)])
+        _check_kernels(codes, [("mul", "448/7")])
         _check_layout(out, [8, 64], {(0, 1): 448})
 
-    def test_cd11_transpose_of_a_padded_input(self):
-        """CD11: ``t.t() * 2`` on 61 rows padded to 64, 4 cores.
+    def test_cd11_restickify_of_a_padded_input(self):
+        """CD11: ``u + t.t()``, ``t`` 61 x 128 with its 61 rows padded to 64,
+        ``u`` 128 x 61 unpadded, 4 cores.
 
-        TODO(#741) stage 3: the restickify drops the padding, so the output is
-        ``[128, 61]`` unpadded and the 61 stay 61/1; the cores go to the 128
-        (128/2).
+        The add takes the orientation of its first operand, ``u``, whose
+        sticks run along the 61. So ``t``, whose sticks run along the 128, is
+        restickified: the restickify reads ``t`` over its 61 real rows (61/1)
+        and the cores go to the 128 (128/2), as they do for the add.
+
+        TODO(#741) stage 3: the restickify drops the padding, so the 61 stay
+        61 in the restickified copy and the output, both unpadded. Whether
+        padding should carry through a restickify is stage 3's question.
+        """
+        t, u = _quarters(61, 128), _quarters(128, 61, seed=742)
+        out, codes = _compile(
+            lambda v, s: v + s.t(),
+            [_on_device(u), _on_device(t, {_ROWS: 64})],
+            [u, t],
+            sencores=4,
+        )
+        _check_kernels(
+            codes,
+            [("ReStickifyOpHBM", "61/1", "128/2"), ("add", "128/2", "61/1")],
+        )
+        _check_layout(out, [1, 128, 64], _row_valid(128, 61))
+
+    def test_cd11_transposed_read_needs_no_restickify(self):
+        """CD11's neighbour: ``t.t() * 2`` on 61 rows padded to 64, 4 cores.
+
+        A pointwise op can take its input's orientation, so it reads ``t``
+        transposed and no restickify runs. The output, ``[128, 61]`` in
+        ``t``'s orientation, gets a fresh unpadded layout, which drops the
+        padding; the 61 stay 61/1 and the cores go to the 128 (128/2).
+
+        TODO(#741) stage 3: an output that keeps its input's padding.
         """
         x = _quarters(61, 128)
         out, codes = _compile(
             lambda t: t.t() * 2, [_on_device(x, {_ROWS: 64})], [x], sencores=4
         )
-        _check_kernels(codes, [((61, 128), 2)])
+        _check_kernels(codes, [("mul", "61/1", "128/2")])
         _check_layout(out, [2, 61, 64], _row_valid(61, 128))
 
     def test_cd12_too_small_to_split(self):
@@ -580,7 +764,7 @@ class TestCoreDivisionCases:
         iterates the 8 padded rows but is too small to split: one core."""
         x = _quarters(7, 64)
         out, codes = _compile(_double, [_on_device(x, {_ROWS: 8})], [x], sencores=8)
-        _check_kernels(codes, [((8, 64), 1)])
+        _check_kernels(codes, [("mul", "8/1", "64/1")])
         _check_layout(out, [1, 8, 64], _row_valid(7))
 
     def test_cd13_no_growth_into_live_rows(self):
@@ -599,17 +783,24 @@ class TestCoreDivisionCases:
 
         x = _quarters(64, 64)
         out, codes = _compile(write_a_slice, [_on_device(x)], [x], sencores=4)
-        _check_kernels(codes, [((61, 64), 1), ((64, 64), 4), ((61, 64), 1)])
+        _check_kernels(
+            codes,
+            [
+                ("mul", "61/1", "64/1"),
+                ("identity", "64/4", "64/1"),
+                ("identity", "61/1", "64/1"),
+            ],
+        )
         _check_layout(out, [1, 64, 64], _row_valid(64))
 
     def test_cd14_gather_is_not_grown(self):
         """CD14 (negative): ``t + t[i]`` on 61 rows padded to 64, ``i`` a
         permutation of the 61 rows, 4 cores.
 
-        The gather's rows must not grow: an index tensor's padding holds no
-        valid index. The ops reading through ``i`` stay at 61 rows (61/1). Its
-        output is unpadded today, which also stops the growth; the
-        indirect-access guard on its own is covered by
+        The ops reading through ``i`` must not grow into rows 61-63: ``i``
+        holds 61 indices, so a grown op would read past its end. They stay at
+        61 rows (61/1). Their output is unpadded today, which also stops the
+        growth; the indirect-access guard on its own is covered by
         ``test_work_division.py::TestPadIterationSpaceIndirect``. The 64-row
         kernel is the input's LX clone (it is read twice), which may grow.
         """
@@ -624,21 +815,30 @@ class TestCoreDivisionCases:
         out, codes = _compile(
             add_gathered, [_on_device(x, {_ROWS: 64})], [x], sencores=4
         )
-        _check_kernels(codes, [((64, 64), 4), ((61, 64), 1), ((61, 64), 1)])
+        _check_kernels(
+            codes,
+            [
+                ("identity", "64/4", "64/1"),
+                ("identity", "61/1", "64/1"),
+                ("add", "61/1", "64/1"),
+            ],
+        )
         _check_layout(out, [1, 61, 64], _row_valid(61))
 
     @pytest.mark.parametrize(
         "pads,kernels,device_size",
         [
-            pytest.param(None, [((61, 256), 4)], [4, 61, 64], id="unpadded"),
-            pytest.param({_ROWS: 64}, [((64, 256), 4)], [4, 64, 64], id="padded"),
+            pytest.param(None, [("mul", "61/1", "256/4")], [4, 61, 64], id="unpadded"),
+            pytest.param(
+                {_ROWS: 64}, [("mul", "64/4", "256/1")], [4, 64, 64], id="padded"
+            ),
         ],
     )
     def test_cd15_columns_divide(self, pads, kernels, device_size):
         """CD15 (negative): ``2 * t`` on ``[61, 256]``, 4 cores. The columns
         divide, so nothing needs padding: unpadded, the columns split 256/4.
-        Given rows already padded to 64, it may split those instead; either
-        way it uses all 4 cores."""
+        Given rows already padded to 64, it splits those instead (64/4);
+        either way it uses all 4 cores."""
         x = _quarters(61, 256)
         out, codes = _compile(_double, [_on_device(x, pads)], [x], sencores=4)
         _check_kernels(codes, kernels)
@@ -652,7 +852,7 @@ class TestCoreDivisionCases:
         out, codes = _compile(
             _double, [_on_device(x, {_ROWS: 64})], [x], sencores=4, lx_planning=False
         )
-        _check_kernels(codes, [((64, 64), 4)])
+        _check_kernels(codes, [("mul", "64/4", "64/1")])
         _check_layout(out, [1, 64, 64], _row_valid(61))
 
 
@@ -662,6 +862,7 @@ class TestCoreDivisionCases:
 
 
 def _chain(t):
+    """Three pointwise ops: ``add``, ``mul``, ``sub``."""
     return ((t + 1) * 2) - 3
 
 
@@ -700,6 +901,8 @@ class _TiledCase:
         return self.spec.axes[0].count
 
     def run(self, rows, pads, solver):
+        """Compile the case on ``rows`` rows with device dims ``pads`` padded,
+        under ``solver``."""
         return _compile_tiled(
             self.fn,
             _quarters(rows, *self.rest),
@@ -719,7 +922,8 @@ class _TiledCase:
 
     def check_auto_refused(self, solver):
         # TODO(#741) stage 6: pad the graph input with a copy, then check as
-        # check_manual does (one nest, self.kernels).
+        # check_manual does (one nest), with _check_kernels_end_with in place of
+        # _check_kernels, since the copy comes before self.kernels.
         tile = -(-self.rows // self.count)
         with _refused_unpadded(tile, self.rows):
             self.run(self.rows, None, solver)
@@ -733,7 +937,19 @@ class _TiledCase:
         _check_layout(out, device_size, _row_valid(self.control_rows, cols))
 
 
-# A chain of three ops plus the copy-out of its last: four kernels per tile.
+def _per_tile(rows: str) -> list[Kernel]:
+    """The kernels of one tile of ``_chain`` on ``[rows, 64]``: its three
+    ops, then the copy-out of the last. ``rows`` is "extent/split"."""
+    return [(op, rows, "64/1") for op in ("add", "mul", "sub", "identity")]
+
+
+def _doubled_tile(*dims: str) -> list[Kernel]:
+    """The kernels of one tile of ``_double``: the ``mul`` and its copy-out
+    (an ``identity``), over ``dims`` ("extent/split" each)."""
+    return [("mul", *dims), ("identity", *dims)]
+
+
+# A chain of three ops plus the copy-out of its last.
 _CT4 = _TiledCase(
     fn=_chain,
     rows=61,
@@ -741,9 +957,9 @@ _CT4 = _TiledCase(
     rest=(64,),
     spec=_tile(0, 4),
     sencores=4,
-    kernels={"cpsat": [((16, 64), 4)] * 4, _SA: [((16, 64), 4)] * 4},
+    kernels={"cpsat": _per_tile("16/4"), _SA: _per_tile("16/4")},
     control_rows=64,
-    control_kernels={"cpsat": [((16, 64), 4)] * 4, _SA: [((16, 64), 4)] * 4},
+    control_kernels={"cpsat": _per_tile("16/4"), _SA: _per_tile("16/4")},
 )
 
 _CT8 = _TiledCase(
@@ -753,9 +969,9 @@ _CT8 = _TiledCase(
     rest=(64,),
     spec=_tile(0, 2),
     sencores=4,
-    kernels={"cpsat": [((4, 64), 4)] * 4, _SA: [((4, 64), 1)] * 4},
+    kernels={"cpsat": _per_tile("4/4"), _SA: _per_tile("4/1")},
     control_rows=8,
-    control_kernels={"cpsat": [((4, 64), 4)] * 4, _SA: [((4, 64), 1)] * 4},
+    control_kernels={"cpsat": _per_tile("4/4"), _SA: _per_tile("4/1")},
 )
 
 _X2 = {
@@ -766,15 +982,21 @@ _X2 = {
         rest=(256,),
         spec=_tile(0, 2),
         sencores=sencores,
-        kernels={"cpsat": [((4, 256), sencores)] * 2, _SA: [((4, 256), 4)] * 2},
+        kernels={
+            "cpsat": _doubled_tile("4/2", f"256/{sencores // 2}"),
+            _SA: _doubled_tile("4/1", "256/4"),
+        },
         control_rows=8,
-        control_kernels={"cpsat": [((4, 256), sencores)] * 2, _SA: [((4, 256), 2)] * 2},
+        control_kernels={
+            "cpsat": _doubled_tile("4/2", f"256/{sencores // 2}"),
+            _SA: _doubled_tile("4/1", "256/2"),
+        },
     )
     for sencores in (4, 8)
 }
 
-# TODO(#741) stage 2 item 9: round the tile up to a multiple of the core split,
-# 32 rows, so each tile splits 32/4 like the control.
+# TODO(#741) stage 2, rounding a tile up to a multiple of the core split: the
+# tile becomes 32 rows, which split 32/4 like the control.
 _B1 = _TiledCase(
     fn=_double,
     rows=61,
@@ -782,9 +1004,15 @@ _B1 = _TiledCase(
     rest=(64,),
     spec=_tile(0, 2),
     sencores=4,
-    kernels={"cpsat": [((31, 64), 1)] * 2, _SA: [((31, 64), 1)] * 2},
+    kernels={
+        "cpsat": _doubled_tile("31/1", "64/1"),
+        _SA: _doubled_tile("31/1", "64/1"),
+    },
     control_rows=64,
-    control_kernels={"cpsat": [((32, 64), 4)] * 2, _SA: [((32, 64), 4)] * 2},
+    control_kernels={
+        "cpsat": _doubled_tile("32/4", "64/1"),
+        _SA: _doubled_tile("32/4", "64/1"),
+    },
 )
 
 
@@ -831,6 +1059,7 @@ class TestCT8ChainOnCoresOverlay(_TiledOverlay):
     case = _CT8
 
 
+@_NEEDS_ORTOOLS
 class TestCoarseTilingCases:
     """Coarse-tiling cases of #7064 without an overlay, on cpsat."""
 
@@ -857,8 +1086,9 @@ class TestCoarseTilingCases:
     def test_ct13_control_even_reduction_tiling(self):
         """CT13's control: the same sum over 64 unpadded rows, tiled 2 ways.
 
-        Kernels: the accumulator's fill, the tiled partial sum (32 rows per
-        tile), and the copy-out.
+        Kernels: the accumulator's fill (an ``identity``), the partial sum of a
+        tile (32 rows), and the ``add`` that combines it into the
+        accumulator.
         """
         out, codes, tiling = _compile_tiled(
             lambda t: t.sum(0),
@@ -866,7 +1096,10 @@ class TestCoarseTilingCases:
             None,
             _tile(0, 2, reduction=True),
         )
-        _check_kernels(codes, [((64,), 1), ((64, 32), 1), ((64,), 1)])
+        _check_kernels(
+            codes,
+            [("identity", "64/1"), ("sum", "64/1", "32/1"), ("add", "64/1")],
+        )
         _check_layout(out, [1, 64], {(0, 1): 64})
 
 
@@ -880,21 +1113,22 @@ class TestTiledBesideASplit:
     are chosen separately, a tiled dim is held to a core split of 1, so this is
     the usual configuration."""
 
+    @_NEEDS_ORTOOLS
     def test_x1_padded_dim_beside_the_tiled_one(self):
         """X1: ``2 * t`` on ``[4, 61, 64]``, the 61 padded to 64, tiled 2 ways
         on the 4, 4 cores.
 
-        TODO(#741) stage 2 item 8: ``pad_iteration_space`` skips an op inside a
-        tile loop, so the padded 61 is not split (61/1) and each tile uses 2
-        cores, on its 2 rows of the 4. Once the guard is lifted, expect the 64
-        to split too.
+        TODO(#741) stage 2, growing a padded dim inside a tile loop:
+        ``pad_iteration_space`` skips an op inside a tile loop, so the padded
+        61 is not split (61/1) and each tile uses 2 cores, on its 2 rows of
+        the 4. Once that is lifted, expect the 64 to split too.
         """
         # Device dims [d1, sticks, d0, 64].
         out, codes, tiling = _compile_tiled(
             _double, _quarters(4, 61, 64), {0: 64}, _tile(0, 2)
         )
         _check_one_nest(tiling, (2,))
-        _check_kernels(codes, [((2, 61, 64), 2)] * 2)
+        _check_kernels(codes, _doubled_tile("2/2", "61/1", "64/1"))
         _check_layout(out, [64, 1, 4, 64], {(0,): 61, (1, 3): 64, (2,): 4})
 
     @pytest.mark.parametrize("solver", _SOLVERS)
@@ -915,26 +1149,33 @@ class TestTiledBesideASplit:
     @pytest.mark.parametrize("solver", _SOLVERS)
     @pytest.mark.parametrize("sencores", [4, 8])
     def test_x2_auto_is_refused(self, sencores, solver):
+        """X2 on an unpadded input: the last tile would read past it."""
         _X2[sencores].check_auto_refused(solver)
 
     @pytest.mark.parametrize("solver", _SOLVERS)
     @pytest.mark.parametrize("sencores", [4, 8])
     def test_x2_control(self, sencores, solver):
+        """X2 on 8 unpadded rows."""
         _X2[sencores].check_control(solver)
 
+    @_NEEDS_ORTOOLS
     @pytest.mark.parametrize(
         "spec,kernels",
         [
-            pytest.param(_tile(0, 2), [((4, 61, 64), 2)] * 2, id="tile_the_7"),
-            pytest.param(_tile(1, 4), [((7, 16, 64), 2)] * 2, id="tile_the_61"),
+            pytest.param(
+                _tile(0, 2), _doubled_tile("4/2", "61/1", "64/1"), id="tile_the_7"
+            ),
+            pytest.param(
+                _tile(1, 4), _doubled_tile("7/1", "16/2", "64/1"), id="tile_the_61"
+            ),
         ],
     )
     def test_x3_both_dims_padded(self, spec, kernels):
         """X3: ``2 * t`` on ``[7, 61, 64]``, padded to ``[8, 64, 64]``, 4
         cores, one padded dim tiled unevenly and the other not.
 
-        TODO(#741) stage 2 item 8: the untiled padded dim is not split inside
-        the tile loop. Tiling the 7 two ways leaves the 61 at 61/1; tiling the
+        TODO(#741) stage 2, growing a padded dim inside a tile loop: the
+        untiled padded dim is not split inside the tile loop. Tiling the 7 two ways leaves the 61 at 61/1; tiling the
         61 four ways leaves the 7 at 7/1. Either way each tile uses 2 of the 4
         cores, where the untiled op splits the 64 4 ways
         (``test_x3_untiled``).
@@ -947,11 +1188,12 @@ class TestTiledBesideASplit:
         _check_kernels(codes, kernels)
         _check_layout(out, [64, 1, 8, 64], {(0,): 61, (1, 3): 64, (2,): 7})
 
+    @_NEEDS_ORTOOLS
     def test_x3_untiled(self):
         """X3's reference: untiled, the padded 61 splits 64/4."""
         x = _quarters(7, 61, 64)
         out, codes = _compile(_double, [_on_device(x, {0: 64, 2: 8})], [x], sencores=4)
-        _check_kernels(codes, [((8, 64, 64), 4)])
+        _check_kernels(codes, [("mul", "8/1", "64/4", "64/1")])
         _check_layout(out, [64, 1, 8, 64], {(0,): 61, (1, 3): 64, (2,): 7})
 
 
@@ -963,16 +1205,19 @@ class TestTiledBesideASplit:
 class TestB1TileNotRoundedToTheSplitOverlay(_TiledOverlay):
     """B1: ``2 * t`` on 61 rows padded to 64, tiled 2 ways, 4 cores.
 
-    TODO(#741) stage 2 item 9: the tile is ``ceil(61 / 2)`` = 31 rows, which the
-    4-way split does not divide, so codegen narrows it to ``gcd(4, 31)`` = 1
-    core per tile. Rounding the tile up to 32 would split it 32/4, as the
+    TODO(#741) stage 2, rounding a tile up to a multiple of the core split:
+    the tile is ``ceil(61 / 2)`` = 31 rows, which the 4-way split does not
+    divide, so codegen narrows it to ``gcd(4, 31)`` = 1 core per tile. Rounding the tile up to 32 would split it 32/4, as the
     64-row control does.
     """
 
     case = _B1
 
 
+@_NEEDS_ORTOOLS
 class TestBothOnOneDim:
+    """B cases of #7064 without an overlay, on cpsat."""
+
     def test_b3_tile_that_the_split_divides(self):
         """B3: ``2 * t`` on 63 rows padded to 64, tiled 2 x 32, 4 cores: each
         tile splits 32/4."""
@@ -980,5 +1225,5 @@ class TestBothOnOneDim:
             _double, _quarters(63, 64), {_ROWS: 64}, _tile(0, 2)
         )
         _check_one_nest(tiling, (2,))
-        _check_kernels(codes, [((32, 64), 4)] * 2)
+        _check_kernels(codes, _doubled_tile("32/4", "64/1"))
         _check_layout(out, [1, 64, 64], _row_valid(63))

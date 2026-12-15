@@ -6,6 +6,7 @@ run-name: ${{ inputs.pr_number != '' && format('bench-on-demand pr={0} by={1}', 
 # this is the manual route. Never a required check: the job is continue-on-error and every stage after validation is advisory.
 # Rows go to the dev instance unless the run explicitly selects prod (the clickhouse_env input). Results are never uploaded as workflow artifacts.
 # `smoke` swaps in a card-free stub engine on a hosted runner and ingests nothing.
+# `sendnn` additionally measures the SAME selection on the old stack, for a ratio between the two; the new stack runs either way.
 on:
   workflow_dispatch:
     inputs:
@@ -63,6 +64,13 @@ on:
         required: false
         type: boolean
         default: true
+      sendnn:
+        description: >-
+          Additionally measure the same selection on the old (sendnn) stack, for a ratio between
+          the two. The new stack runs either way; this only adds a second backend's rows.
+        required: false
+        type: boolean
+        default: false
       smoke:
         description: Card-free dry run with the stub engine on a hosted runner; nothing is measured or ingested
         required: false
@@ -102,7 +110,7 @@ env:
   RUNNER_SETUP_SCRIPT: /etc/profile.d/ibm-aiu-setup.sh
   BENCH_SELECTION: ${{ inputs.selection || 'ops-core' }}
   BENCH_PURPOSE: ${{ inputs.purpose || 'on-demand' }}
-  BENCH_ENVIRONMENT: one-device
+  BENCH_ENVIRONMENT: spyre-1card
   BENCH_REUSE: never
   BENCH_INVOKER: gha
   BENCH_QUIET: '1'
@@ -149,7 +157,9 @@ jobs:
   bench:
     name: On-demand op benchmarks (advisory)
     needs: [artifact_identity]
-    if: ${{ !cancelled() }}
+    # A `sendnn-*` selection lives in the sendnn catalog, not this one, so the
+    # job below takes those; running them here would fail to resolve.
+    if: ${{ !cancelled() && !startsWith(inputs.selection, 'sendnn') }}
     # smoke wins (hosted, card-free); otherwise a one-card runner of the image the caller named. The
     # label set always stays complete: runner_label is the image label, and asking for it alone matches
     # that image's zero-card pod just as readily -- which is how every op case came back
@@ -229,7 +239,7 @@ jobs:
           set -euo pipefail
           [[ "${PINNED_REF}" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::ref must be a full commit sha for a pull request run"; exit 1; }
           printf '%s' "${REQUEST_JSON}" | jq -e 'type == "object"' > /dev/null
-          allowed='BENCH_PURPOSE BENCH_REUSE BENCH_SELECTION BENCH_TIER BENCH_SUITES BENCH_FORCE BENCH_BUDGET BENCH_ENVIRONMENT BENCH_SET'
+          allowed='BENCH_PURPOSE BENCH_REUSE BENCH_SELECTION BENCH_TIER BENCH_SUITES BENCH_FORCE BENCH_BUDGET BENCH_ENVIRONMENT BENCH_SET BENCH_SENDNN'
           echo "BENCH_SELECTION=" >> "$GITHUB_ENV"
           for key in ${allowed}; do
             value=$(printf '%s' "${REQUEST_JSON}" | jq -r --arg k "${key}" 'if has($k) then .[$k] else empty end | select(type == "string" and test("\\A[A-Za-z0-9._,=#@+-]{0,300}\\z"))')
@@ -382,6 +392,8 @@ jobs:
           gha-run-id: ${{ github.run_id }}
           component: torch-spyre
           trigger-type: ${{ inputs.test_type || 'perf' }}
+          # No bundle carries run.purpose here, so the flag is the only channel.
+          purpose: ${{ env.BENCH_PURPOSE }}
           platform: x86_64
           artifact-id: ${{ needs.artifact_identity.outputs.record }}
           torch-spyre-dir: ${{ github.workspace }}
@@ -432,7 +444,10 @@ jobs:
           run-id: ${{ inputs.run_id || steps.collect.outputs.run_id }}
           gha-run-id: ${{ github.run_id }}
           component: torch-spyre
-          trigger-type: ${{ inputs.test_type || 'perf' }}
+          # A prediction is a perf record whatever asked for the run, and the
+          # bundle kinds take test_type from here: 'bench' is not one of its
+          # values, and the whole ingest is rejected for it.
+          trigger-type: perf
           platform: x86_64
           artifact-id: ${{ needs.artifact_identity.outputs.record }}
           torch-spyre-dir: ${{ github.workspace }}
@@ -496,15 +511,51 @@ jobs:
         run: |
           {
             echo "### bench-on-demand (advisory)"
-            echo "- target: ${BENCH_CLICKHOUSE_ENV}; selection: ${BENCH_SELECTION}; smoke: ${{ inputs.smoke || false }}"
+            echo "- target: ${BENCH_CLICKHOUSE_ENV}; selection: ${BENCH_SELECTION}; smoke: ${{ inputs.smoke || false }}; sendnn: ${{ inputs.sendnn || false }}"
             echo "- validate: ${VALIDATE_OUTCOME:-n/a}; collect: ${COLLECT_OUTCOME:-n/a}; ingest requested: ${DO_INGEST}"
             echo "- plan: ${PLAN_OUTCOME:-n/a}; run: ${RUN_OUTCOME:-n/a}; ingest: ${INGEST_OUTCOME:-n/a}; verdict: ${VERDICT_OUTCOME:-n/a}"
           } >> "$GITHUB_STEP_SUMMARY"
 
+  # The old (sendnn) stack's half of the comparison, measuring THE SAME selection.
+  #
+  # Additive: `sendnn: true` adds this leg beside the job above, which runs either way. The leg
+  # resolves the selection through the same engine the plan uses and filters its report to those
+  # cases, so a ratio between the two halves is a ratio of one set of benchmarks.
+  #
+  # A `sendnn-*` selection name is the legacy route and still works: there the name is a routing
+  # label, nothing resolves it, and the job above skips so the old stack runs alone.
+  #
+  # Needs no card -- the benchmark runs in sendnn pods that hold their own.
+  sendnn:
+    name: sendnn-stack benchmarks (advisory)
+    needs: [artifact_identity]
+    # `smoke` stubs the torch-spyre path and has no sendnn meaning.
+    if: ${{ !cancelled() && !inputs.smoke && (inputs.sendnn || startsWith(inputs.selection, 'sendnn')) }}
+    uses: ./.github/workflows/_bench_sendnn.yaml
+    secrets: inherit
+    with:
+      selection: ${{ inputs.selection }}
+      # This run's own code, both halves: the leg checks the engine
+      # out itself, so without these it would measure main's.
+      engine_ref: ${{ inputs.ref || github.sha }}
+      catalog_repository: ${{ inputs.repository }}
+      catalog_ref: ${{ inputs.ref }}
+      # Empty for a real Selection: the leg derives ops/models from the cases it resolves, so the
+      # scope cannot fall out of step with what was asked for. The legacy labels carry no cases.
+      scope: ${{ startsWith(inputs.selection, 'sendnn') && (inputs.selection == 'sendnn-models' && 'models' || 'ops') || '' }}
+      clickhouse_env: ${{ inputs.clickhouse_env || 'dev' }}
+      ingest: ${{ inputs.ingest }}
+      purpose: ${{ inputs.purpose || 'on-demand' }}
+      # No artifact_id on purpose: the subject is the sendnn IMAGE, so
+      # artifact_identity's record would key the rows to the wrong artifact. The
+      # reusable workflow reads vars.SENDNN_ARTIFACT_ID instead.
+
   # Counts-only answer on the pull request. Trusted code only: nothing from the PR head is checked out here.
   report:
     name: Answer on the pull request
-    needs: [bench]
+    # Both halves, so a comment that asked for sendnn says how that half went rather than
+    # reporting only the new stack and leaving the other to be found in the run.
+    needs: [bench, sendnn]
     if: ${{ !cancelled() && inputs.pr_number != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -517,6 +568,8 @@ jobs:
       RUN: ${{ needs.bench.outputs.run }}
       INGEST: ${{ needs.bench.outputs.ingest }}
       VERDICT: ${{ needs.bench.outputs.verdict }}
+      # skipped when it was not asked for; the result of the whole called workflow otherwise.
+      SENDNN: ${{ needs.sendnn.result }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - name: Comment
@@ -527,6 +580,10 @@ jobs:
             echo "### Benchmark run finished"
             echo
             echo "plan: ${PLAN:-n/a} · run: ${RUN:-n/a} · stored: ${INGEST:-n/a} · verdict: ${VERDICT:-n/a}"
+            if [ "${SENDNN}" != skipped ]; then
+              echo
+              echo "sendnn stack: ${SENDNN:-n/a} — the same cases on the old stack, for the ratio."
+            fi
             echo
             echo "[Workflow run](${RUN_URL})"
           } > body.md
