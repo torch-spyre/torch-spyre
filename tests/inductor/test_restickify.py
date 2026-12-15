@@ -34,6 +34,7 @@ from torch.spyre import SpyreTensorLayout
 
 import torch_spyre._inductor.optimize_restickify as _optimize_restickify
 from torch_spyre._inductor import config
+from torch._dynamo.exc import TorchRuntimeError
 from torch._inductor.exc import InductorError
 from utils_inductor import _compile_and_run, compare_with_cpu, expects_raise
 
@@ -1185,6 +1186,7 @@ def test_full_with_layout_unsupported_dtype():
         )
 
 
+@expects_raise
 def test_full_with_layout_unsupported_dtype_lowering():
     """spyre::full_with_layout with dtype=int32 must raise at the lowering layer.
 
@@ -1305,6 +1307,37 @@ def test_full_with_layout_dtype_mismatch():
             0.5,
             dtype=torch.float32,
             device="spyre",
+            device_layout=SpyreTensorLayout([S, S], [S, 1], torch.float16, [1, 0]),
+        )
+
+
+@expects_raise
+def test_full_with_layout_dtype_mismatch_compiled():
+    """Under torch.compile the mismatch is raised by the fake kernel, which Dynamo
+    reports as a TorchRuntimeError."""
+    layout = SpyreTensorLayout([S, S], [S, 1], torch.float16, [1, 0])
+
+    def fn(x):
+        return torch.ops.spyre.full_with_layout(
+            [S, S], 0.5, x.device, torch.float32, layout
+        )
+
+    x = torch.randn((S, S), dtype=torch.float16)
+    torch._dynamo.reset()
+    with pytest.raises(TorchRuntimeError, match="does not match dtype"):
+        _compile_and_run(fn, (x,), DEVICE)
+
+
+@expects_raise
+def test_full_with_layout_unsupported_kwargs():
+    """kwargs that device_layout= would silently drop are rejected."""
+    with pytest.raises(TypeError, match="does not support"):
+        torch.full(
+            (S, S),
+            0.5,
+            dtype=torch.float16,
+            device="spyre",
+            requires_grad=True,
             device_layout=SpyreTensorLayout([S, S], [S, 1], torch.float16, [1, 0]),
         )
 

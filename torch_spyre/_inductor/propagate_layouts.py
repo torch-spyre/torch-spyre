@@ -4297,11 +4297,10 @@ def propagate_spyre_tensor_layouts(
                     # Constant-fill ops (zeros_like, full, ones_like, ...) have no real
                     # memory layout — they can materialize in any stick orientation.
                     # spyre::full_with_layout stamps a FixedTiledLayout on the buffer
-                    # during lowering to pin it to a specific layout; otherwise fall back
-                    # to the generic single candidate.
-                    existing = op.get_layout()
-                    if isinstance(existing, FixedTiledLayout):
-                        op.layouts = [existing.device_layout]
+                    # during lowering to pin it to a specific layout; otherwise fall
+                    # back to the generic single candidate.
+                    if isinstance(output, FixedTiledLayout):
+                        op.layouts = [output.device_layout]
                     else:
                         op.layouts = [generic_layout(op)]
                 else:

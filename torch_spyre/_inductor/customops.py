@@ -20,7 +20,13 @@ import torch._higher_order_ops.effects
 from torch._inductor.fx_passes.reinplace import InplaceableOp, inplaceable_ops
 from torch._prims_common import canonicalize_dim
 
-from torch_spyre._C import SpyreTensorLayout
+from torch_spyre._C import (
+    DataFormats,
+    ElementArrangement,
+    SpyreTensorLayout,
+    empty_with_layout,
+    get_device_dtype,
+)
 from torch_spyre.ops.eager import compile_once
 from torch_spyre.ops.fallbacks import warn_fallback
 
@@ -671,9 +677,7 @@ def _(
 
 
 def _stl_fx_repr(stl):
-    """Source that rebuilds ``stl`` in generated FX code, for the opaque registration."""
-    from torch_spyre._C import DataFormats, ElementArrangement, SpyreTensorLayout
-
+    """Source that rebuilds ``stl`` in generated FX code (opaque registration)."""
     code = (
         f"SpyreTensorLayout({list(stl.device_size)}, {list(stl.stride_map)}, "
         f"{stl.device_dtype}, {dict(stl.valid_elements)}, {stl.element_arrangement})"
@@ -693,19 +697,8 @@ def _register_stl_as_constant() -> None:
     ``__fx_repr__``.  A layout is immutable, so a constant is safe, and a different
     layout is a different guard, so it recompiles.
     """
-    from torch._library.opaque_object import is_opaque_type, register_custom_class
-    from torch_spyre._C import SpyreTensorLayout
+    from torch._library.opaque_object import register_custom_class
 
-    from torch._library.opaque_object import is_opaque_constant_type
-
-    if is_opaque_type(SpyreTensorLayout):
-        # Someone else registered it first; it must be a constant for the op below.
-        if not is_opaque_constant_type(SpyreTensorLayout):
-            raise RuntimeError(
-                "SpyreTensorLayout is registered as a non-constant opaque type; "
-                "torch.full(device_layout=) needs it registered as a constant."
-            )
-        return
     SpyreTensorLayout.__fx_repr__ = _stl_fx_repr
     register_custom_class(SpyreTensorLayout, typ="constant")
 
@@ -719,8 +712,6 @@ def check_layout_dtype(layout: SpyreTensorLayout, dtype: torch.dtype) -> None:
     ``empty_with_layout`` does not compare the two and would allocate with the
     mismatch, so the mistake would only show as wrong values.
     """
-    from torch_spyre._C import get_device_dtype
-
     expected = get_device_dtype(dtype)
     if layout.device_dtype != expected:
         raise TypeError(
@@ -729,10 +720,8 @@ def check_layout_dtype(layout: SpyreTensorLayout, dtype: torch.dtype) -> None:
         )
 
 
-# No device_types="spyre" here: unlike sibling ops, this op must also handle
-# CPU execution (spyre_full routes through it unconditionally). The manual
-# device.type check below is the intentional CPU-fallback path; don't add
-# device_types= to clean up the asymmetry, it would break that fallback.
+# No device_types="spyre" here: this op also runs on CPU (the device.type check
+# below is the intentional fallback), so don't add device_types= to it.
 @torch.library.custom_op("spyre::full_with_layout", mutates_args=())
 def spyre_full_with_layout(
     size: Sequence[int],
@@ -741,11 +730,9 @@ def spyre_full_with_layout(
     dtype: torch.dtype,
     layout: SpyreTensorLayout,
 ) -> torch.Tensor:
+    check_layout_dtype(layout, dtype)
     if device.type != "spyre":
         return torch.full(list(size), fill_value, dtype=dtype, device=device)
-    from torch_spyre._C import empty_with_layout
-
-    check_layout_dtype(layout, dtype)
     t = empty_with_layout(tuple(size), layout, dtype, device, False, None)
     t.fill_(fill_value)
     return t

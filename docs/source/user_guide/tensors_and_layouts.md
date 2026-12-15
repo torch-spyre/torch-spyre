@@ -444,8 +444,8 @@ def fn(x):
 `device_layout=` takes a `SpyreTensorLayout`, built the same way as for `torch.empty(device_layout=)` and `Tensor.to(device_layout=)`. The layout is a constant of the compiled graph, so a different layout compiles a different graph.
 
 - Only `torch.float16` and `torch.float32` are supported. `dtype` defaults to `torch.float16` rather than being inferred from `fill_value`, so pass `dtype=torch.float32` for a float32 constant.
-- The layout's device data format must be the one `dtype` uses. A mismatch raises `TypeError`.
-- A `device_layout=` that is not a `SpyreTensorLayout` raises `TypeError`.
+- The layout's device data format must be the one `dtype` uses. A mismatch raises `TypeError` (reported as a `TorchRuntimeError` under `torch.compile`).
+- A `device_layout=` that is not a `SpyreTensorLayout` raises `TypeError`, as do `out=`, `requires_grad=True` and `pin_memory=True`, which `device_layout=` does not support.
 
 ### Reserving Memory for a Dynamic Dimension
 

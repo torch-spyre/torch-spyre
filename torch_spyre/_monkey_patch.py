@@ -623,6 +623,13 @@ def _patch_tensor_for_spyre():
                 "torch.full device_layout= must be a SpyreTensorLayout, "
                 f"got {type(device_layout).__name__}"
             )
+        unsupported = [
+            k for k in ("out", "requires_grad", "pin_memory") if kwargs.get(k)
+        ]
+        if unsupported:
+            raise TypeError(
+                f"torch.full with device_layout= does not support {unsupported}"
+            )
         device = kwargs.get("device")
         # device_layout= only supports float16/float32; default to float16 (Spyre
         # default dtype) rather than inferring from fill_value like real torch.full
@@ -631,7 +638,8 @@ def _patch_tensor_for_spyre():
         dtype = kwargs.get("dtype") or torch.float16
         if dtype not in (torch.float16, torch.float32):
             raise TypeError(
-                f"torch.full with device_layout= only supports float16 and float32, got {dtype}"
+                "torch.full with device_layout= only supports float16 and float32, "
+                f"got {dtype}"
             )
         return torch.ops.spyre.full_with_layout(
             list(size),
