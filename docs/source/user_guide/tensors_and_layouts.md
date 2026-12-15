@@ -422,6 +422,31 @@ See the [tensor layout example](https://github.com/torch-spyre/torch-spyre/blob/
 script that builds a `SpyreTensorLayout` with an explicit `dim_order` and
 moves a tensor to the device with `.to(device_layout=...)`.
 
+### Pinning the Layout of a Constant
+
+A constant made with `torch.full` has no stick orientation of its own, so the layout optimizer is free to give it whichever layout is cheapest for its consumers. Pass `device_layout=` to pin it instead, for example when you want a constant to match the layout of a transposed operand so the add needs no restickify:
+
+```python
+import torch
+from torch_spyre._C import SpyreTensorLayout
+
+S = 128
+# The layout of x.t() for a [S, S] fp16 tensor: stickified along dim 0.
+layout = SpyreTensorLayout([S, S], [S, 1], torch.float16, [1, 0])
+
+
+@torch.compile
+def fn(x):
+    c = torch.full((S, S), 0.5, dtype=torch.float16, device=x.device, device_layout=layout)
+    return c + x.t()  # no restickify
+```
+
+`device_layout=` takes a `SpyreTensorLayout`, built the same way as for `torch.empty(device_layout=)` and `Tensor.to(device_layout=)`. The layout is a constant of the compiled graph, so a different layout compiles a different graph.
+
+- Only `torch.float16` and `torch.float32` are supported. `dtype` defaults to `torch.float16` rather than being inferred from `fill_value`, so pass `dtype=torch.float32` for a float32 constant.
+- The layout's device data format must be the one `dtype` uses. A mismatch raises `TypeError`.
+- A `device_layout=` that is not a `SpyreTensorLayout` raises `TypeError`.
+
 ### Reserving Memory for a Dynamic Dimension
 
 By default `to()` allocates exactly the memory the tensor needs, and the device
