@@ -58,7 +58,7 @@ from torch._inductor.ir import (
 from torch._inductor.ops_handler import DefaultHandler, WrapperHandler
 from torch._inductor.scheduler import SchedulerNode
 from torch._inductor.graph import GraphLowering
-from torch._inductor.utils import sympy_subs
+from torch._inductor.utils import sympy_index_symbol, sympy_subs
 from torch.utils._sympy.functions import FloorDiv
 from torch._inductor.dependencies import (
     MemoryDep,
@@ -1438,14 +1438,23 @@ def identity_load(
 
 
 class _ScatterIndexLoad:
-    """Opaque token for an index load inside ``output_indexer``.
+    """Opaque token for the index buffers an ``output_indexer`` value reads.
 
-    Carries the loaded buffer's name through any ops applied to the loaded
-    value (a dtype conversion, a wrap) on its way into ``indirect_indexing()``.
+    ``names`` are the index buffers the value was computed from, in first-load
+    order. ``index`` is the access when the value is one load (possibly
+    converted, see ``_ScatterIndexRecorder.VALUE_PRESERVING_OPS``) and None when
+    it combines several loads, of one buffer or more.
     """
 
-    def __init__(self, name: str):
-        self.name = name
+    def __init__(self, names: tuple[str, ...], index: Any):
+        self.names = names
+        self.index = index
+
+    def access(self) -> "tuple[str, Any] | None":
+        """(buffer, index) of the single load this value is, or None."""
+        if len(self.names) == 1 and self.index is not None:
+            return self.names[0], self.index
+        return None
 
 
 class _ScatterIndexRecorder:
@@ -1455,12 +1464,19 @@ class _ScatterIndexRecorder:
     lowerings (``index_put_``, ``scatter``, ``index_copy``) call
     ``ops.indirect_indexing(index_loader(idx), size)`` inside
     ``output_indexer``, once per index tensor in index position order. Each
-    call is recorded as (index_load, size) at the call itself, so the buffer
-    and the size of one index are never paired with another index's. ``size`` is
-    kept raw: resolving it (``indirect_index_range``) can raise for a symbolic
-    extent, which a caller that only needs the index buffers must not hit.
-    ``index_load`` is None when the index is not a load.
+    call is recorded as (index_value, size) at the call itself, so the buffer
+    and the size of one index are never paired with another index's. ``size``
+    is kept raw: resolving it (``indirect_index_range``) can raise for a
+    symbolic extent, which a caller that only needs the index buffers must not
+    hit. ``index_value`` is None when the index reads no buffer.
+
+    ``index_loader`` may be an unrealized pointwise, so the loaded value can
+    pass through ops on its way in. A conversion keeps it the same load; any
+    other op makes it a computed value that still names every buffer it read
+    but no longer claims a single access.
     """
+
+    VALUE_PRESERVING_OPS = frozenset({"to_dtype", "to_dtype_bitcast", "identity"})
 
     def __init__(self):
         from torch._inductor.ops_handler import MockHandler
@@ -1469,7 +1485,7 @@ class _ScatterIndexRecorder:
         self.calls: list[tuple[_ScatterIndexLoad | None, Any]] = []
 
     def load(self, name: str, index):
-        return _ScatterIndexLoad(name)
+        return _ScatterIndexLoad((name,), index)
 
     def indirect_indexing(self, index_var, size, check=True, wrap_neg=True):
         load = index_var if isinstance(index_var, _ScatterIndexLoad) else None
@@ -1480,10 +1496,20 @@ class _ScatterIndexRecorder:
         mock_op = getattr(self._mock, attr)
 
         def op(*args, **kwargs):
-            for arg in (*args, *kwargs.values()):
-                if isinstance(arg, _ScatterIndexLoad):
-                    return arg
-            return mock_op(*args, **kwargs)
+            tokens = [
+                a for a in (*args, *kwargs.values()) if isinstance(a, _ScatterIndexLoad)
+            ]
+            if not tokens:
+                return mock_op(*args, **kwargs)
+            if (
+                attr in self.VALUE_PRESERVING_OPS
+                and len(tokens) == 1
+                and args
+                and args[0] is tokens[0]
+            ):
+                return tokens[0]
+            names = tuple(dict.fromkeys(n for t in tokens for n in t.names))
+            return _ScatterIndexLoad(names, None)
 
         return op
 
@@ -1493,7 +1519,7 @@ def _scatter_index_calls(
 ) -> "list[tuple[_ScatterIndexLoad | None, Any]]":
     """Re-execute ``output_indexer`` once; return its indirect_indexing() calls.
 
-    One (index_load, raw_size) entry per call, in call (index position) order.
+    One (index_value, raw_size) entry per call, in call (index position) order.
     Each call is its own symbol in the op's write index, even when two calls
     load the same buffer at the same index. Returns [] for a non-Scatter op.
     """
@@ -1511,12 +1537,48 @@ def _scatter_index_calls(
 def _scatter_index_buf_names_ordered(op: ComputedBuffer) -> list[str]:
     """Names of a scatter's index buffers, in index position order, once each.
 
-    Read through any wrapper installed on ``output_indexer`` (a read
-    redirection). Requires an active ``V.graph``: indirect indexers consult its
-    ``sizevars``.
+    Includes every buffer a computed index reads. Read through any wrapper
+    installed on ``output_indexer`` (a read redirection). Requires an active
+    ``V.graph``: indirect indexers consult its ``sizevars``.
     """
-    names = (load.name for load, _ in _scatter_index_calls(op) if load is not None)
+    names = (
+        name
+        for load, _ in _scatter_index_calls(op)
+        if load is not None
+        for name in load.names
+    )
     return list(dict.fromkeys(names))
+
+
+def _scatter_index_access(
+    op: ComputedBuffer,
+    load: "_ScatterIndexLoad | None",
+    reads: "list[MemoryDep]",
+) -> "tuple[str, sympy.Expr] | None":
+    """(buffer, index in ``reads``' variables) of a scatter index, or None.
+
+    None when the index is not a single load. The recorder sees the load in
+    ``inner_fn_args`` variables and the deps use their own, so when the buffer
+    is read more than once the recorded index is renamed positionally and
+    matched against those reads. If none matches (dependency extraction
+    simplified it), the access is not guessed.
+    """
+    access = None if load is None else load.access()
+    if access is None:
+        return None
+    name, index = access
+    candidates = [d for d in reads if d.name == name]
+    if len(candidates) == 1:
+        return name, candidates[0].index
+    (index_vars,) = op.data.inner_fn_args()
+    renamed = sympy_subs(
+        sympy.sympify(index),
+        {v: sympy_index_symbol(f"d{i}") for i, v in enumerate(index_vars)},
+    )
+    for d in candidates:
+        if d.index == renamed:
+            return name, d.index
+    return None
 
 
 def _build_indirect_store_subs(
@@ -1526,25 +1588,40 @@ def _build_indirect_store_subs(
 ) -> "tuple[dict[sympy.Symbol, sympy.Expr], dict[sympy.Symbol, int] | None]":
     """Map indirect symbols in scatter writes to (IndexedBase subs, sizes).
 
+    See ``_build_indirect_store_info``, which also returns the index buffers.
+    """
+    subs, sizes, _ = _build_indirect_store_info(op, resolve_sizes=resolve_sizes)
+    return subs, sizes
+
+
+def _build_indirect_store_info(
+    op: ComputedBuffer,
+    *,
+    resolve_sizes: bool = True,
+) -> "tuple[dict[sympy.Symbol, sympy.Expr], dict[sympy.Symbol, int] | None, list[str]]":
+    """Map indirect symbols in scatter writes to (subs, sizes, index buffers).
+
+    The index buffers are in index position order and include every buffer a
+    computed index reads, which its placeholder sub does not name.
+
     The store-side twin of ``_build_indirect_load_subs``. The scatter indices
     are the symbols in the write index that are not loop vars. Each is paired
-    with its own ``indirect_indexing()`` call in ``output_indexer``: the index
-    buffer that call loads and the size it carries, the valid range of the
-    destination row it selects.
+    with its own ``indirect_indexing()`` call in ``output_indexer``, which
+    carries the size: the valid range of the destination row it selects.
 
     Returns ({sym: IndexedBase[...]}, {sym: size}), or ({}, None) for an op
-    that is not a Scatter or writes through no indirect symbol. With
-    ``resolve_sizes=False`` sizes are not resolved and None is returned in
-    their place: a symbolic extent without a declared maximum makes
-    ``indirect_index_range`` raise, which a caller that only needs the
-    IndirectAccess markers must not hit.
+    that is not a Scatter or writes through no indirect symbol. A symbol whose
+    index is one load maps to that access of the index buffer; a computed index
+    maps to a placeholder ``scatter_idx_<i>`` (it is still sized).
 
-    If the symbols cannot be paired with the index loads, the result is
-    placeholder subs (``scatter_idx_<i>``) with sizes None: the op is still
-    recognised as a scatter, but nothing is known about its rows. Callers that
-    plan with the sizes must reject that case (see
-    ``require_indirect_store_sizes``) rather than let a None drop the row from
-    the coordinates.
+    With ``resolve_sizes=True`` the sizes are returned or this raises
+    Unsupported: for a symbolic extent without a declared maximum
+    (``indirect_index_range``), and when the symbols cannot be paired with the
+    calls at all. A planner given sizes None would silently drop the row from
+    the coordinates and treat the destination's runtime-chosen dims as free to
+    split. With ``resolve_sizes=False`` nothing is resolved and sizes is None;
+    an unpaired scatter then gets placeholder subs for every symbol, so it is
+    still recognised as a scatter.
 
     A WhileLoop-splice loop_var (e.g. ``u0``, see
     wsr/for_each_tile_lowering.py's ``_synthesize_dim_hints_for_group``) is
@@ -1555,7 +1632,7 @@ def _build_indirect_store_subs(
     from sympy import IndexedBase
 
     if not isinstance(op.data, Scatter):
-        return {}, None
+        return {}, None, []
     rw = op_read_writes(op)
     writes = [
         d
@@ -1563,7 +1640,7 @@ def _build_indirect_store_subs(
         if isinstance(d, MemoryDep) and isinstance(d.index, sympy.Basic)
     ]
     if not writes:
-        return {}, None
+        return {}, None, []
     write_dep = writes[0]
 
     # Extract scatter index symbols (symbols in write_dep.index not in loop
@@ -1574,7 +1651,7 @@ def _build_indirect_store_subs(
     scatter_index_syms = all_write_syms - loop_syms
 
     if not scatter_index_syms:
-        return {}, None
+        return {}, None, []
 
     # Recover each symbol's relative creation order from its numeric
     # tmp<N> suffix. Dependency extraction numbers the indirect_indexing()
@@ -1588,57 +1665,38 @@ def _build_indirect_store_subs(
 
     ordered_syms = sorted(scatter_index_syms, key=_sym_sort_key)
     index_calls = _scatter_index_calls(op)
-    dep_by_name = {d.name: d for d in rw.reads if isinstance(d, MemoryDep)}
-    paired = len(ordered_syms) == len(index_calls) and all(
-        load is not None and load.name in dep_by_name for load, _ in index_calls
-    )
-    if paired:
-        subs: dict[sympy.Symbol, sympy.Expr] = {}
-        sizes: dict[sympy.Symbol, int] = {}
-        for sym, (load, size) in zip(ordered_syms, index_calls):
-            assert load is not None
-            index_dep = dep_by_name[load.name]
-            subs[sym] = IndexedBase(index_dep.name)[index_dep.index]
-            if resolve_sizes:
-                sizes[sym] = indirect_index_range(size)
-        return subs, sizes if resolve_sizes else None
-
-    logger.warning(
-        "_build_indirect_store_subs: cannot pair %d scatter symbols with %d "
-        "indirect_indexing() calls of %s; falling back to placeholder subs "
-        "with unknown sizes. symbols=%s index loads=%s",
-        len(ordered_syms),
-        len(index_calls),
-        op.get_name(),
-        ordered_syms,
-        [None if load is None else load.name for load, _ in index_calls],
-    )
-    subs = {
-        sym: IndexedBase(f"scatter_idx_{i}")[sym] for i, sym in enumerate(ordered_syms)
-    }
-    return subs, None
-
-
-def require_indirect_store_sizes(
-    op: ComputedBuffer,
-    subs: "dict[sympy.Symbol, sympy.Expr]",
-    sizes: "dict[sympy.Symbol, int] | None",
-) -> "dict[sympy.Symbol, int]":
-    """Return a scatter's row sizes, rejecting a scatter whose rows are unknown.
-
-    A planner that places or splits a scatter destination needs every row
-    symbol's range: with sizes None, compute_coordinates silently drops the
-    row, and the destination's runtime-chosen dims would look free to split.
-    So an unpaired scatter (placeholder subs, see
-    ``_build_indirect_store_subs``) is refused here rather than planned wrong.
-    """
-    if subs and sizes is None:
-        raise Unsupported(
-            f"scatter {op.get_name()}: cannot pair its index symbols "
-            f"{sorted(map(str, subs))} with their indirect_indexing() calls, so "
-            "the scattered rows cannot be sized"
+    names = list(
+        dict.fromkeys(
+            name for load, _ in index_calls if load is not None for name in load.names
         )
-    return sizes or {}
+    )
+
+    if len(ordered_syms) != len(index_calls):
+        if resolve_sizes:
+            raise Unsupported(
+                f"scatter {op.get_name()}: cannot pair its index symbols "
+                f"{[str(s) for s in ordered_syms]} with its {len(index_calls)} "
+                "indirect_indexing() calls, so the scattered rows cannot be sized"
+            )
+        placeholders = {
+            sym: IndexedBase(f"scatter_idx_{i}")[sym]
+            for i, sym in enumerate(ordered_syms)
+        }
+        return placeholders, None, names
+
+    reads = [d for d in rw.reads if isinstance(d, MemoryDep)]
+    subs: dict[sympy.Symbol, sympy.Expr] = {}
+    sizes: dict[sympy.Symbol, int] = {}
+    for i, (sym, (load, size)) in enumerate(zip(ordered_syms, index_calls)):
+        access = _scatter_index_access(op, load, reads)
+        if access is None:
+            subs[sym] = IndexedBase(f"scatter_idx_{i}")[sym]
+        else:
+            name, index = access
+            subs[sym] = IndexedBase(name)[index]
+        if resolve_sizes:
+            sizes[sym] = indirect_index_range(size)
+    return subs, (sizes if resolve_sizes else None), names
 
 
 def indirect_info_from_op(
@@ -1660,12 +1718,14 @@ def indirect_info_from_op(
     but none resolve to a known buffer (unexpected), sizes={} is returned; in
     normalize_coordinates this still produces opaque-Term fallback (same as
     None), but in compute_coordinates an unknown symbol would raise Unsupported.
-    A scatter whose rows cannot be paired with their index loads also returns
-    sizes=None; see ``require_indirect_store_sizes``.
+    For a scatter the sizes are complete or this raises Unsupported (see
+    ``_build_indirect_store_info``), and ``index_buf_names`` includes every
+    buffer a computed scatter index reads.
 
     Pass ``resolve_sizes=False`` when only the names or markers are needed: the
     sizes are then not resolved (no Unsupported for a symbolic extent without a
-    declared maximum) and None is returned in their place.
+    declared maximum, nor for an unpaired scatter) and None is returned in
+    their place.
     """
     if op is None:
         return set(), {}, None
@@ -1673,8 +1733,11 @@ def indirect_info_from_op(
     from torch._inductor.ir import Scatter
 
     # For scatter ops, extract info from the write side instead of reads.
+    store_names: list[str] | None = None
     if isinstance(op.data, Scatter):
-        subs, sizes = _build_indirect_store_subs(op, resolve_sizes=resolve_sizes)
+        subs, sizes, store_names = _build_indirect_store_info(
+            op, resolve_sizes=resolve_sizes
+        )
     else:
         subs, sizes = _build_indirect_load_subs(op, resolve_sizes=resolve_sizes)
     names: set[str] = set()
@@ -1683,6 +1746,9 @@ def indirect_info_from_op(
         if hasattr(expr, "base") and hasattr(expr.base, "name"):
             names.add(expr.base.name)
             access_subs[sym] = IndirectAccess(sympy.Symbol(expr.base.name))
+    if store_names is not None:
+        # A placeholder sub names no buffer; the recorded index loads do.
+        names = set(store_names)
     return names, access_subs, sizes
 
 
@@ -1887,8 +1953,9 @@ def indirect_store_subs_from_op(
     index symbol in the op's write, or ({}, None) for non-scatter operations.
     The IndirectAccess marker keeps the scatter destination's row dimension at
     a shared base address across cores (same treatment as gather value tables).
-    With ``resolve_sizes=False`` the sizes are None (see indirect_info_from_op);
-    an unpaired scatter also has sizes None (see require_indirect_store_sizes).
+    With the default ``resolve_sizes=True`` every symbol is sized or this
+    raises Unsupported (see ``_build_indirect_store_info``); with
+    ``resolve_sizes=False`` the sizes are None.
     """
     store_subs_raw, sizes = _build_indirect_store_subs(op, resolve_sizes=resolve_sizes)
     return _wrap_indirect_subs(store_subs_raw), sizes
@@ -2388,7 +2455,6 @@ def _shared_indirect_coords(op: "ComputedBuffer") -> list[list[Expr]]:
     # way (integer row extent for coordinates, then xreplace to IndirectAccess).
     store_subs, store_sizes = indirect_store_subs_from_op(op)
     if store_subs:
-        store_sizes = require_indirect_store_sizes(op, store_subs, store_sizes)
         write = next(iter(op_read_writes(op).writes))
         # Resolve the scatter destination's layout, leniently unwrapping the
         # in-place-mutation layout (mirrors work_division._resolve_layout; inlined
@@ -3761,8 +3827,10 @@ def sparse_target_for_unservable_read(
     return None
 
 
-def _without_scatter_rows(op: "ComputedBuffer | None", dep: MemoryDep) -> MemoryDep:
-    """``dep`` with a scatter's runtime-chosen row symbols set to 0.
+def _without_scatter_rows(
+    dep: MemoryDep, rows: "Sequence[sympy.Symbol] | Mapping[sympy.Symbol, Any]"
+) -> MemoryDep:
+    """``dep`` with a scatter's runtime-chosen row symbols ``rows`` set to 0.
 
     Restickify planning (optimize_restickify_locations) runs before
     reorder_nonstick_dims_mutation re-tiles a scatter destination whose
@@ -3771,13 +3839,10 @@ def _without_scatter_rows(op: "ComputedBuffer | None", dep: MemoryDep) -> Memory
     re-tile moves it off the stick later. The planner compares the rest of the
     write's coordinates only, with each row at 0.
     """
-    if op is None or not isinstance(op.data, Scatter):
+    zeros = {sym: sympy.S.Zero for sym in rows if sym in dep.index.free_symbols}
+    if not zeros:
         return dep
-    store_subs, _ = _build_indirect_store_subs(op, resolve_sizes=False)
-    rows = {sym: sympy.S.Zero for sym in store_subs if sym in dep.index.free_symbols}
-    if not rows:
-        return dep
-    return dataclasses.replace(dep, index=sympy_subs(dep.index, rows))
+    return dataclasses.replace(dep, index=sympy_subs(dep.index, zeros))
 
 
 def compute_restickify_needed(
@@ -3802,10 +3867,17 @@ def compute_restickify_needed(
       (True, None)    — restickify needed but infeasible
 
     """
-    ind_names, _, ind_sizes = indirect_info_from_op(op)
+    if op is not None and isinstance(op.data, Scatter):
+        # The scatter rows are zeroed out of the write below, and no read
+        # carries them, so they need no size; the markers name them.
+        ind_names, scatter_rows, ind_sizes = indirect_info_from_op(
+            op, resolve_sizes=False
+        )
+        out_dep = _without_scatter_rows(out_dep, scatter_rows)
+    else:
+        ind_names, _, ind_sizes = indirect_info_from_op(op)
     if in_dep.name in ind_names:
         return False, None
-    out_dep = _without_scatter_rows(op, out_dep)
     idc = try_device_coordinates(in_stl, in_dep, ind_sizes, op=op)
     if idc is None:
         # A read the input cannot serve (flattening [8, 65] into [520] splits a

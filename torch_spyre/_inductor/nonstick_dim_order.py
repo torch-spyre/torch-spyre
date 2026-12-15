@@ -106,6 +106,7 @@ from .pass_utils import (
     get_matmul_m_size,
     get_matmul_n_size,
     indirect_info_from_op,
+    indirect_store_subs_from_op,
     join_consumer_loops,
     reorder_valid_elements,
     try_device_coordinates,
@@ -120,7 +121,6 @@ from .enforce_indirect_access_layout import (
     _insert_relayout_copy,
     _real_layout,
     _resolve_mutation_target,
-    _scatter_access_subs_and_sizes,
 )
 
 logger = get_inductor_logger("nonstick_dim_order")
@@ -716,7 +716,7 @@ def _try_scatter_ia_constraint(
     ):
         return None
     try:
-        access_subs, sizes = _scatter_access_subs_and_sizes(op, write_dep)
+        access_subs, sizes = indirect_store_subs_from_op(op)
     except Unsupported:
         return None
     if not access_subs:

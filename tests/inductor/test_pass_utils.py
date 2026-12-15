@@ -216,12 +216,76 @@ def test_scatter_store_subs_size_each_load_of_a_repeated_index_buffer():
     assert [sizes[sym] for sym in ordered] == [192, 128]
 
 
-def test_unpaired_scatter_has_unknown_sizes_and_is_rejected_for_planning():
-    """An index that is not a load cannot be paired with an index buffer.
+def test_scatter_store_subs_keep_each_access_of_a_repeated_index_buffer():
+    """Two loads of one buffer at different indices keep their own accesses.
 
-    The op is still marked as a scatter (placeholder subs), its sizes are
-    None rather than a guess, and a planner that needs them is refused.
+    Both reads are deps of ``idx``; pairing by buffer name alone would give
+    both symbols whichever access it kept.
     """
+
+    def indexer(index):
+        row, col = index
+        first = V.ops.indirect_indexing(V.ops.load("idx", row), 192, check=False)
+        second = V.ops.indirect_indexing(V.ops.load("idx", col + 100), 128)
+        return [first, second]
+
+    scatter, graph = _synthetic_scatter(indexer)
+    with V.set_graph_handler(graph):
+        subs, sizes = pass_utils._build_indirect_store_subs(scatter)
+        reads = {d.index for d in pass_utils.op_read_writes(scatter).reads}
+    ordered = sorted(subs, key=lambda sym: sym.name)
+    accesses = [subs[sym].indices[0] for sym in ordered]
+    assert [subs[sym].base.name for sym in ordered] == ["idx", "idx"]
+    assert len(set(accesses)) == 2 and set(accesses) <= reads
+    assert [sizes[sym] for sym in ordered] == [192, 128]
+
+
+def test_scatter_index_converted_by_to_dtype_is_still_its_load():
+    """An index loader that casts the loaded value still names its access."""
+
+    def indexer(index):
+        row, col = index
+        rows = V.ops.to_dtype(V.ops.load("rows", row), torch.int64)
+        return [V.ops.indirect_indexing(rows, 192), col]
+
+    scatter, graph = _synthetic_scatter(indexer)
+    with V.set_graph_handler(graph):
+        subs, sizes = pass_utils._build_indirect_store_subs(scatter)
+    ((sym, value),) = subs.items()
+    assert value.base.name == "rows"
+    assert sizes == {sym: 192}
+
+
+def test_computed_scatter_index_is_sized_but_names_no_single_access():
+    """``rows[r] + offsets[c]`` is not a load of ``rows``.
+
+    The row still gets its size from its indirect_indexing() call, its sub is
+    a placeholder rather than one of the buffers, and both buffers are
+    reported as index buffers.
+    """
+
+    def indexer(index):
+        row, col = index
+        value = V.ops.add(V.ops.load("rows", row), V.ops.load("offsets", col))
+        return [V.ops.indirect_indexing(value, 192, check=False), col]
+
+    scatter, graph = _synthetic_scatter(indexer)
+    with V.set_graph_handler(graph):
+        subs, sizes = pass_utils._build_indirect_store_subs(scatter)
+        names, markers, _ = pass_utils.indirect_info_from_op(scatter)
+        assert pass_utils._scatter_index_buf_names_ordered(scatter) == [
+            "rows",
+            "offsets",
+        ]
+    ((sym, value),) = subs.items()
+    assert value.base.name == "scatter_idx_0"
+    assert sizes == {sym: 192}
+    assert names == {"rows", "offsets"}
+    assert list(markers) == [sym]
+
+
+def test_index_expr_scatter_index_is_sized_with_a_placeholder():
+    """An index computed from the loop variables reads no buffer at all."""
 
     def indexer(index):
         row, col = index
@@ -231,14 +295,60 @@ def test_unpaired_scatter_has_unknown_sizes_and_is_rejected_for_planning():
     scatter, graph = _synthetic_scatter(indexer)
     with V.set_graph_handler(graph):
         subs, sizes = pass_utils._build_indirect_store_subs(scatter)
+        names, _, _ = pass_utils.indirect_info_from_op(scatter)
+    ((sym, value),) = subs.items()
+    assert value.base.name == "scatter_idx_0"
+    assert sizes == {sym: 192}
+    assert names == set()
+
+
+def test_unpaired_scatter_is_refused_when_sizes_are_requested(monkeypatch):
+    """Symbols that cannot be paired with the calls have no sizes.
+
+    Asking for sizes raises instead of returning None, which a planner would
+    read as "no row to size". Marker-only callers still see a scatter.
+    """
+
+    def indexer(index):
+        row, col = index
+        return [V.ops.indirect_indexing(V.ops.load("rows", row), 192), col]
+
+    scatter, graph = _synthetic_scatter(indexer)
+    monkeypatch.setattr(pass_utils, "_scatter_index_calls", lambda op: [])
+    with V.set_graph_handler(graph):
+        with pytest.raises(Unsupported, match="cannot pair its index symbols"):
+            pass_utils._build_indirect_store_subs(scatter)
+        with pytest.raises(Unsupported, match="cannot pair its index symbols"):
+            pass_utils.indirect_store_subs_from_op(scatter)
+        subs, sizes = pass_utils._build_indirect_store_subs(
+            scatter, resolve_sizes=False
+        )
         marker_subs, _ = pass_utils.indirect_store_subs_from_op(
             scatter, resolve_sizes=False
         )
     assert [value.base.name for value in subs.values()] == ["scatter_idx_0"]
     assert sizes is None
     assert list(marker_subs) == list(subs)
-    with pytest.raises(Unsupported, match="cannot pair its index symbols"):
-        pass_utils.require_indirect_store_sizes(scatter, subs, sizes)
+
+
+def test_without_scatter_rows_zeroes_only_the_rows():
+    """Restickify planning compares a scatter write with its rows at 0."""
+
+    def indexer(index):
+        row, col = index
+        return [V.ops.indirect_indexing(V.ops.load("rows", row), 192), col]
+
+    scatter, graph = _synthetic_scatter(indexer)
+    with V.set_graph_handler(graph):
+        (write,) = pass_utils.op_read_writes(scatter).writes
+        _, rows, _ = pass_utils.indirect_info_from_op(scatter, resolve_sizes=False)
+    (row,) = rows
+    assert row in write.index.free_symbols
+    zeroed = pass_utils._without_scatter_rows(write, rows)
+    assert zeroed.index == sympy.expand(write.index.subs(row, 0))
+    assert row not in zeroed.index.free_symbols
+    assert zeroed.name == write.name and zeroed.ranges == write.ranges
+    assert pass_utils._without_scatter_rows(write, []) is write
 
 
 def test_store_subs_skip_size_resolution_when_not_requested(monkeypatch):
