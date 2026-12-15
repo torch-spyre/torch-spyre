@@ -535,6 +535,11 @@ jobs:
     secrets: inherit
     with:
       selection: ${{ inputs.selection }}
+      # This run's own code, both halves: the leg checks the engine
+      # out itself, so without these it would measure main's.
+      engine_ref: ${{ inputs.ref || github.sha }}
+      catalog_repository: ${{ inputs.repository }}
+      catalog_ref: ${{ inputs.ref }}
       # Empty for a real Selection: the leg derives ops/models from the cases it resolves, so the
       # scope cannot fall out of step with what was asked for. The legacy labels carry no cases.
       scope: ${{ startsWith(inputs.selection, 'sendnn') && (inputs.selection == 'sendnn-models' && 'models' || 'ops') || '' }}

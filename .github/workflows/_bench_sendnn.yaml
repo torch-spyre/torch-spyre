@@ -33,6 +33,22 @@ on:
         required: false
         type: string
         default: benchmarks
+      # Checkout defaults to the caller.
+      engine_ref:
+        description: torch-spyre ref providing the engine, the pod script and the ingest actions.
+        required: false
+        type: string
+        default: main
+      catalog_repository:
+        description: Repository the catalog comes from (owner/name); empty = the calling one.
+        required: false
+        type: string
+        default: ''
+      catalog_ref:
+        description: Ref the catalog is read at; empty = the commit that called this workflow.
+        required: false
+        type: string
+        default: ''
       scope:
         description: >-
           ops (the torch-spyre half) or models (the hf-adapters half). Empty = derive it from
@@ -109,15 +125,27 @@ jobs:
       cases: ${{ steps.plan.outputs.cases }}
       legacy: ${{ steps.plan.outputs.legacy }}
     steps:
+      # The engine, at the root.
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v5.0.0
         with:
+          repository: torch-spyre/torch-spyre
+          ref: ${{ inputs.engine_ref }}
           persist-credentials: false
           sparse-checkout: |
-            .github
+            extensions/spyre-bench
+          sparse-checkout-cone-mode: false
+
+      # The caller's catalog, beside it.
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v5.0.0
+        with:
+          repository: ${{ inputs.catalog_repository || github.repository }}
+          ref: ${{ inputs.catalog_ref }}
+          path: catalog
+          persist-credentials: false
+          sparse-checkout: |
             Makefile
             mk
             ${{ inputs.catalog }}
-            extensions/spyre-bench
           sparse-checkout-cone-mode: false
 
       - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
@@ -143,7 +171,9 @@ jobs:
           uv venv .bench-venv
           uv pip install --python .bench-venv/bin/python ./extensions/spyre-bench
           export PATH="${GITHUB_WORKSPACE}/.bench-venv/bin:${PATH}"
-          make bench-cases BENCH_DIR="${CATALOG}" BENCH_SELECTION="${SELECTION}" BENCH_REQUIRED=1 > cases.json
+          # The caller's make, not ours.
+          make -C catalog bench-cases BENCH_DIR="${CATALOG}" BENCH_SELECTION="${SELECTION}" \
+            BENCH_REQUIRED=1 > cases.json
           echo "legacy=false" >> "$GITHUB_OUTPUT"
           {
             echo 'cases<<CASES_EOF'
@@ -208,8 +238,11 @@ jobs:
       CH_WRITE_STRICT: ${{ vars.CH_WRITE_STRICT }}
       CH_WRITE_DEADLINE_S: ${{ vars.CH_WRITE_DEADLINE_S || '120' }}
     steps:
+      # Ours, not the caller's.
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v5.0.0
         with:
+          repository: torch-spyre/torch-spyre
+          ref: ${{ inputs.engine_ref }}
           persist-credentials: false
           sparse-checkout: |
             .github
