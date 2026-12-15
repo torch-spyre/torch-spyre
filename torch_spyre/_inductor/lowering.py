@@ -2249,9 +2249,19 @@ def lower_spyre_from_d2d(src, dst, src_off, dst_off):
     # argument, the int offsets included, so two bool tensors became int64 copies
     # and mutate_to wrote a converted copy of dst instead of dst. No kernel was
     # emitted and the copy was silently dropped (#6043). The cast to dst's dtype
-    # that the promotion used to provide is made here instead.
-    if src.get_dtype() != dst.get_dtype():
-        src = lowering.to_dtype(src, dst.get_dtype())
+    # that the promotion used to provide is made here instead, through this
+    # module's to_dtype so copy_ converts like .to(): float -> int truncates
+    # (#5126) and fp16 -> int32 goes through fp32. The guard stays because
+    # to_dtype returns a clone for the same dtype.
+    src_dtype, dst_dtype = src.get_dtype(), dst.get_dtype()
+    if src_dtype != dst_dtype:
+        src = to_dtype(src, dst_dtype)
+        if get_elem_in_stick(src_dtype) != get_elem_in_stick(dst_dtype):
+            # A cast that changes the elements per stick, fused into the mutation
+            # of dst, gave wrong values (fp16 -> int32, bool -> int32); realized
+            # into a buffer of its own, they convert as .to() does. fp16 <-> fp32
+            # is still staggered or raises, depending on the shape (#4393, #5568).
+            src.realize()
     if list(src.get_size()) != list(dst.get_size()):
         # Broadcast src (narrowed in copy_from_d2d, or an unexpanded copy_ source).
         if src_off != 0:

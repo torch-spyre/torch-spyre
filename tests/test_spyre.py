@@ -1324,20 +1324,59 @@ class TestSpyre(TestCase):
             torch.testing.assert_close(dst.cpu(), ref, atol=0, rtol=0)
         torch.testing.assert_close(src.clone().cpu(), ref, atol=0, rtol=0)
 
-    # copy_ between dtypes converts to the destination's dtype. The values are
-    # small integers, exact in every dtype here, with zeros for the bool cases.
+    # A bool source broadcast into a larger destination goes through the
+    # broadcast branch of the copy_from_d2d lowering: expand(...).clone() is the
+    # repro of #6043, and copy_ of one row broadcasts the same way.
+    @parametrize("n", [64, 256])
+    def test_d2d_copy_bool_broadcast(self, n):
+        g = torch.Generator().manual_seed(6043)
+        ref = torch.randn(3, n, generator=g) > 0
+        src = ref.to("spyre")
+        expected = ref[:1].expand(4, n)
+        torch.testing.assert_close(
+            src[:1].expand(4, n).clone().cpu(), expected, atol=0, rtol=0
+        )
+        for make_dst in (torch.zeros, torch.ones):
+            dst = make_dst(4, n, dtype=torch.bool).to("spyre")
+            dst.copy_(src[:1])
+            torch.testing.assert_close(dst.cpu(), expected, atol=0, rtol=0)
+
+    # A stick-aligned slice of a bool tensor reaches the lowering with its
+    # offset dropped, and _reoffset puts it back on the raw bool inputs. The
+    # elements outside the slice must keep their values.
+    def test_d2d_copy_bool_slice(self):
+        g = torch.Generator().manual_seed(6043)
+        ref = torch.randn(256, generator=g) > 0
+        src = ref.to("spyre")
+        for fill in (False, True):
+            expected = torch.full((256,), fill)
+            expected[64:128] = ref[64:128]
+            dst = torch.full((256,), fill).to("spyre")
+            dst[64:128].copy_(src[64:128])
+            torch.testing.assert_close(dst.cpu(), expected, atol=0, rtol=0)
+
+    # copy_ between dtypes converts to the destination's dtype, as .to() does.
+    # Float sources get non-integer values, negative ones included, so a float ->
+    # int copy that floors instead of truncating fails (#5126); fp16 -> bool gets
+    # zeros and non-zero fractions. fp16 -> int32 and bool -> int32 change the
+    # elements per stick, which the lowering converts in a buffer of its own.
     @parametrize(
         "src_dtype,dst_dtype",
         [
             (torch.float16, torch.bool),
+            (torch.float16, torch.int32),
             (torch.float32, torch.int32),
             (torch.int32, torch.float32),
             (torch.bool, torch.float16),
+            (torch.bool, torch.int32),
         ],
     )
     def test_d2d_copy_converts_dtype(self, src_dtype, dst_dtype):
         g = torch.Generator().manual_seed(6043)
-        src = torch.randint(-4, 5, (256,), generator=g).to(src_dtype)
+        values = torch.randint(-4, 5, (256,), generator=g).to(torch.float32)
+        if src_dtype.is_floating_point:
+            values[:6] = torch.tensor([-0.4, -1.5, 2.7, 0.4, -2.7, 1.5])
+        src = values.to(src_dtype)
         dst = torch.zeros(256, dtype=dst_dtype).to("spyre")
         dst.copy_(src.to("spyre"))
         torch.testing.assert_close(dst.cpu(), src.to(dst_dtype), atol=0, rtol=0)
