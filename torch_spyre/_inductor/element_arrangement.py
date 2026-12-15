@@ -20,12 +20,13 @@ raises Unsupported when not compatible. It runs after
 
 ``insert_ea_shuffle`` runs after ``finalize_layouts`` commits the layouts and
 after ``insert_restickify``. It finds the ops that mix STANDARD and
-staggered operands and not broadcast (layout propagation case 3.3), the copies
-from a DL16_TO_FP32 operand into a mutation target short of whole stick pairs,
-and the reductions along the stick of a staggered operand whose live elements
-coordinate masking cannot select. It inserts a shuffle op for each EA mismatched
-operand. The committed output EA is retained, so layouts are not re-propagated.
-It first marks all such ops, then inserts the shuffles.
+staggered operands and not broadcast (layout propagation case 3.3), the ops
+that read a DL16_TO_FP32 operand from inside a stick pair, the copies from a
+DL16_TO_FP32 operand into a mutation target short of whole stick pairs, and the
+reductions along the stick of a staggered operand whose live elements coordinate
+masking cannot select. It inserts a shuffle op for each EA mismatched operand.
+The committed output EA is retained, so layouts are not re-propagated. It first
+marks all such ops, then inserts the shuffles.
 """
 
 import sympy
@@ -59,6 +60,7 @@ from .pass_utils import (
     is_scan,
     is_topk,
     place_copy_in_consumer_loops,
+    reads_inside_stick_pair,
     redirect_computed_buffer_reads,
     reduced_loop_vars,
     try_device_coordinates,
@@ -480,6 +482,32 @@ def _copies_into_partial_stick_pair(
     return write_group_shortfall(op, out_layout, group_elems) is not None
 
 
+def _inside_pair_reads(
+    op, out_stl: SpyreTensorLayout, stls: dict[str, SpyreTensorLayout]
+) -> dict[str, ElementArrangement]:
+    """Staggered operands to shuffle to STANDARD when ``op`` reads inside a pair.
+
+    A kernel iterating whole stick pairs cannot start between a pair's sticks,
+    e.g. ``-x32[:, 32:96]``. Layout propagation lays out such an op's output as
+    for a STANDARD operand (``_keep_inside_pair_candidates``), so its staggered
+    operands are un-staggered first, as for any other mismatch. The others go
+    too: the op reads them in the same arrangement. The output is STANDARD, or
+    the FP32_TO_DL16 of a downcast, never the operand's own arrangement.
+    """
+    if out_stl.element_arrangement == EA.DL16_TO_FP32:
+        return {}
+    if not any(
+        dep.name in stls and reads_inside_stick_pair(stls[dep.name], dep)
+        for dep in _memory_reads(op)
+    ):
+        return {}
+    return {
+        name: EA.STANDARD
+        for name, stl in stls.items()
+        if stl.element_arrangement in STAGGERED_EAS and not _is_broadcast(stl)
+    }
+
+
 def _without_constants(
     graph: GraphLowering, stls: dict[str, SpyreTensorLayout]
 ) -> dict[str, SpyreTensorLayout]:
@@ -538,6 +566,19 @@ def _mark_mismatched_ea(
             )
             if targets:
                 marked.append((op, targets))
+            continue
+        inside_pair = _inside_pair_reads(op, out_stl, stls_no_const)
+        if inside_pair:
+            _log_ea_decision(
+                op_name,
+                op_type,
+                out_shape,
+                out_ea,
+                in_str,
+                inside_pair,
+                "read_starts_inside_stick_pair",
+            )
+            marked.append((op, inside_pair))
             continue
         staggered_reduced = _staggered_stick_reductions(op, stls_no_const)
         if staggered_reduced:

@@ -2285,6 +2285,34 @@ def try_device_coordinates(
         return None
 
 
+def reads_inside_stick_pair(stl: SpyreTensorLayout, dep: MemoryDep) -> bool:
+    """Whether ``dep`` starts reading a ``DL16_TO_FP32`` tensor at the second
+    stick of a stick pair, e.g. ``x32[:, 32:96]``.
+
+    The pair's sticks are interleaved, so a kernel iterating whole pairs cannot
+    start between them. Such a read has to take the tensor in STANDARD order,
+    which ``insert_ea_shuffle`` provides. Only a read whose num-sticks dim is
+    unambiguous is recognised; any other read keeps ``_adjust_for_staggered_ea``'s
+    check as its backstop.
+    """
+    if stl.element_arrangement != ElementArrangement.DL16_TO_FP32:
+        return False
+    coords = try_device_coordinates(stl, dep, None)
+    if not coords or not coords[-1].free_symbols:
+        return False
+    stick_stride = stl.device_size[-1] * stl.stride_map[-1]
+    dims = [
+        d
+        for d in range(len(coords) - 1)
+        if stl.stride_map[d] == stick_stride and stl.device_size[d] > 1
+    ]
+    if len(dims) != 1:
+        return False
+    coord = coords[dims[0]]
+    start = coord.subs({s: 0 for s in coord.free_symbols})
+    return bool(start.is_Integer and start % 2 != 0)
+
+
 def _shared_indirect_coords(op: "ComputedBuffer") -> list[list[Expr]]:
     """Device-coordinate lists for tensors shared across cores with runtime rows.
 

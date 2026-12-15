@@ -689,6 +689,129 @@ def test_downcast_of_slice_starting_inside_a_stick_pair_is_unsupported():
         torch.compile(fn, dynamic=False)(a.to(DEVICE_NAME), b.to(DEVICE_NAME))
 
 
+def _distinct_fp16(*shape):
+    """Integer data in which a misplaced element shows, also under a reduction.
+
+    DLFloat16 holds integers up to 1024 exactly, so a larger tensor has to
+    repeat. The values are a fixed shuffle of 1..1021 repeated every 1021
+    elements, a prime, so no shift by whole sticks, rows or heads maps the data
+    onto itself. They are shuffled because consecutive integers hide a
+    misplaced read from a sum: the columns ``-x[:, 32:96]`` used to read
+    instead have the same total.
+    """
+    values = torch.randperm(1021, generator=torch.Generator().manual_seed(0)) + 1
+    return values[torch.arange(math.prod(shape)) % 1021].reshape(*shape).half()
+
+
+def _rotate_half(x):
+    x = x.float()
+    h = x.shape[-1] // 2
+    return torch.cat([-x[..., h:], x[..., :h]], dim=-1)
+
+
+@pytest.mark.parametrize(
+    "shape, fn",
+    [
+        ((4, 128), lambda x: -x.float()[:, 32:96]),
+        ((4, 128), lambda x: -x.float()[1:3, 32:96]),
+        ((4, 8, 128), lambda x: -x.float()[:, :, 32:96]),
+        ((3, 12, 64, 128), lambda x: -x.float()[:, 3:9, :, 32:96]),
+        ((4, 128), lambda x: -x.float()[:, 32:64]),
+        ((4, 128), lambda x: -x.float()[:, 32:]),
+        ((4, 128), lambda x: -x.float()[:, 96:]),
+        ((4, 192), lambda x: -x.float()[:, 32:160]),
+        ((4, 128), lambda x: x.float()[:, 32:96].clone()),
+        ((4, 128), lambda x: x.float()[:, 32:96] + x.float()[:, 32:96]),
+        ((4, 128), lambda x: x.float()[:, 64:] + x.float()[:, 32:96]),
+        ((4, 128), lambda x: x.float()[:, 96:] + x.float()[:, :32]),
+        ((4, 128), lambda x: x.float()[:, 32:96].half()),
+        ((4, 128), lambda x: (-x.float()[:, 32:96]).half()),
+        ((4, 128), lambda x: (-x.float()[:, 32:96]).half() + x[:, :64]),
+        ((4, 128), lambda x: x.float()[:, 32:96].sum(0)),
+        ((4, 128), lambda x: x.float()[:, 32:96].amax(0)),
+        ((4, 128), lambda x: x.float()[:, 32:96].sum(-1)),
+        ((4, 128), lambda x: (-x.float()[:, 32:96]).sum(-1)),
+        (
+            (4, 128),
+            lambda x: torch.cat([-x.float()[:, 32:96], -x.float()[:, 32:96]], -1),
+        ),
+    ],
+    ids=[
+        "2d_32_96",
+        "rows_32_96",
+        "3d_32_96",
+        "4d_32_96",
+        "one_stick_32_64",
+        "2d_32_end",
+        "2d_96_end",
+        "w192_32_160",
+        "clone_32_96",
+        "add_same_slice",
+        "add_pair_aligned_slice",
+        "add_96_end_and_head",
+        "half_32_96",
+        "neg_half_32_96",
+        "neg_half_add_fp16",
+        "sum_rows_32_96",
+        "amax_rows_32_96",
+        "sum_stick_32_96",
+        "neg_sum_stick_32_96",
+        "cat_two_32_96",
+    ],
+)
+def test_staggered_slice_starting_inside_a_stick_pair_is_exact(shape, fn):
+    """A slice of a staggered tensor starting at an odd stick reads back exactly.
+
+    The pair's sticks are interleaved, so the compiler un-staggers the input
+    before the op reads it. The data must not repeat with the stagger: on the
+    issue's data, which repeats every 7 columns, the misplaced elements of
+    ``-x[:, 32:96]`` compare equal (#5580).
+    """
+    torch._dynamo.reset()
+    x = _distinct_fp16(*shape)
+    result = torch.compile(fn, dynamic=False)(x.to(DEVICE_NAME))
+
+    torch.testing.assert_close(result.cpu(), fn(x), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "shape, fn",
+    [
+        ((4, 128), lambda x: -x.float()[:, 64:]),
+        ((4, 128), lambda x: -x.float()[:, :64]),
+        ((4, 128), lambda x: -x.float()[1:3]),
+        ((4, 128), _rotate_half),
+        ((3, 12, 64, 128), _rotate_half),
+    ],
+    ids=["tail_64", "head_64", "rows", "rotate_half_2d", "rotate_half_4d"],
+)
+def test_staggered_slice_starting_at_a_stick_pair_is_exact(shape, fn):
+    """Slices starting on a pair boundary read back exactly, still staggered."""
+    torch._dynamo.reset()
+    x = _distinct_fp16(*shape)
+    result = torch.compile(fn, dynamic=False)(x.to(DEVICE_NAME))
+
+    assert_ea(result, ElementArrangement.DL16_TO_FP32)
+    torch.testing.assert_close(result.cpu(), fn(x), rtol=0, atol=0)
+
+
+@expects_raise
+def test_rotate_half_splitting_a_stick_pair_raises():
+    """fp32 ``rotate_half`` at head dim 64 halves one stick pair, and is rejected.
+
+    The negated half starts inside the pair and is un-staggered; the other half
+    is a copy of the pair's first 32 columns, still staggered. One allocation
+    cannot hold both.
+    """
+    # TODO: support it, by un-staggering every writer of an allocation whose
+    # writers disagree; this must then become a readback test.
+    torch._dynamo.reset()
+    x = _distinct_fp16(4, 64)
+
+    with pytest.raises(InductorError, match="mixed element arrangements"):
+        torch.compile(_rotate_half, dynamic=False)(x.to(DEVICE_NAME))
+
+
 def test_downcast_of_view_stepping_one_stick_is_unsupported():
     """A downcast whose outer host dim steps one FP32 stick fails loudly.
 

@@ -107,6 +107,7 @@ from .pass_utils import (
     get_matmul_m_size,
     get_matmul_n_size,
     identify_matmul_inputs,
+    reads_inside_stick_pair,
     host_coordinates,
     device_coordinates,
     try_device_coordinates,
@@ -778,6 +779,10 @@ def _typecast_layouts(
         return []
     in_stick_expr = in_device_coords[-1]
     input_ea = stl.element_arrangement
+    if reads_inside_stick_pair(stl, dep):
+        # insert_ea_shuffle un-staggers an input read from inside a stick pair,
+        # so the conversion reads it in STANDARD order.
+        input_ea = ElementArrangement.STANDARD
     ea_src_dtype = in_layout.dtype
     if ea_src_dtype == torch.bool:
         # The EA map is keyed by logical dtypes; a bool takes its backing format's.
@@ -1045,6 +1050,7 @@ def _reduction_layout_from_stl(
             stl.element_arrangement in STAGGERED_EAS
             and reduction_var is not None
             and reduction_var not in x_stick_expr.free_symbols
+            and not reads_inside_stick_pair(stl, dep)
         ):
             output_stls = [
                 _with_input_ea(out_stl, output_dep, stl.element_arrangement)
@@ -1211,12 +1217,15 @@ def _default_pointwise_layout(
     # A pointwise op keeps each element where it was, so its output holds the
     # input's staggered arrangement even when the access is not an identity (e.g.
     # a narrow). Left STANDARD, insert_ea_shuffle sees nothing to reorder and a
-    # consumer mixes this staggered data with operands it has restored. Note that
-    # readback is still wrong for a narrow of the stick dim at an offset that
-    # isn't pair-aligned, or for an access whose output stick dim differs from
-    # the input's (#5556)
-    if stl.element_arrangement in STAGGERED_EAS and same_device_size(
-        in_dtype_for_layout, out_dtype_for_layout
+    # consumer mixes this staggered data with operands it has restored. A read
+    # starting inside a stick pair keeps its output STANDARD instead: the kernel
+    # cannot start between the pair's sticks, so insert_ea_shuffle un-staggers
+    # the input first. Readback is still wrong for an access whose output stick
+    # dim differs from the input's (#5556)
+    if (
+        stl.element_arrangement in STAGGERED_EAS
+        and same_device_size(in_dtype_for_layout, out_dtype_for_layout)
+        and not reads_inside_stick_pair(stl, dep)
     ):
         output_stls = [
             _with_input_ea(out_stl, output_dep, stl.element_arrangement)
@@ -2262,6 +2271,24 @@ def _broadcast_split(
     return broadcast, non_broadcast
 
 
+def _keep_inside_pair_candidates(arg: PropArg) -> bool:
+    """Narrow ``arg`` to its candidates read from inside a stick pair, if any.
+
+    Such a read (``reads_inside_stick_pair``) takes the operand un-staggered, so
+    the op's output is laid out as for a STANDARD operand, while another
+    candidate of the same operand, e.g. one with its stick on another dim, would
+    keep the output staggered. Dropping those gives the op's candidates one
+    arrangement, which its consumers rely on (``_operand_ea``,
+    ``_fresh_allocation_layout``), and the solver cannot commit a layout whose
+    read ``insert_ea_shuffle`` would leave staggered. Returns whether it
+    narrowed ``arg``.
+    """
+    inside = [stl for stl in arg.layouts if reads_inside_stick_pair(stl, arg.dep)]
+    if inside:
+        arg.layouts[:] = inside
+    return bool(inside)
+
+
 def _operand_ea(arg: PropArg) -> ElementArrangement:
     """The arrangement an operand's candidates hold their elements in.
 
@@ -2297,6 +2324,11 @@ def _resolve_pointwise_ea(ea_args: list[PropArg]) -> ElementArrangement:
       1.  all STANDARD                            -> STANDARD output
       2a. >1 distinct staggered EA                -> unsupported (raise)
       2b. one staggered EA, no STANDARD operands  -> staggered output (via 3.1)
+      2c. a staggered operand is read from inside a stick pair
+                                                  -> STANDARD output;
+                                                     insert_ea_shuffle
+                                                     shuffles the staggered
+                                                     operands to STANDARD
       3.  one staggered EA mixed with STANDARD operands:
           3.1 every STANDARD operand can broadcast   -> staggered output
           3.2 every staggered operand can broadcast  -> STANDARD output
@@ -2332,6 +2364,13 @@ def _resolve_pointwise_ea(ea_args: list[PropArg]) -> ElementArrangement:
         return ElementArrangement.STANDARD
 
     staggered_ea = next(iter(staggered_inputs))
+
+    # A staggered operand read from inside a stick pair has no whole-pair
+    # iteration to share with the others, so the output is STANDARD and
+    # insert_ea_shuffle un-staggers the staggered operands. The list is built in
+    # full, so every such operand is narrowed, not only the first.
+    if [arg for arg in ea_args if _keep_inside_pair_candidates(arg)]:
+        return ElementArrangement.STANDARD
 
     # A device *stick* is a broadcast (carries at most one distinct host
     # element) exactly when it maps to a size-1 / sparse host axis. In an STL
@@ -2715,6 +2754,7 @@ def _reduction_layouts(
     (one element per stick), as in ``_topk_layouts``.
     """
     arg = args[0]
+    _keep_inside_pair_candidates(arg)
     layouts = []
     for stl in arg.layouts:
         layouts.extend(
@@ -3056,6 +3096,7 @@ def compute_layouts(
         return _clone_layout(op, output, output_dep, args)
 
     # All other single arg ops
+    _keep_inside_pair_candidates(args[0])
     layouts = []
     for stl in args[0].layouts:
         result = _single_arg_op_layout(

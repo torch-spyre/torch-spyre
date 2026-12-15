@@ -2557,6 +2557,31 @@ def _has_staggered_ea(op_spec: OpSpec) -> bool:
     )
 
 
+def _check_read_starts_at_pair_boundary(
+    arg: TensorArg, stick_var: sympy.Symbol
+) -> None:
+    """Raise if ``arg`` reads a DL16_TO_FP32 tensor from a pair's second stick.
+
+    An outer coordinate that varies with ``stick_var`` is a stick index, e.g.
+    ``floor(c1 / 32) + 1`` for ``x32[:, 32:96]``.  Its constant part is the
+    stick the read starts at, and an odd one starts inside a pair, whose sticks
+    are interleaved, so the lanes of the stick var would read other host
+    columns.  ``insert_ea_shuffle`` un-staggers the operand of such a read
+    (``reads_inside_stick_pair``); this catches one it did not recognise.  A
+    STANDARD operand holds its sticks in host order and may start at any stick.
+    """
+    if arg.element_arrangement != ElementArrangement.DL16_TO_FP32:
+        return
+    for c in arg.device_coordinates[:-1]:
+        if stick_var not in c.free_symbols:
+            continue
+        start = c.subs(stick_var, 0)
+        if start.is_Integer and start % 2 != 0:
+            raise Unsupported(
+                f"staggered read starting at stick {start}, inside a stick pair: {arg}"
+            )
+
+
 def _check_staggered_reduction_reads_live_elements(op_spec: OpSpec) -> None:
     """Refuse a reduction over a staggered stick dim whose live lanes masking misses.
 
@@ -2581,6 +2606,9 @@ def _check_staggered_reduction_reads_live_elements(op_spec: OpSpec) -> None:
         if len(stick_vars) != 1:
             continue
         (stick_var,) = stick_vars
+        # A reduction is not a staggered op, so ``_adjust_for_staggered_ea`` does
+        # not see its input.
+        _check_read_starts_at_pair_boundary(arg, stick_var)
         if stick_var in output_vars or stick_var not in op_spec.iteration_space:
             continue
         extent = sympy.sympify(op_spec.iteration_space[stick_var][0])
@@ -2691,7 +2719,8 @@ def _adjust_for_staggered_ea(op_spec: OpSpec) -> None:
             continue
         if any(stick_var in c.free_symbols for c in coords[:-1]):
             # Indexing already puts the stick index on an outer dim, as for a read
-            # of whole pairs.
+            # of whole pairs, unless it starts inside one.
+            _check_read_starts_at_pair_boundary(arg, stick_var)
             continue
         # Every supported typecast halves or doubles the elements per stick.
         assert max_eps == 2 * eps, (max_eps, arg)
