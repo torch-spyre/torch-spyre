@@ -108,7 +108,7 @@ def test_nested_loops_and_fused_children_flatten():
     assert p.executions(inner_op) == 6
 
 
-def test_a_bare_loop_bundle_gives_each_leaf_a_slot():
+def test_a_bundle_that_is_one_loop_numbers_its_leaves_from_zero():
     l1, l2 = _leaf(_Op("t")), _leaf(_Op("u", reads=["t"]))
     p = _program([_loop("loop", [l1, l2])])
     assert [p.slot(s) for s in (l1, l2)] == [0, 1]
