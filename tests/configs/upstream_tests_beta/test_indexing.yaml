@@ -253,7 +253,7 @@ test_suite_config:
         # torch.index_select — selects along a dimension using an index tensor
         # The first error differs per dtype, so each dtype group has its own entry:
         #   float16 / float32 / int64 — index_select of a 0-d source raises "store
-        #     value of unexpected type Constant"  (#7153)
+        #     value of unexpected type Constant"  (#7258)
         #   bool — torch.bool from IEEE_INT32  (#4332)
         #   bfloat16 — copy_from_d2d storage_offset 1 in ref_index_select  (#7153)
         # @onlyNativeDeviceTypes: privateuse1 IS treated as native — collected on Spyre.
@@ -262,7 +262,7 @@ test_suite_config:
         #   Active after filter: float16, float32, int64, bfloat16, bool
         # ---------------------------------------------------------------------------
         - names:
-            - TestIndexing::test_index_select  # issue 7153
+            - TestIndexing::test_index_select  # issue 7258
           mode: xfail  # xfail: store value of unexpected type Constant
           edits:
             dtypes:
