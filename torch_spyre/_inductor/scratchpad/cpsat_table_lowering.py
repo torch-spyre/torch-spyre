@@ -71,7 +71,7 @@ from sympy.core.function import AppliedUndef
 from sympy.printing.printer import Printer
 
 from torch_spyre._inductor.scratchpad.plan_solver import RelayoutCharge
-from torch_spyre._inductor.scratchpad.symbolics import sym
+from torch_spyre._inductor.scratchpad.symbolics import Expr, sym
 
 if TYPE_CHECKING:
     from ortools.sat.python import cp_model
@@ -863,8 +863,8 @@ class _GateProduct:
     as ``Mul(on, kept, evaluate=False)`` is in sympy and nothing is in symengine,
     whose Mul flattens kept's factors into a wider table."""
 
-    on: Any
-    kept: Any
+    on: Expr
+    kept: Expr
 
 
 def _is_condition(expr: sympy.Basic) -> bool:
@@ -891,7 +891,7 @@ def factors(expr: sympy.Mul) -> Sequence[sympy.Basic]:
     return sym.ordered_factors(expr)
 
 
-def operands(expr: Any) -> list[Any]:
+def operands(expr: Expr | _GateProduct) -> list[Expr]:
     """The nodes whose values lambdify_value(expr, ...) takes, in order: a Piecewise's
     arms' values and conditions, value then condition; a Mul's factors in the order
     lambdify multiplies them (factors), one it divides by (divides) as its base; a
@@ -905,7 +905,7 @@ def operands(expr: Any) -> list[Any]:
     return list(expr.args)
 
 
-def lambdify_value(expr: Any, values: Sequence[Any]) -> Any:
+def lambdify_value(expr: Expr | _GateProduct, values: Sequence[Any]) -> Any:
     """expr's value from values, the values of operands(expr) in order, as lambdify
     computes it: a Mul (_product) and a Pow (_power) by their structure, a gated
     product as its two operands' product, any other node by the numpy core's function
@@ -1434,14 +1434,14 @@ def inputs_from_maps(
     return inputs
 
 
-def _functions(expr: Any) -> list[Any]:
+def _functions(expr: Expr) -> list[Expr]:
     """expr's relayout charges and implemented functions, each once: the nodes
     ``lower_cost_with_tables`` prices 0 where they read no input. An implemented
     function is one with an ``_imp_`` (``sym.implementation``), as the cost model's
     ``ImplementedFunctionBase`` subclasses are in either library, or an undefined
     sympy function (``AppliedUndef``)."""
-    found: list[Any] = []
-    seen: set[Any] = set()
+    found: list[Expr] = []
+    seen: set[Expr] = set()
     stack = [expr]
     while stack:
         node = stack.pop()

@@ -54,7 +54,7 @@ from __future__ import annotations
 import itertools
 import math
 from contextlib import AbstractContextManager
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Protocol, Sequence
 
 import sympy
 from sympy.logic.boolalg import Boolean as SympyBoolean
@@ -111,6 +111,21 @@ def _power(base: float, exponent: float) -> float:
     if math.isinf(base):
         return 0.0 if exponent < 0 else math.inf
     return base**exponent
+
+
+class Expr(Protocol):
+    """A node of a cost expression, sympy's or symengine's: what the table
+    lowering reads of one. ``sympy.Basic`` and ``symengine.Basic`` both have it;
+    anything else the lowering asks of a node, it asks of the algebra
+    (:data:`sym`), which knows its library."""
+
+    @property
+    def args(self) -> tuple[Any, ...]: ...
+
+    @property
+    def free_symbols(self) -> Any: ...
+
+    def xreplace(self, rule: Mapping[Any, Any]) -> Any: ...
 
 
 class _Algebra:
