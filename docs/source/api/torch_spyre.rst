@@ -37,7 +37,8 @@ Device Management
 
 .. function:: torch.spyre.current_device() -> int
 
-   Returns the index of the currently selected Spyre device.
+   Returns the index of the Spyre device selected on this thread. A thread
+   first used after the runtime started is on the runtime's card.
 
    .. code-block:: python
 
@@ -46,7 +47,7 @@ Device Management
 
 .. function:: torch.spyre.set_device(idx)
 
-   Sets the current Spyre device.
+   Sets the current Spyre device of this thread.
 
    :param int idx: Device index to set as current.
 
@@ -729,8 +730,14 @@ Environment Variables
      - Use the co-optimizing LX allocator strategy (default ``1``)
    * - ``CPSAT_TIME_LIMIT_SECONDS``
      - Wall-clock budget for one CP-SAT solve (default ``60``; ``0``
-       disables the limit). Applies separately to each optimization phase.
-       A timeout may return a feasible plan without proving optimality.
+       disables the limit). Applies to the cost-objective solve, or to each
+       stage of the lexicographic ladder separately (the ladder runs without
+       a cost objective, or in its place under
+       ``CPSAT_TABLE_LOWERING_FALLBACK``). A solve that stops at the limit
+       with an incumbent returns a feasible plan not proven optimal and logs a
+       warning naming the solve: ``cost objective``, or the ladder stage
+       (``residency``, ``cut tiebreak``, ``parallelism``, ``division shape``,
+       ``tile count``).
    * - ``CPSAT_TABLE_CAP``
      - The largest table, in entries, that the table lowering of the CP-SAT
        cost objective (``scratchpad/cpsat_table_lowering.py``) makes
@@ -943,8 +950,10 @@ Environment Variables
        ``MOCK``)
    * - ``LOCAL_RANK``
      - Per-process rank set by torchrun. Seeds the logical Spyre device
-       index when ``set_device()`` has not been called (0 when unset;
-       invalid or out-of-range values raise)
+       index of a thread first used before the runtime starts, when
+       ``set_device()`` has not been called (0 when unset; invalid or
+       out-of-range values raise). A thread first used after it starts
+       gets the runtime's card
 
 **Internal:**
 

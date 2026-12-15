@@ -109,6 +109,7 @@ below are written once against whichever wrapper ``_wrap`` chose.
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from functools import cache
@@ -1480,9 +1481,15 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         model: "cp_model.CpModel",
         *,
         objective: bool = False,
+        stage: str = "cost objective",
     ) -> int:
         """Solve, and stash what it cost and returned for the cost-expression
         dump. The one way this class solves.
+
+        A solve that stops at the time limit with an incumbent returns
+        FEASIBLE: a plan, but not a proven optimum. That is logged, because
+        each stage gets the whole budget and a slow compile would otherwise
+        give no hint that raising ``CPSAT_TIME_LIMIT_SECONDS`` may help.
 
         Recording is bound to solving rather than left to each call site:
         ``_run`` solves in its own occupancy passes when
@@ -1513,12 +1520,30 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             status = solver.Solve(model)
         event.meta["status"] = solver.StatusName(status)
         event.meta["solver_wall_s"] = round(solver.WallTime(), 3)
+        # With the limit disabled, _run leaves max_time_in_seconds at CP-SAT's
+        # default, inf: only a finite, positive value is a limit.
+        limit_s = solver.parameters.max_time_in_seconds
+        limited = math.isfinite(limit_s) and limit_s > 0
+        # FEASIBLE can only mean the time limit stopped the search: no
+        # solution, conflict or deterministic limit is set, nor
+        # stop_after_first_solution, and nothing calls StopSearch. Adding one
+        # of those would make this message wrong.
+        if status == cp_model.FEASIBLE and limited:
+            logger.warning(
+                "[CP-SAT layout solver] the %s solve hit the %gs time limit "
+                "(%.2fs) and returned a feasible plan not proven optimal; raise "
+                "CPSAT_TIME_LIMIT_SECONDS (0 disables it) for a better plan at "
+                "the cost of compile time",
+                stage,
+                limit_s,
+                solver.WallTime(),
+            )
         self.last_solve_stats = {
             "status": solver.StatusName(status),
             "solve_s": round(solver.WallTime(), 3),
             "variables": len(model.proto.variables),
             "constraints": len(model.proto.constraints),
-            "limit_s": solver.parameters.max_time_in_seconds or None,
+            "limit_s": limit_s if limited else None,
             "objective_used": objective,
         }
         return status
@@ -1603,7 +1628,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         self._off_expression = {}
 
         def _solve_stage(stage: str) -> int:
-            result = self._solve_and_record(solver, model)
+            result = self._solve_and_record(solver, model, stage=stage)
             if result not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
                 raise SolveError(
                     f"CP-SAT returned {solver.StatusName(result)} without a plan "

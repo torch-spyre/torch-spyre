@@ -1807,8 +1807,10 @@ class ScratchpadAllocator:
         }
 
     def _op_inputs_good_for_lx_inplace(self, op: Any) -> list[str]:
-        target = getattr(getattr(op, "origin_node", None), "target", None)
-        if target is None:
+        # An op with no FX origin target (one a pass built) is never reused in
+        # place. The index check below is what proves a reuse safe; this guard
+        # only keeps such ops out until their reuse is tested.
+        if getattr(getattr(op, "origin_node", None), "target", None) is None:
             return []
         # A pointwise ATen target can consume a transposed/broadcast view after
         # lowering. Its tag does not prove element-for-element storage reuse.
