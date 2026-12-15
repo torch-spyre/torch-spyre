@@ -99,7 +99,7 @@ from .constants import (
 from .ir import FixedTiledLayout, SpyreConstantFallback
 from .logging_utils import get_inductor_logger, warn_once
 from .loop_facts import enclosing_loops, is_looped, shared_loop_depth
-from .loop_node import LoopNode, all_ops, record_member, replace_op
+from .loop_node import LoopNode, OpsView, all_ops, record_member, replace_op
 from .pass_counters import (
     COUNTERS,
     DEVICE_COORDINATES,
@@ -4099,7 +4099,7 @@ def copy_fx_custom_meta(src: "torch.fx.Node", dst: "torch.fx.Node") -> None:
 
 
 def _repoint_direct_references(
-    operations: list[Operation], old_buf: Buffer, new_buf: Buffer
+    operations: list[Operation] | OpsView, old_buf: Buffer, new_buf: Buffer
 ) -> None:
     """Repoint any direct object reference to ``old_buf`` still held elsewhere.
 
@@ -4210,7 +4210,7 @@ def _repoint_direct_references(
 def replace_computed_buffer_body(
     op: ComputedBuffer,
     new_data: Loops,
-    operations: list[Operation],
+    operations: list[Operation] | OpsView,
     *,
     pass_name: str,
     reason: str | None = None,
@@ -4331,7 +4331,7 @@ class NameSwapHandler(WrapperHandler):
 def redirect_computed_buffer_reads(
     op: ComputedBuffer,
     name_map: dict[str, str],
-    operations: list[Operation],
+    operations: list[Operation] | OpsView,
     *,
     pass_name: str,
     reason: str | None = None,
