@@ -108,6 +108,7 @@ from torch._inductor.virtualized import V
 from .. import timing_recorder
 from ..deadcode_elimination import deadcode_elimination
 from ..logging_utils import get_inductor_logger
+from ..loop_node import remove_op
 from ..pass_utils import (
     format_operations,
     identity_load,
@@ -2034,9 +2035,7 @@ def _consume_tile_dim_markers(
             # `_marker_dim(op) is not None` individually -- or, where the finer INLINE_ERASED/STAR_DEP_KEPT distinction
             # matters, on `_marker_resolution(op)`.
             marker_op.tile_marker_resolution = MarkerResolution.INLINE_ERASED
-            # A plain list edit is right here: this runs inside splice_while_loops,
-            # before ``collapse`` builds any LoopNode, so there is no node to tell.
-            operations.remove(marker_op)
+            remove_op(operations, marker_op)
             if marker_op in group_ops:
                 group_ops.remove(marker_op)
             group_op_ids.discard(id(marker_op))
@@ -3279,8 +3278,7 @@ def _contract_cross_scope_input_materializations(
                     None,
                 )
                 if dead_identity is not None:
-                    # Plain list edit: before ``collapse`` (see _consume_tile_dim_markers).
-                    operations.remove(dead_identity)
+                    remove_op(operations, dead_identity)
                     graph.removed_buffers.add(name)
             transformed = True
             break

@@ -74,7 +74,14 @@ from typing import TYPE_CHECKING, Any
 
 from ..errors import Unsupported
 from ..logging_utils import get_inductor_logger
-from ..loop_node import LoopCarryRecord, remove_ops, replace_with_ops
+from ..loop_node import (
+    LoopCarryRecord,
+    all_ops,
+    insert_before,
+    remove_op,
+    remove_ops,
+    replace_with_ops,
+)
 
 if TYPE_CHECKING:
     from torch._inductor import ir
@@ -976,8 +983,7 @@ def _materialize_carry_copy(
     # Insertion point: the copy runs once, after the init's pre-loop producer
     # and before the loop -- unlike the in-body WAR snapshot that lands
     # immediately before the carry's producer op.
-    idx = graph.operations.index(while_op)
-    graph.operations.insert(idx, copy_buf)
+    insert_before(graph.operations, while_op, copy_buf)
     if view_layout is not None:
         return ir.ReinterpretView(data=ir.StorageBox(copy_buf), layout=view_layout)
     return copy_buf
@@ -1315,7 +1321,7 @@ def elide_forwarded_carry_copies(graph: GraphLowering) -> None:
             continue
         _repoint_refs_to_buffer(graph, op.get_name(), source)
         _repoint_direct_references(graph.operations, op, source)
-        graph.operations.remove(op)
+        remove_op(graph.operations, op)
         graph.removed_buffers.add(op.get_name())
         # Normally the inner declaration already owns this storage. Keep it
         # that way if a later forwarding declaration was the last writer.
@@ -1378,7 +1384,9 @@ def _repoint_refs_to_buffer(
 
     new_name = new_buf.get_name()
     name_map = {old_name: new_name}
-    for i, op in enumerate(graph.operations):
+    # all_ops, not flat_view: apply_loop_carries calls this after splicing, and a
+    # caller outside the pass runner hands over the plain nested list.
+    for op in all_ops(graph.operations):
         inputs = getattr(op, "inputs", None)
         if inputs:
             for j, inp in enumerate(inputs):
@@ -1403,7 +1411,8 @@ def _repoint_refs_to_buffer(
         if redirect_readers and isinstance(op, ir.ComputedBuffer):
             reads = {dep.name for dep in op.get_read_writes().reads}
             if old_name in reads:
-                graph.operations[i] = redirect_computed_buffer_reads(
+                # Replaces op in graph.operations with the redirected buffer.
+                redirect_computed_buffer_reads(
                     op,
                     name_map,
                     graph.operations,
