@@ -36,87 +36,9 @@ from torch_spyre._inductor.loop_node import (
     OpsView,
 )
 from torch_spyre._inductor.loop_queries import LoopProgram
-from torch_spyre._inductor.propagate_hints import DimHint
 from torch_spyre._inductor.pass_utils import trip_count_estimate
 
-
-_U = [sympy.Symbol(f"u{i}", integer=True, nonnegative=True) for i in range(3)]
-
-
-def _dep(name):
-    """``"x@512"`` is a second dep on ``x`` with a different index."""
-    base, _, off = name.partition("@")
-    return MemoryDep(base, sympy.Integer(int(off or 0)), (), ())
-
-
-class _Op:
-    """A stub op: a name, reads/writes and an optional ``loop_member``."""
-
-    def __init__(
-        self,
-        name,
-        gid=None,
-        counts=None,
-        reads=(),
-        writes=None,
-        advance=None,
-        index=None,
-        hints=None,
-        strict=False,
-        device="cpu",
-    ):
-        """``advance`` is the loop variable of each level that the write index
-        moves with (``{level: step}``); the op then lists a ``DimHint`` per level.
-        ``index`` replaces the write index, ``hints`` keeps only that many hints
-        (a variable/depth mismatch), ``strict`` marks the loop-tiling lowering."""
-        self._device = device
-        self._name = name
-        if gid is not None:
-            self.loop_member = LoopMember(
-                loop_group_id=tuple(gid),
-                loop_count=list(counts),
-                loop_tiled_dims=[[] for _ in gid],
-                loop_tiled_reduction_dims=[[] for _ in gid],
-                strict_loop_vars=strict,
-            )
-        self._reads = [_dep(r) for r in reads]
-        self._writes = [_dep(w) for w in (writes if writes is not None else [name])]
-        if gid is not None:
-            self.dim_hints = [
-                DimHint(
-                    dim_names=[f"d{i}"],
-                    split_count=1,
-                    loop_var=_U[i],
-                    is_reduction=False,
-                    loop_var_range=n,
-                )
-                for i, n in enumerate(counts)
-            ][:hints]
-            if advance:
-                index = sum((_U[i] * step for i, step in advance.items()), start=0)
-            if index is not None:
-                first = self._writes[0]
-                self._writes[0] = MemoryDep(first.name, index, (), ())
-
-    def get_name(self):
-        return self._name
-
-    def get_operation_name(self):
-        return self._name
-
-    def get_device(self):
-        return torch.device(self._device)
-
-    def get_outputs(self):
-        return [self]
-
-    def get_read_writes(self):
-        return ReadWrites(
-            OrderedSet(self._reads), OrderedSet(self._writes), OrderedSet()
-        )
-
-    def __repr__(self):
-        return f"_Op({self._name})"
+from loop_stub_ops import _dep, _Op, _U
 
 
 class _Extern(ExternKernel):
@@ -872,8 +794,7 @@ def test_check_current_does_not_walk_when_checks_are_off(monkeypatch):
     p.check_current(tree, where="site")
 
 
-def test_scratchpad_liveness_of_a_program_equals_calculate_liveness():
-    from legacy_loop_lifetimes import calculate_liveness
+def test_scratchpad_liveness_of_a_program_lists_every_use_in_slot_order():
     from torch_spyre._inductor.scratchpad.utils import liveness
 
     x = _Op("x", writes=["x"], reads=["in0"])
@@ -884,9 +805,22 @@ def test_scratchpad_liveness_of_a_program_equals_calculate_liveness():
     ops = [x, many, _node("n0", [alloc, w, r], trip=4), _Op("z", reads=["y"])]
     # in1 is a graph input no op names.
     graph = SimpleNamespace(operations=ops, graph_input_names=["in0", "in1"])
-    flat = SimpleNamespace(operations=OpsView(ops), graph_input_names=["in0", "in1"])
     got = liveness(LoopProgram(graph))
-    want = calculate_liveness(flat)
+    # One distinct slot per accessing op: r reads x through two indexes, once.
+    want = {
+        "in0": [0],
+        "in1": [],
+        "x": [0, 3, 4],
+        "c0": [1],
+        "c1": [1],
+        "c2": [1],
+        "c3": [1],
+        "c4": [1],
+        "m": [1],
+        "t": [2, 3, 4],
+        "y": [4, 5],
+        "z": [5],
+    }
     assert got == want
     assert list(got) == list(want)  # the key order, whatever PYTHONHASHSEED is
     assert got["in1"] == [] and got["t"] == [2, 3, 4]
@@ -960,26 +894,24 @@ _LOOP_CASES = [
 _LOOP_CASE_IDS = ["input", "born-before", "read-after", "nested"]
 
 
-def _both_lifetimes(ops, inputs=()):
-    """``buffer_lifetimes`` of the program and the oracle's ``legacy_lifetimes`` of
-    the flat graph, for ``ops``."""
-    from legacy_loop_lifetimes import legacy_lifetimes
+def _lifetimes(ops, inputs=()):
+    """``buffer_lifetimes`` of the program over ``ops``."""
     from torch_spyre._inductor.scratchpad.utils import buffer_lifetimes
 
     graph = SimpleNamespace(operations=ops, graph_input_names=list(inputs))
-    flat = SimpleNamespace(operations=OpsView(ops), graph_input_names=list(inputs))
-    return buffer_lifetimes(LoopProgram(graph)), legacy_lifetimes(flat)
+    return buffer_lifetimes(LoopProgram(graph))
 
 
 @pytest.mark.parametrize("built", [False, True], ids=["stamped", "node"])
 @pytest.mark.parametrize("specs, inputs, want", _LOOP_CASES, ids=_LOOP_CASE_IDS)
-def test_buffer_lifetimes_equal_the_legacy_lifetimes_on_the_read_rule(
-    specs, inputs, want, built
-):
-    got, legacy = _both_lifetimes(_program_ops(specs, built), inputs)
-    assert got == legacy
-    # The widened buffers, as (start, exclusive end).
-    assert {name: got[name] for name in want} == want
+def test_buffer_lifetimes_widen_by_the_read_rule(specs, inputs, want, built):
+    ops = _program_ops(specs, built)
+    got = _lifetimes(ops, inputs)
+    # Every op's own buffer lives over its slot, as (start, exclusive end); the
+    # read rule widens the buffers in ``want``, and nothing else.
+    slots = LoopProgram(ops, input_names=list(inputs)).ops()
+    expected = {op.get_name(): (i, i + 1) for i, op in enumerate(slots)}
+    assert got == {**expected, **want}
 
 
 def test_buffer_lifetimes_skip_a_storage_reached_only_in_place():
@@ -989,7 +921,7 @@ def test_buffer_lifetimes_skip_a_storage_reached_only_in_place():
     w = _stamped("alias", writes=["alias"], advance={0: 64})
     w.layout = _mutation(_storage("mid", _mutation(_storage("target"))))
     ops = [init, k, w, _Op("z")]
-    got, _ = _both_lifetimes(ops)
+    got = _lifetimes(ops)
     assert LoopProgram(ops, input_names=()).live_interval("mid") == (1, 2)
     assert "mid" not in got
     assert got["alias"] == (1, 3)  # live from the loop's entry
@@ -997,12 +929,7 @@ def test_buffer_lifetimes_skip_a_storage_reached_only_in_place():
 
 
 def test_buffer_lifetimes_widen_an_advancing_write_over_its_loop():
-    # The one expected difference from the oracle: each trip writes the next tile
-    # of w, so w stays live to the loop span's end, plus 1 (exclusive).
+    # Each trip writes the next tile of w, so w stays live to the loop span's
+    # end, plus 1 (exclusive), not only over its own slot (1, 2).
     ops = [_Op("pre"), _stamped("w", writes=["w"], advance={0: 64}), _stamped("k")]
-    got, legacy = _both_lifetimes(ops)
-    assert legacy["w"] == (1, 2)
-    assert got["w"] == (1, 3)
-    assert {n: v for n, v in got.items() if n != "w"} == {
-        n: v for n, v in legacy.items() if n != "w"
-    }
+    assert _lifetimes(ops) == {"pre": (0, 1), "w": (1, 3), "k": (2, 3)}

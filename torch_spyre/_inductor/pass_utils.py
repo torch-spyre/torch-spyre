@@ -385,10 +385,24 @@ def prepend_dim_valid_elements(
     Shifts all existing dim indices by +1. The new dim at index 0 has
     new_dim_size valid elements.
     """
+    return insert_dim_valid_elements(stl, 0, new_dim_size)
+
+
+def insert_dim_valid_elements(
+    stl: SpyreTensorLayout,
+    dim: int,
+    new_dim_size: int,
+) -> dict[tuple[int, ...], int]:
+    """Add a new device dimension at index ``dim``.
+
+    Shifts the existing dim indices at or after ``dim`` by +1. The new dim has
+    new_dim_size valid elements.
+    """
     shifted = {
-        tuple(d + 1 for d in key): val for key, val in stl.valid_elements.items()
+        tuple(d + 1 if d >= dim else d for d in key): val
+        for key, val in stl.valid_elements.items()
     }
-    shifted[(0,)] = new_dim_size
+    shifted[(dim,)] = new_dim_size
     return shifted
 
 
@@ -1336,19 +1350,26 @@ def restickify_sweep_dim(
     """Index of the gap dim a size-1 restickify sweeps on its intact operand, if any.
 
     When the host dim on one side of a restickify has size 1, the padding pass
-    (``_pad_elided_dim``) gives the other, intact operand an outermost
-    size-``elems_per_stick`` dim that holds no data (``stride_map`` 0) and that
-    nothing indexes (coordinate 0). Codegen (``_restickify_restore_elided_dim``)
+    (``_pad_elided_dim``) gives the other, intact operand a size-``elems_per_stick``
+    dim just outside the stick dim that holds no data (``stride_map`` 0) and that
+    nothing indexes (coordinate 0).  Codegen (``_restickify_restore_elided_dim``)
     later binds a loop variable to it, and the kernel sweeps all its slices on
     every core.  Work division and codegen both find the dim through this rule, so
-    the span check counts the same dim the kernel sweeps.  Without a stride map
-    there is no gap dim to find.
+    the span check counts the same dim the kernel sweeps.  It is the innermost
+    non-stick dim of that kind.  Without a stride map there is no gap dim to find.
     """
     if stride_map is None:
         return None
-    if len(device_size) < 2 or device_size[0] != elems_per_stick:
-        return None
-    return 0 if stride_map[0] == 0 and device_coords[0] == 0 else None
+    return next(
+        (
+            i
+            for i in range(len(device_size) - 2, -1, -1)
+            if device_size[i] == elems_per_stick
+            and stride_map[i] == 0
+            and device_coords[i] == 0
+        ),
+        None,
+    )
 
 
 def is_restickify_coords(in_coords: list[Expr], out_coords: list[Expr]) -> bool:
@@ -3033,7 +3054,12 @@ def compute_restickify_target_layout(
         return None
     host_size = [concretize_expr(s) for s in host_layout.size]
     host_stride = [concretize_expr(s) for s in host_layout.stride]
-    stick_size = get_elem_in_stick(host_layout.dtype)
+    # The stick width of the buffer stl describes, not of its logical dtype: a
+    # torch.bool host layout is stored in its producing format (fp16 or fp32,
+    # _BOOL_EQUIVALENT_DTYPES in dtype_ops.py), and get_elem_in_stick(bool)
+    # hardcodes the fp16 width, which would size an fp32-format target's stick
+    # at 64 elements instead of 32.
+    stick_size = stl.elems_per_stick()
     new_sd_size_stride = _host_size_stride_for_expr(
         target_stick_expr, ic, host_size, host_stride, arg, label, stick_size
     )
@@ -3146,7 +3172,9 @@ def compute_size1_restickify_layout(
     host_size = [concretize_expr(s) for s in host_layout.size]
     host_stride = [concretize_expr(s) for s in host_layout.stride]
     old_stick_expr = idc[-1]
-    stick_size = get_elem_in_stick(host_layout.dtype)
+    # As in compute_restickify_target_layout: the stick width of the buffer
+    # itself, so a bool stored in the fp32 format is not sized as fp16.
+    stick_size = stl.elems_per_stick()
     ss = _host_size_stride_for_expr(
         old_stick_expr, ic, host_size, host_stride, arg, label, stick_size
     )
@@ -4291,6 +4319,7 @@ def lower_pad_sequence(
     orig_stl: SpyreTensorLayout | None = None,
     fill_value: float = 0.0,
     arg_buf: Optional[Buffer | ReinterpretView] = None,
+    row_major: bool = False,
 ) -> tuple[Buffer, list[Operation]]:
     """Lower an IR-level pad sequence that extends a buffer along one dimension.
 
@@ -4332,7 +4361,12 @@ def lower_pad_sequence(
     ``arg_buf`` may also be a ``ReinterpretView`` of a buffer, to pad that view
     rather than the whole buffer; the padded buffer then has the view's shape.
     ``insert_bmm_padding`` passes the part of y a matmul reads when y's buffer does
-    not hold K as one whole dim.
+    not hold K as one whole dim, or when K is its innermost host dim.
+
+    The padded buffer's host strides keep the source's stride order, unless
+    ``row_major`` is set: the padded buffer is then row-major, so its last dim
+    is the stick whatever the source's order.  ``insert_bmm_padding`` uses it
+    to keep K off the stick.
 
     Deduplication of identical constants across multiple pad calls happens later
     at the IR level via dedup_and_promote_constants.
@@ -4440,7 +4474,13 @@ def lower_pad_sequence(
         for i in range(len(padded_core))
         if not (original_stride_core[i] == 0 and padded_core[i] > 1)
     ]
-    order_fastest_first = sorted(real_dims, key=lambda i: original_stride_core[i])
+    # ``row_major`` lays the padded buffer out row-major instead, so its
+    # stick is the last dim whatever the source's stride order.
+    order_fastest_first = (
+        real_dims[::-1]
+        if row_major
+        else sorted(real_dims, key=lambda i: original_stride_core[i])
+    )
     core_stride = [0] * len(padded_core)
     running = 1
     for i in order_fastest_first:

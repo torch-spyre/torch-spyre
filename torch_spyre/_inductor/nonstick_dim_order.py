@@ -92,7 +92,7 @@ from torch_spyre._C import (
 
 from .constants import BATCH_MATMUL_FP8_OP, MATMUL_REDUCTION_OPS
 from .errors import Unsupported
-from .loop_node import move_after, move_before
+from .loop_node import flat_view, move_after, move_before
 from .insert_restickify import (
     _create_restickify_node,
     _fixed_tiled,
@@ -776,7 +776,7 @@ def _apply_qfp8wt_k_constraint(
     both raise Unsupported instead of leaving K wrong.
     """
     decided: dict[str, sympy.Symbol] = {}  # buffer -> K symbol of first matmul
-    for op in graph.operations:
+    for op in flat_view(graph.operations):
         if not isinstance(op, ComputedBuffer) or not hasattr(op, "data"):
             continue
         if not (
@@ -1035,7 +1035,7 @@ def _apply_correctness_constraints(
     output_names = set(graph.get_output_names())
     # Backward walk: consumers are visited before their producers, so all
     # downstream constraints are recorded before a producer's layout is rotated.
-    for op in reversed(graph.operations):
+    for op in reversed(flat_view(graph.operations)):
         if not isinstance(op, ComputedBuffer):
             continue
         if not hasattr(op, "data"):
@@ -1135,7 +1135,7 @@ def _apply_perf_reorders(
     # Backward walk: each matmul is visited before its producer inputs, so
     # flat-M projection decisions are made at the consumer before inspecting
     # the producer's layout.
-    for op in reversed(graph.operations):
+    for op in reversed(flat_view(graph.operations)):
         if not isinstance(op, ComputedBuffer):
             continue
         if not hasattr(op, "data"):

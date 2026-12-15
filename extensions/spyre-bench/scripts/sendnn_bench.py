@@ -24,8 +24,30 @@ torch-spyre's own benchmark_id, and v_benchmark_backend_compare pairs the two.
     sendnn_bench.py run --ops-only --out sendnn-results
     sendnn_bench.py down                  # scale to 0, give the cards back
 
+`--cases-file` is what makes this the *same* benchmark as the new stack's: it
+takes `spyre-bench list --cases --selection <name> --json`, derives the suite
+scope from it, and keeps only that selection's sections of the report. The suite
+has no flag for a subset of ops, so it runs the lot and the report is filtered --
+the same way the new stack's `run_kernel_case.py` keeps one case's testcases out
+of one whole-suite report.
+
+Parallel shards, one model each, so a long model list neither runs end to end in
+one pod (where one model's footprint is the next one's problem) nor two at once
+on one card (where each perturbs the other's numbers):
+
+    sendnn_bench.py shards --cases-file cases.json     # one shard per model
+    sendnn_bench.py scale  --cases-file cases.json     # a replica per shard
+    POD=$(sendnn_bench.py claim --owner "$GITHUB_RUN_ID-granite" | cut -d= -f2)
+    sendnn_bench.py run --cases-file cases.json --shard granite --pod "$POD"
+    sendnn_bench.py release --pod "$POD"
+
 `run` prints `triggered-at=`, which is the run's own start and what the
-ingest's --triggered-at wants.
+ingest's --triggered-at wants, plus `matched=`/`missing=`: a selection the old
+stack cannot measure says so rather than quietly recording a short report.
+
+It runs the suite in `--mode fms`, the only mode that reads `--stacks`; see
+SUITE_MODE. `--ops-only` becomes that mode's `--no-granite`, and `--hf-only`
+measures the operators too, because fms has no models-only run.
 
 Stdlib only, plus a cluster client (`oc`, or kubectl via OC_BIN): this has to
 work on a CI runner with no venv of its own.
@@ -56,9 +78,49 @@ OUT_DIR = f"{WORK}/out"
 # path; an explicit --report is used verbatim, so we name it ourselves.
 REPORT = "report_sendnn.txt"
 SUITE_LOG = "suite.log"
+# The ONLY mode that reads `--stacks`. The suite's default (hf_adapters) calls both
+# its halves with `stacks=["torch-spyre"]` hardcoded (run_benchmark.py), so
+# `--stacks sendnn` there measures the NEW stack -- which in this pod has no
+# torch-spyre at all, and its environment validation says so:
+#   x Spyre Device: ... device type at start of device string: spyre
+# fms is also the mode the stored sendnn reports came from: `Op:` sections plus
+# `Granite Config:`, the two shapes spyre_clickhouse_ingest.sendnn parses.
+SUITE_MODE = "fms"
 # Without this the runtime refuses with CFGERR and sees no card.
 PROFILE = "/etc/profile.d/ibm-aiu-setup.sh"
 SUITE_SKIP = {".git", ".venv", "__pycache__", ".pytest_cache", ".ruff_cache", "inductor-logs"}
+# The whole report, kept beside the filtered one so a `missing` case can be looked into.
+REPORT_ALL = "report_sendnn.all.txt"
+# How a report names a section. `Granite Config:` heads every MODEL section, granite or not.
+OP_HEAD = "Op:"
+MODEL_HEAD = "Granite Config:"
+# The layer and run mode the suite packs into one config string, spelled as the suite spells them
+# (_run_mode / _GENERIC_MODE_TAGS in its core/report_generator.py) and as the ingest reads them
+# back out (spyre_clickhouse_ingest.sendnn). Both must agree or a kept section lands on an id no
+# torch-spyre row shares, which is the one thing this filtering exists to prevent.
+MODE_NEEDLES = (
+    ("prefill_only", "prefill_only"),
+    ("decode_only", "decode_only"),
+    ("generate", "generate"),
+    ("prefill-mode", "prefill_only"),
+    ("decode-mode", "decode_only"),
+    ("full-mode", "generate"),
+)
+LAYER_NEEDLES = ("full_model", "one_block")
+# One shard holds a replica for the length of its measurement. A label, not a file or a local
+# convention, because the parallel shards are separate GHA jobs on separate runners and the pods
+# are the only thing they share. `release` clears it; a crashed shard leaves it behind, which
+# `claim --steal-after` reaps, since nothing else can tell that apart from a long measurement.
+CLAIM_LABEL = "sendnn-bench.spyre.ibm.com/claim"
+# How wide the pool may get. One replica holds one card for as long as it is up, so this is quota
+# spent, not quota requested: `scale` sizes the pool to the shards a selection actually has and
+# `down` gives it back. The floor is the manifest's own replicas -- failover, so a wedged pod costs
+# a retry rather than the leg. The ceiling is a guard, not a quota grant: the cards come from the
+# shared spyre-x1 claim and the `dev` Kueue queue that spyre-frameworks publishes into this
+# namespace, so going above what that queue admits leaves the extra replicas Pending, not running.
+# Raising SENDNN_MAX_REPLICAS is a conversation with the frameworks owners, as deployment.yaml says.
+MIN_REPLICAS = int(os.environ.get("SENDNN_MIN_REPLICAS", "2"))
+MAX_REPLICAS = int(os.environ.get("SENDNN_MAX_REPLICAS", "6"))
 
 
 class Fail(RuntimeError):
@@ -71,7 +133,8 @@ def log(msg):
 
 def oc(*args, check=True, capture=True, timeout=600):
     """Run one cluster-client command against the namespace."""
-    argv = [OC_BIN, *args, "-n", NAMESPACE]
+    # Before the subcommand: a trailing -n lands past `exec`'s `--`.
+    argv = [OC_BIN, "-n", NAMESPACE, *args]
     try:
         proc = subprocess.run(
             argv,
@@ -94,17 +157,21 @@ def oc(*args, check=True, capture=True, timeout=600):
     return proc
 
 
-def pods():
-    """[(name, ready, phase)] of the Deployment's pods, by label."""
+def pods(detail=False):
+    """[(name, ready, phase)] of the Deployment's pods, by label; with `detail`, + (claim, resource version)."""
     out = oc("get", "pods", "-l", SELECTOR, "-o", "json").stdout
     found = []
     for item in json.loads(out).get("items", []):
-        status = item.get("status", {})
+        status, meta = item.get("status", {}), item.get("metadata", {})
         ready = any(c.get("type") == "Ready" and c.get("status") == "True" for c in status.get("conditions") or [])
         # A terminating pod can still report Ready; not a place to measure.
-        if item.get("metadata", {}).get("deletionTimestamp"):
+        if meta.get("deletionTimestamp"):
             ready = False
-        found.append((item["metadata"]["name"], ready, status.get("phase", "?")))
+        row = (meta["name"], ready, status.get("phase", "?"))
+        if detail:
+            claim = (meta.get("labels") or {}).get(CLAIM_LABEL, "")
+            row += (claim, meta.get("resourceVersion", ""))
+        found.append(row)
     return sorted(found)
 
 
@@ -121,6 +188,75 @@ def why_not_ready():
     if not lines:
         lines = [f"  no pod matches {SELECTOR} (is the Deployment applied and scaled up?)"]
     return "\n".join(lines)
+
+
+def _safe_owner(owner):
+    """`owner` as the tail of a label value: alphanumerics and `-_.`, short enough to leave room."""
+    safe = "".join(c if (c.isalnum() or c in "-_.") else "-" for c in owner).strip("-_.")
+    return (safe or "anon")[:40]
+
+
+def _claim_value(owner):
+    """`<epoch>-<owner>` as a label value (63 chars, alphanumerics and `-_.` only).
+
+    The epoch leads so staleness is readable without a second mutation -- the claim has to be taken
+    in ONE write for the compare-and-set below to mean anything.
+    """
+    return f"{int(time.time())}-{_safe_owner(owner)}"
+
+
+def _claim_parts(value):
+    """(age in seconds or None, owner) of a claim label value."""
+    head, _, owner = (value or "").partition("-")
+    return (int(time.time()) - int(head) if head.isdigit() else None), owner
+
+
+def claim_pod(owner, wait=0, steal_after=0):
+    """Claim a Ready, unclaimed replica for `owner` and return its name.
+
+    One shard, one card: the Deployment's own note is that a second measurement on another replica
+    at the same time perturbs the first, so parallel shards must land on DIFFERENT pods and never
+    two on one. Taken with --resource-version, which makes the label write a compare-and-set: two
+    runners that both read the same pod as free cannot both win it -- the loser's write is rejected
+    and it moves on to the next.
+    """
+    deadline = time.monotonic() + wait
+    while True:
+        for name, ready, _, claim, version in pods(detail=True):
+            if not ready:
+                continue
+            age, holder = _claim_parts(claim)
+            if claim and holder == _safe_owner(owner):
+                return name  # already ours (a retried step)
+            stale = bool(steal_after and age is not None and age > steal_after)
+            if claim and not stale:
+                continue
+            if claim:
+                log(f"{name}: taking over a claim {age}s old (over --steal-after {steal_after}s)")
+            took = oc(
+                "label", "pod", name, f"{CLAIM_LABEL}={_claim_value(owner)}",
+                "--overwrite", f"--resource-version={version}", check=False,
+            )  # fmt: skip
+            if took.returncode == 0:
+                log(f"claimed {name}")
+                return name
+            # Lost the race, or the pod changed under us; the next read sees the winner's label.
+            log(f"{name}: claim not taken ({(took.stderr or '').strip()[:120]})")
+        if time.monotonic() >= deadline:
+            free = sum(1 for _, r, _, c, _ in pods(detail=True) if r and not c)
+            raise Fail(
+                f"no free Ready sendnn-bench replica after {wait}s ({free} free now).\n"
+                f"{why_not_ready()}\n"
+                "Replicas cap how many shards can measure at once; raising them is a quota "
+                "conversation with the spyre-frameworks owners (deploy/sendnn/deployment.yaml)."
+            )
+        time.sleep(10)
+
+
+def release_pod(name, owner=""):
+    """Drop our claim on a pod. Never fails the caller: a stale claim is reaped by --steal-after."""
+    got = oc("label", "pod", name, f"{CLAIM_LABEL}-", check=False)
+    log(f"released {name}" if got.returncode == 0 else f"{name}: claim not released ({owner})")
 
 
 def ready_pod(wait=0):
@@ -251,18 +387,108 @@ def suite_entry(pod):
     )
 
 
+def cmd_shards(a):
+    """Print the shard names of a selection, one per line (a GHA matrix reads them as JSON).
+
+    Also the replica count those shards want, because the leg has to agree with itself: a matrix
+    whose max-parallel is below the pool it brought up holds cards it is not measuring on.
+    """
+    shards = shards_of(load_cases(a.cases_file))
+    want = replicas_for(shards, a.min, a.max)
+    print(json.dumps(shards) if a.json else "\n".join(shards))
+    _github_output({"shards": json.dumps(shards), "count": str(len(shards)), "replicas": str(want)})
+    return 0
+
+
+def replicas_for(shards, minimum=None, maximum=None):
+    """How many replicas a run of `shards` shards wants: one per shard, floored and capped.
+
+    hf-adapters measures a model per shard and spyre-inference a configuration per shard, so the
+    width that matters is the selection's, not a number anyone maintains by hand.
+    """
+    low = MIN_REPLICAS if minimum is None else minimum
+    high = MAX_REPLICAS if maximum is None else maximum
+    if low > high:
+        raise Fail(f"--min {low} is above --max {high}")
+    return max(low, min(len(shards), high))
+
+
+def cmd_scale(a):
+    """Size the pool to a selection's shards and wait until that many replicas are Ready."""
+    shards = shards_of(load_cases(a.cases_file)) if a.cases_file else []
+    want = a.replicas if a.replicas is not None else replicas_for(shards, a.min, a.max)
+    if shards and want < len(shards):
+        log(f"{len(shards)} shard(s) but at most {want} replica(s): they will queue, not run short")
+    oc("scale", DEPLOYMENT, f"--replicas={want}", capture=False)
+    log(f"scaled to {want}; waiting up to {a.wait}s for {want} Ready replica(s)")
+    deadline = time.monotonic() + a.wait
+    while True:
+        ready = [n for n, r, _ in pods() if r]
+        if len(ready) >= want:
+            break
+        if time.monotonic() >= deadline:
+            # Not a failure: a shard waits for a free replica anyway, so a pool that came up short
+            # runs the same work less widely. Saying so beats a leg that looks mysteriously serial.
+            log(f"only {len(ready)}/{want} Ready after {a.wait}s; shards will share what there is")
+            log(why_not_ready())
+            break
+        time.sleep(10)
+    print(f"replicas={want}")
+    _github_output({"replicas": str(want), "ready": str(len([n for n, r, _ in pods() if r]))})
+    return 0
+
+
+def cmd_claim(a):
+    """Claim a replica for this shard and print its name, so `run --pod` uses that one."""
+    name = claim_pod(a.owner, wait=a.wait, steal_after=a.steal_after)
+    print(f"pod={name}")
+    _github_output({"pod": name})
+    return 0
+
+
+def cmd_release(a):
+    """Give a claimed replica back, so the next shard can take it."""
+    release_pod(a.pod, a.owner)
+    return 0
+
+
+def suite_scope_args(scope):
+    """`scope_flag`'s answer, as the flags SUITE_MODE takes.
+
+    `--ops-only`/`--hf-only` are the default mode's flags and fms ignores them: there the op
+    suite always runs and `--no-granite` is what drops the models. So ops-only maps onto that,
+    and there is no models-only -- a models run measures the ops too, and the report filter
+    keeps only what the selection asked for.
+    """
+    if scope == "--ops-only":
+        return ["--no-granite"]
+    if scope == "--hf-only":
+        log("the old stack has no models-only run: the operators are measured as well")
+    return []
+
+
 def cmd_run(a):
     """Run the suite on the sendnn stack and bring the report back."""
+    cases = in_shard(load_cases(a.cases_file), a.shard) if a.cases_file else []
+    if a.shard and not a.cases_file:
+        raise Fail("--shard needs --cases-file: the shards are the selection's, not the suite's")
     pod = a.pod or ready_pod(wait=a.wait)
     entry = suite_entry(pod)
     started = datetime.now(timezone.utc).replace(microsecond=0)
-    scope = "--ops-only" if a.ops_only else ("--hf-only" if a.hf_only else "")
+    # An explicit scope wins, so the selection-free legacy callers are unchanged; otherwise the
+    # cases decide, because asking the suite for models when the selection holds only ops measures
+    # the wrong half for an hour before the filter below throws all of it away.
+    asked = "--ops-only" if a.ops_only else ("--hf-only" if a.hf_only else scope_flag(cases) if cases else "")
+    if cases:
+        log(f"{len(cases)} case(s) selected; suite scope {asked or 'ops and models'}")
+    # What the scope is, above; how SUITE_MODE spells it, here.
+    scope = " ".join(suite_scope_args(asked))
     extra = " ".join(a.suite_arg or [])
     # --no-experimental matches the new stack's `make tests TEST_TYPE=perf`.
     suite_cmd = (
         f"source {PROFILE} >/dev/null 2>&1 || true; "
         f"rm -rf {OUT_DIR} && mkdir -p {OUT_DIR} && "
-        f"{entry} --no-experimental --stacks sendnn {scope} {extra} "
+        f"{entry} --mode {SUITE_MODE} --no-experimental --stacks sendnn {scope} {extra} "
         f"--report {OUT_DIR}/{REPORT} 2>&1 | tee {OUT_DIR}/{SUITE_LOG}; "
         f"exit ${{PIPESTATUS[0]}}"
     )
@@ -289,6 +515,17 @@ def cmd_run(a):
         )
 
     report = out / REPORT
+    matched, missing = [], []
+    if cases:
+        matched, missing = select_sections(report, cases)
+        log(f"{len(matched)}/{len(cases)} selected case(s) measured; the whole report is at {out / REPORT_ALL}")
+        if missing:
+            # Named, not just counted: the old stack measures nothing for an HF model (its suite
+            # looks for a sendnn counterpart only for granite), so a short report is expected for
+            # some selections and has to be readable as that rather than as a broken run.
+            log("not measured on the old stack: " + ", ".join(missing))
+    # After the filter, so a selection whose sections all got dropped fails here rather than
+    # recording an empty report as a successful comparison.
     n = check_report(report)
     log(f"{report}: {n} section(s) with a sendnn measurement")
     stamp = started.isoformat().replace("+00:00", "Z")
@@ -296,7 +533,10 @@ def cmd_run(a):
     print(f"report={report}")
     print(f"triggered-at={stamp}")
     print(f"image={image}")
-    _github_output({"report": str(report), "triggered-at": stamp, "sections": str(n), "image": image})
+    _github_output({
+        "report": str(report), "triggered-at": stamp, "sections": str(n), "image": image,
+        "matched": str(len(matched)), "missing": ",".join(missing),
+    })  # fmt: skip
     return 0
 
 
@@ -348,6 +588,129 @@ def check_report(path):
     return n
 
 
+# ----------------------------------------------------------------- the selection's cases
+def digits(text):
+    """The integers of a shape string, so `[[1, 512]]` and `1x512` compare equal.
+
+    The report spells a shape the way the case does, but only the numbers are load-bearing;
+    benchmarks/tools/run_kernel_case.py normalises the new stack's side the same way.
+    """
+    return tuple("".join(c if c.isdigit() else " " for c in text or "").split())
+
+
+def section_key(line):
+    """The comparison key of a report section header, or None when the line is not one."""
+    text = line.strip()
+    if text.startswith(OP_HEAD) and "Shape:" in text:
+        op, _, shape = text[len(OP_HEAD) :].partition("Shape:")
+        return ("op", op.strip().lower(), digits(shape))
+    if text.startswith(MODEL_HEAD):
+        config = text[len(MODEL_HEAD) :].strip()
+        mode = next((m for needle, m in MODE_NEEDLES if needle in config), None)
+        layer = next((lay for lay in LAYER_NEEDLES if lay in config), None)
+        # Mirrors the ingest: a config naming both is read as (layer, mode); one naming only part
+        # of it stays whole, matches no case, and shows up as `missing` rather than as the wrong row.
+        if layer and mode:
+            return ("model", "granite", layer, mode)
+        return ("model", "granite", config, "")
+    return None
+
+
+def case_key(disc):
+    """The same key from one case's ingest discriminators (`spyre-bench list --cases --json`)."""
+    name = (disc.get("operation_name") or "").lower()
+    if disc.get("record_type") == "model":
+        return ("model", name, disc.get("config_name") or "", disc.get("run_mode") or "")
+    return ("op", name, digits(disc.get("input_shapes")))
+
+
+def load_cases(path):
+    """[(case name, disc)] of a `spyre-bench list --cases --json` document."""
+    doc = json.loads(Path(path).read_text())
+    rows = [(c["name"], c.get("disc")) for c in doc.get("cases") or []]
+    missing_disc = [n for n, d in rows if not d]
+    if missing_disc:
+        raise Fail(
+            f"{path}: {len(missing_disc)} case(s) carry no ingest discriminators, so their report rows "
+            f"cannot be identified (first: {missing_disc[0]}). Only a Benchmark with "
+            "`identity: {mode: ingest}` can be measured on the old stack."
+        )
+    if not rows:
+        raise Fail(f"{path} names no case; the selection resolved to nothing")
+    return rows
+
+
+def scope_flag(cases):
+    """The suite's scope flag for these cases: ops only, models only, or both (no flag)."""
+    kinds = {(d.get("record_type") or "op") for _, d in cases}
+    if kinds == {"op"}:
+        return "--ops-only"
+    if kinds == {"model"}:
+        return "--hf-only"
+    return ""
+
+
+def shards_of(cases):
+    """Shard names for these cases: one per model, plus `ops` when any op is selected.
+
+    A model per shard because models are what exhaust a pod's memory when they follow one
+    another; ops are one suite invocation however many are selected, so they stay together.
+    """
+    models = sorted({(d.get("operation_name") or "") for _, d in cases if d.get("record_type") == "model"})
+    ops = ["ops"] if any((d.get("record_type") or "op") == "op" for _, d in cases) else []
+    return ops + models
+
+
+def in_shard(cases, shard):
+    """The cases of one shard name, or every case when no shard is named."""
+    if not shard:
+        return cases
+    if shard == "ops":
+        return [(n, d) for n, d in cases if (d.get("record_type") or "op") == "op"]
+    picked = [(n, d) for n, d in cases if d.get("record_type") == "model" and d.get("operation_name") == shard]
+    if not picked:
+        raise Fail(f"shard {shard!r} names no case of this selection (shards: {', '.join(shards_of(cases)) or 'none'})")
+    return picked
+
+
+def filter_report(text, keys):
+    """(filtered text, matched keys) -- the preamble plus only the sections whose key is wanted.
+
+    The report is blank-line separated blocks, each opening with a section header; anything before
+    the first header is the suite's version info, which the summary and the operator both read.
+    """
+    out, matched, keep = [], set(), True
+    for block in text.split("\n\n"):
+        head = next((line for line in block.splitlines() if section_key(line)), None)
+        if head is None:
+            # Preamble, or a continuation of the block before it.
+            if keep:
+                out.append(block)
+            continue
+        key = section_key(head)
+        keep = key in keys
+        if keep:
+            matched.add(key)
+            out.append(block)
+    return "\n\n".join(out), matched
+
+
+def select_sections(report, cases):
+    """Rewrite `report` in place to hold only `cases`, keeping the whole one beside it.
+
+    -> (matched case names, missing case names).
+    """
+    whole = Path(report).read_text(errors="replace")
+    Path(report).with_name(REPORT_ALL).write_text(whole)
+    wanted = {case_key(d): n for n, d in cases}
+    text, matched = filter_report(whole, set(wanted))
+    Path(report).write_text(text)
+    return (
+        sorted(wanted[k] for k in matched),
+        sorted(n for k, n in wanted.items() if k not in matched),
+    )
+
+
 def _github_output(values):
     """Expose the run's facts as step outputs when running under Actions."""
     dest = os.environ.get("GITHUB_OUTPUT")
@@ -363,6 +726,7 @@ def parser():
         prog="sendnn_bench.py", description=__doc__.split("\n")[0],
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )  # fmt: skip
+    ap.set_defaults(needs_client=True)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     def common(p, wait=0):
@@ -382,17 +746,62 @@ def parser():
     st = sub.add_parser("status", help="which replicas are Ready")
     st.set_defaults(fn=cmd_status)
 
+    def owner_flag(p):
+        p.add_argument("--owner", default=os.environ.get("SENDNN_CLAIM_OWNER", ""), metavar="ID",
+                       help="who holds the claim (default $SENDNN_CLAIM_OWNER); one shard, one owner")  # fmt: skip
+
+    def cases_flag(p):
+        p.add_argument("--cases-file", metavar="FILE",
+                       help="`spyre-bench list --cases --selection <name> --json`: the cases to measure")  # fmt: skip
+
+    def pool_flags(p):
+        p.add_argument("--min", type=int, default=MIN_REPLICAS, metavar="N",
+                       help=f"never fewer replicas than this (default {MIN_REPLICAS}: failover)")  # fmt: skip
+        p.add_argument("--max", type=int, default=MAX_REPLICAS, metavar="N",
+                       help=f"never more than this (default {MAX_REPLICAS}; each replica holds a card)")  # fmt: skip
+
+    sc = sub.add_parser("scale", help="size the pool to a selection's shards (one replica per shard)")
+    cases_flag(sc)
+    pool_flags(sc)
+    sc.add_argument("--replicas", type=int, help="this many, instead of one per shard")
+    sc.add_argument("--wait", type=int, default=900, metavar="S")
+    sc.set_defaults(fn=cmd_scale)
+
+    cl = sub.add_parser("claim", help="claim a free Ready replica for one shard, race-free")
+    owner_flag(cl)
+    cl.add_argument("--wait", type=int, default=1800, metavar="S",
+                    help="seconds to wait for a free replica (default 1800)")  # fmt: skip
+    cl.add_argument("--steal-after", type=int, default=14400, metavar="S",
+                    help="take over a claim older than this; a crashed shard leaves one behind (default 14400)")  # fmt: skip
+    cl.set_defaults(fn=cmd_claim)
+
+    rl = sub.add_parser("release", help="drop a claim so the next shard can take the replica")
+    rl.add_argument("--pod", required=True)
+    owner_flag(rl)
+    rl.set_defaults(fn=cmd_release)
+
     pr = sub.add_parser("provision", help="copy a spyre-perf-suite checkout into the pod")
     pr.add_argument("--suite", required=True, metavar="DIR",
                     help="path to a spyre-perf-suite checkout")  # fmt: skip
     common(pr, wait=300)
     pr.set_defaults(fn=cmd_provision)
 
+    sh = sub.add_parser("shards", help="the shard names of a selection (one model per shard, ops together)")
+    cases_flag(sh)
+    pool_flags(sh)
+    sh.add_argument("--json", action="store_true", help="as a JSON array, for a GHA matrix")
+    # needs_client: it reads a file and prints names. The leg plans its matrix before it has
+    # fetched a client, and a cluster it never talks to must not be a reason to fail.
+    sh.set_defaults(fn=cmd_shards, needs_client=False)
+
     rn = sub.add_parser("run", help="run the suite on the sendnn stack and fetch the report")
     rn.add_argument("--out", default="sendnn-results", metavar="DIR")
     scope = rn.add_mutually_exclusive_group()
     scope.add_argument("--ops-only", action="store_true", help="operators only (the torch-spyre half)")
     scope.add_argument("--hf-only", action="store_true", help="models only (the hf-adapters half)")
+    cases_flag(rn)
+    rn.add_argument("--shard", metavar="NAME",
+                    help="only this shard of --cases-file (see the `shards` verb)")  # fmt: skip
     rn.add_argument("--suite-arg", action="append", metavar="ARG",
                     help="extra argument passed through to run_benchmark.py (repeatable)")  # fmt: skip
     rn.add_argument("--timeout", type=int, default=7200, metavar="S")
@@ -403,7 +812,7 @@ def parser():
 
 def main(argv=None):
     a = parser().parse_args(argv)
-    if not shutil.which(OC_BIN):
+    if a.needs_client and not shutil.which(OC_BIN):
         print(
             f"[sendnn-bench] `{OC_BIN}` is not on PATH (set OC_BIN=kubectl if that is what is installed)",
             file=sys.stderr,
