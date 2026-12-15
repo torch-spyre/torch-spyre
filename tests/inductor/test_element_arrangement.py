@@ -2034,32 +2034,61 @@ class TestEAShuffle:
         result = _run(fn, weights.to(DEVICE_NAME), reset_dynamo=True)
         assert_val(fn, (weights,), result)
 
+    # Consumers of the sliced staggered operand beyond the elementwise add
+    # (#6875 review): the reductions read it down the rows and along the
+    # stick, so the restickified fp32 input must be sized for the stick dim
+    # the consumer needs; each runs with the programs listed for it.
+    # consumer: (how to combine the slices, programs it runs in)
+    SLICED_OPERAND_CONSUMERS = {
+        "add": (lambda a, b: a + b, ("convert_then_slice", "slice_then_convert")),
+        "sum_rows": (
+            lambda a, b: a.sum(dim=0) + b.sum(dim=0),
+            ("convert_then_slice",),
+        ),
+        "sum_cols": (
+            lambda a, b: a.sum(dim=-1) + b.sum(dim=-1),
+            ("slice_then_convert",),
+        ),
+    }
+    SLICED_OPERAND_CASES = [
+        pytest.param(program, consumer, id=f"{consumer}-{program}")
+        for consumer, (_, programs) in SLICED_OPERAND_CONSUMERS.items()
+        for program in programs
+    ]
+
     @_FP16
     @pytest.mark.parametrize(
         "shape", [(4, 128), (3, 256), (64, 256)], ids=lambda s: shapes2key((s,))
     )
-    @pytest.mark.parametrize("program", ["convert_then_slice", "slice_then_convert"])
-    def test_ea_shuffle_of_sliced_operand(self, program, shape, fp16):
+    @pytest.mark.parametrize("program, consumer", SLICED_OPERAND_CASES)
+    def test_ea_shuffle_of_sliced_operand(self, program, shape, fp16, consumer):
         """A staggered operand sliced out of a larger buffer and shuffled (#6676).
 
         The slice starts inside a stagger unit of the downcast result (32:96 of
-        128 fp16 columns), so no layout of the sliced result can serve the add:
-        the fp32 input is restickified before the downcast instead. Whether the
-        conversion runs before or after the slice, the add reads the same
-        elements. Small integers are exact in every dtype on the path.
+        128 fp16 columns), so no layout of the sliced result can serve the
+        consumer: the fp32 input is restickified before the downcast instead.
+        Whether the conversion runs before or after the slice, the consumer
+        reads the same elements. Small integers are exact in every dtype on the
+        path, so the reduction sums (at most 64 values of at most 7) are exact
+        in fp16 too.
         """
+        combine, _ = self.SLICED_OPERAND_CONSUMERS[consumer]
         if program == "convert_then_slice":
 
             def fn(x, y):
-                return x.to(y.dtype)[:, 32:96] + y[:, 32:96]
-
+                return combine(x.to(y.dtype)[:, 32:96], y[:, 32:96])
         else:
 
             def fn(x, y):
-                return x[:, 32:96].to(y.dtype) + y[:, 32:96]
+                return combine(x[:, 32:96].to(y.dtype), y[:, 32:96])
 
         self._check(fn, shape, fp16, ea=EA.FP32_TO_DL16, reset_dynamo=True)
 
+    # The two do not overlap: @expects_raise only tags the test so the
+    # LX-planning suite does not copy it (the rejection fires before the second
+    # op that suite appends); the pytest.raises below is what asserts the
+    # rejection. Generated tests get both from the ``expect_raise`` PARAMS key
+    # (test_inductor_ops.py); a hand-written test must say them separately.
     @expects_raise
     @_FP16
     def test_ea_shuffle_of_sliced_operand_one_row(self, fp16):
@@ -2076,6 +2105,28 @@ class TestEAShuffle:
             self._check(
                 lambda x, y: x.to(y.dtype)[:, 32:96] + y[:, 32:96],
                 (1, 128),
+                fp16,
+                ea=EA.FP32_TO_DL16,
+                reset_dynamo=True,
+            )
+
+    @expects_raise
+    @_FP16
+    def test_ea_shuffle_of_sliced_operand_matmul(self, fp16):
+        """A matmul consumer of the slice is rejected today.
+
+        The matmul requires a fixed input layout, but the slice starts inside
+        a stick, and removing that in-stick offset would take two
+        restickifies, which the planner cannot route yet (#7079).
+        TODO(#7079): when that lands, fold this into
+        test_ea_shuffle_of_sliced_operand as a positive consumer.
+        """
+        with pytest.raises(
+            InductorError, match="double-restickify is not yet supported"
+        ):
+            self._check(
+                lambda x, y: x.to(y.dtype)[:, 32:96] @ y[:, 32:96].t(),
+                (4, 128),
                 fp16,
                 ea=EA.FP32_TO_DL16,
                 reset_dynamo=True,
