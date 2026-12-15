@@ -96,7 +96,7 @@ from torch._inductor.ir import (
 from torch._inductor.ops_handler import WrapperHandler
 from torch._inductor.virtualized import V
 
-from .constants import BATCH_MATMUL_FP8_OP, BATCH_MATMUL_OP
+from .constants import BATCH_MATMUL_FP8_OP, BATCH_MATMUL_OP, STAGGERED_EAS
 from .errors import Unsupported
 from .ir import FixedTiledLayout
 from .logging_utils import get_inductor_logger
@@ -1628,6 +1628,30 @@ def write_group_elems(
     if ElementArrangement.DL16_TO_FP32 in element_arrangements:
         group_elems = max(group_elems, DataFormats.SEN169_FP16.elems_per_stick())
     return group_elems
+
+
+# Elements a staggered arrangement keeps together: it interleaves runs of this many
+# across the sticks of a write group.
+STAGGER_RUN_ELEMS = 4
+
+
+def stick_reduction_reads_padding(
+    element_arrangement: ElementArrangement, elems_per_stick: int, extent: int
+) -> bool:
+    """Whether reducing ``extent`` elements of a stick dim reads padding lanes.
+
+    Coordinate masking keeps one interval at the start of the last stick. A
+    staggered write group (``write_group_elems``) interleaves runs of
+    ``STAGGER_RUN_ELEMS`` elements across its sticks, so the live elements of the
+    last group form one interval only when they are at most its first run, or when
+    only its last run is missing (that run takes the last slots). Otherwise live
+    and padding lanes alternate and a reduction would mix them.
+    """
+    if element_arrangement not in STAGGERED_EAS:
+        return False
+    group_elems = write_group_elems((element_arrangement,), (elems_per_stick,))
+    rem = extent % group_elems
+    return min(rem, group_elems - rem) > STAGGER_RUN_ELEMS
 
 
 def _pad_num_sticks(
