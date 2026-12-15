@@ -171,10 +171,11 @@ backend_compile_timeout_seconds: float = _timeout_from_env(
     "SPYRE_BACKEND_COMPILE_TIMEOUT_SECONDS", "60"
 )
 
-# Enable certified LX ownership changes: movement, exact fused-axis views,
-# consumer-compatible producer order, and same-core restickify residency.
+# Enable certified fused-axis views and same-core restickify residency.
 # Set SPYRE_LX_PLANNER_RELAYOUT=0 to disable these optional optimizations, not
 # ownership validation. This does not change the allocator or LX memory budget.
+# (LX-to-LX movement itself is decided by the co-optimizing solver: see
+# SPYRE_LX_SOLVER_RELAYOUT below.)
 lx_planner_relayout: bool = os.getenv("SPYRE_LX_PLANNER_RELAYOUT", "1").lower() in (
     "1",
     "true",
@@ -195,7 +196,7 @@ lx_extended_ownership: bool = os.getenv("SPYRE_LX_EXTENDED_OWNERSHIP", "1").lowe
 # nothing else about the plan changes; unlike SPYRE_LX_PLANNER_RELAYOUT=0, which
 # also turns off restickify residency and fused-axis views. It does not gate the
 # first-fit fallback after a failed solve, which plans no LX relayouts: no
-# placement-only solver supports paired buffers. For measuring what a relayout is
+# placement-only solver decides relayouts. For measuring what a relayout is
 # worth (the cost-model sweep's `relayout` op) and for tests that need the spill
 # side of an edge.
 lx_solver_relayout: bool = os.getenv("SPYRE_LX_SOLVER_RELAYOUT", "1").lower() in (

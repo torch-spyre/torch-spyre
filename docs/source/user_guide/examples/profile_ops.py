@@ -885,7 +885,7 @@ def _relayout_workload():
     whose relayout count is not what its divisions ask for is reported FAILED rather
     than stored under a label that says otherwise. An `off` run whose solve failed
     still passes it: the first-fit fallback plans no LX relayouts, because no
-    placement-only solver supports paired buffers.
+    placement-only solver decides relayouts.
     """
     import torch_spyre._inductor.wsr.propagate_named_dims as pnd
     from torch._inductor.codecache import FxGraphCache

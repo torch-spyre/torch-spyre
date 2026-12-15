@@ -719,12 +719,12 @@ Environment Variables
      - Enable LX scratchpad planning (default ``1``; set ``0`` to skip the
        ``scratchpad_planning`` pass)
    * - ``SPYRE_LX_PLANNER_RELAYOUT``
-     - Enable certified LX-to-LX movement, exact fused-axis views,
-       consumer-compatible producer ordering and same-core restickify
-       residency (default ``1``). Set ``0`` to disable these optional
-       optimizations; ownership and capacity checks remain active. Allocator
-       selection and the LX budget are unchanged. Unsupported ownership or
-       insufficient space still uses HBM.
+     - Enable exact fused-axis views and same-core restickify residency
+       (default ``1``). Set ``0`` to disable these optional optimizations;
+       ownership and capacity checks remain active. Allocator selection and
+       the LX budget are unchanged. Unsupported ownership or insufficient
+       space still uses HBM. LX-to-LX movement is decided by the solver:
+       see ``SPYRE_LX_SOLVER_RELAYOUT``.
    * - ``CO_OPTIMIZING_LX_PLANNING``
      - Use the co-optimizing LX allocator strategy (default ``1``)
    * - ``CPSAT_TIME_LIMIT_SECONDS``
@@ -847,7 +847,8 @@ Environment Variables
        CP-SAT) choose them (default ``1``). Set ``0`` to offer it no relayout
        candidates, so an edge whose views differ spills to HBM and nothing
        else about the plan changes. Unlike ``SPYRE_LX_PLANNER_RELAYOUT=0``,
-       restickify residency and fused-axis views stay on. Used by the
+       which also turns off restickify residency and fused-axis views,
+       those stay on here. Used by the
        cost-model sweep to measure the spill side of an edge
    * - ``SPYRE_LX_SOLVER_RELAYOUT_GROUPS_PER_EDGE``
      - Number of destination views the CP-SAT relayout enumeration keeps per

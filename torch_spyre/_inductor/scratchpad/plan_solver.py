@@ -33,7 +33,6 @@ if TYPE_CHECKING:
     )
     from torch_spyre._inductor.scratchpad.lx_relayout import (
         ChosenRelayout,
-        LXRelayoutPlan,
         RelayoutCandidate,
     )
 
@@ -107,15 +106,6 @@ class LifetimeBoundBuffer:
     # (``start_time``/``end_time`` assert it, since ``__post_init__`` only sees
     # the uses given at construction).
     lifetime: Optional[tuple[int, int]] = None
-    # Buffers that must be placed atomically with this one. Despite the name,
-    # this is one-to-many: only the group root carries the complete partner list.
-    paired_with: list["LifetimeBoundBuffer"] = field(
-        default_factory=list, repr=False, compare=False
-    )
-    # LX relayout plans for which this buffer is the source.
-    lx_relayout_plans: list["LXRelayoutPlan"] = field(
-        default_factory=list, repr=False, compare=False
-    )
     # The physical per-core ownership accepted by the residency judge. Placement
     # writes this beside the LX address; it must never derive another view.
     lx_view: Optional["PerCoreView"] = field(default=None, repr=False, compare=False)
@@ -1094,13 +1084,6 @@ class MemoryPlanSolver(ABC):
 
     @classmethod
     @abstractmethod
-    def supports_paired_buffers(cls) -> bool:
-        """Places a committed LX relayout's source and destination as a pair
-        (``LifetimeBoundBuffer.paired_with``). The allocator collects committed
-        relayout plans only for such a solver."""
-
-    @classmethod
-    @abstractmethod
     def decides_lx_relayouts(cls) -> bool:
         """Places a :class:`RelayoutCopyBuffer` under the coupling its
         docstring lists and writes ``chosen_relayouts`` back on the consumers it
@@ -1141,7 +1124,6 @@ class MemoryPlanSolver(ABC):
         priced by it."""
 
     _CAPABILITIES = (
-        "supports_paired_buffers",
         "decides_lx_relayouts",
         "generates_divisions",
         "chooses_tilings",
@@ -1200,9 +1182,6 @@ class MemoryPlanSolver(ABC):
                 defaults to.
         """
         self.buffers: list["LifetimeBoundBuffer"] = list(buffers)
-        assert self.supports_paired_buffers() or not any(
-            buffer.paired_with for buffer in self.buffers
-        ), f"{type(self).__name__} does not support paired-buffer placement"
         self.limit = size
         self.alignment = alignment
 

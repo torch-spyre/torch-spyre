@@ -166,10 +166,6 @@ from torch_spyre._inductor.wsr.enumerate_tilings import (
 # and nothing else.
 class _UnbuiltJointSolver(CoreDivisionLayoutSolver):
     @classmethod
-    def supports_paired_buffers(cls) -> bool:
-        return False
-
-    @classmethod
     def decides_lx_relayouts(cls) -> bool:
         return False
 
@@ -277,8 +273,6 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             ncores_reasons={},
             division_is_fixed=False,
             buf_user_deps={},
-            planned_lx_buffers=frozenset(),
-            lx_relayout_plans=(),
             drain_plans=(),
             tileable=False,
         )
@@ -336,8 +330,6 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                 ncores_reasons={},
                 division_is_fixed=False,
                 buf_user_deps={},
-                planned_lx_buffers=frozenset(),
-                lx_relayout_plans=(),
                 drain_plans=(),
                 tileable=False,
             )
