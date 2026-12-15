@@ -19,18 +19,15 @@ from types import ModuleType
 
 
 def set_for_all_threads(config_module: ModuleType, names: tuple[str, ...]) -> None:
-    """Make this thread's values of ``names`` (not aliases) every thread's defaults.
+    """Make this thread's values of ``names`` every thread's defaults.
 
     torch keeps an assigned config value per thread (a ``ContextVar``), so other
-    threads read the entry's default. Entries without one are left per thread.
+    threads read the entry's default. A thread that read a dict entry before this
+    call keeps the copy it got then. Raises for an unknown name or an alias.
     """
-    entries = getattr(config_module, "_config", None)
-    if not isinstance(entries, dict):
-        return
     for name in names:
-        entry = entries.get(name)
-        if entry is None or getattr(entry, "alias", None) is not None:
-            continue
-        if not hasattr(entry, "default"):
-            continue
+        entry = config_module._config[name]
+        if entry.alias is not None:
+            raise ValueError(f"{name} is an alias of {entry.alias}")
+        # TODO(pytorch/pytorch#209750): `_ConfigEntry.default` is torch-private.
         entry.default = copy.deepcopy(getattr(config_module, name))

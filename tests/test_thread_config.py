@@ -17,6 +17,7 @@ the one that loaded it."""
 
 import threading
 
+import pytest
 import torch._dynamo.config as dynamo_config
 import torch._inductor.config as inductor_config
 
@@ -64,3 +65,10 @@ def test_a_dict_default_is_a_copy():
             ) == {"a": "1"}
     finally:
         entry.default = before
+
+
+def test_an_unknown_name_or_an_alias_raises():
+    with pytest.raises(KeyError):
+        set_for_all_threads(dynamo_config, ("no_such_limit",))
+    with pytest.raises(ValueError, match="alias"):
+        set_for_all_threads(dynamo_config, ("cache_size_limit",))
