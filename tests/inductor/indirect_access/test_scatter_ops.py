@@ -20,9 +20,18 @@ request patch_sencores (eager once at default config; compiled at 1 and chip-max
 Small dests stay eager + compiled at default config. Eager is never a SENCORES variant.
 """
 
+import math
+
 import pytest
 import torch
 
+from indirect_access_common import (
+    arg_has_indirect_access,
+    capture_op_specs,
+    flatten_op_specs,
+    op_spec_has_indirect_output,
+)
+from torch_spyre._C import SpyreTensorLayout
 from utils_inductor import DEVICE, cached_randn
 from conftest import (
     gap_one_core,
@@ -1073,11 +1082,12 @@ class TestScatterReduceCompileDynamic:
         torch.testing.assert_close(got, ref, atol=_TOL_F16, rtol=_TOL_F16)
 
 
-_STICK = 32  # int32 elements per stick
+# int32 elements per stick, from the device layout rather than hardcoded.
+_STICK = SpyreTensorLayout([1], torch.int32).elems_per_stick()
 
 
 def _token_ids(Tq):
-    """[Tq, 1, 32] int32 value: row t holds t, broadcast over the index's K dim."""
+    """[Tq, 1, _STICK] int32 value: row t holds t, broadcast over the index's K dim."""
     return (
         torch.arange(Tq, dtype=torch.int32)
         .view(Tq, 1, 1)
@@ -1098,6 +1108,33 @@ def _router_dest_rows(Tq, E, K, seed=0):
     picked.scatter_(1, sel, True)
     slot = (picked.cumsum(0) - 1).gather(1, sel)
     return (sel * Tq + slot).to(torch.int32)
+
+
+def _assert_one_scatter_unmaterialized_source(fn, src, addr, Tq):
+    """Check fn compiles to a single scatter reading the [Tq, 1, _STICK] value
+    in place.
+
+    Values alone would not catch a regression that materializes the source
+    broadcast over the index's last dim (a [Tq*K, _STICK] copy) before
+    scattering it: the result is the same, only slower.
+    """
+    torch._dynamo.reset()
+    with capture_op_specs() as captured:
+        torch.compile(fn, dynamic=False)(src, addr)
+    torch._dynamo.reset()
+    assert len(captured) == 1, f"expected one kernel, got {len(captured)}"
+    specs = flatten_op_specs(captured)
+    assert [s.op for s in specs] == ["identity"], [s.op for s in specs]
+    (spec,) = specs
+    assert op_spec_has_indirect_output(spec), "the scatter lost its indirect output"
+    # Arg order: index, value, output.
+    value = spec.args[1]
+    assert value.is_input and not arg_has_indirect_access(value)
+    value_elems = math.prod(value.device_size)
+    assert value_elems == Tq * _STICK, (
+        f"value read as {list(value.device_size)} ({value_elems} elements), "
+        f"expected the unbroadcast [Tq, 1, _STICK] ({Tq * _STICK} elements)"
+    )
 
 
 class TestIndexPut2DIndexBroadcastValue:
@@ -1124,8 +1161,6 @@ class TestIndexPut2DIndexBroadcastValue:
         at chip-max work division splits both entry dims, Tq and K; at 1 core
         nothing is split.
         """
-        from torch_spyre._C import SpyreTensorLayout
-
         addr = _router_dest_rows(Tq, E, K)
         src = _token_ids(Tq)
 
@@ -1144,6 +1179,48 @@ class TestIndexPut2DIndexBroadcastValue:
         addr_dev = addr.to(DEVICE, device_layout=layout) if layout else addr.to(DEVICE)
         got = torch.compile(fn, dynamic=False)(src.to(DEVICE), addr_dev).cpu()
         torch.testing.assert_close(got, ref, atol=0, rtol=0)
+        _assert_one_scatter_unmaterialized_source(fn, src.to(DEVICE), addr_dev, Tq)
+
+    def test_work_div_hint_splits_both_entry_dims(self):
+        """A work_div hint splitting both entry dims, Tq and K, is accepted.
+
+        Neither appears in the destination's coordinates, but each entry writes
+        its own row, so they are not reductions: the hint is not rejected as
+        two reduction splits.
+        """
+        import torch_spyre._inductor.wsr.propagate_named_dims as _pnd
+        from torch_spyre._inductor import config, spyre_hint
+
+        Tq, E, K = 512, 16, 8
+        addr = _router_dest_rows(Tq, E, K)
+        src = _token_ids(Tq)
+
+        def fn(src, addr):
+            dest = torch.full(
+                (E * Tq, _STICK), Tq, dtype=torch.int32, device=src.device
+            )
+            with spyre_hint(work_div={"Tq": 16, "K": 2}):
+                return dest.index_put((addr,), src)
+
+        ref = fn(src, addr)
+        # Stick on Tq: K is not a stick dim, so it can be split.
+        layout = SpyreTensorLayout([Tq, K], [K, 1], torch.int32, [1, 0])
+        addr_dev = addr.to(DEVICE, device_layout=layout)
+        _pnd.reset()
+        try:
+            _pnd.declare_tensor_dim("Tq", Tq)
+            _pnd.declare_tensor_dim("K", K)
+            _pnd.name_tensor_dims(addr_dev, ["Tq", "K"])
+            torch._dynamo.reset()
+            with (
+                config.patch({"sencores": 32}),
+                torch._inductor.config.patch({"force_disable_caches": True}),
+            ):
+                got = torch.compile(fn, dynamic=False)(src.to(DEVICE), addr_dev)
+        finally:
+            _pnd.reset()
+            torch._dynamo.reset()
+        torch.testing.assert_close(got.cpu(), ref, atol=0, rtol=0)
 
     @pytest.mark.parametrize("Tq,E", [(512, 16), (256, 64), (512, 64)])
     def test_index_row_spans_sticks(self, Tq, E, patch_sencores):
@@ -1161,3 +1238,6 @@ class TestIndexPut2DIndexBroadcastValue:
         ref = fn(src, addr)
         got = torch.compile(fn, dynamic=False)(src.to(DEVICE), addr.to(DEVICE)).cpu()
         torch.testing.assert_close(got, ref, atol=0, rtol=0)
+        _assert_one_scatter_unmaterialized_source(
+            fn, src.to(DEVICE), addr.to(DEVICE), Tq
+        )

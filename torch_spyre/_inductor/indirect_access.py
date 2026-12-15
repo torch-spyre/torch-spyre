@@ -195,10 +195,16 @@ def compute_indirect_max_dim_sizes(
         if idx_size is None:
             return -1
         # One row per index along the index's own stick dim, however many
-        # index sticks a row spans (#6719).
+        # index sticks a row spans (#6719). The index's stick coordinate is
+        # Mod(var, elems_per_stick) of a single iteration var (or a constant
+        # for a size-1 stick); if it ever combines vars, which var is the
+        # stick dim is ambiguous, so the rule is not applied and the cases
+        # below decide.
         stick_syms = sympy.sympify(index_arg.device_coordinates[-1]).free_symbols
-        if dim in {symbol_mapping.get(s, s) for s in stick_syms}:
-            return 1
+        if len(stick_syms) == 1:
+            (stick_sym,) = stick_syms
+            if dim == symbol_mapping.get(stick_sym, stick_sym):
+                return 1
         active_dims = _get_index_active_dims_for_value(index_arg, symbol_mapping)
         if len(active_dims) > 1 and dim != active_dims[-1]:
             # A tiled index-table row can retain the full table's physical

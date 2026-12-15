@@ -474,8 +474,8 @@ class OpIterationSpace:
             instead of elements (see :func:`adjust_it_space_for_sticks`).
         stick_vars: Maps each stick var to its largest elements-per-stick
             count across the tensor deps.
-        entry_vars: A scatter's index-entry vars. Each writes its own row, so
-            they count as output coordinates, not reductions (#6719).
+        coord_vars: The iteration vars that index output rows (see
+            :func:`output_coord_vars`); the rest are reductions.
     """
 
     input_tds: list[TensorDep]
@@ -483,24 +483,11 @@ class OpIterationSpace:
     it_space: dict[Symbol, Expr]
     it_space_adjusted: dict[Symbol, Expr]
     stick_vars: dict[Symbol, int]
-    entry_vars: frozenset[Symbol] = frozenset()
+    coord_vars: frozenset[Symbol]
 
     @property
     def tensor_deps(self) -> list[TensorDep]:
         return self.input_tds + [self.output_td]
-
-    @functools.cached_property
-    def coord_vars(self) -> set[Symbol]:
-        # A scatter's entry dims each write their own row: not reductions.
-        # This assumes an overwrite scatter's indices are unique, as PyTorch
-        # does (duplicates with accumulate=False are undefined); with
-        # duplicates, cores splitting an entry dim would race on the same row.
-        return {
-            v
-            for e in self.output_td.device_coords[:-1]
-            for v in e.free_symbols
-            if isinstance(v, Symbol)
-        } | self.entry_vars
 
     @functools.cached_property
     def reduction_vars(self) -> list[Symbol]:
@@ -540,8 +527,26 @@ def make_op_iteration_space(
         it_space=it_space,
         it_space_adjusted=it_space_adjusted,
         stick_vars=stick_vars,
-        entry_vars=frozenset(indirect_store_entry_syms(op)),
+        coord_vars=frozenset(output_coord_vars(op, output_td)),
     )
+
+
+def output_coord_vars(op: ComputedBuffer, output_td: TensorDep) -> set[Symbol]:
+    """The iteration vars of ``op`` that index output rows, not reductions.
+
+    These are the vars in the output's non-stick device coordinates, plus a
+    scatter's index-entry vars (#6719). Each entry writes its own row, chosen at
+    runtime, so its var is missing from the output coordinates but is not a
+    reduction. This assumes an overwrite scatter's indices are unique, as
+    PyTorch does (duplicates with accumulate=False are undefined); with
+    duplicates, cores splitting an entry dim would race on the same row.
+    """
+    return {
+        v
+        for e in output_td.device_coords[:-1]
+        for v in e.free_symbols
+        if isinstance(v, Symbol)
+    } | indirect_store_entry_syms(op)
 
 
 def padded_iteration_space(op: ComputedBuffer) -> dict[Symbol, Expr]:
@@ -2088,12 +2093,7 @@ def _apply_user_hint(
         splits[sym] = split
         cores_used = next_cores
 
-    coord_vars = {
-        v
-        for e in output_td.device_coords[:-1]
-        for v in e.free_symbols
-        if isinstance(v, Symbol)
-    }
+    coord_vars = output_coord_vars(op, output_td)
     reduction_vars_to_split = {
         sym for sym, split in splits.items() if split > 1 and sym not in coord_vars
     }
@@ -2171,12 +2171,7 @@ def _compute_span_floors(
             dataclasses.replace(ctx, committed_splits=min_splits)
         )
 
-    coord_vars = {
-        v
-        for e in ctx.output_td.device_coords[:-1]
-        for v in e.free_symbols
-        if isinstance(v, Symbol)
-    }
+    coord_vars = output_coord_vars(ctx.op, ctx.output_td)
     reduction_vars_to_split = {
         v for v, split in min_splits.items() if split > 1 and v not in coord_vars
     }
@@ -2221,12 +2216,7 @@ def _default_split(
 
     # If the span floors already split a reduction dimension, grow only that
     # dimension; backend supports one reduction dimension split per op.
-    coord_vars = {
-        v
-        for e in output_td.device_coords[:-1]
-        for v in e.free_symbols
-        if isinstance(v, Symbol)
-    }
+    coord_vars = output_coord_vars(op, output_td)
     committed_reduction_vars = {v for v in committed_splits if v not in coord_vars}
     if committed_reduction_vars:
         reduction_dims = [v for v in reduction_dims if v in committed_reduction_vars]
@@ -3131,12 +3121,7 @@ def _cost_model_divide_op(op: ComputedBuffer, max_cores: int) -> bool:
     # they see the input layout overrides.
     committed_splits = {s: v for s, v in span_floors(op).items() if v > 1}
 
-    coord_vars = {
-        v
-        for e in output_td.device_coords[:-1]
-        for v in e.free_symbols
-        if isinstance(v, Symbol)
-    }
+    coord_vars = output_coord_vars(op, output_td)
     reduction_vars = [v for v in it_space_adjusted if v not in coord_vars]
     constraint_result = collect_work_division_constraints(
         WorkDivConstraintContext(
