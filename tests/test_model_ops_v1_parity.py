@@ -141,10 +141,15 @@ def test_content_based_names_parse_into_the_same_v1_variants():
     def names(kind):
         return {v["test_name"] for g in ops[kind] for v in g.get("variants", [])}
 
+    def failed_names(key):
+        return {v["test_name"] for g in ops["spyre_failed"] for v in g.get(key, [])}
+
     assert names("spyre_enabled") == {
         "test_model_ops_db_torch_mul__11111111_spyre_bfloat16"
     }
-    assert names("not_implemented") == {
+    # XFAIL-only ops are reported as spyre_failed; not_implemented is retired.
+    assert names("not_implemented") == set()
+    assert failed_names("xfail_variants") == {
         "test_model_ops_db_torch_add__22222222_spyre_bfloat16"
     }
     assert names("cpu_fallback") == {
@@ -166,21 +171,23 @@ def test_mandatory_success_statuses_classify_as_the_statuses_they_replace():
     def names(kind):
         return {v["test_name"] for g in ops[kind] for v in g.get("variants", [])}
 
+    def failed_names(key):
+        return {v["test_name"] for g in ops["spyre_failed"] for v in g.get(key, [])}
+
     assert names("spyre_enabled") == {
         "test_model_ops_db_torch_mul__11111111_spyre_bfloat16"
     }
-    assert names("not_implemented") == {
+    # XFAIL-only ops are reported as spyre_failed; not_implemented is retired.
+    assert names("not_implemented") == set()
+    assert failed_names("xfail_variants") == {
         "test_model_ops_db_torch_add__22222222_spyre_bfloat16"
     }
     assert names("cpu_fallback") == {
         "test_model_ops_db_torch_arange__33333333_spyre_float16"
     }
     statuses = {
-        v["status"]
-        for kind in ("spyre_enabled", "not_implemented")
-        for g in ops[kind]
-        for v in g.get("variants", [])
-    }
+        v["status"] for g in ops["spyre_enabled"] for v in g.get("variants", [])
+    } | {v["status"] for g in ops["spyre_failed"] for v in g.get("xfail_variants", [])}
     assert statuses == {"XPASS", "XFAIL"}
 
 

@@ -55,6 +55,7 @@ from typing import NamedTuple
 
 import pytest
 import torch
+from torch._dynamo.exc import BackendCompilerFailed
 from torch._inductor.exc import InductorError
 from utils_inductor import DEVICE
 
@@ -126,11 +127,11 @@ KNOWN_FAILURES = [
     # Issue #6914: wrong scores, no error.
     _KnownFailure(
         "test_decode_scores",
-        r"gemma4-sliding_b1_ctx1024_bs64-cores(1|3)",
+        r"gemma4-sliding_b1_ctx1024_bs64-cores(1|3|8)",
         AssertionError,
         _OUTSIDE_BOUND,
-        "Unstable: " + _ISSUE_6914 + " (with 64-token pages at 1 and 3 cores, only "
-        "after an earlier program has run on the card)",
+        "Unstable: " + _ISSUE_6914 + " (with 64-token pages at 1, 3 and 8 cores, "
+        "only after an earlier program has run on the card)",
         strict=False,
     ),
     _KnownFailure(
@@ -275,6 +276,15 @@ KNOWN_FAILURES = [
     ),
     _KnownFailure(
         "test_fp8_gemma4_module",
+        r"decoder_l(0|5)-(prefill|decode)-cores1",
+        BackendCompilerFailed,
+        "splits across 1 cores",
+        "The router's topk(k=8) cannot run on one core: topk allows at most 4 "
+        "results per core (TOPK_MAX_K_PER_CORE), and spyre_topk rejects it at "
+        "trace time. With more cores it compiles and reaches #3732 (the entry below)",
+    ),
+    _KnownFailure(
+        "test_fp8_gemma4_module",
         r"(attn|decoder)_l(0|5)-(prefill|decode)-cores\d+",
         InductorError,
         _C_IN_SIZE_ASSERT,
@@ -286,9 +296,10 @@ KNOWN_FAILURES = [
         "test_fp8_gemma4_module",
         r"attn_l(0|5)_fp8_cache-decode-cores\d+",
         InductorError,
-        "No FX node for buf",
-        "#6263: KeyError 'No FX node for bufN' for a cat followed by a dtype cast "
-        "(attention with the FP8 KV cache)",
+        _C_IN_SIZE_ASSERT,
+        "#3732: propagate_layouts asserts len(c_in_size) == len(projected_dim_order) "
+        "for quantize_fp8_with_scale after the reshape before o_proj (attention "
+        "with the FP8 KV cache)",
     ),
     _KnownFailure(
         "test_append_token_column",

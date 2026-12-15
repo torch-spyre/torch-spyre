@@ -81,7 +81,7 @@ def _before_tile_groups(before):
 
     The pass keeps every group here, so each op takes the planner's tiling and
     the graph is still undivided. Under CP-SAT the solve would otherwise take
-    some groups (``bmm_output_tiled``) and pick their tilings itself."""
+    most groups and pick their tilings itself."""
     original = coarse_tiling.tile_groups
 
     def spy(graph, groups, group_idx_offset=0):
@@ -229,11 +229,12 @@ def test_a_group_holding_an_op_with_loop_info_is_refused():
         )
         return original(graph, groups=groups, group_idx_offset=group_idx_offset)
 
+    # The planner's group is the one handed to the lowering here.
     with (
         mock.patch.object(coarse_tiling, "tile_groups", spy),
         pytest.raises(Exception, match="existing loop_member"),
     ):
-        compile_span_overflow(*case_inputs("pointwise_copy_out"))
+        compile_span_overflow(*case_inputs("pointwise_copy_out"), in_solve=False)
 
 
 @pytest.mark.parametrize("case", ["pointwise_copy_out", "pointwise_chain"])
@@ -260,10 +261,70 @@ def test_the_new_lowering_stamps_strict_loop_info_and_no_stored_lists(case):
     assert infos and all(i.strict_loop_vars for i in infos), infos
 
 
+@pytest.mark.parametrize("case", ["pointwise_copy_out", "matmul_k_tiled"])
+def test_the_inserted_buffers_are_registered_as_operations(case):
+    """Synthetic coarse-tile buffers are registered as operations, not only buffers.
+
+    The copy-out, fill and combine buffers' names are chosen by the caller
+    (``coarse_tile_copy_<buf>`` etc.), so ``register_operation_after_graph_edit``
+    -- which keeps ``name_to_op`` and the issued-name set in step with
+    ``name_to_buffer`` for the ops it registers itself -- never sees them; this
+    checks that the lowering keeps the registries consistent with
+    ``operations`` itself. ``pointwise_copy_out`` covers the copy-out site;
+    ``matmul_k_tiled`` the fill and combine sites, each under its expected
+    name. Checked at ``tile_groups``' exit, where the buffers have just been
+    inserted."""
+    from torch_spyre._inductor.loop_node import all_ops
+
+    expected = {
+        "pointwise_copy_out": {"coarse_tile_copy_buf0"},
+        "matmul_k_tiled": {"coarse_tile_fill_buf0", "coarse_tile_combine_buf0"},
+    }[case]
+    unregistered = []
+    seen = set()
+    spy_ran = False
+    original = coarse_tiling.tile_groups
+
+    def spy(graph, groups, group_idx_offset=0):
+        nonlocal spy_ran
+        spy_ran = True
+        result = original(graph, groups, group_idx_offset)
+        synthetic = {
+            name: buf
+            for name, buf in graph.name_to_buffer.items()
+            if name.startswith(
+                ("coarse_tile_copy_", "coarse_tile_fill_", "coarse_tile_combine_")
+            )
+        }
+        assert synthetic, "the case lowered without inserting a synthetic buffer"
+        seen.update(synthetic)
+        issued = getattr(graph, "_spyre_issued_op_names", None)
+        assert issued is not None, "no registration stamped the issued-name set"
+        live = {op.get_operation_name() for op in all_ops(graph.operations)}
+        for name, buf in synthetic.items():
+            if name not in live:
+                unregistered.append((name, "missing from graph.operations"))
+            if graph.name_to_op.get(name) is not buf:
+                unregistered.append((name, "missing from name_to_op"))
+            if name not in issued:
+                unregistered.append((name, "missing from _spyre_issued_op_names"))
+        return result
+
+    # The planner's tiling is the one that reaches the lowering here: the solve
+    # would take both cases and tile the matmul on M, which inserts no K-carry
+    # fill or combine buffers.
+    with mock.patch.object(coarse_tiling, "tile_groups", spy):
+        compile_span_overflow(*case_inputs(case), in_solve=False)
+    assert spy_ran, "the lowering did not go through coarse_tiling.tile_groups"
+    assert seen == expected, (sorted(seen), sorted(expected))
+    assert not unregistered, unregistered
+
+
 @expects_raise
 def test_an_inexpressible_group_raises():
     """A group the plan cannot lower raises ``Unsupported``; nothing else runs in its
-    place."""
+    place. Only a K tile has a carry, and the solve would tile this matmul on M, so
+    the group stays with the pass."""
     with (
         mock.patch(
             "torch_spyre._inductor.wsr.loop_tiling_lowering._plan_carries",
@@ -271,7 +332,7 @@ def test_an_inexpressible_group_raises():
         ),
         pytest.raises(Exception, match="carry cannot be declared"),
     ):
-        compile_span_overflow(*case_inputs("matmul_k_tiled"))
+        compile_span_overflow(*case_inputs("matmul_k_tiled"), in_solve=False)
 
 
 def _allocator_post_call_state():
@@ -576,7 +637,7 @@ def test_a_trip_count_that_does_not_divide_the_tiled_range_is_refused():
             "of buf0, and that range is not one non-stick device dim",
         ),
     ):
-        compile_span_overflow(*case_inputs("pointwise_copy_out"))
+        compile_span_overflow(*case_inputs("pointwise_copy_out"), in_solve=False)
 
 
 @expects_raise
@@ -631,8 +692,10 @@ def test_both_callers_tile_through_tile_groups():
 
         return spy
 
+    # The pass keeps the group, so it is the planner's tilings that reach the
+    # lowering here: the solve could take this 2-D case on M.
     with mock.patch.object(coarse_tiling, "tile_groups", recording("planner")):
-        compile_span_overflow(*case_inputs("pointwise_copy_out"))
+        compile_span_overflow(*case_inputs("pointwise_copy_out"), in_solve=False)
 
     from test_solver_auto_coarse_tiling import TileAxis, TileSpec
 
@@ -844,9 +907,11 @@ def test_two_reductions_in_one_group_declare_two_carries_and_are_right():
         return LoopTilingPlan((merged,))
 
     x = _shaped((64, 8192), 1)
+    # The carries come from the planner's tiling of the reduction dim, so every
+    # group stays with the pass: the solve takes no tile of a reduction dim.
     with _with_plan(merge):
         compiled, carries = _compile_seeing_carries(
-            lambda x: (x.sum(dim=1), x.amax(dim=1)), [x], 256 * 1024
+            lambda x: (x.sum(dim=1), x.amax(dim=1)), [x], 256 * 1024, in_solve=False
         )
     ((_, records),) = carries
     assert len(records) == 2, carries

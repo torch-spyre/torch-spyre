@@ -159,8 +159,13 @@ def _xfail(raises, reason, match):
 _XFAILS_RUN = set()
 
 
+# Passed as a decode_* mark of _cases to run the T=1 cases as positive tests when
+# the T=12 cases carry an xfail. None cannot say this: it means "use eager/compiled".
+NO_XFAIL = ()
+
+
 def _keep(mode, mark, case_id, sentinel=None):
-    if mark is None:
+    if not mark:
         return True
     key = (mode, mark.kwargs["reason"])
     if key in _XFAILS_RUN and case_id != sentinel:
@@ -181,6 +186,9 @@ def _cases(
     eager=None, compiled=None, decode_eager=None, decode_compiled=None, sentinel=None
 ):
     """cpu, eager and compiled cases at T=12 and T=1.
+
+    T=1 uses ``decode_eager`` and ``decode_compiled`` when given (``NO_XFAIL`` for
+    no xfail), otherwise the same marks as T=12.
 
     ``sentinel`` (for example ``"eager-decode1"``) names one xfail case to keep even
     if its failure already runs elsewhere, so the scenario still fails loudly when
@@ -204,29 +212,30 @@ def _cases(
 
 
 # Failures shared by every scenario that runs the full grouped MoE path.
+# The flatten of the [T, 8] topk ids is a view of a one-stick-per-row allocation,
+# whose stick holds 8 of 32 elements. Sort and topk of that view fail on its stick
+# expression, as cumsum and max(dim=0) do on main.
 GROUPED_MOE_COMPILED = _xfail(
     InductorError,
-    "#4531: routing flatten of the [T, 8] topk ids raises Unexpected stick expression",
-    r"Unexpected stick expression Mod\(d0, 8\)",
+    "#4531: compiled argsort of the flattened [T, 8] topk ids raises Unexpected "
+    "stick expression",
+    r"Unexpected stick expression Mod\(d1, 8\)",
 )
-STABLE_SORT = _xfail(
+SORT_STICK_EXPRESSION_EAGER = _xfail(
+    InductorError,
+    "#4531: eager sort of the flattened [T, 8] topk ids raises Unexpected stick "
+    "expression",
+    r"Unexpected stick expression Mod\(d1, 8\)",
+)
+BINCOUNT = _xfail(
     NotImplementedError,
-    "#4500: aten::sort.values_stable has no Spyre kernel",
-    r"aten::sort\.values_stable",
+    "#5857: aten::bincount has no Spyre kernel",
+    r"aten::bincount",
 )
 TOPK_FLOAT_IDS = _xfail(
     AssertionError,
     "#5847: topk returns float32 indices",
     r"'dtype' do not match: torch\.float32 != torch\.int64",
-)
-# topk of a DL16_TO_FP32 input (the FP32 softmax of a BF16 [12, 128] input): the
-# compiled DL16_TO_FP32 shuffle rejects the stick dim, which is not a whole stick
-# pair per core.
-TOPK_STAGGERED_INPUT = _xfail(
-    InductorError,
-    "#5856: compiled topk of a DL16_TO_FP32 input: the DL16_TO_FP32 shuffle "
-    "requires whole stick pairs",
-    "requires whole stick pairs",
 )
 # Eager: the topk reduction of the FP32 softmax of a BF16 [12, 128] input cannot
 # resolve the stick incompatibility of its DL16_TO_FP32 operand.
@@ -254,8 +263,8 @@ INDEX_ADD_DUPLICATES = _xfail(
     "#4411: index_add keeps the last duplicate instead of summing",
     "Tensor-likes are not close",
 )
-# At T=1 the routing flatten succeeds and the grouped path stops at the stable sort.
-SORT_AT_DECODE = dict(decode_eager=STABLE_SORT, decode_compiled=STABLE_SORT)
+# At T=1 the routing flatten succeeds and the grouped path stops at bincount.
+SORT_AT_DECODE = dict(decode_eager=BINCOUNT, decode_compiled=BINCOUNT)
 INDIRECT_RESTICKIFY_ARGS = _xfail(
     InductorError,
     "restickify of an indirect store keeps its index arg in op_spec",
@@ -272,46 +281,34 @@ FLOAT_IDS_AS_INDEX = _xfail(
     "#5847: float32 topk ids cannot index per_expert_scale",
     "tensors used as indices must be long, int, byte or bool",
 )
-FLOAT_IDS_AS_INDEX_EAGER = _xfail(
-    IndexError,
-    "#5847: float32 topk ids cannot index per_expert_scale",
-    "tensors used as indices must be long, int, byte or bool",
-)
 # With #5831 fixed, the compiled grouped_mm sort gets past split_multi_ops and
-# stops at the restickify of its gather (T=12) or at the routing flatten (T=1).
+# stops at the restickify of its gather (T=12).
 SORT_RESTICKIFY = _xfail(
     InductorError,
     "#4327: restickify op_spec has 3 args",
     "restickify op_spec has 3 args",
 )
-SORT_STICK_INCOMPATIBILITY = _xfail(
+# At T=1 the FP32 softmax of a BF16 [1, 128] input stages a DL16_TO_FP32 operand
+# too, and topk of it raises the same refusal as at T=12 (a size-1-stick
+# restickify of a staggered input would drop the stagger and read wrong data).
+# Before that check the T=1 topk compiled and returned wrong expert ids (distinct
+# or tied rows), which this case used to expect as "tied topk selects experts
+# outside the tied pool" (#4639). That expectation is not observable until the
+# refusal is lifted, and it is not shown that #4639 is the same bug.
+TOPK_STICK_INCOMPATIBLE_COMPILED = _xfail(
     InductorError,
-    "#3193: compiled grouped_mm sort raises no mechanism to resolve stick incompatibility",
+    "#5856: compiled topk of a DL16_TO_FP32 input raises no mechanism to resolve "
+    "stick incompatibility",
     "no mechanism to resolve stick incompatibility",
-)
-# At T=1 the tied topk runs, but selects experts outside the tied pool.
-TIED_TOPK_COMPILED = _xfail(
-    AssertionError,
-    "#4639: compiled tied topk selects experts outside the tied pool",
-    r"compiled spyre <-> cpu\[1\] mismatch",
-)
-TIED_TOPK_EAGER = _xfail(
-    AssertionError,
-    "#4639: eager tied topk selects experts outside the tied pool",
-    r"eager spyre <-> cpu\[1\] mismatch",
 )
 REPEAT_INTERLEAVE = _xfail(
     NotImplementedError,
     "#673: repeat_interleave.Tensor has no Spyre kernel",
     r"aten::repeat_interleave\.Tensor",
 )
-# The grouped_mm MoE stops at its sort eager (no stable-sort kernel); compiled it
-# stops at a restickify (T=12) or at the routing flatten (T=1). _modes takes no
-# decode marks, so the _cases scenarios use GROUPED_MM_SORT_CASES.
-GROUPED_MM_SORT = dict(eager=STABLE_SORT, compiled=SORT_RESTICKIFY)
-GROUPED_MM_SORT_CASES = dict(
-    GROUPED_MM_SORT, decode_compiled=SORT_STICK_INCOMPATIBILITY
-)
+# The grouped_mm MoE stops at the stick expression of its eager sort, or at a
+# restickify compiled (T=12).
+GROUPED_MM_SORT = dict(eager=SORT_STICK_EXPRESSION_EAGER, compiled=SORT_RESTICKIFY)
 
 
 def _seed() -> None:
@@ -832,7 +829,7 @@ def _f32(tensors):
     ("execution_mode", "T"),
     _cases(
         eager=TOPK_STICK_INCOMPATIBLE_EAGER,
-        compiled=TOPK_STAGGERED_INPUT,
+        compiled=TOPK_FLOAT_IDS,
         decode_compiled=TOPK_FLOAT_IDS,
     ),
 )
@@ -879,9 +876,9 @@ def test_G4_RT_001_batch_routing(execution_mode, T):
     ("execution_mode", "T"),
     _cases(
         eager=TOPK_STICK_INCOMPATIBLE_EAGER,
-        compiled=TOPK_STAGGERED_INPUT,
-        decode_eager=TOPK_FLOAT_IDS,
+        compiled=TOPK_FLOAT_IDS,
         decode_compiled=TOPK_FLOAT_IDS,
+        sentinel="eager-decode1",
     ),
 )
 def test_G4_RT_002_routing_weight_normalization(execution_mode, T):
@@ -983,7 +980,7 @@ def test_G4_RT_003_per_expert_scale(execution_mode, T):
     _cases(
         eager=TOPK_STICK_INCOMPATIBLE_EAGER,
         compiled=FLOAT_IDS_AS_INDEX,
-        decode_eager=FLOAT_IDS_AS_INDEX_EAGER,
+        sentinel="eager-decode1",
     ),
 )
 def test_G4_RT_004_router_from_hidden_states(execution_mode, T):
@@ -1015,9 +1012,19 @@ def test_G4_RT_004_router_from_hidden_states(execution_mode, T):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(("execution_mode", "T"), _cases(**GROUPED_MM_SORT_CASES))
+@pytest.mark.parametrize(
+    ("execution_mode", "T"),
+    _cases(**GROUPED_MM_SORT, decode_eager=NO_XFAIL, decode_compiled=NO_XFAIL),
+)
 def test_G4_GM_001_sort_dispatch(execution_mode, T):
-    """torch.sort by expert, then gather rows with perm // K."""
+    """
+    torch.sort by expert, then gather rows with perm // K.
+
+    Sort runs eagerly through the same decomposition as compiled. The T=12 cases
+    fail in both modes, but at different points: eager cannot read the flattened
+    [T, 8] topk ids, a view of a sub-stick tensor (``Mod(d1, 8)``, #4531), and
+    compiled stops at a restickify (#4327). The T=1 cases pass.
+    """
     _seed()
     hidden = torch.randn(T, HIDDEN, dtype=torch.bfloat16)
     weights = torch.rand(T, K8)
@@ -1104,7 +1111,6 @@ def test_G4_GM_003_grouped_mm_expert_ffn(execution_mode, T):
             "#692: aten::_index_put_impl_ has no Spyre kernel",
             "aten::_index_put_impl_",
         ),
-        decode_eager=TOPK_STAGGERED_INPUT,
         compiled=INDIRECT_RESTICKIFY_ARGS,
         decode_compiled=SCATTER_IA_RETILE,
     ),
@@ -1140,7 +1146,7 @@ def test_G4_GM_004_inverse_permute_fp32_combine(execution_mode, T):
 
 @pytest.mark.parametrize(
     ("execution_mode", "T"),
-    _cases(eager=FLOAT_IDS_AS_INDEX_EAGER, compiled=FLOAT_IDS_AS_INDEX),
+    _cases(eager=TOPK_STICK_INCOMPATIBLE_EAGER, compiled=FLOAT_IDS_AS_INDEX),
 )
 def test_G4_GM_005_router_and_grouped_mm_moe(execution_mode, T):
     """Gemma4TextRouter followed by grouped_mm_experts_forward."""
@@ -1178,7 +1184,7 @@ def test_G4_GM_005_router_and_grouped_mm_moe(execution_mode, T):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(("execution_mode", "T"), _cases(**GROUPED_MM_SORT_CASES))
+@pytest.mark.parametrize(("execution_mode", "T"), _cases(**GROUPED_MM_SORT))
 def test_G4_DT_002_fp32_reference_vs_bf16_execution(execution_mode, T):
     """grouped_mm MoE in BF16 stays within a justified bound of an FP32 reference."""
     _seed()
@@ -1235,7 +1241,7 @@ def _run_case_with_ids(expert_ids, execution_mode):
     return torch.bincount(flat, minlength=EXPERTS), _hf_offsets(torch.sort(flat).values)
 
 
-@pytest.mark.parametrize(("execution_mode", "T"), _cases(**GROUPED_MM_SORT_CASES))
+@pytest.mark.parametrize(("execution_mode", "T"), _cases(**GROUPED_MM_SORT))
 def test_G4_EC_001_repeated_expert_selection_within_token(execution_mode, T):
     # Each token picks one expert K times; tokens pick different experts.
     ids = (torch.arange(T) % EXPERTS).unsqueeze(1).expand(T, K8).contiguous()
@@ -1245,7 +1251,7 @@ def test_G4_EC_001_repeated_expert_selection_within_token(execution_mode, T):
     assert offsets[T - 1].item() == offsets[-1].item() == T * K8
 
 
-@pytest.mark.parametrize(("execution_mode", "T"), _cases(**GROUPED_MM_SORT_CASES))
+@pytest.mark.parametrize(("execution_mode", "T"), _cases(**GROUPED_MM_SORT))
 def test_G4_EC_002_empty_expert_segments(execution_mode, T):
     """Experts 8-127 get no rows, so their grouped_mm segments are empty."""
     ids = torch.arange(K8, dtype=torch.long).expand(T, K8).contiguous()
@@ -1259,9 +1265,9 @@ def test_G4_EC_002_empty_expert_segments(execution_mode, T):
     ("execution_mode", "T"),
     _cases(
         eager=TOPK_STICK_INCOMPATIBLE_EAGER,
-        compiled=TOPK_STAGGERED_INPUT,
-        decode_compiled=TIED_TOPK_COMPILED,
-        decode_eager=TIED_TOPK_EAGER,
+        compiled=TOPK_FLOAT_IDS,
+        decode_compiled=TOPK_STICK_INCOMPATIBLE_COMPILED,
+        sentinel="eager-decode1",
     ),
 )
 def test_G4_EC_003_topk_tied_candidates(execution_mode, T):
@@ -1323,7 +1329,7 @@ def test_G4_EC_004_all_128_experts_active(execution_mode):
     assert torch.equal(offsets, torch.arange(1, EXPERTS + 1, dtype=torch.int32))
 
 
-@pytest.mark.parametrize(("execution_mode", "T"), _cases(**GROUPED_MM_SORT_CASES))
+@pytest.mark.parametrize(("execution_mode", "T"), _cases(**GROUPED_MM_SORT))
 def test_G4_EC_005_single_expert_routing_all_tokens(execution_mode, T):
     """Every routed row goes to expert 0; the other 127 segments are empty."""
     ids = torch.zeros(T, K8, dtype=torch.long)
@@ -1507,7 +1513,7 @@ def _decoder_case(kind, execution_mode, T):
 @pytest.mark.parametrize(
     ("execution_mode", "T"),
     _cases(
-        eager=FLOAT_IDS_AS_INDEX_EAGER,
+        eager=TOPK_STICK_INCOMPATIBLE_EAGER,
         compiled=FLOAT_IDS_AS_INDEX,
         sentinel="eager-decode1",
     ),
@@ -1520,7 +1526,7 @@ def test_G4_E2E_002_decoder_layer_sliding(execution_mode, T):
 @pytest.mark.parametrize(
     ("execution_mode", "T"),
     _cases(
-        eager=FLOAT_IDS_AS_INDEX_EAGER,
+        eager=TOPK_STICK_INCOMPATIBLE_EAGER,
         compiled=FLOAT_IDS_AS_INDEX,
         sentinel="eager-decode1",
     ),
@@ -1671,7 +1677,11 @@ def test_G4_AB_006_pad_activations_weights_token_ids(execution_mode, T):
 
 @pytest.mark.parametrize(
     ("execution_mode", "T"),
-    _cases(eager=STABLE_SORT, compiled=GROUPED_MOE_COMPILED, **SORT_AT_DECODE),
+    _cases(
+        eager=SORT_STICK_EXPRESSION_EAGER,
+        compiled=GROUPED_MOE_COMPILED,
+        **SORT_AT_DECODE,
+    ),
 )
 def test_G4_AB_007_per_tile_static_loop_scatter_add(execution_mode, T):
     _seed()

@@ -38,11 +38,6 @@ _INDEX_2D_EAGER = rejection(
     "Eager Spyre aten::index.Tensor supports only x[index] with a single 1-D int32/int64 index tensor on dim 0.",
     r"supports only x\[index\] with a single 1-D int32/int64 index tensor on dim 0",
 )
-_COPY_D2D_UNALIGNED = rejection(
-    5383,
-    "compile copy_from_d2d of a sliced view requires a stick-aligned storage_offset.",
-    r"copy_from_d2d of a sliced view requires a stick-aligned storage_offset",
-)
 _POINTWISE_NO_LAYOUT = rejection(
     6388,
     "compile RoPE: cos/sin gathered from a cache and sliced feed pointwise ops: Multi-arg pointwise has no supported output layout.",
@@ -70,15 +65,13 @@ _RESTICKIFY_NOT_DENSE = rejection(
     r"insert_restickify_padding: host dim \d+ of buf\d+ .* is neither dense nor a set of "
     r"non-overlapping stick windows",
 )
-_SUBPROC_EAGER = (
+_RESTICKIFY_DEVICE_NOT_DENSE = rejection(
     4760,
-    "Eager 4D KV reshape-before-permute: dbo-opt fails in the compile subprocess with sbf-ddc DtException: Could not find any suitable dimension mapping.",
-    r"SubprocException.*sbf-ddc.*Could not find any suitable dimension mapping",
-)
-_SDPA_LOOP_STRUCTURE = rejection(
-    6336,
-    "SDPA eager decomposition: LoopStructureError after insert_restickify_padding, a buffer is in the body of loopnode0 but is not a member of the loop.",
-    r"LoopStructureError.*is in the body of loopnode0",
+    "Eager 4D KV reshape-before-permute: insert_restickify_padding rejects a "
+    "physical input coordinate that is neither dense nor a set of "
+    "non-overlapping stick windows.",
+    r"insert_restickify_padding: input coordinate .* is not a dense flattening "
+    r"or a set of non-overlapping stick windows",
 )
 
 
@@ -279,11 +272,10 @@ class TestGatherPagedAttentionAndSDPA:
     @gap_one_core
     def test_sdpa_batch_decode_b4(self, execution_mode):
         """Batched decode B=4; each request gathers 8 slots → SDPA per request."""
-        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/6336
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4760
         _xfail_existing(
             execution_mode,
-            eager=_SDPA_LOOP_STRUCTURE,
+            eager=_RESTICKIFY_MOD,
             compiled=_RESTICKIFY_MOD,
         )
         pool, H, D, Lk = 512, 8, 64, 8
@@ -350,11 +342,7 @@ class TestGatherPagedAttentionAndSDPA:
         """Gather RoPE position embeddings → apply rotate-half → SDPA."""
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4399
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/6388
-        _xfail_existing(
-            execution_mode,
-            eager=_COPY_D2D_UNALIGNED,
-            compiled=_POINTWISE_NO_LAYOUT,
-        )
+        _xfail_existing(execution_mode, compiled=_POINTWISE_NO_LAYOUT)
         pool, H, D, Lk = 512, 8, 64, 32
         half = D // 2
         cos_sin = cached_randn(
@@ -553,8 +541,6 @@ class TestGatherPagedAttentionAndSDPA:
 
     def test_sdpa_beam_reorder_then_attend(self, execution_mode):
         """Beam search KV reorder via index_select → SDPA on reordered KV."""
-        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/6336
-        _xfail_existing(execution_mode, eager=_SDPA_LOOP_STRUCTURE)
         pool, H, D, B_beam = 512, 8, 64, 4
         k_cache = cached_randn(
             (pool, H, D), differentiation="attn18k", dtype=torch.float16
@@ -669,11 +655,13 @@ class TestGatherPagedAttentionAndSDPA:
         Mod/FloorDiv multi-symbol host coordinate after coarse tiling that
         insert_restickify_padding does not yet handle.
 
-        Tracked: see _RESTICKIFY_NOT_DENSE / _SUBPROC_EAGER markers.
+        Tracked: see _RESTICKIFY_NOT_DENSE / _RESTICKIFY_DEVICE_NOT_DENSE markers.
         """
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4760
         _xfail_existing(
-            execution_mode, eager=_SUBPROC_EAGER, compiled=_RESTICKIFY_NOT_DENSE
+            execution_mode,
+            eager=_RESTICKIFY_DEVICE_NOT_DENSE,
+            compiled=_RESTICKIFY_NOT_DENSE,
         )
         pool, H, blk, D = 128, 8, 4, 32
         k_cache = cached_randn(
