@@ -3800,7 +3800,7 @@ def split_multi_ops_in_while_loop_bodies(graph) -> None:
             with V.set_graph_handler(body_graph):
                 split_multi_ops(body_graph)
 
-    visit(graph.operations)
+    visit(flat_view(graph.operations))
 
 
 def splice_while_loops(graph) -> None:
