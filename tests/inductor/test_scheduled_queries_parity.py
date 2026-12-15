@@ -150,9 +150,15 @@ def _bundle_record(nodes, alloc_id_of, taken) -> dict:
             for n in storage:
                 for lo, hi in required.get(n, ()):
                     ends.update((lo, hi))
-            c["loose"] = (
-                [] if iv is None or not touched else [t for t in iv if t not in ends]
-            )
+            # A candidate the scheduler records no access to fails with both ends,
+            # even where a widening span covers them: the program and the
+            # scheduler disagree about its names.
+            if iv is None:
+                c["loose"] = []
+            elif not touched:
+                c["loose"] = list(iv)
+            else:
+                c["loose"] = [t for t in iv if t not in ends]
         nops = [
             leaf.get_name()
             for leaf in program.ops()
@@ -504,7 +510,8 @@ def test_every_interval_ends_on_an_access_or_its_loop(case, lx):
     that is too wide, which would only waste pool bytes. Each end of a
     candidate's ``storage_live_interval`` must be a slot where the scheduler
     records an access to the storage, or an end of a loop span that
-    ``_widening_misses`` requires of it."""
+    ``_widening_misses`` requires of it. A candidate the scheduler records no
+    access to fails too, rather than going unchecked by every access test."""
     records = _at_pool(case, lx)
     errors = [r["error"] for r in records if "error" in r]
     assert not errors, errors
