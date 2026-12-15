@@ -808,6 +808,11 @@ def _body_loop_var(while_op: "ir.WhileLoop") -> sympy.Symbol | None:
 _MARKER_MAPS: dict[int, dict[tuple[str, "Dep"], int]] = {}
 """Per-compile marker-map registry, keyed by id(operations).
 
+splice_while_loops edits graph.operations in place (through the loop_node
+helpers), so every loop's map, sibling or nested, merges under the one key
+lookup_marker_dim reads: the live list's. A pass that put a new list in
+graph.operations here would strand the maps recorded before it.
+
 NOT safe to let outlive one compile: CPython aggressively reuses a freed
 list's id, so a stale entry left behind by a prior compile can collide
 with -- and be silently mistaken for -- a live compile's own entry sharing

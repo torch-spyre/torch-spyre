@@ -551,7 +551,7 @@ def test_full_cross_shard_reduction_matches_cpu(launched, fn, exact):
 
 
 @requires_emulation
-def test_full_cross_shard_sum_combines_every_shard_exactly():
+def test_full_cross_shard_sum_combines_every_shard_exactly(launched):
     """Every shard contributes a distinct, nonzero value, so a missing or
     doubled shard partial -- or a wrongly-reduced non-shard dim -- breaks
     the equality. (The earlier input of this test filled shard 0 with
@@ -566,7 +566,8 @@ def test_full_cross_shard_sum_combines_every_shard_exactly():
     8704 at 16). Every partial and every running sum is a multiple of 64,
     which is exact in the device's DL16 format at any magnitude below 32768
     regardless of accumulation order -- the check does not depend on the
-    ring summing in any particular order.
+    ring summing in any particular order. (The <= 1024 partial bound
+    assumes n <= 16, the largest shard count to_sharded accepts today.)
     """
     n = num_shards()
     src = (torch.arange(n) + 1).view(1, n, 1).expand(1, n, 64)
@@ -575,6 +576,9 @@ def test_full_cross_shard_sum_combines_every_shard_exactly():
 
     y = torch.compile(lambda t: t.sum(), dynamic=False)(x)
 
+    assert len(launched) == 1, launched
+    assert not torch.spyre.is_sharded(y)
+    assert y.dim() == 0
     assert y.cpu().item() == 64 * (n * (n + 1) // 2)
 
 
@@ -582,9 +586,10 @@ def test_full_cross_shard_sum_combines_every_shard_exactly():
 def test_cross_shard_mean_of_multiple_dims_divides_by_the_global_extent():
     """mean over the shard dim and other dims divides once, by the global
     element count. Every element is the same constant c, so the true mean is
-    c; a backend that divided by a core's local extent (3 * 4) would return
-    c * n, one that divided by the shard extent only would return
-    c * (3 * 4 * 64 / (4 * n)) -- factor errors, far outside the tolerance.
+    c; the reduced-element count is 3 * 4n (dim 2's 64 is NOT reduced), so
+    a backend that divided by a core's local reduced extent (3 * 4) would
+    return c * n, and one that divided by the shard extent alone (4 * n)
+    would return 3 * c -- factor errors, far outside the tolerance.
     c is a power of two, so every partial and running sum is exact whatever
     the accumulation order; the device's division itself is inexact by up
     to one ulp (measured: 3.9961 for c=4). The tolerance covers two ulps,
@@ -640,6 +645,7 @@ def test_two_full_cross_shard_reductions_in_one_graph(launched):
     y = torch.compile(lambda x, y: x.sum() + y.sum(), dynamic=False)(a, b)
 
     assert len(launched) == 1, launched
+    assert not torch.spyre.is_sharded(y)
     assert y.dim() == 0
     want = (a_src.sum() + b_src.sum()).item()
     # fp16 accumulation order (the ring sums per-core partials, CPU sums in
