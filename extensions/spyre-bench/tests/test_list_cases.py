@@ -27,6 +27,10 @@ from spyre_bench.cli import main as cli_main
 
 X = Path(__file__).resolve().parent.parent / "examples"
 CENTRAL = str(X / "central")
+# The example that mirrors a real producer: Selections, and ingest-mode identity, so its cases
+# carry the `disc` a report row is matched against. Its Environments are the shared ones.
+PERF = str(X / "real-perf-suite")
+SHARED = str(Path(__file__).resolve().parent.parent / "spyre_bench" / "catalogs" / "llm")
 
 
 def run(*args):
@@ -51,7 +55,83 @@ class ListCasesTest(unittest.TestCase):
         doc = json.loads(out)
         self.assertEqual(rc, 0)
         self.assertTrue(doc["component"])
-        self.assertEqual(set(doc["cases"][0]), {"name", "type", "benchmark", "suite"})
+        self.assertEqual(set(doc["cases"][0]), {"name", "type", "benchmark", "suite", "disc"})
+
+    def test_a_case_that_derives_no_ingest_id_carries_no_disc(self):
+        # Only `identity: {mode: ingest}` says which report rows are a case's; an engine-id case
+        # has none, and must say so rather than offer keys that match nothing.
+        rc, out, _ = run("--cases", "--catalog", str(X / "kernel-demo"), "--central", CENTRAL, "--json")
+        self.assertEqual(rc, 0)
+        self.assertEqual({c["disc"] for c in json.loads(out)["cases"]}, {None})
+
+
+class SelectionTest(unittest.TestCase):
+    """`--selection`: the same cases a plan of that selection would hold, with their report keys."""
+
+    def perf(self, *args):
+        return run("--cases", "--catalog", PERF, "--central", SHARED, *args)
+
+    def test_a_named_selection_resolves_to_the_cases_a_plan_would_run(self):
+        # 19 is ops-core's own count in the nightly table of docs/dev/12 (test_docs_examples.REAL).
+        rc, out, _ = self.perf("--selection", "ops-core", "--json")
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(json.loads(out)["cases"]), 19)
+        rc, out, _ = self.perf("--selection", "smoke", "--json")
+        self.assertEqual(rc, 0)
+        self.assertEqual([c["name"] for c in json.loads(out)["cases"]], ["matmul_prefill-n4096"])
+
+    def test_a_comma_list_of_case_names_is_a_selection_too(self):
+        rc, out, _ = self.perf("--selection", "softmax_prefill,matmul_decode-n1024", "--json")
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            sorted(c["name"] for c in json.loads(out)["cases"]), ["matmul_decode-n1024", "softmax_prefill"]
+        )
+
+    def test_the_disc_names_the_report_rows_of_each_case(self):
+        rc, out, _ = self.perf("--selection", "matmul_prefill-n4096", "--json")
+        self.assertEqual(rc, 0)
+        (case,) = json.loads(out)["cases"]
+        self.assertEqual(
+            case["disc"],
+            {
+                "operation_name": "matmul",
+                "record_type": "op",
+                "config_name": "",
+                "input_shapes": "[[1, 512, 4096], [4096, 4096]]",
+                "run_mode": "op_benchmark",
+            },
+        )
+
+    def test_it_lists_exactly_what_a_plan_of_the_same_selection_holds(self):
+        """The invariant the second stack rests on: both halves measure the same named cases.
+
+        Structurally true today -- `plan` and `list` call one `engine.resolve_selection` -- and this
+        is what fails if anyone forks that back into two copies.
+        """
+        cat = engine.Catalog([PERF], [], [SHARED], [])
+        self.assertEqual(cat.errors, [])
+        leg = {"arch": "x86_64", "devices": {"spyre/pf": 1}, "nodes": 1}
+        for name in ("smoke", "ops-sanity", "ops-core", "ops-extended"):
+            with self.subTest(selection=name):
+                rc, out, err = self.perf("--selection", name, "--json")
+                self.assertEqual(rc, 0, err)
+                listed = sorted(c["name"] for c in json.loads(out)["cases"])
+                planned = sorted(
+                    r["name"]
+                    for r in engine.plan(cat, {"purpose": "nightly", "selection": {"cases": [name]}}, leg)["cases"]
+                )
+                self.assertEqual(listed, planned)
+
+    def test_an_unknown_selection_is_an_error_and_lists_nothing(self):
+        rc, out, err = self.perf("--selection", "no-such-thing")
+        self.assertEqual(rc, 2)
+        self.assertEqual(out, "")
+        self.assertIn("unknown case or selection", err)
+
+    def test_a_selection_of_another_type_resolves_to_no_case(self):
+        rc, _, err = self.perf("--selection", "ops-core", "--type", "quality")
+        self.assertEqual(rc, 2)
+        self.assertIn("resolves to no case", err)
 
     def test_type_keeps_only_that_type_and_an_absent_type_is_an_error(self):
         rc, out, _ = run(

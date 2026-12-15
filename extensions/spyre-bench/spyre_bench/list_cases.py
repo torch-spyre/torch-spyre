@@ -15,10 +15,16 @@
 """spyre-bench list --cases: the cases a catalog declares, without building a plan.
 
     spyre-bench list --cases --catalog benchmarks [--central DIR] [--type perf|quality] [--json]
+    spyre-bench list --cases --catalog benchmarks --selection ops-core --json
 
-Prints one case name per line, or with --json {"component", "cases": [{"name", "type", "benchmark", "suite"}]}. It reads
-the same catalog `plan` does, so it needs no request, stored results or cards. Exit 2 when the catalog has errors or
-declares no case of the asked type.
+Prints one case name per line, or with --json {"component", "cases": [{"name", "type", "benchmark", "suite", "disc"}]}.
+It reads the same catalog `plan` does, so it needs no request, stored results or cards. Exit 2 when the catalog has
+errors or declares no case of the asked type.
+
+`--selection` narrows to what one Selection (or a comma list of case names) resolves to, through the same
+`engine.resolve_selection` a plan uses, so the two can never disagree about what a name means. `disc` is the
+ingest derivation's discriminators, which is how a row of a producer's report is attributed back to a case --
+what lets the sendnn leg measure the same named cases on the old stack.
 """
 
 import argparse
@@ -27,13 +33,32 @@ import sys
 
 from spyre_bench import engine
 
+# The discriminators a perf report's rows carry, in the order the derivation hashes them.
+DISC_KEYS = ("record_type", "config_name", "input_shapes", "run_mode")
 
-def case_rows(cat, type_=None):
-    """One row per case of the catalog, in catalog order, optionally of one measurement type."""
+
+def case_disc(cat, c):
+    """The ingest discriminators that identify this case's rows, or None when it derives no ingest id."""
+    inputs = cat.ingest_inputs(c)
+    if inputs is None:
+        return None
+    disc = inputs["disc"]
+    return {"operation_name": inputs["name"], **{k: disc[k] for k in DISC_KEYS if k in disc}}
+
+
+def case_rows(cat, type_=None, cases=None):
+    """One row per case, in catalog order, optionally of one measurement type or one selection's cases."""
+    keep = None if cases is None else {c["name"] for c in cases}
     return [
-        {"name": c["name"], "type": c["type"], "benchmark": c["benchmark"], "suite": c.get("suite")}
+        {
+            "name": c["name"],
+            "type": c["type"],
+            "benchmark": c["benchmark"],
+            "suite": c.get("suite"),
+            "disc": case_disc(cat, c),
+        }
         for c in cat.cases
-        if not type_ or c["type"] == type_
+        if (not type_ or c["type"] == type_) and (keep is None or c["name"] in keep)
     ]
 
 
@@ -45,8 +70,9 @@ def main(argv=None):
     ap.add_argument("--central", action="append", default=[])
     ap.add_argument("--suite-dir", action="append", default=[], help="extra benchmark bundle directory")
     ap.add_argument("--type", dest="type_", help="only cases of this measurement type (perf, quality)")
+    ap.add_argument("--selection", help="only the cases this Selection, or comma list of case names, resolves to")
     ap.add_argument(
-        "--json", action="store_true", help="name, type, benchmark and suite of each case, and the component"
+        "--json", action="store_true", help="name, type, benchmark, suite and ingest discriminators of each case"
     )
     a = ap.parse_args(argv)
     if not a.cases:
@@ -57,8 +83,21 @@ def main(argv=None):
     if cat.errors:
         print("\n".join(cat.errors), file=sys.stderr)
         return 2
-    rows = case_rows(cat, a.type_)
+    chosen = None
+    if a.selection:
+        sel = {"cases": [n for n in (s.strip() for s in a.selection.split(",")) if n]}
+        if a.type_:
+            sel["type"] = a.type_
+        try:
+            chosen, _ = engine.resolve_selection(cat, sel)
+        except engine.PlanError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+    rows = case_rows(cat, a.type_, chosen)
     if not rows:
+        if a.selection:
+            print(f"error: selection {a.selection!r} resolves to no case", file=sys.stderr)
+            return 2
         kind = f"{a.type_} " if a.type_ else ""
         print(f"error: the catalog declares no {kind}case", file=sys.stderr)
         return 2
