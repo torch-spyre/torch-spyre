@@ -219,7 +219,7 @@ lx_solver_relayout_groups_per_edge: int = int(
 # super-linearly in the number of free copy residency literals (measured on the
 # spyre_attn decode graph: 16 copies 5 s, 64 copies 13 s, 160 copies 40 s, 312
 # copies past the 120 s limit). Constant-binding single-division copies and the
-# cost printer's lin_max proxy variables removed that cost, and a priced model
+# table lowering's lin_max operand variables removed that cost, and a priced model
 # searched without presolve can exhaust memory in the LNS workers. Kept as an
 # escape hatch for a graph where presolve still outlives the time limit.
 lx_solver_relayout_presolve_max_copies: int = int(
@@ -473,13 +473,19 @@ cpsat_time_limit_seconds: float = float(
     os.environ.get("CPSAT_TIME_LIMIT_SECONDS", "60")
 )
 
-# Lower the CP-SAT cost objective from exact element tables
-# (``scratchpad/cpsat_table_lowering.py``) instead of the CP-SAT printer. An
-# objective the tables cannot lower raises TableLoweringError; nothing falls back.
-# With it on, CpSatLayoutSolver lowers the cost expression of auto coarse tiling too.
-cpsat_table_lowering: bool = os.environ.get("CPSAT_TABLE_LOWERING", "0") == "1"
-# The largest table, in entries, the table lowering makes.
+# The largest table, in entries, the CP-SAT cost objective's table lowering
+# (``scratchpad/cpsat_table_lowering.py``) makes.
 cpsat_table_cap: int = int(os.environ.get("CPSAT_TABLE_CAP", "8192"))
+
+# What a CP-SAT solve does when the table lowering refuses its cost objective: a
+# table past ``cpsat_table_cap``, or a node it has no lowering for. Off (the
+# default), the refusal fails the compile with ``TableLoweringError``. On, the
+# solve logs a warning and falls back to its lexicographic ladder objective, which
+# prices no relayout. Set CPSAT_TABLE_LOWERING_FALLBACK=1 to unblock a graph the
+# tables refuse without a code change.
+cpsat_table_lowering_fallback: bool = (
+    os.environ.get("CPSAT_TABLE_LOWERING_FALLBACK", "0") == "1"
+)
 
 # Independent SA co-optimizer anneals per solve (layout_solver
 # "simulated_annealing" with co_optimizing_lx_planning). Each starts from the

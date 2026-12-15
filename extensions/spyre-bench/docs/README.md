@@ -176,6 +176,9 @@ module absent: ...)` when the ingest has no `results`/`vllm` module at all (a ve
   not a bug to silence. Replacing the adapter file wholesale is also supported if it keeps the three functions above.
 - `spyre-bench ids --catalog DIR [--inputs] [--json]` prints each case's id or derivation inputs; `ids --adapter` shows
   the adapter status.
+- `spyre-bench list --cases --catalog DIR [--central DIR] [--type perf|quality] [--json]` prints every case name the
+  catalog expands to, or with `--json` each case's type and the component's name. It reads the catalog as `plan` does and
+  needs no request or stored results, so a script can ask a component which cases it declares.
 
 ### Conformance table
 
