@@ -440,7 +440,6 @@ def adjust_it_space_for_sticks(
 
 
 def adjust_it_space_for_padding(
-    op: Operation,
     it_space: dict[Symbol, Expr],
     input_tds: list[TensorDep],
     output_td: TensorDep,
@@ -451,7 +450,6 @@ def adjust_it_space_for_padding(
         for td in input_tds + [output_td]
     ]
     return pad_iteration_space(
-        op,
         it_space,
         output_td.device_coords,
         dict(output_td.layout.device_layout.valid_elements),
@@ -520,7 +518,7 @@ def make_op_iteration_space(
     if it_space is None:
         it_space = iteration_space_from_op(op)
         # Unlike the stick adjustment below, nothing needs the unpadded extents.
-        it_space = adjust_it_space_for_padding(op, it_space, input_tds, output_td)
+        it_space = adjust_it_space_for_padding(it_space, input_tds, output_td)
 
     it_space_adjusted, stick_vars = adjust_it_space_for_sticks(
         it_space, input_tds + [output_td]
@@ -541,7 +539,7 @@ def padded_iteration_space(op: ComputedBuffer) -> dict[Symbol, Expr]:
     args = _apply_input_layout_overrides(op, get_mem_deps_from_rw(op_read_writes(op)))
     input_tds, output_td = collect_tensor_deps(op, args)
     return adjust_it_space_for_padding(
-        op, iteration_space_from_op(op), input_tds, output_td
+        iteration_space_from_op(op), input_tds, output_td
     )
 
 
@@ -3122,7 +3120,7 @@ def _cost_model_divide_op(op: ComputedBuffer, max_cores: int) -> bool:
     all_tds = input_tds + [output_td]
 
     it_space = iteration_space_from_op(op)
-    it_space = adjust_it_space_for_padding(op, it_space, input_tds, output_td)
+    it_space = adjust_it_space_for_padding(it_space, input_tds, output_td)
 
     it_space_adjusted, stick_vars = adjust_it_space_for_sticks(it_space, all_tds)
 

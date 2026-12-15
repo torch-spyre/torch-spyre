@@ -1350,7 +1350,6 @@ class SpyreKernel(Kernel[CSEVariable]):
             "output's create_tensor_arg"
         )
         it_space = pad_iteration_space(
-            ir_node,
             it_space,
             output_args[0].device_coordinates,
             self._output_valid_elements,
