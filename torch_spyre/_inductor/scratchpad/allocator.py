@@ -45,7 +45,6 @@ from torch_spyre._inductor.pass_utils import (
     PerCoreView,
     commit_iteration_space_ownership,
     concretize_expr,
-    indirect_access_subs_from_op,
     indirect_info_from_op,
     iteration_space_from_op,
     op_read_writes,
@@ -1579,7 +1578,7 @@ class ScratchpadAllocator:
             consumer = graph.operations[u]
             if not isinstance(consumer, ComputedBuffer):
                 continue
-            index_names, _, _ = indirect_info_from_op(consumer, resolve_sizes=False)
+            index_names = indirect_info_from_op(consumer).primary.names
             if name in index_names:
                 return True
             reads = op_read_writes(consumer).reads
@@ -2648,7 +2647,7 @@ def _is_indirect_access_op(op: Operation) -> bool:
     split, mirroring the keep_by_index pin. Correctness is unchanged either way
     (the shared data dim is never split); this restores the expected parallelism.
     """
-    return isinstance(op, ComputedBuffer) and bool(indirect_access_subs_from_op(op))
+    return isinstance(op, ComputedBuffer) and bool(indirect_info_from_op(op).markers)
 
 
 def _reads_offset_slice(op: Operation) -> bool:

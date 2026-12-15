@@ -36,9 +36,9 @@ from .loop_queries import LoopProgram
 from .logging_utils import get_logger, warn_once
 from .pass_counters import COUNTERS, DEVICE_COORDINATES_REQUESTS
 from .pass_utils import (
-    _build_indirect_store_subs,
     apply_splits_from_index_coeff,
     device_coordinates,
+    indirect_info_from_op,
     iteration_space_from_op,
     loop_var_ranges_from_dim_hints,
     op_read_writes,
@@ -1330,7 +1330,7 @@ def _indirect_write_elems(op, out_elems: int) -> int | None:
         # A slot chosen separately for each column breaks contiguous rows.
         # The existing helper's unresolved placeholders still contain tmpN;
         # require actual index loads expressed in known loop variables.
-        slots, _ = _build_indirect_store_subs(op, resolve_sizes=False)
+        slots = indirect_info_from_op(op).store.slots
         for symbol in dep.index.free_symbols - set(dep.ranges):
             load = slots.get(symbol)
             if not isinstance(load, sympy.Indexed):

@@ -510,7 +510,7 @@ class ScenarioResult:
     label: str  # classification outcome (GATHER_OP_SPEC, CRASHED, ...)
     op_specs: list  # real OpSpecs handed to sdsc
     entries: list  # OpSpec + UnimplementedOp leaves
-    detected_index_names: set  # union of indirect_info_from_op name results
+    detected_index_names: set  # union of indirect_info_from_op primary names
     sdsc_jsons: dict  # SDSC json built from the captured op specs
     exc: Exception | None  # exception if compilation raised
 
@@ -532,9 +532,9 @@ def run_scenario(kernel, *dev_args, build_sdsc: bool = True) -> ScenarioResult:
     real = _pl.indirect_info_from_op
 
     def _spy(op):
-        names, access_subs, sizes = real(op)
-        seen.append(set(names))
-        return names, access_subs, sizes
+        info = real(op)
+        seen.append(set(info.primary.names))
+        return info
 
     exc: Exception | None = None
     with (

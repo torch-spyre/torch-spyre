@@ -165,7 +165,8 @@ def test_scatter_index_discovery_preserves_load_order_after_wrapping():
             "new_rows",
             "new_columns",
         ]
-        subs, sizes = pass_utils._build_indirect_store_subs(scatter)
+        store = pass_utils.indirect_info_from_op(scatter).store
+        subs, sizes = store.slots, store.sizes
     assert [value.base.name for value in subs.values()] == ["new_rows", "new_columns"]
     # Each symbol is sized by its own indirect_indexing() call.
     assert [sizes[sym] for sym in subs] == [192, 128]
@@ -209,7 +210,8 @@ def test_scatter_store_subs_size_each_load_of_a_repeated_index_buffer():
 
     scatter, graph = _synthetic_scatter(indexer)
     with V.set_graph_handler(graph):
-        subs, sizes = pass_utils._build_indirect_store_subs(scatter)
+        store = pass_utils.indirect_info_from_op(scatter).store
+        subs, sizes = store.slots, store.sizes
         assert pass_utils._scatter_index_buf_names_ordered(scatter) == ["rows"]
     ordered = sorted(subs, key=lambda sym: sym.name)
     assert [subs[sym].base.name for sym in ordered] == ["rows", "rows"]
@@ -231,7 +233,8 @@ def test_scatter_store_subs_keep_each_access_of_a_repeated_index_buffer():
 
     scatter, graph = _synthetic_scatter(indexer)
     with V.set_graph_handler(graph):
-        subs, sizes = pass_utils._build_indirect_store_subs(scatter)
+        store = pass_utils.indirect_info_from_op(scatter).store
+        subs, sizes = store.slots, store.sizes
         reads = {d.index for d in pass_utils.op_read_writes(scatter).reads}
     ordered = sorted(subs, key=lambda sym: sym.name)
     accesses = [subs[sym].indices[0] for sym in ordered]
@@ -250,7 +253,8 @@ def test_scatter_index_converted_by_to_dtype_is_still_its_load():
 
     scatter, graph = _synthetic_scatter(indexer)
     with V.set_graph_handler(graph):
-        subs, sizes = pass_utils._build_indirect_store_subs(scatter)
+        store = pass_utils.indirect_info_from_op(scatter).store
+        subs, sizes = store.slots, store.sizes
     ((sym, value),) = subs.items()
     assert value.base.name == "rows"
     assert sizes == {sym: 192}
@@ -271,8 +275,9 @@ def test_computed_scatter_index_is_sized_but_names_no_single_access():
 
     scatter, graph = _synthetic_scatter(indexer)
     with V.set_graph_handler(graph):
-        subs, sizes = pass_utils._build_indirect_store_subs(scatter)
-        names, markers, _ = pass_utils.indirect_info_from_op(scatter)
+        primary = pass_utils.indirect_info_from_op(scatter).primary
+        subs, sizes = primary.slots, primary.sizes
+        names, markers = primary.names, primary.markers
         assert pass_utils._scatter_index_buf_names_ordered(scatter) == [
             "rows",
             "offsets",
@@ -294,8 +299,8 @@ def test_index_expr_scatter_index_is_sized_with_a_placeholder():
 
     scatter, graph = _synthetic_scatter(indexer)
     with V.set_graph_handler(graph):
-        subs, sizes = pass_utils._build_indirect_store_subs(scatter)
-        names, _, _ = pass_utils.indirect_info_from_op(scatter)
+        primary = pass_utils.indirect_info_from_op(scatter).primary
+        subs, sizes, names = primary.slots, primary.sizes, primary.names
     ((sym, value),) = subs.items()
     assert value.base.name == "scatter_idx_0"
     assert sizes == {sym: 192}
@@ -305,7 +310,7 @@ def test_index_expr_scatter_index_is_sized_with_a_placeholder():
 def test_unpaired_scatter_is_refused_when_sizes_are_requested(monkeypatch):
     """Symbols that cannot be paired with the calls have no sizes.
 
-    Asking for sizes raises instead of returning None, which a planner would
+    Reading the sizes raises instead of returning None, which a planner would
     read as "no row to size". Marker-only callers still see a scatter.
     """
 
@@ -316,19 +321,14 @@ def test_unpaired_scatter_is_refused_when_sizes_are_requested(monkeypatch):
     scatter, graph = _synthetic_scatter(indexer)
     monkeypatch.setattr(pass_utils, "_scatter_index_calls", lambda op: [])
     with V.set_graph_handler(graph):
+        store = pass_utils.indirect_info_from_op(scatter).store
         with pytest.raises(Unsupported, match="cannot pair its index symbols"):
-            pass_utils._build_indirect_store_subs(scatter)
+            store.sizes
         with pytest.raises(Unsupported, match="cannot pair its index symbols"):
-            pass_utils.indirect_store_subs_from_op(scatter)
-        subs, sizes = pass_utils._build_indirect_store_subs(
-            scatter, resolve_sizes=False
-        )
-        marker_subs, _ = pass_utils.indirect_store_subs_from_op(
-            scatter, resolve_sizes=False
-        )
-    assert [value.base.name for value in subs.values()] == ["scatter_idx_0"]
-    assert sizes is None
-    assert list(marker_subs) == list(subs)
+            pass_utils.indirect_sizes_from_op(scatter)
+    assert store.present
+    assert [value.base.name for value in store.slots.values()] == ["scatter_idx_0"]
+    assert list(store.markers) == list(store.slots)
 
 
 def test_without_scatter_rows_zeroes_only_the_rows():
@@ -341,7 +341,7 @@ def test_without_scatter_rows_zeroes_only_the_rows():
     scatter, graph = _synthetic_scatter(indexer)
     with V.set_graph_handler(graph):
         (write,) = pass_utils.op_read_writes(scatter).writes
-        _, rows, _ = pass_utils.indirect_info_from_op(scatter, resolve_sizes=False)
+        rows = pass_utils.indirect_info_from_op(scatter).store.markers
     (row,) = rows
     assert row in write.index.free_symbols
     zeroed = pass_utils._without_scatter_rows(write, rows)
@@ -351,7 +351,7 @@ def test_without_scatter_rows_zeroes_only_the_rows():
     assert pass_utils._without_scatter_rows(write, []) is write
 
 
-def test_store_subs_skip_size_resolution_when_not_requested(monkeypatch):
+def test_store_side_resolves_sizes_only_when_read(monkeypatch):
     """Marker-only callers never resolve a size, so they cannot hit its refusal."""
 
     def indexer(index):
@@ -364,13 +364,13 @@ def test_store_subs_skip_size_resolution_when_not_requested(monkeypatch):
     scatter, graph = _synthetic_scatter(indexer)
     monkeypatch.setattr(pass_utils, "indirect_index_range", refuse)
     with V.set_graph_handler(graph):
-        subs, sizes = pass_utils.indirect_store_subs_from_op(
-            scatter, resolve_sizes=False
-        )
-        assert list(pass_utils.indirect_access_subs_from_op(scatter)) == list(subs)
+        info = pass_utils.indirect_info_from_op(scatter)
+        markers = info.store.markers
+        assert list(info.markers) == list(markers)
+        assert info.primary.names == {"rows"}
         with pytest.raises(Unsupported, match="indirect index range"):
-            pass_utils.indirect_store_subs_from_op(scatter)
-    assert len(subs) == 1 and sizes is None
+            info.store.sizes
+    assert len(markers) == 1
 
 
 def test_store_subs_ignore_a_non_scatter_write():
@@ -399,7 +399,8 @@ def test_store_subs_ignore_a_non_scatter_write():
     with V.set_graph_handler(graph):
         (write,) = op.get_read_writes().writes
         assert stride in write.index.free_symbols
-        assert pass_utils._build_indirect_store_subs(op) == ({}, None)
+        store = pass_utils.indirect_info_from_op(op).store
+        assert not store.present and not store.slots and store.sizes is None
 
 
 def _layout_state_marked_op():

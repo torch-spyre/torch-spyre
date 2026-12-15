@@ -151,7 +151,8 @@ which returns the `IndirectAccess`-aware device coordinates of every shared
 indirect tensor of an op:
 
 * gather — each indirect value *read*;
-* scatter — the indirect destination *write*, applying `indirect_store_subs_from_op`
+* scatter — the indirect destination *write*, applying the markers of
+  `indirect_info_from_op(op).store`
   so the row axis becomes an `IndirectAccess` and only its data dims remain as
   coordinate symbols.
 
@@ -276,19 +277,22 @@ each for 256.
 ## Detection: load side vs. store side
 
 Both directions discover their indirect symbols before scheduling via
-`indirect_access_subs_from_op`
+`indirect_info_from_op`
 ([pass_utils.py](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/_inductor/pass_utils.py)),
-which merges:
+which returns an `IndirectInfo` with one `IndirectSide` per direction:
 
-* `_build_indirect_load_subs` — re-executes `inner_fn` with `_IndirectIndexFinder`
-  to learn which buffer's **load** produced each indirect index (gather);
-* `_build_indirect_store_subs` — recovers the scatter index buffers from the
-  `Scatter.output_indexer` closure (via `_scatter_index_buf_names_ordered`) and maps
-  each indirect symbol in the **write** dep to it (scatter).
+* `.load`, built by `_indirect_load_side` — re-executes `inner_fn` with
+  `_IndirectIndexFinder` to learn which buffer's **load** produced each indirect
+  index (gather);
+* `.store`, built by `_indirect_store_side` — recovers the scatter index buffers
+  from the `Scatter.output_indexer` closure (via `_scatter_index_buf_names_ordered`)
+  and maps each indirect symbol in the **write** dep to it (scatter).
 
-Each also returns the valid range of every indirect symbol, taken from the size
+Each side also carries the valid range of every indirect symbol, taken from the size
 argument of the `indirect_indexing()` call that produced it (in `inner_fn` for a
-gather, in `output_indexer` for a scatter).
+gather, in `output_indexer` for a scatter). The ranges are resolved only when a
+pass reads `sizes`, so a pass that needs only the index buffer names or the
+markers never hits a refusal to size them.
 
 Both map an indirect symbol to `IndirectAccess(name)`, which `device_coordinates`
 substitutes into the shared table's coordinates.
@@ -369,7 +373,7 @@ In both cases the index sets the parallelism:
   the cap is future work.
 
 * **A scatter whose index symbols cannot be paired is rejected.**
-  `_build_indirect_store_subs` pairs each indirect symbol of the write with its
+  `_indirect_store_side` pairs each indirect symbol of the write with its
   own `indirect_indexing()` call in `output_indexer`, which also works when the
   index is built from several index tensors, or from one tensor loaded twice.
   The size comes from the call, so a computed index (not a single load) is

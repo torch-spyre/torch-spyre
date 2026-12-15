@@ -90,6 +90,7 @@ from torch_spyre._inductor.scratchpad.allocator import (
     _spec_within_read_distance,
 )
 from torch_spyre._inductor.loop_facts import enclosing_loops
+from torch_spyre._inductor.pass_utils import IndirectSide
 from torch_spyre._inductor.scratchpad.plan_solver import TileAxis, TileSpec
 from torch_spyre._inductor.wsr.span_overflow_hint_analysis import (
     ChunkingInfo,
@@ -170,6 +171,10 @@ def _output_write_dep(name, shape, layout):
 
 def _default_read_writes_for_output(name, shape, layout):
     return SimpleNamespace(reads=set(), writes={_output_write_dep(name, shape, layout)})
+
+
+# Stands in for indirect_info_from_op(op) on an op with an indirect read.
+_GATHER_INFO = SimpleNamespace(load=IndirectSide(present=True))
 
 
 def _pointwise_op(shape, name="buf0"):
@@ -2282,14 +2287,13 @@ class TestSpanOverflowPointwisePlannerAndAdapter(InductorTestCase):
         overflow = _overflowing_candidate()
 
         with (
-            patch(
-                "torch_spyre._inductor.wsr.span_overflow_hint_analysis.indirect_load_subs_from_op",
-                return_value=({}, {sympy.Symbol("indirect0"): 8}),
-            ),
             patch.object(
                 soha,
-                "indirect_access_subs_from_op",
-                return_value={sympy.Symbol("tmp0"): access},
+                "indirect_info_from_op",
+                return_value=SimpleNamespace(
+                    load=IndirectSide(present=True),
+                    markers={sympy.Symbol("tmp0"): access},
+                ),
             ),
             patch.object(soha, "_stick_host_dim", return_value=3),
         ):
@@ -3916,8 +3920,8 @@ class TestSpanOverflowPointwisePlannerAndAdapter(InductorTestCase):
         op = _reduction_op(_E2E_SHAPE)
 
         with patch(
-            "torch_spyre._inductor.wsr.span_overflow_hint_analysis.indirect_load_subs_from_op",
-            return_value=({}, {sympy.Symbol("indirect0"): 8}),
+            "torch_spyre._inductor.wsr.span_overflow_hint_analysis.indirect_info_from_op",
+            return_value=_GATHER_INFO,
         ):
             plan = plan_span_overflow_tile(op, max_cores=4)
 
@@ -3936,8 +3940,8 @@ class TestSpanOverflowPointwisePlannerAndAdapter(InductorTestCase):
 
         with (
             patch(
-                "torch_spyre._inductor.wsr.span_overflow_hint_analysis.indirect_load_subs_from_op",
-                return_value=({}, {sympy.Symbol("indirect0"): 8}),
+                "torch_spyre._inductor.wsr.span_overflow_hint_analysis.indirect_info_from_op",
+                return_value=_GATHER_INFO,
             ),
             patch(
                 "torch_spyre._inductor.wsr.span_overflow_hint_analysis._input_read_deps",
@@ -4994,8 +4998,8 @@ class TestSpanOverflowAdditionalPlannerCases(InductorTestCase):
 
         with patch.object(
             soha,
-            "indirect_load_subs_from_op",
-            return_value=({}, {sympy.Symbol("indirect0"): 8}),
+            "indirect_info_from_op",
+            return_value=_GATHER_INFO,
         ):
             plan = plan_span_overflow_tile(op, max_cores=4)
 

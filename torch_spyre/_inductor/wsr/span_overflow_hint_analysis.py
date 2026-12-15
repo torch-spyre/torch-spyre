@@ -38,8 +38,7 @@ from ..pass_utils import (
     device_coordinates,
     _fixed_read_layout,
     host_coordinates,
-    indirect_load_subs_from_op,
-    indirect_access_subs_from_op,
+    indirect_info_from_op,
     op_out_coords,
 )
 from ..work_division import MAX_SPAN_BYTES, fits_span_without_tiling
@@ -2122,7 +2121,7 @@ def _gather_entry_host_dims(op: ComputedBuffer) -> set[int]:
     """The gather output's host dims that its index tensor is read over."""
     index_names = {
         access.args[0].name
-        for access in indirect_access_subs_from_op(op).values()
+        for access in indirect_info_from_op(op).markers.values()
         if access.args
     }
     symbol_to_dim = _output_symbol_to_dim(op)
@@ -2175,10 +2174,9 @@ def _has_indirect_reads(op: ComputedBuffer) -> bool:
     alone.
     """
     try:
-        _, indirect_sizes = indirect_load_subs_from_op(op)
+        return indirect_info_from_op(op).load.present
     except (AttributeError, RuntimeError, TypeError, Unsupported):
         return False
-    return indirect_sizes is not None
 
 
 def _is_indirect_access_related(op: ComputedBuffer) -> bool:

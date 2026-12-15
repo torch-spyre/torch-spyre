@@ -122,7 +122,7 @@ the pipeline stage:
 
 | Helper | When to use | How it works |
 |---|---|---|
-| `indirect_access_subs_from_op(op)` | Pre-scheduler (`propagate_layouts`) | Re-executes `inner_fn` via `_IndirectIndexFinder` to discover which buffer's load fed each indirect symbol |
+| `indirect_info_from_op(op).markers` | Pre-scheduler (`propagate_layouts`) | Re-executes `inner_fn` via `_IndirectIndexFinder` to discover which buffer's load fed each indirect symbol |
 | `indirect_access_subs_from_kernel(indirect_vars)` | Post-scheduler (`SpyreKernel`) | Reads `SpyreKernel.indirect_vars`, which `SpyreKernelOpsHandler.indirect_indexing()` populates live during codegen |
 
 Both return the same dict shape, so every downstream caller sees a uniform
@@ -157,7 +157,7 @@ through the following stages.
 ### 1. propagate_layouts (pre-scheduler)
 
 `compute_layouts` is called for the `Pointwise` node.  Both
-`indirect_sizes_from_op` and `indirect_access_subs_from_op` re-execute `inner_fn`
+`indirect_sizes_from_op` and `indirect_info_from_op(op).markers` re-execute `inner_fn`
 via `_IndirectIndexFinder` to recover the size and the source buffer name for
 `tmp0`.
 

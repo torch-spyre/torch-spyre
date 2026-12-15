@@ -27,6 +27,8 @@ producer's output layout in place (if the producer is a ComputedBuffer and not a
 graph output) or inserts a spyre.restickify copy in the required layout.
 """
 
+from typing import AbstractSet
+
 import sympy
 import torch
 from torch._inductor.virtualized import V
@@ -62,9 +64,8 @@ from .pass_utils import (
     build_operation_alignment_inputs,
     concretize_expr,
     device_coordinates,
-    indirect_access_subs_from_op,
+    IndirectSide,
     indirect_info_from_op,
-    indirect_store_subs_from_op,
     iteration_space_from_op,
     iteration_space_with_splits,
     op_read_writes,
@@ -181,7 +182,7 @@ def _scatter_alignment_inputs(
     output_layout = _output_real_layout(op)
     if not isinstance(output_layout, FixedTiledLayout):
         return None
-    _, indirect_sizes = indirect_store_subs_from_op(op)
+    indirect_sizes = indirect_info_from_op(op).store.sizes
 
     accesses: list[AlignmentAccess] = []
     for dep in read_writes.reads:
@@ -214,7 +215,7 @@ def _scatter_alignment_inputs(
 def _materialize_unaligned_scatter_source(
     graph: GraphLowering,
     op: ComputedBuffer,
-    index_names: set[str],
+    index_names: AbstractSet[str],
 ) -> ComputedBuffer:
     """Densify the direct source when it cuts through an index stick.
 
@@ -365,20 +366,20 @@ def _resolve_mutation_target(op: ComputedBuffer) -> tuple[str, object]:
 
 def _get_indirect_access_dim_order_requirements(
     op: ComputedBuffer,
-) -> tuple[set[str], dict, dict[sympy.Symbol, int] | None] | None:
+) -> IndirectSide | None:
     """Extract non-stick dimension ordering requirements from an indirect-access op.
 
-    Returns (dep_names, access_subs, sizes) if the op has requirements, else None.
+    Returns the op's primary indirect side if it names index buffers, else None.
     """
-    dep_names, access_subs, sizes = indirect_info_from_op(op)
-    if dep_names:
+    primary = indirect_info_from_op(op).primary
+    if primary.names:
         logger.debug(
             "enforce_indirect_access_layout: op %s has dim-order requirements "
             "from %d deps",
             op.get_name(),
-            len(dep_names),
+            len(primary.names),
         )
-        return dep_names, access_subs, sizes
+        return primary
     return None
 
 
@@ -470,7 +471,7 @@ def _spread_small_gather_index(
 
     looped = is_looped(op)
     index_names = {
-        e.args[0].name for e in indirect_access_subs_from_op(op).values() if e.args
+        e.args[0].name for e in indirect_info_from_op(op).markers.values() if e.args
     }
     spreads: dict[str, FixedTiledLayout] = {}
     for dep in op_read_writes(op).reads:
@@ -522,7 +523,7 @@ def enforce_indirect_access_layout(graph: GraphLowering) -> None:
         requirement = _get_indirect_access_dim_order_requirements(original_op)
         if not requirement:
             continue
-        dep_names = requirement[0]
+        dep_names = requirement.names
 
         op = original_op
         if not is_scatter:

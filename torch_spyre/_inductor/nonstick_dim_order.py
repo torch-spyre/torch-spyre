@@ -106,7 +106,6 @@ from .pass_utils import (
     get_matmul_m_size,
     get_matmul_n_size,
     indirect_info_from_op,
-    indirect_store_subs_from_op,
     join_consumer_loops,
     reorder_valid_elements,
     try_device_coordinates,
@@ -715,11 +714,12 @@ def _try_scatter_ia_constraint(
         getattr(buf_layout, "size", None) and getattr(buf_layout, "stride", None)
     ):
         return None
-    try:
-        access_subs, sizes = indirect_store_subs_from_op(op)
-    except Unsupported:
+    store = indirect_info_from_op(op).store
+    if not store:
         return None
-    if not access_subs:
+    try:
+        access_subs, sizes = store.markers, store.sizes
+    except Unsupported:
         return None
     try:
         write_coords = device_coordinates(stl, write_dep, sizes)
@@ -983,9 +983,11 @@ def _apply_correctness_constraints(
         if not hasattr(op, "data"):
             continue
 
-        indirect_dep_names, access_subs, sizes = indirect_info_from_op(op)
-        if indirect_dep_names and not isinstance(op.data, Scatter):
-            _apply_gather_ia_constraints(op, access_subs, sizes, seen, pinned_dims, log)
+        primary = indirect_info_from_op(op).primary
+        if primary.names and not isinstance(op.data, Scatter):
+            _apply_gather_ia_constraints(
+                op, primary.markers, primary.sizes, seen, pinned_dims, log
+            )
         if isinstance(op.data, Scatter) and isinstance(
             op.layout, MutationLayoutSHOULDREMOVE
         ):

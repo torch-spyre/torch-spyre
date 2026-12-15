@@ -14,7 +14,7 @@
 
 
 from collections import Counter
-from typing import NamedTuple
+from typing import AbstractSet, NamedTuple
 
 import logging
 import math
@@ -2408,7 +2408,7 @@ def _is_supported_pointwise_layout(
     output_ndim: int,
     out_dtype_for_layout: torch.dtype,
     output_ea: ElementArrangement,
-    ind_names: set[str],
+    ind_names: AbstractSet[str],
     ind_sizes: dict | None,
     stick_size: int,
     op: Operation,
@@ -2461,7 +2461,8 @@ def _multi_arg_pointwise_layouts(
     Four phases, each described inline below.
     """
 
-    ind_names, _, ind_sizes = indirect_info_from_op(op)
+    primary = indirect_info_from_op(op).primary
+    ind_names, ind_sizes = primary.names, primary.sizes
 
     # Phase 1 — index-operand pruning.
     # An index operand read only at lane 0 of each stick takes no part in the
@@ -2994,7 +2995,8 @@ def compute_layouts(
     # Log device coordinates for indirect value args. Useful for debugging
     # gather/scatter layout propagation.
     if logger.isEnabledFor(logging.DEBUG):
-        indirect_index_names, _, ind_sizes = indirect_info_from_op(op)
+        primary = indirect_info_from_op(op).primary
+        indirect_index_names, ind_sizes = primary.names, primary.sizes
         if indirect_index_names:
             for arg in args:
                 if arg.dep.name in indirect_index_names:

@@ -467,7 +467,7 @@ class _ScatterScenarios:
         """Regression: P=1 index_put on a 2-D default-layout destination.
 
         The core P=1 bug: Inductor eliminates the scatter-index loop when the
-        index has exactly one element.  Before the fix, _build_indirect_store_subs
+        index has exactly one element.  Before the fix, the store-side builder
         returned no scatter symbols, requirement was None, and the destination
         layout was never enforced -- so out[idx] = src silently wrote nothing.
         This is the simplest 2-D manifestation of that path.
