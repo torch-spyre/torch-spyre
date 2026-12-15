@@ -711,7 +711,8 @@ class TestCoreDivisionCases:
         this small on one core (``test_cost_model_loop_operands``).
 
         TODO(#741) stage 3: the stick dim is not grown, so it splits 448/7, 7
-        of 8 cores; the output keeps the 8 sticks. Once it grows, expect 512/8.
+        of 8 cores; the output keeps the 8 sticks. Once it grows, 512 elements
+        do not split 7 ways: change the hint to ``{"S": 8}`` and expect 512/8.
         """
 
         def hinted_double(t):
