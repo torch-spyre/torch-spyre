@@ -492,8 +492,6 @@ def _run_metadata() -> dict[str, Any]:
     checkout but need not be for an install nested inside another repository;
     read the two together. Runs once per record written.
     """
-    import torch
-
     import torch_spyre
     from torch_spyre._version import __version__ as spyre_version
 

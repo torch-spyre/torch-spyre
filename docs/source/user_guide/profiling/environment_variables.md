@@ -146,18 +146,17 @@ prof.export_chrome_trace("trace.json")
 - Work in Inductor's compile worker processes is not in the trace, because the
   profiler records this process only. With Inductor's default in-process
   compile, the frontend passes all run in this process.
-- `stage:torch:*` regions are not repeated as Spyre spans. Most of those phases
-  are already in the trace as PyTorch's own `<key> (dynamo_timed)` spans, under
-  PyTorch's name for the phase rather than the record's (for example,
-  `stage:torch:entire_frame_compile` appears as
-  `_compile.compile_inner (dynamo_timed)`). A few mirrored phases, such as the
-  compiled-autograd ones, have no span at all.
+- `stage:torch:*` regions are not repeated as Spyre spans. Each mirrors a
+  PyTorch phase that already has a span while a profiler records, named after
+  the phase without the prefix: `stage:torch:entire_frame_compile` is the span
+  `entire_frame_compile`. Many phases also have a `<key> (dynamo_timed)` span,
+  such as `_compile.compile_inner (dynamo_timed)`.
 - `stage:SpyreAsyncCompile:backend_compile` is not a span either. When the
   backend runs in this process (one compile thread, or the KTIR path), its
   call already has a `dbo-opt:<kernel>` span, with or without this setting.
   With more than one compile thread, Inductor's worker processes run the
   backend, so neither is in the trace; the time the compile spends waiting
-  for them is PyTorch's `async_compile.wait (dynamo_timed)` span.
+  for them is PyTorch's `async_compile.wait` span.
 - With no profiler recording, the setting adds nothing measurable to a
   compile. While one records, each span's open and close is counted in the
   enclosing region's `inclusive_ns` and `self_ns`, so compare a JSON record

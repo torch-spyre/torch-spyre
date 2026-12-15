@@ -770,11 +770,17 @@ class TestProfilerSpans:
     def test_a_raising_region_closes_its_span(self):
         with config.patch({"timing": True, "timing_trace": True}):
             with _profiling() as prof:
+                # Held until the next region has run: the profiler also ends a
+                # span when its object is freed, so a span left open would be
+                # closed at the end of the block anyway and the test could not
+                # see it. Held, it stays open around the next region.
+                raising = timing_recorder.stage("pass:P:raises")
                 with pytest.raises(ValueError):
-                    with timing_recorder.stage("pass:P:raises"):
+                    with raising:
                         raise ValueError("boom")
                 with timing_recorder.stage("pass:P:after"):
                     pass
+                del raising
         spans = _spans(prof)
         assert set(spans) == {"pass:P:raises", "pass:P:after"}
         # Had the first span stayed open, the second would nest inside it.
