@@ -196,6 +196,11 @@ _LX_KNOWN_FAILURES = (
         raises=AssertionError,
     ),
     _LxKnownFailure(
+        r"test_log1p_fp16_log1p_special_fp16_lx_planning_pointwise",
+        "#5190: log1p(-1) = -inf, and the wrap's -inf + -inf gives NaN on the device",
+        raises=AssertionError,
+    ),
+    _LxKnownFailure(
         r"test_t_2d_contiguous_4096x49280_lx_planning_reduction",
         "#5719: a column of the sum(dim=0) wrap nearly cancels, so its DLFloat16 "
         "accumulation error exceeds atol 1.0",
@@ -489,7 +494,6 @@ _copy_canonical_tests(
     REDUCTION_TEST_FAILURES if not tests_lx_planning_run_skips else None,
     INHERITED_TEST_ATTRIBUTES,
 )
-
 
 if tests_lx_planning_full:
     # Only the full suite copies every case, so only it can tell a stale entry.

@@ -2347,6 +2347,28 @@ def test_set_source_tensor_validates_before_mutating():
 
 @requires_emulation
 @expects_raise
+def test_set_storage_overload_validates_before_mutating():
+    """The Storage overload of set_ validates before the rebind too: a
+    dtype round-trip view is a plain TensorImpl, so
+    rv.set_(sharded_storage, 0, shape) must raise with rv still on its
+    own storage (the source_Tensor path is covered above; this covers
+    set_.source_Storage_storage_offset, which CompositeImplicit also
+    routes here from set_(tensor, offset, size))."""
+    n = num_shards()
+    b = _sharded(torch.randn(4 * n, 64, dtype=torch.float16), 0, n)
+    rv = torch.zeros(4 * n, 64, dtype=torch.float16).to("spyre")
+    rv = rv.view(torch.int16).view(torch.float16)
+    ptr = rv.untyped_storage().data_ptr()
+    shape = tuple(rv.shape)
+
+    with pytest.raises(RuntimeError, match="dtype view"):
+        rv.set_(b.untyped_storage(), 0, b.shape)
+    assert rv.untyped_storage().data_ptr() == ptr
+    assert tuple(rv.shape) == shape
+
+
+@requires_emulation
+@expects_raise
 def test_set_of_wrong_dtype_onto_sharded_storage_fails():
     """An fp32 tensor set onto fp16 sharded storage at the right geometry
     would reinterpret bytes as the wrong dtype; it keeps failing closed

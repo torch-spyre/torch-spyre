@@ -50,6 +50,7 @@ from torch._inductor.ir import (
     Pointwise,
     Reduction,
     ReinterpretView,
+    Scan,
     Scatter,
     StorageBox,
     TensorBox,
@@ -59,7 +60,11 @@ from torch._inductor.scheduler import SchedulerNode
 from torch._inductor.graph import GraphLowering
 from torch._inductor.utils import sympy_subs
 from torch.utils._sympy.functions import FloorDiv
-from torch._inductor.dependencies import MemoryDep, ReadWrites, is_indirect
+from torch._inductor.dependencies import (
+    MemoryDep,
+    ReadWrites,
+    is_indirect,
+)
 from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
@@ -380,10 +385,24 @@ def prepend_dim_valid_elements(
     Shifts all existing dim indices by +1. The new dim at index 0 has
     new_dim_size valid elements.
     """
+    return insert_dim_valid_elements(stl, 0, new_dim_size)
+
+
+def insert_dim_valid_elements(
+    stl: SpyreTensorLayout,
+    dim: int,
+    new_dim_size: int,
+) -> dict[tuple[int, ...], int]:
+    """Add a new device dimension at index ``dim``.
+
+    Shifts the existing dim indices at or after ``dim`` by +1. The new dim has
+    new_dim_size valid elements.
+    """
     shifted = {
-        tuple(d + 1 for d in key): val for key, val in stl.valid_elements.items()
+        tuple(d + 1 if d >= dim else d for d in key): val
+        for key, val in stl.valid_elements.items()
     }
-    shifted[(0,)] = new_dim_size
+    shifted[(dim,)] = new_dim_size
     return shifted
 
 
@@ -1293,9 +1312,31 @@ def op_out_coords(op: ComputedBuffer) -> list[sympy.Expr]:
     eff = _effective_output_layout(op)
     sizes = indirect_sizes_from_op(op)
 
+    # Only fold in a loop var's range when this dep's own index actually
+    # carries that var: merging unconditionally would turn `sizes=None` --
+    # a Scatter op's deliberate "I can't size the scatter-row symbol, skip
+    # unknowns silently" signal (see indirect_sizes_from_op /
+    # _build_indirect_store_subs) -- into a real-but-incomplete dict the
+    # moment for_each_tile stamps a dim_hints loop var onto the op, even
+    # when that var plays no part in THIS op's write index. compute_coordinates
+    # then raises Unsupported for the still-unresolved scatter symbol instead
+    # of skipping it, e.g. an index_copy write whose destination row is a
+    # loaded, data-dependent position (tmp0) rather than an affine function
+    # of the spliced loop var.
+    # This covers only the case where the write index carries no OTHER
+    # unresolved symbol besides the loop var: a write index carrying both
+    # the loop var and a data-dependent row (e.g. a scattered index_copy
+    # whose destination mixes a loaded position with the spliced loop var)
+    # would still leave sizes incomplete and hit the same Unsupported path
+    # this fix avoids for the loop-var-only case.
     loop_var_ranges = loop_var_ranges_from_dim_hints(op)
     if loop_var_ranges:
-        sizes = {**(sizes or {}), **loop_var_ranges}
+        free_syms = output_dep.index.free_symbols
+        relevant_loop_var_ranges = {
+            lv: rng for lv, rng in loop_var_ranges.items() if lv in free_syms
+        }
+        if relevant_loop_var_ranges:
+            sizes = {**(sizes or {}), **relevant_loop_var_ranges}
 
     return host_coordinates(eff, output_dep, sizes)
 
@@ -1309,19 +1350,26 @@ def restickify_sweep_dim(
     """Index of the gap dim a size-1 restickify sweeps on its intact operand, if any.
 
     When the host dim on one side of a restickify has size 1, the padding pass
-    (``_pad_elided_dim``) gives the other, intact operand an outermost
-    size-``elems_per_stick`` dim that holds no data (``stride_map`` 0) and that
-    nothing indexes (coordinate 0). Codegen (``_restickify_restore_elided_dim``)
+    (``_pad_elided_dim``) gives the other, intact operand a size-``elems_per_stick``
+    dim just outside the stick dim that holds no data (``stride_map`` 0) and that
+    nothing indexes (coordinate 0).  Codegen (``_restickify_restore_elided_dim``)
     later binds a loop variable to it, and the kernel sweeps all its slices on
     every core.  Work division and codegen both find the dim through this rule, so
-    the span check counts the same dim the kernel sweeps.  Without a stride map
-    there is no gap dim to find.
+    the span check counts the same dim the kernel sweeps.  It is the innermost
+    non-stick dim of that kind.  Without a stride map there is no gap dim to find.
     """
     if stride_map is None:
         return None
-    if len(device_size) < 2 or device_size[0] != elems_per_stick:
-        return None
-    return 0 if stride_map[0] == 0 and device_coords[0] == 0 else None
+    return next(
+        (
+            i
+            for i in range(len(device_size) - 2, -1, -1)
+            if device_size[i] == elems_per_stick
+            and stride_map[i] == 0
+            and device_coords[i] == 0
+        ),
+        None,
+    )
 
 
 def is_restickify_coords(in_coords: list[Expr], out_coords: list[Expr]) -> bool:
@@ -2406,8 +2454,10 @@ def _scatter_iteration_space(rw: ReadWrites) -> dict[sympy.Symbol, sympy.Expr]:
 def iteration_space(n: SchedulerNode) -> dict[sympy.Symbol, sympy.Expr]:
     if isinstance(n.node.data, Scatter):
         return _scatter_iteration_space(n.read_writes)
-    elif isinstance(n.node.data, Pointwise):
-        # The iteration space of a Pointwise is that of its output
+    elif isinstance(n.node.data, (Pointwise, Scan)):
+        # The iteration space of a Pointwise is that of its output. A Scan's
+        # output index also carries the scan symbol, so its write dep already
+        # covers every loop (see find_scan_var for which one is the scan).
         return next(iter(n.read_writes.writes)).ranges.copy()
     elif isinstance(n.node.data, Reduction):
         # Output dims from the write dep; reduction dims appended from read deps.
@@ -2434,7 +2484,7 @@ def iteration_space_from_op(op: ComputedBuffer) -> dict[sympy.Symbol, sympy.Expr
     rw = op_read_writes(op)
     if isinstance(op.data, Scatter):
         return _scatter_iteration_space(rw)
-    elif isinstance(op.data, Pointwise):
+    elif isinstance(op.data, (Pointwise, Scan)):
         return next(iter(rw.writes)).ranges.copy()
     elif isinstance(op.data, Reduction):
         # Output dims from write dep; reduction dims appended from read deps.
@@ -4191,7 +4241,7 @@ def redirect_computed_buffer_reads(
         with V.set_ops_handler(NameSwapHandler(V.ops, _map, index_shift)):
             return _orig_inner(*args)
 
-    object.__setattr__(op.data, "inner_fn", new_inner_fn)
+    set_inner_fn(op.data, new_inner_fn)
     if isinstance(op.data, Scatter):
         orig_indexer = op.data.output_indexer
 
@@ -4262,6 +4312,7 @@ def lower_pad_sequence(
     orig_stl: SpyreTensorLayout | None = None,
     fill_value: float = 0.0,
     arg_buf: Optional[Buffer | ReinterpretView] = None,
+    row_major: bool = False,
 ) -> tuple[Buffer, list[Operation]]:
     """Lower an IR-level pad sequence that extends a buffer along one dimension.
 
@@ -4303,7 +4354,12 @@ def lower_pad_sequence(
     ``arg_buf`` may also be a ``ReinterpretView`` of a buffer, to pad that view
     rather than the whole buffer; the padded buffer then has the view's shape.
     ``insert_bmm_padding`` passes the part of y a matmul reads when y's buffer does
-    not hold K as one whole dim.
+    not hold K as one whole dim, or when K is its innermost host dim.
+
+    The padded buffer's host strides keep the source's stride order, unless
+    ``row_major`` is set: the padded buffer is then row-major, so its last dim
+    is the stick whatever the source's order.  ``insert_bmm_padding`` uses it
+    to keep K off the stick.
 
     Deduplication of identical constants across multiple pad calls happens later
     at the IR level via dedup_and_promote_constants.
@@ -4411,7 +4467,13 @@ def lower_pad_sequence(
         for i in range(len(padded_core))
         if not (original_stride_core[i] == 0 and padded_core[i] > 1)
     ]
-    order_fastest_first = sorted(real_dims, key=lambda i: original_stride_core[i])
+    # ``row_major`` lays the padded buffer out row-major instead, so its
+    # stick is the last dim whatever the source's stride order.
+    order_fastest_first = (
+        real_dims[::-1]
+        if row_major
+        else sorted(real_dims, key=lambda i: original_stride_core[i])
+    )
     core_stride = [0] * len(padded_core)
     running = 1
     for i in order_fastest_first:
@@ -4675,6 +4737,148 @@ def is_topk(op: Operation) -> bool:
         and isinstance(op.data, Reduction)
         and op.data.reduction_type in TOPK_OPS
     )
+
+
+def is_scan(op: Operation) -> bool:
+    """Return True iff ``op`` is a ``ComputedBuffer`` computing an ``ir.Scan``."""
+    return isinstance(op, ComputedBuffer) and isinstance(op.data, Scan)
+
+
+def scan_inner_fns(data: Scan, inner_fn: Any) -> tuple[Any, ...]:
+    """The ``inner_fns`` of ``data`` once its ``inner_fn`` is replaced by ``inner_fn``.
+
+    ``Scan.store_reduction`` loads through ``inner_fns``, not ``inner_fn``, so a
+    pass that wraps ``inner_fn`` must re-point ``inner_fns`` too. ``Scan.create``
+    makes the two the same loader for a single-output scan, which is all Spyre
+    lowers; a scan with one loader per output is rejected.
+    """
+    if len(data.inner_fns) != 1:
+        raise Unsupported(f"scan with {len(data.inner_fns)} inputs")
+    return (inner_fn,)
+
+
+def inner_fn_fields(data: Any, inner_fn: Any) -> dict[str, Any]:
+    """The loader fields of ``data`` once its ``inner_fn`` becomes ``inner_fn``.
+
+    ``{"inner_fn": inner_fn}`` for a Pointwise or Reduction. A ``Scan`` also
+    loads through ``inner_fns``, so it gets that too. Raises ``Unsupported``
+    before anything is changed if the scan cannot be rewritten. Use this to
+    build a replacement node; ``set_inner_fn`` rewrites a node in place.
+    """
+    fields: dict[str, Any] = {"inner_fn": inner_fn}
+    if isinstance(data, Scan):
+        fields["inner_fns"] = scan_inner_fns(data, inner_fn)
+    return fields
+
+
+def set_inner_fn(data: Any, inner_fn: Any) -> None:
+    """Replace ``data.inner_fn`` in place, keeping a ``Scan``'s ``inner_fns`` in step.
+
+    Every pass that wraps a loader must go through this (or ``inner_fn_fields``)
+    rather than assigning ``inner_fn`` directly: a ``Scan`` that keeps a stale
+    ``inner_fns`` still loads the old buffers and silently computes the wrong thing.
+    All fields are validated before the first is assigned.
+    """
+    for name, value in inner_fn_fields(data, inner_fn).items():
+        object.__setattr__(data, name, value)
+
+
+def scan_axis(op: ComputedBuffer) -> int:
+    """Output dim a ``Scan`` runs along, from the node's own ``reindex``.
+
+    ``ir.Scan`` keeps no axis field: ``Scan.create`` folds it into ``reindex``,
+    the map from the (pointwise, scan) loop groups to the output-ordered index
+    given to ``inner_fn``. Running it on sentinel objects shows where the scan
+    entry lands, by identity. No symbol, name or numbering convention is used.
+    """
+    data = op.data
+    if not isinstance(data, Scan):
+        raise Unsupported(f"{op.get_name()} is not a scan")
+    if len(data.scan_ranges) != 1:
+        raise Unsupported(
+            f"{op.get_name()}: scan with {len(data.scan_ranges)} scan dims"
+        )
+    scan = object()
+    full = list(data.reindex([object() for _ in data.ranges], [scan]))
+    hits = [i for i, entry in enumerate(full) if entry is scan]
+    if len(hits) != 1:
+        raise Unsupported(
+            f"{op.get_name()}: scan reindex does not place the scan index exactly once"
+        )
+    return hits[0]
+
+
+def _scan_write_coordinates(
+    op: ComputedBuffer,
+    rw: "ReadWrites | None",
+    layout: "FixedLayout | None" = None,
+) -> tuple[MemoryDep, list[sympy.Expr]]:
+    """The write dep of ``op`` and its host-space coordinate per output dim."""
+    write = next(iter((rw if rw is not None else op_read_writes(op)).writes))
+    return write, host_coordinates(layout or op.get_layout(), write, None)
+
+
+def _loop_axes(
+    op: ComputedBuffer, write: MemoryDep, coords: list[sympy.Expr]
+) -> dict[sympy.Symbol, int]:
+    """Output dim of each write loop; a loop in two dims (merged/split) raises."""
+    axes: dict[sympy.Symbol, int] = {}
+    for dim, coord in enumerate(coords):
+        for sym in coord.free_symbols:
+            if sym not in write.ranges:
+                continue
+            if sym in axes:
+                raise Unsupported(
+                    f"{op.get_name()}: write loop {sym} is in host dims "
+                    f"{axes[sym]} and {dim} (coordinates {coords})"
+                )
+            axes[sym] = dim
+    return axes
+
+
+def scan_var_from_coordinates(
+    op: ComputedBuffer,
+    write: MemoryDep,
+    coords: list[sympy.Expr],
+    axis: int | None = None,
+) -> sympy.Symbol:
+    """The write loop of the dim ``op`` scans, from the host coordinates of ``write``.
+
+    Read off ``host_coordinates``, which layout propagation, padding and
+    restickify already use to answer "which loop makes up each host dim". No loop
+    order, symbol name or numbering is involved. For a caller that already holds
+    the output layout and write dep it is working with (layout propagation does,
+    and for a mutated output they are not ``op``'s own), so the symbol is in the
+    namespace of that dep. ``scan_axis`` gives the output dim and ``coords`` gives
+    that dim's loop. The scan dim is never tiled or split, so its coordinate must
+    be exactly one loop symbol, used by no other dim. ``axis`` is
+    ``scan_axis(op)`` when the caller has it.
+    """
+    if axis is None:
+        axis = scan_axis(op)
+    sym = coords[axis]
+    if sym not in write.ranges:
+        raise Unsupported(
+            f"{op.get_name()}: host coordinate {sym} of scan dim {axis} is not a "
+            f"single write loop (coordinates {coords})"
+        )
+    _loop_axes(op, write, coords)  # rejects a loop shared by two dims
+    return sym
+
+
+def find_scan_var(
+    op: ComputedBuffer,
+    rw: "ReadWrites | None" = None,
+    layout: "FixedLayout | None" = None,
+) -> sympy.Symbol:
+    """Iteration symbol of the dim a ``Scan`` scans, in the namespace of ``rw``.
+
+    The analogue of ``find_reduction_var`` for a scan, on ``op``'s own layout
+    unless ``layout`` is given.
+    """
+    axis = scan_axis(op)  # validates ``op`` is a single-dim scan first
+    write, coords = _scan_write_coordinates(op, rw, layout)
+    return scan_var_from_coordinates(op, write, coords, axis)
 
 
 def is_index_masking_op(op: Operation) -> bool:

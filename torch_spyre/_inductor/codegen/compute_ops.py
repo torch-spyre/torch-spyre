@@ -236,6 +236,10 @@ def generate_constant_info(
                 encoded_value = 0x7FFE
             elif data_format == DataFormats.SEN169_FP16 and value == -DLFLOAT16_MAX:
                 encoded_value = 0xFFFE
+            elif data_format == DataFormats.SENINT16:
+                # encode_constant has no integer path; an int16 constant is its
+                # 16-bit pattern.
+                encoded_value = int(value) & 0xFFFF
             else:
                 encoded_value = encode_constant(value, data_format)
         except (ValueError, TypeError) as e:
@@ -1629,6 +1633,11 @@ def generate_sdsc(
                                     "attributes_": {
                                         "dataFormat_": sdsc_spec.data_format.name,
                                         "fidelity_": "regular",
+                                        **(
+                                            {"scanDim_": str(sdsc_spec.scan_dim)}
+                                            if sdsc_spec.scan_dim is not None
+                                            else {}
+                                        ),
                                     },
                                     "inputLabeledDs": [
                                         f"Tensor{i}-idx{i}"
