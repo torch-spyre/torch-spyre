@@ -36,6 +36,7 @@ from torch._inductor.ir import (
     Reduction,
     ReinterpretView,
     Scan,
+    _CollectiveKernel,
 )
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.graph import GraphLowering
@@ -189,11 +190,11 @@ _COST_PARAMS = CostParams(
     use_bundled_cost_model=False,
     # The coarse underfill and LX-spill derates: zero exponents drop the tile height
     # from both (``rpc**0 == 1``) and the 1.0 cap pins the underfill there, so each
-    # derate is exactly 1. CP-SAT cannot lower their fractional powers of a symbolic
-    # tile height at all (the whole cost objective would fall back to the
-    # lexicographic one). The annealer can, but is misled by them: the underfill
-    # derate divides a whole bundle's memory term by the efficiency of its smallest
-    # tile, which over-prices a tile several times over on real decoder blocks.
+    # derate is exactly 1. The annealer can price their fractional powers of a
+    # symbolic tile height, and so can CP-SAT now that its objective is lowered from
+    # tables, but the derates mislead: the underfill derate divides a whole bundle's
+    # memory term by the efficiency of its smallest tile, which over-prices a tile
+    # several times over on real decoder blocks.
     coarse_underfill_exp=0.0,
     coarse_underfill_col_exp=0.0,
     coarse_underfill_cap=1.0,
@@ -427,6 +428,23 @@ def _multi_output_extern_kernel_in_live_range(
         if outputs is not None and len(outputs) > 1:
             return True
     return False
+
+
+def _collective_accesses_buffer(graph: GraphLowering, uses: list[int]) -> bool:
+    """True if a collective or a wait reads or reduces the buffer in place.
+
+    Collectives run in spyre-comms on the buffer's HBM storage. With
+    config.enable_lx_context_switching on, the extern guard is off and
+    ``LxContextSwitchingPass`` skips collectives, so nothing else keeps such a
+    buffer out of LX: the wrapper then names a buffer it never allocated
+    (torch-spyre#6563). A validated drain plan, which repoints the collective at
+    an HBM copy, is the one exception (see the residency rule).
+
+    Only the ops that access the buffer matter, not its whole live range as in
+    :func:`_extern_kernel_in_live_range`: a collective never uses LX, so one that
+    runs while the buffer is resident cannot overwrite it.
+    """
+    return any(isinstance(graph.operations[i], _CollectiveKernel) for i in uses)
 
 
 def _loop_carry_mutation_target(
@@ -1090,6 +1108,13 @@ class _BufferResidencyChecks:
             and _multi_output_extern_kernel_in_live_range(self.graph, self.span)
         ):
             return "live across multi-output extern kernel"
+        return None
+
+    def collective(self) -> Optional[str]:
+        if config.enable_lx_context_switching and _collective_accesses_buffer(
+            self.graph, self.uses
+        ):
+            return "read by a collective"
         return None
 
     def indirect(self) -> Optional[str]:
@@ -3852,6 +3877,27 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
     ) -> Sequence[Any]:
         assert isinstance(solver, CoreDivisionLayoutSolver)
+        if (
+            config.auto_coarse_tiling
+            and solver.chooses_tilings()
+            and not solver.ranks_auto_tilings_by_cost()
+        ):
+            # The solver ranks the tilings of this search by an objective of its
+            # own and would set a cost expression aside (CP-SAT, by its ladder),
+            # so none is built. Building it extracts features and prices bundles
+            # over every tiled candidate, and a candidate that raises would log
+            # "cost objective unavailable" for an objective nothing uses.
+            logger.debug(
+                "cost objective not built: under auto_coarse_tiling %s ranks "
+                "tilings by its own objective",
+                type(solver).__name__,
+            )
+            result = solver.plan_layout_and_core_divisions(None)
+            if any(buffer.lx_relayout_plans for buffer in result):
+                raise AssertionError(
+                    "CoOptimizingAllocator does not support LX relayout"
+                )
+            return result
         menus = span_overflow_menus or {}
         bufmap = {buf.name: buf for buf in solver.buffers}
         # Built once here, not per op inside the loop below: every op's residency
@@ -3912,33 +3958,6 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         # `_cpsat_warn_on_cost_expr` as `ilp_solver_ortools._minimize_cost_expr` does.
         # Without that escape hatch a TypeError from ordinary drift, say a signature
         # change or a None in a term, is a silent objective loss no test can fail on.
-        if (
-            config.auto_coarse_tiling
-            and solver.chooses_tilings()
-            and solver.linear_cost_only()
-        ):
-            # The cost model is flat in both axes the tiling search moves along:
-            # it has no term for tile size and none for cut count, so every
-            # candidate tiling scores identically and the choice falls to
-            # whichever optimum the multi-worker portfolio reaches first (the
-            # same graph drew 1, 2, 3 or 4 cuts run to run at one identical
-            # objective value). Worse, it is not merely uninformative there --
-            # #3810 makes it raise on symbolic args once an op is output-tiled.
-            # Hand the solver no cost expression at all and let its
-            # lexicographic ladder rank residency, cuts, parallelism and
-            # division shape instead. Off this path the expression is unchanged
-            # and still the objective, also for span-overflow menus of several
-            # tilings (``_extra_tile_tiebreak`` orders their ties).
-            logger.debug(
-                "cost objective skipped: auto_coarse_tiling makes tile size and "
-                "cut count decision axes the cost model cannot score"
-            )
-            result = solver.plan_layout_and_core_divisions(None)
-            assert not any(buffer.lx_relayout_plans for buffer in result), (
-                "CoOptimizingAllocator does not support LX relayout"
-            )
-            return result
-
         bundle_terms: list = []
         # Feature extraction runs inside the same fallback: a candidate tiling
         # can raise Unsupported (an axis with no resolvable loop variable) or

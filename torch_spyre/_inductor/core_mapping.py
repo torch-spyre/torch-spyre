@@ -21,7 +21,7 @@ from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property, lru_cache
 from itertools import permutations, product
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
 
 import sympy
 from sympy import Expr, Integer, Mod, Symbol, floor, sympify
@@ -114,6 +114,30 @@ def _overlap(a: int, an: int, b: int, bn: int) -> bool:
     return a * bn < (b + 1) * an and b * an < (a + 1) * bn
 
 
+class _DimReach(NamedTuple):
+    """One dimension's view of the destination cores in ``transfer_edges``."""
+
+    dim: Any
+    source_split: int
+    destination_split: int
+    # Destination slot -> bitmask of the destination cores that own it.
+    cores_by_slot: dict[int, int]
+    # Source slot -> bitmask of the destination cores it overlaps; filled lazily.
+    reach: dict[int, int]
+
+    def cores_overlapping(self, source_slot: int) -> int:
+        cores = self.reach.get(source_slot)
+        if cores is None:
+            cores = 0
+            for slot, holders in self.cores_by_slot.items():
+                if _overlap(
+                    source_slot, self.source_split, slot, self.destination_split
+                ):
+                    cores |= holders
+            self.reach[source_slot] = cores
+        return cores
+
+
 def transfer_edges(
     source_splits: Mapping[Any, int],
     destination_splits: Mapping[Any, int],
@@ -131,14 +155,14 @@ def transfer_edges(
     """
     all_splits = source_splits.keys() | destination_splits.keys()
     destination_cores = list(destination_map)
-    per_dim: list[tuple[Any, int, int, dict[int, int], dict[int, int]]] = []
+    per_dim: list[_DimReach] = []
     for dim in all_splits:
         cores_by_slot: dict[int, int] = {}
         for bit, d_slice in enumerate(destination_map.values()):
             slot = d_slice.get(dim, 0)
             cores_by_slot[slot] = cores_by_slot.get(slot, 0) | (1 << bit)
         per_dim.append(
-            (
+            _DimReach(
                 dim,
                 source_splits.get(dim, 1),
                 destination_splits.get(dim, 1),
@@ -150,16 +174,8 @@ def transfer_edges(
     result = set()
     for s_core, s_slice in source_map.items():
         mask = everyone
-        for dim, source_split, destination_split, cores_by_slot, reach in per_dim:
-            a = s_slice.get(dim, 0)
-            cores = reach.get(a)
-            if cores is None:
-                cores = 0
-                for b, holders in cores_by_slot.items():
-                    if _overlap(a, source_split, b, destination_split):
-                        cores |= holders
-                reach[a] = cores
-            mask &= cores
+        for dim_reach in per_dim:
+            mask &= dim_reach.cores_overlapping(s_slice.get(dim_reach.dim, 0))
             if not mask:
                 break
         while mask:

@@ -360,8 +360,7 @@ The relevant code lives under `torch_spyre/_inductor/scratchpad/`:
 | `plan_solver.py` | `MemoryPlanSolver` ABC (declarative exclusion via `partition`/`excluded`), `LifetimeBoundBuffer` |
 | `firstfit_bestfit_solver.py` | `FirstFitLayoutSolver`, `BestFitLayoutSolver` |
 | `ilp_solver_ortools.py` | `CpSatLayoutSolver` (OR-Tools CP-SAT) |
-| `cpsat_expr_printer.py` | `cost_expr_to_cpsat`, lowering the sympy cost expression into the CP-SAT objective |
-| `cpsat_table_lowering.py` | `lower_cost_with_tables`, the cost expression as exact element tables, linear sums and `lin_min`/`lin_max`, under `config.cpsat_table_lowering` |
+| `cpsat_table_lowering.py` | `lower_cost_with_tables`, the sympy cost expression as the CP-SAT objective: exact element tables, linear sums and `lin_min`/`lin_max` |
 | `simulated_annealing.py` | `SimulatedAnnealingLayoutSolver` |
 | `cooling_schedules.py` | cooling schedules for the annealing search |
 | `torch_spyre/csrc/perm_layout_native.cpp` | `NativePermutationLayoutSolver`, the C++ permutation packer |
@@ -466,6 +465,7 @@ The checks, in evaluation order (the first failure is the reason reported):
 | `read by restickify` | A transposed or uncertified local read may cross cores. The joint solver checks each candidate division, so the committed-division barrier can reject a valid candidate (#4655). | fixed divisions agree or exact local-read proof | None | `test_buffer_residency_adapter_rejection_strings` |
 | `extern kernel user or live across extern kernel` | Extern kernels read HBM. PR #3683 added this guard; enable_lx_context_switching uses LxContextSwitchingPass to dump and restore LX around the call. | extern boundary protected | None | `test_buffer_residency_adapter_rejection_strings` |
 | `live across multi-output extern kernel` | Multi-output extern calls need HBM under either flag setting. LxContextSwitchingPass does not bracket them; the earlier extern guard handles the disabled case. | multi-output boundary protected | None | `test_buffer_residency_adapter_rejection_strings` |
+| `read by a collective` | Collectives read and reduce their operand in HBM. LxContextSwitchingPass does not bracket them, and the extern guard handles the disabled case (#6563). | collective reads HBM | Drained loop carry: `validated_drain_plans` (collective repointed at the drain) | `test_buffer_residency_adapter_rejection_strings`; `test_a_returned_carry_reduced_in_place_drains_with_its_collective` |
 | `index tensor or indirectly accessed` | Data-dependent indices and the values they address resolve through HBM. | direct addressing | None | `test_buffer_residency_adapter_rejection_strings` |
 | `graph output is a ReinterpretView` | A boundary output clone cannot rewrap a ReinterpretView. | rewritable output clone | None | `test_buffer_residency_adapter_rejection_strings` |
 | `graph output mutated after production` | An output clone placed after its producer would copy a stale value before a later mutation. Only a validated drain plan moves that clone after the counted loop. | output clone sees final value | Validated output drain: `validated_drain_plans` (clone follows counted loop) | `TestLoopCarryLxEligibility` |
@@ -690,21 +690,20 @@ Those two modes minimize two different objectives:
   the matmul roofline term can pay for a spill.
   `_minimize_cost_expr` (`scratchpad/ilp_solver_ortools.py`) maps each
   sympy symbol onto the matching CP-SAT decision variable and lowers the
-  whole expression into the constraint model via `cost_expr_to_cpsat`
-  (`_SympyExprToCpSat` in
-  `scratchpad/cpsat_expr_printer.py`), so CP-SAT searches it symbolically
-  rather than evaluating it per candidate. With `config.cpsat_table_lowering`
-  on, `lower_cost_with_tables` (`scratchpad/cpsat_table_lowering.py`) lowers
-  it instead: every cost value computed in floating point before the solve,
-  CP-SAT reading which entry of a table applies, and an expression the tables
-  cannot lower raising `TableLoweringError`. With span-overflow menus (see
+  whole expression into the constraint model via `lower_cost_with_tables`
+  (`scratchpad/cpsat_table_lowering.py`): every cost value is computed in
+  floating point before the solve, and CP-SAT works out which entry of a
+  table applies. With span-overflow menus (see
   [Span-overflow tiling in the solve](#span-overflow-tiling-in-the-solve)),
   the cuts' copy traffic is added, and a tie-break term sends ties between
-  tilings to the fewest tiles. When there is no usable
-  expression -- symbolic shapes, a serialized capture, `auto_coarse_tiling`
-  on with the printer (the allocator withholds it, the model being flat in
-  tile size), or the printer raising -- the solve falls back to the ladder above, which
-  knows no relayout price and therefore pins every relayout copy out. See
+  tilings to the fewest tiles. An expression the tables cannot lower raises
+  `TableLoweringError`, which fails the compile unless
+  `config.cpsat_table_lowering_fallback` (`CPSAT_TABLE_LOWERING_FALLBACK=1`)
+  is on. When there is no usable expression -- symbolic shapes, a
+  serialized capture, `auto_coarse_tiling` on (the solver ranks tilings by
+  the ladder, so the allocator builds it none), or a refusal with the
+  fallback on -- the solve falls back to the ladder above, which knows no
+  relayout price and therefore pins every relayout copy out. See
   [The co-optimizer](co_optimizer.md#cost-model) for how both production
   solvers consume the same expression, and
   [Analytical Cost Model](cost_model.md) for the pricing itself.

@@ -42,6 +42,19 @@ _PROBE = (
 # cases share one probe per shape.
 _probe_cache: dict[tuple[str, int], tuple[bool, str]] = {}
 
+# Set by promote_vf_mode_to_emulation(): this process was launched in VF
+# mode and the sharding conftest rewrote it into the emulation shape before
+# the Flex runtime loaded. The wrapper (device_suite.py) reads it to tell a
+# promoted session (whose in-process tests cover one shape) from a process
+# the user launched directly in an emulation shape.
+_promoted_to_emulation = False
+
+
+def session_promoted() -> bool:
+    """Whether this session was promoted from VF mode into the emulation
+    shape by the sharding conftest (see promote_vf_mode_to_emulation)."""
+    return _promoted_to_emulation
+
 
 def mode_usable(mode_env: dict[str, str], shards: int) -> tuple[bool, str]:
     """Whether a child process in this device mode can open the card.
@@ -111,6 +124,8 @@ def promote_vf_mode_to_emulation() -> bool:
         # so the rewrite is safe.
         pass
     os.environ["FLEX_DEVICE"] = "EMUL1p5"
+    global _promoted_to_emulation
+    _promoted_to_emulation = True
     shards = num_shards()
     if shards not in (8, 16):
         os.environ["SENCORES"] = "8"
