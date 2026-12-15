@@ -165,20 +165,26 @@ def _step_budget(n: int) -> int:
 # Fixed proposal weights over the move types. Reorder's weight is effectively 0
 # while every eligible buffer is resident, and relayout's on a graph with no
 # relayout copy (see :meth:`_applicable_moves`).
-_MOVE_WEIGHTS = {"reorder": 0.5, "flip": 0.3, "recolor": 0.2, "relayout": 0.2}
+#
+# These and the three knobs below are the best point of the #5528 sweep (a
+# fractional factorial over all six, with best-of-N restarts). Against the
+# earlier setting (reorder 0.5, recolor 0.2, relayout 0.2, burst 0.1, anchor
+# 0.5, cooling span 1000) they anneal about 10% faster at equal steps; the
+# energy is no worse, but its gain was not significant on held-out models.
+_MOVE_WEIGHTS = {"reorder": 1.0, "flip": 0.3, "recolor": 0.1, "relayout": 0.1}
 
 # Layout-burst length as a fraction of the buffer count. The burst warms ``pi`` to
 # the new footprints before a compound structural move is judged.
-_BURST_FRACTION = 0.1
+_BURST_FRACTION = 0.2
 
 # How often a recolor anchor is drawn untiled outright (see
 # ``_GeneratedDivisions._draw_tiling``). Flat, and deliberately not a per-dim
 # opt-out: the probability of proposing an untiled region must not decay with the
 # number of tileable dims.
-_UNTILED_ANCHOR_PROB = 0.5
+_UNTILED_ANCHOR_PROB = 0.75
 
 # The geometric cool spans t0 down to t0 / _COOLING_SPAN.
-_COOLING_SPAN = 1000.0
+_COOLING_SPAN = 10000.0
 
 # Cause recorded for a buffer the SA engine left out of LX.
 _SOLVER_CHOSE_SPILL = "spilled by solver (no residency benefit / no room)"
