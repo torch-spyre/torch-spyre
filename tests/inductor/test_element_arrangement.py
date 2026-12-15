@@ -31,6 +31,7 @@ from unittest import mock
 import pytest
 import sympy
 import torch
+from torch._dynamo.exc import BackendCompilerFailed
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.exc import InductorError
 from torch._inductor.ir import ComputedBuffer, Pointwise
@@ -1990,11 +1991,14 @@ class TestEAShuffle:
     }
 
     @_FP16
+    @pytest.mark.parametrize(
+        "ea", [EA.DL16_TO_FP32, EA.FP32_TO_DL16], ids=["dl16_to_fp32", "fp32_to_dl16"]
+    )
     @pytest.mark.parametrize("shape", [(4, 128), (64, 256)], ids=lambda s: str(s))
     @pytest.mark.parametrize("program", list(SCAN_PROGRAMS))
-    def test_scan_requires_standard_ea(self, program, shape, fp16):
+    def test_scan_requires_standard_ea(self, program, shape, fp16, ea):
         """non_zero_pos_to_idx needs a STANDARD input: a staggered one is shuffled."""
-        self._check(self.SCAN_PROGRAMS[program], shape, fp16, reset_dynamo=True)
+        self._check(self.SCAN_PROGRAMS[program], shape, fp16, ea=ea, reset_dynamo=True)
 
     @_FP16
     def test_scan_standard_input_not_shuffled(self, fp16):
@@ -2008,22 +2012,125 @@ class TestEAShuffle:
         assert_ea(result, EA.STANDARD)
         assert_val(fn, (x,), result)
 
-    @pytest.mark.xfail(
-        raises=InductorError,
-        strict=True,
-        reason="6676: EA shuffle for sliced operands is not yet supported",
-        match="no mechanism to resolve stick incompatibility",
-    )
     @_FP16
-    def test_ea_shuffle_of_sliced_operand(self, fp16):
-        """A staggered operand sliced out of a larger buffer and shuffled."""
+    @pytest.mark.parametrize("shape", [(4, 128), (64, 256)], ids=lambda s: str(s))
+    def test_scan_after_downcast_routed_ids(self, shape, fp16):
+        """Routed token IDs built exactly from a scan after a downcast (#6875).
 
-        def fn(x, y):
-            return x[:, 32:96].to(y.dtype) + y[:, 32:96]
+        MoE routing scans membership weights positionally after a staggering
+        FP32-to-FP16 conversion and offsets the positions by an expert base
+        (#6875 review). The weights hold zeros (unselected tokens), so only the
+        selected ones are numbered; the base lies beyond fp16's exact integer
+        range (2048), so the routed IDs are built in fp32 from the scan
+        positions, as the application stack does. Every value is an integer,
+        exact in each dtype on the path, so the comparison is exact.
+        """
+        weights = _small_int_fp16(shape, 7).float()
 
-        x = torch.randn(4, 128, dtype=torch.float32).to(DEVICE_NAME)
-        y = torch.randn(4, 128, dtype=fp16).to(DEVICE_NAME)
-        _run(fn, x, y, reset_dynamo=True)
+        def fn(w):
+            scan = torch.ops.spyre.non_zero_pos_to_idx(w.to(fp16), 0, -1.0)
+            return scan.float() + 4096.0
+
+        result = _run(fn, weights.to(DEVICE_NAME), reset_dynamo=True)
+        assert_val(fn, (weights,), result)
+
+    # Consumers of the sliced staggered operand beyond the elementwise add
+    # (#6875 review): the reductions read it down the rows and along the
+    # stick, so the restickified fp32 input must be sized for the stick dim
+    # the consumer needs; each runs with the programs listed for it.
+    # consumer: (how to combine the slices, programs it runs in)
+    SLICED_OPERAND_CONSUMERS = {
+        "add": (lambda a, b: a + b, ("convert_then_slice", "slice_then_convert")),
+        "sum_rows": (
+            lambda a, b: a.sum(dim=0) + b.sum(dim=0),
+            ("convert_then_slice",),
+        ),
+        "sum_cols": (
+            lambda a, b: a.sum(dim=-1) + b.sum(dim=-1),
+            ("slice_then_convert",),
+        ),
+    }
+    SLICED_OPERAND_CASES = [
+        pytest.param(program, consumer, id=f"{consumer}-{program}")
+        for consumer, (_, programs) in SLICED_OPERAND_CONSUMERS.items()
+        for program in programs
+    ]
+
+    @_FP16
+    @pytest.mark.parametrize(
+        "shape", [(4, 128), (3, 256), (64, 256)], ids=lambda s: shapes2key((s,))
+    )
+    @pytest.mark.parametrize("program, consumer", SLICED_OPERAND_CASES)
+    def test_ea_shuffle_of_sliced_operand(self, program, shape, fp16, consumer):
+        """A staggered operand sliced out of a larger buffer and shuffled (#6676).
+
+        The slice starts inside a stagger unit of the downcast result (32:96 of
+        128 fp16 columns), so no layout of the sliced result can serve the
+        consumer: the fp32 input is restickified before the downcast instead.
+        Whether the conversion runs before or after the slice, the consumer
+        reads the same elements. Small integers are exact in every dtype on the
+        path, so the reduction sums (at most 64 values of at most 7) are exact
+        in fp16 too.
+        """
+        combine, _ = self.SLICED_OPERAND_CONSUMERS[consumer]
+        if program == "convert_then_slice":
+
+            def fn(x, y):
+                return combine(x.to(y.dtype)[:, 32:96], y[:, 32:96])
+        else:
+
+            def fn(x, y):
+                return combine(x[:, 32:96].to(y.dtype), y[:, 32:96])
+
+        self._check(fn, shape, fp16, ea=EA.FP32_TO_DL16, reset_dynamo=True)
+
+    # The two do not overlap: @expects_raise only tags the test so the
+    # LX-planning suite does not copy it (the rejection fires before the second
+    # op that suite appends); the pytest.raises below is what asserts the
+    # rejection. Generated tests get both from the ``expect_raise`` PARAMS key
+    # (test_inductor_ops.py); a hand-written test must say them separately.
+    @expects_raise
+    @_FP16
+    def test_ea_shuffle_of_sliced_operand_one_row(self, fp16):
+        """One row leaves no dim to move the fp32 stick onto, so it is rejected.
+
+        TODO(#5556): restickify the staggered tensor itself, so a slice of it
+        can be read back; until then this fails at compile time, not with wrong
+        values.
+        """
+        with pytest.raises(
+            (InductorError, BackendCompilerFailed),
+            match="no mechanism to resolve stick incompatibility",
+        ):
+            self._check(
+                lambda x, y: x.to(y.dtype)[:, 32:96] + y[:, 32:96],
+                (1, 128),
+                fp16,
+                ea=EA.FP32_TO_DL16,
+                reset_dynamo=True,
+            )
+
+    @expects_raise
+    @_FP16
+    def test_ea_shuffle_of_sliced_operand_matmul(self, fp16):
+        """A matmul consumer of the slice is rejected today.
+
+        The matmul requires a fixed input layout, but the slice starts inside
+        a stick, and removing that in-stick offset would take two
+        restickifies, which the planner cannot route yet (#7079).
+        TODO(#7079): when that lands, fold this into
+        test_ea_shuffle_of_sliced_operand as a positive consumer.
+        """
+        with pytest.raises(
+            InductorError, match="double-restickify is not yet supported"
+        ):
+            self._check(
+                lambda x, y: x.to(y.dtype)[:, 32:96] @ y[:, 32:96].t(),
+                (4, 128),
+                fp16,
+                ea=EA.FP32_TO_DL16,
+                reset_dynamo=True,
+            )
 
 
 class TestEAValidateOps:
