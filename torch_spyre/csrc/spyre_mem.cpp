@@ -2750,7 +2750,9 @@ at::Tensor spyre_copy_from(const at::Tensor& self, const at::Tensor& dst,
       self.is_privateuseone()
           ? spyre_impl_or_reject(self, "a copy", kCopyAdvice)
           : nullptr;
-  if (dst.is_privateuseone()) spyre_impl_or_reject(dst, "a copy", kCopyAdvice);
+  SpyreTensorImpl* dst_impl =
+      dst.is_privateuseone() ? spyre_impl_or_reject(dst, "a copy", kCopyAdvice)
+                             : nullptr;
   SpyreStream stream;
   at::Tensor alloc_view;
   at::Tensor cpu_alloc;
@@ -2865,6 +2867,76 @@ at::Tensor spyre_copy_from(const at::Tensor& self, const at::Tensor& dst,
           cpu_alloc = at::empty(alloc_sizes, dst.options());
           copy_from = &alloc_view;
           copy_to = &cpu_alloc;
+        }
+      }
+    }
+  }
+
+  // A CPU source with an expanded (stride-0) dim of size > 1 cannot be
+  // described by a DCI in general: the broadcast recognition in
+  // get_device_stride_infos matches device dims to expanded host dims by
+  // extent, which fails when the expanded dim spans several device dims
+  // (issue 6543 case 1: only column 0 of each row was written) or when the
+  // copy targets a slice of a larger allocation (issue 6543 case 2: only
+  // the slice's first row was written); the dims then silently collapse to
+  // size 1. Materialize such a source once on the host, as copy_sharded
+  // does, so the copy runs through the dense (or sliced-destination)
+  // path. The trigger is deliberately narrow: gapped and transposed views,
+  // which the stride-map conversion handles (#6403), and size-1 stride-0
+  // dims (e.g. from unsqueeze), which the DCI already describes, keep
+  // their layout. copyAsync keeps a temporary source alive across the
+  // DMA: with stage_pageable_h2d (a non-blocking copy) it stages the
+  // source before returning (a pinned buffer on the identity path, a
+  // flex-owned conversion staging on the calling thread otherwise), and
+  // on the identity path without staging it holds the host storage until
+  // completion. A non-blocking copy from the local dense tensor is
+  // therefore safe.
+  //
+  // One destination shape must keep the expanded source: a layout that
+  // itself declares a broadcast dim (a stride_map entry of 0 on a device
+  // dim of size > 1, such as the explicit layout handed to
+  // x.expand(...).to(device_layout=...)) is only describable by a source
+  // that still has the matching stride-0 dim. The stride-map rewrite
+  // cannot fill the zeroed entry for a dense source -- get_dim_map matches
+  // host dims to device dims by stride value, and no dense stride is <= 0
+  // -- so a materialized source would collapse that dim to size 1 and
+  // write only the first row (test_to_spyre_layout_explicit_expanded).
+  // Skip materialization exactly when the broadcast branch of
+  // get_device_stride_infos will handle the copy: a non-innermost device
+  // dim of the destination's layout with stride_map 0 and size > 1 that
+  // the source's expanded dim matches by extent (the branch's own
+  // condition, innermost exclusion included). Everywhere else the dense
+  // (or sliced-destination) path is the describable one, so the source is
+  // materialized. dst_impl is the layout of copy_to here: the staging
+  // redirect above only repoints copy_to at a CPU buffer, never at another
+  // device tensor.
+  at::Tensor dense_src;
+  if (copy_from->is_cpu() && copy_to->is_privateuseone() &&
+      dst_impl != nullptr) {
+    const auto& dst_layout = dst_impl->spyre_layout;
+    const auto& src_sizes = copy_from->sizes();
+    const auto& src_strides = copy_from->strides();
+    const size_t dst_device_rank = dst_layout.stride_map.size();
+    bool broadcast_path_handles = false;
+    for (size_t i = 0; i < dst_device_rank && !broadcast_path_handles; i++) {
+      if (dst_layout.stride_map[i] != 0 || dst_layout.device_size[i] <= 1) {
+        continue;
+      }
+      // The broadcast branch excludes the innermost device dim.
+      if (i + 1 >= dst_device_rank) continue;
+      for (int64_t h = 0; h < copy_from->dim(); h++) {
+        if (src_strides[h] == 0 && src_sizes[h] == dst_layout.device_size[i]) {
+          broadcast_path_handles = true;
+          break;
+        }
+      }
+    }
+    if (!broadcast_path_handles) {
+      for (int64_t i = 0; i < copy_from->dim(); i++) {
+        if (src_strides[i] == 0 && src_sizes[i] > 1) {
+          dense_src = copy_from->contiguous();
+          copy_from = &dense_src;
+          break;
         }
       }
     }
