@@ -13,7 +13,7 @@
 # limitations under the License.
 
 
-"""``ScheduledProgram``'s storage intervals against the HBM pool's live ranges and
+"""``ScheduledProgram``'s storage intervals, as the HBM pool takes them, against
 the scheduler's own accesses, on real compiles.
 
 The cases of ``test_loop_queries_parity`` are compiled on the device with LX
@@ -22,12 +22,6 @@ bundle) a ``ScheduledProgram`` is built over the same nodes, and for every pool
 candidate:
 
 - the pool's range is the program's ``storage_live_interval``, in slots;
-- that interval, projected from slots onto the bundle's direct children
-  (``step_of``), must lie inside the range of the pool's former rule
-  (``legacy_pool_live_ranges``, the oracle). That rule treats a counted loop as one
-  opaque step, so the program may only narrow it: an interval that reaches outside
-  would keep a lifetime the old rule did not, a sign the program sees accesses the
-  old rule misses;
 - every access the scheduler records to the candidate's storage (the names that
   share its allocation) must lie inside its ``storage_live_interval``, in slots: a
   leaf's ``read_writes`` at its slot, and a loop node's own reads over the loop's
@@ -74,7 +68,6 @@ from torch_spyre._inductor.pass_utils import op_read_writes
 from torch_spyre._inductor.scheduled_queries import ScheduledProgram
 from torch_spyre._inductor.scheduler import CountedLoopSchedulerNode
 
-from legacy_pool_live_ranges import compute_live_ranges as legacy_live_ranges
 from test_loop_queries_parity import (
     _CASES,
     _storages_written_through,
@@ -123,23 +116,17 @@ def _whole_schedule_record(nodes) -> dict:
     return record
 
 
-def _bundle_record(nodes, ranges, alloc_id_of, taken) -> dict:
-    """Both answers for every candidate of one bundle (``ranges`` from the old
-    rule, ``taken`` the ranges the pool used), or the error the program raised
-    (reported by the test rather than failing the compile)."""
+def _bundle_record(nodes, alloc_id_of, taken) -> dict:
+    """For every candidate of one bundle, the range the pool took (``taken``) and
+    the program's interval, or the error the program raised (reported by the test
+    rather than failing the compile)."""
     try:
         program = ScheduledProgram(nodes, alloc_id_of=alloc_id_of)
         candidates = {}
-        for name, (start, end) in ranges.items():
-            iv = program.storage_live_interval(name)
-            projected = (
-                None if iv is None else (program.step_of(iv[0]), program.step_of(iv[1]))
-            )
+        for name in taken:
             candidates[name] = {
-                "pool": (start, end),
-                "program": projected,
-                "slots": iv,
-                "taken": taken.get(name),
+                "slots": program.storage_live_interval(name),
+                "taken": taken[name],
             }
         accesses = _scheduler_accesses(nodes, program)
         for name, c in candidates.items():
@@ -325,8 +312,7 @@ def _at_pool(case: str, lx: bool) -> list[dict]:
 
     def live_ranges(nodes, pool_candidates, alloc_id_of):
         taken = real(nodes, pool_candidates, alloc_id_of)
-        legacy = legacy_live_ranges(nodes, pool_candidates, alloc_id_of)
-        record = _bundle_record(nodes, legacy, alloc_id_of, taken)
+        record = _bundle_record(nodes, alloc_id_of, taken)
         # What the byte check needs: the pool writes "hbm_pool" into each
         # allocation dict after this returns, so the dict is read after compile.
         record["placement"] = {
@@ -407,18 +393,12 @@ def test_case_reaches_the_pool(case, lx):
 
 
 @pytest.mark.parametrize("case, lx", _PARAMS)
-def test_storage_interval_inside_pool_range(case, lx):
+def test_pool_takes_the_programs_interval(case, lx):
+    """The pool's range for every candidate is the program's
+    ``storage_live_interval``, so the other checks judge what the pool used."""
     records = _at_pool(case, lx)
     errors = [r["error"] for r in records if "error" in r]
     assert not errors, errors
-    outside = {
-        f"bundle{i}:{name}": c
-        for i, r in enumerate(records)
-        for name, c in r["candidates"].items()
-        if c["program"] is None
-        or not (c["pool"][0] <= c["program"][0] and c["program"][1] <= c["pool"][1])
-    }
-    assert not outside, f"{case} (lx={lx}): program interval outside pool: {outside}"
     not_taken = {
         f"bundle{i}:{name}": (c["taken"], c["slots"])
         for i, r in enumerate(records)

@@ -171,10 +171,10 @@ built or at its first buffer query) raises under the loop checks (pytest, or
 `TORCH_SPYRE_CHECK_LOOPS=1`). Otherwise the pool logs a warning and keeps every
 candidate of that bundle live at once, so none of them share bytes.
 
-The pool's former rule treated a counted loop as one opaque step. It is kept
-as the oracle of a parity test (`tests/inductor/test_scheduled_queries_parity.py`),
-which checks that every interval lies inside it, that every widening above
-covers its loop, and that no two live storages share pool bytes.
+A parity test (`tests/inductor/test_scheduled_queries_parity.py`) checks these
+intervals on real compiles, against the scheduler's own records rather than the
+engine. Every access to a storage lies inside its interval, every widening
+above covers its loop, and no two live storages share pool bytes.
 
 Only bundles with at least one pool-eligible buffer get an entry in
 `V.graph.hbm_pool_sizes`; bundles with no pool candidates get no pool
