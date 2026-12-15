@@ -38,6 +38,7 @@ from .constants import (
     RESTICKIFY_SUPPORTED_DEVICE_DTYPES,
     STAGGERED_EAS,
 )
+from .loop_node import all_ops
 from .pass_utils import (
     compute_restickify_needed,
     compute_size1_restickify_target,
@@ -908,6 +909,5 @@ def beam_global_min_cost(operations: list) -> None:
 
 def optimize_restickify_locations(graph: GraphLowering) -> None:
     """Select restickify locations for all ops, minimizing total restickify cost."""
-    operations = graph.operations
     logger.info("optimizer: beam (global)")
-    beam_global_min_cost(operations)
+    beam_global_min_cost(list(all_ops(graph.operations)))

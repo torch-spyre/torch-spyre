@@ -23,7 +23,7 @@ from torch._inductor.dependencies import ReadWrites
 from torch._inductor.graph import GraphLowering
 
 from .loop_node import LoopCarryRecord
-from .loop_node import LoopNode, all_ops, remove_op
+from .loop_node import LoopNode, all_ops, flat_view, remove_op
 from .loop_node import _nodes_in as loop_nodes_in
 
 
@@ -35,7 +35,7 @@ def live_operations(graph: GraphLowering) -> frozenset[str]:
     and keeps that target live in turn.  Liveness propagates backwards over
     ``graph.operations``, which is in topological order.
     """
-    operations = graph.operations
+    operations = flat_view(graph.operations)
     # A graph input or a constant counts as observable: an ``out=`` destination
     # or a frozen parameter is read again after the call while appearing in no
     # output list. ``mutated_buffers`` is deliberately not consulted -- it
@@ -187,7 +187,7 @@ def deadcode_elimination(graph: GraphLowering) -> None:
     modified in-place; the relative order of surviving operations is
     preserved.
     """
-    operations = graph.operations
+    operations = flat_view(graph.operations)
     live_ops = live_operations(graph)
 
     dead: list[Operation] = []

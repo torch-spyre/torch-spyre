@@ -253,33 +253,8 @@ _FORMAT = "Bfinal: format_operations prints the nesting, so it needs a walk"
 _SUBGRAPH = "a body subgraph's own list, not graph.operations"
 
 _UNMIGRATED_READS: dict[str, tuple[str, ...]] = {
-    "deadcode_elimination.py::live_operations": (_B3,),
-    "deadcode_elimination.py::deadcode_elimination": (_B3,),
-    "element_arrangement.py::validate_ops": (_B3,),
-    "element_arrangement.py::_mark_mismatched_ea": (_B3,),
-    "element_arrangement.py::insert_ea_shuffle": (_B3,),
-    "enforce_indirect_access_layout.py::_insert_relayout_copy": (_B3,),
-    "enforce_indirect_access_layout.py::enforce_indirect_access_layout": (_B3,),
-    "fold_shared_indirect_dims.py::fold_shared_indirect_dims": (
-        _B3,
-        _B3,
-    ),
-    "insert_restickify.py::insert_restickify": (_B3,),
-    "insert_restickify.py::finalize_layouts": (_B3,),
-    "insert_restickify.py::insert_post_mutation_restickify": (_B3,),
-    "insert_restickify.py::validate_no_restickify_on_mutation_targets": (_B3,),
     "loop_carries.py::apply_loop_carries": (_PROBE,),
     "loop_queries.py::LoopProgram.__init__": (_PROBE,),
-    "nonstick_dim_order.py::_insert_mutation_relayout_copy": (_B3,),
-    "optimize_restickify.py::optimize_restickify_locations": (_B3,),
-    "padding.py::insert_bmm_padding": (_B3,),
-    "padding.py::_clone_input_for_padding": (
-        _B3,
-        _B3,
-    ),
-    "padding.py::insert_restickify_padding": (_B3,),
-    "padding.py::insert_staggered_ea_padding": (_B3,),
-    "pass_utils.py::output_is_indirectly_mutated": (_B3,),
     "passes.py::_log_after_pass": (_FORMAT,),
     "passes.py::_flat_operations": (
         _RUNNER,
@@ -293,11 +268,6 @@ _UNMIGRATED_READS: dict[str, tuple[str, ...]] = {
         _B3,
     ),
     "passes.py::CustomPreSchedulingPasses._run_one_pass": (_B3,),
-    "propagate_layouts.py::propagate_spyre_tensor_layouts": (
-        _B3,
-        _B3,
-        _B3,
-    ),
     "read_copy_elision.py::project_transport_read_copies": (_B3,),
     "read_copy_elision.py::elide_proven_read_copies": (_B3,),
     "scratchpad/allocator.py::_mutation_target_names": (_B4,),

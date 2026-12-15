@@ -3582,7 +3582,7 @@ def output_is_indirectly_mutated(op: "Operation | None") -> bool:
         return False
     out_name = get_name()
     try:
-        operations = list(V.graph.operations)
+        operations = list(all_ops(V.graph.operations))
     except (AttributeError, KeyError, RuntimeError):
         return False
     for other in operations:
