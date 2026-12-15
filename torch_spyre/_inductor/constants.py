@@ -185,6 +185,7 @@ SPYRE_FP32_OPS = [
     "rsqrt",
     "topkvalue",
     "topkindex",
+    "non_zero_pos_to_idx",
     "floor",
     "to_dtype",
     "maximum",
@@ -202,6 +203,7 @@ SPYRE_FP32_OPS = [
     "log",
     "count_non_zero_round_up",
     "count_non_zero_div_ceil",
+    "log1p",
 ]
 
 # Native integer op names.  SpyreOpFuncs.add/mul emit these names directly when
@@ -210,6 +212,18 @@ SPYRE_FP32_OPS = [
 ADDI32TOI32_OP = "addi32toi32"
 MULI32TOI32_OP = "muli32toi32"
 SPYRE_INT32_OPS: frozenset[str] = frozenset({ADDI32TOI32_OP, MULI32TOI32_OP})
+# The device RNG's ops (torch_spyre/ops/_stateless_rng.py). Its 16-bit add is the back
+# end's "add" on int16 data; only an op carrying INT16_WORDS_KEY in its op_info may
+# use it, so aten ops on int16 tensors stay unsupported.
+ROTLXORI16_OP = "rotlxori16"
+I16_LOW24_TO_FP32_OP = "i16_low24_to_fp32"
+I16_TOP3_TO_FP32_OP = "i16_top3_to_fp32"
+INT16_WORDS_KEY = "int16_words"
+SPYRE_INT16_OPS: frozenset[str] = frozenset({ROTLXORI16_OP})
+# Ops reading int32 elements (two 16-bit cipher words each) and writing fp32.
+SPYRE_I16_TO_FP32_OPS: frozenset[str] = frozenset(
+    {I16_LOW24_TO_FP32_OP, I16_TOP3_TO_FP32_OP}
+)
 
 # DLFloat16's largest finite value (0x7FFE); 0x7FFF is NaN-Infinity.
 DLFLOAT16_MAX = (1.0 + 510.0 / 512.0) * float(2**32)
@@ -259,6 +273,14 @@ TOPK_MAX_K = 128
 # topkindex counts in the input dtype, so we limit input size based on dtype integer precision
 FP16_TOPK_MAX_DIM = 1024
 BF16_TOPK_MAX_DIM = 256
+
+NON_ZERO_POS_TO_IDX_OP = "non_zero_pos_to_idx"
+SCAN_OPS = frozenset({NON_ZERO_POS_TO_IDX_OP})
+# The counter is held in the input dtype. A float16 tensor lives on the device in
+# DL16, whose 10-bit significand holds integers exactly only up to 2**10 (the
+# same limit as FP16_TOPK_MAX_DIM, #5847); float32 is exact up to 2**24.
+NON_ZERO_POS_TO_IDX_MAX_LEN = 1024
+NON_ZERO_POS_TO_IDX_MAX_LEN_FP32 = 2**24
 
 # count_non_zero_{round_up,div_ceil}: count the non-zeros along the reduction
 # dim, then round the count up to a multiple of `roundup` or divide it by

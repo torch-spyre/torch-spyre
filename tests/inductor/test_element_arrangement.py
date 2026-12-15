@@ -31,6 +31,7 @@ from unittest import mock
 import pytest
 import sympy
 import torch
+from torch._dynamo.exc import BackendCompilerFailed
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.exc import InductorError
 from torch._inductor.ir import ComputedBuffer, Pointwise
@@ -1180,16 +1181,6 @@ def _build_ea_dci_tests():
 EA_D2H_TEST_PARAMS = _build_ea_dci_tests()
 
 
-def _whole_stick_pairs_rejected(expected_ea, shape):
-    # fp16 -> fp32 restores whole fp32 stick pairs. A stick dim of at most one fp32
-    # stick (32 elements) only gets a single fp32 stick, so half of each pair has
-    # nowhere to go. Wider dims are padded to a whole pair by #5048.
-    # Note: shape[-1] is safe for 0-dim shapes () because expected_ea is forced
-    # to STANDARD in those cases, so the expected_ea == DL16_TO_FP32 check
-    # short-circuits and will not reach shape[-1].
-    return expected_ea == ElementArrangement.DL16_TO_FP32 and shape[-1] <= 32
-
-
 def _convert_one_row_per_core(x, dst_dtype):
     """Convert on device with one M row per core.
 
@@ -1227,15 +1218,208 @@ def test_ea_restore_d2h(src_dtype, dst_dtype, expected_ea, shape):
     y = _convert_one_row_per_core(x, dst_dtype)
     assert_ea(y, expected_ea)
 
-    if _whole_stick_pairs_rejected(expected_ea, shape):
-        with pytest.raises(RuntimeError, match="requires whole stick pairs"):
-            y.cpu()
-        return
-
     got = y.cpu()
     assert got.dtype == ref.dtype
     assert got.shape == ref.shape
     assert torch.equal(got, ref)
+
+
+@pytest.mark.parametrize("rows", [8, 64])
+def test_int_conversion_with_one_element_per_stick_is_standard(rows):
+    """An int result whose sticks hold one element each is STANDARD.
+
+    The first column of a float16 tensor, converted to int32 through float32,
+    has one element per stick, which every arrangement leaves in place, so the
+    conversion tags it STANDARD rather than staggered, and it reads back.
+    """
+    x = _small_int_fp16((rows, 256), 7, base=1)
+
+    def fn(a):
+        return a[:, :1].to(torch.int32)
+
+    torch._dynamo.reset()
+    y = torch.compile(fn, dynamic=False)(x.to(DEVICE_NAME))
+    assert_ea(y, ElementArrangement.STANDARD)
+    assert torch.equal(y.cpu(), fn(x))
+
+
+# Slices of a float32 result whose stick dim fits one fp32 stick, so its pair is
+# completed by padding: (base shape, slice).
+_PADDED_PAIR_SLICES = {
+    "leading_rows": ((4, 16), lambda y: y[:2]),
+    "trailing_rows": ((4, 32), lambda y: y[1:]),
+    "middle_dim": ((2, 3, 16), lambda y: y[:, :2]),
+    "select": ((4, 16), lambda y: y[0]),
+}
+_VIEW_OF_PADDED_PAIR = "view of a DL16_TO_FP32 tensor"
+_H2D_INTO_SLICE = "Copying into a slice of a device tensor with element arrangement"
+
+
+def _padded_pair_float32(x):
+    torch._dynamo.reset()
+    y = torch.compile(lambda a: a.float(), dynamic=False)(x.to(DEVICE_NAME))
+    assert_ea(y, ElementArrangement.DL16_TO_FP32)
+    return y
+
+
+def _padded_pair_source(shape, src_dtype):
+    return _small_int_fp16(shape, 7, base=1).to(src_dtype)
+
+
+# TODO(#6705): copy only the slice once the EA shuffle is described for a view.
+@pytest.mark.parametrize("src_dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("view", list(_PADDED_PAIR_SLICES))
+def test_d2h_view_of_padded_pair(view, src_dtype):
+    """A D2H copy of a slice of a padded-pair tensor reads back.
+
+    The copy stages the whole allocation, which reads the pair back, and takes
+    the slice on the CPU.
+    """
+    shape, take_view = _PADDED_PAIR_SLICES[view]
+    x = _padded_pair_source(shape, src_dtype)
+    y = _padded_pair_float32(x)
+    assert torch.equal(take_view(y).cpu(), take_view(x.float()))
+
+
+@pytest.mark.parametrize("src_dtype", [torch.float16, torch.bfloat16])
+def test_d2h_expanded_view_of_padded_pair(src_dtype):
+    """A D2H copy of an expanded padded-pair tensor reads back.
+
+    The copy of a view with a stride-0 dim moves the whole allocation and
+    expands it on the host, so the pair is read from a whole tensor.
+    """
+    x = _padded_pair_source((4, 16), src_dtype)
+    y = _padded_pair_float32(x)
+    got = y.unsqueeze(0).expand(2, 4, 16).cpu()
+    assert torch.equal(got, x.float().unsqueeze(0).expand(2, 4, 16))
+
+
+# Views of a whole padded-pair tensor that still cover its whole allocation:
+# (base shape, view).
+_PADDED_PAIR_WHOLE_VIEWS = {
+    "transpose": ((4, 16), lambda y: y.t()),
+    "permute": ((2, 3, 16), lambda y: y.permute(1, 0, 2)),
+    "flatten": ((4, 16), lambda y: y.view(-1)),
+    "unsqueeze": ((4, 16), lambda y: y.unsqueeze(0)),
+}
+
+
+@pytest.mark.parametrize("src_dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("view", list(_PADDED_PAIR_WHOLE_VIEWS))
+def test_d2h_whole_view_of_padded_pair(view, src_dtype):
+    """A D2H copy of a view covering a whole padded-pair tensor reads back."""
+    shape, take_view = _PADDED_PAIR_WHOLE_VIEWS[view]
+    x = _padded_pair_source(shape, src_dtype)
+    y = _padded_pair_float32(x)
+    assert torch.equal(take_view(y).cpu(), take_view(x.float()))
+
+
+# Views of a whole padded-pair tensor that keep its stick dim on its own host dim.
+_PADDED_PAIR_WHOLE_H2D_VIEWS = {
+    k: _PADDED_PAIR_WHOLE_VIEWS[k] for k in ("transpose", "permute", "unsqueeze")
+}
+
+
+@pytest.mark.parametrize("view", list(_PADDED_PAIR_WHOLE_H2D_VIEWS))
+def test_h2d_whole_view_of_padded_pair(view):
+    """A H2D copy into a view covering a whole padded-pair tensor writes it."""
+    shape, take_view = _PADDED_PAIR_WHOLE_H2D_VIEWS[view]
+    y = _padded_pair_float32(_padded_pair_source(shape, torch.float16))
+    new = _small_int_fp16(shape, 251, base=11).float()
+    take_view(y).copy_(take_view(new))
+    assert torch.equal(y.cpu(), new)
+
+
+# Views of a padded-pair tensor that merge its stick dim with another host dim:
+# (base shape, view).
+_PADDED_PAIR_MERGED_VIEWS = {
+    "flatten_4x16": ((4, 16), lambda y: y.view(-1)),
+    "two_rows_4x16": ((4, 16), lambda y: y.view(2, 32)),
+    "flatten_128x32": ((128, 32), lambda y: y.view(-1)),
+}
+
+
+# TODO(#7094): write into these views once the EA shuffle can follow the merged
+# dims.
+@expects_raise
+@pytest.mark.parametrize("view", list(_PADDED_PAIR_MERGED_VIEWS))
+def test_h2d_into_merged_view_of_padded_pair_raises(view):
+    """A H2D copy into a view that merges the stick dim of a padded pair is refused.
+
+    The merged host dim also tiles the row dim, which would read as the stick
+    count and pair rows with each other instead of each row with its pad stick.
+    """
+    shape, take_view = _PADDED_PAIR_MERGED_VIEWS[view]
+    dst = take_view(_padded_pair_float32(_padded_pair_source(shape, torch.float16)))
+    with pytest.raises(RuntimeError, match="merges its stick dim"):
+        dst.copy_(torch.ones(dst.shape, dtype=torch.float32))
+
+
+@pytest.mark.parametrize("rows", [1, 128])
+def test_padded_pair_written_then_consumed(rows):
+    """A padded-pair tensor reads back, takes new values H2D, and a compiled op
+    reads those values, so an H2D order the D2H restore undoes cannot pass.
+
+    The shapes are the selected-expert and count tensors of a MoE router.
+    """
+    torch.manual_seed(rows)
+    x = torch.randn(rows, 32, dtype=torch.float16)
+    y = _convert_one_row_per_core(x, torch.float32)
+    layout = get_spyre_tensor_layout(y)
+    assert layout.element_arrangement == EA.DL16_TO_FP32
+    assert layout.device_size[0] == 2 and layout.stride_map[0] == 0
+    assert layout.valid_elements[(0,)] == 1
+    # The device holds the float16 input in DLFloat16, one rounding step from it.
+    torch.testing.assert_close(y.cpu(), x.float(), atol=5e-3, rtol=5e-3)
+    replacement = torch.randn(rows, 32)
+    y.copy_(replacement)
+    torch.testing.assert_close(y.cpu(), replacement, atol=0, rtol=0)
+    torch.compiler.reset()
+    out = torch.compile(lambda t: t * 2 + 1, dynamic=False)(y)
+    # The op runs in float32, within a rounding step of the host's result.
+    torch.testing.assert_close(out.cpu(), replacement * 2 + 1, atol=1e-6, rtol=1e-6)
+
+
+# TODO(#6648, #6932): copy these once the staging walk follows the padded width.
+@expects_raise
+@pytest.mark.parametrize("direction", ["d2h", "h2d"])
+@pytest.mark.parametrize("width,row_stride", [(16, 32), (16, 48), (32, 64)])
+def test_padded_pair_with_gapped_host_view_raises(width, row_stride, direction):
+    """A copy between a padded-pair tensor and a host view with row gaps is refused."""
+    y = _padded_pair_float32(_padded_pair_source((4, width), torch.float16))
+    host = torch.zeros(4, row_stride, dtype=torch.float32)[:, :width]
+    with pytest.raises(RuntimeError, match=_VIEW_OF_PADDED_PAIR):
+        if direction == "d2h":
+            host.copy_(y)
+        else:
+            y.copy_(host)
+
+
+@expects_raise
+@pytest.mark.parametrize("width", [16, 64])
+def test_h2d_source_expanded_along_stick_raises(width):
+    """A H2D copy from a source expanded along the stick dim is refused.
+
+    No host dim is tiled into the stick, so the staggered arrangement cannot be
+    restored; the copy must not fall back to a STANDARD walk.
+    """
+    # TODO(#6543): copy a stride-0 source into a staggered tensor.
+    y = _padded_pair_float32(_padded_pair_source((4, width), torch.float16))
+    col = torch.arange(4.0).unsqueeze(1)
+    with pytest.raises(RuntimeError, match="Unable to determine the stick dimension"):
+        y.copy_(col.expand(4, width))
+
+
+# TODO(#6705): write into these views once the EA shuffle is described for a view.
+@expects_raise
+@pytest.mark.parametrize("src_dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("view", list(_PADDED_PAIR_SLICES))
+def test_h2d_into_view_of_padded_pair_raises(view, src_dtype):
+    """A H2D copy into a slice of a padded-pair tensor is refused."""
+    shape, take_view = _PADDED_PAIR_SLICES[view]
+    dst = take_view(_padded_pair_float32(_padded_pair_source(shape, src_dtype)))
+    with pytest.raises(RuntimeError, match=_H2D_INTO_SLICE):
+        dst.copy_(torch.ones(dst.shape, dtype=torch.float32))
 
 
 EA_H2D_TEST_PARAMS = EA_D2H_TEST_PARAMS
@@ -1276,13 +1460,6 @@ def test_ea_restore_h2d(src_dtype, dst_dtype, expected_ea, shape):
     # Create staggered tensor on device
     y = _convert_one_row_per_core(x, dst_dtype)
     assert_ea(y, expected_ea)
-
-    if _whole_stick_pairs_rejected(expected_ea, shape):
-        # ea_restore now runs for H2D too and applies the same whole-stick-pair
-        # check as D2H, so the copy_ itself is rejected.
-        with pytest.raises(RuntimeError, match="requires whole stick pairs"):
-            y.copy_(new)
-        return
 
     # H2D `copy_` of new (STANDARD host data) into the staggered y.
     # The EA tag is unchanged, copy_ writes only the data.
@@ -1463,28 +1640,83 @@ def test_ea_dl16_to_fp32_stick_dim_slice_d2h(columns):
     assert torch.equal(got, x_dl16[:, start:end].to(torch.float32))
 
 
-@expects_raise
 @pytest.mark.parametrize(
     "columns",
     [(32, 96), (0, 32), (64, 96)],
     ids=["across_pairs", "first_stick_of_pair", "second_pair_first_stick"],
 )
-def test_ea_dl16_to_fp32_stick_dim_slice_d2h_split_pair_raises(columns):
-    """D2H of a DL16_TO_FP32 slice that touches part of a stick pair is rejected.
+def test_ea_dl16_to_fp32_stick_dim_slice_d2h_split_pair(columns):
+    """D2H of a DL16_TO_FP32 slice that touches part of a stick pair.
 
-    The copy packs only the sticks the slice touches, and the EA shuffle,
-    which describes the whole tensor, then pairs the wrong sticks. Before the
-    check, (32, 96) returned wrong values and the others raised in ea_shuffle.
-
-    TODO: once the EA shuffle supports slices, make this a positive test.
+    A direct copy packs only the sticks the slice touches, and the EA shuffle,
+    which describes the whole tensor, then pairs the wrong sticks (#6705).
+    The copy stages the whole tensor and slices it on the CPU instead.
     """
     x_dl16 = torch.arange(4 * 128, dtype=torch.float16).reshape(4, 128)
     y_fp32 = _convert_one_row_per_core(x_dl16, torch.float32)
     assert_ea(y_fp32, ElementArrangement.DL16_TO_FP32)
 
     start, end = columns
-    with pytest.raises(RuntimeError, match="whole stick pairs"):
-        y_fp32[:, start:end].cpu()
+    got = y_fp32[:, start:end].cpu()
+    assert torch.equal(got, x_dl16[:, start:end].to(torch.float32))
+
+
+@pytest.mark.parametrize(
+    "shape,index",
+    [
+        ((4, 128), (slice(1, 3),)),
+        ((4, 128), (1,)),
+        ((2, 3, 128), (1,)),
+        ((2, 3, 128), (slice(None), slice(1, 2))),
+    ],
+    ids=["rows", "2d_int_index", "3d_int_index", "3d_middle_dim"],
+)
+def test_ea_dl16_to_fp32_slice_d2h(shape, index):
+    """D2H of DL16_TO_FP32 row slices and selects returns the right values.
+
+    Before #6705, [1:3] returned wrong values and [1] failed in the data
+    conversion.
+    """
+    x_dl16 = (torch.arange(math.prod(shape)) % 1024).to(torch.float16).reshape(shape)
+    y_fp32 = _convert_one_row_per_core(x_dl16, torch.float32)
+    assert_ea(y_fp32, ElementArrangement.DL16_TO_FP32)
+    assert torch.equal(y_fp32[index].cpu(), x_dl16.to(torch.float32)[index])
+
+
+@expects_raise
+@pytest.mark.parametrize(
+    "to_dtype", [torch.float32, torch.float16], ids=["dl16_to_fp32", "fp32_to_dl16"]
+)
+@pytest.mark.parametrize(
+    "shape,index",
+    [
+        ((4, 128), (slice(None), slice(64, 128))),
+        ((4, 128), (slice(1, 3),)),
+        ((2, 3, 128), (slice(None), slice(1, 2))),
+    ],
+    ids=["columns", "rows", "3d_middle_dim"],
+)
+def test_ea_slice_h2d_raises(to_dtype, shape, index):
+    """H2D into a slice of an EA-shuffled tensor raises and leaves it unchanged.
+
+    Such a copy failed in the data conversion, leaving the stream in an error
+    state, or overwrote the rest of the sticks it touches (#6705); it needs a
+    read-modify-write (#3976). Every such copy is rejected, including the few
+    that happened to work before, such as [:, 1:2] of a (2, 3, 128)
+    FP32_TO_DL16 tensor: whether one works depends on how flex packs the
+    buffer, which the fix in flex will handle.
+
+    TODO(#6705): make this a positive test once flex rebases dimwise_ea onto
+    the compact buffer.
+    """
+    from_dtype = torch.float16 if to_dtype == torch.float32 else torch.float32
+    x = (torch.arange(math.prod(shape)) % 1024).to(from_dtype).reshape(shape)
+    y = _convert_one_row_per_core(x, to_dtype)
+    before = y.cpu()
+    view = y[index]
+    with pytest.raises(RuntimeError, match="slice of a device tensor"):
+        view.copy_(torch.zeros(view.shape, dtype=to_dtype))
+    assert torch.equal(y.cpu(), before)
 
 
 @pytest.mark.parametrize(
@@ -1498,8 +1730,9 @@ def test_ea_dl16_to_fp32_stick_dim_slice_d2h_split_pair_raises(columns):
 def test_ea_fp32_to_dl16_row_slice_d2h(shape, index):
     """D2H of a FP32_TO_DL16 slice along a non-stick dim returns the right values.
 
-    The FP32_TO_DL16 stagger stays inside one stick, so unstaggering the packed
-    sticks of the slice gives the right elements.
+    The copy stages the whole tensor and slices it on the CPU, like every slice
+    of an EA-shuffled tensor. A direct copy gave the right elements here too
+    (the FP32_TO_DL16 stagger stays inside one stick).
     """
     x_fp32 = torch.arange(math.prod(shape), dtype=torch.float32).reshape(shape)
     y_dl16 = _convert_one_row_per_core(x_fp32, torch.float16)
@@ -1507,25 +1740,45 @@ def test_ea_fp32_to_dl16_row_slice_d2h(shape, index):
     assert torch.equal(y_dl16[index].cpu(), x_fp32.to(torch.float16)[index])
 
 
-@expects_raise
 @pytest.mark.parametrize(
     "shape,index",
     [((4, 128), (1,)), ((2, 3, 128), (1,)), ((2, 3, 128), (slice(1, 2),))],
     ids=["2d_int_index", "3d_int_index", "3d_rows"],
 )
-def test_ea_fp32_to_dl16_slice_d2h_out_of_range_raises(shape, index):
-    """D2H of a slice whose EA entries reach past their extent is rejected.
+def test_ea_fp32_to_dl16_slice_d2h(shape, index):
+    """D2H of FP32_TO_DL16 selects and 3D row slices returns the right values.
 
-    Without the check the data conversion fails its index check and leaves the
-    stream in an error state.
-
-    TODO: once the EA shuffle supports slices, make this a positive test.
+    A direct copy builds EA entries that reach past their extent, and the data
+    conversion failed its index check (#6705). The copy stages the whole
+    tensor and slices it on the CPU instead.
     """
     x_fp32 = torch.arange(math.prod(shape), dtype=torch.float32).reshape(shape)
     y_dl16 = _convert_one_row_per_core(x_fp32, torch.float16)
     assert_ea(y_dl16, ElementArrangement.FP32_TO_DL16)
-    with pytest.raises(RuntimeError, match="reaches device element"):
-        y_dl16[index].cpu()
+    assert torch.equal(y_dl16[index].cpu(), x_fp32.to(torch.float16)[index])
+
+
+@pytest.mark.parametrize(
+    "to_dtype,shape,index",
+    [
+        (torch.float32, (4, 128), (slice(1, 3),)),
+        (torch.float32, (4, 128), (slice(None), slice(32, 96))),
+        (torch.float16, (2, 3, 128), (1,)),
+    ],
+    ids=["dl16_to_fp32_rows", "dl16_to_fp32_split_pair", "fp32_to_dl16_select"],
+)
+def test_ea_slice_d2h_non_blocking(to_dtype, shape, index):
+    """A non_blocking D2H of an EA slice returns the right values.
+
+    The copy stages the whole tensor and slices it on the CPU, so it must wait
+    for the DMA before that CPU copy even when non_blocking.
+    """
+    from_dtype = torch.float16 if to_dtype == torch.float32 else torch.float32
+    x = (torch.arange(math.prod(shape)) % 1024).to(from_dtype).reshape(shape)
+    y = _convert_one_row_per_core(x, to_dtype)
+    got = y[index].to("cpu", non_blocking=True)
+    torch.spyre.synchronize()
+    assert torch.equal(got, x.to(to_dtype)[index])
 
 
 # ---------------------------------------------------------------------------
@@ -1539,11 +1792,6 @@ def _rms_norm_fp32(h):
     """Gemma 4 RMSNorm: normalize in fp32 and cast back to the input dtype."""
     x = h.to(torch.float32)
     return (x * torch.rsqrt((x * x).mean(-1, keepdim=True) + 1e-6)).to(h.dtype)
-
-
-# Reductions over the stick dim of a staggered operand. With a (2, 32) operand the
-# stick dim covers half of a stick pair.
-_STICK_DIM_REDUCTIONS = ("sum_dim1", "mean_dim1")
 
 
 class TestEAShuffle:
@@ -1710,14 +1958,21 @@ class TestEAShuffle:
         ea=EA.DL16_TO_FP32,
         reset_dynamo=False,
         result_ea=EA.STANDARD,
+        tol=None,
     ):
-        """Run ``fn(x, y)`` compiled on the device; it must equal the CPU result."""
+        """Run ``fn(x, y)`` compiled on the device; it must equal the CPU result.
+
+        ``tol`` replaces ``assert_val``'s dtype tolerance for both atol and rtol.
+        """
         x, y = self._operands(ea, shape, fp16)
         result = _run(
             fn, x.to(DEVICE_NAME), y.to(DEVICE_NAME), reset_dynamo=reset_dynamo
         )
         assert_ea(result, result_ea)
-        assert_val(fn, (x, y), result)
+        if tol is None:
+            assert_val(fn, (x, y), result)
+        else:
+            torch.testing.assert_close(result.cpu(), fn(x, y), atol=tol, rtol=tol)
 
     @staticmethod
     def _cast_then(op):
@@ -1764,46 +2019,198 @@ class TestEAShuffle:
         [
             pytest.param(program, shape, id=f"{program}-{shapes2key((shape,))}")
             for program in MIXED_EA_REDUCTIONS
-            for shape in [(2, 32), (2, 64), (4, 128), (64, 256)]
-            if not (shape == (2, 32) and program in _STICK_DIM_REDUCTIONS)
+            for shape in [(2, 32), (2, 60), (2, 64), (2, 124), (4, 128), (64, 256)]
         ],
     )
     def test_mixed_ea_reduction(self, program, shape, fp16):
         """A reduction op on a staggered and a STANDARD operand matches the CPU."""
         self._check(self.MIXED_EA_REDUCTIONS[program], shape, fp16, reset_dynamo=True)
 
+    # A stick dim that ends inside a staggered group of 64: within its first run
+    # of 4 or short of only its last run, where coordinate masking selects the live
+    # elements (60, 65, 124, 130), and otherwise (32, 69, 96, 100), where the
+    # operand is shuffled first.
+    _STICK_REDUCTION_WIDTHS = (32, 60, 65, 69, 96, 100, 124, 130)
+    STICK_REDUCTIONS = {
+        "sum": lambda x: x.sum(dim=-1),
+        "amax": lambda x: x.amax(dim=-1),
+        "mean": lambda x: x.mean(dim=-1),
+        "mul_sum": lambda x: (x * x).sum(dim=-1),
+    }
+    # An fp16 mean rounds the sum and the division in DLFloat16: about 2.5 ULP
+    # (0.01 near 3) at every width, aligned ones included. sum and amax check the
+    # lanes exactly; 0.005 still catches a wrong divisor (124 vs 128 is 3%).
+    _STICK_REDUCTION_TOL = {"mean": 0.005}
+
+    @_FP16
+    @pytest.mark.parametrize(
+        "ea", [EA.DL16_TO_FP32, EA.FP32_TO_DL16], ids=["dl16_to_fp32", "fp32_to_dl16"]
+    )
+    @pytest.mark.parametrize("width", _STICK_REDUCTION_WIDTHS)
+    @pytest.mark.parametrize("program", list(STICK_REDUCTIONS))
+    def test_staggered_stick_reduction(self, program, width, ea, fp16):
+        """A reduction along the stick of a staggered value of any width."""
+        reduce = self.STICK_REDUCTIONS[program]
+        self._check(
+            self._cast_then(lambda x, y: reduce(x)),
+            (4, width),
+            fp16,
+            ea,
+            reset_dynamo=True,
+            tol=self._STICK_REDUCTION_TOL.get(program),
+        )
+
+    SCAN_PROGRAMS = {
+        "scan": lambda x, y: torch.ops.spyre.non_zero_pos_to_idx(
+            x.to(y.dtype), 0, -1.0
+        ),
+        "scan_fused": lambda x, y: torch.ops.spyre.non_zero_pos_to_idx(
+            x.to(y.dtype) * 2, 0, -1.0
+        )
+        + 1,
+    }
+
+    @_FP16
+    @pytest.mark.parametrize(
+        "ea", [EA.DL16_TO_FP32, EA.FP32_TO_DL16], ids=["dl16_to_fp32", "fp32_to_dl16"]
+    )
+    @pytest.mark.parametrize("shape", [(4, 128), (64, 256)], ids=lambda s: str(s))
+    @pytest.mark.parametrize("program", list(SCAN_PROGRAMS))
+    def test_scan_requires_standard_ea(self, program, shape, fp16, ea):
+        """non_zero_pos_to_idx needs a STANDARD input: a staggered one is shuffled."""
+        self._check(self.SCAN_PROGRAMS[program], shape, fp16, ea=ea, reset_dynamo=True)
+
+    @_FP16
+    def test_scan_standard_input_not_shuffled(self, fp16):
+        """A STANDARD scan input needs no shuffle and matches the CPU."""
+
+        def fn(x):
+            return torch.ops.spyre.non_zero_pos_to_idx(x, 0, -1.0)
+
+        x = _small_int_fp16((4, 128), 7).to(fp16)
+        result = _run(fn, x.to(DEVICE_NAME), reset_dynamo=True)
+        assert_ea(result, EA.STANDARD)
+        assert_val(fn, (x,), result)
+
+    @_FP16
+    @pytest.mark.parametrize("shape", [(4, 128), (64, 256)], ids=lambda s: str(s))
+    def test_scan_after_downcast_routed_ids(self, shape, fp16):
+        """Routed token IDs built exactly from a scan after a downcast (#6875).
+
+        MoE routing scans membership weights positionally after a staggering
+        FP32-to-FP16 conversion and offsets the positions by an expert base
+        (#6875 review). The weights hold zeros (unselected tokens), so only the
+        selected ones are numbered; the base lies beyond fp16's exact integer
+        range (2048), so the routed IDs are built in fp32 from the scan
+        positions, as the application stack does. Every value is an integer,
+        exact in each dtype on the path, so the comparison is exact.
+        """
+        weights = _small_int_fp16(shape, 7).float()
+
+        def fn(w):
+            scan = torch.ops.spyre.non_zero_pos_to_idx(w.to(fp16), 0, -1.0)
+            return scan.float() + 4096.0
+
+        result = _run(fn, weights.to(DEVICE_NAME), reset_dynamo=True)
+        assert_val(fn, (weights,), result)
+
+    # Consumers of the sliced staggered operand beyond the elementwise add
+    # (#6875 review): the reductions read it down the rows and along the
+    # stick, so the restickified fp32 input must be sized for the stick dim
+    # the consumer needs; each runs with the programs listed for it.
+    # consumer: (how to combine the slices, programs it runs in)
+    SLICED_OPERAND_CONSUMERS = {
+        "add": (lambda a, b: a + b, ("convert_then_slice", "slice_then_convert")),
+        "sum_rows": (
+            lambda a, b: a.sum(dim=0) + b.sum(dim=0),
+            ("convert_then_slice",),
+        ),
+        "sum_cols": (
+            lambda a, b: a.sum(dim=-1) + b.sum(dim=-1),
+            ("slice_then_convert",),
+        ),
+    }
+    SLICED_OPERAND_CASES = [
+        pytest.param(program, consumer, id=f"{consumer}-{program}")
+        for consumer, (_, programs) in SLICED_OPERAND_CONSUMERS.items()
+        for program in programs
+    ]
+
+    @_FP16
+    @pytest.mark.parametrize(
+        "shape", [(4, 128), (3, 256), (64, 256)], ids=lambda s: shapes2key((s,))
+    )
+    @pytest.mark.parametrize("program, consumer", SLICED_OPERAND_CASES)
+    def test_ea_shuffle_of_sliced_operand(self, program, shape, fp16, consumer):
+        """A staggered operand sliced out of a larger buffer and shuffled (#6676).
+
+        The slice starts inside a stagger unit of the downcast result (32:96 of
+        128 fp16 columns), so no layout of the sliced result can serve the
+        consumer: the fp32 input is restickified before the downcast instead.
+        Whether the conversion runs before or after the slice, the consumer
+        reads the same elements. Small integers are exact in every dtype on the
+        path, so the reduction sums (at most 64 values of at most 7) are exact
+        in fp16 too.
+        """
+        combine, _ = self.SLICED_OPERAND_CONSUMERS[consumer]
+        if program == "convert_then_slice":
+
+            def fn(x, y):
+                return combine(x.to(y.dtype)[:, 32:96], y[:, 32:96])
+        else:
+
+            def fn(x, y):
+                return combine(x[:, 32:96].to(y.dtype), y[:, 32:96])
+
+        self._check(fn, shape, fp16, ea=EA.FP32_TO_DL16, reset_dynamo=True)
+
+    # The two do not overlap: @expects_raise only tags the test so the
+    # LX-planning suite does not copy it (the rejection fires before the second
+    # op that suite appends); the pytest.raises below is what asserts the
+    # rejection. Generated tests get both from the ``expect_raise`` PARAMS key
+    # (test_inductor_ops.py); a hand-written test must say them separately.
     @expects_raise
     @_FP16
-    @pytest.mark.parametrize("program", _STICK_DIM_REDUCTIONS)
-    def test_mixed_ea_reduction_within_stick_pair_rejected(self, program, fp16):
-        """A reduction over a staggered stick dim ending inside its stick pair."""
-        # TODO(#4014): positive once a reduction reads only the live lanes of a
-        # staggered stick.
-        x, y = self._operands(EA.DL16_TO_FP32, (2, 32), fp16)
-        with pytest.raises(InductorError, match="which holds them in groups of 64"):
-            _run(
-                self.MIXED_EA_REDUCTIONS[program],
-                x.to(DEVICE_NAME),
-                y.to(DEVICE_NAME),
+    def test_ea_shuffle_of_sliced_operand_one_row(self, fp16):
+        """One row leaves no dim to move the fp32 stick onto, so it is rejected.
+
+        TODO(#5556): restickify the staggered tensor itself, so a slice of it
+        can be read back; until then this fails at compile time, not with wrong
+        values.
+        """
+        with pytest.raises(
+            (InductorError, BackendCompilerFailed),
+            match="no mechanism to resolve stick incompatibility",
+        ):
+            self._check(
+                lambda x, y: x.to(y.dtype)[:, 32:96] + y[:, 32:96],
+                (1, 128),
+                fp16,
+                ea=EA.FP32_TO_DL16,
                 reset_dynamo=True,
             )
 
-    @pytest.mark.xfail(
-        raises=InductorError,
-        strict=True,
-        reason="6676: EA shuffle for sliced operands is not yet supported",
-        match="no mechanism to resolve stick incompatibility",
-    )
+    @expects_raise
     @_FP16
-    def test_ea_shuffle_of_sliced_operand(self, fp16):
-        """A staggered operand sliced out of a larger buffer and shuffled."""
+    def test_ea_shuffle_of_sliced_operand_matmul(self, fp16):
+        """A matmul consumer of the slice is rejected today.
 
-        def fn(x, y):
-            return x[:, 32:96].to(y.dtype) + y[:, 32:96]
-
-        x = torch.randn(4, 128, dtype=torch.float32).to(DEVICE_NAME)
-        y = torch.randn(4, 128, dtype=fp16).to(DEVICE_NAME)
-        _run(fn, x, y, reset_dynamo=True)
+        The matmul requires a fixed input layout, but the slice starts inside
+        a stick, and removing that in-stick offset would take two
+        restickifies, which the planner cannot route yet (#7079).
+        TODO(#7079): when that lands, fold this into
+        test_ea_shuffle_of_sliced_operand as a positive consumer.
+        """
+        with pytest.raises(
+            InductorError, match="double-restickify is not yet supported"
+        ):
+            self._check(
+                lambda x, y: x.to(y.dtype)[:, 32:96] @ y[:, 32:96].t(),
+                (4, 128),
+                fp16,
+                ea=EA.FP32_TO_DL16,
+                reset_dynamo=True,
+            )
 
 
 class TestEAValidateOps:
@@ -1861,6 +2268,38 @@ class TestEAValidateOps:
     def test_validate_ops_layernorm_exx2_allowed(self):
         """Layernorm ops legitimately mixing EXX2 pass validation."""
         op = self._make_mock_op(Pointwise, ["buf0", "buf1"], op_name="layernormnorm")
+        graph = self._make_mock_graph([op], {"buf0": EA.STANDARD, "buf1": EA.EXX2})
+        with V.set_graph_handler(graph):
+            validate_ops(graph)
+
+    def test_validate_ops_layernorm_exx2_allowed_inside_spliced_loop(self):
+        """#6612 regression: the layernorm/EXX2 exemption must still resolve
+        the op name correctly when the buffer's origins are polluted the way
+        splice_while_loops leaves them for a for_each_tile/while_loop body.
+
+        _make_mock_op's single-origin set (used above) can't catch this: with
+        only one origin, any "pick an origin" heuristic trivially gets the
+        right answer. Here the op's origins instead mix an enclosing
+        while_loop HOP node (its own graph) with the real layernormnorm node
+        (a different graph), the HOP node sorting first -- the exact shape
+        IRNode.current_origins produces for a HOP's subgraph (ambient/outer
+        context unioned in before the subgraph's own node). _get_op_name must
+        still resolve this to "layernormnorm", not "while_loop".
+        """
+        outer_graph = object()
+        inner_graph = object()
+
+        hop_node = mock.MagicMock()
+        hop_node.graph = outer_graph
+        hop_node.target = mock.MagicMock(spec=torch._ops.HigherOrderOperator)
+        hop_node.target.name.return_value = "while_loop"
+
+        real_node = mock.MagicMock()
+        real_node.graph = inner_graph
+        real_node.target.name.return_value = "spyre::layernormnorm.default"
+
+        op = self._make_mock_op(Pointwise, ["buf0", "buf1"])
+        op.data.origins = [hop_node, real_node]
         graph = self._make_mock_graph([op], {"buf0": EA.STANDARD, "buf1": EA.EXX2})
         with V.set_graph_handler(graph):
             validate_ops(graph)

@@ -451,5 +451,12 @@ def _autoload():
 
         _allow_scan_graph_caching()
         _allow_tensor_wrapper_caching()
+        # torch keeps the marks for this thread only, so a worker thread that compiles
+        # would skip the caches for those graphs.
+        import torch._inductor.config as inductor_config
+
+        from torch_spyre._thread_config import set_for_all_threads
+
+        set_for_all_threads(inductor_config, ("unsafe_marked_cacheable_functions",))
 
         _autoload._ran = True

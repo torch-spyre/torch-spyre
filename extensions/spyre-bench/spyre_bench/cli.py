@@ -12,12 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""spyre-bench command line: validate, explain, ids, plan, run, upload, ondemand, verdict, accept, reference, invalidate, analyze, dataset, catalogs, suites, mk, query, gen-schemas."""
+"""spyre-bench command line: validate, explain, ids, list, plan, run, upload, ondemand, verdict, accept, reference, invalidate, analyze, dataset, catalogs, suites, mk, query, gen-schemas."""
 
 import sys
 
 VERBS = {
     "plan": ("spyre_bench.plan", "expand a request into cases and mark each run, reuse or skip (plan.json)"),
+    "list": ("spyre_bench.list_cases", "list what a catalog declares: every case it expands to, with its type"),
     "run": ("spyre_bench.run", "execute a plan's cases, write results, optionally ingest and verify rows landed"),
     "upload": (
         "spyre_bench.upload",
