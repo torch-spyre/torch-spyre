@@ -45,6 +45,10 @@ on one card (where each perturbs the other's numbers):
 ingest's --triggered-at wants, plus `matched=`/`missing=`: a selection the old
 stack cannot measure says so rather than quietly recording a short report.
 
+It runs the suite in `--mode fms`, the only mode that reads `--stacks`; see
+SUITE_MODE. `--ops-only` becomes that mode's `--no-granite`, and `--hf-only`
+measures the operators too, because fms has no models-only run.
+
 Stdlib only, plus a cluster client (`oc`, or kubectl via OC_BIN): this has to
 work on a CI runner with no venv of its own.
 """
@@ -74,6 +78,14 @@ OUT_DIR = f"{WORK}/out"
 # path; an explicit --report is used verbatim, so we name it ourselves.
 REPORT = "report_sendnn.txt"
 SUITE_LOG = "suite.log"
+# The ONLY mode that reads `--stacks`. The suite's default (hf_adapters) calls both
+# its halves with `stacks=["torch-spyre"]` hardcoded (run_benchmark.py), so
+# `--stacks sendnn` there measures the NEW stack -- which in this pod has no
+# torch-spyre at all, and its environment validation says so:
+#   x Spyre Device: ... device type at start of device string: spyre
+# fms is also the mode the stored sendnn reports came from: `Op:` sections plus
+# `Granite Config:`, the two shapes spyre_clickhouse_ingest.sendnn parses.
+SUITE_MODE = "fms"
 # Without this the runtime refuses with CFGERR and sees no card.
 PROFILE = "/etc/profile.d/ibm-aiu-setup.sh"
 SUITE_SKIP = {".git", ".venv", "__pycache__", ".pytest_cache", ".ruff_cache", "inductor-logs"}
@@ -440,6 +452,21 @@ def cmd_release(a):
     return 0
 
 
+def suite_scope_args(scope):
+    """`scope_flag`'s answer, as the flags SUITE_MODE takes.
+
+    `--ops-only`/`--hf-only` are the default mode's flags and fms ignores them: there the op
+    suite always runs and `--no-granite` is what drops the models. So ops-only maps onto that,
+    and there is no models-only -- a models run measures the ops too, and the report filter
+    keeps only what the selection asked for.
+    """
+    if scope == "--ops-only":
+        return ["--no-granite"]
+    if scope == "--hf-only":
+        log("the old stack has no models-only run: the operators are measured as well")
+    return []
+
+
 def cmd_run(a):
     """Run the suite on the sendnn stack and bring the report back."""
     cases = in_shard(load_cases(a.cases_file), a.shard) if a.cases_file else []
@@ -451,15 +478,17 @@ def cmd_run(a):
     # An explicit scope wins, so the selection-free legacy callers are unchanged; otherwise the
     # cases decide, because asking the suite for models when the selection holds only ops measures
     # the wrong half for an hour before the filter below throws all of it away.
-    scope = "--ops-only" if a.ops_only else ("--hf-only" if a.hf_only else scope_flag(cases) if cases else "")
+    asked = "--ops-only" if a.ops_only else ("--hf-only" if a.hf_only else scope_flag(cases) if cases else "")
     if cases:
-        log(f"{len(cases)} case(s) selected; suite scope {scope or 'ops and models'}")
+        log(f"{len(cases)} case(s) selected; suite scope {asked or 'ops and models'}")
+    # What the scope is, above; how SUITE_MODE spells it, here.
+    scope = " ".join(suite_scope_args(asked))
     extra = " ".join(a.suite_arg or [])
     # --no-experimental matches the new stack's `make tests TEST_TYPE=perf`.
     suite_cmd = (
         f"source {PROFILE} >/dev/null 2>&1 || true; "
         f"rm -rf {OUT_DIR} && mkdir -p {OUT_DIR} && "
-        f"{entry} --no-experimental --stacks sendnn {scope} {extra} "
+        f"{entry} --mode {SUITE_MODE} --no-experimental --stacks sendnn {scope} {extra} "
         f"--report {OUT_DIR}/{REPORT} 2>&1 | tee {OUT_DIR}/{SUITE_LOG}; "
         f"exit ${{PIPESTATUS[0]}}"
     )
