@@ -57,7 +57,7 @@ from collections.abc import (
     Sequence,
 )
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 import sympy
 from torch._inductor import dependencies, ir
@@ -316,9 +316,12 @@ def all_ops(operations: Iterable[ir.Operation]) -> Iterator[ir.Operation]:
             yield op
 
 
-def flat_view(
-    operations: "list[ir.Operation] | OpsView",
-) -> "list[ir.Operation] | OpsView":
+# flat_view hands back what it is given (the view, or a plain list), so a caller
+# keeps the type it passed in.
+_Ops = TypeVar("_Ops", bound="list[ir.Operation] | OpsView")
+
+
+def flat_view(operations: _Ops) -> _Ops:
     """Every leaf op, in program order, for a pass that does not care which
     loops an op runs in.
 

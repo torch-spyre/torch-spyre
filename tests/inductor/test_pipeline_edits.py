@@ -249,27 +249,28 @@ _B3 = "B3: a pre-scheduling pass, onto all_ops or flat_view"
 _B4 = "B4: scratchpad positions (LoopProgram slots index the flat view)"
 _RUNNER = "Bfinal: the pass runner, or __call__ before the guard is installed"
 _PROBE = "Bfinal: a type probe or an identity key"
-_FORMAT = "Bfinal: format_operations prints the nesting, so it needs a walk"
+_NESTING = (
+    "Bfinal: reads the real nesting on purpose (format_operations, dump_cost_model, "
+    "deadcode_elimination on the nested list), so it needs a walk"
+)
 _SUBGRAPH = "a body subgraph's own list, not graph.operations"
 
 _UNMIGRATED_READS: dict[str, tuple[str, ...]] = {
+    "deadcode_elimination.py::live_operations": (_NESTING,),
+    "deadcode_elimination.py::deadcode_elimination": (_NESTING,),
     "loop_carries.py::apply_loop_carries": (_PROBE,),
     "loop_queries.py::LoopProgram.__init__": (_PROBE,),
-    "passes.py::_log_after_pass": (_FORMAT,),
+    "passes.py::_log_after_pass": (_NESTING,),
     "passes.py::_flat_operations": (
         _RUNNER,
         _RUNNER,
     ),
     "passes.py::CustomPreSchedulingPasses.__call__": (
         _RUNNER,
-        _FORMAT,
-        _FORMAT,
-        _B3,
-        _B3,
+        _NESTING,
+        _NESTING,
+        _NESTING,
     ),
-    "passes.py::CustomPreSchedulingPasses._run_one_pass": (_B3,),
-    "read_copy_elision.py::project_transport_read_copies": (_B3,),
-    "read_copy_elision.py::elide_proven_read_copies": (_B3,),
     "scratchpad/allocator.py::_mutation_target_names": (_B4,),
     "scratchpad/allocator.py::_extern_kernel_in_live_range": (
         _B4,
@@ -359,6 +360,7 @@ _UNMIGRATED_READS: dict[str, tuple[str, ...]] = {
         _B4,
         _B4,
     ),
+    "scratchpad/coarse_tiling.py::apply_chosen_tilings": (_B4, _B4),
     "scratchpad/coarse_tiling.py::chosen_tilings": (_B4,),
     "scratchpad/coarse_tiling.py::planned_splits": (_B4,),
     "scratchpad/coarse_tiling.py::_SolveTilingContext.__init__": (_B4,),
@@ -388,6 +390,7 @@ _UNMIGRATED_READS: dict[str, tuple[str, ...]] = {
         _B4,
     ),
     "scratchpad/lx_relayout.py::anchor_lx_relayout_ownership": (_B4,),
+    "scratchpad/lx_relayout.py::check_completed_reduction_plans": (_B4,),
     "scratchpad/lx_relayout.py::anchor_lx_relayout_ownership.direct_consumers_match": (
         _B4,
     ),
@@ -402,20 +405,6 @@ _UNMIGRATED_READS: dict[str, tuple[str, ...]] = {
     "scratchpad/utils.py::get_buffer_users": (_B4,),
     "scratchpad/utils.py::_get_buffer_user_deps": (_B4,),
     "scratchpad/utils.py::_would_produce_lx_back_gap": (_B4,),
-    "sharded_hbm.py::plan_sharded_hbm": (
-        _B3,
-        _B3,
-    ),
-    "split_multi_ops.py::_lower_fx_node": (_B3,),
-    "split_multi_ops.py::split_multi_ops": (_B3,),
-    "work_division.py::work_distribution": (_B3,),
-    "work_division.py::cost_model_matmul_division": (_B3,),
-    "work_division.py::defer_work_division": (_B3,),
-    "work_division.py::divide_deferred_ops": (_B3,),
-    "wsr/coarse_tile_span_overflow.py::span_overflow_groups": (
-        _B3,
-        _B3,
-    ),
     "wsr/for_each_tile_lowering.py::_index_buffers": (_SUBGRAPH,),
     "wsr/for_each_tile_lowering.py::_counter_indexed_writes": (_SUBGRAPH,),
     "wsr/for_each_tile_lowering.py::_write_at_loop_var": (_SUBGRAPH,),
@@ -426,23 +415,9 @@ _UNMIGRATED_READS: dict[str, tuple[str, ...]] = {
         _SUBGRAPH,
     ),
     "wsr/for_each_tile_lowering.py::splice_while_loops": (
-        _FORMAT,
-        _FORMAT,
+        _NESTING,
+        _NESTING,
     ),
-    "wsr/loop_tiling_lowering.py::_plan_carries": (_B3,),
-    "wsr/loop_tiling_lowering.py::_lower_group": (_B3,),
-    "wsr/loop_tiling_lowering.py::lower_loop_tiling": (_B3,),
-    "wsr/loop_tiling_lowering.py::tile_groups": (_B3,),
-    "wsr/propagate_named_dims.py::_propagate_named_dims_impl": (_B3,),
-    "wsr/propagate_named_dims.py::_graph_has_named_dims_hint": (_B3,),
-    "wsr/propagate_named_dims.py::validate_named_dims": (_B3,),
-    "wsr/propagate_named_dims.py::assign_dim_hints": (_B3,),
-    "wsr/while_loop_bridge.py::_rewire_accumulator_output": (
-        _B3,
-        _B3,
-    ),
-    "wsr/while_loop_bridge.py::elide_forwarded_carry_copies": (_B3,),
-    "wsr/while_loop_bridge.py::_repoint_refs_to_buffer": (_B3,),
     "wsr/while_loop_bridge.py::splice_while_loop": (_SUBGRAPH,),
 }
 
