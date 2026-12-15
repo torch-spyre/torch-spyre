@@ -20,6 +20,7 @@ import torch._higher_order_ops.effects
 from torch._inductor.fx_passes.reinplace import InplaceableOp, inplaceable_ops
 from torch._prims_common import canonicalize_dim
 
+from torch_spyre._C import SpyreTensorLayout
 from torch_spyre.ops.eager import compile_once
 from torch_spyre.ops.fallbacks import warn_fallback
 
@@ -669,6 +670,41 @@ def _(
     return torch.empty(size, dtype=dtype, device="spyre")
 
 
+def _stl_fx_repr(stl):
+    """Source that rebuilds ``stl`` in generated FX code, for the opaque registration."""
+    from torch_spyre._C import DataFormats, ElementArrangement, SpyreTensorLayout
+
+    code = (
+        f"SpyreTensorLayout({list(stl.device_size)}, {list(stl.stride_map)}, "
+        f"{stl.device_dtype}, {dict(stl.valid_elements)}, {stl.element_arrangement})"
+    )
+    return code, {
+        "SpyreTensorLayout": SpyreTensorLayout,
+        "DataFormats": DataFormats,
+        "ElementArrangement": ElementArrangement,
+    }
+
+
+def _register_stl_as_constant() -> None:
+    """Let a ``SpyreTensorLayout`` be an argument of a custom op under torch.compile.
+
+    Dynamo cannot hold a pybind11 object in the graph unless torch knows it as an
+    opaque constant, which needs ``__eq__``, ``__hash__`` (both bound in C++) and
+    ``__fx_repr__``.  A layout is immutable, so a constant is safe, and a different
+    layout is a different guard, so it recompiles.
+    """
+    from torch._library.opaque_object import is_opaque_type, register_custom_class
+    from torch_spyre._C import SpyreTensorLayout
+
+    if is_opaque_type(SpyreTensorLayout):
+        return
+    SpyreTensorLayout.__fx_repr__ = _stl_fx_repr
+    register_custom_class(SpyreTensorLayout, typ="constant")
+
+
+_register_stl_as_constant()
+
+
 # No device_types="spyre" here: unlike sibling ops, this op must also handle
 # CPU execution (spyre_full routes through it unconditionally). The manual
 # device.type check below is the intentional CPU-fallback path; don't add
@@ -679,18 +715,13 @@ def spyre_full_with_layout(
     fill_value: float,
     device: torch.device,
     dtype: torch.dtype,
-    device_size: Sequence[int],
-    stride_map: Sequence[int],
-    device_dtype: int,
+    layout: SpyreTensorLayout,
 ) -> torch.Tensor:
     if device.type != "spyre":
         return torch.full(list(size), fill_value, dtype=dtype, device=device)
-    from torch_spyre._C import DataFormats, SpyreTensorLayout, empty_with_layout
+    from torch_spyre._C import empty_with_layout
 
-    stl = SpyreTensorLayout(
-        list(device_size), list(stride_map), DataFormats(device_dtype)
-    )
-    t = empty_with_layout(tuple(size), stl, dtype, device, False, None)
+    t = empty_with_layout(tuple(size), layout, dtype, device, False, None)
     t.fill_(fill_value)
     return t
 
@@ -701,9 +732,7 @@ def _(
     fill_value: float,
     device: torch.device,
     dtype: torch.dtype,
-    device_size: Sequence[int],
-    stride_map: Sequence[int],
-    device_dtype: int,
+    layout: SpyreTensorLayout,
 ) -> torch.Tensor:
     return torch.empty(size, dtype=dtype, device=device)
 

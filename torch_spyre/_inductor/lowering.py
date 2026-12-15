@@ -33,7 +33,7 @@ from torch._inductor.virtualized import V, ops
 from torch.utils._ordered_set import OrderedSet
 
 import torch_spyre._inductor.customops  # noqa: F401
-from torch_spyre._C import DataFormats, SpyreTensorLayout, get_elem_in_stick
+from torch_spyre._C import get_elem_in_stick
 from torch_spyre.ops.fallbacks import fallback_ops
 
 from . import config
@@ -2537,18 +2537,16 @@ def lower_arange(length, dtype, device, column=False, owned=False):
 @register_spyre_lowering(
     torch.ops.spyre.full_with_layout.default, type_promotion_kind=None
 )
-def lower_full_with_layout(
-    size, fill_value, device, dtype, device_size, stride_map, device_dtype
-):
+def lower_full_with_layout(size, fill_value, device, dtype, layout):
     if dtype not in (torch.float16, torch.float32):
         raise Unsupported(
             f"spyre::full_with_layout: unsupported dtype {dtype}; "
             "device_layout= requires float16 or float32"
         )
-    stl = SpyreTensorLayout(
-        list(device_size), list(stride_map), DataFormats(device_dtype)
-    )
     result = lower_full(size, fill_value, dtype=dtype, device=device)
+    # lower_full returns an unrealized Pointwise; realize it so there is a
+    # ComputedBuffer to stamp.
+    result.realize()
     # Unwrap to the ComputedBuffer and stamp the FixedTiledLayout so
     # propagate_layouts can read it via get_layout() in the is_constant_fill branch.
     buf = result.data.data
@@ -2559,7 +2557,7 @@ def lower_full_with_layout(
     # Host strides are placeholders — finalize_layouts overwrites them later;
     # only device_layout matters here.
     contiguous_strides = ir.FlexibleLayout.contiguous_strides(list(size))
-    buf.layout = FixedTiledLayout(device, dtype, list(size), contiguous_strides, stl)
+    buf.layout = FixedTiledLayout(device, dtype, list(size), contiguous_strides, layout)
     return result
 
 

@@ -35,7 +35,6 @@ from torch.spyre import SpyreTensorLayout
 import torch_spyre._inductor.optimize_restickify as _optimize_restickify
 from torch_spyre._inductor import config
 from torch._inductor.exc import InductorError
-from torch_spyre._C import DataFormats
 from utils_inductor import _compile_and_run, compare_with_cpu, expects_raise
 
 DEVICE = torch.device("spyre")
@@ -1148,7 +1147,7 @@ def test_full_with_layout_plus_xt():
             0.5,
             dtype=torch.float16,
             device=x.device,
-            device_layout=([2, S, 64], [S * S // 2, 1, S], DataFormats.SEN169_FP16),
+            device_layout=SpyreTensorLayout([S, S], [S, 1], torch.float16, [1, 0]),
         )
         return c + x.t()
 
@@ -1165,7 +1164,7 @@ def test_full_with_layout_int_fill_value():
             (S, S),
             1,
             device=x.device,
-            device_layout=([2, S, 64], [S * S // 2, 1, S], DataFormats.SEN169_FP16),
+            device_layout=SpyreTensorLayout([S, S], [S, 1], torch.float16, [1, 0]),
         )
         return c + x.t()
 
@@ -1181,7 +1180,7 @@ def test_full_with_layout_unsupported_dtype():
             1,
             dtype=torch.int32,
             device="spyre",
-            device_layout=([2, S, 64], [S * S // 2, 1, S], DataFormats.SEN169_FP16),
+            device_layout=SpyreTensorLayout([S, S], [S, 1], torch.float16, [1, 0]),
         )
 
 
@@ -1192,17 +1191,11 @@ def test_full_with_layout_unsupported_dtype_lowering():
     bypassing the monkey-patch dtype check in spyre_full.
     """
 
-    device_dtype = int(DataFormats.SEN169_FP16)
+    layout = SpyreTensorLayout([S, S], [S, 1], torch.float16, [1, 0])
 
     def fn(x):
         return torch.ops.spyre.full_with_layout(
-            [S, S],
-            1.0,
-            x.device,
-            torch.int32,
-            [2, S, 64],
-            [S * S // 2, 1, S],
-            device_dtype,
+            [S, S], 1.0, x.device, torch.int32, layout
         )
 
     x = torch.randn((S, S), dtype=torch.float16)
@@ -1211,15 +1204,15 @@ def test_full_with_layout_unsupported_dtype_lowering():
         _compile_and_run(fn, (x,), DEVICE)
 
 
-def test_full_with_layout_bad_tuple():
-    """device_layout= with wrong arity must raise at the Python wrapper level."""
+def test_full_with_layout_bad_type():
+    """device_layout= that is not a SpyreTensorLayout must be rejected."""
     with pytest.raises((ValueError, TypeError)):
         torch.full(
             (S, S),
             0.5,
             dtype=torch.float16,
             device="cpu",
-            device_layout=([2, S, 64], [S * S // 2, 1, S]),  # missing device_dtype
+            device_layout=([2, S, 64], [S * S // 2, 1, S]),
         )
 
 

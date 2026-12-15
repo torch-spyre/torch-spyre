@@ -616,6 +616,13 @@ def _patch_tensor_for_spyre():
     def spyre_full(size, fill_value, *, device_layout=None, **kwargs):
         if device_layout is None:
             return orig_full(size, fill_value, **kwargs)
+        from torch_spyre._C import SpyreTensorLayout
+
+        if not isinstance(device_layout, SpyreTensorLayout):
+            raise TypeError(
+                "torch.full device_layout= must be a SpyreTensorLayout, "
+                f"got {type(device_layout).__name__}"
+            )
         device = kwargs.get("device")
         # device_layout= only supports float16/float32; default to float16 (Spyre
         # default dtype) rather than inferring from fill_value like real torch.full
@@ -626,22 +633,18 @@ def _patch_tensor_for_spyre():
             raise TypeError(
                 f"torch.full with device_layout= only supports float16 and float32, got {dtype}"
             )
-        device_size, stride_map, device_dtype = device_layout
         return torch.ops.spyre.full_with_layout(
             list(size),
             float(fill_value),
             device if device is not None else torch.device("spyre"),
             dtype,
-            list(device_size),
-            list(stride_map),
-            int(device_dtype),
+            device_layout,
         )
 
-    # spyre_full (unlike spyre_empty) calls DataFormats(device_dtype) — a pybind11 enum
-    # constructor — when device_layout= is provided.  Dynamo cannot trace through pybind11
-    # constructors and graph-breaks.  allow_in_graph makes Dynamo treat spyre_full as an
-    # opaque leaf (frontend only); AOTAutograd/Inductor still trace into it normally and
-    # see the torch.ops.spyre.full_with_layout call.
+    # allow_in_graph keeps Dynamo from tracing into spyre_full, so it stays a leaf of
+    # the graph; AOTAutograd/Inductor still trace into it and see the
+    # torch.ops.spyre.full_with_layout call.  The SpyreTensorLayout argument is a
+    # constant opaque type (see customops._register_stl_as_constant).
     torch._dynamo.allow_in_graph(spyre_full)
     torch.full = spyre_full
 
