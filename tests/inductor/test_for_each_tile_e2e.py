@@ -1139,6 +1139,34 @@ class TestForEachTileE2E(_DynamoResetTestCase):
             out.cpu().float(), ref, atol=self.ATOL, rtol=self.RTOL
         )
 
+    def test_map_mode_high_rank_matmul_out_dim_2(self):
+        """A broadcast matmul tile stacked along dim 2: a seven-axis fold (#6726).
+
+        The tile is [2, 4, 24, 8, 32, 48], so scan's stacked output has seven
+        axes, and out_dim=2 makes the fold a copy. Unmerged, that copy failed
+        dbo-opt with "Not enough dimensions" in unary_parallel.ddl.
+        """
+        x = cached_xavier((48, 8, 32, 64))
+        b = cached_xavier((2, 4, 1, 8, 64, 48), differentiation=1)
+        b_spyre = b.to(DEVICE_NAME)
+
+        def fn(x):
+            def body(_, tiles):
+                (tile,) = tiles
+                return None, torch.matmul(tile, b_spyre)
+
+            _, out = for_each_tile(body, (x,), dims=(0,), tile_size=24, out_dim=2)
+            return out
+
+        compiled = torch.compile(fn, backend="inductor", fullgraph=True)
+        out = compiled(x.to(DEVICE_NAME))
+
+        ref = torch.matmul(dl16_round(x.float()), dl16_round(b.float()))
+        self.assertEqual(tuple(out.shape), (2, 4, 48, 8, 32, 48))
+        torch.testing.assert_close(
+            out.cpu().float(), ref, atol=self.ATOL, rtol=self.RTOL
+        )
+
 
 class TestForEachTilePointwiseE2E(_DynamoResetTestCase):
     """Single-level map-mode pointwise/softmax fixtures, simpler than TestForEachTileE2E.

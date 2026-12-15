@@ -706,7 +706,48 @@ def _stacked_to_full(ys: torch.Tensor, dim: int) -> torch.Tensor:
                 tuple(ys.shape),
                 tuple(ys.stride()),
             )
-    return _movedim(ys, 0, dim).flatten(dim, dim + 1)
+    if ys.ndim <= _MAX_FOLD_COPY_RANK:
+        return _movedim(ys, 0, dim).flatten(dim, dim + 1)
+    return _fold_copy_low_rank(ys, dim)
+
+
+# The most axes a fold copy may have. Spyre lowers that copy to an
+# identity op through deeptools' unary_parallel.ddl, whose global layout has six
+# dimensions; a seventh fails dbo-opt with "Not enough dimensions" (#6726).
+_MAX_FOLD_COPY_RANK = 6
+
+
+def _fold_copy_low_rank(ys: torch.Tensor, dim: int) -> torch.Tensor:
+    """``_stacked_to_full`` for a fold copy that would have too many axes.
+
+    The fold moves only the step axis: the tile axes before ``dim`` keep their
+    order and stay adjacent, and so do the ones after it. Each group is merged
+    into one axis, the step axis moved next to ``dim`` and folded into it, and the
+    groups split again, so the copy is written over at most five axes and the
+    result is the same tensor. Codegen can split a merged group again where the
+    stacked buffer's device layout keeps its axes apart (the #6726 copy comes out
+    with six), which still fits. ``ys`` comes from scan contiguous, so the merges
+    and the split are views and the copy is the only kernel, as in the unmerged
+    fold. The last axis (the stick axis) is never merged, so the copy needs no
+    restickify.
+    """
+    steps, tile = ys.shape[0], ys.shape[1:]
+    before, extent, after = tile[:dim], tile[dim], tile[dim + 1 :]
+    inner = after[:-1]
+    merged = [steps, _numel(before), extent]
+    if after:
+        if inner:
+            merged.append(_numel(inner))
+        merged.append(after[-1])
+    folded = ys.reshape(merged).movedim(0, 1).flatten(1, 2)
+    return folded.reshape(*before, steps * extent, *after)
+
+
+def _numel(sizes) -> "int | torch.SymInt":
+    total = 1
+    for s in sizes:
+        total = total * s
+    return total
 
 
 def _zero_tile_walk(init, out_dim, out):
