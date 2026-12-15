@@ -1967,7 +1967,7 @@ class TestEAShuffle:
         "scan_fused": lambda x, y: torch.ops.spyre.non_zero_pos_to_idx(
             x.to(y.dtype) * 2, 0, -1.0
         )
-        + 1,
+        + 1.0,
     }
 
     @_FP16

@@ -1282,30 +1282,6 @@ def _single_arg_op_layout(
         ):
             return _typecast_layouts(output, output_dep, dep, in_layout, stl, op)
 
-        case spyreop.as_index.default:
-            # Host int32, device format of the (fp32) input: superdsc labels the
-            # index from it. A read through a view is laid out as for any
-            # pointwise op; its candidates are int32 on the device, so each is
-            # rebuilt with the input's format. Always STANDARD: an index is read
-            # in order, so a staggered input is shuffled by this copy (the store
-            # emits a shuffle when the arrangements differ).
-            assert stl.device_dtype == DataFormats.IEEE_FP32, (
-                f"spyre.as_index of a {stl.device_dtype} tensor: the index label "
-                f"in superdsc.py needs IEEE_FP32"
-            )
-            return [
-                SpyreTensorLayout(
-                    out.device_size,
-                    out.stride_map,
-                    stl.device_dtype,
-                    forward_valid_elements(out),
-                    ElementArrangement.STANDARD,
-                )
-                for out in _default_pointwise_layout(
-                    stl, dep, in_layout, output, output_dep, aten_op, op
-                )
-            ]
-
         case spyreop.qfp8wt.default:
             # fp16 -> fp8 weight quantization with 2D-stick layout [2, 64].
             return [_qfp8wt_stl(output, in_layout)]
@@ -2840,7 +2816,11 @@ def _topk_layouts(
         else:
             out_dim_order = [d for d in range(len(output.size)) if d != out_stick_dim]
             out_dim_order += [out_stick_dim]
-        results.append(SpyreTensorLayout(c_size, c_stride, output.dtype, out_dim_order))
+        # Device format of the input: a host_int32 topkvalue is host int32 but
+        # device fp32.
+        results.append(
+            SpyreTensorLayout(c_size, c_stride, x.layout.dtype, out_dim_order)
+        )
 
     op.restick_cost_fn = AllSameNode.from_args(
         args, results, output_dep, op, forbidden_stick_sym=reduction_var
@@ -2876,7 +2856,11 @@ def _scan_layouts(
             f"{op.get_name()} (scan): scan symbol {sym} is not shared by the input "
             f"index {x.dep.index} and output index {output_dep.index}"
         )
-    stick_size = get_elem_in_stick(output.dtype)
+    # The result has the device format of the input. For an fp32 input the host
+    # dtype is int32 (non_zero_pos_to_idx), so the layout is not built from
+    # ``output.dtype``.
+    layout_dtype = x.layout.dtype
+    stick_size = get_elem_in_stick(layout_dtype)
 
     # Candidate output stick dims: a stick that is already off the scan dim
     # passes through; a stick on the scan dim must move to any other dim,
@@ -2907,7 +2891,7 @@ def _scan_layouts(
         SpyreTensorLayout(
             c_size,
             c_stride,
-            output.dtype,
+            layout_dtype,
             [d for d in range(len(output.size)) if d != stick_dim] + [stick_dim],
         )
         for stick_dim in out_stick_dims

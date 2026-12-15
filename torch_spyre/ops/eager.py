@@ -19,6 +19,7 @@ from torch_spyre._C import (
     copy_tensor,
     get_elem_in_stick,
     SpyreTensorLayout,
+    DataFormats,
 )
 import torch_spyre.ops.fallbacks  # noqa: F401
 from .fallbacks import _get_op_overloads, warn_fallback
@@ -1331,9 +1332,23 @@ def spyre__copy_from(self, dst, non_blocking=False):
     # Fix: restickify (or apply the reverse conversion) when
     # self.device_tensor_layout().element_arrangement is not STANDARD before
     # calling copy_tensor. The information is already available at this point.
-    if (self.device.type == "cpu" and dst.device.type == "spyre") or (
-        self.device.type == "spyre" and dst.device.type == "cpu"
-    ):
+    if self.device.type == "spyre" and dst.device.type == "cpu":
+        if (
+            self.dtype == torch.int32
+            and dst.dtype == torch.int32
+            and self.device_tensor_layout().device_dtype == DataFormats.IEEE_FP32
+        ):
+            # An index held in fp32 on the device (host int32, as the result of
+            # spyre::non_zero_pos_to_idx): the D2H conversion table has no
+            # fp32 -> int32 pair, so read it as fp32 and cast on the host.
+            # Blocking: the cast below reads tmp on the host at once.
+            tmp = torch.empty(dst.shape, dtype=torch.float32)
+            copy_tensor(self, tmp, False)
+            dst.copy_(tmp.to(torch.int32))
+            return dst
+        copy_tensor(self, dst, non_blocking)
+        return dst
+    if self.device.type == "cpu" and dst.device.type == "spyre":
         copy_tensor(self, dst, non_blocking)
         return dst
     elif self.device.type == "spyre" and self.device == dst.device:

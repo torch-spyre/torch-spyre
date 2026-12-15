@@ -459,6 +459,14 @@ class SpyreOpFuncs:
             )
         else:
             op = DtypeOpTable.get_operator(src_dtype, dtype)
+            if (
+                (src_dtype, dtype) == (torch.int32, torch.float32)
+                and isinstance(x, TensorAccess)
+                and x.layout.device_layout.device_dtype == DataFormats.IEEE_FP32
+            ):
+                # An index held in fp32 on the device (host int32, the result of
+                # spyre::non_zero_pos_to_idx) already is the float32 value.
+                op = IDENTITY_OP
 
         if op is None:
             raise Unsupported(f"type conversion from {src_dtype} to {dtype}")

@@ -875,7 +875,7 @@ def lower_layernormscale(x, eps):
     return pw
 
 
-def _topk_reduction_kwargs(x, k, dim):
+def _topk_reduction_kwargs(x, k, dim, dst_dtype=None):
     """Build Reduction.create kwargs for topk along an arbitrary dim/rank.
 
     Unlike a normal reduction, topk keeps `k` elements along the reduced
@@ -898,7 +898,7 @@ def _topk_reduction_kwargs(x, k, dim):
 
     return dict(
         device=x.get_device(),
-        dst_dtype=x.get_dtype(),
+        dst_dtype=dst_dtype or x.get_dtype(),
         src_dtype=x.get_dtype(),
         inner_fn=inner_fn,
         ranges=ranges,
@@ -964,6 +964,14 @@ def lower_non_zero_pos_to_idx(x, dim, padval):
             f"{max_len}, the largest exact counter in {x.get_dtype()}"
         )
     kwargs = lowering._make_scan_inner(x, axis=axis, dtype=None)
+    out_dtype = torch_spyre._inductor.customops.non_zero_pos_to_idx_dtype(
+        x.get_dtype(), padval
+    )
+    if out_dtype != x.get_dtype():
+        # Host int32, device fp32 (layout propagation keeps x's format): the
+        # result indexes directly. The loader still reads x as it is, so there
+        # is no conversion.
+        kwargs["dtypes"] = (out_dtype,)
     with _scan_feature_enabled():
         (result,) = ir.Scan.create(
             **kwargs, combine_fn=combine_fn, can_fallback_to_aten=False
@@ -984,11 +992,13 @@ def lower_non_zero_pos_to_idx(x, dim, padval):
 
 
 @register_spyre_lowering(torch.ops.spyre.topkvalue)
-def lower_topkvalue(x, k, dim):
+def lower_topkvalue(x, k, dim, host_int32=False):
+    if host_int32 and x.get_dtype() != torch.float32:
+        raise Unsupported(f"topkvalue host_int32 needs float32, got {x.get_dtype()}")
     result = Reduction.create(
         reduction_type="topkvalue",
         input_node=x,
-        **_topk_reduction_kwargs(x, k, dim),
+        **_topk_reduction_kwargs(x, k, dim, torch.int32 if host_int32 else None),
     )
     result.realize()
     return result
@@ -2296,24 +2306,6 @@ def lower_copy(x):
         device=x.get_device(),
         dtype=x.get_dtype(),
         inner_fn=loader,
-        ranges=x.get_size(),
-        origin_node=V.get_current_node(),
-        traceback=x.get_traceback(),
-    )
-    pw.realize()
-    return pw
-
-
-@register_spyre_lowering(torch.ops.spyre.as_index, type_promotion_kind=None)
-def lower_as_index(x):
-    # A copy that is typed int32 but not converted: no cast op, so the device
-    # keeps the fp32 format (layout rule in propagate_layouts._single_arg_op_layout).
-    if x.get_dtype() != torch.float32:
-        raise Unsupported(f"spyre.as_index of {x.get_dtype()}: expected float32")
-    pw = Pointwise.create(
-        device=x.get_device(),
-        dtype=torch.int32,
-        inner_fn=x.make_loader(),
         ranges=x.get_size(),
         origin_node=V.get_current_node(),
         traceback=x.get_traceback(),
