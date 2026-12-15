@@ -65,7 +65,7 @@ from torch_spyre._inductor import config
 from torch_spyre._inductor import passes as ts_passes
 from torch_spyre._inductor.constants import RESTICKIFY_OP
 from torch_spyre._inductor.loop_facts import counted_loop_path
-from torch_spyre._inductor.loop_node import all_ops
+from torch_spyre._inductor.loop_node import LoopNode, all_ops
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.passes import CustomPreSchedulingPasses
 from torch_spyre._inductor.wsr.for_each_tile import Gather, for_each_tile
@@ -1855,6 +1855,64 @@ class TestPrescribedRegionsE2E(_DynamoResetTestCase):
         self.assertNotEqual(first.loop_group_id, second.loop_group_id)
         for region in regions:
             self._assert_region_is_whole(operations, region)
+
+
+class _CollectNodes(CustomPreSchedulingPasses):
+    """Pre-scheduling pipeline that keeps the nested list once it is done."""
+
+    operations: list = []
+
+    def __call__(self, graph) -> None:
+        super().__call__(graph)
+        type(self).operations = list(graph.operations)
+
+
+class TestMarkerTilingE2E(_DynamoResetTestCase):
+    """The tiled dim each loop's marker gives its ops reaches the loop's node.
+
+    ``splice_while_loops`` stamps each loop's members from the marker map that
+    ``lookup_marker_dim`` reads, keyed by the id of ``graph.operations``. A
+    splice that rebound the list left the earlier loops' maps under a dead id:
+    their lookups missed, and the structural fallback found no tiled dim.
+    """
+
+    def _nodes(self, fn, *args):
+        _CollectNodes.operations = []
+        with (
+            patch.object(ts_passes, "CustomPreSchedulingPasses", _CollectNodes),
+            torch._inductor.config.patch(force_disable_caches=True),
+        ):
+            torch.compile(fn, backend="inductor", fullgraph=True)(*args)
+        return [op for op in _CollectNodes.operations if isinstance(op, LoopNode)]
+
+    def test_twin_sibling_loops_tile_the_same_dims(self):
+        """Two loops of the same body: the second's ops tile what the first's do."""
+        A = cached_randn((STICK_ROWS, STICK_COLS))
+        B = cached_randn((STICK_ROWS, STICK_COLS), differentiation=1)
+
+        def fn(a, b):
+            return add_tiled_fn(add_tiled_fn(a, b, 128), b, 128)
+
+        first, second = self._nodes(fn, A.to(DEVICE_NAME), B.to(DEVICE_NAME))
+        self.assertTrue(any(dims for dims, _ in first.tiling.values()), first.tiling)
+        self.assertEqual(sorted(first.tiling.values()), sorted(second.tiling.values()))
+
+    def test_each_inner_loop_records_its_markers_tiled_dim(self):
+        """Two inner loops in one outer loop: each inner node records, for some
+        member, the dim its marker tiles."""
+        g = torch.Generator().manual_seed(0)
+        X = torch.randint(0, 2, (M, K), generator=g).half()
+        Y = torch.randint(0, 2, (K, N), generator=g).half()
+        (outer,) = self._nodes(
+            nested_two_inner_loops_shared_init_fn, X.to(DEVICE_NAME), Y.to(DEVICE_NAME)
+        )
+        inner = [op for op in outer.body if isinstance(op, LoopNode)]
+        self.assertEqual(len(inner), 2)
+        for node in inner:
+            self.assertTrue(
+                any(dims or reduction for dims, reduction in node.tiling.values()),
+                node.tiling,
+            )
 
 
 # --- trip-range vector gather (loop-trip ranges reach coordinate queries) -----
