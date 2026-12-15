@@ -7,6 +7,7 @@ oot_test_utilities.py -- Utility functions for the OOT PyTorch test framework.
 from __future__ import annotations
 
 import ast
+import copy
 import json
 import platform as _platform
 import os
@@ -356,6 +357,23 @@ def _select_case_by_op_index(method_name: str) -> Optional[Any]:
     except ImportError:
         return None
     return model_ops_case_by_unique_name.get(m.group("unique"))
+
+
+def effective_suite_global(file_entry: Any, merged_global: Any) -> Any:
+    """Return the global section a file runs under (issues #7039/#7040).
+
+    FileEntry.suite_global -- threaded onto each file entry by
+    merge_yaml_configs() with the ORIGIN config's own global section -- wins
+    when set, so merging suites with different dtype support cannot widen
+    the narrower suite's supported_dtypes filter (e.g. an upstream-beta
+    config with bfloat16/bool/float16/float32/int64 merged with a model-ops
+    config listing all dtypes). A file whose source config declared no
+    global at all falls back to the merged top-level global -- the union --
+    which is also what a single-config run uses.
+    """
+    if file_entry.suite_global is not None:
+        return file_entry.suite_global
+    return merged_global
 
 
 def _platform_tags(entry: Any) -> List[str]:
@@ -731,6 +749,7 @@ def _merge_file_entries(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 "unlisted_test_mode": entry.get("unlisted_test_mode", "xfail"),
                 "tests": list(entry.get("tests") or []),
                 "labels": list(entry.get("labels") or []),
+                "suite_global": copy.deepcopy(entry.get("suite_global")),
             }
         else:
             existing = merged[path]
@@ -742,6 +761,27 @@ def _merge_file_entries(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                     f"[oot_merge] WARNING: conflicting unlisted_test_mode for "
                     f"path '{path}': keeping '{existing['unlisted_test_mode']}', "
                     f"ignoring '{incoming_mode}'.",
+                    file=sys.stderr,
+                )
+
+            # Same-path entries from different source configs keep the first
+            # config's suite_global (insertion order, matching the
+            # unlisted_test_mode rule above) so a file never inherits a
+            # WIDER dtype set than the first config that claimed it. Warn
+            # when the dropped one differs -- identical globals (e.g. every
+            # model-ops config naming test_model_ops_v2.py) stay silent.
+            incoming_global = entry.get("suite_global")
+            if existing["suite_global"] is None and incoming_global is not None:
+                existing["suite_global"] = copy.deepcopy(incoming_global)
+            elif (
+                existing["suite_global"] is not None
+                and incoming_global is not None
+                and existing["suite_global"] != incoming_global
+            ):
+                print(
+                    f"[oot_merge] WARNING: conflicting suite_global for path "
+                    f"'{path}': keeping the first config's global section, "
+                    f"ignoring the later one.",
                     file=sys.stderr,
                 )
 
@@ -856,17 +896,31 @@ def merge_yaml_configs(
         suites.append(suite)
 
     # ---- Merge `files` entries ----------------------------------------
-    # Thread each source config's own test_suite_config.labels onto its file
-    # entries BEFORE merging. The merged document has no single top-level
-    # labels field that could represent per-file provenance once files from
-    # different configs are combined, so this is how a file's origin labels
-    # (e.g. "integration") survive the merge -- see FileEntry.labels.
+    # Thread each source config's own test_suite_config.labels AND global
+    # section onto its file entries BEFORE merging. The merged document has
+    # no single top-level labels field that could represent per-file
+    # provenance once files from different configs are combined, so this is
+    # how a file's origin labels (e.g. "integration") survive the merge --
+    # see FileEntry.labels.
+    #
+    # The per-file global (FileEntry.suite_global) exists because the merged
+    # top-level global is the UNION of every source config's lists (see
+    # _deep_merge_globals). Unioning supported_dtypes across suites with
+    # different dtype support silently disables dtype filtering for the
+    # narrower suite: an upstream-beta config (bfloat16/bool/float16/
+    # float32/int64) merged with a model-ops config (all dtypes) stops
+    # skipping complex/float64/unsigned variants of the beta files and they
+    # fail as mandatory_success (issues #7039/#7040). Each file therefore
+    # runs under its own suite's global; the merged union remains as a
+    # fallback for files whose source config declared no global at all.
     all_file_entries: List[Dict[str, Any]] = []
     for suite in suites:
         suite_labels = suite.get("labels") or []
+        suite_global = copy.deepcopy(suite.get("global"))
         for f in suite.get("files") or []:
             f = dict(f)
             f["labels"] = list(suite_labels)
+            f["suite_global"] = suite_global
             all_file_entries.append(f)
 
     merged_files = _merge_file_entries(all_file_entries)

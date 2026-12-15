@@ -148,6 +148,10 @@ class TestPagedCacheWrite:
         expected[torch.tensor(ids)] = k
         assert_cache_holds(cache, expected)
 
+    @pytest.mark.skip(
+        reason="device page fault (kills the process) in two index_copy_ into one "
+        "QFP8WT cache plus decode reads in one graph, #7169"
+    )
     def test_two_scatters_one_graph(self):
         """Two index_copy_ into one cache, then both pages read back.
 

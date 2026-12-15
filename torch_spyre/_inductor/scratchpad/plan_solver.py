@@ -80,8 +80,9 @@ class LifetimeBoundBuffer:
     buffer written and read by the same op, i.e. with a single live tick, and
     would let such a buffer pass as an in-place parent.
 
-    ``start_time`` and ``end_time`` are convenience properties derived from
-    ``uses`` and widened by optional counted-loop lifetime overrides.
+    ``start_time`` and ``end_time`` are convenience properties: the bounds of
+    ``lifetime`` when it is set (the buffer's interval, which a loop can widen
+    past ``uses``), and otherwise the span of ``uses`` itself.
     """
 
     name: str
@@ -97,11 +98,15 @@ class LifetimeBoundBuffer:
     # ``residency_reason`` when the solve may tile the op: the solver keeps the
     # buffer out of LX unless it chooses a tiling for it.
     untiled_bar: Optional[str] = None
-    # Optional lifetime bounds for storage reused by a counted loop. Keep these
-    # separate from ``uses``: they change address overlap, but must not
-    # manufacture reads or inflate residency/spill benefit.
-    lifetime_start_override: Optional[int] = None
-    lifetime_end_override: Optional[int] = None
+    # The buffer's lifetime as ``(first tick, exclusive end)``, which a counted
+    # loop can widen past ``uses`` (a value read inside a loop stays alive
+    # through it). ``None`` means the lifetime is the uses' own span. Keep it
+    # separate from ``uses``: it changes address overlap, but must not
+    # manufacture reads or inflate residency/spill benefit. The lifetime must
+    # contain ``uses``: whoever reassigns ``uses`` must rebuild ``lifetime``
+    # (``start_time``/``end_time`` assert it, since ``__post_init__`` only sees
+    # the uses given at construction).
+    lifetime: Optional[tuple[int, int]] = None
     # Buffers that must be placed atomically with this one. Despite the name,
     # this is one-to-many: only the group root carries the complete partner list.
     paired_with: list["LifetimeBoundBuffer"] = field(
@@ -131,16 +136,15 @@ class LifetimeBoundBuffer:
             f"buffer {self.name} has uses={self.uses}, which is not strictly "
             "increasing; uses carries one distinct index per accessing operation"
         )
-        if self.lifetime_start_override is not None and self.uses:
-            assert self.lifetime_start_override <= self.uses[0], (
-                f"buffer {self.name} has lifetime_start_override="
-                f"{self.lifetime_start_override} after nominal start {self.uses[0]}"
+        if self.lifetime is not None and self.uses:
+            start, end = self.lifetime
+            assert start <= self.uses[0], (
+                f"buffer {self.name} has lifetime={self.lifetime}, which starts "
+                f"after nominal start {self.uses[0]}"
             )
-        if self.lifetime_end_override is not None and self.uses:
-            assert self.lifetime_end_override >= self.uses[-1] + 1, (
-                f"buffer {self.name} has lifetime_end_override="
-                f"{self.lifetime_end_override} before nominal exclusive end "
-                f"{self.uses[-1] + 1}"
+            assert end >= self.uses[-1] + 1, (
+                f"buffer {self.name} has lifetime={self.lifetime}, which ends "
+                f"before nominal exclusive end {self.uses[-1] + 1}"
             )
 
     @property
@@ -160,14 +164,25 @@ class LifetimeBoundBuffer:
 
     @property
     def start_time(self) -> int:
-        nominal = self.uses[0]
-        override = self.lifetime_start_override
-        return min(nominal, override if override is not None else nominal)
+        if self.lifetime is not None:
+            assert self.lifetime[0] <= self.uses[0], (
+                f"buffer {self.name} has lifetime={self.lifetime}, which starts "
+                f"after its first use {self.uses[0]}; whoever reassigned uses "
+                "must rebuild lifetime"
+            )
+            return self.lifetime[0]
+        return self.uses[0]
 
     @property
     def end_time(self) -> int:
-        nominal = self.uses[-1] + 1
-        return max(nominal, self.lifetime_end_override or nominal)
+        if self.lifetime is not None:
+            assert self.lifetime[1] >= self.uses[-1] + 1, (
+                f"buffer {self.name} has lifetime={self.lifetime}, which ends "
+                f"before its last use {self.uses[-1]}; whoever reassigned uses "
+                "must rebuild lifetime"
+            )
+            return self.lifetime[1]
+        return self.uses[-1] + 1
 
     @property
     def min_footprint(self) -> int:
@@ -334,7 +349,7 @@ class CoreDivision:
 class CoreDivisionBuffer(LifetimeBoundBuffer):
     """A :class:`LifetimeBoundBuffer` carrying the joint core-division metadata
 
-    The placement-only solvers (greedy/first-fit/best-fit) never look at these
+    The placement-only solvers (first-fit/best-fit) never look at these
     fields, so they stay on this subclass rather than the shared base.
     """
 
@@ -418,10 +433,12 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
         """How far :meth:`padded_extent` runs past the device extent: 0 unless
         ``tiling`` divides output range ``host_dim`` unevenly, and then less
         than the tile count, since ``count * ceil(extent / count) < extent +
-        count`` and the device extent holds the range. That bound is why the
-        cost model's symbol (:attr:`sym_paddings`) is this rather than the
-        padded extent: a CP-SAT product over the padded extent of a long dim
-        passes the solver's integer bound."""
+        count`` and the device extent holds the range. The cost model's symbol
+        (:attr:`sym_paddings`) is this rather than the padded extent. That was
+        chosen for the bound, when CP-SAT multiplied solver variables and a
+        product over the padded extent of a long dim passed its integer bound;
+        the table lowering computes the term in floating point before the
+        solve and needs no such bound."""
         _, device = self.padded_extents[host_dim]
         return self.padded_extent(host_dim, tiling) - device
 
@@ -557,9 +574,9 @@ class RelayoutCharge(sympy.Function):
     5789 copies made a 39,948-term objective and 183 to 305 s of rewriting
     before the solver saw it. As a single function node the term is opaque to
     the rewrite passes and each engine lowers it in its own vocabulary: CP-SAT
-    as one ``element`` lookup plus a charge reified on residency
-    (``_SympyExprToCpSat._print_RelayoutCharge``), ``lambdify`` through
-    :meth:`_imp_`. The table is indexed by the source's division index and an
+    as one list on the source's division gated by residency
+    (``TableLowering._print_RelayoutCharge`` in ``cpsat_table_lowering.py``),
+    ``lambdify`` through :meth:`_imp_`. The table is indexed by the source's division index and an
     index past its end reads 0 (an unpriced division, which the engine forbids
     while the copy is resident anyway).
 
@@ -646,6 +663,7 @@ def cost_expr_record(
     *,
     context: dict | None = None,
     core_tiebreak: sympy.Expr | None = None,
+    tile_tiebreak: sympy.Expr | None = None,
 ) -> dict:
     """One dump record for a solved co-optimized graph: the objective's
     per-bundle terms and relayout charges as ``sympy.srepr`` strings (lossless,
@@ -670,6 +688,7 @@ def cost_expr_record(
     ``core_tiebreak`` is the allocator's idle-core term, already part of
     ``cost_expr``: not a latency, so it is recorded apart from the bundles, and
     ``objective_ns`` exceeds the bundle and relayout terms by its value.
+    ``tile_tiebreak`` is its extra-tile term, recorded the same way.
 
     ``context`` is whatever the caller knows and this function cannot see -- the
     environment the plan was made in, and how the solve went -- so a reader gets
@@ -744,6 +763,12 @@ def cost_expr_record(
         else {
             "expr": sympy.srepr(sympy.sympify(core_tiebreak)),
             "value_ns": _evaluate(core_tiebreak, bindings),
+        },
+        "tile_tiebreak": None
+        if tile_tiebreak is None
+        else {
+            "expr": sympy.srepr(sympy.sympify(tile_tiebreak)),
+            "value_ns": _evaluate(tile_tiebreak, bindings),
         },
         "priced_relayouts": priced_relayouts,
         # Reading why a division was chosen needs the alternatives it was
@@ -1095,10 +1120,7 @@ class MemoryPlanSolver(ABC):
     @classmethod
     @abstractmethod
     def chooses_tilings(cls) -> bool:
-        """Chooses each op's coarse tiling jointly with its core division. With
-        ``linear_cost_only`` too, the allocator hands it no cost expression
-        while ``auto_coarse_tiling`` is on: the cost model cannot score tile
-        size or cut count."""
+        """Chooses each op's coarse tiling jointly with its core division."""
 
     @classmethod
     @abstractmethod
@@ -1109,9 +1131,14 @@ class MemoryPlanSolver(ABC):
 
     @classmethod
     @abstractmethod
-    def linear_cost_only(cls) -> bool:
-        """Can only minimize a cost expression that lowers to linear terms, so
-        the objective must avoid the cost model's fractional powers."""
+    def ranks_auto_tilings_by_cost(cls) -> bool:
+        """Ranks the tilings of the ``auto_coarse_tiling`` search by the cost
+        expression it is handed. A solver that chooses tilings and answers
+        False ranks them by an objective of its own and sets the expression
+        aside, so with ``auto_coarse_tiling`` on the allocator builds it none.
+        With it off the allocator builds the expression for every joint
+        solver, whatever this answers: the tilings of a span-overflow menu are
+        priced by it."""
 
     _CAPABILITIES = (
         "supports_paired_buffers",
@@ -1119,7 +1146,7 @@ class MemoryPlanSolver(ABC):
         "generates_divisions",
         "chooses_tilings",
         "tilings_from_menu",
-        "linear_cost_only",
+        "ranks_auto_tilings_by_cost",
     )
 
     def __init_subclass__(cls, **kwargs) -> None:
@@ -1144,8 +1171,8 @@ class MemoryPlanSolver(ABC):
             ("decides_lx_relayouts", "chooses_core_divisions"),
             ("generates_divisions", "chooses_core_divisions"),
             ("chooses_tilings", "chooses_core_divisions"),
-            ("linear_cost_only", "chooses_core_divisions"),
             ("tilings_from_menu", "chooses_tilings"),
+            ("ranks_auto_tilings_by_cost", "chooses_tilings"),
         ):
             if getattr(cls, implied)() and not getattr(cls, prerequisite)():
                 raise TypeError(f"{cls.__name__}.{implied}() requires {prerequisite}()")

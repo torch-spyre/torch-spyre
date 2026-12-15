@@ -21,6 +21,7 @@ import os
 import random
 import sys
 import pytest
+import regex as re
 import torch
 import unittest
 
@@ -36,6 +37,7 @@ from torch._inductor.dependencies import MemoryDep
 from torch._inductor.exc import InductorError
 from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import ComputedBuffer, FlexibleLayout, Pointwise, Reduction
+from torch._inductor.utils import run_and_get_code
 from torch._inductor.virtualized import V
 
 from torch_spyre._C import SpyreTensorLayout
@@ -636,6 +638,84 @@ class AutomatedCoarseTilingTests(
             self, factory(self), params["solver_method"]
         )
 
+    # ------------------------------------------------------------------
+    # Parallel SA restarts
+    # ------------------------------------------------------------------
+    def _compile_recording_sa_plans(self, case: "_TilingCase", parallel: bool):
+        """Compile ``case`` with the SA's auto tiling at four restarts, in
+        forked children or in sequence, and return the device result, the
+        tiling, and per solve what it wrote back."""
+        plans = []
+        real = sa.SaCoOptimizingSolver.plan_layout_and_core_divisions
+
+        def plan(solver, cost_expr=None):
+            out = real(solver, cost_expr)
+            stats = dict(solver.last_solve_stats)
+            plans.append(
+                SimpleNamespace(
+                    view=[
+                        (
+                            b.name,
+                            b.chosen_division,
+                            str(b.core_divisions[b.chosen_division]),
+                            b.address,
+                            b.spill_reason,
+                        )
+                        for b in out
+                    ],
+                    workers=(stats.pop("workers"), stats.pop("failed_workers")),
+                    stats={k: v for k, v in stats.items() if k != "wall_s"},
+                    # Buffers whose winning division is generated and tiled.
+                    generated_tiled=[
+                        b.name
+                        for b, config in zip(out, solver.chosen)
+                        if config.menu_index is None and not config.tiling.is_untiled
+                    ],
+                )
+            )
+            return out
+
+        with (
+            patch.object(
+                sa.SaCoOptimizingSolver, "plan_layout_and_core_divisions", plan
+            ),
+            ts_inductor_config.patch(
+                sa_coopt_restarts=4, sa_coopt_parallel=parallel, num_cpus=2
+            ),
+        ):
+            _, device, tiling = self._compile_and_collect(
+                case, (), layout_solver="simulated_annealing", auto_tiling=True
+            )
+        return device, tiling, plans
+
+    def test_sa_parallel_restarts_send_back_a_generated_tiled_division(self):
+        """A forked restart sends its divisions back pickled, and a generated
+        tiled ``CoreDivision`` carries Inductor index symbols; the card-free
+        corpus has no generated divisions at all. Parallel and sequential
+        restarts must give the same plan, tiling and kernel results."""
+        case = self._mlp_case()
+        seq_device, seq_tiling, seq_plans = self._compile_recording_sa_plans(
+            case, parallel=False
+        )
+        torch.compiler.reset()
+        par_device, par_tiling, par_plans = self._compile_recording_sa_plans(
+            case, parallel=True
+        )
+        self.assertTrue(par_plans, "the SA solved nothing")
+        self.assertEqual(len(par_plans), len(seq_plans))
+        for seq, par in zip(seq_plans, par_plans):
+            self.assertEqual(seq.workers, (1, 0))
+            self.assertEqual(par.workers, (2, 0), "the restarts did not fork")
+            self.assertEqual(par.view, seq.view)
+            self.assertEqual(par.stats, seq.stats)
+            self.assertEqual(par.generated_tiled, seq.generated_tiled)
+        self.assertTrue(
+            any(p.generated_tiled for p in par_plans),
+            "no winning division is both generated and tiled, so none crossed the pipe",
+        )
+        self.assertEqual(_describe(par_tiling), _describe(seq_tiling))
+        self.assertTrue(torch.equal(par_device, seq_device))
+
 
 # ---------------------------------------------------------------------------
 # Read-distance (span-limit) enforcement on the discovery path
@@ -1220,7 +1300,7 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         # dim 1: what the solve called d1 is the tile's d0. The division the
         # solve chose is carried onto the tile under the tile's own symbols.
         # Taken under the old ones it did not fit the tile, and the whole plan
-        # was given up for greedy placement, which left every tile in HBM.
+        # was given up for first-fit placement, which left every tile in HBM.
         x = torch.randn(64, 64, 128, dtype=torch.float16)
         y = torch.randn(64, 64, 128, dtype=torch.float16)
         unit_tile = TileSpec((TileAxis(host_dim=0, count=64),))
@@ -1633,9 +1713,18 @@ class PaddedBufferTilingTests(unittest.TestCase):
     def test_tiles_unevenly_under_a_core_split_that_does_not_divide_the_tile(self):
         # 10 rows padded to 12, in 4 tiles of 3, under the solve's 4-way core
         # split of the rows. Codegen narrows the split to one that divides the
-        # tile (gcd(4, 3) = 1 core). TODO(#741): let a tile split its rows into
-        # padding once pad_iteration_space no longer skips ops in a loop.
-        self._assert_tiled_keeping_padding((10, 64), {1: 12}, _D0_BY_4)
+        # tile, gcd(4, 3) = 1: every kernel of a tile runs on one core.
+        # TODO(#741) stage 2, rounding a tile up to a multiple of the core split
+        # and growing a padded dim inside a tile loop: a tile of 4 rows (16 in
+        # all) would split 4/4.
+        _, codes = run_and_get_code(
+            self._assert_tiled_keeping_padding, (10, 64), {1: 12}, _D0_BY_4
+        )
+        splits = re.findall(
+            r"sympify\('c\d+'\): \(sympify\('\d+'\),\s*(\d+)\)", "\n".join(codes)
+        )
+        self.assertTrue(splits, "no iteration space in the generated code")
+        self.assertEqual(set(splits), {"1"}, "each tile should run on one core")
 
     def test_tiles_a_padded_middle_dim_unevenly(self):
         # Device dims [d1, sticks, d0, 64]: d1's 7 padded to 8, in 2 tiles of 4.
@@ -1730,7 +1819,8 @@ class PaddedBufferTilingTests(unittest.TestCase):
     @expects_raise
     def test_uneven_tiling_of_the_stick_dim_is_refused(self):
         # 192 columns in 5 tiles: a tile on the stick dim would have to be
-        # whole sticks. TODO(#741): round such a tile up to whole sticks.
+        # whole sticks. TODO(#741) stage 2, tiling the stick dim unevenly in
+        # whole sticks: round such a tile up to whole sticks.
         with self.assertRaisesRegex(
             Exception,
             "5 tiles do not divide range 192 of buf0, and that range is not one "

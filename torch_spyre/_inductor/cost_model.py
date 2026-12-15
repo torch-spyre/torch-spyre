@@ -187,6 +187,7 @@ Parameters live in :class:`CostParams`, calibrated from device measurements
 (``examples/run_cost_model_plan.sh``).
 """
 
+import builtins
 import dataclasses
 import itertools
 import math
@@ -1003,6 +1004,15 @@ class CostParams:
     # cores, far below any difference the model does price. Never part of
     # ``predict_ops``; 0 disables it.
     idle_core_tiebreak_ns: float = 1.0 / 32
+    # NOT a latency either: the solver's tie-break among tilings the model prices
+    # equally. The model is flat in the tile count where every input follows the
+    # tiled dim (2 and 64 tiles move the same bytes), so the solver would land on
+    # any count. The co-optimizing allocator adds this many ns to its objective
+    # for every trip past the first of each tiled axis of an op on a span-overflow
+    # menu, so the tie goes to the fewest tiles: under 1 ns per op at 64 tiles,
+    # and one idle core still outweighs one trip. Never part of ``predict_ops``;
+    # 0 disables it.
+    extra_tile_tiebreak_ns: float = 1.0 / 64
     # Initial rate for contiguous indirect row stores, in GB/s per writing core.
     # Fitted to FP16 cache writes (256/512 rows, 128 values per row). This captures
     # the large 1-to-many-core gain, not the smaller measured 4-vs-16 ranking.
@@ -1507,8 +1517,8 @@ def _replicated_operand_reads(ops: list, p: "CostParams") -> tuple:
     de-duplicated by name with the same ``max`` rule as ``_fused_hbm_bytes`` so the
     subtraction can never exceed what was counted. With symbolic splits this is
     ``B * (1 - is_lx) / prod(indexed splits)``: sympy cancels ``replication / cores``
-    to the inverse of the splits the operand indexes, which the CP-SAT printer lowers
-    as ``inv_`` symbols and ``lambdify`` evaluates directly."""
+    to the inverse of the splits the operand indexes, which the CP-SAT table lowering
+    tabulates over the buffer's divisions and ``lambdify`` evaluates directly."""
     total_bytes = 0
     ns = 0
     ext: dict = {}
@@ -1542,9 +1552,9 @@ def _decode_delivery_price(weight_bytes, p: "CostParams"):
 
     As a Piecewise over the splits the price took ~30 s to rewrite and lower per
     matmul; as a functor each engine evaluates it at the divisions it considers:
-    CP-SAT calls it once per candidate of the owning buffer to build one
-    ``element`` lookup (``_SympyExprToCpSat._print_AppliedUndef``), ``lambdify``
-    and ``evalf`` call it at the chosen splits. Named by its two parameters, so
+    CP-SAT's table lowering calls it at each division of the owning buffer to build
+    one list (``numpy_eval`` in ``cpsat_table_lowering.py``), ``lambdify`` and
+    ``evalf`` call it at the chosen splits. Named by its two parameters, so
     equal functors compare (and cache) equal."""
 
     def price(m, k, cores):
@@ -2368,7 +2378,7 @@ def _lazy_min(r, w):
     residency and split symbols, and an evaluated ``sympy.Min`` first asks the
     assumptions system whether one side dominates the other
     (``_find_localzeros``): 13.9 s per site on a 304-op graph. Every consumer
-    of the objective (the CP-SAT printer, ``lambdify``, ``evalf``) handles the
+    of the objective (the CP-SAT table lowering, ``lambdify``, ``evalf``) handles the
     unevaluated node; numeric inputs take the plain ``min``.
     """
     if isinstance(r, sympy.Basic) or isinstance(w, sympy.Basic):
@@ -2747,7 +2757,21 @@ def _read_burst_excess_ns(ops: list, p: "CostParams"):
                 payload / (p.transport_dma_word_bytes * p.transport_dma_max_burst_words)
             )
             max_requests = math.ceil(payload / p.transport_dma_word_bytes)
-            byte_time = payload / p.bw_peak_gbps
+            # payload is concrete here (the bounds above are integers), so the
+            # per-core-count pricing below is plain float arithmetic.
+            byte_time = float(payload) / p.bw_peak_gbps
+
+            # Everything but the run's request count is the same for each arm of
+            # requests: compute it once per calibrated core count, with the
+            # builtin max (this module's max dispatches on sympy operands).
+            tiers = []
+            for cores, ns in rates.items():
+                if ns <= 0:
+                    continue
+                floor = builtins.max(0, min_requests * ns - byte_time)
+                cap = builtins.max(floor, max_requests * ns - byte_time)
+                threshold = math.floor((floor + byte_time) / ns)
+                tiers.append((ns, floor, cap, threshold, _eq(op.cores, cores)))
 
             def at_most(value, limit):
                 coefficient, split = value.as_coeff_Mul()
@@ -2756,25 +2780,24 @@ def _read_burst_excess_ns(ops: list, p: "CostParams"):
                 return sympy.Le(value, limit)
 
             def for_run(value):
+                concrete = not isinstance(value, sympy.Basic) or not value.free_symbols
+                if concrete:
+                    v = builtins.min(
+                        builtins.max(float(value), min_requests), max_requests
+                    )
                 branches = []
-                for cores, ns in rates.items():
-                    if ns <= 0:
-                        continue
-                    floor = max(0, min_requests * ns - byte_time)
-                    cap = max(floor, max_requests * ns - byte_time)
-                    if not isinstance(value, sympy.Basic) or not value.free_symbols:
-                        v = min(max(float(value), min_requests), max_requests)
-                        priced = max(floor, v * ns - byte_time)
+                for ns, floor, cap, threshold, at_cores in tiers:
+                    if concrete:
+                        priced = builtins.max(floor, v * ns - byte_time)
                     elif floor == cap:
                         priced = floor
                     else:
-                        threshold = math.floor((floor + byte_time) / ns)
                         priced = sympy.Piecewise(
                             (floor, at_most(value, threshold)),
                             (value * ns - byte_time, at_most(value, max_requests)),
                             (cap, True),
                         )
-                    branches.append((priced, _eq(op.cores, cores)))
+                    branches.append((priced, at_cores))
                 return piecewise(*branches, (0, True))
 
             if isinstance(requests, sympy.Piecewise):

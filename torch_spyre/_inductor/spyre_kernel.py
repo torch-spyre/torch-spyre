@@ -48,9 +48,11 @@ from .constants import (
     IDENTITY_OP,
     K_FAST_REDUCTION_OPS,
     MATMUL_REDUCTION_OPS,
+    NON_ZERO_POS_TO_IDX_OP,
     POOL_OPS,
     RESTICKIFY_OP,
     RESTICKIFY_SUPPORTED_DEVICE_DTYPES,
+    SCAN_OPS,
     SEGMENT_OFFSETS,
     TWO_INPUT_REDUCTION_OPS,
     SHUFFLE_OP,
@@ -66,6 +68,7 @@ from .core_mapping import (
     split_reduction_dim,
     work_division_from_view,
 )
+from .device_agnostic import device_expr
 from .errors import Unsupported
 from .lx_read_contracts import (
     LocalReadEmission,
@@ -85,6 +88,7 @@ from .pass_utils import (
     op_read_writes,
     max_trip_count,
     require_declared_count,
+    find_scan_var,
     symbolic_count_bounds,
     with_shape_env_replacements,
     iteration_space,
@@ -310,6 +314,10 @@ class SpyreOpFuncs:
         return PointwiseOp("log", [x])
 
     @staticmethod
+    def log1p(x):
+        return PointwiseOp("log1p", [x])
+
+    @staticmethod
     def logical_and(x, y):
         return PointwiseOp("mul", [x, y])
 
@@ -373,6 +381,14 @@ class SpyreOpFuncs:
         # ir_node.data.op_info (the SpyreReduction), not from ReductionOp.op_info.
         _ = scale_ub
         return ReductionOp("quantscalepertokenfp8", [x])
+
+    @staticmethod
+    def non_zero_pos_to_idx(x, carry, padval):
+        # Combiner of the ``spyre::non_zero_pos_to_idx`` scan. ``scan`` below
+        # reads the op name and constants from the combiner and emits one op over
+        # the whole scan dim; the combiner is never expanded into a loop.
+        op_info = {"constants": {"padval": padval}}
+        return PointwiseOp(NON_ZERO_POS_TO_IDX_OP, [x, carry], op_info)
 
     @staticmethod
     def relu(x):
@@ -546,7 +562,20 @@ class SpyreKernelOpsHandler(DefaultHandler):
         ],
         values: tuple[RValue, ...],
     ) -> tuple[RValue, ...]:
-        raise NotImplementedError
+        """Lower ``ir.Scan`` to one op over the whole scan dim (no loop).
+
+        The scan axis is not an argument here: ``ir.Scan`` splices the scan
+        symbol into the load and store indices, so the op's iteration space
+        carries it. The combiner only names the scan (``SCAN_OPS``).
+        """
+        if len(values) != 1:
+            raise Unsupported(f"scan with {len(values)} inputs")
+        (combined,) = combine_fn(values, values)
+        # ``ops.<name>(...)`` in the combiner returns an OpsValue wrapper.
+        combined = getattr(combined, "value", combined)
+        if not isinstance(combined, PointwiseOp) or combined.op not in SCAN_OPS:
+            raise Unsupported(f"unsupported scan combiner {combined}")
+        return (PointwiseOp(combined.op, list(values), combined.op_info),)
 
 
 def _tile_advance_expr_from_dep(
@@ -1612,6 +1641,15 @@ class SpyreKernel(Kernel[CSEVariable]):
                     raise Unsupported(f"unexpected argument {input} to {value.op}")
             args.append(self.create_tensor_arg(False, real_dst_name, dst))
             op_info.update(value.op_info)
+            if value.op in SCAN_OPS:
+                # Name of the scanned iteration symbol (a string, so it survives
+                # op-spec cloning and serializes like other op_info values).
+                op_info["scan_dim"] = str(
+                    find_scan_var(
+                        self.current_node.node,  # type: ignore[arg-type]
+                        self.current_node.read_writes,
+                    )
+                )
             self.op_specs.append(
                 self.create_op_spec(
                     value.op, False, args, op_info, self.indirect_var_names()
@@ -1982,7 +2020,7 @@ class SpyreKernel(Kernel[CSEVariable]):
                 f"SpyreTensorLayout(device_size=[{self.pool_size}], "
                 f"stride_map=[1], device_dtype=DataFormats.SENINT8, "
                 f"valid_elements={{(0,): {self.pool_size}}}), "
-                f"device=torch.device('{device}'))"
+                f"device={device_expr(device)})"
             )
             call_args.append(pool_var_name)
 
@@ -2341,12 +2379,12 @@ def _restickify_restore_elided_dim(op_spec) -> None:
 
     - ELIDED operand: its stick is rebuilt as
       ``[floor(new_sym/64)] + real_dims + [Mod(new_sym, 64)]``.
-    - INTACT operand: ``new_sym`` binds to the outermost size-64 gap dim that
-      covers the 64-plane sweep (``restickify_sweep_dim``), the one the padding
-      pass (``_pad_elided_dim``) prepends.  ``new_sym`` has iteration RANGE 1, so
-      it only ever takes the value 0: SDSC codegen's back-gap mechanism absorbs
-      the size-64-vs-range-1 gap and it contributes no real stride to either
-      operand.
+    - INTACT operand: ``new_sym`` binds to the size-64 gap dim that covers the
+      64-plane sweep (``restickify_sweep_dim``), the one the padding pass
+      (``_pad_elided_dim``) adds just outside the stick dim.  ``new_sym`` has
+      iteration RANGE 1, so it only ever takes the value 0: SDSC codegen's
+      back-gap mechanism absorbs the size-64-vs-range-1 gap and it contributes
+      no real stride to either operand.
     """
     assert len(op_spec.args) == 2, f"restickify op_spec has {len(op_spec.args)} args"
     in_arg, out_arg = op_spec.args[0], op_spec.args[1]
@@ -2493,13 +2531,30 @@ _STAGGER_RUN_ELEMS = 4
 
 
 def _check_staggered_reduction_reads_live_elements(op_spec: OpSpec) -> None:
-    """Refuse a reduction over a staggered stick dim ending past a group's first run.
+    """Refuse a staggered stick-dim reduction unless within 4 of a multiple of 64.
 
-    A staggered write group (``write_group_elems``) interleaves runs of
-    ``_STAGGER_RUN_ELEMS`` elements across its sticks, and a reduction over the
-    stick dim iterates only the live elements. That reads them all when the last
-    group holds no more than its first run, which stays in place; past it, the
-    reduction reads part of the live elements and part of the padding.
+    Issue #4014: Staggered arrangements interleave 4-element runs within 64-element
+    blocks:
+      - ``DL16_TO_FP32`` (DL16 -> FP32 conversion):
+          Input: elements 0..63 on stick 0 (1 DL16 stick of 64 elements).
+          Output: elements 0..3 on stick 0, 4..7 on stick 1, 8..11 on stick 0,
+                  12..15 on stick 1, ... (2 FP32 sticks of 32 elements).
+      - ``FP32_TO_DL16`` (FP32 -> DL16 conversion):
+          Input: elements 0..31 on stick 0, 32..63 on stick 1 (2 FP32 sticks).
+          Output: elements 0..3, 32..35, 4..7, 36..39, ... on stick 0
+                  (1 DL16 stick of 64 elements).
+
+    When reducing over the stick dimension, the backend applies a single tail-interval
+    coordinate mask at the end of the allocation to exclude padding:
+      - Safe: ``extent % 64 <= 4`` or ``extent % 64 >= 60``
+        (i.e. ``min(r, 64 - r) <= 4`` where ``r = extent % 64``).
+        All padding elements are placed contiguously at the very end of the physical
+        allocation, so the backend's single tail mask correctly excludes them.
+      - Unsafe: ``5 <= extent % 64 <= 59``.
+        The 4-element interleaving places padding lanes internally before valid lanes
+        (for example, missing elements in the second half leave padding holes while the
+        first half still has valid elements). A single tail mask cannot mask internal
+        holes without corrupting valid data.
     """
     if not op_spec.is_reduction:
         return
@@ -2522,13 +2577,15 @@ def _check_staggered_reduction_reads_live_elements(op_spec: OpSpec) -> None:
         group_elems = write_group_elems(
             {arg.element_arrangement}, [arg.device_size[-1]]
         )
-        if extent.is_Integer and extent % group_elems > _STAGGER_RUN_ELEMS:
-            # TODO(#4014): reduce over the live lanes of a staggered stick.
-            raise Unsupported(
-                f"{op_spec.op} over a stick dim of {extent} elements of a "
-                f"{arg.element_arrangement.name} input, which holds them in "
-                f"groups of {group_elems}"
-            )
+        if extent.is_Integer:
+            rem = extent % group_elems
+            if min(rem, group_elems - rem) > _STAGGER_RUN_ELEMS:
+                # TODO(#4014): reduce over the live lanes of a staggered stick.
+                raise Unsupported(
+                    f"{op_spec.op} over a stick dim of {extent} elements of a "
+                    f"{arg.element_arrangement.name} input, which holds them in "
+                    f"groups of {group_elems}"
+                )
 
 
 def _holds_stick_pair(arg: TensorArg, max_eps: int) -> bool:
