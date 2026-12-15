@@ -2679,14 +2679,14 @@ def test_a_node_is_sympys_value_at_every_entry(expr):
 
 def test_every_function_is_reached():
     """The expressions above, and the relayout charge, reach every class the core has
-    a function for."""
+    a function for. The core keys its functions by class name."""
     reached = {
-        cls
+        cls.__name__
         for expr in EXPRESSIONS + FLOAT_EXPRESSIONS
         for node in sympy.preorder_traversal(expr)
         for cls in type(node).__mro__
     }
-    assert set(NUMPY_FUNC_MAP) - reached == {RelayoutCharge}
+    assert set(NUMPY_FUNC_MAP) - reached == {RelayoutCharge.__name__}
 
 
 def test_a_plain_int_stays_exact_at_any_size():

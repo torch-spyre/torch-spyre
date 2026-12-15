@@ -515,6 +515,12 @@ sa_coopt_parallel_timeout_seconds: float = _timeout_from_env(
     "SPYRE_SA_COOPT_PARALLEL_TIMEOUT_SECONDS", "600"
 )
 
+# Build the CP-SAT cost objective in symengine when symengine 0.16 or later is
+# installed (scratchpad/symbolics.py), and lower it to tables from there: the
+# same CP-SAT model as through sympy, built faster.
+# SPYRE_USE_SYMENGINE=0 keeps it in sympy.
+use_symengine: bool = os.environ.get("SPYRE_USE_SYMENGINE", "1") == "1"
+
 
 def _positive_int_env(name: str) -> int | None:
     """``name`` as a positive integer, or None when it is unset or not one."""

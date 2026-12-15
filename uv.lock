@@ -1207,6 +1207,26 @@ wheels = [
 ]
 
 [[package]]
+name = "symengine"
+version = "0.16.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/d1/95/2dd76cddb5c83cbc441a82b7e9e63652220965c89d70e6c9a48c654d5a74/symengine-0.16.0.tar.gz", hash = "sha256:4790f5a690bf0d19931cd067931ca2cd42a1d76c9ed87223d8d7ffe0a99d0f14", size = 116269, upload-time = "2026-12-14T17:29:15.274Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/09/80/180ad293c39829e34e682d8fca243f8ce79d07641b532ed34daff575652f/symengine-0.16.0-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:24e357c8f280bb470e116107fee59b1853a4b1cf6fdce14418fb3b197c4acee9", size = 28083108, upload-time = "2026-12-14T17:27:10.447Z" },
+    { url = "https://files.pythonhosted.org/packages/c6/94/2d8f161e74b6c99c52bad79061f68ea526dda21b4fcfdade25bce004896d/symengine-0.16.0-cp311-abi3-macosx_11_0_x86_64.whl", hash = "sha256:496552e2889432e74262ecdfd823fa36a2a1fc4e4b9bd0f3c4e30596f5ab07dd", size = 31773634, upload-time = "2026-12-14T17:27:14.583Z" },
+    { url = "https://files.pythonhosted.org/packages/02/bc/842d718e97715f043063861414b71cf41ef2966eb40803801a52ffedb893/symengine-0.16.0-cp311-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:c39055ac926737944ee04c59c6c9aabc132651e546735ba529dcb9f3f658ebd9", size = 67578234, upload-time = "2026-12-14T17:27:20.75Z" },
+    { url = "https://files.pythonhosted.org/packages/2b/d5/cd595f4331669b0bad2c32fd4ace0ef22a3825c34a907a7d7707de976270/symengine-0.16.0-cp311-abi3-manylinux2014_ppc64le.manylinux_2_17_ppc64le.whl", hash = "sha256:77043150f2f48b23dacc6772cc5f742a529bbd927269b4323dd1deb2a5159fcd", size = 68621657, upload-time = "2026-12-14T17:27:34.68Z" },
+    { url = "https://files.pythonhosted.org/packages/25/91/3201148198c23efa0ede9b0dc1ff71301c690f2d58cb975d31f7bb9b2125/symengine-0.16.0-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:f426b3987cffbbfde5df43a09b1811ba9e6ba2248c65e0a2a0a5dacc1000ed90", size = 53822821, upload-time = "2026-12-14T17:27:40.935Z" },
+    { url = "https://files.pythonhosted.org/packages/c7/42/c69dbf518482690c99f89957064bb322479860edc02ef834ebe252ed8296/symengine-0.16.0-cp311-abi3-win_amd64.whl", hash = "sha256:0c1a71f9f517191d423b843fa63ed0a52f2956de86b949cfc08747e8787759bb", size = 22479679, upload-time = "2026-12-14T17:27:45.137Z" },
+    { url = "https://files.pythonhosted.org/packages/ae/74/488b15355c8c7913bab0b43050dbe1193030238d38d675a597c111c8e67b/symengine-0.16.0-cp314-cp314t-macosx_11_0_arm64.whl", hash = "sha256:37226c92af5a6f2bc378ea0904bd67ae78c41fe21db5d2145638c7cd671fedb5", size = 28206005, upload-time = "2026-12-14T17:27:49.182Z" },
+    { url = "https://files.pythonhosted.org/packages/f7/e1/73be316878ae56fafb36babfccc7d54b4ea5234855308819e85a6a8b16b0/symengine-0.16.0-cp314-cp314t-macosx_11_0_x86_64.whl", hash = "sha256:6c1b4e0de73c18383167d03c3c690b261ca9b722d63b1be14ba62902a2b764e1", size = 31913766, upload-time = "2026-12-14T17:27:53.186Z" },
+    { url = "https://files.pythonhosted.org/packages/6a/3e/493361222dfb3c9150d454559de36c06d81ddefa3a5ff3831aeeeac91575/symengine-0.16.0-cp314-cp314t-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:6e1c34fa8ecf53de2bf243c393887c5a9e71fe2d79f4df9101098f378172eab3", size = 67776918, upload-time = "2026-12-14T17:28:01.228Z" },
+    { url = "https://files.pythonhosted.org/packages/9e/58/88b0edfe6dbcbdc804448eaaa759013cffe46dc2773716b40f84af0c7f45/symengine-0.16.0-cp314-cp314t-manylinux2014_ppc64le.manylinux_2_17_ppc64le.whl", hash = "sha256:41a964142c47bf4cdd3a6282439a97340bafb6dbb992a8f680cca92498865ce2", size = 68842360, upload-time = "2026-12-14T17:28:17.124Z" },
+    { url = "https://files.pythonhosted.org/packages/ab/cf/118a71a25c05b22df93e06b323a71bbbb48e3f5305f8c98d9440dcbf2a6e/symengine-0.16.0-cp314-cp314t-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:ffd3e6029daacb3f6f9abec886d766e1e55195b3b9f38397077fe58237d89bbb", size = 53984001, upload-time = "2026-12-14T17:28:21.988Z" },
+    { url = "https://files.pythonhosted.org/packages/89/6d/c0395accb6d657a5c8bc6f73bd4cd2e64a3349c8696aaeaad025ab0bb958/symengine-0.16.0-cp314-cp314t-win_amd64.whl", hash = "sha256:ae0ed38eaf64d8e4844ac28a48c0c1e6b07b1ad0e883a0d4417d8ebcd3410dd1", size = 22636654, upload-time = "2026-12-14T17:28:25.619Z" },
+]
+
+[[package]]
 name = "sympy"
 version = "1.14.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1353,6 +1373,9 @@ ortools-oob = [
     { name = "protobuf" },
     { name = "typing-extensions" },
 ]
+symengine = [
+    { name = "symengine" },
+]
 test = [
     { name = "pydantic" },
     { name = "pytest" },
@@ -1386,6 +1409,7 @@ requires-dist = [
     { name = "regex", marker = "extra == 'build'" },
     { name = "setuptools", marker = "extra == 'build'", specifier = ">=77.0.3" },
     { name = "setuptools-scm", marker = "extra == 'build'", specifier = ">=10" },
+    { name = "symengine", marker = "extra == 'symengine'", specifier = ">=0.16" },
     { name = "torch", specifier = "~=2.14.0", index = "https://download.pytorch.org/whl/cpu" },
     { name = "torch", marker = "extra == 'build'", specifier = "~=2.14.0", index = "https://download.pytorch.org/whl/cpu" },
     { name = "types-pyyaml", marker = "extra == 'lint'", specifier = "~=6.0.12.20260518" },
@@ -1393,7 +1417,7 @@ requires-dist = [
     { name = "uv", marker = "extra == 'lint'", specifier = "~=0.11.15" },
     { name = "wheel", marker = "extra == 'build'" },
 ]
-provides-extras = ["cpsat", "ortools-oob", "build", "test", "lint"]
+provides-extras = ["cpsat", "ortools-oob", "symengine", "build", "test", "lint"]
 
 [[package]]
 name = "types-pyyaml"

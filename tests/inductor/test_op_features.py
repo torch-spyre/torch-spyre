@@ -47,6 +47,7 @@ from torch_spyre._inductor.cost_model import (
     predict_by_bundle,
     predict_ops,
 )
+from torch_spyre._inductor.scratchpad import symbolics
 from torch_spyre._inductor.scratchpad.plan_solver import CoreDivision
 from torch_spyre._inductor.scratchpad.sa_cooptimizer import _work_slices
 
@@ -604,12 +605,12 @@ class SymbolicTiledFeatureTest(TestCase):
         )
 
 
-class SymbolicMatmulSplitCostTest(TestCase):
+class _SymbolicMatmulSplitCost:
     """A matmul whose CORE SPLITS -- not just ``is_lx`` -- are undecided symbols.
 
     ``CoOptimizingAllocator._extract_op_features`` builds the work slices from
     ``plan_solver.sym_core_divs``, so ``cost_features._matmul_features`` sees one
-    ``sympy.Symbol`` per split and a matmul reaches ``predict_ops`` with symbolic
+    symbol per split and a matmul reaches ``predict_ops`` with symbolic
     ``m``/``n``/``k``, symbolic ``cores`` and a symbolic ``matmul_rows_per_core``.
     That is a DIFFERENT shape from ``SymbolicTiledFeatureTest``, which symbolises
     only ``is_lx``, and it is the shape ``work_division._matmul_split_cost``'s own
@@ -618,15 +619,13 @@ class SymbolicMatmulSplitCostTest(TestCase):
     A symbolic split legitimately produces ``log(m)`` and ``1/(m*n*k)``, which the
     table lowering tabulates over the candidate divisions, so this runs the real
     lowering.
+
+    Every test runs in each symbolic engine the CP-SAT solver may build its
+    objective in (``symbolics``): one subclass per engine sets ``ALGEBRA``, and
+    the test builds its symbols, its features and its cost in that algebra.
     """
 
-    #: One symbol per split, exactly as ``plan_solver.sym_core_divs`` declares them.
-    #: ``integer`` + ``positive`` lets sympy collapse ``Max(1, split)`` to ``split``
-    #: and lets ``expand_log`` split ``log(a/split)``.
-    M_SPLIT = sympy.Symbol("split_buf5_i0", integer=True, positive=True)
-    N_SPLIT = sympy.Symbol("split_buf5_i1", integer=True, positive=True)
-    K_SPLIT = sympy.Symbol("split_buf5_r0", integer=True, positive=True)
-    IS_LX = sympy.Symbol("is_lx_buf5", integer=True, nonnegative=True)
+    ALGEBRA: type
 
     #: The candidate splits a ``CoreDivisionBuffer`` would offer: each split's value at
     #: each of its division's candidates.
@@ -634,13 +633,32 @@ class SymbolicMatmulSplitCostTest(TestCase):
 
     M, N, K, DTYPE_BYTES = 1024, 1024, 64, 2
 
+    #: The cores a division may use, as the solver's menus offer them.
+    MAX_CORES = 32
+
+    def setUp(self):
+        super().setUp()
+        from torch_spyre._inductor.scratchpad import symbolics
+
+        self.algebra = self.ALGEBRA()
+        self.enterContext(symbolics.use_algebra(self.algebra))
+        # One symbol per split, exactly as ``plan_solver.sym_core_divs`` declares
+        # them. ``integer`` + ``positive`` lets the algebra collapse
+        # ``Max(1, split)`` to ``split``.
+        symbol = symbolics.sym.symbol
+        self.M_SPLIT = symbol("split_buf5_i0", integer=True, positive=True)
+        self.N_SPLIT = symbol("split_buf5_i1", integer=True, positive=True)
+        self.K_SPLIT = symbol("split_buf5_r0", integer=True, positive=True)
+        self.IS_LX = symbol("is_lx_buf5", integer=True, nonnegative=True)
+
     def _params(self):
         from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
 
         return _COST_PARAMS
 
-    def _matmul(self) -> OpFeatures:
-        """The record ``_matmul_features`` emits under symbolic work slices.
+    def _matmul(self, m_split=None, n_split=None, k_split=None, is_lx=None):
+        """The record ``_matmul_features`` emits under symbolic work slices, or,
+        given a value for each split and the residency, under those concrete ones.
 
         Note what is and is not symbolic: ``matmul_a_bytes``/``matmul_b_bytes`` are
         ``M*K`` / ``K*N`` and never touch a split, so they stay CONCRETE, which is
@@ -650,12 +668,16 @@ class SymbolicMatmulSplitCostTest(TestCase):
         # top-level binding here would be a redefinition.
         from torch_spyre._inductor.cost_model import ArgTraffic as _Arg
 
+        m_split = self.M_SPLIT if m_split is None else m_split
+        n_split = self.N_SPLIT if n_split is None else n_split
+        k_split = self.K_SPLIT if k_split is None else k_split
+        is_lx = self.IS_LX if is_lx is None else is_lx
         m, n, k, db = self.M, self.N, self.K, self.DTYPE_BYTES
         args = [
             _Arg(
                 "buf5",
                 "output",
-                self.IS_LX,
+                is_lx,
                 m * n,
                 dims=[m, n // 64, 64],
                 logical=[m, n],
@@ -681,22 +703,22 @@ class SymbolicMatmulSplitCostTest(TestCase):
             name="bmm",
             is_reduction=True,
             out_elems=m * n,
-            cores=self.M_SPLIT * self.N_SPLIT * self.K_SPLIT,
+            cores=m_split * n_split * k_split,
             dtype_bytes=db,
             args=args,
-            reduction_cores=self.K_SPLIT,
+            reduction_cores=k_split,
             is_matmul=True,
             matmul_macs=m * n * k,
-            matmul_rows_per_core=m / self.M_SPLIT,
-            matmul_cols_per_core=n / self.N_SPLIT,
+            matmul_rows_per_core=m / m_split,
+            matmul_cols_per_core=n / n_split,
             matmul_a_bytes=m * k * db,
             matmul_b_bytes=k * n * db,
-            matmul_m_split=self.M_SPLIT,
-            matmul_n_split=self.N_SPLIT,
+            matmul_m_split=m_split,
+            matmul_n_split=n_split,
         )
 
     def test_the_extractor_max_is_symbolic_aware(self):
-        """``cost_features`` SHADOWS the builtin ``max`` with the sympy-aware one.
+        """``cost_features`` SHADOWS the builtin ``max`` with the symbolic-aware one.
 
         ``_matmul_features`` reduces the splits with ``max(1, readable.get(...))``.
         With ``builtins.max`` that raises ``cannot determine truth value of
@@ -739,55 +761,118 @@ class SymbolicMatmulSplitCostTest(TestCase):
         )
 
     def test_a_symbolic_split_matmul_builds_a_cost_expression(self):
-        expr = sympy.sympify(predict_ops([self._matmul()], self._params()))
+        """The cost is an expression of the algebra's own, over the four
+        symbols, that moves with the division: no node of another library is
+        left in it, as one that was would make the cost model compare it as a
+        Python value."""
+        from torch_spyre._inductor.scratchpad import symbolics
+
+        expr = symbolics.sym.sympify(predict_ops([self._matmul()], self._params()))
         self.assertEqual(
             expr.free_symbols,
             {self.IS_LX, self.M_SPLIT, self.N_SPLIT, self.K_SPLIT},
         )
+        stack = [expr]
+        while stack:
+            node = stack.pop()
+            self.assertIsInstance(node, symbolics.sym.Basic, f"in {expr}")
+            stack.extend(node.args)
         # Not merely present: the objective has to MOVE with the division, or the
         # solver is optimizing a constant.
         self.assertNotEqual(expr.diff(self.M_SPLIT), 0)
 
-    def test_the_symbolic_split_cost_expression_linearizes(self):
-        """Run the real table lowering, not a structural proxy.
+    def test_the_lowered_cost_is_the_concrete_cost_at_every_division(self):
+        """Run the real table lowering, not a structural proxy, and read its
+        objective at every input: each division of the splits that fits on the
+        cores, resident or not.
+        There it must be what ``predict_ops`` charges the matmul with those
+        splits and that residency, concrete.
 
-        ``sym_map``/``buffer_map`` mirror ``CpSatLayoutSolver._minimize_cost_expr``:
-        the split variable in ``sym_map``, and a ``buffer_map`` entry giving its value
-        at each candidate division.
+        The inputs are fixed one combination at a time, so each solve has one
+        answer and no search to bound. ``sym_map``/``buffer_map`` mirror
+        ``CpSatLayoutSolver._minimize_cost_expr``.
         """
-        import types
+        import itertools
 
         try:
             from ortools.sat.python import cp_model
         except ImportError:
             self.skipTest("the table lowering needs ortools")
         from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
+            COST_SCALE,
             lower_cost_with_tables,
         )
 
-        expr = sympy.sympify(predict_ops([self._matmul()], self._params()))
-        model = cp_model.CpModel()
-        sym_map: dict = {}
-        buffer_map: dict = {}
-        for sym in (self.M_SPLIT, self.N_SPLIT, self.K_SPLIT):
-            sym_map[sym.name] = model.new_int_var_from_domain(
-                cp_model.Domain.FromValues(list(self.RAW_SPLITS)), sym.name
-            )
-            buffer = types.SimpleNamespace(
-                division=model.new_int_var(
-                    0, len(self.RAW_SPLITS) - 1, f"div_{sym.name}"
-                )
-            )
-            buffer_map[sym.name] = (buffer, list(self.RAW_SPLITS))
-        sym_map[self.IS_LX.name] = model.new_bool_var(self.IS_LX.name)
-
+        expr = predict_ops([self._matmul()], self._params())
+        model, sym_map, buffer_map = self._cpsat_model()
         cp_cost = lower_cost_with_tables(model, sym_map, buffer_map, expr, cap=8192)
         # A constant would mean the objective collapsed rather than linearized.
         self.assertNotIsInstance(cp_cost, (int, float))
         model.minimize(cp_cost)
+
+        divisions = [buffer_map[s.name][0].division for s in self._splits()]
+        is_lx = sym_map[self.IS_LX.name]
+        inputs = [*divisions, is_lx]
+        # Each input's domain is one interval [lo, hi]; a combination narrows
+        # every one to its value.
+        domains = {var.index: model.proto.variables[var.index].domain for var in inputs}
+        whole = {index: tuple(domain) for index, domain in domains.items()}
+        self.assertEqual({len(bounds) for bounds in whole.values()}, {2})
         solver = cp_model.CpSolver()
-        solver.parameters.max_time_in_seconds = 30.0
-        self.assertIn(solver.Solve(model), (cp_model.OPTIMAL, cp_model.FEASIBLE))
+        solver.parameters.num_workers = 1
+        for point in itertools.product(range(len(self.RAW_SPLITS)), repeat=3):
+            splits = [self.RAW_SPLITS[i] for i in point]
+            if math.prod(splits) > self.MAX_CORES:
+                continue  # no division offers it: the concrete cost refuses it
+            for resident in (0, 1):
+                for var, value in zip(inputs, (*point, resident)):
+                    domains[var.index][0] = domains[var.index][1] = value
+                self.assertEqual(solver.solve(model), cp_model.OPTIMAL)
+                got = solver.objective_value / COST_SCALE
+                want = float(
+                    predict_ops(
+                        [self._matmul(*splits, is_lx=bool(resident))], self._params()
+                    )
+                )
+                # Each table entry is rounded to a unit of 1/COST_SCALE ns, by at
+                # most half a unit, and the objective sums a handful of them.
+                self.assertAlmostEqual(
+                    got,
+                    want,
+                    delta=8 / COST_SCALE,
+                    msg=f"splits {splits}, is_lx {resident}",
+                )
+
+    def _splits(self):
+        return (self.M_SPLIT, self.N_SPLIT, self.K_SPLIT)
+
+    def _cpsat_model(self):
+        """A CP-SAT model with the variables ``CpSatLayoutSolver._minimize_cost_expr``
+        maps this matmul's symbols to: the split variables in ``sym_map``, and the
+        ``buffer_map`` entries giving each split's value at each candidate
+        division."""
+        import types
+
+        from ortools.sat.python import cp_model
+
+        model = cp_model.CpModel()
+        sym_map: dict = {}
+        buffer_map: dict = {}
+        for split in self._splits():
+            var = model.new_int_var_from_domain(
+                cp_model.Domain.FromValues(list(self.RAW_SPLITS)), split.name
+            )
+            division = model.new_int_var(
+                0, len(self.RAW_SPLITS) - 1, f"div_{split.name}"
+            )
+            model.add_element(division, list(self.RAW_SPLITS), var)
+            sym_map[split.name] = var
+            buffer_map[split.name] = (
+                types.SimpleNamespace(division=division),
+                list(self.RAW_SPLITS),
+            )
+        sym_map[self.IS_LX.name] = model.new_bool_var(self.IS_LX.name)
+        return model, sym_map, buffer_map
 
     def test_losing_the_matmul_bytes_costs_the_whole_objective(self):
         """The counterfactual that makes the two tests above load-bearing.
@@ -808,6 +893,20 @@ class SymbolicMatmulSplitCostTest(TestCase):
         )
         with self.assertRaisesRegex(RuntimeError, "unresolvable axes"):
             predict_ops([lost], self._params())
+
+
+class SymbolicMatmulSplitCostSympyTest(_SymbolicMatmulSplitCost, TestCase):
+    """:class:`_SymbolicMatmulSplitCost` in sympy."""
+
+    ALGEBRA = symbolics.SympyAlgebra
+
+
+@unittest.skipUnless(symbolics.available, "needs symengine 0.16 or later")
+class SymbolicMatmulSplitCostSymengineTest(_SymbolicMatmulSplitCost, TestCase):
+    """:class:`_SymbolicMatmulSplitCost` in symengine, which the CP-SAT solver
+    builds its objective in when it is installed."""
+
+    ALGEBRA = symbolics.SymengineAlgebra
 
 
 class SymbolicTileCountCostTest(TestCase):

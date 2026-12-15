@@ -35,6 +35,7 @@ from .loop_facts import enclosing_loops, in_built_node, is_looped
 from .loop_queries import LoopProgram
 from .logging_utils import get_logger, warn_once
 from .pass_counters import COUNTERS, DEVICE_COORDINATES_REQUESTS
+from .scratchpad.symbolics import sym
 from .pass_utils import (
     _build_indirect_store_subs,
     apply_splits_from_index_coeff,
@@ -461,8 +462,8 @@ def _tiled_flag(counts):
     """Whether any of ``counts`` actually tiles its axis (is > 1): a bool when
     the counts are concrete, else a sympy condition over the solver's
     tile-count symbols (``CoreDivisionBuffer.sym_tile_counts``)."""
-    flag = sympy.Or(*(sympy.Gt(count, 1) for count in counts))
-    if flag in (sympy.true, sympy.false):
+    flag = sym.Or(*(sym.Gt(count, 1) for count in counts))
+    if flag in (sym.true, sym.false):
         return bool(flag)
     return flag
 
@@ -569,17 +570,17 @@ def _contiguous_device_run(
     work_slices = dict(work_slices)
     for symbol, plane in renames:
         work_slices[plane] = work_slices.pop(symbol, 1)
-    run, extent = sympy.Integer(1), 1
-    inner_whole = sympy.true
+    run, extent = sym.Integer(1), 1
+    inner_whole = sym.true
     for stride, symbol, size in axes:
         if stride != extent:
             break
         split = work_slices.get(symbol, 1)
         # Once an inner dimension is split, outer axes introduce gaps.
-        run = sympy.Piecewise(
-            (sympy.Integer(extent) * size / split, inner_whole), (run, True)
+        run = sym.piecewise(
+            (sym.Integer(extent) * size / split, inner_whole), (run, True)
         )
-        inner_whole = sympy.And(inner_whole, sympy.Eq(split, 1))
+        inner_whole = sym.And(inner_whole, sym.Eq(split, 1))
         extent *= size
     # Concrete splits fold the run to a constant. Return it as an ``int`` so the
     # cost model prices it with Python arithmetic rather than sympy's.
@@ -770,13 +771,13 @@ def _split_stick_axes(coords, iteration_space, work_slices, candidates):
         # Every candidate of the menu, so the symbolic objective and each concrete
         # candidate decline together; never a price for some candidates only.
         values = [candidate.get(symbol, 1) for candidate in candidates or ()]
-        if isinstance(split, (int, sympy.Integer)):
+        if isinstance(split, (int, sym.Integer)):
             values.append(split)
         elif not values:
             return None
         planes = size // stick
         if not all(
-            isinstance(v, (int, sympy.Integer)) and v > 0 and planes % v == 0
+            isinstance(v, (int, sym.Integer)) and v > 0 and planes % v == 0
             for v in values
         ):
             return None
@@ -1265,8 +1266,8 @@ def _stored_elems(it_space: dict, stick_vars: dict, out_elems: int) -> int | Non
         if getattr(extent, "free_symbols", None):
             return None
         elems *= _int(extent, 0)
-    for sym, elems_per_stick in stick_vars.items():
-        if sym in it_space:
+    for var, elems_per_stick in stick_vars.items():
+        if var in it_space:
             elems *= elems_per_stick
     if elems <= 0 or elems >= out_elems:
         return None
@@ -1451,7 +1452,11 @@ def extract_op_features(
     # loop_tiled_reduction_dims are both empty, so out/red are False -> factor L.)
     is_tiled_red = is_reduction and tiles_red_dim
     dtype_bytes = _int(getattr(op.get_dtype(), "itemsize", 2), 2)
-    out_size = list(op.get_size())
+    # In the algebra the cost is built in (``sym``): Inductor's sizes are sympy,
+    # and a sympy size times a symengine solver symbol is a sympy expression
+    # (``rows * (1 - is_lx)`` below), which the symengine cost model would not
+    # take for symbolic.
+    out_size = [sym.sympify(s) for s in op.get_size()]
     # TRUE I/O sizes come from the committed DEVICE layout (sticks), not the torch
     # logical shape -- a row of N fp16 rounds up to ceil(N/64)*64, and reduction/
     # broadcast operands carry their own device size.
@@ -1620,7 +1625,7 @@ def extract_op_features(
             # this write lands in, while `elems` counts the bytes it moves.
             elems=write_elems * out_pad,
             dims=list(out_dims),
-            logical=[int(s) if isinstance(s, sympy.Integer) else s for s in out_size],
+            logical=[int(s) if s.is_Integer else s for s in out_size],
             loop_factor=out_factor,
             is_boundary=out_is_boundary,
         )

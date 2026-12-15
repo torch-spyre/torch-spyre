@@ -12,15 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""A sympy cost expression lowered to a CP-SAT objective from exact tables.
+"""A cost expression lowered to a CP-SAT objective from exact tables.
 
 Every cost value is computed before the solve, in floating point, and CP-SAT only
 works out which entry of a table applies: ``value == values[index]``. Three layers:
 
 - values: ``Index``, a position, and ``AbstractRealization``, what a node is realized
   as: a list on a position or a linear form of its operands;
-- the printer: ``TableLowering``, a sympy ``Printer`` whose print of a node is the
-  node's realization. It prints a node's operands first, reads their tables, and
+- the printer: ``TableLowering``, a ``Printer`` whose print of a node is the
+  node's realization, over a sympy or a symengine expression alike: it builds and
+  tests nodes through ``symbolics.sym``, the algebra the objective was built in. It prints a node's operands first, reads their tables, and
   computes the node's list on a position it builds from the node's inputs;
 - the build: a realization's ``cp_expr`` rounds it onto ``COST_SCALE`` and adds it to
   the model. Each ``cp_expr`` but a leaf position's is a ``memoize_method``, so a
@@ -67,10 +68,10 @@ from typing import TYPE_CHECKING, Any, Self, TypeAlias, TypeGuard
 import numpy as np
 import sympy
 from sympy.core.function import AppliedUndef
-from sympy.logic.boolalg import Boolean
 from sympy.printing.printer import Printer
 
 from torch_spyre._inductor.scratchpad.plan_solver import RelayoutCharge
+from torch_spyre._inductor.scratchpad.symbolics import Expr, sym
 
 if TYPE_CHECKING:
     from ortools.sat.python import cp_model
@@ -806,41 +807,46 @@ def _relayout_charge(is_lx: Any, division: Any, *prices: Any) -> Any:
 
 # Add and the relationals are Python's own: a numpy array takes them entry by entry.
 # log and exp are numpy's over floats, so their operands are made floats first. A Mul
-# and a Pow are lambdify_value's, by their nodes.
-NUMPY_FUNC_MAP: dict[type, Callable[..., Any]] = {
-    sympy.Add: lambda *values: sum(values),
-    sympy.Abs: np.abs,
-    sympy.Min: _pairwise(np.minimum),
-    sympy.Max: _pairwise(np.maximum),
-    sympy.floor: np.floor,
-    sympy.ceiling: np.ceil,
-    sympy.log: _floats(np.log),
-    sympy.exp: _floats(np.exp),
-    sympy.Eq: operator.eq,
-    sympy.Ne: operator.ne,
-    sympy.Lt: operator.lt,
-    sympy.Le: operator.le,
-    sympy.Gt: operator.gt,
-    sympy.Ge: operator.ge,
-    sympy.And: _pairwise(np.logical_and),
-    sympy.Or: _pairwise(np.logical_or),
-    sympy.Not: np.logical_not,
-    sympy.ITE: np.where,
-    sympy.Piecewise: _piecewise,
-    sympy.KroneckerDelta: np.equal,
-    RelayoutCharge: _relayout_charge,
+# and a Pow are lambdify_value's, by their nodes. Keyed by class name, which sympy and
+# symengine share, so one map serves an objective built in either (symbolics): Eq is
+# Equality, Ne Unequality, Lt StrictLessThan, and so on. symengine writes exp(x) as
+# Pow(E, x), and Gt and Ge as StrictLessThan and LessThan with the sides swapped.
+NUMPY_FUNC_MAP: dict[str, Callable[..., Any]] = {
+    "Add": lambda *values: sum(values),
+    "Abs": np.abs,
+    "Min": _pairwise(np.minimum),
+    "Max": _pairwise(np.maximum),
+    "floor": np.floor,
+    "ceiling": np.ceil,
+    "log": _floats(np.log),
+    "exp": _floats(np.exp),
+    "Equality": operator.eq,
+    "Unequality": operator.ne,
+    "StrictLessThan": operator.lt,
+    "LessThan": operator.le,
+    "StrictGreaterThan": operator.gt,
+    "GreaterThan": operator.ge,
+    "And": _pairwise(np.logical_and),
+    "Or": _pairwise(np.logical_or),
+    "Not": np.logical_not,
+    "ITE": np.where,
+    "Piecewise": _piecewise,
+    "KroneckerDelta": np.equal,
+    RelayoutCharge.__name__: _relayout_charge,
 }
 
 
 def numpy_eval(expr: sympy.Basic, values: Sequence[Any]) -> Any:
     """expr's value from values, the values of operands(expr) in order. Its function
-    is that of its class, or of the nearest class along its MRO that has one, or else
-    an implemented function's ``_imp_``, which takes scalars, at each entry. Raises
-    NotImplementedError, naming the class, when it has neither."""
-    for cls in type(expr).__mro__:
-        if cls in NUMPY_FUNC_MAP:
-            return NUMPY_FUNC_MAP[cls](*values)
-    imp = getattr(expr, "_imp_", None)
+    is that of the first of its dispatch names (``sym.dispatch_names``: its class's,
+    then along its MRO) that has one, or else an implemented function's ``_imp_``,
+    which takes scalars, at each entry. Raises NotImplementedError, naming the class,
+    when it has neither."""
+    for name in sym.dispatch_names(expr):
+        function = NUMPY_FUNC_MAP.get(name)
+        if function is not None:
+            return function(*values)
+    imp = sym.implementation(expr)
     if imp is not None:
         return np.vectorize(imp, otypes=[object])(*values)
     raise NotImplementedError(f"no numpy function for {type(expr).__name__}: {expr}")
@@ -849,10 +855,22 @@ def numpy_eval(expr: sympy.Basic, values: Sequence[Any]) -> Any:
 # ---------------------------------------------------------------------- the printer
 
 
+@dataclass(frozen=True)
+class _GateProduct:
+    """A gated product's table (TableLowering._gated): on, the gate's placeholder, 1
+    where the literal is at its kept value and 0 at the other, times kept, the product
+    at the kept value. One product of exactly these two operands in either library,
+    as ``Mul(on, kept, evaluate=False)`` is in sympy and nothing is in symengine,
+    whose Mul flattens kept's factors into a wider table."""
+
+    on: Expr
+    kept: Expr
+
+
 def _is_condition(expr: sympy.Basic) -> bool:
     """Whether expr is a condition: a relational, a logical operation, true or false,
     and not a symbol."""
-    return isinstance(expr, Boolean) and not isinstance(expr, sympy.Symbol)
+    return isinstance(expr, sym.Boolean) and not isinstance(expr, sym.Symbol)
 
 
 def divides(factor: sympy.Basic) -> bool:
@@ -860,48 +878,55 @@ def divides(factor: sympy.Basic) -> bool:
     power with a negative rational exponent. A rational coefficient is not: lambdify
     prints a/49 as (1/49)*a."""
     return (
-        isinstance(factor, sympy.Pow)
+        isinstance(factor, sym.Pow)
         and bool(factor.exp.is_Rational)
         and bool(factor.exp.is_negative)
     )
 
 
 def factors(expr: sympy.Mul) -> Sequence[sympy.Basic]:
-    """expr's factors in the order lambdify multiplies them, as_ordered_factors(), for
-    three or more: two give the same product either way, and the sort costs."""
-    return expr.as_ordered_factors() if len(expr.args) > 2 else expr.args
+    """expr's factors in the order lambdify multiplies them (``sym.ordered_factors``):
+    sympy's as_ordered_factors() for three or more, symengine's own order, its
+    coefficient first."""
+    return sym.ordered_factors(expr)
 
 
-def operands(expr: sympy.Basic) -> list[sympy.Basic]:
+def operands(expr: Expr | _GateProduct) -> list[Expr]:
     """The nodes whose values lambdify_value(expr, ...) takes, in order: a Piecewise's
     arms' values and conditions, value then condition; a Mul's factors in the order
-    lambdify multiplies them (factors), one it divides by (divides) as its base; any
-    other node's arguments."""
-    if isinstance(expr, sympy.Piecewise):
-        return [part for pair in expr.args for part in pair.args]
-    if isinstance(expr, sympy.Mul):
+    lambdify multiplies them (factors), one it divides by (divides) as its base; a
+    gated product's placeholder and product; any other node's arguments."""
+    if isinstance(expr, _GateProduct):
+        return [expr.on, expr.kept]
+    if isinstance(expr, sym.Piecewise):
+        return [part for pair in sym.piecewise_pairs(expr) for part in pair]
+    if isinstance(expr, sym.Mul):
         return [factor.base if divides(factor) else factor for factor in factors(expr)]
     return list(expr.args)
 
 
-def lambdify_value(expr: sympy.Basic, values: Sequence[Any]) -> Any:
+def lambdify_value(expr: Expr | _GateProduct, values: Sequence[Any]) -> Any:
     """expr's value from values, the values of operands(expr) in order, as lambdify
-    computes it: a Mul (_product) and a Pow (_power) by their structure, any other
-    node by the numpy core's function of its class (numpy_eval)."""
-    if isinstance(expr, sympy.Mul):
+    computes it: a Mul (_product) and a Pow (_power) by their structure, a gated
+    product as its two operands' product, any other node by the numpy core's function
+    of its class (numpy_eval)."""
+    if isinstance(expr, _GateProduct):
+        on, kept = values
+        return on * kept
+    if isinstance(expr, sym.Mul):
         return _product(expr, values)
-    if isinstance(expr, sympy.Pow):
+    if isinstance(expr, sym.Pow):
         base, exp = values
         return _power(base, expr.exp, exp)
     return numpy_eval(expr, values)
 
 
 def _power(base: Any, exp: sympy.Basic, value: Any) -> Any:
-    """base raised to exp, a sympy exponent of value value, as lambdify prints it: a
+    """base raised to exp, a symbolic exponent of value value, as lambdify prints it: a
     power of minus a half is 1/sqrt(base). numpy computes base**0.5 as sqrt(base)
     itself, as value is broadcast (_values_at) or a Python float, but has no such path
     for -0.5."""
-    if exp == -sympy.S.Half:
+    if exp == sym.Rational(-1, 2):
         return 1 / np.sqrt(np.asarray(base, dtype=float))[()]
     return base**value
 
@@ -923,7 +948,8 @@ def _product(expr: sympy.Mul, values: Sequence[Any]) -> Any:
 
 
 class TableLowering(Printer):
-    """A sympy Printer whose print of a node is its realization. A print method
+    """A Printer whose print of a node is its realization, for an expression of the
+    current algebra (``symbolics.sym``), sympy or symengine. A print method
     returns None to decline a node, which is then one table of its operands
     (_operation).
 
@@ -946,7 +972,7 @@ class TableLowering(Printer):
         self._tables: dict[sympy.Basic, TableRealization] = {}
         # a gated product's table is its gate's: a Dummy whose table is 1 where the
         # literal is kept and 0 where it is not, times the product at the kept value
-        self._gates: dict[sympy.Basic, sympy.Mul] = {}
+        self._gates: dict[sympy.Basic, _GateProduct] = {}
         # one instance per rank, so equal ranks are one lookup
         self._ranks: dict[Index, Index] = {}
         # one instance per rest and scale, so switches that share a rest share it
@@ -965,10 +991,11 @@ class TableLowering(Printer):
             ) from exc
 
     def _print(self, expr: sympy.Basic, **kwargs: Any) -> AbstractRealization:
-        """sympy's dispatch, kept by node. A declined node is one table."""
+        """The algebra's dispatch (``sym.dispatch``), as sympy's printer dispatches,
+        kept by node. A declined node is one table."""
         if expr not in self._realizations:
             try:
-                realization = super()._print(expr, **kwargs)
+                realization = sym.dispatch(self, expr, **kwargs)
                 if realization is None:
                     realization = self._operation(expr)
             except TableLoweringError as exc:
@@ -1053,18 +1080,18 @@ class TableLowering(Printer):
             gate = self._literal(operand)
             if gate is not None:
                 literal, kept = gate
-                product = sympy.Mul(*operands)
-                try:  # sympy evaluates the product at the kept value
+                product = sym.Mul(*operands)
+                try:  # the algebra evaluates the product at the kept value
                     kept_product = product.xreplace(self._at(product, literal, kept))
                 except (TypeError, ValueError) as exc:
                     raise TableLoweringError(
                         expr, f"no value ({type(exc).__name__}: {exc})"
                     ) from exc
                 rest = self._print(kept_product)
-                on = sympy.Dummy("kept")
+                on = sym.Dummy("kept")
                 kept_where = np.where(np.arange(2) == kept, 1.0, 0.0)
                 self._tables[on] = TableRealization(values=kept_where, index=literal)
-                self._gates[expr] = sympy.Mul(on, kept_product, evaluate=False)
+                self._gates[expr] = _GateProduct(on, kept_product)
                 return _gate(literal, kept, rest)
         return None
 
@@ -1122,7 +1149,7 @@ class TableLowering(Printer):
         ]
         if not wide or any(divides(factor) for factor in wide):
             return None
-        quotient = sympy.Mul(*(factor for factor in expr.args if factor not in wide))
+        quotient = sym.Mul(*(factor for factor in expr.args if factor not in wide))
         return self._switch_on(expr, quotient, wide)
 
     def _switch_on(
@@ -1139,7 +1166,7 @@ class TableLowering(Printer):
         index, (ranked,) = _compact_to_unique_rows(table.index, [table.values])
         index = self._ranks.setdefault(index, index)
         values = tuple(ranked.tolist())
-        rest = self._print(sympy.Mul(*others))
+        rest = self._print(sym.Mul(*others))
         largest = max(abs(value) for value in values)
         if largest > 1:
             size = 2.0 ** math.ceil(math.log2(largest))
@@ -1186,7 +1213,7 @@ class TableLowering(Printer):
         is_lx, *others = expr.args
         if not is_lx.free_symbols:
             return None
-        return self._gated(expr, [is_lx, expr.func(sympy.S.One, *others)])
+        return self._gated(expr, [is_lx, sym.rebuild(expr, [sym.Integer(1), *others])])
 
     def _print_Piecewise(self, expr: sympy.Piecewise) -> AbstractRealization | None:
         """A Piecewise with no table over its inputs within the cap is the sum of its
@@ -1198,13 +1225,14 @@ class TableLowering(Printer):
         conditions' inputs, which is NaN in its table too."""
         if self._fits(expr):
             return None
-        conditions = [condition for _, condition in expr.args]
-        if not np.all(self.table(sympy.Or(*conditions)).values):
+        pairs = sym.piecewise_pairs(expr)
+        conditions = [condition for _, condition in pairs]
+        if not np.all(self.table(sym.Or(*conditions)).values):
             raise TableLoweringError(expr, "a Piecewise with no arm taken")
         arms = []
-        for i, (value, condition) in enumerate(expr.args):
-            earlier = (sympy.Not(c) for c in conditions[:i])
-            arm = self._where(sympy.And(condition, *earlier), value)
+        for i, (value, condition) in enumerate(pairs):
+            earlier = (sym.Not(c) for c in conditions[:i])
+            arm = self._where(sym.And(condition, *earlier), value)
             if arm is not None:
                 arms.append(arm)
         return _sum(arms)
@@ -1272,7 +1300,7 @@ class TableLowering(Printer):
 
     def _inputs(self, expr: sympy.Basic) -> list[Index]:
         """The positions of expr's inputs, in the order of its symbols."""
-        symbols = sorted(expr.free_symbols, key=sympy.default_sort_key)
+        symbols = sorted(expr.free_symbols, key=sym.sort_key)
         return list(dict.fromkeys(self.table(symbol).index for symbol in symbols))
 
     def table(self, expr: sympy.Basic) -> TableRealization:
@@ -1347,10 +1375,8 @@ def _is_literal(index: Index) -> TypeGuard[InputIndex]:
 
 
 def _number(value: float) -> sympy.Number:
-    """value as a sympy number: an Integer when it is whole."""
-    return (
-        sympy.Integer(int(value)) if float(value).is_integer() else sympy.Float(value)
-    )
+    """value as a number of the current algebra: an Integer when it is whole."""
+    return sym.Integer(int(value)) if float(value).is_integer() else sym.Float(value)
 
 
 def _compact_to_unique_rows(
@@ -1370,8 +1396,8 @@ def _compact_to_unique_rows(
 
 def _constant(expr: sympy.Basic) -> float | bool:
     """The value of a node with no operand: a number, or true or false as a bool."""
-    if expr is sympy.true or expr is sympy.false:
-        return bool(expr)
+    if expr == sym.true or expr == sym.false:
+        return bool(expr == sym.true)
     try:
         return float(expr)  # type: ignore[arg-type]
     except TypeError as exc:
@@ -1408,6 +1434,31 @@ def inputs_from_maps(
     return inputs
 
 
+def _functions(expr: Expr) -> list[Expr]:
+    """expr's relayout charges and implemented functions, each once: the nodes
+    ``lower_cost_with_tables`` prices 0 where they read no input. An implemented
+    function is one with an ``_imp_`` (``sym.implementation``), as the cost model's
+    ``ImplementedFunctionBase`` subclasses are in either library, or an undefined
+    sympy function (``AppliedUndef``)."""
+    found: list[Expr] = []
+    seen: set[Expr] = set()
+    stack = [expr]
+    while stack:
+        node = stack.pop()
+        if node in seen:
+            continue
+        seen.add(node)
+        if (
+            sym.dispatch_names(node)[0] == RelayoutCharge.__name__
+            or sym.implementation(node) is not None
+            or isinstance(node, AppliedUndef)
+        ):
+            found.append(node)
+            continue
+        stack.extend(node.args)
+    return found
+
+
 def lower_cost_with_tables(
     model: cp_model.CpModel,
     sym_map: Mapping[str, Any],
@@ -1427,20 +1478,20 @@ def lower_cost_with_tables(
     copy = model.clone()
     try:
         by_name = inputs_from_maps(sym_map, buffer_map, cap=cap)
-        expr = sympy.sympify(cost_expr)
+        expr = sym.sympify(cost_expr)
         known: dict[sympy.Basic, sympy.Basic] = {
             symbol: _number(value)
             for symbol in expr.free_symbols
             if symbol.name not in by_name
             and isinstance(value := sym_map.get(symbol.name), (int, float))
         }
-        for charge in expr.atoms(RelayoutCharge):
-            division = charge.args[1]
-            if isinstance(division, sympy.Symbol) and division.name not in by_name:
-                known[charge] = sympy.S.Zero
-        for function in expr.atoms(AppliedUndef):
-            if any(symbol.name not in by_name for symbol in function.free_symbols):
-                known[function] = sympy.S.Zero
+        for node in _functions(expr):
+            if sym.dispatch_names(node)[0] == RelayoutCharge.__name__:
+                division = node.args[1]
+                if isinstance(division, sym.Symbol) and division.name not in by_name:
+                    known[node] = sym.Integer(0)
+            elif any(symbol.name not in by_name for symbol in node.free_symbols):
+                known[node] = sym.Integer(0)
         expr = expr.xreplace(known)
         inputs = {s: by_name[s.name] for s in expr.free_symbols if s.name in by_name}
         return TableLowering(inputs, cap=cap).print(expr).cp_expr(model)

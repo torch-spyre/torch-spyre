@@ -27,6 +27,7 @@ import pytest
 import sympy
 
 from torch_spyre._inductor import config
+from torch_spyre._inductor.scratchpad import symbolics
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivision,
     CoreDivisionBuffer,
@@ -196,6 +197,8 @@ def test_the_allocator_builds_no_cost_for_a_solver_that_ranks_auto_tilings_itsel
     solver.chooses_tilings.return_value = True
     solver.ranks_auto_tilings_by_cost.return_value = ranks_by_cost
     solver.plan_layout_and_core_divisions.return_value = []
+    # The library the allocator builds the cost in (a mock's would be a mock).
+    solver.objective_algebra.return_value = symbolics.SympyAlgebra()
     allocator = allocator_module.CoOptimizingAllocator(
         # Never built: the test hands _solve the mock directly.
         layout_planning=allocator_module.SaCoOptimizingSolver,

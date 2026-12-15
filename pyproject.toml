@@ -68,6 +68,12 @@ ortools-oob = [
     # pandas 3.1.0's sdist does not compile on s390x: xtensor-stack/xsimd#954
     "pandas<3.1.0",
 ]
+# Builds and lowers the CP-SAT cost objective faster than sympy
+# (config.use_symengine). 0.16 is the first release with the SymPy-compatible
+# API it needs; without symengine the objective goes through sympy.
+symengine = [
+    "symengine>=0.16",
+]
 build = [ # no-isolation build
     # any change here should be reflected in the build system above
     "build",  # only required to build torch_sendnn
