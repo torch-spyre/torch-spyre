@@ -41,7 +41,6 @@ import pytest
 import torch
 import torch._dynamo
 import torch._inductor.config as inductor_config
-from torch._inductor.exc import InductorError
 
 import torch_spyre._inductor.propagate_layouts as propagate_layouts
 from torch_spyre._inductor import config, spyre_hint
@@ -193,22 +192,7 @@ class TestFusedNodeLayoutPropagation:
 
     @pytest.mark.parametrize(
         "b,h,s,d",
-        [
-            pytest.param(
-                1,
-                2,
-                32,
-                16,
-                marks=pytest.mark.xfail(
-                    reason="#4671: _pad_restickify_input's apply-phase "
-                    "`assert len(syms) == 1` fails for this shape before "
-                    "compilation reaches the layout propagation under test",
-                    raises=InductorError,
-                    strict=True,
-                ),
-            ),
-            (1, 4, 64, 32),
-        ],
+        [(1, 2, 32, 16), (1, 4, 64, 32)],
     )
     def test_add_after_matmul_with_transposed_operand_promotes_layout(self, b, h, s, d):
         """matmul(q * scale, k.transpose(-1, -2)) + mask: the add reads the
