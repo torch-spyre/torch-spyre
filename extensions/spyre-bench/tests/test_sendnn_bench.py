@@ -114,6 +114,21 @@ class ScopeTest(unittest.TestCase):
         self.assertEqual(sb.scope_flag([PREFILL, GENERATE]), "--hf-only")
         self.assertEqual(sb.scope_flag([MATMUL, PREFILL]), "")
 
+    def test_the_scope_is_spelled_in_the_flags_the_suite_mode_takes(self):
+        """`--ops-only`/`--hf-only` belong to the suite's DEFAULT mode, and this runs fms.
+
+        fms is the only mode that reads `--stacks`; its op suite always runs and `--no-granite`
+        is what drops the models, so there is no models-only run to ask for.
+        """
+        self.assertEqual(sb.SUITE_MODE, "fms")
+        self.assertEqual(sb.suite_scope_args("--ops-only"), ["--no-granite"])
+        self.assertEqual(sb.suite_scope_args("--hf-only"), [])
+        self.assertEqual(sb.suite_scope_args(""), [])
+        # The default mode's own flags never reach the suite: there they would be read, and
+        # `--stacks sendnn` would not be, which is how the old stack went unmeasured.
+        for scope in ("--ops-only", "--hf-only", ""):
+            self.assertNotIn(scope, sb.suite_scope_args(scope))
+
     def test_shards_are_one_per_model_with_every_op_together(self):
         # Models are what exhaust a pod one after another; ops are one suite invocation regardless.
         self.assertEqual(sb.shards_of([MATMUL, SOFTMAX]), ["ops"])
