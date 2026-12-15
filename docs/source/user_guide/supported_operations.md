@@ -79,6 +79,7 @@ float32 uniforms in (0, 1) inside the graph. Element `[r, j]` depends only on
 | `torch.ceil` | Y | Y | Spyre | Custom decomposition |
 | `torch.sign` | Y | Y | Spyre | Custom decomposition |
 | `torch.signbit` | Y | Y | Spyre | Custom decomposition; `signbit(-0.0)` gives `False`, since the device cannot tell `-0.0` from `0.0` |
+| `torch.isnan` | Y | Y | Spyre | Custom decomposition for fp16, bf16, fp32, integer and bool (all `False`). An fp32 host NaN other than `0x7FC00000` or `0xFFC00000` is not detected, because the device treats it as a finite value (#5190) |
 | `torch.logical_not` | Y | Y | Spyre | Custom decomposition |
 | `torch.bitwise_not` | Y | Y | Spyre | Custom decomposition |
 | `torch.sin` | Y | Y | Spyre | Custom decomposition (Cody-Waite range reduction + degree-9 Taylor); max abs error ~5e-5 in fp32 |
@@ -96,7 +97,7 @@ float32 uniforms in (0, 1) inside the graph. Element `[r, j]` depends only on
 | `torch.remainder` | Y | Y | Spyre | Custom decomposition `x - div(x, y, rounding_mode="floor") * y`; same limits and accuracy as `torch.fmod`. A Python scalar dividend (`5 % x`, `torch.remainder(5, x)`) is broadcast to the divisor's shape first. |
 | `torch.maximum` | Y | Y | Spyre | |
 | `torch.minimum` | Y | Y | Spyre | |
-| `torch.bitwise_and` | Y | Y | Spyre | Custom decomposition; boolean inputs run on Spyre (`logical_and`), integer inputs decompose through `bitwise_or`, which falls back to CPU |
+| `torch.bitwise_and` | Y | Y | Spyre | Custom decomposition; boolean inputs run on Spyre (`logical_and`), integer inputs decompose through `bitwise_or`, which falls back to CPU; `out=` must match the result's shape and dtype |
 | `torch.where` | Y | Y | Spyre | `where.self` registered eagerly; `where.Scalar*` overloads via custom decomposition; `where.default` (condition-only form) falls back to CPU. A host bool mask with fp32 or int32 values is refused as mixed EA (#5495) |
 | `torch.masked_fill` | Y | Y | Spyre | Lowers to `where`, so the same limitation applies: a host bool mask with fp32 or int32 values is refused as mixed EA (#5495) |
 | **Comparison** | | | | |
@@ -176,7 +177,7 @@ float32 uniforms in (0, 1) inside the graph. Element `[r, j]` depends only on
 | **CPU Fallback** | | | | |
 | `torch.isin` | Y | Y | CPU fallback | Runs on CPU, result transferred back |
 | `torch.bitwise_xor` | Y | Y | CPU fallback | Runs on CPU, result transferred back |
-| `torch.bitwise_or` | Y | Y | CPU fallback | Runs on CPU, result transferred back |
+| `torch.bitwise_or` | Y | Y | CPU fallback | Runs on CPU, result transferred back; two Spyre bool tensors of one device format run on Spyre (`logical_or`) |
 
 > **Column key:**
 >

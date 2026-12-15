@@ -266,6 +266,11 @@ def _bitwise_or_on_device(input, other, *, out=None):
         for t in tensors
     ):
         return NotImplemented
+    # A bool takes the device format of the operands it came from (64 per stick
+    # from fp16, 32 from fp32), and the device cannot combine two formats. The
+    # CPU path can, so a mixed pair still falls back.
+    if len({t.device_tensor_layout().device_dtype for t in tensors}) != 1:
+        return NotImplemented
     # The device kernel is compiled on first use, which cannot happen inside
     # no_dispatch() or nested-compile tracing (see spyre__copy_from in eager.py).
     from torch._dynamo.eval_frame import _is_eager_on_nested_compile

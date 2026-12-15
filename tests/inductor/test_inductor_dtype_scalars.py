@@ -564,13 +564,8 @@ class TestNegativeScalarOperations:
         """
         Test non-finite scalar values (NaN, Inf, -Inf).
         """
-        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/1738
-        if expected_behavior == "all_nan":
-            pytest.skip(
-                reason="backend does not support aten::isnan operations required for NaN validation"
-            )
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/1219
-        elif expected_behavior == "all_inf_nonzero":
+        if expected_behavior == "all_inf_nonzero":
             strict_xfail(
                 request,
                 NotImplementedError,
@@ -595,7 +590,8 @@ class TestNegativeScalarOperations:
         result = _run_spyre(execution_mode, special_mul, x)
 
         if expected_behavior == "all_nan":
-            assert torch.isnan(result).all()
+            # isnan runs on the device; the all() is checked on the host.
+            assert torch.isnan(result).cpu().all()
         elif expected_behavior == "all_inf_nonzero":
             non_zero_mask = x.abs() > 1e-6
             if non_zero_mask.any():
@@ -606,9 +602,7 @@ class TestNegativeScalarOperations:
         assert result.shape == x.shape
 
     # DLFloat16 draws no distinction between -inf and NaN: both are the word
-    # ``0xFFFF``, which converts to -inf on the way to the host, so ``isnan``
-    # there is False. The marker rides on the parameter rather than the body so
-    # the assertion is reached, and an eventual pass is reported as an xpass.
+    # ``0xFFFF``, so ``isnan`` runs on the device, before the copy to the host.
     @pytest.mark.parametrize(
         "dtype",
         [
@@ -626,9 +620,8 @@ class TestNegativeScalarOperations:
         x = torch.tensor([-1.0, -2.0, -3.0, 4.0], dtype=dtype, device=DEVICE)
         result = _run_spyre(execution_mode, neg_power, x)
 
-        # Checked on the host: ``aten::isnan`` has no Spyre kernel.
         host = result.cpu()
-        assert torch.isnan(host[:3]).all()
+        assert torch.isnan(result).cpu()[:3].all()
         assert host[3] == pytest.approx(0.5, abs=1e-3)
         assert result.shape == x.shape
 
@@ -797,8 +790,7 @@ class TestNegativeScalarOperations:
         x = cached_randn((10, 10))
         result = _run_spyre(execution_mode, many_scalars, x)
         assert result.shape == x.shape
-        # Checked on the host: the device has no aten::isnan kernel (#1738).
-        assert not torch.isnan(result.cpu()).any()
+        assert not torch.isnan(result).cpu().any()
 
     def test_nested_compile_scalar(self, execution_mode):
         """Nested torch.compile scalar path."""

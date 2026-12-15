@@ -1839,15 +1839,38 @@ def spyre_signbit(input: torch.Tensor) -> torch.Tensor:
 
 @register_spyre_decompositions([torch.ops.aten.isnan.default])
 def spyre_isnan(input: torch.Tensor) -> torch.Tensor:
-    """isnan for float16 and float32 inputs.
+    """isnan for float16, bfloat16, float32, integer and bool inputs.
 
-    float16 uses ``not (x == x)``, which is True only for NaN. float32 uses
-    ``x == nan``, which on the device matches a NaN input.
+    float16 and bfloat16 use ``not (x == x)``, which is True only for NaN.
+
+    float32 needs two terms, because a NaN copied from the host and a NaN the
+    device computes are different values there (#5190, deeptools#5017):
+
+    - A NaN the device computes (``0/0``, ``x * nan`` that overflows,
+      ``(-1) ** 0.5``) reads back as ``0x7FFFFFFF`` or ``0xFFFFFFFF``. The device
+      treats it as NaN, so ``x == x`` is False for it.
+    - The device treats a host NaN as the finite value +-1.5 * 2**128, so it
+      equals itself. Two host NaNs are common: ``0x7FC00000`` (``float("nan")``)
+      and ``0xFFC00000`` (x86 ``0/0``, ``inf - inf``, ``-float("nan")``). The
+      constant ``nan`` encodes to the first, and ``abs`` maps the second onto it,
+      so ``abs(x) == nan`` matches both. A host NaN with any other payload is
+      not detected.
+
+    This depends on how the device handles fp32 NaN. When that is fixed, the
+    second term matches nothing and the fp32 ``test_isnan`` cases still check
+    the result.
+
+    Integer and bool tensors hold no NaN, so the result is all False.
     """
-    if input.dtype == torch.float16:
+    if input.dtype in (torch.float16, torch.bfloat16):
         return torch.logical_not(torch.eq(input, input))
     if input.dtype == torch.float32:
-        return torch.eq(input, float("nan"))
+        return torch.logical_or(
+            torch.logical_not(torch.eq(input, input)),
+            torch.eq(torch.abs(input), float("nan")),
+        )
+    if not (input.dtype.is_floating_point or input.dtype.is_complex):
+        return torch.zeros_like(input, dtype=torch.bool)
     raise Unsupported(f"isnan of {input.dtype}")
 
 
@@ -4023,9 +4046,7 @@ def bitwise_not(input: torch.Tensor) -> torch.Tensor:
 
 # Registered for the whole packet, so the out= overloads route here as well,
 # and eager ``bitwise_and_`` reaches Spyre through ``bitwise_and.Tensor_out``
-# with ``out=self``. ``out_wrapper`` is not used: its ``torch._check`` message
-# captures tensors, which breaks the graph, and the copy into ``out`` then runs
-# as an eager device-to-device copy, which is wrong for torch.bool (#6043).
+# with ``out=self``. ``_write_out`` says why ``out_wrapper`` is not used.
 @register_spyre_decompositions([torch.ops.aten.bitwise_and])
 def bitwise_and(
     input1: torch.Tensor,
@@ -4049,16 +4070,19 @@ def _write_out(
 ) -> torch.Tensor:
     """Return ``result``, or copy it into ``out`` when one is given.
 
-    Used instead of ``out_wrapper``, whose ``torch._check`` breaks the graph so
-    that the copy runs as an eager device-to-device copy, which is wrong for
-    torch.bool (#6043). Here the copy stays in the compiled graph.
+    Used instead of ``out_wrapper``, whose ``torch._check`` message captures
+    tensors, which breaks the graph, so that the copy runs as an eager
+    device-to-device copy, which is wrong for torch.bool (#6043). Here the copy
+    stays in the compiled graph. ``out`` is neither resized nor cast, so its
+    shape and dtype must match the result's.
     """
     if out is None:
         return result
-    if out.shape != result.shape:
+    if out.shape != result.shape or out.dtype != result.dtype:
         raise Unsupported(
-            f"{op_name} with out= of shape {tuple(out.shape)} for a result of "
-            f"shape {tuple(result.shape)}"
+            f"{op_name} with out= of shape {tuple(out.shape)} and dtype "
+            f"{out.dtype} for a result of shape {tuple(result.shape)} and dtype "
+            f"{result.dtype}"
         )
     return out.copy_(result)
 

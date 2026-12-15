@@ -632,11 +632,25 @@ def _distinct_rows(rows, n, dtype):
 @functools.lru_cache(maxsize=None)
 def _isnan_input(shape, dtype):
     """Random values with NaN, +inf, -inf and 0.0 spread through them, so an
-    isnan that confuses NaN with an infinity, or flags nothing, is caught."""
+    isnan that confuses NaN with an infinity, or flags nothing, is caught.
+
+    The NaNs come in the two bit patterns a host produces: ``float("nan")`` is
+    0x7FC00000, while ``-float("nan")`` and an x86 ``0/0`` are 0xFFC00000. On the
+    device they are different values (#5190), so each must be detected.
+    """
     gen = torch.Generator().manual_seed(0x15A4)
     x = torch.randn(shape, generator=gen).to(dtype).flatten()
-    specials = torch.tensor([float("nan"), float("inf"), -float("inf"), 0.0])
-    picks = torch.randint(0, 6, (x.numel(),), generator=gen)
+    specials = torch.stack(
+        [
+            torch.tensor(float("nan")),
+            torch.tensor(-float("nan")),
+            torch.tensor(0.0) / 0,
+            torch.tensor(float("inf")),
+            torch.tensor(-float("inf")),
+            torch.tensor(0.0),
+        ]
+    )
+    picks = torch.randint(0, 9, (x.numel(),), generator=gen)
     for i, value in enumerate(specials):
         x[picks == i] = value.to(dtype)
     return x.reshape(shape)
@@ -6704,6 +6718,40 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 ),
             },
         },
+        # Compiled, bool bitwise_or stays a fallback kernel in the graph, which
+        # at run time reaches ``_bitwise_or_on_device`` and compiles the device
+        # kernel from inside the running graph. The mixed case ORs an fp16
+        # comparison (64 bools per stick) with an fp32 one (32 per stick). The
+        # device cannot combine the two formats, so that pair falls back to CPU.
+        (
+            "test_bitwise_or",
+            "test_exact_op_cpu",
+        ): {
+            "ops_dict": {"functional": torch.bitwise_or},
+            "param_sets": {
+                "bool_256": (
+                    cached_randn((256,), dtype=torch.float16) > 0,
+                    cached_randn((256,), differentiation="b", dtype=torch.float16) > 0,
+                ),
+                "bool_67x256": (
+                    cached_randn((67, 256), dtype=torch.float16) > 0,
+                    cached_randn((67, 256), differentiation="b", dtype=torch.float16)
+                    > 0,
+                ),
+            },
+        },
+        (
+            "test_bitwise_or_mixed_formats",
+            "test_exact_op_cpu",
+        ): {
+            "ops_dict": {"fp16_cmp_or_fp32_cmp": lambda x, y: (x > 0) | (y > 0)},
+            "param_sets": {
+                "67x256": (
+                    cached_randn((67, 256), dtype=torch.float16),
+                    cached_randn((67, 256), differentiation="b", dtype=torch.float32),
+                ),
+            },
+        },
         # The result of an fp32 comparison is a bool in IEEE_FP32 device format,
         # which a host-to-device copy refuses, so in-place bitwise_or_ on it
         # must not go through the CPU fallback.
@@ -9809,8 +9857,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 ),
             },
         },
-        # isnan is decomposed for fp16 and fp32 only (spyre_isnan); every other
-        # dtype is refused.
+        # isnan is decomposed for fp16, bf16, fp32, integer and bool (spyre_isnan).
         (
             "test_isnan",
             "test_exact_op_cpu",
@@ -9825,14 +9872,25 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 "fp32_64": (_isnan_input((64,), torch.float32),),
                 "fp32_67x256": (_isnan_input((67, 256), torch.float32),),
                 "fp32_3x5x71": (_isnan_input((3, 5, 71), torch.float32),),
-                "bf16_256": (_isnan_input((256,), torch.bfloat16),),
                 "int32_256": (_cached_randint((256,), torch.int32),),
+                "int64_256": (_cached_randint((256,), torch.int64),),
+                "bool_256": (cached_randn((256,), dtype=torch.float16) > 0,),
+                "bf16_256": (_isnan_input((256,), torch.bfloat16),),
+                "bf16_67x256": (_isnan_input((67, 256), torch.bfloat16),),
             },
-            # TODO: isnan is not implemented for these dtypes; when it is, these
-            # cases have to become positive ones.
-            "expect_raise": dict.fromkeys(
-                ["isnan_bf16_256", "isnan_int32_256"], "isnan of torch."
-            ),
+        },
+        # A NaN the device computes is a different value there from a NaN copied
+        # from the host (#5190), so isnan is checked on one as well: a negative
+        # base to a fractional power. Positive bases give finite values.
+        (
+            "test_isnan_computed",
+            "test_exact_op_cpu",
+        ): {
+            "ops_dict": {"isnan_neg_pow": lambda x: torch.isnan(x**-0.5)},
+            "param_sets": {
+                f"{_dtype_name(dt)}_67x256": (cached_randn((67, 256), dtype=dt),)
+                for dt in (torch.float16, torch.float32)
+            },
         },
         # with_int64_fallback computes int64 operands in fp32 and converts the
         # output to the promoted dtype: fp32 when the other operand is fp32, not

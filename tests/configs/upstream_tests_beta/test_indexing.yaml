@@ -252,17 +252,18 @@ test_suite_config:
         # ---------------------------------------------------------------------------
         # torch.index_select — selects along a dimension using an index tensor
         # The first error differs per dtype, so each dtype group has its own entry:
-        #   float16 / float32 / int64 — copy_from_d2d storage_offset 1  (#4329)
+        #   float16 / float32 / int64 — index_select of a 0-d source raises "store
+        #     value of unexpected type Constant"  (#7153)
         #   bool — torch.bool from IEEE_INT32  (#4332)
-        #   bfloat16 — DL16_TO_FP32 stick pair refused on the host copy  (#6685)
+        #   bfloat16 — copy_from_d2d storage_offset 1 in ref_index_select  (#7153)
         # @onlyNativeDeviceTypes: privateuse1 IS treated as native — collected on Spyre.
         # Upstream dtype coverage:
         #   @dtypes(*all_types_complex_float8_and(torch.half, torch.bool, torch.bfloat16))
         #   Active after filter: float16, float32, int64, bfloat16, bool
         # ---------------------------------------------------------------------------
         - names:
-            - TestIndexing::test_index_select  # issue 4329
-          mode: xfail  # xfail: copy_from_d2d sliced view requires stick-aligned storage_offset
+            - TestIndexing::test_index_select  # issue 7153
+          mode: xfail  # xfail: store value of unexpected type Constant
           edits:
             dtypes:
               include:
@@ -279,8 +280,8 @@ test_suite_config:
                 - name: bool
 
         - names:
-            - TestIndexing::test_index_select  # issue 6685
-          mode: xfail  # xfail: DL16_TO_FP32 element arrangement requires whole stick pairs
+            - TestIndexing::test_index_select  # issue 7153
+          mode: xfail  # xfail: copy_from_d2d sliced view requires stick-aligned storage_offset
           edits:
             dtypes:
               include:
@@ -351,21 +352,21 @@ test_suite_config:
             - TestIndexing::test_empty_index  # issue 3454
           mode: xfail  # xfail: Unexpected stick expression 3*d0 + d1
 
-        # assertEqual(a[0], a[zero]) passes; a later scalar index makes a float32 view
-        # at storage_offset 1, which copy_from_d2d refuses. Covered by
-        # https://github.com/torch-spyre/torch-spyre/issues/4329
+        # assertEqual(a[0], a[zero]) passes; assertEqual(a[0][1], a[zero][one]) runs
+        # isclose on two 0-d views, and its eq has no output layout for size [].
+        # Covered by https://github.com/torch-spyre/torch-spyre/issues/6939
         - names:
-            - TestIndexing::test_getitem_scalars  # issue 4329
-          mode: xfail  # xfail: copy_from_d2d sliced view requires stick-aligned storage_offset
+            - TestIndexing::test_getitem_scalars  # issue 6939
+          mode: xfail  # xfail: no supported output layout found ... output size=[]
 
         # ---------------------------------------------------------------------------
         # Scalar-tensor setitem — indirect write path
         # a[1, zero] = 7.7 writes a float32 view at storage_offset 3, and copy_from_d2d
-        # refuses an offset that is not stick-aligned. Covered by
-        # https://github.com/torch-spyre/torch-spyre/issues/4329
+        # refuses an offset that is not stick-aligned. #4329 is closed; the recheck of
+        # its xfails is https://github.com/torch-spyre/torch-spyre/issues/7153
         # ---------------------------------------------------------------------------
         - names:
-            - TestIndexing::test_setitem_scalars  # issue 4329
+            - TestIndexing::test_setitem_scalars  # issue 7153
           mode: xfail  # xfail: copy_from_d2d sliced view requires stick-aligned storage_offset
 
         # ---------------------------------------------------------------------------
