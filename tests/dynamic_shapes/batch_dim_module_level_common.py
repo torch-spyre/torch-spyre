@@ -133,10 +133,6 @@ SCALE_MIN = 1.1920928955078125e-07
 # XFAIL definitions: (reason, raises) with the exact exception each tracked issue raises.
 # Every compile failure surfaces from torch.compile as torch._inductor.exc.InductorError
 # (the inner AssertionError / KeyError / RuntimeError / Unsupported is wrapped by it).
-_INSERT_RESTICKIFY_PADDING_LOOP = (
-    "bert_mlm_head in for_each_tile: LoopStructureError after insert_restickify_padding, a buf is in the body of loopnode0 but is not a member of the loop, #6487",
-    InductorError,
-)
 _ROW_AXIS_RESHAPE = (
     "view changing the tile row axis: AssertionError affine stride is not divisible by the loop step, #6613",
     InductorError,
@@ -1641,7 +1637,6 @@ CASES: tuple[Case, ...] = (
             ),
         ),
         op="matmul",
-        xfail_reason=_INSERT_RESTICKIFY_PADDING_LOOP,
     ),
     Case(
         "self_output_linear_residual_layer_norm",
