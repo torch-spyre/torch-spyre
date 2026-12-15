@@ -656,6 +656,18 @@ def _isnan_input(shape, dtype):
     return x.reshape(shape)
 
 
+def _nanmean_input():
+    """A 3x4 fp32 tensor with one host NaN per row and no infinities."""
+    return torch.tensor(
+        [
+            [float("nan"), 1.0, -2.0, 3.0],
+            [4.0, float("nan"), -5.0, 6.0],
+            [7.0, 8.0, float("nan"), -9.0],
+        ],
+        dtype=torch.float32,
+    )
+
+
 @functools.lru_cache(maxsize=None)
 def _counts_4754():
     """The #4754 repro's counts input, verbatim: 128 experts, the first 8
@@ -15069,22 +15081,17 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             run_eager=False,
         )
 
-    @expects_raise
-    def test_nanmean_all_dims_rejected(self):
-        # nanmean decomposes to a sum over where(isnan(x), 0, x), so it contains isnan,
-        # which has no Spyre lowering.
-        # TODO: a missing feature. When isnan is implemented this stops raising, and
-        # the test has to become a positive one.
-        x = torch.tensor(
-            [
-                [float("nan"), 1.0, -2.0, 3.0],
-                [4.0, float("nan"), -5.0, 6.0],
-                [7.0, 8.0, float("nan"), -9.0],
-            ],
-            dtype=torch.float32,
-        )
-        with pytest.raises(Exception, match=r"unimplemented operation isnan"):
-            self.compare_with_cpu(lambda x: torch.nanmean(x), x, run_eager=False)
+    # nanmean divides nansum(x) by the count of non-NaN values. Host fp32 NaNs are
+    # values the device treats as finite, so both the sum and the count must use the
+    # Spyre isnan; with a count of numel the all-dims result would be 13/12, not
+    # 13/9.
+    def test_nanmean_all_dims(self):
+        x = _nanmean_input()
+        self.compare_with_cpu(lambda x: torch.nanmean(x), x, run_eager=False)
+
+    def test_nanmean_dim1(self):
+        x = _nanmean_input()
+        self.compare_with_cpu(lambda x: torch.nanmean(x, dim=1), x, run_eager=False)
 
     # fp32 max, min and softmax over a stick dim that needs padding (100 is not a
     # multiple of the 32 elements in an fp32 stick). With coordinate masking

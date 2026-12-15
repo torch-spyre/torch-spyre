@@ -1874,6 +1874,30 @@ def spyre_isnan(input: torch.Tensor) -> torch.Tensor:
     raise Unsupported(f"isnan of {input.dtype}")
 
 
+@register_spyre_decompositions([torch.ops.aten.nanmean.default])
+def spyre_nanmean(
+    input: torch.Tensor,
+    dim: Optional[list[int]] = None,
+    keepdim: bool = False,
+    *,
+    dtype: Optional[torch.dtype] = None,
+) -> torch.Tensor:
+    """nanmean as nansum divided by the count of non-NaN values.
+
+    This is the ATen formula, but ATen counts the NaNs with ``at::native::isnan``,
+    which is ``self != self`` and does not go through the dispatcher. On Spyre an
+    fp32 NaN copied from the host equals itself, so that count misses it (see
+    ``spyre_isnan``). ``torch.isnan`` here goes through ``spyre_isnan``.
+    """
+    if not (input.dtype.is_floating_point or input.dtype.is_complex):
+        raise RuntimeError(
+            "nanmean(): expected input to have floating point or complex dtype "
+            f"but got {input.dtype}"
+        )
+    count = torch.logical_not(torch.isnan(input)).sum(dim, keepdim)
+    return torch.nansum(input, dim, keepdim, dtype=dtype).div(count)
+
+
 ###############################################################################
 ##                    Spyre decompositions for aten ops                      ##
 ###############################################################################
