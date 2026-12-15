@@ -1139,8 +1139,8 @@ def test_full_plus_xt():
 
 
 def test_full_with_layout_plus_xt():
-    """torch.full with device_layout= arg (patched spyre_full) — layout pinned via the
-    monkey-patched torch.full; the hint is applied automatically — cost 0."""
+    """torch.full(device_layout=) pins the constant to x.t()'s layout, so the add
+    needs no restickify: cost 0."""
 
     def fn(x):
         c = torch.full(
@@ -1286,9 +1286,80 @@ def test_full_with_layout_eager_values(shape, dtype):
     """Eager torch.full(device_layout=) fills every element, padded shapes included
     (the other value tests compile)."""
     layout = SpyreTensorLayout(list(shape), dtype)
-    got = torch.full(shape, 0.5, dtype=dtype, device=DEVICE, device_layout=layout)
+    # A str device, so the wrapper's conversion to torch.device is exercised.
+    got = torch.full(shape, 0.5, dtype=dtype, device="spyre", device_layout=layout)
     assert got.device_tensor_layout() == layout
     torch.testing.assert_close(got.cpu(), torch.full(shape, 0.5, dtype=dtype))
+
+
+def test_full_with_layout_cpu_ignores_layout():
+    """On the CPU the layout is ignored, so the CPU reference run of a function that
+    pins a layout gives an ordinary tensor."""
+    layout = SpyreTensorLayout([S, S], [S, 1], torch.float16, [1, 0])
+    got = torch.full(
+        (S, S), 0.5, dtype=torch.float16, device="cpu", device_layout=layout
+    )
+    assert got.device.type == "cpu"
+    torch.testing.assert_close(got, torch.full((S, S), 0.5, dtype=torch.float16))
+
+
+def test_full_with_layout_graph_output():
+    """The pinned constant as the graph output gets the host strides of an ordinary
+    contiguous tensor (_compare checks them against the CPU result)."""
+
+    def fn(x):
+        return torch.full(
+            (S, S),
+            0.5,
+            dtype=torch.float16,
+            device=x.device,
+            device_layout=SpyreTensorLayout([S, S], [S, 1], torch.float16, [1, 0]),
+        )
+
+    x = torch.randn((S, S), dtype=torch.float16)
+    _compare(fn, x)
+
+
+def test_full_with_layout_recompiles_per_layout():
+    """The layout is a guarded constant: a second layout for the same shape compiles
+    a second graph, and the first layout again reuses the first graph."""
+    from torch._dynamo.utils import counters
+
+    def fn(x, layout):
+        c = torch.full(
+            (S, S), 0.5, dtype=torch.float16, device=x.device, device_layout=layout
+        )
+        return c + x.t()
+
+    transposed = SpyreTensorLayout([S, S], [S, 1], torch.float16, [1, 0])
+    row_major = SpyreTensorLayout([S, S], torch.float16)
+    x = torch.randn((S, S), dtype=torch.float16)
+    torch._dynamo.reset()
+    counters.clear()
+    compiled = torch.compile(fn, fullgraph=True)
+    xd = x.to(DEVICE)
+    for layout in (transposed, row_major, transposed):
+        out = compiled(xd, layout).cpu()
+        compare_with_cpu(fn, x, layout, target=out, run_eager=False)
+    assert counters["stats"]["unique_graphs"] == 2
+
+
+def test_full_with_layout_two_consumers():
+    """One pinned constant read by two consumers that want different layouts."""
+
+    def fn(x, y):
+        c = torch.full(
+            (S, S),
+            0.5,
+            dtype=torch.float16,
+            device=x.device,
+            device_layout=SpyreTensorLayout([S, S], [S, 1], torch.float16, [1, 0]),
+        )
+        return (c + x.t()) * (c + y)
+
+    x = torch.randn((S, S), dtype=torch.float16)
+    y = torch.randn((S, S), dtype=torch.float16)
+    _compare(fn, x, y)
 
 
 def test_full_with_layout_mismatched_consumer():
@@ -1348,6 +1419,22 @@ def test_full_tensor_fill_value_compiles_fullgraph(make_fill, kwargs):
     torch.testing.assert_close(out, expected)
 
 
+@pytest.mark.parametrize(
+    "make_fill",
+    [lambda x: x.amax(), lambda x: torch.tensor(0.5, dtype=torch.float16)],
+    ids=["device_tensor", "cpu_tensor"],
+)
+def test_full_tensor_fill_value_on_spyre(make_fill):
+    """spyre_full's empty + fill_ rewrite lowers on the Spyre backend, with the fill
+    value on the device or a CPU 0-dim tensor."""
+
+    def fn(x):
+        return torch.full((S, S), make_fill(x), dtype=torch.float16, device=x.device)
+
+    x = torch.randn((S, S), dtype=torch.float16)
+    _compare(fn, x)
+
+
 @expects_raise
 def test_full_with_layout_unsupported_names():
     """A kwarg device_layout= would silently drop is rejected."""
@@ -1360,6 +1447,24 @@ def test_full_with_layout_unsupported_names():
             names=("a", "b"),
             device_layout=SpyreTensorLayout([S, S], [S, 1], torch.float16, [1, 0]),
         )
+
+
+@expects_raise
+def test_full_with_layout_dynamic_size():
+    """A dynamic size is rejected: the layout is a fixed constant."""
+    layout = SpyreTensorLayout([S, S], [S, 1], torch.float16, [1, 0])
+
+    def fn(x):
+        return torch.full(
+            x.shape, 0.5, dtype=torch.float16, device=x.device, device_layout=layout
+        )
+
+    x = torch.randn((S, S), dtype=torch.float16).to(
+        DEVICE, dynamic={0: dict(min=64, max=2 * S, granularity=64)}
+    )
+    torch._dynamo.reset()
+    with pytest.raises(InductorError, match="device_layout= needs a static size"):
+        torch.compile(fn)(x)
 
 
 @expects_raise
@@ -1420,6 +1525,37 @@ def test_full_with_layout_tensor_fill_value():
             device="spyre",
             device_layout=SpyreTensorLayout([S, S], [S, 1], torch.float16, [1, 0]),
         )
+
+
+def _qfp8wt_layout():
+    from torch_spyre._C import ElementArrangement
+
+    host = torch.zeros(64, 64, dtype=torch.float8_e4m3fn)
+    return SpyreTensorLayout(
+        [64, 64], list(host.stride()), host.dtype, [0, 1], ElementArrangement.QFP8WT
+    )
+
+
+@pytest.mark.parametrize(
+    "make_layout",
+    [
+        lambda: SpyreTensorLayout([S, S], [S, 1], torch.float16, [1, 0]),
+        lambda: SpyreTensorLayout([S, 100], [100, 1], torch.float16, [1, 0]),
+        lambda: SpyreTensorLayout([3, 5, 66], torch.float32),
+        _qfp8wt_layout,
+    ],
+    ids=["transposed", "padded", "rank3_fp32", "qfp8wt"],
+)
+def test_stl_fx_repr_round_trips(make_layout):
+    """The source the opaque registration writes into generated code rebuilds the
+    same layout, valid_elements and element arrangement included."""
+    from torch_spyre._inductor.customops import _stl_fx_repr
+
+    stl = make_layout()
+    code, names = _stl_fx_repr(stl)
+    rebuilt = eval(code, dict(names))
+    assert rebuilt == stl
+    assert repr(rebuilt) == repr(stl)
 
 
 def test_stl_registered_as_constant_opaque():

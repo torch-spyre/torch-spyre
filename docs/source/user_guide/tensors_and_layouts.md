@@ -445,7 +445,7 @@ def fn(x):
 
 - Only `torch.float16` and `torch.float32` are supported. `dtype` defaults to `torch.float16` rather than being inferred from `fill_value`, so pass `dtype=torch.float32` for a float32 constant.
 - The layout's device data format must be the one `dtype` uses. A mismatch raises `TypeError` (reported as a `TorchRuntimeError` under `torch.compile`).
-- `device=` defaults to `spyre` when `device_layout=` is given, unlike `torch.full`, which defaults to the CPU.
+- `device=` defaults to `spyre` when `device_layout=` is given, unlike `torch.full`, which defaults to the CPU. On the CPU the layout is ignored and an ordinary CPU tensor is returned, so a CPU reference run of the same function works.
 - `fill_value` must be a Python `bool`, `int` or `float`, not a tensor.
 - The layout is not checked against the shape: it must describe the tensor you ask for, as with `torch.empty(device_layout=)`.
 - A `device_layout=` that is not a `SpyreTensorLayout` raises `TypeError`, as do `out=`, `requires_grad=True`, `pin_memory=True`, `names=` and a non-strided `layout=`, which `device_layout=` does not support.

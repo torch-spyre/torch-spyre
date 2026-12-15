@@ -260,6 +260,13 @@ Mirror the same comment-only updates as Step 4 (`upstream_tests.yaml`).
 The "beta" workflow has the same dynamic-version-derivation logic with
 its own copy of the `torch~=X.Y.0` example comments.
 
+### Code that copies or relies on PyTorch internals
+
+These are not version strings, so a search for `$OLD` does not find them. Check each against the new PyTorch and run its tests:
+
+- `spyre_full` in `torch_spyre/_monkey_patch.py` repeats Dynamo's `torch.full(size, tensor)` rewrite (`handle_full` in `torch/_dynamo/variables/torch.py`), because the patched `torch.full` hides Dynamo's own. If `handle_full` changed (its dtype rule, the `Parameter` exclusion, or how it finds its handler), update `spyre_full` to match. Tests: `test_full_tensor_fill_value_*` in `tests/inductor/test_restickify.py`.
+- `_register_stl_as_constant` in `torch_spyre/_inductor/customops.py` registers `SpyreTensorLayout` through the private `torch._library.opaque_object.register_custom_class(typ="constant")`. Check that the API and its `__fx_repr__` contract still exist. Tests: `test_full_with_layout_*` and `test_stl_*` in `tests/inductor/test_restickify.py`.
+
 ---
 
 ## Step 6: `torch-spyre-docs` Scripts

@@ -696,6 +696,9 @@ def _register_stl_as_constant() -> None:
     opaque constant, which needs ``__eq__``, ``__hash__`` (both bound in C++) and
     ``__fx_repr__``.  A layout is immutable, so a constant is safe, and a different
     layout is a different guard, so it recompiles.
+
+    ``torch._library.opaque_object`` is a private API (torch 2.14); recheck this on a
+    PyTorch upgrade (see the upgrade-pytorch-version skill).
     """
     from torch._library.opaque_object import register_custom_class
 

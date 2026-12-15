@@ -2543,17 +2543,23 @@ def lower_full_with_layout(size, fill_value, device, dtype, layout):
             f"spyre::full_with_layout: unsupported dtype {dtype}; "
             "device_layout= requires float16 or float32"
         )
+    if any(isinstance(s, sympy.Expr) and s.free_symbols for s in size):
+        # The layout is a fixed constant, so it cannot follow a dynamic size.
+        raise Unsupported(
+            f"spyre::full_with_layout: size {list(size)} is dynamic; "
+            "device_layout= needs a static size"
+        )
     result = lower_full(size, fill_value, dtype=dtype, device=device)
     # lower_full returns an unrealized Pointwise; realize it so there is a
-    # ComputedBuffer to stamp.
+    # ComputedBuffer to stamp the FixedTiledLayout on, which propagate_layouts reads
+    # through get_layout() in its is_constant_fill branch.
     result.realize()
-    # Unwrap to the ComputedBuffer and stamp the FixedTiledLayout so
-    # propagate_layouts can read it via get_layout() in the is_constant_fill branch.
     buf = result.data.data
-    assert isinstance(buf, ir.ComputedBuffer), (
-        f"lower_full returned unexpected IR structure: {type(buf)}; "
-        "expected TensorBox(StorageBox(ComputedBuffer))"
-    )
+    if not isinstance(buf, ir.ComputedBuffer):
+        raise Unsupported(
+            f"spyre::full_with_layout: lower_full gave {type(buf).__name__}, "
+            "expected a ComputedBuffer to stamp the layout on"
+        )
     # Host strides are placeholders — finalize_layouts overwrites them later;
     # only device_layout matters here.
     contiguous_strides = ir.FlexibleLayout.contiguous_strides(list(size))

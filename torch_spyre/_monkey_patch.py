@@ -632,7 +632,9 @@ def _patch_tensor_for_spyre():
             # by the torch.full that exists when Dynamo first builds its handler
             # table, which is after this patch, so it is keyed on this wrapper and
             # never matches.  Do the same rewrite here (as Dynamo does, a Parameter is
-            # left alone).
+            # left alone).  This mirrors handle_full in torch/_dynamo/variables/torch.py
+            # as of torch 2.14; recheck it on a PyTorch upgrade (see the
+            # upgrade-pytorch-version skill).
             if (
                 isinstance(fill_value, torch.Tensor)
                 and not isinstance(fill_value, torch.nn.Parameter)
@@ -681,7 +683,7 @@ def _patch_tensor_for_spyre():
         return torch.ops.spyre.full_with_layout(
             list(size),
             float(fill_value),
-            device if device is not None else torch.device("spyre"),
+            torch.device(device if device is not None else "spyre"),
             dtype,
             device_layout,
         )
