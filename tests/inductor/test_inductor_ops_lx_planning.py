@@ -206,13 +206,6 @@ _LX_KNOWN_FAILURES = (
         "accumulation error exceeds atol 1.0",
         raises=AssertionError,
     ),
-    _LxKnownFailure(
-        r"test_(to_dtype|round_trip_to_dtype_copy)_float32_to_float16_100"
-        r"_lx_planning_reduction",
-        "TODO(#4014): the wrap sums the FP32_TO_DL16 result over an unaligned "
-        "100-element stick, which is rejected until #4014 lands",
-        match="sum over a stick dim of 100 elements of a FP32_TO_DL16 input",
-    ),
 )
 
 _used_lx_known_failures: set = set()

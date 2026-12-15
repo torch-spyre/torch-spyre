@@ -79,7 +79,7 @@ from .lx_read_contracts import (
     normalize_local_read as normalize_local_lx_subrange,
 )
 from .ir import FixedTiledLayout, SpyreConstantFallback
-from .padding import write_group_elems
+from .padding import stick_reduction_reads_padding, write_group_elems
 from .sharded_hbm import placement_of
 from .scratchpad.lx_relayout import (
     materialized_lx_relayout_for_destination,
@@ -2557,36 +2557,14 @@ def _has_staggered_ea(op_spec: OpSpec) -> bool:
     )
 
 
-# Elements a staggered arrangement keeps together: it interleaves runs of this many
-# across the sticks of a write group.
-_STAGGER_RUN_ELEMS = 4
-
-
 def _check_staggered_reduction_reads_live_elements(op_spec: OpSpec) -> None:
-    """Refuse a staggered stick-dim reduction unless within 4 of a multiple of 64.
+    """Refuse a reduction over a staggered stick dim whose live lanes masking misses.
 
-    Issue #4014: Staggered arrangements interleave 4-element runs within 64-element
-    blocks:
-      - ``DL16_TO_FP32`` (DL16 -> FP32 conversion):
-          Input: elements 0..63 on stick 0 (1 DL16 stick of 64 elements).
-          Output: elements 0..3 on stick 0, 4..7 on stick 1, 8..11 on stick 0,
-                  12..15 on stick 1, ... (2 FP32 sticks of 32 elements).
-      - ``FP32_TO_DL16`` (FP32 -> DL16 conversion):
-          Input: elements 0..31 on stick 0, 32..63 on stick 1 (2 FP32 sticks).
-          Output: elements 0..3, 32..35, 4..7, 36..39, ... on stick 0
-                  (1 DL16 stick of 64 elements).
-
-    When reducing over the stick dimension, the backend applies a single tail-interval
-    coordinate mask at the end of the allocation to exclude padding:
-      - Safe: ``extent % 64 <= 4`` or ``extent % 64 >= 60``
-        (i.e. ``min(r, 64 - r) <= 4`` where ``r = extent % 64``).
-        All padding elements are placed contiguously at the very end of the physical
-        allocation, so the backend's single tail mask correctly excludes them.
-      - Unsafe: ``5 <= extent % 64 <= 59``.
-        The 4-element interleaving places padding lanes internally before valid lanes
-        (for example, missing elements in the second half leave padding holes while the
-        first half still has valid elements). A single tail mask cannot mask internal
-        holes without corrupting valid data.
+    A staggered arrangement interleaves runs of 4 elements within each write group
+    of 64, and the backend masks one tail interval, so only an extent within 4 of a
+    multiple of 64 leaves the padding at the end (``stick_reduction_reads_padding``).
+    ``insert_ea_shuffle`` shuffles any other operand to STANDARD first, so this
+    catches only a reduction it does not recognize.
     """
     if not op_spec.is_reduction:
         return
@@ -2606,18 +2584,18 @@ def _check_staggered_reduction_reads_live_elements(op_spec: OpSpec) -> None:
         if stick_var in output_vars or stick_var not in op_spec.iteration_space:
             continue
         extent = sympy.sympify(op_spec.iteration_space[stick_var][0])
-        group_elems = write_group_elems(
-            {arg.element_arrangement}, [arg.device_size[-1]]
-        )
-        if extent.is_Integer:
-            rem = extent % group_elems
-            if min(rem, group_elems - rem) > _STAGGER_RUN_ELEMS:
-                # TODO(#4014): reduce over the live lanes of a staggered stick.
-                raise Unsupported(
-                    f"{op_spec.op} over a stick dim of {extent} elements of a "
-                    f"{arg.element_arrangement.name} input, which holds them in "
-                    f"groups of {group_elems}"
-                )
+        if extent.is_Integer and stick_reduction_reads_padding(
+            arg.element_arrangement, arg.device_size[-1], int(extent)
+        ):
+            group_elems = write_group_elems(
+                {arg.element_arrangement}, [arg.device_size[-1]]
+            )
+            # TODO(#4014): mask the live lanes of each stick of a staggered group.
+            raise Unsupported(
+                f"{op_spec.op} over a stick dim of {extent} elements of a "
+                f"{arg.element_arrangement.name} input, which holds them in "
+                f"groups of {group_elems}"
+            )
 
 
 def _holds_stick_pair(arg: TensorArg, max_eps: int) -> bool:
