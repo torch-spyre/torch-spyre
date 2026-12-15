@@ -893,6 +893,19 @@ def remove_ops(
     return chosen
 
 
+def hoist_to_front(
+    operations: "list[ir.Operation] | OpsView", ops: Iterable[ir.Operation]
+) -> None:
+    """Move ``ops``, in the order given, to the head of the top-level list, taking
+    each out of whichever list holds it (a loop body included).
+
+    The free form of :meth:`OpsView.hoist_to_front`, so a plain list (a graph
+    with no loop) and the view take the same call.
+    """
+    view = operations if isinstance(operations, OpsView) else OpsView(operations)
+    view.hoist_to_front(ops)
+
+
 def top_level_entry(
     operations: "list[ir.Operation] | OpsView", op: ir.Operation
 ) -> ir.Operation:

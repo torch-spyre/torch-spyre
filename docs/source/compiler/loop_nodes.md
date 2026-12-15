@@ -476,7 +476,7 @@ Every structural edit names where the op goes, with a helper from `loop_node.py`
 | `replace_with_ops(ops, old, new_ops)` | put `new_ops`, in order, where `old` is, each placed as `replace_op` places `new`; `old`'s tiling is forgotten unless a new op takes its name, and no ops removes `old` |
 | `remove_op(ops, op)` | remove from whichever list holds it, and forget its tiling |
 | `remove_ops(ops, select)` | remove every leaf op `select` picks, each as `remove_op` does; returns them in program order, and leaves an emptied node in place |
-| `hoist_to_front(ops)` | move ops out of any loop to the head of the graph |
+| `hoist_to_front(operations, ops)` | move `ops`, in order, out of any loop to the head of the top-level list; takes a plain list or the view (`OpsView.hoist_to_front(ops)` is the same edit) |
 | `top_level_entry(ops, op)` | the entry of the top-level list that holds `op`: the op itself, or the outermost node around it |
 
 **The placement rule:** an anchor that is a `LoopNode` puts the op outside the loop
