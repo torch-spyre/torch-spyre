@@ -1886,6 +1886,7 @@ class TestMatmulCoordinateMaskingNaN(unittest.TestCase):
             result = torch.compile(fn, fullgraph=True, dynamic=False)(a_spyre, w_spyre)
         self._assert_close_to_cpu(result, fn(a_cpu.float(), w_cpu.float()))
         self._assert_padding_is_zero(result)
+
     @parametrize("dtype", [torch.float16, torch.bfloat16])
     @parametrize("cores", MATMUL_NAN_PAD_CORES)
     @parametrize("weight", ["graph_input", "computed"])
