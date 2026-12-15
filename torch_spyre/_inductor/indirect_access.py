@@ -144,14 +144,24 @@ def _get_index_tensor_device_size_for_dim(
     The value tensor and its index tensor need not order their device axes
     alike: a value tensor whose indexed dim was moved outermost puts every
     other dim one position off the index's. So find the index axis whose
-    coordinate is ``dim`` alone, and fall back to the value's own position
-    only when no such axis exists.
+    coordinate is exactly ``dim``, and fall back to the value's own position
+    when no such axis exists.
+
+    A dim the index tiles into sticks has no such axis: it is split between
+    a stick-block axis (e.g. ``floor(d/32)``) and the stick coordinate, and
+    the block axis's size counts sticks, not rows. Taking it as the page size
+    makes the access run out of range and fault the card (seen on 2-D-index
+    gathers, e.g. an embedding lookup), so such a dim keeps the positional
+    lookup.
     """
-    coords = index_arg.device_coordinates
+    coords = [
+        c.xreplace(symbol_mapping) if hasattr(c, "xreplace") else c
+        for c in index_arg.device_coordinates
+    ]
+    if not coords or dim in getattr(coords[-1], "free_symbols", ()):
+        return _get_index_tensor_device_size_at(index_arg, stride_idx)
     for pos, coord in enumerate(coords[:-1]):  # the last coordinate is the stick
-        if not hasattr(coord, "free_symbols"):
-            continue
-        if coord.xreplace(symbol_mapping).free_symbols == {dim}:
+        if coord == dim:
             return index_arg.device_size[pos]
     return _get_index_tensor_device_size_at(index_arg, stride_idx)
 
@@ -211,9 +221,17 @@ def compute_indirect_max_dim_sizes(
         indirect_dims = get_indirect_dim_symbols(arg, index_arg, symbol_mapping)
         if dim not in indirect_dims:
             return -1
-        idx_size = _get_index_tensor_device_size_for_dim(
-            index_arg, dim, stride_idx, symbol_mapping
-        )
+        if arg.is_input:
+            # Gather: keep the positional lookup. Matching the index axis by
+            # dim gives a gather pages its core split does not respect (only a
+            # scatter's page dims are kept on one core, see
+            # ``indirect_forbidden_split_syms`` rule 3), and dbo-opt then
+            # rejects it with ``primaryDimToVal_st(dim) % pageSize == 0``.
+            idx_size = _get_index_tensor_device_size_at(index_arg, stride_idx)
+        else:
+            idx_size = _get_index_tensor_device_size_for_dim(
+                index_arg, dim, stride_idx, symbol_mapping
+            )
         if idx_size is None:
             return -1
         active_dims = _get_index_active_dims_for_value(index_arg, symbol_mapping)
