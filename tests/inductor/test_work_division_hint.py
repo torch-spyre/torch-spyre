@@ -41,7 +41,6 @@ from torch._inductor.ir import NoneLayout
 from torch._inductor.utils import run_and_get_code, InputType
 
 from torch_spyre._inductor import config, spyre_hint
-from torch_spyre._inductor.loop_queries import LoopProgram
 import torch_spyre._inductor.core_mapping as core_mapping_module
 import torch_spyre._inductor.scratchpad.lx_relayout as lx_relayout_module
 import torch_spyre._inductor.scheduler as scheduler_module
@@ -117,8 +116,8 @@ def _matching_completed_reduction_routes(route_calls, completed_producer_cores):
     """Pick the captured call(s) whose producer-core set matches the
     materialized plan, as a {producer_core: (reader_core, ...)} dict.
 
-    collect_lx_relayout_plans can reach derive_completed_reduction_routes
-    more than once per compile; if more than one captured call matches,
+    A compile can reach derive_completed_reduction_routes
+    more than once; if more than one captured call matches,
     they must agree rather than silently picking the first."""
 
     matches = [
@@ -792,271 +791,20 @@ def _relayout_plan(
     return LXRelayoutPlan(source, consumers, _SOURCE_VIEW, destination_view, 8)
 
 
-def _allocation_graph(*operation_names):
-    return SimpleNamespace(
-        operations=[
-            SimpleNamespace(get_name=lambda name=name: name) for name in operation_names
-        ]
-    )
-
-
 @pytest.mark.parametrize("enabled", [False, True])
-def test_lx_anchor_pass_respects_planning_switch(enabled):
+def test_scratchpad_planning_pass_respects_planning_switch(enabled):
     from torch_spyre._inductor import passes
 
     graph = SimpleNamespace()
     with (
         config.patch({"lx_planning": enabled}),
-        mock_patch.object(passes, "anchor_lx_relayout_ownership") as anchor,
         mock_patch.object(passes, "scratchpad_planning") as allocate,
     ):
         passes._maybe_scratchpad_planning(graph)
     if enabled:
-        anchor.assert_called_once_with(graph)
-        allocate.assert_called_once_with(graph, lx_relayout_plans=anchor.return_value)
+        allocate.assert_called_once_with(graph)
     else:
-        anchor.assert_not_called()
         allocate.assert_not_called()
-
-
-class _PairedBufferSolver(FirstFitLayoutSolver):
-    """Stands in for the removed paired-buffer solvers in tests of the
-    committed-relayout machinery. Only asked for its capabilities; the solve
-    itself is always mocked in those tests."""
-
-    @classmethod
-    def supports_paired_buffers(cls) -> bool:
-        return True
-
-
-@pytest.mark.parametrize("plans", [[], [_relayout_plan()]])
-@pytest.mark.parametrize("prepass", [False, True])
-def test_allocator_reuses_only_unmodified_plans(plans, prepass):
-    graph = _allocation_graph()
-    allocator = ScratchpadAllocator(
-        _PairedBufferSolver,
-        256,
-        pre_optimization_passes=[SimpleNamespace(apply_pass=lambda graph: None)]
-        if prepass
-        else [],
-    )
-    with (
-        config.patch({"lx_planner_relayout": True, "ktir_emitter": False}),
-        mock_patch.object(
-            allocator_module, "collect_lx_relayout_plans", return_value=[]
-        ) as collect,
-        mock_patch.object(allocator, "_generate_buffers", return_value=[]) as generate,
-        mock_patch.object(allocator, "_append_lx_relayout_destinations"),
-        mock_patch.object(allocator, "_build_solver", side_effect=StopIteration),
-        pytest.raises(StopIteration),
-    ):
-        allocator.plan_allocation(graph, lx_relayout_plans=plans)
-    assert collect.call_count == int(prepass)
-    assert generate.call_args.kwargs["lx_relayout_plans"] is (
-        collect.return_value if prepass else plans
-    )
-
-
-def test_plan_reuse_keeps_materialization_guard_and_retry_recollects():
-    graph = _allocation_graph()
-    allocator = ScratchpadAllocator(_PairedBufferSolver, 256)
-    with (
-        config.patch({"lx_planner_relayout": True, "ktir_emitter": False}),
-        mock_patch.object(
-            allocator_module,
-            "materialized_lx_relayouts",
-            return_value={"copy": object()},
-        ),
-        pytest.raises(RuntimeError, match="unmaterialized graph"),
-    ):
-        allocator._prepare_buffers(
-            graph,
-            program=LoopProgram(graph.operations, input_names=()),
-            lx_relayout_plans=[],
-        )
-    with (
-        mock_patch.object(
-            allocator, "plan_allocation", side_effect=allocator_module.SolveError
-        ),
-        mock_patch.object(allocator_module, "ScratchpadAllocator") as fallback,
-    ):
-        allocator_module.scratchpad_planning(graph, allocator, lx_relayout_plans=[])
-    fallback.return_value.plan_allocation.assert_called_once_with(graph)
-
-
-@pytest.mark.parametrize("plans", [[], [_relayout_plan()]])
-@pytest.mark.parametrize(
-    "disabled",
-    [None, "lx_planner_relayout", "co_optimizing_lx_planning", "ktir_emitter"],
-)
-def test_anchor_returns_unchanged_plans(plans, disabled):
-    flags = {
-        "lx_planner_relayout": True,
-        "co_optimizing_lx_planning": False,
-        "ktir_emitter": False,
-    }
-    if disabled:
-        flags[disabled] = not flags[disabled]
-    with (
-        config.patch(flags),
-        mock_patch.object(
-            lx_relayout_module, "collect_lx_relayout_plans", return_value=plans
-        ) as collect,
-    ):
-        result = lx_relayout_module.anchor_lx_relayout_ownership(_allocation_graph())
-    assert result is (None if disabled else plans)
-    assert collect.call_count == int(disabled is None)
-
-
-@pytest.mark.parametrize("mode", ["unsupported_solver", "off", "ktir"])
-def test_fixed_plan_handoff_keeps_feature_gates(mode):
-    solver = (
-        FirstFitLayoutSolver if mode == "unsupported_solver" else _PairedBufferSolver
-    )
-    allocator = ScratchpadAllocator(solver, 256)
-    graph = _allocation_graph()
-    program = LoopProgram(graph.operations, input_names=())
-    with (
-        config.patch(
-            {"lx_planner_relayout": mode != "off", "ktir_emitter": mode == "ktir"}
-        ),
-        mock_patch.object(allocator_module, "collect_lx_relayout_plans") as collect,
-        mock_patch.object(allocator, "_generate_buffers", return_value=[]) as generate,
-        mock_patch.object(allocator, "_append_lx_relayout_destinations"),
-    ):
-        allocator._prepare_buffers(
-            graph, program=program, lx_relayout_plans=[_relayout_plan()]
-        )
-    collect.assert_not_called()
-    assert generate.call_args.kwargs == (
-        {"program": program}
-        if mode == "unsupported_solver"
-        else {"lx_relayout_plans": [], "program": program}
-    )
-
-
-def test_joint_allocation_does_not_consume_fixed_plan_handoff():
-    allocator = allocator_module.CoOptimizingAllocator(FirstFitLayoutSolver, 256)
-    graph = _allocation_graph()
-    program = LoopProgram(graph.operations, input_names=())
-    division_map = allocator_module._DivisionMap({}, set())
-    with (
-        mock_patch.object(
-            allocator, "_determine_in_place_division_invariant", return_value={}
-        ),
-        mock_patch.object(allocator, "_division_map", return_value=division_map),
-        mock_patch.object(
-            allocator, "_build_cd_bound_buffers", return_value=[]
-        ) as build,
-        mock_patch.object(allocator_module, "collect_lx_relayout_plans") as collect,
-    ):
-        allocator._prepare_buffers(
-            graph, program=program, lx_relayout_plans=[_relayout_plan()]
-        )
-    collect.assert_not_called()
-    build.assert_called_once_with(graph, {}, division_map, program=program)
-
-
-@pytest.mark.parametrize(
-    "mode", ["copy", "direct", "split_reader", "unrepresentable_reader"]
-)
-def test_consumer_anchoring_commits_the_unique_accepted_owner_order(mode):
-    kv, batch = Symbol("kv"), Symbol("batch")
-    producer = SimpleNamespace(
-        iteration_space_ownership=TensorWorkDivision(
-            {kv: 8, batch: 4},
-            {kv: floor(_CORE_ID / 4), batch: Mod(_CORE_ID, 4)},
-            num_cores=32,
-        ),
-        get_name=lambda: "source",
-    )
-    original = producer.iteration_space_ownership
-    consumer = SimpleNamespace(get_name=lambda: "consumer")
-    dep = SimpleNamespace(name="source", is_indirect=lambda: False)
-    graph = SimpleNamespace(operations=[producer, consumer])
-    expected = _view({0: 8, 1: 4}, {0: Mod(_CORE_ID, 8), 1: floor(_CORE_ID / 8)}, 32)
-
-    def per_core_view(op, *args, **kwargs):
-        if op is consumer:
-            return expected, mode == "split_reader", mode != "unrepresentable_reader"
-        candidate = kwargs["ownership_override"]
-        return (
-            _view(
-                {0: 8, 1: 4},
-                {
-                    0: candidate.core_id_to_work_slice[kv],
-                    1: candidate.core_id_to_work_slice[batch],
-                },
-                32,
-            ),
-            False,
-            True,
-        )
-
-    def collect(_graph, **kwargs):
-        if overrides := kwargs.get("ownership_overrides"):
-            if mode != "copy":
-                return []
-            candidate = overrides["source"]
-            owners = [
-                int(candidate.core_id_to_work_slice[kv].xreplace({_CORE_ID: core}))
-                for core in range(32)
-            ]
-            return [object()] if owners == [core % 8 for core in range(32)] else []
-        kwargs["unprojectable_sources"].append("source")
-        return []
-
-    with (
-        config.patch(
-            {
-                "lx_planner_relayout": True,
-                "co_optimizing_lx_planning": False,
-                "ktir_emitter": False,
-            }
-        ),
-        mock_patch.object(lx_relayout_module, "ComputedBuffer", SimpleNamespace),
-        mock_patch.object(lx_relayout_module, "MemoryDep", SimpleNamespace),
-        mock_patch.object(lx_relayout_module, "_is_matmul_op", return_value=False),
-        mock_patch.object(
-            lx_relayout_module,
-            "iteration_space_from_op",
-            return_value={kv: 8, batch: 4},
-        ),
-        mock_patch.object(
-            lx_relayout_module,
-            "op_read_writes",
-            side_effect=lambda op: SimpleNamespace(
-                writes=[dep] if op is producer and mode != "copy" else [],
-                reads=[dep] if op is consumer and mode != "copy" else [],
-            ),
-        ),
-        mock_patch.object(
-            lx_relayout_module,
-            "_per_core_view_on_buf",
-            side_effect=per_core_view,
-        ),
-        mock_patch.object(
-            lx_relayout_module,
-            "commit_tensor_work_division",
-            side_effect=lambda op, division: setattr(
-                op, "iteration_space_ownership", division
-            ),
-        ),
-        mock_patch.object(
-            lx_relayout_module, "collect_lx_relayout_plans", side_effect=collect
-        ),
-    ):
-        result = lx_relayout_module.anchor_lx_relayout_ownership(graph)
-        assert result == ([] if mode == "unrepresentable_reader" else None)
-
-    committed = producer.iteration_space_ownership
-    if mode == "unrepresentable_reader":
-        assert committed is original
-        return
-    assert [
-        int(committed.core_id_to_work_slice[kv].xreplace({_CORE_ID: core}))
-        for core in range(32)
-    ] == [core % 8 for core in range(32)]
 
 
 def test_restickify_lx_read_requires_the_same_physical_owners():
@@ -1074,7 +822,7 @@ def test_restickify_lx_read_requires_the_same_physical_owners():
             return SimpleNamespace(reads=[], writes=[write])
         return SimpleNamespace(reads=[read], writes=[])
 
-    def prove(write_view, plans=(), *, enabled=True, structural_restickify=True):
+    def prove(write_view, *, enabled=True, structural_restickify=True):
         with (
             config.patch({"lx_planner_relayout": enabled}),
             mock_patch.object(
@@ -1097,15 +845,12 @@ def test_restickify_lx_read_requires_the_same_physical_owners():
                 ),
             ),
         ):
-            return allocator._restickify_barrier(
-                graph, "source", [1], lx_relayout_plans=plans
-            )
+            return allocator._restickify_barrier(graph, "source", [1])
 
     assert prove(expected, enabled=False, structural_restickify=False) is None
     assert prove(expected, enabled=False) == "read by restickify (cross-frame barrier)"
     assert prove(expected) is None
     assert prove(wrong) == "read by restickify (local-read proof failed)"
-    assert prove(wrong, [_relayout_plan("source", "restickify")]) is None
 
 
 @config.patch(
@@ -1540,325 +1285,6 @@ def test_lx_relayout_activation_policy_is_source_wide():
             assert lx_relayout_module._is_activation_source(graph, {}, producer)
             graph.operations = [producer, mutation]
             assert not lx_relayout_module._is_activation_source(graph, {}, producer)
-
-
-@config.patch({"sencores": 32, "lx_planner_relayout": True})
-@pytest.mark.parametrize(
-    "reader", ["collapsed", "split_matmul", "pointwise", "reduction"]
-)
-def test_lx_relayout_planner_uses_projected_read_ownership(reader):
-    m, n = Symbol("m"), Symbol("n")
-    source_cores = 32 if reader == "collapsed" else 8
-    if reader == "collapsed":
-        source_view = _view({1: 32}, {1: Mod(_CORE_ID, 32)}, 32)
-        destination_view = _view({0: 32}, {0: Mod(_CORE_ID, 32)}, 32)
-        coordinates, space = [m, m], {m: 32}
-        assert source_view != destination_view
-        assert work_division_from_view(
-            source_view, [32, 32], coordinates, space
-        ).same_ownership(
-            work_division_from_view(destination_view, [32, 32], coordinates, space)
-        )
-    else:
-        source_view = _view({0: 8}, {0: _CORE_ID}, 8)
-        destination_view = _view(
-            {0: 8, 1: 4}, {0: Mod(_CORE_ID, 8), 1: floor(_CORE_ID / 8)}, 32
-        )
-        coordinates, space = [m, n], {m: 32, n: 32}
-
-    source_dep = SimpleNamespace(name="source", is_indirect=lambda: False)
-    producer = SimpleNamespace(
-        layout=SimpleNamespace(
-            offset=0,
-            size=[32, 32],
-            stride=[32, 1],
-            device_layout=SimpleNamespace(device_size=[32, 32]),
-        ),
-        data=SimpleNamespace(),
-        get_name=lambda: "source",
-    )
-    consumer = SimpleNamespace(
-        layout=SimpleNamespace(),
-        data=(
-            object()
-            if reader == "reduction"
-            else SimpleNamespace(ranges=[32, 32], reduction_ranges=[32])
-        ),
-        get_name=lambda: "consumer",
-    )
-    graph = SimpleNamespace(operations=[producer, consumer])
-
-    def read_writes(op):
-        if op is producer:
-            return SimpleNamespace(reads=[], writes=[source_dep])
-        reads = [source_dep]
-        if reader == "split_matmul":
-            reads.append(SimpleNamespace(name="weight", is_indirect=lambda: False))
-        return SimpleNamespace(reads=reads, writes=[])
-
-    with (
-        mock_patch.object(lx_relayout_module, "MemoryDep", SimpleNamespace),
-        mock_patch.object(lx_relayout_module, "ComputedBuffer", SimpleNamespace),
-        mock_patch.object(lx_relayout_module, "FixedTiledLayout", SimpleNamespace),
-        mock_patch.object(lx_relayout_module, "Pointwise", SimpleNamespace),
-        # This fixture tests projected ownership with synthetic access geometry.
-        mock_patch.object(lx_relayout_module, "is_partial_lx_read", return_value=False),
-        mock_patch.object(
-            lx_relayout_module, "op_read_writes", side_effect=read_writes
-        ),
-        mock_patch.object(
-            lx_relayout_module,
-            "_per_core_view_on_buf",
-            side_effect=[
-                (source_view, False, True),
-                (destination_view, reader == "split_matmul", True),
-            ],
-        ),
-        mock_patch.object(
-            lx_relayout_module,
-            "_op_num_cores",
-            side_effect=lambda op: source_cores if op is producer else 32,
-        ),
-        mock_patch.object(
-            lx_relayout_module,
-            "_is_matmul_op",
-            side_effect=lambda op: op is consumer and reader == "split_matmul",
-        ),
-        mock_patch.object(
-            lx_relayout_module, "try_device_coordinates", return_value=coordinates
-        ),
-        mock_patch.object(
-            lx_relayout_module, "iteration_space_from_op", return_value=space
-        ),
-        mock_patch.object(lx_relayout_module, "is_restickify_op", return_value=False),
-        mock_patch.object(lx_relayout_module, "partition_footprint", return_value=128),
-    ):
-        plans = lx_relayout_module.collect_lx_relayout_plans(graph)
-        if reader in ("collapsed", "reduction"):
-            assert plans == []
-        else:
-            assert len(plans) == 1
-            assert plans[0].num_cores == source_cores
-            assert plans[0].destination_view.same_partition(destination_view)
-
-
-@contextmanager
-def _fake_relayout_graph(
-    source_view,
-    destination_view,
-    *,
-    source_cores,
-    consumer_cores,
-    consumer_reads=("source",),
-    is_matmul=False,
-    consumer_layout=None,
-    footprints=(128, 128),
-):
-    """Drive collect_lx_relayout_plans over a two-op fake graph.
-
-    A producer writing "source" feeds one consumer. The per-core views, the
-    core counts, the consumer's read list (dep names: "source", "weight", or
-    the indirect "idx") and the matmul flag are the knobs; the IR classes the
-    collector isinstance-checks are patched to SimpleNamespace, as in
-    test_lx_relayout_planner_uses_projected_read_ownership. The source dep
-    reports the producer's full extent, so the collector takes the ordinary
-    full-read path rather than the partial-read certificate (which needs a
-    real FixedTiledLayout). ``footprints`` feeds partition_footprint in call
-    order (source, then destination); an exception in it is raised from that
-    call. Yields the graph to hand to collect_lx_relayout_plans.
-    """
-
-    device_size = [32, 32]
-    deps = {
-        "source": SimpleNamespace(
-            name="source",
-            is_indirect=lambda: False,
-            get_numel=lambda: math.prod(device_size),
-        ),
-        "weight": SimpleNamespace(name="weight", is_indirect=lambda: False),
-        "idx": SimpleNamespace(name="idx", is_indirect=lambda: True),
-    }
-    producer = SimpleNamespace(
-        layout=SimpleNamespace(
-            size=device_size,
-            device_layout=SimpleNamespace(device_size=device_size),
-        ),
-        data=SimpleNamespace(),
-        get_name=lambda: "source",
-    )
-    consumer = SimpleNamespace(
-        layout=SimpleNamespace() if consumer_layout is None else consumer_layout,
-        data=SimpleNamespace(),
-        get_name=lambda: "consumer",
-    )
-    reads = [deps[name] for name in consumer_reads]
-
-    def read_writes(op):
-        if op is producer:
-            return SimpleNamespace(reads=[], writes=[deps["source"]])
-        return SimpleNamespace(reads=list(reads), writes=[])
-
-    m, n = Symbol("m"), Symbol("n")
-    with (
-        mock_patch.object(lx_relayout_module, "MemoryDep", SimpleNamespace),
-        mock_patch.object(lx_relayout_module, "ComputedBuffer", SimpleNamespace),
-        mock_patch.object(lx_relayout_module, "FixedTiledLayout", SimpleNamespace),
-        mock_patch.object(lx_relayout_module, "Pointwise", SimpleNamespace),
-        mock_patch.object(
-            lx_relayout_module, "op_read_writes", side_effect=read_writes
-        ),
-        mock_patch.object(
-            lx_relayout_module,
-            "_per_core_view_on_buf",
-            side_effect=[(source_view, False, True), (destination_view, False, True)],
-        ),
-        mock_patch.object(
-            lx_relayout_module,
-            "_op_num_cores",
-            side_effect=lambda op: source_cores if op is producer else consumer_cores,
-        ),
-        mock_patch.object(
-            lx_relayout_module, "_is_matmul_op", side_effect=lambda op: is_matmul
-        ),
-        mock_patch.object(
-            lx_relayout_module, "try_device_coordinates", return_value=[m, n]
-        ),
-        mock_patch.object(
-            lx_relayout_module, "iteration_space_from_op", return_value={m: 32, n: 32}
-        ),
-        mock_patch.object(lx_relayout_module, "is_restickify_op", return_value=False),
-        mock_patch.object(
-            lx_relayout_module, "partition_footprint", side_effect=list(footprints)
-        ),
-    ):
-        yield SimpleNamespace(operations=[producer, consumer])
-
-
-@config.patch({"sencores": 32, "lx_planner_relayout": True})
-@pytest.mark.parametrize(
-    "reader",
-    ["reads_twice", "mutation_layout", "indirect_access", "matmul_one_input"],
-)
-def test_lx_relayout_planner_rejects_unsupported_consumers(caplog, reader):
-    """collect_lx_relayout_plans declines the whole group, with the documented
-    reason, for a consumer it cannot legally rewire onto a relayout copy --
-    one bad consumer shape per case on _fake_relayout_graph."""
-
-    source_view = _view({0: 8}, {0: _CORE_ID}, 8)
-    destination_view = _view(
-        {0: 8, 1: 4}, {0: Mod(_CORE_ID, 8), 1: floor(_CORE_ID / 8)}, 32
-    )
-    consumer_reads = {
-        "reads_twice": ("source", "source"),
-        "mutation_layout": ("source",),
-        "indirect_access": ("source", "idx"),
-        "matmul_one_input": ("source",),
-    }[reader]
-    expected = {
-        "reads_twice": "consumer reads the source more than once",
-        "mutation_layout": "consumer is not a supported computed buffer",
-        "indirect_access": "consumer uses indirect access",
-        "matmul_one_input": "matmul consumer does not have two inputs",
-    }[reader]
-
-    with (
-        _fake_relayout_graph(
-            source_view,
-            destination_view,
-            source_cores=8,
-            consumer_cores=32,
-            consumer_reads=consumer_reads,
-            is_matmul=reader == "matmul_one_input",
-            consumer_layout=(
-                object.__new__(lx_relayout_module.MutationLayoutSHOULDREMOVE)
-                if reader == "mutation_layout"
-                else None
-            ),
-        ) as graph,
-        caplog.at_level(logging.DEBUG, logger="spyre.inductor.lx_relayout"),
-    ):
-        plans = lx_relayout_module.collect_lx_relayout_plans(graph)
-
-    assert plans == []
-    assert any(expected in record.message for record in caplog.records)
-
-
-@config.patch({"sencores": 32, "lx_planner_relayout": True})
-@pytest.mark.parametrize("shape", ["broadcast", "gather"])
-def test_lx_relayout_planner_rejects_uneven_grouped_movement(caplog, shape):
-    """#3440's two grouped-movement rejections, driven through the real
-    collector: an uneven broadcast and an uneven gather must each decline
-    with their own specific reason, not a generic fallback one."""
-
-    if shape == "broadcast":
-        source_view = _view({0: 4}, {0: Mod(_CORE_ID, 4)}, 4)
-        destination_view = _view(
-            {0: 4},
-            {
-                0: Piecewise(
-                    (0, _CORE_ID < 12),
-                    (1, _CORE_ID < 20),
-                    (2, _CORE_ID < 28),
-                    (3, True),
-                )
-            },
-            32,
-        )
-        source_cores, consumer_cores, matmul = 4, 32, False
-        expected = "grouped destination does not evenly broadcast the source"
-    else:
-        source_view = _view({0: 8}, {0: _CORE_ID}, 8)
-        destination_view = _view({0: 3}, {0: Mod(_CORE_ID, 3)}, 8)
-        source_cores, consumer_cores, matmul = 8, 8, True
-        expected = "grouped destination does not evenly contract the source"
-
-    with (
-        _fake_relayout_graph(
-            source_view,
-            destination_view,
-            source_cores=source_cores,
-            consumer_cores=consumer_cores,
-            consumer_reads=("source", "weight") if matmul else ("source",),
-            is_matmul=matmul,
-        ) as graph,
-        caplog.at_level(logging.DEBUG, logger="spyre.inductor.lx_relayout"),
-    ):
-        plans = lx_relayout_module.collect_lx_relayout_plans(graph)
-
-    assert plans == []
-    assert any(expected in record.message for record in caplog.records)
-
-
-@pytest.mark.parametrize("side", ["source", "destination"])
-def test_lx_relayout_planner_rejects_an_unmeasurable_footprint(caplog, side):
-    """The collector measures footprint on both the source and destination
-    views before placement; either one failing to size must decline the
-    group rather than place an unsized copy. The destination case is run
-    with the source measurement succeeding, to isolate that branch."""
-
-    source_view = _view({0: 8}, {0: _CORE_ID}, 8)
-    destination_view = _view(
-        {0: 8, 1: 4}, {0: Mod(_CORE_ID, 8), 1: floor(_CORE_ID / 8)}, 32
-    )
-    unmeasurable = ValueError("no complete stick axis")
-
-    with (
-        _fake_relayout_graph(
-            source_view,
-            destination_view,
-            source_cores=8,
-            consumer_cores=32,
-            footprints=(unmeasurable,) if side == "source" else (128, unmeasurable),
-        ) as graph,
-        caplog.at_level(logging.DEBUG, logger="spyre.inductor.lx_relayout"),
-    ):
-        plans = lx_relayout_module.collect_lx_relayout_plans(graph)
-
-    assert plans == []
-    assert any(
-        f"{side} footprint is unavailable" in record.message
-        for record in caplog.records
-    )
 
 
 def _placed_relayout_plan(**overrides):
@@ -2439,7 +1865,11 @@ def test_completed_reduction_split_is_independent_of_output_split():
             return_value=prep,
         ),
     ):
-        get_split = lx_relayout_module.completed_reduction_split_on_buf
+        # The split question lives in pass_utils; the retired placement-path
+        # collector (its only production caller) merely re-exported it.
+        from torch_spyre._inductor.pass_utils import completed_reduction_split_on_buf
+
+        get_split = completed_reduction_split_on_buf
         assert get_split(op, SimpleNamespace(), "result") == 4
 
         op.iteration_space_ownership.work_slices[n] = 1

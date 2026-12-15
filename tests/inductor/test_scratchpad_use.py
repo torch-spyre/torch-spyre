@@ -16,12 +16,13 @@ import math
 from collections.abc import Sequence
 from contextlib import contextmanager
 import functools
+import inspect
 import itertools
 from types import SimpleNamespace
 from typing import Callable, TypeVarTuple, Unpack, Optional, override
 
 import unittest
-from unittest.mock import create_autospec, patch
+from unittest.mock import patch
 import torch
 
 from torch._inductor import config as t_inductor_config
@@ -186,32 +187,6 @@ def test_nested_spyre_context_runs_pre_scheduling_once():
         GraphLowering._update_scheduler(graph)
 
     assert calls == [graph]
-
-
-def test_cooptimizing_allocator_rejects_relayout_results_without_asserts():
-    """Unsupported paired plans remain fail-closed under ``python -O``."""
-
-    import torch_spyre._inductor.scratchpad.allocator as allocator_module
-
-    solver = create_autospec(allocator_module.CoreDivisionLayoutSolver, instance=True)
-    solver.buffers = []
-    solver.plan_layout_and_core_divisions.return_value = [
-        SimpleNamespace(lx_relayout_plans=[object()])
-    ]
-    allocator = allocator_module.CoOptimizingAllocator(
-        # Never built: the test hands _solve the mock directly.
-        layout_planning=allocator_module.SaCoOptimizingSolver,
-        size=0,
-    )
-    graph = SimpleNamespace(operations=[], get_output_names=lambda: [])
-    with (
-        patch.object(allocator_module, "mem_usage_by_buf", return_value={}),
-        unittest.TestCase().assertRaisesRegex(
-            AssertionError, "CoOptimizingAllocator does not support LX relayout"
-        ),
-    ):
-        allocator._solve(solver, graph, program=LoopProgram([], input_names=()))
-    solver.plan_layout_and_core_divisions.assert_called_once()
 
 
 class CustomPreSchedulingPassesWithOurPasses(CustomPreSchedulingPasses):
@@ -1502,13 +1477,9 @@ class TestSolveErrorFallback(unittest.TestCase):
                 ) as fallback,
                 self.assertLogs(allocator_module.logger, level="INFO") as logs,
             ):
-                allocator_module.scratchpad_planning(
-                    graph, failing, lx_relayout_plans=[]
-                )
+                allocator_module.scratchpad_planning(graph, failing)
 
-        failed.assert_called_once_with(
-            graph, lx_relayout_plans=[], span_overflow_menus={}
-        )
+        failed.assert_called_once_with(graph, span_overflow_menus={})
         fallback.assert_called_once()
         fallback_alloc, replanned = fallback.call_args.args
         self.assertIs(type(fallback_alloc), allocator_module.ScratchpadAllocator)
@@ -1709,7 +1680,6 @@ class TestSolverCapabilities(unittest.TestCase):
 
     _NAMES = (
         "chooses_core_divisions",
-        "supports_paired_buffers",
         "decides_lx_relayouts",
         "generates_divisions",
         "chooses_tilings",
@@ -1758,6 +1728,47 @@ class TestSolverCapabilities(unittest.TestCase):
         for cls, answers in expected.items():
             with self.subTest(solver=cls.__name__):
                 self.assertEqual(self._answers(cls), answers)
+
+    def test_no_solver_supports_paired_buffers(self):
+        """#7152: the greedy solver (#6951) was the last that answered
+        ``supports_paired_buffers() == True``, and the capability was removed
+        with the placement-path machinery it gated. No remaining solver --
+        first-fit, best-fit, simulated annealing, SA co-optimizing or CP-SAT --
+        carries the attribute at all, and the solver interface no longer
+        declares or lists it. A solver that wants paired buffers back must
+        reintroduce the capability knowingly, not inherit it."""
+
+        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
+            BestFitLayoutSolver,
+            FirstFitLayoutSolver,
+        )
+        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
+            CpSatLayoutSolver,
+        )
+        from torch_spyre._inductor.scratchpad.plan_solver import MemoryPlanSolver
+        from torch_spyre._inductor.scratchpad.sa_cooptimizer import (
+            SaCoOptimizingSolver,
+        )
+        from torch_spyre._inductor.scratchpad.simulated_annealing import (
+            SimulatedAnnealingLayoutSolver,
+        )
+
+        solvers = (
+            MemoryPlanSolver,
+            FirstFitLayoutSolver,
+            BestFitLayoutSolver,
+            SimulatedAnnealingLayoutSolver,
+            SaCoOptimizingSolver,
+            CpSatLayoutSolver,
+        )
+        for cls in solvers:
+            with self.subTest(solver=cls.__name__):
+                self.assertFalse(
+                    hasattr(cls, "supports_paired_buffers"),
+                    f"{cls.__name__} must not answer supports_paired_buffers; "
+                    "the paired-buffer placement path is removed (#7152)",
+                )
+        self.assertNotIn("supports_paired_buffers", MemoryPlanSolver._CAPABILITIES)
 
     def test_definition_time_checks(self):
         from torch_spyre._inductor.scratchpad.plan_solver import (
@@ -1818,6 +1829,56 @@ class TestSolverCapabilities(unittest.TestCase):
                 (CoreDivisionLayoutSolver,),
                 {**joint, "chooses_core_divisions": classmethod(lambda cls: False)},
             )
+
+
+def test_paired_buffer_relayout_machinery_is_removed():
+    """#7152: no solver supports paired buffers, so the placement-path LX
+    relayout machinery has no route in and was removed. Pin that contract:
+    the buffer fields, the collector, the anchor pass, the paired-group
+    placement helpers and the ``lx_relayout_plans`` parameter chain must not
+    come back silently. (The solver-decides path -- ``decides_lx_relayouts``,
+    ``chosen_relayouts``, ``materialize_lx_relayouts`` -- is the live
+    mechanism and is not part of this contract.)"""
+
+    import torch_spyre._inductor.scratchpad.allocator as allocator_module
+    import torch_spyre._inductor.scratchpad.lx_relayout as lx_relayout_module
+    from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
+
+    # The buffer fields only the paired machinery wrote or read.
+    for field in ("paired_with", "lx_relayout_plans"):
+        assert not hasattr(LifetimeBoundBuffer, field), (
+            f"LifetimeBoundBuffer.{field} is back: which solver places paired "
+            "buffers, and through which path? (#7152)"
+        )
+    # The collector and the anchor pass that existed to feed the gate.
+    for symbol in ("collect_lx_relayout_plans", "anchor_lx_relayout_ownership"):
+        assert not hasattr(lx_relayout_module, symbol), (
+            f"lx_relayout.{symbol} is back without a solver that supports "
+            "paired buffers (#7152)"
+        )
+    # The paired-group placement helpers on the placement-only allocator.
+    for helper in (
+        "_planned_lx_buffer_names",
+        "_append_lx_relayout_destinations",
+        "_allocated_lx_relayout_sources",
+        "_clear_lx_relayout_groups",
+        "_accepted_plans",
+    ):
+        assert not hasattr(allocator_module.ScratchpadAllocator, helper), (
+            f"ScratchpadAllocator.{helper} is back without a solver that "
+            "supports paired buffers (#7152)"
+        )
+    # The plans parameter chain is gone end to end.
+    for function in (
+        allocator_module.scratchpad_planning,
+        allocator_module.ScratchpadAllocator.plan_allocation,
+        allocator_module.ScratchpadAllocator._prepare_buffers,
+        allocator_module.ScratchpadAllocator._generate_buffers,
+    ):
+        assert "lx_relayout_plans" not in inspect.signature(function).parameters, (
+            f"{function.__qualname__} takes lx_relayout_plans again: the "
+            "placement path collects no plans to hand it (#7152)"
+        )
 
 
 class TestCpsatFallbackWarning(unittest.TestCase):

@@ -19,7 +19,7 @@ import time
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, cast, NamedTuple, Optional
 
@@ -157,8 +157,6 @@ from torch_spyre._inductor.read_copy_elision import ReadCopyElisionRecord
 from torch_spyre._inductor.padding import is_restickify_op
 from torch_spyre._inductor.scratchpad.lx_relayout import (
     _unsupported_relayout_transition_reason,
-    collect_lx_relayout_plans,
-    materialized_lx_relayouts,
     FiredRelayoutGroup,
     core_domain_rejection,
     grouped_gather_rejection,
@@ -234,36 +232,6 @@ _LX_TRACKER_CAPACITY_BYTES = (
 _LX_ALLOCATION_GRANULARITY_BYTES = 128
 
 
-def _with_widening(
-    uses: Sequence[int], start: Optional[int], end: Optional[int]
-) -> tuple[int, int]:
-    """The lifetime ``(start, exclusive end)`` of a buffer with ``uses``, widened
-    to ``start`` and ``end`` where they lie outside the uses' span; ``None`` is
-    no widening.  ``uses`` must be non-empty: a buffer without uses has no span
-    to widen.  The inverse of :func:`_widening`."""
-    assert uses, "a lifetime needs at least one use"
-    lo, hi = uses[0], uses[-1] + 1
-    return (
-        lo if start is None else min(lo, start),
-        hi if end is None else max(hi, end),
-    )
-
-
-def _widening(buffer: LifetimeBoundBuffer) -> tuple[Optional[int], Optional[int]]:
-    """How far ``buffer.lifetime`` reaches past its uses: the start when it is
-    below ``uses[0]`` and the end when it is above ``uses[-1] + 1``, each
-    ``None`` otherwise.  ``buffer.uses`` must be non-empty.  The inverse of
-    :func:`_with_widening`."""
-    assert buffer.uses, f"buffer {buffer.name} has no uses to widen past"
-    if buffer.lifetime is None:
-        return None, None
-    start, end = buffer.lifetime
-    return (
-        start if start < buffer.uses[0] else None,
-        end if end > buffer.uses[-1] + 1 else None,
-    )
-
-
 def _handoff_child_start(name: str, live_ranges: Mapping[str, tuple[int, int]]) -> int:
     """The tick ``name`` is born at as an in-place child: the first tick of its
     lifetime ``live_ranges[name]``, a loop's start when a loop widens it."""
@@ -312,10 +280,9 @@ def _in_place_handoff_children(
     Push passes the graph inputs as ``parents``: only an input clone can be
     hoisted.  ``buffers`` are the objects the solve placed, so the names match
     the graph's and the addresses are the solve's.  Between the solve and push
-    an address only becomes ``None`` (a rejected relayout group,
-    ``_clear_lx_relayout_groups``; never an input, whose child then writes
-    HBM) or is newly assigned in bytes disjoint from every placed buffer
-    (``_stage_collective_outputs``); nothing renames a buffer or edits
+    an address only becomes ``None`` (never an input's, whose child then
+    writes HBM) or is newly assigned in bytes disjoint from every placed
+    buffer (``_stage_collective_outputs``); nothing renames a buffer or edits
     ``in_place_parents`` after ``_prepare_buffers``.
     """
     by_name = {b.name: b for b in buffers if b.address is not None}
@@ -1046,16 +1013,12 @@ class _BufferResidencyChecks:
     ncores_reasons: dict[str, str]
     division_is_fixed: bool
     buf_user_deps: dict[str, list[tuple[Operation, MemoryDep]]]
-    planned_lx_buffers: frozenset[str]
-    lx_relayout_plans: Sequence[LXRelayoutPlan]
     drain_plans: Collection[str]
     tileable: bool
     _loop_carry: bool = False
 
     def op_allowed(self) -> Optional[str]:
-        if self.op is None or not self.allocator._op_output_good_for_lx_reuse(
-            self.op, self.planned_lx_buffers
-        ):
+        if self.op is None or not self.allocator._op_output_good_for_lx_reuse(self.op):
             return "op not allowed"
         return None
 
@@ -1091,7 +1054,6 @@ class _BufferResidencyChecks:
                 self.graph,
                 self.name,
                 self.uses,
-                lx_relayout_plans=self.lx_relayout_plans,
             )
         return None
 
@@ -1147,19 +1109,9 @@ class _BufferResidencyChecks:
             config.lx_planner_relayout
             and not config.ktir_emitter
             and prefix_lx_gather_source(self.graph, self.name, self.uses)
-            and (
-                (
-                    not self.division_is_fixed
-                    and self.allocator._decides_lx_relayouts
-                    and config.lx_solver_relayout
-                )
-                or (
-                    self.division_is_fixed
-                    and any(
-                        plan.source_name == self.name for plan in self.lx_relayout_plans
-                    )
-                )
-            )
+            and not self.division_is_fixed
+            and self.allocator._decides_lx_relayouts
+            and config.lx_solver_relayout
         )
 
     def partial_read(self) -> Optional[str]:
@@ -1316,14 +1268,6 @@ class ScratchpadAllocator:
         # Staged matmul result -> its collective (first) and every later access.
         self._collective_output_stages: dict[str, tuple[Operation, ...]] = {}
 
-    @staticmethod
-    def _planned_lx_buffer_names(
-        plans: Sequence[LXRelayoutPlan],
-    ) -> frozenset[str]:
-        return frozenset(
-            name for plan in plans for name in (plan.source_name, plan.destination_name)
-        )
-
     def _build_solver(self, buffers: Sequence[Any]) -> MemoryPlanSolver:
         """Build a fresh solver over ``buffers`` from :attr:`layout_planning`."""
         assert self.layout_planning is not None
@@ -1333,7 +1277,6 @@ class ScratchpadAllocator:
         self,
         graph: GraphLowering,
         *,
-        lx_relayout_plans: list[LXRelayoutPlan] | None = None,
         span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
     ):
         """Run pre-passes, assign LX addresses to eligible buffers, then run post-passes.
@@ -1360,11 +1303,6 @@ class ScratchpadAllocator:
                 allocator that takes them is given any
                 (:func:`allocator_plans_span_overflow`).
         """
-        if self.pre_optimization_passes:
-            # A pre-pass may change layouts or ownership: reuse no earlier proof.
-            if lx_relayout_plans is not None:
-                logger.debug("Recollect LX relayout plans after allocator pre-passes")
-            lx_relayout_plans = None
         self._run_passes(self.pre_optimization_passes, graph)
         # The state the solve prices: built once, after the pre-passes, and passed
         # down as an argument (never kept on ``self``). Nothing edits the graph
@@ -1380,7 +1318,6 @@ class ScratchpadAllocator:
         buffers = self._prepare_buffers(
             graph,
             program=program,
-            lx_relayout_plans=lx_relayout_plans,
             span_overflow_menus=span_overflow_menus,
         )
         solver = self._build_solver(buffers)
@@ -1406,7 +1343,6 @@ class ScratchpadAllocator:
         graph: GraphLowering,
         *,
         program: LoopProgram,
-        lx_relayout_plans: list[LXRelayoutPlan] | None = None,
         span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
     ) -> Sequence[Any]:
         """Buffers to hand the solver. Base: fixed-division LifetimeBoundBuffers.
@@ -1415,34 +1351,7 @@ class ScratchpadAllocator:
         nothing and passes it to :meth:`_generate_buffers` for the buffers'
         uses and lifetimes."""
         assert self.layout_planning is not None
-        # TODO(#7152): no solver supports paired buffers since the greedy
-        # solver's removal (#6951), so the placement-path relayout machinery
-        # this gate guards (collect_lx_relayout_plans, the paired-group
-        # handling, _append_lx_relayout_destinations) has no route in and is
-        # pending removal. The unit tests exercise it through a test-local
-        # _PairedBufferSolver stub.
-        if not self.layout_planning.supports_paired_buffers():
-            if config.lx_planner_relayout:
-                logger.debug(
-                    "LX relayout is not supported by %s; continuing without relayout",
-                    self.layout_planning.__name__,
-                )
-            return self._generate_buffers(graph, program=program)
-        if lx_relayout_plans is None:
-            plans = collect_lx_relayout_plans(graph)
-        elif not config.lx_planner_relayout or config.ktir_emitter:
-            plans = []
-        else:
-            if materialized_lx_relayouts(graph):
-                raise RuntimeError(
-                    "LX relayout planning requires an unmaterialized graph"
-                )
-            plans = lx_relayout_plans
-        buffers = self._generate_buffers(
-            graph, lx_relayout_plans=plans, program=program
-        )
-        self._append_lx_relayout_destinations(graph, buffers)
-        return buffers
+        return self._generate_buffers(graph, program=program)
 
     def _solve(
         self,
@@ -1461,32 +1370,13 @@ class ScratchpadAllocator:
         allocation: Sequence[LifetimeBoundBuffer],
         graph: GraphLowering,
     ) -> list[LXRelayoutPlan]:
-        plans = [plan for buffer in allocation for plan in buffer.lx_relayout_plans]
-        if not plans:
-            return []
-        complete = self._allocated_lx_relayout_sources(allocation)
-        rejected = {plan.source_name for plan in plans} - complete
-        if rejected:
-            by_name = {buffer.name: buffer for buffer in allocation}
-            for source_name in sorted(rejected):
-                destinations = sorted(
-                    plan.destination_name
-                    for plan in plans
-                    if plan.source_name == source_name
-                )
-                allocations = {
-                    name: (by_name[name].address, by_name[name].size)
-                    for name in (source_name, *destinations)
-                }
-                logger.debug(
-                    "rejected LX relayout group source=%s allocations=%s; "
-                    "every member must be allocated and destinations must not "
-                    "overlap the source",
-                    source_name,
-                    allocations,
-                )
-            self._clear_lx_relayout_groups(allocation, rejected)
-        return self._accepted_plans(allocation)
+        """Relayout plans the solve committed, to materialize after the push.
+
+        Base: none. Only the joint allocator's solver decides relayouts
+        (:meth:`CoOptimizingAllocator._finalize_lx_relayout_allocation`); a
+        placement-only solve fires none, so there is nothing to finalize.
+        """
+        return []
 
     def _post_solve(
         self,
@@ -1521,9 +1411,7 @@ class ScratchpadAllocator:
     def _get_op_name(self, op: Any) -> str:
         return op_short_name(op)
 
-    def _op_output_good_for_lx_reuse(
-        self, op: Any, planned_lx_buffers: frozenset[str] = frozenset()
-    ) -> bool:
+    def _op_output_good_for_lx_reuse(self, op: Any) -> bool:
         if not isinstance(op, ComputedBuffer):
             return False
         if isinstance(op.layout, MutationLayoutSHOULDREMOVE):
@@ -1536,13 +1424,10 @@ class ScratchpadAllocator:
             # TODO(#6652): a topk output kept in LX can be wrong once the topk
             # scans 1024 or more elements; drop this guard when that is fixed.
             return False
-        # A planned source intentionally bypasses the profitability denylist:
-        # the relayout planner has already applied its stricter structural gates.
         return (
             _is_loop_carry_storage(op)
             or config.allow_all_ops_in_lx_planning
             or self._get_op_name(op) not in OP_OUTPUT_NOT_GOOD_FOR_LX_REUSE
-            or op.get_name() in planned_lx_buffers
         )
 
     @staticmethod
@@ -1605,8 +1490,6 @@ class ScratchpadAllocator:
         ncores_reasons: dict[str, str],
         division_is_fixed: bool,
         buf_user_deps: dict[str, list[tuple[Operation, MemoryDep]]],
-        planned_lx_buffers: frozenset[str] = frozenset(),
-        lx_relayout_plans: Sequence[LXRelayoutPlan] = (),
         drain_plans: Collection[str] = (),
         tileable: bool = False,
     ) -> Optional[str]:
@@ -1651,8 +1534,6 @@ class ScratchpadAllocator:
                 ncores_reasons,
                 division_is_fixed,
                 buf_user_deps,
-                planned_lx_buffers,
-                lx_relayout_plans,
                 drain_plans,
                 tileable,
             )
@@ -1751,8 +1632,6 @@ class ScratchpadAllocator:
         program: LoopProgram,
         ncores: Optional[dict[str, int]] = None,
         ncores_reasons: Optional[dict[str, str]] = None,
-        planned_lx_buffers: frozenset[str] = frozenset(),
-        lx_relayout_plans: Sequence[LXRelayoutPlan] = (),
         drain_plans: Collection[str] = (),
         tileable: Collection[str] = (),
     ) -> dict[str, Optional[str]]:
@@ -1796,8 +1675,6 @@ class ScratchpadAllocator:
                 ncores_reasons=ncores_reasons,
                 division_is_fixed=division_is_fixed,
                 buf_user_deps=buf_user_deps,
-                planned_lx_buffers=planned_lx_buffers,
-                lx_relayout_plans=lx_relayout_plans,
                 drain_plans=drain_plans,
                 tileable=name in tileable,
             )
@@ -1817,8 +1694,6 @@ class ScratchpadAllocator:
         graph: GraphLowering,
         name: str,
         uses: Sequence[int],
-        *,
-        lx_relayout_plans: Sequence[LXRelayoutPlan] = (),
     ) -> Optional[str]:
         """The ``residency_reason`` for a buffer a restickify *reads*, else ``None``.
 
@@ -1852,12 +1727,7 @@ class ScratchpadAllocator:
         if not config.lx_planner_relayout:
             return "read by restickify (cross-frame barrier)"
         if all(
-            self._restickify_read_is_core_local(
-                graph,
-                name,
-                reader,
-                lx_relayout_plans=lx_relayout_plans,
-            )
+            self._restickify_read_is_core_local(graph, name, reader)
             for reader in readers
         ):
             return None
@@ -1868,14 +1738,10 @@ class ScratchpadAllocator:
         graph: GraphLowering,
         name: str,
         reader: Operation,
-        *,
-        lx_relayout_plans: Sequence[LXRelayoutPlan] = (),
     ) -> bool:
         """Whether ``reader`` consumes exactly ``name``'s same-core slice.
 
-        The proof compares complete physical owner maps. A relayout destination
-        is synthetic until allocation commits, so in that case the plan's
-        certified destination view is the ownership the private copy provides.
+        The proof compares complete physical owner maps.
         """
 
         reads = [
@@ -1890,16 +1756,6 @@ class ScratchpadAllocator:
         )
         if partial or not representable:
             return False
-
-        planned_views = [
-            plan.destination_view
-            for plan in lx_relayout_plans
-            if plan.source_name == name and reader.get_name() in plan.consumer_names
-        ]
-        if planned_views:
-            return all(
-                read_view.same_partition(planned_view) for planned_view in planned_views
-            )
 
         producer = next((op for op in graph.operations if op.get_name() == name), None)
         if not isinstance(producer, ComputedBuffer):
@@ -2174,7 +2030,6 @@ class ScratchpadAllocator:
         graph: GraphLowering,
         cache: Optional[dict] = None,
         timings: Optional[dict[str, float]] = None,
-        lx_relayout_plans: Sequence[LXRelayoutPlan] = (),
         *,
         program: LoopProgram,
     ) -> list[LifetimeBoundBuffer]:
@@ -2189,21 +2044,6 @@ class ScratchpadAllocator:
         ncores, ncores_reasons, lx_views = get_ncores_for_buffers(graph)
         t1 = time.perf_counter()
         mem_usage = mem_usage_by_buf(graph, cache)
-        for plan in lx_relayout_plans:
-            name = plan.source_name
-            if name not in mem_usage:
-                continue
-            ncores[name] = plan.source_view.num_cores or plan.num_cores
-            ncores_reasons.pop(name, None)
-            lx_views[name] = plan.source_view
-            # Only sources exist in the graph here. Each private destination
-            # receives its own view and bound in _append_lx_relayout_destinations.
-            # Shared sources keep the largest packed footprint; ordinary buffers
-            # keep mem_usage_by_buf's equal-share size unchanged.
-            mem_usage[name]["size_per_core"] = max(
-                mem_usage[name]["size_per_core"], plan.source_footprint_bytes
-            )
-            mem_usage[name]["core_div_mismatch"] = False
         t2 = time.perf_counter()
         if timings is not None:
             timings["residency"] += t1 - t0
@@ -2211,7 +2051,6 @@ class ScratchpadAllocator:
 
         # Divisions are already committed on this path, so a core-division
         # mismatch between a buffer's users is fatal and is checked here.
-        planned_lx_buffers = self._planned_lx_buffer_names(lx_relayout_plans)
         reasons = self._residency_reasons(
             graph,
             list(mem_usage),
@@ -2220,8 +2059,6 @@ class ScratchpadAllocator:
             program=program,
             ncores=ncores,
             ncores_reasons=ncores_reasons,
-            planned_lx_buffers=planned_lx_buffers,
-            lx_relayout_plans=lx_relayout_plans,
         )
         in_place = self._determine_in_place(
             graph,
@@ -2242,166 +2079,7 @@ class ScratchpadAllocator:
             lx_views=lx_views,
             live_ranges=live_ranges,
         )
-        if lx_relayout_plans:
-            by_name = {buffer.name: buffer for buffer in buffers}
-            for plan in lx_relayout_plans:
-                by_name[plan.source_name].lx_relayout_plans.append(plan)
         return buffers
-
-    def _append_lx_relayout_destinations(
-        self, graph: GraphLowering, buffers: list[LifetimeBoundBuffer]
-    ) -> None:
-        op_index = {op.get_name(): i for i, op in enumerate(graph.operations)}
-        entries = []
-        invalid = set()
-        for source in buffers:
-            for plan in source.lx_relayout_plans:
-                consumer_ticks = [op_index[name] for name in plan.consumer_names]
-                assert all(tick in source.uses for tick in consumer_ticks)
-                if source.residency_reason is not None:
-                    invalid.add(plan.source_name)
-                else:
-                    entries.append((source, plan, consumer_ticks))
-        if invalid:
-            entries = [entry for entry in entries if entry[0].name not in invalid]
-            self._clear_lx_relayout_groups(buffers, invalid)
-        planned_sources = {source.name for source, _, _ in entries}
-        for buffer in buffers:
-            buffer.in_place_parents = [
-                parent
-                for parent in buffer.in_place_parents
-                if parent not in planned_sources
-            ]
-        if not entries:
-            return
-        # A use ``u`` becomes ``2u + 1`` and a widened bound ``b`` becomes ``2b``;
-        # an unwidened bound follows the doubled uses, so take the widening
-        # before doubling and rebuild the lifetime from the doubled uses.
-        widenings: dict[str, tuple[Optional[int], Optional[int]]] = {}
-        for buffer in buffers:
-            start, end = _widening(buffer)
-            start = None if start is None else 2 * start
-            end = None if end is None else 2 * end
-            widenings[buffer.name] = (start, end)
-            buffer.uses = [2 * use + 1 for use in buffer.uses]
-            buffer.lifetime = _with_widening(buffer.uses, start, end)
-
-        # Adjacent half-ticks rely on DSCs within a bundle executing serially;
-        # otherwise the allocator's lifetime reuse is unsound beyond relayout too.
-        entries_by_source: dict[
-            str, list[tuple[LifetimeBoundBuffer, LXRelayoutPlan, list[int]]]
-        ] = defaultdict(list)
-        for entry in entries:
-            entries_by_source[entry[0].name].append(entry)
-
-        for source_entries in entries_by_source.values():
-            source = source_entries[0][0]
-            original_start, original_end = widenings[source.name]
-            transfer_ticks = []
-            for _, plan, original_ticks in source_entries:
-                consumer_ticks = [2 * tick + 1 for tick in original_ticks]
-                transfer_tick = consumer_ticks[0] - 1
-                transfer_ticks.append(transfer_tick)
-                source.uses = sorted(
-                    {use for use in source.uses if use not in consumer_ticks}
-                    | {transfer_tick}
-                )
-                nominal_destination_end = consumer_ticks[-1] + 1
-                destination_end = (
-                    original_end
-                    if original_end is not None
-                    and original_end > nominal_destination_end
-                    else None
-                )
-                destination = LifetimeBoundBuffer(
-                    plan.destination_name,
-                    round_up_to_alignment(
-                        plan.destination_footprint_bytes or source.size,
-                        _LX_ALLOCATION_GRANULARITY_BYTES,
-                    ),
-                    [transfer_tick, *consumer_ticks],
-                    lifetime=_with_widening(
-                        [transfer_tick, *consumer_ticks],
-                        original_start,
-                        destination_end,
-                    ),
-                    lx_view=plan.destination_view,
-                )
-                buffers.insert(buffers.index(source), destination)
-                source.paired_with.append(destination)
-
-            # Once relayout owns every later read, the extended lifetime moves
-            # from the source to its destinations. A same-view reader after the
-            # last transfer still needs the original source through the loop.
-            remaining_reads = source.uses[0 if source.first_use_is_read else 1 :]
-            if not any(use > max(transfer_ticks) for use in remaining_reads):
-                source.lifetime = None
-            else:
-                # The uses changed (consumer reads moved to the destinations, a
-                # transfer read added), so rebuild the lifetime from them.
-                source.lifetime = _with_widening(
-                    source.uses, original_start, original_end
-                )
-
-    def _allocated_lx_relayout_sources(
-        self, allocation: Sequence[LifetimeBoundBuffer]
-    ) -> set[str]:
-        by_name = {buffer.name: buffer for buffer in allocation}
-        complete = set()
-        for source in allocation:
-            if not source.lx_relayout_plans:
-                continue
-            source_name = source.name
-            plans = source.lx_relayout_plans
-            destinations = [by_name[plan.destination_name] for plan in plans]
-            allocated = [
-                buffer.address is not None for buffer in (source, *destinations)
-            ]
-            assert all(allocated) or not any(allocated), (
-                f"paired-buffer group for {source_name} was only partially allocated"
-            )
-            if not allocated[0]:
-                continue
-            assert source.address is not None
-            assert all(
-                destination.address is not None
-                and not (
-                    source.address < destination.address + destination.size
-                    and destination.address < source.address + source.size
-                )
-                for destination in destinations
-            ), f"paired-buffer group for {source_name} has overlapping placements"
-            complete.add(source_name)
-        return complete
-
-    def _clear_lx_relayout_groups(
-        self,
-        allocation: Sequence[LifetimeBoundBuffer],
-        sources: set[str],
-    ) -> None:
-        by_name = {buffer.name: buffer for buffer in allocation}
-        names = set(sources)
-        for source_name in sources:
-            source = by_name[source_name]
-            names.update(plan.destination_name for plan in source.lx_relayout_plans)
-            source.lx_relayout_plans = []
-        for buffer in allocation:
-            if buffer.name in names:
-                buffer.address = None
-
-    def _accepted_plans(
-        self, allocation: Sequence[LifetimeBoundBuffer]
-    ) -> list[LXRelayoutPlan]:
-        by_name = {buffer.name: buffer for buffer in allocation}
-        return [
-            replace(
-                plan,
-                source_address=by_name[plan.source_name].address,
-                destination_address=by_name[plan.destination_name].address,
-            )
-            for buffer in allocation
-            for plan in buffer.lx_relayout_plans
-        ]
 
     def _log_lx_pinning(self, graph: GraphLowering, reasons: dict) -> None:
         """Log the final LX pinning decision for every op in the graph."""
@@ -3742,7 +3420,6 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         graph: GraphLowering,
         *,
         program: LoopProgram,
-        lx_relayout_plans: list[LXRelayoutPlan] | None = None,
         span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
     ) -> Sequence[Any]:
         # Joint selection derives its own divisions; fixed-division plans do not apply.
@@ -3893,10 +3570,6 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 type(solver).__name__,
             )
             result = solver.plan_layout_and_core_divisions(None)
-            if any(buffer.lx_relayout_plans for buffer in result):
-                raise AssertionError(
-                    "CoOptimizingAllocator does not support LX relayout"
-                )
             return result
         menus = span_overflow_menus or {}
         bufmap = {buf.name: buf for buf in solver.buffers}
@@ -4026,8 +3699,6 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             )
             cost_expr = cost_expr + core_tiebreak + tile_tiebreak
         result = solver.plan_layout_and_core_divisions(cost_expr)
-        if any(buffer.lx_relayout_plans for buffer in result):
-            raise AssertionError("CoOptimizingAllocator does not support LX relayout")
         if config.dump_cost_expr_file and cost_expr is not None:
             # The objective as solved: its terms, the chosen symbol values and
             # the evaluated prices, for the summarize-sdsc skill.
@@ -5964,8 +5635,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         the producer could stay LX-resident by paying a shuffle - as
         :class:`RelayoutCandidate` records priced by the fitted relayout law. The division-independent edge gates (single non-indirect
         write, activation source, pointwise-or-matmul consumer, ...) mirror
-        ``collect_lx_relayout_plans``, with one addition that only this path
-        has: the sum after a counted loop may read a copy of the loop's carry
+        what the retired placement-path collector enforced, with one addition
+        that only this path has: the sum after a counted loop may read a copy
+        of the loop's carry
         (``solver_relayout_edge_context``). A carry that another op writes
         after the loop is no source. ``carry_writers`` is what
         ``_add_carry_writer_edges`` returns; it is a required argument, so the
@@ -6503,8 +6175,6 @@ def _plan_span_overflow(
 def scratchpad_planning(
     graph: GraphLowering,
     allocator: Optional[ScratchpadAllocator] = None,
-    *,
-    lx_relayout_plans: list[LXRelayoutPlan] | None = None,
 ) -> None:
     """Assign LX scratchpad addresses to eligible buffers in a lowered graph.
 
@@ -6515,9 +6185,6 @@ def scratchpad_planning(
         graph: Lowered graph to plan scratchpad memory for.
         allocator: Allocator strategy to use. Defaults to the config-selected
             allocator (see :func:`select_allocator`).
-        lx_relayout_plans: Plans from immediately preceding ownership anchoring.
-            None requests collection; an empty list is a completed empty result.
-            The caller must not mutate the graph between collection and this call.
     """
     if allocator is None:
         allocator = select_allocator()
@@ -6525,7 +6192,6 @@ def scratchpad_planning(
     try:
         allocator.plan_allocation(
             graph,
-            lx_relayout_plans=lx_relayout_plans,
             span_overflow_menus=span_overflow.menus,
         )
     except SolveError as error:
@@ -6537,7 +6203,7 @@ def scratchpad_planning(
         # tiled with the planner's tilings, which the fallback keeps. So the
         # first-fit fallback replans the graph with the work divisions already
         # committed and plans no LX relayouts: no placement-only solver
-        # supports paired buffers.
+        # decides relayouts.
         # Keep the failed allocator's post-allocation passes: select_allocator
         # adds LxContextSwitchingPass under the same flag that lets residency skip
         # the extern-kernel liveness guard, so dropping it would leave LX buffers

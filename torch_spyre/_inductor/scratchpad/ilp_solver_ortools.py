@@ -676,10 +676,6 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
     """
 
     @classmethod
-    def supports_paired_buffers(cls) -> bool:
-        return False
-
-    @classmethod
     def decides_lx_relayouts(cls) -> bool:
         return True
 
