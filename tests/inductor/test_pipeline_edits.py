@@ -258,7 +258,10 @@ def test_the_read_check_flags_each_plain_read():
 # check fails on a read that is not listed, and on an entry that no longer reads.
 # It compares counts per function, so a read swapped for another in the same
 # function, or moved within it, passes.
-_B4 = "B4: scratchpad positions (LoopProgram slots index the flat view)"
+_DUAL_WINDOW = (
+    "Bfinal: also runs after the Scheduler, on the real nested list (a loop is one "
+    "entry there; its body is not visited)"
+)
 _RUNNER = "Bfinal: the pass runner, or __call__ before the guard is installed"
 _PROBE = "Bfinal: a type probe or an identity key"
 _NESTING = (
@@ -283,59 +286,10 @@ _UNMIGRATED_READS: dict[str, tuple[str, ...]] = {
         _NESTING,
         _NESTING,
     ),
-    "scratchpad/coarse_tiling.py::derive_tiling_groups": (_B4,),
-    "scratchpad/coarse_tiling.py::_derive_hint_id_base": (_B4,),
-    "scratchpad/coarse_tiling.py::_derive_group_idx_offset": (_B4,),
-    "scratchpad/coarse_tiling.py::apply_tilings": (
-        _B4,
-        _B4,
-        _B4,
-    ),
-    "scratchpad/coarse_tiling.py::apply_chosen_tilings": (_B4, _B4),
-    "scratchpad/coarse_tiling.py::chosen_tilings": (_B4,),
-    "scratchpad/coarse_tiling.py::planned_splits": (_B4,),
-    "scratchpad/coarse_tiling.py::_SolveTilingContext.__init__": (_B4,),
-    "scratchpad/coarse_tiling.py::_tile_planner_groups": (
-        _B4,
-        _B4,
-    ),
-    "scratchpad/coarse_tiling.py::apply_planner_tilings": (
-        _B4,
-        _B4,
-    ),
-    "scratchpad/graph_editor.py::GraphEditor.push_allocation_with_clone": (_B4,),
-    "scratchpad/graph_editor.py::GraphEditor._place_clone": (_B4,),
-    "scratchpad/graph_editor.py::GraphEditor._last_writer": (_B4,),
-    "scratchpad/graph_editor.py::GraphEditor.all_uses_are_rewritable": (_B4,),
-    "scratchpad/lx_context_switching.py::_select_bracket_targets": (_B4,),
-    "scratchpad/lx_relayout.py::_is_activation_source": (_B4,),
-    "scratchpad/lx_relayout.py::_persistent_scatter_storage_safe": (_B4,),
-    "scratchpad/lx_relayout.py::prefix_lx_gather_source": (
-        _B4,
-        _B4,
-    ),
-    "scratchpad/lx_relayout.py::local_lx_subrange_geometry": (_B4,),
-    "scratchpad/lx_relayout.py::local_lx_subrange_source": (_B4,),
-    "scratchpad/lx_relayout.py::collect_lx_relayout_plans": (
-        _B4,
-        _B4,
-    ),
-    "scratchpad/lx_relayout.py::anchor_lx_relayout_ownership": (_B4,),
-    "scratchpad/lx_relayout.py::check_completed_reduction_plans": (_B4,),
-    "scratchpad/lx_relayout.py::anchor_lx_relayout_ownership.direct_consumers_match": (
-        _B4,
-    ),
-    "scratchpad/utils.py::mem_usage_by_buf": (_B4,),
-    "scratchpad/utils.py::storage_has_single_writer": (_B4,),
-    "scratchpad/utils.py::buffer_not_read_in_full": (_B4,),
-    "scratchpad/utils.py::ops_in_offset_mutation_component": (
-        _B4,
-        _B4,
-        _B4,
-    ),
-    "scratchpad/utils.py::get_buffer_users": (_B4,),
-    "scratchpad/utils.py::_get_buffer_user_deps": (_B4,),
-    "scratchpad/utils.py::_would_produce_lx_back_gap": (_B4,),
+    "scratchpad/lx_relayout.py::_is_activation_source": (_DUAL_WINDOW,),
+    "scratchpad/lx_relayout.py::_persistent_scatter_storage_safe": (_DUAL_WINDOW,),
+    "scratchpad/lx_relayout.py::local_lx_subrange_geometry": (_DUAL_WINDOW,),
+    "scratchpad/utils.py::storage_has_single_writer": (_DUAL_WINDOW,),
     "wsr/for_each_tile_lowering.py::_index_buffers": (_SUBGRAPH,),
     "wsr/for_each_tile_lowering.py::_counter_indexed_writes": (_SUBGRAPH,),
     "wsr/for_each_tile_lowering.py::_write_at_loop_var": (_SUBGRAPH,),
