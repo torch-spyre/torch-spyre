@@ -1432,20 +1432,31 @@ def record_raw_edits():
 
     At the entry of each ``CustomPreSchedulingPasses`` call ``graph.operations``
     becomes an :class:`EditRecordingList` of its contents. Yields a list that
-    collects every such list's ``edits``.
+    collects every such list's ``edits``. Fails if a pass rebinds
+    ``graph.operations`` to another list (later edits would go unrecorded) or if
+    the pipeline never runs (nothing was checked).
     """
     from torch_spyre._inductor import passes
 
     edits: list[tuple[str, str, int]] = []
+    calls = 0
     original = passes.CustomPreSchedulingPasses.__call__
 
     def call(self, graph):
+        nonlocal calls
+        calls += 1
         recorded = EditRecordingList(graph.operations)
         graph.operations = recorded
         try:
-            return original(self, graph)
+            result = original(self, graph)
         finally:
             edits.extend(recorded.edits)
+        assert graph.operations is recorded, (
+            "a pre-scheduling pass rebound graph.operations, so its later edits "
+            "went unrecorded"
+        )
+        return result
 
     with mock_patch.object(passes.CustomPreSchedulingPasses, "__call__", call):
         yield edits
+    assert calls, "CustomPreSchedulingPasses never ran: no edit was checked"

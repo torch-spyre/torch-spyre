@@ -19,14 +19,18 @@ tests pin the part that holds now: no production pass edits the list in place
 (``insert``, ``remove``, item assignment, ...) except ``loop_node``.
 """
 
+import ast
 import contextlib
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 import torch
 
 import torch_spyre  # noqa: F401  registers the "spyre" device
 from torch_spyre.constants import DEVICE_NAME
-from torch_spyre._inductor import loop_node
+from torch_spyre._inductor import loop_node, passes
 
 import test_loop_advance
 from utils_inductor import EditRecordingList, record_raw_edits
@@ -62,6 +66,88 @@ def test_the_recorder_records_an_edit_from_a_production_module():
     g["edit"](ops, a)
     assert [method for method, _path, _line in ops.edits] == ["remove"]
     assert list(ops) == []
+
+
+def test_the_recorder_fails_when_a_pass_rebinds_operations():
+    # A rebound list would leave every later raw edit unrecorded.
+    def rebinding(self, graph):
+        graph.operations = list(graph.operations)
+
+    graph = SimpleNamespace(operations=[_Op("a")])
+    with mock.patch.object(passes.CustomPreSchedulingPasses, "__call__", rebinding):
+        with pytest.raises(AssertionError, match="rebound graph.operations"):
+            with record_raw_edits():
+                passes.CustomPreSchedulingPasses.__call__(object(), graph)
+
+
+def test_the_recorder_fails_when_the_pipeline_never_runs():
+    with pytest.raises(AssertionError, match="never ran"):
+        with record_raw_edits():
+            pass
+
+
+_EDIT_METHODS = {"insert", "remove", "pop", "extend", "clear", "sort", "reverse"}
+
+
+def _is_operations(node):
+    return (isinstance(node, ast.Attribute) and node.attr == "operations") or (
+        isinstance(node, ast.Name) and node.id == "operations"
+    )
+
+
+def _raw_edits_in(source):
+    """The lines of ``source`` that edit ``<x>.operations`` or a name
+    ``operations`` in place: an edit method, item or slice assignment, ``del``
+    or ``+=``. Static, so it also sees paths no compiled case takes."""
+    lines = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Call):
+            func = node.func
+            if (
+                isinstance(func, ast.Attribute)
+                and func.attr in _EDIT_METHODS
+                and _is_operations(func.value)
+            ):
+                lines.append(node.lineno)
+        elif isinstance(node, (ast.Assign, ast.Delete)):
+            if any(
+                isinstance(t, ast.Subscript) and _is_operations(t.value)
+                for t in node.targets
+            ):
+                lines.append(node.lineno)
+        elif isinstance(node, ast.AugAssign):
+            target = node.target
+            if _is_operations(target) or (
+                isinstance(target, ast.Subscript) and _is_operations(target.value)
+            ):
+                lines.append(node.lineno)
+    return sorted(lines)
+
+
+def test_the_static_check_finds_each_form_of_raw_edit():
+    source = (
+        "graph.operations.insert(0, x)\n"
+        "operations.remove(x)\n"
+        "graph.operations[i] = x\n"
+        "operations[:] = xs\n"
+        "del operations[0]\n"
+        "graph.operations += xs\n"
+        "graph.operations.append(x)\n"
+        "body_ops.insert(0, x)\n"
+        "for op in graph.operations:\n"
+        "    pass\n"
+    )
+    assert _raw_edits_in(source) == [1, 2, 3, 4, 5, 6]
+
+
+def test_no_production_module_edits_operations_in_place():
+    inductor = Path(passes.__file__).parent
+    found = {
+        str(path.relative_to(inductor)): lines
+        for path in sorted(inductor.rglob("*.py"))
+        if path.name != "loop_node.py" and (lines := _raw_edits_in(path.read_text()))
+    }
+    assert found == {}, f"raw edits of operations outside loop_node: {found}"
 
 
 def _padded_mm_constants():
