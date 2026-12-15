@@ -105,10 +105,10 @@ class _DiscardingDict(dict):
     """
 
     def __setitem__(self, key: Any, value: Any) -> None:
-        pass
+        pass  # Discarded: a disabled region retains nothing.
 
     def update(self, *args: Any, **kwargs: Any) -> None:
-        pass
+        pass  # Discarded: a disabled region retains nothing.
 
     def setdefault(self, key: Any, default: Any = None) -> Any:
         return default

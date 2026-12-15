@@ -38,6 +38,7 @@ residency for P is possible only through the relayout copy.
 """
 
 import logging
+import os
 import random
 from dataclasses import replace
 from types import SimpleNamespace
@@ -49,6 +50,7 @@ import sympy
 pytest.importorskip("ortools")
 
 import torch_spyre._inductor.scratchpad.allocator as allocator_module
+from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor import config
 from torch_spyre._inductor.loop_node import LoopMember
 from torch_spyre._inductor.pass_utils import PerCoreView
@@ -116,11 +118,13 @@ def test_relayout_consumer_costs_prices_the_lx_source_only(monkeypatch):
     ]
     consumer_divs = ["div0", "div1"]  # opaque: _work_slices is mocked below
     seen = []
+    programs = [LoopProgram([consumer_op], input_names=())]
 
     def fake_work_slices(op, division):
         return {"division": division}
 
-    def fake_extract(op, work_slices, *, is_lx, candidate_work_slices=None):
+    def fake_extract(op, work_slices, *, program, is_lx, candidate_work_slices=None):
+        assert program is programs[0]
         seen.append((op, work_slices, dict(is_lx), candidate_work_slices))
         return work_slices
 
@@ -140,7 +144,11 @@ def test_relayout_consumer_costs_prices_the_lx_source_only(monkeypatch):
     )
 
     costs = CoOptimizingAllocator._relayout_consumer_costs(
-        consumer_op, consumer_divs, "P", candidates
+        consumer_op,
+        consumer_divs,
+        "P",
+        candidates,
+        program=programs[0],
     )
 
     assert costs == {0: 10.0, 1: 20.0}
@@ -409,9 +417,12 @@ def _inductor_cache_key_config():
 _KEPT_OUT_OF_THE_CACHE_KEY = {
     "num_cpus": lambda value: (value or 1) + 2,
     "backend_compile_timeout_seconds": lambda value: value + 1,
+    "sa_coopt_parallel": lambda value: not value,
+    "sa_coopt_parallel_timeout_seconds": lambda value: value + 1,
     "timing": lambda value: not value,
     "timing_out": lambda value: value + ".other",
     "dump_cost_expr_file": lambda value: value + ".other",
+    "kernel_cost_dir": lambda value: value + "/other",
     "spyre_kernel_cache": lambda value: not value,
 }
 
@@ -443,8 +454,10 @@ def test_each_cache_key_ignore_prefix_matches_only_known_settings():
     assert matched == {
         "num_cpus": ["num_cpus"],
         "backend_compile_timeout_seconds": ["backend_compile_timeout_seconds"],
+        "sa_coopt_parallel": ["sa_coopt_parallel", "sa_coopt_parallel_timeout_seconds"],
         "timing": ["timing", "timing_out"],
         "dump_cost_expr_file": ["dump_cost_expr_file"],
+        "kernel_cost_dir": ["kernel_cost_dir"],
         "spyre_kernel_cache": ["spyre_kernel_cache"],
         "precomputed_kernel_key": ["precomputed_kernel_key"],
     }
@@ -480,7 +493,74 @@ def test_cpu_count_detects_the_cgroup_quota(monkeypatch, cpu_max, expected):
 
     monkeypatch.setattr(builtins, "open", fake_open)
     monkeypatch.setattr(config.os, "cpu_count", lambda: 32)
+    monkeypatch.setattr(config.os, "sched_getaffinity", lambda pid: set(range(32)))
     assert config.get_cpu_count() == expected
+
+
+@config.patch(num_cpus=None)
+def test_cpu_count_is_capped_by_the_affinity_mask(monkeypatch):
+    """A cpuset narrower than the quota, or with no quota at all, wins."""
+    import builtins
+    import io
+
+    real_open = builtins.open
+    cpu_max = ["400000 100000\n"]
+
+    def fake_open(path, *args, **kwargs):
+        if path == "/sys/fs/cgroup/cpu.max":
+            return io.StringIO(cpu_max[0])
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", fake_open)
+    monkeypatch.setattr(config.os, "sched_getaffinity", lambda pid: {0, 1})
+    assert config.get_cpu_count() == 2
+    cpu_max[0] = "max 100000\n"
+    assert config.get_cpu_count() == 2
+
+
+def _cgroup_quota(monkeypatch, cpus):
+    """Make the cgroup v2 quota ``cpus`` CPUs."""
+    import builtins
+    import io
+
+    real_open = builtins.open
+
+    def fake_open(path, *args, **kwargs):
+        if path == "/sys/fs/cgroup/cpu.max":
+            return io.StringIO(f"{cpus * 100000} 100000\n")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", fake_open)
+
+
+@config.patch(num_cpus=None)
+def test_cpu_count_without_sched_getaffinity_is_the_detected_count(monkeypatch):
+    """Where the platform has no ``sched_getaffinity``, detection stands."""
+    _cgroup_quota(monkeypatch, 6)
+    monkeypatch.delattr(config.os, "sched_getaffinity", raising=False)
+    assert config.get_cpu_count() == 6
+
+
+@pytest.mark.parametrize(
+    "num_cpus,local_world_size,expected",
+    [
+        (None, "4", 16),  # each of four ranks gets a quarter of 64
+        (None, "128", 1),  # never below one
+        (None, None, 64),  # one rank: the whole count
+        (5, "4", 5),  # an explicit budget is the rank's already
+    ],
+)
+def test_rank_cpu_count_divides_by_the_local_ranks(
+    monkeypatch, num_cpus, local_world_size, expected
+):
+    _cgroup_quota(monkeypatch, 64)
+    monkeypatch.setattr(config.os, "sched_getaffinity", lambda pid: set(range(64)))
+    if local_world_size is None:
+        monkeypatch.delenv("LOCAL_WORLD_SIZE", raising=False)
+    else:
+        monkeypatch.setenv("LOCAL_WORLD_SIZE", local_world_size)
+    with config.patch(num_cpus=num_cpus):
+        assert config.get_rank_cpu_count() == expected
 
 
 @config.patch(num_cpus=None)
@@ -1047,6 +1127,38 @@ def test_annealer_snapshot_carries_the_copies_switched_on():
     _assert_eligible_count(solver)
 
 
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="parallel restarts need os.fork")
+def test_annealer_parallel_restarts_carry_the_copies_switched_on():
+    """A winner with relayouts on, sent back from a forked restart, writes
+    back what the same restarts write back in sequence: the copies switched
+    on and the tracked eligibility cross the pipe with the rest of the state.
+    The chain fires both links (see test_a_chain_of_relayouts_fires_both_links)."""
+
+    def solve(parallel):
+        buffers = _chain(1000.0)
+        solver = SaCoOptimizingSolver(buffers, 64, alignment=1)
+        with config.patch(sa_coopt_restarts=4, sa_coopt_parallel=parallel, num_cpus=2):
+            out = solver.plan_layout_and_core_divisions(
+                _objective(buffers, {"M": 20000.0})
+            )
+        view = [
+            (b.name, b.chosen_division, b.address, b.spill_reason, b.chosen_relayouts)
+            for b in out
+        ]
+        stats = dict(solver.last_solve_stats)
+        workers = (stats.pop("workers"), stats.pop("failed_workers"))
+        del stats["wall_s"]
+        return solver, view, stats, workers
+
+    _, want, want_stats, want_workers = solve(False)
+    solver, got, got_stats, got_workers = solve(True)
+    assert want_workers == (1, 0)
+    assert got_workers == (2, 0), "the restarts did not run in two children"
+    assert got == want
+    assert got_stats == want_stats
+    assert len(solver._relayout_on) == 2, "the winner should fire both links"
+
+
 def test_annealer_offers_no_relayout_under_the_fallback_objective():
     solver = _primed_annealer(_pc(5000.0), expr=None)
     assert "relayout" not in solver._applicable_moves()
@@ -1534,6 +1646,8 @@ def _score_oracle(s, expr, resident: set[int]) -> int:
             bindings[sym] = division.splits.get(key, 1)
         for key, sym in b.sym_tile_counts.items():
             bindings[sym] = division.tiling.count_for(key)
+        for dim, sym in b.sym_paddings.items():
+            bindings[sym] = b.padding(dim, division.tiling)
     return utils.to_fixed_us(max(0.0, float(expr.xreplace(bindings))) / 1000.0)
 
 

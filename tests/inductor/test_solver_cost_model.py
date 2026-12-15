@@ -26,6 +26,8 @@ and the clone's one load is priced separately, outside the readers' bundle turna
 No Spyre device or backend compiler is required; features are built directly.
 """
 
+import dataclasses
+import itertools
 import logging
 from types import SimpleNamespace
 
@@ -776,6 +778,86 @@ def test_extractor_reads_residency_from_is_lx(monkeypatch):
     assert feature.cores == cores
 
 
+@pytest.mark.parametrize("is_graph_output", [True, False])
+def test_a_tiled_graph_outputs_write_is_priced_in_full(monkeypatch, is_graph_output):
+    """A graph output is written to HBM in full, one tile per trip, even when its
+    tile is in LX. Its write once counted one tile only there, so more tiles always
+    looked cheaper and the solve picked the most it could. An LX tile that does not
+    leave the graph has no HBM write, and its ``elems`` is one tile."""
+    from torch._inductor.virtualized import V
+
+    row, tiles = sympy.symbols("row tiles", integer=True, positive=True)
+    is_lx = sympy.Symbol("is_lx_buf1", integer=True, nonnegative=True)
+    op = _extractable_op("buf1", ["arg0_1"])
+    rw = op.get_read_writes()
+    rw.writes.append(SimpleNamespace(index=row))
+    op.get_read_writes = lambda: rw
+    monkeypatch.setattr(dcm, "iteration_space_from_op", lambda _: {row: 64})
+    monkeypatch.setattr(dcm, "_indirect_write_elems", lambda *_: None)
+    graph = _StubGraph(
+        inputs=["arg0_1"], outputs=["buf1"] if is_graph_output else ["buf9"]
+    )
+    with V.set_graph_handler(graph):
+        feature = dcm.extract_op_features(
+            op, {row: 1}, is_lx={"buf1": is_lx}, sym_tiling={row: tiles}
+        )
+    (output,) = [arg for arg in feature.args if arg.role == "output"]
+    assert output.is_boundary is is_graph_output
+
+    def at(expr, lx, count):
+        return sympy.sympify(expr).subs({is_lx: lx, tiles: count})
+
+    for count in (1, 2, 64):
+        assert at(output.hbm_elems(), 0, count) == 64
+        assert at(output.hbm_elems(), 1, count) == (64 if is_graph_output else 0)
+        assert at(output.elems, 1, count) == (64 if is_graph_output else 64 // count)
+
+
+def test_extractor_scales_the_output_by_the_padding_an_uneven_tiling_computes(
+    monkeypatch,
+):
+    """An uneven candidate tiling runs its last tile into padding (#741 stage
+    2): ``sym_padding`` scales the output's traffic and sets ``out_pad``, which
+    the pointwise compute term reads, and leaves the reads alone, since a
+    source the op advances through already holds the padded extent."""
+    from torch._inductor.virtualized import V
+
+    row = sympy.Symbol("row", integer=True)
+    tile = sympy.Symbol("tile_buf1_o0", integer=True, positive=True)
+    pad = sympy.Symbol("padding_buf1_o0", integer=True, nonnegative=True)
+    is_lx = sympy.Symbol("is_lx_buf1", integer=True, nonnegative=True)
+    op = _extractable_op("buf1", ["buf0"])
+    rw = op.get_read_writes()
+    rw.writes.append(SimpleNamespace(index=row))
+    op.get_read_writes = lambda: rw
+    monkeypatch.setattr(dcm, "iteration_space_from_op", lambda _: {row: 64})
+    monkeypatch.setattr(dcm, "_indirect_write_elems", lambda *_: None)
+    graph = _StubGraph(inputs=[], outputs=[])
+    graph.get_buffer = lambda name: _extractable_op(name, [])
+
+    def extract(**kwargs):
+        with V.set_graph_handler(graph):
+            return dcm.extract_op_features(
+                op, {row: 1}, is_lx={"buf1": is_lx}, sym_tiling={row: tile}, **kwargs
+            )
+
+    def elems(feature):
+        return {a.name: a.elems for a in feature.args}
+
+    plain = extract()
+    padded = extract(sym_padding={row: 1 + pad / 64})
+    assert plain.out_pad == 1
+    assert padded.out_pad == 1 + pad / 64
+    assert elems(plain)["op_buf1"].free_symbols == {is_lx, tile}
+    assert (
+        sympy.simplify(
+            elems(padded)["op_buf1"] - elems(plain)["op_buf1"] * (1 + pad / 64)
+        )
+        == 0
+    )
+    assert elems(padded)["buf0"] == elems(plain)["buf0"]
+
+
 @pytest.mark.parametrize("placement", [None, {"buf0": True, "buf1": False}])
 def test_extractor_without_buffers_keeps_committed_or_explicit_placement(placement):
     from torch._inductor.virtualized import V
@@ -965,6 +1047,87 @@ def test_store_cost_composes_with_bundle_and_is_reported(monkeypatch):
     )
 
 
+# ------------------------------------------- a topk over a non-stick dim (#6753)
+
+
+def _outer_reduction(name, cores=1):
+    """``[8, 128, 1024]`` fp16 reduced over dim 1, as ``torch.topk(x, 1, dim=1)``."""
+    return OpFeatures(
+        name=name,
+        is_reduction=True,
+        out_elems=8 * 1024,
+        cores=cores,
+        dtype_bytes=2,
+        hbm_pattern="reduce_outer",
+        args=[
+            ArgTraffic("buf0", "output", False, 8 * 1024, is_boundary=True),
+            ArgTraffic("arg0_1", "input", False, 8 * 128 * 1024, is_boundary=True),
+        ],
+    )
+
+
+@pytest.mark.parametrize("name", ["topkvalue", "topkindex"])
+def test_outer_topk_rate_steps_up_with_the_cores(name):
+    params = CostParams()
+    assert params.bw_topk_outer_gbps == {1: 6.6, 2: 12.5, 32: 30.0}
+    rates = {1: 6.6, 2: 12.5, 3: 12.5, 4: 12.5, 8: 12.5, 16: 12.5, 31: 12.5, 32: 30.0}
+    for cores, rate in rates.items():
+        op = _outer_reduction(name, cores)
+        assert cost_model.predict_ops([op], params) == pytest.approx(
+            (op.read_bytes() + op.write_bytes()) / rate
+        )
+
+
+def test_outer_topk_never_gets_slower_with_more_cores():
+    """The flat rate made every split a tie, and the short-burst charge then
+    made the fastest ones look slower (#6753)."""
+    prices = [
+        cost_model.predict_ops([_outer_reduction("topkvalue", cores)])
+        for cores in (1, 2, 4, 8, 16, 32)
+    ]
+    assert prices == sorted(prices, reverse=True)
+    assert prices[0] > prices[1] > prices[-1]
+
+
+def test_outer_topk_symbolic_cost_matches_concrete():
+    cores_symbol = sympy.symbols("cores", integer=True, positive=True)
+    expression = cost_model.predict_ops([_outer_reduction("topkvalue", cores_symbol)])
+    assert expression.free_symbols == {cores_symbol}
+    for cores in (1, 2, 3, 4, 8, 16, 31, 32):
+        expected = cost_model.predict_ops([_outer_reduction("topkvalue", cores)])
+        assert float(expression.xreplace({cores_symbol: cores})) == pytest.approx(
+            expected
+        )
+
+
+def test_the_topk_rate_leaves_other_outer_reductions_on_the_flat_rate():
+    params = CostParams()
+    cores_symbol = sympy.symbols("cores", integer=True, positive=True)
+    for cores in (1, 8, 32, cores_symbol):
+        op = _outer_reduction("sum", cores)
+        assert cost_model.predict_ops([op], params) == pytest.approx(
+            (op.read_bytes() + op.write_bytes()) / params.bw_reduce_outer_gbps
+        )
+
+
+def test_an_empty_topk_table_restores_the_flat_rate():
+    params = CostParams(bw_topk_outer_gbps={})
+    cores_symbol = sympy.symbols("cores", integer=True, positive=True)
+    for cores in (1, 32, cores_symbol):
+        op = _outer_reduction("topkvalue", cores)
+        assert cost_model.predict_ops([op], params) == pytest.approx(
+            (op.read_bytes() + op.write_bytes()) / params.bw_reduce_outer_gbps
+        )
+
+
+def test_a_topk_that_is_not_an_outer_reduction_keeps_its_model():
+    op = _outer_reduction("topkvalue", 8)
+    op.hbm_pattern = ""
+    assert cost_model.predict_ops([op]) == cost_model.predict_ops(
+        [op], CostParams(bw_topk_outer_gbps={})
+    )
+
+
 # ------------------------------------------- sizing and placing a mutating write
 
 
@@ -1038,3 +1201,252 @@ def test_an_unresolvable_target_falls_back_rather_than_raising(monkeypatch, capl
     assert "buf_gone" in caplog.text
     # Keyed on the target, so the second helper's identical failure stays quiet.
     assert len(caplog.records) == 1
+
+
+# ------------------------------------------- effective bandwidth under residency
+
+
+def _bw_arg(name, role, logical, *, broadcast=False):
+    elems = 1
+    for size in logical:
+        elems *= size
+    return ArgTraffic(
+        name=name,
+        role=role,
+        is_lx=False,
+        elems=elems,
+        broadcast=broadcast,
+        dims=list(logical),
+        logical=list(logical),
+        is_boundary=False,
+    )
+
+
+def _bw_op(name, args, **kwargs):
+    out = next(a for a in args if a.role == "output")
+    return OpFeatures(
+        name=name,
+        is_reduction=False,
+        out_elems=out.elems,
+        cores=32,
+        dtype_bytes=DTYPE,
+        args=args,
+        **kwargs,
+    )
+
+
+def _restickify():
+    return [
+        _bw_op(
+            "clone",
+            [_bw_arg("x", "input", [512, 256]), _bw_arg("y", "output", [256, 512])],
+            hbm_pattern="restickify",
+        )
+    ]
+
+
+def _row_broadcast():
+    return [
+        _bw_op(
+            "add",
+            [
+                _bw_arg("x", "input", [256, 512]),
+                _bw_arg("b", "input", [1, 512], broadcast=True),
+                _bw_arg("y", "output", [256, 512]),
+            ],
+        )
+    ]
+
+
+def _cat1():
+    return [
+        _bw_op(
+            "cat",
+            [_bw_arg("x", "input", [256, 512]), _bw_arg("y", "output", [256, 4, 512])],
+        )
+    ]
+
+
+def _broadcast_then_pointwise():
+    # The broadcast op's override replaces the whole bundle's model, so whether it
+    # applies decides between the per-op and the fused bundle-level pricing.
+    return _row_broadcast() + [
+        _bw_op(
+            "mul",
+            [
+                _bw_arg("y", "input", [256, 512]),
+                _bw_arg("z", "input", [256, 512]),
+                _bw_arg("w", "output", [256, 512]),
+            ],
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    "bundle", [_restickify, _row_broadcast, _cat1, _broadcast_then_pointwise]
+)
+def test_effective_bandwidth_under_symbolic_residency_matches_every_placement(bundle):
+    """An undecided residency must price exactly what the decided one does.
+
+    The per-op bandwidth overrides (a restickify's, a broadcast operand's, a stick-plane
+    transport's) once gave up on any symbolic ``is_lx`` and fell back to the peak-rate
+    model, so the solver's objective priced these ops differently from the concrete
+    model. Some overrides only apply while particular args are in HBM, so every 0/1
+    placement is checked, not just one."""
+    _check_every_placement(bundle())
+
+
+def _check_every_placement(ops):
+    params = CostParams()
+    names = list(dict.fromkeys(a.name for op in ops for a in op.args))
+    symbols = {
+        n: sympy.Symbol(f"is_lx_{n}", integer=True, nonnegative=True) for n in names
+    }
+
+    def placed(residency):
+        return [
+            dataclasses.replace(
+                op,
+                args=[dataclasses.replace(a, is_lx=residency[a.name]) for a in op.args],
+            )
+            for op in ops
+        ]
+
+    symbolic = sympy.sympify(cost_model.predict_ops(placed(symbols), params=params))
+    assert symbolic.free_symbols, "residency should stay a decision in the price"
+    for bits in itertools.product((False, True), repeat=len(names)):
+        residency = dict(zip(names, bits))
+        concrete = cost_model.predict_ops(placed(residency), params=params)
+        value = float(symbolic.subs({symbols[n]: int(v) for n, v in residency.items()}))
+        assert value == pytest.approx(concrete, rel=1e-12), residency
+
+
+# --------------------------------------- compute-bound pointwise ops (#6330)
+
+
+def _pointwise(compute_op, cores=1, lx=True, dtype_bytes=4):
+    """One pointwise op on ``[8, 131072]``, its operand and result in LX or HBM."""
+    elems = 8 * 131072
+    return OpFeatures(
+        name="mul",
+        is_reduction=False,
+        out_elems=elems,
+        cores=cores,
+        dtype_bytes=dtype_bytes,
+        compute_op=compute_op,
+        args=[
+            ArgTraffic("buf1", "output", lx, elems),
+            ArgTraffic("buf0", "input", lx, elems),
+        ],
+    )
+
+
+def test_the_measured_pointwise_rates():
+    assert CostParams().pointwise_core_ns_per_elem == {
+        "mul:int32": 1.87,
+        "add:int32": 0.43,
+        "truediv:float16": 0.44,
+    }
+
+
+@pytest.mark.parametrize("compute_op", ["mul:int32", "add:int32", "truediv:float16"])
+def test_an_lx_resident_pointwise_op_costs_its_per_core_work(compute_op):
+    """With every operand in LX the memory terms are zero, and the op was free
+    on any number of cores (#6330)."""
+    params = CostParams()
+    rate = params.pointwise_core_ns_per_elem[compute_op]
+    for cores in (1, 2, 4, 8, 16, 32):
+        op = _pointwise(compute_op, cores)
+        assert cost_model.predict_ops([op], params) == pytest.approx(
+            op.out_elems * rate / cores
+        )
+
+
+def test_pointwise_compute_overlaps_the_memory_time():
+    """The kernel takes the longer of its compute and its memory time."""
+    params = CostParams()
+    for cores in (1, 2, 4, 8, 16, 32):
+        memory = cost_model.predict_ops([_pointwise("", cores, lx=False)], params)
+        compute = 8 * 131072 * 1.87 / cores
+        assert cost_model.predict_ops(
+            [_pointwise("mul:int32", cores, lx=False)], params
+        ) == pytest.approx(max(memory, compute))
+    assert compute < memory  # memory-bound at 32 cores, as measured
+
+
+def test_pointwise_compute_of_a_bundle_adds_up():
+    params = CostParams()
+    ops = [_pointwise("mul:int32", 4), _pointwise("add:int32", 8)]
+    assert cost_model.predict_ops(ops, params) == pytest.approx(
+        8 * 131072 * (1.87 / 4 + 0.43 / 8)
+    )
+
+
+def test_pointwise_compute_symbolic_cost_matches_concrete():
+    cores_symbol = sympy.symbols("cores", integer=True, positive=True)
+    for lx in (True, False):
+        expression = cost_model.predict_ops(
+            [_pointwise("mul:int32", cores_symbol, lx=lx)]
+        )
+        assert expression.free_symbols == {cores_symbol}
+        for cores in (1, 2, 3, 8, 32):
+            expected = cost_model.predict_ops([_pointwise("mul:int32", cores, lx=lx)])
+            assert float(expression.xreplace({cores_symbol: cores})) == pytest.approx(
+                expected
+            )
+
+
+@pytest.mark.parametrize("compute_op", ["", "mul:float16", "exp:float16"])
+def test_an_unlisted_pointwise_op_has_no_compute_term(compute_op):
+    for lx in (True, False):
+        for cores in (1, 32):
+            assert cost_model.predict_ops(
+                [_pointwise(compute_op, cores, lx=lx)]
+            ) == cost_model.predict_ops([_pointwise("", cores, lx=lx)])
+
+
+def test_pointwise_compute_counts_the_padding_an_uneven_tile_computes():
+    """An uneven tiling runs the last tile into padding (#741 stage 2): the op
+    computes ``out_pad`` times its output, symbolically during the solve."""
+    params = CostParams()
+    pad = sympy.Symbol("padding_buf1_o0", integer=True, nonnegative=True)
+    op = _pointwise("mul:int32", 4)
+    plain = cost_model.predict_ops([op], params)
+    op.out_pad = 1 + pad / 10
+    expression = cost_model.predict_ops([op], params)
+    assert expression.free_symbols == {pad}
+    assert float(expression.xreplace({pad: 0})) == pytest.approx(plain)
+    assert float(expression.xreplace({pad: 2})) == pytest.approx(plain * 1.2)
+
+
+def test_an_empty_pointwise_table_disables_the_term():
+    params = CostParams(pointwise_core_ns_per_elem={})
+    assert cost_model.predict_ops([_pointwise("mul:int32", 1)], params) == 0
+
+
+def _lowered(used_ops, dtype="torch.int32"):
+    return SimpleNamespace(
+        data=SimpleNamespace(
+            inner_fn_opcount=lambda: SimpleNamespace(used_ops=set(used_ops))
+        ),
+        get_dtype=lambda: dtype,
+    )
+
+
+@pytest.mark.parametrize(
+    "used_ops, dtype, expected",
+    [
+        ({"load", "mul"}, "torch.int32", "mul:int32"),
+        ({"load", "truediv"}, "torch.float16", "truediv:float16"),
+        ({"mul"}, "torch.int32", "mul:int32"),
+        ({"load"}, "torch.int32", ""),  # a plain copy
+        ({"load", "mul", "add"}, "torch.int32", ""),  # a fused body
+    ],
+)
+def test_compute_op_names_a_single_op_pointwise_body(used_ops, dtype, expected):
+    assert dcm._compute_op(_lowered(used_ops, dtype), False) == expected
+
+
+def test_compute_op_is_empty_for_a_reduction_a_matmul_or_an_op_without_a_body():
+    assert dcm._compute_op(_lowered({"load", "mul"}), True) == ""
+    assert dcm._compute_op(SimpleNamespace(), False) == ""

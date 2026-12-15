@@ -1,0 +1,30 @@
+# yaml-language-server: $schema=../../core/schemas/resources.schema.json
+# Quality: a vendored question set scored through whatever serves the model, recorded as a score.
+# Greedy decoding, so no seed enters identity. Judges nothing and gates nothing.
+#
+# One Benchmark per task, with the model left as a slot. The question sets and their digests travel
+# with the engine (`spyre-bench catalogs --path llm`), so two products scoring GSM8K score the same
+# fifty questions. An adopting Project supplies the model rows and how to run one:
+#
+#   spec:
+#     adopts:
+#       - bundle: llm-eval
+#         defaults:
+#           model-correctness:
+#             run: {command: [make, bench-eval-case, ...]}
+#             identity: {mode: ingest, profile: generic, discriminators: [...]}
+#         slots:
+#           eval_models:
+#             - {name: qwen3-0.6b, model: "Qwen/Qwen3-0.6B", tier: extended, est_hours: 0.5}
+#
+# and declares a System named `lm-eval-target` saying what serves the model. One System serves every
+# row; a deployment scoring several models on different engines wants one Benchmark per engine, or a
+# System whose model comes from the row -- neither is expressible yet, and neither is needed today.
+apiVersion: bench/v1alpha1
+kind: Suite
+metadata:
+  name: model-correctness
+  description: Question samples scored through the adapter under test.
+spec:
+  type: quality
+  pr_selectable: true

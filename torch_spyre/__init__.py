@@ -17,11 +17,80 @@ import threading
 import types
 import importlib
 
-import torch
+# True until the last line of this file has run. See _autoload().
+_initializing = True
+# Set when torch called _autoload() while _initializing was True.
+_autoload_deferred = False
+# Attribute of the torch module that holds the exception of a failed load.
+_LOAD_ERROR_ATTR = "_torch_spyre_load_error"
 
-from .constants import DEVICE_NAME, DISTRIBUTED_BACKEND_NAME
-from . import memory
-from . import profiler
+
+def _autoload():
+    """Entry point for torch's ``torch.backends`` device-backend autoload.
+
+    Defined before ``import torch`` because of import order (#2925). When
+    ``torch_spyre`` is imported before ``torch``, the ``import torch`` below runs
+    torch's backend autoload, which looks this function up on the
+    partially-initialized ``torch_spyre`` module and calls it straight away.
+    At that point most of this module has not run yet, so the call is only
+    recorded, and the end of this file does the load. When ``torch`` is
+    imported first, or with ``TORCH_DEVICE_BACKEND_AUTOLOAD=0``, the end of
+    this file does nothing: torch calls this function after the module is
+    complete, or never.
+    """
+    global _autoload_deferred
+    if _initializing:
+        _autoload_deferred = True
+        return
+    _load(log_failure=True)
+
+
+def _load(*, log_failure: bool):
+    """Run the backend load once per module object.
+
+    ``log_failure`` is for a call from torch, which wraps the error: see the
+    comment below. A failed load is not retried (see the end of this file).
+    """
+    # guard if autoload may run more than once
+    if getattr(_autoload, "_ran", False):
+        return
+    _autoload._ran = True
+
+    try:
+        _autoload_impl()
+    except BaseException as exc:
+        # Kept on torch, which outlives this module when Python drops a module
+        # that failed to import from sys.modules. The end of this file chains it
+        # onto the error a second import raises.
+        setattr(torch, _LOAD_ERROR_ATTR, exc)
+        # When torch calls _autoload(), PyTorch's _import_device_backends()
+        # catches whatever it raises and re-raises a generic "Failed to load the
+        # backend extension: torch_spyre" RuntimeError. In CI logs the chained
+        # cause is often not printed, so the real reason (e.g. an ImportError
+        # for an undefined symbol in a native runtime library such as
+        # libspyre_comms / libflex) is hidden and the failure looks like a
+        # mystery. Log the full traceback here, before control returns to
+        # PyTorch, then re-raise so behaviour is otherwise unchanged. A load
+        # deferred to the end of this file raises out of ``import torch_spyre``
+        # unwrapped, and Python prints that traceback itself, unless the caller
+        # catches it; a later import then shows it (see the end of this file).
+        if log_failure:
+            import sys
+            import traceback
+
+            print(
+                "torch_spyre backend autoload failed; underlying error follows:",
+                file=sys.stderr,
+            )
+            traceback.print_exc()
+        raise
+
+
+import torch  # noqa: E402
+
+from .constants import DEVICE_NAME, DISTRIBUTED_BACKEND_NAME  # noqa: E402
+from . import memory  # noqa: E402
+from . import profiler  # noqa: E402
 
 
 _runtime_init_lock = threading.Lock()
@@ -193,10 +262,16 @@ def make_spyre_module() -> types.ModuleType:
     mod.device_count = lambda: impl.device_count()
     mod.current_device = lambda: impl.current_device()
     mod.set_device = lambda idx: impl.set_device(idx)
-    from torch_spyre._sharded_api import is_sharded, sharding_info, to_sharded
+    from torch_spyre._sharded_api import (
+        is_replicated,
+        is_sharded,
+        sharding_info,
+        to_sharded,
+    )
 
     mod.to_sharded = to_sharded
     mod.is_sharded = is_sharded
+    mod.is_replicated = is_replicated
     mod.sharding_info = sharding_info
     mod._is_compiled = lambda: True
     mod.memory = memory
@@ -265,34 +340,6 @@ def make_spyre_module() -> types.ModuleType:
     mod._impl = impl
 
     return mod
-
-
-def _autoload():
-    # guard if autoload may run more than once
-    if getattr(_autoload, "_ran", False):
-        return
-    _autoload._ran = True
-
-    try:
-        _autoload_impl()
-    except BaseException:
-        # PyTorch's _import_device_backends() catches whatever this entrypoint
-        # raises and re-raises a generic "Failed to load the backend extension:
-        # torch_spyre" RuntimeError. In CI logs the chained cause is often not
-        # printed, so the real reason (e.g. an ImportError for an undefined
-        # symbol in a native runtime library such as libspyre_comms /
-        # libflex) is hidden and the failure looks like a mystery. Log the full
-        # traceback here, before control returns to PyTorch, then re-raise so
-        # behaviour is otherwise unchanged.
-        import sys
-        import traceback
-
-        print(
-            "torch_spyre backend autoload failed; underlying error follows:",
-            file=sys.stderr,
-        )
-        traceback.print_exc()
-        raise
 
 
 def _autoload_impl():
@@ -441,3 +488,32 @@ def _autoload_impl():
 
     # Enable spyre code with symbolic args by default
     os.environ.setdefault("BUNDLE_SYMBOLIC_ARGS", "1")
+
+
+# Keep this last: the module is complete, so a load torch asked for during
+# ``import torch`` above can run now (see _autoload()).
+_initializing = False
+if _autoload_deferred:
+    _load(log_failure=False)
+elif torch._C._get_privateuse1_backend_name() == DEVICE_NAME:
+    # A deferred load failed earlier in this process. Python then dropped
+    # torch_spyre from sys.modules, so this import runs the module again, but
+    # torch's one-time autoload hook has already run, and the failed load had
+    # already registered the device with torch. Without this check the import
+    # would return quietly with the backend half set up. In the torch-first
+    # order, torch calls _autoload() only after this line has run, when the
+    # backend is not renamed yet. A retry after a failure in that order is
+    # not supported either: the failure makes ``import torch`` itself fail,
+    # and torch_spyre stays cached with _autoload._ran set.
+    #
+    # The first failure is chained on, because its traceback may never have
+    # been printed: a caller such as ``try: import torch_spyre`` /
+    # ``except ImportError:`` swallows it.
+    _first_error = getattr(torch, _LOAD_ERROR_ATTR, None)
+    _message = (
+        "torch_spyre failed to load earlier in this process and cannot be "
+        "loaded again; restart the interpreter."
+    )
+    if _first_error is not None:
+        _message += " The error that made it fail is shown above."
+    raise ImportError(_message) from _first_error

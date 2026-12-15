@@ -2,7 +2,7 @@
 apiVersion: bench/v1alpha1
 kind: System
 metadata: {name: demo-llm-a-hf-fp16}
-spec: {type: llm/hf-transformers, backend: hf-demo, token: demoa, model: demo-llm-a, precision: fp16}
+spec: {type: llm/engine, engine: hf-transformers, backend: hf-demo, token: demoa, model: demo-llm-a, precision: fp16}
 ---
 apiVersion: bench/v1alpha1
 kind: Benchmark

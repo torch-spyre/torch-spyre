@@ -58,9 +58,9 @@ std::optional<flex::CompositeAddress> narrowD2HRange(
     const flex::CompositeAddress& allocation) {
   if (!allocation.is_single_chunk() ||
       layout.element_arrangement != ElementArrangement::STANDARD ||
-      (layout.device_dtype != DataFormats::SEN169_FP16 &&
-       layout.device_dtype != DataFormats::IEEE_FP32 &&
-       layout.device_dtype != DataFormats::IEEE_INT32) ||
+      (layout.device_dtype != deeptools::DataFormats::SEN169_FP16 &&
+       layout.device_dtype != deeptools::DataFormats::IEEE_FP32 &&
+       layout.device_dtype != deeptools::DataFormats::IEEE_INT32) ||
       dci.dcsi_.empty() || dci.input_shape_.empty()) {
     return std::nullopt;
   }
@@ -409,7 +409,8 @@ void SpyreStream::copyAsyncImpl(void* cpu_ptr, size_t host_capacity,
                                 const DataConversionInfo* dci, bool host2device,
                                 std::shared_ptr<void> host_lifetime) const {
   // Wrap dci in shared_ptr for flex API
-  auto dci_ptr = dci ? std::make_shared<data_conversion_info>(*dci) : nullptr;
+  auto dci_ptr =
+      dci ? std::make_shared<deeptools::data_conversion_info>(*dci) : nullptr;
 
   // A pinned CPU source/destination skips flex's IOMMU shadow-buffer path:
   // the pre-mapped pinned buffer is submitted directly. The allocation state
@@ -566,6 +567,23 @@ void SpyreStream::launch(const JobPlan& plan,
   const size_t max_corrections =
       s_dev.resolveRuntimeHandle()->maxProgramCorrections();
 
+  // Allocate the job's dynamic region for this execution only. Unlike
+  // plan.job_allocation (allocated during PrepareKernel, alive for the
+  // JobPlan's lifetime), this is carved fresh per launch and released once the
+  // device is done with it — each Compute step keeps a refcount through its
+  // flex completion callback, so the last one to finish frees it.
+  //
+  // CompilerReserved selects flex's dedicated segment-6 region, which holds the
+  // dynamic program; Program uses the separate segment-7 region.
+  if (plan.dynamic_size > 0) {
+    auto& allocator = SpyreAllocator::instance();
+    flex::AllocationDirective directive(flex::PlacementPolicy::Bind, {},
+                                        std::nullopt,
+                                        flex::MemoryType::CompilerReserved);
+    ctx.dynamic_alloc = std::make_shared<c10::DataPtr>(
+        allocator.allocate(plan.dynamic_size, directive));
+  }
+
   // Split Prep-role steps onto S_prep only when the flex tracker is on; flex
   // then inserts the cross-stream edges. Off = every step on S_dev (the
   // single-stream floor). Routing keys on role(), so all-Dev plans never split.
@@ -640,7 +658,6 @@ void initializeStreamPoolImpl(c10::DeviceIndex device_index) {
         "supported.");
     pool.stream_handle_map[sid] =
         runtime->createStream(flex::RuntimeStreamPriority::NORMAL,
-                              flex::RuntimeStreamMode::STRICT_ORDERING,
                               /*track_hazards=*/get_hazard_tracker_enabled());
     pool.host_compute_streams[device_index].push_back(sid);
   }
@@ -793,8 +810,7 @@ SpyreStream getStreamFromPool(c10::Device device, int priority) {
         priority < 0 ? flex::RuntimeStreamPriority::HIGH
                      : flex::RuntimeStreamPriority::NORMAL;
     flex::RuntimeStream* flex_handle = runtime->createStream(
-        streamPriority, flex::RuntimeStreamMode::STRICT_ORDERING,
-        /*track_hazards=*/get_hazard_tracker_enabled());
+        streamPriority, /*track_hazards=*/get_hazard_tracker_enabled());
     pool.stream_handle_map[stream_id] = flex_handle;
   }
 

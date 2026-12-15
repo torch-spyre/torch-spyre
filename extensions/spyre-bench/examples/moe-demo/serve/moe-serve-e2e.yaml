@@ -3,7 +3,8 @@ apiVersion: bench/v1alpha1
 kind: System
 metadata: {name: moe-demo-serve-tp4-fp16}
 spec:
-  type: llm/vllm
+  type: llm/engine
+  engine: vllm
   backend: spyre
   token: moedemo
   model: demo-moe-a

@@ -26,6 +26,7 @@ missing unless BENCH_OPTIONAL is set (and BENCH_REQUIRED is not). Kernel names a
 """
 
 import argparse
+import functools
 import regex as re
 import json
 import os
@@ -48,6 +49,25 @@ CLASSNAME = (
 )
 
 
+@functools.cache
+def central():
+    """`--central` for the catalogs the engine ships, the way mk/bench.mk passes them.
+
+    A card-count Environment such as the `spyre-1card` this catalog names lives
+    there rather than in benchmarks/, so without them nothing here resolves. An
+    explicit BENCH_CENTRAL composes with the shared ones, it does not replace them.
+    """
+    out = subprocess.run(
+        [sys.executable, "-m", "spyre_bench", "catalogs", "--path", "llm"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    shared = [out.stdout.strip()] if out.returncode == 0 and out.stdout.strip() else []
+    extra = [p for p in os.environ.get("BENCH_CENTRAL", "").split(os.pathsep) if p]
+    return [a for p in shared + extra for a in ("--central", p)]
+
+
 def engine(*args, catalog=CATALOG):
     out = subprocess.run(
         [
@@ -57,6 +77,7 @@ def engine(*args, catalog=CATALOG):
             *args,
             "--catalog",
             str(catalog),
+            *central(),
             "--json",
         ],
         capture_output=True,
@@ -168,16 +189,40 @@ def lint(catalog=CATALOG):
             if doc.get("kind") == "Benchmark":
                 ident = spec.get("identity") or {}
                 name = doc["metadata"]["name"]
-                if (
-                    ident.get("mode") != "ingest"
-                    or ident.get("profile") != "perf-kernel"
-                ):
+                if ident.get("mode") != "ingest" or ident.get("profile") != "kernel":
                     problems.append(
-                        f"{path.name}: {name} needs identity mode ingest, profile perf-kernel"
+                        f"{path.name}: {name} needs identity mode ingest, profile kernel"
                     )
                 if "est_hours" not in spec:
                     problems.append(f"{path.name}: {name} has no est_hours")
+            if doc.get("kind") == "Project":
+                # The Benchmarks ship with the engine, so what this catalog still owns is the
+                # identity it supplies per suite and the cost hint on each slot row.
+                problems += adopt_problems(path.name, spec)
     return problems
+
+
+def adopt_problems(where, spec):
+    """Identity and cost-hint problems in the bundles this Project adopts."""
+    out = []
+    for adopt in spec.get("adopts") or []:
+        bundle = adopt.get("bundle")
+        for suite, defaults in (adopt.get("defaults") or {}).items():
+            # Only where this catalog supplies it: a bundle whose discriminators vary per
+            # Benchmark keeps its own identity block, and then there is nothing here to check.
+            ident = (defaults or {}).get("identity")
+            if ident and (
+                ident.get("mode") != "ingest" or ident.get("profile") != "kernel"
+            ):
+                out.append(
+                    f"{where}: {bundle}/{suite} needs identity mode ingest, profile kernel"
+                )
+        for slot, rows in (adopt.get("slots") or {}).items():
+            for row in rows or []:
+                if "est_hours" not in (row or {}):
+                    name = (row or {}).get("name", "?")
+                    out.append(f"{where}: {bundle} slot {slot}/{name} has no est_hours")
+    return out
 
 
 def shape_collisions(cases):

@@ -27,6 +27,7 @@ class ResidencyChecks(Protocol):
     def restickify(self) -> Optional[str]: ...
     def extern(self) -> Optional[str]: ...
     def multi_output_extern(self) -> Optional[str]: ...
+    def collective(self) -> Optional[str]: ...
     def indirect(self) -> Optional[str]: ...
     def reinterpret_output(self) -> Optional[str]: ...
     def mutated_output(self) -> Optional[str]: ...
@@ -187,6 +188,27 @@ BUFFER_RESIDENCY_RULES = (
         ("test_buffer_residency_adapter_rejection_strings",),
     ),
     ResidencyRule(
+        "collective",
+        "read by a collective",
+        lambda c: c.collective(),
+        ("collective reads HBM",),
+        (
+            "Collectives read and reduce their operand in HBM. "
+            "LxContextSwitchingPass does not bracket them, and the extern guard "
+            "handles the disabled case (#6563)."
+        ),
+        ("test_buffer_residency_adapter_rejection_strings",),
+        (
+            ResidencyException(
+                "Drained loop carry",
+                "validated_drain_plans",
+                lambda c: c.drain(),
+                ("collective repointed at the drain",),
+                ("test_a_returned_carry_reduced_in_place_drains_with_its_collective",),
+            ),
+        ),
+    ),
+    ResidencyRule(
         "indirect",
         "index tensor or indirectly accessed",
         lambda c: c.indirect(),
@@ -340,6 +362,10 @@ class TransferCertificate:
     integration_tests: tuple[str, ...]
 
 
+_CACHE_HANDOFF_E2E = (
+    "test_solver_relayout_e2e.py::test_attention_cache_transpose_handoff"
+)
+
 TRANSFER_CERTIFICATES = (
     TransferCertificate(
         "Full-replica gather",
@@ -350,7 +376,7 @@ TRANSFER_CERTIFICATES = (
             "test_work_division_hint.py::test_full_replica_movement_tracks_ownership_flag",
             "test_work_division_hint.py::test_movement_rule_reads_the_owner_maps",
         ),
-        ("test_solver_relayout_e2e.py::test_attention_cache_transpose_handoff",),
+        (_CACHE_HANDOFF_E2E,),
     ),
     TransferCertificate(
         "Full-replica shortlist reservation",
@@ -360,7 +386,7 @@ TRANSFER_CERTIFICATES = (
         (
             "test_solver_relayout_decision.py::test_relayout_full_replica_preserves_sibling_pins",
         ),
-        ("test_solver_relayout_e2e.py::test_attention_cache_transpose_handoff",),
+        (_CACHE_HANDOFF_E2E,),
     ),
     TransferCertificate(
         "Updated-input cache snapshot",
@@ -370,7 +396,7 @@ TRANSFER_CERTIFICATES = (
         (
             "test_work_division_hint.py::test_lx_relayout_activation_policy_is_source_wide",
         ),
-        ("test_solver_relayout_e2e.py::test_attention_cache_transpose_handoff",),
+        (_CACHE_HANDOFF_E2E,),
     ),
     TransferCertificate(
         "Fewer-core complete partitions",
@@ -404,6 +430,8 @@ TRANSFER_CERTIFICATES = (
         (
             "test_solver_relayout_candidates.py::test_a_sum_takes_a_relayout_only_from_a_loop_carry",
             "test_solver_relayout_candidates.py::test_an_edge_needs_an_fx_origin_at_both_ends",
+            "test_solver_relayout_candidates.py::test_a_sum_the_program_puts_in_a_loop_takes_no_relayout",
+            "test_solver_relayout_candidates.py::test_a_post_loop_sum_of_a_carry_is_a_supported_consumer",
         ),
         (
             "test_solver_relayout_e2e.py::test_post_loop_sum_reads_a_relayout_of_a_grouped_carry",

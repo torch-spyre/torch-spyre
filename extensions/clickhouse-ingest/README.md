@@ -64,6 +64,7 @@ to change an id; if it ever does, those tests are the thing that must stop it.
 | `offline.py`, `bundle.schema.json` | `results --offline` / `--upload` / `--validate-only`: write, check and upload a results bundle, standard library only ([below](#offline-results-bundles)) |
 | `reference.py` | `bench-reference` bundles: file format and validation, identity, approval rules, lifecycle, and the writer that runs at approval (docs/references.md) |
 | `bundle.py` | `results --from-bundle`: record a bundle in spyre_v2 (the relay, and a connected vllm / sendnn / benchmarks run) |
+| `kernel_cost.py` | torch-spyre's `kernel_cost.<pid>.jsonl` sidecars -> a benchmarks results file, one row per `provenance_key` (`record_type` kernel_cost): what the cost model predicted for a compiled kernel, read against its measured time (docs/trace-views.md) |
 | `gha_runs.py` | polls GitHub Actions runs and jobs into `pipeline_runs` (`source='gha'`); the Jenkins rows come from spyre-frameworks |
 | `ci_run_timings.py` | one orchestrator run's timeline into `ci_run_timings`, a row per build and test leg (`python -m spyre_clickhouse_ingest ci-run-timings write`); the batch comes from spyre-frameworks |
 | `dispatch.py` | artifact subscriptions, requests and the dispatch ledger: derived ids, template rendering, the rate-limit/coalescing `decide`, and `python -m spyre_clickhouse_ingest dispatch request\|preview`; the trigger loop is spyre-frameworks' artifact-dispatch job |
@@ -100,7 +101,7 @@ unreachable: no `ICR_*` credentials) an unrecorded image is found by a tag endin
 (`s390x-dev-<id12>`) held by one record, else derived from its digest; an image named only by
 any other tag then fails. The output's `registry` says which happened.
 
-In `results` a tag it cannot file (an unknown `--tag-family`) is dropped with a warning; the
+In `results` a tag it cannot file is dropped with a warning; the
 other tags and the verdicts are recorded regardless. `--strict` makes `results` exit 1 when a
 v2 write failed, when a named artifact's verdicts were not all recorded, or when a tag fell back to
 `misc`. `--schema` defaults to `v2` (`INGEST_SCHEMA` overrides); `v1` and `both` are an explicit opt-in.
@@ -152,6 +153,9 @@ fails at load, as does a file with no `misc` family. A `--tag` whose prefix name
 is given no `--tag-family` is filed under `misc`, with a warning naming the tag -- never under
 `release`, which takes only `release-*` tags. `misc` is never matched by prefix or dated; pass the
 real family (`pr`, `main`, `nightly`, ...) instead, or `--tag-family misc` to mean it.
+A `--tag-family` (or a `--tag`'s family) that `tag_families.yaml` does not list is not refused: it
+is stored as given, so a new family is created by its first tag. It has no registry tag or dated
+fallback, so name its tags in full; add it to the file only to get those or prefix matching.
 A family's `spellings` are other prefixes a registry uses for it: `cicd-tech-preview-vN` is stored
 as `ci-cd-tech-preview-vN`, with the raw spelling in the tag prop `registry_tag`, so one tech
 preview is one tag.
@@ -213,6 +217,52 @@ It also states the **dep-entry shape**, which is the one contract a reader canno
 or a bare name), *not* uuids — `id12` is a hash input to `artifact_id`, so the id cannot be
 recovered from the string. Use `dep_component()` / `dep_id12()` and resolve via `props['id12']`.
 A dashboard route that assumed uuids matched zero rows and rendered nothing, with no error.
+
+## Per-kernel cost records
+
+`kernel_cost.py` records what torch-spyre's cost model *predicted* a compiled kernel would cost,
+as the counterpart to the measured `trace_kernel` rows a profiled run writes. Its input is the
+sidecar `TORCH_SPYRE_KERNEL_COST_DIR` makes each compiling process append to
+`kernel_cost.<pid>.jsonl`; the row shape and the views that skip it are in
+[`docs/trace-views.md`](docs/trace-views.md).
+
+```text
+TORCH_SPYRE_KERNEL_COST_DIR  ->  kernel_cost.<pid>.jsonl   (one line per compiled kernel)
+  kernel_cost.py             ->  kernel_cost.json          (one row per provenance_key)
+    results --benchmarks-dir ->  benchmarks + benchmark_runs, record_type kernel_cost
+```
+
+**One row per `provenance_key`, not per file or per process.** That key is a content hash of the
+finalized OpSpec tree, so the same kernel compiled anywhere hashes the same and one prediction
+describes it everywhere -- which is why a reader joins on it and needs no shared `run_id`. A run
+writes one file per worker pid and a cache replay repeats a key, so the keys are folded: of the
+records for one key, the one that priced the most of it wins. A torn last line from a process
+killed mid-append is skipped and counted, never fatal.
+
+**Only scheduled runs may write it.** Readers take the newest row per key, so a row written from
+a PR-scoped request would become the stored prediction shown for *every* build sharing that
+kernel -- unmerged code answering for main. In torch-spyre the two CI paths gate on cadence:
+`bench-on-demand` ingests when `BENCH_PURPOSE` is `nightly` or `weekly` (the purpose the Jenkins
+bench preset passes), and `_test_matrix`'s perf job is weekly-only by policy and never runs on a
+pull request. An on-demand run still produces the sidecars for whoever asked; it records nothing.
+Both steps are advisory in CI: a cost-model problem must never fail a perf run.
+
+torch-spyre's `make bench-kernel-cost` is the fold and the ingest together -- its
+`run_kernel_case.py` points the variable at `<suite dir>/kernel_cost/`, so the sidecars travel
+with the run's artifacts (`BENCH_KERNEL_COST=0` turns that off, and `BENCH_KERNEL_COST_PY` names
+the interpreter holding this library when it is not the ambient `python3`). From any directory of
+sidecars, without the bench engine:
+
+```bash
+python -m spyre_clickhouse_ingest.kernel_cost <dir> --out /tmp/kc
+python -m spyre_clickhouse_ingest results --kind benchmarks --benchmarks-dir /tmp/kc \
+    --component torch-spyre --artifact-id <uuid> --arch x86_64 --trigger-type perf
+```
+
+The rows are read by the dashboard's Perf Lab Calibration page ("Stored cost model") against the
+measured kernel of the same key. `record_type` `kernel_cost` is in
+`benchmark_excluded_record_types`, so no trend or verdict view counts a prediction as a
+measurement.
 
 ## The identity of what a GHA leg ran
 

@@ -62,6 +62,7 @@ TRACE_TYPES = (
     "trace_step",
     "trace_kernel",
     "compile_pass",
+    "kernel_cost",
 )
 EVERY = [
     "artifact.tagged",
@@ -97,7 +98,7 @@ B_STEP, B_SPAN, B_PHASE = u("b-step"), u("b-span"), u("b-phase")
 SERIES = [u(f"series-{i}") for i in range(12)]
 REF_RUNS = [u(f"ref-{i}") for i in range(4)]
 B_REFCASE = u("b-refcase")
-B_MORE = [u("b-tstep"), u("b-tkernel"), u("b-cpass")]
+B_MORE = [u("b-tstep"), u("b-tkernel"), u("b-cpass"), u("b-kcost")]
 
 
 def literal(v):
@@ -245,6 +246,9 @@ def populate(c, extras):
             bench(B_MORE[0], "spyre-inference", "tstep_x", record_type="trace_step"),
             bench(B_MORE[1], "spyre-inference", "tkernel_x", record_type="trace_kernel"),
             bench(B_MORE[2], "spyre-inference", "cpass_x", record_type="compile_pass"),
+            # The cost model's prediction for one compiled kernel, not a measurement of it.
+            bench(B_MORE[3], "spyre-inference", "kernel/aaaaaaaaaaaaaaaa",
+                  record_type="kernel_cost", provenance_key="aaaaaaaaaaaaaaaa"),
             bench(B_REFCASE, "spyre-inference", "refcase_x", record_type="reference"),
         ]  # fmt: skip
     c.insert("benchmarks", benchmarks)
@@ -403,7 +407,7 @@ FACTS = {
     "hud_ref_rows": "SELECT count() n FROM oss_ci_benchmark_v3 WHERE run_id IN ("
     + ", ".join(f"'{r}'" for r in REF_RUNS)
     + ")",
-    "enriched_trace": "SELECT record_type, count() n FROM v_benchmark_results_enriched WHERE record_type IN ('step_trace', 'span', 'trace_phase', 'reference', 'trace_step', 'trace_kernel', 'compile_pass') GROUP BY record_type ORDER BY record_type",
+    "enriched_trace": "SELECT record_type, count() n FROM v_benchmark_results_enriched WHERE record_type IN ('step_trace', 'span', 'trace_phase', 'reference', 'trace_step', 'trace_kernel', 'compile_pass', 'kernel_cost') GROUP BY record_type ORDER BY record_type",
     "orphans_default": "SELECT (SELECT count() FROM v_tag_list WHERE tag = 'orphan-tag') tags, (SELECT count() FROM v_artifact_results_enriched WHERE run_id = '%s') results, (SELECT count() FROM v_benchmark_results_enriched WHERE run_id = '%s') bench"
     % (u("orphan-run"), u("unlinked-run")),
     "orphans_nulls": "SELECT (SELECT count() FROM v_tag_list WHERE tag = 'orphan-tag') tags, (SELECT count() FROM v_artifact_results_enriched WHERE run_id = '%s') results, (SELECT count() FROM v_benchmark_results_enriched WHERE run_id = '%s') bench SETTINGS join_use_nulls = 1"
@@ -484,7 +488,7 @@ def test_measured_view_drops_either_reference_marker(extra):
 def test_the_excluded_list_is_the_one_the_readers_share(extra):
     got = [r["record_type"] for r in extra["facts"]["excluded_list"]]
     assert got == sorted(["reference", "step_trace", "span", "trace_phase", "trace_step",
-                          "trace_kernel", "compile_pass"])  # fmt: skip
+                          "trace_kernel", "compile_pass", "kernel_cost"])  # fmt: skip
 
 
 def test_trace_records_stay_in_the_enriched_view(extra):
@@ -498,6 +502,7 @@ def test_trace_records_stay_in_the_enriched_view(extra):
         "trace_step": 1,
         "trace_kernel": 1,
         "compile_pass": 1,
+        "kernel_cost": 1,
     }
 
 

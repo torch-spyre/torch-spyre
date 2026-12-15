@@ -12,45 +12,55 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""``LoopProgram``'s lifetimes against today's liveness, on real compiles.
+"""``LoopProgram``'s lifetimes on real compiles, checked against the graph itself.
 
-Each case of ``test_loop_scheduler_review`` is compiled on the device exactly as
-that file compiles it, and at the hand-off (``passes._hand_off_loop_nodes``, where
-``graph.operations`` is the real nested list) two answers are computed for every
-buffer: the model's ``live_interval`` and ``uses``, and today's
-``calculate_liveness`` with ``counted_loop_lifetime_overrides`` applied. They must
-agree, except where :func:`classified` names a difference the design expects: the
-model answers *execution*, today's liveness answers *membership* (the design's
-"Three relations, kept apart"). A classified difference must still go the expected
-way (:func:`difference_is_expected`), and ``uses`` must agree for every buffer once
-an extern kernel in a body is timed at its loop's start.
+Each case of ``test_loop_scheduler_review`` (plus two more, below) is compiled on
+the device exactly as that file compiles it. At the hand-off
+(``passes._hand_off_loop_nodes``, where ``graph.operations`` is the real nested
+list) a program is built over every graph, and for every buffer:
+
+- ``uses`` is the slots of the ops whose reads or writes name it, found by a
+  walk over the ops apart from the program's index;
+- every slot that accesses it (``uses``) lies inside its ``live_interval``;
+- a buffer made before a loop (a graph input, or first used before it) that an op
+  in the loop reads is live over the whole loop, and a carry is live over the innermost loop that
+  holds its update (the value must survive the back edge);
+- the interval lies inside the hull of the uses, the advancing spans, the spans of
+  every loop holding a read and of every node listing it as a carry, so an
+  interval that widens past every reason to is caught;
+- every loop a write of it advances in (:func:`advancing_spans`, read with
+  ``loop_facts``' affine reading rather than the program's own check) lies inside
+  its ``live_interval``, so earlier tiles survive the later trips;
+- a buffer written tile by tile is not LX-resident: the allocator's ``advancing``
+  residency rule refuses it (an LX address cannot advance per tile), so it stays
+  in HBM, where the pool merges aliases.
 
 The hand-off is after the pass loop, so the graphs include what LX planning added
-(clones, pad buffers, relayouts).
+(clones, pad buffers, relayouts). ``test_scheduled_queries_parity`` imports the
+cases and :func:`advancing_spans`.
 """
 
 import contextlib
-from types import SimpleNamespace
 from unittest import mock
 
 import pytest
+from torch._inductor.dependencies import MemoryDep
+from torch._inductor.ir import MutationLayoutSHOULDREMOVE
 
 from torch_spyre._inductor import config
 from torch_spyre._inductor import passes as ts_passes
-from torch_spyre._inductor.loop_facts import counted_loop_path
-from torch_spyre._inductor.loop_node import LoopNode, OpsView
+from torch_spyre._inductor.loop_facts import _index_advance, is_looped
+from torch_spyre._inductor.loop_node import LoopNode
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.pass_utils import op_read_writes
-from torch_spyre._inductor.scratchpad.utils import (
-    calculate_liveness,
-    counted_loop_lifetime_overrides,
-)
+from torch_spyre._inductor.scratchpad.lx_context_switching import _is_lx_resident
 
 from for_each_tile_fixtures import (
     paged_gather_kv_inputs,
     paged_gather_kv_one_hinted_fn,
 )
-from test_loop_queries import _Alloc, _Extern, _Op
+from loop_stub_ops import _Op, _U
+from test_loop_queries import _mutation, _storage
 from test_loop_scheduler_review import (
     _CASES as _REVIEW_CASES,
     _compile,
@@ -58,10 +68,10 @@ from test_loop_scheduler_review import (
     _matmul_inputs,
 )
 
-# The review file's cases, plus the one real graph with an extern kernel (the
-# FallbackKernel behind cumsum's triu mask) in a loop body at the hand-off, and the
-# two-scan paged gather, whose LX input clones the allocator hoists before their
-# loops (``test_lx_input_clone_hoisted_before_a_loop_runs_once``; placement-only LX
+# The review file's cases, plus cumsum_split_k (kept as a cumsum graph; since #4647
+# it has no extern kernel in a loop body), and the two-scan paged gather, whose
+# LX input clones the allocator hoists before their loops
+# (``test_lx_input_clone_hoisted_before_a_loop_runs_once``; placement-only LX
 # planning, as there, because the co-optimizing solve varies between compiles).
 _CASES = {
     **_REVIEW_CASES,
@@ -74,123 +84,111 @@ _CASES = {
 }
 
 
-def legacy_interval(
-    liveness: dict[str, list[int]],
-    starts: dict[str, int],
-    ends: dict[str, int],
-    name: str,
-) -> tuple[int, int] | None:
-    """Today's lifetime of ``name`` as inclusive slots, comparable with
-    ``LoopProgram.live_interval``; ``None`` when ``name`` has no use.
+def advancing_spans(program: LoopProgram, name: str) -> list[tuple[int, int]]:
+    """The spans an advancing write keeps ``name`` live over, one per write.
 
-    ``liveness`` is ``calculate_liveness(graph)``; ``starts`` and ``ends`` are
-    ``counted_loop_lifetime_overrides(graph)``, whose ends are exclusive. Without an
-    override the interval is the uses' range."""
-    uses = liveness.get(name)
-    if not uses:
-        return None
-    start = starts.get(name, uses[0])
-    end = ends.get(name, uses[-1] + 1) - 1
-    return (start, end)
-
-
-def classified(program: LoopProgram, name: str) -> str | None:
-    """Why ``program``'s answer for ``name`` may differ from today's liveness, or
-    ``None`` when the two must agree.
-
-    The model answers execution; ``calculate_liveness`` and
-    ``counted_loop_lifetime_overrides`` place every op at its program position and
-    take its loops from membership (``counted_loop_path``). The two differ exactly
-    for an op whose execution is not its membership, so a buffer that such an op
-    reads or writes is classified by the first such op, in program order:
-
-    * ``"extern-in-body"``: an extern kernel placed in a ``LoopNode`` body. The loop
-      scheduler runs it once, before its outermost loop, so the model times it
-      there; today's liveness times it at its position in the body.
-    * ``"non-member-in-body"``: an op placed in a body whose membership differs from
-      its placement (an LX clone the allocator puts beside a body consumer, an
-      allocation for a pad target). It runs every trip where it is placed, so the
-      model counts it in its loops; today's liveness treats it as outside them.
-
-    Stage A3 uses this to tell an expected difference from one it must classify."""
+    For every ``MemoryDep`` write of every op that advances at some level (a
+    nonzero ``_index_advance`` coefficient), the span of the outermost loop it
+    advances in, when the write is ``name``, or when the write is the op's own
+    name and ``name`` is down its target chain (:func:`_storages_written_through`).
+    Read with ``loop_facts``' affine reading, apart from the model's own check."""
+    spans = []
     for op in program.ops():
-        placement = program.placement(op)
-        if not placement:
+        loops = program.loops_of(op)
+        if not loops or not is_looped(op):
             continue
-        rw = op_read_writes(op)
-        if name not in {d.name for d in rw.reads | rw.writes}:
-            continue
-        if not program.loops_of(op):  # placed in a body, runs once before it
-            return "extern-in-body"
-        if counted_loop_path(op) != tuple(loop.node.group_id for loop in placement):
-            return "non-member-in-body"
-    return None
+        for dep in op_read_writes(op).writes:
+            if not isinstance(dep, MemoryDep):
+                continue
+            levels = [i for i, a in enumerate(_index_advance(op, dep)) if a != 0]
+            if not levels:
+                continue
+            names = {dep.name}
+            if dep.name == op.get_name():
+                names |= set(_storages_written_through(op))
+            span = program.span(loops[levels[0]])
+            if name in names and span is not None:
+                spans.append(span)
+    return spans
 
 
-def difference_is_expected(
-    classification: str | None,
-    model: tuple[int, int] | None,
-    legacy: tuple[int, int] | None,
-) -> bool:
-    """Whether the model's lifetime differs from today's the way ``classification``
-    predicts (equal is always fine).
+def _storages_written_through(op) -> list[str]:
+    """The buffers an in-place write by ``op`` lands in: its target, then that
+    buffer's target while it is itself an in-place write."""
+    names = []
+    layout = getattr(op, "layout", None)
+    while isinstance(layout, MutationLayoutSHOULDREMOVE) and len(names) < 8:
+        buf = layout.get_buffer()
+        names.append(buf.get_name())
+        layout = getattr(buf, "layout", None)
+    return names
 
-    * ``"non-member-in-body"``: the op runs every trip, so the model's interval
-      covers today's (the loop widening can only add).
-    * ``"extern-in-body"``: the op runs once, before the loop, so the model's
-      interval can only move earlier: neither end later than today's.
 
-    Anything else, including an unclassified difference, is not expected."""
-    if model == legacy:
-        return True
-    if model is None or legacy is None:
-        return False
-    if classification == "non-member-in-body":
-        return model[0] <= legacy[0] and model[1] >= legacy[1]
-    if classification == "extern-in-body":
-        return model[0] <= legacy[0] and model[1] <= legacy[1]
-    return False
+def _nodes(entries):
+    for entry in entries:
+        if isinstance(entry, LoopNode):
+            yield entry
+            yield from _nodes(entry.body)
 
 
 def _answers(graph) -> dict:
-    """Both answers for every buffer of ``graph``, at this point of the pipeline."""
-    flat = SimpleNamespace(
-        operations=OpsView(graph.operations),
-        graph_input_names=graph.graph_input_names,
-    )
-    liveness = calculate_liveness(flat)
-    starts, ends = counted_loop_lifetime_overrides(flat)
+    """For every buffer some op of ``graph`` names, or a graph input: the
+    program's ``live_interval`` and ``uses``, and, found apart from the program's
+    index (from ``op_read_writes``, its loops and spans, and the nodes' carry
+    records), the slots that name it, the spans it must be live over, the spans
+    it may be widened to, and its LX residency."""
     program = LoopProgram(graph)
-    names = set(liveness) | set(program.input_names())
+    inputs = set(program.input_names())
+    names = set(inputs)
+    named: dict[str, set[int]] = {}
+    read_loops: dict[str, list] = {}
     for op in program.ops():
         rw = op_read_writes(op)
-        names |= {d.name for d in rw.reads | rw.writes}
-    # Today's liveness times an extern kernel in a body at its slot; the model, at
-    # its outermost loop's start. Everything else has the same time in both.
-    moved = {
-        program.slot(op): program.time(op)
-        for op in program.ops()
-        if program.placement(op) and not program.loops_of(op)
-    }
-    out = {}
+        for name in {d.name for d in rw.reads | rw.writes}:
+            named.setdefault(name, set()).add(program.slot(op))
+        for name in {d.name for d in rw.reads}:
+            read_loops.setdefault(name, []).extend(program.loops_of(op))
+        names |= set(named)
+        names |= set(_storages_written_through(op))
+    by_name = {op.get_name(): op for op in program.ops()}
+    carry_must: dict[str, list] = {}
+    carry_may: dict[str, list] = {}
+    for node in _nodes(graph.operations):
+        for carry in node.carries:
+            carry_may.setdefault(carry.storage_name, []).append(program.span(node))
+            update = by_name.get(carry.update_name)
+            if update is not None and program.loops_of(update):
+                carry_must.setdefault(carry.storage_name, []).append(
+                    program.span(program.loops_of(update)[-1])
+                )
+    answers = {}
     for name in sorted(names):
-        legacy_uses = list(liveness.get(name, ()))
-        out[name] = {
-            "model": program.live_interval(name),
-            "legacy": legacy_interval(liveness, starts, ends, name),
-            "model_uses": program.uses(name),
-            "legacy_uses": legacy_uses,
-            "expected_uses": sorted({moved.get(u, u) for u in legacy_uses}),
-            "classification": classified(program, name),
+        uses = sorted(named.get(name, ()))
+        reads = [s for s in map(program.span, read_loops.get(name, ())) if s]
+        spans = advancing_spans(program, name)
+        # A graph input exists before every slot; anything else from its first use.
+        born = -1 if name in inputs else (uses[0] if uses else None)
+        must = [s for s in reads if born is not None and born < s[0]]
+        must += [s for s in carry_must.get(name, ()) if s]
+        may = [(u, u) for u in uses] + spans + reads
+        may += [s for s in carry_may.get(name, ()) if s]
+        answers[name] = {
+            "interval": program.live_interval(name),
+            "uses": program.uses(name),
+            "named": uses,
+            "spans": spans,
+            "must": must,
+            "hull": (min(s[0] for s in may), max(s[1] for s in may)) if may else None,
+            "resident": _is_lx_resident(graph, name),
         }
-    return out
+    return answers
 
 
 _RESULTS: dict[str, list[dict]] = {}
 
 
 def _at_hand_off(case: str) -> list[dict]:
-    """Compile ``case`` once per session; per graph handed off, both answers for
+    """Compile ``case`` once per session; per graph handed off, the answers for
     every buffer."""
     if case in _RESULTS:
         return _RESULTS[case]
@@ -212,90 +210,110 @@ def _at_hand_off(case: str) -> list[dict]:
     return graphs
 
 
-def _diffs_at_hand_off(case: str) -> dict:
-    """``{name: (model, legacy, classification)}`` for every buffer whose live
-    interval differs, over the graphs ``case`` hands off."""
-    diffs = {}
-    for i, graph in enumerate(_at_hand_off(case)):
-        for name, a in graph.items():
-            if a["model"] != a["legacy"]:
-                diffs[f"{i}:{name}"] = (a["model"], a["legacy"], a["classification"])
-    return diffs
+def _covers(interval, lo, hi) -> bool:
+    return interval is not None and interval[0] <= lo and interval[1] >= hi
 
 
 @pytest.mark.parametrize("case", sorted(_CASES))
-def test_live_intervals_match_todays_liveness_except_classified_differences(case):
-    # A classified difference must still go the way its classification predicts.
-    diffs = _diffs_at_hand_off(case)
-    wrong = {
-        n: d for n, d in diffs.items() if not difference_is_expected(d[2], d[0], d[1])
-    }
-    assert not wrong, wrong
-
-
-@pytest.mark.parametrize("case", sorted(_CASES))
-def test_uses_match_calculate_liveness_with_externs_timed_at_their_loop(case):
-    # Every buffer, classified or not: the model's uses are today's, with an extern
-    # kernel in a body timed at its outermost loop's start.
-    mismatched = {
-        f"{i}:{name}": (a["model_uses"], a["expected_uses"])
+def test_uses_are_the_slots_whose_ops_name_the_buffer(case):
+    differ = {
+        f"{i}:{name}": (a["uses"], a["named"])
         for i, graph in enumerate(_at_hand_off(case))
         for name, a in graph.items()
-        if a["model_uses"] != a["expected_uses"]
+        if a["uses"] != a["named"]
     }
-    assert not mismatched, mismatched
+    assert not differ, f"uses differ from the ops that name the buffer: {differ}"
 
 
-# The helpers on hand-built trees (CPU, stub ops). Of the compiled cases above only
-# cumsum_split_k has an op the classifications name (an extern kernel in a body),
-# and none has a non-member op in a body, so these exercise the rest.
+@pytest.mark.parametrize("case", sorted(_CASES))
+def test_live_interval_covers_every_loop_a_value_must_survive(case):
+    """A read inside a loop of a value made before it, and a carry, keep the value
+    live over that loop: each trip reads it again."""
+    uncovered = {
+        f"{i}:{name}": (a["interval"], a["must"])
+        for i, graph in enumerate(_at_hand_off(case))
+        for name, a in graph.items()
+        if any(not _covers(a["interval"], lo, hi) for lo, hi in a["must"])
+    }
+    assert not uncovered, f"reads or carries outside the live interval: {uncovered}"
+    assert any(a["must"] for graph in _at_hand_off(case) for a in graph.values()), (
+        "no buffer of this case is read in a loop it was made before"
+    )
 
 
-def _body(*ops):
-    return LoopNode("n0", list(ops), induction=None, trip_count=4, group_id=0)
+@pytest.mark.parametrize("case", sorted(_CASES))
+def test_live_interval_widens_only_for_a_use_a_read_a_carry_or_an_advance(case):
+    wider = {
+        f"{i}:{name}": (a["interval"], a["hull"])
+        for i, graph in enumerate(_at_hand_off(case))
+        for name, a in graph.items()
+        if a["interval"] is not None
+        and (a["hull"] is None or not _covers(a["hull"], *a["interval"]))
+    }
+    assert not wider, f"live intervals wider than any reason: {wider}"
 
 
-def test_legacy_interval_applies_the_overrides_with_an_exclusive_end():
-    liveness = {"x": [2, 5], "in0": []}
-    assert legacy_interval(liveness, {}, {}, "x") == (2, 5)
-    assert legacy_interval(liveness, {"x": 1}, {"x": 8}, "x") == (1, 7)
-    assert legacy_interval(liveness, {}, {}, "in0") is None
-    assert legacy_interval(liveness, {}, {}, "nope") is None
+@pytest.mark.parametrize("case", sorted(_CASES))
+def test_live_interval_covers_every_use(case):
+    outside = {
+        f"{i}:{name}": (a["interval"], a["uses"])
+        for i, graph in enumerate(_at_hand_off(case))
+        for name, a in graph.items()
+        if a["uses"] and not _covers(a["interval"], a["uses"][0], a["uses"][-1])
+    }
+    assert not outside, f"uses outside the live interval: {outside}"
 
 
-def test_difference_is_expected_accepts_only_the_predicted_direction():
-    assert difference_is_expected(None, (1, 4), (1, 4))
-    assert not difference_is_expected(None, (1, 4), (2, 4))
-    # A non-member runs every trip: the model may only cover more.
-    assert difference_is_expected("non-member-in-body", (0, 5), (1, 4))
-    assert not difference_is_expected("non-member-in-body", (2, 4), (1, 4))
-    assert not difference_is_expected("non-member-in-body", (1, 3), (1, 4))
-    # An extern runs once, before the loop: the model may only move earlier.
-    assert difference_is_expected("extern-in-body", (0, 3), (2, 6))
-    assert not difference_is_expected("extern-in-body", (2, 7), (2, 6))
-    assert not difference_is_expected("extern-in-body", (3, 6), (2, 6))
-    assert not difference_is_expected("extern-in-body", None, (2, 6))
+@pytest.mark.parametrize("case", sorted(_CASES))
+def test_live_interval_covers_every_advancing_write_loop(case):
+    uncovered = {
+        f"{i}:{name}": (a["interval"], a["spans"])
+        for i, graph in enumerate(_at_hand_off(case))
+        for name, a in graph.items()
+        if any(not _covers(a["interval"], lo, hi) for lo, hi in a["spans"])
+    }
+    assert not uncovered, f"advancing writes outside the live interval: {uncovered}"
 
 
-def test_classified_names_an_extern_kernel_in_a_body():
-    member = _Op("m", gid=(0,), counts=[4], reads=["e"])
-    program = LoopProgram([_body(_Extern("e"), member)])
-    assert classified(program, "e") == "extern-in-body"
-    assert classified(program, "m") is None
+@pytest.mark.parametrize("case", sorted(_CASES))
+def test_advancing_write_buffers_stay_out_of_lx(case):
+    """A buffer written tile by tile stays in HBM: the allocator's ``advancing``
+    residency rule refuses it, since an LX address cannot advance per tile. The
+    correctness of a mutation alias written that way rests on the refusal too: the
+    HBM pool merges aliases, and LX does not.
+
+    A positive control makes the pin non-vacuous: where a case has such a buffer,
+    some buffer of the same graphs is LX-resident, so ``_is_lx_resident`` is live
+    there and "not resident" means the allocator refused it."""
+    graphs = _at_hand_off(case)
+    resident = {
+        f"{i}:{name}": a["interval"]
+        for i, graph in enumerate(graphs)
+        for name, a in graph.items()
+        if a["spans"] and a["resident"]
+    }
+    assert not resident, f"advancing-write buffers placed in LX: {resident}"
+    if any(a["spans"] for graph in graphs for a in graph.values()):
+        assert any(a["resident"] for graph in graphs for a in graph.values()), (
+            "no buffer of this case is LX-resident at the hand-off, so the "
+            "residency check cannot tell refused from unplaceable"
+        )
 
 
-def test_classified_names_a_non_member_op_in_a_body():
-    member = _Op("m", gid=(0,), counts=[4], reads=["x"])
-    clone = _Op("clone", reads=["x"])  # no loop_member: placed, not a member
-    program = LoopProgram([_Op("x"), _body(member, clone)])
-    assert classified(program, "x") == "non-member-in-body"
-    assert classified(program, "clone") == "non-member-in-body"
-    assert classified(program, "m") is None
+# The helper on a hand-built tree (CPU, stub ops).
 
 
-def test_classified_names_an_allocation_in_a_body_a_non_member():
-    # It runs every trip where it is placed; today's liveness, by membership,
-    # puts it outside the loop.
-    reader = _Op("r", gid=(0,), counts=[4], reads=["buf"])
-    program = LoopProgram([_body(_Alloc("buf"), reader)])
-    assert classified(program, "buf") == "non-member-in-body"
+def test_advancing_spans_takes_the_outermost_advancing_loop_of_every_write():
+    # Two pending loops; the second write of w advances at the inner level only,
+    # and the alias write lands in its target.
+    w = _Op("w", gid=(0, 1), counts=[2, 3], writes=["A", "B"])
+    w._writes[1] = MemoryDep("B", _U[1] * 64, (), ())
+    k = _Op("k", gid=(0,), counts=[2])
+    alias = _Op("alias", gid=(2,), counts=[4], writes=["alias"], advance={0: 64})
+    alias.layout = _mutation(_storage("target"))
+    ops = [_Op("target"), k, w, _Op("z", gid=(0,), counts=[2]), alias]
+    program = LoopProgram(ops, input_names=())
+    assert advancing_spans(program, "A") == []  # A's index has no loop variable
+    assert advancing_spans(program, "B") == [(2, 2)]  # the inner loop, not (1, 3)
+    assert advancing_spans(program, "target") == [(4, 4)]
+    assert advancing_spans(program, "alias") == [(4, 4)]

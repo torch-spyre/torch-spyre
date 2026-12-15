@@ -45,6 +45,7 @@ from torch.utils._sympy.functions import ModularIndexing
 
 from torch_spyre._C import SpyreTensorLayout
 from torch_spyre._inductor import config
+from torch_spyre._inductor.constants import BATCH_MATMUL_FP8_OP, BATCH_MATMUL_OP
 from torch_spyre._inductor.ir import FixedTiledLayout
 from torch_spyre._inductor.scratchpad.plan_solver import TileAxis, TileSpec
 from torch_spyre._inductor.wsr import enumerate_tilings as enumerate_tilings_module
@@ -224,6 +225,8 @@ class TestOutputEnumeration(unittest.TestCase):
         self.assertTrue(build_tiling_space(op).is_empty)
 
     def test_all_output_splits_are_exact_divisors(self):
+        # With no graph to check reads against, no uneven count is offered
+        # (``TestUnevenEnumeration`` covers them).
         shape = (512, 256, 128)
         for spec in enumerate_tile_options(_pointwise_op(shape)):
             for axis in spec.axes:
@@ -251,6 +254,65 @@ class TestOutputEnumeration(unittest.TestCase):
     def test_non_computed_buffer_returns_only_untiled(self):
         opts = enumerate_tile_options(MagicMock())
         self.assertEqual(opts, [TileSpec()])
+
+
+def _copy_op(shape, held, name="buf0", source="in0"):
+    """``name[d0, d1] = source[d0, d1]`` over ``shape``, and the graph it reads
+    from: ``source`` holds ``held`` rows on the device."""
+    op = _pointwise_op(shape, name)
+    write = next(iter(op.get_read_writes().writes))
+    source_layout = _fixed_tiled_layout((held, *shape[1:]))
+    read = MemoryDep(source, write.index, write.var_names, write.size)
+    op.get_read_writes = MagicMock(
+        return_value=SimpleNamespace(reads={read}, writes={write})
+    )
+    buffers = {source: SimpleNamespace(get_layout=lambda: source_layout)}
+    return op, SimpleNamespace(try_get_buffer=buffers.get)
+
+
+class TestUnevenEnumeration(unittest.TestCase):
+    """Counts that do not divide an output range, offered where the last tile
+    may run into padding (#741 stage 2). A range of 10 has the uneven counts 3
+    (tiles of 4) and 4 (tiles of 3), both reaching 12; 6 to 9 make a last tile
+    of padding only, so they are not canonical."""
+
+    def _uneven(self, op, graph, host_dim=0):
+        with V.set_graph_handler(graph):
+            return enumerate_tilings_module._uneven_split_counts(op, host_dim)
+
+    def test_an_op_reading_nothing_along_the_range_is_offered_both(self):
+        counts, refused = self._uneven(_pointwise_op((10, 64)), SimpleNamespace())
+        self.assertEqual((counts, refused), ([3, 4], None))
+
+    def test_a_source_that_holds_the_padding_admits_them(self):
+        self.assertEqual(self._uneven(*_copy_op((10, 64), held=12)), ([3, 4], None))
+
+    def test_a_source_without_the_padding_refuses_them(self):
+        for held in (10, 11):
+            with self.subTest(held=held):
+                counts, refused = self._uneven(*_copy_op((10, 64), held=held))
+                self.assertEqual(counts, [])
+                self.assertIn("arrive padded", refused)
+
+    def test_the_menu_keeps_exact_divisors_and_adds_the_uneven(self):
+        op, graph = _copy_op((10, 64), held=12)
+        with V.set_graph_handler(graph):
+            self.assertEqual(_counts(enumerate_tile_options(op), 0), [2, 3, 4, 5, 10])
+
+    def test_without_a_graph_none_is_offered(self):
+        counts, refused = enumerate_tilings_module._uneven_split_counts(
+            _pointwise_op((10, 64)), 0
+        )
+        self.assertEqual(counts, [])
+        self.assertIn("no graph", refused)
+
+    def test_a_matmul_is_offered_none(self):
+        for reduction_type in (BATCH_MATMUL_OP, BATCH_MATMUL_FP8_OP):
+            with self.subTest(reduction_type):
+                op = _reduction_op((10, 64), (64,), reduction_type=reduction_type)
+                counts, refused = self._uneven(op, SimpleNamespace())
+                self.assertEqual(counts, [])
+                self.assertIn("matmul", refused)
 
 
 class TestReductionEnumeration(unittest.TestCase):
@@ -457,7 +519,9 @@ class TestApplyRefusals(unittest.TestCase):
         with V.set_graph_handler(GraphLowering(fx.symbolic_trace(lambda: None))):
             s0 = V.graph.sizevars.shape_env.create_symbol(8, ConstantSource("s0"))
             op = _pointwise_op(shape)
-            self.assertEqual(_counts(enumerate_tile_options(op), 1), [2, 4, 8])
+            # 3 is uneven (tiles of 3 into padding): the mock reads nothing,
+            # so no read has to hold the padding (#741 stage 2).
+            self.assertEqual(_counts(enumerate_tile_options(op), 1), [2, 3, 4, 8])
             op.layout.stride = [256 * s0, 256, 1]
             options = enumerate_tile_options(op)
         self.assertEqual(options, [TileSpec()])

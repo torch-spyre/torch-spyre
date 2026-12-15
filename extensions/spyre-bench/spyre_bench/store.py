@@ -57,7 +57,8 @@ class Store:
     name = "none"
 
     def stored_results(self, benchmark_ids, subject_id):
-        """Rows for engine.reuse_lookup: benchmark_id, subject_id, env_id, labels, validity, n, ts, run_id."""
+        """Rows for engine.reuse_lookup: benchmark_id, subject_id, env_id, labels, validity, n, ts, run_id,
+        profile_level."""
         return []
 
     def invalidations(self, run_ids):
@@ -379,6 +380,7 @@ class ClickHouseStore(Store):
                     "run_id": r["run_key"],
                     "benchmark_id": r["benchmark_key"],
                     "purpose": props.get("run.purpose", ""),
+                    "profile_level": props.get("run.profile_level", "off"),
                     "trust": "external" if any(p.get("run.trust") == "external" for p in props_all) else "internal",
                     "subject_id": subject,
                     "env_id": (env_ids.pop() or None) if len(env_ids) == 1 else None,

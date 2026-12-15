@@ -6,8 +6,27 @@
  "additionalProperties": false,
  "properties": {
   "path": {
-   "type": "string",
-   "minLength": 1
+   "description": "directory holding the store's files, as a literal or {env: NAME}/{value: X}; a shared declaration names a variable so the same Store works in any checkout",
+   "anyOf": [
+    {
+     "type": "string",
+     "minLength": 1
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "env": {
+       "type": "string",
+       "minLength": 1
+      },
+      "value": {
+       "type": "string",
+       "minLength": 1
+      }
+     }
+    }
+   ]
   }
  },
  "required": [
