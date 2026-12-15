@@ -77,6 +77,7 @@ from ..logging_utils import get_inductor_logger
 from ..loop_node import (
     LoopCarryRecord,
     all_ops,
+    flat_view,
     insert_before,
     remove_op,
     remove_ops,
@@ -846,7 +847,7 @@ def _carry_real_input_is_private(
         for out in getattr(graph, "graph_outputs", None) or []:
             if _storage_name(out) == update_name:
                 return False
-        for op in graph.operations:
+        for op in flat_view(graph.operations):
             if op is while_op:
                 continue
             reads = _operation_reads_buffer(op, update_name)
@@ -884,7 +885,7 @@ def _carry_real_input_is_private(
         if _storage_name(out) == name:
             return False
 
-    for op in graph.operations:
+    for op in flat_view(graph.operations):
         if op is while_op:
             continue  # this loop's own slots were checked just above
         reads = _operation_reads_buffer(op, name)
@@ -1114,7 +1115,7 @@ def _rewire_accumulator_output(
 
     while_out = None
     while_out_name = None
-    for child in graph.operations:
+    for child in flat_view(graph.operations):
         if not isinstance(child, ir.MultiOutput):
             continue
         if (getattr(child, "inputs", None) or [None])[0] is not while_op:
@@ -1283,7 +1284,7 @@ def elide_forwarded_carry_copies(graph: GraphLowering) -> None:
         identity_load,
     )
 
-    for op in list(graph.operations):
+    for op in list(flat_view(graph.operations)):
         if not getattr(op, "_nested_carry_forward", False):
             continue
         record = getattr(op, "_loop_carry_record", None)
