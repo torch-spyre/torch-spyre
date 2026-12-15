@@ -275,6 +275,9 @@ def _cache_store_op(dep, slot_index=None):
     op.data = mock.Mock(spec=Scatter)
     op.data.ranges = list(dep.size)
     op.data.output_indexer = output_indexer
+    # What Scatter.inner_fn_args() returns: the store builder replays
+    # output_indexer with it.
+    op.data.inner_fn_args.return_value = (Scatter._index(op.data.ranges),)
     op.dim_hints = []
     with V.set_graph_handler(mock.Mock()):
         op.get_layout.return_value = MutationLayoutSHOULDREMOVE(
