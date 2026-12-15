@@ -698,7 +698,7 @@ def _register_stl_as_constant() -> None:
     layout is a different guard, so it recompiles.
 
     ``torch._library.opaque_object`` is a private API (torch 2.14); recheck this on a
-    PyTorch upgrade (see the upgrade-pytorch-version skill).
+    PyTorch upgrade.
     """
     from torch._library.opaque_object import register_custom_class
 
