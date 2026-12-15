@@ -3106,6 +3106,14 @@ def _cost_model_divide_op(op: ComputedBuffer, max_cores: int) -> bool:
         # axes instead (measured twice: a row-parallel mm with a two-stick
         # output re-divided to {mb: 4, in: 2}, and a column-parallel pin of
         # {out: 8} came back as {mb: 2, out: 4}; the guard rejected both).
+        #
+        # Only matmuls reach this branch (everything else returns early
+        # above), but the same holds for every shard-pinned op the cost
+        # model could ever see: the pin consumes the whole machine
+        # (to_sharded requires num_shards == SENCORES; the guard requires
+        # exactly num_shards on the shard dim alone), so no valid division
+        # with extra splits exists to re-price -- re-pricing can only
+        # produce a rejected plan.
         return False
 
     rw = op_read_writes(op)
