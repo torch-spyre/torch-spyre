@@ -17807,6 +17807,40 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
 
         self.compare_with_cpu(fn, x, scale, run_eager=False)
 
+    def test_chunk_view_of_output_buffer_repro(self):
+        """Reproducer for torch-spyre#7008 (currently crashes; pins the failure).
+
+        A channel-chunk view of a fused conv+SiLU output is consumed in-graph
+        by a block that chunks and cats again, while the BASE buffer of the
+        views is also a graph output. Today this fails to compile in
+        ``_pad_restickify_input`` (``assert len(syms) == 1``: the new-stick
+        host coordinate carries more than one free symbol). The model-shaped
+        variant of this graph (YOLO26 C3k2, same issue) passes that assert and
+        silently computes wrong values instead. When fixed, replace the
+        ``assertRaises`` with ``compare_with_cpu`` of the same graph.
+        """
+        import torch.nn.functional as F
+
+        convs = []
+        for ci, co in ((128, 128), (64, 64), (32, 32), (32, 32), (64, 64)):
+            m = torch.nn.Conv2d(ci, co, 1).eval()
+            torch.nn.init.normal_(m.weight)
+            torch.nn.init.zeros_(m.bias)
+            convs.append(m)
+        A, C, D, E, Fc = convs
+
+        def fn(x):
+            b = F.silu(A(x))
+            v = b.chunk(2, 1)[1]
+            h = F.silu(C(v))
+            c = h.chunk(2, 1)
+            d = F.silu(D(c[0])) + F.silu(E(c[1]))
+            return b, Fc(torch.cat([c[0], d], 1))
+
+        x = torch.randn(1, 128, 40, 40)
+        with self.assertRaises(torch._inductor.exc.InductorError):
+            torch.compile(fn, dynamic=False)(x.to("spyre").half())
+
     def test_interleaved_rope_cpu(self, x, cos_cache, sin_cache):
         """Interleaved RoPE as vLLM's ``ApplyRotaryEmb.forward_static`` reads it."""
         positions = torch.arange(x.shape[0]) * 7 % cos_cache.shape[0]
