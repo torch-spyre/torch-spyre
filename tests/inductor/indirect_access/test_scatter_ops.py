@@ -1117,6 +1117,11 @@ def _assert_one_scatter_unmaterialized_source(fn, src, addr, Tq):
     Values alone would not catch a regression that materializes the source
     broadcast over the index's last dim (a [Tq*K, _STICK] copy) before
     scattering it: the result is the same, only slower.
+
+    The kernel also holds the destination's int32 torch.full, which runs on
+    the device since #7106 (a broadcast identity plus copies of the filled
+    buffer). Those ops have no indirect access, so the scatter is the one op
+    with an indirect output.
     """
     torch._dynamo.reset()
     with capture_op_specs() as captured:
@@ -1124,9 +1129,15 @@ def _assert_one_scatter_unmaterialized_source(fn, src, addr, Tq):
     torch._dynamo.reset()
     assert len(captured) == 1, f"expected one kernel, got {len(captured)}"
     specs = flatten_op_specs(captured)
-    assert [s.op for s in specs] == ["identity"], [s.op for s in specs]
-    (spec,) = specs
-    assert op_spec_has_indirect_output(spec), "the scatter lost its indirect output"
+    assert all(s.op == "identity" for s in specs), [s.op for s in specs]
+    scatters = [s for s in specs if op_spec_has_indirect_output(s)]
+    assert len(scatters) == 1, f"expected one scatter, got {len(scatters)}"
+    (spec,) = scatters
+    for other in specs:
+        if other is not spec:
+            assert not any(arg_has_indirect_access(a) for a in other.args), (
+                "only the scatter should access memory indirectly"
+            )
     # Arg order: index, value, output.
     value = spec.args[1]
     assert value.is_input and not arg_has_indirect_access(value)
