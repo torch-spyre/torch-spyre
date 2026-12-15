@@ -142,9 +142,6 @@ test_suite_config:
                   tags:
                     - torch.clone.1
                 - name: torch.where
-                  mode: xfail_strict
-                  raises: torch._inductor.exc.InductorError
-                  reason: an fp16-to-fp32 EA shuffle of a 32-element stick dim refuses the padded stick pair (#6685)
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -1552,7 +1549,7 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.int64
                           device: cuda:0
-                          init: randint
+                          init: randperm
                           init_args:
                             high: 1024
                       - tensor:
@@ -2541,7 +2538,7 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.int64
                           device: cuda:0
-                          init: randint
+                          init: randperm
                           init_args:
                             high: 2048
                       - tensor:
@@ -4100,7 +4097,7 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.int64
                           device: cuda:0
-                          init: randint
+                          init: randperm
                           init_args:
                             high: 1024
                       - tensor:
@@ -4990,7 +4987,7 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.int64
                           device: cuda:0
-                          init: randint
+                          init: randperm
                           init_args:
                             high: 2048
                       - tensor:

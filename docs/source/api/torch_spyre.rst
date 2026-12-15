@@ -37,7 +37,8 @@ Device Management
 
 .. function:: torch.spyre.current_device() -> int
 
-   Returns the index of the currently selected Spyre device.
+   Returns the index of the Spyre device selected on this thread. A thread
+   first used after the runtime started is on the runtime's card.
 
    .. code-block:: python
 
@@ -46,7 +47,7 @@ Device Management
 
 .. function:: torch.spyre.set_device(idx)
 
-   Sets the current Spyre device.
+   Sets the current Spyre device of this thread.
 
    :param int idx: Device index to set as current.
 
@@ -731,6 +732,20 @@ Environment Variables
      - Wall-clock budget for one CP-SAT solve (default ``60``; ``0``
        disables the limit). Applies separately to each optimization phase.
        A timeout may return a feasible plan without proving optimality.
+   * - ``CPSAT_TABLE_CAP``
+     - The largest table, in entries, that the table lowering of the CP-SAT
+       cost objective (``scratchpad/cpsat_table_lowering.py``) makes
+       (``config.cpsat_table_cap``; default ``8192``). By default an
+       objective that needs a larger table is refused with
+       ``TableLoweringError``, which fails the compile: raise the cap, or
+       set ``CPSAT_TABLE_LOWERING_FALLBACK``
+   * - ``CPSAT_TABLE_LOWERING_FALLBACK``
+     - What a CP-SAT solve does when the table lowering refuses its cost
+       objective, for a table past ``CPSAT_TABLE_CAP`` or a node it has no
+       lowering for (``config.cpsat_table_lowering_fallback``; default
+       ``0``). ``0`` fails the compile with ``TableLoweringError``. ``1``
+       logs a warning that names the refusal and solves by the
+       lexicographic ladder objective instead, which prices no relayout
    * - ``HBM_POOL_PLANNING``
      - Enable HBM-pool planning for intermediates not in LX
        (default ``1``)
@@ -746,25 +761,17 @@ Environment Variables
        and ``0``/``false``/``no``; invalid values raise an error. The resolved
        boolean is part of the kernel cache key. See
        :doc:`/compiler/working_set_reduction` for Python configuration.
-   * - ``SPYRE_CORE_ID_K_FAST_EMISSION``
-     - Permute physical core IDs at SDSC emission so K-collaborator cores
-       sit on adjacent ring positions, reducing PSUM chain hops (default
-       ``1``)
+   * - ``SPYRE_K_FAST_PLAIN_REDUCTIONS``
+     - Give split plain reductions (sum, mean, max, min, prod, exx2, absmax and
+       quantscalepertokenfp8) the K-fast core order of split-K matmuls, so the
+       cores that share one output slice get adjacent core IDs (default ``1``)
    * - ``BUNDLE_SYMBOLIC_ARGS``
      - Emit LPDDR5 tensor addresses as runtime symbols rather than baked
        integers (default ``1``)
    * - ``LAYOUT_SOLVER``
      - LX scratchpad layout solver strategy: ``cpsat`` (default),
-       ``greedy``, ``bestfit``, ``firstfit``, ``simulated_annealing``.
+       ``bestfit``, ``firstfit``, ``simulated_annealing``.
        See :doc:`/compiler/scratchpad_planning`
-   * - ``ALLOW_EXHAUSTIVE_SEARCH``
-     - Allow ``CO_OPTIMIZING_LX_PLANNING`` to fall back to
-       ``ExhaustiveSearchSolver`` (an expensive DFS over core-division
-       candidates) when ``LAYOUT_SOLVER`` names a solver that is not
-       natively core-division-capable -- ``greedy``, ``bestfit``,
-       ``firstfit``, or ``cpsat`` without ``ortools`` installed (default
-       ``0``; without this set, that combination raises ``ValueError``
-       instead). See :doc:`/compiler/scratchpad_planning`
    * - ``SPYRE_INDUCTOR_ENABLE_REDUCTION_TILING``
      - Enable reduction tiling in the pre-scheduling pipeline (default
        ``1``)
@@ -937,8 +944,10 @@ Environment Variables
        ``MOCK``)
    * - ``LOCAL_RANK``
      - Per-process rank set by torchrun. Seeds the logical Spyre device
-       index when ``set_device()`` has not been called (0 when unset;
-       invalid or out-of-range values raise)
+       index of a thread first used before the runtime starts, when
+       ``set_device()`` has not been called (0 when unset; invalid or
+       out-of-range values raise). A thread first used after it starts
+       gets the runtime's card
 
 **Internal:**
 

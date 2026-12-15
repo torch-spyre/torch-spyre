@@ -232,16 +232,20 @@ allocated and `dimShape_ = 128`. Host column 96 is in the second pair
 * **Stick pairs must be allocated:** the stick dim must be allocated as whole
   stick pairs (`allocated_sticks` is even). A stick dim of 96 uses 3 FP32
   sticks of data but 4 are allocated, so it is supported.
-* **Stick dims narrower than 64:** a 16-bit stick dim narrower than 64 elements
-  (for example 16, 32 or 44) is converted to a single FP32 stick, so half of
-  each pair has nowhere to go. These tensors are rejected instead of being
-  read or written wrong:
-
-```text
-  DL16_TO_FP32 element arrangement requires whole stick pairs along the stick
-  dimension, but 1 sticks are allocated
-```
-
+* **Stick dims of at most 32 elements:** a 16-bit stick dim of at most 32
+  elements is converted to a single FP32 stick. `insert_staggered_ea_padding`
+  completes its pair with an outermost device dim of size 2 and `stride_map` 0
+  that records `valid_elements[(0,)] == 1` (a `(4, 16)` result has
+  `device_size` `[2, 1, 4, 32]`), and the host copy reads that dim as the
+  second stick of the pair. Wider stick dims fill whole pairs without it: 33 to
+  64 elements take two FP32 sticks. Such a padded pair is copied only as the
+  whole tensor, to or from a host tensor with its strides. A D2H copy of a
+  slice therefore copies the whole tensor and takes the slice on the CPU (see
+  *Known limitations*). An H2D copy into a slice, a copy to or from a host
+  view with gaps between rows, and an H2D copy into a view that merges the
+  stick dim with another host dim (`y.view(-1)`) raise instead of being read
+  or written wrong ([#6705][issue-6705], [#6648][issue-6648],
+  [#6932][issue-6932], [#7094][issue-7094]).
 * **Stick dimension:** the stick dim must be identified unambiguously from the
   tile map, otherwise `Unable to determine the stick dimension for
   DL16_TO_FP32` is raised.
@@ -398,7 +402,8 @@ directions.
 | :--- | :--- | :--- |
 | fp16 to fp32 | multiple of 64 (64, 128, ...) | Supported. |
 | | not a multiple of 64 but at least 64 (68, 96, 100, 160, ...) | Supported. The permutation covers the allocated pairs. |
-| | narrower than 64 (16, 32, 44, ...) | Rejected: `requires whole stick pairs`. |
+| | 33 to 63 (33, 44, 60) | Supported. The two FP32 sticks form one pair. |
+| | at most 32 (8, 16, 32) | Supported for whole-tensor copies. The pair is completed by padding; see *Constraints*. |
 | fp32 to fp16 | multiple of 64 (64, 128, ...) | Supported. |
 | | a whole stick plus a partial stick (100) | Supported. |
 | | a single partial stick (16, 44) | Supported. |
@@ -407,6 +412,12 @@ directions.
 All of the above apply to any rank, and to both directions (restore on D2H,
 apply on H2D): the stick dim is the last dim and the other dims get an
 identity entry.
+
+### Ops that require STANDARD inputs
+
+`topk` and `spyre::non_zero_pos_to_idx` (a scan) only accept STANDARD operands.
+`insert_ea_shuffle` shuffles every staggered operand of these ops back to
+STANDARD, even when the op has a single operand.
 
 ### Known limitations
 
@@ -417,30 +428,23 @@ identity entry.
 * **Slices of the device tensor:** the `dimwise_ea` entries describe the whole
   device tensor, not the slice. For a slice, flex packs the sticks the copy
   touches into a compact staging buffer and rebases the DCSIs onto it, but not
-  `dimwise_ea`, which the data conversion then applies to the packed buffer as
-  if it were the whole tensor. Whether that gives the right elements depends on
-  the arrangement and the slice:
-  * A stagger inside one stick (`FP32_TO_DL16`, `QFP8CH`) survives the packing,
-    which keeps sticks whole, so a D2H copy of a slice gives the right elements
-    whenever the entries stay inside their coordinate space.
-  * `DL16_TO_FP32` staggers across a pair of sticks, so the packed sticks must
-    keep their pairs: `y[:, 8:40]` of a `(4, 128)` result (sticks 0 and 1) is
-    right, `y[:, 32:96]` (sticks 1 and 2) is not. Some row slices are wrong too
-    (`y[1:3]` of a `(4, 128)` result), while others are right (`y[:, 1:2]` of a
-    `(2, 3, 128)` one).
-  * When a host dim of the slice no longer maps to its device dim (for example
-    `y[1]` of a 3D tensor), the entries reach past their coordinate space and
-    the data conversion fails its index check, leaving the stream in an error
-    state.
-  * An H2D copy into a slice mostly fails in the data conversion
-    (`output_dimwise_ea_ extent ... exceeds output buffer capacity`).
+  `dimwise_ea`, which the data conversion would then apply to the packed buffer
+  as if it were the whole tensor. A direct copy of a slice could therefore
+  return wrong values (`y[:, 32:96]` or `y[1:3]` of a `(4, 128)`
+  `DL16_TO_FP32` result) or fail in the data conversion and leave the stream in
+  an error state (`y[1]` of a 3D tensor). So, for every staggered arrangement:
+  * A D2H copy of a slice (`y[...].cpu()`) copies the whole tensor and takes the
+    slice on the CPU. It gives the right elements, but it moves the whole
+    tensor, even for a small slice.
+  * An H2D copy into a slice (`y[...].copy_(x)`) raises a `RuntimeError` and
+    leaves the tensor unchanged, including the few such copies that happened to
+    work. Update the whole tensor on the CPU and copy it back instead.
 
-  `generate_dci` rejects, with a `RuntimeError`, only the copies known to fail:
-  a D2H copy whose entries would reach past their coordinate space, a D2H copy
-  of a `DL16_TO_FP32` stick-dim slice that touches part of a stick pair, and any
-  H2D copy into a slice of a `QFP8CH` tensor. Other slice copies of
-  `DL16_TO_FP32` and `FP32_TO_DL16` tensors behave as before, including the
-  `DL16_TO_FP32` row slices that return wrong values. Copy the whole tensor
-  instead.
+  Both limits can go once flex rebases `dimwise_ea` onto the compact buffer
+  (issue [#6705][issue-6705]).
 
 [issue-5556]: https://github.com/torch-spyre/torch-spyre/issues/5556
+[issue-6648]: https://github.com/torch-spyre/torch-spyre/issues/6648
+[issue-6705]: https://github.com/torch-spyre/torch-spyre/issues/6705
+[issue-6932]: https://github.com/torch-spyre/torch-spyre/issues/6932
+[issue-7094]: https://github.com/torch-spyre/torch-spyre/issues/7094

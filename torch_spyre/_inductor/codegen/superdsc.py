@@ -35,6 +35,7 @@ from torch_spyre._inductor.constants import (
     FP16_MAX,
     FP16_MIN,
     FP32TOINT32_OP,
+    COUNT_NON_ZERO_OPS,
     FP8TODL16_OP,
     IDENTITY_OP,
     INPUT_DIM_LABELS,
@@ -48,8 +49,10 @@ from torch_spyre._inductor.constants import (
     POOL_OPS,
     QUANTSCALEPERTOKENFP8_OP,
     RESTICKIFY_OP,
+    SCAN_OPS,
     SHUFFLE_OP,
     SPYRE_INT32_OPS,
+    SPYRE_I16_TO_FP32_OPS,
     TOPK_OPS,
     INDEX_MASKING_OPS,
 )
@@ -101,10 +104,6 @@ class SDSCArgs:
     element_arrangement: ElementArrangement = dataclasses.field(
         default_factory=lambda: ElementArrangement.STANDARD
     )
-    # Elements in the tensor's stick dim as laid out on the device (padded to
-    # whole sticks, and to whole stick pairs for DL16_TO_FP32), summed over all
-    # cores. None when the stick dim is not part of dim_order.
-    stick_device_size: int | None = None
     # Sharded storage: each core addresses its own chunk (see sharded_hbm.py).
     non_unified_shard_bytes: int = 0
     # SDSC-dim symbol of the shard dim (already mapped to the dim label),
@@ -180,6 +179,8 @@ class SDSCSpec:
     input_coord_sizes: dict = dataclasses.field(default_factory=dict)
     emit_memorg_padding: bool = False
     completed_producer_cores: tuple[int, ...] = ()
+    # SDSC label of the scanned dim (scanDim_); None for non-scan ops.
+    scan_dim: Symbol | None = None
 
     def __str__(self) -> str:
         iter_space = ", ".join(f"{k}={v}" for k, v in self.iteration_space.items())
@@ -1340,11 +1341,17 @@ def _get_data_format(op, device_dtype):
 def _get_sdsc_spec_data_format(op, arg_data_format):
     """Return the SDSC compute format for an operation.
 
-    dtype-conversion ops (fp32↔int32) and native int32 ops (addi32toi32,
-    muli32toi32) are bound to IEEE_FP32.  All other ops pass the tensor
+    dtype-conversion ops (fp32↔int32), native int32 ops (addi32toi32,
+    muli32toi32) and the int16-word-to-fp32 ops (i16_low24_to_fp32,
+    i16_top3_to_fp32) are bound to IEEE_FP32.  All other ops pass the tensor
     format through unchanged.
     """
-    if op in (FP32TOINT32_OP, INT32TOFP32_OP, *SPYRE_INT32_OPS):
+    if op in (
+        FP32TOINT32_OP,
+        INT32TOFP32_OP,
+        *SPYRE_INT32_OPS,
+        *SPYRE_I16_TO_FP32_OPS,
+    ):
         return DataFormats.IEEE_FP32
     return arg_data_format
 
@@ -1683,7 +1690,6 @@ def _create_sdsc_tensors(
             d for d in dim_order if d not in reduced_dims
         ] + reduced_dims
 
-        stick_device_size = None
         # The K axis of a QFP8WT 2D stick is device coordinate -2.
         qfp8wt_k_sym = None
         if is_qfp8wt_2d_stick and len(arg.device_coordinates) >= 2:
@@ -1697,12 +1703,22 @@ def _create_sdsc_tensors(
             # Locate live roles by coordinate identity so that slot cannot
             # shift an outer role onto the wrong device extent.
             physical_axis = _unambiguous_physical_axis(arg, dim, symbol_mapping)
-            if dim == stick_dim and physical_axis not in gap_factor_by_inner_axis:
+            if (
+                dim == stick_dim
+                and physical_axis not in gap_factor_by_inner_axis
+                and not any(
+                    physical_axis is not None and axis > physical_axis
+                    for axis in gap_factor_by_inner_axis
+                )
+            ):
                 # Keep the positional handling for ordinary stick dimensions.
                 # When a tiled-away axis precedes the stick's block axis,
                 # however, include its gap just as for a non-stick dimension:
                 # [Hkv, G, D/64, D%64] with G tiled to one still has a G*D
                 # stride between heads, even if one core handles several heads.
+                # Likewise when a tiled-away role's gap folds into a live axis
+                # inside the block axis: in [D/64, Hkv, G, S, D%64] the
+                # positional lookup would read G's extent as the stick count.
                 physical_axis = None
 
             if has_indirect_access and (
@@ -1783,8 +1799,6 @@ def _create_sdsc_tensors(
                     stick_size = arg.device_dtype.elems_per_stick()
                     dev_dim_size *= stick_size
                     it_dim_size = ((it_dim_size - 1) // stick_size + 1) * stick_size
-            if dim == stick_dim:
-                stick_device_size = dev_dim_size
 
             if has_indirect_access:
                 max_dim_sizes[dim] = compute_indirect_max_dim_sizes(
@@ -2052,7 +2066,6 @@ def _create_sdsc_tensors(
             related_value_tensor_idx=related_val_idx,
             device_tile_advance_expr=arg.device_tile_advance_expr,
             element_arrangement=arg.element_arrangement,
-            stick_device_size=stick_device_size,
             non_unified_shard_bytes=arg.non_unified_shard_bytes,
             non_unified_shard_dim=(
                 # Map the planner's raw pinned symbol to the emitted dim
@@ -2084,6 +2097,10 @@ def _get_op_func(
         return op
     # quantscalepertokenfp8 maps directly to deeptools operator (no "nonstick" suffix)
     if op == QUANTSCALEPERTOKENFP8_OP:
+        return op
+    # count_non_zero_* are nonstick reductions, but deeptools names the opfunc
+    # without the suffix (SuperDSC-Bundle spec: "count_non_zero_round_up").
+    if op in COUNT_NON_ZERO_OPS:
         return op
     if (
         is_reduction
@@ -2279,37 +2296,6 @@ def _extend_restickify_to_padded(
         )
 
 
-def extend_shuffle_to_padded(
-    op_spec: OpSpec,
-    sdsc_iteration_space: dict,
-    symbol_mapping: dict,
-) -> None:
-    """Extend sdsc_iteration_space[stick_sym] to the largest stick extent of any arg.
-
-    A staggered operand (DL16_TO_FP32) is padded to whole stick pairs, e.g. 4
-    fp32 sticks for 68 elements, while the stick-aligned iteration space only
-    covers 3. The staggered element order is only defined over whole pairs, so a
-    shuffle must iterate the full padded extent of its widest operand.
-    """
-    for arg in op_spec.args:
-        _, stick_sym = _get_device_dim_order(arg, symbol_mapping)
-        if stick_sym is None or stick_sym not in sdsc_iteration_space:
-            continue
-        extent = math.prod(
-            size
-            for size, coord in zip(arg.device_size, arg.device_coordinates)
-            if stick_sym in coord.subs(symbol_mapping).free_symbols
-        )
-        if extent > sdsc_iteration_space[stick_sym]:
-            logger.debug(
-                "extend_shuffle_to_padded: extending %s %d -> %d",
-                stick_sym,
-                sdsc_iteration_space[stick_sym],
-                extent,
-            )
-            sdsc_iteration_space[stick_sym] = extent
-
-
 def _inject_implicit_conv_kernel_dims(
     is_conv2d: bool,
     op_spec: OpSpec,
@@ -2444,6 +2430,22 @@ def _topk_injected_dims(
     return injected
 
 
+def _scan_dim_label(op_spec: OpSpec, symbol_mapping: dict) -> Symbol:
+    """SDSC label of the dim a scan op runs along, from its iteration space.
+
+    The label comes from ``symbol_mapping``, never from the host position: the
+    iteration-space order is not the host order (a 64x128 scan over dim 0 emits
+    ``mb_=128, out_=64``).
+    """
+    name = op_spec.op_info.get("scan_dim")
+    if name is None:
+        raise Unsupported(f"{op_spec.op}: op_info has no scan_dim")
+    for sym in op_spec.iteration_space:
+        if sym.name == name:
+            return symbol_mapping[sym]
+    raise Unsupported(f"{op_spec.op}: scan dim {name} is not in the iteration space")
+
+
 def _changes_element_arrangement(spec, is_ea_shuffle: bool) -> bool:
     """True for ops that reorder elements within a stick."""
     if is_ea_shuffle:
@@ -2538,6 +2540,9 @@ def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
         symbol_mapping[sym]: wk_slice
         for sym, (_, wk_slice) in op_spec.iteration_space.items()
     }
+    scan_dim = None
+    if op_spec.op in SCAN_OPS:
+        scan_dim = _scan_dim_label(op_spec, symbol_mapping)
     if op_spec.core_id_to_work_slice is None:
         raise ValueError("OpSpec is missing its finalized core mapping")
     core_id_to_work_slice = {
@@ -2775,8 +2780,6 @@ def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
         )
     elif is_restickify:
         _extend_restickify_to_padded(op_spec, sdsc_iteration_space, symbol_mapping)
-    elif is_ea_shuffle:
-        extend_shuffle_to_padded(op_spec, sdsc_iteration_space, symbol_mapping)
 
     injected_dims = {"mb_sym": mb_sym} if mb_sym else {}
     if reinstated_unit_spatial:
@@ -2968,8 +2971,9 @@ def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
         else len(args)
     )
 
-    if _is_topk(op_spec.op):
-        num_inputs = 1  # topk has exactly 1 input tensor and 1 output tensor
+    if _is_topk(op_spec.op) or op_spec.op in COUNT_NON_ZERO_OPS:
+        # topk and the count ops have exactly 1 input tensor and 1 output tensor
+        num_inputs = 1
 
     if _is_index_masking_op(op_spec.op):
         # keep/mask_by_index have exactly 2 input tensors (values, indices)
@@ -3138,6 +3142,7 @@ def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
             coordinate_masking=coordinate_masking,
             indirect_access_indices=indirect_access_indices,
             completed_producer_cores=op_spec.completed_producer_cores,
+            scan_dim=scan_dim,
             debug_handle=op_spec.debug_handle,
             # At most one of these is non-empty for a given op (pool / depthwise
             # / forward-conv are mutually exclusive), so the keys never collide.
