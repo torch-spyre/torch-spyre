@@ -595,7 +595,11 @@ about 15 ms with the derived layout.
   branches on a small row count, so lower it only for tensors that take no
   such branch, page tables for example. The cap is the number of candidate
   iterations of a loop over the declared dimension, one correction slot
-  each, and has no measured cost at the step up to 256. The compiled
+  each. The host fills every slot on each launch and, where the runtime
+  guide's conditions on program correction hold (among them a correction of
+  at most 1 MiB and no other loop around the declared one), the upload is
+  cut to the slots the launch runs, so a launch at a small count pays the
+  host fill of the cap and the upload of its own count. The compiled
   program carries one slot per bucket, so compile work grows with the
   count. Runs at 128 and 256 buckets compiled and ran (#6432).
 - The tensor's current size in the reserved dimension must itself be within
@@ -724,10 +728,14 @@ def fn(x, routing):
 ```
 
 - The loop runs the first `cnt[0, 0]` tiles, at least one and at most its
-  static trip count; a larger value runs every tile, a value below one runs one.
+  static trip count; a larger value runs every tile, a value below one runs one,
+  since the device loop tests its count only after the first trip. A walk that
+  may run no trip at all needs a statically empty operand instead.
 - The loop is still written for its static trip count, which is what runs on
   CPU and in eager mode. Trips past the count must therefore be harmless: read a
-  pad row and write to a row nobody reads.
+  pad row and write to a row nobody reads. With `out=`, use `out_dim=Gather`
+  and send those trips to a sink row; an int `out_dim` is refused, because on
+  CPU it would write them into `out`.
 - In a nested loop the count may move with the outer loops: each outer trip can
   read its own row, as in `for_each_tile(outer, (x, cnt), dims=(0, Slice(0, 1)),
   ...)` with an inner loop passed `active_count=` the outer tile of `cnt`.

@@ -1,0 +1,47 @@
+# yaml-language-server: $schema=../../../core/schemas/resources.schema.json
+# An offline batch: the tokens per second sustained with the batch all queued.
+# `prompts` is the batch size; input_len and output_len are the workload's own
+# fields, so the stored id and the definition cannot disagree.
+apiVersion: bench/v1alpha1
+kind: Benchmark
+metadata:
+  name: throughput
+  description: An offline batch at a declared input and output length.
+spec:
+  type: perf
+  level: model
+  system: from-slot
+  workload:
+    type: llm/throughput
+    flags: {bench_type: throughput}
+    input_len: 64
+    output_len: 64
+    prompts: 16
+    load: {executor: batch, requests: 16}
+  run:
+    cache: warm
+  context:
+    length_mode: fixed
+    token_basis: tokenizer
+  identity:
+    mode: ingest
+    profile: serve
+    discriminators:
+      - {key: run_mode, value: throughput}
+      - {key: input_len, from: case.input_len}
+      - {key: output_len, from: case.output_len}
+  matrix:
+    name_template: '{case}'
+    axes:
+      case:
+        slot: decoder_throughput
+        token: '{name}'
+        set:
+          tier: '{tier}'
+          est_hours: '{est_hours}'
+          system: '{system}'
+          environment: '{environment}'
+          workload.input_len: '{input_len}'
+          workload.output_len: '{output_len}'
+          workload.prompts: '{prompts}'
+          identity.name: '{name}'

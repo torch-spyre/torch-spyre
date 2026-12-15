@@ -5,6 +5,9 @@ derives their identity, and plans runs with reuse, invalidation and qualificatio
 CLI: `plan` marks each case run, reuse or skip, `run` executes a plan's declared commands and hands the raw outputs to
 the ingest, and `verdict` prints the stored verdict of a run. It writes no database rows itself.
 
+> **New here?** [`QUICKSTART.md`](QUICKSTART.md) — what it is, the bundles it ships, and a nightly
+> and weekly run end to end, in one page.
+>
 > **Concepts, kinds and naming:** [`docs/README.md`](docs/README.md). **Developer guides:** [`docs/dev/`](docs/dev/README.md).
 
 ## Why identity is derived
@@ -17,9 +20,11 @@ see [`docs/README.md`](docs/README.md#ingest-identity).
 
 ## First consumer
 
-`benchmarks/` at the repository root is the torch-spyre catalog. Its Benchmarks use `identity: {mode: ingest,
-profile: perf-kernel}` and a conformance check recomputes their ids with the ingest's own `report.xml` parser
-(`make bench-check-ids`); the advisory `bench-nightly` workflow runs it. See [`benchmarks/README.md`](../../benchmarks/README.md).
+`benchmarks/` at the repository root is the torch-spyre catalog. It declares no Benchmark of its own: it adopts the
+`kernel-ops` and `model-layer` bundles this package ships (`spyre-bench suites`) and supplies the command and the
+`identity: {mode: ingest, profile: kernel}` block per suite. A conformance check recomputes every id with the ingest's
+own `report.xml` parser (`make bench-check-ids`); the advisory `bench-nightly` workflow runs it.
+See [`benchmarks/README.md`](../../benchmarks/README.md).
 
 ## Install
 
@@ -41,6 +46,7 @@ spyre-bench validate examples/llm-demo --central examples/central
 spyre-bench validate examples/postgres-demo --pack examples/packs/postgres-example
 spyre-bench explain serve_demoa_tp4_c5_all --catalog examples/llm-demo --central examples/central
 spyre-bench ids --catalog examples/ingest-demo --central examples/central --inputs
+spyre-bench list --cases --catalog examples/llm-demo --central examples/central   # every case the catalog expands to
 spyre-bench dataset add ./data.jsonl --display-name "Name" --license internal   # dry run; --apply writes
 spyre-bench dataset list --benchmarks-dir examples/llm-demo --central examples/central
 spyre-bench gen-schemas --check

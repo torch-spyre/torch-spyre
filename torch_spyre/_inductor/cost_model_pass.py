@@ -80,6 +80,7 @@ from .cost_features import extract_op_features
 from .logging_utils import get_inductor_logger
 from .loop_facts import counted_loop_path
 from .loop_node import all_ops
+from .loop_queries import LoopProgram
 
 logger = get_inductor_logger("cost_model_pass")
 
@@ -464,11 +465,13 @@ def build_report(operations: list, params: CostParams | None = None) -> CostRepo
     # (fusion.py returns the node list untouched), so every op is its own kernel.
     fuses = bool(getattr(config, "bundle_symbolic_args", True))
 
+    # Loop queries only, so no input names: a buffer query would raise.
+    program = LoopProgram(operations)
     for op in all_ops(operations):
         feats = None
         if _is_modellable(op):
             try:
-                feats = extract_op_features(op)
+                feats = extract_op_features(op, program=program)
                 feats._loop_group_id = _loop_group_id(op)
                 feats._buffer = getattr(op, "get_name", lambda: None)()
             except Exception:  # noqa: BLE001 - skip ops the extractor cannot model

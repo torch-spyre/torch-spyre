@@ -65,6 +65,7 @@ def test_the_split_report_is_stored_under_the_catalog_ids(tmp_path, monkeypatch)
     runner = load("run_kernel_case")
     results, _ = ids.load_ingest()
     from spyre_clickhouse_ingest import schema
+    from spyre_bench import planfile
 
     cases = ids.declared()
     suite = tmp_path / "suite"
@@ -86,11 +87,14 @@ def test_the_split_report_is_stored_under_the_catalog_ids(tmp_path, monkeypatch)
             if disc["record_type"] == "model"
             else ["--op", inp["name"], "--shape", disc["input_shapes"]]
         )
-        raw = tmp_path / "raw" / name
+        # A case name may contain '/', so it is never a path component: the engine slugs it for
+        # cases/<slug>, and collect_ingest_xml copies from that directory name.
+        flat = planfile.slug(name)
+        raw = tmp_path / "raw" / flat
         assert (
             runner.main([*args, "--suite-dir", str(suite), "--raw-dir", str(raw)]) == 0
         )
-        shutil.copyfile(raw / "report.xml", xml_dir / f"{name}.xml")
+        shutil.copyfile(raw / "report.xml", xml_dir / f"{flat}.xml")
 
     def tables(cls=schema.Table):
         for sub in cls.__subclasses__():

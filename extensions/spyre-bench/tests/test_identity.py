@@ -501,19 +501,61 @@ def vllm_block(b):
     ]
 
 
+def only_disc(profile, bindings):
+    """A block that binds just `bindings`, leaving the rest of its profile's keys to the profile."""
+
+    def change(b):
+        b["profile"] = profile
+        b["discriminators"] = [{"key": k, "value": v} for k, v in bindings.items()]
+
+    return change
+
+
+def without_disc(profile, key):
+    """vllm_block minus one key, to show which keys the profile does not supply."""
+
+    def change(b):
+        vllm_block(b)
+        b["profile"] = profile
+        b["discriminators"] = [d for d in b["discriminators"] if d["key"] != key]
+
+    return change
+
+
 class Profiles(unittest.TestCase):
     def test_profile_key_lists(self):
         self.assertEqual(block_errors("vllm-ok", vllm_block), "")
         self.assertEqual(engine.ID_PROFILES["vllm-sweep"][:5], engine.ID_PROFILES["vllm"])
-        self.assertIn(
-            "profile vllm hashes exactly", errors_of("vllm-bad", lambda b: (vllm_block(b), b["discriminators"].pop()))
-        )
+        # A key the profile binds may be left out; one that picks out the shape may not.
+        self.assertEqual(block_errors("vllm-filled", only_disc("vllm", {"run_mode": "serve"})), "")
+        self.assertIn("profile vllm hashes exactly", errors_of("vllm-bad", without_disc("vllm", "run_mode")))
         self.assertIn("never writes", errors_of("perf-short", lambda b: b["discriminators"].pop()))
         self.assertNotIn("matches no stored row", errors_of("perf-short2", lambda b: b["discriminators"].pop()))
         self.assertIn(
             "unknown key 'tensor_parallel' for profile perf-kernel",
             errors_of("perf-foreign", lambda b: b["discriminators"].append({"key": "tensor_parallel", "value": "1"})),
         )
+
+    def test_profile_fills_its_own_bindings(self):
+        """What the profile supplies, what it refuses to guess, and that filling never rebinds."""
+        serve = {"profile": "serve", "discriminators": [{"key": "run_mode", "value": "serve"}]}
+        done = engine.profile_discriminators(serve)
+        self.assertEqual([d["key"] for d in done], list(engine.ID_PROFILES["serve"]))
+        self.assertEqual(done[0], {"key": "record_type", "value": "model"})
+        self.assertEqual(done[2], {"key": "tensor_parallel", "from": "system.tp"})
+        # An override replaces the binding whole, never both `value` and `from`.
+        over = engine.profile_discriminators(
+            {"profile": "serve", "discriminators": [{"key": "input_len", "from": "case.shape.input_len"}]}
+        )
+        bound = [d for d in over if d["key"] == "input_len"]
+        self.assertEqual(bound, [{"key": "input_len", "from": "case.shape.input_len"}])
+        # run_mode picks out the shape, so no profile supplies it.
+        self.assertNotIn("run_mode", [d["key"] for d in over])
+        # A profile with no bindings is untouched; a foreign key survives for lint.
+        kernel = {"profile": "kernel", "discriminators": [{"key": "record_type", "value": "op"}]}
+        self.assertEqual(engine.profile_discriminators(kernel), kernel["discriminators"])
+        extra = engine.profile_discriminators({"profile": "serve", "discriminators": [{"key": "color", "value": "x"}]})
+        self.assertEqual(extra[-1], {"key": "color", "value": "x"})
 
     def test_generic_profile(self):
         def generic(keys):

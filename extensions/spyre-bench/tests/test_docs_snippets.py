@@ -18,8 +18,10 @@ A fenced block of language yaml, json, python or bash must carry `validated` in 
 
   python       exec        run the block in the doc's workspace; it must exit 0
   yaml/python  file=P      the block equals examples/P (leading comment lines ignored)
+               bundle=P    the block equals spyre_bench/suites/P, a shipped benchmark bundle
                packbase=N as=R cat=C
                            copy examples/packs/N, write the block at R, validate catalog examples/C with that pack
+               catalog=P   the block occurs verbatim in spyre_bench/catalogs/P, a shipped shared catalog
                in=P        the block occurs verbatim in examples/P
                base=C as=R [central=A,B] [pack=A,B] [expect=error:TEXT]
                            copy examples/C, write the block at R, run `validate`; pass unless expect says otherwise
@@ -27,7 +29,8 @@ A fenced block of language yaml, json, python or bash must carry `validated` in 
                sidecar     the block is a metrics.json the engine reads without notes
                env-file    the block is a --env-file the engine accepts
                subset-of=G the block is a recursive subset of the JSON file matching glob G in the doc's workspace
-  bash         every command is `spyre-bench ...`, run in the doc's workspace (a temp dir that links `examples/`);
+  bash         every command is `spyre-bench ...`, run in the doc's workspace (a temp dir that links `examples/`
+               and the shipped `catalogs/`, so a block can pass `--central catalogs/llm`);
                a trailing `# exit=N` states a non-zero expected exit
 
 Other languages (sh, text, make, console) are not run; an `sh` block may not contain a spyre-bench command.
@@ -47,6 +50,8 @@ from pathlib import Path
 
 EXT = Path(__file__).resolve().parent.parent
 X = EXT / "examples"
+SUITES = EXT / "spyre_bench" / "suites"
+CATALOGS = EXT / "spyre_bench" / "catalogs"
 DOCS = EXT / "docs"
 DEV = DOCS / "dev"
 MUST_VALIDATE = {"yaml", "yml", "json", "python", "bash"}
@@ -146,6 +151,9 @@ class Workspace:
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self.tmp.name)
         (self.dir / "examples").symlink_to(X)
+        # A doc block cannot run `spyre-bench catalogs --path llm` in a command
+        # substitution, so the shared catalogs get a fixed name to pass --central.
+        (self.dir / "catalogs").symlink_to(CATALOGS)
 
     def close(self):
         self.tmp.cleanup()
@@ -211,6 +219,16 @@ class DocsSnippets(unittest.TestCase):
             p = subprocess.run([sys.executable, "-c", b.text], capture_output=True, text=True, cwd=ws.dir, env=ENV)
             return None if p.returncode == 0 else f"exited {p.returncode}: {(p.stdout + p.stderr).strip()[:400]}"
         if b.lang in ("yaml", "yml", "python"):
+            if "bundle" in a:
+                f = SUITES / a["bundle"]
+                if not f.is_file():
+                    return f"{f.relative_to(EXT)} does not exist"
+                return None if uncomment(b.text) == uncomment(f.read_text()) else "differs from " + a["bundle"]
+            if "catalog" in a:
+                f = CATALOGS / a["catalog"]
+                if not f.is_file():
+                    return f"{f.relative_to(EXT)} does not exist"
+                return None if b.text.strip("\n") in f.read_text() else "not found verbatim in " + a["catalog"]
             if "file" in a or "in" in a:
                 f = X / (a.get("file") or a["in"])
                 if not f.is_file():
