@@ -416,6 +416,10 @@ convert_string_to_datatype_pair(const std::string& type_name) {
           spyre_comms::TensorDataTypeEnum::dt_undef};
 }
 
+void SpyreCCLBackend::check_comms_tensor(const at::Tensor& tensor) {
+  static_cast<void>(getTensorInfo(tensor));
+}
+
 spyre_comms::TensorInfo SpyreCCLBackend::getTensorInfo(
     const at::Tensor& input) {
   spyre::check_collective_storage(input);
@@ -597,10 +601,19 @@ void SpyreCCLBackend::check_allgather(
 
   const auto& input = inputTensors[0];
   spyre::check_collective_device(input);
-  TORCH_INTERNAL_ASSERT(
-      c10::multiply_integers(spyre::get_spyre_tensor_sizes(input)) >=
-          input.numel(),
-      "Collective input exceeds its device descriptor extent");
+  const auto descriptor_numel =
+      c10::multiply_integers(spyre::get_spyre_tensor_sizes(input));
+  TORCH_INTERNAL_ASSERT(descriptor_numel >= input.numel(),
+                        "Collective input exceeds its device descriptor "
+                        "extent");
+  // allgather() borrows or clones a zero-offset input whose descriptor covers
+  // more than it; any other input goes to spyre-comms as it is.
+  if (!(input.storage_offset() == 0 && descriptor_numel > input.numel())) {
+    check_comms_tensor(input);
+  }
+  for (const auto& output : outputTensors[0]) {
+    check_comms_tensor(output);
+  }
 }
 
 void SpyreCCLBackend::check_all_gather_single(const at::Tensor& outputBuffer,
@@ -612,7 +625,7 @@ void SpyreCCLBackend::check_all_gather_single(const at::Tensor& outputBuffer,
   // more than the tensor. This also covers every check_allgather() check of
   // the inner allgather, whose outputs are per-rank buffers made like
   // inputBuffer.
-  spyre::check_collective_storage(inputBuffer);
+  check_comms_tensor(inputBuffer);
 }
 
 c10::intrusive_ptr<Work> SpyreCCLBackend::allgather(
@@ -790,6 +803,7 @@ c10::intrusive_ptr<Work> SpyreCCLBackend::allreduce_coalesced(
   for (const auto& tensor : tensors) {
     check_single_tensor(tensor);
     check_reduction(tensor, "Allreduce_coalesced", opts.reduceOp);
+    check_comms_tensor(tensor);
   }
   // spyre-comms has no coalesced allreduce: issue one allreduce per tensor and
   // complete them as one work.
@@ -1207,6 +1221,8 @@ SpyreCCLBackend::ReduceScatterPlan SpyreCCLBackend::plan_reduce_scatter_single(
   // Receive straight into outputBuffer when it has the slab's layout.
   at::Tensor result = slab_receiver(outputBuffer, staged);
   spyre::check_reduce_scatter_output_tiles(result, staged_stl, group_size);
+  // `result` can be the caller's outputBuffer: check it as spyre-comms will.
+  check_comms_tensor(result);
   return {outputBuffer, staged, result};
 }
 
@@ -1412,55 +1428,150 @@ void SpyreCCLWork::absorb(SpyreCCLWork& other) {
   other.on_complete_.clear();
 }
 
-void SpyreCCLWork::finish() {
-  if (exception_ == nullptr && !on_complete_.empty()) {
-    // Take the steps first so that they run exactly once, even if one throws.
-    auto steps = std::move(on_complete_);
-    on_complete_.clear();
-    try {
-      for (auto& step : steps) {
-        step();
+bool SpyreCCLWork::advance_locked(std::unique_lock<std::mutex>& lock,
+                                  Settlement& settlement,
+                                  bool device_known_done) {
+  if (finished_) {
+    return true;
+  }
+  if (finishing_) {
+    return false;  // Another thread is running the completion steps.
+  }
+  if (!device_done_) {
+    if (!device_known_done) {
+      try {
+        if (!std::all_of(
+                work_schedules_.begin(), work_schedules_.end(),
+                [](const auto& schedule) { return schedule->query(); })) {
+          return false;
+        }
+      }
+      catch (...) {
+        fail_locked(std::current_exception(), settlement, /*force=*/true);
       }
     }
-    catch (...) {
-      exception_ = std::current_exception();
-      if (!future_->completed()) {
-        future_->setError(exception_);
-      }
-      std::rethrow_exception(exception_);
+    device_done_ = true;
+  }
+
+  // Claim the completion steps; run them, and release the buffers, with
+  // mutex_ released.
+  finishing_ = true;
+  std::vector<std::function<void()>> steps;
+  if (exception_ == nullptr) {
+    steps = std::move(on_complete_);
+  }
+  // A failed work skips its completion steps: the outputs are not assembled.
+  on_complete_.clear();
+  auto released = std::move(keep_alive_);
+  keep_alive_.clear();
+  std::exception_ptr step_error;
+  lock.unlock();
+  try {
+    for (auto& step : steps) {
+      step();
     }
   }
+  catch (...) {
+    step_error = std::current_exception();
+  }
   // The device no longer reads or writes the borrowed buffers.
-  keep_alive_.clear();
-  if (!future_->completed()) {
-    future_->markCompleted(c10::IValue(std::vector<at::Tensor>{}));
+  steps.clear();
+  released.clear();
+  lock.lock();
+
+  if (step_error != nullptr) {
+    fail_locked(step_error, settlement, /*force=*/true);
+  }
+  finishing_ = false;
+  finished_ = true;
+  claim_settlement_locked(settlement);
+  finished_cv_.notify_all();
+  return true;
+}
+
+void SpyreCCLWork::fail_locked(std::exception_ptr error, Settlement& settlement,
+                               bool force) {
+  // Once the device work is done, a timeout or shutdown no longer applies:
+  // the work stands or fails on its own outcome.
+  if (exception_ != nullptr || (device_done_ && !force)) {
+    return;
+  }
+  exception_ = std::move(error);
+  claim_settlement_locked(settlement);
+}
+
+void SpyreCCLWork::claim_settlement_locked(Settlement& settlement) {
+  if (future_claimed_) {
+    return;
+  }
+  future_claimed_ = true;
+  if (exception_ != nullptr) {
+    settlement = {Settlement::Kind::kError, exception_};
+  } else {
+    settlement = {Settlement::Kind::kSuccess, nullptr};
   }
 }
 
+void SpyreCCLWork::settle(const Settlement& settlement) {
+  // Runs the future's callbacks inline; mutex_ must not be held.
+  switch (settlement.kind) {
+    case Settlement::Kind::kNone:
+      break;
+    case Settlement::Kind::kSuccess:
+      future_->markCompleted(c10::IValue(std::vector<at::Tensor>{}));
+      break;
+    case Settlement::Kind::kError:
+      future_->setError(settlement.error);
+      break;
+  }
+}
+
+void SpyreCCLWork::fail(std::exception_ptr error) {
+  Settlement settlement;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    fail_locked(std::move(error), settlement);
+  }
+  settle(settlement);
+}
+
+bool SpyreCCLWork::poll_finished() {
+  Settlement settlement;
+  bool finished;
+  {
+    std::unique_lock<std::mutex> lock(mutex_);
+    finished = advance_locked(lock, settlement);
+  }
+  settle(settlement);
+  return finished;
+}
+
 bool SpyreCCLWork::isCompleted() {
-  // Never blocks for long: no thread holds mutex_ while it waits on the
-  // device (see wait()).
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (!completed_) {
-    try {
-      completed_ =
-          std::all_of(work_schedules_.begin(), work_schedules_.end(),
-                      [](const auto& schedule) { return schedule->query(); });
-    }
-    catch (...) {
-      exception_ = std::current_exception();
-      completed_ = true;
-      std::rethrow_exception(exception_);
+  // Never blocks for long on mutex_: no thread holds it while it waits on
+  // the device or runs anything that may need the GIL.
+  Settlement settlement;
+  bool done;
+  std::exception_ptr new_error;
+  {
+    std::unique_lock<std::mutex> lock(mutex_);
+    const auto error_before = exception_;
+    // Run the completion steps and resolve the future as soon as completion
+    // is first detected, so that callers who poll isCompleted() rather than
+    // calling wait() still see the result and a resolved future, matching the
+    // c10d::Work contract.
+    const bool finished = advance_locked(lock, settlement);
+    // A failed work is complete, as in ProcessGroupNCCL.
+    done = finished || exception_ != nullptr;
+    if (exception_ != error_before) {
+      new_error = exception_;
     }
   }
-  // Run the completion steps and resolve the future as soon as completion is
-  // first detected, so that callers who poll isCompleted() rather than calling
-  // wait() still see the result and a resolved future, matching the
-  // c10d::Work contract.
-  if (completed_) {
-    finish();
+  settle(settlement);
+  if (new_error != nullptr) {
+    // Report a failure to the caller that detected it.
+    std::rethrow_exception(new_error);
   }
-  return completed_;
+  return done;
 }
 
 bool SpyreCCLWork::isSuccess() const {
@@ -1470,107 +1581,133 @@ bool SpyreCCLWork::isSuccess() const {
 
 bool SpyreCCLWork::wait(std::chrono::milliseconds timeout) {
   {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (completed_) {
-      if (exception_ != nullptr) {
-        std::rethrow_exception(exception_);
-      }
-      finish();
-      return true;
+    std::exception_ptr error;
+    bool device_done;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      error = exception_;
+      device_done = device_done_;
     }
-  }
-  // Wait without mutex_: WorkSchedule::wait() and query() are thread-safe, so
-  // this can run alongside the getFuture() waiter thread, and isCompleted()
-  // does not block behind either.
-  try {
-    if (timeout == kUnsetTimeout || timeout == kNoTimeout) {
-      // No deadline: block until the device signals completion.
-      for (auto& schedule : work_schedules_) {
-        schedule->wait();
-      }
-    } else {
-      // Timed wait: poll query() until completion or deadline, then throw
-      // on timeout to match the c10d::Work base-class contract.
-      auto deadline = std::chrono::steady_clock::now() + timeout;
-      for (auto& schedule : work_schedules_) {
-        while (!schedule->query()) {
-          if (std::chrono::steady_clock::now() >= deadline) {
-            TORCH_CHECK(false, "[SpyreCCL]: Operation timed out!");
+    if (error != nullptr) {
+      std::rethrow_exception(error);
+    }
+    if (!device_done) {
+      // Wait without mutex_: WorkSchedule::wait() and query() are
+      // thread-safe, so this can run alongside the getFuture() waiter thread,
+      // and isCompleted() does not block behind either.
+      std::exception_ptr wait_error;
+      try {
+        if (timeout == kUnsetTimeout || timeout == kNoTimeout) {
+          // No deadline: block until the device signals completion.
+          for (auto& schedule : work_schedules_) {
+            schedule->wait();
           }
-          std::this_thread::sleep_for(std::chrono::microseconds(100));
+        } else {
+          // Timed wait: poll query() until completion or deadline, then
+          // throw on timeout to match the c10d::Work base-class contract.
+          // The timeout fails the work for good, as in ProcessGroupNCCL.
+          auto deadline = std::chrono::steady_clock::now() + timeout;
+          for (auto& schedule : work_schedules_) {
+            while (!schedule->query()) {
+              if (std::chrono::steady_clock::now() >= deadline) {
+                TORCH_CHECK(false, "[SpyreCCL]: Operation timed out!");
+              }
+              std::this_thread::sleep_for(std::chrono::microseconds(100));
+            }
+          }
         }
       }
+      catch (...) {
+        wait_error = std::current_exception();
+      }
+      if (wait_error != nullptr) {
+        Settlement settlement;
+        std::exception_ptr error;
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          // The device work keeps running after a timeout, so keep_alive_
+          // stays until someone sees it done.
+          fail_locked(wait_error, settlement);
+          error = exception_;
+        }
+        settle(settlement);
+        if (error != nullptr) {
+          std::rethrow_exception(error);
+        }
+        // Another thread saw the device work done first: it stands.
+      }
     }
-  }
-  catch (...) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (exception_ == nullptr) {
-      exception_ = std::current_exception();
-    }
-    throw;
   }
 
-  // Assemble outputs and resolve the future so any getFuture()
-  // chain-continuations are unblocked. Another thread may have done it first.
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (exception_ != nullptr) {
-    std::rethrow_exception(exception_);
+  // The device work is done. Assemble the outputs and resolve the future
+  // (another thread may be doing so; then wait for it to finish).
+  Settlement settlement;
+  std::exception_ptr error;
+  {
+    std::unique_lock<std::mutex> lock(mutex_);
+    while (!advance_locked(lock, settlement, /*device_known_done=*/true)) {
+      finished_cv_.wait(lock, [this]() { return !finishing_; });
+    }
+    error = exception_;
   }
-  completed_ = true;
-  finish();
+  settle(settlement);
+  if (error != nullptr) {
+    std::rethrow_exception(error);
+  }
   return true;
 }
 
 c10::intrusive_ptr<c10::ivalue::Future> SpyreCCLWork::getFuture() {
   std::call_once(future_waiter_started_, [this]() {
-    try {
+    {
+      Settlement settlement;
+      bool settled;
       {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (exception_ != nullptr) {
-          future_->setErrorIfNeeded(exception_);
-          return;
-        }
+        std::unique_lock<std::mutex> lock(mutex_);
+        settled = advance_locked(lock, settlement);
+        // Finished: the future is resolved (or about to be, by settle()
+        // below) and nothing needs polling. A work that has failed (timed
+        // out) but whose device work still runs is polled anyway, to release
+        // its buffers once the device is done.
       }
-      // Already complete: isCompleted() has resolved the future, so there is
-      // nothing to wait for.
-      if (isCompleted()) {
+      settle(settlement);
+      if (settled) {
         return;
       }
-    }
-    catch (...) {
-      future_->setErrorIfNeeded(std::current_exception());
-      return;
     }
     auto waiters = waiters_;
+    bool stopping;
     {
       std::lock_guard<std::mutex> lock(waiters->mutex);
-      if (waiters->stopping) {
-        future_->setErrorIfNeeded(std::make_exception_ptr(std::runtime_error(
-            "[SpyreCCL]: get_future() called after the process group was "
-            "shut down, before the work completed")));
-        return;
+      stopping = waiters->stopping;
+      if (!stopping) {
+        waiters->active++;
       }
-      waiters->active++;
+    }
+    if (stopping) {
+      // Outside waiters->mutex: fail() runs the future's callbacks, and one
+      // may shut a backend down.
+      fail(std::make_exception_ptr(std::runtime_error(
+          "[SpyreCCL]: get_future() called after the process group was "
+          "shut down, before the work completed")));
+      return;
     }
     // The thread holds a reference, so the work outlives the caller's handle.
     auto self = c10::intrusive_ptr<SpyreCCLWork>::reclaim_copy(this);
     std::thread([self, waiters]() mutable {
       on_future_waiter_thread = true;
-      try {
-        // Poll rather than block in WorkSchedule::wait(), so that shutdown()
-        // can stop this thread when the work never completes (an unmatched
-        // send or recv, or an aborted job).
-        while (!self->isCompleted()) {
-          if (waiters->stopping) {
-            throw std::runtime_error(
-                "[SpyreCCL]: the process group was shut down before the work "
-                "completed");
-          }
-          std::this_thread::sleep_for(kFutureWaiterPoll);
+      // Poll rather than block in WorkSchedule::wait(), so that shutdown()
+      // can stop this thread when the work never completes (an unmatched
+      // send or recv, or an aborted job). Keep polling after a failure (a
+      // timed-out wait(), say): the device may still use keep_alive_.
+      while (!self->poll_finished()) {
+        if (waiters->stopping) {
+          self->fail(std::make_exception_ptr(std::runtime_error(
+              "[SpyreCCL]: the process group was shut down before the work "
+              "completed")));
+          break;
         }
-      }
-      catch (...) {
-        self->future_->setErrorIfNeeded(std::current_exception());
+        std::this_thread::sleep_for(kFutureWaiterPoll);
       }
       // Drop the work, and the device buffers it keeps alive, before
       // shutdown() can see this thread as gone.

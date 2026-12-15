@@ -277,6 +277,9 @@ class SpyreCCLBackend : public c10d::Backend {
       const ReduceScatterPlan& plan, const ReduceScatterOptions& opts);
 
   [[nodiscard]] spyre_comms::TensorInfo getTensorInfo(const at::Tensor& input);
+  // The checks prepare_tensor() makes, for validating before any transfer
+  // starts.
+  void check_comms_tensor(const at::Tensor& tensor);
   void prepare_tensor(const at::Tensor& input_tensor,
                       spyre_comms::Tensor* output_tensor);
   void check_single_tensor(const at::Tensor& tensor);
@@ -308,44 +311,92 @@ class SpyreCCLWork : public Work {
       override;
 
  private:
+  // How the future is to be resolved. Decided under mutex_, exactly once,
+  // and carried out by settle() after mutex_ is released: resolving the
+  // future runs its callbacks inline, and a Python callback needs the GIL,
+  // which a caller of work.is_completed() holds while it waits for mutex_.
+  struct Settlement {
+    enum class Kind { kNone, kSuccess, kError } kind = Kind::kNone;
+    std::exception_ptr error = nullptr;
+  };
+
   // Start `schedule` and track it; the work completes once all are done.
   void add_schedule(std::unique_ptr<spyre_comms::WorkSchedule> schedule);
   // Take over the schedules, kept-alive tensors and completion steps of
   // another (not yet waited) work. Used to build the coalesced ops.
   void absorb(SpyreCCLWork& other);
-  // Run the completion steps once, then resolve the future.
-  void finish();
+
+  // With mutex_ held through `lock`. Drive the work towards finished: query
+  // the device (unless `device_known_done`) and, if it is done and no other
+  // thread is finishing, run the completion steps (unless the work has failed)
+  // and release the kept-alive buffers. The steps run with mutex_ released:
+  // Spyre ops such as copy_ have Python kernels and take the GIL. Returns
+  // whether the work is finished. A query or step error fails the work.
+  bool advance_locked(std::unique_lock<std::mutex>& lock,
+                      Settlement& settlement, bool device_known_done = false);
+  // With mutex_ held. Fail the work with `error` unless it has already
+  // failed, or (unless `force`) the device work is already done. Failure is
+  // final: every later wait() rethrows it.
+  void fail_locked(std::exception_ptr error, Settlement& settlement,
+                   bool force = false);
+  // With mutex_ held. Claim the future's resolution if no one has.
+  void claim_settlement_locked(Settlement& settlement);
+  // Without mutex_ held. Resolve the future as claimed.
+  void settle(const Settlement& settlement);
+  // Fail the work (and its future) unless it is already done. Used when the
+  // backend shuts down under a pending getFuture() waiter.
+  void fail(std::exception_ptr error);
+  // Whether the work is finished, for the getFuture() waiter.
+  bool poll_finished();
 
   c10::intrusive_ptr<c10::ivalue::Future> future_;
-  // Unless the work is already complete, getFuture() starts one thread that
-  // polls it and completes the future: callers such as
+  // Unless the work is already done, getFuture() starts one thread that polls
+  // the device and resolves the future: callers such as
   // dist.all_gather_coalesced(async_op=True) return only the future, and
   // nothing else would drive it to completion. The completion steps
   // (on_complete_) and the future's callbacks then run on that thread, not
   // the caller's, unless the caller's wait() or isCompleted() sees completion
   // first. The thread polls rather than blocks so that the backend's
-  // shutdown() can stop it (see SpyreCCLFutureWaiters).
+  // shutdown() can stop it (see SpyreCCLFutureWaiters). It keeps polling after
+  // a failure (a timeout, say) until the device is done, so that the buffers
+  // the device may still write are not released early.
   std::once_flag future_waiter_started_;
   std::shared_ptr<SpyreCCLFutureWaiters> waiters_;
-  // Guards completed_, exception_, keep_alive_ and on_complete_, and
-  // serializes finish(). Never held while blocking on the device:
-  // spyre-comms WorkSchedule::wait() and query() are thread-safe, so the
+  // Guards the state below. Never held while blocking on the device
+  // (spyre-comms WorkSchedule::wait() and query() are thread-safe, so the
   // waiter thread and a caller can wait at the same time, and a caller's
-  // timed wait() keeps its deadline.
+  // timed wait() keeps its deadline), nor while anything may need the GIL:
+  // the completion steps, releasing kept-alive tensors, and the future's
+  // callbacks (see Settlement). A caller of work.is_completed() holds the GIL
+  // while it waits for mutex_.
   mutable std::mutex mutex_;
+  // Signalled when a thread finishes running the completion steps.
+  std::condition_variable finished_cv_;
   // Tensors whose device addresses spyre-comms borrows but the caller does
   // not own: materialized inputs (allgather's cloned views), staged copies
   // (reduce_scatter), per-rank buffers and packed tensors. Released once the
-  // work completes.
+  // device work is done, even if the work has failed (timed out, say), since
+  // until then the device may still read or write them.
   std::vector<at::Tensor> keep_alive_;
   std::vector<std::shared_ptr<spyre_comms::WorkSchedule>> work_schedules_;
   // Copies into caller-supplied outputs that can only run after the device
   // work completes (for example assembling all_gather_single's output from
-  // per-rank buffers). Run by the first wait() or isCompleted() that sees
-  // completion, so an async caller gets the result from work.wait().
+  // per-rank buffers). Run once, by whichever thread first sees the device
+  // work done, unless the work has failed by then.
   std::vector<std::function<void()>> on_complete_;
-  bool completed_ = false;
+  // The device work is done (every schedule finished, or a query failed).
+  bool device_done_ = false;
+  // A thread is running the completion steps, with mutex_ released.
+  bool finishing_ = false;
+  // The completion steps have run (or were skipped because the work failed)
+  // and the kept-alive buffers are released.
+  bool finished_ = false;
+  // The work failed: spyre-comms raised, a completion step raised, a timed
+  // wait() timed out, or the backend shut down first. Final, as in
+  // ProcessGroupNCCL: later waits rethrow it and the future carries it.
   std::exception_ptr exception_ = nullptr;
+  // Someone has claimed the future's resolution (see Settlement).
+  bool future_claimed_ = false;
 };
 
 }  // namespace c10d

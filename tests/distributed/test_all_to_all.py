@@ -192,6 +192,9 @@ class TestAllToAll(TestCase):
     def test_rejects_zero_split(self):
         # Every rank sends everything to itself; spyre-comms crashes on the
         # zero splits, so they are rejected before any transfer.
+        # TODO(flaviabeo): a missing feature, not a deliberate limit. When
+        # spyre-comms alltoallw handles zero splits (see to_alltoall_splits),
+        # make this a positive test that checks the exchanged values.
         g, rank = self.comm_size, self.comm_rank
         x = torch.zeros(64, dtype=torch.float16, device=DEVICE)
         out = torch.zeros_like(x)
@@ -202,6 +205,9 @@ class TestAllToAll(TestCase):
     def test_list_rejects_empty_dim0(self):
         # An empty first output used to reach a division by its row count
         # (SIGFPE) before all_to_all_single could reject the zero split.
+        # TODO(flaviabeo): a missing feature, not a deliberate limit. When
+        # spyre-comms alltoallw handles zero splits, make this a positive test
+        # that checks the exchanged values.
         # torch.empty, not torch.zeros: Spyre cannot fill an empty tensor, and
         # the values do not matter because the call raises first.
         g = self.comm_size
