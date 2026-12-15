@@ -993,16 +993,16 @@ class TestInsertPaddingIR(unittest.TestCase):
         with self.assertRaisesRegex(Unsupported, "cannot tell which dim"):
             restride_loop_step(4, [2, 3, 5], [4, 4, 1], [24, 8, 1], "y")
 
-    def test_transposed_y_unaligned_k_pads_then_restickifies(self) -> None:
+    def test_transposed_y_unaligned_k_pads_rows_of_a_kn_copy(self) -> None:
         """``x @ w.t()`` with unaligned K -- the ``nn.Linear`` weight pattern.
 
-        The weight is stored ``[N, K]`` with K within the stick, so the matmul
-        needs it restickified to put N within the stick.  Padding runs before
-        stickification, so the pass pads the weight's K while it is a plain host
-        buffer and stickification then restickifies the *padded* buffer.  The
-        matmul must read that restickify output, and the restickify must read
-        the padded buffer, so the zero rows K..K_padded-1 are what the matmul
-        accumulates over (issue #4208).
+        The weight is stored ``[N, K]`` with K innermost. Padding it in place
+        would pad K inside the stick, and the copy of its K elements rounds up
+        to whole sticks, carrying the weight's padding lanes over the zero
+        fill. The pass pads a row-major ``[K, N]`` copy of what the matmul
+        reads instead: K pads by whole rows, and the matmul reads the padded
+        buffer directly, N in the stick, with no restickify of it (issue
+        #4208).
         """
         dtype = torch.float16
         stick_size = get_elem_in_stick(dtype)
@@ -1031,22 +1031,26 @@ class TestInsertPaddingIR(unittest.TestCase):
         padded_buf = padded[0]
         self.assertEqual(
             [int(s) for s in padded_buf.get_size()],
-            [N, K + stick_size - K % stick_size],
-            "y is padded along its K dim, in y's own [N, K] host order",
+            [K + stick_size - K % stick_size, N],
+            "y is padded along its K dim, in the matmul's [K, N] order",
         )
-
-        resticks = self._restickify_ops(ops_before)
-        self.assertEqual(len(resticks), 1, "expected one restickify of the padded y")
-        restick = resticks[0]
+        self.assertEqual(
+            [int(s) for s in padded_buf.get_stride()],
+            [N, 1],
+            "the padded copy is row-major, so N is its stick",
+        )
         self.assertIn(
             padded_buf.get_name(),
-            self.captured_read_names[restick.get_name()],
-            "the restickify must read the padded buffer, not the raw weight",
-        )
-        self.assertIn(
-            restick.get_name(),
             self.captured_read_names[mm.get_name()],
-            "the matmul must read the restickify output",
+            "the matmul must read the padded buffer directly",
+        )
+        self.assertFalse(
+            [
+                r
+                for r in self._restickify_ops(ops_before)
+                if padded_buf.get_name() in self.captured_read_names[r.get_name()]
+            ],
+            "the padded buffer already has N in the stick: no restickify of it",
         )
 
         torch.testing.assert_close(fn(x_cpu, w_cpu), result.cpu(), atol=0.5, rtol=0.05)
@@ -1749,6 +1753,40 @@ class TestMatmulCoordinateMaskingNaN(unittest.TestCase):
         self._assert_close_to_cpu(
             result, fn(a_cpu.float(), w_cpu.float(), y_cpu.float())
         )
+
+    @parametrize("dtype", [torch.float16, torch.bfloat16])
+    @parametrize("cores", MATMUL_NAN_PAD_CORES)
+    @parametrize("weight", ["graph_input", "computed"])
+    @parametrize("shape", [((4, 64, 528), (128, 528)), ((64, 67), (128, 67))])
+    def test_transposed_weight_k_padding(self, shape, weight, cores, dtype) -> None:
+        """``F.linear`` with unaligned K, the weight's K padding lanes NaN.
+
+        The ``nn.Linear`` weight is ``[N, K]`` with K in the stick. Padding it
+        in place would copy its K elements into a K-stick padded buffer, and a
+        copy rounds up to whole sticks, carrying the NaN padding lanes over the
+        zero fill: every output is NaN (Gemma 4's TP4 down projection, K=528).
+        insert_bmm_padding pads a ``[K, N]`` copy instead, so K pads by rows.
+        """
+        a_shape, w_shape = shape
+        torch.manual_seed(0)
+        a_cpu = torch.randn(a_shape, dtype=dtype)
+        w_spyre, w_cpu = _nan_padded_kernel(w_shape, dtype)
+
+        if weight == "graph_input":
+
+            def fn(x, w):
+                return torch.nn.functional.linear(x, w)
+
+        else:
+
+            def fn(x, w):
+                return torch.nn.functional.linear(x, w * 2) * 0.5
+
+        with ts_inductor_config.patch({"sencores": cores}):
+            result = torch.compile(fn, fullgraph=True, dynamic=False)(
+                a_cpu.to("spyre"), w_spyre
+            )
+        self._assert_close_to_cpu(result, fn(a_cpu.float(), w_cpu.float()))
 
 
 @dataclasses.dataclass(frozen=True)
