@@ -2307,6 +2307,53 @@ def test_gapped_host_source_scatters_exactly():
     assert torch.equal(x.cpu(), src)
 
 
+def _non_blocking_source(case, n):
+    """(source, its backing tensor, expected values, shard dim) for a case."""
+    if case == "shard0-fp32":
+        # 1-D fp32, so shard 0 is a raw DMA (same format and layout as the
+        # host, at offset 0).
+        expected = _exact_source((8192 * n,), torch.float32)
+        src = expected.clone()
+        return src, src, expected, 0
+    if case == "shard1-fp16":
+        expected = _exact_source((128, 256 * n), torch.float16)
+        src = expected.clone()
+        return src, src, expected, 1
+    seed = torch.arange(4, dtype=torch.float16).unsqueeze(1)
+    src = seed.expand(4, 64 * n)
+    return src, seed, src.clone(), 1
+
+
+@requires_emulation
+@pytest.mark.parametrize("case", ["shard0-fp32", "shard1-fp16", "expanded"])
+def test_non_blocking_scatter(case):
+    """A non-blocking H2D scatter lands the source as it was at the call.
+
+    Compute queued first delays the scatter's DMAs, so a shard read from
+    the source after return sees the overwrite below. shard0-fp32: shard 0
+    is a raw DMA, the one shard staged in pinned memory; without staging
+    it lands the overwritten values every run. shard1-fp16: every shard is
+    repacked on the calling thread. expanded: the source is materialized
+    into a temporary freed on return (to_sharded rejects it, so it goes
+    through copy_). The gather runs with no synchronize, so it also checks
+    stream order.
+    """
+    n = num_shards()
+    src, backing, expected, dim = _non_blocking_source(case, n)
+    busy = torch.zeros(4096, 4096, dtype=torch.float16).to("spyre")
+    for _ in range(20):
+        busy = busy + 1
+
+    if case == "expanded":
+        x = _sharded(torch.zeros(src.shape, dtype=src.dtype), dim, n)
+        x.copy_(src, non_blocking=True)
+    else:
+        x = torch.spyre.to_sharded(src, Shard(dim), num_shards=n, non_blocking=True)
+    backing.fill_(-1)
+
+    assert torch.equal(x.cpu(), expected)
+
+
 @requires_emulation
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("dim", [0, 1])

@@ -230,7 +230,8 @@ failing loudly rather than silently.
 ### `to_sharded`
 
 ```python
-torch.spyre.to_sharded(tensor, placement, *, num_shards=None)
+torch.spyre.to_sharded(tensor, placement, *, num_shards=None,
+                       non_blocking=False)
     -> torch.Tensor
 ```
 
@@ -256,6 +257,11 @@ Copies a CPU tensor into a sharded Spyre tensor. Arguments:
   on how many cores participate. Omitted, it defaults to the active core
   count; since the default `SENCORES` is 32, a default environment must set
   `SENCORES` to 8 or 16 first.
+* **`non_blocking`** — keyword-only. When `True`, returns once every shard's
+  DMA is enqueued, like `tensor.to("spyre", non_blocking=True)`: `tensor`
+  may be reused at once, and a DMA error surfaces at
+  `torch.spyre.synchronize()`. Gathering back to the CPU is always
+  blocking.
 
 Returns a plain `torch.Tensor` on the `spyre` device carrying the global
 shape; its storage holds `num_shards` placement slots with shard *i*
@@ -403,7 +409,8 @@ implements:
   shard-local `SpyreTensorLayout`, and contiguous global strides.
 * `copy_sharded` — host↔device copy, one shard at a time through
   `spyre_shard_view`, a single-chunk view of one shard's allocation that
-  keeps the parent storage alive. Copies are blocking by contract. A
+  keeps the parent storage alive. Copies are blocking, except a
+  whole-tensor host-to-device copy with `non_blocking=True`. A
   whole-tensor copy avoids waiting on each shard in turn:
   host-to-device, every shard's DMA is enqueued before one synchronize;
   for each shard whose host slice needs repacking, the strided gather
@@ -411,7 +418,8 @@ implements:
   repack overlaps shard *i*'s in-flight DMA. The exception is the first
   shard of a contiguous `Shard(0)` host tensor: it is dense at storage
   offset 0, so its DMA reads the user's pages directly — safe only
-  because of the trailing synchronize. Each shard's repacked source is
+  because of the trailing synchronize; a non-blocking copy stages it in
+  a pinned buffer first. Each shard's repacked source is
   held until its DMA completes, so peak H2D staging is bounded only by
   DMA progress, up to the whole tensor — unlike the two shard-sized D2H
   buffers described below. A non-dense host source — an expanded

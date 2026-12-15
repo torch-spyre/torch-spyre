@@ -2655,15 +2655,16 @@ bool d2h_stages_whole_allocation(const at::Tensor& self,
 // below (H2D enqueues every DMA before one synchronize; D2H double-buffers
 // two shard-sized staging tensors so the write-back of shard i-1 overlaps
 // shard i's DMA); box views copy one shard at a time with a per-shard
-// synchronize. Either way the copy is blocking: the destination is valid
-// only after every shard copy has completed.
+// synchronize. The copy is blocking, except a whole-tensor H2D copy with
+// non_blocking, which returns once every shard's DMA is enqueued.
 //
 // A box view of a sharded tensor (see sharded_box) is copied to the CPU
 // from the shards it overlaps, and of each only the part inside the box,
 // copied as a view of the shard. A part the copy path would stage whole
 // (d2h_stages_whole_allocation) is taken on the CPU from its shard, staged
 // whole once. Copies into a box view are not supported yet.
-void copy_sharded(const at::Tensor& self, const at::Tensor& dst) {
+void copy_sharded(const at::Tensor& self, const at::Tensor& dst,
+                  bool non_blocking) {
   const bool host2device = self.is_cpu() && spyre_is_sharded(dst);
   const at::Tensor& sharded = host2device ? dst : self;
   const at::Tensor& host = host2device ? self : dst;
@@ -2733,9 +2734,9 @@ void copy_sharded(const at::Tensor& self, const at::Tensor& dst) {
     //     shard i+1 (ConvertData on the calling thread) therefore overlaps
     //     shard i's in-flight DMA. Exception: the identity raw-DMA case
     //     below, where the scheduler thread reads the source pages after
-    //     return — safe only because this function synchronizes before
-    //     returning and the source outlives the loop; do not drop the
-    //     trailing synchronize. That flex-owned repack staging is held
+    //     return — covered by the trailing synchronize, or for
+    //     non_blocking by stage_pageable_h2d (a pinned copy made before
+    //     return). That flex-owned repack staging is held
     //     per shard until its DMA completes, so peak H2D staging is
     //     bounded only by DMA progress — up to the whole tensor for a
     //     to_sharded of weights — unlike the two-buffer D2H window below.
@@ -2760,11 +2761,8 @@ void copy_sharded(const at::Tensor& self, const at::Tensor& dst) {
     // of a contiguous Shard(0) host tensor — where the raw DMA is also
     // the correct byte range. Every other slice keeps its DCI.
     //
-    // The shard views must outlive the DMAs: flex's RuntimeOperation keeps
-    // the raw CompositeAddress pointer, which lives in the view's
-    // ShardViewCtx and is freed when the view tensor is destroyed. Hold
-    // them until after the synchronize (the per-shard synchronize in the
-    // box path below provides the same guarantee one shard at a time).
+    // A shard view may be destroyed with its DMA in flight: each queued
+    // DMA keeps its own copy of the device address.
     // A host source whose layout the DCI cannot describe — an expanded
     // (stride-0) source drops the expanded dim (#6543 case 1) — is
     // materialized once up front; the narrow below then runs on the dense
@@ -2772,8 +2770,8 @@ void copy_sharded(const at::Tensor& self, const at::Tensor& dst) {
     const at::Tensor host_src =
         host2device && !host.is_non_overlapping_and_dense() ? host.contiguous()
                                                             : host;
-    std::vector<at::Tensor> shard_views;
-    shard_views.reserve(info.num_shards);
+    // D2H stays blocking: it writes every shard back on this thread.
+    const bool async_h2d = host2device && non_blocking;
     // D2H only: the two staging tensors. Shard i lands in staging[i % 2];
     // the buffer is reused for shard i + 2 only after the synchronize in
     // iteration i + 2, by which time shard i's DMA (enqueued two
@@ -2781,21 +2779,19 @@ void copy_sharded(const at::Tensor& self, const at::Tensor& dst) {
     // run on this thread. Bounded to two shard-sized buffers however many
     // shards there are, so a multi-GB gather does not double host memory.
     at::Tensor staging[2];
-    // If an enqueue throws, shards 0..k-1 are already in flight and still
-    // reference the views and staging below; synchronize before unwinding
-    // destroys them, or the DMAs read freed memory (the same hazard the
-    // keep-alive comment above describes). The stream may itself be the
-    // reason for the failure, so a throwing synchronize must not mask the
-    // original exception.
+    // If an enqueue throws, drain shards 0..k-1 so a failed copy leaves
+    // nothing in flight. The stream may itself be the reason for the
+    // failure, so a throwing synchronize must not mask the original
+    // exception.
     try {
       for (int64_t i = 0; i < info.num_shards; ++i) {
-        shard_views.push_back(spyre_shard_view(sharded, i));
-        const at::Tensor& shard = shard_views.back();
+        const at::Tensor shard = spyre_shard_view(sharded, i);
         // host_src is host itself unless H2D materialized a dense copy, so
         // it names the right source in both directions.
         at::Tensor host_slice = host_src.narrow(dim, i * extent, extent);
         if (host2device) {
-          stream.copyAsync(host_slice, shard);
+          stream.copyAsync(host_slice, shard,
+                           /*stage_pageable_h2d=*/async_h2d);
           continue;
         }
         at::Tensor& buf = staging[i % 2];
@@ -2817,9 +2813,8 @@ void copy_sharded(const at::Tensor& self, const at::Tensor& dst) {
               .copy_(staging[(i - 1) % 2]);
         }
       }
-      // The copy is blocking by contract: return only after every shard
-      // has landed.
-      stream.synchronize();
+      // Return only after every shard has landed, unless non_blocking H2D.
+      if (!async_h2d) stream.synchronize();
       if (!host2device && info.num_shards > 0) {
         host.narrow(dim, (info.num_shards - 1) * extent, extent)
             .copy_(staging[(info.num_shards - 1) % 2]);
@@ -2898,9 +2893,9 @@ at::Tensor spyre_copy_from(const at::Tensor& self, const at::Tensor& dst,
     return dst;
   }
   if (spyre_is_sharded(self) || spyre_is_sharded(dst)) {
-    // Sharded copies are blocking by contract; non_blocking is honored by
-    // completing before return.
-    copy_sharded(self, dst);
+    // Only a whole-tensor H2D copy honors non_blocking; the rest complete
+    // before return.
+    copy_sharded(self, dst, non_blocking);
     return dst;
   }
   // Reject a Spyre tensor without a device layout (a dtype view) before any
