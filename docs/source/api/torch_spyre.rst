@@ -495,6 +495,71 @@ gather rather than a matmul.
       patch_module_to_for_spyre()
       model = MyModel().to("spyre")  # uses optimal layout automatically
 
+Per-tensor upload
+~~~~~~~~~~~~~~~~~
+
+:func:`load_model_to_spyre` is built from the functions below. A loader that
+uploads each tensor as it reads it, instead of loading the whole model on the
+host first, can use them to place every tensor as ``model.to("spyre")`` does.
+
+.. function:: torch_spyre.model_utils.upload_thread_count(num_threads=None)
+
+   The number of upload threads: *num_threads*, else
+   ``min(8, torch.get_num_threads())``, kept within 1 to 16.
+
+.. function:: torch_spyre.model_utils.start_upload_thread(device_index)
+
+   Set up the calling thread to upload: set its device to *device_index* and
+   give it its own stream from the pool. Use it as a ``ThreadPoolExecutor``
+   ``initializer``.
+
+.. function:: torch_spyre.model_utils.module_tensor_layout(module, name, tensor, dtype=None, use_fp8_weights=False)
+
+   Choose the layout for *tensor* as ``module.<name>``: ``"fp8_kernel"``,
+   ``"linear"``, ``"embedding"``, ``"other"`` or ``"buffer"``. An
+   ``nn.Embedding`` table whose hidden dim does not tile into sticks warns and
+   gets ``"other"``; call this on the thread that walks the model.
+
+.. function:: torch_spyre.model_utils.upload_module_tensor(module, name, tensor, dtype=None, use_fp8_weights=False, *, layout=None)
+
+   Upload *tensor* to Spyre in that layout and return the device tensor, without
+   putting it into *module*. Safe to call on an upload thread. A submodule that
+   overrides ``_apply`` is not consulted: :func:`load_model_to_spyre` hands such
+   a subtree to its ``_apply``, and a per-tensor caller must do the same.
+
+.. function:: torch_spyre.model_utils.install_module_tensor(module, name, device_tensor, *, ties=(), path=None)
+
+   Put *device_tensor* into ``module.<name>`` on the calling thread. A buffer is
+   replaced; a parameter keeps its Python object. A parameter that cannot keep
+   it is replaced, with a warning, in *module* and in each ``(module, name)`` of
+   *ties*.
+
+   Example:
+
+   .. code-block:: python
+
+      from concurrent.futures import ThreadPoolExecutor
+
+      from torch_spyre._C import current_device
+      from torch_spyre.model_utils import (
+          install_module_tensor,
+          module_tensor_layout,
+          start_upload_thread,
+          upload_module_tensor,
+          upload_thread_count,
+      )
+
+      with ThreadPoolExecutor(
+          upload_thread_count(),
+          initializer=start_upload_thread,
+          initargs=(current_device(),),
+      ) as pool:
+          layout = module_tensor_layout(module, "weight", host)
+          future = pool.submit(
+              upload_module_tensor, module, "weight", host, layout=layout
+          )
+          install_module_tensor(module, "weight", future.result())
+
 Tensor Layouts
 --------------
 
