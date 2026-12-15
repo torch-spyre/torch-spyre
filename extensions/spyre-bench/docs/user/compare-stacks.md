@@ -52,8 +52,12 @@ In CI the same thing runs as a job of `bench-on-demand`, selected by asking for 
 gh workflow run bench-on-demand.yml -f selection=sendnn-core -f clickhouse_env=dev
 ```
 
-It needs two repository secrets (`OC_SENDNN_TOKEN`, `OC_SERVER`) and the
-`SENDNN_ARTIFACT_ID` variable; without the last one it measures but records nothing.
+It needs two repository secrets, `OC_SENDNN_TOKEN` and `OC_SERVER`.
+
+Nothing else: the leg registers the image it actually ran as its own subject, by
+digest (`artifacts ensure --origin upstream`, which resolves an existing record
+and only writes when there is none). So the subject follows the image rather than
+a variable someone has to remember to update when the tag moves.
 
 ## Reading the comparison
 

@@ -71,7 +71,8 @@ def log(msg):
 
 def oc(*args, check=True, capture=True, timeout=600):
     """Run one cluster-client command against the namespace."""
-    argv = [OC_BIN, *args, "-n", NAMESPACE]
+    # Before the subcommand: a trailing -n lands past `exec`'s `--`.
+    argv = [OC_BIN, "-n", NAMESPACE, *args]
     try:
         proc = subprocess.run(
             argv,
@@ -292,10 +293,32 @@ def cmd_run(a):
     n = check_report(report)
     log(f"{report}: {n} section(s) with a sendnn measurement")
     stamp = started.isoformat().replace("+00:00", "Z")
+    image = image_digest(pod)
     print(f"report={report}")
     print(f"triggered-at={stamp}")
-    _github_output({"report": str(report), "triggered-at": stamp, "sections": str(n)})
+    print(f"image={image}")
+    _github_output({"report": str(report), "triggered-at": stamp, "sections": str(n), "image": image})
     return 0
+
+
+def image_digest(pod):
+    """The image the pod is running, by digest, or '' when it cannot be read.
+
+    Taken from the pod rather than the manifest, so it names the bytes that
+    produced these numbers even after the tag has moved. `artifacts ensure`
+    keys on it, which is what lets the leg register its own subject instead of
+    being handed one.
+    """
+    got = oc(
+        "get", "pod", pod, "-o",
+        "jsonpath={.status.containerStatuses[0].imageID}",
+        check=False, timeout=120,
+    )  # fmt: skip
+    digest = (got.stdout or "").strip()
+    if "@sha256:" not in digest:
+        log(f"warning: no image digest for {pod}; the run cannot register its subject")
+        return ""
+    return digest
 
 
 def check_report(path):

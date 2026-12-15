@@ -1893,8 +1893,16 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     .bfloat16()
                     .half(),
                 ),
+                # In the domain, so that the sum over dim 0 in the LX reduction
+                # copy is finite and compares values, not NaN.
                 "wide_fp16": (
-                    (cached_randn((256,), differentiation="log1p_wide_fp16") * 4)
+                    (
+                        cached_randn(
+                            (256,), abs=True, differentiation="log1p_wide_fp16"
+                        )
+                        * 4
+                        - 0.99
+                    )
                     .bfloat16()
                     .half(),
                 ),
@@ -1912,10 +1920,15 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     .half(),
                 ),
                 # No +inf: DLFloat16 holds it as its largest value, so log1p(+inf)
-                # is finite on device, as log(+inf) is.
+                # is finite on device, as log(+inf) is. The row of zeros keeps
+                # each value in its own column of the LX reduction copy's sum over
+                # dim 0, so a NaN does not hide the other columns.
                 "special_fp16": (
                     torch.tensor(
-                        [0.0, -0.0, -1.0, -1.5, -math.inf, math.nan],
+                        [
+                            [0.0, -0.0, -1.0, -1.5, -math.inf, math.nan],
+                            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                        ],
                         dtype=torch.float16,
                     ),
                 ),
@@ -6502,6 +6515,24 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 "value_2": (([64, 128]), -65504.0),
                 "tuple": (((64, 64)), 1024.0),
                 "size": (torch.Size([64, 128]), 1024.0),
+            },
+        },
+        (
+            "test_full_int32",
+            "test_full_int32_cpu",
+        ): {
+            "param_sets": {
+                "neg_fp16_limit": (([64, 128]), -65472),
+                "tuple_shape": (((64, 64)), 1024),
+                "size_object": (torch.Size([64, 128]), 1024),
+                # Not exact in fp16/DL16: would expose rounding on the cached
+                # scalar or the broadcast kernel.
+                "odd_past_2048": (([64, 128]), 8191),
+                "router_pad_token": (([64, 128]), 8193),
+                "past_2_24": (([64, 128]), 16777217),
+                "int32_max": (([64, 128]), 2**31 - 1),
+                "int32_min": (([64, 128]), -(2**31)),
+                "negative_odd": (([64, 128]), -8193),
             },
         },
         (
@@ -15578,6 +15609,34 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             dlfloat16_reference=torch.full(*args, dtype=torch.float64),
         )
 
+    def test_full_int32_cpu(self, size, value):
+        """Compiled int32 ``full`` runs natively and is bit-exact for every value."""
+
+        def fn():
+            return torch.full(
+                size, value, dtype=torch.int32, device=utils_inductor.DEVICE
+            )
+
+        with fresh_inductor_cache():
+            actual, source_codes = run_and_get_code(torch.compile(fn, dynamic=False))
+        self.assertEqual(actual.dtype, torch.int32)
+        # Exact: any rounding (fp16, DL16, float32) must fail.
+        torch.testing.assert_close(
+            actual.cpu(),
+            torch.full(size, value, dtype=torch.int32),
+            atol=0,
+            rtol=0,
+        )
+        generated = "\n".join(source_codes)
+        self.assertIn("spyre_constant_tensor(", generated)
+        self.assertIn("async_compile.sdsc(", generated)
+        self.assertFalse(
+            any(
+                " = torch.ops.aten.full.default(" in line
+                for line in generated.splitlines()
+            )
+        )
+
     def test_full_bfloat16_cpu(self):
         """Compiled BF16 ``full`` stays in native Spyre lowering."""
 
@@ -15661,8 +15720,8 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         elif beta * x.max() <= -2.0:
             # Every output here is below 0.13, under the default atol of 0.1, so an
             # all-zero result would pass. Bound the error relative to the value
-            # instead: 2% covers fp16 rounding of e^x and of log1p.
-            self.compare_with_cpu(fn, x, atol=1e-7, rtol=2e-2)
+            # instead: 1% covers fp16 rounding of e^x and of log1p.
+            self.compare_with_cpu(fn, x, atol=1e-7, rtol=1e-2)
         else:
             self.compare_with_cpu(fn, x)
 
