@@ -4212,7 +4212,7 @@ class NameSwapHandler(WrapperHandler):
 def redirect_computed_buffer_reads(
     op: ComputedBuffer,
     name_map: dict[str, str],
-    operations: list[Operation],
+    operations: list[Operation] | OpsView,
     *,
     pass_name: str,
     reason: str | None = None,

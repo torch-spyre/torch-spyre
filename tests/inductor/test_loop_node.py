@@ -789,6 +789,15 @@ class TestManyOpEdits(unittest.TestCase):
         hoist_to_front(view, [b])
         self.assertEqual([o.get_name() for o in view], ["b", "a"])
 
+    def test_hoist_to_front_of_a_missing_op_raises_and_moves_nothing(self):
+        a, b, c = _Op("a"), _Op("b"), _Op("c")
+        n = _node("n", [b])
+        ops = [a, n]
+        with self.assertRaises(ValueError):
+            hoist_to_front(ops, [b, c])
+        self.assertEqual(ops, [a, n])
+        self.assertEqual(_names(n.body), ["b"])
+
 
 class TestOpsViewCrossingNodes(unittest.TestCase):
     """The two view edits that cross a node boundary on purpose."""

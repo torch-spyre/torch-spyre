@@ -487,11 +487,32 @@ class OpsView(MutableSequence):
         ``view[:] = ...`` cannot express: it only permutes ops within the list
         that holds them. ``dedup_and_promote_constants`` uses it to take
         loop-invariant constants out of their loops. Drops the flat cache.
+
+        One pass over the nesting, not a search per op. Raises ``ValueError``,
+        moving nothing, if an op is not in the list.
         """
         ops = list(ops)
+        wanted = {id(op) for op in ops}
+        found: set[int] = set()
+
+        def find(lst: list[ir.Operation]) -> None:
+            for entry in lst:
+                if id(entry) in wanted:
+                    found.add(id(entry))
+                elif isinstance(entry, LoopNode):
+                    find(entry.body)
+
+        def drop(lst: list[ir.Operation]) -> None:
+            lst[:] = [entry for entry in lst if id(entry) not in wanted]
+            for entry in lst:
+                if isinstance(entry, LoopNode):
+                    drop(entry.body)
+
+        find(self.real)
         for op in ops:
-            lst, i = self._locate(op)
-            lst.pop(i)
+            if id(op) not in found:
+                raise ValueError(f"{op!r} is not in the operations list")
+        drop(self.real)
         self.real[:0] = ops
         for op in ops:
             _set_chain(op, ())
