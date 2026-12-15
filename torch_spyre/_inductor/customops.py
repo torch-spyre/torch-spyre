@@ -696,13 +696,37 @@ def _register_stl_as_constant() -> None:
     from torch._library.opaque_object import is_opaque_type, register_custom_class
     from torch_spyre._C import SpyreTensorLayout
 
+    from torch._library.opaque_object import is_opaque_constant_type
+
     if is_opaque_type(SpyreTensorLayout):
+        # Someone else registered it first; it must be a constant for the op below.
+        if not is_opaque_constant_type(SpyreTensorLayout):
+            raise RuntimeError(
+                "SpyreTensorLayout is registered as a non-constant opaque type; "
+                "torch.full(device_layout=) needs it registered as a constant."
+            )
         return
     SpyreTensorLayout.__fx_repr__ = _stl_fx_repr
     register_custom_class(SpyreTensorLayout, typ="constant")
 
 
 _register_stl_as_constant()
+
+
+def check_layout_dtype(layout: SpyreTensorLayout, dtype: torch.dtype) -> None:
+    """Reject a layout whose device data format is not the one ``dtype`` uses.
+
+    ``empty_with_layout`` does not compare the two and would allocate with the
+    mismatch, so the mistake would only show as wrong values.
+    """
+    from torch_spyre._C import get_device_dtype
+
+    expected = get_device_dtype(dtype)
+    if layout.device_dtype != expected:
+        raise TypeError(
+            f"spyre::full_with_layout: layout device_dtype {layout.device_dtype} "
+            f"does not match dtype {dtype}, which uses {expected}"
+        )
 
 
 # No device_types="spyre" here: unlike sibling ops, this op must also handle
@@ -721,6 +745,7 @@ def spyre_full_with_layout(
         return torch.full(list(size), fill_value, dtype=dtype, device=device)
     from torch_spyre._C import empty_with_layout
 
+    check_layout_dtype(layout, dtype)
     t = empty_with_layout(tuple(size), layout, dtype, device, False, None)
     t.fill_(fill_value)
     return t
@@ -734,6 +759,7 @@ def _(
     dtype: torch.dtype,
     layout: SpyreTensorLayout,
 ) -> torch.Tensor:
+    check_layout_dtype(layout, dtype)
     return torch.empty(size, dtype=dtype, device=device)
 
 

@@ -647,6 +647,9 @@ def _patch_tensor_for_spyre():
     # constant opaque type (see customops._register_stl_as_constant).
     torch._dynamo.allow_in_graph(spyre_full)
     torch.full = spyre_full
+    # Published at module level for the same reason as spyre_to and spyre_empty.
+    spyre_full.__qualname__ = spyre_full.__name__
+    globals()[spyre_full.__name__] = spyre_full
 
     # ── Optimal weight loading (issue #1339) ──────────────
     # Patch dim_order=[1,0] transfer + nn.Module.to override (issue #1339).
