@@ -21,6 +21,7 @@ import subprocess
 import sys
 import types
 import unittest
+import unittest.mock
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -2535,6 +2536,69 @@ class SolveStatsTest(TestCase):
                 self.assertEqual(stats["status"], "OPTIMAL")
                 self.assertFalse(stats["objective_used"])
                 self.assertEqual(plan(planned), ladder)
+
+    @staticmethod
+    def _stopped_solver(status, limit_s):
+        """A solver stub whose ``Solve`` returns ``status`` after 2.5 s, as one
+        stopped by its time limit would, without waiting for a real timeout."""
+        stub = unittest.mock.MagicMock()
+        stub.Solve.return_value = status
+        stub.WallTime.return_value = 2.5
+        stub.StatusName.return_value = cp_model.CpSolver().StatusName(status)
+        stub.parameters.max_time_in_seconds = limit_s
+        return stub
+
+    def test_a_solve_stopped_by_the_limit_warns(self):
+        """FEASIBLE under a limit means the search stopped before proving the
+        optimum. Each stage gets the whole budget, so without the warning a
+        slow compile gives no hint that raising the limit may help."""
+        solver = CpSatLayoutSolver(self._bufs(), 1 << 20)
+        stub = self._stopped_solver(cp_model.FEASIBLE, 2.0)
+        with self.assertLogs(
+            "torch_spyre._inductor.scratchpad.ilp_solver_ortools", "WARNING"
+        ) as logs:
+            solver._solve_and_record(stub, cp_model.CpModel(), stage="parallelism")
+        (message,) = logs.output
+        self.assertIn("parallelism solve hit the 2s time limit", message)
+        self.assertIn("CPSAT_TIME_LIMIT_SECONDS", message)
+        self.assertEqual(solver.last_solve_stats["status"], "FEASIBLE")
+
+    def test_an_unlimited_or_proven_solve_does_not_warn(self):
+        solver = CpSatLayoutSolver(self._bufs(), 1 << 20)
+        # With the limit disabled, _run leaves CP-SAT's default, inf; 0.0 is
+        # kept as a second disabled value.
+        cases = [
+            (cp_model.OPTIMAL, 2.0),
+            (cp_model.FEASIBLE, float("inf")),
+            (cp_model.FEASIBLE, 0.0),
+        ]
+        for status, limit_s in cases:
+            with self.subTest(status=status, limit_s=limit_s):
+                with self.assertNoLogs(
+                    "torch_spyre._inductor.scratchpad.ilp_solver_ortools", "WARNING"
+                ):
+                    solver._solve_and_record(
+                        self._stopped_solver(status, limit_s), cp_model.CpModel()
+                    )
+                if status == cp_model.FEASIBLE:
+                    self.assertIsNone(solver.last_solve_stats["limit_s"])
+
+    def test_the_ladder_names_each_stage_it_solves(self):
+        """Each ladder stage passes its name to ``_solve_and_record``, so the
+        time-limit warning says which stage stopped."""
+        stages = []
+        record = CpSatLayoutSolver._solve_and_record
+
+        def spy(self, solver, model, **kwargs):
+            stages.append(kwargs.get("stage"))
+            return record(self, solver, model, **kwargs)
+
+        with unittest.mock.patch.object(
+            CpSatLayoutSolver, "_solve_and_record", autospec=True, side_effect=spy
+        ):
+            CpSatLayoutSolver(self._bufs(), 1 << 20).plan_layout_and_core_divisions()
+        # These buffers have no cut or tile terms, so those stages do not run.
+        self.assertEqual(stages, ["residency", "parallelism", "division shape"])
 
 
 @unittest.skipUnless(_HAS_ORTOOLS, "cpsat placement unit tests need ortools")
