@@ -199,6 +199,14 @@ jobs:
       # One owner per shard per attempt, so a retried shard reclaims its own replica
       # instead of queueing behind the claim its predecessor left behind.
       SENDNN_CLAIM_OWNER: r${{ github.run_id }}-a${{ github.run_attempt }}-${{ matrix.shard || 'all' }}
+      # The ingest reads these from the environment, not
+      # from its inputs, so a job using the action must
+      # export them or the write takes local defaults.
+      CH_REQUIRE_V2_HOST: ${{ vars.CH_REQUIRE_V2_HOST }}
+      CH_V2_DATABASES: ${{ vars.CH_V2_DATABASES }}
+      CH_WRITE_RESILIENCE: ${{ vars.CH_WRITE_RESILIENCE }}
+      CH_WRITE_STRICT: ${{ vars.CH_WRITE_STRICT }}
+      CH_WRITE_DEADLINE_S: ${{ vars.CH_WRITE_DEADLINE_S || '120' }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v5.0.0
         with:
@@ -365,8 +373,12 @@ jobs:
             stack=sendnn
           clickhouse-v2-host: ${{ fromJSON(inputs.clickhouse_env == 'prod' && toJSON(secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST) || toJSON(secrets.CLICKHOUSE_V2_HOST_DEV
             || secrets.CLICKHOUSE_HOST_DEV)) }}
-          clickhouse-v2-port: ${{ fromJSON(inputs.clickhouse_env == 'prod' && toJSON(secrets.CLICKHOUSE_V2_PORT || secrets.CLICKHOUSE_PORT) || toJSON(secrets.CLICKHOUSE_V2_PORT_DEV
-            || secrets.CLICKHOUSE_PORT_DEV)) }}
+          # Paired with the host above: that one falls back
+          # to the legacy secret, and a legacy host on a v2
+          # port is a different server.
+          clickhouse-v2-port: ${{ fromJSON(inputs.clickhouse_env == 'prod' && toJSON((secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_V2_PORT) || (!secrets.CLICKHOUSE_V2_HOST
+            && secrets.CLICKHOUSE_PORT) || '') || toJSON((secrets.CLICKHOUSE_V2_HOST_DEV && secrets.CLICKHOUSE_V2_PORT_DEV) || (!secrets.CLICKHOUSE_V2_HOST_DEV
+            && secrets.CLICKHOUSE_PORT_DEV) || '')) }}
           clickhouse-v2-user: ${{ fromJSON(inputs.clickhouse_env == 'prod' && toJSON(secrets.CLICKHOUSE_V2_USER) || toJSON(secrets.CLICKHOUSE_V2_USER_DEV))
             }}
           clickhouse-v2-pass: ${{ fromJSON(inputs.clickhouse_env == 'prod' && toJSON(secrets.CLICKHOUSE_V2_PASSWORD) || toJSON(secrets.CLICKHOUSE_V2_PASSWORD_DEV))
@@ -397,8 +409,12 @@ jobs:
           torch-spyre-dir: ${{ github.workspace }}
           clickhouse-v2-host: ${{ fromJSON(inputs.clickhouse_env == 'prod' && toJSON(secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST) || toJSON(secrets.CLICKHOUSE_V2_HOST_DEV
             || secrets.CLICKHOUSE_HOST_DEV)) }}
-          clickhouse-v2-port: ${{ fromJSON(inputs.clickhouse_env == 'prod' && toJSON(secrets.CLICKHOUSE_V2_PORT || secrets.CLICKHOUSE_PORT) || toJSON(secrets.CLICKHOUSE_V2_PORT_DEV
-            || secrets.CLICKHOUSE_PORT_DEV)) }}
+          # Paired with the host above: that one falls back
+          # to the legacy secret, and a legacy host on a v2
+          # port is a different server.
+          clickhouse-v2-port: ${{ fromJSON(inputs.clickhouse_env == 'prod' && toJSON((secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_V2_PORT) || (!secrets.CLICKHOUSE_V2_HOST
+            && secrets.CLICKHOUSE_PORT) || '') || toJSON((secrets.CLICKHOUSE_V2_HOST_DEV && secrets.CLICKHOUSE_V2_PORT_DEV) || (!secrets.CLICKHOUSE_V2_HOST_DEV
+            && secrets.CLICKHOUSE_PORT_DEV) || '')) }}
           clickhouse-v2-user: ${{ fromJSON(inputs.clickhouse_env == 'prod' && toJSON(secrets.CLICKHOUSE_V2_USER) || toJSON(secrets.CLICKHOUSE_V2_USER_DEV))
             }}
           clickhouse-v2-pass: ${{ fromJSON(inputs.clickhouse_env == 'prod' && toJSON(secrets.CLICKHOUSE_V2_PASSWORD) || toJSON(secrets.CLICKHOUSE_V2_PASSWORD_DEV))
