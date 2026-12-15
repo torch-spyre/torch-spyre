@@ -498,8 +498,8 @@ def test_only_cpsat_with_ortools_takes_span_overflow_tilings():
         ):
             assert decides(SimpleNamespace()) == expected, changes
     # A graph with sharded placements is planned in the allocator too: the
-    # shard plan runs on the untiled graph, and the consumer check runs again
-    # after LX planning (``sharded_hbm.check_sharded_consumers``).
+    # shard plan runs on the untiled graph, and the solve refuses a group on
+    # sharded storage (``test_span_overflow_tiling_refuses_ops_on_sharded_storage``).
     sharded = SimpleNamespace(_spyre_sharded_placements={"x": object()})
     with config.patch({**on, "layout_solver": "cpsat"}):
         assert decides(sharded)
@@ -813,33 +813,6 @@ def test_a_k_tilings_fill_is_left_to_work_division():
         assert coarse_tiling.apply_chosen_tilings(graph, [])
 
     assert work_division.deferred_work_division(graph) == {"coarse_tile_fill_buf0"}
-
-
-def test_only_pinned_ops_read_sharded_storage():
-    """A pinned op (its result has a placement) or a ring reduction may read
-    sharded storage, and nothing else may: here a copy op a tiling added."""
-    from torch_spyre._inductor import sharded_hbm
-
-    ops = {
-        "pinned": _reads("x"),
-        "ring": _reads("x"),
-        "other": _reads("y"),
-        "copy": _reads("pinned"),
-    }
-    stand_ins = [_stand_in(name) for name in ops]
-    placements = {"x": object(), "pinned": object()}
-    graph = SimpleNamespace(
-        operations=stand_ins,
-        _spyre_sharded_placements=placements,
-        _spyre_ring_reductions={"ring"},
-    )
-    with mock.patch.object(
-        sharded_hbm, "op_read_writes", lambda op: ops[op.get_name()]
-    ):
-        with pytest.raises(Unsupported, match="copy: non-unified kernels"):
-            sharded_hbm.check_sharded_consumers(graph)
-        graph.operations = stand_ins[:3]
-        sharded_hbm.check_sharded_consumers(graph)
 
 
 def test_span_overflow_tiling_refuses_ops_on_sharded_storage():

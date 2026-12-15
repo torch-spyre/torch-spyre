@@ -242,7 +242,8 @@ tilings that differ only in their count tie. The allocator adds a tie-break term
 to the objective, `CostParams.extra_tile_tiebreak_ns` for every trip past the
 first (`CoOptimizingAllocator._extra_tile_tiebreak`), so the tie goes to the
 fewest tiles. A second, smaller term (`_planner_tiling_tiebreak`) sends the ties
-left after that to the planner's tiling. Like the idle-core term (see
+left after that to the tiling first on the menu: the planner's, unless the solve
+refused it. Like the idle-core term (see
 [co_optimizer.md](co_optimizer.md)), both are too small to outweigh a difference
 the model prices.
 
@@ -266,9 +267,9 @@ division only records the ops to divide later, and the ops tiling adds join
 that record.
 
 A graph with sharded placements is planned the same way. The shard plan
-(`plan_sharded_hbm`) runs before any tiling, and its consumer check runs again
-as the last pass (`check_sharded_consumers`), because tiling adds readers. A
-span-overflow group with an op on sharded storage is refused with `Unsupported`.
+(`plan_sharded_hbm`) runs before any tiling and checks every reader of sharded
+storage. So a span-overflow group with an op on sharded storage is refused with
+`Unsupported`, and the tiling adds no reader the shard plan has not checked.
 
 The planner decides which ops tile; the solve decides how, and its nests need
 not be the planner's groups (`derive_tiling_groups`). The solve compares the

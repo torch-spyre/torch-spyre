@@ -69,8 +69,9 @@ constraint model over :class:`CoreDivisionBuffer`s:
   its place. The cuts' copy traffic, which the expression cannot see, is added
   in ns. Ties between tilings go to the fewest tiles through a small term the
   allocator adds to the expression (``CostParams.extra_tile_tiebreak_ns``), and
-  ties left after that to the tiling first on its menu, the planner's, through
-  another (``CostParams.planner_tiling_tiebreak_ns``).
+  ties left after that to the tiling first on its menu (the planner's, unless
+  the solve refused it) through another
+  (``CostParams.planner_tiling_tiebreak_ns``).
 
 After the solve, ``_justify`` slides each in-place-merged placement unit down to
 the lowest free address, squeezing out float gaps the search leaves. It coarsens
@@ -407,6 +408,9 @@ class _LifetimeBufferWithCpVars(Generic[_BufT]):
             else not b.first_use_is_read
         )
         reads_served = b.read_count - (1 if b.first_use_is_read else 0)
+        # TODO(#7242): a spilled K-tiled partial result is written once per
+        # trip, ``T`` times, but this prices one write. So under the ladder a K
+        # tiling looks ``T - 1`` writes cheaper than it is.
         return (reads_served + (1 if is_intermediate else 0)) * b.size
 
     def constrain_residency(self, model, kids, bufs, copies) -> None:
@@ -1506,7 +1510,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         ``2 * T + 1`` transfers. A spilled partial result is also written and
         read back on each trip. ``cost_expr`` prices those ``T`` writes, so this
         adds the ``T`` reads. (The ladder's ``spill_cost`` prices one write, not
-        ``T``.) The ``unmodelled`` readers read the accumulator; ``spill_cost``
+        ``T``: #7242.) The ``unmodelled`` readers read the accumulator; ``spill_cost``
         prices them while the partial result is spilled, and this while it
         resides.
         """

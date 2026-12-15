@@ -257,7 +257,8 @@ The model is flat in the tile count where every input follows the tiled dim, so 
 The term charges `CostParams.extra_tile_tiebreak_ns` (1/64 ns) for every trip past the first, under 1 ns per op at 64 tiles, so the tie goes to the fewest tiles; one idle core still outweighs one trip.
 It covers only the ops on a span-overflow menu, which never offers untiled: under `auto_coarse_tiling` it would also favour leaving an op untiled.
 A third term breaks the ties it leaves, between tilings with as many tiles, such as the same count on two dims (`CoOptimizingAllocator._planner_tiling_tiebreak`).
-It charges `CostParams.planner_tiling_tiebreak_ns` (1/256 ns) for an op that takes a tiling other than the first on its menu, the planner's, so the tie goes to the tiling the pass would apply; one trip still outweighs it.
+It charges `CostParams.planner_tiling_tiebreak_ns` (1/256 ns) for an op that takes a tiling other than the first on its menu, so the tie goes to that tiling; one trip still outweighs it.
+The first on the menu is the planner's tiling, the one the pass would apply, unless the solve refused it (`_tiling_refusal`); then it is the first of the other tilings, and the plan stays deterministic.
 Like the idle-core term, neither is part of `predict_ops`, and the `SPYRE_DUMP_COST_EXPR_FILE` record lists the two together as `tile_tiebreak`.
 
 ## What gets co-optimized today

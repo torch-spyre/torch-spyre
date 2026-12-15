@@ -4022,7 +4022,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 [bufmap[name] for name in feature_names]
             )
             # Then the tilings of the span-overflow menus: among plans priced
-            # equally, an op takes the fewest tiles, then the planner's tiling.
+            # equally, an op takes the fewest tiles, then the tiling first on
+            # its menu (the planner's, when the solve did not refuse it).
             menu_buffers = [bufmap[name] for name in sorted(menus) if name in bufmap]
             tile_tiebreak = self._extra_tile_tiebreak(
                 menu_buffers
@@ -4140,10 +4141,15 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         menus: Mapping[str, tuple[TileSpec, ...]],
     ):
         """``CostParams.planner_tiling_tiebreak_ns`` for each of ``buffers``' ops
-        that takes a tiling other than the first on its span-overflow menu, the
-        planner's. It orders the ties the extra-tile term leaves, such as the
-        same count on two dims, which the solver would otherwise break by
-        whichever search worker finishes first."""
+        that takes a tiling other than the first on its span-overflow menu. It
+        orders the ties the extra-tile term leaves, such as the same count on
+        two dims, which the solver would otherwise break by whichever search
+        worker finishes first.
+
+        The first on the menu is the planner's tiling, unless
+        ``_tiling_refusal`` refused it (an axis that lowers to no loop, or no
+        legal core split per tile). Then it is the first of the other tilings,
+        and the plan is still deterministic."""
         rate = _COST_PARAMS.planner_tiling_tiebreak_ns
         return sympy.sympify(
             sum(

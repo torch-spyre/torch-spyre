@@ -87,7 +87,7 @@ from .insert_restickify import (
 from .enforce_indirect_access_layout import enforce_indirect_access_layout
 from .fold_shared_indirect_dims import fold_shared_indirect_dims
 from .hbm_pool_planning import hbm_pool_planning
-from .sharded_hbm import check_sharded_consumers, plan_sharded_hbm
+from .sharded_hbm import plan_sharded_hbm
 from .work_division import (
     work_distribution,
     cost_model_matmul_division,
@@ -652,10 +652,12 @@ class CustomPreSchedulingPasses:
             #
             # Core Division
             # The shard plan pins the split of ops on sharded operands first.
-            # Its checks read the untiled graph, so it runs before LX planning
-            # tiles anything. Its consumer check runs again as the last pass
-            # (check_sharded_consumers), on the final graph. Every division
-            # computes the op's span floors itself.
+            # Invariant: this must run before any pass that could insert a
+            # consumer of a sharded buffer (its rejection loops only see the
+            # graph as of this point); compute_ops' all-sharded check is the
+            # second net. LX planning tiles only span-overflow groups that touch
+            # no sharded storage (span_overflow_tilings), so it adds no such
+            # consumer. Every division computes the op's span floors itself.
             plan_sharded_hbm,
             _distribute_work,
             #
@@ -667,7 +669,6 @@ class CustomPreSchedulingPasses:
             # Preserve copies through physical planning, then remove only
             # those whose direct-read form is proven equivalent.
             elide_proven_read_copies,
-            check_sharded_consumers,
         ]
 
     def __call__(self, graph: GraphLowering) -> None:
