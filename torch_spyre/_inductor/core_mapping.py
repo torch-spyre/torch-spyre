@@ -841,6 +841,18 @@ def aligned_split_keeps_blocks(split: int, bases: Sequence[int]) -> bool:
     return True
 
 
+def aligned_split_segment_count(split: int, bases: Sequence[int]) -> int:
+    """How many aligned segments of one loop dimension ``split`` divides.
+
+    Each segment becomes a loop dimension of its own in the kernel, so this is
+    the number of kernel dimensions the split spreads over cores. A 4-way split
+    of ``d0 < 8`` cut into segments of extent 4 and 2 (a read at ``Mod(d0, 4)``
+    and ``d0 // 4``) divides both: 2 ways each.
+    """
+    factors, _ = distribute_aligned_split(split, bases)
+    return sum(1 for factor in factors if factor > 1)
+
+
 def remap_work_division(
     division: TensorWorkDivision,
     dimension_remap: Mapping[Symbol, Sequence[tuple[Symbol, int]]],

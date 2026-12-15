@@ -986,6 +986,39 @@ class TestAlignedOwnershipSplitDomains(unittest.TestCase):
         result = aligned_ownership_split_domains(ctx)
         self.assertNotIn(rows, result.allowed_splits)
 
+    def test_reduced_loop_splits_one_aligned_segment_at_most(self):
+        # x.reshape(16, 128).sum(0) over x of shape (4, 4, 128): the reduced
+        # loop reads x at r // 4 and Mod(r, 4), so alignment cuts it into two
+        # segments of extent 4, each a reduction dim of the kernel. The backend
+        # splits one reduction dim at most (issue #6938).
+        r, cols = _isym("r"), _isym("d0")
+        source = TensorDep(
+            dep=MemoryDep("x", 128 * r + cols, (r, cols), (16, 128)),
+            layout=_fixed_tiled_layout((4, 4, 128)),
+        )
+        ctx = _make_context(
+            _computed_buffer((128,), name="sum", reduction_type="sum"),
+            _tensor_dep("sum", (128,), (cols,)),
+            [source],
+            it_space={cols: 128, r: 16},
+            it_space_adjusted={cols: 2, r: 16},
+            stick_vars={cols: 64},
+            reduction_vars=[r],
+        )
+        self.assertEqual(
+            aligned_ownership_split_domains(ctx).allowed_splits[r],
+            frozenset({1, 2, 4}),
+        )
+        # A loop the output ranges over is no reduction dim: every split that
+        # keeps whole blocks stays legal.
+        ctx.op = _computed_buffer((16, 128), name="pointwise")
+        ctx.output_td = _tensor_dep("pointwise", (16, 128), (r, cols))
+        ctx.reduction_vars = []
+        self.assertEqual(
+            aligned_ownership_split_domains(ctx).allowed_splits[r],
+            frozenset({1, 2, 4, 8, 16}),
+        )
+
 
 class TestOverlappingWindowSplitDomains(unittest.TestCase):
     """Issue #5347: an unfold-style read sweeps overlapping rows of one device dim."""
