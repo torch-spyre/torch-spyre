@@ -71,7 +71,8 @@ def log(msg):
 
 def oc(*args, check=True, capture=True, timeout=600):
     """Run one cluster-client command against the namespace."""
-    argv = [OC_BIN, *args, "-n", NAMESPACE]
+    # Before the subcommand: a trailing -n lands past `exec`'s `--`.
+    argv = [OC_BIN, "-n", NAMESPACE, *args]
     try:
         proc = subprocess.run(
             argv,
