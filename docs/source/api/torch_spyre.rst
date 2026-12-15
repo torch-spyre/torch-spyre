@@ -37,7 +37,8 @@ Device Management
 
 .. function:: torch.spyre.current_device() -> int
 
-   Returns the index of the currently selected Spyre device.
+   Returns the index of the Spyre device selected on this thread. A thread
+   first used after the runtime started is on the runtime's card.
 
    .. code-block:: python
 
@@ -46,7 +47,7 @@ Device Management
 
 .. function:: torch.spyre.set_device(idx)
 
-   Sets the current Spyre device.
+   Sets the current Spyre device of this thread.
 
    :param int idx: Device index to set as current.
 
@@ -943,8 +944,10 @@ Environment Variables
        ``MOCK``)
    * - ``LOCAL_RANK``
      - Per-process rank set by torchrun. Seeds the logical Spyre device
-       index when ``set_device()`` has not been called (0 when unset;
-       invalid or out-of-range values raise)
+       index of a thread first used before the runtime starts, when
+       ``set_device()`` has not been called (0 when unset; invalid or
+       out-of-range values raise). A thread first used after it starts
+       gets the runtime's card
 
 **Internal:**
 
