@@ -48,9 +48,11 @@ from .constants import (
     IDENTITY_OP,
     K_FAST_REDUCTION_OPS,
     MATMUL_REDUCTION_OPS,
+    NON_ZERO_POS_TO_IDX_OP,
     POOL_OPS,
     RESTICKIFY_OP,
     RESTICKIFY_SUPPORTED_DEVICE_DTYPES,
+    SCAN_OPS,
     SEGMENT_OFFSETS,
     TWO_INPUT_REDUCTION_OPS,
     SHUFFLE_OP,
@@ -86,6 +88,7 @@ from .pass_utils import (
     op_read_writes,
     max_trip_count,
     require_declared_count,
+    find_scan_var,
     symbolic_count_bounds,
     with_shape_env_replacements,
     iteration_space,
@@ -311,6 +314,10 @@ class SpyreOpFuncs:
         return PointwiseOp("log", [x])
 
     @staticmethod
+    def log1p(x):
+        return PointwiseOp("log1p", [x])
+
+    @staticmethod
     def logical_and(x, y):
         return PointwiseOp("mul", [x, y])
 
@@ -374,6 +381,14 @@ class SpyreOpFuncs:
         # ir_node.data.op_info (the SpyreReduction), not from ReductionOp.op_info.
         _ = scale_ub
         return ReductionOp("quantscalepertokenfp8", [x])
+
+    @staticmethod
+    def non_zero_pos_to_idx(x, carry, padval):
+        # Combiner of the ``spyre::non_zero_pos_to_idx`` scan. ``scan`` below
+        # reads the op name and constants from the combiner and emits one op over
+        # the whole scan dim; the combiner is never expanded into a loop.
+        op_info = {"constants": {"padval": padval}}
+        return PointwiseOp(NON_ZERO_POS_TO_IDX_OP, [x, carry], op_info)
 
     @staticmethod
     def relu(x):
@@ -547,7 +562,20 @@ class SpyreKernelOpsHandler(DefaultHandler):
         ],
         values: tuple[RValue, ...],
     ) -> tuple[RValue, ...]:
-        raise NotImplementedError
+        """Lower ``ir.Scan`` to one op over the whole scan dim (no loop).
+
+        The scan axis is not an argument here: ``ir.Scan`` splices the scan
+        symbol into the load and store indices, so the op's iteration space
+        carries it. The combiner only names the scan (``SCAN_OPS``).
+        """
+        if len(values) != 1:
+            raise Unsupported(f"scan with {len(values)} inputs")
+        (combined,) = combine_fn(values, values)
+        # ``ops.<name>(...)`` in the combiner returns an OpsValue wrapper.
+        combined = getattr(combined, "value", combined)
+        if not isinstance(combined, PointwiseOp) or combined.op not in SCAN_OPS:
+            raise Unsupported(f"unsupported scan combiner {combined}")
+        return (PointwiseOp(combined.op, list(values), combined.op_info),)
 
 
 def _tile_advance_expr_from_dep(
@@ -1613,6 +1641,15 @@ class SpyreKernel(Kernel[CSEVariable]):
                     raise Unsupported(f"unexpected argument {input} to {value.op}")
             args.append(self.create_tensor_arg(False, real_dst_name, dst))
             op_info.update(value.op_info)
+            if value.op in SCAN_OPS:
+                # Name of the scanned iteration symbol (a string, so it survives
+                # op-spec cloning and serializes like other op_info values).
+                op_info["scan_dim"] = str(
+                    find_scan_var(
+                        self.current_node.node,  # type: ignore[arg-type]
+                        self.current_node.read_writes,
+                    )
+                )
             self.op_specs.append(
                 self.create_op_spec(
                     value.op, False, args, op_info, self.indirect_var_names()
@@ -2347,12 +2384,12 @@ def _restickify_restore_elided_dim(op_spec) -> None:
 
     - ELIDED operand: its stick is rebuilt as
       ``[floor(new_sym/64)] + real_dims + [Mod(new_sym, 64)]``.
-    - INTACT operand: ``new_sym`` binds to the outermost size-64 gap dim that
-      covers the 64-plane sweep (``restickify_sweep_dim``), the one the padding
-      pass (``_pad_elided_dim``) prepends.  ``new_sym`` has iteration RANGE 1, so
-      it only ever takes the value 0: SDSC codegen's back-gap mechanism absorbs
-      the size-64-vs-range-1 gap and it contributes no real stride to either
-      operand.
+    - INTACT operand: ``new_sym`` binds to the size-64 gap dim that covers the
+      64-plane sweep (``restickify_sweep_dim``), the one the padding pass
+      (``_pad_elided_dim``) adds just outside the stick dim.  ``new_sym`` has
+      iteration RANGE 1, so it only ever takes the value 0: SDSC codegen's
+      back-gap mechanism absorbs the size-64-vs-range-1 gap and it contributes
+      no real stride to either operand.
     """
     assert len(op_spec.args) == 2, f"restickify op_spec has {len(op_spec.args)} args"
     in_arg, out_arg = op_spec.args[0], op_spec.args[1]

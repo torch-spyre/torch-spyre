@@ -19,7 +19,7 @@ from types import SimpleNamespace
 import pytest
 import sympy
 import torch
-from torch._inductor.dependencies import MemoryDep, ReadWrites
+from torch._inductor.dependencies import MemoryDep, ReadWrites, StarDep
 from torch._inductor.ir import (
     Buffer,
     ExternKernel,
@@ -36,87 +36,9 @@ from torch_spyre._inductor.loop_node import (
     OpsView,
 )
 from torch_spyre._inductor.loop_queries import LoopProgram
-from torch_spyre._inductor.propagate_hints import DimHint
 from torch_spyre._inductor.pass_utils import trip_count_estimate
 
-
-_U = [sympy.Symbol(f"u{i}", integer=True, nonnegative=True) for i in range(3)]
-
-
-def _dep(name):
-    """``"x@512"`` is a second dep on ``x`` with a different index."""
-    base, _, off = name.partition("@")
-    return MemoryDep(base, sympy.Integer(int(off or 0)), (), ())
-
-
-class _Op:
-    """A stub op: a name, reads/writes and an optional ``loop_member``."""
-
-    def __init__(
-        self,
-        name,
-        gid=None,
-        counts=None,
-        reads=(),
-        writes=None,
-        advance=None,
-        index=None,
-        hints=None,
-        strict=False,
-        device="cpu",
-    ):
-        """``advance`` is the loop variable of each level that the write index
-        moves with (``{level: step}``); the op then lists a ``DimHint`` per level.
-        ``index`` replaces the write index, ``hints`` keeps only that many hints
-        (a variable/depth mismatch), ``strict`` marks the loop-tiling lowering."""
-        self._device = device
-        self._name = name
-        if gid is not None:
-            self.loop_member = LoopMember(
-                loop_group_id=tuple(gid),
-                loop_count=list(counts),
-                loop_tiled_dims=[[] for _ in gid],
-                loop_tiled_reduction_dims=[[] for _ in gid],
-                strict_loop_vars=strict,
-            )
-        self._reads = [_dep(r) for r in reads]
-        self._writes = [_dep(w) for w in (writes if writes is not None else [name])]
-        if gid is not None:
-            self.dim_hints = [
-                DimHint(
-                    dim_names=[f"d{i}"],
-                    split_count=1,
-                    loop_var=_U[i],
-                    is_reduction=False,
-                    loop_var_range=n,
-                )
-                for i, n in enumerate(counts)
-            ][:hints]
-            if advance:
-                index = sum((_U[i] * step for i, step in advance.items()), start=0)
-            if index is not None:
-                first = self._writes[0]
-                self._writes[0] = MemoryDep(first.name, index, (), ())
-
-    def get_name(self):
-        return self._name
-
-    def get_operation_name(self):
-        return self._name
-
-    def get_device(self):
-        return torch.device(self._device)
-
-    def get_outputs(self):
-        return [self]
-
-    def get_read_writes(self):
-        return ReadWrites(
-            OrderedSet(self._reads), OrderedSet(self._writes), OrderedSet()
-        )
-
-    def __repr__(self):
-        return f"_Op({self._name})"
+from loop_stub_ops import _dep, _Op, _U
 
 
 class _Extern(ExternKernel):
@@ -727,6 +649,59 @@ def test_a_member_whose_loop_depth_is_not_its_placement_raises():
     p = LoopProgram([_Op("pre"), _node("n0", [_Op("k"), w], trip=2)], input_names=())
     with pytest.raises(RuntimeError, match=r"w: 2 loop level\(s\).* 1 loop"):
         p.live_interval("OUT")
+
+
+def test_depth_exemption_skips_the_check():
+    # The same mismatch, exempted: the adapter over scheduled nodes exempts an
+    # allocation-only op the schedule placed outside the loops it belongs to.
+    w = _Op("w", gid=(0, 1), counts=[2, 3], writes=["OUT"], advance={1: 64})
+    p = LoopProgram(
+        [_Op("pre"), _node("n0", [_Op("k"), w], trip=2)],
+        input_names=(),
+        exempt_from_depth_check=lambda op: op is w,
+    )
+    assert p.live_interval("OUT") == (2, 2)
+
+
+# An adapter can supply the accesses the engine reads.
+def _with_extra_read(extra_op, name):
+    def accesses(op):
+        rw = op.get_read_writes()
+        if op is not extra_op:
+            return rw
+        return ReadWrites(
+            OrderedSet([*rw.reads, StarDep(name)]), rw.writes, rw.index_exprs
+        )
+
+    return accesses
+
+
+def test_accesses_hook_adds_a_read():
+    a, b, c = _Op("a", writes=["buf0"]), _Op("b", reads=["buf0"]), _Op("c")
+    plain = LoopProgram([a, b, c], input_names=())
+    assert plain.live_interval("buf0") == (0, 1)
+    p = LoopProgram([a, b, c], input_names=(), accesses=_with_extra_read(c, "buf0"))
+    assert p.live_interval("buf0")[1] == p.slot(c)
+    assert p.uses("buf0") == [0, 1, 2]
+
+
+def test_accesses_hook_read_inside_a_loop_widens():
+    # The hook's read goes through the engine's rules: a value born outside and
+    # read inside a loop lives for the whole loop.
+    a, k, m = _Op("a", writes=["c"]), _Op("k"), _Op("m")
+    p = LoopProgram(
+        [a, _node("n0", [k, m], trip=4)],
+        input_names=(),
+        accesses=_with_extra_read(k, "c"),
+    )
+    assert p.live_interval("c") == (0, 2)
+
+
+def test_accesses_hook_defaults_to_op_read_writes():
+    tree = [_Op("a"), _node("n0", [_Op("b", reads=["a"]), _Op("c", reads=["b"])])]
+    p = LoopProgram(tree, input_names=())
+    q = LoopProgram(tree, input_names=(), accesses=lambda op: op.get_read_writes())
+    assert all(p.live_interval(n) == q.live_interval(n) for n in ("a", "b", "c"))
 
 
 def test_check_current_passes_on_an_unchanged_graph(monkeypatch):
