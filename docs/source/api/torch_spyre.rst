@@ -687,7 +687,7 @@ Environment Variables
    * - ``TORCH_SPYRE_NUM_HOST_COMPUTE_STREAMS``
      - Size of the host-compute stream pool used by program correction
        (default ``4``, maximum ``8``)
-   * - ``SPYRE_HAZARD_TRACKER``
+   * - ``SPYRE_AUTO_STREAM_DEPS``
      - Split the program-correction triple across the ``S_prep`` and
        ``S_dev`` streams and let flex insert the cross-stream H2D-to-compute
        edge, overlapping the two stages. Off by default, which keeps the
