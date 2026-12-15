@@ -3938,29 +3938,29 @@ def compute_restickify_needed(
                 return True, expanded_stl
             sparse_target = expanded_stl
 
-    # Stick expression to restickify the input to. Defaults to the output's stick,
-    # which requires its loop variable to index the input too. Overridden below
-    # when it does not (e.g. input broadcast along the output's stick dim).
-    restickify_target = target_stick
     if (
         is_broadcast_along_stick(target_stick, in_dep)
-        and sparse_target is None
+        # An input stick with an offset is restickified to remove the offset.
         and in_stick_offset_free
+        # A sparse input is handled by the expand_sparse path above.
         and not is_sparse_stl(in_stl)
-        # Matmul edges target the input's own dep, so they are excluded.
+        # A matmul input never has the output's generated N variable, so it would
+        # look broadcast; matmul is handled by its own branches above.
         and not _is_matmul_op(op)
     ):
-        # The input has no dim for the output's stick variable, so the stick cannot
-        # move there. Use a size-1 stick (target 0) instead; it is stick-compatible
-        # with the output since that variable is absent from the input.
-        restickify_target = sympy.S.Zero
+        # The input has no dim for the output's stick variable (the output stick is
+        # a broadcast dim), so the stick cannot move there. Retarget to a size-1
+        # stick: target_stick = 0 is not the output's stick but the size-1 request
+        # that compute_restickify_target_layout handles. It is stick-compatible with
+        # the output since that variable is absent from the input.
+        target_stick = sympy.S.Zero
 
     # Local import avoids circular dependency (propagate_layouts imports pass_utils).
     from .propagate_layouts import PropArg  # noqa: PLC0415
 
     arg = PropArg(in_dep, in_host, [in_stl])
     target = compute_restickify_target_layout(
-        in_stl, in_host, restickify_target, ic, idc, arg=arg
+        in_stl, in_host, target_stick, ic, idc, arg=arg
     )
     return True, sparse_target if target is None else target
 
