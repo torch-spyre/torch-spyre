@@ -15,6 +15,7 @@
 import dataclasses
 import json
 import logging
+import math
 import os
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -109,17 +110,15 @@ def _merge_loop_symbol_maps(specs, attr: str) -> dict:
     Both ``count_symbol_bounds`` and ``count_symbol_sources`` are per-loop, but a
     bundle declares ONE parameter per dimension, so the maps have to agree.
 
-    Conflicting values raise rather than silently picking one. For bounds that
-    means two loops disagree about a dimension's max or tile size, and the
-    parameter would be wrong for one of them. For sources it means two loops read
-    the same dimension off different launch arguments, and the parameter would
-    bind from the wrong tensor.
+    Bounds are ``(max, tile_size)``. Loops over one dimension may use different
+    tile sizes: the parameter then declares the lcm of their tile sizes as its
+    granularity, the one size every loop's tiles divide, and each loop keeps its
+    own step (see ``_loop_level``). Such a dimension uploads its correction whole
+    (``_mixed_tile_dims``). The maximum is the dimension's own and has to agree,
+    so a different maximum still raises.
 
-    The bounds conflict becomes reachable the moment tile sizes are chosen per
-    kernel, and the right answer then is the lcm of the steps together with the
-    rule that every tile size divides the declared granularity. Until that
-    exists, refusing is correct and deliberately stricter than necessary: it also
-    rejects the legal case where both steps divide the granularity.
+    Sources raise on any conflict: two loops reading the same dimension off
+    different launch arguments would bind the parameter from the wrong tensor.
 
     Values are normalised to tuples, because the reload path reconstructs them
     from generated source and a sequence literal there is not required to come
@@ -130,15 +129,38 @@ def _merge_loop_symbol_maps(specs, attr: str) -> dict:
         for sym_name, raw in (getattr(loop, attr, None) or {}).items():
             value = tuple(raw)
             existing = merged.get(sym_name)
-            if existing is not None and existing != value:
-                raise Unsupported(
-                    f"two loops in one kernel disagree about {sym_name}: "
-                    f"{attr} is {existing} on one and {value} on another. A "
-                    f"bundle declares one parameter per dimension, so it cannot "
-                    f"serve both. See _merge_loop_symbol_maps."
-                )
-            merged[sym_name] = value
+            if existing is None or existing == value:
+                merged[sym_name] = value
+                continue
+            if attr == "count_symbol_bounds" and existing[0] == value[0]:
+                merged[sym_name] = (value[0], math.lcm(existing[1], value[1]))
+                continue
+            raise Unsupported(
+                f"two loops in one kernel disagree about {sym_name}: "
+                f"{attr} is {existing} on one and {value} on another. A "
+                f"bundle declares one parameter per dimension, so it cannot "
+                f"serve both. See _merge_loop_symbol_maps."
+            )
     return merged
+
+
+def _mixed_tile_dims(specs) -> set[str]:
+    """The loop dimensions, by name, whose loops use more than one tile size.
+
+    The launch cuts a loop correction to ``size / granularity`` slots
+    (``JobPlanStepHostCompute::loopCorrectionPrefix`` in ``csrc/job_plan.cpp``),
+    which assumes one step per dimension. With several steps the declared
+    granularity is their lcm, and an outer loop with a larger tile around an
+    inner loop with a smaller one faulted the device with the cut on. These
+    dimensions are left out of the cut and upload their correction whole.
+    """
+    tiles: dict[str, set[int]] = {}
+    for loop in walk_loop_specs(specs):
+        for sym_name, (_max_value, tile_size) in (
+            loop.count_symbol_bounds or {}
+        ).items():
+            tiles.setdefault(sym_name, set()).add(int(tile_size))
+    return {sym_name for sym_name, sizes in tiles.items() if len(sizes) > 1}
 
 
 def _count_dims(count) -> set[str]:
@@ -405,8 +427,9 @@ def generate_bundle(
         sym_name: f"%dim_{sym_name}" for sym_name in loop_dim_bounds
     }
     # The dimensions whose correction upload the launch may cut to the trip
-    # count: the ones whose loops have no other loop around them.
-    cut_dims = _outermost_loop_dims(specs_list)
+    # count: the ones whose loops have no other loop around them and share one
+    # tile size.
+    cut_dims = _outermost_loop_dims(specs_list) - _mixed_tile_dims(specs_list)
 
     with open(os.path.join(output_dir, "bundle.mlir"), "w") as f:
         logger.info(f"Generating {f.name}")
@@ -1041,9 +1064,9 @@ def _loop_level(
     defining op, and only a constant, a query-map result or a symbol-creation
     result becomes a true symbolic loop count, so an authored divide would land
     on a generic dynamic-loop path instead. Keeping the dimension itself as the
-    bound would also let one dimension parameter drive two loops with different
-    tile sizes, each deriving its own count, but that case is refused today in
-    ``_merge_loop_symbol_maps`` and is not something this emitter supports yet.
+    bound also lets one dimension parameter drive two loops with different tile
+    sizes, each deriving its own count from its own step; the parameter then
+    declares the lcm of the tile sizes (``_merge_loop_symbol_maps``).
 
     Floor versus ceiling does not arise: G divides the size exactly, which the
     declared contract guarantees and the host checks before dispatch.
@@ -1084,7 +1107,7 @@ def _loop_level(
             f"free_symbols="
             f"{sorted(map(str, getattr(count, 'free_symbols', [])))}) is not a "
             "recognized trip-count shape. Expected a symbol divided by an "
-            "integer, or a bare symbol. Extend "
+            "integer, a bare symbol, or a chain of such tilings. Extend "
             "pass_utils.decompose_tiled_count if this shape is legitimate."
         )
 
