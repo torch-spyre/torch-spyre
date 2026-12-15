@@ -9393,7 +9393,8 @@ class TestDrainedCollective(unittest.TestCase):
         from torch_spyre._inductor.scratchpad.allocator import (
             _collective_stage_storage_is_private,
         )
-        from legacy_loop_lifetimes import calculate_liveness
+        from torch_spyre._inductor.loop_queries import LoopProgram
+        from torch_spyre._inductor.scratchpad.utils import liveness
 
         # create_inplace runs the op's Meta impl under the graph's fake mode,
         # and process_kernel reads the FX node being lowered (newer torch
@@ -9439,7 +9440,9 @@ class TestDrainedCollective(unittest.TestCase):
             self.assertEqual(
                 {dep.name for dep in op_read_writes(overwrite).writes}, {"overwrite"}
             )
-            self.assertEqual(calculate_liveness(V.graph)["result"], [0, 2])
+            # The scratchpad's liveness, from the graph's loop program, sees
+            # ``result`` at the collective and its producer only.
+            self.assertEqual(liveness(LoopProgram(V.graph))["result"], [0, 2])
             self.assertFalse(
                 _collective_stage_storage_is_private(V.graph, result, collective)
             )
@@ -10784,7 +10787,7 @@ class TestHoistedInputClone(unittest.TestCase):
 
         dep = namedtuple("dep", ["name"])
 
-        def ns(*names):  # dep sets, unioned by calculate_liveness
+        def ns(*names):  # dep sets, unioned by the program's read_writes
             return {dep(n) for n in names}
 
         layout = object()

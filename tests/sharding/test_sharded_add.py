@@ -1667,19 +1667,22 @@ def test_mixed_dtypes_fail_at_compile():
 @requires_emulation
 @expects_raise
 def test_multi_output_op_with_conversion_fails_at_compile():
-    """argsort (through aten.sort, a multi-output op) feeding a dtype-converting
-    consumer is rejected by the sharding checks, not by a crash in
-    split_multi_ops ("'tuple' object has no attribute 'to'", #5831)."""
+    """argsort (aten.sort, a multi-output op that lowers through topk) feeding a
+    dtype-converting consumer is rejected by the sharding checks, not by a crash
+    in split_multi_ops ("'tuple' object has no attribute 'to'", #5831)."""
     n = num_shards()
     torch.manual_seed(0)
-    a = _sharded(torch.randn(8 * n, 64, dtype=torch.float16), 0, n)
-    b = _sharded(torch.randn(8 * n, 64, dtype=torch.float16), 0, n)
+    # A sort dim of 32 (k = 32) splits across 8 and 16 cores; at 64, 8 cores cannot.
+    a = _sharded(torch.randn(8 * n, 32, dtype=torch.float16), 0, n)
+    b = _sharded(torch.randn(8 * n, 32, dtype=torch.float16), 0, n)
 
-    # The sort result is an unsharded operand computed in the graph.
-    unsharded_rejection = (
-        "admit an unsharded operand only when it is a scalar constant or a graph input"
+    # Sort lowers to topk reductions, which are not among the shard-local
+    # reductions non-unified kernels support (sum, mean, max, min).
+    topk_rejection = (
+        r"shard-local sum, mean, max, min reductions over 1 sharded operand\(s\) "
+        "only; got topkindex"
     )
-    with pytest.raises(RuntimeError, match=unsharded_rejection):
+    with pytest.raises(RuntimeError, match=topk_rejection):
         torch.compile(lambda x, y: torch.argsort(x, dim=1) + 0 * y, dynamic=False)(a, b)
 
 
@@ -2343,6 +2346,28 @@ def test_set_source_tensor_validates_before_mutating():
         r.set_(view)
     assert r.untyped_storage().data_ptr() == ptr
     assert tuple(r.shape) == shape
+
+
+@requires_emulation
+@expects_raise
+def test_set_storage_overload_validates_before_mutating():
+    """The Storage overload of set_ validates before the rebind too: a
+    dtype round-trip view is a plain TensorImpl, so
+    rv.set_(sharded_storage, 0, shape) must raise with rv still on its
+    own storage (the source_Tensor path is covered above; this covers
+    set_.source_Storage_storage_offset, which CompositeImplicit also
+    routes here from set_(tensor, offset, size))."""
+    n = num_shards()
+    b = _sharded(torch.randn(4 * n, 64, dtype=torch.float16), 0, n)
+    rv = torch.zeros(4 * n, 64, dtype=torch.float16).to("spyre")
+    rv = rv.view(torch.int16).view(torch.float16)
+    ptr = rv.untyped_storage().data_ptr()
+    shape = tuple(rv.shape)
+
+    with pytest.raises(RuntimeError, match="dtype view"):
+        rv.set_(b.untyped_storage(), 0, b.shape)
+    assert rv.untyped_storage().data_ptr() == ptr
+    assert tuple(rv.shape) == shape
 
 
 @requires_emulation
