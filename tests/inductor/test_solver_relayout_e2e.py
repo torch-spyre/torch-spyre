@@ -623,8 +623,8 @@ def test_gather_respects_shuffle_register_budget(monkeypatch, fragments, coopt):
 
 @pytest.mark.parametrize("kind", ["gather", "broadcast"])
 def test_grouped_relayout_fires(monkeypatch, kind, coopt):
-    """#3440's grouped fixtures decided by the solver instead of the greedy
-    collector (see ``relayout_fixtures.grouped_relayout_graph``). Hints pin both
+    """#3440's grouped fixtures decided by the solver instead of the
+    committed-plan collector (see ``relayout_fixtures.grouped_relayout_graph``). Hints pin both
     divisions, so no slicing match exists and the solver either buys the
     grouped movement or demotes ``hidden`` to HBM, where every replica core
     re-reads its slice (#4454 prices that). The only patches are read-only

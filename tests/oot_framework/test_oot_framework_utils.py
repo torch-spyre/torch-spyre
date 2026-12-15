@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for OOT framework utilities changed in PR #4588.
+"""Unit tests for OOT framework utilities.
 
 Covers:
   - _filter_entries_by_platform  (platform-tag override logic, #3902)
@@ -20,25 +20,35 @@ Covers:
   - _extract_op_name_from_method (OpDTypes.none / no-dtype-suffix path, #3444)
   - _select_case_by_op_index     (per-case expectation lookup, #6937)
   - OpsNamedItem mode/reason/raises (per-case expectation, #6937)
+  - merge_yaml_configs           (per-file suite_global threading, #7039/#7040)
 """
 
 from __future__ import annotations
 
+import os
 import sys
 import types
+from pathlib import Path
 from types import SimpleNamespace
 from typing import List
 from unittest.mock import patch
 
 import pytest
+import torch
+import yaml
 
 from oot_framework.oot_test_config_models import OpsNamedItem
 from oot_framework.oot_test_config_models import InputTensorSpec
+from oot_framework.oot_test_config_models import FileEntry
+from oot_framework.oot_test_config_models import GlobalConfig
+from oot_framework.oot_test_parsing import load_yaml_config
 from oot_framework.oot_test_utilities import (
     _extract_op_name_from_method,
     _filter_entries_by_platform,
     _platform_excluded,
     _select_case_by_op_index,
+    effective_suite_global,
+    merge_yaml_configs,
 )
 
 
@@ -335,3 +345,175 @@ class TestRandpermInitValidation:
                 init="randperm",
                 init_args={"high": 5},
             )
+
+
+# ---------------------------------------------------------------------------
+# merge_yaml_configs per-file suite_global threading (#7039 / #7040)
+# ---------------------------------------------------------------------------
+
+_BETA_LIKE_CONFIG = """
+test_suite_config:
+  labels: [trunk]
+  global:
+    supported_dtypes:
+      - name: float16
+      - name: float32
+  files:
+    - path: {beta_file}
+      unlisted_test_mode: skip
+      tests:
+        - names:
+            - TestBeta::test_foo
+          mode: mandatory_success
+"""
+
+_MODEL_OPS_LIKE_CONFIG = """
+test_suite_config:
+  labels: [trunk]
+  global:
+    supported_dtypes:
+      - name: float16
+      - name: float64
+      - name: complex64
+  files:
+    - path: {model_ops_file}
+      unlisted_test_mode: skip
+      tests:
+        - names:
+            - TestModelOps::test_bar
+          mode: mandatory_success
+"""
+
+
+def _merged_doc(merged_path):
+    """Load the merged YAML back through load_yaml_config -> OOTTestConfig."""
+    config = load_yaml_config(merged_path)
+    raw = yaml.safe_load(Path(merged_path).read_text())
+    return config, raw
+
+
+class TestMergeSuiteGlobal:
+    def test_each_file_carries_its_own_suite_global(self, tmp_path):
+        """A merged run must not let one suite's dtypes widen another's (#7039)."""
+        beta = tmp_path / "test_beta.py"
+        model_ops = tmp_path / "test_model_ops.py"
+        cfg_a = tmp_path / "beta.yaml"
+        cfg_b = tmp_path / "model_ops.yaml"
+        cfg_a.write_text(_BETA_LIKE_CONFIG.format(beta_file=beta))
+        cfg_b.write_text(_MODEL_OPS_LIKE_CONFIG.format(model_ops_file=model_ops))
+
+        merged = merge_yaml_configs([cfg_a, cfg_b], output_dir=tmp_path)
+        try:
+            config, raw = _merged_doc(merged)
+            by_path = {fe.path: fe for fe in config.files}
+            # The beta file keeps its own two dtypes, not the merged union...
+            assert by_path[str(beta)].suite_global is not None
+            assert by_path[str(beta)].suite_global.resolved_supported_dtypes() == {
+                torch.float16,
+                torch.float32,
+            }
+            # ...and the model-ops file keeps its own three.
+            assert by_path[str(model_ops)].suite_global.resolved_supported_dtypes() == {
+                torch.float16,
+                torch.float64,
+                torch.complex64,
+            }
+            # The merged top-level global is still the union (fallback for
+            # files whose source config declared no global).
+            union_names = {
+                item["name"]
+                for item in raw["test_suite_config"]["global"]["supported_dtypes"]
+            }
+            assert union_names == {"float16", "float32", "float64", "complex64"}
+        finally:
+            os.remove(merged)
+
+    def test_file_from_globalless_config_falls_back_to_merged_union(self, tmp_path):
+        """A file whose source config has no global runs under the merged union."""
+        beta = tmp_path / "test_beta.py"
+        plain = tmp_path / "test_plain.py"
+        cfg_a = tmp_path / "beta.yaml"
+        cfg_b = tmp_path / "plain.yaml"
+        cfg_a.write_text(_BETA_LIKE_CONFIG.format(beta_file=beta))
+        cfg_b.write_text(
+            f"""
+test_suite_config:
+  labels: [trunk]
+  files:
+    - path: {plain}
+      unlisted_test_mode: skip
+"""
+        )
+
+        merged = merge_yaml_configs([cfg_a, cfg_b], output_dir=tmp_path)
+        try:
+            config, _ = _merged_doc(merged)
+            by_path = {fe.path: fe for fe in config.files}
+            # No suite_global threaded -> None -> load falls back to the
+            # merged top-level global (single-config behaviour preserved).
+            assert by_path[str(plain)].suite_global is None
+            assert by_path[str(beta)].suite_global is not None
+        finally:
+            os.remove(merged)
+
+    def test_same_path_conflicting_globals_keep_first_and_warn(self, tmp_path, capsys):
+        """Two configs claiming one path: the first config's global wins."""
+        shared = tmp_path / "test_shared.py"
+        cfg_a = tmp_path / "a.yaml"
+        cfg_b = tmp_path / "b.yaml"
+        cfg_a.write_text(_BETA_LIKE_CONFIG.format(beta_file=shared))
+        cfg_b.write_text(_MODEL_OPS_LIKE_CONFIG.format(model_ops_file=shared))
+
+        merged = merge_yaml_configs([cfg_a, cfg_b], output_dir=tmp_path)
+        try:
+            config, _ = _merged_doc(merged)
+            assert len(config.files) == 1
+            # First config's narrower dtype set survives the merge.
+            assert config.files[0].suite_global.resolved_supported_dtypes() == {
+                torch.float16,
+                torch.float32,
+            }
+            err = capsys.readouterr().err
+            assert "conflicting suite_global" in err
+        finally:
+            os.remove(merged)
+
+    def test_single_config_copy_has_no_suite_global(self, tmp_path):
+        """The single-config path copies the YAML verbatim -- no threading."""
+        beta = tmp_path / "test_beta.py"
+        cfg_a = tmp_path / "beta.yaml"
+        cfg_a.write_text(_BETA_LIKE_CONFIG.format(beta_file=beta))
+
+        merged = merge_yaml_configs([cfg_a], output_dir=tmp_path)
+        try:
+            config, raw = _merged_doc(merged)
+            assert config.files[0].suite_global is None
+            entry = raw["test_suite_config"]["files"][0]
+            assert "suite_global" not in entry
+        finally:
+            os.remove(merged)
+
+
+class TestEffectiveSuiteGlobal:
+    def test_file_entry_suite_global_wins_over_merged_union(self):
+        """A file with its own suite_global never runs under the wider union."""
+        own = GlobalConfig(supported_dtypes=[{"name": "float16"}])
+        merged = GlobalConfig(
+            supported_dtypes=[{"name": "float16"}, {"name": "complex64"}]
+        )
+        fe = FileEntry(path="/tmp/x.py", suite_global=own)
+        # The beta file keeps its own dtype set even in a merged run.
+        assert effective_suite_global(fe, merged) is own
+        assert effective_suite_global(fe, merged).resolved_supported_dtypes() == {
+            torch.float16
+        }
+
+    def test_globalless_file_falls_back_to_merged_union(self):
+        """A file whose source config declared no global uses the merged union."""
+        merged = GlobalConfig(
+            supported_dtypes=[{"name": "float16"}, {"name": "complex64"}]
+        )
+        fe = FileEntry(path="/tmp/x.py")  # single-config run: no suite_global
+        assert fe.suite_global is None
+        # Falls back to the top-level global -- also the single-config path.
+        assert effective_suite_global(fe, merged) is merged

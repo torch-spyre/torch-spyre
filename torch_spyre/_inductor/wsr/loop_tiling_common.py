@@ -39,6 +39,7 @@ from torch._inductor.ir import (
     Operation,
     Pointwise,
     Reduction,
+    Scan,
 )
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
@@ -620,7 +621,7 @@ def _capture_logical_iteration_symbols(
     """
 
     data = op.data
-    if not isinstance(data, (Pointwise, Reduction)):
+    if not isinstance(data, (Pointwise, Scan, Reduction)):
         raise Unsupported(
             f"coarse_tile: cannot capture iteration symbols for "
             f"{op.get_name()!r} with data type {type(data).__name__}"
@@ -771,7 +772,7 @@ def _divide_ranges(
     and strides, preserving the within-stick dimension from the original layout.
     """
     data = op.data
-    if not isinstance(data, (Pointwise, Reduction)):
+    if not isinstance(data, (Pointwise, Scan, Reduction)):
         return _DivideRangesResult(None, None)
 
     # Keep this a true no-op when this level does not tile an output dim.
@@ -1687,7 +1688,7 @@ def _should_patch_retiled_load_indexes(
     """Return True when op is an exact-loop consumer of a retiled buffer."""
     if not isinstance(op, ComputedBuffer):
         return False
-    if not isinstance(op.data, (Pointwise, Reduction)):
+    if not isinstance(op.data, (Pointwise, Scan, Reduction)):
         return False
     if counted_loop_path(op, include_extern=True) != group_id:
         return False
