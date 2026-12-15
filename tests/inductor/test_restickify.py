@@ -1277,6 +1277,20 @@ def test_full_with_layout_padded():
     _compare(fn, x, optimal_cost=0)
 
 
+@pytest.mark.parametrize(
+    "shape, dtype",
+    [((S, S), torch.float16), ((S, S), torch.float32), ((S, 100), torch.float16)],
+    ids=["fp16", "fp32", "fp16_padded"],
+)
+def test_full_with_layout_eager_values(shape, dtype):
+    """Eager torch.full(device_layout=) fills every element, padded shapes included
+    (the other value tests compile)."""
+    layout = SpyreTensorLayout(list(shape), dtype)
+    got = torch.full(shape, 0.5, dtype=dtype, device=DEVICE, device_layout=layout)
+    assert got.device_tensor_layout() == layout
+    torch.testing.assert_close(got.cpu(), torch.full(shape, 0.5, dtype=dtype))
+
+
 def test_full_with_layout_mismatched_consumer():
     """A pin that does not match the consumer still gives the right values; the
     restickify moves to the consumer's layout, so the cost is not 0."""
