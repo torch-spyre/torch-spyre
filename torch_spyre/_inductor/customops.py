@@ -197,6 +197,108 @@ def _(x: torch.Tensor, k: int, dim: int) -> torch.Tensor:
     return x.new_empty(out_size, dtype=x.dtype)
 
 
+@torch.library.custom_op(
+    "spyre::non_zero_pos_to_idx", mutates_args=(), device_types="spyre"
+)
+def non_zero_pos_to_idx(
+    x: torch.Tensor, dim: int, padval: torch.types.Number
+) -> torch.Tensor:
+    """Number the non-zero elements of ``x`` along ``dim``.
+
+    A counter starts at 0 along ``dim``. Each non-zero element gets the counter
+    value and advances it; each zero element gets ``padval``. The output has the
+    shape and dtype of ``x``: ``[0, 5, 0, 3]`` along dim 0 with ``padval=-1``
+    gives ``[-1, 0, -1, 1]``.
+
+    Compiled (``torch.compile``) only, run as a scan on Spyre. Needs at least 2
+    dims, a static ``dim`` extent of 2 to 1024 for fp16 or 2 to 2**24 for fp32
+    (the largest integer counter the dtype holds exactly on the device, where
+    float16 is DL16 with a 10-bit significand; a length-1 ``dim`` is rejected for
+    now), and ``dim`` off the stick (the compiler moves it). The zero test is
+    made on the device value, so an input that flushes to zero when converted to
+    the device format counts as zero there but not in the CPU reference.
+    """
+    pass
+
+
+def _count_non_zero_out_size(x: torch.Tensor, dim: int) -> list[int]:
+    # The reduced dim is kept with size 1 (keepdim), like the SDSC output.
+    out_size = list(x.size())
+    out_size[dim % len(out_size)] = 1
+    return out_size
+
+
+@torch.library.custom_op(
+    "spyre::count_non_zero_round_up", mutates_args=(), device_types="spyre"
+)
+def count_non_zero_round_up(x: torch.Tensor, roundup: int, dim: int) -> torch.Tensor:  # type: ignore[empty-body]
+    """Count non-zeros along ``dim``, round the count up to a multiple of ``roundup``.
+
+    A count of 0 gives ``roundup``. The output keeps ``dim`` with size 1.
+    """
+    pass
+
+
+@non_zero_pos_to_idx.register_fake
+def _(x: torch.Tensor, dim: int, padval: torch.types.Number) -> torch.Tensor:
+    # A scan keeps the shape of its input along every dim, including ``dim``.
+    return x.new_empty(x.size())
+
+
+@torch.library.register_kernel("spyre::non_zero_pos_to_idx", ["cpu"])
+def non_zero_pos_to_idx_cpu(
+    x: torch.Tensor, dim: int, padval: torch.types.Number
+) -> torch.Tensor:
+    # Along ``dim`` a counter starts at 0: each non-zero input gets the counter
+    # value and the counter increments; each zero input gets ``padval``.
+    # Integer counters are exact only up to 1024 in fp16 (DL16) and 2**24 in fp32;
+    # the lowering rejects a longer scan dim.
+    if x.ndim == 0:
+        raise ValueError("non_zero_pos_to_idx: input must have at least 1 dim")
+    dim = dim % x.ndim
+    nz = x != 0
+    counter = torch.cumsum(nz.to(torch.int64), dim=dim) - 1
+    return torch.where(nz, counter.to(x.dtype), torch.full_like(x, padval))
+
+
+@count_non_zero_round_up.register_fake
+def _(x: torch.Tensor, roundup: int, dim: int) -> torch.Tensor:
+    return x.new_empty(_count_non_zero_out_size(x, dim))
+
+
+@torch.library.register_kernel("spyre::count_non_zero_round_up", ["cpu"])
+def count_non_zero_round_up_cpu(
+    x: torch.Tensor, roundup: int, dim: int
+) -> torch.Tensor:
+    count = (x != 0).sum(dim=dim, keepdim=True, dtype=torch.int64)
+    count = torch.clamp(count, min=1)  # a count of 0 gives one multiple
+    return (((count + roundup - 1) // roundup) * roundup).to(x.dtype)
+
+
+@torch.library.custom_op(
+    "spyre::count_non_zero_div_ceil", mutates_args=(), device_types="spyre"
+)
+def count_non_zero_div_ceil(x: torch.Tensor, divisor: int, dim: int) -> torch.Tensor:  # type: ignore[empty-body]
+    """Count non-zeros along ``dim``, divide the count by ``divisor``, round up.
+
+    A count of 0 gives 1. The output keeps ``dim`` with size 1.
+    """
+    pass
+
+
+@count_non_zero_div_ceil.register_fake
+def _(x: torch.Tensor, divisor: int, dim: int) -> torch.Tensor:
+    return x.new_empty(_count_non_zero_out_size(x, dim))
+
+
+@torch.library.register_kernel("spyre::count_non_zero_div_ceil", ["cpu"])
+def count_non_zero_div_ceil_cpu(
+    x: torch.Tensor, divisor: int, dim: int
+) -> torch.Tensor:
+    count = (x != 0).sum(dim=dim, keepdim=True, dtype=torch.int64)
+    return torch.clamp((count + divisor - 1) // divisor, min=1).to(x.dtype)
+
+
 @torch.library.custom_op("spyre::histc_count", mutates_args=(), device_types="spyre")
 @compile_once("spyre.histc_count", dynamic=False)
 def histc_count(
@@ -1170,7 +1272,7 @@ def _(input: torch.Tensor) -> torch.Tensor:
 @torch.library.custom_op(
     "spyre::quantscalepertokenfp8", mutates_args=(), device_types="spyre"
 )
-@compile_once("spyre.quantscalepertokenfp8")
+@compile_once("spyre.quantscalepertokenfp8", dynamic=False)
 def quantscalepertokenfp8(
     input: torch.Tensor, scale_ub: float = FP8_E4M3FN_MAX, compiled=None
 ) -> torch.Tensor:
@@ -1231,7 +1333,7 @@ def _(input: torch.Tensor, scale_ub: float = FP8_E4M3FN_MAX) -> torch.Tensor:
 @torch.library.custom_op(
     "spyre::quantize_fp8_with_scale", mutates_args=(), device_types="spyre"
 )
-@compile_once("spyre.quantize_fp8_with_scale")
+@compile_once("spyre.quantize_fp8_with_scale", dynamic=False)
 def quantize_fp8_with_scale(
     input: torch.Tensor, scale: torch.Tensor, compiled
 ) -> torch.Tensor:
@@ -1265,7 +1367,7 @@ def _(input: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
 @torch.library.custom_op(
     "spyre::quantize_weight_fp8_with_scale", mutates_args=(), device_types="spyre"
 )
-@compile_once("spyre.quantize_weight_fp8_with_scale")
+@compile_once("spyre.quantize_weight_fp8_with_scale", dynamic=False)
 def quantize_weight_fp8_with_scale(
     input: torch.Tensor, scale: torch.Tensor, compiled
 ) -> torch.Tensor:
@@ -1296,7 +1398,7 @@ def _(input: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
 @torch.library.custom_op(
     "spyre::dequantize_fp8_with_scale", mutates_args=(), device_types="spyre"
 )
-@compile_once("spyre.dequantize_fp8_with_scale")
+@compile_once("spyre.dequantize_fp8_with_scale", dynamic=False)
 def dequantize_fp8_with_scale(
     input: torch.Tensor, scale: torch.Tensor, compiled
 ) -> torch.Tensor:
