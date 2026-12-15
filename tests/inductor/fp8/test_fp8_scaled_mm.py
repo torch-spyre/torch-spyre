@@ -737,6 +737,55 @@ class TestFP8UnalignedShapes:
             w_fp8.cpu().float(), w.cpu().to(E4M3).float(), atol=2**-6, rtol=2**-3
         )
 
+    def test_unaligned_k_shared_weight(self):
+        """One weight read by two matmuls is padded and quantized once: the graph
+        has a single qfp8wt op, and both results are right (#2831)."""
+        from unittest.mock import patch
+
+        from torch._inductor.utils import fresh_cache
+        from torch_spyre._inductor.op_spec import LoopSpec, OpSpec
+        from torch_spyre.execution.async_compile import SpyreAsyncCompile
+
+        M, K, N = 8, 130, 128
+        one = _st16(1.0, DEVICE)
+        a, w = _make_rand_inputs(M, K, N, device=DEVICE)
+        b, _ = _make_rand_inputs(M, K, N, seed=1, device=DEVICE)
+
+        def fn(a, b, w, s):
+            w_fp8 = torch.ops.spyre.quantize_weight_fp8_with_scale(w, s)
+            return tuple(
+                torch.ops.aten._scaled_mm(
+                    torch.ops.spyre.quantize_fp8_with_scale(x, s),
+                    w_fp8,
+                    scale_a=None,
+                    scale_b=None,
+                    bias=None,
+                    out_dtype=FP16,
+                )
+                for x in (a, b)
+            )
+
+        op_names: list[str] = []
+        real_sdsc = SpyreAsyncCompile.sdsc
+
+        def spy(self, kernel_name, specs, *args, **kwargs):
+            def walk(entries):
+                for s in entries:
+                    if isinstance(s, LoopSpec):
+                        walk(s.body)
+                    elif isinstance(s, OpSpec):
+                        op_names.append(s.op)
+
+            walk(specs)
+            return real_sdsc(self, kernel_name, specs, *args, **kwargs)
+
+        with fresh_cache(), patch.object(SpyreAsyncCompile, "sdsc", spy):
+            out_a, out_b = _compile(fn)(a, b, w, one)
+        assert op_names.count("qfp8wt") == 1, op_names
+        for x, out in ((a, out_a), (b, out_b)):
+            ref = _pipeline_ref(x, w, 1.0, 1.0, FP16)
+            torch.testing.assert_close(out.cpu(), ref, atol=0.1, rtol=0.05)
+
     def test_k64_hardcoded_scale(self):
         """K=64 (K%128=64), sa=sw=1.0: padding to K=128, value correctness vs oracle."""
         M, K, N = 16, 64, 128
