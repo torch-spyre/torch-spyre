@@ -65,6 +65,54 @@ def _(count: torch.Tensor, max_value: int) -> torch.Tensor:
 torch.fx.node.has_side_effect(torch.ops.spyre.active_count_marker.default)
 
 
+@torch.library.custom_op("spyre::addi16", mutates_args=(), device_types="spyre")
+def addi16(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """x + y on int16 words, wrapping mod 2**16; a building block of the device RNG."""
+    pass  # Never runs: Inductor lowers this op (lowering.py); the fake gives shapes.
+
+
+@addi16.register_fake
+def _(x: torch.Tensor, y: torch.Tensor):
+    return x.new_empty(torch.broadcast_shapes(x.shape, y.shape))
+
+
+@torch.library.custom_op("spyre::rotlxori16", mutates_args=(), device_types="spyre")
+def rotlxori16(x: torch.Tensor, y: torch.Tensor, n: int) -> torch.Tensor:
+    """rotl(x, n) ^ y on int16 words, n in 1..15: one Threefry MIX step."""
+    pass  # Never runs: Inductor lowers this op (lowering.py); the fake gives shapes.
+
+
+@rotlxori16.register_fake
+def _(x: torch.Tensor, y: torch.Tensor, n: int):
+    return x.new_empty(torch.broadcast_shapes(x.shape, y.shape))
+
+
+@torch.library.custom_op(
+    "spyre::i16_low24_to_fp32", mutates_args=(), device_types="spyre"
+)
+def i16_low24_to_fp32(x: torch.Tensor) -> torch.Tensor:
+    """(s + 1) * 2**-24 for s = the low 24 bits of each int32 element; exact."""
+    pass  # Never runs: Inductor lowers this op (lowering.py); the fake gives shapes.
+
+
+@i16_low24_to_fp32.register_fake
+def _(x: torch.Tensor):
+    return torch.empty(x.shape, dtype=torch.float32, device=x.device)
+
+
+@torch.library.custom_op(
+    "spyre::i16_top3_to_fp32", mutates_args=(), device_types="spyre"
+)
+def i16_top3_to_fp32(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+    """(s + 1) * 2**-24 for s = the top bytes of three int32 elements, a high."""
+    pass  # Never runs: Inductor lowers this op (lowering.py); the fake gives shapes.
+
+
+@i16_top3_to_fp32.register_fake
+def _(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor):
+    return torch.empty(a.shape, dtype=torch.float32, device=a.device)
+
+
 @torch.library.custom_op("spyre::softplus", mutates_args=(), device_types="spyre")
 def softplus(
     input: torch.Tensor, beta: float = 1.0, threshold: float = 20.0
@@ -197,6 +245,30 @@ def _(x: torch.Tensor, k: int, dim: int) -> torch.Tensor:
     return x.new_empty(out_size, dtype=x.dtype)
 
 
+@torch.library.custom_op(
+    "spyre::non_zero_pos_to_idx", mutates_args=(), device_types="spyre"
+)
+def non_zero_pos_to_idx(
+    x: torch.Tensor, dim: int, padval: torch.types.Number
+) -> torch.Tensor:
+    """Number the non-zero elements of ``x`` along ``dim``.
+
+    A counter starts at 0 along ``dim``. Each non-zero element gets the counter
+    value and advances it; each zero element gets ``padval``. The output has the
+    shape and dtype of ``x``: ``[0, 5, 0, 3]`` along dim 0 with ``padval=-1``
+    gives ``[-1, 0, -1, 1]``.
+
+    Compiled (``torch.compile``) only, run as a scan on Spyre. Needs at least 2
+    dims, a static ``dim`` extent of 2 to 1024 for fp16 or 2 to 2**24 for fp32
+    (the largest integer counter the dtype holds exactly on the device, where
+    float16 is DL16 with a 10-bit significand; a length-1 ``dim`` is rejected for
+    now), and ``dim`` off the stick (the compiler moves it). The zero test is
+    made on the device value, so an input that flushes to zero when converted to
+    the device format counts as zero there but not in the CPU reference.
+    """
+    pass
+
+
 def _count_non_zero_out_size(x: torch.Tensor, dim: int) -> list[int]:
     # The reduced dim is kept with size 1 (keepdim), like the SDSC output.
     out_size = list(x.size())
@@ -213,6 +285,28 @@ def count_non_zero_round_up(x: torch.Tensor, roundup: int, dim: int) -> torch.Te
     A count of 0 gives ``roundup``. The output keeps ``dim`` with size 1.
     """
     pass
+
+
+@non_zero_pos_to_idx.register_fake
+def _(x: torch.Tensor, dim: int, padval: torch.types.Number) -> torch.Tensor:
+    # A scan keeps the shape of its input along every dim, including ``dim``.
+    return x.new_empty(x.size())
+
+
+@torch.library.register_kernel("spyre::non_zero_pos_to_idx", ["cpu"])
+def non_zero_pos_to_idx_cpu(
+    x: torch.Tensor, dim: int, padval: torch.types.Number
+) -> torch.Tensor:
+    # Along ``dim`` a counter starts at 0: each non-zero input gets the counter
+    # value and the counter increments; each zero input gets ``padval``.
+    # Integer counters are exact only up to 1024 in fp16 (DL16) and 2**24 in fp32;
+    # the lowering rejects a longer scan dim.
+    if x.ndim == 0:
+        raise ValueError("non_zero_pos_to_idx: input must have at least 1 dim")
+    dim = dim % x.ndim
+    nz = x != 0
+    counter = torch.cumsum(nz.to(torch.int64), dim=dim) - 1
+    return torch.where(nz, counter.to(x.dtype), torch.full_like(x, padval))
 
 
 @count_non_zero_round_up.register_fake
@@ -1226,7 +1320,7 @@ def _(input: torch.Tensor) -> torch.Tensor:
 @torch.library.custom_op(
     "spyre::quantscalepertokenfp8", mutates_args=(), device_types="spyre"
 )
-@compile_once("spyre.quantscalepertokenfp8")
+@compile_once("spyre.quantscalepertokenfp8", dynamic=False)
 def quantscalepertokenfp8(
     input: torch.Tensor, scale_ub: float = FP8_E4M3FN_MAX, compiled=None
 ) -> torch.Tensor:
@@ -1287,7 +1381,7 @@ def _(input: torch.Tensor, scale_ub: float = FP8_E4M3FN_MAX) -> torch.Tensor:
 @torch.library.custom_op(
     "spyre::quantize_fp8_with_scale", mutates_args=(), device_types="spyre"
 )
-@compile_once("spyre.quantize_fp8_with_scale")
+@compile_once("spyre.quantize_fp8_with_scale", dynamic=False)
 def quantize_fp8_with_scale(
     input: torch.Tensor, scale: torch.Tensor, compiled
 ) -> torch.Tensor:
@@ -1321,7 +1415,7 @@ def _(input: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
 @torch.library.custom_op(
     "spyre::quantize_weight_fp8_with_scale", mutates_args=(), device_types="spyre"
 )
-@compile_once("spyre.quantize_weight_fp8_with_scale")
+@compile_once("spyre.quantize_weight_fp8_with_scale", dynamic=False)
 def quantize_weight_fp8_with_scale(
     input: torch.Tensor, scale: torch.Tensor, compiled
 ) -> torch.Tensor:
@@ -1352,7 +1446,7 @@ def _(input: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
 @torch.library.custom_op(
     "spyre::dequantize_fp8_with_scale", mutates_args=(), device_types="spyre"
 )
-@compile_once("spyre.dequantize_fp8_with_scale")
+@compile_once("spyre.dequantize_fp8_with_scale", dynamic=False)
 def dequantize_fp8_with_scale(
     input: torch.Tensor, scale: torch.Tensor, compiled
 ) -> torch.Tensor:

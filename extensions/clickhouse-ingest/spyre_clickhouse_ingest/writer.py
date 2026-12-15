@@ -1203,9 +1203,11 @@ class ArtifactWriter:
 
     @staticmethod
     def _result_kind(test_type: str, result_kind: str = "") -> str:
+        # A bench leg times a selection, so it is a performance verdict like perf, not a functional
+        # one; a reader that gates on perf excludes bench the same way it excludes quality.
         return result_kind or (
             "performance"
-            if test_type == "perf"
+            if test_type == "perf" or test_type in schema.BENCH_TYPE_VALUES
             else "capability"
             if test_type in schema.CAPABILITY_TYPE_VALUES
             else "functional"

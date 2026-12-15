@@ -20,8 +20,8 @@ handed (loops, once-run nodes, work division) and the answer against an fp32 CPU
 reference:
 
 * work division left to the LX solve (#5695, ``defer_work_division``) and
-  committed up front, on seven for_each_tile graphs, and divided by the greedy
-  fallback when the solve fails;
+  committed up front, on seven for_each_tile graphs, and divided by the
+  first-fit fallback when the solve fails;
 * a scheduler-time reader of ``graph.operations`` (the LX local-read contract
   at kernel preparation) in a graph that also holds a loop;
 * a dead op inside a live loop, under numerics;
@@ -93,7 +93,7 @@ from for_each_tile_fixtures import (
     split_k_fn,
     triple_nested_stardep_multilevel_fn,
 )
-from utils_inductor import cached_xavier, dl16_round, strict_xfail
+from utils_inductor import cached_xavier, dl16_round
 
 _decompositions = sys.modules["torch_spyre._inductor.decompositions"]
 
@@ -400,10 +400,10 @@ def test_work_division_with_and_without_deferral(case, solve_decides):
 
 
 @pytest.mark.parametrize("case", ["split_k", "nested_online_softmax"])
-def test_deferred_division_when_the_solve_fails(case, request):
+def test_deferred_division_when_the_solve_fails(case):
     """On these graphs the solve commits every deferred op, so
     ``divide_deferred_ops`` divides nothing.  When the solve fails, the
-    greedy fallback calls it with every op still deferred, loop bodies
+    first-fit fallback calls it with every op still deferred, loop bodies
     included: each body op must be divided, as when the pass runs up
     front."""
     fn, make_args, extra_patch = _CASES[case]
@@ -436,23 +436,16 @@ def test_deferred_division_when_the_solve_fails(case, request):
     assert left and all(any("while_loop_body" in n for n in names) for names in left)
     _assert_compiled_with_nodes(nodes)
     # And each op got the split the pass gives it when it runs up front.
-    # (The greedy fallback may add ops of its own, so compare the ops the two
-    # compiles share; every body op is among them.)
+    # (The first-fit fallback may add ops of its own, so compare the ops the
+    # two compiles share; every body op is among them.)
     reference = _compile(fn, args, upfront)
     shared = nodes["splits"].keys() & reference["splits"].keys()
     assert {n for n in nodes["splits"] if "while_loop_body" in n} <= shared
     assert {n: nodes["splits"][n] for n in shared} == {
         n: reference["splits"][n] for n in shared
     }
-    # The answer.  Only this check carries the xfail, so a failure above is not
-    # taken for the known one.
-    if case == "nested_online_softmax":
-        strict_xfail(
-            request,
-            AssertionError,
-            "greedy LX placement, which the fallback uses, gives a wrong answer "
-            "(62% error against the CPU reference) on this graph: #6633",
-        )
+    # The answer.  Greedy placement used to give a wrong one on
+    # nested_online_softmax (#6633); the first-fit fallback does not.
     _assert_matches_cpu(fn, args, nodes["out"])
 
 

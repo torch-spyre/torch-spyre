@@ -48,6 +48,8 @@ test_suite_config:
             - LxPlanning.*::test_is_nonzero.*_lx_planning_(pointwise|reduction)
             - LxPlanning.*::test_item.*_lx_planning_(pointwise|reduction)
             - LxPlanning.*::test_log_lx_planning_(pointwise|reduction)
+            - LxPlanning.*::test_log1p_fp32.*_lx_planning_(pointwise|reduction)
+            - LxPlanning.*::test_log1p_fp16.*_lx_planning_(pointwise|reduction)
             - LxPlanning.*::test_mean_3d_dim0_lx_planning_(pointwise|reduction)
             - LxPlanning.*::test_mean_3d_dim1_lx_planning_(pointwise|reduction)
             - LxPlanning.*::test_mean_default.*_lx_planning_(pointwise|reduction)

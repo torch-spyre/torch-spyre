@@ -37,10 +37,17 @@ stickification, while every buffer still carries a plain host FixedLayout.
 Padding before stickification means the padded buffer is laid out and, if
 needed, restickified like any user-written F.pad: propagate_spyre_tensor_layouts
 chooses its device layout and finalize_layouts plans a restickify when the
-matmul reads it through a view whose stick dim does not match (a transposed
-nn.Linear weight, issue #4208).  Padding after insert_restickify would instead
-have to grow a restickify output, whose device layout and index expressions
-cannot be reconciled with a larger host extent.
+matmul reads it through a view whose stick dim does not match.  Padding after
+insert_restickify would instead have to grow a restickify output, whose device
+layout and index expressions cannot be reconciled with a larger host extent.
+
+K is never padded inside the stick.  When K is y's innermost host dim (a
+transposed nn.Linear weight, issue #4208), the pass pads a row-major
+``[.., K, N]`` copy of what the matmul reads, so K pads by whole rows and the
+matmul reads the copy with N in the stick.  Padding K in place would put it in
+the padded buffer's stick, and the copy of y's K elements would round up to
+whole sticks, writing y's own padding lanes (garbage when y is restickified
+or computed) over the zero fill: NaN in every output.
 
 Only y is padded; x is left untouched.
 
@@ -89,7 +96,7 @@ from torch._inductor.ir import (
 from torch._inductor.ops_handler import WrapperHandler
 from torch._inductor.virtualized import V
 
-from .constants import BATCH_MATMUL_FP8_OP, BATCH_MATMUL_OP
+from .constants import BATCH_MATMUL_FP8_OP, BATCH_MATMUL_OP, STAGGERED_EAS
 from .errors import Unsupported
 from .ir import FixedTiledLayout
 from .logging_utils import get_inductor_logger
@@ -105,6 +112,7 @@ from .pass_utils import (
     forward_valid_elements,
     host_coordinates,
     identify_matmul_inputs,
+    insert_dim_valid_elements,
     is_restickify_coords,
     loop_induction_symbols,
     lower_pad_sequence,
@@ -514,7 +522,12 @@ def _read_advances_per_trip(op: ComputedBuffer, dep: MemoryDep) -> bool:
 
 
 def _y_read_view(
-    op: ComputedBuffer, y_buf: Buffer, y_dep: MemoryDep, reduction_var, k_val: int
+    op: ComputedBuffer,
+    y_buf: Buffer,
+    y_dep: MemoryDep,
+    reduction_var,
+    k_val: int,
+    k_off_stick: bool = False,
 ) -> tuple[ReinterpretView, int]:
     """The elements of ``y_buf`` the matmul reads, as a view of it, and its K dim.
 
@@ -558,6 +571,13 @@ def _y_read_view(
         if st < reach:
             raise unsupported("whose dims overlap")
         reach += st * (n - 1)
+    if k_off_stick and len(dims) > 1 and dims[-1] == reduction_var:
+        # Keep K out of the innermost dim, where the padded buffer's stick
+        # goes, so K pads by whole rows (see insert_bmm_padding).
+        perm = list(range(len(dims) - 2)) + [len(dims) - 1, len(dims) - 2]
+        dims = [dims[i] for i in perm]
+        size = [size[i] for i in perm]
+        stride = [stride[i] for i in perm]
     layout = FixedLayout(
         y_buf.get_device(),
         y_buf.get_dtype(),
@@ -650,9 +670,25 @@ def insert_bmm_padding(graph: GraphLowering) -> None:
         # in-place padding.
         y_read: ReinterpretView | None = None
         y_read_k_dim = 0
+        k_off_stick = False
         if y_host_k_dim is not None and not _read_advances_per_trip(op, y_dep):
             assert y_buf_tmp is not None
-            if not _k_owns_host_dim(
+            if y_host_k_dim == len(y_h_coords) - 1 and len(y_h_coords) > 1:
+                # K is y's innermost host dim (an nn.Linear weight read as
+                # w.t()), so padding y in place would pad K inside the
+                # stick: the copy of y's K elements rounds up to whole
+                # sticks and carries y's own padding lanes (garbage, for a
+                # restickified or computed y) over the zero fill. Pad a
+                # row-major [.., K, N] copy instead, so K pads by whole rows
+                # and the matmul reads it with N in the stick, as it wants.
+                try:
+                    y_read, y_read_k_dim = _y_read_view(
+                        op, y_buf_tmp, y_dep, reduction_var, k_val, k_off_stick=True
+                    )
+                    k_off_stick = True
+                except Unsupported as e:
+                    logger.debug("insert_bmm_padding: padding y in place: %s", e)
+            if not k_off_stick and not _k_owns_host_dim(
                 y_h_coords[y_host_k_dim],
                 concretize_expr(y_buf_tmp.get_layout().size[y_host_k_dim]),
                 reduction_var,
@@ -722,6 +758,7 @@ def insert_bmm_padding(graph: GraphLowering) -> None:
             dim=y_k_dim,
             insert_before=matmul_fx_node,
             arg_buf=y_src if y_fx_node is None else None,
+            row_major=k_off_stick,
         )
 
         # --- Relocate new ops before the matmul ---
@@ -1030,8 +1067,8 @@ def _pad_device_dim(
 
 
 def _pad_elided_dim(buf: ComputedBuffer) -> None:
-    """Pad ``buf``'s allocation by prepending an outermost size-64 gap dim, for a
-    restickify whose transposed dim was elided to a size-1 device dim.
+    """Pad ``buf``'s allocation with a size-64 gap dim, for a restickify whose
+    transposed dim was elided to a size-1 device dim.
 
     The transposed dim is a non-stick dim here -- the new stick on the input side,
     the old stick on the output side -- that pairs with the stick on the other
@@ -1039,20 +1076,24 @@ def _pad_elided_dim(buf: ComputedBuffer) -> None:
     a size-1 dim with ``stride_map == 0``, and its allocation holds one plane, but
     the paired stick needs 64.
 
-    Prepending a size-64 gap dim makes the allocation cover all 64 planes.  This
-    only bumps the dim size; a later pass, ``_restickify_restore_elided_dim``,
-    creates the shared iteration variable that pairs this dim with the stick on the
-    other operand.
+    The gap dim makes the allocation cover all 64 planes.  It goes just outside the
+    stick dim, so its 64 slices are one stick apart and each core's sweep stays
+    inside its own share of the dims work division splits.  Outermost, every core
+    would sweep the whole tensor, and the backend's 21-bit stick offset would cap
+    the restickify at 256 MiB.  This only bumps the dim size; a later pass,
+    ``_restickify_restore_elided_dim``, creates the shared iteration variable that
+    pairs this dim with the stick on the other operand.
     """
     layout = buf.get_layout()
     assert isinstance(layout, FixedTiledLayout)
     stl = layout.device_layout
     stick = stl.elems_per_stick()
+    at = len(stl.device_size) - 1
     grown_stl = SpyreTensorLayout(
-        [stick, *stl.device_size],
-        [0, *stl.stride_map],
+        [*stl.device_size[:at], stick, *stl.device_size[at:]],
+        [*stl.stride_map[:at], 0, *stl.stride_map[at:]],
         stl.device_dtype,
-        prepend_dim_valid_elements(stl, 1),
+        insert_dim_valid_elements(stl, at, 1),
         stl.element_arrangement,
     )
     host_size = [concretize_expr(s) for s in layout.size]
@@ -1498,8 +1539,8 @@ def _pad_restickify_input(op: Operation, graph: GraphLowering) -> None:
 
     # --- Pad the input. ---
     if size1:
-        # Prepend an outermost size-64 gap dim so the elided size-1 dim's
-        # allocation covers the full stick the restickify sweeps.
+        # Add a size-64 gap dim so the elided size-1 dim's allocation covers the
+        # full stick the restickify sweeps.
         _pad_elided_dim(in_buf)
     else:
         assert new_stick_dim is not None  # set in the size>1 gate above
@@ -1589,6 +1630,30 @@ def write_group_elems(
     return group_elems
 
 
+# Elements a staggered arrangement keeps together: it interleaves runs of this many
+# across the sticks of a write group.
+STAGGER_RUN_ELEMS = 4
+
+
+def stick_reduction_reads_padding(
+    element_arrangement: ElementArrangement, elems_per_stick: int, extent: int
+) -> bool:
+    """Whether reducing ``extent`` elements of a stick dim reads padding lanes.
+
+    Coordinate masking keeps one interval at the start of the last stick. A
+    staggered write group (``write_group_elems``) interleaves runs of
+    ``STAGGER_RUN_ELEMS`` elements across its sticks, so the live elements of the
+    last group form one interval only when they are at most its first run, or when
+    only its last run is missing (that run takes the last slots). Otherwise live
+    and padding lanes alternate and a reduction would mix them.
+    """
+    if element_arrangement not in STAGGERED_EAS:
+        return False
+    group_elems = write_group_elems((element_arrangement,), (elems_per_stick,))
+    rem = extent % group_elems
+    return min(rem, group_elems - rem) > STAGGER_RUN_ELEMS
+
+
 def _pad_num_sticks(
     layout: FixedTiledLayout, num_sticks_dim: int, new_num_sticks: int
 ) -> FixedTiledLayout:
@@ -1596,9 +1661,8 @@ def _pad_num_sticks(
 
     A dim holding several sticks is sized up in place.  A single stick has no dim
     of its own to grow, as it may share a host step with the dim outside it, so an
-    outermost gap dim with ``stride_map`` 0 is prepended instead, as in
-    ``_pad_elided_dim``.  Codegen binds the stick index to that gap dim
-    (``_adjust_for_staggered_ea`` in spyre_kernel).
+    outermost gap dim with ``stride_map`` 0 is prepended instead.  Codegen binds
+    the stick index to that gap dim (``_adjust_for_staggered_ea`` in spyre_kernel).
     """
     stl = layout.device_layout
     if stl.device_size[num_sticks_dim] != 1:
