@@ -126,6 +126,12 @@ jobs:
             [ -z "${value}" ] || echo "${key}=${value}" >> "$GITHUB_ENV"
           done
           echo "BENCH_REUSE=never" >> "$GITHUB_ENV"
+          # BENCH_SENDNN is deliberately not in `allowed`: the old stack is measured in a cluster
+          # pod, which needs OC_SENDNN_TOKEN, and this workflow runs the fork's own code so it
+          # references no secrets at all. Say so rather than drop the request without a word.
+          if [ "$(printf '%s' "${REQUEST_JSON}" | jq -r '.BENCH_SENDNN // "false"')" = true ]; then
+            echo "::notice::sendnn=true was asked for but a fork head cannot measure the old stack: that leg needs cluster credentials, which this workflow never references. Only the new stack's numbers follow."
+          fi
 
       - name: Install uv
         uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
