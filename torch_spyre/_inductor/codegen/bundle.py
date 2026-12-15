@@ -1083,7 +1083,7 @@ def _loop_level(
             f"free_symbols="
             f"{sorted(map(str, getattr(count, 'free_symbols', [])))}) is not a "
             "recognized trip-count shape. Expected a symbol divided by an "
-            "integer, or a bare symbol. Extend "
+            "integer, a bare symbol, or a chain of such tilings. Extend "
             "pass_utils.decompose_tiled_count if this shape is legitimate."
         )
 

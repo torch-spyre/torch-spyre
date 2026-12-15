@@ -18,10 +18,10 @@ test_symbolic_loop_e2e.py covers ONE symbolic loop. This file covers a graph
 or kernel that holds several.
 
 * ``TestMultiLoop``: loops over a declared dimension, with one tile size or
-  with different tile sizes (one after the other or nested), and one compiled
-  graph serves every legal size with correct values.
-* ``TestCompileRefusals``: a smaller tile after a larger one on the same
-  dimension, an op over the declared dimension outside a loop, a missing
+  with different tile sizes (one after the other, in either order, or
+  nested), and one compiled graph serves every legal size with correct values.
+* ``TestCompileRefusals``: an op over the declared dimension outside a loop, a
+  missing
   declaration, an undeclared operand and a tile size that does not divide the
   granularity are refused.
 * ``TestHostRefusals``: a refused ``resize_`` leaves the tensor usable.
@@ -64,7 +64,6 @@ RTOL = 1e-2
 
 # Message fragments of the check that raises each refusal, so a test fails if
 # the refusal moves to a different check.
-SHRINKING_TILES_MSG = r"is not a recognized trip-count shape"
 OUTSIDE_LOOP_MSG = r"outside any for_each_tile"
 NO_DECLARATION_MSG = (
     r"for_each_tile trip count .* depends on .* "
@@ -175,10 +174,18 @@ def tile_sizes_differ(x):
 
 
 def tile_sizes_shrink(x):
-    """Two loops over one dim with tile sizes BIG_TILE, then TILE. Refused."""
+    """Two loops over one dim with tile sizes BIG_TILE, then TILE."""
     _check_range(x.shape[0], tile=BIG_TILE, lo=BIG_TILE)
     y = _map_loop(x, torch.nn.functional.gelu, tile=BIG_TILE)
     return _map_loop(y, lambda t: t * 2.0, tile=TILE)
+
+
+def tile_sizes_shrink_then_grow(x):
+    """Three loops over one dim with tile sizes BIG_TILE, TILE, BIG_TILE."""
+    _check_range(x.shape[0], tile=BIG_TILE, lo=BIG_TILE)
+    y = _map_loop(x, torch.nn.functional.gelu, tile=BIG_TILE)
+    z = _map_loop(y, lambda t: t * 2.0, tile=TILE)
+    return _map_loop(z, lambda t: t + 1.0, tile=BIG_TILE)
 
 
 def nested_over_the_declared_dim(outer_tile, inner_tile):
@@ -324,6 +331,30 @@ class TestMultiLoop(_Base):
             sizes=BIG_SIZES,
         )
 
+    def test_a_smaller_tile_after_a_larger_one(self):
+        """Tile sizes BIG_TILE, then TILE, on one dim, granularity BIG_TILE.
+
+        The second loop's trip count reaches the bundle as 2 * (s // 128),
+        which is read by its value as a step of TILE.
+        """
+        self._run_every_size(
+            tile_sizes_shrink,
+            lambda x, rows: _gelu_ref(x, rows) * 2.0,
+            kernels=2,
+            spec=BIG_SPEC,
+            sizes=BIG_SIZES,
+        )
+
+    def test_tile_sizes_shrink_then_grow(self):
+        """Tile sizes BIG_TILE, TILE, then BIG_TILE again, on one dim."""
+        self._run_every_size(
+            tile_sizes_shrink_then_grow,
+            lambda x, rows: _gelu_ref(x, rows) * 2.0 + 1.0,
+            kernels=3,
+            spec=BIG_SPEC,
+            sizes=BIG_SIZES,
+        )
+
     def test_sibling_loops_second_reads_the_original_too(self):
         self._run_every_size(
             sibling_loops_with_residual,
@@ -383,20 +414,6 @@ class TestCompileRefusals(_Base):
         y = _declare(x, spec)
         y.resize_((rows, COLS))
         return y
-
-    def test_a_smaller_tile_after_a_larger_one_is_refused(self):
-        """Tile sizes 128, then 64, on one dim declared with granularity 128.
-
-        The second loop's trip count reaches the bundle as 2 * (s // 128), a
-        form the bundle does not decode into a symbol and a step yet.
-
-        TODO(#7034): decode such a trip count by its value. Then this becomes
-        a positive test, like test_sibling_loops_different_tile_sizes.
-        """
-        y = self._declared_at(ROWS, BIG_SPEC)
-        compiled = torch.compile(tile_sizes_shrink, backend="inductor", fullgraph=True)
-        with pytest.raises(InductorError, match=SHRINKING_TILES_MSG):
-            compiled(y)
 
     def test_an_op_over_the_declared_dim_outside_any_loop_is_refused(self):
         y = self._declared_at(ROWS)
