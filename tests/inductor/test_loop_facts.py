@@ -17,12 +17,16 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-import torch
+import pytest
 import sympy
+import torch
 from torch._inductor.ir import ExternKernel
 
 from torch_spyre._inductor.cost_model_pass import _loop_group_id as cost_gid
+from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.loop_facts import (
+    access_advance,
+    access_transfers,
     counted_loop_path,
     enclosing_loops,
     loop_depth,
@@ -206,3 +210,67 @@ class TestBroadcastBatchVars:
         x, out, _, _ = self._deps([sympy.Symbol("d1")])
         assert broadcast_batch_vars(self._op(self._info([])), x, out) == set()
         assert broadcast_batch_vars(self._op(None), x, out) == set()
+
+
+# ------------------------------------------------------------ access_transfers
+
+_u0, _u1, _d0, _d1, _s70 = sympy.symbols("u0 u1 d0 d1 s70", integer=True)
+
+
+def _hint(var, trip):
+    return SimpleNamespace(loop_var=var, loop_var_range=trip)
+
+
+def _looped_op(counts, hints, tiled=None):
+    op = _op(_info(tuple(range(len(counts))), counts, tiled))
+    op.dim_hints = hints
+    return op
+
+
+def _dep(index):
+    return SimpleNamespace(index=index)
+
+
+def test_an_access_of_an_op_in_no_loop_is_transferred_once():
+    assert access_transfers(_op(), _dep(_d0)) == 1
+
+
+def test_an_access_that_advances_with_the_loop_is_transferred_once():
+    op = _looped_op([4], [_hint(_u0, 4)])
+    assert access_transfers(op, _dep(_d0 + 64 * _u0)) == 1
+
+
+def test_a_per_tile_buffer_is_transferred_every_trip_though_it_carries_a_tiled_dim():
+    """The loop tiles dim 1, but the op's ranges are one tile: its own symbol
+    spans that tile, and only the loop variable moves the address. A body
+    temporary without ``u0`` is the same addresses every trip."""
+    op = _looped_op([4], [_hint(_u0, 4)], tiled=[[1]])
+    assert access_transfers(op, _dep(4096 * _d0 + 64 * _d1)) == 4
+
+
+def test_nested_levels_multiply_only_where_the_access_does_not_advance():
+    op = _looped_op([2, 4], [_hint(_u0, 2), _hint(_u1, 4)])
+    assert access_transfers(op, _dep(_d0 + 64 * _u0)) == 4
+    assert access_transfers(op, _dep(_d0 + 64 * _u1)) == 2
+    assert access_transfers(op, _dep(_d0 + 64 * _u0 + 8 * _u1)) == 1
+    assert access_transfers(op, _dep(_d0)) == 8
+
+
+def test_a_symbolic_trip_count_pairs_its_variable_and_stays_exact():
+    op = _looped_op([_s70], [_hint(_u0, _s70)])
+    assert access_transfers(op, _dep(_d0 + 32 * _u0)) == 1
+    assert access_transfers(op, _dep(_d0)) == _s70
+
+
+def test_the_advance_of_an_access_is_one_step_per_level():
+    op = _looped_op([2, 4], [_hint(_u0, 2), _hint(_u1, 4)])
+    assert access_advance(op, _dep(_d0 + 64 * _u0)) == (64, 0)
+    assert access_advance(_op(), _dep(_d0)) == ()
+
+
+def test_a_non_affine_use_of_the_loop_variable_is_refused():
+    from torch.utils._sympy.functions import FloorDiv
+
+    op = _looped_op([8], [_hint(_u0, 8)])
+    with pytest.raises(Unsupported, match="non-affinely"):
+        access_transfers(op, _dep(4096 * FloorDiv(_u0, 2)))

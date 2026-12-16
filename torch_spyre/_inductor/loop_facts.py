@@ -364,6 +364,46 @@ def output_advance(op: Operation) -> tuple[sympy.Expr, ...]:
     return _index_advance(op, dep)
 
 
+def access_advance(op: Operation, dep) -> tuple[sympy.Expr, ...]:
+    """Host-element advance per trip of one access of ``op``, one per level.
+
+    ``dep`` is one of ``op``'s reads or its write. ``()`` for an op in no loop.
+    :func:`read_advance` and :func:`output_advance` are this for a read matched to
+    ``op``'s reads and for its first write. Raises as they do.
+    """
+    if not is_looped(op):
+        return ()
+    return _index_advance(op, dep)
+
+
+def access_transfers(op: Operation, dep) -> sympy.Expr:
+    """How many times ``op`` transfers what ``dep`` addresses over its loop nest.
+
+    ``dep`` is one of ``op``'s reads or its write. An access is transferred again at
+    every level at which it does not advance, and walked (transferred once) at a level
+    at which it does, so the count is the product of the trip counts of the levels at
+    which its advance (:func:`access_advance`) is zero. 1 for
+    an op in no loop. Exact: a symbolic trip count stays symbolic.
+
+    The loop variable is the only thing that moves an address from trip to trip. A
+    loop's ``tiled_dims`` say which dims it tiles, but a looped op's ranges are
+    already one tile, so the tiled dim's own symbol spans that tile and does not
+    advance: a body temporary indexed by it alone is the same addresses every trip.
+
+    Raises as :func:`read_advance` does: ``Unsupported`` for a non-affine use of a
+    loop variable or a symbolic step, ``RuntimeError`` when the variables cannot be
+    paired with the levels. A caller that prices rather than compiles decides what
+    a refusal costs.
+    """
+    loops = enclosing_loops(op)
+    if not loops:
+        return sympy.S.One
+    advances = access_advance(op, dep)
+    return sympy.Mul(
+        *(level.trip_count for level, step in zip(loops, advances) if step == 0)
+    )
+
+
 def read_advances_anywhere(
     op: Operation, dep: MemoryDep, *, reads: Sequence[MemoryDep] | None = None
 ) -> bool:
