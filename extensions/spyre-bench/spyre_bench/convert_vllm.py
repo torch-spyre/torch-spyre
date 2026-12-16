@@ -76,6 +76,13 @@ _REPORTED_DIMS = {
 # never sees. An absent one is left out entirely rather than defaulted -- a fabricated tp1 would
 # key a 4-card run as a 1-card one.
 _FLAG_DIMS = ("tensor_parallel", "max_model_len", "max_num_seqs", "input_len", "output_len")
+# String dimensions a flag adds that also key a benchmark: the dataset the prompts came from and the
+# hardware configuration measured. One model on two datasets, or on two card counts, stays two series.
+_FLAG_STRING_DIMS = ("dataset", "machine_config")
+# Run facts: where it ran, but never what separates one series (the host label and free notes).
+_RUN_STRING_FIELDS = ("machine", "machine_notes")
+# prop -> name token prefix for the string dimensions, read in this order after the model.
+_NAME_SLUG_TOKENS = (("dataset", "ds"), ("machine_config", "mc"))
 # prop -> name token prefix, in the order the catalog's case names spell them
 # (serving_<model>_tp<N>_c<N>_n<N>_len<N>_seqs<N>, latency_<model>_tp<N>_in<N>_out<N>).
 _NAME_TOKENS = (
@@ -165,14 +172,29 @@ def resolve_model(record, model_flag):
     raise UsageError("no model: the record carries no model_id, so name it with --model")
 
 
+def slugify(value):
+    """The value as a name token: lower-cased, anything else a '-'."""
+    return _SLUG_STRIP_RE.sub("-", value.lower()).strip("-")
+
+
 def slugify_model(model):
     """The model as a name token: the part after the last '/', lower-cased, anything else a '-'.
 
     Not the catalog's abbreviations -- it spells qwen2.5-0.5b-instruct as `qwen05b`, which is a
     judgement call this cannot make. Pass --model qwen05b to reproduce one of those names.
     """
-    slug = _SLUG_STRIP_RE.sub("-", model.rsplit("/", 1)[-1].lower()).strip("-")
-    return slug or "model"
+    return slugify(model.rsplit("/", 1)[-1]) or "model"
+
+
+def build_run_props(a):
+    """The row's run facts: where it ran and the uploader's notes. None of these key a benchmark, so
+    two hosts measuring the same dataset stay one series unless the hardware config differs."""
+    run_props = {"arch": a.arch} if a.arch else {}
+    for key in _RUN_STRING_FIELDS:
+        value = getattr(a, key, None)
+        if isinstance(value, str) and value.strip():
+            run_props[key] = value.strip()
+    return run_props
 
 
 def build_props(record, schema, run_mode, model, a):
@@ -194,16 +216,21 @@ def build_props(record, schema, run_mode, model, a):
         value = getattr(a, prop, None)
         if value is not None:
             props[prop] = value
+    for prop in _FLAG_STRING_DIMS:
+        value = getattr(a, prop, None)
+        if isinstance(value, str) and value.strip():
+            props[prop] = value.strip()
     return props
 
 
 def case_name(run_mode, model, props):
-    """{run_mode}_{model}[_tp{N}][_c{N}][_n{N}][_len{N}][_seqs{N}][_in{N}][_out{N}].
+    """{run_mode}_{model}[_ds-{dataset}][_mc-{config}][_tp{N}][_c{N}][_n{N}][_len{N}][_seqs{N}][_in{N}][_out{N}].
 
     Read off props, so the name can never claim a dimension props does not carry, or omit one it
     does. num_requests is deliberately not a token: the catalog's throughput cases carry none.
     """
     tokens = [run_mode, slugify_model(model)]
+    tokens += [f"{prefix}-{slugify(props[prop]) or 'other'}" for prop, prefix in _NAME_SLUG_TOKENS if prop in props]
     tokens += [f"{prefix}{props[prop]}" for prop, prefix in _NAME_TOKENS if prop in props]
     return "_".join(tokens)
 
@@ -232,7 +259,7 @@ def convert_record(record, where, a):
         "backend": a.backend,
         "iterations": sample_count(record, schema),
         "props": props,
-        "run_props": {"arch": a.arch} if a.arch else {},
+        "run_props": build_run_props(a),
         "tags": [],
     }
 
@@ -314,6 +341,13 @@ def parser():
     ap.add_argument("--max-num-seqs", type=int, metavar="N", help="the server's --max-num-seqs (seqs<N>)")
     ap.add_argument("--input-len", type=int, metavar="N", help="fixed prompt length, if the run used one (in<N>)")
     ap.add_argument("--output-len", type=int, metavar="N", help="fixed generation length, if the run used one (out<N>)")
+    ap.add_argument("--dataset",
+                    help="the dataset the prompts came from: part of the row's identity (ds-<slug> in the name); "
+                         "any name is accepted, or see `spyre-bench catalogs --datasets` for the packaged ones")  # fmt: skip
+    ap.add_argument("--machine-config",
+                    help="the hardware configuration measured, e.g. spyre-4card: part of the row's identity (mc-<slug>)")  # fmt: skip
+    ap.add_argument("--machine", help="the machine or host that measured it (run context, not identity)")
+    ap.add_argument("--machine-notes", help="free-text notes about the machine (run context, not identity)")
     ap.add_argument("--backend", default="spyre", help="the stack measured (default spyre)")
     ap.add_argument("--arch", help="where it ran, e.g. s390x: recorded as run_props.arch (default: unrecorded)")
     ap.add_argument("--name", help="the benchmark name, overriding the one built from the model and the dimensions")
