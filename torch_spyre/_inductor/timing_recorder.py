@@ -20,8 +20,10 @@ comparable: it carries no graph sizes, no run metadata, and only covers one of
 the six pass pipelines. This records the same regions as JSON instead, so a
 baseline taken today can be compared against one taken after a change.
 
-Off unless ``config.timing``. Enable it with ``TORCH_SPYRE_TIMING=1`` and point
-``TORCH_SPYRE_TIMING_OUT`` at a path to get a record::
+The record is off unless ``config.timing``. Enable it with ``TORCH_SPYRE_TIMING=1``
+and point ``TORCH_SPYRE_TIMING_OUT`` at a path to get a record (separately,
+``TORCH_SPYRE_TIMING_TRACE=1`` makes each region a ``torch.profiler`` span while
+a profiler records; see ``stage``)::
 
     {"meta": {...},
      "events": [{"name": "pass:CustomPreSchedulingPasses:plan_sharded_hbm",
@@ -79,6 +81,7 @@ from __future__ import annotations
 
 import atexit
 import json
+import math
 import os
 import subprocess
 import sys
@@ -86,6 +89,8 @@ import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, ContextManager, Optional
+
+import torch
 
 from . import config
 from .logging_utils import get_inductor_logger
@@ -328,6 +333,131 @@ _NULL_REGION = _NullRegion()
 RECORDER = TimingRecorder()
 
 
+# The profiler stores an int span arg as a C++ int64, and raises when the span
+# opens for one outside this range.
+_INT64_MIN, _INT64_MAX = -(2**63), 2**63 - 1
+
+
+# The profiler writes a str span arg into the exported trace without escaping
+# it: a control character makes the file invalid JSON, a double quote turns the
+# value into "None", and a backslash becomes "/". Replace them first, so the
+# trace stays valid and the value stays readable.
+_SPAN_STR_TABLE = {
+    **{code: " " for code in range(0x20)},
+    0x7F: " ",
+    ord('"'): "'",
+    ord("\\"): "/",
+}
+
+
+def _span_arg(value: Any) -> Any:
+    """A metadata value as a profiler span arg; None means leave it out.
+
+    bool, int64-sized ints and finite floats pass through, and str with the
+    characters the profiler would mangle replaced. None is left out, as the
+    profiler would drop it with a warning. Anything else (a sympy expression, a
+    dtype, an int too wide for int64, nan, inf) is passed as its str(), as
+    dump_json does: the profiler would otherwise warn and drop it, raise when the
+    span opens, or write a bare nan/inf that makes the exported trace invalid
+    JSON.
+    """
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int) and _INT64_MIN <= value <= _INT64_MAX:
+        return value
+    if isinstance(value, float) and math.isfinite(value):
+        return value
+    return str(value).translate(_SPAN_STR_TABLE)
+
+
+_span_failure_warned = False
+
+
+def _warn_span_failure(name: str, exc: BaseException) -> None:
+    global _span_failure_warned
+    if _span_failure_warned:
+        return
+    _span_failure_warned = True
+    logger.warning(
+        "timing region %s not added to the profiler trace: %s: %s "
+        "(further span failures in this process are not reported)",
+        name,
+        type(exc).__name__,
+        exc,
+    )
+
+
+class _ProfilerSpan:
+    """A timed region that is also a span in the running torch.profiler trace.
+
+    Wraps the record's region (or the null one when ``timing`` is off), so the
+    span opens before it and closes after it, and an exception still closes both
+    and propagates. Metadata a call site writes into the event after entering is
+    in the record only: the span's args are fixed when it opens.
+
+    A measurement must never be the reason a compile fails, so a span that
+    cannot open or close is dropped with one warning and the region runs on. The
+    profiler converts the args when the span opens, not when it is built, so
+    opening is where a bad arg raises.
+    """
+
+    __slots__ = ("_region", "_span", "_name")
+
+    def __init__(self, region: ContextManager[_Event], span: Any, name: str) -> None:
+        self._region = region
+        self._span: Any = span
+        self._name = name
+
+    def __enter__(self) -> _Event:
+        try:
+            self._span.__enter__()
+        except Exception as exc:
+            _warn_span_failure(self._name, exc)
+            self._span = None
+        try:
+            return self._region.__enter__()
+        except BaseException:
+            self._close_span()
+            raise
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        try:
+            self._region.__exit__(exc_type, exc, tb)
+        finally:
+            self._close_span()
+
+    def _close_span(self) -> None:
+        span, self._span = self._span, None
+        if span is None:
+            return
+        try:
+            span.__exit__(None, None, None)
+        except Exception as exc:
+            _warn_span_failure(self._name, exc)
+
+
+def _profiler_span(
+    region: ContextManager[_Event], name: str, meta: dict[str, Any]
+) -> ContextManager[_Event]:
+    """``region`` as a profiler span too, or ``region`` alone if the span fails."""
+    try:
+        args = {}
+        for key, value in meta.items():
+            arg = _span_arg(value)
+            if arg is not None:
+                args[key] = arg
+        if args:
+            # input_values must be a tuple or list: None aborts the process from
+            # C++ (a TORCH_CHECK in the constructor) rather than raising.
+            span = torch._C._profiler._RecordFunctionFast(name, (), args)
+        else:
+            span = torch._C._profiler._RecordFunctionFast(name)
+    except Exception as exc:
+        _warn_span_failure(name, exc)
+        return region
+    return _ProfilerSpan(region, span, name)
+
+
 def _git_sha(path: str) -> str:
     """Short HEAD sha of the checkout containing ``path``, or "" if there is none."""
     try:
@@ -376,8 +506,6 @@ def _run_metadata() -> dict[str, Any]:
     checkout but need not be for an install nested inside another repository;
     read the two together. Runs once per record written.
     """
-    import torch
-
     import torch_spyre
     from torch_spyre._version import __version__ as spyre_version
 
@@ -631,11 +759,40 @@ def is_enabled() -> bool:
     return config.timing
 
 
+# Spans rest on two private torch names: this flag, which upstream's own
+# dynamo_timed spans read too, and torch._C._profiler._RecordFunctionFast, which
+# builds them. A torch upgrade can rename either. The flag is read on every
+# region, trace on or off, so it is read with a default: a rename then drops the
+# spans instead of failing every compile, and a failed span build already falls
+# back to the region. Either way TestProfilerSpans in test_timing_recorder.py,
+# which runs a real profiler, fails.
+def is_trace_enabled() -> bool:
+    """Whether regions become spans in a torch.profiler trace that is recording."""
+    return (
+        getattr(torch.autograd.profiler, "_is_profiler_enabled", False)
+        and config.timing_trace
+    )
+
+
 def stage(name: str, **meta: Any) -> ContextManager[_Event]:
-    """Time a region when timing is on; otherwise do nothing."""
-    if not config.timing:
-        return _NULL_REGION
-    return RECORDER.stage(name, **meta)
+    """Time a region when timing is on; otherwise do nothing.
+
+    With ``timing_trace`` on and a profiler recording, the region is also a span
+    of the same name in the profiler trace, whether or not ``timing`` is on.
+    ``BACKEND_COMPILE_EVENT`` is the exception: its call sites already open a
+    ``dbo-opt:<kernel>`` span of their own, in every trace, so a second span
+    for the same region would only repeat it.
+    """
+    region: ContextManager[_Event] = (
+        RECORDER.stage(name, **meta) if config.timing else _NULL_REGION
+    )
+    # is_trace_enabled reads the profiler flag, a plain module attribute, before
+    # config.timing_trace, a config read of ~1 us. With no profiler recording, a
+    # region costs that call and attribute read more than it did before spans,
+    # and never reads the setting or builds a span.
+    if is_trace_enabled() and name != BACKEND_COMPILE_EVENT:
+        return _profiler_span(region, name, meta)
+    return region
 
 
 def set_run_meta(**kv: Any) -> None:
@@ -691,6 +848,7 @@ __all__ = [
     "append_run_meta",
     "dump_and_finalize",
     "is_enabled",
+    "is_trace_enabled",
     "record_path",
     "set_run_meta",
     "stage",

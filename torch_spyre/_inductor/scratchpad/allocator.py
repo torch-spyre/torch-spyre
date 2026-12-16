@@ -1235,8 +1235,9 @@ def _time_hooks(cls: type) -> type:
 
     Applied to the subclass as well as the base: an override is a different
     function object, and timing the base's method would miss it entirely.
-    ``timing_recorder.stage`` is inert unless ``TORCH_SPYRE_TIMING=1``, so this
-    costs one Python frame per hook on a production compile.
+    ``timing_recorder.stage`` is inert unless ``TORCH_SPYRE_TIMING=1``, or
+    ``TORCH_SPYRE_TIMING_TRACE=1`` with a profiler recording, so this costs one
+    Python frame per hook on a production compile.
     """
     for name, suffix in _TIMED_HOOKS.items():
         attr = cls.__dict__.get(name)
