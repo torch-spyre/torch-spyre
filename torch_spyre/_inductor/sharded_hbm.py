@@ -84,6 +84,7 @@ from .errors import Unsupported
 from .ir import SpyreConstantFallback
 from .pass_utils import op_read_writes
 from .views import compute_coordinates
+from .work_division import _STICK_BYTES
 from torch_spyre.sharding import _require_exact_int, _require_int_list
 
 
@@ -257,11 +258,6 @@ def _shard_device_bytes(
     )
 
 
-# One stick is 128 bytes for every device data format (as work_division's
-# _STICK_BYTES).
-_STICK_BYTES = 128
-
-
 def shard_box_offset_bytes(
     name: str,
     size: list[int],
@@ -343,6 +339,7 @@ def shard_box_offset_bytes(
             f"{name}: read of sharded storage {size} starts inside a stick ({index})"
         )
     elems = sum(c * math.prod(device_size[i + 1 :]) for i, c in enumerate(coords))
+    # Exact only because coords[-1] == 0 (checked above): elems is whole sticks.
     return elems // elems_per_stick * _STICK_BYTES
 
 

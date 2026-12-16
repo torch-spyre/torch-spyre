@@ -903,6 +903,8 @@ def generate_sdsc(
                     offset_as_symbol(
                         box_offset,
                         SymbolKind.kernel_derived(
+                            # Bundle-global symbols index (symbol_id_offset
+                            # included), as for kernel_slice below.
                             base_sym_idx=abs(shard_sym) - 1,
                             offset=box_offset,
                             arg_index=tensor.arg_index,

@@ -37,6 +37,7 @@ import glob
 import json
 import math
 import os
+import re
 
 import pytest
 import sympy
@@ -848,6 +849,53 @@ def test_compiled_add_of_box_view_and_whole_operand(launched):
 
 
 @requires_emulation
+def test_box_views_in_a_later_sdsc_of_the_bundle(launched):
+    """Box reads in the second SDSC of a bundle are derived from the right
+    shard addresses. The derived symbol's base index is global across the
+    bundle's SDSCs (symbol_id_offset included); one relative to the SDSC
+    would point the second op's box reads at the first op's symbols. y is
+    read at two box offsets, one in each SDSC."""
+    n = num_shards()
+    torch.manual_seed(26)
+    a_cpu = torch.randn(2 * n, 256, dtype=torch.float16)
+    b_cpu = torch.randn(2 * n, 256, dtype=torch.float16)
+    a, b = _sharded(a_cpu, 0, n), _sharded(b_cpu, 0, n)
+
+    def fn(x, y):
+        return (x[:, 64:128] + y[:, 64:128]) * y[:, 128:192]
+
+    c = torch.compile(fn, dynamic=False)(a, b)
+
+    # One launch, more than one SDSC: the mul is not the bundle's first.
+    assert len(launched) == 1, [d for d, _ in launched]
+    code_dir, _ = launched[0]
+    assert len(glob.glob(os.path.join(code_dir, "sdsc_*.json"))) > 1
+    with open(os.path.join(code_dir, "bundle.mlir")) as f:
+        bundle = f.read()
+    # Each box read is an arith.addi of a box offset on a shard parameter.
+    offsets: dict[tuple[int, int], set[int]] = {}
+    for arg, core, off in re.findall(
+        r"%arg_(\d+)_shard_(\d+)_core_(\d+) = arith\.addi %arg_\1_shard_\2, ",
+        bundle,
+    ):
+        offsets.setdefault((int(arg), int(core)), set()).add(int(off))
+    # x is read at one box offset, y at two (one per SDSC), on every core.
+    # The output is not a box, so it has no derived read.
+    per_arg: dict[int, list[set[int]]] = {}
+    for (arg, _core), offs in sorted(offsets.items()):
+        per_arg.setdefault(arg, []).append(offs)
+    assert sorted(len(cores) for cores in per_arg.values()) == [n, n]
+    assert sorted(len(cores[0]) for cores in per_arg.values()) == [1, 2]
+    for cores in per_arg.values():
+        assert all(offs == cores[0] for offs in cores)
+    # No derived symbol fell through to a bare placeholder constant.
+    assert not re.search(r"%sym_\d+ = arith\.constant", bundle)
+    assert torch.spyre.is_sharded(c)
+    expected = fn(a_cpu.to("spyre"), b_cpu.to("spyre")).cpu()
+    assert torch.equal(c.cpu(), expected)
+
+
+@requires_emulation
 @expects_raise
 @pytest.mark.parametrize(
     "view,match",
@@ -1586,6 +1634,33 @@ def test_pointwise_read_rejects_unadmittable_reads(
             [32, 64],
             ShardedPlacement(0, 8, 0),
             shard_sym,
+        )
+
+
+def test_pointwise_read_rejects_a_stick_aligned_box_past_the_end():
+    """A [32, 2, 128] box at row 3 of a [32, 4, 128] Shard(0) operand runs
+    past dim 1's end (3 + 2 > 4). Its last dim is whole, so the stick check
+    admits it and only _box_pointwise_index's bounds check rejects it (the
+    box_past_the_end case above also cuts sticks)."""
+    from torch._inductor.dependencies import MemoryDep
+    from torch_spyre._inductor.errors import Unsupported
+    from torch_spyre._inductor.sharded_hbm import (
+        ShardedPlacement,
+        _require_sharded_pointwise_read,
+    )
+
+    r, m, c = sympy.Symbol("r"), sympy.Symbol("m"), sympy.Symbol("c")
+    dep = MemoryDep("y", 512 * r + 128 * m + c + 384, (r, m, c), (32, 2, 128))
+    write = MemoryDep("out", 256 * r + 128 * m + c, (r, m, c), (32, 2, 128))
+    with pytest.raises(Unsupported, match="relayout or reindexing"):
+        _require_sharded_pointwise_read(
+            _fake_graph({"y": (32, 4, 128)}),
+            "buf0",
+            dep,
+            write,
+            [32, 2, 128],
+            ShardedPlacement(0, 8, 0),
+            r,
         )
 
 
