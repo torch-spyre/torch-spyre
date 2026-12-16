@@ -57,7 +57,11 @@ carries — so the model stays part of its identity. Uploading the raw file as `
 keys it on the filename alone, and two models uploaded under one filename merge into one series.
 Pass `--tensor-parallel`, `--max-model-len`, `--max-num-seqs`, `--input-len` and `--output-len` for
 the launch parameters the benchmark client never reports; see
-[`../../QUICKSTART.md`](../../QUICKSTART.md).
+[`../../QUICKSTART.md`](../../QUICKSTART.md). Say where the prompts came from with `--dataset`, and
+name the hardware with `--machine-config` — both key the benchmark, so one model on two datasets is
+two series. `--machine` and `--machine-notes` record the host and free notes as run context without
+splitting a series. Any dataset name is accepted; `spyre-bench catalogs --datasets` lists the ones
+this package ships, and the dashboard's upload page offers the same defaults plus an Other field.
 
 ## Air-gapped sites
 

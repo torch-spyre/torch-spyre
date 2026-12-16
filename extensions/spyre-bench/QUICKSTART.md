@@ -172,7 +172,21 @@ spyre-bench convert-vllm serve.json \
 
 # Merge several runs into one results file
 spyre-bench convert-vllm run1.json run2.json --arch s390x --out results/benchmarks.json
+
+# Say which dataset the prompts came from and where it ran
+spyre-bench convert-vllm serve.json --dataset trace-cics --machine-config spyre-4card \
+    --machine spyre-node7 --machine-notes "warm cache" --arch s390x --out results/
+#   -> results/serving_gpt-oss-20b-bf16_ds-trace-cics_mc-spyre-4card_c5_n200.json
+
+# The Dataset defaults this package ships (the dashboard picker offers the same list)
+spyre-bench catalogs --datasets --json
 ```
+
+`--dataset` and `--machine-config` are part of the benchmark's identity (`props`), so one model on
+two datasets — or on two card counts — stays two trend lines; both also name-token (`ds-…`, `mc-…`),
+so the results files do not collide. `--machine` and `--machine-notes` are run context
+(`run_props`) and never split a series. Any dataset name is accepted; the packaged catalog's are
+just the defaults.
 
 Converted rows are a `benchmarks` bundle, not this engine's own `bench` one, so the ingest seals
 them (`spyre-bench upload` seals a directory of engine `Result` files instead). Seal, then upload
