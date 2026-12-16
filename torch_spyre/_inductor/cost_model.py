@@ -289,6 +289,12 @@ class ArgTraffic:
     # Matmul inputs only: this read's proven footprint per invocation, used by
     # the loop-request law. None leaves the general burst estimate in charge.
     read_tile_elems: int | None = None
+    # A batched matmul operand's run inside ONE batch element, which the kernel
+    # loads one at a time (``cost_features._read_runs_bytes(include_batch=True)``):
+    # a cache-position-first value cache [S, H, D] is one run across all heads
+    # but D elements per head. None for a matmul with no batch dim, where the
+    # run is ``read_run_bytes``, or when not provable.
+    batch_run_bytes: object = None
 
     @property
     def is_graph_boundary(self) -> bool:
@@ -818,6 +824,52 @@ class CostParams:
     # 16-core projection on an older SDK ran about 15% faster than it predicts;
     # below 16 cores it is unmeasured. See ``_partitioned_operand_read_excess``.
     mm_partitioned_read_gbps_per_core: float = 150.0 / 32
+    # REUSED matmul operands (every element feeds several multiply-accumulates:
+    # a GEMM weight reused by its rows, a decode GQA value cache reused by the
+    # group's query rows), which _partitioned_operand_read_excess leaves at the
+    # shared peak. Each core streams its own slice, bytes * replication / cores,
+    # one DMA request per contiguous run (at most the burst cap), and at few
+    # cores that stream, not the bus, bounds the read:
+    #     t = slice / mm_stream_gbps_per_core + requests * ns_per_request
+    # where a request costs mm_stream_unicast_ns_per_request when the core
+    # reads its slice alone, and mm_stream_multicast_ns_per_request when one
+    # broadcast load serves every core that shares the slice (replication > 1,
+    # a split the operand does not index, e.g. a GEMM's M split sharing its
+    # weight). The run is the per-batch-element run for a batched matmul
+    # (ArgTraffic.batch_run_bytes). Fitted to profiler kernel time, 2 runs per
+    # cell, of x[M, K] @ w[K, N] for M in {8, 64, 512} x K = N in
+    # {768, 2048, 4096} and decode P@V bmms (8 KV heads x 2 or 8 queries,
+    # S 512 / 2048, cache-position-first value cache), each pinned to 10-20
+    # divisions (90 cells whose weight split is M-only or that are P@V):
+    # long runs stream at about 55 GB/s per core multicast and 65-80 GB/s
+    # unicast (granite-embedding-125m's 64 x 768 x 768 projection on an 8-way
+    # M split: 25.0 us measured, 25.5 us predicted, 12.3 us before); the cache
+    # layout's 256-byte head rows at 10 / 25 GB/s (Qwen3-0.6B decode P@V on a
+    # 2-way query split: 104.1 us measured, 103.7 us predicted). Charged in
+    # single-pass bundles only, after compute overlap, as the excess over what
+    # the read already pays (its shared-peak bytes, cohort penalty and
+    # short-burst excess). 0 disables. Fit setup, host and SDK, and the known
+    # mispricings left: #5417.
+    mm_stream_gbps_per_core: float = 80.0
+    mm_stream_unicast_ns_per_request: float = 7.0
+    mm_stream_multicast_ns_per_request: float = 22.0
+    # Smallest operand, in bytes, the stream bound applies to. The fits read 1 MiB
+    # and larger operands; a decode GEMM's few-row activation (32 KiB at 8 x 2048)
+    # otherwise charged its requests (~0.7 us) and decided a near tie between
+    # an 8-row GEMM's 2 x 16 and 32 x 1 splits the wrong way (58.4 / 62.1 us).
+    # 256 KiB is deliberately below the fitted range: it keeps that activation
+    # (8x smaller) out while still pricing operands down to a quarter of the
+    # smallest fitted one. Nothing between 256 KiB and 1 MiB was measured; the
+    # price there is the fit extrapolated, to be checked at the next calibration.
+    mm_stream_min_bytes: int = 1 << 18
+    # Most multiply-accumulates per operand element for which a short run is
+    # priced as such; a more reused operand is priced as if read in full bursts.
+    # The 256-byte head rows of a cache-position-first K/V cache were measured
+    # slow at decode reuse (2 and 8 query rows: the 10 / 25 GB/s above), but
+    # charging them in prefill attention (reuse 64 in gpt2, 2048 in
+    # granite-4.1-8b) moved both to head/query splits that made the prefill
+    # 14% and 1.5% slower on device. Long-run GEMM weights are unaffected.
+    mm_stream_short_run_max_reuse: int = 8
     # DEFAULT-LAYOUT BMM slow compute rate (cat 4). A batched matmul whose BOTH rank-3
     # operands carry the COMPILER-DEFAULT [0,1,2] device tile order -- the batch dim B
     # sits just inside the stick (device pos -2) -- runs the systolic array at a much
@@ -1013,6 +1065,12 @@ class CostParams:
     # and one idle core still outweighs one trip. Never part of ``predict_ops``;
     # 0 disables it.
     extra_tile_tiebreak_ns: float = 1.0 / 64
+    # NOT a latency: charged for every op that takes a tiling other than the
+    # first on its span-overflow menu. That is the planner's tiling, unless the
+    # solve refused it; then it is the first other tiling, and the plan is still
+    # deterministic. A quarter of one trip of the term above, so it orders only
+    # the ties that term leaves. Never part of ``predict_ops``; 0 disables it.
+    planner_tiling_tiebreak_ns: float = 1.0 / 256
     # Initial rate for contiguous indirect row stores, in GB/s per writing core.
     # Fitted to FP16 cache writes (256/512 rows, 128 values per row). This captures
     # the large 1-to-many-core gain, not the smaller measured 4-vs-16 ranking.
@@ -1660,8 +1718,11 @@ def _shared_operand_read_excess(ops: list, p: "CostParams"):
     Resident operands vanish through hbm_elems; boundary clone loads stay separate.
     A small-M decode weight is priced by ``_decode_weight_delivery_excess`` instead.
     """
-    total = 0
-    external: dict[str, float | sympy.Expr] = {}
+    return _owned_total(_shared_operand_read_terms(ops, p))
+
+
+def _shared_operand_read_terms(ops: list, p: "CostParams"):
+    """Sharing charges before ownership aggregation, for stream composition."""
     for op in ops:
         if not op.is_matmul:
             continue
@@ -1677,13 +1738,7 @@ def _shared_operand_read_excess(ops: list, p: "CostParams"):
                 * (_matmul_multicast_penalty(arg.replication) - 1)
                 / p.bw_peak_gbps
             )
-            if arg.is_graph_boundary:
-                external[arg.name] = (
-                    max(external[arg.name], excess) if arg.name in external else excess
-                )
-            else:
-                total += excess
-    return total + sum(external.values())
+            yield arg, excess
 
 
 def _is_single_pass(op) -> bool:
@@ -1786,6 +1841,164 @@ def _owned_total(charges) -> float:
         else:
             total += value
     return total + sum(external.values())
+
+
+def _reused_operand_stream_excess_ns(ops: list, p: "CostParams"):
+    """Extra time when too few cores stream a reused matmul operand.
+
+    The complement of ``_partitioned_operand_read_excess`` (``matmul_macs >
+    elems``). Each core reads ``slice = bytes * replication / cores`` of the
+    operand in one DMA request per contiguous run, capped at the burst
+    (``transport_dma_max_burst_words`` sticks)::
+
+        t = slice / mm_stream_gbps_per_core + slice / run * ns_per_request
+
+    A request costs ``mm_stream_multicast_ns_per_request`` when a split the
+    operand does not index (``replication > 1``) shares the slice among cores
+    through one broadcast load, else ``mm_stream_unicast_ns_per_request``. The
+    run of a batched matmul is one batch element's (``batch_run_bytes``); an
+    unproven run counts as a full burst, and so does the run of an operand
+    reused more than ``mm_stream_short_run_max_reuse`` times. Only the excess
+    over what the read already pays -- its bytes at the shared peak, the cohort
+    penalty (``_shared_operand_read_excess``) and its short-burst excess
+    (``_read_burst_arg_excess``) -- is added, after compute overlap, so
+    divisions whose slices are small cost nothing extra. A replicated operand
+    that is not a shared load keeps ``_replicated_operand_reads``. Single-pass
+    bundles only, and operands of at least ``mm_stream_min_bytes``. A
+    candidate tile count keeps the single-pass condition symbolic, so its
+    untiled candidate pays the same stream price as the concrete op (a decode
+    weight aside, below).
+
+    A small-M shared decode weight already pays the calibrated delivery term
+    of ``_decode_weight_delivery_excess``; leave that operand to that term.
+    That exclusion, like the delivery term, needs a concrete single pass: under
+    a candidate tile count the weight's untiled candidate pays the stream price
+    here and no delivery price, where the concrete op pays the delivery price.
+    A known gap.
+
+    Every reader keeps its short-burst charge, as ``_read_burst_excess_ns``
+    sums them. Compose each reader's sharing charge with what its stream adds
+    beyond its burst first, then apply ownership: a boundary input pays the
+    largest of those once; internal reads stay additive. Subtract the existing
+    sharing aggregate only after this maximum, since different readers may
+    dominate it.
+    """
+    gbps = p.mm_stream_gbps_per_core
+    unicast = p.mm_stream_unicast_ns_per_request
+    multicast = p.mm_stream_multicast_ns_per_request
+    burst = p.transport_dma_word_bytes * p.transport_dma_max_burst_words
+    if gbps <= 0 or burst <= 0:
+        return 0.0
+    single_pass = sympy.And(
+        *(
+            sympy.And(
+                sympy.Eq(op.loop_trip, 1),
+                sympy.Not(op.tiles_output_dim),
+                sympy.Not(op.tiles_reduction_dim),
+                *(sympy.Eq(arg.loop_factor, 1) for arg in op.args),
+            )
+            for op in ops
+        )
+    )
+    if single_pass is sympy.false:
+        return 0.0
+    streams = list(
+        _reused_operand_stream_terms(ops, p, gbps, unicast, multicast, burst)
+    )
+    if not streams:
+        return 0.0
+    stream_by_arg = {id(arg): price for arg, price in streams}
+    boundary_names = {arg.name for arg, _ in streams if arg.is_graph_boundary}
+
+    def affected(arg):
+        return id(arg) in stream_by_arg or (
+            arg.is_graph_boundary and arg.name in boundary_names
+        )
+
+    # Include every reader of the affected boundary inputs, even a reader to
+    # which stream pricing does not apply. Its existing charges still take part
+    # in the same ownership maximum.
+    sharing = [
+        (arg, price)
+        for arg, price in _shared_operand_read_terms(ops, p)
+        if affected(arg)
+    ]
+    bursts = [(arg, price) for arg, price in _read_burst_terms(ops, p) if affected(arg)]
+    sharing_by_arg = {id(arg): price for arg, price in sharing}
+    burst_by_arg = {id(arg): price for arg, price in bursts}
+    # Each reader keeps its own burst charge, as _read_burst_excess_ns sums
+    # them for every reader of an input; only what the stream adds beyond its
+    # reader's burst competes with sharing for the ownership maximum.
+    composed = _owned_total(
+        (
+            arg,
+            max(
+                sharing_by_arg.get(id(arg), 0),
+                stream_by_arg.get(id(arg), 0) - burst_by_arg.get(id(arg), 0),
+            ),
+        )
+        for op in ops
+        for arg in op.args
+        if affected(arg)
+    )
+    # Subtract the actual sharing aggregate (an ownership maximum), not
+    # per-reader remainders: different readers may dominate the two.
+    excess = composed - _owned_total(sharing)
+    return _select(single_pass, excess, 0.0)
+
+
+def _reused_operand_stream_terms(ops, p, gbps, unicast, multicast, burst):
+    """Per-reader stream delivery excess over bytes/peak, before composition."""
+    for op in ops:
+        if not op.is_matmul:
+            continue
+        decode = _decode_weight(op) if all(_is_single_pass(o) for o in ops) else None
+        for arg in op.args:
+            if decode is not None and arg is decode[0]:
+                continue
+            elems = arg.elems
+            # Stream prices apply only in HBM, which retains the full extent
+            # when the candidate's LX allocation would hold a single tile.
+            if _is_sym(arg.is_lx):
+                elems = sympy.sympify(elems).xreplace({arg.is_lx: 0})
+            if (
+                arg.role != "input"
+                or _is_sym(op.matmul_macs, elems)
+                or not op.matmul_macs > elems > 0
+            ):
+                continue
+            replication = sympy.sympify(arg.replication)
+            if not arg.broadcast and replication.is_number and replication != 1:
+                continue
+            nbytes = elems * op.dtype_bytes
+            if nbytes < p.mm_stream_min_bytes:
+                continue
+            per_core = nbytes * replication / op.cores
+            run = arg.batch_run_bytes
+            if run is None:
+                run = arg.read_run_bytes
+            if op.matmul_macs > p.mm_stream_short_run_max_reuse * elems:
+                # Short runs were measured slow at decode reuse only (see
+                # mm_stream_short_run_max_reuse); price full bursts above it.
+                run = None
+            # One request per run, and at least one per full burst.
+            requests = per_core / burst
+            if run is not None:
+                requests = sympy.Max(
+                    requests, sympy.piecewise_fold(per_core / sympy.sympify(run))
+                )
+
+            def stream(ns_per_request):
+                return per_core / gbps + requests * ns_per_request
+
+            if replication.is_number:
+                t = stream(multicast if replication > 1 else unicast)
+            else:
+                t = sympy.Piecewise(
+                    (stream(unicast), sympy.Eq(replication, 1)),
+                    (stream(multicast) if arg.broadcast else 0, True),
+                )
+            yield arg, (1 - arg.is_lx) * max(0.0, t - nbytes / p.bw_peak_gbps)
 
 
 def _loop_reread_bytes(ops: list) -> float:
@@ -2520,8 +2733,6 @@ def _dma_request_excess_ns(
     max_requests = math.ceil(payload / p.transport_dma_word_bytes)
 
     def at_most(requests, limit):
-        if not _is_sym(requests):
-            return requests <= limit
         # Each affine run branch is a static coefficient times one split.
         # Tighten the comparison to an integer split bound before CP-SAT.
         coefficient, split = requests.as_coeff_Mul()
@@ -2529,31 +2740,50 @@ def _dma_request_excess_ns(
             return sympy.Le(split, sympy.floor(limit / coefficient))
         return sympy.Le(requests, limit)
 
+    # payload is concrete here (the bounds above are integers), so the terms
+    # that do not depend on a run branch's request count are plain float
+    # arithmetic, computed once per calibrated count rather than once per
+    # branch, with the builtin max (this module's max dispatches on sympy
+    # operands). A compute read takes the rate of the largest calibrated count
+    # at or below its own; test the counts from the top so the first hit wins.
+    byte_time = float(byte_time)
+    tiers = []
+    for count, ns in sorted(rates.items(), reverse=compute_read):
+        if ns <= 0:
+            continue
+        floor = builtins.max(
+            0.0,
+            float(payload) / (count * p.restickify_core_gbps) - 2 * byte_time
+            if with_transpose
+            else 0.0,
+            min_requests * ns - byte_time,
+        )
+        cap = builtins.max(floor, max_requests * ns - byte_time)
+        threshold = math.floor((floor + byte_time) / ns)
+        at_count = _ge(cores, count) if compute_read else _eq(cores, count)
+        tiers.append((ns, floor, cap, threshold, at_count))
+
     def for_run(requests):
+        concrete = not _is_sym(requests)
+        if concrete:
+            requests = float(requests)
         branches = []
-        # A compute read takes the rate of the largest calibrated count at or
-        # below its own; test the counts from the top so the first hit wins.
-        for count, ns in sorted(rates.items(), reverse=compute_read):
-            if ns <= 0:
-                continue
-            floor = max(
-                0,
-                payload / (count * p.restickify_core_gbps) - 2 * byte_time
-                if with_transpose
-                else 0,
-                min_requests * ns - byte_time,
-            )
-            cap = max(floor, max_requests * ns - byte_time)
+        for ns, floor, cap, threshold, at_count in tiers:
             if floor == cap:
                 value = floor
+            elif concrete:
+                if requests <= threshold:
+                    value = floor
+                elif requests <= max_requests:
+                    value = requests * ns - byte_time
+                else:
+                    value = cap
             else:
-                threshold = math.floor((floor + byte_time) / ns)
                 value = piecewise(
                     (floor, at_most(requests, threshold)),
                     (requests * ns - byte_time, at_most(requests, max_requests)),
                     (cap, True),
                 )
-            at_count = _ge(cores, count) if compute_read else _eq(cores, count)
             branches.append((value, at_count))
         return piecewise(*branches, (0, True))
 
@@ -2714,107 +2944,72 @@ def _read_burst_excess_ns(ops: list, p: "CostParams"):
     An HBM->LX read is issued in bursts of up to ``transport_dma_max_burst_words``
     sticks, each ending at the core's contiguous run (``read_run_bytes``): a
     split on an inner axis or a stride gap shortens it. Burst 32 reaches the
-    shared byte rate; burst 1 issues one request per stick. Uses the transport
-    term's calibrated aggregate ``transport_dma_ns_per_request``, and charges
-    only the time by which requests exceed the byte charge. Transport ops keep
-    ``_transport_dma_excess_ns``; replicated per-core loads keep
+    shared byte rate; burst 1 issues one request per stick. Priced by the
+    transport request law (``_dma_request_excess_ns``) as a compute read, which
+    charges only the time by which requests exceed the byte charge. A core
+    count the table was not calibrated at (3, 6, 12, 24 cores of a 12-head
+    split) takes the rate of the largest calibrated count below it
+    (``_transport_rate_cores``): pricing those counts at zero made them the
+    cheapest short-burst reads, and gpt2's decode P@V took a 12-way head split
+    (one stick per run) that runs 40 us against 14 us on device. Transport ops
+    keep ``_transport_dma_excess_ns``; replicated per-core loads keep
     ``_replicated_operand_reads``. Proven looped-matmul geometry uses
     ``_loop_operand_request_excess`` instead, which composes requests with
     delivery and counts shared inputs once. An unproven run adds nothing.
     """
+    return sum(price for _, price in _read_burst_terms(ops, p))
+
+
+def _read_burst_terms(ops: list, p: "CostParams"):
+    """Per-read burst charges, including residency and loop factor."""
+    for op in ops:
+        if transport_dma_cost_available(op, p):
+            continue
+        for arg in op.args:
+            excess = _read_burst_arg_excess(op, arg, p)
+            if excess is None:
+                continue
+            is_lx = arg.is_lx
+            lf = getattr(arg, "loop_factor", 1) or 1
+            yield arg, (1 - is_lx) * lf * excess
+
+
+def _read_burst_arg_excess(op, arg, p: "CostParams"):
+    """``_read_burst_excess_ns`` of one input read of ``op`` while it is in
+    HBM, before residency and loop factor; None when the read is not priced."""
     rates = p.transport_dma_ns_per_request
     if (
         not rates
         or p.transport_dma_word_bytes <= 0
         or p.transport_dma_max_burst_words <= 0
     ):
-        return 0.0
-    total = 0.0
-    for op in ops:
-        if transport_dma_cost_available(op, p):
-            continue
-        for arg in op.args:
-            # The loop-request path already composes this read's request cost
-            # with its delivery estimate and de-duplicates shared inputs.
-            if operand_request_cost_available(op, arg, p):
-                continue
-            run = getattr(arg, "read_run_bytes", None)
-            if arg.role != "input" or run is None:
-                continue
-            replication = sympy.sympify(arg.replication)
-            if not arg.broadcast and replication.is_number and replication != 1:
-                continue
-            payload = arg.elems * op.dtype_bytes
-            # Charged only while the arg is in HBM (the `1 - is_lx` below), where
-            # a candidate-tiled arg keeps its full extent: drop the per-tile LX
-            # size (`dump_cost_model._per_tile_elems`) so the count is concrete.
-            if _is_sym(arg.is_lx):
-                payload = sympy.sympify(payload).xreplace({arg.is_lx: 0})
-            if payload <= 0:
-                continue
-            requests = _piecewise_fold(payload / run)
-            min_requests = math.ceil(
-                payload / (p.transport_dma_word_bytes * p.transport_dma_max_burst_words)
-            )
-            max_requests = math.ceil(payload / p.transport_dma_word_bytes)
-            # payload is concrete here (the bounds above are integers), so the
-            # per-core-count pricing below is plain float arithmetic.
-            byte_time = float(payload) / p.bw_peak_gbps
-
-            # Everything but the run's request count is the same for each arm of
-            # requests: compute it once per calibrated core count, with the
-            # builtin max (this module's max dispatches on sympy operands).
-            tiers = []
-            for cores, ns in rates.items():
-                if ns <= 0:
-                    continue
-                floor = builtins.max(0, min_requests * ns - byte_time)
-                cap = builtins.max(floor, max_requests * ns - byte_time)
-                threshold = math.floor((floor + byte_time) / ns)
-                tiers.append((ns, floor, cap, threshold, _eq(op.cores, cores)))
-
-            def at_most(value, limit):
-                coefficient, split = value.as_coeff_Mul()
-                if split.is_Symbol and coefficient > 0:
-                    return sympy.Le(split, sympy.floor(limit / coefficient))
-                return sympy.Le(value, limit)
-
-            def for_run(value):
-                concrete = not isinstance(value, sympy.Basic) or not value.free_symbols
-                if concrete:
-                    v = builtins.min(
-                        builtins.max(float(value), min_requests), max_requests
-                    )
-                branches = []
-                for ns, floor, cap, threshold, at_cores in tiers:
-                    if concrete:
-                        priced = builtins.max(floor, v * ns - byte_time)
-                    elif floor == cap:
-                        priced = floor
-                    else:
-                        priced = sympy.Piecewise(
-                            (floor, at_most(value, threshold)),
-                            (value * ns - byte_time, at_most(value, max_requests)),
-                            (cap, True),
-                        )
-                    branches.append((priced, at_cores))
-                return piecewise(*branches, (0, True))
-
-            if isinstance(requests, sympy.Piecewise):
-                excess = sympy.Piecewise(
-                    *((for_run(value), condition) for value, condition in requests.args)
-                )
-            else:
-                excess = for_run(requests)
-            if not arg.broadcast and replication != 1:
-                # The solver can choose an unreplicated read. Charge its bursts
-                # just as the concrete model does; only replicated per-core
-                # loads are already covered by _replicated_operand_reads.
-                excess = piecewise((excess, _eq(replication, 1)), (0, True))
-            is_lx = int(arg.is_lx) if isinstance(arg.is_lx, bool) else arg.is_lx
-            lf = getattr(arg, "loop_factor", 1) or 1
-            total += (1 - is_lx) * lf * excess
-    return total
+        return None
+    # The loop-request path already composes this read's request cost with its
+    # delivery estimate and de-duplicates shared inputs.
+    if operand_request_cost_available(op, arg, p):
+        return None
+    run = getattr(arg, "read_run_bytes", None)
+    if arg.role != "input" or run is None:
+        return None
+    replication = sympy.sympify(arg.replication)
+    if not arg.broadcast and replication.is_number and replication != 1:
+        return None
+    payload = arg.elems * op.dtype_bytes
+    # Charged only while the arg is in HBM, where a candidate-tiled arg
+    # keeps its full extent rather than its per-tile LX size.
+    if _is_sym(arg.is_lx):
+        payload = sympy.sympify(payload).xreplace({arg.is_lx: 0})
+    if payload <= 0:
+        return None
+    excess = _dma_request_excess_ns(
+        payload, run, op.cores, True, p, byte_time=payload / p.bw_peak_gbps
+    )
+    if not arg.broadcast and replication != 1:
+        # The solver can choose an unreplicated read. Charge its bursts
+        # just as the concrete model does; only replicated per-core
+        # loads are already covered by _replicated_operand_reads.
+        excess = piecewise((excess, _eq(replication, 1)), (0, True))
+    return excess
 
 
 _TOPK_OPS = frozenset({"topkvalue", "topkindex"})
@@ -3155,6 +3350,7 @@ def predict_ops(ops: list, params: CostParams | None = None) -> float:
         + transport_dma_ns
         + _loop_repeated_read_excess_ns(ops, p)
         + _read_burst_excess_ns(ops, p)
+        + _reused_operand_stream_excess_ns(ops, p)
     )
     # Looped matmul operand reads: the request law's part beyond the loop-delivery
     # estimate, serialized like the transport term above (the same law).
@@ -3468,6 +3664,15 @@ def explain(ops: list, params: CostParams | None = None) -> str:
         lines.append(
             f"     loop-repeated reads: +{reread_extra / 1000:.2f} us "
             f"({p.loop_reread_gbps:g} GB/s per repeated pass; after compute overlap)"
+        )
+    reused_extra = _reused_operand_stream_excess_ns(ops, p)
+    if reused_extra:
+        lines.append(
+            f"     reused matmul operand streaming: {float(reused_extra) / 1000:+.2f} us "
+            f"({p.mm_stream_gbps_per_core:g} GB/s per core + "
+            f"{p.mm_stream_unicast_ns_per_request:g} / "
+            f"{p.mm_stream_multicast_ns_per_request:g} ns per run unicast / multicast;"
+            " after compute overlap)"
         )
     restickify_extra = _transport_dma_excess_ns(ops, p)
     if restickify_extra:

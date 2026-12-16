@@ -1714,9 +1714,8 @@ class PaddedBufferTilingTests(unittest.TestCase):
         # 10 rows padded to 12, in 4 tiles of 3, under the solve's 4-way core
         # split of the rows. Codegen narrows the split to one that divides the
         # tile, gcd(4, 3) = 1: every kernel of a tile runs on one core.
-        # TODO(#741) stage 2, rounding a tile up to a multiple of the core split
-        # and growing a padded dim inside a tile loop: a tile of 4 rows (16 in
-        # all) would split 4/4.
+        # TODO(#741) stage 2, rounding a tile up to a multiple of the core split:
+        # a tile of 4 rows (16 in all) would split 4/4.
         _, codes = run_and_get_code(
             self._assert_tiled_keeping_padding, (10, 64), {1: 12}, _D0_BY_4
         )

@@ -389,10 +389,14 @@ jobs:
           # The decision is bound to this sha; refuse if the head moved while we were planning.
           [ "$(gh api "repos/${REPO}/pulls/${PR}" --jq .head.sha)" = "${HEAD_SHA}" ] || { echo "::warning::head moved; not dispatching"; exit 0; }
           "$BENCH" ondemand env --request "$W/request.json" --product torch-spyre > "$W/bench-env.json"
+          # `sendnn=true` has to arrive as an INPUT, not only inside bench_env: it decides whether a
+          # whole job runs, and a job's `if:` is evaluated before any step can set an env var.
+          sendnn=$(jq -r '.BENCH_SENDNN // "false"' "$W/bench-env.json")
           if [ "${HEAD_REPO,,}" = "${REPO,,}" ]; then
             gh workflow run bench-on-demand.yml --ref "${DEFAULT_BRANCH}" \
               -f ref="${HEAD_SHA}" -f pr_number="${PR}" -f requested_by="${ACTOR}" \
-              -f bench_env="$(jq -c . "$W/bench-env.json")" -f ingest=true -f clickhouse_env=dev
+              -f bench_env="$(jq -c . "$W/bench-env.json")" -f ingest=true -f clickhouse_env=dev \
+              -f sendnn="${sendnn}"
           else
             gh workflow run bench-on-demand-fork.yml --ref "${DEFAULT_BRANCH}" \
               -f ref="${HEAD_SHA}" -f repository="${HEAD_REPO}" -f pr_number="${PR}" -f requested_by="${ACTOR}" \

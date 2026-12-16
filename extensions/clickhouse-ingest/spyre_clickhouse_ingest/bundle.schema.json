@@ -95,7 +95,9 @@
         "model_ops",
         "model_modules",
         "model_support",
-        "model_serving"
+        "model_serving",
+        "bench",
+        "bench-quality"
       ]
     },
     "run_key": {
