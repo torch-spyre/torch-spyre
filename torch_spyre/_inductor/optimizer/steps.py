@@ -34,15 +34,19 @@ class Step(ABC):
     """One transform on a data edge. Never instantiated; each kind subclasses it.
 
     ``layout`` and ``view`` are what the step writes; ``None`` keeps the input's.
-    ``position`` is the step's place on its edge. ``name`` is the op's buffer name
-    when the step was already an op. ``footprint`` is the per-core bytes the solve
-    placed, ``None`` while undecided.
+    ``position`` is the step's place on its edge, ``None`` for the solve to decide.
+    ``name`` is the op's buffer name when the step was already an op. ``footprint``
+    is the per-core bytes the solve placed, ``None`` while undecided. ``live_from``
+    and ``live_until`` are the steps its lifetime starts at and is held to when that
+    is not its first write and last read.
     """
 
     CHANGES: ClassVar[frozenset[str]]  # what it changes: "layout", "view", "memory"
     resident: bool | None = None
     offset: int | None = None
     footprint: int | None = None
+    live_from: int | None = None
+    live_until: int | None = None
     pinned: bool = False
     position: int | None = None
     layout: FixedTiledLayout | None = None

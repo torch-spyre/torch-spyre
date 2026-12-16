@@ -458,6 +458,18 @@ def test_in_ports_of_a_matmul_are_x_then_y_and_exclude_the_out_port():
     assert node.out_port() is node.out
 
 
+def test_a_loop_carry_update_has_no_layout_and_writes_into_its_storage():
+    storage = hand_node(PointwiseNode, name="storage", inputs=())
+    update = hand_node(PointwiseNode, name="update", inputs=(), writes_into=storage)
+    graph = SpyreOptimizationGraph()
+    graph.add(storage)
+    graph.add(update)
+    assert update.layout is None and update.writes_into is storage
+    assert update.out.node is update and update.out.edges == []
+    with pytest.raises(AssertionError, match="writes into another"):
+        graph.lifetime(update)
+
+
 def pointwise_chain(count):
     """``count`` pointwise nodes; node i reads node i-1 (node 0 reads nothing)."""
     graph = SpyreOptimizationGraph()
@@ -482,7 +494,12 @@ def test_connect_sets_both_ends_and_an_in_port_takes_one_edge():
     (in_port,) = second.in_ports()
     edge = graph.connect(first.out, in_port)
     assert in_port.edge is edge and first.out.edges == [edge]
-    assert (edge.src, edge.dst, edge.steps) == (first.out, in_port, [])
+    assert (edge.src, edge.dst, edge.steps, edge.in_place) == (
+        first.out,
+        in_port,
+        [],
+        None,
+    )
     with pytest.raises(AssertionError, match="one edge"):
         graph.connect(first.out, in_port)
 
@@ -514,6 +531,15 @@ def test_data_edges_stay_in_consumer_then_port_order_whatever_the_connect_order(
         ("B", 0),
         ("B", 1),
     ]
+
+
+def test_lifetime_ends_at_the_last_consumer_or_at_the_node_without_consumers():
+    graph, (a, b, c, d) = pointwise_chain(4)
+    graph.connect(a.out, b.in_ports()[0])
+    graph.connect(a.out, d.in_ports()[0])
+    assert graph.lifetime(a) == (0, 3)
+    assert graph.lifetime(b) == (1, 1)
+    assert graph.lifetime(c) == (2, 2)
 
 
 @pytest.mark.parametrize("memory", list(Memory))
@@ -614,6 +640,71 @@ def test_an_in_place_write_that_no_loop_carry_declares_is_opaque(ir):
     )
     update = ir.computed("update", MutationLayoutSHOULDREMOVE(target), data.data.data)
     assert OpaqueNode.matches(update)
+
+
+def test_a_node_with_no_output_has_no_out_port_and_no_lifetime_consumers():
+    node = OpaqueNode(name="extern", layout=None, inputs=(), out=None)
+    graph = SpyreOptimizationGraph()
+    graph.add(node)
+    assert node.out_port() is None
+    assert graph.lifetime(node) == (0, 0)
+
+
+def test_a_pinned_step_takes_its_place_in_order_and_ends_its_sources_lifetime():
+    _, (a, b, c, d) = pointwise_chain(4)
+    step = Restickify(name="r", pinned=True, footprint=0, position=0)
+    graph = SpyreOptimizationGraph()
+    graph.add(a)
+    graph.add(b)
+    graph.add_pinned_step(step)
+    graph.add(c)
+    graph.add(d)
+    assert graph.order == [a, b, step, c, d]
+    assert graph.nodes == [a, b, c, d]
+    assert graph.step(step) == 2 and graph.step(d) == 4
+    graph.connect(a.out, c.in_ports()[0]).steps.append(step)
+    graph.connect(b.out, d.in_ports()[0]).steps.append(step)
+    assert graph.lifetime(step) == (2, 4)
+    assert graph.lifetime(a) == (0, 2)
+
+
+def test_a_lifetime_starts_and_ends_where_the_node_says_it_does():
+    graph, (a, b, c, d) = pointwise_chain(4)
+    graph.connect(a.out, b.in_ports()[0])
+    b.live_from, b.live_until = 0, 3
+    assert graph.lifetime(b) == (0, 3)
+    c.live_until = 1
+    assert graph.lifetime(c) == (2, 2)
+
+
+def test_a_step_is_read_by_the_next_pinned_step_or_else_by_the_consumer():
+    graph, (a, b, c) = pointwise_chain(3)
+    first = Restickify(name="r1", pinned=True, footprint=0, position=0)
+    second = Restickify(name="r2", pinned=True, footprint=0, position=1)
+    relayout = Relayout(footprint=0, position=2)
+    graph.add_pinned_step(first)
+    graph.add_pinned_step(second)
+    edge = graph.connect(a.out, c.in_ports()[0])
+    edge.steps.extend([second, relayout, first])
+    assert edge.step_after(a) is first
+    assert edge.step_after(first) is second
+    assert edge.step_after(relayout) is None
+    assert graph.readers(a) == [(edge, first)]
+    assert graph.readers(first) == [(edge, second)]
+    assert graph.readers(second) == [(edge, c)]
+    assert graph.lifetime(a) == (0, graph.step(first))
+
+
+def test_a_relayout_into_a_pinned_step_is_read_by_that_step():
+    graph, (a, _, c) = pointwise_chain(3)
+    restickify = Restickify(name="r", pinned=True, footprint=0, position=1)
+    relayout = Relayout(footprint=0, position=0)
+    graph.add_pinned_step(restickify)
+    edge = graph.connect(a.out, c.in_ports()[0])
+    edge.steps.extend([restickify, relayout])
+    assert graph.readers(a) == [(edge, restickify)]
+    assert graph.readers(relayout) == [(edge, restickify)]
+    assert graph.readers(restickify) == [(edge, c)]
 
 
 def test_only_a_pinned_step_can_be_placed_in_the_program():

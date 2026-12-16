@@ -23,6 +23,7 @@ from torch_spyre._inductor.core_mapping import PerCoreView
 from torch_spyre._inductor.optimizer.flags import Optimization, Rule, has
 from torch_spyre._inductor.pass_utils import concretize_expr
 from torch_spyre._inductor.optimizer.graph import (
+    DataEdge,
     SpyreOptimizationGraph,
 )
 from torch_spyre._inductor.optimizer.hardware import Hardware
@@ -35,6 +36,7 @@ from torch_spyre._inductor.optimizer.nodes import (
 from torch_spyre._inductor.optimizer.steps import (
     CopyOut,
     Memory,
+    Relayout,
     Restickify,
     Step,
 )
@@ -51,6 +53,18 @@ class Violation:
 
 
 Check = Callable[[SpyreOptimizationGraph, Hardware], list[Violation]]
+
+
+@dataclass(frozen=True)
+class Box:
+    """What the plan holds for one node or step: where it is, how long it lives, and
+    the LX bytes it takes. Times are in half program steps, so a relayout's transfer
+    can sit between two ops."""
+
+    entry: OpNode | Step
+    subject: str
+    start: int
+    end: int  # exclusive
 
 
 def _steps(graph: SpyreOptimizationGraph) -> dict[Step, str]:
@@ -171,6 +185,161 @@ def _lx_fit(graph: SpyreOptimizationGraph, hardware: Hardware) -> list[Violation
     ]
 
 
+def _inplace_source(edge: DataEdge) -> OpNode | Step:
+    """The buffer an in-place edge hands over: the last pinned step, else the
+    producer."""
+    pinned = [step for step in edge.steps if step.pinned]
+    if pinned:
+        return max(pinned, key=lambda step: step.position or 0)
+    assert edge.src.node is not None
+    return edge.src.node
+
+
+def _is_carry_update(edge: DataEdge) -> bool:
+    node = edge.dst.node
+    return isinstance(node, ComputeNode) and node.writes_into is edge.src.node
+
+
+def _in_place_edges(graph: SpyreOptimizationGraph) -> list[DataEdge]:
+    return [
+        edge
+        for edge in graph.data_edges
+        if edge.in_place and not _is_carry_update(edge)
+    ]
+
+
+def _interval(graph: SpyreOptimizationGraph, entry: OpNode | Step) -> tuple[int, int]:
+    """The half steps ``entry`` occupies, ``(start, end)`` with ``end`` exclusive. A
+    step that was not an op reads its source half a step before the first op that
+    reads the step (a pinned step after it, else the consumer), once for every edge
+    it serves, and lives from that transfer to the last such op's read."""
+    if isinstance(entry, Step) and not entry.pinned:
+        readers = [graph.step(reader) for _, reader in graph.readers(entry)]
+        return 2 * min(readers), 2 * (max(readers) + 1)
+    first, _ = graph.lifetime(entry)
+    start = 2 * first + 1
+    ends = [2 * graph.step(entry) + 2]
+    for edge, reader in graph.readers(entry):
+        following = edge.step_after(entry)
+        if isinstance(following, Relayout) and not following.pinned:
+            ends.append(_interval(graph, following)[0] + 1)
+        else:
+            ends.append(2 * (graph.step(reader) + 1))
+    if entry.live_until is not None:
+        ends.append(2 * (entry.live_until + 1))
+    return start, max(ends)
+
+
+def _boxes(graph: SpyreOptimizationGraph) -> list[Box]:
+    boxes = []
+    for entry, subject, _, _ in _resident_boxes(graph):
+        if getattr(entry, "writes_into", None) is not None:
+            continue
+        if isinstance(entry, OpNode) and _is_chosen_tiled(entry):
+            continue
+        start, end = _interval(graph, entry)
+        boxes.append(Box(entry, subject, start, end))
+    return boxes
+
+
+def _lx_no_overlap(
+    graph: SpyreOptimizationGraph, hardware: Hardware
+) -> list[Violation]:
+    """Two boxes live at the same time hold different addresses, except an in-place
+    pair, which hands one over to the other. A node the solve tiled is left out: the
+    solver gives its tiles lifetimes the graph does not export."""
+    handed_over = {
+        frozenset((id(_inplace_source(edge)), id(edge.dst.node)))
+        for edge in _in_place_edges(graph)
+    }
+    found = []
+    active: list[Box] = []
+    for box in sorted(_boxes(graph), key=lambda b: (b.start, b.end)):
+        active = [other for other in active if other.end > box.start]
+        for other in active:
+            assert box.entry.offset is not None and box.entry.footprint is not None
+            assert other.entry.offset is not None and other.entry.footprint is not None
+            overlaps = (
+                other.entry.offset < box.entry.offset + box.entry.footprint
+                and box.entry.offset < other.entry.offset + other.entry.footprint
+            )
+            if (
+                overlaps
+                and frozenset((id(other.entry), id(box.entry))) not in handed_over
+            ):
+                found.append(
+                    Violation(
+                        "lx_no_overlap",
+                        box.subject,
+                        f"[{box.entry.offset}, "
+                        f"{box.entry.offset + box.entry.footprint}) at half steps "
+                        f"[{box.start}, {box.end}) overlaps {other.subject} "
+                        f"[{other.entry.offset}, "
+                        f"{other.entry.offset + other.entry.footprint}) at "
+                        f"[{other.start}, {other.end})",
+                    )
+                )
+        active.append(box)
+    return found
+
+
+def _in_place(graph: SpyreOptimizationGraph, hardware: Hardware) -> list[Violation]:
+    found = []
+    into: dict[OpNode, int] = {}
+    out_of: dict[int, int] = {}
+    for edge in _in_place_edges(graph):
+        source, dst = _inplace_source(edge), edge.dst.node
+        assert dst is not None
+        subject = f"{dst.name}<-{source.name}"
+        into[dst] = into.get(dst, 0) + 1
+        out_of[id(source)] = out_of.get(id(source), 0) + 1
+
+        def broken(detail: str) -> None:
+            found.append(Violation("in_place", subject, detail))
+
+        if not (source.resident and dst.resident):
+            broken("an end is not resident")
+            continue
+        if source.offset != dst.offset:
+            broken(f"offsets {source.offset} and {dst.offset} differ")
+        if source.footprint != dst.footprint:
+            broken(f"footprints {source.footprint} and {dst.footprint} differ")
+        if (
+            source.layout is not None
+            and dst.layout is not None
+            and source.layout.device_layout != dst.layout.device_layout
+        ):
+            broken("device layouts differ")
+        if graph.lifetime(source)[1] != graph.lifetime(dst)[0]:
+            broken(
+                f"the consumer starts at step {graph.lifetime(dst)[0]}, the "
+                f"producer's lifetime ends at step {graph.lifetime(source)[1]}"
+            )
+        written = dst.out_port()
+        if (
+            written is not None
+            and written.index is not None
+            and edge.dst.index != written.index
+        ):
+            broken("the read is not at the consumer's write index")
+        if not isinstance(source, InputNode):
+            first, last = graph.lifetime(source)
+            if last <= first:
+                broken("the producer is never read before the handover")
+    found.extend(
+        Violation("in_place", node.name, f"has {count} in-place edges into it")
+        for node, count in into.items()
+        if count > 1
+    )
+    names = {id(entry): subject for entry, subject in _entries(graph)}
+    found.extend(
+        Violation("in_place", names[key], f"has {count} in-place edges out of it")
+        for key, count in out_of.items()
+        if count > 1
+    )
+    return found
+
+
 def _restickify_where_stick_differs(
     graph: SpyreOptimizationGraph, hardware: Hardware
 ) -> list[Violation]:
@@ -278,6 +447,8 @@ ALWAYS: tuple[Check, ...] = (
     _core_budget,
     _residency,
     _lx_fit,
+    _lx_no_overlap,
+    _in_place,
     _restickify_where_stick_differs,
     _steps_read_their_input,
     _consumer_reads_the_edge_view,
@@ -407,6 +578,14 @@ def _uses_residency(graph: SpyreOptimizationGraph) -> list[str]:
     return [subject for entry, subject in _entries(graph) if entry.resident]
 
 
+def _uses_in_place(graph: SpyreOptimizationGraph) -> list[str]:
+    return [
+        f"{edge.dst.node.name}.{edge.dst.name}"
+        for edge in graph.data_edges
+        if edge.in_place and edge.dst.node is not None
+    ]
+
+
 def _uses_prefetch(graph: SpyreOptimizationGraph) -> list[str]:
     return [
         node.name
@@ -428,6 +607,7 @@ def _uses_coarse_tiling(graph: SpyreOptimizationGraph) -> list[str]:
 OPTIMIZATION_USES: dict[Optimization, Callable[[SpyreOptimizationGraph], list[str]]] = {
     Optimization.CORE_SPLIT: _uses_core_split,
     Optimization.LX_RESIDENCY: _uses_residency,
+    Optimization.IN_PLACE: _uses_in_place,
     Optimization.PREFETCH: _uses_prefetch,
     Optimization.COARSE_TILING: _uses_coarse_tiling,
 }

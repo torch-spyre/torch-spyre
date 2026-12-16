@@ -33,6 +33,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
 )
 from torch_spyre._inductor.optimizer.builder import split_domain
 from torch_spyre._inductor.optimizer.graph import (
+    DataEdge,
     InPort,
     SpyreOptimizationGraph,
 )
@@ -163,6 +164,52 @@ def _read_views(graph: SpyreOptimizationGraph, lowering: GraphLowering) -> None:
                 port.view = view
 
 
+def _read_in_place(
+    graph: SpyreOptimizationGraph, allocation: Sequence[LifetimeBoundBuffer]
+) -> None:
+    """A child and a declared parent that share an address and meet at one tick took
+    the parent's storage over, when the child reads the parent itself."""
+    by_name = {buffer.name: buffer for buffer in allocation}
+    nodes = {node.name: node for node in graph.nodes}
+    for child in allocation:
+        node = nodes.get(child.name)
+        for parent_name in child.in_place_parents:
+            parent = by_name.get(parent_name)
+            if (
+                node is None
+                or parent is None
+                or child.address is None
+                or parent.address != child.address
+                or parent.end_time != child.start_time + 1
+            ):
+                continue
+            written = node.out_port()
+            # A consumer that reads a copy or a copy-out does not read the parent in
+            # place; the two only share bytes once the parent is dead.
+            ports = [
+                port
+                for port in node.in_ports()
+                if port.source == parent_name
+                and port.edge is not None
+                and all(step.pinned for step in port.edge.steps)
+            ]
+            at_write_index = [
+                port
+                for port in ports
+                if written is not None and port.index == written.index
+            ]
+            for port in (at_write_index or ports)[:1]:
+                assert port.edge is not None
+                _fill_edge_in_place(port.edge)
+    for edge in graph.data_edges:
+        _fill_edge_in_place(edge, False)
+
+
+def _fill_edge_in_place(edge: DataEdge, value: bool = True) -> None:
+    if edge.in_place is None:
+        edge.in_place = value
+
+
 def _read_relayouts(
     graph: SpyreOptimizationGraph,
     accepted_relayouts: Sequence[LXRelayoutPlan],
@@ -230,7 +277,7 @@ def _read_tiled_domains(
         return
     ops = {op.get_name(): op for op in all_ops(lowering.operations)}
     for entry in graph.order:
-        if entry.name in tiled and isinstance(entry, (ComputeNode, Restickify)):
+        if entry.name in tiled and isinstance(entry, ComputeNode):
             assert entry.tiling is not None
             entry.split_domain = split_domain(ops[entry.name], entry.axes, entry.tiling)
 
@@ -243,8 +290,8 @@ def read_back_allocation(
     accepted_relayouts: Sequence[LXRelayoutPlan],
 ) -> None:
     """Write the solver's plan onto ``graph``: residency, address, size and view per
-    buffer, the chosen division and tiling, the consumers' read views, the relayouts
-    and the copy-outs."""
+    buffer, the chosen division and tiling, the in-place edges, the consumers'
+    read views, the relayouts and the cuts."""
     entries: dict[str, OpNode | Step] = {n.name: n for n in graph.nodes}
     entries.update(
         {s.name: s for s in graph.order if isinstance(s, Step) and s.name is not None}
@@ -260,3 +307,4 @@ def read_back_allocation(
     _read_views(graph, lowering)
     _read_relayouts(graph, accepted_relayouts, hardware.alignment)
     _read_cuts(graph, tiled)
+    _read_in_place(graph, allocation)
