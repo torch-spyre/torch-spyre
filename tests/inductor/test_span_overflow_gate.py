@@ -69,9 +69,8 @@ from torch_spyre._inductor.scratchpad.coarse_tiling import MAX_SEARCH_TILE_DEPTH
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionAndTiling,
     SolveError,
-    TileAxis,
-    TileSpec,
 )
+from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.wsr import span_overflow_hint_analysis
 from torch_spyre._inductor.wsr.coarse_tile import reject_nested_loops
 from torch_spyre.constants import DEVICE_NAME
@@ -1099,6 +1098,9 @@ def test_the_allocator_asks_the_enumerator_for_one_level_only():
     the enumerator mocked. Each must reach it, and pass that bound. The enumerator's
     own behaviour at ``max_dims=1`` is tested in
     ``test_enumerate_tilings.test_max_dims_one_gives_no_nested_specs``."""
+    from types import SimpleNamespace
+
+    from torch_spyre._inductor.optimizer.tiling import TileSpec
     from torch_spyre._inductor.wsr import enumerate_tilings
 
     op = SimpleNamespace(
