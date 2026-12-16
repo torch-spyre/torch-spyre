@@ -66,6 +66,7 @@ from .pass_utils import (
     SchedNodeArg,
     concretize_expr,
     device_coordinates,
+    indirect_index_entry_syms,
     get_mem_deps_from_rw,
     indirect_store_entry_syms,
     input_layout_for_operation,
@@ -366,6 +367,7 @@ def _qfp8wt_stick_coords(td: TensorDep) -> list[Expr]:
 def adjust_it_space_for_sticks(
     it_space: dict[Symbol, Expr],
     tensor_deps: list[TensorDep],
+    entry_vars: frozenset[Symbol] = frozenset(),
 ) -> tuple[dict[Symbol, Expr], dict[Symbol, int]]:
     """
     Return a copy of it_space with stick variables converted from elements to
@@ -389,6 +391,10 @@ def adjust_it_space_for_sticks(
     ``elems_per_stick`` for the stick-count conversion to stay coherent; that
     is out of scope here. Raises ``Unsupported`` if any tensor's stick dim
     maps to a symbolic iteration variable.
+
+    ``entry_vars`` are an indirect index's stick variables (see
+    :func:`indirect_index_entry_syms`). They keep their element count: each entry
+    is an atomic unit, so a core may own fewer than one stick of the index.
 
     The original it_space is not mutated.
     """
@@ -448,7 +454,10 @@ def adjust_it_space_for_sticks(
             max_elems[stick_var] = elems_per_stick
 
     # Pass 2: adjust each variable once using the maximum.
-    for stick_var, elems_per_stick in max_elems.items():
+    for stick_var, elems_per_stick in list(max_elems.items()):
+        if stick_var in entry_vars:
+            max_elems[stick_var] = 1
+            continue
         # FIXME: here we assume padding to a full stick. It may not always be
         #        the case and we should use a more robust way of computing the
         #        number of sticks
@@ -534,8 +543,11 @@ def make_op_iteration_space(
         # Unlike the stick adjustment below, nothing needs the unpadded extents.
         it_space = adjust_it_space_for_padding(it_space, input_tds, output_td)
 
+    entry_vars = indirect_index_entry_syms(op)
     it_space_adjusted, stick_vars = adjust_it_space_for_sticks(
-        it_space, input_tds + [output_td]
+        it_space,
+        input_tds + [output_td],
+        **({"entry_vars": entry_vars} if entry_vars else {}),
     )
 
     return OpIterationSpace(
@@ -3237,7 +3249,10 @@ def _cost_model_divide_op(op: ComputedBuffer, max_cores: int) -> bool:
     it_space = iteration_space_from_op(op)
     it_space = adjust_it_space_for_padding(it_space, input_tds, output_td)
 
-    it_space_adjusted, stick_vars = adjust_it_space_for_sticks(it_space, all_tds)
+    entry_vars = indirect_index_entry_syms(op)
+    it_space_adjusted, stick_vars = adjust_it_space_for_sticks(
+        it_space, all_tds, **({"entry_vars": entry_vars} if entry_vars else {})
+    )
 
     # The floors come from the op's own context: unlike the tensor deps above,
     # they see the input layout overrides.

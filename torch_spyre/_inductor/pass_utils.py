@@ -2598,19 +2598,22 @@ def shared_indirect_data_syms(op: "ComputedBuffer") -> set[Symbol]:
 def indirect_forbidden_split_syms(op: "ComputedBuffer") -> set[Symbol]:
     """Iteration dims that must not be core-split for an indirect op.
 
-    1. **Shared-table data dims** — the non-row dims of a shared gather/scatter
+    1. **Shared-table data dims** -- the non-row dims of a shared gather/scatter
        table must not advance per core (all cores share the same base address).
 
-    2. **Partial-last-stick entry dims** — an index-entry dim whose count is not
-       a whole number of index sticks stays on one core, for gathers and
-       scatters alike. Work division splits the entry dim in whole index
-       sticks, so the last core would iterate the padding lanes of the index's
-       last stick and use whatever they hold as rows; an invalid value faults
-       the card.
+    2. **Partial-last-stick entry dims that divide in whole sticks** -- an index
+       entry dim whose count is not a whole number of index sticks stays on one
+       core when work division splits it in sticks: the last core would iterate
+       the padding lanes of the index's last stick and use whatever they hold as
+       rows. An entry dim in ``indirect_index_entry_syms`` divides by entries, so
+       no core reaches a padding lane and it is not restricted. Only an op in a
+       counted loop, where the per-trip index advance must stay stick-aligned,
+       keeps this rule.
     """
     syms = shared_indirect_data_syms(op)  # (1)
 
     # (2) keys off the index's logical entry count (d.ranges[stick_var]).
+    by_entry = indirect_index_entry_syms(op)
     index_names = indirect_info_from_op(op).names
     for d in op_read_writes(op).reads:
         if not (isinstance(d, MemoryDep) and d.name in index_names):
@@ -2620,6 +2623,8 @@ def indirect_forbidden_split_syms(op: "ComputedBuffer") -> set[Symbol]:
         if len(stick_expr.free_symbols) != 1:
             continue
         stick_var = next(iter(stick_expr.free_symbols))
+        if stick_var in by_entry:
+            continue
         eps = layout.device_layout.elems_per_stick()
         partial = (
             stick_var in d.ranges and concretize_expr(d.ranges[stick_var]) % eps != 0
@@ -2628,6 +2633,62 @@ def indirect_forbidden_split_syms(op: "ComputedBuffer") -> set[Symbol]:
             syms.add(stick_var)
 
     return syms
+
+
+def indirect_index_entry_stick_sizes(op: "ComputedBuffer") -> dict[Symbol, int]:
+    """Elements per index stick for each variable of ``indirect_index_entry_syms``.
+
+    Empty for an op in a counted loop: a per-trip index advance must stay
+    stick-aligned (``SpyreKernel._check_indirect_index_step``).
+    """
+    if is_looped(op):
+        return {}
+    info = indirect_info_from_op(op)
+    index_names = info.names
+    if not index_names:
+        return {}
+    sizes: dict[Symbol, int] = {}
+    for d in op_read_writes(op).reads:
+        if not (isinstance(d, MemoryDep) and d.name in index_names):
+            continue
+        layout = _fixed_read_layout(V.graph.get_buffer(d.name))
+        stick_expr = device_coordinates(layout.device_layout, d, None)[-1]
+        if len(stick_expr.free_symbols) == 1:
+            sizes[next(iter(stick_expr.free_symbols))] = int(
+                layout.device_layout.elems_per_stick()
+            )
+    syms = set(sizes)
+    # A variable that is also the stick of a non-index operand stays in sticks:
+    # that operand cannot split inside a stick.
+    rw = op_read_writes(op)
+    scatter = info.store.present
+    for d in (*rw.reads, *rw.writes):
+        if not isinstance(d, MemoryDep) or d.name in index_names:
+            continue
+        # The shared table's own stick is a data dim, never an entry dim, and its
+        # coordinates need the indirect sizes this check does not build.
+        if d.is_indirect() or (scatter and d in rw.writes):
+            continue
+        try:
+            buf = V.graph.get_buffer(d.name)
+            layout = buf.get_layout()
+            if isinstance(layout, MutationLayoutSHOULDREMOVE):
+                layout = layout.real_layout()
+            last = device_coordinates(layout.device_layout, d, None)[-1]
+        except Exception:
+            return {}
+        syms -= last.free_symbols
+    return {sym: sizes[sym] for sym in syms}
+
+
+def indirect_index_entry_syms(op: "ComputedBuffer") -> frozenset[Symbol]:
+    """Stick variables of an op's indirect index operands, split by entry.
+
+    Work division counts such a variable in entries instead of sticks, so a core
+    may own fewer than one stick of an index and a partial last stick needs no
+    padding lanes. Empty for an op in a counted loop.
+    """
+    return frozenset(indirect_index_entry_stick_sizes(op))
 
 
 def indirect_store_entry_syms(

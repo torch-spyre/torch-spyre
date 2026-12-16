@@ -2832,6 +2832,19 @@ def simplify_op_spec(
         # with the first operand's stick count, so the split and LX placement survive.
         _adjust_for_staggered_ea(op_spec)
 
+    # The entry dim of an indirect index divides by entries, not sticks (a core
+    # may own fewer than one stick of it), so alignment must not round it up.
+    index_names = {
+        e.args[0].name for e in (indirect_access_subs or {}).values() if e.args
+    }
+    substick_vars = frozenset(
+        next(iter(arg.device_coordinates[-1].free_symbols))
+        for arg in op_spec.args
+        if arg.name in index_names
+        and arg.device_coordinates
+        and len(arg.device_coordinates[-1].free_symbols) == 1
+    )
+
     new_op_space_splits, new_tensors, work_division_remap = align_tensors(
         op_spec.iteration_space,
         [
@@ -2844,6 +2857,7 @@ def simplify_op_spec(
         ],
         indirect_sizes,
         repeat_info=repeat_info,
+        substick_vars=substick_vars,
     )
     op_spec.iteration_space = new_op_space_splits
 

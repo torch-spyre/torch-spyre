@@ -467,6 +467,10 @@ def _spread_small_gather_index(
     from . import config
 
     looped = is_looped(op)
+    if not looped:
+        # Outside a counted loop the entry dim divides by entries
+        # (``indirect_index_entry_syms``), so no padded copy is needed.
+        return op
     index_names = indirect_info_from_op(op).load.names
     spreads: dict[str, FixedTiledLayout] = {}
     for dep in op_read_writes(op).reads:
