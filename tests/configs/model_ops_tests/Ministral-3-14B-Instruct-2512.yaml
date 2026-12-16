@@ -87,40 +87,6 @@ test_suite_config:
           edits:
             ops:
               include:
-                - name: torch.nn.functional.embedding
-                  mode: xfail_strict
-                  raises: torch._inductor.exc.InductorError
-                  reason: 'a restickify of the whole [131072, 5120] vocab table needs a per-core span of 320 MB, over the 256 MB limit (#6882, device side
-                    #4218)'
-                  sample_inputs_func:
-                    args:
-                      - tensor:
-                          shape: [1, 14]
-                          stride: [14, 1]
-                          storage_offset: 0
-                          dtype: torch.int64
-                          device: cuda:0
-                          init: randint
-                          init_args:
-                            high: 1000
-                      - tensor:
-                          shape: [131072, 5120]
-                          stride: [5120, 1]
-                          storage_offset: 0
-                          dtype: torch.bfloat16
-                          device: cuda:0
-                          init: rand
-                      - value: 11
-                      - value: null
-                      - value: 2.0
-                      - value: false
-                      - value: false
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/mistral3/modeling_mistral3.py#L292 in forward,
-                    code: inputs_embeds = self.get_input_embeddings()(input_ids)'
-                  tags:
-                    - bf16operation
-                    - constant
-                    - torch.nn.functional.embedding.1
                 - name: torch.arange
                   sample_inputs_func:
                     args:
@@ -1568,40 +1534,6 @@ test_suite_config:
                     - bf16operation
                     - constant
                     - torch.nn.functional.linear.6
-                - name: torch.nn.functional.embedding
-                  mode: xfail_strict
-                  raises: torch._inductor.exc.InductorError
-                  reason: 'a restickify of the whole [131072, 5120] vocab table needs a per-core span of 320 MB, over the 256 MB limit (#6882, device side
-                    #4218)'
-                  sample_inputs_func:
-                    args:
-                      - tensor:
-                          shape: [1, 1]
-                          stride: [1, 1]
-                          storage_offset: 0
-                          dtype: torch.int64
-                          device: cuda:0
-                          init: randint
-                          init_args:
-                            high: 1000
-                      - tensor:
-                          shape: [131072, 5120]
-                          stride: [5120, 1]
-                          storage_offset: 0
-                          dtype: torch.bfloat16
-                          device: cuda:0
-                          init: rand
-                      - value: 11
-                      - value: null
-                      - value: 2.0
-                      - value: false
-                      - value: false
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/mistral3/modeling_mistral3.py#L292 in forward,
-                    code: inputs_embeds = self.get_input_embeddings()(input_ids)'
-                  tags:
-                    - bf16operation
-                    - constant
-                    - torch.nn.functional.embedding.2
                 - name: torch.getitem
                   sample_inputs_func:
                     args:

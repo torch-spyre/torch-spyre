@@ -88,40 +88,6 @@ test_suite_config:
           edits:
             ops:
               include:
-                - name: torch.nn.functional.embedding
-                  mode: xfail_strict
-                  raises: torch._inductor.exc.InductorError
-                  reason: 'a restickify of the whole [152064, 3584] vocab table needs a per-core span of 259.875 MB, over the 256 MB limit (#6882, device
-                    side #4218)'
-                  sample_inputs_func:
-                    args:
-                      - tensor:
-                          shape: [1, 39]
-                          stride: [39, 1]
-                          storage_offset: 0
-                          dtype: torch.int64
-                          device: cuda:0
-                          init: randint
-                          init_args:
-                            high: 1000
-                      - tensor:
-                          shape: [152064, 3584]
-                          stride: [3584, 1]
-                          storage_offset: 0
-                          dtype: torch.bfloat16
-                          device: cuda:0
-                          init: rand
-                      - value: null
-                      - value: null
-                      - value: 2.0
-                      - value: false
-                      - value: false
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L356 in forward,
-                    code: inputs_embeds = self.embed_tokens(input_ids)'
-                  tags:
-                    - bf16operation
-                    - constant
-                    - torch.nn.functional.embedding.1
                 - name: torch.getitem
                   sample_inputs_func:
                     args:
@@ -1318,40 +1284,6 @@ test_suite_config:
                     - bf16operation
                     - constant
                     - torch.nn.functional.linear.6
-                - name: torch.nn.functional.embedding
-                  mode: xfail_strict
-                  raises: torch._inductor.exc.InductorError
-                  reason: 'a restickify of the whole [152064, 3584] vocab table needs a per-core span of 259.875 MB, over the 256 MB limit (#6882, device
-                    side #4218)'
-                  sample_inputs_func:
-                    args:
-                      - tensor:
-                          shape: [1, 1]
-                          stride: [1, 1]
-                          storage_offset: 0
-                          dtype: torch.int64
-                          device: cuda:0
-                          init: randint
-                          init_args:
-                            high: 1000
-                      - tensor:
-                          shape: [152064, 3584]
-                          stride: [3584, 1]
-                          storage_offset: 0
-                          dtype: torch.bfloat16
-                          device: cuda:0
-                          init: rand
-                      - value: null
-                      - value: null
-                      - value: 2.0
-                      - value: false
-                      - value: false
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L356 in forward,
-                    code: inputs_embeds = self.embed_tokens(input_ids)'
-                  tags:
-                    - bf16operation
-                    - constant
-                    - torch.nn.functional.embedding.2
                 - name: torch.getitem
                   sample_inputs_func:
                     args:
