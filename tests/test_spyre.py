@@ -1381,6 +1381,38 @@ class TestSpyre(TestCase):
         dst.copy_(src.to("spyre"))
         torch.testing.assert_close(dst.cpu(), src.to(dst_dtype), atol=0, rtol=0)
 
+    # A compiled copy_ into a graph input is functionalized into aten.copy, which
+    # converts the dtype, and a same-dtype copy_ write-back. Upstream's aten.copy
+    # lowering emitted one conversion op, which the device lacks for the pairs that
+    # go through float32 (fp16/bf16/bool -> int32, int32 -> fp16/bf16), so they
+    # raised Unsupported, and its fp32 -> int32 floored the negative fractions
+    # (#5126). The shapes cover a sub-stick row, one fp16 stick per row, whole
+    # stick pairs, and a row that ends inside a stick pair.
+    @parametrize("shape", [(4, 8), (4, 64), (2, 128), (3, 96)])
+    @parametrize(
+        "src_dtype,dst_dtype",
+        [
+            (torch.float16, torch.int32),
+            (torch.bfloat16, torch.int32),
+            (torch.bool, torch.int32),
+            (torch.int32, torch.float16),
+            (torch.int32, torch.bfloat16),
+            (torch.float32, torch.int32),
+            (torch.float16, torch.float32),
+            (torch.float32, torch.float16),
+        ],
+    )
+    def test_compiled_copy_converts_dtype(self, shape, src_dtype, dst_dtype):
+        g = torch.Generator().manual_seed(6043)
+        values = torch.randint(-4, 5, shape, generator=g).to(torch.float32)
+        if src_dtype.is_floating_point:
+            values.view(-1)[:6] = torch.tensor([-0.4, -1.5, 2.7, 0.4, -2.7, 1.5])
+        src = values.to(src_dtype)
+        dst = torch.full(shape, 7, dtype=dst_dtype).to("spyre")
+        torch._dynamo.reset()
+        torch.compile(lambda d, s: d.copy_(s), dynamic=False)(dst, src.to("spyre"))
+        torch.testing.assert_close(dst.cpu(), src.to(dst_dtype), atol=0, rtol=0)
+
     def test_cross_device_copy_dtypes(self):
         dtype_configs = {
             torch.int8: lambda: (torch.rand(64, 64) * 100).to(dtype=torch.int8),
