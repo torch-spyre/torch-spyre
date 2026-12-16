@@ -168,6 +168,42 @@ class ReplicasTest(unittest.TestCase):
             sb.replicas_for(["ops"], 8, 6)
 
 
+class GrantTest(unittest.TestCase):
+    """A missing grant is asked about, not inferred from an error, and named when it bites."""
+
+    def _answer(self, text, rc=0):
+        from types import SimpleNamespace
+
+        return lambda *a, **kw: SimpleNamespace(returncode=rc, stdout=text, stderr="")
+
+    def test_a_refusal_is_read_from_what_the_client_said(self):
+        """Not from a SelfSubjectAccessReview: this account may not create one, and `oc auth
+        can-i` then answers `no` for things it can in fact do -- verified on the cluster, where
+        it said `no` to `patch pods` while the label succeeded. Gating on that would refuse
+        every claim on a correctly granted cluster."""
+        forbidden = (
+            self._answer(
+                'Error from server (Forbidden): pods "x" is forbidden: User "system:serviceaccount:'
+                'torch-spyre-cicd:sendnn-bench" cannot patch resource "pods"',
+                rc=1,
+            )(),
+        )
+        self.assertTrue(sb._refused(forbidden[0]))
+        # A lost compare-and-set is not a refusal: that one is worth waiting out.
+        conflict = self._answer("Error from server (Conflict): the object has been modified", rc=1)()
+        self.assertFalse(sb._refused(conflict))
+        self.assertFalse(sb._refused(self._answer("pod/x labeled")()))
+
+    def test_the_hint_names_the_grant_and_how_to_apply_it(self):
+        hint = sb._grant_hint("patch", "deployments.apps", "scale")
+        self.assertIn("cannot patch deployments.apps --subresource=scale", hint)
+        self.assertIn("oc apply -f extensions/spyre-bench/deploy/sendnn/rbac.yaml", hint)
+        self.assertIn("auth can-i", hint)
+        self.assertIn(sb.NAMESPACE, hint)
+        # The pods form carries no --subresource, so the command it prints is runnable as written.
+        self.assertNotIn("--subresource", sb._grant_hint("patch", "pods"))
+
+
 class CasesFileTest(unittest.TestCase):
     def test_it_reads_a_list_cases_document(self):
         import tempfile

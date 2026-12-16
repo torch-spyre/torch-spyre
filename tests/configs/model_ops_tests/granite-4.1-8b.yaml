@@ -1103,6 +1103,7 @@ test_suite_config:
                           init: randperm
                           init_args:
                             high: 2048
+                            numel: 29
                       - tensor:
                           shape: [1, 8, 29, 128]
                           stride: [29696, 128, 1024, 1]
@@ -2212,6 +2213,7 @@ test_suite_config:
                           init: randperm
                           init_args:
                             high: 2048
+                            numel: 1
                       - tensor:
                           shape: [1, 8, 1, 128]
                           stride: [1024, 128, 128, 1]
@@ -2245,6 +2247,7 @@ test_suite_config:
                           init: randperm
                           init_args:
                             high: 2048
+                            numel: 1
                       - tensor:
                           shape: [1, 8, 1, 128]
                           stride: [1024, 128, 1024, 1]
