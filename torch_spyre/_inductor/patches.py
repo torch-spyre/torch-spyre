@@ -378,6 +378,85 @@ def _contiguity_stride_first():
         prims_common.check_contiguous_sizes_strides = original
 
 
+def _read_only_carries(num_carried: int) -> set[int]:
+    """The carried inputs the ``while_loop`` being lowered returns unchanged.
+
+    Read from the body's FX graph: carry ``i`` is read-only when output ``i`` is
+    placeholder ``i``. ``scan`` carries its ``xs`` this way.
+    """
+    from torch.utils._pytree import tree_leaves
+
+    body_fn = V.graph.current_node.args[1]
+    body = getattr(V.graph.module, str(body_fn.target), None)
+    graph = getattr(body, "graph", None)
+    if graph is None:
+        return set()
+    placeholders = [n for n in graph.nodes if n.op == "placeholder"]
+    output = next((n for n in graph.nodes if n.op == "output"), None)
+    if output is None or not output.args:
+        return set()
+    outputs = tree_leaves(output.args[0])
+    count = min(num_carried, len(placeholders), len(outputs))
+    return {i for i in range(count) if outputs[i] is placeholders[i]}
+
+
+def _view_key(node):
+    """What part of its buffer a realized loop input reads, and in what order."""
+    layout = node.get_layout()
+    return tuple(layout.size), tuple(layout.stride), layout.offset
+
+
+@contextmanager
+def _share_read_only_loop_inputs():
+    """Do not copy a loop input that the loop only reads (#7198).
+
+    ``WhileLoop.create`` copies, in full and before the loop, every carried input
+    whose buffer an earlier carried input already uses, because a carry is
+    replaced on every trip. ``scan`` also carries its ``xs``, which the body
+    returns unchanged, so two sliced operands of ``for_each_tile`` on one buffer
+    (two halves of one tensor, the q, k and v chunks of one projection) cost a
+    copy nothing needs. Under a trip count declared with ``dynamic=`` that copy
+    runs over the declared size outside any loop.
+
+    Upstream's copies are kept in two cases. A buffer that also holds a carry
+    the body replaces keeps all of them. And a read-only input that is the same
+    view as an earlier one keeps its copy: without it one body op would read one
+    buffer at one position through two tile markers, which the marker pass does
+    not resolve. ``for_each_tile`` passes the same tensor to the loop once, so
+    that case does not reach here from it.
+    """
+    from torch._inductor import ir
+
+    original = ir.WhileLoop._clone_aliased_inputs
+
+    def _clone_aliased_inputs(carried_inputs):
+        read_only = _read_only_carries(len(carried_inputs))
+        if not read_only:
+            return original(carried_inputs)
+        buffers = [
+            b.unwrap_view() if isinstance(b, ir.ReinterpretView) else b
+            for b in carried_inputs
+        ]
+        replaced = {id(b) for i, b in enumerate(buffers) if i not in read_only}
+        views_seen: dict[int, list] = {}
+        result = []
+        for carried, buffer in zip(carried_inputs, buffers):
+            seen = views_seen.setdefault(id(buffer), [])
+            key = _view_key(carried)
+            if seen and (id(buffer) in replaced or key in seen):
+                result.append(ir.ExternKernel.copy_input(carried))
+            else:
+                result.append(carried)
+            seen.append(key)
+        return result
+
+    ir.WhileLoop._clone_aliased_inputs = staticmethod(_clone_aliased_inputs)  # type: ignore[method-assign]
+    try:
+        yield
+    finally:
+        ir.WhileLoop._clone_aliased_inputs = staticmethod(original)  # type: ignore[method-assign]
+
+
 @contextmanager
 def enable_spyre_context(
     example_inputs: list[InputType],
@@ -545,6 +624,7 @@ def enable_spyre_context(
         _resolve_scan_shapes_by_expression(),
         _clear_scan_scalar_output_error(),
         _contiguity_stride_first(),
+        _share_read_only_loop_inputs(),
         enable_spyre_lowerings(),
         # Analysis-call counters ride the timing gate: they exist to annotate
         # timing records, and a second knob would let the two disagree.
