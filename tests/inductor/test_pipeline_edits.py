@@ -150,17 +150,25 @@ def test_no_production_module_edits_operations_in_place():
     assert found == {}, f"raw edits of operations outside loop_node: {found}"
 
 
+# The public loop_node helpers, called by bare name or as ``loop_node.<name>``. A
+# method call (``x.expand(...)``) or a private helper is not one of them.
 _ALLOWED_CALLEES = {
     name
     for name, value in vars(loop_node).items()
-    if callable(value) and getattr(value, "__module__", None) == loop_node.__name__
+    if callable(value)
+    and getattr(value, "__module__", None) == loop_node.__name__
+    and not name.startswith("_")
 } | {"len", "id", "isinstance", "hasattr", "getattr"}
 
 
 def _callee(func):
     if isinstance(func, ast.Name):
         return func.id
-    if isinstance(func, ast.Attribute):
+    if (
+        isinstance(func, ast.Attribute)
+        and isinstance(func.value, ast.Name)
+        and func.value.id == "loop_node"
+    ):
         return func.attr
     return None
 
@@ -225,6 +233,8 @@ def test_the_read_check_flags_each_plain_read():
         "asks_index": "graph.operations.index(x)",
         "aliases": "ops = graph.operations",
         "hands_on": "helper(graph.operations)",
+        "hands_to_a_method": "x.expand(graph.operations)",
+        "hands_to_a_private_helper": "_move(graph.operations, x)",
     }
     allowed = {
         "counts": "len(graph.operations)",
@@ -234,6 +244,7 @@ def test_the_read_check_flags_each_plain_read():
         "names_flat_view": "flat_view(graph.operations)",
         "names_all_ops": "all_ops(graph.operations)",
         "names_walk_ops": "walk_ops(graph.operations)",
+        "names_the_module": "loop_node.all_ops(graph.operations)",
         "edits_through_a_helper": "remove_op(graph.operations, x)",
         "probes": "isinstance(graph.operations, list)",
     }
@@ -245,7 +256,8 @@ def test_the_read_check_flags_each_plain_read():
 
 # Why a read is still plain. Each loop-queries stage deletes its entries; the
 # check fails on a read that is not listed, and on an entry that no longer reads.
-_B3 = "B3: a pre-scheduling pass, onto all_ops or flat_view"
+# It compares counts per function, so a read swapped for another in the same
+# function, or moved within it, passes.
 _B4 = "B4: scratchpad positions (LoopProgram slots index the flat view)"
 _RUNNER = "Bfinal: the pass runner, or __call__ before the guard is installed"
 _PROBE = "Bfinal: a type probe or an identity key"

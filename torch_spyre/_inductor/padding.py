@@ -1460,7 +1460,8 @@ def _clone_input_for_padding(
         if in_dep.name in loop_writes:
             anchor = op
             hoisting = False
-    # anchor may be a top-level loop, so move against the nested container.
+    # The same moves _move_ops_before makes, named as loop_node edits: the read
+    # check counts graph.operations handed to a non-loop_node helper.
     for new_op in new_ops:
         move_before(graph.operations, anchor, new_op)
     if not hoisting:
