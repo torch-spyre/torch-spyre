@@ -24,7 +24,7 @@ run on the device and compare against CPU.
 import dataclasses
 import math
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from typing import Any, Callable, Optional, TypeVarTuple, Unpack, override
 
 import sympy
@@ -35,6 +35,7 @@ from torch._inductor.exc import InductorError
 from torch._inductor.ir import (
     ComputedBuffer,
     FixedLayout,
+    FlexibleLayout,
     InputBuffer,
     MutationLayoutSHOULDREMOVE,
     Operation,
@@ -51,7 +52,7 @@ from torch.testing._internal.common_utils import (
 
 from torch_spyre._C import get_elem_in_stick, SpyreTensorLayout
 from torch_spyre._inductor import config as ts_inductor_config
-from torch_spyre._inductor import passes
+from torch_spyre._inductor import padding, passes
 from torch_spyre._inductor.codegen import superdsc
 from torch_spyre._inductor.wsr.for_each_tile import for_each_tile
 from torch_spyre._inductor.constants import BATCH_MATMUL_OP
@@ -75,6 +76,73 @@ from utils_inductor import (
 
 
 Ts = TypeVarTuple("Ts")
+
+
+def _tiled(size: list[int]) -> FixedTiledLayout:
+    """A contiguous fp16 FixedTiledLayout of ``size``, stick on the last dim."""
+    stride = [int(s) for s in FlexibleLayout.contiguous_strides(size)]
+    return FixedTiledLayout(
+        torch.device("spyre:0"),
+        torch.float16,
+        size,
+        stride,
+        SpyreTensorLayout(size, torch.float16),
+    )
+
+
+class TestRestickifyPaddingRefreshesOverride(unittest.TestCase):
+    """_pad_restickify_input keeps the copy-in's input-layout override in step.
+
+    A mutation relayout copy-in records the layout it reads its input with in
+    ``_input_layout_overrides``, and work division and codegen read that instead
+    of the buffer's layout. When restickify padding adds the size-64 gap dim to
+    that input, an override still naming the unpadded layout hides the gap from
+    codegen, which then reads past the allocation (#4404). The end-to-end repro
+    stops at #6163 before codegen, so this drives the pass directly.
+    """
+
+    def _pad(self, in_layout: FixedTiledLayout, override: FixedTiledLayout):
+        in_buf = MagicMock(spec=ComputedBuffer)
+        in_buf.layout = in_layout
+        in_buf.get_layout.side_effect = lambda: in_buf.layout
+        in_buf.get_name.return_value = "buf0"
+        op = MagicMock(spec=ComputedBuffer)
+        op.get_name.return_value = "buf1"
+        op._input_layout_overrides = {"buf0": override}
+        with (
+            patch.object(
+                padding,
+                "_restickify_input",
+                return_value=(MagicMock(), in_buf, in_layout),
+            ),
+            # No output stick symbol: the size-1 path, which adds the gap dim.
+            patch.object(padding, "_stick_symbol", return_value=None),
+            patch.object(padding, "_write_dep", return_value=MagicMock()),
+        ):
+            padding._pad_restickify_input(op, MagicMock(spec=GraphLowering))
+        return in_buf, op._input_layout_overrides["buf0"]
+
+    def test_override_of_the_unpadded_layout_follows_the_padding(self):
+        in_layout = _tiled([4, 64])
+        in_buf, override = self._pad(in_layout, in_layout)
+
+        gap_size = len(in_layout.device_layout.device_size) + 1
+        self.assertEqual(len(in_buf.layout.device_layout.device_size), gap_size)
+        self.assertIs(override, in_buf.layout)
+
+    def test_override_of_an_equal_device_layout_follows_the_padding(self):
+        # The relayout paths record a separate layout object for the input.
+        in_layout = _tiled([4, 64])
+        in_buf, override = self._pad(in_layout, _tiled([4, 64]))
+
+        self.assertIs(override, in_buf.layout)
+
+    def test_override_of_another_layout_is_kept(self):
+        other = _tiled([64, 4])
+        in_buf, override = self._pad(_tiled([4, 64]), other)
+
+        self.assertIs(override, other)
+        self.assertIsNot(in_buf.layout, other)
 
 
 class TestRestickifyInputLoop(unittest.TestCase):

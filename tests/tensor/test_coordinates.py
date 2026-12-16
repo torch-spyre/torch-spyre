@@ -1507,6 +1507,8 @@ class TestAlignScatterIndirectSymbol(TestCase):
 
         # tmp0 addresses dst but is not a loop of the op.
         self.assertEqual(space, {d0: (4, 1), d1: (32, 1)})
+        # dst's column dim is its stick dim, so tmp0, the indirect column, splits
+        # into a stick index floor(tmp0/64) and an offset in the stick Mod(tmp0, 64).
         self.assertEqual(
             tensors[2]["coordinates"],
             [sympy.floor(tmp0 / 64), d0, sympy.Mod(tmp0, 64)],

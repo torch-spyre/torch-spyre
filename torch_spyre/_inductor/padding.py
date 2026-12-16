@@ -1432,6 +1432,18 @@ def _refresh_input_layout_override(
         or override.device_layout == unpadded_layout.device_layout
     ):
         overrides[name] = padded_layout
+    else:
+        # An override describing another layout (e.g. a mutation target's
+        # pre-re-tile layout) is not what this padding changed, so keep it.
+        # Logged so a case where it also needed the padding is visible.
+        logger.debug(
+            "insert_restickify_padding: kept input-layout override of %s for %s: "
+            "%s is not the padded layout %s",
+            name,
+            op.get_name(),
+            override.device_layout,
+            unpadded_layout.device_layout,
+        )
 
 
 def _clone_input_for_padding(

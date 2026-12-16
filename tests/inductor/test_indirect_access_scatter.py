@@ -688,13 +688,14 @@ class _ScatterScenarios:
     def test_scatter_dim1_router(self):
         """dst.scatter(1, idx, src) on a [192, 128] fp16 router map -- #4404.
 
-        Llama 4 router densify (K=1). Codegen used to assert in
-        _restickify_restore_elided_dim because the restickify copy-in kept an
-        input-layout override naming the unpadded layout (#4404, fixed). The
-        compile now stops one step later: the destination is re-tiled so its
-        stick sits on a size-1 dim, and the copy-back out of it is a restickify
-        with an elided input, which needs a gap dim on the destination itself.
-        insert_restickify_padding cannot pad a buffer written in place (#6163).
+        Llama 4 router densify (K=1). The destination is re-tiled so its stick
+        sits on a size-1 dim, and the copy-back out of it is a restickify with
+        an elided input, which needs a gap dim on the destination itself.
+        insert_restickify_padding cannot pad a buffer written in place (#6163),
+        so the compile stops there, before codegen. It stops at the same place
+        without the input-layout override refresh, so this test does not cover
+        #4404's codegen assert; TestRestickifyPaddingRefreshesOverride in
+        test_padding.py does.
         """
         T, E = 192, 128
         dst = torch.full((T, E), float("-inf"), dtype=torch.float16).to("spyre")
