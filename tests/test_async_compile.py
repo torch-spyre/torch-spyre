@@ -22,6 +22,9 @@ import os
 from pathlib import Path
 import shutil
 import sys
+import threading
+import time
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch, MagicMock
 
@@ -534,6 +537,136 @@ def test_records_root_is_this_process_and_outlives_a_fresh_cache(tmp_path, monke
     root = Path(exported)
     assert root.parent == tmp_path / f"spyre-pass-timing-{os.getuid()}"
     assert root.name.startswith(f"{os.getpid()}-")
+    # Both this user's alone.
+    assert (root.parent.stat().st_mode & 0o777) == 0o700
+    assert (root.stat().st_mode & 0o777) == 0o700
+
+
+def _fresh_root(monkeypatch, tmp_path):
+    monkeypatch.setattr(async_compile_mod, "_pass_timing_root", None)
+    monkeypatch.setattr(async_compile_mod.tempfile, "tempdir", str(tmp_path))
+    return tmp_path / f"spyre-pass-timing-{os.getuid()}"
+
+
+def test_records_root_closes_this_users_open_dir(tmp_path, monkeypatch):
+    """A spyre-pass-timing-<uid> this user left open to others is closed."""
+    shared = _fresh_root(monkeypatch, tmp_path)
+    shared.mkdir()
+    shared.chmod(0o755)
+    root = Path(async_compile_mod._pass_timing_records_root())
+    assert root.parent == shared
+    assert (shared.stat().st_mode & 0o777) == 0o700
+
+
+@pytest.mark.parametrize("planted", ["symlink", "file"])
+def test_records_root_not_followed_into_a_planted_path(tmp_path, monkeypatch, planted):
+    """A spyre-pass-timing-<uid> that is not a dir of this user's (here a symlink
+    to elsewhere, or a file; another user's dir is refused the same way) is not
+    used: the runs go to a fresh mkdtemp dir, with a warning."""
+    shared = _fresh_root(monkeypatch, tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    if planted == "symlink":
+        shared.symlink_to(elsewhere)
+    else:
+        shared.write_text("")
+    with patch.object(async_compile_mod, "logger") as logger:
+        root = Path(async_compile_mod._pass_timing_records_root())
+    assert root.parent == tmp_path
+    assert root.name.startswith(f"spyre-pass-timing-{os.getpid()}-")
+    assert (root.stat().st_mode & 0o777) == 0o700
+    assert list(elsewhere.iterdir()) == []
+    logger.warning.assert_called_once()
+    assert "recording the runs in" in logger.warning.call_args.args[0]
+
+
+def test_forked_child_records_apart(tmp_path, monkeypatch):
+    """A child forked after the parent chose its records root chooses its own, so
+    neither one's export gets the other's runs."""
+    _fresh_root(monkeypatch, tmp_path)
+    parent_root = async_compile_mod._pass_timing_records_root()
+    read_end, write_end = os.pipe()
+    pid = os.fork()
+    if pid == 0:  # the child: report its root and leave at once
+        try:
+            os.write(write_end, async_compile_mod._pass_timing_records_root().encode())
+        finally:
+            os._exit(0)
+    os.close(write_end)
+    child_root = os.read(read_end, 4096).decode()
+    os.close(read_end)
+    os.waitpid(pid, 0)
+    assert child_root and child_root != parent_root
+    assert Path(child_root).name.startswith(f"{pid}-")
+    assert async_compile_mod._pass_timing_records_root() == parent_root
+
+
+def test_dbo_opt_probed_once_when_first_compiles_race():
+    """Threads whose first compiles ask at the same time run dbo-opt --help once."""
+    probe = async_compile_mod._dbo_opt_supports_pass_trace
+    probe.cache_clear()
+
+    def slow_help(cmd, **kwargs):
+        time.sleep(0.05)
+        return MagicMock(stdout="  --dbo-pass-trace-to=<filename> - Record ...\n")
+
+    start = threading.Barrier(8)
+    results = []
+
+    def first_compile():
+        start.wait()
+        results.append(async_compile_mod._backend_pass_timing())
+
+    try:
+        with (
+            # A plain object: what config.patch sets is not seen by other threads.
+            patch.object(
+                async_compile_mod,
+                "_spyre_config",
+                SimpleNamespace(backend_pass_timing=True),
+            ),
+            patch.object(
+                async_compile_mod.shutil, "which", return_value="/bin/dbo-opt"
+            ),
+            patch.object(
+                async_compile_mod.subprocess, "run", side_effect=slow_help
+            ) as run,
+        ):
+            threads = [threading.Thread(target=first_compile) for _ in range(8)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        assert run.call_count == 1
+        assert len(results) == 8 and all(r.trace for r in results)
+    finally:
+        probe.cache_clear()
+
+
+def test_a_kernel_cache_hit_installs_the_trace_hook():
+    """A process whose kernels all come from the Spyre kernel cache runs no
+    backend compile, but its exports are still hooked, so that an export with no
+    run says where runs are recorded."""
+    compiler = async_compile_mod.SpyreAsyncCompile()
+    with (
+        spyre_config.patch({"spyre_kernel_cache": True, "backend_pass_timing": True}),
+        patch.object(async_compile_mod, "compute_specs_hash", return_value="k" * 64),
+        patch.object(
+            async_compile_mod, "get_cached_kernel_dir", return_value="/cache/key"
+        ),
+        patch.object(async_compile_mod, "find_unimplemented", return_value=None),
+        patch.object(
+            async_compile_mod, "build_kernel_provenance_descriptor", return_value=None
+        ),
+        patch.object(async_compile_mod, "SpyreSDSCKernelRunner"),
+        patch.object(async_compile_mod, "save_symbol_kinds"),
+        patch.object(async_compile_mod, "load_symbol_kinds"),
+        patch.object(async_compile_mod, "_run_backend_compiler") as compile_backend,
+        patch.object(async_compile_mod._dbo_opt_trace, "install") as install,
+    ):
+        compiler.sdsc("sdsc_0", [])
+    compile_backend.assert_not_called()
+    install.assert_called_once_with(async_compile_mod._trace_records)
 
 
 @pytest.mark.parametrize("unroll", [False, True])

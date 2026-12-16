@@ -17,6 +17,7 @@ import functools
 import json
 import os
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
@@ -254,26 +255,74 @@ _PASS_TRACE_FLAG = "--dbo-pass-trace-to"
 _PASS_TIMING_DIRNAME = "spyre-pass-timing"
 _pass_timing_root: str | None = None
 _pass_timing_root_lock = threading.Lock()
+# Threads whose first compiles race would otherwise each run dbo-opt --help.
+_pass_timing_probe_lock = threading.Lock()
+
+
+def _forget_pass_timing_root() -> None:
+    """In a forked child: it is a process of its own, so it records apart."""
+    global _pass_timing_root, _pass_timing_root_lock
+    _pass_timing_root = None
+    _pass_timing_root_lock = threading.Lock()
+
+
+os.register_at_fork(after_in_child=_forget_pass_timing_root)
+
+
+def _private_dir(path: str) -> bool:
+    """Make ``path`` a directory only this user can enter, or check that it is
+    one: a directory, not a symlink, owned by this user. One of this user's that
+    others can enter is closed to them. False when it is someone else's."""
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        pass
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        return False
+    if st.st_mode & 0o077:
+        os.chmod(path, 0o700)
+    return True
 
 
 def _pass_timing_records_root() -> str:
     """Where this process records its dbo-opt runs:
     ``<temp dir>/spyre-pass-timing-<uid>/<pid>-<ns>``.
 
-    Chosen once per process, so that every compile writes where every export
-    reads, and of its own: an export adds only this process's runs, however
-    many processes share the machine, and reads no more records than this
-    process made. The parent's, as the compile-pool workers write where the
-    parent tells them (``_PassTiming.root``).
+    Chosen once per process, and again in a forked child, so that every compile
+    writes where every export reads, and of its own: an export adds only this
+    process's runs, however many processes share the machine, and reads no more
+    records than this process made. Compile-pool workers write where the parent
+    tells them (``_PassTiming.root``).
+
+    ``spyre-pass-timing-<uid>`` is this user's alone (mode 0700). If another
+    user made it first, or it cannot be made, the runs are recorded in a new
+    ``spyre-pass-timing-<pid>-<ns>-*`` dir from ``mkdtemp`` instead, with a
+    warning.
     """
     global _pass_timing_root
     with _pass_timing_root_lock:
         if _pass_timing_root is None:
-            _pass_timing_root = os.path.join(
-                tempfile.gettempdir(),
-                f"{_PASS_TIMING_DIRNAME}-{os.getuid()}",
-                f"{os.getpid()}-{time.time_ns()}",
-            )
+            name = f"{os.getpid()}-{time.time_ns()}"
+            try:
+                shared = os.path.join(
+                    tempfile.gettempdir(), f"{_PASS_TIMING_DIRNAME}-{os.getuid()}"
+                )
+                if not _private_dir(shared):
+                    raise PermissionError(f"{shared} is not this user's")
+                root = os.path.join(shared, name)
+                os.mkdir(root, 0o700)
+            except OSError as exc:
+                try:
+                    root = tempfile.mkdtemp(prefix=f"{_PASS_TIMING_DIRNAME}-{name}-")
+                except OSError:
+                    # No usable temp dir at all: each run then fails to make its
+                    # record dir, and says so (_pass_timing_record_dir).
+                    root = os.path.join("/tmp", f"{_PASS_TIMING_DIRNAME}-{name}")
+                logger.warning(
+                    "SPYRE_BACKEND_PASS_TIMING: %s; recording the runs in %s", exc, root
+                )
+            _pass_timing_root = root
         return _pass_timing_root
 
 
@@ -332,10 +381,18 @@ def _backend_pass_timing() -> _PassTiming | None:
     if not _spyre_config.backend_pass_timing:
         return None
     _dbo_opt_trace.install(_trace_records)
-    return _PassTiming(
-        root=_pass_timing_records_root(),
-        trace=_dbo_opt_supports_pass_trace(shutil.which("dbo-opt")),
-    )
+    with _pass_timing_probe_lock:
+        trace = _dbo_opt_supports_pass_trace(shutil.which("dbo-opt"))
+    return _PassTiming(root=_pass_timing_records_root(), trace=trace)
+
+
+def _install_pass_timing_hook() -> None:
+    """With the setting on, make the profiler traces this process exports carry
+    its runs. Done for every kernel, cache hit or not, so that an export from a
+    process whose kernels all came from the Spyre kernel cache still says where
+    runs are recorded (see ``_dbo_opt_trace``)."""
+    if _spyre_config.backend_pass_timing:
+        _dbo_opt_trace.install(_trace_records)
 
 
 def _trace_records() -> tuple[str, str] | None:
@@ -818,6 +875,7 @@ class SpyreAsyncCompile(AsyncCompile):
         pool_size: int = 0,
         precomputed_key: str | None = None,
     ):
+        _install_pass_timing_hook()
         unimp = find_unimplemented(list(specs))
         if unimp is not None:
             logger.warning(
@@ -987,6 +1045,7 @@ class SpyreAsyncCompile(AsyncCompile):
         bundle path produces, so the result is loaded and launched by the same
         ``SpyreSDSCKernelRunner``.
         """
+        _install_pass_timing_hook()
         # Upfront, before anything is emitted: what device execution needs is a
         # matter of configuration, so there is no reason to emit first. Skipped
         # under frontend_only: these are the backend's prerequisites, and a

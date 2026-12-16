@@ -338,8 +338,8 @@ def _tell_nothing_added(path: str, root: str, rank: str) -> None:
     _told_nothing_added = True
     _log.warning(
         "SPYRE_BACKEND_PASS_TIMING: no dbo-opt run of this process (rank %s) is in "
-        "%s; runs are recorded in %s. Only a cold compile runs dbo-opt: a kernel "
-        "found in the Inductor or Spyre kernel cache is not compiled again.",
+        "%s; runs are recorded in %s. A kernel found in the Spyre kernel cache "
+        "(SPYRE_KERNEL_CACHE=1) runs no dbo-opt.",
         rank,
         path,
         root,
