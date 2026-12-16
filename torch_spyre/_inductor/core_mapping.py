@@ -1341,6 +1341,8 @@ def work_division_from_view(
                 split,
             )
         except _ProofLimit:
+            # Not redundant: ``_ProofLimit`` is a ``ValueError``, so the handler
+            # below would rewrap its "proof limit:" message.
             raise
         except _EVALUATION_ERRORS as exc:
             raise ValueError(

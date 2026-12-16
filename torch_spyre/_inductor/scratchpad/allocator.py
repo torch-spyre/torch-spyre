@@ -5085,6 +5085,12 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 graph, uses_by_buffer, program=program
             ):
                 consumers = [op for op in buffer_users.get(input_name, [])]
+                # The preview takes its loop metadata from the first consumer,
+                # as the push will after the solve. ``apply_chosen_tilings``
+                # runs in between and restamps the ops it tiles, but
+                # ``_views_for_divs`` reports a tiled division unrepresentable,
+                # so an input with a tiled consumer is never placed and the
+                # push sees the consumer this preview saw.
                 clone = preview_input_clone(
                     graph, graph.get_buffer(input_name), consumers
                 )
