@@ -73,6 +73,7 @@ from torch_spyre._inductor.spyre_kernel import SpyreKernel
 from torch_spyre._inductor.views import tiling_expr_to_device_expr
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.padding import restride_loop_step
+from torch_spyre._inductor.propagate_hints import DimHint
 from torch_spyre._inductor.wsr.for_each_tile import for_each_tile
 
 from test_loop_advance import CORPUS
@@ -408,10 +409,20 @@ def _one_level_loop_info():
 
 
 class _ReadOp:
-    """A consumer with one memory read, enough for ``moved_loop_term``."""
+    """A consumer with one memory read, enough for ``moved_loop_term``: it lists
+    the loop variable ``u0`` of its one level, as a looped op does."""
 
     def __init__(self, index):
         self.loop_member = _one_level_loop_info()
+        self.dim_hints = [
+            DimHint(
+                dim_names=[],
+                split_count=1,
+                loop_var=sympy.Symbol("u0", integer=True),
+                is_reduction=False,
+                loop_var_range=sympy.Integer(2),
+            )
+        ]
         self._dep = MemoryDep("buf", index, (), ())
 
     def get_read_writes(self):
@@ -432,11 +443,11 @@ def test_a_linear_loop_term_moves_to_the_restickify_copy():
 
 
 def test_a_loop_variable_used_non_linearly_cannot_move():
-    """``coeff`` reads only the linear part. floor(u/2) would stay in the consumer's
-    index while the copy took a term of 0, so it must be refused, not moved."""
+    """floor(u/2) would stay in the consumer's index while the copy took no term,
+    so it must be refused, not moved."""
     u0 = sympy.Symbol("u0", integer=True)
     for index in (d1 + sympy.floor(u0 / 2), d1 + 64 * sympy.Mod(u0, 2)):
-        with pytest.raises(Unsupported, match="non-linearly"):
+        with pytest.raises(Unsupported, match="non-affinely"):
             _moved_term(index)
 
 

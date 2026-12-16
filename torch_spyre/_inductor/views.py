@@ -1915,13 +1915,30 @@ def tiling_expr_to_device_expr(
             step = own_term.args[0].coeff(var)
         else:
             step = own_term.coeff(var)
-        j = -1  # device dimension for var
-        for i in range(n):
-            if (
-                device_size[i] > 1
-                and stride_map[i] > (stride_map[j] if j != -1 else 0)
-                and stride_map[i] <= step
-            ):
-                j = i
+        j = tile_step_device_dim(device_size, stride_map, step)
         out += var * math.prod(device_size[j + 1 : n]) * step // stride_map[j]
     return out
+
+
+def tile_step_device_dim(
+    device_size: Sequence[sympy.Expr],
+    stride_map: Sequence[sympy.Expr],
+    step: sympy.Expr,
+) -> int:
+    """The device dim one tile step of ``step`` host elements advances.
+
+    The dim with the largest stride not above ``step``, among dims of more than
+    one element; ``-1`` (the stick) when none qualifies. The whole step lands on
+    this one dim, so a loop whose trips together advance past its extent
+    (``step * trips > stride_map[j] * device_size[j]``) would need to carry into
+    an outer device dim, which one per-trip coefficient cannot express.
+    """
+    j = -1
+    for i in range(len(stride_map)):
+        if (
+            device_size[i] > 1
+            and stride_map[i] > (stride_map[j] if j != -1 else 0)
+            and stride_map[i] <= step
+        ):
+            j = i
+    return j
