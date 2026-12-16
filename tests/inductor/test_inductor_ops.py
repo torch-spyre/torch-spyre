@@ -15451,6 +15451,34 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 rtol=0,
             )
 
+    def test_arg_reduce_dim_none_of_merged_view(self):
+        # dim=None of a view that merges dims, taken in the graph and on the
+        # device before the call: its rows are ranked by a topk over dim 0, which
+        # reads the view in place, so the compiler puts them in host order
+        # (#6880). One topk, and a chunked dim with a tail.
+        for shape, dtype in (
+            ((2, 4, 256), torch.float16),
+            ((2, 4, 256), torch.float32),
+            ((2, 1100, 64), torch.float32),
+        ):
+            rows = shape[0] * shape[1]
+            x = torch.randn(shape, generator=torch.Generator().manual_seed(rows))
+            x[1, shape[1] - 2, 5] = 50.0  # the max in a late merged row
+            x[0, 1, 7] = -50.0
+            xd = x.to(dtype).to("spyre")
+            host = xd.cpu().view(rows, shape[2])
+            for op in (torch.argmax, torch.argmin):
+                want = op(host)
+                torch._dynamo.reset()
+                in_graph = torch.compile(
+                    lambda t, op=op: op(t.view(rows, shape[2])), dynamic=False
+                )
+                assert torch.equal(in_graph(xd).cpu(), want), (shape, dtype, op)
+                torch._dynamo.reset()
+                on_input = torch.compile(lambda t, op=op: op(t), dynamic=False)
+                view = xd.view(rows, shape[2])
+                assert torch.equal(on_input(view).cpu(), want), (shape, dtype, op)
+
     def test_arg_reduce_of_merged_view_input(self):
         # The view merging dims taken on the device before the call, eager and
         # compiled, so the input keeps the device layout of [a, b, c]: over dim 0

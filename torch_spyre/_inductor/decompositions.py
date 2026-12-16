@@ -3560,12 +3560,13 @@ def _flat_first_max_index_2d(
             f"its index is exact only up to {limit}"
         )
     hint_dtype = x.dtype
-    # TODO(#6880): view in place once a reduction reads a view that merges
-    # dims correctly. The rows are ranked by a topk over dim 0, which can read a
-    # view merging dims from the wrong rows, and the upcast below does not
-    # compile for a strided view, so x is copied to a buffer of its own first.
-    x = torch.ops.spyre.copy(x)
+    # The rows are ranked by a topk over dim 0, which reads x in place: where a
+    # view that merges dims holds the rows out of host order, the compiler copies
+    # it into host order (``_enforce_index_scan_order``, #6880).
     if x.dtype != torch.float32 and max(rows, cols) > _ARG_REDUCE_CHUNKS:
+        if x.storage_offset() != 0 or not x.is_contiguous():
+            # A strided view is copied first, as its upcast does not compile.
+            x = torch.ops.spyre.copy(x)
         # TODO(#5847): rank in the input dtype once the topk returns an exact
         # integer index. A float16/bfloat16 row or column index past 1024 is not
         # exact in its DLFloat16 index, so such an x is ranked in float32, which
@@ -3682,13 +3683,16 @@ def _arg_reduce(
         )
 
     chunked = input.shape[dim] > _ARG_REDUCE_CHUNKS
-    copied = dim % input.dim() != input.dim() - 1 or not chunked
+    last = dim % input.dim() == input.dim() - 1
+    # One topk over a dim other than the last reads its input in place: where a
+    # view that merges dims holds that dim out of host order, the compiler copies
+    # it into host order (``_enforce_index_scan_order``, #6880).
+    copied = last != chunked
     if copied:
-        # TODO(#6880): view in place once a reduction reads a view that
-        # merges dims correctly. A topk over a dim other than the last can read
-        # such a view from the wrong rows (float16 [2, 4, 256].view(8, 256) over
-        # dim 0), and the decomposition cannot tell it from a plain tensor, so
-        # the input is copied to a buffer of its own first.
+        # TODO(#6738): view a chunked dim other than the last in place once a
+        # reshape of a view that merges dims reads the right elements. The
+        # decomposition cannot tell such a view from a plain tensor, so the
+        # input is copied to a buffer of its own first.
         # TODO(#5850): the same holds for one topk over the last dim, which does
         # not compile on such a view (logits.view(-1, v) of [b, l, v]).
         input = torch.ops.spyre.copy(input)

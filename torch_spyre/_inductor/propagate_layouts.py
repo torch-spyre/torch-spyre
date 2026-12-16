@@ -1292,7 +1292,7 @@ def _single_arg_op_layout(
         aten_op == spyreop.copy.default
         and stl.element_arrangement == ElementArrangement.STANDARD
     ):
-        # TODO(#6880, #6738): drop with the copies that work around them.
+        # TODO(#6738): drop with the copies that work around it.
         # spyre.copy gives its output a buffer of its own: a STANDARD input is
         # laid out from its stick expression, as a read through a view is, so the
         # stick stays on its dim but a device layout that splits a host dim (an
