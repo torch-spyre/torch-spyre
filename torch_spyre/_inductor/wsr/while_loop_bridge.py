@@ -1240,7 +1240,7 @@ def _rewire_accumulator_output(
         producer._loop_carry_record = record
         if while_out_name is not None:
             _repoint_refs_to_buffer(graph, while_out_name, producer)
-            _repoint_direct_references(graph.operations, while_out, producer)
+            _repoint_direct_references(flat_view(graph.operations), while_out, producer)
         return body_ops
 
     mutation_layout = ir.MutationLayoutSHOULDREMOVE(target)
@@ -1269,7 +1269,7 @@ def _rewire_accumulator_output(
         _repoint_refs_to_buffer(graph, while_out_name, target)
         # A copy-back into the loop result targets the MultiOutput by object; left
         # on the dropped node, DCE removes it and the collective feeding it.
-        _repoint_direct_references(graph.operations, while_out, target)
+        _repoint_direct_references(flat_view(graph.operations), while_out, target)
     return body_ops
 
 
@@ -1321,7 +1321,7 @@ def elide_forwarded_carry_copies(graph: GraphLowering) -> None:
         if identity[1] != source.layout.make_indexer()(identity[2]):
             continue
         _repoint_refs_to_buffer(graph, op.get_name(), source)
-        _repoint_direct_references(graph.operations, op, source)
+        _repoint_direct_references(flat_view(graph.operations), op, source)
         remove_op(graph.operations, op)
         graph.removed_buffers.add(op.get_name())
         # Normally the inner declaration already owns this storage. Keep it
@@ -1416,7 +1416,7 @@ def _repoint_refs_to_buffer(
                 redirect_computed_buffer_reads(
                     op,
                     name_map,
-                    graph.operations,
+                    flat_view(graph.operations),
                     pass_name="splice_while_loops",
                     reason="redirect an outside consumer's carry read to "
                     "the carry's real accumulator buffer",

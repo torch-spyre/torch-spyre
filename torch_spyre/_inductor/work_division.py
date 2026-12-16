@@ -46,6 +46,7 @@ from . import config
 from .core_mapping import CompletedReduction
 from .constants import BATCH_MATMUL_FP8_OP, BATCH_MATMUL_OP, DEVICE_NAME
 from .errors import Unsupported
+from .loop_node import all_ops, flat_view
 from .ir import (
     FixedTiledLayout,
     SpyreConstantFallback,
@@ -3011,7 +3012,7 @@ def _validate_max_cores() -> int:
     return max_cores
 
 
-def _iter_computed_buffers(operations: list[Operation]):
+def _iter_computed_buffers(operations: Iterable[Operation]):
     """Yield ComputedBuffer ops, handling FallbackKernel/ExternKernel dispatch."""
     for op in operations:
         if op.is_no_op():
@@ -3082,7 +3083,7 @@ def work_distribution(
     Ops in `preassigned_ops` were already divided by cost_model_matmul_division;
     they are left untouched so every op is divided by exactly one pass.
     """
-    operations = graph.operations
+    operations = flat_view(graph.operations)
     preassigned_ops = preassigned_ops or []
     max_cores = _validate_max_cores()
     for op in _iter_computed_buffers(operations):
@@ -3215,7 +3216,7 @@ def cost_model_matmul_division(graph: GraphLowering) -> list[Operation]:
     re-split so passes.py can exclude them from work_distribution — every op is
     divided by exactly one pass.
     """
-    operations = graph.operations
+    operations = flat_view(graph.operations)
     max_cores = _validate_max_cores()
     cost_model_ops: list[Operation] = []
     for op in _iter_computed_buffers(operations):
@@ -3246,7 +3247,7 @@ def defer_work_division(graph: GraphLowering) -> None:
         _DEFERRED_WORK_DIVISION,
         {
             op.get_name()
-            for op in _iter_computed_buffers(graph.operations)
+            for op in _iter_computed_buffers(all_ops(graph.operations))
             if isinstance(op.data, (Pointwise, Scan, Reduction))
         },
     )
@@ -3279,5 +3280,5 @@ def divide_deferred_ops(graph: GraphLowering) -> None:
     order: the ones the solve neither pinned nor committed."""
     if not deferred_work_division(graph):
         return
-    for op in graph.operations:
+    for op in flat_view(graph.operations):
         divide_deferred_op(graph, op)

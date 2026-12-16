@@ -82,6 +82,7 @@ from . import config
 from .constants import BATCH_MATMUL_OP
 from .errors import Unsupported
 from .ir import SpyreConstantFallback
+from .loop_node import all_ops
 from .pass_utils import op_read_writes
 from torch_spyre.sharding import _require_exact_int, _require_int_list
 
@@ -1272,7 +1273,7 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
     # Cross-shard reductions planned for the ring: they read sharded storage
     # but produce an ordinary (unsharded) result.
     ring_reductions: set[str] = set()
-    for op in graph.operations:
+    for op in all_ops(graph.operations):
         if not isinstance(op, ComputedBuffer):
             continue
         target = _mutation_target(op)
@@ -1482,7 +1483,7 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
     # consumer (a fallback op, an unshaped buffer) would compile as a unified
     # kernel over sharded storage and fail only at launch, with an error that
     # names neither the op nor the sharding: reject it here instead.
-    for op in graph.operations:
+    for op in all_ops(graph.operations):
         if op.get_name() in placements or op.get_name() in ring_reductions:
             continue
         rw = op_read_writes(op)
