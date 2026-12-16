@@ -56,6 +56,7 @@ from torch_spyre._inductor.pass_utils import (
     op_short_name,
 )
 from torch_spyre._C import get_device_size_in_bytes
+from torch_spyre._inductor.views import stick_dims_from_size
 from torch_spyre._inductor.core_mapping import CompletedReduction
 from torch_spyre._inductor.work_division import (
     OpSplitSpace,
@@ -82,7 +83,7 @@ from torch_spyre._inductor.work_division_constraints import (
 from torch_spyre._inductor.scratchpad.plan_solver import (
     ceil_div,
     cost_expr_record,
-    CoreDivision,
+    CoreDivisionAndTiling,
     CoreDivisionBuffer,
     CoreDivisionLayoutSolver,
     LifetimeBoundBuffer,
@@ -153,7 +154,7 @@ from torch_spyre._inductor.loop_facts import (
     enclosing_loops,
     is_looped,
 )
-from torch_spyre._inductor.loop_node import LoopCarryRecord
+from torch_spyre._inductor.loop_node import LoopCarryRecord, all_ops, flat_view
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.read_copy_elision import ReadCopyElisionRecord
 from torch_spyre._inductor.padding import is_restickify_op
@@ -361,7 +362,7 @@ def _in_place_handoff_children(
 def _mutation_target_names(graph: GraphLowering) -> set[str]:
     return {
         op.layout.target.get_name()
-        for op in graph.operations
+        for op in all_ops(graph.operations)
         if isinstance(op.layout, MutationLayoutSHOULDREMOVE)
     }
 
@@ -397,10 +398,11 @@ def _extern_kernel_in_live_range(
     """
     if span is None:
         return False
+    operations = flat_view(graph.operations)
     return any(
-        isinstance(graph.operations[i], ExternKernel)
-        and not isinstance(graph.operations[i], SpyreEmptyFallback)
-        and graph.operations[i] is not excluded_op
+        isinstance(operations[i], ExternKernel)
+        and not isinstance(operations[i], SpyreEmptyFallback)
+        and operations[i] is not excluded_op
         for i in range(span[0], span[1] + 1)
     )
 
@@ -425,8 +427,9 @@ def _multi_output_extern_kernel_in_live_range(
     """
     if span is None:
         return False
+    operations = flat_view(graph.operations)
     for i in range(span[0], span[1] + 1):
-        op = graph.operations[i]
+        op = operations[i]
         if not isinstance(op, FallbackKernel):
             continue
         outputs = getattr(op, "outputs", None)
@@ -449,7 +452,8 @@ def _collective_accesses_buffer(graph: GraphLowering, uses: list[int]) -> bool:
     :func:`_extern_kernel_in_live_range`: a collective never uses LX, so one that
     runs while the buffer is resident cannot overwrite it.
     """
-    return any(isinstance(graph.operations[i], _CollectiveKernel) for i in uses)
+    operations = flat_view(graph.operations)
+    return any(isinstance(operations[i], _CollectiveKernel) for i in uses)
 
 
 def _loop_carry_mutation_target(
@@ -649,9 +653,9 @@ def validated_drain_plans(
     fx_graph = getattr(graph, "graph", None)
     if fx_graph is None:
         return {}
-    op_by_name: dict[str, Operation] = {op.name: op for op in graph.operations}
+    op_by_name: dict[str, Operation] = {op.name: op for op in all_ops(graph.operations)}
     mutators: dict[str, list[Operation]] = defaultdict(list)
-    for op in graph.operations:
+    for op in all_ops(graph.operations):
         layout = getattr(op, "layout", None)
         if isinstance(layout, MutationLayoutSHOULDREMOVE):
             mutators[layout.target.get_name()].append(op)
@@ -688,7 +692,7 @@ def validated_drain_plans(
         # Every access but the initializer's and the update's.
         accessors = [
             op
-            for op in graph.operations
+            for op in all_ops(graph.operations)
             if op is not storage_op
             and op is not update_op
             and any(
@@ -759,14 +763,15 @@ def _post_loop_collective_accesses(
 
     if not accessors:
         return ()
-    anchor_index = graph.operations.index(anchor_op)
-    if any(graph.operations.index(op) <= anchor_index for op in accessors):
+    operations = flat_view(graph.operations)
+    anchor_index = operations.index(anchor_op)
+    if any(operations.index(op) <= anchor_index for op in accessors):
         return ()
     if not any(GraphEditor.collective_operand_name(op) == name for op in accessors):
         return ()
     if not all(GraphEditor.is_repointable_access(op, name) for op in accessors):
         return ()
-    return tuple(sorted(accessors, key=graph.operations.index))
+    return tuple(sorted(accessors, key=operations.index))
 
 
 def _extend_drained_lifetimes(
@@ -836,7 +841,8 @@ def _read_after_mutation(graph: GraphLowering, name: str, uses: list[int]) -> bo
     see the value from before that write.
     """
     mutators = []
-    for i, op in enumerate(graph.operations):
+    operations = flat_view(graph.operations)
+    for i, op in enumerate(operations):
         try:
             if name in op.get_mutation_names():
                 mutators.append(i)
@@ -1234,8 +1240,9 @@ def _time_hooks(cls: type) -> type:
 
     Applied to the subclass as well as the base: an override is a different
     function object, and timing the base's method would miss it entirely.
-    ``timing_recorder.stage`` is inert unless ``TORCH_SPYRE_TIMING=1``, so this
-    costs one Python frame per hook on a production compile.
+    ``timing_recorder.stage`` is inert unless ``TORCH_SPYRE_TIMING=1``, or
+    ``TORCH_SPYRE_TIMING_TRACE=1`` with a profiler recording, so this costs one
+    Python frame per hook on a production compile.
     """
     for name, suffix in _TIMED_HOOKS.items():
         attr = cls.__dict__.get(name)
@@ -1580,8 +1587,9 @@ class ScratchpadAllocator:
             writes = op_read_writes(op).writes
             if any(isinstance(dep, MemoryDep) and dep.is_indirect() for dep in writes):
                 return True
+        operations = flat_view(graph.operations)
         for u in uses:
-            consumer = graph.operations[u]
+            consumer = operations[u]
             if not isinstance(consumer, ComputedBuffer):
                 continue
             index_names, _, _ = indirect_info_from_op(consumer)
@@ -1773,7 +1781,7 @@ class ScratchpadAllocator:
         feed the read-count, indirect-access and back-gap checks; each buffer's
         span for the extern-kernel checks is ``program.live_interval(name)``.
         """
-        op_by_name = {op.name: op for op in graph.operations}
+        op_by_name = {op.name: op for op in all_ops(graph.operations)}
         mutated_buffers = _mutation_target_names(graph)
         graph_output_names = set(graph.get_output_names())
         reinterpret_output_names = {
@@ -1848,11 +1856,11 @@ class ScratchpadAllocator:
         why testing it here, against whatever division the op happens to
         carry pre-solve, is not just redundant but wrong; issue #4655).
         """
+        operations = flat_view(graph.operations)
         readers = [
-            graph.operations[u]
+            operations[u]
             for u in uses
-            if graph.operations[u].name != name
-            and is_restickify_op(graph.operations[u], graph)
+            if operations[u].name != name and is_restickify_op(operations[u], graph)
         ]
         if not readers:
             return None
@@ -1908,7 +1916,9 @@ class ScratchpadAllocator:
                 read_view.same_partition(planned_view) for planned_view in planned_views
             )
 
-        producer = next((op for op in graph.operations if op.get_name() == name), None)
+        producer = next(
+            (op for op in all_ops(graph.operations) if op.get_name() == name), None
+        )
         if not isinstance(producer, ComputedBuffer):
             return False
         writes = [
@@ -1990,6 +2000,7 @@ class ScratchpadAllocator:
         # last read reuse the clone's slot for its own output.
         built_by_name = {b.name: b for b in buffers}
         mutated_buffers = _mutation_target_names(graph)
+        operations = flat_view(graph.operations)
         for input_name in graph.graph_input_names:
             uses = uses_by_buffer.get(input_name, [])
             if not uses:
@@ -2029,7 +2040,7 @@ class ScratchpadAllocator:
             # anything safe to merge.
             if reason is not None:
                 continue
-            consumer_op = graph.operations[uses[-1]]
+            consumer_op = operations[uses[-1]]
             consumer = built_by_name.get(consumer_op.name)
             if consumer is None or input_name in consumer.in_place_parents:
                 continue
@@ -2145,7 +2156,8 @@ class ScratchpadAllocator:
         """
         allow_inplace: dict[str, list[str]] = {}
         in_place_allowed = {
-            op.name: self._op_inputs_good_for_lx_inplace(op) for op in graph.operations
+            op.name: self._op_inputs_good_for_lx_inplace(op)
+            for op in all_ops(graph.operations)
         }
         for buf_name, info in mem_usage.items():
             allow_inplace[buf_name] = []
@@ -2258,7 +2270,8 @@ class ScratchpadAllocator:
     def _append_lx_relayout_destinations(
         self, graph: GraphLowering, buffers: list[LifetimeBoundBuffer]
     ) -> None:
-        op_index = {op.get_name(): i for i, op in enumerate(graph.operations)}
+        operations = flat_view(graph.operations)
+        op_index = {op.get_name(): i for i, op in enumerate(operations)}
         entries = []
         invalid = set()
         for source in buffers:
@@ -2415,7 +2428,7 @@ class ScratchpadAllocator:
         # Skip the per-op getattr walk unless DEBUG is on.
         if not logger.isEnabledFor(logging.DEBUG):
             return
-        for op in graph.operations:
+        for op in all_ops(graph.operations):
             reason = reasons.get(op.name, "lx")
             logger.debug(
                 "lx_pinning: %s (%s) → %s",
@@ -2450,7 +2463,9 @@ class ScratchpadAllocator:
         buffer_users = get_buffer_users(graph)
         graph_editor = GraphEditor(graph)
         drain_plans = self._validated_drain_plans
-        op_by_name = {op.name: op for op in graph.operations} if drain_plans else {}
+        op_by_name = (
+            {op.name: op for op in all_ops(graph.operations)} if drain_plans else {}
+        )
         buffers_by_name = {buf.name: buf for buf in buffers} if drain_plans else {}
         # Whether any input clone may be hoisted. Push inserts clones and rewires
         # their readers; it never adds a loop, so a graph with no loop here has
@@ -2724,7 +2739,7 @@ def _fused_layout_group_ops(
     """
     seeds = [
         op
-        for op in graph.operations
+        for op in all_ops(graph.operations)
         if isinstance(op, ComputedBuffer)
         and isinstance(op.data, Reduction)
         and op.data.reduction_type in seed_reasons
@@ -2740,7 +2755,7 @@ def _fused_layout_group_ops(
             if isinstance(dep, MemoryDep):
                 group.setdefault(dep.name, reason_of_seed[seed.name])
     # Consumers of any seed output (output clones / dequant / bias-add).
-    for op in graph.operations:
+    for op in all_ops(graph.operations):
         if not isinstance(op, ComputedBuffer):
             continue
         for dep in op_read_writes(op).reads:
@@ -2759,7 +2774,7 @@ def _fp8_matmul_consumer_seeds(graph: GraphLowering) -> dict[str, list[Operation
     """
     seeds = {
         op.get_name(): op
-        for op in graph.operations
+        for op in all_ops(graph.operations)
         if isinstance(op, ComputedBuffer)
         and isinstance(op.data, Reduction)
         and op.data.reduction_type == BATCH_MATMUL_FP8_OP
@@ -2773,7 +2788,7 @@ def _fp8_matmul_consumer_seeds(graph: GraphLowering) -> dict[str, list[Operation
         if isinstance(dep, MemoryDep)
     }
     result: dict[str, list[Operation]] = {}
-    for op in graph.operations:
+    for op in all_ops(graph.operations):
         if (
             not isinstance(op, ComputedBuffer)
             or op.get_name() in seeds
@@ -2865,13 +2880,15 @@ class _DivisionPins:
         return None
 
 
-def _fixed_core_division(op: Operation) -> CoreDivision:
+def _fixed_core_division(op: Operation) -> CoreDivisionAndTiling:
     """The op's committed symbol-keyed division, or a one-core division."""
     ownership = getattr(op, "iteration_space_ownership", None)
     return _core_division(op, ownership.work_slices if ownership is not None else {})
 
 
-def _upstream_core_division(graph: GraphLowering | None, op: Operation) -> CoreDivision:
+def _upstream_core_division(
+    graph: GraphLowering | None, op: Operation
+) -> CoreDivisionAndTiling:
     """:func:`_fixed_core_division`, for a pin.
 
     When work division was left to the joint solve (``defer_work_division``),
@@ -2885,8 +2902,8 @@ def _upstream_core_division(graph: GraphLowering | None, op: Operation) -> CoreD
 
 
 def _legal_fixed_division(
-    op: Operation, fixed: list[CoreDivision], reason: str
-) -> list[CoreDivision]:
+    op: Operation, fixed: list[CoreDivisionAndTiling], reason: str
+) -> list[CoreDivisionAndTiling]:
     """Return upstream division when it satisfies hard constraints."""
     division = fixed[0]
     if not isinstance(op, ComputedBuffer) or _split_option_is_legal(
@@ -2907,7 +2924,7 @@ def _split_option_is_legal(op: Operation, splits: dict[sympy.Symbol, int]) -> bo
 def _hard_domain_violation(
     op: Operation,
     splits: dict[sympy.Symbol, int],
-    division: Optional[CoreDivision],
+    division: Optional[CoreDivisionAndTiling],
     split_kind: str = "chosen",
 ) -> str:
     """The ``Unsupported`` message for ``splits`` failing ``op``'s hard domains."""
@@ -2981,7 +2998,10 @@ def _output_stride_to_device_size(op: Operation) -> dict[int, int]:
             continue
         if s not in stride_to_size or device_size[i] != 1:
             stride_to_size[s] = device_size[i]
-    if stride_map[-1] > 0:  # stickified dim -> bound by the outer-stick count
+    # A single-dim stick is bound by its outer-stick count. A multi-dim stick
+    # keeps each stick dim's own device size instead.
+    single_dim_stick = len(stick_dims_from_size(device_size, elems_per_stick)) <= 1
+    if stride_map[-1] > 0 and single_dim_stick:
         stride_to_size[stride_map[-1]] = stride_to_size.get(
             stride_map[-1] * elems_per_stick, 1
         )
@@ -3453,7 +3473,7 @@ def commit_divisions(
     }
     deferred = deferred_work_division(graph)
     commits: list[tuple[Operation, dict[sympy.Symbol, int]]] = []
-    for op in graph.operations:
+    for op in all_ops(graph.operations):
         op_splits = splits.get(op.name)
         if op_splits is None:
             continue
@@ -3664,7 +3684,7 @@ def log_solver_decisions(graph: GraphLowering, allocation: Sequence[Any]) -> Non
     """
     if not logger.isEnabledFor(logging.DEBUG):
         return
-    op_by_name = {op.name: op for op in graph.operations}
+    op_by_name = {op.name: op for op in all_ops(graph.operations)}
     for buf in allocation:
         divisions = getattr(buf, "core_divisions", None) or []
         chosen = getattr(buf, "chosen_division", None)
@@ -3699,7 +3719,7 @@ class _DivisionMap(NamedTuple):
     space, and is absent.
     """
 
-    divisions: dict[str, list[CoreDivision]]
+    divisions: dict[str, list[CoreDivisionAndTiling]]
     enumerated: set[str]
 
 
@@ -3772,12 +3792,12 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         divisions = division_map.divisions
         pending = {
             op.name: op
-            for op in graph.operations
+            for op in all_ops(graph.operations)
             if hasattr(op, "_read_copy_elision_record")
             and is_restickify_op(op, graph)
             and divisions[op.name] != [_upstream_core_division(graph, op)]
         }
-        graph_op_by_name = {op.get_name(): op for op in graph.operations}
+        graph_op_by_name = {op.get_name(): op for op in all_ops(graph.operations)}
         while True:
             buffers = self._build_cd_bound_buffers(
                 graph, in_place, division_map, program=program
@@ -3918,7 +3938,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         # The pricing view swaps a projected direct read in for its consumer
         # (``project_transport_read_copies``). The program holds the graph's op,
         # so a stand-in's trip is asked of the op of the same name here.
-        graph_op_by_name = {op.get_name(): op for op in graph.operations}
+        operations = flat_view(graph.operations)
+        graph_op_by_name = {op.get_name(): op for op in operations}
 
         # Keyed by buffer name, which is what ``predict_by_bundle`` needs to match
         # features to the ops in each estimated bundle. ``mem_usage_by_buf`` keys
@@ -3939,9 +3960,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         # Logged, not asserted: dropping a buffer from the objective changes what
         # the solver optimizes without failing anything, so it has to be visible,
         # but it is not worth killing a plan over. Empty today.
-        unscored = set(feature_names) - {
-            getattr(op, "name", None) for op in graph.operations
-        }
+        unscored = set(feature_names) - {getattr(op, "name", None) for op in operations}
         if unscored:
             logger.debug(
                 "cost objective omits %d buffer(s) absent from graph.operations: %s",
@@ -4057,7 +4076,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             # reads, `op_ids` matches its `output opN` line and is unique, so it
             # is the key that joins the two dumps.
             op_names, op_ids = {}, {}
-            for op in graph.operations or ():
+            for op in operations or ():
                 # All three names or none: a half-written pair would leave the
                 # two maps disagreeing about which ops exist.
                 try:
@@ -4220,7 +4239,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
 
         op = graph.get_buffer(output_name) if op is None else op
         buffer = buffers[output_name]
-        division = CoreDivision(
+        division = CoreDivisionAndTiling(
             splits=buffer.sym_core_divs,
             reduction_syms=_reduction_syms(op, buffer.sym_core_divs),
         )
@@ -4414,13 +4433,14 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         outputs = set(graph.get_output_names())
         candidates: dict[str, tuple[Operation, ...]] = {}
         copy_readers = {n for plan in relayouts for n in plan.consumer_names}
+        operations = flat_view(graph.operations)
         for b in allocation:
             uses = current_uses.get(b.name, [])
             if b.address is not None or b.name in outputs or len(uses) < 2:
                 continue
-            op, consumer = (graph.operations[i] for i in uses[:2])
+            op, consumer = (operations[i] for i in uses[:2])
             accesses = _post_loop_collective_accesses(
-                graph, b.name, [graph.operations[i] for i in uses[1:]], op
+                graph, b.name, [operations[i] for i in uses[1:]], op
             )
             if (
                 not accesses
@@ -4518,12 +4538,12 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         }
         if any(
             getattr(op, JOINT_TILING_AND_DIVISION_ATTR, False)
-            for op in graph.operations
+            for op in all_ops(graph.operations)
         ):
             # The ops a tiling added to the graph were never in the solve, and
             # the log reads an op with no reason as resident.
             planned = {buffer.name for buffer in allocation}
-            for op in graph.operations:
+            for op in all_ops(graph.operations):
                 if op.name not in planned:
                     reasons.setdefault(op.name, "added by coarse tiling")
         return reasons
@@ -4538,8 +4558,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
     ) -> "_DivisionMap":
         """Per-op core-division candidates for the joint-division solve.
 
-        Every op gets at least one ``CoreDivision`` so the slicing-match gate can
-        constrain it. Pointwise / Reduction ops get the enumerated candidates;
+        Every op gets at least one ``CoreDivisionAndTiling`` so the slicing-match
+        gate can constrain it. Pointwise / Reduction ops get the enumerated candidates;
         every other op falls back to its committed symbol-keyed division. No
         op-kind pre-filter -- residency is
         gated per buffer (``_residency_by_buf``) and by the solver, so ineligible
@@ -4563,7 +4583,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         """
         max_cores = config.sencores
         menus = span_overflow_menus or {}
-        profiles, matmul_roles = _find_distinct_matmul_splits(graph.operations)
+        operations = flat_view(graph.operations)
+        profiles, matmul_roles = _find_distinct_matmul_splits(operations)
         # Tilings are offered per op (``_tiling_candidates``), but whether an op
         # sits inside a for_each_tile region, and who reads its output, are
         # graph-level facts.
@@ -4578,7 +4599,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             self._prescribed_ops = frozenset(
                 name for region in prescribed_regions(program) for name in region.names
             )
-            for reader in graph.operations:
+            for reader in operations:
                 for name in {dep.name for dep in reader.get_read_writes().reads}:
                     self._readers_by_name.setdefault(name, []).append(reader)
 
@@ -4589,11 +4610,11 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         prep_cache: dict = {}
         result = {}
         enumerated = set()
-        for op in graph.operations:
+        for op in operations:
             reason = pins.reason(op)
             menu = menus.get(op.name)
 
-            aligned: Optional[CoreDivision] = None
+            aligned: Optional[CoreDivisionAndTiling] = None
             if reason == _DivisionPins.FP8_GROUP and op.name in fp8_consumer_seeds:
                 aligned = self._seed_aligned_division(
                     op,
@@ -4672,7 +4693,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         prep_cache: dict,
         graph: GraphLowering | None = None,
         tiling_menu: Sequence[TileSpec] | None = None,
-    ) -> Optional[CoreDivision]:
+    ) -> Optional[CoreDivisionAndTiling]:
         """A division for an fp8 matmul consumer that slices the matmul output
         the way the matmul does, or ``None`` to keep the consumer's fixed one.
 
@@ -4737,7 +4758,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         max_cores: int,
         graph: GraphLowering | None = None,
         tiling_menu: Sequence[TileSpec] | None = None,
-    ) -> tuple[list[CoreDivision], bool]:
+    ) -> tuple[list[CoreDivisionAndTiling], bool]:
         """Enumerate and deduplicate symbol-keyed candidates for one operation,
         with whether they are the *whole* legal cross product.
 
@@ -4753,7 +4774,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         :meth:`_tiling_candidates`.
         """
 
-        def fixed() -> list[CoreDivision]:
+        def fixed() -> list[CoreDivisionAndTiling]:
             # Only a pin reads the committed division, so a deferred op is
             # divided here, never for a menu the solve chooses from.
             return [_upstream_core_division(graph, op)]
@@ -4774,7 +4795,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             except Unsupported as exc:
                 return _legal_fixed_division(op, fixed(), str(exc)), False
             tilings = self._tiling_candidates(op, max_cores)
-        cds: list[CoreDivision] = []
+        cds: list[CoreDivisionAndTiling] = []
         seen: set[tuple] = set()
         # Each tiling option gets its own division enumeration: the legal split
         # set is tiling-relative -- a tiled dim has fewer/other divisors and a
@@ -4924,7 +4945,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         allow_inplace: dict[str, list[str]] = {}
         mem_usage = mem_usage_by_buf(graph)
         in_place_allowed = {
-            op.name: self._op_inputs_good_for_lx_inplace(op) for op in graph.operations
+            op.name: self._op_inputs_good_for_lx_inplace(op)
+            for op in all_ops(graph.operations)
         }
         program.check_current(graph, where="_determine_in_place_division_invariant")
         uses_by_buffer = liveness(program)
@@ -5049,12 +5071,13 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         drained_accesses = _drained_accesses(drain_plans)
         mem_usage = mem_usage_by_buf(graph)
         in_place = {} if in_place is None else in_place
-        op_by_name = {op.name: op for op in graph.operations}
-        position_by_name = {op.name: index for index, op in enumerate(graph.operations)}
+        operations = flat_view(graph.operations)
+        op_by_name = {op.name: op for op in operations}
+        position_by_name = {op.name: index for index, op in enumerate(operations)}
         graph_output_names = set(graph.get_output_names())
         readers_by_name: dict[str, list[ComputedBuffer]] = {}
         if self._solver_chooses_tilings:
-            for reader in graph.operations:
+            for reader in operations:
                 if isinstance(reader, ComputedBuffer):
                     for name in {read.name for read in reader.get_read_writes().reads}:
                         readers_by_name.setdefault(name, []).append(reader)
@@ -5078,7 +5101,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         # precedes its update in graph order, so doing this up front avoids
         # discovering the malformed contract after its solver record is built.
         carry_update_edges: dict[str, ResidencyEdge] = {}
-        for update_op in graph.operations:
+        for update_op in operations:
             record = getattr(update_op, "_loop_carry_record", None)
             if not isinstance(record, LoopCarryRecord):
                 continue
@@ -5126,9 +5149,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 # writes its own output, so only it satisfies the single handoff
                 # tick for reusing the clone's slot in place.
                 last_use = uses_by_buffer[input_name][-1]
-                last_consumer_clones.setdefault(
-                    graph.operations[last_use].name, []
-                ).append(input_name)
+                last_consumer_clones.setdefault(operations[last_use].name, []).append(
+                    input_name
+                )
                 dev_layout = graph.get_buffer(input_name).layout.device_layout
                 size = get_device_size_in_bytes(dev_layout)
                 buffers.append(
@@ -5428,7 +5451,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         returns them.
         """
         self._carry_writers: dict[str, list[str]] = {}
-        for writer in graph.operations:
+        for writer in all_ops(graph.operations):
             storage_name = _loop_carry_mutation_target(writer, op_by_name)
             if storage_name is None or writer.get_name() in carry_update_edges:
                 continue
@@ -5683,9 +5706,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         self,
         input_name: str,
         consumers: list[Operation],
-        divisions: dict[str, list[CoreDivision]],
+        divisions: dict[str, list[CoreDivisionAndTiling]],
         prep_cache: dict,
-    ) -> tuple[list[CoreDivision], dict[str, list[tuple[int, int]]]]:
+    ) -> tuple[list[CoreDivisionAndTiling], dict[str, list[tuple[int, int]]]]:
         """Determine the core divisions which are applicable to the clone
         node based on the read per core views of the clone's consumers.
 
@@ -5701,14 +5724,14 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         view *is* the consumer's.
 
         The applicable core divisions are found and returned as a list of
-        ``CoreDivision`` objects. The mapping such that the clone output
+        ``CoreDivisionAndTiling`` objects. The mapping such that the clone output
         per core view matches a given op's read per core view is returned
         where the mapping exists for each consumer. When solved the parent
         output per core view must match that of all consumers to be placed.
         This forces correctness at solve time rather than pre-pruning by
         finding the intersection of core divisions.
         """
-        clone_divs: list[CoreDivision] = []
+        clone_divs: list[CoreDivisionAndTiling] = []
         clone_views: list[PerCoreView] = []
         matches: dict[str, list[tuple[int, int]]] = {}
         for consumer in consumers:
@@ -5758,7 +5781,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                     read_syms = read_dep.index.free_symbols
                     k = len(clone_divs)
                     clone_divs.append(
-                        CoreDivision(
+                        CoreDivisionAndTiling(
                             splits={
                                 sym: split
                                 for sym, split in per_sym.items()
@@ -5826,8 +5849,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
     def _cd_parent_matches(
         self,
         edges: dict[str, ResidencyEdge],
-        consumer_divs: list[CoreDivision],
-        divisions: dict[str, list[CoreDivision]],
+        consumer_divs: list[CoreDivisionAndTiling],
+        divisions: dict[str, list[CoreDivisionAndTiling]],
     ) -> dict[str, list[tuple[int, int]]]:
         """Physical slicing-match pairs for each divided producer this op reads:
         the pair-table materialization of :meth:`_parent_residency_edges`.
@@ -5849,7 +5872,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         parent: str,
         consumer: str,
         candidates: list[RelayoutCandidate],
-        consumer_divs: list[CoreDivision],
+        consumer_divs: list[CoreDivisionAndTiling],
         consumer_costs: dict[int, float] | None = None,
         pinned_consumer_divisions: frozenset[int] = frozenset(),
     ) -> list[RelayoutCandidate]:
@@ -5987,9 +6010,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         self,
         graph: GraphLowering,
         consumer_op: Optional[Operation],
-        consumer_divs: list[CoreDivision],
+        consumer_divs: list[CoreDivisionAndTiling],
         parent_names: list[str],
-        divisions: dict[str, list[CoreDivision]],
+        divisions: dict[str, list[CoreDivisionAndTiling]],
         op_by_name: dict[str, Operation],
         prep_cache: dict,
         residency_by_buf: dict[str, Optional[str]],
@@ -6370,7 +6393,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         return relayouts
 
     @staticmethod
-    def _views_for_divs(op, dep, buf_name, divs: list[CoreDivision], prep_cache: dict):
+    def _views_for_divs(
+        op, dep, buf_name, divs: list[CoreDivisionAndTiling], prep_cache: dict
+    ):
         """Per-core views of ``buf_name`` for each candidate division of ``op``.
 
         The candidate-invariant prep is computed once and shared through

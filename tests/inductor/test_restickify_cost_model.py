@@ -899,7 +899,7 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
         allocator = am.CoOptimizingAllocator(CpSatLayoutSolver, size=2**20)
         if failure in ("source_clone", "relayout"):
             from torch_spyre._inductor.scratchpad.plan_solver import (
-                CoreDivision,
+                CoreDivisionAndTiling,
                 CoreDivisionBuffer,
                 RelayoutCopyBuffer,
             )
@@ -912,14 +912,14 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
                 # the proof. Preparation must use the same context as pricing.
                 if failure == "source_clone":
                     extra = CoreDivisionBuffer(
-                        "input", 128, [0, 1], core_divisions=[CoreDivision()]
+                        "input", 128, [0, 1], core_divisions=[CoreDivisionAndTiling()]
                     )
                 else:
                     extra = RelayoutCopyBuffer(
                         "shuffle",
                         128,
                         [0, 1],
-                        core_divisions=[CoreDivision()],
+                        core_divisions=[CoreDivisionAndTiling()],
                         relayout_parent=stage.name,
                     )
                 return [*buffers, extra]

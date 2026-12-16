@@ -80,7 +80,7 @@ from .lx_read_contracts import (
 )
 from .ir import FixedTiledLayout, SpyreConstantFallback
 from .padding import stick_reduction_reads_padding, write_group_elems
-from .sharded_hbm import placement_of
+from .sharded_hbm import placement_of, shard_box_offset_bytes
 from .scratchpad.lx_relayout import (
     materialized_lx_relayout_for_destination,
 )
@@ -105,7 +105,7 @@ from .pass_utils import (
     loop_var_ranges_from_dim_hints,
     per_trip_index,
 )
-from .views import align_tensors, tiling_expr_to_device_expr
+from .views import align_tensors, stick_dims_from_size, tiling_expr_to_device_expr
 from .logging_utils import get_inductor_logger
 from .loop_facts import (
     _loop_coefficient,
@@ -719,6 +719,23 @@ def _non_unified_shard_bytes(name: str, layout: FixedTiledLayout) -> int:
     return placement.shard_device_bytes
 
 
+def _non_unified_offset_bytes(
+    name: str, layout: FixedTiledLayout, index: sympy.Expr
+) -> int:
+    """Device bytes from each core's chunk start to its read of ``name``.
+
+    Non-zero only for a box read of sharded storage (an in-graph slice on
+    non-shard dims, admitted by the sharded planner); 0 for ordinary
+    storage and for whole-shard reads and writes.
+    """
+    placement = placement_of(name)
+    if placement is None:
+        return 0
+    return shard_box_offset_bytes(
+        name, [int(s) for s in layout.size], layout.dtype, placement, index
+    )
+
+
 # TODO(#7023): share one symbol finder with sharded_hbm._plain_pointwise_index
 # (and fold _reduced_input_dims in) when the matmul work shapes it.
 def _non_unified_shard_dim(
@@ -1196,6 +1213,9 @@ class SpyreKernel(Kernel[CSEVariable]):
             non_unified_shard_bytes=_non_unified_shard_bytes(name, tensor.layout),
             non_unified_shard_dim=_non_unified_shard_dim(
                 name, tensor.layout, it_space, tensor.index
+            ),
+            non_unified_offset_bytes=_non_unified_offset_bytes(
+                name, tensor.layout, tensor.index
             ),
             stride_map=list(stl.stride_map),
         )
@@ -2361,6 +2381,11 @@ def _codegen_op_spec_list(specs, buf: IndentedBuffer, sympy_str) -> None:
                                     "non_unified_shard_bytes="
                                     f"{arg.non_unified_shard_bytes},"
                                 )
+                            if arg.non_unified_offset_bytes:
+                                buf.writeline(
+                                    "non_unified_offset_bytes="
+                                    f"{arg.non_unified_offset_bytes},"
+                                )
                             if arg.non_unified_shard_dim is not None:
                                 buf.writeline(
                                     "non_unified_shard_dim="
@@ -2550,8 +2575,8 @@ def _has_staggered_ea(op_spec: OpSpec) -> bool:
     if not op_spec.args:
         return False
     in_arg, out_arg = op_spec.args[0], op_spec.args[-1]
-    in_eps = in_arg.device_size[-1]
-    out_eps = out_arg.device_size[-1]
+    in_eps = _arg_eps(in_arg)
+    out_eps = _arg_eps(out_arg)
     is_typecast = (
         not op_spec.is_reduction and len(op_spec.args) == 2 and in_eps != out_eps
     )
@@ -2607,10 +2632,23 @@ def _check_staggered_reduction_reads_live_elements(op_spec: OpSpec) -> None:
             )
 
 
+def _arg_eps(arg: TensorArg) -> int:
+    """Elements per stick of ``arg``'s layout.
+
+    A multi-dim stick (such as ``[.., 64, 2]``) spans several device dims, so its
+    element count is their product, not the last device dim. A single-dim stick
+    is its last device dim.
+    """
+    dims = stick_dims_from_size(arg.device_size, arg.device_dtype.elems_per_stick())
+    if len(dims) > 1:
+        return math.prod(int(arg.device_size[d]) for d in dims)
+    return int(arg.device_size[-1])
+
+
 def _holds_stick_pair(arg: TensorArg, max_eps: int) -> bool:
     """Whether ``arg`` keeps a stick pair on the gap dim ``_pad_num_sticks`` prepends."""
     return (
-        arg.device_size[-1] < max_eps
+        _arg_eps(arg) < max_eps
         and arg.stride_map is not None
         and arg.stride_map[0] == 0
         and arg.device_size[0] > 1
@@ -2637,7 +2675,7 @@ def _add_size1_stick_var(op_spec: OpSpec, max_eps: int) -> None:
     is_typecast = (
         not op_spec.is_reduction
         and len(op_spec.args) == 2
-        and len({arg.device_size[-1] for arg in op_spec.args}) == 2
+        and len({_arg_eps(arg) for arg in op_spec.args}) == 2
     )
     targets = op_spec.args if is_typecast else pair_args
     stick_var = next(
@@ -2670,7 +2708,7 @@ def _adjust_for_staggered_ea(op_spec: OpSpec) -> None:
     """
     max_eps = write_group_elems(
         {arg.element_arrangement for arg in op_spec.args},
-        [arg.device_size[-1] for arg in op_spec.args],
+        [_arg_eps(arg) for arg in op_spec.args],
     )
     _add_size1_stick_var(op_spec, max_eps)
 
@@ -2694,7 +2732,7 @@ def _adjust_for_staggered_ea(op_spec: OpSpec) -> None:
             )
             rounded_stick_vars.add(stick_var)
 
-        eps = arg.device_size[-1]
+        eps = _arg_eps(arg)
         if eps == max_eps:
             # The rounded stick var spans exactly one of the operand's sticks.
             continue
@@ -2810,7 +2848,11 @@ def simplify_op_spec(
     new_op_space_splits, new_tensors, work_division_remap = align_tensors(
         op_spec.iteration_space,
         [
-            {"size": arg.device_size, "coordinates": arg.device_coordinates}
+            {
+                "size": arg.device_size,
+                "coordinates": arg.device_coordinates,
+                "elems_per_stick": arg.device_dtype.elems_per_stick(),
+            }
             for arg in op_spec.args
         ],
         indirect_sizes,

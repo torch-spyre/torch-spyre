@@ -793,6 +793,11 @@ Environment Variables
      - Destination for the ``TORCH_SPYRE_TIMING`` record. The pid is
        inserted before the suffix, so ``rec.json`` is written as
        ``rec.<pid>.json``. Empty writes nothing (default empty)
+   * - ``TORCH_SPYRE_TIMING_TRACE``
+     - Also open each ``TORCH_SPYRE_TIMING`` region (pipelines, passes,
+       per-kernel stages) as a span of the same name in a recording
+       ``torch.profiler`` trace. Works without ``TORCH_SPYRE_TIMING``
+       (default ``0``)
    * - ``TORCH_SPYRE_FRONTEND_ONLY``
      - Measurement mode: run a compile through backend-input generation and
        stop before the backend compiler. Produces no runnable kernel --
