@@ -21,12 +21,12 @@ raises Unsupported when not compatible. It runs after
 ``insert_ea_shuffle`` runs after ``finalize_layouts`` commits the layouts and
 after ``insert_restickify``. It finds the ops that mix STANDARD and
 staggered operands and not broadcast (layout propagation case 3.3), the ops
-that read a DL16_TO_FP32 operand from inside a stick pair, the copies from a
-DL16_TO_FP32 operand into a mutation target short of whole stick pairs, and the
-reductions along the stick of a staggered operand whose live elements coordinate
-masking cannot select. It inserts a shuffle op for each EA mismatched operand.
-The committed output EA is retained, so layouts are not re-propagated. It first
-marks all such ops, then inserts the shuffles.
+that read a staggered operand in STANDARD order (``_standard_order_reads``), the
+copies from a DL16_TO_FP32 operand into a mutation target short of whole stick
+pairs, and the reductions along the stick of a staggered operand whose live
+elements coordinate masking cannot select. It inserts a shuffle op for each EA
+mismatched operand. The committed output EA is retained, so layouts are not
+re-propagated. It first marks all such ops, then inserts the shuffles.
 """
 
 import sympy
@@ -53,12 +53,14 @@ from .ir import FixedTiledLayout, SpyreConstantFallback
 from .logging_utils import get_inductor_logger
 from .loop_facts import enclosing_loops, is_looped
 from .loop_node import move_before
+from .nonstick_dim_order import redirect_deferred_reorders
 from .pass_utils import (
     concretize_expr,
     drop_loop_terms,
     indirect_info_from_op,
     is_scan,
     is_topk,
+    loop_steps_inside_stick,
     place_copy_in_consumer_loops,
     reads_inside_stick_pair,
     redirect_computed_buffer_reads,
@@ -482,23 +484,64 @@ def _copies_into_partial_stick_pair(
     return write_group_shortfall(op, out_layout, group_elems) is not None
 
 
-def _inside_pair_reads(
-    op, out_stl: SpyreTensorLayout, stls: dict[str, SpyreTensorLayout]
-) -> dict[str, ElementArrangement]:
-    """Staggered operands to shuffle to STANDARD when ``op`` reads inside a pair.
+def _moves_staggered_stick(
+    op, out_stl: SpyreTensorLayout, stl: SpyreTensorLayout, dep: MemoryDep
+) -> bool:
+    """True if ``op`` copies a staggered operand onto another stick dim.
 
-    A kernel iterating whole stick pairs cannot start between a pair's sticks,
-    e.g. ``-x32[:, 32:96]``. Layout propagation lays out such an op's output as
-    for a STANDARD operand (``_keep_inside_pair_candidates``), so its staggered
-    operands are un-staggered first, as for any other mismatch. The others go
-    too: the op reads them in the same arrangement. The output is STANDARD, or
-    the FP32_TO_DL16 of a downcast, never the operand's own arrangement.
+    The copy of ``x32.t()`` is a restickify, which moves whole lanes and would carry
+    the stagger into an output tagged STANDARD.
     """
-    if out_stl.element_arrangement == EA.DL16_TO_FP32:
-        return {}
-    if not any(
-        dep.name in stls and reads_inside_stick_pair(stls[dep.name], dep)
+    if (
+        not isinstance(op.data, Pointwise)
+        or stl.element_arrangement not in STAGGERED_EAS
+        or out_stl.element_arrangement != EA.STANDARD
+    ):
+        return False
+    (out_dep,) = op.get_read_writes().writes
+    coords = try_device_coordinates(stl, dep, None)
+    out_coords = try_device_coordinates(out_stl, out_dep, None)
+    if not coords or not out_coords:
+        return False
+    stick_vars = coords[-1].free_symbols
+    return bool(stick_vars) and stick_vars != out_coords[-1].free_symbols
+
+
+def _standard_order_reads(
+    graph: GraphLowering,
+    op,
+    out_stl: SpyreTensorLayout,
+    stls: dict[str, SpyreTensorLayout],
+) -> dict[str, ElementArrangement]:
+    """Staggered operands that ``op`` has to read in STANDARD order, mapped to it.
+
+    Layout propagation marks most such ops (``reads_standard_order``). The others are
+    found from the committed layouts: a read from inside a stick pair, a copy onto
+    another stick dim, or an indexed write into a STANDARD tensor.
+    """
+    reads = [
+        (dep, stls[dep.name], layout)
         for dep in _memory_reads(op)
+        if dep.name in stls
+        and (layout := _committed_layout(graph, dep.name)) is not None
+    ]
+    for dep, stl, layout in reads:
+        if loop_steps_inside_stick(stl, layout, dep):
+            raise Unsupported(
+                f"{op.get_name()} reads {dep.name} in a loop whose step along the "
+                "stick dim is not a whole number of sticks"
+            )
+    split = [dep.name for dep, s, lay in reads if reads_inside_stick_pair(s, lay, dep)]
+    if split and out_stl.element_arrangement == EA.DL16_TO_FP32:
+        raise Unsupported(
+            f"{op.get_name()} reads {split} from inside a stick pair of its "
+            "DL16_TO_FP32 arrangement, but its output keeps that arrangement"
+        )
+    if not (
+        split
+        or getattr(op, "reads_standard_order", False)
+        or (isinstance(op.data, Scatter) and out_stl.element_arrangement == EA.STANDARD)
+        or any(_moves_staggered_stick(op, out_stl, s, dep) for dep, s, _ in reads)
     ):
         return {}
     return {
@@ -567,18 +610,18 @@ def _mark_mismatched_ea(
             if targets:
                 marked.append((op, targets))
             continue
-        inside_pair = _inside_pair_reads(op, out_stl, stls_no_const)
-        if inside_pair:
+        standard_order = _standard_order_reads(graph, op, out_stl, stls_no_const)
+        if standard_order:
             _log_ea_decision(
                 op_name,
                 op_type,
                 out_shape,
                 out_ea,
                 in_str,
-                inside_pair,
-                "read_starts_inside_stick_pair",
+                standard_order,
+                "read_in_standard_order",
             )
-            marked.append((op, inside_pair))
+            marked.append((op, standard_order))
             continue
         staggered_reduced = _staggered_stick_reductions(op, stls_no_const)
         if staggered_reduced:
@@ -674,12 +717,18 @@ def insert_ea_shuffle(graph: GraphLowering) -> None:
                     moved_terms[src] = term
             name_map[src] = shuffles[key]
         drop_loop_terms(op, moved_terms)
-        redirect_computed_buffer_reads(
+        new_op = redirect_computed_buffer_reads(
             op,
             name_map,
             graph.operations,
             pass_name=_PASS_NAME,
             reason="read EA-shuffled operands",
+        )
+        redirect_deferred_reorders(
+            graph,
+            op,
+            new_op,
+            {src: (name_map[src], ea) for src, ea in targets.items()},
         )
     if shuffles:
         logger.info(

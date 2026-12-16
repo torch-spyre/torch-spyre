@@ -764,6 +764,19 @@ class Term:
         )
 
 
+def _has_unused_tail(term: Term) -> bool:
+    """Whether the device dim of ``term`` is longer than ``term`` ever reaches.
+
+    A 96-wide fp32 row padded to whole stick pairs has four sticks, of which
+    ``floor(Mod(c, 96) / 32)`` reaches three.
+    """
+    sizes = (term.mod, term.den, term.dim_size)
+    if term.num != 1 or not all(isinstance(s, (int, sympy.Integer)) for s in sizes):
+        return False
+    mod, den, dim_size = (int(s) for s in sizes)  # type: ignore[arg-type]
+    return dim_size > -(-mod // den)
+
+
 def normalize_coordinates(
     var_ranges: dict[sympy.Symbol, sympy.Expr],
     size: Sequence[sympy.Expr],
@@ -985,6 +998,7 @@ def normalize_coordinates(
             fused_term.num == 1
             and fused_term.var == term.var
             and fused_term.den == term.mod
+            and not (fused_term.dim_size > 1 and _has_unused_tail(term))
             # Fusing *across* a placeholder must not change the address that
             # any (dim, coordinate) pair encodes.  It provably does not when
             # the pair is densely packed (``den == term.den * term.dim_size``)

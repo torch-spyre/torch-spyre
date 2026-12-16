@@ -152,6 +152,30 @@ class _DeferredReorder(NamedTuple):
     kind: Literal["copy", "producer_rewrite"]
 
 
+def redirect_deferred_reorders(
+    graph: GraphLowering,
+    op: ComputedBuffer,
+    new_op: ComputedBuffer,
+    shuffled: dict[str, tuple[str, ElementArrangement]],
+) -> None:
+    """Point the reorders deferred for ``op`` at the ``new_op`` that replaced it.
+
+    ``shuffled`` maps each shuffled operand to its copy and the copy's EA.
+    """
+    deferred = getattr(graph, "nonstick_deferred", [])
+    for i, entry in enumerate(deferred):
+        if entry.op is not op:
+            continue
+        entry = entry._replace(op=new_op)
+        if entry.kind == "copy" and entry.buf_name in shuffled:
+            name, ea = shuffled[entry.buf_name]
+            entry = entry._replace(
+                buf_name=name,
+                required_stl=entry.required_stl.with_element_arrangement(ea),
+            )
+        deferred[i] = entry
+
+
 def _is_dense_contiguous(size: list[int], stride: list[int]) -> bool:
     """Return True if (size, stride) describes a dense row-major contiguous tensor.
 
@@ -543,11 +567,7 @@ def _ia_rotate_stl(
         device_size=new_device_size,
         stride_map=[stride_map[i] for i in order],
         device_dtype=stl.device_dtype,
-        element_arrangement=(
-            ElementArrangement.QFP8WT
-            if stl.element_arrangement == ElementArrangement.QFP8WT
-            else ElementArrangement.STANDARD
-        ),
+        element_arrangement=stl.element_arrangement,
         valid_elements=reorder_valid_elements(stl, order),
     )
 

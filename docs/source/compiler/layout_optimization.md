@@ -115,7 +115,11 @@ from the input exactly as-is. This preserves the exact device layout, including
 
 **ElementArrangement propagation.** Most ops use the `STANDARD` arrangement.
 When a staggered EA (e.g. `DL16_TO_FP32`) is present on any input, it
-propagates to the output and `STANDARD` candidates are suppressed.
+propagates to the output and `STANDARD` candidates are suppressed. The
+exceptions are a read that splits a `DL16_TO_FP32` stick pair, such as
+`x32[:, 32:96]`, and an index through a transpose, `x32.t()[:, idx]`: the op takes
+that operand un-staggered, so its output is laid out as for a `STANDARD` operand (see
+[Slices read by a compiled op](element_arrangement.md#slices-read-by-a-compiled-op)).
 
 #### Fixed-requirement ops (`matmul`, `conv`, `exx2`, `layernormnorm`)
 
