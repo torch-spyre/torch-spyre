@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING
 
 import sympy
 
+from torch_spyre._inductor.core_mapping import PerCoreView
 from torch_spyre._inductor.optimizer.steps import Step
 from torch_spyre._inductor.work_division import Axis
 
@@ -41,6 +42,7 @@ class InPort:
     index: sympy.Expr
     axis_map: dict[Axis, int] = field(default_factory=dict)
     source: str | None = None  # the buffer the operand reads, None if it reads none
+    view: PerCoreView | None = None  # how the consumer slices what it reads
     node: "OpNode | None" = None
     edge: "DataEdge | None" = None
 
@@ -56,6 +58,11 @@ class OutPort:
     edges: list["DataEdge"] = field(default_factory=list)
 
 
+def _position(step: Step) -> int:
+    assert step.position is not None, "a step on an edge needs its position"
+    return step.position
+
+
 @dataclass(eq=False, kw_only=True)
 class DataEdge:
     """A value passing from one op's out port to another's in port, through steps."""
@@ -63,6 +70,14 @@ class DataEdge:
     src: OutPort
     dst: InPort
     steps: list[Step] = field(default_factory=list)
+
+    def read_view(self) -> PerCoreView | None:
+        """The view the consumer reads: the last step's, else the producer's."""
+        for step in reversed(sorted(self.steps, key=_position)):
+            if step.view is not None:
+                return step.view
+        assert self.src.node is not None
+        return self.src.node.view
 
 
 def _consumer(edge: DataEdge) -> "OpNode":
