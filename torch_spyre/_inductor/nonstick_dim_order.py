@@ -983,11 +983,12 @@ def _apply_correctness_constraints(
         if not hasattr(op, "data"):
             continue
 
-        primary = indirect_info_from_op(op).primary
-        if primary.names and not isinstance(op.data, Scatter):
-            _apply_gather_ia_constraints(
-                op, primary.markers, primary.sizes, seen, pinned_dims, log
-            )
+        if not isinstance(op.data, Scatter):
+            load = indirect_info_from_op(op).load
+            if load.names:
+                _apply_gather_ia_constraints(
+                    op, load.markers, load.sizes, seen, pinned_dims, log
+                )
         if isinstance(op.data, Scatter) and isinstance(
             op.layout, MutationLayoutSHOULDREMOVE
         ):

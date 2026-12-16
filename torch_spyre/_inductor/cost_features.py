@@ -1327,13 +1327,14 @@ def _indirect_write_elems(op, out_elems: int) -> int | None:
             or stick_var in (dep.index - stick_var).free_symbols
         ):
             return None
-        # A slot chosen separately for each column breaks contiguous rows.
-        # The existing helper's unresolved placeholders still contain tmpN;
-        # require actual index loads expressed in known loop variables.
-        slots = indirect_info_from_op(op).store.slots
+        # A row chosen separately for each column breaks contiguous rows.
+        # Require actual index loads expressed in known loop variables; a
+        # computed or unpaired scatter index has no exact access.
+        symbols = indirect_info_from_op(op).store.symbols
         for symbol in dep.index.free_symbols - set(dep.ranges):
-            load = slots.get(symbol)
-            if not isinstance(load, sympy.Indexed):
+            indirect = symbols.get(symbol)
+            load = None if indirect is None else indirect.access
+            if load is None:
                 return None
             # Check all uses if the same index buffer is read more than once.
             indices = [read.index for read in rw.reads if read.name == load.base.name]

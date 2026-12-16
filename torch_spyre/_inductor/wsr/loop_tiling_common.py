@@ -52,7 +52,7 @@ from ..propagate_hints import DimHint
 from ..pass_utils import (
     op_out_coords,
     host_coordinates,
-    indirect_sizes_from_op,
+    indirect_info_from_op,
     invalidate_op_read_writes,
     iteration_space_from_op,
     loop_var_ranges_from_dim_hints,
@@ -237,7 +237,7 @@ def _stick_host_dim(op: ComputedBuffer, device_layout) -> int | None:
         if not writes:
             return None
         out_dep = next(iter(writes))
-        ind_sizes = indirect_sizes_from_op(op)
+        ind_sizes = indirect_info_from_op(op).layout_side.sizes
         dcoords = try_device_coordinates(device_layout, out_dep, ind_sizes)
         if not dcoords:  # None (unrepresentable stick) or empty → no identity
             return None
@@ -283,7 +283,7 @@ def _non_stick_host_dims(op: ComputedBuffer, device_layout) -> dict[int, int]:
             isinstance(out_dep, MemoryDep) and isinstance(host_layout, FixedLayout)
         ):
             return {}
-        ind_sizes = indirect_sizes_from_op(op)
+        ind_sizes = indirect_info_from_op(op).layout_side.sizes
         dcoords = try_device_coordinates(device_layout, out_dep, ind_sizes)
         if not dcoords:
             return {}

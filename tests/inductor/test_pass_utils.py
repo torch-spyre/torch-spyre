@@ -34,6 +34,7 @@ from torch_spyre._C import ElementArrangement, SpyreTensorLayout, get_device_dty
 
 import torch_spyre._inductor.pass_utils as pass_utils
 from torch_spyre._inductor.errors import Unsupported
+from torch_spyre._inductor.op_spec import IndirectAccess
 from torch_spyre._inductor.propagate_layouts import PropArg
 from torch_spyre._inductor.patches import _unique_operation_names
 from torch_spyre._inductor.pass_utils import (
@@ -122,7 +123,7 @@ def test_restickify_does_not_discard_folded_cache_pages(folded_axis):
         assert list(target.stride_map) == [8192, 1, 64, 8192, 128]
 
 
-def test_scatter_index_discovery_preserves_load_order_after_wrapping():
+def test_scatter_index_discovery_follows_a_read_redirection():
     from torch._inductor.ir import Scatter
 
     def indexer(index):
@@ -151,28 +152,29 @@ def test_scatter_index_discovery_preserves_load_order_after_wrapping():
         name_to_op={"scatter_op": scatter},
     )
     with V.set_graph_handler(graph):
-        assert pass_utils._scatter_index_buf_names_ordered(scatter) == [
-            "z_rows",
-            "a_columns",
-        ]
+        names = pass_utils.indirect_info_from_op(scatter).store.names
+        assert names == {"z_rows", "a_columns"}
         scatter = pass_utils.redirect_computed_buffer_reads(
             scatter,
             {"z_rows": "new_rows", "a_columns": "new_columns"},
             [scatter],
             pass_name="test",
         )
-        assert pass_utils._scatter_index_buf_names_ordered(scatter) == [
-            "new_rows",
-            "new_columns",
-        ]
         store = pass_utils.indirect_info_from_op(scatter).store
-        subs, sizes = store.slots, store.sizes
-    assert [value.base.name for value in subs.values()] == ["new_rows", "new_columns"]
+        symbols, sizes = store.symbols, store.sizes
+    assert store.names == {"new_rows", "new_columns"}
+    # The symbols keep index position order through the redirection.
+    accesses = [s.access.base.name for s in symbols.values()]
+    assert accesses == ["new_rows", "new_columns"]
     # Each symbol is sized by its own indirect_indexing() call.
-    assert [sizes[sym] for sym in subs] == [192, 128]
+    assert [sizes[sym] for sym in symbols] == [192, 128]
 
 
-def _synthetic_scatter(indexer):
+def _direct_values(index):
+    return V.ops.load("values", index[0] * 64 + index[1])
+
+
+def _synthetic_scatter(indexer, inner_fn=_direct_values):
     """A [192, 128] fp32 Scatter over [32, 64] values with ``indexer``."""
     scatter = ComputedBuffer(
         name="scatter",
@@ -181,7 +183,7 @@ def _synthetic_scatter(indexer):
             device=torch.device("cpu"),
             dtype=torch.float32,
             ranges=[32, 64],
-            inner_fn=lambda index: V.ops.load("values", index[0] * 64 + index[1]),
+            inner_fn=inner_fn,
             output_indexer=indexer,
         ),
     )
@@ -211,10 +213,10 @@ def test_scatter_store_subs_size_each_load_of_a_repeated_index_buffer():
     scatter, graph = _synthetic_scatter(indexer)
     with V.set_graph_handler(graph):
         store = pass_utils.indirect_info_from_op(scatter).store
-        subs, sizes = store.slots, store.sizes
-        assert pass_utils._scatter_index_buf_names_ordered(scatter) == ["rows"]
-    ordered = sorted(subs, key=lambda sym: sym.name)
-    assert [subs[sym].base.name for sym in ordered] == ["rows", "rows"]
+        symbols, sizes = store.symbols, store.sizes
+    assert store.names == {"rows"}
+    ordered = sorted(symbols, key=lambda sym: sym.name)
+    assert [symbols[sym].access.base.name for sym in ordered] == ["rows", "rows"]
     assert [sizes[sym] for sym in ordered] == [192, 128]
 
 
@@ -234,11 +236,11 @@ def test_scatter_store_subs_keep_each_access_of_a_repeated_index_buffer():
     scatter, graph = _synthetic_scatter(indexer)
     with V.set_graph_handler(graph):
         store = pass_utils.indirect_info_from_op(scatter).store
-        subs, sizes = store.slots, store.sizes
+        symbols, sizes = store.symbols, store.sizes
         reads = {d.index for d in pass_utils.op_read_writes(scatter).reads}
-    ordered = sorted(subs, key=lambda sym: sym.name)
-    accesses = [subs[sym].indices[0] for sym in ordered]
-    assert [subs[sym].base.name for sym in ordered] == ["idx", "idx"]
+    ordered = sorted(symbols, key=lambda sym: sym.name)
+    accesses = [symbols[sym].access.indices[0] for sym in ordered]
+    assert [symbols[sym].access.base.name for sym in ordered] == ["idx", "idx"]
     assert len(set(accesses)) == 2 and set(accesses) <= reads
     assert [sizes[sym] for sym in ordered] == [192, 128]
 
@@ -254,18 +256,18 @@ def test_scatter_index_converted_by_to_dtype_is_still_its_load():
     scatter, graph = _synthetic_scatter(indexer)
     with V.set_graph_handler(graph):
         store = pass_utils.indirect_info_from_op(scatter).store
-        subs, sizes = store.slots, store.sizes
-    ((sym, value),) = subs.items()
-    assert value.base.name == "rows"
+        symbols, sizes = store.symbols, store.sizes
+    ((sym, indirect),) = symbols.items()
+    assert indirect.access.base.name == "rows"
     assert sizes == {sym: 192}
 
 
 def test_computed_scatter_index_is_sized_but_names_no_single_access():
     """``rows[r] + offsets[c]`` is not a load of ``rows``.
 
-    The row still gets its size from its indirect_indexing() call, its sub is
-    a placeholder rather than one of the buffers, and both buffers are
-    reported as index buffers.
+    The row still gets its size from its indirect_indexing() call, it has no
+    exact access, its marker is a placeholder rather than one of the buffers,
+    and both buffers are reported as index buffers.
     """
 
     def indexer(index):
@@ -275,18 +277,14 @@ def test_computed_scatter_index_is_sized_but_names_no_single_access():
 
     scatter, graph = _synthetic_scatter(indexer)
     with V.set_graph_handler(graph):
-        primary = pass_utils.indirect_info_from_op(scatter).primary
-        subs, sizes = primary.slots, primary.sizes
-        names, markers = primary.names, primary.markers
-        assert pass_utils._scatter_index_buf_names_ordered(scatter) == [
-            "rows",
-            "offsets",
-        ]
-    ((sym, value),) = subs.items()
-    assert value.base.name == "scatter_idx_0"
+        store = pass_utils.indirect_info_from_op(scatter).store
+        symbols, sizes = store.symbols, store.sizes
+        names, markers = store.names, store.markers
+    ((sym, indirect),) = symbols.items()
+    assert indirect.access is None
     assert sizes == {sym: 192}
     assert names == {"rows", "offsets"}
-    assert list(markers) == [sym]
+    assert markers == {sym: IndirectAccess(sympy.Symbol("scatter_idx_0"))}
 
 
 def test_index_expr_scatter_index_is_sized_with_a_placeholder():
@@ -299,10 +297,10 @@ def test_index_expr_scatter_index_is_sized_with_a_placeholder():
 
     scatter, graph = _synthetic_scatter(indexer)
     with V.set_graph_handler(graph):
-        primary = pass_utils.indirect_info_from_op(scatter).primary
-        subs, sizes, names = primary.slots, primary.sizes, primary.names
-    ((sym, value),) = subs.items()
-    assert value.base.name == "scatter_idx_0"
+        store = pass_utils.indirect_info_from_op(scatter).store
+        symbols, sizes, names = store.symbols, store.sizes, store.names
+    ((sym, indirect),) = symbols.items()
+    assert indirect.access is None
     assert sizes == {sym: 192}
     assert names == set()
 
@@ -325,10 +323,11 @@ def test_unpaired_scatter_is_refused_when_sizes_are_requested(monkeypatch):
         with pytest.raises(Unsupported, match="cannot pair its index symbols"):
             store.sizes
         with pytest.raises(Unsupported, match="cannot pair its index symbols"):
-            pass_utils.indirect_sizes_from_op(scatter)
+            pass_utils.indirect_info_from_op(scatter).layout_side.sizes
     assert store.present
-    assert [value.base.name for value in store.slots.values()] == ["scatter_idx_0"]
-    assert list(store.markers) == list(store.slots)
+    ((sym, indirect),) = store.symbols.items()
+    assert indirect.access is None
+    assert store.markers == {sym: IndirectAccess(sympy.Symbol("scatter_idx_0"))}
 
 
 def test_without_scatter_rows_zeroes_only_the_rows():
@@ -367,10 +366,51 @@ def test_store_side_resolves_sizes_only_when_read(monkeypatch):
         info = pass_utils.indirect_info_from_op(scatter)
         markers = info.store.markers
         assert list(info.markers) == list(markers)
-        assert info.primary.names == {"rows"}
+        assert info.store.names == info.names == {"rows"}
         with pytest.raises(Unsupported, match="indirect index range"):
             info.store.sizes
     assert len(markers) == 1
+
+
+def test_scatter_of_a_gather_keeps_each_side_apart(monkeypatch):
+    """An op with an indirect read and an indirect write has two sides.
+
+    Each side keeps its own symbol, index buffer and size; the info's names and
+    markers combine them, and neither side resolves a size until it is read.
+    """
+
+    def gather(index):
+        row, col = index
+        entry = V.ops.indirect_indexing(V.ops.load("gidx", row), 96, check=False)
+        return V.ops.load("table", entry * 64 + col)
+
+    def indexer(index):
+        row, col = index
+        return [V.ops.indirect_indexing(V.ops.load("rows", row), 192), col]
+
+    def refuse(size):
+        raise Unsupported(f"indirect index range {size}")
+
+    scatter, graph = _synthetic_scatter(indexer, inner_fn=gather)
+    with V.set_graph_handler(graph):
+        info = pass_utils.indirect_info_from_op(scatter)
+        with monkeypatch.context() as m:
+            m.setattr(pass_utils, "indirect_index_range", refuse)
+            load, store = info.load, info.store
+            markers = info.markers
+            names = info.names
+        load_sizes, store_sizes = load.sizes, store.sizes
+    ((load_sym, gathered),) = load.symbols.items()
+    ((store_sym, scattered),) = store.symbols.items()
+    assert load_sym != store_sym
+    assert (gathered.access.base.name, scattered.access.base.name) == ("gidx", "rows")
+    assert (load.names, store.names, names) == ({"gidx"}, {"rows"}, {"gidx", "rows"})
+    assert load_sizes == {load_sym: 96} and store_sizes == {store_sym: 192}
+    assert markers == {
+        load_sym: IndirectAccess(sympy.Symbol("gidx")),
+        store_sym: IndirectAccess(sympy.Symbol("rows")),
+    }
+    assert info.layout_side is store
 
 
 def test_store_subs_ignore_a_non_scatter_write():
@@ -400,7 +440,7 @@ def test_store_subs_ignore_a_non_scatter_write():
         (write,) = op.get_read_writes().writes
         assert stride in write.index.free_symbols
         store = pass_utils.indirect_info_from_op(op).store
-        assert not store.present and not store.slots and store.sizes is None
+        assert not store.present and not store.symbols and store.sizes is None
 
 
 def _layout_state_marked_op():

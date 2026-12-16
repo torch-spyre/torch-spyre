@@ -59,7 +59,6 @@ from .logging_utils import get_inductor_logger
 from .loop_facts import is_looped, loop_depth, read_advances_anywhere, shared_loop_depth
 from .pass_utils import (
     AlignmentAccess,
-    _scatter_index_buf_names_ordered,
     _fixed_read_layout,
     build_operation_alignment_inputs,
     concretize_expr,
@@ -240,11 +239,6 @@ def _materialize_unaligned_scatter_source(
         alignment_error = error
 
     target_name, _ = _resolve_mutation_target(op)
-    # ``indirect_info_from_op`` can expose placeholder names when it cannot
-    # pair a scatter symbol with its real index buffer.  Also exclude index
-    # tensors recovered directly from the Scatter closure so they are never
-    # mistaken for a source candidate.
-    index_names = index_names | set(_scatter_index_buf_names_ordered(op))
     # A fused Scatter retains no distinguished source edge.  Its remaining
     # direct reads are therefore candidates, not assumptions: accept one only
     # when substituting its dense layout makes the complete alignment valid.
@@ -369,17 +363,19 @@ def _get_indirect_access_dim_order_requirements(
 ) -> IndirectSide | None:
     """Extract non-stick dimension ordering requirements from an indirect-access op.
 
-    Returns the op's primary indirect side if it names index buffers, else None.
+    The side is the scatter write of a Scatter and the indirect reads of any
+    other op. Returns it if it names index buffers, else None.
     """
-    primary = indirect_info_from_op(op).primary
-    if primary.names:
+    info = indirect_info_from_op(op)
+    side = info.store if isinstance(op.data, Scatter) else info.load
+    if side.names:
         logger.debug(
             "enforce_indirect_access_layout: op %s has dim-order requirements "
             "from %d deps",
             op.get_name(),
-            len(primary.names),
+            len(side.names),
         )
-        return primary
+        return side
     return None
 
 
@@ -470,9 +466,7 @@ def _spread_small_gather_index(
     from . import config
 
     looped = is_looped(op)
-    index_names = {
-        e.args[0].name for e in indirect_info_from_op(op).markers.values() if e.args
-    }
+    index_names = indirect_info_from_op(op).load.names
     spreads: dict[str, FixedTiledLayout] = {}
     for dep in op_read_writes(op).reads:
         if not isinstance(dep, MemoryDep) or dep.name not in index_names:
@@ -521,7 +515,7 @@ def enforce_indirect_access_layout(graph: GraphLowering) -> None:
         is_scatter = isinstance(original_op.data, Scatter)
 
         requirement = _get_indirect_access_dim_order_requirements(original_op)
-        if not requirement:
+        if requirement is None:
             continue
         dep_names = requirement.names
 

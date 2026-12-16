@@ -2462,8 +2462,8 @@ def _multi_arg_pointwise_layouts(
     Four phases, each described inline below.
     """
 
-    primary = indirect_info_from_op(op).primary
-    ind_names, ind_sizes = primary.names, primary.sizes
+    side = indirect_info_from_op(op).layout_side
+    ind_names, ind_sizes = side.names, side.sizes
 
     # Phase 1 — index-operand pruning.
     # An index operand read only at lane 0 of each stick takes no part in the
@@ -2996,8 +2996,8 @@ def compute_layouts(
     # Log device coordinates for indirect value args. Useful for debugging
     # gather/scatter layout propagation.
     if logger.isEnabledFor(logging.DEBUG):
-        primary = indirect_info_from_op(op).primary
-        indirect_index_names, ind_sizes = primary.names, primary.sizes
+        side = indirect_info_from_op(op).layout_side
+        indirect_index_names, ind_sizes = side.names, side.sizes
         if indirect_index_names:
             for arg in args:
                 if arg.dep.name in indirect_index_names:

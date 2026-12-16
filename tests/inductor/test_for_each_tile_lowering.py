@@ -4059,7 +4059,7 @@ class TestConsumeTileDimMarkers(unittest.TestCase):
         from torch._inductor.dependencies import MemoryDep
 
         from torch_spyre._inductor.pass_utils import (
-            _scatter_index_buf_names_ordered,
+            indirect_info_from_op,
             redirect_computed_buffer_reads,
         )
         from torch_spyre._inductor.wsr.for_each_tile_lowering import (
@@ -4117,7 +4117,7 @@ class TestConsumeTileDimMarkers(unittest.TestCase):
                         graph.get_buffer(dep.name).get_layout(),
                         ir.MutationLayoutSHOULDREMOVE,
                     )
-            (marker_name,) = _scatter_index_buf_names_ordered(scatter)
+            (marker_name,) = indirect_info_from_op(scatter).store.names
             marker = graph.name_to_buffer[marker_name]
             self.assertEqual(marker.tile_marker_dim, 0)
             (upstream,) = [
@@ -4129,7 +4129,9 @@ class TestConsumeTileDimMarkers(unittest.TestCase):
 
             _consume_tile_dim_markers(group, graph.operations)
             scatter = graph.name_to_buffer[scatter.get_name()]
-            self.assertEqual(_scatter_index_buf_names_ordered(scatter), [upstream.name])
+            self.assertEqual(
+                indirect_info_from_op(scatter).store.names, {upstream.name}
+            )
             (index_read,) = [
                 dep
                 for dep in scatter.get_read_writes().reads
@@ -4144,7 +4146,7 @@ class TestConsumeTileDimMarkers(unittest.TestCase):
             scatter = redirect_computed_buffer_reads(
                 scatter, {upstream.name: renamed}, graph.operations, pass_name="test"
             )
-            self.assertEqual(_scatter_index_buf_names_ordered(scatter), [renamed])
+            self.assertEqual(indirect_info_from_op(scatter).store.names, {renamed})
             (index_read,) = [
                 dep
                 for dep in scatter.get_read_writes().reads

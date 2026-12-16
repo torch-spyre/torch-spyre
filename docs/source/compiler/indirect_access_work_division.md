@@ -284,9 +284,16 @@ which returns an `IndirectInfo` with one `IndirectSide` per direction:
 * `.load`, built by `_indirect_load_side` — re-executes `inner_fn` with
   `_IndirectIndexFinder` to learn which buffer's **load** produced each indirect
   index (gather);
-* `.store`, built by `_indirect_store_side` — recovers the scatter index buffers
-  from the `Scatter.output_indexer` closure (via `_scatter_index_buf_names_ordered`)
-  and maps each indirect symbol in the **write** dep to it (scatter).
+* `.store`, built by `_indirect_store_side` — re-executes the
+  `Scatter.output_indexer` closure to recover the scatter index buffers and maps
+  each indirect symbol in the **write** dep to its index access (scatter).
+
+Each side's `symbols` maps an indirect symbol to an `IndirectSymbol`, whose
+`access` is the index-buffer load that chooses it, or None for a computed
+scatter index (`rows[r] + offsets[c]`) or one that could not be paired with its
+`indirect_indexing()` call. The side's `names` are the index buffers, including
+every buffer a computed index reads. Ask `names` (or `IndirectInfo.names` for both
+sides) which buffers are index buffers.
 
 Each side also carries the valid range of every indirect symbol, taken from the size
 argument of the `indirect_indexing()` call that produced it (in `inner_fn` for a
@@ -294,8 +301,13 @@ gather, in `output_indexer` for a scatter). The ranges are resolved only when a
 pass reads `sizes`, so a pass that needs only the index buffer names or the
 markers never hits a refusal to size them.
 
-Both map an indirect symbol to `IndirectAccess(name)`, which `device_coordinates`
-substitutes into the shared table's coordinates.
+Both sides' `markers` map an indirect symbol to `IndirectAccess(name)`, which
+`device_coordinates` substitutes into the shared table's coordinates. A symbol
+with no exact access is marked with a placeholder name, `scatter_idx_<i>`, which
+names no buffer.
+
+An `IndirectInfo` analyses one unchanged op under the current `V.graph`: build it
+where it is used and build a new one after the op is rewritten.
 
 ## Worked examples
 

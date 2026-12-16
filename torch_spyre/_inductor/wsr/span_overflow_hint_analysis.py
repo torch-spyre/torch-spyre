@@ -2119,11 +2119,7 @@ def _search_output_only_tile_plan(
 
 def _gather_entry_host_dims(op: ComputedBuffer) -> set[int]:
     """The gather output's host dims that its index tensor is read over."""
-    index_names = {
-        access.args[0].name
-        for access in indirect_info_from_op(op).markers.values()
-        if access.args
-    }
+    index_names = indirect_info_from_op(op).load.names
     symbol_to_dim = _output_symbol_to_dim(op)
     return {
         symbol_to_dim[sym]
