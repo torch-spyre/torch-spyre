@@ -176,14 +176,14 @@ class _Observed:
             self.emitted.add(pair)
             return pair
 
-        def spy_identity_codegen(op, args, op_info=None):
-            result = real_identity(op, args, op_info)
+        def spy_identity_codegen(op, args, op_info=None, **kwargs):
+            result = real_identity(op, args, op_info, **kwargs)
             if result:
                 _check(args)
             return result
 
-        def spy_identity_kernel(op, args, op_info=None):
-            result = real_identity(op, args, op_info)
+        def spy_identity_kernel(op, args, op_info=None, **kwargs):
+            result = real_identity(op, args, op_info, **kwargs)
             if result:
                 self.emitted_ops.append(_check(args))
             return result
@@ -623,8 +623,8 @@ def test_gather_respects_shuffle_register_budget(monkeypatch, fragments, coopt):
 
 @pytest.mark.parametrize("kind", ["gather", "broadcast"])
 def test_grouped_relayout_fires(monkeypatch, kind, coopt):
-    """#3440's grouped fixtures decided by the solver instead of the greedy
-    collector (see ``relayout_fixtures.grouped_relayout_graph``). Hints pin both
+    """#3440's grouped fixtures decided by the solver instead of the
+    committed-plan collector (see ``relayout_fixtures.grouped_relayout_graph``). Hints pin both
     divisions, so no slicing match exists and the solver either buys the
     grouped movement or demotes ``hidden`` to HBM, where every replica core
     re-reads its slice (#4454 prices that). The only patches are read-only
@@ -2037,8 +2037,8 @@ def test_relayout_destination_restored_across_an_opaque_kernel(monkeypatch):
             restores[buf.get_name()] = restored_buf.get_name()
         return restored
 
-    def spy_certify(op, args, op_info=None):
-        result = certify(op, args, op_info)
+    def spy_certify(op, args, op_info=None, **kwargs):
+        result = certify(op, args, op_info, **kwargs)
         certified[V.kernel.current_node.node.get_name()] = (op, result)
         return result
 

@@ -9003,9 +9003,11 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
     def _run_push(self, *, with_plan, address=0x4000):
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
         from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-        from torch_spyre._inductor.scratchpad.greedy_solver import GreedyLayoutSolver
+        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
+            FirstFitLayoutSolver,
+        )
 
-        allocator = ScratchpadAllocator(GreedyLayoutSolver, 2**20)
+        allocator = ScratchpadAllocator(FirstFitLayoutSolver, 2**20)
         storage_op = _SentinelOp("buf2")
         update_op = _SentinelOp("buf2_update")
         plan = self._isolation_plan()
@@ -9098,11 +9100,11 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         from torch_spyre._inductor.scratchpad.allocator import (
             ScratchpadAllocator,
         )
-        from torch_spyre._inductor.scratchpad.greedy_solver import (
-            GreedyLayoutSolver,
+        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
+            FirstFitLayoutSolver,
         )
 
-        allocator = ScratchpadAllocator(GreedyLayoutSolver, 2**20)
+        allocator = ScratchpadAllocator(FirstFitLayoutSolver, 2**20)
         plan = self._isolation_plan()
         allocator._validated_drain_plans = {"buf2": plan}
         storage_op = _SentinelOp("buf2")
@@ -9391,7 +9393,8 @@ class TestDrainedCollective(unittest.TestCase):
         from torch_spyre._inductor.scratchpad.allocator import (
             _collective_stage_storage_is_private,
         )
-        from legacy_loop_lifetimes import calculate_liveness
+        from torch_spyre._inductor.loop_queries import LoopProgram
+        from torch_spyre._inductor.scratchpad.utils import liveness
 
         # create_inplace runs the op's Meta impl under the graph's fake mode,
         # and process_kernel reads the FX node being lowered (newer torch
@@ -9437,7 +9440,9 @@ class TestDrainedCollective(unittest.TestCase):
             self.assertEqual(
                 {dep.name for dep in op_read_writes(overwrite).writes}, {"overwrite"}
             )
-            self.assertEqual(calculate_liveness(V.graph)["result"], [0, 2])
+            # The scratchpad's liveness, from the graph's loop program, sees
+            # ``result`` at the collective and its producer only.
+            self.assertEqual(liveness(LoopProgram(V.graph))["result"], [0, 2])
             self.assertFalse(
                 _collective_stage_storage_is_private(V.graph, result, collective)
             )
@@ -9766,7 +9771,9 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
             GraphEditor,
             unwrapped_buffer_name,
         )
-        from torch_spyre._inductor.scratchpad.greedy_solver import GreedyLayoutSolver
+        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
+            FirstFitLayoutSolver,
+        )
         from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
 
         c10d = torch.ops._c10d_functional
@@ -9834,7 +9841,7 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
             ]
             kept_users = [user for user in old_users if user not in moved_users]
             self.assertTrue(moved_users)
-            allocator = ScratchpadAllocator(GreedyLayoutSolver, 4096)
+            allocator = ScratchpadAllocator(FirstFitLayoutSolver, 4096)
             allocator._collective_output_stages = {source.get_name(): accesses}
             view = object()
             allocator._push_allocation(
@@ -10570,9 +10577,11 @@ class TestHoistedInputClone(unittest.TestCase):
     def _run_input_push(self, ops, users, extra_buffers=()):
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
         from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-        from torch_spyre._inductor.scratchpad.greedy_solver import GreedyLayoutSolver
+        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
+            FirstFitLayoutSolver,
+        )
 
-        allocator = ScratchpadAllocator(GreedyLayoutSolver, 2**20)
+        allocator = ScratchpadAllocator(FirstFitLayoutSolver, 2**20)
         graph = MagicMock()
         graph.operations = list(ops)
         graph.get_output_names.return_value = []
@@ -10612,9 +10621,11 @@ class TestHoistedInputClone(unittest.TestCase):
         the editor."""
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
         from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-        from torch_spyre._inductor.scratchpad.greedy_solver import GreedyLayoutSolver
+        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
+            FirstFitLayoutSolver,
+        )
 
-        allocator = ScratchpadAllocator(GreedyLayoutSolver, 2**20)
+        allocator = ScratchpadAllocator(FirstFitLayoutSolver, 2**20)
         head = _LoopOp("head", path)
         rx = _LoopOp("rx", path)
         ry = _LoopOp("ry", path)
@@ -10776,7 +10787,7 @@ class TestHoistedInputClone(unittest.TestCase):
 
         dep = namedtuple("dep", ["name"])
 
-        def ns(*names):  # dep sets, unioned by calculate_liveness
+        def ns(*names):  # dep sets, unioned by the program's read_writes
             return {dep(n) for n in names}
 
         layout = object()
