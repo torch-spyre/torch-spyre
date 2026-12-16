@@ -77,6 +77,8 @@ M=1 (decode phase) correctly.
 
 from collections.abc import Collection, Iterable, Mapping, Sequence
 
+import dataclasses
+
 import sympy
 import torch
 from sympy import Expr, Symbol
@@ -92,6 +94,7 @@ from torch._inductor.ir import (
     Pointwise,
     Reduction,
     ReinterpretView,
+    ops_wrapper,
 )
 from torch._inductor.ops_handler import WrapperHandler
 from torch._inductor.virtualized import V
@@ -145,6 +148,154 @@ def round_up_to_stick(cur_size: int, dtype: torch.dtype) -> int:
     """Round ``cur_size`` up to the next whole stick for ``dtype`` (no-op when
     already a stick multiple)."""
     return cur_size + compute_padding(cur_size, dtype)
+
+
+def _qfp8wt_padded_k(name: str, k_val: int) -> bool:
+    """Whether buffer ``name`` is a QFP8WT weight that already holds K rounded up
+    to a stick, with zero rows past ``k_val``: a ``spyre.qfp8wt`` over a zero
+    ``constant_pad_nd`` of dim -2 from ``k_val`` rows (``_pad_qfp8wt_weights``
+    builds these, #2831).  An FP8 matmul reading an unpadded rank-2 one with
+    N > stick off a stick multiple raises ``Unsupported`` (#5924).
+
+    Read from the graph, not from a mark on the buffer.  This is the one place to
+    follow FP8 data-movement ops between a qfp8wt and its matmul; none can sit
+    there today (Inductor drops an aten.clone in the graph as a no-op).
+    """
+    q_fx = find_fx_node(name, V.graph)
+    if q_fx is None or q_fx.target is not torch.ops.spyre.qfp8wt.default:
+        return False
+    pad_fx = q_fx.args[0]
+    if not (
+        isinstance(pad_fx, torch.fx.Node)
+        and pad_fx.target is torch.ops.aten.constant_pad_nd.default
+    ):
+        size = V.graph.get_buffer(name).get_size()
+        n, stick = concretize_expr(size[-1]), get_elem_in_stick(torch.float8_e4m3fn)
+        if len(size) == 2 and n > stick and n % stick != 0:  # noqa: PLR2004
+            # The FP8 matmul gives wrong values at this N, even with K aligned.
+            raise Unsupported(
+                f"FP8 weight with N={n}: N > {stick} must be a multiple of {stick} (#5924)"
+            )
+        return False
+    pads, fill = pad_fx.args[1], pad_fx.args[2] if len(pad_fx.args) > 2 else 0
+    # (before, after) pairs from the last dim back: dim -2 is the second pair.
+    k_pad = round_up_to_stick(k_val, torch.float8_e4m3fn)
+    expected = [0, 0, 0, k_pad - k_val] + [0] * (len(pads) - 4)
+    return fill == 0 and list(pads) == expected
+
+
+class _RenameLoadHandler(WrapperHandler):
+    """Redirect every ``load`` of ``old`` to ``new``, at the same index."""
+
+    def __init__(self, inner, old: str, new: str):
+        super().__init__(inner)
+        self._old, self._new = old, new
+
+    def load(self, name, index):
+        return super().load(self._new if name == self._old else name, index)
+
+
+def _pad_qfp8wt_weights(graph: GraphLowering) -> None:
+    """Pad K (dim -2) of every rank-2 QFP8WT weight, whoever reads it (#2831).
+
+    The QFP8WT buffer cannot be padded itself (#4308), but zero fp16 rows convert
+    to zero fp8 rows, so the qfp8wt's fp16 input is padded along K once and the
+    weight is quantized once at [K_pad, N], however many matmuls read it.  The
+    qfp8wt is rewritten in place: a rank-2 weight keeps its row stride, so the
+    index each reader built at lowering still holds.  A weight the graph returns
+    keeps its [K, N] shape, as a padded one reads back wrong (#6213); its readers
+    read one padded copy instead.  insert_bmm_padding then skips these weights
+    (``_qfp8wt_padded_k``).  scaled_bmm weights (3D/4D) keep the generic path.
+    A weight with N > stick off a stick multiple is left to the matmul (#5924).
+    """
+    patch_env(V.graph)
+    stick = get_elem_in_stick(torch.float8_e4m3fn)
+    for q in list(graph.operations):
+        if not isinstance(q, ComputedBuffer):
+            continue
+        name = q.get_name()
+        q_fx = find_fx_node(name, V.graph)
+        if not (
+            q_fx is not None
+            and q_fx.target is torch.ops.spyre.qfp8wt.default
+            and not is_looped(q)
+            and len(q.get_size()) == 2  # noqa: PLR2004
+            and all(sympy.sympify(s).is_Integer for s in q.get_size())
+        ):
+            continue
+        k, n = (int(s) for s in q.get_size())
+        if (
+            compute_padding(k, torch.float8_e4m3fn) == 0
+            or (n > stick and n % stick != 0)
+            or [concretize_expr(s) for s in q.get_layout().stride] != [n, 1]
+        ):
+            continue
+        readers = [
+            op
+            for op in graph.operations
+            if isinstance(op, ComputedBuffer) and name in op.get_read_names()
+        ]
+        is_output = name in graph.get_output_names()
+        if is_output and not readers:
+            continue
+        size = [round_up_to_stick(k, torch.float8_e4m3fn), n]
+        device, src = q.get_device(), q_fx.args[0]
+        assert isinstance(src, torch.fx.Node)
+        padded, new_ops = lower_pad_sequence(
+            src, size, device, V.graph.env[src].get_dtype(), 0, insert_before=q_fx
+        )
+        pad_fx = find_fx_node(padded.get_name(), V.graph)
+        fp8 = torch.empty(size, dtype=torch.float8_e4m3fn, device=device)
+        if is_output:
+            # Lower a qfp8wt FX node, as lower_pad_sequence does for the pad, so
+            # the copy has origins and layout propagation gives it QFP8WT.
+            with V.graph.graph.inserting_before(q_fx):
+                copy_fx = V.graph.graph.call_function(
+                    torch.ops.spyre.qfp8wt.default, (pad_fx,)
+                )
+                copy_fx.meta["val"] = fp8
+            ops_before = len(graph.operations)
+            V.graph.env[copy_fx] = copy_tb = V.graph.run_node(copy_fx)
+            new_ops += graph.operations[ops_before:]
+            _move_ops_before(graph.operations, new_ops, q)
+            copy_name = copy_tb.data.data.get_name()
+            for op in readers:
+                # Same row stride, so each reader's index holds in the copy.
+                def read_copy(*a, _f=op.data.inner_fn, _old=name, _new=copy_name):
+                    with V.set_ops_handler(_RenameLoadHandler(V.ops, _old, _new)):
+                        return _f(*a)
+
+                object.__setattr__(op.data, "inner_fn", read_copy)
+                replace_computed_buffer_body(
+                    op,
+                    op.data,
+                    graph.operations,
+                    pass_name="insert_bmm_padding",
+                    reason="read the padded copy of a returned qfp8wt (#2831)",
+                )
+            continue
+        _move_ops_before(graph.operations, new_ops, q)
+        q_fx.replace_input_with(src, pad_fx)
+        q_fx.meta["val"] = fp8
+
+        # The qfp8wt lowering's body over the padded input; the defaults bind
+        # this weight's loader, not the last one of the loop.
+        def inner_fn(index, _load=padded.make_loader(), _q=ops_wrapper("qfp8wt")):
+            return _q(_load(index))
+
+        body = dataclasses.replace(
+            q.data, ranges=[sympy.Integer(s) for s in size], inner_fn=inner_fn
+        )
+        q.layout = FixedLayout(
+            device, q.get_dtype(), body.ranges, [sympy.Integer(n), sympy.S.One]
+        )
+        replace_computed_buffer_body(
+            q,
+            body,
+            graph.operations,
+            pass_name="insert_bmm_padding",
+            reason="pad the qfp8wt weight's K (#2831)",
+        )
 
 
 def _padded_extent(
@@ -607,6 +758,7 @@ def insert_bmm_padding(graph: GraphLowering) -> None:
     Deduplication of identical constants across multiple pad calls happens later
     at the IR level via dedup_and_promote_constants.
     """
+    _pad_qfp8wt_weights(graph)
     operations = graph.operations
     for op in list(operations):
         if not isinstance(op, ComputedBuffer):
@@ -658,6 +810,8 @@ def insert_bmm_padding(graph: GraphLowering) -> None:
                 ),
                 None,
             )
+        if y_host_k_dim == 0 and _qfp8wt_padded_k(y_dep.name, k_val):
+            continue  # padded at its producer by _pad_qfp8wt_weights
 
         # When y's buffer does not hold K as one whole host dim, pad a copy of what
         # the matmul reads instead.  A read that a loop moves every trip keeps the
