@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from torch._inductor.ir import Buffer, Operation
@@ -20,10 +21,12 @@ from torch_spyre._inductor.constants import (
     SPYRE_CORES,
     SPYRE_LX_ALLOCATION_GRANULARITY_BYTES,
     SPYRE_LX_BYTES,
+    SPYRE_STICK_BYTES,
 )
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.optimizer.flags import (
     Optimization,
+    PortFact,
     Rule,
     every,
 )
@@ -38,6 +41,12 @@ from torch_spyre._inductor.optimizer.nodes import (
     ScanNode,
     ScatterNode,
 )
+from torch_spyre._inductor.optimizer.steps import (
+    CopyOut,
+    Relayout,
+    Restickify,
+    Step,
+)
 
 
 @dataclass(frozen=True)
@@ -48,7 +57,10 @@ class Hardware:
     cores: int
     lx_bytes: int
     alignment: int
+    stick_bytes: int
+    facts: PortFact | None
     rules: Rule | None
+    steps: frozenset[type[Step]]
     optimizations: Optimization | None
 
 
@@ -57,7 +69,10 @@ SPYRE_V1 = Hardware(
     cores=SPYRE_CORES,
     lx_bytes=SPYRE_LX_BYTES,
     alignment=SPYRE_LX_ALLOCATION_GRANULARITY_BYTES,
+    stick_bytes=SPYRE_STICK_BYTES,
+    facts=every(PortFact),
     rules=every(Rule),
+    steps=frozenset({CopyOut, Restickify, Relayout}),
     optimizations=every(Optimization),
 )
 
@@ -76,6 +91,15 @@ SHARED_NODE_CLASSES: tuple[type[OpNode], ...] = (
     ScanNode,
     PointwiseNode,
 )
+
+
+def replace_class(
+    classes: Sequence[type[OpNode]], old: type[OpNode], new: type[OpNode]
+) -> tuple[type[OpNode], ...]:
+    """The tuple with ``new`` in ``old``'s place, so a card keeps the shared order."""
+    assert issubclass(new, old), f"{new.__name__} is not a subclass of {old.__name__}"
+    position = classes.index(old)
+    return (*classes[:position], new, *classes[position + 1 :])
 
 
 # One tuple of node classes per card. For more than one card each node should

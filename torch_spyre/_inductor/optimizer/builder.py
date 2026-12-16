@@ -20,11 +20,14 @@ from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import (
     ComputedBuffer,
     Operation,
+    Reduction,
     StorageBox,
     TensorBox,
 )
 from torch._inductor.virtualized import V
 
+from torch_spyre._C import ElementArrangement
+from torch_spyre._inductor.constants import CONV_OPS, POOL_OPS, STAGGERED_EAS
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.ir import FixedTiledLayout
 from torch_spyre._inductor.loop_facts import counted_loop_path, enclosing_loops
@@ -33,9 +36,13 @@ from torch_spyre._inductor.padding import _restickify_input, is_restickify_op
 from torch_spyre._inductor.pass_utils import (
     op_read_writes,
     trip_count_estimate,
+    try_device_coordinates,
 )
 from torch_spyre._inductor.loop_queries import LoopProgram
+from torch_spyre._inductor.optimizer.flags import PortFact, common, union
 from torch_spyre._inductor.optimizer.graph import (
+    DataEdge,
+    InPort,
     SpyreOptimizationGraph,
 )
 from torch_spyre._inductor.work_division import (
@@ -56,6 +63,7 @@ from torch_spyre._inductor.optimizer.nodes import (
     InputNode,
     OpNode,
     OpaqueNode,
+    ScatterNode,
     is_loop_carry_update,
     _write,
     stick_axis,
@@ -66,9 +74,46 @@ from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.scratchpad.utils import (
     buffer_lifetimes,
 )
+from torch_spyre._inductor.work_division_constraints import (
+    _direct_read_source_dep,
+    overlapping_coordinate_extents,
+)
 
 if TYPE_CHECKING:
     from torch_spyre._inductor.scratchpad.allocator import DrainPlan
+
+# Reads these ops make through dedicated window fields, not overlapping coordinates.
+_WINDOWED_OPS = frozenset({*CONV_OPS, *POOL_OPS})
+
+
+def layout_facts(layout: FixedTiledLayout | None) -> PortFact | None:
+    """The port facts a tensor's element arrangement gives; None when it gives
+    none."""
+    if layout is None:
+        return None
+    arrangement = layout.device_layout.element_arrangement
+    facts: PortFact | None = None
+    if arrangement == ElementArrangement.QFP8WT:
+        facts = PortFact.QFP8WT
+    if arrangement in STAGGERED_EAS:
+        facts = union(facts, PortFact.STAGGERED_EA)
+    return facts
+
+
+def reads_overlapping_window(layout: FixedTiledLayout, dep: MemoryDep) -> bool:
+    """Whether a read's device coordinates sweep overlapping element ranges."""
+    coordinates = try_device_coordinates(layout.device_layout, dep, None)
+    for coordinate in coordinates[:-1] if coordinates else ():
+        symbols = coordinate.free_symbols
+        if any(symbol not in dep.ranges for symbol in symbols):
+            continue
+        try:
+            ranges = {symbol: int(dep.ranges[symbol]) for symbol in symbols}
+        except TypeError:
+            continue
+        if overlapping_coordinate_extents(coordinate, ranges):
+            return True
+    return False
 
 
 def committed_core_division(
@@ -172,6 +217,7 @@ class _Build:
     def __init__(
         self, builder: Builder, lowering: GraphLowering, division_is_fixed: bool
     ) -> None:
+        self.hardware = builder.hardware
         self.factory = builder.ops
         self.lowering = lowering
         self.division_is_fixed = division_is_fixed
@@ -201,6 +247,7 @@ class _Build:
             else:
                 self._add_node(op)
         self._connect_edges()
+        self._set_port_facts()
         self._set_deferred_writes()
         self._set_lifetimes()
         return self.graph
@@ -293,6 +340,64 @@ class _Build:
                 if isinstance(node, ComputeNode) and node.writes_into is producer:
                     edge.in_place = True
 
+    def _set_port_facts(self) -> None:
+        for node in self.graph.nodes:
+            op = self.op_of.get(node.name)
+            out = node.out_port()
+            if out is not None:
+                layout = node.layout
+                if layout is None and isinstance(node, ComputeNode):
+                    layout = node.writes_into.layout if node.writes_into else None
+                out.facts = common(layout_facts(layout), self.hardware.facts)
+            for port in node.in_ports():
+                if port.edge is None:
+                    layout = node.layout if isinstance(node, ScatterNode) else None
+                    port.facts = common(layout_facts(layout), self.hardware.facts)
+                    continue
+                layout = self._read_layout(port.edge)
+                facts = layout_facts(layout)
+                if isinstance(node, ComputeNode):
+                    assert op is not None and isinstance(op, ComputedBuffer)
+                    if (
+                        layout is not None
+                        and self._overlaps(op)
+                        and reads_overlapping_window(layout, self._read_dep(op, port))
+                    ):
+                        facts = union(facts, PortFact.OVERLAPPING_READ)
+                    record = getattr(op, "_read_copy_elision_record", None)
+                    if (
+                        record is not None
+                        and port.source == record.copy_name
+                        and _direct_read_source_dep(op) is not None
+                    ):
+                        facts = union(facts, PortFact.DIRECT_READ_SOURCE)
+                port.facts = common(facts, self.hardware.facts)
+
+    @staticmethod
+    def _read_layout(edge: DataEdge) -> FixedTiledLayout | None:
+        """The layout the consumer reads, ``None`` for a producer with no tiled one."""
+        producer = edge.src.node
+        assert producer is not None
+        if not edge.steps and producer.layout is None:
+            return None
+        return edge.read_layout()
+
+    @staticmethod
+    def _overlaps(op: ComputedBuffer) -> bool:
+        return not (
+            isinstance(op.data, Reduction) and op.data.reduction_type in _WINDOWED_OPS
+        )
+
+    @staticmethod
+    def _read_dep(op: ComputedBuffer, port: InPort) -> MemoryDep:
+        return next(
+            dep
+            for dep in op_read_writes(op).reads
+            if isinstance(dep, MemoryDep)
+            and dep.name == port.source
+            and dep.index == port.index
+        )
+
     def _set_deferred_writes(self) -> None:
         from torch_spyre._inductor.scratchpad.allocator import validated_drain_plans
 
@@ -304,6 +409,7 @@ class _Build:
         for storage_name, plan in plans.items():
             storage = self.node_of[storage_name]
             if isinstance(storage, ComputeNode):
+                storage.deferred_write = self.node_of[plan.anchor_op.get_name()]
                 if plan.collective is None:
                     # The storage is held to the graph exit so nothing shares its
                     # address before the drain reads it.

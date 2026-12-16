@@ -41,6 +41,8 @@ class Step(ABC):
     is not its first write and last read.
     """
 
+    CHOSEN: ClassVar[bool]  # chosen by the solve, or forced
+    LOCATIONS: ClassVar[frozenset[Memory]]  # where it may live
     CHANGES: ClassVar[frozenset[str]]  # what it changes: "layout", "view", "memory"
     resident: bool | None = None
     offset: int | None = None
@@ -68,6 +70,8 @@ class Step(ABC):
 
 @dataclass(eq=False, kw_only=True)
 class CopyOut(Step):
+    CHOSEN = False
+    LOCATIONS = frozenset({Memory.HBM})
     CHANGES = frozenset({"memory"})
 
     def accepts(
@@ -83,6 +87,8 @@ class CopyOut(Step):
 
 @dataclass(eq=False, kw_only=True)
 class Restickify(Step):
+    CHOSEN = False
+    LOCATIONS = frozenset({Memory.LX, Memory.HBM})
     CHANGES = frozenset({"layout"})
     # The op's iteration axes and its committed division; ``core_division`` is None when
     # the solve decides it. ``split_domain`` is the factors each axis may take.
@@ -113,7 +119,11 @@ class Restickify(Step):
 
 @dataclass(eq=False, kw_only=True)
 class Relayout(Step):
+    CHOSEN = True
+    LOCATIONS = frozenset({Memory.LX, Memory.HBM})
     CHANGES = frozenset({"view"})
+    # Lets a completed-reduction route read only the last core of each K group.
+    reduction_split: int | None = None
 
     def accepts(
         self, layout: FixedTiledLayout, view: PerCoreView | None, memory: Memory

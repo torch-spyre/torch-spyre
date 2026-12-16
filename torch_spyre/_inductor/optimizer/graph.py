@@ -26,6 +26,8 @@ from typing import TYPE_CHECKING
 import sympy
 
 from torch_spyre._inductor.core_mapping import PerCoreView
+from torch_spyre._inductor.ir import FixedTiledLayout
+from torch_spyre._inductor.optimizer.flags import PortFact
 from torch_spyre._inductor.optimizer.steps import Step
 from torch_spyre._inductor.work_division import Axis
 
@@ -42,6 +44,7 @@ class InPort:
     operand: int
     index: sympy.Expr
     axis_map: dict[Axis, int] = field(default_factory=dict)
+    facts: PortFact | None = None
     source: str | None = None  # the buffer the operand reads, None if it reads none
     view: PerCoreView | None = None  # how the consumer slices what it reads
     node: "OpNode | None" = None
@@ -54,6 +57,7 @@ class OutPort:
     axis walks."""
 
     axis_map: dict[Axis, int] = field(default_factory=dict)
+    facts: PortFact | None = None
     index: sympy.Expr | None = None  # None for a node that writes no index
     node: "OpNode | None" = None
     edges: list["DataEdge"] = field(default_factory=list)
@@ -82,6 +86,14 @@ class DataEdge:
             ordered = ordered[ordered.index(entry) + 1 :]
         return ordered[0] if ordered else None
 
+    def read_layout(self) -> FixedTiledLayout:
+        """The layout the consumer reads: the last step's, else the producer's."""
+        for step in reversed(sorted(self.steps, key=_position)):
+            if step.layout is not None:
+                return step.layout
+        assert self.src.node is not None and self.src.node.layout is not None
+        return self.src.node.layout
+
     def read_view(self) -> PerCoreView | None:
         """The view the consumer reads: the last step's, else the producer's."""
         for step in reversed(sorted(self.steps, key=_position)):
@@ -102,12 +114,13 @@ class SpyreOptimizationGraph:
     data edges.
 
     ``order`` holds the nodes and the pinned steps that were already ops, in program
-    order.
+    order. ``cuts`` holds the positions in ``order`` where the solve cut a loop nest.
     """
 
     nodes: list["OpNode"] = field(default_factory=list)
     order: list["OpNode | Step"] = field(default_factory=list)
     data_edges: list[DataEdge] = field(default_factory=list)
+    cuts: set[int] = field(default_factory=set)
     _steps: dict["OpNode | Step", int] = field(default_factory=dict, repr=False)
 
     def add(self, node: "OpNode") -> "OpNode":
