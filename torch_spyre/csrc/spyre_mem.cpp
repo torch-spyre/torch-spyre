@@ -2532,6 +2532,123 @@ at::Tensor spyre_shard_view(const at::Tensor& sharded, int64_t shard_index) {
   return view;
 }
 
+// Whether a D2H copy of the Spyre tensor `self` must DMA its whole physical
+// allocation into a CPU buffer and apply the view there, instead of copying
+// the view directly. That is the case when:
+//   (a) the tensor is expanded/repeated, where we transfer the minimal
+//       amount of data over DMA and allow the CPU to perform the
+//       expand/repeat.
+//   (b) the tensor is sliced along a tiled dimension, starts in the middle
+//       of a tile, and goes beyond the tile it starts in.
+//   (c) the tensor is sliced along a dimension not in the stride_map.
+//   (d) the tensor is a slice of a tensor with an element-arrangement
+//       shuffle (DL16_TO_FP32, FP32_TO_DL16, QFP8CH).
+//
+// Takes the view's geometry, so a caller can ask before building the view.
+bool d2h_stages_whole_allocation(c10::IntArrayRef sizes,
+                                 c10::IntArrayRef strides,
+                                 int64_t storage_offset,
+                                 const SpyreTensorImpl& impl) {
+  const bool expanded = std::ranges::any_of(
+      strides, [](const int64_t& stride) { return stride < 1; });
+  const int64_t numel = c10::multiply_integers(sizes);
+  const int64_t dma_numel = c10::multiply_integers(impl.dma_sizes);
+  if (expanded || dma_numel < numel) {
+    return true;
+  }
+  if (dma_numel == numel) {
+    return false;
+  }
+  const auto& stl = impl.spyre_layout;
+  // (d) A slice of a tensor with an element-arrangement shuffle: the shuffle
+  // in the DCI describes the whole tensor, while flex packs only the sticks a
+  // slice touches, so a direct copy of the slice can return wrong values or
+  // fail in the data conversion (#6705). Copy the whole allocation, which
+  // converts correctly, and slice it on the CPU.
+  // TODO(#6705): this copies the whole allocation for every slice, including
+  // slices a direct copy gets right (whole stick pairs of DL16_TO_FP32,
+  // FP32_TO_DL16 and QFP8CH slices whose entries stay in range). Copy slices
+  // directly once flex's makeCompactDci rebases *_dimwise_ea_ onto the compact
+  // buffer; until then, staging only the slices that need it would cut the
+  // cost.
+  if (is_ea_staggered(stl.element_arrangement)) {
+    return true;
+  }
+  const std::vector<std::vector<int>> tile_map =
+      get_tile_map(impl.dma_sizes, impl.dma_strides, stl);
+  // Iterate through each dimension in self and ensure it either is found
+  // in dma_strides or is a valid view of a stride in dma_strides.
+  //
+  // Dimensions that are not views will be found in dma_strides and the
+  // tile_map. These dimensions are also checked to ensure they are valid
+  // slices within the tile(s) they reside.
+  //
+  // Dimensions that are views will not be found in dma_strides or the
+  // tile_map. These dimensions are also checked to ensure all views of
+  // dma_sizes[n] have a product equal to dma_sizes[n] (no slice).
+  const int self_rank = static_cast<int>(sizes.size());
+  const int dma_rank = impl.dma_strides.size();
+  std::vector<bool> is_view(dma_rank, false);
+  std::vector<int64_t> view_sizes(dma_rank, 1);
+  for (int i = 0; i < self_rank; i++) {
+    const int64_t stride = strides[i];
+    const int64_t size = sizes[i];
+    if (size == 1) continue;
+    for (int j = 0; j < dma_rank; j++) {
+      const int64_t dma_size = impl.dma_sizes[j];
+      if (dma_size == 1) continue;
+      const int64_t dma_stride = impl.dma_strides[j];
+      const int64_t next_stride = dma_size * dma_stride;
+      if (stride < dma_stride || stride >= next_stride) continue;
+      if (size != dma_size) {
+        // Try to find the index in the tile_map for this stride.
+        size_t index = 0;
+        for (; index < tile_map[j].size(); index++) {
+          const int tile_index = tile_map[j][index];
+          if (stl.stride_map[tile_index] == stride) break;
+        }
+        if (index < tile_map[j].size()) {
+          // If the index was found in the tile_map we ensure that the
+          // sliced start and size are in a valid locations within the
+          // tile(s).
+          const int64_t next_tile_stride =
+              index + 1 < tile_map[j].size()
+                  ? stl.stride_map[tile_map[j][index + 1]]
+                  : next_stride;
+          const int64_t tile_size = next_tile_stride / stride;
+          const int64_t offset = storage_offset % next_stride;
+          const int64_t dim_offset = offset / stride;
+          const int64_t tile_offset = dim_offset % tile_size;
+          if (tile_offset != 0 && tile_offset + size > tile_size) {
+            // Technically this is a slice, but the slice is on a tiled
+            // dimension, starts in the middle of a tile, and goes beyond
+            // the tile it starts in.
+            return true;
+          }
+        } else {
+          // If the index was not found in the tile_map then this size is
+          // a view of the original dimension in dma_sizes.
+          is_view[j] = true;
+        }
+      }
+      view_sizes[j] *= size;
+      break;
+    }
+  }
+  for (int i = 0; i < dma_rank; i++) {
+    if (is_view[i] && view_sizes[i] != impl.dma_sizes[i]) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool d2h_stages_whole_allocation(const at::Tensor& self,
+                                 const SpyreTensorImpl& impl) {
+  return d2h_stages_whole_allocation(self.sizes(), self.strides(),
+                                     self.storage_offset(), impl);
+}
+
 // Copy between a CPU tensor and a sharded Spyre tensor one shard at a time:
 // each shard goes through the ordinary layout-aware copy into (or out of) a
 // single-chunk view of its own chunk. Whole-tensor copies use the fast path
@@ -2541,10 +2658,11 @@ at::Tensor spyre_shard_view(const at::Tensor& sharded, int64_t shard_index) {
 // synchronize. Either way the copy is blocking: the destination is valid
 // only after every shard copy has completed.
 //
-// A box view of a sharded tensor (see sharded_box) is copied to the
-// CPU from the shards it overlaps: each of them is copied whole into a CPU
-// staging buffer, and the part inside the box is copied out of it on the
-// CPU. Copies into a box view are not supported yet.
+// A box view of a sharded tensor (see sharded_box) is copied to the CPU
+// from the shards it overlaps, and of each only the part inside the box,
+// copied as a view of the shard. A part the copy path would stage whole
+// (d2h_stages_whole_allocation) is taken on the CPU from its shard, staged
+// whole once. Copies into a box view are not supported yet.
 void copy_sharded(const at::Tensor& self, const at::Tensor& dst) {
   const bool host2device = self.is_cpu() && spyre_is_sharded(dst);
   const at::Tensor& sharded = host2device ? dst : self;
@@ -2729,14 +2847,44 @@ void copy_sharded(const at::Tensor& self, const at::Tensor& dst) {
       // staging must outlive the DMA; synchronize per shard.
       stream.synchronize();
     } else {
-      at::Tensor staging = at::empty(shard.sizes(), host.options());
-      stream.copyAsync(shard, staging);
-      stream.synchronize();
-      at::Tensor part = staging.narrow(dim, lo - i * extent, hi - lo);
+      // Copy only shard i's part of the box (issue #6890): a view of the
+      // shard with the part's start, in shard-local elements, and sizes. A
+      // direct copy of that view narrows the DMA to the sticks the part
+      // spans where copyAsync can (see narrowD2HRange). When
+      // the copy path would stage the view's whole allocation instead,
+      // stage the shard here and take the part on the CPU, so the part is
+      // copied on the host once, not twice. The staging tensors are dense:
+      // a strided host slice cannot be a D2H destination (see the fast path
+      // above).
+      std::vector<int64_t> part_sizes = box->sizes;
+      part_sizes[dim] = hi - lo;
+      int64_t part_offset = shard.storage_offset();
       for (int64_t d = 0; d < rank; ++d) {
-        if (d != dim) part = part.narrow(d, box->start[d], box->sizes[d]);
+        const int64_t start = d == dim ? lo - i * extent : box->start[d];
+        part_offset += start * shard.stride(d);
       }
-      host_slice.copy_(part);
+      if (d2h_stages_whole_allocation(
+              part_sizes, shard.strides(), part_offset,
+              *spyre_impl_or_reject(shard, "a copy", kCopyAdvice))) {
+        at::Tensor staging = at::empty(shard.sizes(), host.options());
+        stream.copyAsync(shard, staging);
+        // staging must outlive the DMA; synchronize per shard.
+        stream.synchronize();
+        at::Tensor whole = staging.narrow(dim, lo - i * extent, hi - lo);
+        for (int64_t d = 0; d < rank; ++d) {
+          if (d != dim) whole = whole.narrow(d, box->start[d], box->sizes[d]);
+        }
+        host_slice.copy_(whole);
+      } else {
+        const at::Tensor part =
+            shard.as_strided(part_sizes, shard.strides(), part_offset);
+        at::Tensor staging = at::empty(part_sizes, host.options());
+        stream.copyAsync(part, staging);
+        // staging and the shard view must outlive the DMA; synchronize per
+        // shard.
+        stream.synchronize();
+        host_slice.copy_(staging);
+      }
     }
   }
 }
@@ -2775,125 +2923,17 @@ at::Tensor spyre_copy_from(const at::Tensor& self, const at::Tensor& dst,
     stream = getCurrentStream(self.device());
     // D2H staging path: DMA the full physical allocation into a CPU buffer
     // using dma_sizes/dma_strides/spyre_layout (the layout the data was
-    // written with), then apply the logical view on the CPU side.
-    //
-    // This path is taken when:
-    //   (a) the tensor is expanded/repeated, where we transfer the minimal
-    //       amount of data over DMA and allow the CPU to perform the
-    //       expand/repeat.
-    //   (b) the tensor is sliced along a tiled dimension, starts in the middle
-    //       of a tile, and goes beyond the tile it starts in.
-    //   (c) the tensor is sliced along a dimension not in the stride_map.
-    //   (d) the tensor is a slice of a tensor with an element-arrangement
-    //       shuffle (DL16_TO_FP32, FP32_TO_DL16, QFP8CH).
-    if (self_impl != nullptr) {
-      auto* spyre_impl = self_impl;
-      const bool expanded = std::ranges::any_of(
-          self.strides(), [](const int64_t& stride) { return stride < 1; });
-      const int64_t dma_numel = c10::multiply_integers(spyre_impl->dma_sizes);
-      if (expanded || dma_numel < self.numel()) {
-        non_overlapping_and_dense = false;
-        c10::IntArrayRef alloc_sizes(spyre_impl->dma_sizes);
-        c10::IntArrayRef alloc_strides(spyre_impl->dma_strides);
-        alloc_view = at::as_strided(self, alloc_sizes, alloc_strides,
-                                    /*storage_offset=*/0);
-        cpu_alloc = at::empty(alloc_sizes, dst.options());
-        copy_from = &alloc_view;
-        copy_to = &cpu_alloc;
-      } else if (dma_numel > self.numel()) {
-        auto stl = spyre_impl->spyre_layout;
-        // (d) A slice of a tensor with an element-arrangement shuffle: the
-        // shuffle in the DCI describes the whole tensor, while flex packs only
-        // the sticks a slice touches, so a direct copy of the slice can return
-        // wrong values or fail in the data conversion (#6705). Copy the whole
-        // allocation, which converts correctly, and slice it on the CPU.
-        // TODO(#6705): this copies the whole allocation for every slice,
-        // including slices a direct copy gets right (whole stick pairs of
-        // DL16_TO_FP32, FP32_TO_DL16 and QFP8CH slices whose entries stay in
-        // range). Copy slices directly once flex's makeCompactDci rebases
-        // *_dimwise_ea_ onto the compact buffer; until then, staging only the
-        // slices that need it would cut the cost.
-        if (is_ea_staggered(stl.element_arrangement)) {
-          non_overlapping_and_dense = false;
-        }
-        const std::vector<std::vector<int>> tile_map =
-            get_tile_map(spyre_impl->dma_sizes, spyre_impl->dma_strides, stl);
-        // Iterate through each dimension in self and ensure it either is found
-        // in dma_strides or is a valid view of a stride in dma_strides.
-        //
-        // Dimensions that are not views will be found in dma_strides and the
-        // tile_map. These dimensions are also checked to ensure they are valid
-        // slices within the tile(s) they reside.
-        //
-        // Dimensions that are views will not be found in dma_strides or the
-        // tile_map. These dimensions are also checked to ensure all views of
-        // dma_sizes[n] have a product equal to dma_sizes[n] (no slice).
-        const int self_rank = self.dim();
-        const int dma_rank = spyre_impl->dma_strides.size();
-        std::vector<bool> is_view(dma_rank, false);
-        std::vector<int64_t> view_sizes(dma_rank, 1);
-        for (int i = 0; i < self_rank; i++) {
-          const int64_t stride = self.strides()[i];
-          const int64_t size = self.sizes()[i];
-          if (size == 1) continue;
-          for (int j = 0; j < dma_rank; j++) {
-            const int64_t dma_size = spyre_impl->dma_sizes[j];
-            if (dma_size == 1) continue;
-            const int64_t dma_stride = spyre_impl->dma_strides[j];
-            const int64_t next_stride = dma_size * dma_stride;
-            if (stride < dma_stride || stride >= next_stride) continue;
-            if (size != dma_size) {
-              // Try to find the index in the tile_map for this stride.
-              size_t index = 0;
-              for (; index < tile_map[j].size(); index++) {
-                const int tile_index = tile_map[j][index];
-                if (stl.stride_map[tile_index] == stride) break;
-              }
-              if (index < tile_map[j].size()) {
-                // If the index was found in the tile_map we ensure that the
-                // sliced start and size are in a valid locations within the
-                // tile(s).
-                const int64_t next_tile_stride =
-                    index + 1 < tile_map[j].size()
-                        ? stl.stride_map[tile_map[j][index + 1]]
-                        : next_stride;
-                const int64_t tile_size = next_tile_stride / stride;
-                const int64_t offset = self.storage_offset() % next_stride;
-                const int64_t dim_offset = offset / stride;
-                const int64_t tile_offset = dim_offset % tile_size;
-                if (tile_offset != 0 && tile_offset + size > tile_size) {
-                  // Technically this is a slice, but the slice is on a tiled
-                  // dimension, starts in the middle of a tile, and goes beyond
-                  // the tile it starts in.
-                  non_overlapping_and_dense = false;
-                  break;
-                }
-              } else {
-                // If the index was not found in the tile_map then this size is
-                // a view of the original dimension in dma_sizes.
-                is_view[j] = true;
-              }
-            }
-            view_sizes[j] *= size;
-            break;
-          }
-        }
-        for (int i = 0; i < dma_rank; i++) {
-          if (is_view[i] && view_sizes[i] != spyre_impl->dma_sizes[i]) {
-            non_overlapping_and_dense = false;
-            break;
-          }
-        }
-        if (!non_overlapping_and_dense) {
-          c10::IntArrayRef alloc_sizes(spyre_impl->dma_sizes);
-          c10::IntArrayRef alloc_strides(spyre_impl->dma_strides);
-          alloc_view = at::as_strided(self, alloc_sizes, alloc_strides,
-                                      /*storage_offset=*/0);
-          cpu_alloc = at::empty(alloc_sizes, dst.options());
-          copy_from = &alloc_view;
-          copy_to = &cpu_alloc;
-        }
-      }
+    // written with), then apply the logical view on the CPU side. See
+    // d2h_stages_whole_allocation for when this path is taken.
+    if (self_impl != nullptr && d2h_stages_whole_allocation(self, *self_impl)) {
+      non_overlapping_and_dense = false;
+      c10::IntArrayRef alloc_sizes(self_impl->dma_sizes);
+      c10::IntArrayRef alloc_strides(self_impl->dma_strides);
+      alloc_view = at::as_strided(self, alloc_sizes, alloc_strides,
+                                  /*storage_offset=*/0);
+      cpu_alloc = at::empty(alloc_sizes, dst.options());
+      copy_from = &alloc_view;
+      copy_to = &cpu_alloc;
     }
   }
 

@@ -51,7 +51,8 @@ def args(**over):
     """The parsed flags, defaulted as the parser defaults them."""
     base = {"model": None, "run_mode": None, "backend": "spyre", "arch": None, "name": None,
             "tensor_parallel": None, "max_model_len": None, "max_num_seqs": None,
-            "input_len": None, "output_len": None}  # fmt: skip
+            "input_len": None, "output_len": None, "dataset": None, "machine": None,
+            "machine_config": None, "machine_notes": None}  # fmt: skip
     return SimpleNamespace(**{**base, **over})
 
 
@@ -201,6 +202,38 @@ def test_the_arch_is_recorded_only_when_given():
     assert row(arch="s390x")["run_props"] == {"arch": "s390x"}
 
 
+def test_the_dataset_and_hardware_config_key_the_benchmark_and_the_name():
+    """One model on two datasets (or two card counts) is two series, so both are identity props and
+    both name-token: the ingest hashes sorted(props) into benchmark_id."""
+    got = row(dataset="trace-cics", machine_config="spyre-4card")
+    assert got["name"] == "serving_gpt-oss-20b-bf16_ds-trace-cics_mc-spyre-4card_c5_n200"
+    assert got["props"]["dataset"] == "trace-cics"
+    assert got["props"]["machine_config"] == "spyre-4card"
+
+
+def test_the_machine_and_notes_are_run_context_not_identity():
+    got = row(machine="spyre-node7", machine_notes="warm cache")
+    assert got["run_props"] == {"machine": "spyre-node7", "machine_notes": "warm cache"}
+    assert not {"machine", "machine_notes"} & set(got["props"])
+    assert "node7" not in got["name"]
+
+
+def test_a_blank_metadata_flag_is_not_recorded_at_all():
+    assert row(dataset="  ", machine="", machine_config="\t", machine_notes=" ") == row()
+
+
+def test_a_free_text_dataset_is_kept_verbatim_and_slugged_in_the_name():
+    got = row(dataset="aiops_200 prompts")
+    assert got["props"]["dataset"] == "aiops_200 prompts"
+    assert got["name"] == "serving_gpt-oss-20b-bf16_ds-aiops-200-prompts_c5_n200"
+
+
+def test_a_name_override_keeps_the_metadata_props():
+    got = row(name="whatever", dataset="trace-ims")
+    assert got["name"] == "whatever"
+    assert got["props"]["dataset"] == "trace-ims"
+
+
 @pytest.mark.parametrize("record,problem", [
     ({"model_id": "m"}, "not a vllm bench result"),
     ({"request_throughput": "nope"}, "no metric in it"),
@@ -229,6 +262,32 @@ def test_the_ingest_validator_accepts_what_this_writes(tmp_path):
     assert code == 0
     (entry,) = offline.benchmark_entries(out)
     assert entry["name"] == "serving_gpt-oss-20b-bf16_c5_n200"
+
+
+def test_the_ingest_validator_accepts_the_dataset_and_machine_metadata(tmp_path):
+    offline = pytest.importorskip("spyre_clickhouse_ingest.offline")
+    out = tmp_path / "results.json"
+    code, _, _ = run_cli(str(write(tmp_path, SERVE)), "--arch", "s390x", "--dataset", "trace-cics",
+                         "--machine-config", "spyre-4card", "--machine", "spyre-node7",
+                         "--machine-notes", "warm cache", "--out", str(out))  # fmt: skip
+    assert code == 0
+    (entry,) = offline.benchmark_entries(out)
+    assert entry["props"]["dataset"] == "trace-cics"
+    assert entry["props"]["machine_config"] == "spyre-4card"
+    assert entry["run_props"] == {"arch": "s390x", "machine": "spyre-node7", "machine_notes": "warm cache"}
+
+
+def test_two_datasets_are_two_benchmarks():
+    """The use case: the same model measured on two datasets must not merge into one trend line.
+    dataset is in disc_keys, so the ingest derives a different benchmark_id for each."""
+    bundle = pytest.importorskip("spyre_clickhouse_ingest.bundle")
+    identity = pytest.importorskip("spyre_clickhouse_ingest.identity")
+    a, b = row(dataset="trace-cics"), row(dataset="trace-db2")
+    ea, eb = bundle.generic_entries([a, b])
+    assert "dataset" in ea["disc_keys"]
+    ids = {identity.BenchmarkId.derive("spyre-inference", e["name"], e["tags"], e["disc"], e["disc_keys"])
+           for e in (ea, eb)}  # fmt: skip
+    assert len(ids) == 2
 
 
 def test_two_models_under_one_reused_name_are_two_benchmarks():
@@ -276,6 +335,19 @@ def test_one_file_merges_the_rows_of_every_input(tmp_path):
     code, _, _ = run_cli(*inputs, "--model", "qwen05b", "--out", str(out))
     assert code == 0
     assert len(json.loads(out.read_text())["benchmarks"]) == 2
+
+
+def test_the_same_model_on_two_datasets_writes_two_results_files(tmp_path):
+    """Each --dataset is its own invocation, so the two runs land in one directory under names the
+    dataset token keeps apart -- neither overwrites the other."""
+    out = tmp_path / "out"
+    source = str(write(tmp_path, SERVE))
+    codes = [run_cli(source, "--dataset", dataset, "--out", str(out) + "/")[0] for dataset in ("trace-cics", "trace-db2")]  # fmt: skip
+    assert codes == [0, 0]
+    assert sorted(p.name for p in out.glob("*.json")) == [
+        "serving_gpt-oss-20b-bf16_ds-trace-cics_c5_n200.json",
+        "serving_gpt-oss-20b-bf16_ds-trace-db2_c5_n200.json",
+    ]  # fmt: skip
 
 
 @pytest.mark.parametrize("argv,problem", [
