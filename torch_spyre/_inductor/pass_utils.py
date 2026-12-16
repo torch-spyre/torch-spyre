@@ -23,6 +23,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
+    Iterable,
     Mapping,
     NamedTuple,
     Optional,
@@ -5091,6 +5092,34 @@ def is_index_masking_op(op: Operation) -> bool:
         and isinstance(op.data, Reduction)
         and op.data.reduction_type in INDEX_MASKING_OPS
     )
+
+
+def index_masking_search_axis(
+    output_coords: Sequence[sympy.Expr],
+    index_coords: Sequence[sympy.Expr],
+    loops: Iterable[sympy.Symbol],
+) -> Optional[sympy.Symbol]:
+    """The loop of the dim a keep_by_index / mask_by_index searches.
+
+    ``output_coords`` and ``index_coords`` are the device coordinates of the
+    op's write and of its read of the indices operand. The search axis is the
+    simplest output device coordinate absent from the indices operand. A
+    broadcast indices input can omit unrelated output/batch axes, so one
+    simplest such coordinate is selected rather than every absent symbol.
+    Returns the first of ``loops`` in that coordinate, or ``None`` when there
+    is no such coordinate.
+    """
+    candidates = [
+        coord
+        for coord in output_coords
+        if coord.free_symbols and not any(coord.equals(index) for index in index_coords)
+    ]
+    if not candidates:
+        return None
+    search_coord = min(
+        candidates, key=lambda coord: (len(coord.free_symbols), str(coord))
+    )
+    return next((axis for axis in loops if axis in search_coord.free_symbols), None)
 
 
 def read_with_max_reduction_overlap(

@@ -265,7 +265,10 @@ SPYRE_FP8_OPS = {
 # their metadata is never flattened away.
 FP8_2D_STICK_OPS = ("batchmatmulfp8", "qfp8wt")
 
-TOPK_OPS = {"topkvalue", "topkindex"}
+# The topk that returns indices: it numbers the reduced dim by counting as it
+# scans, so its input must hold that dim in host order (#6880).
+TOPK_INDEX_OP = "topkindex"
+TOPK_OPS = {"topkvalue", TOPK_INDEX_OP}
 _MAX_K_PER_CORE = 4
 TOPK_MAX_K_PER_CORE = _MAX_K_PER_CORE
 # Largest k topkvalue/topkindex accept.

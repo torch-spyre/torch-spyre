@@ -67,6 +67,7 @@ from .pass_utils import (
     build_operation_alignment_inputs,
     concretize_expr,
     device_coordinates,
+    index_masking_search_axis,
     indirect_forbidden_split_syms,
     is_restickify_coords,
     is_scan,
@@ -933,11 +934,8 @@ def keep_by_index_k_split_constraint(ctx: WorkDivConstraintContext) -> Constrain
 def _keep_by_index_search_axis(ctx: WorkDivConstraintContext) -> Symbol | None:
     """The iteration symbol of the keep/mask_by_index full-search output axis.
 
-    The search axis is the simplest output device coordinate absent from the
-    semantic indices operand. A broadcast indices input can omit unrelated
-    output/batch axes, so select one simplest such coordinate rather than every
-    absent symbol. Returns ``None`` for a non-index-masking op or when no such
-    axis exists.
+    See ``index_masking_search_axis``. Returns ``None`` for a non-index-masking
+    op or when no such axis exists.
     """
     if (
         not (
@@ -947,19 +945,8 @@ def _keep_by_index_search_axis(ctx: WorkDivConstraintContext) -> Symbol | None:
         or len(ctx.input_tds) < 2
     ):
         return None
-    index_coords = ctx.input_tds[1].device_coords
-    candidates = [
-        coord
-        for coord in ctx.output_td.device_coords
-        if coord.free_symbols and not any(coord.equals(index) for index in index_coords)
-    ]
-    if not candidates:
-        return None
-    search_coord = min(
-        candidates, key=lambda coord: (len(coord.free_symbols), str(coord))
-    )
-    return next(
-        (axis for axis in ctx.it_space if axis in search_coord.free_symbols), None
+    return index_masking_search_axis(
+        ctx.output_td.device_coords, ctx.input_tds[1].device_coords, ctx.it_space
     )
 
 
