@@ -24,10 +24,17 @@ test_suite_config:
             - LxPlanning.*::test_matrix_norm_keepdim.*_lx_planning_(pointwise|reduction)
             - LxPlanning.*::test_linalg_norm_keepdim.*_lx_planning_(pointwise|reduction)
             - LxPlanning.*::test_argmin_keepdim0.*_lx_planning_(pointwise|reduction)
+            # The argmax copies only: argmin is the same graph and placement
+            # with a key op in front. The 1024, last-position and dim=None
+            # copies run in lx_reduction_index_c.
+            - LxPlanning.*::test_arg_reduce_argmax_(float32|float16)_64x32000_lx_planning_(pointwise|reduction)
+            - LxPlanning.*::test_arg_reduce_argmax_(float32|float16)_dim_0_long(_stick)?_lx_planning_(pointwise|reduction)
+            - LxPlanning.*::test_arg_reduce_argmax_(float32|float16)_long_dim_of_transposed_lx_planning_(pointwise|reduction)
             - LxPlanning.*::test_min_tuple_output_keepdim0.*_lx_planning_(pointwise|reduction)
             - LxPlanning.*::test_logsumexp_keepdim0.*_lx_planning_(pointwise|reduction)
             - LxPlanning.*::test_mean_3d_dim0_keepdim.*_lx_planning_(pointwise|reduction)
             - LxPlanning.*::test_index_copy_.*_lx_planning_(pointwise|reduction)
+            - LxPlanning.*::test_index_put_.*_lx_planning_(pointwise|reduction)
             # Regression guard for LX producer/consumer core->slice agreement
             # (#3374, #3387). Asserts both values and that the buffer stays in LX.
             - LxPlanning.*::test_shared_input_two_reductions.*_lx_planning_(pointwise|reduction)

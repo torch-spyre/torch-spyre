@@ -4,6 +4,13 @@ defaults:
   seed: 123
   atol: 0.005
   rtol: 0.005
+dtypes:
+  - name: bfloat16
+    precision:
+      # rtol 0.008 (> 2^-7 = 0.0078125, the max relative size of one bf16 step):
+      # device results, computed via DLFloat16, can differ from the CPU reference
+      # by one bf16 step.
+      rtol: 0.008
 cases:
   - name: torch.eq.1
     op: torch.eq
@@ -1346,9 +1353,10 @@ cases:
           storage_offset: 0
           dtype: torch.int64
           device: cuda:0
-          init: randint
+          init: randperm
           init_args:
             high: 1024
+            numel: 24
       - tensor:
           shape: [1, 8, 24, 256]
           stride: [49152, 256, 2048, 1]
@@ -2263,9 +2271,10 @@ cases:
           storage_offset: 0
           dtype: torch.int64
           device: cuda:0
-          init: randint
+          init: randperm
           init_args:
             high: 2048
+            numel: 24
       - tensor:
           shape: [1, 1, 24, 512]
           stride: [12288, 512, 512, 1]
@@ -3700,9 +3709,10 @@ cases:
           storage_offset: 0
           dtype: torch.int64
           device: cuda:0
-          init: randint
+          init: randperm
           init_args:
             high: 1024
+            numel: 1
       - tensor:
           shape: [1, 8, 1, 256]
           stride: [2048, 256, 2048, 1]
@@ -4527,9 +4537,10 @@ cases:
           storage_offset: 0
           dtype: torch.int64
           device: cuda:0
-          init: randint
+          init: randperm
           init_args:
             high: 2048
+            numel: 1
       - tensor:
           shape: [1, 1, 1, 512]
           stride: [512, 512, 512, 1]

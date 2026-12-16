@@ -4,6 +4,13 @@ defaults:
   seed: 123
   atol: 0.005
   rtol: 0.005
+dtypes:
+  - name: bfloat16
+    precision:
+      # rtol 0.008 (> 2^-7 = 0.0078125, the max relative size of one bf16 step):
+      # device results, computed via DLFloat16, can differ from the CPU reference
+      # by one bf16 step.
+      rtol: 0.008
 cases:
   - name: torch.eq.1
     op: torch.eq
@@ -1346,9 +1353,10 @@ cases:
           storage_offset: 0
           dtype: torch.int64
           device: cuda:0
-          init: randint
+          init: randperm
           init_args:
             high: 1024
+            numel: 24
       - tensor:
           shape: [1, 8, 24, 256]
           stride: [49152, 256, 2048, 1]
@@ -2146,7 +2154,7 @@ cases:
           device: cuda:0
           init: randint
           init_args:
-            high: 1000
+            high: 128
     description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/moe.py#L402 in grouped_mm_experts_forward, code:
       tokens_per_expert = torch.histc(histc_input, bins=self.num_experts, min=0, max=self.num_experts - 1)'
     kwmap:
@@ -2533,9 +2541,10 @@ cases:
           storage_offset: 0
           dtype: torch.int64
           device: cuda:0
-          init: randint
+          init: randperm
           init_args:
             high: 192
+            numel: 192
       - tensor:
           shape: [192]
           stride: [1]
@@ -3512,9 +3521,10 @@ cases:
           storage_offset: 0
           dtype: torch.int64
           device: cuda:0
-          init: randint
+          init: randperm
           init_args:
             high: 2048
+            numel: 24
       - tensor:
           shape: [1, 2, 24, 512]
           stride: [24576, 512, 1024, 1]
@@ -6549,9 +6559,10 @@ cases:
           storage_offset: 0
           dtype: torch.int64
           device: cuda:0
-          init: randint
+          init: randperm
           init_args:
             high: 1024
+            numel: 1
       - tensor:
           shape: [1, 8, 1, 256]
           stride: [2048, 256, 2048, 1]
@@ -8118,9 +8129,10 @@ cases:
           storage_offset: 0
           dtype: torch.int64
           device: cuda:0
-          init: randint
+          init: randperm
           init_args:
             high: 2048
+            numel: 1
       - tensor:
           shape: [1, 2, 1, 512]
           stride: [1024, 512, 1024, 1]

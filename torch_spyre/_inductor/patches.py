@@ -30,9 +30,34 @@ from torch._inductor.virtualized import V
 
 from . import pass_counters
 from .constants import DEVICE_NAME
+from .errors import Unsupported
 from .logging_utils import get_inductor_logger
 
 logger = get_inductor_logger("patches")
+
+_DYNAMIC_TRUE_MESSAGE = (
+    "torch.compile(dynamic=True). To enable dynamism, declare the varying "
+    "dimension on the tensor and compile with the default dynamic=None:\n"
+    '    x = x.to("spyre", dynamic={0: dict(min=32, max=576, granularity=32)})\n'
+    "    compiled = torch.compile(model, dynamic=None)"
+)
+
+
+def _refuse_dynamic_true() -> None:
+    """Refuse a Spyre compile requested with ``torch.compile(dynamic=True)``.
+
+    ``dynamic=True`` makes every dimension of every input symbolic, with no
+    declared range. Spyre resolves such a symbol to the size of the call being
+    compiled, so the result is a fixed-size binary and a recompile for every new
+    shape: it never provides dynamism, only the appearance of it.
+
+    ``torch.compile(dynamic=True)`` is the only thing that clears
+    ``assume_static_by_default`` for the compile. The default ``dynamic=None``
+    keeps it set, and a dimension marked per tensor (``mark_dynamic``, or
+    ``.to("spyre", dynamic=...)``) never touches it, so neither is refused.
+    """
+    if not torch._dynamo.config.assume_static_by_default:
+        raise Unsupported(_DYNAMIC_TRUE_MESSAGE)
 
 
 @contextmanager
@@ -77,7 +102,9 @@ def _preserve_spyre_input_storage_offsets():
     """
     old_placeholder = GraphLowering.placeholder
 
-    def _spyre_placeholder(self: GraphLowering, target, args, kwargs):
+    # Always returns upstream's result by design: the work is the in-place layout
+    # fix below, and the caller must get exactly what placeholder() returned.
+    def _spyre_placeholder(self: GraphLowering, target, args, kwargs):  # NOSONAR
         result = old_placeholder(self, target, args, kwargs)
         if not isinstance(result, TensorBox):
             return result
@@ -231,6 +258,126 @@ def _resolve_scan_shapes_by_expression():
         _post_grad.resolve_shape_to_proxy = original
 
 
+DECOMPOSE_SCAN_PARAMS = ("gm",)
+
+
+@contextmanager
+def _clear_scan_scalar_output_error():
+    """Give for_each_tile's #6544 failure a clear message, not a raw exception.
+
+    ``decompose_scan_to_while_loop`` retraces each scan's body and calls
+    ``.item()`` on its loop index, which raises ``DataDependentOutputException``
+    from deep inside PyTorch when the compile's active ``ShapeEnv`` has
+    ``allow_scalar_outputs=False`` -- which Dynamo sets precisely when the
+    enclosing ``torch.compile`` was not called with ``fullgraph=True``.
+
+    Catching it here, around the one call that can raise it for this reason,
+    is deliberately not the same as checking ``allow_scalar_outputs`` ahead of
+    time in an earlier pass: a `for_each_tile` call reached through an AOT
+    decomposition patches the *right* fake mode for its own retrace
+    (``wsr/for_each_tile.py``), so an earlier, ambient check
+    (``detect_fake_mode()`` with no arguments) can see a different, stale
+    mode and reject a graph that was always going to compile fine -- exactly
+    what broke ``test_linear_attention.py`` when tried this way. Catching the
+    exception this call actually raises has no such false-positive risk.
+
+    The wrapper is installed only over the signature it was written against,
+    like ``_resolve_scan_shapes_by_expression`` above.
+    """
+    from torch._inductor.fx_passes import post_grad as _post_grad
+    from torch._subclasses.fake_tensor import DataDependentOutputException
+
+    original = getattr(_post_grad, "decompose_scan_to_while_loop", None)
+    if original is None:
+        logger.warning(
+            "post_grad.decompose_scan_to_while_loop is absent, so for_each_tile's "
+            "#6544 failure is not given a clear message. Upstream may have "
+            "renamed or moved it."
+        )
+        yield
+        return
+    try:
+        params = tuple(inspect.signature(original).parameters)
+    except (TypeError, ValueError):
+        params = None
+    if params != DECOMPOSE_SCAN_PARAMS:
+        logger.warning(
+            "post_grad.decompose_scan_to_while_loop has parameters %s, the "
+            "#6544 patch was written for %s, so it is not installed. "
+            "for_each_tile's missing-fullgraph failure may surface as a raw "
+            "DataDependentOutputException until this patch is updated or "
+            "removed",
+            params,
+            DECOMPOSE_SCAN_PARAMS,
+        )
+        yield
+        return
+
+    @wraps(original)
+    def decompose_scan_to_while_loop(gm):
+        try:
+            return original(gm)
+        except DataDependentOutputException as e:
+            if e.func is not torch.ops.aten._local_scalar_dense.default:
+                raise
+            raise Unsupported(
+                "for_each_tile needs torch.compile(..., fullgraph=True): "
+                "without it Inductor's scan-to-while_loop decomposition "
+                "cannot call .item() on its loop index."
+            ) from None
+
+    _post_grad.decompose_scan_to_while_loop = decompose_scan_to_while_loop
+    try:
+        yield
+    finally:
+        _post_grad.decompose_scan_to_while_loop = original
+
+
+def _contiguous_stride_first(sizes, strides, false_if_dde=False):
+    """torch's check_contiguous_sizes_strides, but compares the stride before
+    asking size == 1, so a correct stride installs no Ne(size, 1) guard (#6018).
+    Remove if upstream does the same (pytorch/pytorch#203781).
+    tests/inductor/test_contiguity_patch.py checks it against upstream."""
+    from torch.fx.experimental.symbolic_shapes import (
+        guard_or_false,
+        guard_or_true,
+        is_nested_int,
+        statically_known_true,
+    )
+
+    maybe_false = guard_or_false if false_if_dde else bool
+    maybe_true = guard_or_true if false_if_dde else bool
+    expected, expected_max = 1, 1
+    for x, y in reversed(tuple(zip(sizes, strides))):
+        if statically_known_true(y == expected) or statically_known_true(
+            y == expected_max
+        ):
+            pass  # stride as expected: keep checking
+        elif maybe_false(x == 1):
+            continue
+        elif maybe_true(y != expected) and maybe_true(y != expected_max):
+            return False
+        expected_max *= x if is_nested_int(x) else torch.sym_max(x, 1)
+        expected *= x
+    return True
+
+
+@contextmanager
+def _contiguity_stride_first():
+    # Replaces the module attribute, so it reaches only callers that look it up
+    # at call time: the callers inside torch._prims_common do. A caller that
+    # imported the name earlier keeps upstream's version, and torch's C++
+    # contiguity path never calls it.
+    import torch._prims_common as prims_common
+
+    original = prims_common.check_contiguous_sizes_strides
+    prims_common.check_contiguous_sizes_strides = _contiguous_stride_first
+    try:
+        yield
+    finally:
+        prims_common.check_contiguous_sizes_strides = original
+
+
 @contextmanager
 def enable_spyre_context(
     example_inputs: list[InputType],
@@ -264,6 +411,7 @@ def enable_spyre_context(
             set real inputs in the virtualized context for shape inference and
             optimization decisions.
     """
+    _refuse_dynamic_true()
 
     from torch_spyre._inductor.lowering import enable_spyre_lowerings  # your CM
 
@@ -304,6 +452,9 @@ def enable_spyre_context(
         # Spyre has no device-side RNG: replace_random would rewrite aten RNG ops
         # into prims.inductor_random, whose index_expr lowering Spyre cannot codegen.
         "fallback_random": True,
+        # Spyre never fuses (SpyreHeuristics.can_fuse is False), and the reindex
+        # analysis asserts on a for_each_tile loop node (#6496).
+        "loop_reindexing_after_fusion": False,
     }
 
     from torch._inductor.ir import Loops
@@ -345,14 +496,14 @@ def enable_spyre_context(
     GraphLowering._update_scheduler = _spyre_update_scheduler  # type: ignore[method-assign]
 
     # coarse_tile.py's nested output-dim + reduction-dim tiling
-    # (_propagate_tiled_reduction_op) inserts a copy-out op
-    # (_insert_reduction_copy_op) that mutates a pre-loop accumulation buffer
+    # (lower_loop_tiling) inserts a copy-out op
+    # (_lower_reduction) that mutates a pre-loop accumulation buffer
     # (accum_full) so its updated value is visible to the NEXT outer-tile
     # iteration's copy-in. That cross-iteration read has no representation in
     # the single-pass, pre-unroll IR the scheduler's own dead_node_elimination
     # walks, so a copy-out with no other downstream reader looks dead and is
     # removed — even though it is required for correctness. Mark such ops
-    # with _coarse_tile_force_live (see _insert_reduction_copy_op) and force
+    # with _coarse_tile_force_live (see _lower_reduction) and force
     # SchedulerNode.has_side_effects() to report True for them, mirroring how
     # upstream itself protects effectful FallbackKernels from the same DCE
     # pass (torch/_inductor/lowering.py, effectful op handling).
@@ -392,6 +543,8 @@ def enable_spyre_context(
         _preserve_spyre_input_storage_offsets(),
         _unique_operation_names(),
         _resolve_scan_shapes_by_expression(),
+        _clear_scan_scalar_output_error(),
+        _contiguity_stride_first(),
         enable_spyre_lowerings(),
         # Analysis-call counters ride the timing gate: they exist to annotate
         # timing records, and a second knob would let the two disagree.

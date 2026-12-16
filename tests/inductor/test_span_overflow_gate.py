@@ -28,10 +28,14 @@ Each case records what the current lowering produces:
 * the ops the transform adds, by name pattern (``coarse_tile_copy_*``,
   ``..._fill_*``, ``..._combine_*``), which ``scratchpad.coarse_tiling`` and work
   division depend on (``apply_tilings`` sets ``JOINT_TILING_AND_DIVISION_ATTR`` on
-  ops "not in before and with a loop_info");
-* the result against an fp32 reference;
-* that the generated code is deterministic once run-specific ids are
-  normalised, so a later comparison against a new lowering can be trusted.
+  ops "not in before and with a loop_member");
+* the result against an fp32 reference.
+
+(A test that two compiles of one graph give the same generated text lived here, to
+make a comparison against a new lowering trustworthy. The lowering was replaced and
+that comparison is gone. The text it compared includes what the CP-SAT layout
+solver chose, and a parallel search with a few workers does not always return the
+same one of several equally good plans, so the test failed intermittently in CI.)
 
 Cases outside what a replacement will support (more than one level, a chain the
 planner cannot join) are pinned as rejections.
@@ -42,20 +46,33 @@ it is rejected instead.
 """
 
 import contextlib
+import dataclasses
+from types import SimpleNamespace
 from unittest import mock
+from unittest.mock import MagicMock
 
 import pytest
 import regex as re
+import sympy
 import torch
 from torch._inductor.exc import InductorError
 from torch._inductor.utils import run_and_get_code
 
 import torch_spyre  # noqa: F401  registers the "spyre" device
 from torch_spyre._inductor import config
-from torch_spyre._inductor import nonstick_dim_order, passes, work_division
+from torch_spyre._inductor import nonstick_dim_order, work_division
 from torch_spyre._inductor.errors import Unsupported
+from torch_spyre._inductor.loop_queries import LoopProgram
+from torch_spyre._inductor.scratchpad import allocator as allocator_module
+from torch_spyre._inductor.scratchpad import coarse_tiling, ilp_solver_ortools
 from torch_spyre._inductor.scratchpad.coarse_tiling import MAX_SEARCH_TILE_DEPTH
-from torch_spyre._inductor.wsr import coarse_tile, span_overflow_hint_analysis
+from torch_spyre._inductor.scratchpad.plan_solver import (
+    CoreDivision,
+    SolveError,
+    TileAxis,
+    TileSpec,
+)
+from torch_spyre._inductor.wsr import span_overflow_hint_analysis
 from torch_spyre._inductor.wsr.coarse_tile import reject_nested_loops
 from torch_spyre.constants import DEVICE_NAME
 
@@ -80,12 +97,19 @@ def _shaped(shape, seed):
     return (torch.randn(*shape, generator=generator) * 0.05).half()
 
 
+@dataclasses.dataclass
 class _Compiled:
-    def __init__(self, outputs, groups, added, code):
-        self.outputs = outputs
-        self.groups = groups  # [(ops in group, [data type of each], [trip counts])]
-        self.added = added  # names of ops the transform added, in order
-        self.code = code  # normalised generated code
+    outputs: tuple
+    groups: list  # [(ops in group, [data type of each], [trip counts])]
+    added: list  # names of ops the transform added, in order
+    code: str  # normalised generated code
+    # Who applied each group: "pass" (passes.py, before the solve or in a
+    # failed solve's fallback) or "solve" (apply_tilings, after the solve).
+    paths: list
+    # [(op name, why each candidate tiling was dropped)] for each op whose
+    # menu came out empty, for the failure messages of the tests that check
+    # who tiles a group.
+    kept: list
 
 
 _RUN_SPECIFIC = (
@@ -104,12 +128,36 @@ def normalise(text):
     return text
 
 
-def compile_span_overflow(fn, args, limit_bytes):
-    """Compile ``fn`` with span-overflow on and the span limit lowered."""
-    formed, added = [], []
-    original = coarse_tile.coarse_tile_post_stickify
+def compile_span_overflow(fn, args, limit_bytes, *, in_solve=True):
+    """Compile ``fn`` with span-overflow on and the span limit lowered.
+
+    The lowering is watched at ``coarse_tiling.tile_groups``, which both the
+    planner's tilings and the solve's reach. A call inside ``apply_tilings`` is
+    the solve's ("solve"); any other call applies the planner's tilings
+    ("pass"): in the pass, or under CP-SAT for the groups the solve cannot take.
+    Each op whose menu came out empty is recorded with why each candidate was
+    dropped. ``in_solve=False`` keeps every group with the pass."""
+    formed, added, paths, kept = [], [], [], []
+    original = coarse_tiling.tile_groups
+    solve_apply = coarse_tiling.apply_tilings
+    in_solve_apply = [False]
+    menu_of = coarse_tiling._span_overflow_menu
+
+    def solve_applies(choices, graph):
+        in_solve_apply[0] = True
+        try:
+            return solve_apply(choices, graph)
+        finally:
+            in_solve_apply[0] = False
+
+    def record_kept(op, hints, ctx):
+        menu, refused = menu_of(op, hints, ctx)
+        if not menu:
+            kept.append((op.get_name(), refused))
+        return menu, refused
 
     def spy(graph, groups, group_idx_offset=0):
+        path = "solve" if in_solve_apply[0] else "pass"
         before = {op.get_operation_name() for op in graph.operations}
         formed.extend(
             (
@@ -119,6 +167,7 @@ def compile_span_overflow(fn, args, limit_bytes):
             )
             for ops, levels in groups
         )
+        paths.extend(path for _ in groups)
         result = original(graph, groups=groups, group_idx_offset=group_idx_offset)
         added.extend(
             op.get_operation_name()
@@ -127,10 +176,16 @@ def compile_span_overflow(fn, args, limit_bytes):
         )
         return result
 
+    # The one switch for who runs the planner: the pass and LX planning ask it.
+    in_pass = mock.patch.object(
+        allocator_module, "allocator_plans_span_overflow", lambda allocator, g: False
+    )
     torch._dynamo.reset()
     with (
-        mock.patch.object(coarse_tile, "coarse_tile_post_stickify", spy),
-        mock.patch.object(passes, "coarse_tile_post_stickify", spy),
+        mock.patch.object(coarse_tiling, "tile_groups", spy),
+        mock.patch.object(coarse_tiling, "apply_tilings", solve_applies),
+        mock.patch.object(coarse_tiling, "_span_overflow_menu", record_kept),
+        contextlib.nullcontext() if in_solve else in_pass,
         span_limit(limit_bytes),
         config.patch({"ignore_span_overflow_hints": False}),
         torch._inductor.config.patch(force_disable_caches=True),
@@ -143,6 +198,8 @@ def compile_span_overflow(fn, args, limit_bytes):
         formed,
         added,
         normalise("\n".join(code)),
+        paths,
+        kept,
     )
 
 
@@ -181,6 +238,17 @@ CASES = {
         4 * MB,
         [(2, ["Pointwise", "Pointwise"], [2])],
         ["op", "op", r"coarse_tile_copy_", r"coarse_tile_copy_"],
+    ),
+    # In 2-D the planner tiles the stick dim, the outermost device dim of
+    # (M, N). In 3-D it tiles M, which the solver's own tiling space offers
+    # too, so this chain is a group of several ops the solve can take with
+    # tilings other than the planner's (SOLVE_CASES).
+    "pointwise_chain_3d": (
+        lambda a, b, c: (a + b) * c,
+        [(8, 2048, 256)] * 3,
+        4 * MB,
+        [(2, ["Pointwise", "Pointwise"], [2])],
+        ["op", r"coarse_tile_copy_"],
     ),
     # A matmul tiled on an OUTPUT dim has no accumulator: like a pointwise op it
     # computes a tile into a scratch buffer and a coarse_tile_copy_* op writes it out.
@@ -260,53 +328,690 @@ def _matches(added, patterns):
     return True
 
 
-@pytest.mark.parametrize("case", sorted(CASES))
-def test_the_current_lowering_on_a_compiled_span_overflow_graph(case):
-    fn, shapes, limit, groups, patterns = CASES[case]
-    args = [_shaped(shape, seed) for seed, shape in enumerate(shapes)]
-    compiled = compile_span_overflow(fn, args, limit)
+def case_inputs(case):
+    """A case of ``CASES`` as ``compile_span_overflow`` takes it."""
+    fn, shapes, limit, *_ = CASES[case]
+    return fn, [_shaped(shape, seed) for seed, shape in enumerate(shapes)], limit
 
-    assert compiled.groups == groups, compiled.groups
+
+def _compile_and_check(case, **kwargs):
+    """Compile a case, and check its groups, the ops added and the result."""
+    fn, args, limit = case_inputs(case)
+    *_, groups, patterns = CASES[case]
+    compiled = compile_span_overflow(fn, args, limit, **kwargs)
+    assert compiled.groups == groups, (compiled.groups, compiled.kept)
     assert _matches(compiled.added, patterns), (compiled.added, patterns)
     reference = fn(*[a.float() for a in args])
     # fp16 inputs scaled to 0.05 against an fp32 reference; the worst case here is
     # the K-tiled accumulation, about 4e-3. 2e-2 leaves headroom without hiding a
     # wrong tile or a NaN.
     assert _relative_error(compiled.outputs, reference) < 2e-2
+    return compiled
 
 
+def _seeded_ids(high, shape, seed):
+    """Index values, seeded so the plan and the result do not vary by run."""
+    generator = torch.Generator().manual_seed(seed)
+    return torch.randint(0, high, shape, generator=generator, dtype=torch.int64)
+
+
+def test_a_gather_is_tiled_on_a_data_dim():
+    """A gather no core split can place tiles on the table's data dim.
+
+    44 entries is not a whole number of index sticks, so work division leaves the
+    gather on one core and only a tile brings the span down. One level, and a
+    ``coarse_tile_copy_*`` writes each trip into the full output.
+
+    A gather is a pure copy, so the result is exact against the table as the
+    device holds it; the host tensor differs by the fp16 transfer, which happens
+    before the gather.
+    """
+    table = _shaped((8, 256, 256), 0)
+    idx = _seeded_ids(8, (44,), 7)
+    compiled = compile_span_overflow(lambda t, i: t[i], [table, idx], 2 * MB)
+
+    assert compiled.groups == [(1, ["Pointwise"], [4])], compiled.groups
+    assert _matches(compiled.added, ["op", r"coarse_tile_copy_"]), compiled.added
+    expected = table.to(DEVICE_NAME).cpu().float()[idx]
+    assert (compiled.outputs[0] == expected).all()
+
+
+def test_an_embedding_over_a_plain_tensor_table_is_tiled():
+    """The same, for the relayout copy a plain-tensor table needs.
+
+    A gather reads the indexed dim outermost. A plain tensor arrives in the
+    default layout, so a copy of the whole table is inserted ahead of the gather,
+    and for a large table that copy is what overflows -- the gather itself is
+    tiny. It tiles at one level like any other copy.
+    """
+    weight = _shaped((1024, 2816), 1)
+    ids = _seeded_ids(1024, (1, 8), 9)
+    compiled = compile_span_overflow(
+        lambda i, w: torch.nn.functional.embedding(i, w), [ids, weight], 1 * MB
+    )
+
+    assert compiled.groups == [(1, ["Pointwise"], [8])], compiled.groups
+    assert _matches(compiled.added, ["op", r"coarse_tile_copy_"]), compiled.added
+    on_device = weight.to(DEVICE_NAME).cpu().float()
+    assert (compiled.outputs[0] == torch.nn.functional.embedding(ids, on_device)).all()
+
+
+# The cases whose groups the CP-SAT solve takes: all of them. Each menu holds the
+# planner's tiling (the stick dim of a 2-D case, K for the K-tiled matmul) and the
+# other tilings auto tiling offers that fit, such as those of M. The K-tiled matmul
+# stays on K: its M tilings also need K split over 8 cores to keep ``a``'s span
+# within the limit, and the solve's cost model charges that split more than the
+# accumulator.
+SOLVE_CASES = set(CASES)
+
+_CPSAT = {
+    "lx_planning": True,
+    "co_optimizing_lx_planning": True,
+    "layout_solver": "cpsat",
+    # Raise, not warn, when the cost objective cannot be built or lowered. A
+    # menu of several tilings is priced with symbolic tile counts, and the
+    # fallback solve would still tile, so the test would pass without it.
+    "_cpsat_warn_on_cost_expr": False,
+}
+
+needs_ortools = pytest.mark.skipif(
+    ilp_solver_ortools.cp_model is None,
+    reason="the CP-SAT solve, which takes span-overflow tilings, needs ortools",
+)
+
+
+@pytest.mark.parametrize(
+    "in_solve", [False, pytest.param(True, marks=needs_ortools)], ids=["pass", "solve"]
+)
 @pytest.mark.parametrize("case", sorted(CASES))
-def test_the_generated_code_is_deterministic_after_normalising(case):
-    """A comparison against a new lowering is only worth anything if two compiles
-    of the same graph agree. Every case, in one process; for five of them
-    (a copy-out, a K-tiled matmul, a joined group, an output-tiled matmul and an
-    independent pair) two separate processes also gave identical text, which this
-    does not repeat: a spurious difference from a token the normaliser misses
-    would show up here as a failure."""
-    fn, shapes, limit, _, _ = CASES[case]
-    args = [_shaped(shape, seed) for seed, shape in enumerate(shapes)]
-    first = compile_span_overflow(fn, args, limit)
-    second = compile_span_overflow(fn, args, limit)
-    assert first.code == second.code
+def test_the_solve_takes_the_groups_it_can_and_builds_the_same_loops(case, in_solve):
+    """The same groups, added ops and result whether the pass applies the
+    planner's tilings or the solve picks its own. The solve may tile another dim,
+    but the groups record trip counts, not dims. It takes the fewest tiles that
+    fit, as the planner did: more tiles never cost less."""
+    tiled_by = "solve" if in_solve and case in SOLVE_CASES else "pass"
+    with config.patch(_CPSAT if in_solve else {}):
+        compiled = _compile_and_check(case, in_solve=in_solve)
+    assert compiled.paths == [tiled_by] * len(compiled.groups), (
+        compiled.paths,
+        compiled.kept,
+    )
 
 
-@expects_raise
-def test_a_two_level_group_is_rejected():
-    """A matmul too large for one level nests two (``[4, 4]``). The lowering builds
-    one standalone loop per group, so the group is refused (#6088).
+@needs_ortools
+def test_a_failed_solve_applies_the_groups_left_to_it():
+    """When the solve fails, the groups left to it are applied before
+    first-fit placement, by the pass's own apply, so the compile still tiles
+    them."""
+    offered = []
 
-    TODO: when nested loops are supported this becomes a positive test of the
-    two-level group; the case compiled before the rejection and matched fp32 to
-    4e-3."""
-    args = [_shaped((4096, 4096), seed) for seed in range(2)]
-    with pytest.raises(
-        InductorError, match=r"nested loop tiling is not supported.*#6088"
+    def fail(solver, cost_expr):
+        offered.append(
+            sorted(
+                buf.name
+                for buf in solver.buffers
+                if any(
+                    not cd.tiling.is_untiled
+                    for cd in getattr(buf, "core_divisions", None) or ()
+                )
+            )
+        )
+        raise SolveError("failed by the test")
+
+    with (
+        config.patch(_CPSAT),
+        mock.patch.object(
+            ilp_solver_ortools.CpSatLayoutSolver,
+            "plan_layout_and_core_divisions",
+            fail,
+        ),
     ):
-        compile_span_overflow(lambda a, b: a @ b, args, 8 * MB)
+        compiled = _compile_and_check("pointwise_chain_3d")
+
+    # The solve was offered the chain's two tiled ops, and failed.
+    assert len(offered) == 1 and len(offered[0]) == 2, (offered, compiled.kept)
+    assert compiled.paths == ["pass"], compiled.paths
+
+
+@needs_ortools
+def test_only_cpsat_with_ortools_takes_span_overflow_tilings():
+    """The predicate asks ``select_allocator``, so this states the outcome
+    independently: only CP-SAT with ortools takes the menus, and only with
+    span-overflow tiling and LX planning on, whether or not the graph has
+    sharded placements."""
+    on = {"ignore_span_overflow_hints": False, "lx_planning": True}
+    cases = [  # (config changes, ortools present, expected)
+        ({"layout_solver": "cpsat"}, True, True),
+        # Without ortools, cpsat degrades to first-fit placement, which takes
+        # no menus.
+        ({"layout_solver": "cpsat"}, False, False),
+        ({"layout_solver": "simulated_annealing"}, True, False),
+        ({"layout_solver": "cpsat", "ignore_span_overflow_hints": True}, True, False),
+        ({"layout_solver": "cpsat", "lx_planning": False}, True, False),
+    ]
+    decides = allocator_module.solve_decides_span_overflow_tiling
+    for changes, with_ortools, expected in cases:
+        cp_model = ilp_solver_ortools.cp_model if with_ortools else None
+        with (
+            config.patch({**on, **changes}),
+            mock.patch.object(ilp_solver_ortools, "cp_model", cp_model),
+        ):
+            assert decides(SimpleNamespace()) == expected, changes
+    # A graph with sharded placements is planned in the allocator too: the
+    # shard plan runs on the untiled graph, and the solve refuses a group on
+    # sharded storage (``test_span_overflow_tiling_refuses_ops_on_sharded_storage``).
+    sharded = SimpleNamespace(_spyre_sharded_placements={"x": object()})
+    with config.patch({**on, "layout_solver": "cpsat"}):
+        assert decides(sharded)
+
+
+def _stand_in(name):
+    reads = SimpleNamespace(reads=[])
+    return SimpleNamespace(
+        get_name=lambda: name,
+        get_operation_name=lambda: name,
+        get_read_writes=lambda: reads,
+    )
+
+
+def test_a_group_is_left_to_the_solve_only_whole():
+    """A member with an empty menu keeps its whole group out of the solve: it is
+    tiled with the planner's tilings. The other groups' ops get their menus."""
+    spec = TileSpec((TileAxis(host_dim=0, count=2),))
+    ops = [_stand_in(name) for name in ("buf0", "buf1", "buf2")]
+    groups = [(ops[:2], [(10000, 2)]), (ops[2:], [(10001, 2)])]
+    hints = [(op, [object()]) for op in ops]
+
+    def menu(op, hints, ctx):
+        refused = ([], ["the op: inside a for_each_tile region"])
+        return refused if op.get_name() == "buf1" else ([spec], [])
+
+    with mock.patch.multiple(
+        coarse_tiling,
+        span_overflow_groups=lambda graph: (groups, hints),
+        _SolveTilingContext=lambda graph: None,
+        _span_overflow_menu=menu,
+    ):
+        tilings = coarse_tiling.span_overflow_tilings(SimpleNamespace(operations=ops))
+
+    assert tilings.kept == groups[:1]
+    assert tilings.left == groups[1:]
+    assert tilings.menus == {"buf2": (spec,)}
+    assert tilings.dim_hint_assignments == hints
+
+
+_D0, _D1 = (TileSpec((TileAxis(host_dim=dim, count=2),)) for dim in (0, 1))
+
+
+def _menu_of(candidates, *, op_refusal=None, tiling_refusals=None):
+    """``_span_overflow_menu`` on a stand-in op, with the planner's tiling ``_D0``,
+    the given candidates and the given refusals. ``candidates`` may be a
+    function, called in place of the generator."""
+    tiling_refusals = tiling_refusals or {}
+    generate = candidates if callable(candidates) else lambda *args: candidates
+    with (
+        mock.patch.object(
+            coarse_tiling, "_planner_tiling", lambda op, hints: (_D0, None)
+        ),
+        mock.patch.object(coarse_tiling, "_span_overflow_candidates", generate),
+        mock.patch.object(coarse_tiling, "_op_refusal", lambda op, ctx: op_refusal),
+        mock.patch.object(
+            coarse_tiling,
+            "_tiling_refusal",
+            lambda op, spec, ctx, *, planned: tiling_refusals.get(spec),
+        ),
+    ):
+        return coarse_tiling._span_overflow_menu(_stand_in("buf0"), [], None)
+
+
+def test_the_menu_keeps_each_candidate_the_solve_can_take():
+    """Each candidate is checked on its own and the menu keeps their order. A
+    refusal on the op drops every tiling, so it is checked before any candidate
+    is generated."""
+    space = {_D0: "the solver's tiling space does not admit it"}
+    assert _menu_of([_D0, _D1], tiling_refusals=space) == (
+        [_D1],
+        ["d0:2: the solver's tiling space does not admit it"],
+    )
+    assert _menu_of([_D1, _D0]) == ([_D1, _D0], [])
+
+    def generate(*args):
+        raise AssertionError("candidates generated for an op the solve refuses")
+
+    region = "inside a for_each_tile region"
+    assert _menu_of(generate, op_refusal=region) == ([], [f"the op: {region}"])
+
+
+_D0_BY_4 = TileSpec((TileAxis(host_dim=0, count=4),))
+_D2 = TileSpec((TileAxis(host_dim=2, count=2),))
+_K = TileSpec((TileAxis(host_dim=0, count=2, is_reduction=True),))
+
+
+def _candidates(
+    planned=_D0,
+    *,
+    untiled=False,
+    fits=None,
+    evaluable=True,
+    options=None,
+    k_tiles=False,
+):
+    """``_span_overflow_candidates`` on a stand-in op. Auto tiling's enumeration
+    offers ``options`` (by default untiled, ``_D1``, ``_D0`` (the planner's),
+    ``_D0_BY_4``, ``_D2`` and a K tile), or raises it. The span check says
+    ``untiled`` for the untiled op and ``fits[spec]`` for a tiling (``None``,
+    cannot evaluate, when missing). ``evaluable`` is whether the op's spans can
+    be evaluated at all, and ``k_tiles`` whether the planner may tile the op's
+    reduction range."""
+    from torch_spyre._inductor.wsr import enumerate_tilings
+
+    fits = fits or {}
+    if options is None:
+        options = [TileSpec(), _D1, _D0, _D0_BY_4, _D2, _K]
+
+    def enumerate_options(op, *, max_dims, readers):
+        assert max_dims == MAX_SEARCH_TILE_DEPTH
+        if isinstance(options, Exception):
+            raise options
+        return options
+
+    def within(op, spec, max_cores):
+        assert spec != planned, "the planner's tiling is checked again"
+        verdict = untiled if spec.is_untiled else fits.get(spec)
+        return verdict is not False  # fails open, like _spec_within_read_distance
+
+    with (
+        mock.patch.object(
+            enumerate_tilings, "enumerate_tile_options", enumerate_options
+        ),
+        mock.patch.object(allocator_module, "_spec_within_read_distance", within),
+        mock.patch.object(
+            allocator_module, "_op_read_span_is_evaluable", lambda op: evaluable
+        ),
+        mock.patch.object(
+            span_overflow_hint_analysis,
+            "_reduction_range_tiling_active",
+            lambda op: k_tiles,
+        ),
+    ):
+        return coarse_tiling._span_overflow_candidates(
+            _stand_in("buf0"), planned, SimpleNamespace(readers={})
+        )
+
+
+def test_the_candidates_are_the_planners_tiling_then_every_other_that_fits():
+    """The planner's tiling comes first, once, then the others in auto tiling's
+    order. One that overflows (``_D0_BY_4``) is left out. One the check cannot
+    evaluate (``_D2``) stays, as in auto tiling: every tiling still needs a legal
+    core split per tile. Untiled is never a candidate, and a K tile is one only
+    where the planner may tile the op's reduction range."""
+    fits = {_D1: True, _D0_BY_4: False, _K: True}
+    assert _candidates(fits=fits) == [_D0, _D1, _D2]
+    assert _candidates(fits={**fits, _D2: False}) == [_D0, _D1]
+    assert _candidates(fits=fits, k_tiles=True) == [_D0, _D1, _D2, _K]
+    assert _candidates(fits={**fits, _K: False}, k_tiles=True) == [_D0, _D1, _D2]
+
+
+def test_the_planners_tiling_stands_alone_where_the_check_cannot_rank_tilings():
+    """That is when the untiled op is not shown to overflow (only a test that
+    forces a plan does that), when the op's spans cannot be evaluated, and when
+    the enumeration refuses the op. With no single axis in the planner's hints
+    there is no candidate at all."""
+    every = {spec: True for spec in (_D1, _D0_BY_4, _D2)}
+    assert _candidates(untiled=True, fits=every) == [_D0]
+    assert _candidates(untiled=None, fits=every) == [_D0]
+    assert _candidates(evaluable=False, fits=every) == [_D0]
+    assert _candidates(fits=every, options=Unsupported("refused")) == [_D0]
+    assert _candidates(planned=None, fits=every) == []
+
+
+def _refusal(spec, *, planned=_D0, admits=False, splits=({},)):
+    """``_tiling_refusal`` of ``spec`` on a stand-in op whose axes all resolve
+    to a loop. ``planned`` is the planner's tiling, ``admits`` whether the
+    solver's tiling space admits ``spec``, and ``splits`` the core splits."""
+    space = SimpleNamespace(admits=lambda candidate: admits)
+    with (
+        mock.patch.object(
+            coarse_tiling,
+            "try_resolve_tile_axis_loop_vars",
+            lambda op, spec: ([], None),
+        ),
+        mock.patch.object(
+            work_division,
+            "enumerate_work_division_candidates",
+            lambda op, max_cores, tiling: list(splits),
+        ),
+    ):
+        return coarse_tiling._tiling_refusal(
+            _stand_in("buf0"),
+            spec,
+            SimpleNamespace(tiling_space=lambda op: space),
+            planned=planned,
+        )
+
+
+def test_the_planners_and_k_tilings_skip_the_solvers_tiling_space():
+    """The pass applies the planner's tiling with the same lowering, so the solve
+    may take it where its own tiling space would not offer it: the stick dim of a
+    2-D op, say. The space holds no K tilings. Any other tiling must be in it,
+    and every tiling needs a core split."""
+    assert _refusal(_D1, planned=_D1) is None
+    assert _refusal(_K) is None
+    assert _refusal(_D1) == "the solver's tiling space does not admit it"
+    assert _refusal(_D1, admits=True) is None
+    assert _refusal(_K, splits=()) == "no legal core split per tile"
+
+
+def test_tiling_with_the_planner_defers_the_ops_it_adds():
+    """``apply_planner_tilings`` tiles the groups with the planner's hints. When
+    it runs after work division was deferred, the ops the tiling adds join the
+    deferred set, as they would have when the pass tiled before work division.
+    With no groups it does nothing."""
+    from torch._inductor.ir import ComputedBuffer, Pointwise
+
+    added = MagicMock(spec=ComputedBuffer, data=MagicMock(spec=Pointwise))
+    added.get_name.return_value = "coarse_tile_copy_buf2"
+    a, b = _stand_in("buf1"), _stand_in("buf2")
+    graph = SimpleNamespace(operations=[a, b])
+    setattr(graph, work_division._DEFERRED_WORK_DIVISION, {"buf1", "buf2"})
+    group = ([a, b], [(10001, 2)])
+    hints = [(a, ["buf1"]), (b, ["buf2"])]
+    tiled = []
+
+    def tile(graph, groups, hints):
+        tiled.append((groups, hints))
+        graph.operations.append(added)
+
+    with mock.patch.object(coarse_tiling, "_tile_planner_groups", tile):
+        coarse_tiling.apply_planner_tilings(graph, [group], hints)
+        coarse_tiling.apply_planner_tilings(graph, [], hints)
+
+    assert tiled == [([group], hints)]
+    deferred = work_division.deferred_work_division(graph)
+    assert deferred == {"buf1", "buf2", "coarse_tile_copy_buf2"}
+
+
+def _reads(*names):
+    return SimpleNamespace(
+        reads=[SimpleNamespace(name=name) for name in names], writes=[]
+    )
+
+
+def test_a_k_tilings_combine_takes_the_split_of_the_op_it_drains():
+    """A copy op reads only the op it drains, and a K tiling's combine also reads
+    the accumulator, which the apply added too. Both take the drained op's output
+    split. An added op that reads another planned op too takes none, whether the
+    solve divided that op or not (``buf2``)."""
+    from torch_spyre._inductor.scratchpad.plan_solver import CoreDivision
+    from torch_spyre._inductor.work_division_constraints import (
+        JOINT_TILING_AND_DIVISION_ATTR,
+    )
+
+    x, k = sympy.symbols("x k")
+    divisions = {
+        "buf0": CoreDivision(splits={x: 2, k: 2}, reduction_syms=frozenset({k})),
+        "buf1": CoreDivision(splits={x: 4}),
+    }
+    planned = [
+        SimpleNamespace(name=name, core_divisions=[division], chosen_division=0)
+        for name, division in divisions.items()
+    ]
+    planned.append(SimpleNamespace(name="buf2", chosen_division=None))
+    reads = {
+        "buf0": _reads(),
+        "buf1": _reads("buf0"),
+        "combine": _reads("buf0", "accum"),
+        "copy": _reads("buf1"),
+        "both": _reads("buf0", "buf1"),
+        "undivided": _reads("buf0", "buf2"),
+    }
+    ops = [_stand_in(name) for name in reads]
+    for op in ops[2:]:
+        setattr(op, JOINT_TILING_AND_DIVISION_ATTR, True)
+    with mock.patch.object(
+        coarse_tiling, "op_read_writes", lambda op: reads[op.get_name()]
+    ):
+        splits, violations = coarse_tiling.planned_splits(
+            SimpleNamespace(operations=ops), planned
+        )
+
+    assert violations == []
+    assert splits == {
+        "buf0": {x: 2, k: 2},
+        "buf1": {x: 4},
+        "combine": {x: 2},
+        "copy": {x: 4},
+    }
+
+
+def test_a_k_tilings_fill_is_left_to_work_division():
+    """The fill op runs before the loop, and nothing in the solve's plan divides
+    it. The combine runs in the loop and takes a split from the plan."""
+    from torch._inductor.ir import ComputedBuffer, Pointwise
+
+    def added(name):
+        op = MagicMock(spec=ComputedBuffer, data=MagicMock(spec=Pointwise))
+        op.get_name.return_value = name
+        return op
+
+    graph = SimpleNamespace(operations=[_stand_in("buf0")])
+    setattr(graph, work_division._DEFERRED_WORK_DIVISION, set())
+    new_ops = [added("coarse_tile_fill_buf0"), added("coarse_tile_combine_buf0")]
+
+    def apply(choices, graph):
+        graph.operations[:0] = new_ops
+
+    with (
+        mock.patch.object(
+            coarse_tiling, "chosen_tilings", lambda graph, planned: {"buf0": _K}
+        ),
+        mock.patch.object(coarse_tiling, "apply_tilings", apply),
+        mock.patch.object(
+            coarse_tiling, "is_looped", lambda op: "combine" in op.get_name()
+        ),
+    ):
+        assert coarse_tiling.apply_chosen_tilings(graph, [])
+
+    assert work_division.deferred_work_division(graph) == {"coarse_tile_fill_buf0"}
+
+
+def test_span_overflow_tiling_refuses_ops_on_sharded_storage():
+    """The shard plan pinned and checked these ops untiled, so a group with one
+    is refused, and the error names it."""
+    from torch_spyre._inductor import sharded_hbm
+
+    ops = [_stand_in("buf0"), _stand_in("buf1")]
+    groups = [(ops, [(10000, 2)])]
+    graph = SimpleNamespace(operations=ops, _spyre_sharded_placements={"x": object()})
+    reads = {"buf0": _reads("x"), "buf1": _reads("buf0")}
+    with (
+        mock.patch.object(
+            coarse_tiling, "span_overflow_groups", lambda graph: (groups, [])
+        ),
+        mock.patch.object(
+            sharded_hbm, "op_read_writes", lambda op: reads[op.get_name()]
+        ),
+        pytest.raises(Unsupported, match="on sharded storage is not supported: buf0$"),
+    ):
+        coarse_tiling.span_overflow_tilings(graph)
+
+
+def test_the_solve_tiles_a_restickify_unless_its_direct_read_is_open():
+    """The allocator may pin a restickify with an open direct graph-input read
+    untiled after its menu is fixed. Any other is tiled like a pointwise op."""
+    from torch_spyre._inductor import padding
+
+    ctx = SimpleNamespace(
+        graph=None,
+        pins=SimpleNamespace(reason=lambda op: None),
+        region_ops=frozenset(),
+    )
+    plain, deferred = _stand_in("buf0"), _stand_in("buf1")
+    deferred._read_copy_elision_record = object()
+    with mock.patch.object(padding, "is_restickify_op", lambda op, graph: True):
+        assert coarse_tiling._op_refusal(plain, ctx) is None
+        assert coarse_tiling._op_refusal(deferred, ctx) == (
+            "a restickify whose direct graph-input read is not decided yet"
+        )
+
+
+def _cpsat_allocator():
+    with config.patch(_CPSAT):
+        return allocator_module.select_allocator()
+
+
+@needs_ortools
+def test_lx_planning_runs_the_span_overflow_steps_in_order():
+    """Under CP-SAT ``scratchpad_planning`` runs the span-overflow planner. It
+    tiles the kept groups with the planner's tilings and passes the menus of the
+    others to the solve. If the solve fails, it tiles those groups too, then
+    divides what the solve left, then runs first-fit placement. The allocator
+    stores none of it: the same one then plans a graph without menus."""
+    allocator, graph, hints = _cpsat_allocator(), object(), [("op", [])]
+    stored = dict(vars(allocator))
+    tilings = coarse_tiling.SpanOverflowTilings(
+        {"buf0": (_D0,)}, left=["left"], kept=["kept"], dim_hint_assignments=hints
+    )
+
+    def steps(*, planner_in_pass=False, error=None):
+        calls = MagicMock()
+        calls.solve.side_effect = error
+        fallback = allocator_module.ScratchpadAllocator
+        with (
+            mock.patch.multiple(
+                allocator_module,
+                allocator_plans_span_overflow=lambda a, g: not planner_in_pass,
+                span_overflow_tilings=lambda g: tilings,
+                apply_planner_tilings=calls.tile,
+                divide_deferred_ops=calls.divide,
+            ),
+            mock.patch.object(allocator, "plan_allocation", calls.solve),
+            mock.patch.object(fallback, "plan_allocation", calls.fallback),
+        ):
+            allocator_module.scratchpad_planning(graph, allocator, lx_relayout_plans=[])
+        return calls.mock_calls
+
+    def solve(menus):
+        return mock.call.solve(graph, lx_relayout_plans=[], span_overflow_menus=menus)
+
+    tile_kept = mock.call.tile(graph, ["kept"], hints)
+    tile_left = mock.call.tile(graph, ["left"], hints)
+    assert steps() == [tile_kept, solve(tilings.menus)]
+    assert steps(error=SolveError("failed by the test")) == [
+        tile_kept,
+        solve(tilings.menus),
+        tile_left,
+        mock.call.divide(graph),
+        mock.call.fallback(graph),
+    ]
+    assert steps(planner_in_pass=True) == [solve({})]
+    assert vars(allocator) == stored
+
+
+@needs_ortools
+def test_plan_allocation_passes_the_menus_to_the_candidates_and_the_solve():
+    """The menus reach ``_division_map``, which builds the candidates, and
+    ``_solve``, which prices them."""
+    allocator, calls, menus = _cpsat_allocator(), MagicMock(), {"buf0": (_D0,)}
+    calls.divide.return_value = allocator_module._DivisionMap({}, set())
+    calls.solve.side_effect = StopIteration
+    with (
+        mock.patch.object(allocator_module, "validated_drain_plans"),
+        mock.patch.multiple(
+            allocator,
+            _determine_in_place_division_invariant=MagicMock(),
+            _division_map=calls.divide,
+            _build_cd_bound_buffers=MagicMock(),
+            _build_solver=MagicMock(),
+            _solve=calls.solve,
+        ),
+        pytest.raises(StopIteration),
+    ):
+        allocator.plan_allocation(
+            SimpleNamespace(operations=[]), span_overflow_menus=menus
+        )
+    for call in (calls.divide, calls.solve):
+        assert call.call_args.kwargs["span_overflow_menus"] is menus
+
+
+@needs_ortools
+def test_a_candidate_off_the_menu_fails_the_solve_instead_of_the_compile():
+    """If ``_division_map`` gives an op with a menu a candidate off that menu
+    (here the op became pinned after the filter ran), it raises ``SolveError``.
+    The fallback then tiles with the planner's tilings, so the compile goes on."""
+    op = SimpleNamespace(name="buf0", get_name=lambda: "buf0")
+    pins = MagicMock(**{"return_value.reason.return_value": "user work_div hint"})
+    with (
+        config.patch({"auto_coarse_tiling": False}),
+        mock.patch.multiple(
+            allocator_module,
+            _DivisionPins=pins,
+            _find_distinct_matmul_splits=lambda ops: ((), ()),
+            _fp8_matmul_consumer_seeds=lambda graph: {},
+            _upstream_core_division=lambda graph, op: CoreDivision({}),
+            _legal_fixed_division=lambda op, divs, reason: divs,
+        ),
+        pytest.raises(SolveError, match="buf0: candidates off its span-overflow menu"),
+    ):
+        graph = SimpleNamespace(operations=[op])
+        _cpsat_allocator()._division_map(
+            graph,
+            program=LoopProgram(graph),
+            span_overflow_menus={"buf0": (_D0,)},
+        )
+
+
+@pytest.mark.parametrize("auto", [False, True])
+def test_an_op_with_a_menu_is_offered_its_menu(auto):
+    """Whatever ``auto_coarse_tiling`` says, and with no untiled option: neither
+    the untiled frame nor auto tiling's options are enumerated."""
+    from torch._inductor.ir import ComputedBuffer, Pointwise
+
+    op = MagicMock(spec=ComputedBuffer, data=MagicMock(spec=Pointwise))
+    allocator_class = allocator_module.CoOptimizingAllocator
+    owner = MagicMock(spec=allocator_class)
+    enumerate_splits = MagicMock(return_value=[{}])
+    with (
+        config.patch({"auto_coarse_tiling": auto}),
+        mock.patch.multiple(
+            allocator_module,
+            enumerate_work_division_candidates=enumerate_splits,
+            _core_division=lambda op, splits, tiling, tile_splits: CoreDivision(
+                splits, tiling=tiling
+            ),
+        ),
+        mock.patch.object(
+            coarse_tiling,
+            "try_resolve_tile_axis_loop_vars",
+            lambda op, spec: (["d"] * len(spec.axes), None),
+        ),
+    ):
+        divisions, _ = allocator_class._enumerate_core_divisions(
+            owner, op, 4, tiling_menu=(_D0, _D1)
+        )
+    assert [d.tiling for d in divisions] == [_D0, _D1]
+    assert enumerate_splits.mock_calls == [
+        mock.call(op, 4, tiling=tiling) for tiling in (_D0, _D1)
+    ]
+    owner._tiling_candidates.assert_not_called()
 
 
 # The cases the planner already rejects, and why. A replacement keeps rejecting them.
 REJECTED = {
+    # A matmul too large for one level nests two (``[4, 4]``). The lowering builds
+    # one standalone loop per group, so the group is refused (#6088).
+    # TODO: when nested loops are supported these become positive tests of the
+    # two-level group; at 8 MB it compiled before the rejection and matched fp32 to
+    # 4e-3.
+    **{
+        f"matmul_needing_two_levels_at_{mb}mb": (
+            lambda a, b: a @ b,
+            [(4096, 4096)] * 2,
+            mb * MB,
+            r"nested loop tiling is not supported.*#6088",
+        )
+        for mb in (4, 8)
+    },
     # The second matmul's tiled dim cannot be joined to its producer's group.
     "bmm_chain": (
         lambda a, b, c: torch.bmm(torch.bmm(a, b), c),
@@ -314,8 +1019,10 @@ REJECTED = {
         512 * 1024,
         "it reads auto-tiled producer",
     ),
-    # A pointwise op larger than one tile level can hold is not tiled further, and
-    # the post-planning span check rejects what remains.
+    # A pointwise op larger than the planner's one tile level can hold. The pass
+    # does not tile it further, and the post-planning span check rejects what
+    # remains. The solve also has every other tiling that fits, and compiles it
+    # (REJECTED_BY_THE_PASS).
     "pointwise_needing_two_levels": (
         lambda a, b: a + b,
         [(4096, 4096)] * 2,
@@ -325,115 +1032,128 @@ REJECTED = {
 }
 
 
+# The cases only the pass rejects. It applies the planner's tilings alone; the
+# solve compiles these (test_the_solve_compiles_the_op_the_pass_rejects).
+REJECTED_BY_THE_PASS = {"pointwise_needing_two_levels"}
+
+
 @pytest.mark.parametrize("case", sorted(REJECTED))
 @expects_raise
 def test_an_unsupported_graph_is_rejected(case):
     fn, shapes, limit, message = REJECTED[case]
     args = [_shaped(shape, seed) for seed, shape in enumerate(shapes)]
+    in_solve = case not in REJECTED_BY_THE_PASS
     with pytest.raises(InductorError, match=message):
-        compile_span_overflow(fn, args, limit)
+        compile_span_overflow(fn, args, limit, in_solve=in_solve)
 
 
-class _NamedOp:
-    def __init__(self, name):
-        self._name = name
+@needs_ortools
+@pytest.mark.parametrize("case", sorted(REJECTED_BY_THE_PASS))
+def test_the_solve_compiles_the_op_the_pass_rejects(case):
+    """The planner's tiling leaves a span over the limit, but the solve also has
+    every other one-level tiling that fits. It tiles the op with one of them, in
+    one loop, and the result is right.
 
-    def get_name(self):
-        return self._name
+    The trip count is not pinned: it is the fewest tiles of a tiling that fits,
+    which depends on the device layouts."""
+    fn, shapes, limit, _ = REJECTED[case]
+    args = [_shaped(shape, seed) for seed, shape in enumerate(shapes)]
+    with config.patch(_CPSAT):
+        compiled = compile_span_overflow(fn, args, limit)
+    assert compiled.paths == ["solve"], (compiled.paths, compiled.kept)
+    assert len(compiled.groups) == 1, compiled.groups
+    ops, kinds, counts = compiled.groups[0]
+    assert (ops, kinds, len(counts)) == (1, ["Pointwise"], 1), compiled.groups
+    assert counts[0] > 1, compiled.groups
+    assert _matches(compiled.added, ["op", r"coarse_tile_copy_"]), compiled.added
+    # The tolerance of _compile_and_check, for the same inputs.
+    reference = fn(*[a.float() for a in args])
+    assert _relative_error(compiled.outputs, reference) < 2e-2
 
 
-def test_one_level_groups_are_accepted_and_the_check_does_nothing():
-    ops = [_NamedOp("buf0")]
-    reject_nested_loops([], "x")
-    reject_nested_loops([(ops, [(0, 4)])], "x")
-    reject_nested_loops([(ops, [(0, 4)]), (ops, [(1, 2)])], "x")
-
-
-def test_a_group_with_two_levels_is_rejected_naming_the_caller_and_the_ops():
-    ops = [_NamedOp("buf0"), _NamedOp("buf1")]
+def test_only_groups_of_one_level_are_accepted():
+    """A nested group is refused even among flat ones, and the message names the
+    caller and the group's ops."""
+    a, b = _stand_in("buf0"), _stand_in("buf1")
+    flat = ([a], [(0, 4)])
+    for groups in ([], [flat], [flat, ([a], [(1, 2)])]):
+        reject_nested_loops(groups, "x")
     with pytest.raises(
         Unsupported, match=r"my pass: nested loop tiling.*buf0, buf1.*#6088"
     ):
-        reject_nested_loops([(ops, [(0, 4), (1, 4)])], "my pass")
-
-
-def test_one_nested_group_among_flat_ones_is_still_found():
-    flat = [_NamedOp("buf0")]
-    nested = [_NamedOp("buf1")]
+        reject_nested_loops([([a, b], [(0, 4), (1, 4)])], "my pass")
     with pytest.raises(Unsupported, match="3 levels over buf1"):
-        reject_nested_loops([(flat, [(0, 2)]), (nested, [(1, 2), (2, 2), (3, 2)])], "x")
+        reject_nested_loops([flat, ([b], [(1, 2), (2, 2), (3, 2)])], "x")
 
 
 def test_the_allocator_asks_the_enumerator_for_one_level_only():
     """The SA co-optimizer raises rather than falls back when the apply refuses a
     tiling, so the search must not offer one the lowering will refuse (#6088).
 
-    Calls the allocator's two real entry points, ``_tiling_candidates`` (the menu)
+    Runs the allocator's two real entry points, ``_tiling_candidates`` (the menu)
     and ``_division_space`` (the solver's tiling space), on a stand-in ``self``, with
-    the enumerator mocked, and checks the ``max_dims`` each one passes. The
-    enumerator's own behaviour at ``max_dims=1`` is tested in
+    the enumerator mocked. Each must reach it, and pass that bound. The enumerator's
+    own behaviour at ``max_dims=1`` is tested in
     ``test_enumerate_tilings.test_max_dims_one_gives_no_nested_specs``."""
-    from types import SimpleNamespace
-
-    from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-    from torch_spyre._inductor.scratchpad.plan_solver import TileSpec
     from torch_spyre._inductor.wsr import enumerate_tilings
 
-    calls = []
-
-    def fake_options(op, **kwargs):
-        calls.append(("enumerate_tile_options", kwargs.get("max_dims")))
-        return [TileSpec()]
-
-    def fake_space(op, **kwargs):
-        calls.append(("build_tiling_space", kwargs.get("max_dims")))
-        return None
-
     op = SimpleNamespace(
-        loop_info=None, get_operation_name=lambda: "buf0", get_name=lambda: "buf0"
+        loop_member=None, get_operation_name=lambda: "buf0", get_name=lambda: "buf0"
     )
     allocator = SimpleNamespace(
         _tilings_from_menu=True,
-        _prescribed_ops=(),
-        _readers_by_name={},
         _get_op_name=lambda o: "pointwise",
         _solver_chooses_tilings=True,
     )
+    calls = MagicMock()
+    calls.options.return_value = [TileSpec()]
+    calls.space.return_value = None
     with (
         config.patch({"auto_coarse_tiling": True}),
-        mock.patch.object(enumerate_tilings, "enumerate_tile_options", fake_options),
-        mock.patch.object(enumerate_tilings, "build_tiling_space", fake_space),
+        mock.patch.multiple(
+            enumerate_tilings,
+            enumerate_tile_options=calls.options,
+            build_tiling_space=calls.space,
+        ),
     ):
-        CoOptimizingAllocator._tiling_candidates(allocator, op, 4)
-        CoOptimizingAllocator._division_space(allocator, op)
+        allocator_class = allocator_module.CoOptimizingAllocator
+        allocator_class._tiling_candidates(allocator, op, 4)
+        allocator_class._division_space(allocator, op)
 
     assert MAX_SEARCH_TILE_DEPTH == 1
-    assert calls == [
-        ("enumerate_tile_options", MAX_SEARCH_TILE_DEPTH),
-        ("build_tiling_space", MAX_SEARCH_TILE_DEPTH),
-    ], calls
+    assert calls.mock_calls == [
+        mock.call.options(op, max_dims=1, readers=()),
+        mock.call.space(op, max_dims=1, readers=()),
+    ]
 
 
 def test_no_third_enumerator_call_in_the_allocator_escapes_the_bound():
     """The test above covers the two known call sites. This is the structural
     backstop for a new one: every call to the enumerator in ``allocator.py`` must
-    pass ``max_dims=MAX_SEARCH_TILE_DEPTH``. (``enumerate_tilings.py`` calls itself
-    with the bound it was given, and the allocator is its only other caller.)"""
+    pass ``max_dims=MAX_SEARCH_TILE_DEPTH``, and so must the two in
+    ``coarse_tiling.py``: the one that builds the tiling space the span-overflow
+    menus are checked against, and the one that generates their candidates.
+    (``enumerate_tilings.py`` calls itself with the bound it was given, and
+    these two modules are its only other callers.)"""
     import ast
     import inspect
 
     from torch_spyre._inductor.scratchpad import allocator
 
-    tree = ast.parse(inspect.getsource(allocator))
-    calls = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
-        and getattr(node.func, "id", getattr(node.func, "attr", None))
-        in ("enumerate_tile_options", "build_tiling_space")
-    ]
+    def enumerator_calls(module):
+        return [
+            node
+            for node in ast.walk(ast.parse(inspect.getsource(module)))
+            if isinstance(node, ast.Call)
+            and getattr(node.func, "id", getattr(node.func, "attr", None))
+            in ("enumerate_tile_options", "build_tiling_space")
+        ]
+
+    calls = enumerator_calls(allocator)
     assert len(calls) == 2, [ast.unparse(c)[:60] for c in calls]
-    for call in calls:
+    menu_calls = enumerator_calls(coarse_tiling)
+    assert len(menu_calls) == 2, [ast.unparse(c)[:60] for c in menu_calls]
+    for call in calls + menu_calls:
         bound = {kw.arg: ast.unparse(kw.value) for kw in call.keywords}.get("max_dims")
         assert bound == "MAX_SEARCH_TILE_DEPTH", ast.unparse(call)
 
@@ -450,7 +1170,7 @@ def test_a_nested_for_each_tile_loop_is_not_affected(limit):
 
     The 256 KB case is a control (nothing overflows). The 16 KB case is the one
     with power: with that skip removed the planner groups the loop body and the
-    compile fails with "group (1,) would overwrite the existing loop_info of
+    compile fails with "group (1,) would overwrite the existing loop_member of
     while_loop_body_graph_0_0_op5"."""
     from for_each_tile_fixtures import nested_split_m_then_k_fn
 
@@ -463,8 +1183,9 @@ def test_a_nested_for_each_tile_loop_is_not_affected(limit):
     assert compiled.code.count("LoopSpec(") >= 2, compiled.code.count("LoopSpec(")
 
 
-def _forced_one_level(shape, levels, make_input):
-    """Compile ``abs(x) + 1`` with the span-overflow plan forced to ``levels``.
+def _forced_one_level(levels, make_input, view=lambda x: x):
+    """Compile ``abs(view(x)) + 1`` with the span-overflow plan forced to ``levels``
+    (over the view's shape).
 
     Reads the generated code directly: ``compare_with_cpu``'s ``source_check`` is
     never called (it compares ``device == "spyre"`` where ``device`` is a
@@ -476,20 +1197,19 @@ def _forced_one_level(shape, levels, make_input):
 
     torch.manual_seed(0xAFFE)
     x = make_input()
-    reference = torch.abs(x.float()) + 1
+    fn = lambda x: torch.abs(view(x)) + 1  # noqa: E731
+    reference = fn(x.float())
     torch._dynamo.reset()
     with (
         mock.patch(
             "torch_spyre._inductor.wsr.coarse_tile_span_overflow."
             "plan_span_overflow_tile",
-            _forced_span_plan(shape, levels),
+            _forced_span_plan(tuple(view(x).shape), levels),
         ),
         config.patch({"sencores": 4, "ignore_span_overflow_hints": False}),
         torch._inductor.config.patch(force_disable_caches=True),
     ):
-        compiled = torch.compile(
-            lambda x: torch.abs(x) + 1, backend="inductor", fullgraph=True
-        )
+        compiled = torch.compile(fn, backend="inductor", fullgraph=True)
         out, code = run_and_get_code(compiled, x.to(DEVICE_NAME))
     source = "\n".join(code)
     counts = sorted({int(c) for c in re.findall(r"count=sympify\('(\d+)'\)", source)})
@@ -509,34 +1229,16 @@ def _permuted():
 
 
 @pytest.mark.parametrize(
-    "make_input, levels, trips",
-    [
-        (_plain, [(0, 8)], [8]),
-        (_plain, [(1, 8)], [8]),
-        (_permuted, [(0, 4)], [4]),
-    ],
+    "make_input, dim, count",
+    [(_plain, 0, 8), (_plain, 1, 8), (_permuted, 0, 4)],
     ids=["plain_8_dim0", "plain_8_dim1", "permuted_4_dim0"],
 )
-def test_a_forced_one_level_plan_of_a_buffer_is_right(make_input, levels, trips):
-    """Controls for the permuted test below: the forced plan is applied (one loop
-    with the forced trip count, read from the generated code) and the result is
-    right for a plain buffer at 8 tiles and for the permuted buffer at 4."""
-    wrong, loops, counts = _forced_one_level(_PERMUTE_SHAPE, levels, make_input)
-    assert (loops, counts) == (1, trips), (loops, counts)
-    assert wrong == 0.0, wrong
-
-
-@pytest.mark.parametrize("dim", [0, 1])
-def test_a_permuted_buffer_tiled_eight_ways_at_one_level_is_right(dim):
-    """The stride coincidence of ``test_permuted_same_size_dims_tile_numeric``: the
-    tile count equals the size of the two leading dims. Reached with one level when
-    the plan is forced (the planner picks ``[4, 4]``, which is right and is that
-    test, refused today because it nests).
-
-    Host dim 0 of this buffer tiled 8 ways is squeezed to extent 1 in the copy-out.
-    Its per-trip advance was taken as the product of the sizes to its right (262144,
-    which is dim 1's stride), where the buffer's own stride is 32768, so tiles 1 to 7
-    were written to the wrong place (#6093). It is now the buffer's stride."""
-    wrong, loops, counts = _forced_one_level(_PERMUTE_SHAPE, [(dim, 8)], _permuted)
-    assert (loops, counts) == (1, [8]), (loops, counts)
+def test_a_forced_one_level_plan_of_a_buffer_is_right(make_input, dim, count):
+    """Controls for ``test_span_overflow_loop_terms.py``'s
+    ``test_a_permuted_buffer_tiled_eight_ways_uses_its_own_stride``: the forced plan
+    is applied (one loop with the forced trip count, read from the generated code)
+    and the result is right for a plain buffer at 8 tiles and for the permuted
+    buffer at 4."""
+    wrong, loops, counts = _forced_one_level([(dim, count)], make_input)
+    assert (loops, counts) == (1, [count]), (loops, counts)
     assert wrong == 0.0, wrong

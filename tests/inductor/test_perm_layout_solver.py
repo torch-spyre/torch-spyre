@@ -824,6 +824,73 @@ class SetEligibleTests(TestCase):
         self.assertEqual(plan.count_allocated(), 1)
 
 
+class BatchUpdateDifferentialTests(TestCase):
+    """``update(resizes, flags)`` re-places once for a whole batch. It must
+    leave exactly the state the same ``resize`` calls then ``set_eligible``
+    calls leave one at a time, on the native packer and on the from-scratch
+    reference, and report the quality change it made. ``allocated_indices``
+    must name exactly the buffers ``addresses`` places."""
+
+    def test_random_batches_match_the_calls_made_one_at_a_time(self):
+        seeds = 2000 if _STRESS else 400
+        for seed in range(seeds):
+            rng = random.Random(seed)
+            n = rng.randint(1, 9)
+            buffers = _random_buffers(rng, n)
+            perm = list(range(n))
+            rng.shuffle(perm)
+            cap = rng.choice([150, 400, 10_000])
+            align = rng.choice([1, 64, 128])
+            eligible = [rng.random() < 0.8 for _ in range(n)]
+            batched = NativePermutationLayoutSolver(buffers, perm, cap, align, eligible)
+            single = NativePermutationLayoutSolver(buffers, perm, cap, align, eligible)
+            ref = ReferencePermutationBasedLayoutSolver(
+                buffers, perm, cap, align, eligible=eligible
+            )
+            for step in range(rng.randint(1, 4)):
+                # Repeated indices included: the last write wins either way.
+                resizes = [
+                    (rng.randrange(n), rng.choice([0, 1, rng.randint(1, 1200)]))
+                    for _ in range(rng.randint(0, n + 1))
+                ]
+                flags = [
+                    (rng.randrange(n), rng.random() < 0.5)
+                    for _ in range(rng.randint(0, n + 1))
+                ]
+                tag = f"seed={seed} step={step} {resizes} {flags}"
+                before = batched.quality()
+                delta = batched.update(resizes, flags)
+                for plan in (single, ref):
+                    for idx, size in resizes:
+                        plan.resize(idx, size)
+                    for idx, flag in flags:
+                        plan.set_eligible(idx, flag)
+                self.assertEqual(batched.addresses, single.addresses, tag)
+                self.assertEqual(batched.quality(), single.quality(), tag)
+                self.assertEqual(
+                    batched.count_allocated(), single.count_allocated(), tag
+                )
+                self.assertAlmostEqual(delta, batched.quality() - before, msg=tag)
+                self.assertEqual(ref.addresses, batched.addresses, tag)
+                placed = [i for i, a in enumerate(batched.addresses) if a is not None]
+                self.assertEqual(batched.allocated_indices(), placed, tag)
+                self.assertAlmostEqual(ref.quality(), batched.quality(), msg=tag)
+
+    def test_a_bad_index_or_size_raises_before_anything_changes(self):
+        rng = random.Random(0)
+        buffers = _random_buffers(rng, 4)
+        plan = NativePermutationLayoutSolver(buffers, [0, 1, 2, 3], 10_000, 1)
+        before = (plan.addresses, plan.quality())
+        for resizes, flags in (
+            ([(0, 5), (4, 5)], []),
+            ([(0, 5)], [(-1, True)]),
+            ([(0, -1)], []),
+        ):
+            with self.assertRaises(ValueError):
+                plan.update(resizes, flags)
+            self.assertEqual((plan.addresses, plan.quality()), before)
+
+
 class NativeSolverDifferentialTests(TestCase):
     """Randomized differential coverage for the native packer against the
     from-scratch reference.
@@ -862,6 +929,12 @@ class NativeSolverDifferentialTests(TestCase):
         self.assertEqual(list(plan.addresses), list(ref.addresses), tag)
         self.assertEqual(plan.quality(), ref.quality(), tag)
         self.assertEqual(plan.count_allocated(), ref.count_allocated(), tag)
+        n = len(ref.permutation)
+        self.assertEqual(
+            [plan.position(i) for i in range(n)],
+            [ref.position(i) for i in range(n)],
+            tag,
+        )
 
     def test_fast_path_reads_pokethrough_top_not_dead_parent(self):
         """The aggregate fast path's boundary case, pinned deterministically.
@@ -890,12 +963,12 @@ class NativeSolverDifferentialTests(TestCase):
         ref = ReferencePermutationBasedLayoutSolver(buffers, perm, 10_000, 1)
         self._assert_equal(plan, ref, "pokethrough fast path")
 
-    def test_native_solver_honors_lifetime_end_override(self):
+    def test_native_solver_honors_an_extended_lifetime_end(self):
         persistent = LifetimeBoundBuffer(
             "persistent",
             64,
             [0, 1],
-            lifetime_end_override=5,
+            lifetime=(0, 5),
         )
         later = LifetimeBoundBuffer("later", 64, [2, 3])
         buffers = [persistent, later]
@@ -904,29 +977,15 @@ class NativeSolverDifferentialTests(TestCase):
         plan = NativePermutationLayoutSolver(buffers, permutation, 10_000, 1)
         ref = ReferencePermutationBasedLayoutSolver(buffers, permutation, 10_000, 1)
 
-        self._assert_equal(plan, ref, "lifetime end override")
+        self._assert_equal(plan, ref, "extended lifetime end")
         self.assertNotEqual(plan.addresses[0], plan.addresses[1])
 
-    def test_loop_start_override_does_not_change_unrelated_preloop_plan(self):
-        import sympy
-
-        from torch_spyre._inductor.scratchpad.exhaustive_search import (
-            ExhaustiveSearchSolver,
-        )
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-            FirstFitLayoutSolver,
-        )
-        from torch_spyre._inductor.scratchpad.plan_solver import (
-            CoreDivision,
-            CoreDivisionBuffer,
-        )
-
+    def test_loop_widened_start_does_not_change_unrelated_preloop_plan(self):
         loop_carry = LifetimeBoundBuffer(
             "loop_carry",
             64,
             [2, 3],
-            lifetime_start_override=1,
-            lifetime_end_override=5,
+            lifetime=(1, 5),
         )
         preloop = LifetimeBoundBuffer("preloop", 64, [0])
         buffers = [loop_carry, preloop]
@@ -935,28 +994,10 @@ class NativeSolverDifferentialTests(TestCase):
         plan = NativePermutationLayoutSolver(buffers, permutation, 10_000, 1)
         ref = ReferencePermutationBasedLayoutSolver(buffers, permutation, 10_000, 1)
 
-        self._assert_equal(plan, ref, "lifetime start override")
+        self._assert_equal(plan, ref, "widened lifetime start")
         self.assertEqual(loop_carry.start_time, 1)
         self.assertEqual(preloop.start_time, 0)
         self.assertEqual(plan.addresses[0], plan.addresses[1])
-
-        q = sympy.Symbol("q")
-        unrelated = CoreDivisionBuffer(
-            "unrelated",
-            128,
-            [2, 3],
-            lifetime_end_override=5,
-            core_divisions=[CoreDivision(), CoreDivision(splits={q: 4})],
-        )
-        before = CoreDivisionBuffer(
-            "before", 128, [0, 1], core_divisions=[CoreDivision()]
-        )
-        result = ExhaustiveSearchSolver.wrapping(FirstFitLayoutSolver)(
-            [unrelated, before], 160, alignment=1
-        ).plan_layout_and_core_divisions()
-
-        self.assertEqual(result[0].start_time, 2)
-        self.assertEqual(result[0].chosen_division, 0)
 
     def test_random_mixed_sequences_match_reference(self):
         seeds = 4000 if _STRESS else 800
@@ -1137,6 +1178,12 @@ class IndexGuardTestsMixin(MixinBase):
         for bad in self.BAD_INDICES:
             with self.assertRaises(ValueError):
                 plan.set_eligible(bad, True)
+
+    def test_position_index_out_of_range_raises(self):
+        plan = self._plan()
+        for bad in self.BAD_INDICES:
+            with self.assertRaises(ValueError):
+                plan.position(bad)
 
     def test_top_or_inf_index_out_of_range_raises(self):
         plan = self._plan()

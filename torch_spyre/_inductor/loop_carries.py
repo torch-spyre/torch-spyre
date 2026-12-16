@@ -15,7 +15,7 @@
 """Apply each declared loop carry: make its update an in-place write.
 
 ``splice_while_loops`` declares each accumulator carry of a ``for_each_tile``
-loop with a :class:`~torch_spyre._inductor.loop_info.LoopCarryRecord` on the
+loop with a :class:`~torch_spyre._inductor.loop_node.LoopCarryRecord` on the
 carry's storage (its pre-loop initial buffer) and on its update (the body op
 that computes the next trip's value). It leaves the body pure: the update
 writes its own buffer, and the loop's result is that buffer.
@@ -37,7 +37,7 @@ from torch._inductor import ir
 from torch._inductor.graph import GraphLowering
 
 from .logging_utils import get_inductor_logger
-from .loop_info import LoopCarryRecord
+from .loop_node import LoopCarryRecord
 from .loop_node import OpsView, all_ops, has_loop_nodes
 from .pass_utils import invalidate_op_read_writes, redirect_computed_buffer_reads
 from .wsr.while_loop_bridge import (
@@ -88,7 +88,7 @@ def _write_target(record: LoopCarryRecord, storage: ir.Buffer) -> Any:
 
     A view reaches its backing buffer through ``.data`` links. When a pass
     rebuilt the storage since the splice, the link still names the old object;
-    point it at the live buffer, as ``pass_utils._repoint_mutation_targets``
+    point it at the live buffer, as ``pass_utils._repoint_direct_references``
     does for a mutation target.
     """
     view = record.storage_view
@@ -122,8 +122,9 @@ def _repoint_mutation_targets_by_name(
 
     By name, not identity: an op the splice repointed at an update (a copy
     back into the loop's result) may hold an object that a later rebuild of
-    the update left behind. Same walk as
-    ``pass_utils._repoint_mutation_targets``.
+    the update left behind. Same mutation-target walk as
+    ``pass_utils._repoint_direct_references``, which also repoints extern
+    kernel inputs and while-loop carries.
     """
 
     def replacement(node: Any) -> Any:

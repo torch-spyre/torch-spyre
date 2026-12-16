@@ -12,9 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
+import textwrap
 from typing import Optional
 
 import sympy
+import torch
 from torch._inductor.codegen.wrapper import (
     BufferLike,
     PythonWrapperCodegen,
@@ -26,9 +29,40 @@ from torch._inductor.ir import GraphPartitionSignature
 from torch._inductor.virtualized import V
 from torch._inductor.sizevars import SizeVarAllocator
 
+from . import config as spyre_config
+from .device_agnostic import DEVICE_VAR, HEADER_LINE, device_expr
 from .errors import Unsupported
 from .ir import FixedTiledLayout
+from .reserved_dims_contract import output_reserved_dims
 from .sharded_hbm import placement_of
+
+# The wrapper header imports that the generated async_compile.sdsc(...) /
+# .ktir(...) kernel definitions evaluate their OpSpec source text against.
+SPYRE_WRAPPER_IMPORTS = """
+                from torch_spyre._inductor.op_spec import wrapper_sympify as sympify
+                from torch_spyre._inductor.op_spec import TensorArg, TensorWorkDivision, OpSpec, UnimplementedOp, LoopSpec, CountSource, spyre_constant_tensor, spyre_arange_tensor, IndirectAccess, DebugHandle, SourceLoc, ProvenanceTransform
+                from torch_spyre.execution.async_compile import SpyreAsyncCompile
+                from torch_spyre._C import DataFormats, ElementArrangement, SpyreTensorLayout, spyre_empty_with_layout, set_spyre_tensor_layout, _spyre_empty_sharded
+                import subprocess
+                from torch_spyre.ops.eager import _run_compiled_fallback
+            """
+
+
+@functools.lru_cache(maxsize=1)
+def _wrapper_import_namespace() -> dict:
+    namespace: dict = {}
+    exec(textwrap.dedent(SPYRE_WRAPPER_IMPORTS), namespace)
+    return namespace
+
+
+def spec_eval_namespace() -> dict:
+    """Return a namespace in which OpSpec source text emitted by
+    ``SpyreKernel.codegen_kernel`` evaluates to the same objects as in the
+    generated wrapper module (same names from SPYRE_WRAPPER_IMPORTS).
+
+    The imports run once per process; each call returns a fresh copy, so a
+    caller may add names to it."""
+    return dict(_wrapper_import_namespace())
 
 
 class _SpyreWrapperCodegenMixin(PythonWrapperCodegen):
@@ -43,6 +77,12 @@ class _SpyreWrapperCodegenMixin(PythonWrapperCodegen):
     classes, so a subgraph keeps the stock ``write_header = pass`` and does not
     double-emit imports.
     """
+
+    def val_to_arg_str(self, s, type_=None):
+        # An aten fallback's device= argument would otherwise render as repr(device).
+        if isinstance(s, torch.device) and device_expr(s) == DEVICE_VAR:
+            return DEVICE_VAR
+        return super().val_to_arg_str(s, type_)
 
     def _patch_sizevars(self) -> None:
         # Spyre device layout is not fully visible to Inductor, so its loop
@@ -76,17 +116,33 @@ class _SpyreWrapperCodegenMixin(PythonWrapperCodegen):
             f"{codegen_stride_tuple}, "
             f"{layout.dtype}, "
             f"{layout.device_layout!r}, "
-            f"device=torch.device('{layout.device}'))"
+            f"device={device_expr(layout.device)}"
         )
 
-        return out
+        # Cross-kernel contract: a graph output that feeds another compiled
+        # region carries its (min, max, granularity) so that region can read it.
+        if name in V.graph.get_output_names():
+            reserved = output_reserved_dims(V.graph, tuple(layout.size))
+            if reserved:
+                out += f", reserved_dims={reserved!r}"
+
+        return out + ")"
 
     def generate_const_tensor_fallback(self, node):
         value = node.constant_args[0]
         dtype = node.layout.dtype
-        device = node.layout.device
+        device = device_expr(node.layout.device, quote='"')
         self.writeline(
-            f'{node.get_name()} = spyre_constant_tensor({value}, torch.device("{device}"), {dtype})'
+            f"{node.get_name()} = spyre_constant_tensor({value}, {device}, {dtype})"
+        )
+
+    def generate_arange_tensor_fallback(self, node):
+        length, column = node.constant_args
+        dtype = node.layout.dtype
+        device = device_expr(node.layout.device, quote='"')
+        self.writeline(
+            f"{node.get_name()} = spyre_arange_tensor({length}, "
+            f"{device}, {dtype}, column={column})"
         )
 
     def _generate_extern_kernel_alloc_helper(self, extern_kernel, args):
@@ -206,17 +262,7 @@ class SpyrePythonWrapperCodegen(_SpyreWrapperCodegenMixin, PythonWrapperCodegen)
 
     def write_header(self) -> None:
         super().write_header()
-        self.imports.splice(
-            """
-                from sympy import sympify
-                from torch_spyre._inductor.op_spec import TensorArg, TensorWorkDivision, OpSpec, UnimplementedOp, LoopSpec, spyre_constant_tensor, IndirectAccess, DebugHandle, SourceLoc, ProvenanceTransform
-                from torch_spyre.execution.async_compile import SpyreAsyncCompile
-                from torch_spyre._C import DataFormats, ElementArrangement, SpyreTensorLayout, spyre_empty_with_layout, set_spyre_tensor_layout, _spyre_empty_sharded
-                import subprocess
-                from torch_spyre.ops.eager import _run_compiled_fallback
-            """,
-            strip=True,
-        )
+        self.imports.splice(SPYRE_WRAPPER_IMPORTS, strip=True)
         self.header.writeline(
             "from torch_spyre._C import reinterpret_tensor as reinterpret_tensor"
         )
@@ -225,6 +271,8 @@ class SpyrePythonWrapperCodegen(_SpyreWrapperCodegenMixin, PythonWrapperCodegen)
         )
         self.header.writeline("del async_compile")
         self.header.writeline("async_compile = SpyreAsyncCompile()")
+        if spyre_config.device_agnostic_cache:
+            self.header.writeline(HEADER_LINE)
 
 
 class SpyreSubgraphPythonWrapperCodegen(
