@@ -834,6 +834,15 @@ def _declared(*body, sym=S):
     )
 
 
+def _declared_tile(tile, *body, sym=S):
+    return LoopSpec(
+        count=FloorDiv(sym, tile),
+        body=list(body),
+        count_symbol_bounds={str(sym): (MAX_ROWS, tile)},
+        count_symbol_sources={str(sym): (0, 0)},
+    )
+
+
 def _static(*body, count=HEADS):
     return LoopSpec(count=sympy.Integer(count), body=list(body))
 
@@ -967,6 +976,23 @@ class TestTheBundleSetsTheMark(unittest.TestCase):
         for unroll in (True, False):
             with spyre_config.patch({"backend_loop_unroll": unroll}):
                 self.assertFalse(self._loop_dimension(nest, 1).outermost_loop)
+
+    def test_loops_with_different_tile_sizes_are_not_marked(self):
+        # The cut assumes one step per dimension. With two, the parameter
+        # declares their lcm, and the correction is uploaded whole.
+        larger = 2 * TILE
+        for nest in (
+            [_declared(_op()), _declared_tile(larger, _op())],
+            [_declared_tile(larger, _op(), _declared(_op()))],
+            [_declared(_op(), _declared_tile(larger, _op()))],
+        ):
+            loop_dimension = self._loop_dimension(nest, 2)
+            self.assertEqual(loop_dimension.granularity, larger)
+            self.assertFalse(loop_dimension.outermost_loop)
+
+    def test_loops_with_one_tile_size_stay_marked(self):
+        nest = [_declared(_op(), _declared(_op()))]
+        self.assertTrue(self._loop_dimension(nest, 2).outermost_loop)
 
 
 class TestTheMarkReachesTheLaunch(unittest.TestCase):

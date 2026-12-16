@@ -1359,3 +1359,104 @@ def total_core_split(source: str) -> int:
     for f in factors:
         product *= f
     return product
+
+
+_INDUCTOR_DIR = Path(__file__).resolve().parents[2] / "torch_spyre" / "_inductor"
+
+
+class EditRecordingList(list):
+    """A list that records each in-place edit made from a production module.
+
+    An edit is a call of one of the methods in ``_EDITS`` whose calling frame
+    belongs to a module under ``torch_spyre._inductor`` other than
+    ``torch_spyre._inductor.loop_node``, the one module allowed to edit the
+    operation list directly. Each entry of ``edits`` is ``(method, path relative
+    to torch_spyre/_inductor, line)``. The call is then performed. ``append`` and
+    reads are not recorded.
+    """
+
+    _EDITS = (
+        "insert",
+        "remove",
+        "pop",
+        "extend",
+        "clear",
+        "sort",
+        "reverse",
+        "__setitem__",
+        "__delitem__",
+        "__iadd__",
+    )
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.edits: list[tuple[str, str, int]] = []
+
+    def _record(self, method):
+        import sys
+
+        frame = sys._getframe(2)
+        module = frame.f_globals.get("__name__", "")
+        if not module.startswith("torch_spyre._inductor.") or (
+            module == "torch_spyre._inductor.loop_node"
+        ):
+            return
+        path = Path(frame.f_code.co_filename)
+        try:
+            where = str(path.resolve().relative_to(_INDUCTOR_DIR))
+        except ValueError:
+            where = str(path)
+        self.edits.append((method, where, frame.f_lineno))
+
+
+def _recording(method):
+    base = getattr(list, method)
+
+    def edit(self, *args, **kwargs):
+        self._record(method)
+        result = base(self, *args, **kwargs)
+        return self if method == "__iadd__" else result
+
+    edit.__name__ = method
+    return edit
+
+
+for _method in EditRecordingList._EDITS:
+    setattr(EditRecordingList, _method, _recording(_method))
+del _method
+
+
+@contextmanager
+def record_raw_edits():
+    """Record raw edits of ``graph.operations`` during pre-scheduling.
+
+    At the entry of each ``CustomPreSchedulingPasses`` call ``graph.operations``
+    becomes an :class:`EditRecordingList` of its contents. Yields a list that
+    collects every such list's ``edits``. Fails if a pass rebinds
+    ``graph.operations`` to another list (later edits would go unrecorded) or if
+    the pipeline never runs (nothing was checked).
+    """
+    from torch_spyre._inductor import passes
+
+    edits: list[tuple[str, str, int]] = []
+    calls = 0
+    original = passes.CustomPreSchedulingPasses.__call__
+
+    def call(self, graph):
+        nonlocal calls
+        calls += 1
+        recorded = EditRecordingList(graph.operations)
+        graph.operations = recorded
+        try:
+            result = original(self, graph)
+        finally:
+            edits.extend(recorded.edits)
+        assert graph.operations is recorded, (
+            "a pre-scheduling pass rebound graph.operations, so its later edits "
+            "went unrecorded"
+        )
+        return result
+
+    with mock_patch.object(passes.CustomPreSchedulingPasses, "__call__", call):
+        yield edits
+    assert calls, "CustomPreSchedulingPasses never ran: no edit was checked"
