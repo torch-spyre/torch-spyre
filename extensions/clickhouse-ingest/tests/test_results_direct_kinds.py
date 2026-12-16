@@ -34,6 +34,8 @@ EVAL = {"benchmarks": [
 ]}  # fmt: skip
 RUN = ["--artifact", f"id:{AID}", "--arch", "s390x", "--jenkins-run-key", "evals#7",
        "--run-url", "https://ci/evals/7/"]  # fmt: skip
+# derive-gha-artifact-id's record: the leg's own id, its base, and no delta.
+RECORD = f"{AID}|2aad8a71-1b79-5352-8a59-bd84b8ad347b|"
 
 
 @pytest.fixture
@@ -75,6 +77,19 @@ def test_benchmarks_go_through_the_relays_ingest_with_their_run_flags(
         AID,
     )
     assert files == ["evals.json"]
+
+
+def test_a_gha_artifact_record_travels_as_the_artifact_spec(tmp_path, recorded):
+    """The `<id>|<base>|` record derive-gha-artifact-id hands --artifact-id, as
+    the report.xml ingest gets it. bundle.json's artifact_id holds one uuid, so
+    the record has to travel as the gha: spec rather than be rejected."""
+    argv = ["results", "--benchmarks-dir", str(_evals(tmp_path)), "--trigger-type", "perf",
+            "--component", "torch-spyre", "--artifact-id", RECORD, "--arch", "x86_64",
+            "--jenkins-run-key", "cost#1", "--run-url", "https://ci/cost/1/"]  # fmt: skip
+    assert cli(argv) == 0
+    ((meta, _),) = recorded
+    assert meta["artifact"] == f"gha:{RECORD}"
+    assert "artifact_id" not in meta
 
 
 def test_sendnn_is_recorded_from_its_report(tmp_path, recorded):

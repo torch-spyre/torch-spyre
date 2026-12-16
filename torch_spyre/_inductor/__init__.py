@@ -193,6 +193,9 @@ def enable_spyre_compile_fx_wrapper():
             return
 
         patch_inductor_fusions()
+        from torch_spyre._inductor import device_agnostic
+
+        device_agnostic.install()
 
         _orig = cfx.compile_fx
         from torch_spyre._inductor import cost_model_pass, timing_recorder
@@ -364,7 +367,8 @@ def _allow_scan_graph_caching() -> None:
     is safe to cache. Tensors used inside the body are hashed by value (or
     are graph inputs), except non-inlined frozen parameters, which are hashed
     by metadata only, as for any other graph. A change to ``scan`` in PyTorch
-    is not in the key: bump ``_SCAN_CACHE_SALT`` to drop old entries.
+    is covered by ``torch_key()``; bump ``_SCAN_CACHE_SALT`` only for a change
+    on our side that should drop old entries.
     """
     if os.environ.get("TORCH_SPYRE_CACHE_SCAN", "1") != "1":
         return
@@ -448,5 +452,12 @@ def _autoload():
 
         _allow_scan_graph_caching()
         _allow_tensor_wrapper_caching()
+        # torch keeps the marks for this thread only, so a worker thread that compiles
+        # would skip the caches for those graphs.
+        import torch._inductor.config as inductor_config
+
+        from torch_spyre._thread_config import set_for_all_threads
+
+        set_for_all_threads(inductor_config, ("unsafe_marked_cacheable_functions",))
 
         _autoload._ran = True

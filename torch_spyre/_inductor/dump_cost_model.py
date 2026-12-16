@@ -47,7 +47,7 @@ from .cost_features import (
     _split_stick_axes as _split_stick_axes,
     _operand_device_run as _operand_device_run,
     _operand_read_geometry as _operand_read_geometry,
-    _read_run_bytes as _read_run_bytes,
+    _read_runs_bytes as _read_runs_bytes,
     _matmul_features as _matmul_features,
     _hbm_pattern as _hbm_pattern,
     _per_core_run as _per_core_run,
