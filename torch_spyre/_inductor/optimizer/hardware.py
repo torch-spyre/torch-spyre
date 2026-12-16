@@ -16,7 +16,11 @@ from dataclasses import dataclass
 
 from torch._inductor.ir import Buffer, Operation
 
-from torch_spyre._inductor.constants import SPYRE_CORES
+from torch_spyre._inductor.constants import (
+    SPYRE_CORES,
+    SPYRE_LX_ALLOCATION_GRANULARITY_BYTES,
+    SPYRE_LX_BYTES,
+)
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.optimizer.flags import (
     Optimization,
@@ -42,6 +46,8 @@ class Hardware:
 
     name: str
     cores: int
+    lx_bytes: int
+    alignment: int
     rules: Rule | None
     optimizations: Optimization | None
 
@@ -49,6 +55,8 @@ class Hardware:
 SPYRE_V1 = Hardware(
     name="spyre_v1",
     cores=SPYRE_CORES,
+    lx_bytes=SPYRE_LX_BYTES,
+    alignment=SPYRE_LX_ALLOCATION_GRANULARITY_BYTES,
     rules=every(Rule),
     optimizations=every(Optimization),
 )

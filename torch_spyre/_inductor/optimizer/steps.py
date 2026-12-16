@@ -29,6 +29,9 @@ class Step(ABC):
     ``pinned`` marks.
     """
 
+    resident: bool | None = None
+    offset: int | None = None
+    footprint: int | None = None
     pinned: bool = False
     name: str | None = None
 

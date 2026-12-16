@@ -40,7 +40,7 @@ from torch._inductor.ir import (
 )
 from torch._inductor.virtualized import V, ops
 
-from torch_spyre._C import SpyreTensorLayout
+from torch_spyre._C import ElementArrangement, SpyreTensorLayout, get_device_dtype
 from torch_spyre._inductor import config
 from torch_spyre._inductor.ir import FixedTiledLayout
 from torch_spyre._inductor.pass_utils import (
@@ -49,6 +49,7 @@ from torch_spyre._inductor.pass_utils import (
 )
 from torch_spyre._inductor.optimizer.builder import (
     committed_core_division,
+    stick_host_dim,
 )
 from torch_spyre._inductor.optimizer.graph import (
     InPort,
@@ -256,7 +257,7 @@ def test_pointwise_node_reads_each_operand_in_read_order(ir, factory):
     assert [port.operand for port in node.inputs] == [0, 1]
     assert [axis_dims(port) for port in node.inputs] == [{"d0": 0, "d1": 1}] * 2
     assert axis_dims(node.out) == {"d0": 0, "d1": 1}
-    assert node.core_division is None
+    assert node.core_division is None and node.tiling is None and node.stick is None
 
 
 def test_reduction_node_flags_its_reduction_axis(ir, factory):
@@ -512,6 +513,18 @@ def test_the_graph_layer_imports_no_solver():
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_an_opaque_node_reads_through_empty_axis_maps_and_is_pinned_out_of_lx(
+    ir, factory
+):
+    node = factory.make(make_host_op(ir))
+    assert isinstance(node, OpaqueNode)
+    assert node.resident is False
+    assert node.layout is None
+    assert [(port.name, port.source) for port in node.in_ports()] == [("in0", "a")]
+    assert all(port.axis_map == {} for port in node.in_ports())
+    assert node.out_port() is node.out
+
+
 def test_opaque_matching_names_its_kinds_and_leaves_a_scatter_to_its_class(ir):
     assert OpaqueNode.matches(make_host_op(ir))
     assert not OpaqueNode.matches(make_scatter_op(ir))
@@ -531,13 +544,46 @@ def test_an_in_place_write_that_no_loop_carry_declares_is_opaque(ir):
 
 def test_only_a_pinned_step_can_be_placed_in_the_program():
     with pytest.raises(AssertionError, match="was an op"):
-        SpyreOptimizationGraph().add_pinned_step(Restickify())
+        SpyreOptimizationGraph().add_pinned_step(Restickify(footprint=0))
 
 
 def test_a_restickify_step_carries_the_axes_and_division_of_its_op():
     split = CoreDivision()
     step = Restickify(name="r", core_division=split)
     assert step.axes == () and step.core_division is split and step.name == "r"
+
+
+def padded_layout(shape, stick_dim_order):
+    stride = [int(s) for s in FlexibleLayout.contiguous_strides(shape)]
+    device_layout = SpyreTensorLayout(
+        list(shape), stride, torch.float16, stick_dim_order
+    )
+    return FixedTiledLayout(SPYRE, torch.float16, list(shape), stride, device_layout)
+
+
+def test_the_stick_host_dim_follows_the_layout_not_the_last_dim():
+    assert stick_host_dim(padded_layout([4, 128], [0, 1])) == 1
+    assert stick_host_dim(padded_layout([4, 128], [1, 0])) == 0
+    assert stick_host_dim(padded_layout([1, 128], [0, 1])) == 1
+
+
+def test_a_size_one_dim_sharing_the_stick_stride_does_not_take_the_stick():
+    layout = padded_layout([128, 1], [1, 0])
+    assert stick_host_dim(layout) == 0
+
+
+def test_a_stick_that_spans_two_dims_has_no_one_host_dim():
+    # A QFP8WT weight [K, N]: the stick is the trailing [64, 2], N by K.
+    k, n = 256, 128
+    device_layout = SpyreTensorLayout(
+        [n // 64, k // 2, 64, 2],
+        [64, 2 * n, 1, n],
+        get_device_dtype(torch.float8_e4m3fn),
+        {(0, 2): n, (1, 3): k},
+        ElementArrangement.QFP8WT,
+    )
+    layout = FixedTiledLayout(SPYRE, torch.float8_e4m3fn, [k, n], [n, 1], device_layout)
+    assert stick_host_dim(layout) is None
 
 
 def test_committed_core_division_reads_the_ownership_and_leaves_a_deferred_op_open(ir):

@@ -55,6 +55,7 @@ from torch_spyre._inductor.optimizer.graph import (
     OutPort,
 )
 from torch_spyre._inductor.work_division import Axis, CoreDivision, op_axes
+from torch_spyre._inductor.optimizer.tiling import TileSpec
 
 if TYPE_CHECKING:
     from torch._inductor.ir import Buffer
@@ -83,6 +84,11 @@ class OpNode(ABC):
 
     name: str  # the op's buffer name in the GraphLowering
     layout: FixedTiledLayout | None
+    loop_path: tuple[int, ...] = ()
+    stick: int | None = None  # None: the solve decides
+    resident: bool | None = None
+    offset: int | None = None
+    footprint: int | None = None
 
     def in_ports(self) -> tuple[InPort, ...]:
         """Every in port, in operand order."""
@@ -174,6 +180,7 @@ class OpaqueNode(OpNode):
         return cls(
             name=op.get_name(),
             layout=_tiled_layout_or_none(op),
+            resident=False,
             inputs=tuple(
                 InPort(
                     name=f"in{i}",
@@ -275,6 +282,7 @@ class ComputeNode(OpNode):
     core_division: CoreDivision | None = None
     # The factors each axis may take, ``None`` for an op with no work division.
     split_domain: dict[Axis, tuple[int, ...]] | None = None
+    tiling: TileSpec | None = None
 
     @classmethod
     @abstractmethod
