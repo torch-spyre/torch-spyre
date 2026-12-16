@@ -713,6 +713,20 @@ class TestFP8UnalignedShapes:
             out.float(), w.to(E4M3).float(), atol=2**-6, rtol=2**-3
         )
 
+    def test_unaligned_k_quantize_only_wide_n(self):
+        """A quantize-only graph returning a weight at an N the FP8 matmul rejects
+        (#5924) still compiles: no matmul reads it, so nothing raises, and the
+        weight keeps its [K, N] shape and values (#2831)."""
+        K, N = 130, 2880
+        _, w = _make_rand_inputs(1, K, N)
+        fn = _compile(lambda w, s: torch.ops.spyre.quantize_weight_fp8_with_scale(w, s))
+        out = fn(w.to(DEVICE), _st16(1.0, DEVICE)).cpu()
+        assert out.shape == (K, N)
+        # Same tolerance as test_unaligned_k_returned_weight_reads_back.
+        torch.testing.assert_close(
+            out.float(), w.to(E4M3).float(), atol=2**-6, rtol=2**-3
+        )
+
     def test_unaligned_k_weight_also_returned(self):
         """A weight both returned and used by the matmul: the matmul reads a padded
         copy, and the returned weight keeps its [K, N] shape and values (#2831)."""
