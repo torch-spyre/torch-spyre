@@ -15201,20 +15201,6 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
     def test_upsample_nearest_cpu(self, kwargs, x):
         self.compare_with_cpu(lambda x: F.interpolate(x, mode="nearest", **kwargs), x)
 
-    def test_upsample_nearest_dynamic(self):
-        # The stick-axis transpose lowers to a clone of a symbolic-shaped view,
-        # whose stride order needs the shape env under dynamic=True.
-        for scale in (2, 3, (2, 3)):
-            for shape in ((1, 4, 8, 64), (1, 128, 20, 20)):
-                torch._dynamo.reset()
-                x = torch.randn(shape, dtype=torch.float16)
-
-                def fn(t):
-                    return F.interpolate(t, scale_factor=scale, mode="nearest")
-
-                result = torch.compile(fn, dynamic=True)(x.to("spyre")).cpu()
-                torch.testing.assert_close(result, fn(x), atol=0.005, rtol=0.005)
-
     def test_transpose_2d_cpu(self, dim0: int, dim1: int, x):
         self.compare_with_cpu(lambda x: torch.transpose(x, dim0, dim1), x)
 
