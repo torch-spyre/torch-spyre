@@ -27,12 +27,28 @@ from spyre_clickhouse_ingest.results import _bench_entries
 
 DATA = Path(__file__).parent / "data" / "sendnn"
 AID = "93c0abb3-ed25-5934-b811-31b6c149ba47"
-# The ids prod spyre_v2 holds for these benchmarks, as both CI's report.xml (backend spyre) and
-# the hand-loaded sendnn runs (backend sendnn) wrote them.
+# The ids torch-spyre's own catalog derives for these cases (benchmarks/ingest-ids.golden.tsv), which
+# is what a sendnn row has to land on for v_benchmark_backend_compare to pair the two stacks:
+#   matmul  -> matmul_decode-n12800
+#   granite -> granite/config=full-model/mode=prefill-only
+# The granite one only agrees because the config string's layer and mode are split back apart; before
+# that it was f0ebde0b-2e2d-5b05-80c8-0ec6c860daa8, an id no torch-spyre row ever carried, so the
+# model half of the comparison joined nothing.
 PROD_IDS = {
     "matmul": "3c086bfe-db98-51f8-a661-908f073dc177",
-    "granite": "f0ebde0b-2e2d-5b05-80c8-0ec6c860daa8",
+    "granite": "c214d6b3-cf67-5f71-81ff-e7db0db942df",
 }
+
+
+def _report(config, tmp=None):
+    """A one-section model report naming `config`, for the config-string reading below."""
+    import tempfile
+
+    path = Path(tmp or tempfile.mkdtemp()) / "report_sendnn.txt"
+    path.write_text(
+        f"Granite Config: {config}\nMetric  sendnn\n{'-' * 20}\nwall_clock_ms.mean_ms  400.000\n"
+    )
+    return path
 
 
 def _ids(path):
@@ -52,10 +68,39 @@ def test_the_merged_report_lands_on_prods_benchmark_ids():
         "total_duration_ms": [20.0], "spyre_ms": [10.0], "kernel_mean_ms": [1.0],
         "memory_transfer_mean_ms": [9.0], "mem_size_mb": [30.0], "pt_util_percent": [0.5],
     }  # fmt: skip
+    # config_name and run_mode split out of the one config string, the way report.xml's own
+    # `config__`/`mode__` tags already arrive. bs/pl stay as props: they are not hashed.
     assert granite["props"] == {
-        "record_type": "model", "config_name": "bs1_pl512_prefill_only_full_model",
+        "record_type": "model", "config_name": "full_model", "run_mode": "prefill_only",
         "batch_size": "1", "prompt_length": "512",
     }  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "config, expected",
+    [
+        ("bs1_pl512_prefill_only_full_model", ("full_model", "prefill_only")),
+        ("bs4_pl128_decode_only_one_block", ("one_block", "decode_only")),
+        ("bs4_pl128_generate_full_model", ("full_model", "generate")),
+        # The suite's generic spellings, same meaning.
+        ("bs1_pl512_prefill-mode_one_block", ("one_block", "prefill_only")),
+        ("bs1_pl512_full-mode_full_model", ("full_model", "generate")),
+    ],
+)
+def test_a_config_naming_a_layer_and_a_mode_is_read_as_both(config, expected):
+    (rec,) = sendnn.parse(_report(config))
+    assert (rec["config_name"], rec.get("run_mode")) == expected
+
+
+def test_a_config_naming_no_mode_keeps_its_whole_name():
+    """Both or neither.
+
+    A string that names no mode cannot be attributed to one, and rewriting config_name alone would
+    move its stored id without making it pair with anything. Older reports keep what they had.
+    """
+    (rec,) = sendnn.parse(_report("bs1_pl512_full_model"))
+    assert rec["config_name"] == "bs1_pl512_full_model"
+    assert "run_mode" not in rec
 
 
 def test_the_single_stack_report_reads_its_only_column():

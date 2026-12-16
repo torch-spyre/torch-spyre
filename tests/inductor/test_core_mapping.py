@@ -30,7 +30,7 @@ import torch_spyre._inductor.pass_utils as pass_utils_module
 import torch_spyre._inductor.spyre_kernel as spyre_kernel_module
 from torch_spyre._C import DataFormats, ElementArrangement
 from torch_spyre._inductor.codegen.opspec_utils import per_core_extent
-from torch_spyre._inductor.codegen.superdsc import parse_op_spec
+from torch_spyre._inductor.codegen.superdsc import compile_op_spec, parse_op_spec
 from torch_spyre._inductor.constants import (
     ABSMAX_OP,
     BATCH_MATMUL_FP8_OP,
@@ -40,6 +40,7 @@ from torch_spyre._inductor.constants import (
 )
 from torch_spyre._inductor.core_mapping import (
     aligned_split_keeps_blocks,
+    aligned_split_segment_count,
     core_mappings_equal,
     core_to_slice_mapping,
     derive_core_mapping,
@@ -370,6 +371,24 @@ def test_aligned_split_keeps_blocks(split, bases, keeps_blocks):
 
 
 @pytest.mark.parametrize(
+    ("split", "bases", "segments"),
+    [
+        (1, (4, 2), 0),
+        # The outermost segment takes the split first.
+        (2, (4, 2), 1),
+        # What it cannot take passes inward, onto a second segment.
+        (4, (4, 2), 2),
+        (8, (4, 2), 2),
+        (4, (4, 4), 1),
+        (16, (4, 4), 2),
+        (8, (8,), 1),
+    ],
+)
+def test_aligned_split_segment_count(split, bases, segments):
+    assert aligned_split_segment_count(split, bases) == segments
+
+
+@pytest.mark.parametrize(
     ("extent", "split", "device_size", "accepted", "owner"),
     [
         # A 98-wide axis must not lose f = 98 to floating-point rounding.
@@ -628,7 +647,13 @@ def test_alignment_preview_is_repeatable_and_does_not_consume_repeat_info():
     original = {symbol: dict(info) for symbol, info in repeat_info.items()}
     args = (
         {dim: (sympy.Integer(4), 2)},
-        [{"size": [2, 64], "coordinates": [sympy.floor(dim / 2), dim]}],
+        [
+            {
+                "elems_per_stick": 64,
+                "size": [2, 64],
+                "coordinates": [sympy.floor(dim / 2), dim],
+            }
+        ],
     )
 
     preview = align_tensors(*args, repeat_info=repeat_info)
@@ -703,6 +728,81 @@ def test_relayouts_are_finished_on_the_operation_split_space():
         finish(division(3, sympy.Mod(_CORE_ID, 3), 3), wide)
     with pytest.raises(ValueError, match="split exceeds its aligned extent"):
         finish(source, division(4, sympy.Mod(_CORE_ID, 4), 32))
+
+
+@pytest.mark.parametrize(
+    "destination_slices,destination_cores,completed",
+    [
+        (4, 8, True),
+        (2, 2, True),
+        (4, 16, True),
+        (1, 8, True),
+        (2, 4, True),
+        (2, 4, False),
+    ],
+    ids=[
+        "equal-replicated",
+        "contraction",
+        "expansion",
+        "whole-result",
+        "contraction-replicated",
+        "ordinary-contraction-replicated",
+    ],
+)
+def test_relayout_schedule_keeps_the_physical_destination_domain(
+    destination_slices, destination_cores, completed
+):
+    """Source-only scheduling cores repeat the destination domain, not its owners.
+
+    A destination with two cores per slice must retain slices on the higher cores.
+    """
+    dim = sympy.Symbol("dim")
+    tensor = {
+        "size": [4, 64],
+        "coordinates": [sympy.floor(dim / 64), sympy.Mod(dim, 64)],
+    }
+    source = TensorWorkDivision({dim: 4}, {dim: sympy.floor(_CORE_ID / 2)}, num_cores=8)
+    destination_slot = sympy.floor(_CORE_ID / (destination_cores // destination_slices))
+    destination = TensorWorkDivision(
+        {dim: destination_slices},
+        {dim: destination_slot},
+        num_cores=destination_cores,
+    )
+    op_spec = _lx_op_spec(
+        "identity",
+        {dim: (sympy.Integer(256), destination_slices)},
+        [tensor, tensor],
+        (source, destination),
+        certified=True,
+    )
+    op_spec.args[-1].allocation = {"lx": 128}
+    if completed:
+        op_spec.completed_producer_cores = (1, 3, 5, 7)
+        op_spec.completed_reduction_positions = (0, 1) * 4
+    simplify_op_spec(op_spec)
+    sdsc, _ = parse_op_spec(op_spec)
+    (label,) = sdsc.work_slices
+    execution_cores = max(8, destination_cores)
+    assert [
+        int(sdsc.core_id_to_work_slice[label].xreplace({_CORE_ID: core}))
+        for core in range(execution_cores)
+    ] == [
+        core % destination_cores // (destination_cores // destination_slices)
+        for core in range(execution_cores)
+    ]
+    emitted, *_ = compile_op_spec(0, op_spec, [])
+    (root,) = emitted.values()
+    (body,) = root["dscs_"][0].values()
+    if completed:
+        assert body["coreIdsUsed_"] == [1, 3, 5, 7]
+    (output,) = [
+        node
+        for node in body["scheduleTree_"]
+        if node.get("nodeType_") == "allocate" and node["ldsIdx_"] == 1
+    ]
+    assert set(output["coordinates_"]["coreIdToWkSlice_"]) == {
+        str(core) for core in range(destination_cores)
+    }
 
 
 def _bmm_op_spec(op: str) -> OpSpec:

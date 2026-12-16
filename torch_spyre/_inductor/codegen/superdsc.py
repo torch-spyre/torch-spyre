@@ -52,6 +52,7 @@ from torch_spyre._inductor.constants import (
     SCAN_OPS,
     SHUFFLE_OP,
     SPYRE_INT32_OPS,
+    SPYRE_I16_TO_FP32_OPS,
     TOPK_OPS,
     INDEX_MASKING_OPS,
 )
@@ -364,14 +365,10 @@ def _get_matmul_coordinate_mask(
       K zeroes those lanes. K is rounded up by ``_extend_matmul_k_to_padded``,
       which reports the padding it added.
 
-    The backend masks one dim at a time, so when both qualify only K is
-    masked. Garbage in K's padding reaches every valid output element, while
-    garbage in N's padding reaches only the output's padding columns. Those
-    columns are then left as the kernel's padding made them, not zeroed: a
-    consumer that contracts or reduces over them masks them itself (a chained
-    matmul K-masks them, a reduction masks its reduced stick dim). A symbolic
-    dim is never masked (the iteration space holds its maximum, so a mask
-    computed from it would not match the runtime extent).
+    When both qualify, both are masked: the backend gives the activation's
+    loads the K mask and the kernel's and output's the N mask. A symbolic dim
+    is never masked (the iteration space holds its maximum, so a mask computed
+    from it would not match the runtime extent).
     """
     if len(inputs) < 2:
         return {}
@@ -388,12 +385,7 @@ def _get_matmul_coordinate_mask(
             or (activation.scales.get(dim) == 1 and dim not in arg.scales)
         )
     }
-    if len(mask) > 1:
-        # The backend masks one dim at a time: keep K, whose padding lanes
-        # would corrupt valid outputs. N's padding lanes only reach the
-        # output's padding columns.
-        mask = {dim: m for dim, m in mask.items() if dim not in arg.scales}
-    return mask if len(mask) == 1 else {}
+    return mask
 
 
 def _get_coordinate_mask(
@@ -1349,11 +1341,17 @@ def _get_data_format(op, device_dtype):
 def _get_sdsc_spec_data_format(op, arg_data_format):
     """Return the SDSC compute format for an operation.
 
-    dtype-conversion ops (fp32↔int32) and native int32 ops (addi32toi32,
-    muli32toi32) are bound to IEEE_FP32.  All other ops pass the tensor
+    dtype-conversion ops (fp32↔int32), native int32 ops (addi32toi32,
+    muli32toi32) and the int16-word-to-fp32 ops (i16_low24_to_fp32,
+    i16_top3_to_fp32) are bound to IEEE_FP32.  All other ops pass the tensor
     format through unchanged.
     """
-    if op in (FP32TOINT32_OP, INT32TOFP32_OP, *SPYRE_INT32_OPS):
+    if op in (
+        FP32TOINT32_OP,
+        INT32TOFP32_OP,
+        *SPYRE_INT32_OPS,
+        *SPYRE_I16_TO_FP32_OPS,
+    ):
         return DataFormats.IEEE_FP32
     return arg_data_format
 
@@ -1512,6 +1510,17 @@ def _create_sdsc_tensors(
     sdsc_args: list[SDSCArgs] = []
     matmul_n_dim = injected_dims.get("matmul_n_dim")
 
+    # An indirect store's destination dim order, for broadcasting its data
+    # inputs in Step 2b below; the same for every input, so computed once.
+    scatter_dest_order: list[Symbol] | None = None
+    if has_indirect_access and is_indirect_value_tensor(op_spec.args[-1]):
+        scatter_dest_order, _ = _get_device_dim_order(
+            op_spec.args[-1],
+            symbol_mapping,
+            op_spec,
+            tensor_position=len(op_spec.args) - 1,
+        )
+
     for i, arg in enumerate(op_spec.args):
         is_qfp8wt_2d_stick = _is_qfp8wt_2d_stick(arg, op_spec)
         if is_qfp8wt_2d_stick:
@@ -1621,6 +1630,24 @@ def _create_sdsc_tensors(
                 ]
                 dim_order = dim_order + reduced_dims
 
+        # Step 2b: an indirect store's data input is broadcast over the
+        # destination dims it lacks: take the destination's dim order and
+        # read those dims with scale -1 (#6719). When Step 2 ran, it already
+        # appended every missing op dim, so this only acts when it did not.
+        # Inputs that carry all the destination's dims (the usual scatter
+        # source) are left as they are.
+        if (
+            scatter_dest_order is not None
+            and i not in index_tensor_indices
+            and not is_indirect_value_tensor(arg)
+        ):
+            broadcast_dims = [d for d in scatter_dest_order if d not in dim_order]
+            if broadcast_dims:
+                dim_order = scatter_dest_order + [
+                    d for d in dim_order if d not in scatter_dest_order
+                ]
+                reduced_dims = reduced_dims + broadcast_dims
+
         if is_matmul and i == 0 and matmul_x_reuse_dims:
             # Two cases for reuse dims on x:
             #
@@ -1705,12 +1732,22 @@ def _create_sdsc_tensors(
             # Locate live roles by coordinate identity so that slot cannot
             # shift an outer role onto the wrong device extent.
             physical_axis = _unambiguous_physical_axis(arg, dim, symbol_mapping)
-            if dim == stick_dim and physical_axis not in gap_factor_by_inner_axis:
+            if (
+                dim == stick_dim
+                and physical_axis not in gap_factor_by_inner_axis
+                and not any(
+                    physical_axis is not None and axis > physical_axis
+                    for axis in gap_factor_by_inner_axis
+                )
+            ):
                 # Keep the positional handling for ordinary stick dimensions.
                 # When a tiled-away axis precedes the stick's block axis,
                 # however, include its gap just as for a non-stick dimension:
                 # [Hkv, G, D/64, D%64] with G tiled to one still has a G*D
                 # stride between heads, even if one core handles several heads.
+                # Likewise when a tiled-away role's gap folds into a live axis
+                # inside the block axis: in [D/64, Hkv, G, S, D%64] the
+                # positional lookup would read G's extent as the stick count.
                 physical_axis = None
 
             if has_indirect_access and (
@@ -2450,7 +2487,12 @@ def _changes_element_arrangement(spec, is_ea_shuffle: bool) -> bool:
 def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
     is_matmul = _is_matmul(op_spec.op)
     is_conv2d = _is_conv(op_spec.op)
-    is_relayout = is_lx_relayout_identity(op_spec.op, op_spec.args, op_spec.op_info)
+    is_relayout = is_lx_relayout_identity(
+        op_spec.op,
+        op_spec.args,
+        op_spec.op_info,
+        completed_producer_cores=op_spec.completed_producer_cores,
+    )
     is_restickify = op_spec.op == RESTICKIFY_OP
     is_ea_shuffle = op_spec.op == SHUFFLE_OP
     is_pool = _is_pool(op_spec.op)
@@ -3044,25 +3086,20 @@ def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
     # Every non-unit dimension must already have a final assignment.
     mapping_dims = tuple(sdsc_iteration_space)
     if is_relayout:
-        operation_cores = num_cores
+        destination_division = args[-1].work_division
+        assert destination_division is not None, "relayout lost its destination"
+        destination_cores = destination_division.physical_core_count
         num_cores = max(
             num_cores,
             *(arg.work_division.num_cores or 1 for arg in args if arg.work_division),
         )
-        if num_cores != operation_cores:
-            # A contraction must schedule every source core. Repeat the
-            # operation's destination frame within its original domain; the
-            # per-tensor maps below keep the exact source and destination
-            # domains. Example: with 16 output row slices, source core 16 must
-            # not become row 16.
-            # Core-domain admission rejects contraction when
-            # lx_extended_ownership is OFF. This frame patch relies on that
-            # earlier gate; it has no separate flag check.
-            # Explicit core domains:
-            # https://github.com/torch-spyre/torch-spyre/issues/5716
+        if num_cores > destination_cores:
+            # Extend the destination frame over source-only scheduling cores.
+            # Its period is the physical destination domain, not its slice count:
+            # several destination cores can hold the same slice.
             core_id_to_work_slice = {
                 dim: owner.xreplace(
-                    {Symbol("core_id"): Mod(Symbol("core_id"), operation_cores)}
+                    {Symbol("core_id"): Mod(Symbol("core_id"), destination_cores)}
                 )
                 for dim, owner in core_id_to_work_slice.items()
             }

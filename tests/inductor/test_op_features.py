@@ -47,7 +47,7 @@ from torch_spyre._inductor.cost_model import (
     predict_by_bundle,
     predict_ops,
 )
-from torch_spyre._inductor.scratchpad.plan_solver import CoreDivision
+from torch_spyre._inductor.scratchpad.plan_solver import CoreDivisionAndTiling
 from torch_spyre._inductor.scratchpad.sa_cooptimizer import _work_slices
 
 FIXTURE = os.path.join(os.path.dirname(__file__), "cooptimization_op_features.json")
@@ -70,7 +70,9 @@ class CandidateDivisionTest(TestCase):
         """SA feature extraction neither encodes nor mutates Scheduler transport."""
         m, n, kk = sympy.symbols("m n kk")
         op = object()
-        division = CoreDivision(splits={m: 8, kk: 2}, reduction_syms=frozenset({kk}))
+        division = CoreDivisionAndTiling(
+            splits={m: 8, kk: 2}, reduction_syms=frozenset({kk})
+        )
         expected = {m: 8, n: 1, kk: 2}
         with patch(
             "torch_spyre._inductor.scratchpad.sa_cooptimizer.iteration_space_from_op",
@@ -83,7 +85,10 @@ class CandidateDivisionTest(TestCase):
 
         m, n, k, split = sympy.symbols("m n k split", integer=True, positive=True)
         op = SimpleNamespace(get_name=lambda: "out")
-        divisions = [CoreDivision(splits={m: 16}), CoreDivision(splits={m: 8, n: 2})]
+        divisions = [
+            CoreDivisionAndTiling(splits={m: 16}),
+            CoreDivisionAndTiling(splits={m: 8, n: 2}),
+        ]
         expected = [{m: 16, n: 1, k: 1}, {m: 8, n: 2, k: 1}]
         buffers = {
             "out": SimpleNamespace(sym_core_divs={m: split}, core_divisions=divisions)
@@ -151,7 +156,10 @@ class CandidateDivisionTest(TestCase):
             "out",
             640,
             [0, 1],
-            core_divisions=[CoreDivision(), CoreDivision(tiling=uneven)],
+            core_divisions=[
+                CoreDivisionAndTiling(),
+                CoreDivisionAndTiling(tiling=uneven),
+            ],
         )
         buffer.padded_extents = {0: (10, 10)}
         (padding,) = buffer.sym_paddings.values()
@@ -899,7 +907,8 @@ class SymbolicTileCountCostTest(TestCase):
 
 
 def test_loop_trip_counts_a_non_member_in_a_built_body():
-    from test_loop_queries import _Op, _node
+    from loop_stub_ops import _Op
+    from test_loop_queries import _node
 
     from torch_spyre._inductor.cost_features import _loop_features
     from torch_spyre._inductor.loop_queries import LoopProgram
@@ -910,7 +919,7 @@ def test_loop_trip_counts_a_non_member_in_a_built_body():
 
 
 def test_loop_trip_without_a_program_keeps_a_pending_op_s_levels():
-    from test_loop_queries import _Op
+    from loop_stub_ops import _Op
 
     from torch_spyre._inductor.cost_features import _loop_features
 
@@ -921,7 +930,7 @@ def test_loop_trip_without_a_program_keeps_a_pending_op_s_levels():
 def _built(*ops):
     """``ops`` collapsed into built nodes (facts recorded, chains set): the graph
     and its program."""
-    from test_loop_queries import _U
+    from loop_stub_ops import _U
 
     from torch_spyre._inductor.loop_node import collapse
     from torch_spyre._inductor.loop_queries import LoopProgram
@@ -932,7 +941,7 @@ def _built(*ops):
 
 
 def test_loop_trip_without_a_program_raises_for_a_built_node_member():
-    from test_loop_queries import _Op
+    from loop_stub_ops import _Op
 
     from torch_spyre._inductor.cost_features import LoopProgramRequired, _loop_features
     from torch_spyre._inductor.loop_facts import in_built_node
@@ -954,7 +963,7 @@ def test_a_stand_in_is_priced_as_the_op_it_stands_in_for():
     program the built-node rule applies to that op."""
     import copy
 
-    from test_loop_queries import _Op
+    from loop_stub_ops import _Op
 
     from torch_spyre._inductor.cost_features import LoopProgramRequired, _loop_features
 
@@ -972,7 +981,7 @@ def test_extract_op_features_forwards_the_program_to_the_loop_trip():
     """The real extractor, on a non-member placed in a built body: only the program
     sees the body's trips, so dropping its forwarding prices the op once."""
     import torch
-    from test_loop_queries import _Op
+    from loop_stub_ops import _Op
 
     from torch_spyre._inductor.cost_features import extract_op_features
     from torch_spyre._inductor.loop_queries import LoopProgram

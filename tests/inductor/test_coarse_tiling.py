@@ -113,7 +113,7 @@ from torch_spyre._inductor.scratchpad.coarse_tiling import (
     try_resolve_tile_axis_loop_vars,
 )
 from torch_spyre._inductor.scratchpad.plan_solver import (
-    CoreDivision,
+    CoreDivisionAndTiling,
     CoreDivisionBuffer,
     TileAxis,
     TileSpec,
@@ -7010,7 +7010,7 @@ class TestPredictFrame(unittest.TestCase):
             _uneven_tile_sizes,
         )
         from torch_spyre._inductor.scratchpad.plan_solver import (
-            CoreDivision,
+            CoreDivisionAndTiling,
             CoreDivisionBuffer,
         )
 
@@ -7021,9 +7021,9 @@ class TestPredictFrame(unittest.TestCase):
             10 * 64 * 2,
             [0, 1],
             core_divisions=[
-                CoreDivision(),
-                CoreDivision(tiling=even),
-                CoreDivision(tiling=uneven),
+                CoreDivisionAndTiling(),
+                CoreDivisionAndTiling(tiling=even),
+                CoreDivisionAndTiling(tiling=uneven),
             ],
         )
         buffer.tile_sizes = _uneven_tile_sizes(op, buffer)
@@ -7763,7 +7763,7 @@ def _is_clean(spec: TileSpec) -> bool:
 
 
 class TestTileSpecRepresentation(unittest.TestCase):
-    """TileAxis/TileSpec/CoreDivision.tiling and the min_footprint win."""
+    """TileAxis/TileSpec/CoreDivisionAndTiling.tiling and the min_footprint win."""
 
     def test_empty_spec_is_untiled_and_inert(self):
         u = TileSpec()
@@ -7802,18 +7802,18 @@ class TestTileSpecRepresentation(unittest.TestCase):
         self.assertEqual(r.label, "d0:4/~d2:3")
 
     def test_core_division_tiling_defaults_untiled_and_inert(self):
-        cd = CoreDivision(splits={0: 2})
+        cd = CoreDivisionAndTiling(splits={0: 2})
         self.assertEqual(cd.tiling, TileSpec())
         self.assertTrue(cd.tiling.is_untiled)
         # Distinct CoreDivisions do not share one mutable default.
-        self.assertIsNot(CoreDivision().tiling, CoreDivision().tiling)
+        self.assertIsNot(CoreDivisionAndTiling().tiling, CoreDivisionAndTiling().tiling)
 
     def test_min_footprint_inert_when_untiled(self):
         buf = CoreDivisionBuffer(
             name="x",
             size=1024,
             uses=[0, 1],
-            core_divisions=[CoreDivision(splits={0: 2})],
+            core_divisions=[CoreDivisionAndTiling(splits={0: 2})],
         )
         self.assertEqual(buf.min_footprint, ceil_div(1024, 2))
 
@@ -7823,7 +7823,7 @@ class TestTileSpecRepresentation(unittest.TestCase):
             name="y",
             size=1024,
             uses=[0, 1],
-            core_divisions=[CoreDivision(splits={0: 2}, tiling=spec)],
+            core_divisions=[CoreDivisionAndTiling(splits={0: 2}, tiling=spec)],
         )
         self.assertEqual(buf.min_footprint, ceil_div(1024, 2 * spec.output_tile_count))
 
@@ -7834,7 +7834,7 @@ class TestTileSpecRepresentation(unittest.TestCase):
             name="z",
             size=1024,
             uses=[0, 1],
-            core_divisions=[CoreDivision(splits={0: 2}, tiling=spec)],
+            core_divisions=[CoreDivisionAndTiling(splits={0: 2}, tiling=spec)],
         )
         self.assertEqual(buf.min_footprint, ceil_div(1024, 2 * spec.output_tile_count))
 
@@ -8816,7 +8816,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         from torch_spyre._inductor.scratchpad import utils as utils_module
         from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
         from torch_spyre._inductor.scratchpad.plan_solver import (
-            CoreDivision,
+            CoreDivisionAndTiling,
             _check_in_place_relationships,
         )
 
@@ -8858,7 +8858,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         allocator._validated_drain_plans = {
             "carry": SimpleNamespace(storage_name="carry", collective=None)
         }
-        divisions = {op.name: [CoreDivision(splits={})] for op in ops}
+        divisions = {op.name: [CoreDivisionAndTiling(splits={})] for op in ops}
         with (
             patch.object(utils_module, "op_read_writes", side_effect=read_writes),
             patch.object(allocator_module, "op_read_writes", side_effect=read_writes),
@@ -9393,7 +9393,8 @@ class TestDrainedCollective(unittest.TestCase):
         from torch_spyre._inductor.scratchpad.allocator import (
             _collective_stage_storage_is_private,
         )
-        from legacy_loop_lifetimes import calculate_liveness
+        from torch_spyre._inductor.loop_queries import LoopProgram
+        from torch_spyre._inductor.scratchpad.utils import liveness
 
         # create_inplace runs the op's Meta impl under the graph's fake mode,
         # and process_kernel reads the FX node being lowered (newer torch
@@ -9439,7 +9440,9 @@ class TestDrainedCollective(unittest.TestCase):
             self.assertEqual(
                 {dep.name for dep in op_read_writes(overwrite).writes}, {"overwrite"}
             )
-            self.assertEqual(calculate_liveness(V.graph)["result"], [0, 2])
+            # The scratchpad's liveness, from the graph's loop program, sees
+            # ``result`` at the collective and its producer only.
+            self.assertEqual(liveness(LoopProgram(V.graph))["result"], [0, 2])
             self.assertFalse(
                 _collective_stage_storage_is_private(V.graph, result, collective)
             )
@@ -9702,7 +9705,7 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
                 [90],
                 address=0,
                 core_divisions=[
-                    CoreDivision(
+                    CoreDivisionAndTiling(
                         splits={out: 2, reduction: 4},
                         reduction_syms=frozenset({reduction}),
                     )
@@ -9714,7 +9717,7 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
                 128,
                 [91],
                 address=384,
-                core_divisions=[CoreDivision()],
+                core_divisions=[CoreDivisionAndTiling()],
                 chosen_division=0,
             ),
             LifetimeBoundBuffer("late", 256, [92], address=768),
@@ -10410,7 +10413,7 @@ class TestHoistedInputClone(unittest.TestCase):
             size=0x4000,
             uses=[3],
             in_place_parents=["x"],
-            core_divisions=[CoreDivision(splits={0: 16})],
+            core_divisions=[CoreDivisionAndTiling(splits={0: 16})],
             address=0x5000,
         )
         reader.chosen_division = 0
@@ -10784,7 +10787,7 @@ class TestHoistedInputClone(unittest.TestCase):
 
         dep = namedtuple("dep", ["name"])
 
-        def ns(*names):  # dep sets, unioned by calculate_liveness
+        def ns(*names):  # dep sets, unioned by the program's read_writes
             return {dep(n) for n in names}
 
         layout = object()

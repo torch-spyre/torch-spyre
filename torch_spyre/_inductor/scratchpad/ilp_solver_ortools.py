@@ -68,7 +68,10 @@ constraint model over :class:`CoreDivisionBuffer`s:
   ``config.cpsat_table_lowering_fallback`` is on: the ladder above then runs in
   its place. The cuts' copy traffic, which the expression cannot see, is added
   in ns. Ties between tilings go to the fewest tiles through a small term the
-  allocator adds to the expression (``CostParams.extra_tile_tiebreak_ns``).
+  allocator adds to the expression (``CostParams.extra_tile_tiebreak_ns``), and
+  ties left after that to the tiling first on its menu (the planner's, unless
+  the solve refused it) through another
+  (``CostParams.planner_tiling_tiebreak_ns``).
 
 After the solve, ``_justify`` slides each in-place-merged placement unit down to
 the lowest free address, squeezing out float gaps the search leaves. It coarsens
@@ -109,6 +112,7 @@ below are written once against whichever wrapper ``_wrap`` chose.
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from functools import cache
@@ -348,6 +352,10 @@ class _LifetimeBufferWithCpVars(Generic[_BufT]):
         # a copy op writes each tile out to the full buffer in HBM. The
         # objective charges each cut.
         self.cut: Optional[cp_model.IntVar] = None
+        # True iff the chosen division tiles a reduction (K) axis; ``None`` where
+        # no division does. A K-tiled op is always cut: its readers read the
+        # accumulator, which is complete only after the loop.
+        self.k_tiled: Optional[cp_model.IntVar] = None
         # Slot at which this op's nest finishes: right after its own write
         # (plus one slot for the copy when cut), or the end of the next op's
         # nest when the two are joined in one nest. ``None`` marks an op that
@@ -401,6 +409,9 @@ class _LifetimeBufferWithCpVars(Generic[_BufT]):
             else not b.first_use_is_read
         )
         reads_served = b.read_count - (1 if b.first_use_is_read else 0)
+        # TODO(#7242): a spilled K-tiled partial result is written once per
+        # trip, ``T`` times, but this prices one write. So under the ladder a K
+        # tiling looks ``T - 1`` writes cheaper than it is.
         return (reads_served + (1 if is_intermediate else 0)) * b.size
 
     def constrain_residency(self, model, kids, bufs, copies) -> None:
@@ -1078,6 +1089,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         cuts: dict[str, cp_model.IntVar] = {}
         for name, is_tiled in tiled.items():
             sb = divided[name]
+            sb.k_tiled = self._k_tiled_literal(model, sb)
             diffs: list["cp_model.IntVar"] = []
             # A graph output is copied out whatever its consumers do.
             unshareable = getattr(sb.buffer, "boundary", None) == BufferType.Output
@@ -1099,6 +1111,8 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 _gate_divisions(
                     model, pairs, sb.division, divided[child].division, d.negated()
                 )
+                if sb.k_tiled is not None:
+                    model.add_implication(sb.k_tiled, d)
                 diffs.append(d)
                 # An untiled producer's group id also differs from its
                 # consumer's, but there is no full buffer then: the consumer
@@ -1126,6 +1140,19 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
 
         self._add_nest_ends(model, divided, groups, cuts)
         self._add_nest_starts(model, divided, groups)
+
+    @staticmethod
+    def _k_tiled_literal(
+        model: "cp_model.CpModel", sb: _LifetimeBufferWithCpVars
+    ) -> Optional["cp_model.IntVar"]:
+        """The literal "the chosen division tiles a reduction (K) axis", or
+        ``None`` when no division on the menu does."""
+        flags = [int(not cd.tiling.is_clean) for cd in sb.buffer.core_divisions]
+        if not any(flags):
+            return None
+        k_tiled = model.new_bool_var(f"k_tiled_{sb.name}")
+        model.add_element(sb.division, flags, k_tiled)
+        return k_tiled
 
     @staticmethod
     def _add_partial_reduction_cut_guard(
@@ -1425,6 +1452,13 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 getattr(b, "boundary", BufferType.Intermediate)
                 == BufferType.Intermediate
             )
+            unmodelled = max(0, b.read_count - len(kids))
+            if sb.k_tiled is not None:
+                # The copy-out terms below are for a cut whose tile a copy op
+                # drains. A K-tiled cut has a combine op instead, priced here.
+                terms += CpSatLayoutSolver._k_tile_traffic_terms(model, sb, unmodelled)
+                cut = model.new_bool_var(f"copy_cut_{name}")
+                model.add(cut == sb.cut - sb.k_tiled)  # k_tiled implies cut
             resident_cut = model.new_bool_var(f"resident_cut_{name}")
             model.add_bool_and([cut, sb.in_buffer]).only_enforce_if(resident_cut)
             model.add_bool_or([cut.negated(), sb.in_buffer.negated()]).only_enforce_if(
@@ -1454,7 +1488,6 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             # carry (an extern kernel, say), which can only be outside the nest.
             if is_intermediate:
                 terms.append(resident_cut_bytes)
-            unmodelled = max(0, b.read_count - len(kids))
             if unmodelled:
                 terms.append(unmodelled * b.size * resident_cut)
             for kid in kids:
@@ -1465,6 +1498,34 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                     [via_full.negated(), sb.in_buffer.negated()]
                 ).only_enforce_if(outside.negated())
                 terms.append(b.size * outside)
+        return terms
+
+    @staticmethod
+    def _k_tile_traffic_terms(
+        model: "cp_model.CpModel", sb: _LifetimeBufferWithCpVars, unmodelled: int
+    ) -> list[cp_model.LinearExprT]:
+        """HBM traffic of a K tiling, for each division on the menu that has one.
+
+        The accumulator is in HBM and the size of the output. A fill op writes it
+        once, and on each of the ``T`` trips a combine op reads and writes it:
+        ``2 * T + 1`` transfers. A spilled partial result is also written and
+        read back on each trip. ``cost_expr`` prices those ``T`` writes, so this
+        adds the ``T`` reads. (The ladder's ``spill_cost`` prices one write, not
+        ``T``: #7242.) The ``unmodelled`` readers read the accumulator; ``spill_cost``
+        prices them while the partial result is spilled, and this while it
+        resides.
+        """
+        b = sb.buffer
+        terms: list[cp_model.LinearExprT] = []
+        for i, cd in enumerate(b.core_divisions):
+            if cd.tiling.is_clean:
+                continue
+            trips, chosen = cd.tiling.tile_count, sb.division_is(i)
+            spilled = model.new_bool_var(f"k_spilled_{sb.name}_{i}")
+            model.add_multiplication_equality(spilled, [chosen, 1 - sb.in_buffer])
+            terms.append((2 * trips + 1) * b.size * chosen)
+            terms.append(trips * b.size * spilled)
+            terms.append(unmodelled * b.size * (chosen - spilled))
         return terms
 
     def _ns_per_unit(self) -> float:
@@ -1480,9 +1541,15 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         model: "cp_model.CpModel",
         *,
         objective: bool = False,
+        stage: str = "cost objective",
     ) -> int:
         """Solve, and stash what it cost and returned for the cost-expression
         dump. The one way this class solves.
+
+        A solve that stops at the time limit with an incumbent returns
+        FEASIBLE: a plan, but not a proven optimum. That is logged, because
+        each stage gets the whole budget and a slow compile would otherwise
+        give no hint that raising ``CPSAT_TIME_LIMIT_SECONDS`` may help.
 
         Recording is bound to solving rather than left to each call site:
         ``_run`` solves in its own occupancy passes when
@@ -1513,12 +1580,30 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             status = solver.Solve(model)
         event.meta["status"] = solver.StatusName(status)
         event.meta["solver_wall_s"] = round(solver.WallTime(), 3)
+        # With the limit disabled, _run leaves max_time_in_seconds at CP-SAT's
+        # default, inf: only a finite, positive value is a limit.
+        limit_s = solver.parameters.max_time_in_seconds
+        limited = math.isfinite(limit_s) and limit_s > 0
+        # FEASIBLE can only mean the time limit stopped the search: no
+        # solution, conflict or deterministic limit is set, nor
+        # stop_after_first_solution, and nothing calls StopSearch. Adding one
+        # of those would make this message wrong.
+        if status == cp_model.FEASIBLE and limited:
+            logger.warning(
+                "[CP-SAT layout solver] the %s solve hit the %gs time limit "
+                "(%.2fs) and returned a feasible plan not proven optimal; raise "
+                "CPSAT_TIME_LIMIT_SECONDS (0 disables it) for a better plan at "
+                "the cost of compile time",
+                stage,
+                limit_s,
+                solver.WallTime(),
+            )
         self.last_solve_stats = {
             "status": solver.StatusName(status),
             "solve_s": round(solver.WallTime(), 3),
             "variables": len(model.proto.variables),
             "constraints": len(model.proto.constraints),
-            "limit_s": solver.parameters.max_time_in_seconds or None,
+            "limit_s": limit_s if limited else None,
             "objective_used": objective,
         }
         return status
@@ -1603,7 +1688,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         self._off_expression = {}
 
         def _solve_stage(stage: str) -> int:
-            result = self._solve_and_record(solver, model)
+            result = self._solve_and_record(solver, model, stage=stage)
             if result not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
                 raise SolveError(
                     f"CP-SAT returned {solver.StatusName(result)} without a plan "

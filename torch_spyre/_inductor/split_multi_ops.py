@@ -35,7 +35,7 @@ from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.symbol import SymT, symbol_is_type
 from .logging_utils import get_inductor_logger
 from .read_copy_elision import ReadCopyElisionRecord
-from .loop_node import move_before
+from .loop_node import flat_view, move_before
 from .errors import Unsupported
 from .pass_utils import (
     replace_computed_buffer_body,
@@ -59,8 +59,11 @@ _DTYPE_OPS = frozenset({"to_dtype", "convert_element_type"})
 # via op_info["constants"] (not as 1-d tensor buffers) in SDSC codegen.
 # When the final op is one of these, intermediate constant ops must NOT be materialized
 # as SpyreConstantFallback buffers — they must remain as V.ops.constant() scalars so
-# SpyreOpFuncs.clamp / layernormscale / softplus can read them out of the RValue tree.
-_OPS_WITH_CONSTANT_ARGS = frozenset({"clamp", "layernormscale", "softplus"})
+# SpyreOpFuncs.clamp / layernormscale / softplus / rotlxori16 can read them out of
+# the RValue tree.
+_OPS_WITH_CONSTANT_ARGS = frozenset(
+    {"clamp", "layernormscale", "softplus", "rotlxori16"}
+)
 
 # Mapping of operation names to their FX graph targets when there is no 1-1 mapping.
 _OP_TARGET_TABLE = {
@@ -557,7 +560,7 @@ def _lower_fx_node(node, gl, ops, before):
     # host fallback it is the MultiOutput, registered after its FallbackKernel.
     # new_ops below holds all of them, so the whole group moves together.
     buf = tb.data.data
-    new_ops = [gl.operations[i] for i in range(start, len(gl.operations))]
+    new_ops = gl.operations[start:]
     for new_op in new_ops:
         move_before(ops, before, new_op)
     gl.name_to_buffer[buf.get_name()] = buf
@@ -921,7 +924,7 @@ def split_multi_ops(graph: GraphLowering):
 
     patch_env(gl)
 
-    operations = graph.operations
+    operations = flat_view(graph.operations)
     pending = collections.deque(operations)
     # Track operations by name, not id(). A split replaces the op it splits with
     # a new object of the same name, which must not be queued again, and the id

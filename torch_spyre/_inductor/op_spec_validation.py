@@ -30,7 +30,6 @@ Invariants checked:
 from __future__ import annotations
 
 import ast
-from collections import Counter
 from collections.abc import Sequence
 import functools
 import inspect
@@ -45,6 +44,7 @@ from . import config, constants
 from .core_mapping import owner_slots, transfer_edges
 from .dtype_ops import DtypeOpTable
 from .logging_utils import get_inductor_logger
+from .views import stick_dims_from_size
 from .op_spec import (
     IndirectAccess,
     LoopSpec,
@@ -267,13 +267,36 @@ def _check_completed_reduction_route(op_spec: OpSpec, stage: str) -> None:
     """Validate the completed-reduction route certified during planning."""
 
     producers = op_spec.completed_producer_cores
-    if not producers:
-        return
+    positions = op_spec.completed_reduction_positions
 
     def reject(message: str, detail: str = "") -> NoReturn:
         raise OpSpecValidationError(op_spec, message, detail, stage)
 
-    if not is_lx_relayout_identity(op_spec.op, op_spec.args, op_spec.op_info):
+    if not isinstance(producers, Sequence) or isinstance(producers, (str, bytes)):
+        reject(
+            "completed-reduction producers must name configured cores",
+            f"Got completed_producer_cores={producers!r}",
+        )
+    if not isinstance(positions, Sequence) or isinstance(positions, (str, bytes)):
+        reject(
+            "completed-reduction copies must carry one reduction position "
+            "per source core",
+            f"Got completed_reduction_positions={positions!r}",
+        )
+    if not producers:
+        if positions:
+            reject(
+                "completed-reduction sources must be the last core of each group",
+                "Reduction positions are present but no source core holds a result",
+            )
+        return
+
+    if not is_lx_relayout_identity(
+        op_spec.op,
+        op_spec.args,
+        op_spec.op_info,
+        completed_producer_cores=producers,
+    ):
         reject(
             "completed-reduction routes require a certified LX identity copy",
             f"Got op={op_spec.op!r}, args={len(op_spec.args)}",
@@ -285,7 +308,9 @@ def _check_completed_reduction_route(op_spec: OpSpec, stage: str) -> None:
     source_count = source_division.physical_core_count
     destination_count = destination_division.physical_core_count
     if not 0 < destination_count <= config.sencores or any(
-        not isinstance(core, int) or not 0 <= core < source_count <= config.sencores
+        not isinstance(core, int)
+        or isinstance(core, bool)
+        or not 0 <= core < source_count <= config.sencores
         for core in producers
     ):
         reject("completed-reduction producers must name configured cores")
@@ -312,11 +337,32 @@ def _check_completed_reduction_route(op_spec: OpSpec, stage: str) -> None:
     groups: dict[tuple, list[int]] = {}
     for core, row in enumerate(source_rows):
         groups.setdefault(tuple(row.items()), []).append(core)
-    # Planning proves contiguous K-fast groups: only their last core writes.
-    if len(groups) != math.prod(source_division.work_slices.values()) or sources != {
-        group[-1] for group in groups.values()
-    }:
-        reject("completed-reduction sources must cover every terminal owner")
+    # Each group of source cores shares one output slice and reduces it. The core
+    # at the last position of its group holds the finished value, and only that
+    # core is a producer.
+    if len(positions) != source_count:
+        reject(
+            "completed-reduction copies must carry one reduction position "
+            "per source core",
+            f"Got {len(positions)} positions for {source_count} source cores",
+        )
+    if any(
+        not isinstance(position, (int, sympy.Integer)) or isinstance(position, bool)
+        for position in positions
+    ):
+        reject(
+            "completed-reduction positions must be integers",
+            "Reduction positions must be integers, not bools",
+        )
+    finishers = set()
+    for group in groups.values():
+        if sorted(positions[core] for core in group) != list(range(len(group))):
+            reject("completed-reduction groups must hold each reduction position once")
+        finishers.add(next(c for c in group if positions[c] == len(group) - 1))
+    if len(groups) != math.prod(source_division.work_slices.values()):
+        reject("completed-reduction sources must cover every output slice")
+    if sources != finishers:
+        reject("completed-reduction sources must be the last core of each group")
     edges = transfer_edges(
         source_division.work_slices,
         destination_division.work_slices,
@@ -327,10 +373,6 @@ def _check_completed_reduction_route(op_spec: OpSpec, stage: str) -> None:
         range(destination_count)
     ):
         reject("completed-reduction routes must cover every producer and consumer")
-    if len(set(Counter(s for s, _ in edges).values())) != 1:
-        reject("completed-reduction routes require uniform fanout")
-    if len(set(Counter(d for _, d in edges).values())) != 1:
-        reject("completed-reduction routes require uniform fanin")
 
 
 def _check_mandatory_fields(op_spec: OpSpec, stage: str) -> None:
@@ -623,10 +665,54 @@ def _arg_free_syms(arg: TensorArg) -> set[sympy.Symbol]:
     return syms
 
 
+def _arg_stick_dim_count(arg: TensorArg) -> int:
+    """Number of stick dims of ``arg`` (2 for a ``[.., 64, 2]`` stick, else 1).
+
+    ``stick_dims_from_size`` only classifies dims and does not validate; a
+    malformed stick run is rejected by ``validate_stick_dims``, which raises
+    ``Unsupported``. An all-size-1 arg has none (0).
+    """
+    return len(
+        stick_dims_from_size(arg.device_size, arg.device_dtype.elems_per_stick())
+    )
+
+
+def _max_stick_dims(op_spec: OpSpec) -> int:
+    """Most stick dims any arg of the op has (2 for a multi-dim stick, else 1)."""
+    counts = [_arg_stick_dim_count(a) for a in op_spec.args if a.device_coordinates]
+    return max(counts, default=1)
+
+
 def _arg_stick_syms(arg: TensorArg) -> set[sympy.Symbol]:
+    """Stick variables of an arg: the variables of every stick dim.
+
+    A multi-dim stick spans several device dims, so the variables of all of them
+    count.
+    """
     if not arg.device_coordinates:
         return set()
-    return arg.device_coordinates[-1].free_symbols
+    dims = stick_dims_from_size(arg.device_size, arg.device_dtype.elems_per_stick())
+    if len(dims) <= 1:
+        # Single-stick args keep the original contract: the last coordinate.
+        return arg.device_coordinates[-1].free_symbols
+    return set().union(*(arg.device_coordinates[d].free_symbols for d in dims))
+
+
+def _stick_coords_str(op_spec: OpSpec) -> str:
+    """Stick coordinates of every arg, all stick dims of a multi-dim stick."""
+    parts = []
+    for arg in op_spec.args:
+        if not arg.device_coordinates:
+            continue
+        dims = stick_dims_from_size(
+            arg.device_size, arg.device_dtype.elems_per_stick()
+        ) or [len(arg.device_coordinates) - 1]
+        parts.append(
+            "[" + ", ".join(str(arg.device_coordinates[d]) for d in dims) + "]"
+            if len(dims) > 1
+            else str(arg.device_coordinates[dims[0]])
+        )
+    return ", ".join(parts)
 
 
 def _indirect_index_tensor_names(op_spec: OpSpec) -> set[str]:
@@ -694,15 +780,17 @@ def _check_stick_all_same(op_spec: OpSpec, stage: str) -> None:
         if arg.name is not None and arg.name in index_tensor_names:
             continue
         syms = _arg_stick_syms(arg)
-        if syms:
+        if not syms:
+            continue
+        if _arg_stick_dim_count(arg) > 1:
+            # A multi-dim stick legitimately has one variable per dim.
+            stick_vars |= syms
+        else:
+            # A single stick keeps the original contract: one variable per arg.
             stick_vars.add(min(syms, key=str))
 
-    if len(stick_vars) > 1:
-        coords_str = ", ".join(
-            str(arg.device_coordinates[-1])
-            for arg in op_spec.args
-            if arg.device_coordinates
-        )
+    if len(stick_vars) > max(_max_stick_dims(op_spec), 1):
+        coords_str = _stick_coords_str(op_spec)
         raise OpSpecValidationError(
             op_spec,
             "args have different stick loop variables",
@@ -720,11 +808,7 @@ def _check_stick_restickify(op_spec: OpSpec, stage: str) -> None:
             stick_vars.add(min(syms, key=str))
 
     if len(stick_vars) < 2:
-        coords_str = ", ".join(
-            str(arg.device_coordinates[-1])
-            for arg in op_spec.args
-            if arg.device_coordinates
-        )
+        coords_str = _stick_coords_str(op_spec)
         raise OpSpecValidationError(
             op_spec,
             "ReStickifyOpHBM input and output must have different stick loop variables",

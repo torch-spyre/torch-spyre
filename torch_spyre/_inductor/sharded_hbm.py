@@ -71,6 +71,7 @@ from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import (
     ComputedBuffer,
     MutationLayoutSHOULDREMOVE,
+    Operation,
     Pointwise,
     Reduction,
     ReinterpretView,
@@ -81,6 +82,7 @@ from . import config
 from .constants import BATCH_MATMUL_OP
 from .errors import Unsupported
 from .ir import SpyreConstantFallback
+from .loop_node import all_ops
 from .pass_utils import op_read_writes
 from torch_spyre.sharding import _require_exact_int, _require_int_list
 
@@ -532,6 +534,27 @@ def _reduced_input_dims(
     return reduced, kept, dim_symbol
 
 
+def _check_mixed_matmul_output_rank(name: str, out_rank: int) -> None:
+    """Gate the output rank of a mixed matmul (an unsharded operand).
+
+    2-D through 4-D are the validated, tested range (see the parametrized
+    tests in test_sharded_bmm.py); any other rank — below 2 or above 4 —
+    is untested and unsupported, and fails closed here with a message
+    that names the rank boundary. In practice Inductor flattens a
+    higher-rank matmul's batch dims into a 3-D bmm before the planner,
+    so the per-read dim analysis (``_reduced_input_dims``) rejects
+    those first, with a less specific
+    message; this gate is the explicit boundary for any path that
+    presents a higher-rank output anyway.
+    """
+    if not 2 <= out_rank <= 4:
+        raise Unsupported(
+            f"{name}: non-unified matmuls with an unsharded operand are "
+            "validated for 2-D through 4-D outputs only; other ranks are "
+            f"untested and unsupported (got rank {out_rank})"
+        )
+
+
 def _check_mixed_matmul_output_dim(
     name: str, out_shard_dim: int, out_rank: int
 ) -> None:
@@ -546,6 +569,7 @@ def _check_mixed_matmul_output_dim(
     split candidates -- but only those two are validated shapes for a
     matmul with an unsharded operand, so anything else fails closed here.
     """
+    _check_mixed_matmul_output_rank(name, out_rank)
     if out_shard_dim not in (0, out_rank - 1):
         raise Unsupported(
             f"{name}: non-unified matmuls with an unsharded operand are "
@@ -623,10 +647,13 @@ def _plan_cross_shard_reduction(
     be the stick dim.
     """
     s = placement.shard_dim
-    # mean is admitted: the ring templates divide once by the global reduced
-    # extent (measured: the result matches CPU within fp16 rounding, closer
-    # than the unsharded device mean). Shards are equal, so this is the
-    # global mean.
+    # mean is admitted: the ring templates divide once by the product of
+    # ALL reduced extents -- the global reduced-element count, which
+    # ``reduced`` may hold several of now that multi-dim and full
+    # reductions reach the ring -- not by any one shard's local extent
+    # (measured: the result matches CPU within fp16 rounding, closer than
+    # the unsharded device mean). Shards are equal, so this is the global
+    # mean.
     if s == len(in_size) - 1:
         raise Unsupported(
             f"{name}: cross-shard reductions over the stick dim are not supported"
@@ -1246,7 +1273,7 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
     # Cross-shard reductions planned for the ring: they read sharded storage
     # but produce an ordinary (unsharded) result.
     ring_reductions: set[str] = set()
-    for op in graph.operations:
+    for op in all_ops(graph.operations):
         if not isinstance(op, ComputedBuffer):
             continue
         target = _mutation_target(op)
@@ -1456,7 +1483,7 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
     # consumer (a fallback op, an unshaped buffer) would compile as a unified
     # kernel over sharded storage and fail only at launch, with an error that
     # names neither the op nor the sharding: reject it here instead.
-    for op in graph.operations:
+    for op in all_ops(graph.operations):
         if op.get_name() in placements or op.get_name() in ring_reductions:
             continue
         rw = op_read_writes(op)
@@ -1466,3 +1493,13 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
                 "shard-local reductions on sharded operands only (this consumer "
                 "of sharded storage is not one)"
             )
+
+
+def touches_sharded_storage(graph: GraphLowering, op: Operation) -> bool:
+    """Whether ``op`` reads or writes a buffer in the graph's shard plan."""
+    placements = graph_placements(graph)
+    if not placements:
+        return False
+    rw = op_read_writes(op)
+    names = {op.get_name(), *(dep.name for dep in (*rw.reads, *rw.writes))}
+    return not names.isdisjoint(placements)

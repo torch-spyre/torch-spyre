@@ -56,10 +56,13 @@ allocation. Sharded tensors are the smallest faithful implementation of that mod
   for the weight-storage caveat). The
   gate admits the output's last dim for 2-D, 3-D batched, and 4-D
   operands (measured: plain `x` `[B, T, d]` with `W` `[B, d, out]`
-  `Shard(2)`, and the 4-D equivalent, both bit-exact); higher ranks
-  fail closed at a different, earlier check (`_reduced_input_dims`,
-  which runs on each read before the output-dim gate) with a less
-  specific message.
+  `Shard(2)`, and the 4-D equivalent, both bit-exact); higher ranks are
+  untested and unsupported, and fail closed earlier, at the per-read
+  check (`_reduced_input_dims`: Inductor flattens a higher-rank matmul's
+  batch dims into a 3-D bmm, so the sharded operand is read through a
+  merged-batch reshape that is not a plain walk). The output-rank gate
+  (`_check_mixed_matmul_output_rank` in `sharded_hbm.py`) names the
+  2-D-through-4-D boundary explicitly, as defense in depth behind it.
   A 3-D `x` against a 2-D sharded `W` (an activation read through a
   leading batch dim) or a transposed weight (`F.linear`'s `[out, in]`
   `Shard(0)` read through `.t()`) is rejected at the shard-dim remap
@@ -411,11 +414,13 @@ implements:
   flight (a strided host slice cannot be a DMA destination, and a
   contiguous one at a storage offset would be clobbered by the
   conversion's zero-fill of the bytes before its offset). A box
-  view (below) is copied to the CPU from only the shards it overlaps: each
-  is copied whole into a CPU buffer and the part inside the box is taken
-  from there (copying only the box's part of each shard is a planned
-  optimization; until then a column box under `Shard(0)` copies every shard
-  whole). Copies into a box view are rejected.
+  view (below) is copied to the CPU from only the shards it overlaps, and
+  of each only the part inside the box: the part is copied as a view of
+  the shard, so the DMA covers only the sticks it spans where the transfer
+  can be narrowed, and the whole shard where it cannot. A part that starts
+  inside a stick and crosses into the next is copied by staging its shard
+  whole, once, and taking the part from it on the CPU. Copies into a box
+  view are rejected.
 * `fill_sharded` — eager `fill_`/`zero_`, one shard at a time through
   `spyre_shard_view`; it accepts only the whole tensor, so fills of box
   views are rejected.
