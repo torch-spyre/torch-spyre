@@ -300,7 +300,7 @@ class ClaimTest(unittest.TestCase):
 class RunCommandTest(unittest.TestCase):
     """The command a shard sends the suite: what it asks for, and the HOME it runs under."""
 
-    def command(self, ops_only=False, hf_only=False):
+    def command(self, ops_only=False, hf_only=False, cases_file=None):
         import tempfile
         from types import SimpleNamespace
 
@@ -322,7 +322,7 @@ class RunCommandTest(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 a = SimpleNamespace(
-                    cases_file=None,
+                    cases_file=str(cases_file) if cases_file else None,
                     shard=None,
                     pod="pod",
                     ops_only=ops_only,
@@ -349,6 +349,30 @@ class RunCommandTest(unittest.TestCase):
         self.assertIn(f"export HOME={sb.WORK}", script)
         # Models alone still measure the operators: fms has no models-only run.
         self.assertNotIn("--no-granite", script)
+
+    def test_a_shard_with_no_counterpart_is_green_and_names_what_was_missing(self):
+        """The old stack has a sendnn counterpart only for granite, so a gemma or ministral
+        shard measures nothing. That is an expected N/A: it must not fail, and must not hand
+        an empty report to the ingest."""
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cases = cases_file(tmp, [("gpt2/config=full-model/mode=generate", model("gpt2", "full_model", "generate"))])
+            outputs = Path(tmp) / "github_output"
+            previous = os.environ.get("GITHUB_OUTPUT")
+            os.environ["GITHUB_OUTPUT"] = str(outputs)
+            try:
+                self.command(cases_file=cases)
+            finally:
+                if previous is None:
+                    os.environ.pop("GITHUB_OUTPUT", None)
+                else:
+                    os.environ["GITHUB_OUTPUT"] = previous
+            values = dict(line.split("=", 1) for line in outputs.read_text().splitlines() if "=" in line)
+        self.assertEqual(values["report"], "")
+        self.assertEqual(values["matched"], "0")
+        self.assertEqual(values["missing"], "gpt2/config=full-model/mode=generate")
 
 
 class ShrinkTest(unittest.TestCase):

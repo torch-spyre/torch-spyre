@@ -472,7 +472,9 @@ jobs:
 
       # From the report, not the database, so it survives the ingest being off.
       - name: Summarise
-        if: ${{ always() && steps.run.outputs.report != '' }}
+        # Also when a shard measured nothing: `missing` names what the old stack never had, and
+        # that has to be readable as an expected N/A rather than as a silent success.
+        if: ${{ always() && (steps.run.outputs.report != '' || steps.run.outputs.missing != '') }}
         env:
           REPORT: ${{ steps.run.outputs.report }}
           SECTIONS: ${{ steps.run.outputs.sections }}
@@ -483,7 +485,9 @@ jobs:
           HAVE_ARTIFACT: ${{ (inputs.artifact_id || steps.subject.outputs.artifact-id) != '' }}
         run: |
           # Say why nothing was recorded; otherwise it reads like a failed run.
-          if [ -n "${INGEST_OUTCOME}" ]; then
+          if [ -z "${REPORT}" ]; then
+            ingested='skipped — nothing measured on the old stack'
+          elif [ -n "${INGEST_OUTCOME}" ]; then
             ingested="${INGEST_OUTCOME} (${{ inputs.clickhouse_env }})"
           elif [ "${{ inputs.ingest }}" != "true" ]; then
             ingested='not requested'
@@ -514,18 +518,22 @@ jobs:
               echo "Selected but **not measured on the old stack**: \`${MISSING//,/\`, \`}\`"
             fi
             echo
-            echo "Rows land at \`backend='sendnn'\` on torch-spyre's own benchmark ids."
-            echo "The comparison is \`v_benchmark_backend_compare\` where \`pairing = 'cross_run'\`;"
-            echo "it pairs a torch-spyre run with the newest sendnn run **within 7 days**, so this"
-            echo "leg has to run at least weekly or the comparison rows quietly disappear."
-            echo
-            echo "<details><summary>Version info the suite recorded</summary>"
-            echo
-            echo '```'
-            sed -n '/Version Info/,/^=\{10,\}$/p' "${REPORT}" | head -25
-            echo '```'
-            echo
-            echo "</details>"
+            if [ -z "${REPORT}" ]; then
+              echo "Nothing recorded for this shard: the old stack has no counterpart for its cases."
+            else
+              echo "Rows land at \`backend='sendnn'\` on torch-spyre's own benchmark ids."
+              echo "The comparison is \`v_benchmark_backend_compare\` where \`pairing = 'cross_run'\`;"
+              echo "it pairs a torch-spyre run with the newest sendnn run **within 7 days**, so this"
+              echo "leg has to run at least weekly or the comparison rows quietly disappear."
+              echo
+              echo "<details><summary>Version info the suite recorded</summary>"
+              echo
+              echo '```'
+              sed -n '/Version Info/,/^=\{10,\}$/p' "${REPORT}" | head -25
+              echo '```'
+              echo
+              echo "</details>"
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the report

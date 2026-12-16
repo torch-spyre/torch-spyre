@@ -601,6 +601,20 @@ def cmd_run(a):
             # looks for a sendnn counterpart only for granite), so a short report is expected for
             # some selections and has to be readable as that rather than as a broken run.
             log("not measured on the old stack: " + ", ".join(missing))
+    # A shard whose every selected case is absent from the old stack has nothing to record.
+    # That is an expected N/A, not a broken run: name the gap, record nothing (an empty report
+    # must not reach the ingest), and let the shard finish green with its `missing` output.
+    if cases and not matched:
+        stamp = started.isoformat().replace("+00:00", "Z")
+        log(f"none of this shard's {len(cases)} case(s) are measured on the old stack; nothing to record")
+        print("report=")
+        print(f"triggered-at={stamp}")
+        print("image=")
+        _github_output({
+            "report": "", "triggered-at": stamp, "sections": "0", "image": "",
+            "matched": "0", "missing": ",".join(missing),
+        })  # fmt: skip
+        return 0
     # After the filter, so a selection whose sections all got dropped fails here rather than
     # recording an empty report as a successful comparison.
     n = check_report(report)
