@@ -39,6 +39,7 @@ from torch_spyre._inductor.constants import (
 )
 from torch_spyre._inductor.core_mapping import (
     aligned_split_keeps_blocks,
+    aligned_split_segment_count,
     core_mappings_equal,
     core_to_slice_mapping,
     derive_core_mapping,
@@ -369,6 +370,24 @@ def test_aligned_split_keeps_blocks(split, bases, keeps_blocks):
 
 
 @pytest.mark.parametrize(
+    ("split", "bases", "segments"),
+    [
+        (1, (4, 2), 0),
+        # The outermost segment takes the split first.
+        (2, (4, 2), 1),
+        # What it cannot take passes inward, onto a second segment.
+        (4, (4, 2), 2),
+        (8, (4, 2), 2),
+        (4, (4, 4), 1),
+        (16, (4, 4), 2),
+        (8, (8,), 1),
+    ],
+)
+def test_aligned_split_segment_count(split, bases, segments):
+    assert aligned_split_segment_count(split, bases) == segments
+
+
+@pytest.mark.parametrize(
     ("extent", "split", "device_size", "accepted", "owner"),
     [
         # A 98-wide axis must not lose f = 98 to floating-point rounding.
@@ -627,7 +646,13 @@ def test_alignment_preview_is_repeatable_and_does_not_consume_repeat_info():
     original = {symbol: dict(info) for symbol, info in repeat_info.items()}
     args = (
         {dim: (sympy.Integer(4), 2)},
-        [{"size": [2, 64], "coordinates": [sympy.floor(dim / 2), dim]}],
+        [
+            {
+                "elems_per_stick": 64,
+                "size": [2, 64],
+                "coordinates": [sympy.floor(dim / 2), dim],
+            }
+        ],
     )
 
     preview = align_tensors(*args, repeat_info=repeat_info)

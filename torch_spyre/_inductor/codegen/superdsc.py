@@ -365,14 +365,10 @@ def _get_matmul_coordinate_mask(
       K zeroes those lanes. K is rounded up by ``_extend_matmul_k_to_padded``,
       which reports the padding it added.
 
-    The backend masks one dim at a time, so when both qualify only K is
-    masked. Garbage in K's padding reaches every valid output element, while
-    garbage in N's padding reaches only the output's padding columns. Those
-    columns are then left as the kernel's padding made them, not zeroed: a
-    consumer that contracts or reduces over them masks them itself (a chained
-    matmul K-masks them, a reduction masks its reduced stick dim). A symbolic
-    dim is never masked (the iteration space holds its maximum, so a mask
-    computed from it would not match the runtime extent).
+    When both qualify, both are masked: the backend gives the activation's
+    loads the K mask and the kernel's and output's the N mask. A symbolic dim
+    is never masked (the iteration space holds its maximum, so a mask computed
+    from it would not match the runtime extent).
     """
     if len(inputs) < 2:
         return {}
@@ -389,12 +385,7 @@ def _get_matmul_coordinate_mask(
             or (activation.scales.get(dim) == 1 and dim not in arg.scales)
         )
     }
-    if len(mask) > 1:
-        # The backend masks one dim at a time: keep K, whose padding lanes
-        # would corrupt valid outputs. N's padding lanes only reach the
-        # output's padding columns.
-        mask = {dim: m for dim, m in mask.items() if dim not in arg.scales}
-    return mask if len(mask) == 1 else {}
+    return mask
 
 
 def _get_coordinate_mask(
@@ -1519,6 +1510,17 @@ def _create_sdsc_tensors(
     sdsc_args: list[SDSCArgs] = []
     matmul_n_dim = injected_dims.get("matmul_n_dim")
 
+    # An indirect store's destination dim order, for broadcasting its data
+    # inputs in Step 2b below; the same for every input, so computed once.
+    scatter_dest_order: list[Symbol] | None = None
+    if has_indirect_access and is_indirect_value_tensor(op_spec.args[-1]):
+        scatter_dest_order, _ = _get_device_dim_order(
+            op_spec.args[-1],
+            symbol_mapping,
+            op_spec,
+            tensor_position=len(op_spec.args) - 1,
+        )
+
     for i, arg in enumerate(op_spec.args):
         is_qfp8wt_2d_stick = _is_qfp8wt_2d_stick(arg, op_spec)
         if is_qfp8wt_2d_stick:
@@ -1627,6 +1629,24 @@ def _create_sdsc_tensors(
                     d for d in op_dim_order if d not in dim_order and d != mb_sym
                 ]
                 dim_order = dim_order + reduced_dims
+
+        # Step 2b: an indirect store's data input is broadcast over the
+        # destination dims it lacks: take the destination's dim order and
+        # read those dims with scale -1 (#6719). When Step 2 ran, it already
+        # appended every missing op dim, so this only acts when it did not.
+        # Inputs that carry all the destination's dims (the usual scatter
+        # source) are left as they are.
+        if (
+            scatter_dest_order is not None
+            and i not in index_tensor_indices
+            and not is_indirect_value_tensor(arg)
+        ):
+            broadcast_dims = [d for d in scatter_dest_order if d not in dim_order]
+            if broadcast_dims:
+                dim_order = scatter_dest_order + [
+                    d for d in dim_order if d not in scatter_dest_order
+                ]
+                reduced_dims = reduced_dims + broadcast_dims
 
         if is_matmul and i == 0 and matmul_x_reuse_dims:
             # Two cases for reuse dims on x:

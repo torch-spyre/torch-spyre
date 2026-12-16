@@ -524,13 +524,18 @@ cpsat_table_lowering_fallback: bool = (
 # "simulated_annealing" with co_optimizing_lx_planning). Each starts from the
 # same seed state with seed sa_cooptimizer._SEED + k; the lowest-energy plan
 # wins, ties to the lowest seed, so the result is still reproducible. Must be
-# at least 1. (#4857)
-sa_coopt_restarts: int = int(os.environ.get("SPYRE_SA_COOPT_RESTARTS", "1"))
+# at least 1. (#4857) The plan does not depend on how many cores run the
+# restarts (see sa_coopt_parallel); only the solve time does.
+#
+# The default pair, 8 restarts at 100 steps per buffer, came out of the #5528
+# re-tune: against 1 restart at 200 steps it lowers the predicted cost by about
+# 1% on held-out models, in 0.6x the solve time on 8 cores and 4x on 1.
+sa_coopt_restarts: int = int(os.environ.get("SPYRE_SA_COOPT_RESTARTS", "8"))
 
 # Anneal steps per buffer that carries a division decision, per restart; capped
 # by sa_cooptimizer._MAX_STEPS. Must be at least 1.
 sa_coopt_steps_per_buffer: int = int(
-    os.environ.get("SPYRE_SA_COOPT_STEPS_PER_BUFFER", "200")
+    os.environ.get("SPYRE_SA_COOPT_STEPS_PER_BUFFER", "100")
 )
 
 # Run the SA co-optimizer's restarts in forked child processes, at most
