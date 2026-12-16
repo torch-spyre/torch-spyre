@@ -133,18 +133,54 @@ For each top-level entry (bundle) in the post-fusion node list:
      maps to the same buffer name as an earlier initializing write) is
      excluded unconditionally, even if all its reads happen to lie within
      the last-writing bundle.
-3. For each bundle's local candidate set, compute live ranges: a buffer's
-   live range is the interval from its producer op to its last consumer op
-   within that bundle.
-4. Sort by producer order (start step), then by end step and name for
-   determinism.
+3. For each bundle's local candidate set, take live ranges from
+   `ScheduledProgram` (`torch_spyre/_inductor/scheduled_queries.py`): the
+   storage live interval of each buffer, in program slots over the bundle's
+   ops, with the ops of a loop body as slots of their own.
+4. Sort by start slot, then by end slot and name for determinism.
 5. Allocate sequentially with a bump-allocator and free-list reuse:
    - Process buffers in order.
    - Before allocating a new buffer, free any previously-allocated blocks
-     whose live range ended before this buffer's start step.
+     whose live range ended before this buffer's start slot.
    - Assign each buffer an offset within the bundle's dedicated pool.
 6. Record the pool's final extent (total bytes needed) in
    `V.graph.hbm_pool_sizes[bundle_name]`.
+
+Step 3 uses the loop rules that apply before scheduling (`LoopProgram`), so
+the pool and the LX allocator agree on lifetimes:
+
+- a temporary used only inside a loop body is live over its own uses, so a
+  later temporary in the same body can reuse its bytes;
+- a value born before a loop and used inside it, a value the loop carries
+  round its back edge (the loop's carry record), and a loop's count buffer
+  are live over the whole loop;
+- a buffer written tile by tile, a write whose index moves with a loop's
+  variable, is live over the outermost loop it advances in, so the earlier
+  tiles survive the later trips.
+
+Ops inside one kernel, and a loop's trips, run one after another, so a block
+freed after a buffer's last slot is safe to reuse on the same trip. A buffer
+read in the slot where another is written keeps its block through that slot. LX planning
+relies on the same model: its lifetimes (`buffer_lifetimes` in
+`torch_spyre/_inductor/scratchpad/utils.py`) come from the same engine, and it
+reuses LX bytes inside a loop body the same way.
+
+A program that cannot answer for a bundle (the schedule and the loop
+membership disagree, a compiler bug, whether it surfaces while the program is
+built or at its first buffer query) raises under the loop checks (pytest, or
+`TORCH_SPYRE_CHECK_LOOPS=1`). Otherwise the pool logs a warning and keeps every
+candidate of that bundle live at once, so none of them share bytes.
+
+A parity test (`tests/inductor/test_scheduled_queries_parity.py`) checks the
+pool on real compiles, against the scheduler's own records rather than the
+engine:
+
+- the pool takes the program's interval;
+- every access the scheduler records lies inside it, and every widening above
+  covers its loop;
+- each end of the interval is an access, or an end of a loop span a widening
+  requires, so it is no wider than needed;
+- no two live storages share pool bytes, which checks the placement.
 
 Only bundles with at least one pool-eligible buffer get an entry in
 `V.graph.hbm_pool_sizes`; bundles with no pool candidates get no pool

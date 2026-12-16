@@ -176,6 +176,9 @@ module absent: ...)` when the ingest has no `results`/`vllm` module at all (a ve
   not a bug to silence. Replacing the adapter file wholesale is also supported if it keeps the three functions above.
 - `spyre-bench ids --catalog DIR [--inputs] [--json]` prints each case's id or derivation inputs; `ids --adapter` shows
   the adapter status.
+- `spyre-bench list --cases --catalog DIR [--central DIR] [--type perf|quality] [--json]` prints every case name the
+  catalog expands to, or with `--json` each case's type and the component's name. It reads the catalog as `plan` does and
+  needs no request or stored results, so a script can ask a component which cases it declares.
 
 ### Conformance table
 
@@ -413,10 +416,15 @@ results/bench/
   `setsid` can still write where it knows the path: the isolation is against the benchmark's files, not a hostile
   same-user process. Logs: `ingest/ingest-<n>.log` (stdout) and `.stderr.log`, capped.
   Resolution: `--ingest-cmd`, else the case's `run.ingest`, else the profile default (`python -I -m
-  spyre_clickhouse_ingest results ...`): `perf-kernel` uses `--xml-dir` and threads `--run-id <the engine's run id>`;
-  `vllm`/`vllm-sweep` use `--vllm-results-dir` and `generic`/engine mode `--benchmarks-dir --component <plan
-  component>`, both with `--trigger-type perf` and `--jenkins-run-key
-  manual:spyre-bench:<engine run id>-<16 hex of the case name>`. **Every case gets its own run key** (the ingest
+  spyre_clickhouse_ingest results ...`): `kernel`/`perf-kernel` use `--xml-dir` and thread `--run-id <the engine's run id>`;
+  `serve`/`vllm` and their `-sweep` twins use `--vllm-results-dir`, and `generic`/engine mode uses `--benchmarks-dir
+  --component <plan component>`, both with `--trigger-type perf` and `--jenkins-run-key
+  manual:spyre-bench:<engine run id>-<16 hex of the case name>`. The default vLLM argv also passes the case's
+  dataset (its workload's `input.*.dataset`) and its environment name as `--bundle-prop dataset=... --bundle-prop
+  machine_config=...`; the ingest records them as unhashed props on the benchmark and its run rows, so they are
+  filterable without re-keying any stored id. A custom `run.ingest` can take the same values as `{dataset}` and
+  `{machine_config}`. Because they are not hash inputs, the case name stays what separates one series from another:
+  keep the dataset (or trace) in the case name, as the shipped `llm-serving` bundle does. **Every case gets its own run key** (the ingest
   refuses a second bundle under one key), so N ok bundle cases mean N invocations and N stored run ids. **The stored
   run_id is not the engine's:** the bundle profiles derive it from the run key and ignore `--run-id`, so the engine
   reads the ingest's report (the last stdout line that is a JSON object, with a string `run_id` and status
