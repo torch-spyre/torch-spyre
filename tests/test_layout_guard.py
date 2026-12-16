@@ -32,12 +32,7 @@ from torch._dynamo.guards import GUARD_VALUE_DISPATCH, GuardBuilder
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from torch_spyre._C import (
-    SpyreTensorLayout,
-    _spyre_empty_sharded,
-    _spyre_layout_guard,
-    _spyre_mark_replicated,
-)
+from torch_spyre._C import SpyreTensorLayout, _spyre_empty_sharded, _spyre_layout_guard
 from torch_spyre._monkey_patch import _reserved_dims_key, _sharding_key
 
 DEVICE = "spyre"
@@ -98,7 +93,7 @@ class _NoLayout(torch.Tensor):
         raise NotImplementedError(func)
 
 
-_NO_LAYOUT = "Spyre tensor without a device layout is not supported"
+_NO_LAYOUT = "Device tensor does not have SpyreTensorLayout"
 
 
 def test_a_spyre_tensor_without_a_layout_fails_loudly():
@@ -179,10 +174,10 @@ def _verdicts(expected, candidates):
     return {name: entry.guard_manager.check({"x": c}) for name, c in candidates.items()}
 
 
-def _replicated(host: torch.Tensor) -> torch.Tensor:
-    tensor = host.to(DEVICE)
-    _spyre_mark_replicated(tensor)
-    return tensor
+def _shard_0() -> torch.Tensor:
+    """Shard 0 of a sharded tensor: the layout, offset and sizes of an unsharded one."""
+    sharded = _spyre_empty_sharded(SHARDED_SHAPE, torch.float16, 0, 8)
+    return sharded[: SHARDED_SHAPE[0] // 8]
 
 
 def _candidates():
@@ -192,6 +187,7 @@ def _candidates():
     columns_outermost = SpyreTensorLayout(
         list(SHAPE), [SHAPE[1], 1], torch.float16, [1, 0]
     )
+    shard_rows = [SHARDED_SHAPE[0] // 8, SHARDED_SHAPE[1]]
     return {
         "contiguous": host.to(DEVICE),
         "contiguous_twin": host.to(DEVICE),
@@ -210,12 +206,14 @@ def _candidates():
         "sharded_8_twin": _spyre_empty_sharded(SHARDED_SHAPE, torch.float16, 0, 8),
         "sharded_16": _spyre_empty_sharded(SHARDED_SHAPE, torch.float16, 0, 16),
         "sharded_dim_1": _spyre_empty_sharded(SHARDED_SHAPE, torch.float16, 1, 8),
-        "replicated": _replicated(host),
-        "replicated_twin": _replicated(host),
+        "shard_0": _shard_0(),
+        "shard_0_twin": _shard_0(),
+        "unsharded": torch.zeros(shard_rows, dtype=torch.float16).to(DEVICE),
+        "unsharded_twin": torch.zeros(shard_rows, dtype=torch.float16).to(DEVICE),
     }
 
 
-_EXPECTED = ["contiguous", "offset_64", "reserved", "sharded_8", "replicated"]
+_EXPECTED = ["contiguous", "offset_64", "reserved", "sharded_8", "shard_0", "unsharded"]
 
 
 @pytest.mark.parametrize("expected", _EXPECTED)
@@ -223,8 +221,7 @@ def test_dynamo_guards_match_the_python_guard_this_replaced(expected, monkeypatc
     """Through TENSOR_MATCH as Dynamo builds it: the stock tensor check, then the Spyre one.
 
     The candidates differ from ``expected`` in what TENSOR_MATCH compares (rows, dtype,
-    device) and in what only the Spyre guard does (layout, offset, reservation, sharding,
-    Replicate() placement).
+    device) and in what only the Spyre guard does (layout, offset, reservation, sharding).
     """
     candidates = _candidates()
     with torch.no_grad():
