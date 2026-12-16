@@ -15,10 +15,11 @@
 """Add each dbo-opt run, and its passes, to an exported profiler trace.
 
 dbo-opt runs in Inductor's compile-pool workers, which the profiler cannot see.
-With ``SPYRE_BACKEND_PASS_TIMING=1`` each run is recorded under
-``<Inductor cache dir>/spyre-pass-timing/<kernel>/<bundle dir name>/`` (see
-``torch_spyre.execution.async_compile``): ``dbo-opt.span.rank<N>.json``, the run,
-and ``dbo-opt.passes.rank<N>.json``, its passes. Both are on the wall clock a
+With ``SPYRE_BACKEND_PASS_TIMING=1`` each run is recorded under this process's
+records root, ``<temp dir>/spyre-pass-timing-<uid>/<pid>-<ns>/`` (see
+``torch_spyre.execution.async_compile``), in ``<kernel>/<bundle dir name>/``:
+``dbo-opt.span.rank<N>.json``, the run, and ``dbo-opt.passes.rank<N>.json``, its
+passes. Both are on the wall clock a
 profiler trace is on (``baseTimeNanoseconds`` plus ``ts`` in microseconds).
 
 ``install`` wraps ``torch.profiler``'s ``export_chrome_trace`` (which
@@ -38,6 +39,7 @@ import math
 import os
 import shutil
 import tempfile
+import threading
 import time
 from collections.abc import Callable
 from typing import Any
@@ -47,6 +49,8 @@ _log = logging.getLogger(__name__)
 _PID_BASE = 990000000  # far above any real pid (Linux pid_max is at most 2**22)
 _RUN_TID = 0  # the "dbo-opt run" row; real thread ids are never 0
 _installed = False
+_install_lock = threading.Lock()
+_told_nothing_added = False
 
 
 def _is_num(value: Any) -> bool:
@@ -106,8 +110,8 @@ def _collect_runs(
     hi_ns]`` (ns since the epoch; an unset bound is open).
 
     A run's pass trace is read only once its span puts it inside the window (or,
-    with no span, to find where it is), so the records earlier runs left in the
-    same cache dir cost one small read each. ``with_passes=False`` reads no pass
+    with no span, to find where it is), so the runs of earlier traces cost one
+    small read each. ``with_passes=False`` reads no pass
     trace a span can stand in for.
     """
     runs: list[dict] = []
@@ -313,14 +317,36 @@ def install(records: Callable[[], tuple[str, str] | None]) -> None:
     """Make ``export_chrome_trace`` add the dbo-opt runs to every trace it writes.
 
     ``records`` is asked at each export for ``(records root, rank)``, or None
-    when nothing is to be added. Installed once. Neither a compile nor an export
+    when nothing is to be added. Installed once, also when the first compiles
+    of several threads ask at the same time. Neither a compile nor an export
     ever fails because of it: if torch's profiler cannot be wrapped, that is
-    logged and traces are left as they are.
+    logged and traces are left as they are. The first export that gets no run
+    says where the runs are recorded, once per process.
     """
     global _installed
-    if _installed:
+    with _install_lock:
+        if _installed:
+            return
+        _installed = True
+        _wrap_export_chrome_trace(records)
+
+
+def _tell_nothing_added(path: str, root: str, rank: str) -> None:
+    global _told_nothing_added
+    if _told_nothing_added:
         return
-    _installed = True
+    _told_nothing_added = True
+    _log.warning(
+        "SPYRE_BACKEND_PASS_TIMING: no dbo-opt run of this process (rank %s) is in "
+        "%s; runs are recorded in %s. Only a cold compile runs dbo-opt: a kernel "
+        "found in the Inductor or Spyre kernel cache is not compiled again.",
+        rank,
+        path,
+        root,
+    )
+
+
+def _wrap_export_chrome_trace(records: Callable[[], tuple[str, str] | None]) -> None:
     try:
         from torch.profiler import profiler as torch_profiler
 
@@ -332,7 +358,11 @@ def install(records: Callable[[], tuple[str, str] | None]) -> None:
             try:
                 where = records()
                 if where is not None and os.path.exists(path):
-                    add_backend_runs(path, *where, since_ns=_trace_start_ns(self))
+                    added = add_backend_runs(
+                        path, *where, since_ns=_trace_start_ns(self)
+                    )
+                    if not added:
+                        _tell_nothing_added(path, *where)
             except Exception as exc:  # a measurement must never fail an export
                 _log.warning("dbo-opt runs not added to %s: %s", path, exc)
             return result

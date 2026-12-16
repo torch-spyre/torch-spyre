@@ -56,7 +56,7 @@ def _prereqs_met():
 
     ``backend_pass_timing`` is pinned off so a ``SPYRE_BACKEND_PASS_TIMING``
     in the environment neither changes the command these tests check nor writes
-    records into the real cache dir; the pass-timing tests turn it on themselves.
+    records into the real temp dir; the pass-timing tests turn it on themselves.
     """
     settings = {
         "bundle_symbolic_args": False,
@@ -268,7 +268,7 @@ class TestKtirDboSuccess(_PrereqCase):
         with (
             mock.patch(f"{_CONFIG}.backend_pass_timing", False),
             mock.patch(f"{_MODULE}._dbo_opt_supports_pass_trace", return_value=True),
-            mock.patch(f"{_MODULE}.cache_dir", return_value=self._timing_dir()),
+            mock.patch(f"{_MODULE}._pass_timing_root", self._timing_dir()),
             mock.patch(f"{_MODULE}.SpyreSDSCKernelRunner"),
             mock.patch(
                 f"{_MODULE}.subprocess.run", side_effect=lambda *a, **k: self._run()
@@ -282,15 +282,12 @@ class TestKtirDboSuccess(_PrereqCase):
     def test_pass_trace_requested_when_dbo_opt_supports_it(self):
         """KTIR runs dbo-opt in this process, so RANK comes from os.environ."""
         out = os.path.join(
-            self._timing_dir(),
-            "spyre-pass-timing",
-            "ktir_fused_add_0",
-            os.path.basename(self.output_dir),
+            self._timing_dir(), "ktir_fused_add_0", os.path.basename(self.output_dir)
         )
         with (
             mock.patch(f"{_CONFIG}.backend_pass_timing", True),
             mock.patch(f"{_MODULE}._dbo_opt_supports_pass_trace", return_value=True),
-            mock.patch(f"{_MODULE}.cache_dir", return_value=self._timing_dir()),
+            mock.patch(f"{_MODULE}._pass_timing_root", self._timing_dir()),
             mock.patch.dict(os.environ, {"RANK": "1"}),
             mock.patch(f"{_MODULE}.SpyreSDSCKernelRunner"),
             mock.patch(
@@ -314,16 +311,13 @@ class TestKtirDboSuccess(_PrereqCase):
 
     def test_span_recorded_for_a_failed_run(self):
         out = os.path.join(
-            self._timing_dir(),
-            "spyre-pass-timing",
-            "ktir_fused_add_0",
-            os.path.basename(self.output_dir),
+            self._timing_dir(), "ktir_fused_add_0", os.path.basename(self.output_dir)
         )
         failed = subprocess.CalledProcessError(1, ["dbo-opt"], "", "error")
         with (
             mock.patch(f"{_CONFIG}.backend_pass_timing", True),
             mock.patch(f"{_MODULE}._dbo_opt_supports_pass_trace", return_value=False),
-            mock.patch(f"{_MODULE}.cache_dir", return_value=self._timing_dir()),
+            mock.patch(f"{_MODULE}._pass_timing_root", self._timing_dir()),
             mock.patch.dict(os.environ, {"RANK": "0"}),
             mock.patch(f"{_MODULE}.SpyreSDSCKernelRunner"),
             mock.patch(f"{_MODULE}.try_collect"),

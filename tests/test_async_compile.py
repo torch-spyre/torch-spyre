@@ -39,14 +39,15 @@ FIXED_UUID_HEX = "ab12cd34ef56ab12cd34ef56ab12cd34"
 
 
 @pytest.fixture(autouse=True)
-def _backend_pass_timing_off():
+def _backend_pass_timing_off(tmp_path):
     """A SPYRE_BACKEND_PASS_TIMING in the environment must not reach these tests:
-    no real dbo-opt probe, no records in the real cache dir, and no profiler hook
+    no real dbo-opt probe, no records in the real temp dir, and no profiler hook
     left installed for the rest of the session. A test that wants it on turns it
-    on itself."""
+    on itself, and records under ``tmp_path / "records"``."""
     with (
         spyre_config.patch(backend_pass_timing=False),
         patch.object(async_compile_mod._dbo_opt_trace, "install"),
+        patch.object(async_compile_mod, "_pass_timing_root", str(tmp_path / "records")),
     ):
         yield
 
@@ -404,8 +405,10 @@ def test_backend_run_span_write_failure_does_not_fail_compile(tmp_path):
 
 
 def test_dbo_opt_supports_pass_trace_probe():
-    """Read from --help once per binary; a probe that fails counts as no, and
-    says so once, since only the spans are then recorded."""
+    """Read from --help once per binary. An option that is absent, or a probe
+    that fails, counts as no and says which, once, since only the spans are then
+    recorded; no dbo-opt on PATH counts as no without a word, since the compile
+    reports that itself."""
     probe = async_compile_mod._dbo_opt_supports_pass_trace
     help_with = MagicMock(stdout="  --dbo-pass-trace-to=<filename> - Record ...\n")
     help_without = MagicMock(stdout="  --export-dir=<string> - Export ...\n")
@@ -422,7 +425,10 @@ def test_dbo_opt_supports_pass_trace_probe():
             assert run.call_count == 1  # cached
             assert run.call_args.args[0] == ["/new/dbo-opt", "--help"]
         logger.warning.assert_not_called()
-        for result in (help_without, OSError("no such file")):
+        for result, said in (
+            (help_without, "has no --dbo-pass-trace-to"),
+            (OSError("no such file"), "could not run /old/dbo-opt --help"),
+        ):
             with (
                 patch.object(async_compile_mod, "logger") as logger,
                 patch.object(
@@ -438,10 +444,18 @@ def test_dbo_opt_supports_pass_trace_probe():
                 assert probe("/old/dbo-opt") is False
                 assert probe("/old/dbo-opt") is False
             logger.warning.assert_called_once()
-            assert "no pass trace" in logger.warning.call_args.args[0]
+            message = (
+                logger.warning.call_args.args[0] % logger.warning.call_args.args[1:]
+            )
+            assert said in message and "no pass trace" in message
             probe.cache_clear()
-        with patch.object(async_compile_mod, "logger"):
+        with (
+            patch.object(async_compile_mod, "logger") as logger,
+            patch.object(async_compile_mod.subprocess, "run") as run,
+        ):
             assert probe(None) is False
+        run.assert_not_called()
+        logger.warning.assert_not_called()
     finally:
         probe.cache_clear()
 
@@ -456,7 +470,6 @@ def test_backend_pass_timing_is_resolved_in_the_parent(tmp_path, enabled, thread
     with (
         torch._inductor.config.patch({"compile_threads": threads}),
         spyre_config.patch(backend_pass_timing=enabled),
-        patch.object(async_compile_mod, "cache_dir", return_value=str(tmp_path)),
         patch.object(async_compile_mod.shutil, "which", return_value="/bin/dbo-opt"),
         patch.object(
             async_compile_mod, "_dbo_opt_supports_pass_trace", return_value=True
@@ -476,7 +489,7 @@ def test_backend_pass_timing_is_resolved_in_the_parent(tmp_path, enabled, thread
         )
     args = pool.calls[-1][1] if threads > 1 else compile_backend.call_args.args
     if enabled:
-        assert args[6] == _pass_timing(tmp_path / "spyre-pass-timing", True)
+        assert args[6] == _pass_timing(tmp_path / "records", True)
         probe.assert_called_once_with("/bin/dbo-opt")
         # Exported profiler traces get the runs, from where they are recorded.
         install.assert_called_once_with(async_compile_mod._trace_records)
@@ -488,14 +501,39 @@ def test_backend_pass_timing_is_resolved_in_the_parent(tmp_path, enabled, thread
 
 def test_trace_records_follow_the_setting(tmp_path, monkeypatch):
     monkeypatch.setenv("RANK", "3")
-    with patch.object(async_compile_mod, "cache_dir", return_value=str(tmp_path)):
-        with spyre_config.patch(backend_pass_timing=False):
-            assert async_compile_mod._trace_records() is None
-        with spyre_config.patch(backend_pass_timing=True):
-            assert async_compile_mod._trace_records() == (
-                str(tmp_path / "spyre-pass-timing"),
-                "3",
-            )
+    with spyre_config.patch(backend_pass_timing=False):
+        assert async_compile_mod._trace_records() is None
+    with spyre_config.patch(backend_pass_timing=True):
+        assert async_compile_mod._trace_records() == (str(tmp_path / "records"), "3")
+
+
+def test_records_root_is_this_process_and_outlives_a_fresh_cache(tmp_path, monkeypatch):
+    """The records root is chosen once per process, under the temp dir and named
+    after the process, not under the Inductor cache dir: a compile run under a
+    fresh cache dir (as TORCHINDUCTOR_FORCE_DISABLE_CACHES makes every compile)
+    records where the export outside it reads, and a fresh_cache that deletes its
+    dir deletes no record."""
+    from torch._inductor.utils import fresh_cache
+
+    monkeypatch.setattr(async_compile_mod, "_pass_timing_root", None)
+    monkeypatch.setattr(async_compile_mod.tempfile, "tempdir", str(tmp_path))
+    (tmp_path / "kept").mkdir()
+    (tmp_path / "deleted").mkdir()
+    with (
+        spyre_config.patch(backend_pass_timing=True),
+        patch.object(
+            async_compile_mod, "_dbo_opt_supports_pass_trace", return_value=True
+        ),
+    ):
+        with fresh_cache(dir=str(tmp_path / "kept"), delete=False):
+            first = async_compile_mod._backend_pass_timing()
+        with fresh_cache(dir=str(tmp_path / "deleted")):
+            second = async_compile_mod._backend_pass_timing()
+        exported, _ = async_compile_mod._trace_records()
+    assert first.root == second.root == exported
+    root = Path(exported)
+    assert root.parent == tmp_path / f"spyre-pass-timing-{os.getuid()}"
+    assert root.name.startswith(f"{os.getpid()}-")
 
 
 @pytest.mark.parametrize("unroll", [False, True])

@@ -262,10 +262,14 @@ PyTorch profiler cannot see: a cold compile's trace shows the process waiting in
 else is an error): each `dbo-opt` run is then recorded in
 
 ```text
-<Inductor cache dir>/spyre-pass-timing/<kernel>/<bundle dir name>/
+<temp dir>/spyre-pass-timing-<uid>/<pid>-<ns>/<kernel>/<bundle dir name>/
     dbo-opt.span.rank<RANK>.json      when the dbo-opt process ran
     dbo-opt.passes.rank<RANK>.json    when each of its passes ran
 ```
+
+where `<temp dir>` is Python's `tempfile.gettempdir()` (`$TMPDIR`, usually
+`/tmp`), and `<pid>-<ns>` is one directory per process, the one that compiled:
+its pid and the time it first recorded a run.
 
 `dbo-opt.span.rank<RANK>.json` is written by torch-spyre for every run,
 whatever its outcome: `start_ns` and `end_ns` in nanoseconds since the epoch
@@ -297,11 +301,18 @@ logged and only the spans are recorded.
 Each compile has its own bundle dir, so every run gets its own record, even
 when ranks race to compile the same kernel or a kernel is compiled again.
 `RANK` is the variable `torchrun` sets (`0` when unset). Records are kept
-outside the Spyre kernel cache, so cache entries are never changed. A
-kernel-cache hit runs no `dbo-opt` and records nothing; measure with a cold
-cache. Records accumulate across runs that share a cache dir: tell runs apart
-by their timestamps. The setting does not change the compiled code and is not
-part of the cache key.
+outside the Inductor and Spyre kernel caches, so cache entries are never
+changed, and wherever Inductor puts its cache for a compile (with
+`TORCHINDUCTOR_FORCE_DISABLE_CACHES`, a new directory each time). A trace gets
+only the runs of the process that exports it, however many processes share the
+machine; the records of earlier processes stay until you remove them.
+
+Only a cold compile runs `dbo-opt`: a kernel found in the Inductor FX graph cache
+or the Spyre kernel cache is not compiled again and records nothing. To measure
+every kernel, point `TORCHINDUCTOR_CACHE_DIR` at a new directory for the run.
+When an exported trace gets no run, a warning, once per process, says where the
+runs are recorded. The setting does not change the compiled code and is not part
+of the cache key.
 
 ## Kernel cost sidecar
 

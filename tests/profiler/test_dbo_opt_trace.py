@@ -20,6 +20,7 @@ Device-free: synthetic records, and real CPU-only torch.profiler exports.
 import gzip
 import json
 import logging
+import threading
 import time
 from pathlib import Path
 
@@ -243,9 +244,11 @@ def fresh_hook():
     """Install the hook from scratch, and take it out again afterwards."""
     original = torch_profiler._KinetoProfile.export_chrome_trace
     _dbo_opt_trace._installed = False
+    _dbo_opt_trace._told_nothing_added = False
     yield
     torch_profiler._KinetoProfile.export_chrome_trace = original
     _dbo_opt_trace._installed = False
+    _dbo_opt_trace._told_nothing_added = False
 
 
 def _profile_something():
@@ -297,6 +300,68 @@ def test_a_failure_never_fails_the_export(tmp_path, fresh_hook, caplog):
         prof.export_chrome_trace(str(trace))
     assert any(e.get("name") == "aten::add" for e in _read(trace))
     assert "dbo-opt runs not added" in caplog.text
+
+
+def test_only_this_process_runs_are_added(tmp_path):
+    """Each process records under a root of its own (``<pid>-<ns>``): a trace
+    gets the runs under the root it is given, not another process's, even of
+    the same rank and inside the trace."""
+    parent, trace = tmp_path / "spyre-pass-timing-1000", tmp_path / "trace.json"
+    mine, other = parent / "111-1", parent / "222-2"
+    _trace(trace)
+    _span(mine, "k_mine", "b", "0", 1.0, 2.0)
+    _span(other, "k_other", "b", "0", 1.0, 2.0)
+    assert _dbo_opt_trace.add_backend_runs(str(trace), str(mine), "0") == 1
+    assert list(_added(_read(trace))) == ["dbo-opt: k_mine (rank 0)"]
+
+
+def test_installed_once_when_first_compiles_race(fresh_hook, monkeypatch):
+    """Threads whose first compiles ask at the same time wrap the export once, so
+    no trace gets its runs twice."""
+    wrapped = []
+    monkeypatch.setattr(
+        _dbo_opt_trace,
+        "_wrap_export_chrome_trace",
+        lambda records: (time.sleep(0.01), wrapped.append(records)),
+    )
+    start = threading.Barrier(8)
+
+    def first_compile():
+        start.wait()
+        _dbo_opt_trace.install(lambda: None)
+
+    threads = [threading.Thread(target=first_compile) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(wrapped) == 1
+
+
+def test_an_export_without_runs_says_where_they_are_once(tmp_path, fresh_hook, caplog):
+    root = tmp_path / "records"
+    first, second = _profile_something(), _profile_something()
+    _dbo_opt_trace.install(lambda: (str(root), "0"))
+    with caplog.at_level(logging.WARNING, logger=_dbo_opt_trace.__name__):
+        first.export_chrome_trace(str(tmp_path / "a.json"))
+        second.export_chrome_trace(str(tmp_path / "b.json"))
+    told = [
+        r.getMessage() for r in caplog.records if "no dbo-opt run" in r.getMessage()
+    ]
+    assert len(told) == 1
+    assert str(root) in told[0] and "a.json" in told[0]
+
+
+def test_trace_start_is_on_the_epoch_clock():
+    """The pre-check compares the profile's start with the runs' wall-clock
+    spans, so it must be epoch nanoseconds: on another clock every export would
+    find no run and add nothing."""
+    before = time.time_ns()
+    prof = _profile_something()
+    after = time.time_ns()
+    start = _dbo_opt_trace._trace_start_ns(prof)
+    assert start is not None
+    assert before - S <= start <= after
 
 
 def test_install_never_fails_when_torch_cannot_be_wrapped(

@@ -12,12 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import functools
 import json
 import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 from collections.abc import Sequence
@@ -244,15 +246,41 @@ def _compile_to_dir(
 # thread, as Chrome-trace JSON written by dbo-opt when it exits. See
 # ``backend_pass_timing`` in _inductor/config.
 _PASS_TRACE_FLAG = "--dbo-pass-trace-to"
-# Under the Inductor cache dir, beside (not inside) the Spyre kernel cache: a
-# measurement belongs to the run that made it, not to the reusable kernel.
+# Outside the Inductor cache dir, which is no fixed place: with
+# TORCHINDUCTOR_FORCE_DISABLE_CACHES Inductor points it at a new temporary dir for
+# each compile, and fresh_cache() deletes its dir on exit. A measurement belongs
+# to the run that made it, not to the reusable kernel, so it is not kept in the
+# Spyre kernel cache either.
 _PASS_TIMING_DIRNAME = "spyre-pass-timing"
+_pass_timing_root: str | None = None
+_pass_timing_root_lock = threading.Lock()
+
+
+def _pass_timing_records_root() -> str:
+    """Where this process records its dbo-opt runs:
+    ``<temp dir>/spyre-pass-timing-<uid>/<pid>-<ns>``.
+
+    Chosen once per process, so that every compile writes where every export
+    reads, and of its own: an export adds only this process's runs, however
+    many processes share the machine, and reads no more records than this
+    process made. The parent's, as the compile-pool workers write where the
+    parent tells them (``_PassTiming.root``).
+    """
+    global _pass_timing_root
+    with _pass_timing_root_lock:
+        if _pass_timing_root is None:
+            _pass_timing_root = os.path.join(
+                tempfile.gettempdir(),
+                f"{_PASS_TIMING_DIRNAME}-{os.getuid()}",
+                f"{os.getpid()}-{time.time_ns()}",
+            )
+        return _pass_timing_root
 
 
 class _PassTiming(NamedTuple):
     """What ``SPYRE_BACKEND_PASS_TIMING`` asks of one backend compile."""
 
-    root: str  # <Inductor cache dir>/spyre-pass-timing
+    root: str  # this process's records root, _pass_timing_records_root()
     trace: bool  # whether the dbo-opt on PATH can write its pass trace
 
 
@@ -262,26 +290,34 @@ def _dbo_opt_supports_pass_trace(dbo_opt: str | None) -> bool:
 
     An older deeptools rejects the option as unknown, which would fail every
     compile. Probed once per binary, in the parent (see ``_backend_pass_timing``).
-    Any failure to probe counts as no, and is warned about once, since only the
-    runs' spans are then recorded.
+    No dbo-opt on PATH counts as no without a word, since the compile reports
+    that itself; an option that is absent, or a probe that fails, counts as no
+    and is warned about once, since only the runs' spans are then recorded.
     """
-    supported = False
-    if dbo_opt:
-        try:
-            proc = subprocess.run(
-                [dbo_opt, "--help"], capture_output=True, text=True, timeout=10
-            )
-            supported = f"{_PASS_TRACE_FLAG}=" in proc.stdout
-        except Exception:  # noqa: BLE001 - a probe must not fail the compile
-            pass
-    if not supported:
+    if not dbo_opt:
+        return False
+    try:
+        proc = subprocess.run(
+            [dbo_opt, "--help"], capture_output=True, text=True, timeout=10
+        )
+    except Exception as exc:  # noqa: BLE001 - a probe must not fail the compile
+        logger.warning(
+            "SPYRE_BACKEND_PASS_TIMING: could not run %s --help to look for %s "
+            "(%s); only each run's span is recorded, no pass trace",
+            dbo_opt,
+            _PASS_TRACE_FLAG,
+            exc,
+        )
+        return False
+    if f"{_PASS_TRACE_FLAG}=" not in proc.stdout:
         logger.warning(
             "SPYRE_BACKEND_PASS_TIMING: dbo-opt (%s) has no %s; only each "
             "run's span is recorded, no pass trace",
             dbo_opt,
             _PASS_TRACE_FLAG,
         )
-    return supported
+        return False
+    return True
 
 
 def _backend_pass_timing() -> _PassTiming | None:
@@ -297,7 +333,7 @@ def _backend_pass_timing() -> _PassTiming | None:
         return None
     _dbo_opt_trace.install(_trace_records)
     return _PassTiming(
-        root=os.path.join(cache_dir(), _PASS_TIMING_DIRNAME),
+        root=_pass_timing_records_root(),
         trace=_dbo_opt_supports_pass_trace(shutil.which("dbo-opt")),
     )
 
@@ -307,7 +343,7 @@ def _trace_records() -> tuple[str, str] | None:
     an exported profiler trace is given. None when the setting is off."""
     if not _spyre_config.backend_pass_timing:
         return None
-    return os.path.join(cache_dir(), _PASS_TIMING_DIRNAME), os.environ.get("RANK", "0")
+    return _pass_timing_records_root(), os.environ.get("RANK", "0")
 
 
 def _pass_timing_record_dir(
@@ -390,11 +426,16 @@ def _run_recorded(
                 "pid": os.getpid(),
             }
             path = os.path.join(record_dir, f"dbo-opt.span.rank{rank}.json")
+            # Through a temporary file, so that an export never reads half a span.
+            tmp = f"{path}.{os.getpid()}.tmp"
             try:
-                with open(path, "w") as fh:
+                with open(tmp, "w") as fh:
                     json.dump(span, fh)
+                os.replace(tmp, path)
             except Exception as exc:  # a measurement must never fail a compile
                 logger.warning("dbo-opt run span not saved in %s: %s", path, exc)
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
 
 
 def _run_backend_compiler(
