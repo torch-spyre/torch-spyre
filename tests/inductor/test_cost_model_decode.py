@@ -43,6 +43,7 @@ from torch.utils._ordered_set import OrderedSet
 import torch_spyre._inductor.cost_features as dcm
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._C import DataFormats, SpyreTensorLayout
+from torch_spyre._inductor import pass_counters
 from torch_spyre._inductor import work_division as wd
 from torch_spyre._inductor.cost_model import ArgTraffic
 from torch_spyre._inductor.ir import FixedTiledLayout
@@ -522,11 +523,39 @@ def test_hints_without_a_range_are_ignored():
 
 def test_a_hint_count_that_differs_from_the_level_count_is_priced_as_repeating():
     # Two levels but one loop variable: the pairing is not known, so price the access
-    # as re-read at every level, and say so in the debug log.
+    # as re-read at every level, and count the refusal.
     op = _op([4, 4], _hint(u0, 4))
-    with mock.patch.object(dcm.logger, "debug") as debug:
+    with pass_counters.counted_region() as counts:
         assert _factor(8 * u0 + d0, op) == 16
-    debug.assert_called_once()
+    assert counts.get(pass_counters.ACCESS_ADVANCE_REFUSALS) == 1
+
+
+def test_an_error_other_than_a_refusal_is_not_priced(monkeypatch):
+    """Only the two refusals of ``loop_facts`` are priced as repeating: any other
+    error in reading the advance is a bug, and the compile sees it."""
+
+    def broken(op, dep):
+        raise RuntimeError("not a pairing refusal")
+
+    monkeypatch.setattr(dcm, "access_advance", broken)
+    with pytest.raises(RuntimeError, match="not a pairing refusal"):
+        _factor(8 * u0 + d0, _op([4], _hint(u0, 4)))
+
+
+def test_each_repeating_level_is_estimated_as_its_own_trip_count(monkeypatch):
+    """The factor is the product of per-level estimates, not an estimate of each
+    factor of the product: a level of ``2*s0`` trips is one estimate."""
+    s0 = sympy.Symbol("s0", integer=True, positive=True)
+    estimated = []
+
+    def estimate(count):
+        estimated.append(count)
+        return 10
+
+    monkeypatch.setattr(dcm, "trip_count_estimate", estimate)
+    op = _op([2 * s0, 3], _hint(u0, 2 * s0), _hint(u1, 3))
+    assert _factor(d0, op) == 100
+    assert estimated == [2 * s0, 3]
 
 
 def test_nested_loops_of_equal_trip_count_pair_each_variable_with_its_own_level():
@@ -557,15 +586,15 @@ def test_a_non_affine_use_of_the_loop_variable_is_priced_as_repeating():
 
     ``4096*FloorDiv(u0, 2)`` is not affine in the loop variable, so ``loop_facts``
     refuses its advance. The price then treats the read as re-entered every trip,
-    the conservative answer, and the debug log says so. No lowered kernel is known
+    the conservative answer, and the refusal is counted. No lowered kernel is known
     to produce this read."""
     from torch.utils._sympy.functions import FloorDiv
 
     op = _op([8], _hint(u0, 8))
     pinned = 4096 * FloorDiv(u0, 2) + d2
-    with mock.patch.object(dcm.logger, "debug") as debug:
+    with pass_counters.counted_region() as counts:
         assert dcm._committed_access(op, SimpleNamespace(index=pinned)) == (8, False)
-    debug.assert_called_once()
+    assert counts.get(pass_counters.ACCESS_ADVANCE_REFUSALS) == 1
     assert _factor(4096 * u0 + d2, op) == 1  # coefficient 4096: advances
 
 

@@ -33,15 +33,20 @@ from .cost_model import (
 )
 from .errors import Unsupported
 from .loop_facts import (
+    LoopVariablePairingError,
     access_advance,
-    access_transfers,
     enclosing_loops,
     in_built_node,
     is_looped,
+    repeating_levels,
 )
 from .loop_queries import LoopProgram
 from .logging_utils import get_logger, warn_once
-from .pass_counters import COUNTERS, DEVICE_COORDINATES_REQUESTS
+from .pass_counters import (
+    ACCESS_ADVANCE_REFUSALS,
+    COUNTERS,
+    DEVICE_COORDINATES_REQUESTS,
+)
 from .pass_utils import (
     apply_splits_from_index_coeff,
     device_coordinates,
@@ -304,36 +309,42 @@ def _committed_access(op, dep) -> tuple[int, bool]:
 
     The factor is :func:`loop_facts.access_transfers`, the one statement of the
     rule: an access is transferred again at every level at which it does not
-    advance. Each factor of the exact count is estimated as ``trip_count_estimate``
-    estimates one trip count. The flag says whether some level's loop variable
-    moves the access, which is what loop delivery needs.
+    advance (:func:`loop_facts.repeating_levels`), each level's trip count
+    estimated by ``trip_count_estimate``. The flag says whether some level's loop
+    variable moves the access, which is what loop delivery needs.
 
-    Where the advance cannot be read (``access_transfers`` refuses: a non-affine
-    use of a loop variable, a symbolic step, variables that cannot be paired with
-    the levels), the access is priced as re-transferred at every level and not
-    loop-delivered. This is a price, not a compile: it must not fail one.
+    In a committed loop the loop variable is what moves an address: only
+    ``for_each_tile_lowering`` and ``loop_tiling_lowering`` stamp a loop, the
+    first on body ops traced one tile at a time, the second (``strict_loop_vars``)
+    with one hinted variable per level, a missing one raising.
+
+    Where the advance cannot be read (``Unsupported`` for a non-affine use of a
+    loop variable or a symbolic step, ``LoopVariablePairingError`` when the
+    variables cannot be paired with the levels), the access is priced as
+    re-transferred at every level and not loop-delivered, counted in
+    ``ACCESS_ADVANCE_REFUSALS`` and warned once. This is a price, not a compile:
+    it must not fail one. Any other error propagates.
     """
     try:
         advances = access_advance(op, dep)
-        transfers = access_transfers(op, dep)
-    except (Unsupported, RuntimeError) as e:
-        logger.debug(
+    except (Unsupported, LoopVariablePairingError) as e:
+        if COUNTERS.enabled:
+            COUNTERS.bump(ACCESS_ADVANCE_REFUSALS)
+        warn_once(
+            logger,
+            "access_advance_refused",
             "%s: the advance of %s cannot be read (%s); priced as re-transferred "
-            "every trip",
+            "every trip (further refusals are counted in %s)",
             getattr(op, "get_name", lambda: "?")(),
             getattr(dep, "index", dep),
             e,
+            ACCESS_ADVANCE_REFUSALS,
         )
-        return (
-            math.prod(
-                trip_count_estimate(level.trip_count) for level in enclosing_loops(op)
-            ),
-            False,
-        )
-    factor = math.prod(
-        int(count) if count.is_Integer else trip_count_estimate(count)
-        for count in sympy.Mul.make_args(transfers)
-    )
+        levels = enclosing_loops(op)
+        advances = ()
+    else:
+        levels = repeating_levels(op, advances)
+    factor = math.prod(trip_count_estimate(level.trip_count) for level in levels)
     return factor, any(step != 0 for step in advances)
 
 

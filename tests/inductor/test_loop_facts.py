@@ -25,11 +25,13 @@ from torch._inductor.ir import ExternKernel
 from torch_spyre._inductor.cost_model_pass import _loop_group_id as cost_gid
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.loop_facts import (
+    LoopVariablePairingError,
     access_advance,
     access_transfers,
     counted_loop_path,
     enclosing_loops,
     loop_depth,
+    repeating_levels,
     shared_loop_depth,
 )
 from torch_spyre._inductor.loop_node import LoopMember
@@ -274,3 +276,17 @@ def test_a_non_affine_use_of_the_loop_variable_is_refused():
     op = _looped_op([8], [_hint(_u0, 8)])
     with pytest.raises(Unsupported, match="non-affinely"):
         access_transfers(op, _dep(4096 * FloorDiv(_u0, 2)))
+
+
+def test_loop_variables_that_cannot_be_paired_raise_the_pairing_error():
+    op = _looped_op([4, 4], [_hint(_u0, 4)])
+    with pytest.raises(LoopVariablePairingError, match="2 loop level"):
+        access_transfers(op, _dep(8 * _u0 + _d0))
+
+
+def test_the_repeating_levels_are_those_at_which_the_access_does_not_advance():
+    op = _looped_op([2, 4], [_hint(_u0, 2), _hint(_u1, 4)])
+    outer, inner = enclosing_loops(op)
+    advances = access_advance(op, _dep(8 * _u1 + _d0))
+    assert repeating_levels(op, advances) == (outer,)
+    assert repeating_levels(op, access_advance(op, _dep(_d0))) == (outer, inner)

@@ -290,6 +290,11 @@ def _loop_coefficient(index: sympy.Expr, variable: sympy.Symbol) -> sympy.Expr:
     return step
 
 
+class LoopVariablePairingError(RuntimeError):
+    """An op's loop variables cannot be paired with the levels of its loop nest, so
+    its advances cannot be read from an index."""
+
+
 def _index_advance(op, dep: MemoryDep) -> tuple[sympy.Expr, ...]:
     """An op's advance per level: the coefficient of each loop variable in
     ``dep.index``, in host elements. The loop variables are the ``dim_hints``
@@ -312,14 +317,14 @@ def _index_advance(op, dep: MemoryDep) -> tuple[sympy.Expr, ...]:
     depth = loop_depth(op)
     if not variables:
         if strict_loop_vars(op):
-            raise RuntimeError(
+            raise LoopVariablePairingError(
                 f"{op.get_operation_name() if hasattr(op, 'get_operation_name') else op} "
                 f"is made by the loop-tiling lowering but lists none of its {depth} "
                 "loop variable(s): its advances cannot be read from the index"
             )
         return (sympy.S.Zero,) * depth
     if len(variables) != depth:
-        raise RuntimeError(
+        raise LoopVariablePairingError(
             f"{op.get_operation_name() if hasattr(op, 'get_operation_name') else op} "
             f"has {depth} loop level(s) but {len(variables)} loop variable "
             "hint(s): its advances cannot be read from the index"
@@ -391,16 +396,22 @@ def access_transfers(op: Operation, dep) -> sympy.Expr:
     advance: a body temporary indexed by it alone is the same addresses every trip.
 
     Raises as :func:`read_advance` does: ``Unsupported`` for a non-affine use of a
-    loop variable or a symbolic step, ``RuntimeError`` when the variables cannot be
-    paired with the levels. A caller that prices rather than compiles decides what
-    a refusal costs.
+    loop variable or a symbolic step, :class:`LoopVariablePairingError` when the
+    variables cannot be paired with the levels. A caller that prices rather than
+    compiles decides what a refusal costs.
     """
-    loops = enclosing_loops(op)
-    if not loops:
-        return sympy.S.One
-    advances = access_advance(op, dep)
-    return sympy.Mul(
-        *(level.trip_count for level, step in zip(loops, advances) if step == 0)
+    levels = repeating_levels(op, access_advance(op, dep))
+    return sympy.Mul(*(level.trip_count for level in levels))
+
+
+def repeating_levels(op: Operation, advances) -> tuple[LoopLevel, ...]:
+    """The levels of ``op``'s nest at which an access whose per-level advance is
+    ``advances`` (:func:`access_advance`) does not move, outermost first. The access
+    is transferred again at each of them; :func:`access_transfers` is the product of
+    their trip counts. For a caller that also needs ``advances`` and so reads them
+    once."""
+    return tuple(
+        level for level, step in zip(enclosing_loops(op), advances) if step == 0
     )
 
 
