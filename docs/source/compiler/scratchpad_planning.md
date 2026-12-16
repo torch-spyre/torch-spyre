@@ -207,17 +207,20 @@ work. It runs the planner, which decides which ops tile and groups them into
 loop nests. Each op of a group then gets a menu of the tilings the solve can
 take (`_span_overflow_menu`), in three steps:
 
-1. Check the op. The solve takes no tiling of a restickify, of an op it pins
-   to a fixed core split, or of an op in a `for_each_tile` region.
+1. Check the op. The solve takes no tiling of an op it pins to a fixed core
+   split, of an op in a `for_each_tile` region, or of a restickify it may still
+   pin untiled (`_read_copy_elision_record`).
 2. Generate the candidates (`_span_overflow_candidates`): the planner's tiling
-   first, then the output tilings auto tiling offers the op, with auto
-   tiling's span filter (`_spec_within_read_distance`). Untiled is never a
-   candidate. The planner's tiling stands alone when the filter cannot rank
-   tilings: the op's spans cannot be evaluated, or the untiled op is not shown
-   to overflow.
-3. Drop each candidate the solve cannot take: a reduction-range (K) axis, an
-   axis that lowers to no loop, a tiling the solver's tiling space does not
-   admit (the stick dim), and one that leaves no legal core split per tile.
+   first, then the tilings auto tiling offers the op, with auto tiling's span
+   filter (`_spec_within_read_distance`). Those are output tilings, and K
+   tilings where the planner itself may tile the op's reduction range
+   (`_reduction_range_tiling_active`). Untiled is never a candidate. The
+   planner's tiling stands alone when the filter cannot rank tilings: the op's
+   spans cannot be evaluated, or the untiled op is not shown to overflow.
+3. Drop each candidate the solve cannot take: an axis that lowers to no loop,
+   an output tiling the solver's tiling space does not admit, and one that
+   leaves no legal core split per tile. The planner's own tiling need not be in
+   the space, so a 2-D op's stick-dim tiling is on its menu.
 
 The per-tile split check is what keeps every choice legal: work division checks
 each split in the tile's frame against the full buffers, including the output
@@ -238,9 +241,20 @@ model is flat in the tile count where every input follows the tiled dim, so
 tilings that differ only in their count tie. The allocator adds a tie-break term
 to the objective, `CostParams.extra_tile_tiebreak_ns` for every trip past the
 first (`CoOptimizingAllocator._extra_tile_tiebreak`), so the tie goes to the
-fewest tiles. Like the idle-core term (see
-[co_optimizer.md](co_optimizer.md)), it is too small to outweigh a difference
+fewest tiles. A second, smaller term (`_planner_tiling_tiebreak`) sends the ties
+left after that to the tiling first on the menu: the planner's, unless the solve
+refused it. Like the idle-core term (see
+[co_optimizer.md](co_optimizer.md)), both are too small to outweigh a difference
 the model prices.
+
+A K tiling is a cut that no reader may share a loop with, since a reader in the
+loop would read a partial result. The lowering adds an accumulator the size of
+the output, a fill op that writes the reduction's identity into it once before
+the loop, and a combine op in the loop that adds each trip's partial result to
+it. The solver prices that traffic per trip
+(`CpSatLayoutSolver._k_tile_traffic_terms`). After the solve, the combine takes
+the split of the op it drains, as a copy op does (`planned_splits`), and the
+fill is left to work division (`apply_chosen_tilings`).
 
 Every other group is tiled with the planner's tilings right away
 (`apply_planner_tilings`), so the solve plans the graph the pass would have
@@ -250,14 +264,17 @@ groups left to it with the planner's tilings before first-fit placement.
 The tiling of a group the solve cannot take now runs after `plan_sharded_hbm`,
 work division and `report_output_layouts`, not before them. Under CP-SAT work
 division only records the ops to divide later, and the ops tiling adds join
-that record. A graph with sharded placements keeps the pass, because the shard
-plan must see every op that reads a sharded buffer, and tiling adds such ops.
+that record.
+
+A graph with sharded placements is planned the same way. The shard plan
+(`plan_sharded_hbm`) runs before any tiling and checks every reader of sharded
+storage. So a span-overflow group with an op on sharded storage is refused with
+`Unsupported`, and the tiling adds no reader the shard plan has not checked.
 
 The planner decides which ops tile; the solve decides how, and its nests need
-not be the planner's groups (`derive_tiling_groups`). An op the planner tiles
-on its stick dim (a 2-D op) or on K goes to the solve only when a tiling of
-another dim (M) fits. The solve tiles M, with a copy-out, without comparing it
-with the planner's tiling, which is not on the menu.
+not be the planner's groups (`derive_tiling_groups`). The solve compares the
+planner's tiling (a 2-D op's stick dim, or K) by cost with the other tilings on
+the menu (of M, say).
 
 ## Optimizations on softmax
 
@@ -695,8 +712,9 @@ Those two modes minimize two different objectives:
   floating point before the solve, and CP-SAT works out which entry of a
   table applies. With span-overflow menus (see
   [Span-overflow tiling in the solve](#span-overflow-tiling-in-the-solve)),
-  the cuts' copy traffic is added, and a tie-break term sends ties between
-  tilings to the fewest tiles. An expression the tables cannot lower raises
+  the cuts' copy traffic and the K accumulators' traffic are added, and two
+  tie-break terms send ties between tilings to the fewest tiles, then to the
+  planner's tiling. An expression the tables cannot lower raises
   `TableLoweringError`, which fails the compile unless
   `config.cpsat_table_lowering_fallback` (`CPSAT_TABLE_LOWERING_FALLBACK=1`)
   is on. When there is no usable expression -- symbolic shapes, a

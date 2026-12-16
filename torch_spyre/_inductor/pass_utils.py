@@ -754,7 +754,21 @@ def decompose_tiled_count(count) -> "tuple[sympy.Symbol, int] | None":
     has to outlive the reload is keyed by ``str(symbol)``.** The symbol itself is
     returned because the scheduler needs it to query the ShapeEnv, which only
     happens before the reload.
+
+    A count that is neither shape is read by its value instead
+    (``_decompose_by_value``). A loop over an earlier loop's output with a
+    smaller or non-dividing tile gets such a count, because sympy folds the
+    chain: 128 then 64 gives ``2*(s//128)``, and 128 then 192 gives
+    ``(2*(s//128))//3``.
     """
+    found = _decompose_by_spelling(count)
+    if found is None:
+        found = _decompose_by_value(count)
+    return found
+
+
+def _decompose_by_spelling(count) -> "tuple[sympy.Symbol, int] | None":
+    """The two shapes a single tiling spells: ``s // tile`` and the bare ``s``."""
     if isinstance(count, sympy.Symbol):
         return count, 1
 
@@ -770,6 +784,97 @@ def decompose_tiled_count(count) -> "tuple[sympy.Symbol, int] | None":
         if tile_size > 0:
             return numerator, tile_size
     return None
+
+
+def _is_tiling_chain(expr, symbol, inside_floor: bool = False) -> bool:
+    """True when ``expr`` is built only the way chained tilings build a count.
+
+    That is the one symbol, positive whole-number factors, and floor division
+    by positive whole numbers. A fraction is allowed only inside a floor, which
+    makes it whole again. A sum such as ``s + 1`` never comes from tiling.
+    """
+    if expr == symbol:
+        return True
+    if expr.is_Integer:
+        return int(expr) > 0
+    if expr.is_Rational:
+        return inside_floor and expr > 0
+    if isinstance(expr, sympy.Mul):
+        return all(_is_tiling_chain(arg, symbol, inside_floor) for arg in expr.args)
+    if isinstance(expr, FloorDiv):
+        numerator, denominator = expr.args
+        return (
+            denominator.is_Integer
+            and int(denominator) > 0
+            and _is_tiling_chain(numerator, symbol)
+        )
+    if isinstance(expr, sympy.floor):
+        return _is_tiling_chain(expr.args[0], symbol, inside_floor=True)
+    return False
+
+
+def _divisor_product(expr) -> int:
+    """Every divisor in ``expr`` multiplied together, once per place it occurs.
+
+    At a size that is a multiple of this product every floor divides exactly.
+    """
+    product = 1
+    if isinstance(expr, FloorDiv):
+        product *= int(expr.args[1])
+    elif expr.is_Rational:
+        product *= int(expr.q)
+    for arg in expr.args:
+        product *= _divisor_product(arg)
+    return product
+
+
+def _decompose_by_value(count) -> "tuple[sympy.Symbol, int] | None":
+    """Read the step of a chained tiling's trip count from its value.
+
+    Put ``s = L*m``, with L the product of the count's divisors. Every floor
+    then divides exactly and the count becomes ``a*m``: a trips per L, so the
+    step is ``L // a``. That is exact at sizes that are multiples of L, and
+    ``symbolic_count_bounds`` checks every declared size against it.
+    """
+    symbols = getattr(count, "free_symbols", None) or set()
+    if len(symbols) != 1:
+        return None
+    (symbol,) = symbols
+    if not _is_tiling_chain(count, symbol):
+        return None
+    period = _divisor_product(count)
+    m = sympy.Dummy("m", integer=True, positive=True)
+    per_period = sympy.simplify(count.subs(symbol, period * m) / m)
+    if not per_period.is_Integer:
+        return None
+    trips = int(per_period)
+    if trips <= 0 or period % trips:
+        return None
+    return symbol, period // trips
+
+
+def _check_every_declared_size(count, symbol, step: int) -> None:
+    """Refuse a count read by value that is not size / step at a declared size.
+
+    The device runs size / step trips, so at such a size it would silently
+    disagree with the count. A size off the step is left to the launch check,
+    which refuses it cleanly.
+    """
+    declared = declared_dim_of(symbol)
+    if declared is None:
+        return
+    lo, hi, granularity = declared
+    for size in range(lo, hi + 1, granularity):
+        if size % step:
+            continue
+        trips = int(count.subs(symbol, size))
+        if trips * step != size:
+            raise Unsupported(
+                f"symbolic loop count {count} gives {trips} trips at the "
+                f"declared size {size}, but its loop steps by {step} and would "
+                f"run {size // step}. Declare {symbol} with a granularity that "
+                f"is a multiple of {_divisor_product(count)}."
+            )
 
 
 def with_shape_env_replacements(count):
@@ -811,7 +916,9 @@ def symbolic_count_bounds(count) -> "dict[str, tuple[int, int]]":
             ShapeEnv's replacements are applied (what ``torch._check(a == b)``
             records, so a tied pair counts as one). The backend asserts exactly
             one per symbolic loop, so that is a check failure there rather than
-            a degraded kernel here.
+            a degraded kernel here. Also when a count read by its value is
+            not size / step at some declared size (_check_every_declared_size),
+            because the device would run a different number of trips there.
     """
     count = with_shape_env_replacements(count)
     free_symbols = getattr(count, "free_symbols", None) or set()
@@ -828,6 +935,8 @@ def symbolic_count_bounds(count) -> "dict[str, tuple[int, int]]":
         return {}
 
     symbol, tile_size = decomposed
+    if _decompose_by_spelling(count) is None:
+        _check_every_declared_size(count, symbol, tile_size)
     shape_env = V.graph.sizevars.shape_env
     if shape_env is None:
         return {}
