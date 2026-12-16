@@ -61,6 +61,7 @@ from torch_spyre._inductor.loop_node import (
     collapse,
     expand,
     flat_view,
+    hoist_to_front,
     in_building_loop,
     insert_after,
     insert_at_start,
@@ -767,6 +768,35 @@ class TestManyOpEdits(unittest.TestCase):
         self.assertEqual(len(view), 2)
         remove_ops(view, lambda op: op is b)
         self.assertEqual(list(view), [a])
+
+    def test_hoist_to_front_on_a_plain_list_keeps_both_orders(self):
+        a, c1, b, c2 = _Op("a"), _Op("c1"), _Op("b"), _Op("c2")
+        ops = [a, c1, b, c2]
+        hoist_to_front(ops, [c1, c2])
+        self.assertEqual(_names(ops), ["c1", "c2", "a", "b"])
+
+    def test_hoist_to_front_takes_a_body_op_out_of_its_loop(self):
+        a, b, c = _Op("a"), _Op("b"), _Op("c")
+        n = _node("n", [b, c])
+        ops = [a, n]
+        hoist_to_front(ops, [c])
+        self.assertIs(ops[0], c)
+        self.assertEqual(_names(n.body), ["b"])
+
+    def test_hoist_to_front_through_a_view_matches_the_method(self):
+        a, b = _Op("a"), _Op("b")
+        view = OpsView([a, _node("n", [b])])
+        hoist_to_front(view, [b])
+        self.assertEqual([o.get_name() for o in view], ["b", "a"])
+
+    def test_hoist_to_front_of_a_missing_op_raises_and_moves_nothing(self):
+        a, b, c = _Op("a"), _Op("b"), _Op("c")
+        n = _node("n", [b])
+        ops = [a, n]
+        with self.assertRaises(ValueError):
+            hoist_to_front(ops, [b, c])
+        self.assertEqual(ops, [a, n])
+        self.assertEqual(_names(n.body), ["b"])
 
 
 class TestOpsViewCrossingNodes(unittest.TestCase):

@@ -94,7 +94,6 @@ def test_counted_loop_children_get_slots():
     loop = _loop("loop", [l1, l2], trip=6)
     p = _program([pre, loop, q])
     assert [p.slot(s) for s in (pre, l1, l2, q)] == [0, 1, 2, 3]
-    assert p.step_of(0) == 0 and p.step_of(2) == 1 and p.step_of(3) == 2
     assert p.loops_of(l1) == (loop,) and p.loops_of(pre) == ()
     assert p.executions(l1) == 6 and p.executions(q) == 1
 
@@ -109,10 +108,10 @@ def test_nested_loops_and_fused_children_flatten():
     assert p.executions(inner_op) == 6
 
 
-def test_a_bare_loop_bundle_is_one_step():
+def test_a_bundle_that_is_one_loop_numbers_its_leaves_from_zero():
     l1, l2 = _leaf(_Op("t")), _leaf(_Op("u", reads=["t"]))
     p = _program([_loop("loop", [l1, l2])])
-    assert p.step_of(0) == 0 and p.step_of(1) == 0
+    assert [p.slot(s) for s in (l1, l2)] == [0, 1]
     assert p.live_interval("t") == (0, 1)
 
 

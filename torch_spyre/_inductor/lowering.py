@@ -14,7 +14,6 @@
 
 
 import operator
-import os
 import logging
 import math
 import sys
@@ -66,6 +65,7 @@ from .ir import (
     AllReduceKernel,
     AllToAllKernel,
     BroadcastKernel,
+    FixedTiledLayout,
     SpyreConstantFallback,
     SpyreEmptyFallback,
     ReduceScatterKernel,
@@ -1198,7 +1198,7 @@ def _lower_pool2d(
     if (
         (H_out == 1 or W_out == 1)
         and (n_batch is None or n_batch > 1)
-        and os.environ.get("TORCH_SPYRE_POOL_UNSAFE") != "1"
+        and not config.pool_unsafe
     ):
         raise Unsupported(
             f"pool with batch={n_batch if n_batch is not None else N} "
@@ -2531,6 +2531,39 @@ def lower_arange(length, dtype, device, column=False, owned=False):
     # copy (``clone``, ``+ 0``) is removed by Inductor's no-op passes, which
     # would hand the caller the shared cached buffer.
     return clone(coord) if owned else coord
+
+
+@register_spyre_lowering(
+    torch.ops.spyre.full_with_layout.default, type_promotion_kind=None
+)
+def lower_full_with_layout(size, fill_value, device, dtype, layout):
+    if dtype not in (torch.float16, torch.float32):
+        raise Unsupported(
+            f"spyre::full_with_layout: unsupported dtype {dtype}; "
+            "device_layout= requires float16 or float32"
+        )
+    if any(isinstance(s, sympy.Expr) and s.free_symbols for s in size):
+        # The layout is a fixed constant, so it cannot follow a dynamic size.
+        raise Unsupported(
+            f"spyre::full_with_layout: size {list(size)} is dynamic; "
+            "device_layout= needs a static size"
+        )
+    result = lower_full(size, fill_value, dtype=dtype, device=device)
+    # lower_full returns an unrealized Pointwise; realize it so there is a
+    # ComputedBuffer to stamp the FixedTiledLayout on, which propagate_layouts reads
+    # through get_layout() in its is_constant_fill branch.
+    result.realize()
+    buf = result.data.data
+    if not isinstance(buf, ir.ComputedBuffer):
+        raise Unsupported(
+            f"spyre::full_with_layout: lower_full gave {type(buf).__name__}, "
+            "expected a ComputedBuffer to stamp the layout on"
+        )
+    # Host strides are placeholders — finalize_layouts overwrites them later;
+    # only device_layout matters here.
+    contiguous_strides = ir.FlexibleLayout.contiguous_strides(list(size))
+    buf.layout = FixedTiledLayout(device, dtype, list(size), contiguous_strides, layout)
+    return result
 
 
 @register_spyre_lowering(torch.ops.spyre.constant.default, type_promotion_kind=None)

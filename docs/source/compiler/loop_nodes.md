@@ -476,7 +476,7 @@ Every structural edit names where the op goes, with a helper from `loop_node.py`
 | `replace_with_ops(ops, old, new_ops)` | put `new_ops`, in order, where `old` is, each placed as `replace_op` places `new`; `old`'s tiling is forgotten unless a new op takes its name, and no ops removes `old` |
 | `remove_op(ops, op)` | remove from whichever list holds it, and forget its tiling |
 | `remove_ops(ops, select)` | remove every leaf op `select` picks, each as `remove_op` does; returns them in program order, and leaves an emptied node in place |
-| `hoist_to_front(ops)` | move ops out of any loop to the head of the graph |
+| `hoist_to_front(operations, ops)` | move `ops`, in order, out of any loop to the head of the top-level list; takes a plain list or the view (`OpsView.hoist_to_front(ops)` is the same edit) |
 | `top_level_entry(ops, op)` | the entry of the top-level list that holds `op`: the op itself, or the outermost node around it |
 
 **The placement rule:** an anchor that is a `LoopNode` puts the op outside the loop
@@ -708,14 +708,16 @@ fills `count_symbol_sources` from the same list.
 Each loop level becomes an `scf.for`. A concrete count emits
 `%loop_bound_k = arith.constant N : index` and `scf.for %i_k = %c0 to
 %loop_bound_k step %c1`. A symbolic count is supported when
-`decompose_tiled_count(count)` gives `(symbol, tile)`, a bare symbol or a symbol
-divided by an integer; any other shape, or a symbol with no `input_arg` parameter,
-is `Unsupported`. It emits `to %dim_<sym>` with step `%c1` for tile 1 and a
+`decompose_tiled_count(count)` gives `(symbol, tile)`: a bare symbol, a symbol
+divided by an integer, or a chain of such tilings, whose step is read from its
+value; any other shape, or a symbol with no `input_arg` parameter, is
+`Unsupported`. It emits `to %dim_<sym>` with step `%c1` for tile 1 and a
 `%step_k = arith.constant tile` otherwise; the loop variable then counts elements,
 and every affine stride at that level is divided by the tile (`_scaled_strides`).
 Each symbolic dimension is a bundle parameter
-`%dim_<sym>_base: !sdscbundle.input_arg<index, granularity=G, max_value=M>`, and one
-dimension driving loops of different tile sizes is refused.
+`%dim_<sym>_base: !sdscbundle.input_arg<index, granularity=G, max_value=M>`. One
+dimension driving loops of different tile sizes declares the lcm of those sizes as
+G, and each loop keeps its own step.
 
 Inside the loop, every tensor that advances gets an
 `affine.apply #map_K(%i_..)[%base]`, which computes its address for this trip from
