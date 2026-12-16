@@ -11,8 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The graph types of the LX allocator that production uses. No device and no
-compile: ops are small hand-made IR, and graphs are built by hand."""
+"""The graph types of the LX allocator: nodes, ports, edges, steps and the hardware
+that picks a card's node classes. No device and no compile: ops are small hand-made IR
+over real ``ComputedBuffer`` and ``InputBuffer`` objects, and graphs are built by hand.
+"""
 
 import dataclasses
 import os
@@ -51,8 +53,10 @@ from torch_spyre._inductor.pass_utils import (
 )
 from torch_spyre._inductor.optimizer.builder import (
     committed_core_division,
+    layout_facts,
     stick_host_dim,
 )
+from torch_spyre._inductor.optimizer.flags import PortFact, Restriction
 from torch_spyre._inductor.optimizer.graph import (
     InPort,
     OutPort,
@@ -67,6 +71,7 @@ from torch_spyre._inductor.optimizer.hardware import (
     SPYRE_V1,
     OpFactory,
     UnsupportedOp,
+    replace_class,
 )
 from torch_spyre._inductor.optimizer.nodes import (
     ComputeNode,
@@ -78,6 +83,7 @@ from torch_spyre._inductor.optimizer.nodes import (
     ReductionNode,
     ScanNode,
     ScatterNode,
+    restrictions,
 )
 from torch_spyre._inductor.optimizer.steps import (
     CopyOut,
@@ -398,6 +404,13 @@ def test_input_node_has_a_layout_and_no_in_ports(ir, factory):
     assert node.out.axis_map == {}
 
 
+def test_node_ports_start_without_a_node_or_facts(ir, factory):
+    node = factory.make(make_matmul_op(ir))
+    for port in (*node.in_ports(), node.out):
+        assert port.node is None
+        assert not port.facts
+
+
 def test_an_op_no_class_matches_raises_unsupported_op(ir, monkeypatch):
     monkeypatch.setitem(NODE_CLASSES, "inputs_only", (InputNode,))
     hardware = dataclasses.replace(SPYRE_V1, name="inputs_only")
@@ -427,6 +440,82 @@ def test_shared_classes_are_ordered_specific_before_broad():
         "ScanNode",
         "PointwiseNode",
     ]
+
+
+def test_replace_class_keeps_the_position_and_requires_a_subclass():
+    class MatmulNodeV2(MatmulNode):
+        pass
+
+    swapped = replace_class(SHARED_NODE_CLASSES, MatmulNode, MatmulNodeV2)
+    assert swapped.index(MatmulNodeV2) == SHARED_NODE_CLASSES.index(MatmulNode)
+    assert MatmulNode not in swapped
+    assert [c for c in swapped if c is not MatmulNodeV2] == [
+        c for c in SHARED_NODE_CLASSES if c is not MatmulNode
+    ]
+    with pytest.raises(AssertionError, match="is not a subclass"):
+        replace_class(SHARED_NODE_CLASSES, MatmulNode, PointwiseNode)
+
+
+def test_a_card_that_swaps_the_matmul_class_changes_only_matmul_nodes(ir, monkeypatch):
+    @dataclasses.dataclass(eq=False, kw_only=True)
+    class MatmulNodeV2(MatmulNode):
+        RESTRICTIONS = MatmulNode.RESTRICTIONS & ~Restriction.ENCODED_K_UNSPLIT
+
+    test_card = dataclasses.replace(SPYRE_V1, name="test_card")
+    monkeypatch.setitem(HARDWARE, "test_card", test_card)
+    monkeypatch.setitem(
+        NODE_CLASSES,
+        "test_card",
+        replace_class(SHARED_NODE_CLASSES, MatmulNode, MatmulNodeV2),
+    )
+    ops_by_class = {cls: make(ir) for cls, make in OPS.items()}
+    v1 = OpFactory(SPYRE_V1)
+    v2 = OpFactory(HARDWARE["test_card"])
+    for node_class, op in ops_by_class.items():
+        expected = MatmulNodeV2 if node_class is MatmulNode else node_class
+        assert type(v2.make(op)) is expected
+        assert type(v1.make(op)) is node_class
+    v1_matmul = v1.make(ops_by_class[MatmulNode])
+    v2_matmul = v2.make(ops_by_class[MatmulNode])
+    assert Restriction.ENCODED_K_UNSPLIT in restrictions(v1_matmul)
+    assert Restriction.ENCODED_K_UNSPLIT not in restrictions(v2_matmul)
+    assert restrictions(v2_matmul) == restrictions(v1_matmul) & ~(
+        Restriction.ENCODED_K_UNSPLIT
+    )
+    assert axis_dims(v2_matmul.x) == axis_dims(v1_matmul.x)
+
+
+@pytest.mark.parametrize(
+    "node_class, expected",
+    [
+        (PointwiseNode, Restriction.WHOLE_STICKS | Restriction.POINTWISE_STICKS),
+        (
+            MatmulNode,
+            Restriction.WHOLE_STICKS
+            | Restriction.MATMUL_STICKS
+            | Restriction.PADDED_REDUCTION_UNSPLIT
+            | Restriction.ENCODED_K_UNSPLIT,
+        ),
+        (
+            ReductionNode,
+            Restriction.WHOLE_STICKS | Restriction.PADDED_REDUCTION_UNSPLIT,
+        ),
+        (GatherNode, Restriction.WHOLE_STICKS | Restriction.INDIRECT_ACCESS),
+        (ScatterNode, Restriction.WHOLE_STICKS | Restriction.INDIRECT_ACCESS),
+    ],
+    ids=lambda value: getattr(value, "__name__", None),
+)
+def test_each_compute_class_carries_the_planned_restrictions(
+    ir, factory, node_class, expected
+):
+    assert restrictions(factory.make(OPS[node_class](ir))) == expected
+
+
+def test_a_scan_adds_one_restriction_to_the_pointwise_ones():
+    scan = restrictions(hand_node(ScanNode, name="scan", inputs=()))
+    assert scan == restrictions(hand_node(PointwiseNode, name="add", inputs=())) | (
+        Restriction.SCAN_AXIS_UNSPLIT
+    )
 
 
 def test_input_node_is_not_a_compute_node():
@@ -540,6 +629,71 @@ def test_lifetime_ends_at_the_last_consumer_or_at_the_node_without_consumers():
     assert graph.lifetime(a) == (0, 3)
     assert graph.lifetime(b) == (1, 1)
     assert graph.lifetime(c) == (2, 2)
+    assert graph.cuts == set()
+
+
+def edge_between_nodes_with_layouts():
+    graph, (producer, consumer) = pointwise_chain(2)
+    producer.layout = tiled_layout([4, 128])
+    producer.view = per_core_view(2)
+    return graph.connect(producer.out, consumer.in_ports()[0]), producer
+
+
+def test_an_edge_with_no_steps_reads_the_producers_layout_and_view():
+    edge, producer = edge_between_nodes_with_layouts()
+    assert edge.read_layout() is producer.layout
+    assert edge.read_view() is producer.view
+
+
+def test_a_relayout_keeps_the_layout_and_a_restickify_keeps_the_view():
+    edge, producer = edge_between_nodes_with_layouts()
+    new_view = per_core_view(4)
+    edge.steps.append(Relayout(footprint=0, position=0, view=new_view))
+    assert edge.read_layout() is producer.layout
+    assert edge.read_view() is new_view
+
+    edge.steps.clear()
+    new_layout = producer.layout.unallocated_copy()
+    edge.steps.append(Restickify(footprint=0, position=0, layout=new_layout))
+    assert edge.read_layout() is new_layout
+    assert edge.read_view() is producer.view
+
+
+def test_the_last_step_by_position_wins_whatever_the_list_order():
+    edge, producer = edge_between_nodes_with_layouts()
+    first_layout = producer.layout.unallocated_copy()
+    last_layout = producer.layout.unallocated_copy()
+    first_view, last_view = per_core_view(4), per_core_view(8)
+    edge.steps.extend(
+        [
+            Restickify(footprint=0, position=2, layout=last_layout),
+            Relayout(footprint=0, position=1, view=last_view),
+            CopyOut(footprint=0, position=3),
+            Restickify(footprint=0, position=0, layout=first_layout, view=first_view),
+        ]
+    )
+    assert edge.read_layout() is last_layout
+    assert edge.read_view() is last_view
+
+
+def test_a_step_without_a_position_cannot_be_read_through():
+    edge, _ = edge_between_nodes_with_layouts()
+    edge.steps.append(CopyOut(footprint=0))
+    with pytest.raises(AssertionError, match="position"):
+        edge.read_layout()
+    with pytest.raises(AssertionError, match="position"):
+        edge.read_view()
+
+
+def test_step_metadata_follows_the_planned_table():
+    assert [
+        (cls.CHOSEN, cls.LOCATIONS, cls.CHANGES)
+        for cls in (CopyOut, Restickify, Relayout)
+    ] == [
+        (False, frozenset({Memory.HBM}), frozenset({"memory"})),
+        (False, frozenset({Memory.LX, Memory.HBM}), frozenset({"layout"})),
+        (True, frozenset({Memory.LX, Memory.HBM}), frozenset({"view"})),
+    ]
 
 
 @pytest.mark.parametrize("memory", list(Memory))
@@ -570,10 +724,12 @@ def test_each_step_class_changes_only_what_its_metadata_names():
         layout,
         new_view,
     )
+    assert Relayout(footprint=0, view=new_view, reduction_split=2).reduction_split == 2
 
 
 def test_the_config_names_the_shipped_card():
     assert HARDWARE[config.hardware] is SPYRE_V1
+    assert SPYRE_V1.steps == {CopyOut, Restickify, Relayout}
 
 
 def test_the_config_card_is_part_of_the_compile_cache_key():
@@ -750,6 +906,28 @@ def test_a_stick_that_spans_two_dims_has_no_one_host_dim():
     )
     layout = FixedTiledLayout(SPYRE, torch.float8_e4m3fn, [k, n], [n, 1], device_layout)
     assert stick_host_dim(layout) is None
+
+
+def with_arrangement(layout, arrangement):
+    return FixedTiledLayout(
+        "spyre:0",
+        torch.float16,
+        list(layout.size),
+        list(layout.stride),
+        layout.device_layout.with_element_arrangement(arrangement),
+    )
+
+
+def test_layout_facts_name_the_element_arrangement():
+    plain = tiled_layout([4, 128])
+    assert layout_facts(None) is None
+    assert layout_facts(plain) is None
+    for arrangement, fact in (
+        (ElementArrangement.QFP8WT, PortFact.QFP8WT),
+        (ElementArrangement.FP32_TO_DL16, PortFact.STAGGERED_EA),
+        (ElementArrangement.DL16_TO_FP32, PortFact.STAGGERED_EA),
+    ):
+        assert layout_facts(with_arrangement(plain, arrangement)) == fact
 
 
 def test_committed_core_division_reads_the_ownership_and_leaves_a_deferred_op_open(ir):

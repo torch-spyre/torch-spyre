@@ -238,6 +238,8 @@ def test_a_transposed_read_gets_a_pinned_restickify_step_on_its_edge(builds):
         assert step.name not in names
         carrying = [e for e in graph.data_edges if step in e.steps]
         assert carrying and all(e.steps == [step] for e in carrying)
+        for edge in carrying:
+            assert edge.read_layout() is step.layout
         first, last = graph.lifetime(step)
         assert first == graph.step(step)
         assert last == max(graph.step(e.dst.node) for e in carrying)
@@ -279,6 +281,14 @@ def test_a_loop_carry_update_writes_into_its_storage_through_an_in_place_edge(bu
     assert axis.is_reduction and axis.count == 4
     assert update.tiling.is_untiled
     assert storage.tiling is None
+
+
+def test_a_carry_returned_from_the_graph_drains_after_its_loop(builds):
+    build = compile_and_build(builds, split_k_fn, rand(256, 256), rand(256, 64))
+    graph = build.graph
+    (update,) = [n for n in graph.nodes if getattr(n, "writes_into", None)]
+    assert update.writes_into.deferred_write is not None
+    assert graph.step(update.writes_into.deferred_write) >= graph.step(update)
 
 
 @pytest.mark.parametrize(
