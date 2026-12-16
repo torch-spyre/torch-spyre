@@ -78,9 +78,15 @@ def addi16(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     pass  # Never runs: Inductor lowers this op (lowering.py); the fake gives shapes.
 
 
+def _int16_words_like(op: str, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    if x.dtype != torch.int16 or y.dtype != torch.int16:
+        raise TypeError(f"spyre::{op} takes int16 words, got {x.dtype} and {y.dtype}")
+    return x.new_empty(torch.broadcast_shapes(x.shape, y.shape))
+
+
 @addi16.register_fake
 def _(x: torch.Tensor, y: torch.Tensor):
-    return x.new_empty(torch.broadcast_shapes(x.shape, y.shape))
+    return _int16_words_like("addi16", x, y)
 
 
 @torch.library.custom_op("spyre::rotlxori16", mutates_args=(), device_types="spyre")
@@ -91,7 +97,7 @@ def rotlxori16(x: torch.Tensor, y: torch.Tensor, n: int) -> torch.Tensor:
 
 @rotlxori16.register_fake
 def _(x: torch.Tensor, y: torch.Tensor, n: int):
-    return x.new_empty(torch.broadcast_shapes(x.shape, y.shape))
+    return _int16_words_like("rotlxori16", x, y)
 
 
 @torch.library.custom_op(
