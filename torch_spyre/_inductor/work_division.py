@@ -67,6 +67,7 @@ from .pass_utils import (
     concretize_expr,
     device_coordinates,
     get_mem_deps_from_rw,
+    indirect_store_entry_syms,
     input_layout_for_operation,
     invert_per_core_view,
     is_restickify_coords,
@@ -85,7 +86,7 @@ from .pass_utils import (
     tile_ownership_view,
 )
 from .propagate_hints import get_op_hints
-from .scratchpad.plan_solver import CoreDivision, TileAxis, TileSpec
+from .scratchpad.plan_solver import CoreDivisionAndTiling, TileAxis, TileSpec
 from .work_division_constraints import (
     ConstraintResult,
     WorkDivConstraintContext,
@@ -490,6 +491,8 @@ class OpIterationSpace:
             instead of elements (see :func:`adjust_it_space_for_sticks`).
         stick_vars: Maps each stick var to its largest elements-per-stick
             count across the tensor deps.
+        coord_vars: The iteration vars that index output rows (see
+            :func:`output_coord_vars`); the rest are reductions.
     """
 
     input_tds: list[TensorDep]
@@ -497,19 +500,11 @@ class OpIterationSpace:
     it_space: dict[Symbol, Expr]
     it_space_adjusted: dict[Symbol, Expr]
     stick_vars: dict[Symbol, int]
+    coord_vars: frozenset[Symbol]
 
     @property
     def tensor_deps(self) -> list[TensorDep]:
         return self.input_tds + [self.output_td]
-
-    @functools.cached_property
-    def coord_vars(self) -> set[Symbol]:
-        return {
-            v
-            for e in self.output_td.device_coords[:-1]
-            for v in e.free_symbols
-            if isinstance(v, Symbol)
-        }
 
     @functools.cached_property
     def reduction_vars(self) -> list[Symbol]:
@@ -549,7 +544,26 @@ def make_op_iteration_space(
         it_space=it_space,
         it_space_adjusted=it_space_adjusted,
         stick_vars=stick_vars,
+        coord_vars=frozenset(output_coord_vars(op, output_td)),
     )
+
+
+def output_coord_vars(op: ComputedBuffer, output_td: TensorDep) -> set[Symbol]:
+    """The iteration vars of ``op`` that index output rows, not reductions.
+
+    These are the vars in the output's non-stick device coordinates, plus a
+    scatter's index-entry vars (#6719). Each entry writes its own row, chosen at
+    runtime, so its var is missing from the output coordinates but is not a
+    reduction. This assumes an overwrite scatter's indices are unique, as
+    PyTorch does (duplicates with accumulate=False are undefined); with
+    duplicates, cores splitting an entry dim would race on the same row.
+    """
+    return {
+        v
+        for e in output_td.device_coords[:-1]
+        for v in e.free_symbols
+        if isinstance(v, Symbol)
+    } | indirect_store_entry_syms(op)
 
 
 def padded_iteration_space(op: ComputedBuffer) -> dict[Symbol, Expr]:
@@ -1311,7 +1325,7 @@ def _core_division(
     splits: dict[sympy.Symbol, int],
     tiling: "TileSpec | None" = None,
     tile_splits: tuple[tuple[sympy.Symbol, int], ...] = (),
-) -> CoreDivision:
+) -> CoreDivisionAndTiling:
     """Classify one symbol-keyed candidate for its producing operation.
 
     ``tiling`` is the coarse tiling the candidate was enumerated under, carried
@@ -1322,7 +1336,7 @@ def _core_division(
     the same test serves both frames.
     """
     sparse = {s: v for s, v in splits.items() if v > 1}
-    return CoreDivision(
+    return CoreDivisionAndTiling(
         splits=sparse,
         reduction_syms=_reduction_syms(op, sparse),
         tiling=tiling if tiling is not None else TileSpec(),
@@ -1334,7 +1348,7 @@ def _view_for_div(
     op: Operation,
     dep: MemoryDep,
     buf_name: str,
-    division: CoreDivision,
+    division: CoreDivisionAndTiling,
     prep_cache: dict,
 ):
     """One candidate division's per-core view of ``buf_name``, through
@@ -1368,7 +1382,7 @@ def _completed_reduction_for_div(
     op: Operation,
     dep: MemoryDep,
     buf_name: str,
-    division: CoreDivision,
+    division: CoreDivisionAndTiling,
     prep_cache: dict,
 ) -> CompletedReduction | None:
     """The split reduction ``division`` gives ``op``, or ``None`` when it has
@@ -1401,7 +1415,7 @@ class OpSplitSpace:
     **The coarse tiling rides on the same candidate**, and is the one part of
     the space the menu does not carry. Tiling rewrites index expressions and
     ``splits_by_index_coeff`` keys the output splits by each symbol's
-    coefficient in the write index, so a :class:`CoreDivision` carried across
+    coefficient in the write index, so a :class:`CoreDivisionAndTiling` carried across
     tilings is uninterpretable rather than merely illegal -- the two have to be
     chosen together. That makes the space two-level and ragged: each tiling
     is judged in its own per-tile frame (:func:`work_division_context_for_op`
@@ -1444,20 +1458,20 @@ class OpSplitSpace:
     def axes(self) -> list[sympy.Symbol]:
         return self.context.axes
 
-    def splits(self, division: CoreDivision) -> dict[sympy.Symbol, int]:
+    def splits(self, division: CoreDivisionAndTiling) -> dict[sympy.Symbol, int]:
         """``division`` as a complete factor per axis -- what this space moves
-        in, where a :class:`CoreDivision` keeps only the factors above 1."""
+        in, where a :class:`CoreDivisionAndTiling` keeps only the factors above 1."""
         return {axis: int(division.splits.get(axis, 1)) for axis in self.axes}
 
     def division(
         self, splits: dict[sympy.Symbol, int], tiling: TileSpec = UNTILED
-    ) -> CoreDivision:
-        """``splits`` and ``tiling`` as one :class:`CoreDivision`, without
+    ) -> CoreDivisionAndTiling:
+        """``splits`` and ``tiling`` as one :class:`CoreDivisionAndTiling`, without
         re-deriving the roles per call. Owes the same answer as
         :func:`_core_division`, which ``test_work_division.py`` pins over the
         candidate corpus."""
         sparse = {axis: int(factor) for axis, factor in splits.items() if factor > 1}
-        return CoreDivision(
+        return CoreDivisionAndTiling(
             splits=sparse,
             reduction_syms=frozenset(
                 axis for axis in sparse if axis not in self.output_axes
@@ -1518,7 +1532,9 @@ class OpSplitSpace:
         about tilings."""
         return [] if self.tiling is None else self.tiling.neighbours(tiling)
 
-    def neighbours(self, division: CoreDivision) -> list[CoreDivision]:
+    def neighbours(
+        self, division: CoreDivisionAndTiling
+    ) -> list[CoreDivisionAndTiling]:
         """The divisions one step from ``division``: for each axis, every other
         factor its domain admits at this tiling, then every tiling one level
         away at these splits.
@@ -1630,7 +1646,7 @@ def _tile_view_for_div(
     op: Operation,
     dep: MemoryDep,
     buf_name: str,
-    division: CoreDivision,
+    division: CoreDivisionAndTiling,
     prep_cache: dict,
 ) -> Optional[PerCoreView]:
     """How ``division``'s coarse tiling owns ``buf_name``, tile by tile.
@@ -1687,7 +1703,7 @@ class ResidencyEdge:
     prep_cache: dict
     local_read_geometry: LocalReadGeometry | None = None
 
-    def parent_view(self, division: CoreDivision) -> Optional[PerCoreView]:
+    def parent_view(self, division: CoreDivisionAndTiling) -> Optional[PerCoreView]:
         """The producer's write-view under ``division``, or ``None`` when that
         candidate cannot host a readable residency: a partial-reduction write
         (output not final) or an unrepresentable slicing. Matching compares
@@ -1711,7 +1727,7 @@ class ResidencyEdge:
             return None
         return first
 
-    def consumer_view(self, division: CoreDivision) -> Optional[PerCoreView]:
+    def consumer_view(self, division: CoreDivisionAndTiling) -> Optional[PerCoreView]:
         """The consumer's read-view under ``division``, or ``None`` when its
         slicing of the buffer is unrepresentable -- we never pin on a slicing
         we cannot verify -- or differs from one read of the buffer to another."""
@@ -1724,7 +1740,9 @@ class ResidencyEdge:
 
         return self._common_read_view(core_view)
 
-    def consumer_tile_view(self, division: CoreDivision) -> Optional[PerCoreView]:
+    def consumer_tile_view(
+        self, division: CoreDivisionAndTiling
+    ) -> Optional[PerCoreView]:
         """How the consumer's reads walk the buffer tile by tile under
         ``division``, or ``None`` when that cannot be represented or differs
         from one read to another (see :func:`_tile_view_for_div`)."""
@@ -1735,7 +1753,7 @@ class ResidencyEdge:
         )
 
     @staticmethod
-    def _cores_used(division: CoreDivision) -> int:
+    def _cores_used(division: CoreDivisionAndTiling) -> int:
         return math.prod(division.splits.values())
 
     def compatible(
@@ -1785,8 +1803,8 @@ class ResidencyEdge:
         )
 
     def consumer_division_for(
-        self, parent_division: CoreDivision, consumer_space: OpSplitSpace
-    ) -> Optional[CoreDivision]:
+        self, parent_division: CoreDivisionAndTiling, consumer_space: OpSplitSpace
+    ) -> Optional[CoreDivisionAndTiling]:
         """The consumer division that reads this buffer exactly the way
         ``parent_division`` writes it, or ``None`` if the consumer cannot read
         it that way at all.
@@ -1808,8 +1826,8 @@ class ResidencyEdge:
         )
 
     def parent_division_for(
-        self, consumer_division: CoreDivision, parent_space: OpSplitSpace
-    ) -> Optional[CoreDivision]:
+        self, consumer_division: CoreDivisionAndTiling, parent_space: OpSplitSpace
+    ) -> Optional[CoreDivisionAndTiling]:
         """The producer division that writes this buffer the way
         ``consumer_division`` reads it, or ``None``.
 
@@ -1832,8 +1850,8 @@ class ResidencyEdge:
         dep: MemoryDep,
         target: PerCoreView,
         space: OpSplitSpace,
-        other: CoreDivision,
-    ) -> Optional[CoreDivision]:
+        other: CoreDivisionAndTiling,
+    ) -> Optional[CoreDivisionAndTiling]:
         """Invert ``target`` on ``op``'s side of this edge, then confirm the
         pair through :meth:`compatible`.
 
@@ -1899,8 +1917,8 @@ class ResidencyEdge:
 
     def match_pairs(
         self,
-        parent_divisions: Sequence[CoreDivision],
-        consumer_divisions: Sequence[CoreDivision],
+        parent_divisions: Sequence[CoreDivisionAndTiling],
+        consumer_divisions: Sequence[CoreDivisionAndTiling],
     ) -> list[tuple[int, int]]:
         """Compatible ``(parent index, consumer index)`` pairs, with each side's
         view computed once per candidate rather than once per pair.
@@ -2115,12 +2133,7 @@ def _apply_user_hint(
         splits[sym] = split
         cores_used = next_cores
 
-    coord_vars = {
-        v
-        for e in output_td.device_coords[:-1]
-        for v in e.free_symbols
-        if isinstance(v, Symbol)
-    }
+    coord_vars = output_coord_vars(op, output_td)
     reduction_vars_to_split = {
         sym for sym, split in splits.items() if split > 1 and sym not in coord_vars
     }
@@ -2198,12 +2211,7 @@ def _compute_span_floors(
             dataclasses.replace(ctx, committed_splits=min_splits)
         )
 
-    coord_vars = {
-        v
-        for e in ctx.output_td.device_coords[:-1]
-        for v in e.free_symbols
-        if isinstance(v, Symbol)
-    }
+    coord_vars = output_coord_vars(ctx.op, ctx.output_td)
     reduction_vars_to_split = {
         v for v, split in min_splits.items() if split > 1 and v not in coord_vars
     }
@@ -2248,12 +2256,7 @@ def _default_split(
 
     # If the span floors already split a reduction dimension, grow only that
     # dimension; backend supports one reduction dimension split per op.
-    coord_vars = {
-        v
-        for e in output_td.device_coords[:-1]
-        for v in e.free_symbols
-        if isinstance(v, Symbol)
-    }
+    coord_vars = output_coord_vars(op, output_td)
     committed_reduction_vars = {v for v in committed_splits if v not in coord_vars}
     if committed_reduction_vars:
         reduction_dims = [v for v in reduction_dims if v in committed_reduction_vars]
@@ -3166,12 +3169,7 @@ def _cost_model_divide_op(op: ComputedBuffer, max_cores: int) -> bool:
     # they see the input layout overrides.
     committed_splits = {s: v for s, v in span_floors(op).items() if v > 1}
 
-    coord_vars = {
-        v
-        for e in output_td.device_coords[:-1]
-        for v in e.free_symbols
-        if isinstance(v, Symbol)
-    }
+    coord_vars = output_coord_vars(op, output_td)
     reduction_vars = [v for v in it_space_adjusted if v not in coord_vars]
     constraint_result = collect_work_division_constraints(
         WorkDivConstraintContext(

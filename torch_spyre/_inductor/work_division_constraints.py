@@ -58,7 +58,7 @@ from .constants import (
     TOPK_MAX_K_PER_CORE,
     TOPK_OPS,
 )
-from .core_mapping import aligned_split_keeps_blocks
+from .core_mapping import aligned_split_keeps_blocks, aligned_split_segment_count
 from .errors import Unsupported
 from .ir import FixedTiledLayout
 from .loop_facts import enclosing_loops, is_looped
@@ -340,6 +340,14 @@ def aligned_ownership_split_domains(
     core 0 output rows {0, 2, 4}, so an LX-resident consumer on the same
     division reads the wrong rows (1 and 4). Admit only the factors
     ``aligned_split_keeps_blocks`` accepts.
+
+    A reduced dimension has a second limit. The backend splits at most one
+    reduction dimension of a kernel across cores, and it counts the segments,
+    which are the kernel's dimensions, not the loop they were cut from.
+    ``x.reshape(-1).sum(0)`` with ``x`` of shape (2, 4) reduces over one loop
+    ``d0 < 8`` that reads ``x`` at ``Mod(d0, 4)`` and ``d0 // 4``: an 8-way
+    split divides both segments, and the backend rejects the kernel. For a
+    reduced dimension admit only the factors that divide one segment.
     """
     tensor_deps = [*ctx.input_tds, ctx.output_td]
     accesses = [
@@ -357,6 +365,10 @@ def aligned_ownership_split_domains(
         # own alignment failures; this rule only narrows splits it can prove bad.
         return ConstraintResult()
 
+    # ``reduction_vars`` also lists the output's stick dim, which is no
+    # reduction dim of the kernel: keep the loops the write does not index.
+    write_vars = ctx.output_td.dep.index.free_symbols
+    reduced = {v for v in ctx.reduction_vars if v not in write_vars}
     allowed_splits: dict[Symbol, frozenset[int]] = {}
     for symbol, parts in segments.items():
         if len(parts) < 2 or symbol not in ctx.it_space_adjusted:
@@ -372,6 +384,9 @@ def aligned_ownership_split_domains(
             factor
             for factor in divisors(extent)
             if aligned_split_keeps_blocks(factor, bases)
+            and (
+                symbol not in reduced or aligned_split_segment_count(factor, bases) <= 1
+            )
         )
 
     return ConstraintResult(allowed_splits=allowed_splits)

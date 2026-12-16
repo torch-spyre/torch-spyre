@@ -28,7 +28,7 @@ from torch_spyre._inductor.pass_utils import PerCoreView
 from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
 from torch_spyre._inductor.scratchpad.lx_relayout import RelayoutCandidate
 from torch_spyre._inductor.scratchpad.plan_solver import (
-    CoreDivision,
+    CoreDivisionAndTiling,
     CoreDivisionBuffer,
     RelayoutCharge,
     TileAxis,
@@ -51,13 +51,16 @@ def _buffers():
         "P",
         64,
         [0, 2],
-        core_divisions=[CoreDivision(splits={1: 4}), CoreDivision(splits={0: 4})],
+        core_divisions=[
+            CoreDivisionAndTiling(splits={1: 4}),
+            CoreDivisionAndTiling(splits={0: 4}),
+        ],
     )
     c = CoreDivisionBuffer(
         "C",
         64,
         [1, 2],
-        core_divisions=[CoreDivision(splits={1: 4})],
+        core_divisions=[CoreDivisionAndTiling(splits={1: 4})],
         parents=["P"],
         cd_parent_relayouts={
             "P": [
@@ -105,7 +108,7 @@ def test_solved_bindings_bind_the_chosen_tiling_per_axis():
         "T",
         64,
         [0, 1],
-        core_divisions=[CoreDivision(splits={d1: 2}, tiling=tiling)],
+        core_divisions=[CoreDivisionAndTiling(splits={d1: 2}, tiling=tiling)],
         division_space=space,
     )
     t.address, t.chosen_division = 0, 0
@@ -125,7 +128,10 @@ def test_solved_bindings_bind_the_padding_of_the_chosen_tiling():
         "T",
         640,
         [0, 1],
-        core_divisions=[CoreDivision(), CoreDivision(splits={1: 2}, tiling=tiling)],
+        core_divisions=[
+            CoreDivisionAndTiling(),
+            CoreDivisionAndTiling(splits={1: 2}, tiling=tiling),
+        ],
     )
     t.padded_extents = {0: (10, 10)}
     t.tile_sizes = {tiling: 256}
@@ -362,10 +368,10 @@ def _tied_buffer(name="T"):
         64,
         [0, 1],
         core_divisions=[
-            CoreDivision(),
-            CoreDivision(splits={1: 2}),
-            CoreDivision(splits={1: 4}),
-            CoreDivision(splits={0: 2, 1: 2}),
+            CoreDivisionAndTiling(),
+            CoreDivisionAndTiling(splits={1: 2}),
+            CoreDivisionAndTiling(splits={1: 4}),
+            CoreDivisionAndTiling(splits={0: 2, 1: 2}),
         ],
         residency_reason="no consumer reads it from LX",
     )
@@ -420,7 +426,7 @@ def _tiled_buffer():
         64,
         [0, 1],
         core_divisions=[
-            CoreDivision(tiling=TileSpec((TileAxis(host_dim=0, count=count),)))
+            CoreDivisionAndTiling(tiling=TileSpec((TileAxis(host_dim=0, count=count),)))
             for count in (2, 8)
         ],
         residency_reason="no consumer reads it from LX",
