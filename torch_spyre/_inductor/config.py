@@ -113,6 +113,14 @@ def pool_allocated_by_frontend() -> bool:
 # lowering does not yet support (grouped/transposed/non-fp16).
 conv2d_direct_lowering: bool = os.environ.get("SPYRE_CONV2D_DIRECT", "0") == "1"
 
+# Allow the pool lowering to accept a geometrically unsafe shape: batch > 1
+# with a size-1 spatial output, whose result reads from the wrong batch (the
+# guard in lowering.py says which shapes are correct). It lives here, not as
+# an os.environ read next to the guard, so that save_config_portable folds it
+# into the Inductor cache key: the guard decides whether the lowering raises,
+# so an entry compiled under one value must not be reused under the other.
+pool_unsafe: bool = os.environ.get("TORCH_SPYRE_POOL_UNSAFE", "0") == "1"
+
 # Extend the phase-2 matmul perf reorder (NDO) to the matmul's own output
 # buffer in addition to its input buffers. Off by default until the
 # interaction with downstream span limits is fully validated.
@@ -151,24 +159,25 @@ ktir_device_mlir: str = os.environ.get("KTIR_DEVICE_MLIR", "")
 # a large bundle legitimately needs longer; non-positive values disable the
 # limit. The parent reads it and passes it to each compile, so a runtime
 # ``config.patch`` also reaches compiles in Inductor's subprocess pool.
-def _backend_compile_timeout_from_env() -> float:
-    value = os.environ.get("SPYRE_BACKEND_COMPILE_TIMEOUT_SECONDS", "60")
+def _timeout_from_env(name: str, default: str) -> float:
+    """The environment variable ``name`` (else ``default``) as a number of
+    seconds; raises ``ValueError`` for anything that is not a finite float."""
+    value = os.environ.get(name, default)
     try:
         timeout = float(value)
     except ValueError as exc:
-        raise ValueError(
-            "SPYRE_BACKEND_COMPILE_TIMEOUT_SECONDS must be a number of seconds, "
-            f"got {value!r}"
-        ) from exc
+        raise ValueError(f"{name} must be a number of seconds, got {value!r}") from exc
     if not math.isfinite(timeout) or (timeout == 0 and decimal.Decimal(value) != 0):
         raise ValueError(
-            "SPYRE_BACKEND_COMPILE_TIMEOUT_SECONDS must be a finite number "
+            f"{name} must be a finite number "
             f"of seconds representable as a float, got {value!r}"
         )
     return timeout
 
 
-backend_compile_timeout_seconds: float = _backend_compile_timeout_from_env()
+backend_compile_timeout_seconds: float = _timeout_from_env(
+    "SPYRE_BACKEND_COMPILE_TIMEOUT_SECONDS", "60"
+)
 
 # Enable certified LX ownership changes: movement, exact fused-axis views,
 # consumer-compatible producer order, and same-core restickify residency.
@@ -203,6 +212,22 @@ lx_solver_relayout: bool = os.getenv("SPYRE_LX_SOLVER_RELAYOUT", "1").lower() in
     "yes",
 )
 
+# Let a split reduction's finished value stay in LX as the source of a relayout
+# copy that reads only the finishing cores (the last reduction position of each
+# group). Set SPYRE_LX_COMPLETED_REDUCTION_RELAYOUT=0 to keep those results in
+# HBM while ordinary relayouts stay on, so this one feature can be rolled back
+# alone. Independent of SPYRE_LX_PLANNER_RELAYOUT (which turns off every
+# optional relayout) and SPYRE_LX_SOLVER_RELAYOUT (which gates the solver's
+# relayout offers in general): this switch is read where a completed-reduction
+# copy is discovered, on both the solver path and the committed collector.
+lx_completed_reduction_relayout: bool = os.getenv(
+    "SPYRE_LX_COMPLETED_REDUCTION_RELAYOUT", "1"
+).lower() in (
+    "1",
+    "true",
+    "yes",
+)
+
 # How many destination views the CP-SAT relayout enumeration keeps per
 # (source, consumer) edge, cheapest first: a consumer with many equal-core
 # divisions induces one distinct destination partition (one relayout copy the
@@ -219,7 +244,7 @@ lx_solver_relayout_groups_per_edge: int = int(
 # super-linearly in the number of free copy residency literals (measured on the
 # spyre_attn decode graph: 16 copies 5 s, 64 copies 13 s, 160 copies 40 s, 312
 # copies past the 120 s limit). Constant-binding single-division copies and the
-# cost printer's lin_max proxy variables removed that cost, and a priced model
+# table lowering's lin_max operand variables removed that cost, and a priced model
 # searched without presolve can exhaust memory in the LNS workers. Kept as an
 # escape hatch for a graph where presolve still outlives the time limit.
 lx_solver_relayout_presolve_max_copies: int = int(
@@ -463,23 +488,37 @@ layout_solver: Literal["bestfit", "firstfit", "cpsat", "simulated_annealing"] = 
 # "cpsat" without ortools -- raises ValueError in select_allocator(); set
 # co_optimizing_lx_planning=False to use placement-only solving.
 
-# Wall-clock budget for one CP-SAT solve, in seconds. This applies to the cost
-# objective or to each phase of the fallback lexicographic objective, not the
-# whole compilation. A timeout can return a feasible plan without proving
-# optimality; without an incumbent it raises SolveError and scratchpad_planning
-# falls back to first-fit placement. Override for difficult graphs; 0 disables
-# the limit.
+# Wall-clock budget for one CP-SAT solve, in seconds, not for the whole pass.
+# The co-optimizing allocator normally passes a cost expression, which is
+# minimized in a single solve (CpSatLayoutSolver._minimize_cost_expr). Automatic
+# coarse-tiling discovery can omit it when the solver chooses tilings using a
+# linear cost. Without an expression, or when the table lowering refuses it
+# and cpsat_table_lowering_fallback is on, CpSatLayoutSolver._run solves a
+# lexicographic ladder instead, in stages named as the time-limit warning names
+# them: residency, cut tiebreak, parallelism, division shape, tile count. Each
+# stage that runs gets the full budget, so a graph that times out in every
+# stage takes a multiple of it.
+# A solve that times out with an incumbent returns that feasible but unproven
+# plan and logs a warning; one without an incumbent raises SolveError, and
+# scratchpad_planning falls back to first-fit placement. Raise it for graphs
+# that warn or fall back; 0 disables it.
 cpsat_time_limit_seconds: float = float(
     os.environ.get("CPSAT_TIME_LIMIT_SECONDS", "60")
 )
 
-# Lower the CP-SAT cost objective from exact element tables
-# (``scratchpad/cpsat_table_lowering.py``) instead of the CP-SAT printer. An
-# objective the tables cannot lower raises TableLoweringError; nothing falls back.
-# With it on, CpSatLayoutSolver lowers the cost expression of auto coarse tiling too.
-cpsat_table_lowering: bool = os.environ.get("CPSAT_TABLE_LOWERING", "0") == "1"
-# The largest table, in entries, the table lowering makes.
+# The largest table, in entries, the CP-SAT cost objective's table lowering
+# (``scratchpad/cpsat_table_lowering.py``) makes.
 cpsat_table_cap: int = int(os.environ.get("CPSAT_TABLE_CAP", "8192"))
+
+# What a CP-SAT solve does when the table lowering refuses its cost objective: a
+# table past ``cpsat_table_cap``, or a node it has no lowering for. Off (the
+# default), the refusal fails the compile with ``TableLoweringError``. On, the
+# solve logs a warning and falls back to its lexicographic ladder objective, which
+# prices no relayout. Set CPSAT_TABLE_LOWERING_FALLBACK=1 to unblock a graph the
+# tables refuse without a code change.
+cpsat_table_lowering_fallback: bool = (
+    os.environ.get("CPSAT_TABLE_LOWERING_FALLBACK", "0") == "1"
+)
 
 # Independent SA co-optimizer anneals per solve (layout_solver
 # "simulated_annealing" with co_optimizing_lx_planning). Each starts from the
@@ -492,6 +531,20 @@ sa_coopt_restarts: int = int(os.environ.get("SPYRE_SA_COOPT_RESTARTS", "1"))
 # by sa_cooptimizer._MAX_STEPS. Must be at least 1.
 sa_coopt_steps_per_buffer: int = int(
     os.environ.get("SPYRE_SA_COOPT_STEPS_PER_BUFFER", "200")
+)
+
+# Run the SA co-optimizer's restarts in forked child processes, at most
+# min(sa_coopt_restarts, get_rank_cpu_count()) at a time. The result does not
+# depend on it: only the wall time does.
+sa_coopt_parallel: bool = os.environ.get("SPYRE_SA_COOPT_PARALLEL", "1") == "1"
+
+# Seconds a forked SA restart worker may run before it is killed and its
+# restarts run again in the compiling process; non-positive disables the limit.
+# A worker is also killed once it takes well over the time the first worker to
+# finish took for the same number of restarts (sa_cooptimizer._STRAGGLER_FACTOR).
+# Like sa_coopt_parallel, it changes only the wall time, never the plan.
+sa_coopt_parallel_timeout_seconds: float = _timeout_from_env(
+    "SPYRE_SA_COOPT_PARALLEL_TIMEOUT_SECONDS", "600"
 )
 
 
@@ -512,8 +565,9 @@ num_cpus: int | None = _positive_int_env("SPYRE_NUM_CPUS")
 def get_cpu_count() -> int:
     """CPUs this process may actually use, after spyre-inference's
     ``threading_config.get_cpu_count``. Resolution order: ``num_cpus`` when it
-    is a positive integer, the cgroup v2 CPU quota, psutil's physical core
-    count, ``os.cpu_count()``.
+    is a positive integer, else the cgroup v2 CPU quota, psutil's physical
+    core count or ``os.cpu_count()``, whichever comes first, capped by the CPUs
+    the affinity mask allows.
 
     ``os.cpu_count()`` reports every CPU on the host, even when a container's
     cgroup quota lets the process use only some of them. Sizing CP-SAT's worker
@@ -525,6 +579,19 @@ def get_cpu_count() -> int:
     cfg = sys.modules[__name__]
     if cfg.num_cpus is not None and cfg.num_cpus > 0:
         return cfg.num_cpus
+    detected = _detected_cpu_count()
+    # A cpuset (``taskset``, a pod's CPU set, a batch scheduler's binding) can
+    # leave fewer CPUs to this process than any of the counts above.
+    try:
+        allowed = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):  # not on every platform
+        return detected
+    return max(1, min(detected, allowed))
+
+
+def _detected_cpu_count() -> int:
+    """The cgroup v2 CPU quota, else psutil's physical core count, else
+    ``os.cpu_count()``: :func:`get_cpu_count` before the affinity mask."""
     try:
         with open("/sys/fs/cgroup/cpu.max") as f:
             quota, period = f.read().split()
@@ -541,6 +608,35 @@ def get_cpu_count() -> int:
     except ImportError:
         pass
     return os.cpu_count() or 1
+
+
+def local_ranks() -> int:
+    """Ranks on this host: ``LOCAL_WORLD_SIZE`` when set (vLLM's workers set it),
+    else the process group's size, else one. The global world size would
+    over-divide the CPUs of a host that holds only some of the ranks."""
+    try:
+        return max(1, int(os.environ.get("LOCAL_WORLD_SIZE", "")))
+    except ValueError:
+        pass
+    try:
+        import torch.distributed as dist
+
+        if dist.is_available() and dist.is_initialized():
+            return max(1, dist.get_world_size())
+    except Exception:  # noqa: BLE001 - no process group means one rank
+        pass
+    return 1
+
+
+def get_rank_cpu_count() -> int:
+    """CPUs for this process's own parallel work when every rank on the host
+    runs the same work at once, as tensor-parallel ranks compile together: an
+    explicit ``num_cpus`` as it is (it is already this process's budget), else
+    :func:`get_cpu_count` divided by :func:`local_ranks`, at least one."""
+    cfg = sys.modules[__name__]
+    if cfg.num_cpus is not None and cfg.num_cpus > 0:
+        return cfg.num_cpus
+    return max(1, get_cpu_count() // local_ranks())
 
 
 # OpSpec validation at pipeline stage boundaries. Enabled by default to catch
@@ -626,6 +722,9 @@ _cache_config_ignore_prefix: list[str] = [
     "num_cpus",
     # A limit on compiler execution time, not an input to generated code.
     "backend_compile_timeout_seconds",
+    # Whether the SA co-optimizer forks its restarts: the plan is the same
+    # either way, only the wall time differs.
+    "sa_coopt_parallel",
     # Where logs go and whether kernels are kept on disk: these do not change
     # the compiled code (spyre_kernel_cache only picks between the kernel disk
     # cache and a fresh backend compile). Without them, a run that only writes

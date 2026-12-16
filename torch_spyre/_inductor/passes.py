@@ -129,6 +129,7 @@ from .dump_cost_model import dump_cost_model
 # ``from .cost_model_pass import LAST_REPORT`` would bind one thread's value forever.
 from . import cost_model_pass as cost_model_pass_module
 from .cost_model_pass import CostReport, cost_model_pass
+from .package_key import torch_spyre_key
 from .split_multi_ops import split_multi_ops
 from .element_arrangement import (
     insert_ea_shuffle,
@@ -187,19 +188,26 @@ def _operations_have_spyre_device(operations: list[Operation]) -> bool:
     )
 
 
-def _count_ops(operations) -> int:
-    """Leaf op count; the splice leaves LoopNodes in the real list it returns."""
-    return sum(1 for _ in all_ops(operations))
+def _count_ops(operations: Iterable[Any]) -> int:
+    """How many ops ``operations`` yields (pass ``all_ops`` for the leaf count)."""
+    return sum(1 for _ in operations)
 
 
 def _uuid(passes: list[Callable]) -> Optional[Any]:
-    # A pass is hashed by its own source file, unless it is a wrapper that
-    # declares the real passes it runs via @_runs — then we hash those.
+    # The key covers the whole installed torch_spyre package
+    # (torch_spyre_key, #5149), so an edit to a lowering, the codegen, or _C
+    # invalidates the Inductor caches, not just an edit to a pass.
+    #
+    # A pass is still hashed by its own source file on top of that, unless it
+    # is a wrapper that declares the real passes it runs via @_runs — then we
+    # hash those. The package hash already covers every in-package file; the
+    # per-pass hash remains for a @_runs entry that lives outside the package.
     files = [
         inspect.getfile(fn) for p in passes for fn in getattr(p, "_pass_sources", (p,))
     ]
     # Use dict.fromkeys instead of set for deterministic order.
-    return get_hash_for_files(tuple(dict.fromkeys(files + [__file__])))
+    pass_files = get_hash_for_files(tuple(dict.fromkeys(files + [__file__])))
+    return f"{torch_spyre_key()}:{pass_files}"
 
 
 class _SpyreGraphPassPipeline(CustomGraphPass):
@@ -655,7 +663,9 @@ class CustomPreSchedulingPasses:
             # Invariant: this must run before any pass that could insert a
             # consumer of a sharded buffer (its rejection loops only see the
             # graph as of this point); compute_ops' all-sharded check is the
-            # second net. Every division computes the op's span floors itself.
+            # second net. LX planning tiles only span-overflow groups that touch
+            # no sharded storage (span_overflow_tilings), so it adds no such
+            # consumer. Every division computes the op's span floors itself.
             plan_sharded_hbm,
             _distribute_work,
             #
@@ -728,11 +738,14 @@ class CustomPreSchedulingPasses:
                     )
 
             # Predicted runtime for this graph, or None when config.cost_model is off.
-            # Kept OUTSIDE self.passes on purpose: it only reads the IR, so hashing it
-            # into the Inductor cache key (see _uuid) would invalidate caches for a
-            # report that cannot change the compiled result. The pass stores the report
-            # per-thread, readable as `last_cost_report`, so another pass or an external
-            # tool can compare two plans by total_us without compiling or running it.
+            # Kept OUTSIDE self.passes on purpose: it only reads the IR, so it is not a
+            # graph transform and does not belong in the pass list. Its file is in the
+            # cache key anyway -- _uuid hashes the whole torch_spyre package
+            # (torch_spyre_key), and over-invalidating after an edit is the accepted
+            # trade-off, the one upstream's torch_key() makes too. The pass stores the
+            # report per-thread, readable as `last_cost_report`, so another pass or an
+            # external tool can compare two plans by total_us without compiling or
+            # running it.
             #
             # BEFORE the per-op dump on purpose: the report is the answer -- one number
             # and a per-kernel breakdown -- while the dump is the evidence behind it,
@@ -748,7 +761,7 @@ class CustomPreSchedulingPasses:
                 finalize_work_division_for_scheduler(graph)
 
         # Leaf ops, as the per-pass counts are: the list may now hold LoopNodes.
-        pipeline_event.meta["output_operations"] = _count_ops(graph.operations)
+        pipeline_event.meta["output_operations"] = _count_ops(all_ops(graph.operations))
         pipeline_event.meta.update(COUNTERS.since(pipeline_counts))
 
     def _run_pass_loop(self, graph: GraphLowering) -> None:
@@ -789,7 +802,7 @@ class CustomPreSchedulingPasses:
                 elapsed_ms = (time.perf_counter() - t0) * 1000
             # Counted after the region closes, so counting is never charged
             # to the work it describes.
-            event.meta["output_operations"] = _count_ops(graph.operations)
+            event.meta["output_operations"] = _count_ops(all_ops(graph.operations))
             event.meta.update(COUNTERS.since(pass_counts))
 
         # Opt-in, to name the pass that broke the order once the check after the

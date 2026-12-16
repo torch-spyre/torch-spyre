@@ -40,6 +40,29 @@ everyone else uses `--upload` or the dashboard.
 Exit codes: 0 ingested or duplicate, 1 failed (retry), 2 rejected, 3 incomplete. Re-sealing the same raw results
 creates a new bundle (it carries a timestamp); retry the same bundle file instead.
 
+## Results from a vLLM run the engine never orchestrated
+
+A `vllm bench` run measured outside spyre-bench still uploads, without renaming a field by hand:
+
+```bash
+spyre-bench convert-vllm bench_allseq_c5.json --arch s390x --out results/
+python -m spyre_clickhouse_ingest results --offline --benchmarks-dir results/ \
+    --component spyre-inference --trigger-type bench --arch s390x \
+    --artifact-id <build uuid> --out bundle.tgz
+spyre-bench upload bundle.tgz --apply
+```
+
+`convert-vllm` emits the generic `benchmarks` shape, which keys a benchmark over every prop it
+carries — so the model stays part of its identity. Uploading the raw file as `kind: vllm` instead
+keys it on the filename alone, and two models uploaded under one filename merge into one series.
+Pass `--tensor-parallel`, `--max-model-len`, `--max-num-seqs`, `--input-len` and `--output-len` for
+the launch parameters the benchmark client never reports; see
+[`../../QUICKSTART.md`](../../QUICKSTART.md). Say where the prompts came from with `--dataset`, and
+name the hardware with `--machine-config` — both key the benchmark, so one model on two datasets is
+two series. `--machine` and `--machine-notes` record the host and free notes as run context without
+splitting a series. Any dataset name is accepted; `spyre-bench catalogs --datasets` lists the ones
+this package ships, and the dashboard's upload page offers the same defaults plus an Other field.
+
 ## Air-gapped sites
 
 A site with no connection collects results, seals them into a bundle, verifies it offline, transfers it, and a

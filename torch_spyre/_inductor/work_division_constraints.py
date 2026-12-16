@@ -71,6 +71,7 @@ from .pass_utils import (
     is_restickify_coords,
     is_scan,
     op_read_writes,
+    stick_dims,
     find_scan_var,
 )
 from .logging_utils import get_inductor_logger
@@ -298,7 +299,13 @@ def direct_read_source_stick_split_domains(
     if not coordinates or eps <= 0:
         return ConstraintResult()
 
-    stick_coord = sympy.expand(coordinates[-1])
+    # Only a single-dim stick has the canonical Mod(v, eps) coordinate; a multi-dim
+    # stick (such as ``[.., 64, 2]``) splits across several coordinates and is left
+    # to adjust_it_space_for_sticks, which keeps each stick variable whole.
+    sticks = stick_dims(source_layout.device_layout)
+    if len(sticks) != 1:
+        return ConstraintResult()
+    stick_coord = sympy.expand(coordinates[sticks[0]])
     allowed_splits: dict[Symbol, frozenset[int]] = {}
     for symbol, extent_expr in ctx.it_space.items():
         if sympy.simplify(stick_coord - sympy.Mod(symbol, eps)) != 0:
@@ -1029,9 +1036,13 @@ def plain_reduction_k_split_domains(
     """Apply backend constraints on plain reduction K-splits.
 
     Multi-axis plain reductions: pin all reduction vars to split=1. The
-    backend supports at most one split reduction dimension per op, but
+    backend supports at most one split reduction dimension per op, and
     combining partial results across cores for arbitrary plain reduction
-    types is not validated, so the frontend blocks all of them.
+    types is not validated on the ordinary (non-sharded) path, so the
+    frontend blocks them there. The shard-ring path is the validated
+    exception (#6984): a cross-shard ring reduction combines partials
+    across cores with every other reduction axis reduced shard-locally
+    first (see the shard_ring_reduction branch below).
 
     Single-axis plain reductions: unconstrained — all types may K-split.
 

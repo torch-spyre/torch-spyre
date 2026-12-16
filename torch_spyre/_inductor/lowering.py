@@ -14,7 +14,6 @@
 
 
 import operator
-import os
 import logging
 import math
 import sys
@@ -66,6 +65,7 @@ from .ir import (
     AllReduceKernel,
     AllToAllKernel,
     BroadcastKernel,
+    FixedTiledLayout,
     SpyreConstantFallback,
     SpyreEmptyFallback,
     ReduceScatterKernel,
@@ -359,6 +359,30 @@ def _ensure_synthetic_origin(result, target, args: tuple) -> None:
     with V.fake_mode:
         fx_node.meta["val"] = ir.ir_node_to_tensor(result)
     V.graph.env[fx_node] = result
+
+
+def _spyre_pointwise(op, *inputs, consts=(), dtype=None):
+    """A pointwise ``spyre::`` op over broadcast ``inputs``, with constant args.
+
+    The result has ``dtype``, or the first input's dtype when it is None.
+    """
+    fn = lowering.ops_wrapper(op.__name__)
+    inputs = lowering.broadcast_tensors(*inputs)
+    loaders = [x.make_loader() for x in inputs]
+
+    def inner_fn(index):
+        return fn(*(load(index) for load in loaders), *consts)
+
+    pw = Pointwise.create(
+        device=inputs[0].get_device(),
+        dtype=dtype or inputs[0].get_dtype(),
+        inner_fn=inner_fn,
+        ranges=inputs[0].get_size(),
+        origin_node=inputs[0].get_origin_node(),
+        traceback=inputs[0].get_traceback(),
+    )
+    pw.realize()
+    return pw
 
 
 # type_promotion_kind=None: the default promotion casts both operands to their
@@ -1174,7 +1198,7 @@ def _lower_pool2d(
     if (
         (H_out == 1 or W_out == 1)
         and (n_batch is None or n_batch > 1)
-        and os.environ.get("TORCH_SPYRE_POOL_UNSAFE") != "1"
+        and not config.pool_unsafe
     ):
         raise Unsupported(
             f"pool with batch={n_batch if n_batch is not None else N} "
@@ -1756,6 +1780,28 @@ def lower_softplus(x, beta=1.0, threshold=20.0):
     return pw
 
 
+@register_spyre_lowering(torch.ops.spyre.addi16)
+def lower_addi16(x, y):
+    return _spyre_pointwise(torch.ops.spyre.addi16, x, y)
+
+
+@register_spyre_lowering(torch.ops.spyre.rotlxori16)
+def lower_rotlxori16(x, y, n):
+    return _spyre_pointwise(torch.ops.spyre.rotlxori16, x, y, consts=(n,))
+
+
+@register_spyre_lowering(torch.ops.spyre.i16_low24_to_fp32)
+def lower_i16_low24_to_fp32(x):
+    return _spyre_pointwise(torch.ops.spyre.i16_low24_to_fp32, x, dtype=torch.float32)
+
+
+@register_spyre_lowering(torch.ops.spyre.i16_top3_to_fp32)
+def lower_i16_top3_to_fp32(a, b, c):
+    return _spyre_pointwise(
+        torch.ops.spyre.i16_top3_to_fp32, a, b, c, dtype=torch.float32
+    )
+
+
 @register_spyre_lowering(torch.ops.spyre.clamp)
 def lower_clamp(x, min=None, max=None):
     if min is None and max is None:
@@ -2165,6 +2211,11 @@ def _validate_reoffset_supported(layout, offset) -> None:
     ``offset % elems_per_stick == 0`` yet still miscompiles, and detecting it
     would require the base-storage layout that is unavailable here. It stays a
     documented known limitation (``test_column_slice_inner_offset``).
+
+    The eager dispatcher applies the same rule up front
+    (``_d2d_offset_is_stick_aligned`` in ``torch_spyre/ops/eager.py``) to
+    route an unaligned source view through the host instead of reaching this
+    rejection; keep the two in step.
     """
     try:
         off = int(offset)
@@ -2431,7 +2482,7 @@ def lower_full(size, fill_value, dtype=None, layout=None, device=None, pin_memor
     assert not pin_memory, f"doesn't support pin_memory={pin_memory}"
     if dtype is None:
         dtype = torch.get_default_dtype()
-    if dtype not in (torch.float16, torch.bfloat16, torch.float32):
+    if dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.int32):
         return ir.TensorBox.create(
             ir.FallbackKernel.create(
                 torch.ops.aten.full.default,
@@ -2480,6 +2531,39 @@ def lower_arange(length, dtype, device, column=False, owned=False):
     # copy (``clone``, ``+ 0``) is removed by Inductor's no-op passes, which
     # would hand the caller the shared cached buffer.
     return clone(coord) if owned else coord
+
+
+@register_spyre_lowering(
+    torch.ops.spyre.full_with_layout.default, type_promotion_kind=None
+)
+def lower_full_with_layout(size, fill_value, device, dtype, layout):
+    if dtype not in (torch.float16, torch.float32):
+        raise Unsupported(
+            f"spyre::full_with_layout: unsupported dtype {dtype}; "
+            "device_layout= requires float16 or float32"
+        )
+    if any(isinstance(s, sympy.Expr) and s.free_symbols for s in size):
+        # The layout is a fixed constant, so it cannot follow a dynamic size.
+        raise Unsupported(
+            f"spyre::full_with_layout: size {list(size)} is dynamic; "
+            "device_layout= needs a static size"
+        )
+    result = lower_full(size, fill_value, dtype=dtype, device=device)
+    # lower_full returns an unrealized Pointwise; realize it so there is a
+    # ComputedBuffer to stamp the FixedTiledLayout on, which propagate_layouts reads
+    # through get_layout() in its is_constant_fill branch.
+    result.realize()
+    buf = result.data.data
+    if not isinstance(buf, ir.ComputedBuffer):
+        raise Unsupported(
+            f"spyre::full_with_layout: lower_full gave {type(buf).__name__}, "
+            "expected a ComputedBuffer to stamp the layout on"
+        )
+    # Host strides are placeholders — finalize_layouts overwrites them later;
+    # only device_layout matters here.
+    contiguous_strides = ir.FlexibleLayout.contiguous_strides(list(size))
+    buf.layout = FixedTiledLayout(device, dtype, list(size), contiguous_strides, layout)
+    return result
 
 
 @register_spyre_lowering(torch.ops.spyre.constant.default, type_promotion_kind=None)

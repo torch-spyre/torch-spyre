@@ -274,12 +274,19 @@ class TileSpec:
     def is_clean(self) -> bool:
         """True when no reduction axis is tiled, so every tile produces a
         finished slice of the output rather than a partial accumulation.
+        ``not is_clean`` is how the CP-SAT solve tells a reduction (K) tiling
+        apart (``_k_tiled_literal``, ``_k_tile_traffic_terms``,
+        ``_tiling_refusal``).
 
-        Landed with stage 1 and removed again by #4519 as unused; the
-        solver-driven tiling path in ``CoOptimizingAllocator._tiling_candidates``
-        is the caller that makes it live, and it is the single filter that keeps
-        reduction tilings (numerically fragile on e.g. softmax's max/sum) out of
-        the candidate menu."""
+        A K tiling adds up partial results tile by tile, which is numerically
+        fragile on some ops, such as softmax's max and sum. So auto coarse
+        tiling (``CoOptimizingAllocator._tiling_candidates``) offers only clean
+        tilings. A span-overflow menu also offers K tilings, but only where
+        ``_reduction_range_tiling_active`` holds. That is the gate the planner
+        uses before it tiles an op's reduction range itself, so the solve gets
+        a K tiling only where the pass could already apply one. The gate also
+        honours the ``config.enable_reduction_tiling`` kill switch (BMM aside;
+        for BMM, ``enumerate_tile_options`` emits no K tiling without it)."""
         return not any(a.is_reduction for a in self.axes)
 
     @property
@@ -433,10 +440,12 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
         """How far :meth:`padded_extent` runs past the device extent: 0 unless
         ``tiling`` divides output range ``host_dim`` unevenly, and then less
         than the tile count, since ``count * ceil(extent / count) < extent +
-        count`` and the device extent holds the range. That bound is why the
-        cost model's symbol (:attr:`sym_paddings`) is this rather than the
-        padded extent: a CP-SAT product over the padded extent of a long dim
-        passes the solver's integer bound."""
+        count`` and the device extent holds the range. The cost model's symbol
+        (:attr:`sym_paddings`) is this rather than the padded extent. That was
+        chosen for the bound, when CP-SAT multiplied solver variables and a
+        product over the padded extent of a long dim passed its integer bound;
+        the table lowering computes the term in floating point before the
+        solve and needs no such bound."""
         _, device = self.padded_extents[host_dim]
         return self.padded_extent(host_dim, tiling) - device
 
@@ -572,9 +581,9 @@ class RelayoutCharge(sympy.Function):
     5789 copies made a 39,948-term objective and 183 to 305 s of rewriting
     before the solver saw it. As a single function node the term is opaque to
     the rewrite passes and each engine lowers it in its own vocabulary: CP-SAT
-    as one ``element`` lookup plus a charge reified on residency
-    (``_SympyExprToCpSat._print_RelayoutCharge``), ``lambdify`` through
-    :meth:`_imp_`. The table is indexed by the source's division index and an
+    as one list on the source's division gated by residency
+    (``TableLowering._print_RelayoutCharge`` in ``cpsat_table_lowering.py``),
+    ``lambdify`` through :meth:`_imp_`. The table is indexed by the source's division index and an
     index past its end reads 0 (an unpriced division, which the engine forbids
     while the copy is resident anyway).
 
@@ -686,7 +695,8 @@ def cost_expr_record(
     ``core_tiebreak`` is the allocator's idle-core term, already part of
     ``cost_expr``: not a latency, so it is recorded apart from the bundles, and
     ``objective_ns`` exceeds the bundle and relayout terms by its value.
-    ``tile_tiebreak`` is its extra-tile term, recorded the same way.
+    ``tile_tiebreak`` is its two tiling terms (extra tiles, then the tiling
+    first on the menu), recorded the same way.
 
     ``context`` is whatever the caller knows and this function cannot see -- the
     environment the plan was made in, and how the solve went -- so a reader gets
@@ -1118,10 +1128,7 @@ class MemoryPlanSolver(ABC):
     @classmethod
     @abstractmethod
     def chooses_tilings(cls) -> bool:
-        """Chooses each op's coarse tiling jointly with its core division. With
-        ``linear_cost_only`` too, the allocator hands it no cost expression
-        while ``auto_coarse_tiling`` is on: the cost model cannot score tile
-        size or cut count."""
+        """Chooses each op's coarse tiling jointly with its core division."""
 
     @classmethod
     @abstractmethod
@@ -1132,9 +1139,14 @@ class MemoryPlanSolver(ABC):
 
     @classmethod
     @abstractmethod
-    def linear_cost_only(cls) -> bool:
-        """Can only minimize a cost expression that lowers to linear terms, so
-        the objective must avoid the cost model's fractional powers."""
+    def ranks_auto_tilings_by_cost(cls) -> bool:
+        """Ranks the tilings of the ``auto_coarse_tiling`` search by the cost
+        expression it is handed. A solver that chooses tilings and answers
+        False ranks them by an objective of its own and sets the expression
+        aside, so with ``auto_coarse_tiling`` on the allocator builds it none.
+        With it off the allocator builds the expression for every joint
+        solver, whatever this answers: the tilings of a span-overflow menu are
+        priced by it."""
 
     _CAPABILITIES = (
         "supports_paired_buffers",
@@ -1142,7 +1154,7 @@ class MemoryPlanSolver(ABC):
         "generates_divisions",
         "chooses_tilings",
         "tilings_from_menu",
-        "linear_cost_only",
+        "ranks_auto_tilings_by_cost",
     )
 
     def __init_subclass__(cls, **kwargs) -> None:
@@ -1167,8 +1179,8 @@ class MemoryPlanSolver(ABC):
             ("decides_lx_relayouts", "chooses_core_divisions"),
             ("generates_divisions", "chooses_core_divisions"),
             ("chooses_tilings", "chooses_core_divisions"),
-            ("linear_cost_only", "chooses_core_divisions"),
             ("tilings_from_menu", "chooses_tilings"),
+            ("ranks_auto_tilings_by_cost", "chooses_tilings"),
         ):
             if getattr(cls, implied)() and not getattr(cls, prerequisite)():
                 raise TypeError(f"{cls.__name__}.{implied}() requires {prerequisite}()")

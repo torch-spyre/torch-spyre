@@ -502,6 +502,64 @@ class TestTiledAwayPhysicalAxis(InductorTestCase):
                 self.assertEqual(source.strides[mapping[head]], 2048)
                 self.assertEqual(destination.backGap, {})
 
+    def test_tiled_group_gap_inside_stick_block_axis(self):
+        """A group gap folded inside the stick block axis must not grow D."""
+        head, row, feature, group = sympy.symbols("head row feature tile_group")
+        iteration_space = {
+            head: (sympy.Integer(2), 1),
+            row: (sympy.Integer(256), 1),
+            feature: (sympy.Integer(64), 1),
+        }
+        spec = OpSpec(
+            op="identity",
+            is_reduction=False,
+            iteration_space=iteration_space,
+            core_id_to_work_slice=derive_operation_mapping(iteration_space),
+            args=[
+                TensorArg(
+                    is_input=True,
+                    arg_index=0,
+                    device_dtype=DataFormats.SEN169_FP16,
+                    # [D/64, Hkv, tiled-away G, S, D%64]
+                    device_size=[1, 2, 2, 256, 64],
+                    device_coordinates=[
+                        sympy.floor(feature / 64),
+                        head,
+                        sympy.S.Zero,
+                        row,
+                        sympy.Mod(feature, 64),
+                    ],
+                    allocation={"hbm": 0},
+                    device_tile_advance_expr=16384 * group,
+                ),
+                TensorArg(
+                    is_input=False,
+                    arg_index=1,
+                    device_dtype=DataFormats.SEN169_FP16,
+                    device_size=[1, 256, 2, 64],
+                    device_coordinates=[
+                        sympy.floor(feature / 64),
+                        row,
+                        head,
+                        sympy.Mod(feature, 64),
+                    ],
+                    allocation={"lx": 0},
+                ),
+            ],
+            op_info={},
+            tiled_symbols=[[group]],
+            tiled_symbol_trip_counts={group: 2},
+        )
+
+        sdsc_spec, mapping = parse_op_spec(spec)
+        source, destination = sdsc_spec.args
+        # Only G's gap between rows; reading G's extent as a second stick of D
+        # would double the head stride past the end of the tensor.
+        self.assertEqual(source.backGap, {mapping[row]: 256})
+        self.assertEqual(source.strides[mapping[feature]], 65536)
+        self.assertEqual(source.strides[mapping[head]], 65536)
+        self.assertEqual(destination.backGap, {})
+
     def test_native_bmm_fake_broadcasts_gqa_axis(self):
         query = torch.empty((1, 8, 4, 256, 128), device="meta")
         key = torch.empty((1, 8, 1, 128, 256), device="meta")
@@ -891,11 +949,12 @@ class TestMatmulReuseDims(InductorTestCase):
 
 
 class TestMatmulCoordinateMask(InductorTestCase):
-    """A matmul masks the pure-padding lanes of one padded dim with 0.
+    """A matmul masks the pure-padding lanes of its padded dims with 0.
 
-    The masked dim is K (iterated by both inputs but not the output) or,
-    failing that, N (iterated by the output and the kernel but not the
-    activation). The mask covers the lanes past the dim's logical extent.
+    Two dims can be masked, and both are when both are padded: K (iterated by
+    both inputs but not the output) and N (iterated by the output and the
+    kernel but not the activation). The mask covers the lanes past the dim's
+    logical extent.
     """
 
     def _compiled_matmul_specs(self, fn, *inputs) -> list:
@@ -933,13 +992,16 @@ class TestMatmulCoordinateMask(InductorTestCase):
         for spec in self._compiled_matmul_specs(lambda a, b: a @ b, x, w):
             self._assert_masks(spec, "out", 100, 128)
 
-    def test_batched_unaligned_n_and_k_masks_only_k(self):
-        # The backend masks one dim at a time; K wins over N, since K padding
-        # reaches valid outputs and N padding only the output's padding.
+    def test_batched_unaligned_n_and_k_masks_both(self):
+        # N masks the kernel's and output's padding columns, K the
+        # activation's padding lanes, which against the kernel's zero-padded
+        # K rows would give NaN when they hold inf.
         x = torch.randn(3, 64, 100, dtype=torch.float16)
         w = torch.randn(3, 100, 90, dtype=torch.float16)
         for spec in self._compiled_matmul_specs(lambda a, b: a @ b, x, w):
-            self._assert_masks(spec, "in", 100, 128)
+            masks = {str(dim): m for dim, m in spec.coordinate_masking.items()}
+            self.assertEqual(masks, {"out": [[90, 38]], "in": [[100, 28]]})
+            self.assertEqual(spec.constants["samv-maskvalue"], 0.0)
 
     def test_unaligned_k_is_masked(self):
         # The activation's K padding lanes hold whatever its producer left
