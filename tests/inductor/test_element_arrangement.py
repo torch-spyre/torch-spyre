@@ -1090,13 +1090,14 @@ def test_loop_stepping_inside_a_stick_raises():
 def test_rotate_half_splitting_a_stick_pair_raises():
     """fp32 ``rotate_half`` at head dim 64 halves one stick pair.
 
-    Only the negated half is un-staggered, and one allocation cannot hold both.
+    The output is STANDARD, and the half that is only copied is still staggered
+    when it is written to the second stick of a pair.
     """
-    # TODO: support it, by un-staggering every writer of the allocation.
+    # TODO: support it, by un-staggering the copied half before the write.
     torch._dynamo.reset()
     x = _distinct_fp16(4, 64)
 
-    with pytest.raises(InductorError, match="mixed element arrangements"):
+    with pytest.raises(InductorError, match="inside a stick pair"):
         torch.compile(_rotate_half, dynamic=False)(x.to(DEVICE_NAME))
 
 
