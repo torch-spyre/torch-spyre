@@ -444,9 +444,11 @@ jobs:
           run-id: ${{ inputs.run_id || steps.collect.outputs.run_id }}
           gha-run-id: ${{ github.run_id }}
           component: torch-spyre
-          # A prediction is a perf record whatever asked for the run, and the
-          # bundle kinds take test_type from here: 'bench' is not one of its
-          # values, and the whole ingest is rejected for it.
+          # A prediction is a perf record whatever asked for the run: it is a cost-model output,
+          # not a timing of this selection, so it stays on the perf tier even when a bench leg
+          # asked for it. (The bundle kinds now admit 'bench' too -- see BENCHMARK_TEST_TYPES in
+          # the ingest's offline.py -- so this is a choice about what the rows mean, no longer a
+          # workaround for a tier the ingest would reject.)
           trigger-type: perf
           platform: x86_64
           artifact-id: ${{ needs.artifact_identity.outputs.record }}

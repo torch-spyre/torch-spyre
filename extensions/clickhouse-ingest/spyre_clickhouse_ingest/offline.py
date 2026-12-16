@@ -100,8 +100,18 @@ RESERVED_PREFIXES = ("claim.",)
 BENCH_API = "bench/"
 MAX_REPEAT = 65535
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-# A benchmarks bundle's tiers: perf numbers, or accuracy evals.
-BENCHMARK_TEST_TYPES = ("perf", "quality")
+# A benchmarks bundle's tiers: perf numbers, accuracy evals, or spyre-bench's own two legs
+# (schema.BENCH_TYPE_VALUES), which the DDL's chk_test_type and bundle.schema.json already admit.
+BENCHMARK_TEST_TYPES = ("perf", "quality", "bench", "bench-quality")
+# Those tiers as prose, derived so the two cannot drift: "perf, quality, bench or bench-quality".
+BENCHMARK_TIERS = (
+    f"{', '.join(BENCHMARK_TEST_TYPES[:-1])} or {BENCHMARK_TEST_TYPES[-1]}"
+)
+# The tiers that carry benchmark rows INSTEAD of functional ones. Not the same set: a bench leg
+# times a selection and reports it as JUnit too (bench-on-demand.yml ingests that XML with
+# --trigger-type bench, landing test_case_runs at this tier), so a bench bundle may carry either
+# and the exclusion below must not reject it for carrying both.
+FUNCTIONAL_EXCLUSIVE_TEST_TYPES = ("perf", "quality")
 VLLM_COMPONENT = "spyre-inference"
 # serving: a concurrency sweep (serving_<model>_c<N>_n<N>_..._len<N>_seqs<N>).
 RUN_MODES = ("latency", "throughput", "serve", "serving")
@@ -535,11 +545,9 @@ def benchmark_entries(path: Path) -> list:
 
 
 def check_benchmarks(root: Path, meta: dict, results: list) -> None:
-    """Each results/*.json is a list of generic benchmark rows, for a perf or quality tier."""
+    """Each results/*.json is a list of generic benchmark rows, for a benchmark tier."""
     if meta["test_type"] not in BENCHMARK_TEST_TYPES:
-        raise BundleError(
-            f"a benchmarks bundle is test_type {' or '.join(BENCHMARK_TEST_TYPES)}"
-        )
+        raise BundleError(f"a benchmarks bundle is test_type {BENCHMARK_TIERS}")
     if not meta.get("component"):
         raise BundleError("a benchmarks bundle names its component (the suite's owner)")
     for p in results:
@@ -569,13 +577,15 @@ def check_tables(root: Path, meta: dict, results: list) -> None:
     capability = test_type in _schema.CAPABILITY_TYPE_VALUES
     if "benchmark_runs" in loaded and test_type not in BENCHMARK_TEST_TYPES:
         raise BundleError(
-            f"benchmark_runs is test_type {' or '.join(BENCHMARK_TEST_TYPES)}, not {test_type!r}"
+            f"benchmark_runs is test_type {BENCHMARK_TIERS}, not {test_type!r}"
         )
     if "capability_runs" in loaded and not capability:
         raise BundleError(
             f"capability_runs is a capability test_type, not {test_type!r}"
         )
-    if "test_case_runs" in loaded and (capability or test_type in BENCHMARK_TEST_TYPES):
+    if "test_case_runs" in loaded and (
+        capability or test_type in FUNCTIONAL_EXCLUSIVE_TEST_TYPES
+    ):
         raise BundleError(
             f"test_case_runs is a functional test_type, not {test_type!r}"
         )
@@ -737,11 +747,9 @@ def bench_case_key(result: dict) -> str:
 
 
 def check_bench(root: Path, meta: dict, results: list) -> None:
-    """Each results/*.json is one case's Result (apiVersion bench/*), for a perf or quality tier."""
+    """Each results/*.json is one case's Result (apiVersion bench/*), for a benchmark tier."""
     if meta["test_type"] not in BENCHMARK_TEST_TYPES:
-        raise BundleError(
-            f"a bench bundle is test_type {' or '.join(BENCHMARK_TEST_TYPES)}"
-        )
+        raise BundleError(f"a bench bundle is test_type {BENCHMARK_TIERS}")
     cases, subjects = set(), set()
     for p in results:
         result = bench_result(root / p)
