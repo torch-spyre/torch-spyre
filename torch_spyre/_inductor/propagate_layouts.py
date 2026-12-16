@@ -39,6 +39,7 @@ from torch._inductor.ir import (
     Operation,
     Pointwise,
     Reduction,
+    Scan,
     ScatterFallback,
     StorageBox,
     TensorBox,
@@ -110,6 +111,7 @@ from .pass_utils import (
     device_coordinates,
     try_device_coordinates,
     indirect_info_from_op,
+    is_scan,
     is_index_masking_op,
     is_stick_expr_offset_free,
     is_topk,
@@ -117,6 +119,8 @@ from .pass_utils import (
     non_stick_reduction_vars,
     output_is_indirectly_mutated,
     op_read_writes,
+    scan_axis,
+    scan_var_from_coordinates,
     sparse_stl_from_host,
     sparse_stl_from_sizes_strides,
     sparse_target_for_unservable_read,
@@ -796,15 +800,16 @@ def _typecast_layouts(
     out_coords = host_coordinates(output, output_dep, None)
 
     sources = [stl]
-    # ReStickifyOpHBM supports only fp16 in the STANDARD arrangement, so the output
-    # of a conversion from fp16 cannot be restickified. Add candidates from the
-    # input's alternate layouts, so the optimizer restickifies the input just
-    # before the conversion instead. Not for a relocated input: the input edge is
-    # restickified to the relocation (compute_restickify_needed), so an output
-    # derived from any other stick dim could not be fed.
+    # ReStickifyOpHBM supports only fp16 and fp32 in the STANDARD arrangement
+    # (#5486 added fp32), so the output of a conversion from either cannot be
+    # restickified. Add candidates from the input's alternate layouts, so the
+    # optimizer restickifies the input just before the conversion instead. Not
+    # for a relocated input: the input edge is restickified to the relocation
+    # (compute_restickify_needed), so an output derived from any other stick dim
+    # could not be fed.
     if (
         relocated is None
-        and stl.device_dtype == DataFormats.SEN169_FP16
+        and stl.device_dtype in (DataFormats.SEN169_FP16, DataFormats.IEEE_FP32)
         and input_ea == ElementArrangement.STANDARD
     ):
         in_coords = host_coordinates(in_layout, dep, None)
@@ -1221,7 +1226,7 @@ def _default_pointwise_layout(
     return output_stls
 
 
-def _origin_target(data: Pointwise | Reduction):
+def _origin_target(data: Pointwise | Scan | Reduction):
     """The target of the first origin of ``data``, skipping enclosing HOPs.
 
     A buffer lowered inside a higher-order op's subgraph, such as a
@@ -2766,9 +2771,24 @@ def _topk_layouts(
         if reduction_var in x_stick_expr.free_symbols:
             for c in surviving_coords:
                 out_stick_dims.add(matching_dim(out_coords, c))
-            if not surviving_coords:
-                # Every other dim has host size 1 (e.g. (1, N) with dim=1),
-                # so the output falls back to a synthetic stick.
+            # Also offer the synthetic stick (one element per stick). It is the
+            # only output a size-1 input restickify is valid for, and the only
+            # one reachable when the surviving dim is split across host dims, as
+            # for a view [2, 3072] -> (8, 768), where moving the stick onto it
+            # is infeasible (#5850). Where a dense restickify exists it is
+            # cheaper and the beam search keeps choosing it.
+            # TODO(#7067): the size-1 path pads the data 64x, so for a split view
+            # it is slower than a dense restickify would be, e.g. (64,3072) ->
+            # (256,768) takes about 2.1 ms against 0.29 ms with a copy.
+            # Only for a STANDARD input (or when no dim survives, as before):
+            # the size-1 restickify target is built STANDARD, so on a staggered
+            # input (DL16_TO_FP32, e.g. an fp16 -> fp32 cast on device) it would
+            # drop the stagger and read wrong data (#5856). That edge stays
+            # infeasible, as it was before this candidate.
+            if (
+                not surviving_coords
+                or stl.element_arrangement == ElementArrangement.STANDARD
+            ):
                 out_stick_dims.add(None)
         else:
             out_stick_dims.add(matching_dim(out_coords, x_stick_expr))
@@ -2779,7 +2799,9 @@ def _topk_layouts(
     c_size = [concretize_expr(s) for s in output.size]
     c_stride = [concretize_expr(s) for s in output.stride]
     results: list[SpyreTensorLayout] = []
-    for out_stick_dim in out_stick_dims:
+    # Deterministic order (the synthetic stick last) so beam-search ties do not
+    # depend on the set's iteration order.
+    for out_stick_dim in sorted(out_stick_dims, key=lambda d: (d is None, d or 0)):
         if out_stick_dim is None:
             out_dim_order = list(range(len(output.size))) + [-1]
         else:
@@ -2789,6 +2811,76 @@ def _topk_layouts(
 
     op.restick_cost_fn = AllSameNode.from_args(
         args, results, output_dep, op, forbidden_stick_sym=reduction_var
+    )
+    return results
+
+
+def _scan_layouts(
+    op: Operation,
+    output: FixedLayout,
+    output_dep: MemoryDep,
+    args: list[PropArg],
+) -> list[SpyreTensorLayout]:
+    """Layouts for an ``ir.Scan``: same shape as the input, scan dim off the stick.
+
+    The hardware cannot scan along the stick. Unlike a reduction var, the scan
+    var is present in the output index, so ``find_reduction_var`` does not
+    apply; ``scan_var_from_coordinates`` identifies it. An input whose stick carries the scan
+    var is restickified (``forbidden_stick_sym``) onto another dim.
+    """
+    _check_supported_input_sticks(args, "scan")
+    x = args[0]
+    # The loop symbol comes from this call's own output layout and write dep, the
+    # ones ``x.dep`` and the stick pin below are in (a mutated output's are not
+    # ``op``'s own).
+    out_coords = host_coordinates(output, output_dep, None)
+    sym = scan_var_from_coordinates(op, output_dep, out_coords)  # type: ignore[arg-type]
+    axis = scan_axis(op)  # type: ignore[arg-type]
+    # The scan symbol must name the same iteration variable in the input and
+    # output deps, or the stick pin below would silently match nothing.
+    if sym not in x.dep.index.free_symbols or sym not in output_dep.index.free_symbols:
+        raise Unsupported(
+            f"{op.get_name()} (scan): scan symbol {sym} is not shared by the input "
+            f"index {x.dep.index} and output index {output_dep.index}"
+        )
+    stick_size = get_elem_in_stick(output.dtype)
+
+    # Candidate output stick dims: a stick that is already off the scan dim
+    # passes through; a stick on the scan dim must move to any other dim,
+    # preferring ones that need no padding.
+    off_scan_dims = [d for d in range(len(output.size)) if d != axis]
+    aligned, unaligned = _dims_by_alignment(off_scan_dims, output.size, stick_size)
+    out_stick_dims: list[int] = []
+    for stl in x.layouts:
+        coords = try_device_coordinates(stl, x.dep, None)
+        if coords is None:
+            continue
+        stick_expr = coords[-1]
+        if sym in stick_expr.free_symbols:
+            candidates = aligned or unaligned
+        else:
+            match = matching_dim(out_coords, stick_expr)
+            candidates = [] if match is None else [match]
+        out_stick_dims.extend(d for d in candidates if d not in out_stick_dims)
+    if not out_stick_dims:
+        raise Unsupported(
+            f"{op.get_name()} (scan): no dim other than the scan dim {axis} of "
+            f"{list(output.size)} can carry the stick"
+        )
+
+    c_size = [concretize_expr(s) for s in output.size]
+    c_stride = [concretize_expr(s) for s in output.stride]
+    results = [
+        SpyreTensorLayout(
+            c_size,
+            c_stride,
+            output.dtype,
+            [d for d in range(len(output.size)) if d != stick_dim] + [stick_dim],
+        )
+        for stick_dim in out_stick_dims
+    ]
+    op.restick_cost_fn = AllSameNode.from_args(
+        args, results, output_dep, op, forbidden_stick_sym=sym
     )
     return results
 
@@ -2925,6 +3017,9 @@ def compute_layouts(
 
     if is_topk(op):
         return _topk_layouts(op, output, output_dep, args)
+
+    if is_scan(op):
+        return _scan_layouts(op, output, output_dep, args)
 
     if is_index_masking_op(op):
         return _index_masking_layouts(op, output, output_dep, args)
@@ -3234,13 +3329,9 @@ def _scan_mutation_layout_inputs(
                 consumer_counts[read.name] += 1
         if not isinstance(op.layout, MutationLayoutSHOULDREMOVE):
             continue
-        # A sliced mutate_to target collapses to a ReinterpretView.
-        target = op.layout.target
-        while isinstance(target, ReinterpretView):
-            target = target.data
         # An unnamed target has no buffer to key a group by; the main loop
         # skips it too.
-        name = target.get_name() if hasattr(target, "get_name") else ""
+        name = _mutation_target_name(op)
         if not name:
             continue
         groups.setdefault(name, []).append(op)
@@ -3307,12 +3398,18 @@ def _fresh_allocation_layout(
 ) -> SpyreTensorLayout:
     """Device layout of a no-op allocation, tagged with what its writers store.
 
-    An Inductor ``empty`` (the output of ``cat`` or ``constant_pad_nd``) has no
-    inputs, so its layout is fixed here, before any of its mutation writers is
-    visited, and each writer then adopts it. The sources of ``cat`` and
-    ``constant_pad_nd`` writers are lowered before the allocation, so they are
-    already laid out, and a staggered element arrangement among them is carried
-    onto the allocation rather than written into a buffer tagged STANDARD.
+    An Inductor ``empty`` (the output of ``cat`` or ``constant_pad_nd``, or the
+    stacked output of a ``for_each_tile`` loop) has no inputs, so its layout is
+    fixed before any of its mutation writers is visited, and each writer then
+    adopts it. A staggered element arrangement among the writers' sources is
+    carried onto the allocation rather than written into a buffer tagged
+    STANDARD. The sources must already be laid out; the walk defers such an
+    allocation to its first reader or writer when they are not (see
+    ``_has_unplaced_source``). A source still unplaced by then, a writer later
+    in the walk than the first touch, keeps its arrangement lost as before.
+    No graph reaches that today: a ``for_each_tile`` body writes each stacked
+    output with a single ``index_copy_``, and the ``cat`` and
+    ``constant_pad_nd`` sources are lowered before the allocation.
     """
     stl = generic_layout(op)
     name = op.get_name()
@@ -3323,25 +3420,107 @@ def _fresh_allocation_layout(
             for r in op_read_writes(writer).reads
             if r.name != name and _carries_element_arrangement(r, op.get_dtype())
         ]
-        # TODO: a source computed after the allocation, as in
-        # torch.empty(...).index_copy_(0, idx, x.float()), has no layout yet and
-        # is left out, so its arrangement is lost.
         for arg in _get_prop_args(reads, strict=False):
             source_eas.update(s.element_arrangement for s in arg.layouts)
     staggered_eas = source_eas & STAGGERED_EAS
     if not staggered_eas:
         return stl
-    if len(source_eas) > 1:
-        # TODO: support mixed arrangements; needs an arrangement-converting
-        # copy.
+    other_eas = source_eas - STAGGERED_EAS - {ElementArrangement.STANDARD}
+    if len(staggered_eas) > 1 or other_eas:
+        # Only one staggered arrangement mixed with STANDARD is handled below.
         raise Unsupported(
             f"writers of {name} store mixed element arrangements "
             f"{sorted(ea.name for ea in source_eas)}"
         )
+    generic_stl = stl
+    if ElementArrangement.STANDARD in source_eas:
+        # One allocation cannot be tagged with an arrangement only some writers
+        # store, so it stays STANDARD; the staggered source is shuffled to
+        # STANDARD before the write.
+        logger.info("%s stays STANDARD (writers mix staggered and STANDARD)", name)
+        return generic_stl
     stl = stl.with_element_arrangement(next(iter(staggered_eas)))
     for writer in writers:
-        _check_whole_stagger_units(writer, op.get_layout(), stl)
+        try:
+            _check_whole_stagger_units(writer, op.get_layout(), stl)
+        except Unsupported:
+            # A write that splits a stagger unit (such as the -inf back-pad of
+            # spyre_topk) cannot keep the staggered arrangement, so the
+            # allocation stays STANDARD instead; the staggered source is then
+            # shuffled to STANDARD before the write.
+            logger.info("%s stays STANDARD (a writer splits a stagger unit)", name)
+            return generic_stl
     return stl
+
+
+def _has_unplaced_source(op: Operation, writers: list[ComputedBuffer]) -> bool:
+    """Whether a writer of the allocation ``op`` stores a value not laid out yet.
+
+    Such a source is computed after the allocation, as a ``for_each_tile``
+    body's value copied into the loop's stacked output, or ``x.float()`` in
+    ``torch.empty(...).index_copy_(0, idx, x.float())``. Its element
+    arrangement cannot be read at the allocation's own position in the walk,
+    so the walk defers the allocation instead (see
+    ``propagate_spyre_tensor_layouts``).
+    """
+    name = op.get_name()
+    return any(
+        _is_unplaced_read(r)
+        for writer in writers
+        for r in op_read_writes(writer).reads
+        if r.name != name and _carries_element_arrangement(r, op.get_dtype())
+    )
+
+
+def _is_unplaced_read(read) -> bool:
+    """Whether ``read``'s buffer has no device layout the walk can read yet.
+
+    A buffer is placed when an op the walk has already visited gave it
+    ``.layouts``, or when it carries a ``FixedTiledLayout`` fixed at
+    construction (an arange coordinate); ``_get_prop_args`` reads either. A
+    0-d constant counts as placed once visited even though ``_get_prop_args``
+    never offers it: it holds one element and carries no element arrangement,
+    so the allocation's tag is the same whether laid out eagerly or deferred.
+    """
+    buf = V.graph.get_buffer(read.name)
+    return not hasattr(buf, "layouts") and not isinstance(
+        buf.get_layout(), FixedTiledLayout
+    )
+
+
+def _lay_out_fresh_allocation(op: Operation, writers: list[ComputedBuffer]) -> None:
+    op.layouts = [_fresh_allocation_layout(op, writers)]
+    op.restick_cost_fn = AnyInNode.from_args()
+
+
+def _unwrapped_mutation_target(op: ComputedBuffer):
+    """``op``'s mutation target, with sliced ReinterpretView layers removed."""
+    target = op.layout.target
+    while isinstance(target, ReinterpretView):
+        target = target.data
+    return target
+
+
+def _mutation_target_name(op: ComputedBuffer) -> str:
+    """Name of the buffer ``op`` mutates; ``""`` when the target is unnamed.
+
+    A sliced mutate_to target collapses to a ReinterpretView. An unnamed
+    target has no buffer to key a group by; the callers skip it too.
+    """
+    target = _unwrapped_mutation_target(op)
+    return target.get_name() if hasattr(target, "get_name") else ""
+
+
+def _touched_buffer_names(op: Operation) -> set[str]:
+    """Buffers ``op`` reads, plus its target when it is a mutation."""
+    names = {r.name for r in op_read_writes(op).reads if hasattr(r, "name")}
+    if isinstance(op, ComputedBuffer) and isinstance(
+        op.layout, MutationLayoutSHOULDREMOVE
+    ):
+        target_name = _mutation_target_name(op)
+        if target_name:
+            names.add(target_name)
+    return names
 
 
 def _carries_element_arrangement(read, dtype: torch.dtype) -> bool:
@@ -3687,7 +3866,13 @@ def _eager_view_input_layout(
     rank = len(real_input.shape)
     ivars = sympy.symbols(f"_offset_check_i0:{rank}", integer=True, nonnegative=True)
     var_ranges = {v: s for v, s in zip(ivars, real_input.shape)}
-    flat_index = storage_offset + sum(new_stride[d] * ivars[d] for d in range(rank))
+    # sympy.Integer, not the bare int: a rank-0 view (``x[i]`` of a 1-D
+    # tensor) has no index variables, so the sum is empty and the flat index
+    # would otherwise stay a Python int that compute_coordinates cannot
+    # inspect (issue #4330).
+    flat_index = sympy.Integer(storage_offset) + sum(
+        new_stride[d] * ivars[d] for d in range(rank)
+    )
     stick_expr = compute_coordinates(
         list(stl.device_size), list(stl.stride_map), var_ranges, flat_index
     )[-1]
@@ -3998,21 +4183,43 @@ def propagate_spyre_tensor_layouts(
     # Operations are in topological order (guaranteed by GraphLowering).
     # Visit them and use the input SpyreTensorLayouts and the operation being
     # performed to compute the set of possible output SpyreTensorLayouts.
+    #
+    # An allocation whose writers store a value computed after it (a
+    # ``for_each_tile`` body's output, or the source of an ``index_copy_``)
+    # is laid out when the first op that reads or writes it is reached, by
+    # which point that value has its layout. Every reader of the allocation
+    # is then laid out against its final element arrangement, not a STANDARD
+    # tag retagged after the fact -- a retag leaves readers two or more ops
+    # away (e.g. ``(out * 2 + 3).half()`` after a loop) on the stale tag.
+    deferred_allocations: dict[str, Operation] = {}
     for op in operations:
         if op.is_no_op():
-            op.layouts = [
-                _fresh_allocation_layout(op, mutation_writers.get(op.get_name(), []))
-            ]
-            op.restick_cost_fn = AnyInNode.from_args()
-        elif isinstance(op, ComputedBuffer):
+            writers = mutation_writers.get(op.get_name(), [])
+            if _has_unplaced_source(op, writers):
+                deferred_allocations[op.get_name()] = op
+            else:
+                _lay_out_fresh_allocation(op, writers)
+            continue
+        if deferred_allocations:
+            # Place a deferred allocation at the first op that touches it,
+            # whatever kind of op that is. In topological order the first
+            # toucher is one of the allocation's mutation writers -- a reader
+            # ahead of every writer would read uninitialized memory -- and
+            # the up-front scan collects those as ComputedBuffers. The check
+            # does not lean on that: an unexpected earlier toucher of another
+            # kind (a collective reading the buffer, say) still meets a
+            # laid-out allocation rather than one with no .layouts.
+            for name in _touched_buffer_names(op) & deferred_allocations.keys():
+                _lay_out_fresh_allocation(
+                    deferred_allocations.pop(name), mutation_writers.get(name, [])
+                )
+        if isinstance(op, ComputedBuffer):
             layout = op.maybe_get_layout()
             if layout is None or layout.device.type != DEVICE_NAME:
                 continue
             if isinstance(op.layout, MutationLayoutSHOULDREMOVE):
-                target = op.layout.target
-                while isinstance(target, ReinterpretView):
-                    target = target.data
-                target_name = target.get_name() if hasattr(target, "get_name") else ""
+                target = _unwrapped_mutation_target(op)
+                target_name = _mutation_target_name(op)
                 # Look up the actual buffer node (unwraps TensorBox/StorageBox
                 # wrappers that coarse_tile.py places around SpyreEmptyFallback).
                 target_buf = V.graph.get_buffer(target_name) if target_name else None
@@ -4196,7 +4403,7 @@ def propagate_spyre_tensor_layouts(
                     )
                     op.layouts = [generic_layout(op)]
                 op.restick_cost_fn = AnyInNode.from_args()
-            elif isinstance(op.data, (Pointwise, Reduction)):
+            elif isinstance(op.data, (Pointwise, Reduction, Scan)):
                 op.layouts = compute_layouts(op, output, output_dep, args)
             else:
                 logger.warning(f"Warning: unhandled node type {type(op.data)}")
@@ -4284,6 +4491,19 @@ def propagate_spyre_tensor_layouts(
             logger.warning(f"unhandled node type {type(op)}")
         else:
             logger.warning(f"unhandled operation type {type(op)}")
+
+    # A deferred allocation nothing touched (dead writers removed after the
+    # up-front scan, say) still needs a layout for the passes after this one.
+    # Warn rather than stay silent: if the no-toucher assumption ever breaks,
+    # an earlier reader the walk did not see was planned against a stale tag,
+    # and this is the only place that would show it.
+    for name, alloc in deferred_allocations.items():
+        logger.warning(
+            "laying out deferred allocation %s after the walk: no op touched "
+            "it (writers dead, removed after the up-front scan, say)",
+            name,
+        )
+        _lay_out_fresh_allocation(alloc, mutation_writers.get(name, []))
 
     _resolve_copy_back_candidates(operations)
 
@@ -4458,7 +4678,7 @@ def propagate_mutation_layouts(
             continue
         if not isinstance(n.node.layout, MutationLayoutSHOULDREMOVE):
             continue
-        if isinstance(n.node.data, (Pointwise, Reduction)):
+        if isinstance(n.node.data, (Pointwise, Scan, Reduction)):
             real = n.node.layout.real_layout()
             if isinstance(real, FixedTiledLayout) and _real_layout_matches_op_size(
                 n.node, real

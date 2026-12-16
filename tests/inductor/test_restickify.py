@@ -1615,6 +1615,99 @@ def test_restickify_edge_cost_is_the_larger_side(graph, grows, sparse_ratio):
             assert big == sparse_ratio * small, (in_bytes, tgt_bytes)
 
 
+def test_size1_restickify_target_is_only_paired_with_a_synthetic_output():
+    """A size-1 restickify target is feasible only for a synthetic-stick output.
+
+    ``view(8, 768).topk`` can only reach the size-1 target, via the synthetic
+    output candidate (#5850). The guard is consulted for it and accepts the
+    pairing; were it to reject, the edge would be infeasible and the compile
+    would fail, rather than run a size-1 input into a real-stick output, which
+    returns wrong data.
+    """
+    from torch_spyre._inductor import optimize_restickify as opt
+
+    def fn(x):
+        return x.view(8, 768).topk(8, dim=-1)
+
+    x = torch.randn(2, 3072, dtype=torch.float16)
+    guard = opt.EdgeCostMap._size1_target_pairs_with_synthetic_output
+    verdicts = []
+
+    def recording(self, in_stl, tgt, target_stl):
+        verdicts.append(guard(self, in_stl, tgt, target_stl))
+        return verdicts[-1]
+
+    with patch.object(
+        opt.EdgeCostMap, "_size1_target_pairs_with_synthetic_output", recording
+    ):
+        _compile_and_run(fn, [x], DEVICE)
+    assert verdicts and all(verdicts), verdicts
+
+    with patch.object(
+        opt.EdgeCostMap,
+        "_size1_target_pairs_with_synthetic_output",
+        lambda self, in_stl, tgt, target_stl: False,
+    ):
+        with pytest.raises(InductorError, match="no mechanism to resolve stick"):
+            _compile_and_run(fn, [x], DEVICE)
+
+
+def test_size1_restickify_target_is_feasible_from_a_staggered_input():
+    """A size-1 target is feasible from a staggered input, and the topk is right.
+
+    The size-1 restickify target is built STANDARD. A staggered (DL16_TO_FP32)
+    input, an fp16 -> fp32 cast on device, is shuffled back to STANDARD before the
+    restickify (``restickify_requires_STANDARD``), so the target is the right one
+    and the stagger is not dropped (#5856). The guard therefore accepts the same
+    size-1 target and synthetic output from the STANDARD and the staggered input.
+
+    This used to be a rejection test ("would read wrong ids"). Feasible is not
+    enough, so the result is compared with the CPU. Every score is different and
+    exact in fp16, so the ids have one right answer and the comparison is exact.
+    The ids are converted to int64 in the function: the topk index comes back in
+    the input dtype (#5847), which is not what this test is about.
+    """
+    from torch_spyre._C import ElementArrangement
+    from torch_spyre._inductor import optimize_restickify as opt
+
+    guard = opt.EdgeCostMap._size1_target_pairs_with_synthetic_output
+    consulted = []
+
+    def recording(self, in_stl, tgt, target_stl):
+        verdict = guard(self, in_stl, tgt, target_stl)
+        consulted.append((self, in_stl, tgt, target_stl, verdict))
+        return verdict
+
+    def fn(x):
+        values, ids = torch.topk(x.float(), 16)
+        return values, ids.to(torch.int64)
+
+    g = torch.Generator().manual_seed(512)
+    x = (torch.randperm(512, generator=g) - 256).half()
+    with patch.object(
+        opt.EdgeCostMap, "_size1_target_pairs_with_synthetic_output", recording
+    ):
+        values, ids = _compile_and_run(fn, [x], DEVICE)
+
+    ref_values, ref_ids = torch.topk(x.float(), 16)
+    assert torch.equal(values.float(), ref_values)
+    assert torch.equal(ids, ref_ids)
+
+    staggered = [
+        c for c in consulted if c[1].element_arrangement.name == "DL16_TO_FP32"
+    ]
+    assert staggered, "the guard was not consulted for the staggered input"
+    assert all(c[4] for c in staggered), [c[4] for c in staggered]
+
+    # The same size-1 target and synthetic output, from a STANDARD input of the
+    # same shape, are feasible too.
+    edge_map, staggered_stl, tgt, target_stl, _ = staggered[0]
+    standard_stl = SpyreTensorLayout([512], torch.float16)
+    assert standard_stl.element_arrangement == ElementArrangement.STANDARD
+    assert guard(edge_map, standard_stl, tgt, target_stl)
+    assert guard(edge_map, staggered_stl, tgt, target_stl)
+
+
 def _stale_read_writes_memos(run, prefill_before=()):
     """Run ``run()`` and, after every pre-scheduling pass, compare each memoized
     op_read_writes entry with a fresh extraction. Returns ``(checked, stale)``:
@@ -2662,15 +2755,27 @@ def test_broadcast_copy_eager(dtype, fn):
     compare_with_cpu(fn, x, atol=0, rtol=0, run_eager=True, run_compile=False)
 
 
-# An offset that's not a whole stick is rejected before the broadcast.
-@expects_raise
+# A source that starts inside a stick is staged through the host, then broadcast
+# on the device like an aligned one (#4329).
+UNALIGNED_BROADCAST_COPY = {
+    "new_stick": lambda x: _copy_into(x[1:65].unsqueeze(1), 64, 8),
+    "fewer_dims": lambda x: _copy_into(x[3:11], 64, 8),
+    "scalar": lambda x: _copy_into(x[5], 64, 8),
+}
+
+
+@pytest.mark.filterwarnings(
+    "ignore::torch_spyre.ops.warning_types.HostStagedCopyWarning"
+)
 @pytest.mark.parametrize(
     "dtype", [torch.int32, torch.float16], ids=lambda d: str(d).split(".")[-1]
 )
-def test_broadcast_copy_unaligned_slice_rejected(dtype):
-    x = _arange(128, dtype=dtype).to(DEVICE)
-    with pytest.raises(InductorError, match="stick-aligned storage_offset"):
-        _copy_into(x[1:65].unsqueeze(1), 64, 8)
+@pytest.mark.parametrize(
+    "fn", UNALIGNED_BROADCAST_COPY.values(), ids=UNALIGNED_BROADCAST_COPY.keys()
+)
+def test_broadcast_copy_unaligned_slice_eager(dtype, fn):
+    x = _arange(128, dtype=dtype)
+    compare_with_cpu(fn, x, atol=0, rtol=0, run_eager=True, run_compile=False)
 
 
 @pytest.mark.parametrize(
@@ -3104,7 +3209,7 @@ _SIZE1_HOST_STRIDE = [469, 7, 1]
 _SIZE1_STICK = 64  # SEN169_FP16 elems_per_stick
 
 
-def test_size1_grow_prepends_size64_gap_dim():
+def test_size1_grow_inserts_size64_gap_dim_outside_stick():
     from torch_spyre._C import DataFormats, ElementArrangement
     from torch_spyre._C import SpyreTensorLayout as _CSpyreTensorLayout
     from torch_spyre._inductor.ir import FixedTiledLayout
@@ -3137,12 +3242,14 @@ def test_size1_grow_prepends_size64_gap_dim():
     _pad_elided_dim(buf)
 
     dl = buf.layout.device_layout
-    # An outermost size-64 gap dim (stride_map 0) is prepended; the original
-    # device dims follow unchanged.
-    assert list(dl.device_size) == [_SIZE1_STICK, *_SIZE1_COLLAPSED_DEVICE_SIZE]
-    assert list(dl.stride_map) == [0, *_SIZE1_COLLAPSED_STRIDE_MAP]
+    # A size-64 gap dim (stride_map 0) goes just outside the stick dim, so its
+    # slices are one stick apart; the original device dims are unchanged.
+    *outer, stick = _SIZE1_COLLAPSED_DEVICE_SIZE
+    *outer_map, stick_map = _SIZE1_COLLAPSED_STRIDE_MAP
+    assert list(dl.device_size) == [*outer, _SIZE1_STICK, stick]
+    assert list(dl.stride_map) == [*outer_map, 0, stick_map]
     # Allocation is 128B/stick * prod(device_size[:-1]) (get_device_size_in_bytes
-    # in spyre_tensor_impl.cpp); the prepended dim grows it exactly 64x.
+    # in spyre_tensor_impl.cpp); the gap dim grows it exactly 64x.
     alloc_bytes = 128 * math.prod(list(dl.device_size)[:-1])
     assert alloc_bytes == 64 * 8576 == 548864
 
@@ -3218,6 +3325,34 @@ def test_size1_restore_reuses_prepended_dim():
     assert op_spec.iteration_space[shared] == (_SIZE1_STICK, 1)
 
 
+def test_size1_restore_binds_inner_gap_dim():
+    import sympy
+
+    from torch_spyre._inductor.spyre_kernel import _restickify_restore_elided_dim
+
+    # The gap dim just outside the stick dim, where _pad_elided_dim places it:
+    # the restore binds that dim, not dim 0.
+    op_spec = _size1_restickify_op_spec()
+    out_arg = op_spec.args[1]
+    c = next(iter(op_spec.iteration_space))
+    out_arg.device_size = [67, 1, 64, 64]
+    out_arg.stride_map = [7, 469, 0, 1]
+    out_arg.device_coordinates = [
+        c,
+        sympy.Integer(0),
+        sympy.Integer(0),
+        sympy.Mod(c, 64),
+    ]
+
+    _restickify_restore_elided_dim(op_spec)
+
+    assert list(out_arg.device_size) == [67, 1, 64, 64]
+    (shared,) = out_arg.device_coordinates[2].free_symbols
+    assert shared.name.startswith("rs")
+    assert out_arg.device_coordinates[0] == c
+    assert op_spec.iteration_space[shared] == (_SIZE1_STICK, 1)
+
+
 def test_size1_restore_asserts_when_phantom_absent():
     from torch_spyre._inductor.spyre_kernel import _restickify_restore_elided_dim
 
@@ -3275,8 +3410,8 @@ def test_sparse_to_dense_restickify_has_one_size64_dim():
     fn, x, y = _sum_plus_dense(256)
     result, sizes = _restickify_output_sizes(fn, x, y)
     torch.testing.assert_close(result, fn(x, y), atol=0, rtol=0)
-    # One gap dim: [64, 4, 64], not [64, 64, 4, 64].
-    assert sizes == [[64, 4, 64]]
+    # One gap dim, just outside the stick dim: [4, 64, 64], not [64, 64, 4, 64].
+    assert sizes == [[4, 64, 64]]
 
 
 def test_sparse_to_dense_restickify_above_4mib():

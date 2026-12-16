@@ -37,6 +37,7 @@ import glob
 import json
 import math
 import os
+import tempfile
 
 import pytest
 import sympy
@@ -1463,13 +1464,13 @@ def test_non_unified_shard_dim_rejects_an_ambiguous_shard_dim(monkeypatch):
             "shard1",
             r"sharded differently \(Shard\(0\).*and Shard\(1\)",
         ),
-        # TODO: a full reduction reduces more than the shard dim, which needs
-        # more than one split reduced dim. Reductions that are supported are
-        # covered in test_sharded_reduction.py.
+        # A shard-local reduction over the stick dim changes each shard's
+        # device layout; cross-shard ones (including full reductions) are
+        # covered positively in test_sharded_reduction.py.
         (
-            lambda x, y: x.sum() + y.sum(),
+            lambda x, y: x.sum(-1) + y.sum(-1),
             "shard0",
-            "must reduce the shard dim only",
+            "reductions over the stick dim",
         ),
         # TODO: in-place writes into sharded storage.
         (lambda x, y: x.add_(y), "shard0", "in-place writes into sharded"),
@@ -1667,19 +1668,22 @@ def test_mixed_dtypes_fail_at_compile():
 @requires_emulation
 @expects_raise
 def test_multi_output_op_with_conversion_fails_at_compile():
-    """argsort (through aten.sort, a multi-output op) feeding a dtype-converting
-    consumer is rejected by the sharding checks, not by a crash in
-    split_multi_ops ("'tuple' object has no attribute 'to'", #5831)."""
+    """argsort (aten.sort, a multi-output op that lowers through topk) feeding a
+    dtype-converting consumer is rejected by the sharding checks, not by a crash
+    in split_multi_ops ("'tuple' object has no attribute 'to'", #5831)."""
     n = num_shards()
     torch.manual_seed(0)
-    a = _sharded(torch.randn(8 * n, 64, dtype=torch.float16), 0, n)
-    b = _sharded(torch.randn(8 * n, 64, dtype=torch.float16), 0, n)
+    # A sort dim of 32 (k = 32) splits across 8 and 16 cores; at 64, 8 cores cannot.
+    a = _sharded(torch.randn(8 * n, 32, dtype=torch.float16), 0, n)
+    b = _sharded(torch.randn(8 * n, 32, dtype=torch.float16), 0, n)
 
-    # The sort result is an unsharded operand computed in the graph.
-    unsharded_rejection = (
-        "admit an unsharded operand only when it is a scalar constant or a graph input"
+    # Sort lowers to topk reductions, which are not among the shard-local
+    # reductions non-unified kernels support (sum, mean, max, min).
+    topk_rejection = (
+        r"shard-local sum, mean, max, min reductions over 1 sharded operand\(s\) "
+        "only; got topkindex"
     )
-    with pytest.raises(RuntimeError, match=unsharded_rejection):
+    with pytest.raises(RuntimeError, match=topk_rejection):
         torch.compile(lambda x, y: torch.argsort(x, dim=1) + 0 * y, dynamic=False)(a, b)
 
 
@@ -2219,13 +2223,12 @@ def test_set_of_plain_spyre_tensor_takes_the_source_layout():
     """set_(source) of a plain (unified) Spyre tensor takes the source's
     device layout, DMA metadata and reservation contract, not the result's
     old ones: the storage rebinding moves bytes, and a stale layout would
-    read them through the wrong shape's layout (PR #6866 review).
+    read them through the wrong shape's layout.
 
     The shapes are chosen so a stale layout MISREADS: [8, 64] rows are one
     stick, but [16, 128] rows are two sticks, so row r sits at a different
     device offset per layout — torch.equal cannot pass if the layout is
-    stale (rereview: the earlier [8,64]-vs-reserved-[8,64] pair addressed
-    the same bytes either way and did not discriminate).
+    stale.
     """
     b_cpu = (torch.arange(16 * 128) % 97).reshape(16, 128).to(torch.float16)
     a = torch.zeros(8, 64, dtype=torch.float16).to("spyre")
@@ -2348,6 +2351,28 @@ def test_set_source_tensor_validates_before_mutating():
 
 @requires_emulation
 @expects_raise
+def test_set_storage_overload_validates_before_mutating():
+    """The Storage overload of set_ validates before the rebind too: a
+    dtype round-trip view is a plain TensorImpl, so
+    rv.set_(sharded_storage, 0, shape) must raise with rv still on its
+    own storage (the source_Tensor path is covered above; this covers
+    set_.source_Storage_storage_offset, which CompositeImplicit also
+    routes here from set_(tensor, offset, size))."""
+    n = num_shards()
+    b = _sharded(torch.randn(4 * n, 64, dtype=torch.float16), 0, n)
+    rv = torch.zeros(4 * n, 64, dtype=torch.float16).to("spyre")
+    rv = rv.view(torch.int16).view(torch.float16)
+    ptr = rv.untyped_storage().data_ptr()
+    shape = tuple(rv.shape)
+
+    with pytest.raises(RuntimeError, match="dtype view"):
+        rv.set_(b.untyped_storage(), 0, b.shape)
+    assert rv.untyped_storage().data_ptr() == ptr
+    assert tuple(rv.shape) == shape
+
+
+@requires_emulation
+@expects_raise
 def test_set_of_wrong_dtype_onto_sharded_storage_fails():
     """An fp32 tensor set onto fp16 sharded storage at the right geometry
     would reinterpret bytes as the wrong dtype; it keeps failing closed
@@ -2429,8 +2454,8 @@ def test_inputs_usable_after_compile_rejection():
     a = _sharded(src, 0, n)
     b = _sharded(src.clone(), 0, n)
 
-    with pytest.raises(RuntimeError, match="must reduce the shard dim only"):
-        torch.compile(lambda x, y: x.sum() + y.sum(), dynamic=False)(a, b)
+    with pytest.raises(RuntimeError, match="reductions over the stick dim"):
+        torch.compile(lambda x, y: x.sum(-1) + y.sum(-1), dynamic=False)(a, b)
 
     # Same tensors still work in a supported compile afterwards.
     c = torch.compile(lambda x, y: x + y, dynamic=False)(a, b)
@@ -2518,6 +2543,135 @@ def test_box_view_of_sharded_copies_to_cpu(dim, name, dtype):
     assert v.shape == view(cpu, extent).shape
     assert torch.equal(v.cpu(), view(cpu, extent))
     assert torch.equal(x.cpu(), cpu)
+
+
+def _d2h_bytes(fn):
+    """Bytes the profiler records as device-to-host copies while ``fn`` runs."""
+    torch.spyre.synchronize()
+    with torch.profiler.profile(
+        activities=[
+            torch.profiler.ProfilerActivity.CPU,
+            torch.profiler.ProfilerActivity.PrivateUse1,
+        ]
+    ) as prof:
+        out = fn()
+    with tempfile.TemporaryDirectory() as tmp:
+        trace_path = os.path.join(tmp, "trace.json")
+        prof.export_chrome_trace(trace_path)
+        with open(trace_path) as trace:
+            copies = [
+                event
+                for event in json.load(trace)["traceEvents"]
+                if event.get("cat") == "gpu_memcpy" and "DtoH" in event["name"]
+            ]
+    assert copies, "the profiler must record the device transfers"
+    return out, sum(event.get("args", {}).get("bytes", 0) for event in copies)
+
+
+# (shape builder, shard dim, view, dtype, expected bytes from the shard's
+# device bytes, the shard count and the view). Each shard is k = 4 sticks
+# wide in the last dim, so a column or a row of a shard spans 1/k of it.
+_K = 4
+_BOX_TRANSFERS = {
+    # A column touches one stick column of every shard.
+    "column_shard_0": (
+        lambda n: (4 * n, 64 * _K),
+        0,
+        lambda t: t[:, -1],
+        torch.float16,
+        lambda sb, n, v: n * sb // _K,
+    ),
+    "columns_shard_0": (
+        lambda n: (4 * n, 64 * _K),
+        0,
+        lambda t: t[:, 200:210],
+        torch.float16,
+        lambda sb, n, v: n * sb // _K,
+    ),
+    # Under Shard(1) a column is in the last shard only.
+    "column_shard_1": (
+        lambda n: (16, 64 * _K * n),
+        1,
+        lambda t: t[:, -1],
+        torch.float16,
+        lambda sb, n, v: sb // _K,
+    ),
+    # Final-token logits under Shard(2): position -1 of S = 4 in every shard.
+    "logits_shard_2": (
+        lambda n: (2, 4, 64 * _K * n),
+        2,
+        lambda t: t[:, -1],
+        torch.float16,
+        lambda sb, n, v: n * sb // 4,
+    ),
+    # A row: only its own sticks.
+    "row_shard_0": (
+        lambda n: (4 * n, 64 * _K),
+        0,
+        lambda t: t[3],
+        torch.float16,
+        lambda sb, n, v: v.numel() * v.element_size(),
+    ),
+    # A column of a padded shard (100 of 128 elements per row used) and of a
+    # uint8 tensor: one 128-byte stick per row, as for the columns above.
+    "padded_column_shard_0": (
+        lambda n: (4 * n, 100),
+        0,
+        lambda t: t[:, -1],
+        torch.float16,
+        lambda sb, n, v: v.numel() * 128,
+    ),
+    "uint8_column_shard_0": (
+        lambda n: (4 * n, 64 * _K),
+        0,
+        lambda t: t[:, -1],
+        torch.uint8,
+        lambda sb, n, v: v.numel() * 128,
+    ),
+    # A slice that starts inside a stick and crosses into the next still
+    # copies each shard whole.
+    "stick_crossing_shard_0": (
+        lambda n: (4 * n, 64 * _K),
+        0,
+        lambda t: t[:, 30:100],
+        torch.float32,
+        lambda sb, n, v: n * sb,
+    ),
+}
+
+
+@requires_emulation
+@pytest.mark.parametrize("name", list(_BOX_TRANSFERS))
+def test_box_view_of_sharded_copies_only_its_part(name):
+    # Issue #6890: each shard's part of the box is copied, not the whole
+    # shard; the expected bytes pin it so the saving cannot silently regress.
+    shape, dim, view, dtype, expected = _BOX_TRANSFERS[name]
+    n = num_shards()
+    cpu = _box_source(shape(n), dtype)
+    x = _sharded(cpu, dim, n)
+    shard_bytes = torch.spyre.sharding_info(x).shard_device_bytes
+
+    got, nbytes = _d2h_bytes(lambda: view(x).cpu())
+
+    assert torch.equal(got, view(cpu))
+    assert nbytes == expected(shard_bytes, n, view(cpu))
+
+
+@requires_emulation
+def test_box_view_of_sharded_converting_copy_copies_only_its_part():
+    # A copy to the CPU that changes the dtype narrows like one that does not:
+    # it moves one stick column of each shard, as column_shard_0 does.
+    n = num_shards()
+    cpu = _box_source((4 * n, 64 * _K), torch.float16)
+    x = _sharded(cpu, 0, n)
+    shard_bytes = torch.spyre.sharding_info(x).shard_device_bytes
+
+    _, same_dtype_bytes = _d2h_bytes(lambda: x[:, -1].cpu())
+    got, nbytes = _d2h_bytes(lambda: x[:, -1].to("cpu", torch.float32))
+
+    assert torch.equal(got, cpu[:, -1].to(torch.float32))
+    assert nbytes == n * shard_bytes // _K
+    assert nbytes == same_dtype_bytes
 
 
 @requires_emulation
