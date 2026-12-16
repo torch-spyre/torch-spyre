@@ -1274,6 +1274,7 @@ def test_full_with_layout_recompiles_per_layout():
         # empty_with_layout does not compare the two, so the values would be wrong.
         (0.5, {"dtype": torch.float32}, _xt_layout(), "does not match dtype"),
         (torch.tensor(0.5), {}, _xt_layout(), "needs a Python bool, int or float"),
+        (0.5, {"dtype": torch.bfloat16}, _xt_layout(), "only supports float16 and"),
         (0.5, {"names": ("a", "b")}, _xt_layout(), "does not support"),
         (0.5, {"requires_grad": True}, _xt_layout(), "does not support"),
         (0.5, {"pin_memory": True}, _xt_layout(), "does not support"),
@@ -1283,6 +1284,7 @@ def test_full_with_layout_recompiles_per_layout():
         "not_a_layout",
         "dtype_mismatch",
         "tensor_fill",
+        "bfloat16",
         "names",
         "requires_grad",
         "pin_memory",
@@ -1293,6 +1295,30 @@ def test_full_with_layout_rejects(fill, kwargs, layout, match):
     kwargs = {"dtype": torch.float16, **kwargs}
     with pytest.raises(TypeError, match=match):
         torch.full((S, S), fill, device="spyre", device_layout=layout, **kwargs)
+
+
+@expects_raise
+def test_full_with_layout_rejects_size_mismatch():
+    """A layout built for [S, S] does not describe a [S, 2 * S] constant."""
+    with pytest.raises(TypeError, match="was built for host extents"):
+        torch.full(
+            (S, 2 * S),
+            0.5,
+            dtype=torch.float16,
+            device="spyre",
+            device_layout=_xt_layout(),
+        )
+
+
+def test_full_torch_jit_script():
+    """The torch.full patch must not break torch.jit.script of a function that calls
+    torch.full (spyre_full is registered as the aten::full builtin)."""
+
+    def fn(x):
+        return x + torch.full([4], 1.0)
+
+    scripted = torch.jit.script(fn)
+    torch.testing.assert_close(scripted(torch.zeros(4)), torch.ones(4))
 
 
 @expects_raise

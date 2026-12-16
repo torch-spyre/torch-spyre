@@ -669,7 +669,9 @@ def _patch_tensor_for_spyre():
                 f"torch.full with device_layout= does not support {unsupported}"
             )
         device = kwargs.get("device")
-        # device_layout= only supports float16/float32; default to float16 (Spyre
+        # device_layout= only supports float16/float32 (bfloat16 is left out: the
+        # pinned-layout path is only exercised for these two, and lower_full's bf16
+        # support has not been checked against a stamped layout); default to float16 (Spyre
         # default dtype) rather than inferring from fill_value like real torch.full
         # would — callers using device_layout= are explicitly targeting Spyre and
         # must pass dtype= if they want float32.
@@ -679,6 +681,9 @@ def _patch_tensor_for_spyre():
                 "torch.full with device_layout= only supports float16 and float32, "
                 f"got {dtype}"
             )
+        from torch_spyre._inductor.customops import check_layout_size
+
+        check_layout_size(device_layout, size)
         return torch.ops.spyre.full_with_layout(
             list(size),
             float(fill_value),
@@ -691,7 +696,15 @@ def _patch_tensor_for_spyre():
     # holds the torch.ops.spyre.full_with_layout call (the SpyreTensorLayout argument
     # is a constant opaque type, see customops._register_stl_as_constant) and no
     # wrapper that the AOTAutograd cache would need to know.
+    # Dynamo inlines spyre_full only because its cached trace-rule map is built
+    # before torch.full is patched here.  If that order flips, spyre_full would be
+    # looked up as a leaf and land in the graph; test_full_with_layout_compiled would
+    # catch it.  Recheck on a PyTorch upgrade.
     torch.full = spyre_full
+    # torch.jit.script resolves torch.full by identity against its builtin table, so
+    # without this any scripted function calling torch.full fails once patched.
+    # Recheck on a PyTorch upgrade (torch.jit._builtins is private).
+    torch.jit._builtins._register_builtin(spyre_full, "aten::full")
 
     # ── Optimal weight loading (issue #1339) ──────────────
     # Patch dim_order=[1,0] transfer + nn.Module.to override (issue #1339).
