@@ -14,6 +14,7 @@
 
 from collections.abc import Iterable
 
+from torch._inductor.dependencies import MemoryDep
 from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import (
     ComputedBuffer,
@@ -24,7 +25,8 @@ from torch._inductor.ir import (
 from torch._inductor.virtualized import V
 
 from torch_spyre._inductor.errors import Unsupported
-from torch_spyre._inductor.loop_node import all_ops
+from torch_spyre._inductor.loop_node import all_ops, is_loop_carry_storage
+from torch_spyre._inductor.padding import _restickify_input, is_restickify_op
 from torch_spyre._inductor.pass_utils import (
     op_read_writes,
 )
@@ -36,6 +38,7 @@ from torch_spyre._inductor.work_division import (
     CoreDivision,
     _has_span_floors,
     deferred_work_division,
+    op_axes,
     work_division_context_for_op,
 )
 from torch_spyre._inductor.optimizer.hardware import (
@@ -46,8 +49,12 @@ from torch_spyre._inductor.optimizer.hardware import (
 from torch_spyre._inductor.optimizer.nodes import (
     ComputeNode,
     InputNode,
+    OpNode,
     OpaqueNode,
+    _write,
+    stick_axis,
 )
+from torch_spyre._inductor.optimizer.steps import Restickify
 
 
 def committed_core_division(
@@ -127,12 +134,28 @@ class _Build:
         self.leaf_ops = list(all_ops(lowering.operations))
         self.op_of = {op.get_name(): op for op in self.leaf_ops}
         self.deferred = deferred_work_division(lowering)
+        # A loop carry's storage is written again by its update, so it is a node of
+        # its own even when its first value is a restickify copy.
+        self.restickify_ops = {
+            name: op
+            for name, op in self.op_of.items()
+            if is_restickify_op(op, lowering) and not is_loop_carry_storage(op)
+        }
+        self.node_of: dict[str, OpNode] = {}
+        self.step_of: dict[str, Restickify] = {}
+        self.restickify_source: dict[str, str] = {}
+        self.depth_of: dict[str, int] = {}
         self.unmatched: list[tuple[str, str]] = []
 
     def run(self) -> SpyreOptimizationGraph:
         self._add_inputs()
         for op in self.leaf_ops:
-            self._add_node(op)
+            name = op.get_name()
+            if name in self.restickify_ops:
+                self._add_restickify(op)
+            else:
+                self._add_node(op)
+        self._connect_edges()
         return self.graph
 
     def _read_names(self) -> Iterable[str]:
@@ -152,6 +175,7 @@ class _Build:
             node = self.factory.make(buffer)
             assert isinstance(node, InputNode)
             self.graph.add(node)
+            self.node_of[name] = node
 
     def _add_node(self, op: Operation) -> None:
         try:
@@ -164,3 +188,42 @@ class _Build:
             node.core_division = committed_core_division(op, node.axes, self.deferred)
             node.split_domain = split_domain(op, node.axes)
         self.graph.add(node)
+        self.node_of[op.get_name()] = node
+
+    def _add_restickify(self, op: ComputedBuffer) -> None:
+        source = _restickify_input(op, self.lowering)[0].name
+        axes = op_axes(op)
+        by_symbol = {axis.symbol: axis for axis in axes}
+        (read,) = [
+            dep for dep in op_read_writes(op).reads if isinstance(dep, MemoryDep)
+        ]
+        step = Restickify(
+            read_stick_axis=stick_axis(op, read, by_symbol),
+            write_stick_axis=stick_axis(op, _write(op), by_symbol),
+            name=op.get_name(),
+            axes=axes,
+            core_division=committed_core_division(op, axes, self.deferred),
+            split_domain=split_domain(op, axes),
+            pinned=True,
+        )
+        self.graph.add_pinned_step(step)
+        self.step_of[op.get_name()] = step
+        self.restickify_source[op.get_name()] = source
+
+    def _connect_edges(self) -> None:
+        for node in self.graph.nodes:
+            for port in node.in_ports():
+                if port.source is None:
+                    continue
+                steps: list[Restickify] = []
+                source = port.source
+                while source in self.restickify_source:
+                    steps.append(self.step_of[source])
+                    source = self.restickify_source[source]
+                producer = self.node_of[source]
+                out = producer.out_port()
+                if out is None:
+                    # An ordering dependency on an op that writes no buffer.
+                    continue
+                edge = self.graph.connect(out, port)
+                edge.steps.extend(reversed(steps))

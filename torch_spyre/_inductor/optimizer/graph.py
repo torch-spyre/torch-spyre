@@ -18,20 +18,103 @@ Plain data types. This module imports no solver, and the graph holds no hardware
 description, so it can be built and tested without either.
 """
 
+import bisect
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+import sympy
+
+from torch_spyre._inductor.optimizer.steps import Step
+from torch_spyre._inductor.work_division import Axis
 
 if TYPE_CHECKING:
     from torch_spyre._inductor.optimizer.nodes import OpNode
 
 
+@dataclass(eq=False, kw_only=True)
+class InPort:
+    """How one operand is read: its index expression and the tensor dim each axis
+    walks in it."""
+
+    name: str
+    operand: int
+    index: sympy.Expr
+    axis_map: dict[Axis, int] = field(default_factory=dict)
+    source: str | None = None  # the buffer the operand reads, None if it reads none
+    node: "OpNode | None" = None
+    edge: "DataEdge | None" = None
+
+
+@dataclass(eq=False, kw_only=True)
+class OutPort:
+    """How an op writes its output: its index expression and the tensor dim each
+    axis walks."""
+
+    axis_map: dict[Axis, int] = field(default_factory=dict)
+    index: sympy.Expr | None = None  # None for a node that writes no index
+    node: "OpNode | None" = None
+    edges: list["DataEdge"] = field(default_factory=list)
+
+
+@dataclass(eq=False, kw_only=True)
+class DataEdge:
+    """A value passing from one op's out port to another's in port, through steps."""
+
+    src: OutPort
+    dst: InPort
+    steps: list[Step] = field(default_factory=list)
+
+
+def _consumer(edge: DataEdge) -> "OpNode":
+    assert edge.dst.node is not None, "the consumer is not in a graph"
+    return edge.dst.node
+
+
 @dataclass(eq=False)
 class SpyreOptimizationGraph:
-    """The program the allocator plans over: op nodes in program order."""
+    """The program the allocator plans over: op nodes in program order, joined by
+    data edges.
+
+    ``order`` holds the nodes and the pinned steps that were already ops, in program
+    order.
+    """
 
     nodes: list["OpNode"] = field(default_factory=list)
+    order: list["OpNode | Step"] = field(default_factory=list)
+    data_edges: list[DataEdge] = field(default_factory=list)
+    _steps: dict["OpNode | Step", int] = field(default_factory=dict, repr=False)
 
     def add(self, node: "OpNode") -> "OpNode":
+        self._place(node)
         self.nodes.append(node)
+        out = node.out_port()
+        for port in (*node.in_ports(), *(() if out is None else (out,))):
+            port.node = node
         return node
+
+    def add_pinned_step(self, step: Step) -> Step:
+        """Place a step that was already an op in the program."""
+        assert step.pinned, "only a pinned step was an op"
+        self._place(step)
+        return step
+
+    def connect(self, out: OutPort, in_port: InPort) -> DataEdge:
+        """Join an out port to the in port it feeds, keeping ``data_edges`` in
+        topological order."""
+        assert in_port.edge is None, "an in port has one edge"
+        edge = DataEdge(src=out, dst=in_port)
+        in_port.edge = edge
+        out.edges.append(edge)
+        bisect.insort(self.data_edges, edge, key=self._consumer_order)
+        return edge
+
+    def step(self, entry: "OpNode | Step") -> int:
+        """The entry's position in program order."""
+        return self._steps[entry]
+
+    def _place(self, entry: "OpNode | Step") -> None:
+        self._steps[entry] = len(self.order)
+        self.order.append(entry)
+
+    def _consumer_order(self, edge: DataEdge) -> tuple[int, int]:
+        return self.step(_consumer(edge)), _consumer(edge).in_ports().index(edge.dst)

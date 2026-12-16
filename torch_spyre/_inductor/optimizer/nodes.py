@@ -13,30 +13,47 @@
 # limitations under the License.
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from collections.abc import Iterator
+from dataclasses import dataclass, fields
+from typing import TYPE_CHECKING, Any, TypeVar
 
+import sympy
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.ir import (
     ComputedBuffer,
     ExternKernel,
     InputBuffer,
+    Layout,
     MutationLayoutSHOULDREMOVE,
     NopKernel,
+    NoneLayout,
     Operation,
     Pointwise,
     Reduction,
     Scatter,
 )
+from torch._inductor.virtualized import V
 
+from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.ir import FixedTiledLayout
 from torch_spyre._inductor.loop_node import LoopCarryRecord
 from torch_spyre._inductor.pass_utils import (
     _is_matmul_op,
+    concretize_expr,
+    find_matmul_generated_var,
+    find_reduction_var,
+    host_coordinates,
+    identify_matmul_inputs,
+    indirect_info_from_op,
     is_cpu_host_buffer,
     indirect_store_entry_syms,
     is_scan,
     op_read_writes,
+    stick_dims,
+)
+from torch_spyre._inductor.optimizer.graph import (
+    InPort,
+    OutPort,
 )
 from torch_spyre._inductor.work_division import Axis, CoreDivision, op_axes
 
@@ -44,6 +61,17 @@ if TYPE_CHECKING:
     from torch._inductor.ir import Buffer
 
     from torch_spyre._inductor.optimizer.hardware import OpFactory
+
+
+_Port = TypeVar("_Port", InPort, OutPort)
+
+
+def _ports_of_type(node: "OpNode", port_type: type[_Port]) -> Iterator[_Port]:
+    for field in fields(node):
+        value = getattr(node, field.name)
+        for item in value if isinstance(value, tuple) else (value,):
+            if isinstance(item, port_type):
+                yield item
 
 
 @dataclass(eq=False, kw_only=True)
@@ -57,6 +85,14 @@ class OpNode(ABC):
     name: str  # the op's buffer name in the GraphLowering
     layout: FixedTiledLayout | None
 
+    def in_ports(self) -> tuple[InPort, ...]:
+        """Every in port, in operand order."""
+        return tuple(sorted(_ports_of_type(self, InPort), key=lambda p: p.operand))
+
+    def out_port(self) -> OutPort | None:
+        """The output port, ``None`` for a node that writes no buffer."""
+        return next(_ports_of_type(self, OutPort), None)
+
     @classmethod
     @abstractmethod
     def matches(cls, op: "Operation | Buffer") -> bool: ...
@@ -66,6 +102,21 @@ class OpNode(ABC):
     def from_ir(cls, op: "Operation | Buffer", factory: "OpFactory") -> "OpNode": ...
 
 
+def stick_host_dim(layout: FixedTiledLayout) -> int | None:
+    """The host dim the layout's stick runs along, or ``None`` when no one dim holds
+    it: the stick is sparse (a reduction collapsed it), or it spans several dims
+    (a QFP8WT weight's ``[.., 64, 2]``)."""
+    device_layout = layout.device_layout
+    if len(stick_dims(device_layout)) > 1:
+        return None
+    stick_stride = device_layout.stride_map[-1]
+    sizes = [concretize_expr(size) for size in layout.size]
+    strides = [concretize_expr(stride) for stride in layout.stride]
+    matching = [dim for dim, stride in enumerate(strides) if stride == stick_stride]
+    # A size-1 dim shares its stride with the dim that holds the stick.
+    return next((dim for dim in matching if sizes[dim] > 1), next(iter(matching), None))
+
+
 def _tiled_layout_or_none(op: "Operation | Buffer") -> FixedTiledLayout | None:
     layout = op.maybe_get_layout()
     return layout if isinstance(layout, FixedTiledLayout) else None
@@ -73,13 +124,15 @@ def _tiled_layout_or_none(op: "Operation | Buffer") -> FixedTiledLayout | None:
 
 @dataclass(eq=False, kw_only=True)
 class InputNode(OpNode):
+    out: OutPort
+
     @classmethod
     def matches(cls, op: "Operation | Buffer") -> bool:
         return isinstance(op, InputBuffer)
 
     @classmethod
     def from_ir(cls, op: "Operation | Buffer", factory: "OpFactory") -> "InputNode":
-        return cls(name=op.get_name(), layout=_tiled_layout_or_none(op))
+        return cls(name=op.get_name(), layout=_tiled_layout_or_none(op), out=OutPort())
 
 
 def is_loop_carry_update(op: "Operation | Buffer") -> bool:
@@ -100,7 +153,11 @@ def _is_unmodelled_mutation(op: "Operation | Buffer") -> bool:
 
 @dataclass(eq=False, kw_only=True)
 class OpaqueNode(OpNode):
-    """An op the solve does not plan: its output stays in HBM."""
+    """An op the solve does not plan: its output stays in HBM. ``out`` is ``None``
+    when it writes no buffer."""
+
+    inputs: tuple[InPort, ...]
+    out: OutPort | None
 
     @classmethod
     def matches(cls, op: "Operation | Buffer") -> bool:
@@ -113,7 +170,22 @@ class OpaqueNode(OpNode):
 
     @classmethod
     def from_ir(cls, op: "Operation | Buffer", factory: "OpFactory") -> "OpaqueNode":
-        return cls(name=op.get_name(), layout=_tiled_layout_or_none(op))
+        reads = [dep for dep in op_read_writes(op).reads if hasattr(dep, "name")]
+        layout = op.maybe_get_layout()
+        return cls(
+            name=op.get_name(),
+            layout=_tiled_layout_or_none(op),
+            inputs=tuple(
+                InPort(
+                    name=f"in{i}",
+                    operand=i,
+                    index=dep.index if isinstance(dep, MemoryDep) else sympy.S.Zero,
+                    source=dep.name,
+                )
+                for i, dep in enumerate(reads)
+            ),
+            out=None if layout is None or isinstance(layout, NoneLayout) else OutPort(),
+        )
 
 
 def _memory_reads(op: ComputedBuffer) -> list[MemoryDep]:
@@ -126,28 +198,133 @@ def _write(op: ComputedBuffer) -> MemoryDep:
     return write
 
 
+def _host_layout(buffer: "Operation | Buffer") -> Layout:
+    layout = buffer.get_layout()
+    if isinstance(layout, MutationLayoutSHOULDREMOVE):
+        return layout.real_layout()
+    return layout
+
+
+def _axis_map(
+    layout: Layout,
+    dep: MemoryDep,
+    op: ComputedBuffer,
+    axes: dict[sympy.Symbol, Axis],
+) -> dict[Axis, int]:
+    """The host dim of the tensor each axis walks; the first dim, if it walks two."""
+    result: dict[Axis, int] = {}
+    for dim, coordinate in enumerate(host_coordinates(layout, dep, None, op=op)):
+        for symbol in coordinate.free_symbols:
+            if symbol in axes:
+                result.setdefault(axes[symbol], dim)
+    return result
+
+
+def stick_axis(
+    op: ComputedBuffer, dep: MemoryDep, axes: dict[sympy.Symbol, Axis]
+) -> Axis | None:
+    """The axis that walks the stick dim of the tensor ``dep`` addresses, ``None``
+    when that tensor's stick is sparse or no axis walks it."""
+    layout = _host_layout(V.graph.get_buffer(dep.name))
+    if not isinstance(layout, FixedTiledLayout):
+        return None
+    stick = stick_host_dim(layout)
+    return next(
+        (a for a, dim in _axis_map(layout, dep, op, axes).items() if dim == stick),
+        None,
+    )
+
+
+def _in_port(
+    name: str,
+    operand: int,
+    dep: MemoryDep,
+    op: ComputedBuffer,
+    axes: dict[sympy.Symbol, Axis],
+) -> InPort:
+    return InPort(
+        name=name,
+        operand=operand,
+        index=dep.index,
+        axis_map=_axis_map(_host_layout(V.graph.get_buffer(dep.name)), dep, op, axes),
+        source=dep.name,
+    )
+
+
+def _destination_port(
+    name: str, operand: int, op: ComputedBuffer, axes: dict[sympy.Symbol, Axis]
+) -> InPort:
+    write = _write(op)
+    return InPort(
+        name=name,
+        operand=operand,
+        index=write.index,
+        axis_map=_axis_map(_host_layout(op), write, op, axes),
+    )
+
+
 @dataclass(eq=False, kw_only=True)
 class ComputeNode(OpNode):
-    """An op that runs. Never instantiated; each subclass says which IR ops it
-    represents (``matches``)."""
+    """An op that runs. Never instantiated.
+
+    Each subclass says which IR ops it represents (``matches``) and how its ports
+    read them (``operands_from_ir``).
+    """
 
     axes: tuple[Axis, ...]
+    out: OutPort
     core_division: CoreDivision | None = None
     # The factors each axis may take, ``None`` for an op with no work division.
     split_domain: dict[Axis, tuple[int, ...]] | None = None
 
     @classmethod
+    @abstractmethod
+    def operands_from_ir(
+        cls, op: ComputedBuffer, axes: dict[sympy.Symbol, Axis]
+    ) -> dict[str, Any]:
+        """The node's ports, and any field only this type has, by field name."""
+
+    @classmethod
     def from_ir(cls, op: "Operation | Buffer", factory: "OpFactory") -> "ComputeNode":
         assert isinstance(op, ComputedBuffer)
         axes = op_axes(op)
-        return cls(name=op.get_name(), layout=_tiled_layout_or_none(op), axes=axes)
+        by_symbol = {axis.symbol: axis for axis in axes}
+        out = OutPort(
+            axis_map=_axis_map(_host_layout(op), _write(op), op, by_symbol),
+        )
+        return cls(
+            name=op.get_name(),
+            layout=_tiled_layout_or_none(op),
+            axes=axes,
+            out=out,
+            **cls.operands_from_ir(op, by_symbol),
+        )
+
+
+def _single(deps: list[MemoryDep], what: str, op: ComputedBuffer) -> MemoryDep:
+    if len(deps) != 1:
+        raise Unsupported(f"{op.get_name()}: expected one {what}, got {len(deps)}")
+    return deps[0]
 
 
 @dataclass(eq=False, kw_only=True)
 class PointwiseNode(ComputeNode):
+    inputs: tuple[InPort, ...]
+
     @classmethod
     def matches(cls, op: "Operation | Buffer") -> bool:
         return isinstance(op, ComputedBuffer) and isinstance(op.data, Pointwise)
+
+    @classmethod
+    def operands_from_ir(
+        cls, op: ComputedBuffer, axes: dict[sympy.Symbol, Axis]
+    ) -> dict[str, Any]:
+        reads = _memory_reads(op)
+        return {
+            "inputs": tuple(
+                _in_port(f"in{i}", i, dep, op, axes) for i, dep in enumerate(reads)
+            )
+        }
 
 
 @dataclass(eq=False, kw_only=True)
@@ -161,20 +338,63 @@ class ScanNode(PointwiseNode):
 
 @dataclass(eq=False, kw_only=True)
 class MatmulNode(ComputeNode):
+    x: InPort
+    y: InPort
+    k: Axis
+    n: Axis
+
     @classmethod
     def matches(cls, op: "Operation | Buffer") -> bool:
         return isinstance(op, ComputedBuffer) and _is_matmul_op(op)
 
+    @classmethod
+    def operands_from_ir(
+        cls, op: ComputedBuffer, axes: dict[sympy.Symbol, Axis]
+    ) -> dict[str, Any]:
+        reads = _memory_reads(op)
+        write = _write(op)
+        x, y = identify_matmul_inputs(reads, write)
+        return {
+            "x": _in_port("x", 0, x, op, axes),
+            "y": _in_port("y", 1, y, op, axes),
+            "k": axes[find_reduction_var([x, y], write)],
+            "n": axes[find_matmul_generated_var(y, x, write, op)],
+        }
+
 
 @dataclass(eq=False, kw_only=True)
 class ReductionNode(ComputeNode):
+    # The first read; ``None`` for a reduction that reads nothing, as one over an
+    # empty input does once Inductor drops the read of no elements.
+    src: InPort | None = None
+    others: tuple[InPort, ...] = ()  # the reads after the first: a conv's weights
+
     @classmethod
     def matches(cls, op: "Operation | Buffer") -> bool:
         return isinstance(op, ComputedBuffer) and isinstance(op.data, Reduction)
 
+    @classmethod
+    def operands_from_ir(
+        cls, op: ComputedBuffer, axes: dict[sympy.Symbol, Axis]
+    ) -> dict[str, Any]:
+        reads = _memory_reads(op)
+        if not reads:
+            return {}
+        src, *others = reads
+        return {
+            "src": _in_port("src", 0, src, op, axes),
+            "others": tuple(
+                _in_port(f"other{i}", i, dep, op, axes)
+                for i, dep in enumerate(others, start=1)
+            ),
+        }
+
 
 @dataclass(eq=False, kw_only=True)
 class GatherNode(ComputeNode):
+    table: InPort
+    index: InPort
+
     @classmethod
     def matches(cls, op: "Operation | Buffer") -> bool:
         return (
@@ -183,9 +403,30 @@ class GatherNode(ComputeNode):
             and any(dep.is_indirect() for dep in _memory_reads(op))
         )
 
+    @classmethod
+    def operands_from_ir(
+        cls, op: ComputedBuffer, axes: dict[sympy.Symbol, Axis]
+    ) -> dict[str, Any]:
+        index_names = indirect_info_from_op(op).names
+        reads = _memory_reads(op)
+        if not index_names:
+            # The index is named only where its load feeds ``indirect_indexing``
+            # directly. ``take`` wraps negative indices first, so the index is the
+            # read that is not the table.
+            index_names = frozenset(d.name for d in reads if not d.is_indirect())
+        table = _single([d for d in reads if d.is_indirect()], "gather table", op)
+        index = _single([d for d in reads if d.name in index_names], "index", op)
+        return {
+            "table": _in_port("table", 0, table, op, axes),
+            "index": _in_port("index", 1, index, op, axes),
+        }
+
 
 @dataclass(eq=False, kw_only=True)
 class ScatterNode(ComputeNode):
+    dest: InPort
+    index: InPort
+    values: InPort | None  # None: the scatter stores a constant
     # The axes that walk the index's entries. The write index lacks them, as it lacks
     # a reduction axis, but each entry writes a row of its own: no split of them
     # leaves partial results to combine.
@@ -202,3 +443,27 @@ class ScatterNode(ComputeNode):
     @classmethod
     def matches(cls, op: "Operation | Buffer") -> bool:
         return isinstance(op, ComputedBuffer) and isinstance(op.data, Scatter)
+
+    @classmethod
+    def operands_from_ir(
+        cls, op: ComputedBuffer, axes: dict[sympy.Symbol, Axis]
+    ) -> dict[str, Any]:
+        index_names = indirect_info_from_op(op).names
+        reads = _memory_reads(op)
+        if not index_names:
+            # Into a size-1 dim Inductor folds the index to 0 in the store address,
+            # so only the load in the store function still reads it: the index is
+            # the read the value function does not make.
+            value_names = {dep.name for dep in op.data.get_reads()}
+            index_names = frozenset(d.name for d in reads if d.name not in value_names)
+        index = _single([d for d in reads if d.name in index_names], "index", op)
+        # ``scatter_(dim, index, value)`` stores a constant and reads only its index.
+        value_reads = [d for d in reads if d.name not in index_names]
+        values = _single(value_reads, "values", op) if value_reads else None
+        return {
+            "dest": _destination_port("dest", 0, op, axes),
+            "index": _in_port("index", 1, index, op, axes),
+            "values": None
+            if values is None
+            else _in_port("values", 2, values, op, axes),
+        }

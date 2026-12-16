@@ -36,6 +36,8 @@ from torch_spyre._inductor.optimizer.check import (
 )
 from torch_spyre._inductor.optimizer.flags import Optimization
 from torch_spyre._inductor.optimizer.graph import (
+    InPort,
+    OutPort,
     SpyreOptimizationGraph,
 )
 from torch_spyre._inductor.work_division import Axis, CoreDivision
@@ -44,6 +46,7 @@ from torch_spyre._inductor.optimizer.nodes import PointwiseNode
 from torch_spyre._inductor.optimizer.read_back_allocation import (
     read_back_allocation,
 )
+from torch_spyre._inductor.optimizer.steps import Restickify
 
 SPYRE = torch.device("spyre", 0)
 HARDWARE = dataclasses.replace(SPYRE_V1, cores=4)
@@ -66,19 +69,24 @@ def per_core_view(split):
 
 
 def chain(count=3, **fields):
-    """``count`` pointwise nodes, none placed yet."""
+    """``count`` pointwise nodes where node i reads node i-1, none placed yet."""
     graph = SpyreOptimizationGraph()
-    nodes = [
-        graph.add(
-            PointwiseNode(
-                name=f"n{i}",
-                layout=tiled_layout([4, 128]),
-                axes=(ROWS, REDUCED),
-                **fields,
-            )
+    nodes = []
+    for i in range(count):
+        ports = (
+            InPort(name="in0", operand=0, index=sympy.Symbol("i"), source=f"n{i - 1}"),
         )
-        for i in range(count)
-    ]
+        node = PointwiseNode(
+            name=f"n{i}",
+            layout=tiled_layout([4, 128]),
+            axes=(ROWS, REDUCED),
+            out=OutPort(),
+            inputs=ports if i else (),
+            **fields,
+        )
+        nodes.append(graph.add(node))
+        if i:
+            graph.connect(nodes[i - 1].out, ports[0])
     return graph, nodes
 
 
@@ -103,6 +111,7 @@ def test_always_names_one_function_per_always_on_rule():
     assert [f.__name__.lstrip("_") for f in ALWAYS] == [
         "split_in_domain",
         "core_budget",
+        "restickify_where_stick_differs",
     ]
 
 
@@ -123,6 +132,22 @@ def test_split_in_domain_rejects_an_unsplit_axis_whose_domain_has_a_floor():
     assert rules(check_decisions(graph, HARDWARE)) == ["split_in_domain"]
 
 
+def test_split_in_domain_judges_a_restickify_step_too():
+    graph, (a, b, _) = chain()
+    step = Restickify(
+        name="r",
+        pinned=True,
+        axes=(ROWS,),
+        core_division=CoreDivision(((ROWS, 3),)),
+        split_domain={ROWS: (1, 2)},
+    )
+    graph.add_pinned_step(step)
+    b.in_ports()[0].edge.steps.append(step)
+    assert [(v.rule, v.subject) for v in check_decisions(graph, HARDWARE)] == [
+        ("split_in_domain", "r")
+    ]
+
+
 def test_core_budget_rejects_more_cores_than_the_card_has():
     graph, (a, _, _) = chain()
     a.core_division = CoreDivision(((ROWS, 4),))
@@ -131,6 +156,38 @@ def test_core_budget_rejects_more_cores_than_the_card_has():
     assert [(v.rule, v.subject) for v in check_decisions(graph, HARDWARE)] == [
         ("core_budget", "n0")
     ]
+
+
+def restickified():
+    graph, (a, b, _) = chain()
+    step = Restickify(
+        name="r",
+        pinned=True,
+        read_stick_axis=REDUCED,
+        write_stick_axis=ROWS,
+    )
+    graph.add_pinned_step(step)
+    b.in_ports()[0].edge.steps.append(step)
+    return graph, a, b, step
+
+
+def test_restickify_where_stick_differs_accepts_a_changed_stick():
+    graph, *_ = restickified()
+    assert check_decisions(graph, HARDWARE) == []
+
+
+def test_restickify_where_stick_differs_rejects_the_same_stick():
+    graph, a, b, step = restickified()
+    step.read_stick_axis = ROWS
+    assert [(v.rule, v.subject) for v in check_decisions(graph, HARDWARE)] == [
+        ("restickify_where_stick_differs", "r")
+    ]
+
+
+def test_restickify_where_stick_differs_leaves_an_unknown_stick_alone():
+    graph, a, b, step = restickified()
+    step.write_stick_axis = None
+    assert check_decisions(graph, HARDWARE) == []
 
 
 def test_one_reduction_split_allows_a_single_reduction_axis_split():

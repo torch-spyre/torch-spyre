@@ -29,16 +29,20 @@ from torch_spyre._inductor.optimizer.graph import (
 )
 from torch_spyre._inductor.work_division import CoreDivision
 from torch_spyre._inductor.optimizer.nodes import ComputeNode, OpNode
+from torch_spyre._inductor.optimizer.steps import (
+    Restickify,
+    Step,
+)
 
 
-def _fill(entry: OpNode, **values: Any) -> None:
+def _fill(entry: OpNode | Step, **values: Any) -> None:
     """Set each field that is still undecided; a pinned one keeps its value."""
     for name, value in values.items():
         if getattr(entry, name) is None:
             setattr(entry, name, value)
 
 
-def _core_division(node: ComputeNode, buffer: CoreDivisionBuffer):
+def _core_division(node: ComputeNode | Restickify, buffer: CoreDivisionBuffer):
     """The chosen division as a split of the node's axes."""
     assert buffer.chosen_division is not None
     division = buffer.core_divisions[buffer.chosen_division]
@@ -56,12 +60,12 @@ def _core_division(node: ComputeNode, buffer: CoreDivisionBuffer):
     )
 
 
-def _read_buffer(entry: OpNode, buffer: LifetimeBoundBuffer) -> None:
+def _read_buffer(entry: OpNode | Step, buffer: LifetimeBoundBuffer) -> None:
     """Write what the solver decided for one buffer."""
     if (
         isinstance(buffer, CoreDivisionBuffer)
         and buffer.chosen_division is not None
-        and isinstance(entry, ComputeNode)
+        and isinstance(entry, (ComputeNode, Restickify))
     ):
         _fill(entry, core_division=_core_division(entry, buffer))
 
@@ -71,7 +75,10 @@ def read_back_allocation(
     allocation: Sequence[LifetimeBoundBuffer],
 ) -> None:
     """Write the solver's plan onto ``graph``: the chosen division per node."""
-    entries: dict[str, OpNode] = {n.name: n for n in graph.nodes}
+    entries: dict[str, OpNode | Step] = {n.name: n for n in graph.nodes}
+    entries.update(
+        {s.name: s for s in graph.order if isinstance(s, Step) and s.name is not None}
+    )
     for buffer in allocation:
         entry = entries.get(buffer.name)
         if entry is not None:

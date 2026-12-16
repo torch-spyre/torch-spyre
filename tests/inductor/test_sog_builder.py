@@ -23,6 +23,7 @@ import dataclasses
 
 import pytest
 import torch
+import torch.nn.functional as F
 from torch._inductor import config as inductor_config
 
 from torch_spyre._inductor import config as ts_config
@@ -31,12 +32,18 @@ from torch_spyre._inductor.loop_node import all_ops
 from torch_spyre._inductor.optimizer.builder import Builder
 from torch_spyre._inductor.optimizer.nodes import (
     ComputeNode,
+    GatherNode,
+    InputNode,
+    MatmulNode,
     PointwiseNode,
+    ReductionNode,
+    ScatterNode,
 )
 from torch_spyre._inductor.optimizer import hardware as hardware_module
 from torch_spyre._inductor.optimizer.read_back_allocation import (
     read_back_allocation,
 )
+from torch_spyre._inductor.optimizer.steps import Restickify
 from torch_spyre._inductor.work_division import (
     _core_division,
     deferred_work_division,
@@ -58,9 +65,20 @@ class Build:
     deferred: frozenset
     deferred_after: frozenset
 
+    def kinds(self):
+        return [type(entry).__name__ for entry in self.graph.order]
+
     def node(self, node_class):
         (found,) = [n for n in self.graph.nodes if type(n) is node_class]
         return found
+
+    def edges(self):
+        """Every edge as (producer index, consumer index, port name) in ``order``."""
+        graph = self.graph
+        return [
+            (graph.step(e.src.node), graph.step(e.dst.node), e.dst.name)
+            for e in graph.data_edges
+        ]
 
 
 def snapshot(lowering):
@@ -122,14 +140,100 @@ def test_a_pointwise_chain_is_inputs_first_then_the_ops_in_program_order(builds)
     build = compile_and_build(
         builds, lambda a, b: (a + b) * a, rand(64, 128), rand(64, 128)
     )
-    assert [type(n).__name__ for n in build.graph.nodes] == [
+    assert build.kinds() == [
         "InputNode",
         "InputNode",
         "PointwiseNode",
         "PointwiseNode",
     ]
-    names = [node.name for node in build.graph.nodes]
+    names = [entry.name for entry in build.graph.order]
     assert names[:2] == list(build.lowering.graph_input_names)
+    assert sorted(build.edges()) == [
+        (0, 2, "in0"),
+        (0, 3, "in1"),
+        (1, 2, "in1"),
+        (2, 3, "in0"),
+    ]
+
+
+def test_a_matmul_binds_x_and_y_to_the_operands_and_names_k_and_n(builds):
+    build = compile_and_build(builds, lambda a, b: a @ b, rand(64, 128), rand(128, 256))
+    node = build.node(MatmulNode)
+    assert (node.x.edge.src.node.name, node.y.edge.src.node.name) == tuple(
+        build.lowering.graph_input_names
+    )
+    assert node.k.reduction and node.k.extent == 128
+    assert not node.n.reduction and node.n.extent == 256
+    assert node.k in node.axes and node.n in node.axes
+
+
+def test_a_reduction_reads_its_one_operand_over_a_reduction_axis(builds):
+    build = compile_and_build(builds, lambda a: a.sum(-1), rand(64, 128))
+    node = build.node(ReductionNode)
+    assert build.kinds() == ["InputNode", "ReductionNode"]
+    assert [axis.reduction for axis in node.axes] == [False, True]
+    assert node.src.edge.src.node is build.graph.nodes[0]
+
+
+def test_an_embedding_is_a_gather_with_a_table_and_an_index(builds):
+    build = compile_and_build(
+        builds,
+        lambda indices, table: F.embedding(indices, table),
+        torch.randint(0, 100, (64,), dtype=torch.int32),
+        rand(100, 128),
+    )
+    node = build.node(GatherNode)
+    # The indices reach the gather through identity copies of the graph input.
+    source = node.index.edge.src.node
+    while type(source) is PointwiseNode:
+        (port,) = source.in_ports()
+        source = port.edge.src.node
+    assert isinstance(source, InputNode)
+    assert node.table.edge is not None
+    assert [port.name for port in node.in_ports()] == ["table", "index"]
+
+
+def test_index_put_is_a_scatter_with_an_index_and_values_and_no_destination_edge(
+    builds,
+):
+    build = compile_and_build(
+        builds,
+        lambda table, indices, values: table.index_put((indices,), values),
+        rand(100, 128),
+        torch.randint(0, 100, (64,), dtype=torch.int32),
+        rand(64, 128),
+    )
+    node = build.node(ScatterNode)
+    assert isinstance(node.index.edge.src.node, InputNode)
+    assert isinstance(node.values.edge.src.node, InputNode)
+    # The destination is written, not read: it has no operand to read it from.
+    assert node.dest.edge is None and node.dest.source is None
+
+
+def test_a_transposed_read_gets_a_pinned_restickify_step_on_its_edge(builds):
+    build = compile_and_build(
+        builds, lambda a, b: a + b.t() + b.t() * a, rand(128, 128), rand(128, 128)
+    )
+    graph = build.graph
+    steps = [entry for entry in graph.order if isinstance(entry, Restickify)]
+    assert steps
+    names = [node.name for node in graph.nodes]
+    for step in steps:
+        assert step.pinned
+        assert step.name not in names
+        carrying = [e for e in graph.data_edges if step in e.steps]
+        assert carrying and all(e.steps == [step] for e in carrying)
+        assert graph.order.index(step) < min(graph.step(e.dst.node) for e in carrying)
+
+
+def test_a_loop_carry_whose_storage_is_a_restickify_copy_is_a_node_of_its_own(builds):
+    # topk peels its input into a loop; the carry's storage is first written by a
+    # restickify copy, which its update writes into again.
+    build = compile_and_build(builds, lambda a: torch.topk(a, 192, dim=0)[0], rand(320))
+    graph = build.graph
+    updates = [n for n in graph.nodes if getattr(n, "writes_into", None)]
+    assert updates
+    assert all(update.writes_into in graph.nodes for update in updates)
 
 
 @pytest.mark.parametrize(
@@ -201,6 +305,16 @@ def test_a_build_leaves_the_lowering_as_it_found_it(builds):
     )
     assert build.before == build.after
     assert build.deferred == build.deferred_after
+
+
+def test_every_in_port_with_a_source_has_its_edge(builds):
+    build = compile_and_build(
+        builds, lambda a, b: (a + b.t()).sum(-1), rand(128, 128), rand(128, 128)
+    )
+    for node in build.graph.nodes:
+        for port in node.in_ports():
+            assert (port.edge is None) == (port.source is None)
+    assert build.graph.data_edges
 
 
 def test_an_op_no_node_class_matches_is_opaque_and_reported(
