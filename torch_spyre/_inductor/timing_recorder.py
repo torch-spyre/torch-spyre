@@ -532,9 +532,19 @@ def is_enabled() -> bool:
     return config.timing
 
 
+# Spans rest on two private torch names: this flag, which upstream's own
+# dynamo_timed spans read too, and torch._C._profiler._RecordFunctionFast, which
+# builds them. A torch upgrade can rename either. The flag is read on every
+# region, trace on or off, so it is read with a default: a rename then drops the
+# spans instead of failing every compile, and a failed span build already falls
+# back to the region. Either way TestProfilerSpans in test_timing_recorder.py,
+# which runs a real profiler, fails.
 def is_trace_enabled() -> bool:
     """Whether regions become spans in a torch.profiler trace that is recording."""
-    return torch.autograd.profiler._is_profiler_enabled and config.timing_trace
+    return (
+        getattr(torch.autograd.profiler, "_is_profiler_enabled", False)
+        and config.timing_trace
+    )
 
 
 def stage(name: str, **meta: Any) -> ContextManager[_Event]:

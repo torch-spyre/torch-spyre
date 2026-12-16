@@ -653,6 +653,15 @@ class TestProfilerSpans:
         with config.patch({"timing_trace": False}), _profiling():
             assert not timing_recorder.is_trace_enabled()
 
+    def test_a_renamed_profiler_flag_drops_spans_not_the_compile(self, monkeypatch):
+        """The gate reads a private torch flag on every region, trace on or off."""
+        monkeypatch.delattr(torch.autograd.profiler, "_is_profiler_enabled")
+        with config.patch({"timing": True, "timing_trace": True}):
+            assert not timing_recorder.is_trace_enabled()
+            with timing_recorder.stage("pass:P:a"):
+                pass
+        assert set(_by_name(timing_recorder.RECORDER)) == {"pass:P:a"}
+
     def test_no_span_is_built_without_a_profiler(self):
         with (
             config.patch({"timing": False, "timing_trace": True}),
