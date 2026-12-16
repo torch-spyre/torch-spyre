@@ -2,10 +2,12 @@
 # Include it, then add your own per-case runners. See `spyre-bench mk`.
 # Locate it with BENCH_MK, never BENCH: a target may swap BENCH for a stub.
 # Every variable is ?=, so a repo setting one BEFORE the include wins.
-#   make bench-validate | bench-list | bench-explain CASE=... | bench-plan
+#   make bench-validate | bench-list | bench-cases | bench-explain CASE=... | bench-plan
 #        bench-verdict | bench-smoke
 
 BENCH ?= spyre-bench
+# The real engine, for the metadata queries a stub cannot answer; see line 3.
+BENCH_MK ?= spyre-bench
 BENCH_DIR ?= benchmarks
 BENCH_CENTRAL ?=
 BENCH_BASE ?=
@@ -57,7 +59,9 @@ export BENCH_PURPOSE BENCH_ENVIRONMENT BENCH_SELECTION BENCH_CASES BENCH_TIER BE
 
 _bench_install = uv pip install 'spyre-bench @ git+https://github.com/torch-spyre/torch-spyre@$(BENCH_ENGINE_REF)\#subdirectory=extensions/spyre-bench'
 # The shared catalog and a leg's BENCH_CENTRAL compose, never replace.
-_bench_shared ?= $(shell $(BENCH) catalogs --path llm 2>/dev/null)
+# BENCH_MK, not BENCH: a stub answers no `catalogs` verb, and silently losing the
+# shared catalog leaves a Project that names one of its Environments unresolvable.
+_bench_shared ?= $(shell $(BENCH_MK) catalogs --path llm 2>/dev/null)
 _bench_central = $(if $(_bench_shared),--central '$(_bench_shared)')$(if $(BENCH_CENTRAL), --central '$(BENCH_CENTRAL)')
 # Soft mode (BENCH_OPTIONAL set, BENCH_REQUIRED empty): never fail on no engine.
 _bench_soft = $(if $(BENCH_REQUIRED),,$(BENCH_OPTIONAL))
@@ -71,7 +75,7 @@ _bench_if = if command -v $(firstword $(BENCH)) >/dev/null 2>&1 && $(BENCH) --he
 	fi
 _bench_plan_cmd = $(BENCH) plan --catalog '$(BENCH_DIR)' $(_bench_central) --out '$(BENCH_PLAN_FILE)'
 
-.PHONY: bench-validate bench-list bench-explain bench-plan bench-run bench-verdict bench-smoke
+.PHONY: bench-validate bench-list bench-cases bench-explain bench-plan bench-run bench-verdict bench-smoke
 
 bench-validate: ## Validate BENCH_DIR (BENCH_BASE=<ref> or BENCH_BASE_DIR=<dir> adds the identity diff).
 	@$(call _bench_if,validate,$(BENCH) validate '$(BENCH_DIR)' $(_bench_central)$(if $(BENCH_BASE), --base-ref '$(BENCH_BASE)')$(if $(BENCH_BASE_DIR), --base-dir '$(BENCH_BASE_DIR)'))
@@ -79,6 +83,12 @@ bench-validate: ## Validate BENCH_DIR (BENCH_BASE=<ref> or BENCH_BASE_DIR=<dir> 
 # `ids` lists the cases with their stored ids; the engine has no `list` verb.
 bench-list: ## List the cases of BENCH_DIR with their stored ids. Hardware-free.
 	@$(call _bench_if,ids,$(BENCH) ids --catalog '$(BENCH_DIR)' $(_bench_central))
+
+# The same resolver a plan uses, so a second stack measuring "the same cases" cannot
+# disagree with the plan about what the name means. `disc` is how a row of a report is
+# attributed back to a case.
+bench-cases: ## The cases BENCH_SELECTION resolves to, with the report keys their rows carry (JSON). Hardware-free.
+	@$(call _bench_if,list,$(BENCH) list --cases --catalog '$(BENCH_DIR)' $(_bench_central)$(if $(BENCH_SELECTION), --selection '$(BENCH_SELECTION)')$(if $(BENCH_TYPE), --type '$(BENCH_TYPE)') --json)
 
 bench-explain: ## Show one case with its ids and resolved request: make bench-explain CASE=<name>.
 	@test -n "$(CASE)" || { echo "usage: make bench-explain CASE=<case name>" >&2; exit 2; }

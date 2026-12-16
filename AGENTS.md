@@ -132,9 +132,11 @@ them with `PARAMS`, and `pr-review` checks them.
 | `SENCORES` | Number of Spyre cores (1–32, default 32) |
 | `LX_PLANNING=1` | Enable LX scratchpad memory planning |
 | `HBM_POOL_PLANNING=1` | Enable HBM-pool planning for intermediates not in LX |
-| `LAYOUT_SOLVER` | LX layout solver: `greedy`, `firstfit`, `bestfit`, `cpsat` (default), `simulated_annealing` |
-| `SPYRE_SA_COOPT_RESTARTS` | SA co-optimizer restarts per solve, run in sequence; the best wins (default 1) |
+| `LAYOUT_SOLVER` | LX layout solver: `firstfit`, `bestfit`, `cpsat` (default), `simulated_annealing` |
+| `SPYRE_SA_COOPT_RESTARTS` | SA co-optimizer restarts per solve; the best wins (default 1) |
 | `SPYRE_SA_COOPT_STEPS_PER_BUFFER` | SA co-optimizer anneal steps per division decision, per restart, capped at 50000 in total (default 200) |
+| `SPYRE_SA_COOPT_PARALLEL` | Run the SA co-optimizer's restarts in forked child processes, up to one per CPU of this rank's share; the result is the same (default 1) |
+| `SPYRE_SA_COOPT_PARALLEL_TIMEOUT_SECONDS` | Seconds a forked SA co-optimizer restart worker may run before its restarts run again in the compiling process (default 600; non-positive disables) |
 | `TORCH_LOGS="+inductor"` | Verbose Inductor logging |
 | `TORCH_COMPILE_DEBUG=1` | Dump Inductor debug artifacts |
 | `TORCH_SPYRE_DOWNCAST_WARN=0` | Suppress int64→int32 downcast warnings |
@@ -185,14 +187,20 @@ how often an op runs, which loops two ops share, or when a buffer is live from
 positions in it. Ask `LoopProgram` in `torch_spyre/_inductor/loop_queries.py`
 (`executions`, `shared_loops`, `span`, `uses`, `live_interval`), built from the
 graph once per pass (and again after an edit), not once per query. Ask
-`loop_facts` for what a loop tiles and how an access advances.
+`loop_facts` for what a loop tiles and how an access advances. A pass after fusion,
+on scheduler nodes, asks `ScheduledProgram` in
+`torch_spyre/_inductor/scheduled_queries.py`, which answers from the same engine.
 
 ## Skills
 
-Task-specific guidance is available in `.claude/skills/`. These cover:
+Task-specific guidance is available in `.claude/skills/`. Skills live only
+in `.claude/skills/`; other tools reach them through a symlink (such as
+`.agents/skills` or `.bob/skills`), never a copy. These cover:
 
 - **project-overview** — repo layout, Spyre architecture, compilation pipeline
 - **add-spyre-operation** — patterns for adding new ops
+- **add-torch-spyre-collective** — wiring a new collective through the compiled path
+- **add-torch-spyre-eager-collective** — enabling an eager `torch.distributed` collective in the spyreccl backend
 - **write-spyre-op-test** — compiled-path op test framework and patterns
 - **pr-review** — PR review checklist
 - **debug-compilation** — troubleshooting compilation failures
@@ -200,6 +208,7 @@ Task-specific guidance is available in `.claude/skills/`. These cover:
 - **check-docs** — documentation consistency and staleness audit
 - **daily-status** — automated standup updates from git activity
 - **upgrade-pytorch-version** — PyTorch dependency upgrade workflow
+- **lx-allocation-maps** — capture, validate, and plot CP-SAT LX allocations; Markdown interpretation remains agent-authored
 
 Subtree-specific skills live in `torch_spyre/_inductor/.claude/skills/`
 (`inductor-overview`, `logging`); load them when working under that path.

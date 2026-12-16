@@ -391,7 +391,14 @@ list without input names it answers the loop queries but refuses buffer queries,
 since it cannot tell a graph input from a buffer born in a loop. A program describes
 one state of the graph: build it once per pass and ask it everything, and build a new
 one after an edit. Building one per query, inside a loop over candidates, turns a
-linear walk into a quadratic one.
+linear walk into a quadratic one. Where a stale program would give a wrong answer
+silently, `program.check_current(graph, where="<site>")` raises a `RuntimeError`
+naming the site when the graph's leaf ops, or the loops they run in, are no longer
+the ones the program was built from (an op re-wrapped in a new node, or moved into
+or out of a body, is caught; a trip count changed in place on the same node is not,
+and nor is adding or removing an empty `LoopNode`, which is harmless since it has no
+ops and no span); it runs only while the loop checks are on
+(`TORCH_SPYRE_CHECK_LOOPS`, or under pytest) and costs nothing otherwise.
 
 | Method | Answer |
 |---|---|
@@ -400,6 +407,7 @@ linear walk into a quadratic one.
 | `shared_loops(a, b)`, `same_iteration(a, b)` | the loops two ops both run in, and whether they run in the same iteration of all of them |
 | `span(loop)`, `loop_for(node)` | the slots a loop covers, and the loop of a `LoopNode` |
 | `slot(op)` | the op's position in program order |
+| `accessed_buffers()` | the buffers some op reads or writes, in order of first access (a graph input no op names is not listed) |
 | `uses(buffer)`, `runtime_reads(buffer)`, `live_interval(buffer)` | the slots of the ops that touch a buffer, how many times it is read when run, and the slots it is live over |
 
 `live_interval` starts from the range of the buffer's uses and widens it over a
@@ -448,6 +456,13 @@ belongs inside a loop body or beside the node. `append` (what
 level, and `hoist_to_front` moves ops to the head of the graph across node
 boundaries on purpose.
 
+A pass names how it iterates. `flat_view(graph.operations)` is the flat view, for a
+pass that does not care which loops an op runs in; it returns the pass's own view, so
+an op a helper inserts while the pass iterates is seen. `walk_ops(graph.operations)`
+yields each leaf op with the `LoopNode`s around it, outermost first, for a pass that
+does care. Either order is program order: how often an op runs, and when, are
+questions for `LoopProgram` (see Reading loop facts).
+
 ### The edit helpers
 
 Every structural edit names where the op goes, with a helper from `loop_node.py`:
@@ -458,8 +473,10 @@ Every structural edit names where the op goes, with a helper from `loop_node.py`
 | `move_before`, `move_after` | the same for an op already in the graph (it keeps its recorded tiling) |
 | `insert_at_start(node, op)`, `insert_on_back_edge(node, op)` | first entry of the body (runs every trip, before the rest), or the end of the body (the point a carry copy needs) |
 | `replace_op(ops, old, new)` | put `new` where `old` is; it takes `old`'s chain and its own stamp's tiling |
+| `replace_with_ops(ops, old, new_ops)` | put `new_ops`, in order, where `old` is, each placed as `replace_op` places `new`; `old`'s tiling is forgotten unless a new op takes its name, and no ops removes `old` |
 | `remove_op(ops, op)` | remove from whichever list holds it, and forget its tiling |
-| `hoist_to_front(ops)` | move ops out of any loop to the head of the graph |
+| `remove_ops(ops, select)` | remove every leaf op `select` picks, each as `remove_op` does; returns them in program order, and leaves an emptied node in place |
+| `hoist_to_front(operations, ops)` | move `ops`, in order, out of any loop to the head of the top-level list; takes a plain list or the view (`OpsView.hoist_to_front(ops)` is the same edit) |
 | `top_level_entry(ops, op)` | the entry of the top-level list that holds `op`: the op itself, or the outermost node around it |
 
 **The placement rule:** an anchor that is a `LoopNode` puts the op outside the loop
@@ -691,14 +708,16 @@ fills `count_symbol_sources` from the same list.
 Each loop level becomes an `scf.for`. A concrete count emits
 `%loop_bound_k = arith.constant N : index` and `scf.for %i_k = %c0 to
 %loop_bound_k step %c1`. A symbolic count is supported when
-`decompose_tiled_count(count)` gives `(symbol, tile)`, a bare symbol or a symbol
-divided by an integer; any other shape, or a symbol with no `input_arg` parameter,
-is `Unsupported`. It emits `to %dim_<sym>` with step `%c1` for tile 1 and a
+`decompose_tiled_count(count)` gives `(symbol, tile)`: a bare symbol, a symbol
+divided by an integer, or a chain of such tilings, whose step is read from its
+value; any other shape, or a symbol with no `input_arg` parameter, is
+`Unsupported`. It emits `to %dim_<sym>` with step `%c1` for tile 1 and a
 `%step_k = arith.constant tile` otherwise; the loop variable then counts elements,
 and every affine stride at that level is divided by the tile (`_scaled_strides`).
 Each symbolic dimension is a bundle parameter
-`%dim_<sym>_base: !sdscbundle.input_arg<index, granularity=G, max_value=M>`, and one
-dimension driving loops of different tile sizes is refused.
+`%dim_<sym>_base: !sdscbundle.input_arg<index, granularity=G, max_value=M>`. One
+dimension driving loops of different tile sizes declares the lcm of those sizes as
+G, and each loop keeps its own step.
 
 Inside the loop, every tensor that advances gets an
 `affine.apply #map_K(%i_..)[%base]`, which computes its address for this trip from

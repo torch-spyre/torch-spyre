@@ -29,7 +29,7 @@
 #include <variant>
 #include <vector>
 
-#include "spyrecode-host-functions/spyrecode.h"
+#include "spyrecode-host-functions/hcm.h"
 
 namespace spyre {
 
@@ -597,10 +597,25 @@ class JobPlanStepCompute final : public JobPlanStep {
 /**
  * @brief Host-side computation step (e.g., program correction)
  *
- * Stores compiler metadata (Hcm) and the destination device address for the
- * correction blob. construct() consumes a reserved arena lease, produces the
- * bytes synchronously, and either submits an owned H2D or retains the buffer
- * for the following compound Compute. Every launch has independent ownership.
+ * Stores compiler metadata (deeptools::Hcm) and the destination device address
+ * for the correction blob. construct() selects the input source (a pre-filled
+ * buffer, fake symbols, typed symbolic args, or legacy tensor addresses), builds
+ * flex::HostComputeParams, and calls SpyreStream::launchHostCompute(), which
+ * forwards to flex::RuntimeStream::launchOperation().
+ *
+ * For an eligible batch, SpyreStream first calls Flex's reserveCorrections()
+ * for the whole correction group. Flex reserves arena slots atomically and
+ * allocates or reuses their buffers; launchHostCompute() then claims this
+ * step's reserved lease. For a separate upload, Flex reserves a single buffer
+ * inside launchHostCompute(). Flex resolves the arguments and calls deeptools
+ * synchronously to fill the leased storage before returning a HostComputeBuffer.
+ *
+ * The HostComputeBuffer produced at launch time carries the correction bytes
+ * and owns the lease. construct() either launches a separate correction H2D
+ * or retains the buffer in program_corrections for the following Compute,
+ * whose submission includes the correction uploads. The upload or consuming
+ * Compute retains ownership through completion, so the arena slot can be
+ * reused only after the final owner releases it. Each launch has its own lease.
  * The adjacent DataTransfer H2D is collapsed into this step by the builder.
  */
 class JobPlanStepHostCompute final : public JobPlanStep {
@@ -624,7 +639,8 @@ class JobPlanStepHostCompute final : public JobPlanStep {
    *            say. Together with address_table_bytes it lets the launch cut
    *            a symbolic loop's upload to the iterations that run.
    */
-  JobPlanStepHostCompute(std::unique_ptr<Hcm> hcm, size_t correction_size,
+  JobPlanStepHostCompute(std::unique_ptr<deeptools::Hcm> hcm,
+                         size_t correction_size,
                          flex::CompositeAddress device_address,
                          const void* input_buffer, std::vector<int64_t> ishape,
                          size_t address_table_bytes = 0,

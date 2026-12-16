@@ -263,6 +263,17 @@ def _torch_ge(a, b):
     return a.__ge__(b)
 
 
+def _torch_histc(x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+    # CPU histc accepts floating-point input only, so the CPU reference bins an
+    # integer input (the model's int32 expert ids) on an fp32 copy, as
+    # transformers does on CPU. fp32 holds these ids and counts exactly (below
+    # 2**24); the counts are cast back to the input dtype, which is what the
+    # device returns. The device, and any floating input, run histc unchanged.
+    if x.device.type == "cpu" and not x.is_floating_point():
+        return torch.histc(x.float(), *args, **kwargs).to(x.dtype)
+    return torch.histc(x, *args, **kwargs)
+
+
 def _tensor_truediv(x: torch.Tensor, other) -> torch.Tensor:
     return x.__truediv__(other)
 
@@ -385,6 +396,14 @@ def _tensor_index_copy_(
     return x.index_copy_(dim, index, source)
 
 
+def _tensor_index_copy_reference(
+    x: torch.Tensor, dim: int, index: torch.Tensor, source: torch.Tensor
+):
+    # The traced model passes an int32 index for some index_copy_ calls, but
+    # aten's CPU index_copy_ only accepts a long index.
+    return x.index_copy_(dim, index.long(), source)
+
+
 # -----------------------------
 # OP_REGISTRY: unique ops only
 # -----------------------------
@@ -478,7 +497,10 @@ OP_REGISTRY: Dict[str, OpAdapter] = {
     # "torch.scatter_": OpAdapter("torch.scatter_", torch.Tensor.scatter_, is_inplace=True),
     "torch.index_add": OpAdapter("torch.index_add", torch.index_add),
     "torch.index_copy_": OpAdapter(
-        "torch.index_copy_", _tensor_index_copy_, is_inplace=True
+        "torch.index_copy_",
+        _tensor_index_copy_,
+        is_inplace=True,
+        reference=_tensor_index_copy_reference,
     ),
     "torch.masked_fill": OpAdapter("torch.masked_fill", torch.masked_fill),
     "torch.masked_fill_": OpAdapter(
@@ -510,7 +532,7 @@ OP_REGISTRY: Dict[str, OpAdapter] = {
     ),
     "torch.full_like": OpAdapter("torch.full_like", torch.full_like),
     "torch.ge": OpAdapter("torch.ge", _torch_ge),
-    "torch.histc": OpAdapter("torch.histc", torch.histc),
+    "torch.histc": OpAdapter("torch.histc", _torch_histc),
     "torch.clamp_": OpAdapter("torch.clamp_", _tensor_clamp_, is_inplace=True),
     "torch.Tensor.truediv": OpAdapter("torch.Tensor.truediv", _tensor_truediv),
     "torch._grouped_mm": OpAdapter("torch._grouped_mm", torch._grouped_mm),

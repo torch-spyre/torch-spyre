@@ -29,6 +29,13 @@
 #   - `files` entries with the same path are combined (tests deduplicated).
 #   - `global` list keys form a superset; identical items are deduplicated.
 #   - Conflicting scalar globals raise an error.
+#   - Each file entry also carries its source config's own `global` section
+#     (FileEntry.suite_global) and runs under THAT, not the merged union, so
+#     merging suites with different dtype support (e.g. an upstream-beta
+#     config with bfloat16/bool/float16/float32/int64 and a model-ops config
+#     listing all dtypes) cannot silently disable the narrower suite's
+#     supported_dtypes filter (issues #7039/#7040). Files from configs that
+#     declare no global at all fall back to the merged top-level global.
 # The merged temp file is removed by the EXIT trap at the end of the run.
 #
 # For each test file, any TestCase subclass that is NOT already passed to

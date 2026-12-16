@@ -11,7 +11,7 @@
 #       - bundle: kernel-ops
 #         defaults:
 #           ops:
-#             run: {command: [python3, tools/run_kernel_case.py, --op, '{benchmark}', ...]}
+#             run: {command: [make, bench-case, 'BENCH_CASE_OP={benchmark}', ...]}
 #             identity: {mode: ingest, profile: kernel, discriminators: [...]}
 #
 # and declares a System named `op-library` saying which library and harness are under test.
