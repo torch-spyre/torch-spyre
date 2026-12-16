@@ -1,0 +1,92 @@
+# Copyright 2026 The Torch-Spyre Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from dataclasses import dataclass
+
+from torch._inductor.ir import Buffer, Operation
+
+from torch_spyre._inductor.errors import Unsupported
+from torch_spyre._inductor.optimizer.nodes import (
+    GatherNode,
+    InputNode,
+    MatmulNode,
+    OpaqueNode,
+    OpNode,
+    PointwiseNode,
+    ReductionNode,
+    ScanNode,
+    ScatterNode,
+)
+
+
+@dataclass(frozen=True)
+class Hardware:
+    """One accelerator card: everything about it the optimizer depends on."""
+
+    name: str
+
+
+SPYRE_V1 = Hardware(
+    name="spyre_v1",
+)
+
+HARDWARE = {hardware.name: hardware for hardware in (SPYRE_V1,)}
+
+# Most specific first: the first class whose ``matches`` holds makes the node. A
+# matmul is a Reduction and a gather is a Pointwise in Inductor's IR, so the broad
+# classes come last.
+SHARED_NODE_CLASSES: tuple[type[OpNode], ...] = (
+    InputNode,
+    OpaqueNode,
+    GatherNode,
+    ScatterNode,
+    MatmulNode,
+    ReductionNode,
+    ScanNode,
+    PointwiseNode,
+)
+
+
+# One tuple of node classes per card. For more than one card each node should
+# instead hold a card-side OpCard, chosen by the op factory, carrying the
+# restrictions and the behaviour that varies by card. See #7321.
+NODE_CLASSES: dict[str, tuple[type[OpNode], ...]] = {
+    SPYRE_V1.name: SHARED_NODE_CLASSES,
+}
+
+
+class UnsupportedOp(Unsupported):
+    """No node class of the card represents this IR op."""
+
+    def __init__(self, op: Operation | Buffer) -> None:
+        super().__init__(f"IR op {op.get_name()} ({type(op).__name__})")
+        self.op = op
+
+
+class OpFactory:
+    """Makes the card's node class for each IR op.
+
+    For more than one card each node should hold a card-side OpCard, chosen here,
+    instead of the factory choosing a class per card. See #7321.
+    """
+
+    def __init__(self, hardware: Hardware) -> None:
+        self.hardware = hardware
+        self.classes = NODE_CLASSES[hardware.name]
+
+    def make(self, op: Operation | Buffer) -> OpNode:
+        for cls in self.classes:
+            if cls.matches(op):
+                return cls.from_ir(op, self)
+        raise UnsupportedOp(op)
