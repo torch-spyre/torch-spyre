@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import ast
-from typing import Any, Callable, Dict, Optional, Tuple
+import math
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -77,6 +78,115 @@ def parse_py_value(expr: str):
 
 
 # ---------- tensor construction (deterministic) ----------
+def _make_randperm(
+    tconf: Dict[str, Any],
+    shape: List[int],
+    init_args: Dict[str, Any],
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Build an init: randperm tensor of distinct integers in [low, high).
+
+    For ops where a repeated index makes the result nondeterministic
+    (index_copy, index_put, put_, setitem, scatter). init_args:
+      low:   inclusive lower bound (default 0)
+      high:  exclusive upper bound, the size of the indirectly accessed dim
+      numel: element count of this index tensor (optional; checked against
+             shape)
+      dim:   optional. Without it every element of the backing buffer gets
+             its own value. With it, each slice along dim is an independent
+             permutation of [low, high) cut to shape[dim] values (scatter's
+             index has the input's rank and only needs distinct values within
+             each such slice).
+
+    stride and storage_offset are honored as in the v2 framework
+    (InputTensorSpec.build): the values fill a flat backing buffer, and the
+    tensor is an as_strided view of it. Without dim the buffer, padding
+    included, must fit in high - low distinct values.
+    """
+    if "high" not in init_args:
+        raise ValueError(
+            "Invalid value (high for randperm): must be provided (via init_args)"
+        )
+    low = init_args.get("low", 0)
+    high = init_args["high"]
+    if not isinstance(low, int) or not isinstance(high, int):
+        raise ValueError(
+            f"Invalid value (low/high for randperm): integer bounds are required, "
+            f"got low={low!r} high={high!r}"
+        )
+    if low >= high:
+        raise ValueError(
+            f"Invalid value (low/high for randperm): low < high is required, "
+            f"got low={low} high={high}"
+        )
+    if dtype.is_floating_point or dtype.is_complex or dtype == torch.bool:
+        raise ValueError(
+            f"Invalid dtype for randperm: {dtype}; indices need an integer dtype"
+        )
+    numel = math.prod(shape)
+    if "numel" in init_args and int(init_args["numel"]) != numel:
+        raise ValueError(
+            f"Invalid value (numel for randperm): {init_args['numel']} "
+            f"does not match shape {shape} ({numel} elements)"
+        )
+    available = high - low
+    contiguous = list(torch.empty(tuple(shape)).stride())
+    stride = list(tconf["stride"]) if tconf.get("stride") is not None else contiguous
+    offset = int(tconf.get("storage_offset", 0))
+    needed = offset + (
+        sum((s - 1) * st for s, st in zip(shape, stride)) + 1 if shape else 1
+    )
+    plain = stride == contiguous and offset == 0
+
+    dim = init_args.get("dim")
+    if dim is None:
+        if needed > available:
+            raise ValueError(
+                f"Invalid shape for randperm: shape {shape} with stride {stride} "
+                f"and storage_offset {offset} needs {needed} distinct values, "
+                f"more than the {available} in [{low}, {high})"
+            )
+        backing = (torch.randperm(available, device="cpu")[:needed] + low).to(dtype)
+        if plain:
+            return backing.reshape(tuple(shape))
+        return torch.as_strided(backing, tuple(shape), tuple(stride), offset)
+
+    dim = int(dim)
+    if not -len(shape) <= dim < len(shape):
+        raise ValueError(
+            f"Invalid value (dim for randperm): {dim} is out of range for shape {shape}"
+        )
+    dim %= len(shape)
+    if shape[dim] > available:
+        raise ValueError(
+            f"Invalid shape for randperm: shape[{dim}] = {shape[dim]} exceeds the "
+            f"{available} distinct values in [{low}, {high})"
+        )
+    # argsort of uniform noise gives one random permutation of [0, high - low)
+    # per slice along dim; keep its first shape[dim] values.
+    perm_shape = list(shape)
+    perm_shape[dim] = available
+    t = (
+        (
+            torch.rand(tuple(perm_shape), device="cpu")
+            .argsort(dim=dim)
+            .narrow(dim, 0, shape[dim])
+            + low
+        )
+        .to(dtype)
+        .contiguous()
+    )
+    if plain:
+        return t
+    backing = torch.zeros(needed, dtype=dtype)
+    view = torch.as_strided(backing, tuple(shape), tuple(stride), offset)
+    with torch.no_grad():
+        # Fails for a self-overlapping stride, which could not hold distinct
+        # values anyway.
+        view.copy_(t)
+    return view
+
+
 def make_tensor_from_conf(
     tconf: Dict[str, Any], *, dtype: torch.dtype, seed: Optional[int]
 ) -> torch.Tensor:
@@ -88,6 +198,7 @@ def make_tensor_from_conf(
         assert (
             init == "rand"
             or init == "randint"
+            or init == "randperm"
             or init == "xavier"
             or init == "cumsum_offsets"
         ), f"Unknown init: {init}"
@@ -113,6 +224,8 @@ def make_tensor_from_conf(
             t = torch.testing.make_tensor(
                 tuple(shape), dtype=dtype, device="cpu", high=high, low=low
             )
+        elif init == "randperm":
+            t = _make_randperm(tconf, shape, init_args, dtype)
         elif init == "xavier":
             t = torch.nn.init.xavier_uniform_(
                 torch.empty(tuple(shape), dtype=dtype, device="cpu")

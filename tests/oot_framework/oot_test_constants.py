@@ -76,6 +76,7 @@ _VALID_INIT_STRATEGIES = {
     "eye",
     "full",
     "file",
+    "randperm",
     "cumsum_offsets",
     "uniform",
 }

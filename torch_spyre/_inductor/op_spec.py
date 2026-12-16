@@ -359,8 +359,14 @@ def is_lx_relayout_identity(
     op: str,
     args: Sequence[TensorArg],
     op_info: dict[str, Any] | None = None,
+    completed_producer_cores: Sequence[int] = (),
 ) -> bool:
-    """A planner-certified LX identity moving between different owners."""
+    """A planner-certified LX identity moving between different owners.
+
+    A completed-reduction copy names the cores that hold its source values in
+    ``completed_producer_cores``. Those cores, not the two ownerships alone, tell
+    the shuffle which data moves, so the ownerships may be equal.
+    """
 
     if not op_info or not op_info.get(LX_RELAYOUT_INFO_KEY):
         return False
@@ -371,7 +377,9 @@ def is_lx_relayout_identity(
         raise ValueError("certified LX relayout lost an LX allocation")
     if source.work_division is None or destination.work_division is None:
         raise ValueError("certified LX relayout lost a tensor work division")
-    if source.work_division.same_ownership(destination.work_division):
+    if not completed_producer_cores and source.work_division.same_ownership(
+        destination.work_division
+    ):
         raise ValueError("certified LX relayout ownership collapsed")
     return True
 
@@ -436,6 +444,10 @@ class OpSpec:
     # Producer cores holding finished reduction values. Other producer cores
     # must not be exposed as holders to the ordinary LX copy machinery.
     completed_producer_cores: tuple[int, ...] = ()
+    # Each source core's position in its reduction, from 0, one entry per source
+    # core. The core at the last position of its group is the one finishing core
+    # of the group, so validation can prove ``completed_producer_cores``.
+    completed_reduction_positions: tuple[int, ...] = ()
 
 
 # --- Module-level constant tensor cache --------------------------------------
@@ -584,8 +596,11 @@ def spyre_constant_tensor(const_val, device, dtype=torch.float16):
     (value, device, dtype). In-place mutation would corrupt all callers.
 
     Inductor enforces immutability via:
-      - SpyreConstantFallback.should_allocate() == False
+      - SpyreConstantFallback's buffer in V.graph.never_reuse_buffers, so no
+        later buffer or kernel output takes its storage
       - SpyreConstantFallback.get_mutation_names() == []
+      - SpyreConstantFallback.should_allocate() == False, so Inductor never
+        allocates a buffer of its own for the cached tensor
 
     Any pass that modifies this contract MUST update this function.
 
@@ -694,9 +709,11 @@ def spyre_arange_tensor(length, device, dtype=torch.float16, column=False):
 
     WARNING: returns a view of a buffer shared across every forward pass, which
     MUST NEVER be mutated in place.  Inductor upholds this via
-    ``SpyreArangeFallback.should_allocate() == False`` and its empty
-    ``get_mutation_names()``; any pass that changes that contract must update
-    this function.
+    ``SpyreArangeFallback``'s buffer in ``V.graph.never_reuse_buffers``, so no
+    later buffer or kernel output takes its storage, its empty
+    ``get_mutation_names()``, and ``should_allocate() == False``, so Inductor
+    never allocates a buffer of its own for it; any pass that changes that
+    contract must update this function.
 
     The slice is taken here rather than left to the caller because
     ``SpyreArangeFallback`` declares its device layout from the requested

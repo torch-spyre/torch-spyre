@@ -1,0 +1,633 @@
+name: _bench_sendnn
+
+# The sendnn (old stack) half of the torch-spyre vs sendnn comparison.
+#
+# The new stack runs on this repo's GHA card runners. The old stack had
+# nowhere, so its numbers only ever arrived by hand. This leg is that gap.
+#
+# ADDITIVE, never instead: `sendnn: true` on a bench run adds this leg beside
+# the new stack's, measuring THE SAME named cases. The selection is resolved
+# here through the very engine the plan uses (`make bench-cases`), and the
+# report is filtered to those cases, so the two halves cannot drift apart --
+# which is the only way a ratio between them means anything.
+#
+# Reusable and called from bench-on-demand.yml, so callers outside this
+# repo need no change (pass `catalog`). It can also be dispatched alone.
+#
+# The measurement happens inside sendnn pods, so this needs no card -- only a
+# self-hosted runner that can reach the cluster API. A model per shard, on a
+# replica each: a long model list in one pod makes one model's footprint the
+# next one's problem, and two on one card perturb each other's numbers.
+on:
+  workflow_call:
+    inputs:
+      selection:
+        description: >-
+          Selection of the catalog to measure, the same name the new stack's leg was given.
+          A `sendnn-*` name is the legacy route: a label only, with `scope` deciding what runs.
+        required: false
+        type: string
+        default: sendnn-core
+      catalog:
+        description: Definitions directory the selection is resolved against (BENCH_DIR).
+        required: false
+        type: string
+        default: benchmarks
+      # Checkout defaults to the caller.
+      engine_ref:
+        description: torch-spyre ref providing the engine, the pod script and the ingest actions.
+        required: false
+        type: string
+        default: main
+      catalog_repository:
+        description: Repository the catalog comes from (owner/name); empty = the calling one.
+        required: false
+        type: string
+        default: ''
+      catalog_ref:
+        description: Ref the catalog is read at; empty = the commit that called this workflow.
+        required: false
+        type: string
+        default: ''
+      scope:
+        description: >-
+          ops (the torch-spyre half) or models (the hf-adapters half). Empty = derive it from
+          the selection's own cases, which is what keeps the two stacks measuring one set.
+        required: false
+        type: string
+        default: ''
+      max_replicas:
+        description: >-
+          Ceiling on the pool: at most this many shards measure at once, each on its own replica
+          and so its own card. The pool is sized to the selection's shards up to this, and the
+          matrix width is that same number -- a wider matrix would hold cards it is not using.
+        required: false
+        type: number
+        default: 6
+      image:
+        description: Pin this sendnn image before running; empty leaves the Deployment's own.
+        required: false
+        type: string
+        default: ''
+      artifact_id:
+        description: >
+          Override the artifact the rows hang off. Normally left empty: the leg registers the
+          image it actually ran, by digest, so the subject follows the image without anyone
+          maintaining a variable.
+        required: false
+        type: string
+        default: ''
+      clickhouse_env:
+        description: dev (default) or prod.
+        required: false
+        type: string
+        default: dev
+      ingest:
+        description: Record the rows. false measures and reports only.
+        required: false
+        type: boolean
+        default: true
+      purpose:
+        description: >-
+          What this run is for. Shown in the summary, not stored: the ingest takes a purpose for
+          the perf report.xml path only and refuses it for a sendnn report. Kept because the
+          dispatch contract passes it, and the rows are told apart by `workflow` and run id.
+        required: false
+        type: string
+        default: on-demand
+      runner_label:
+        description: Image label of the runner. No card; a client is fetched if absent.
+        required: false
+        type: string
+        default: image_ingest
+      oc_version:
+        description: OpenShift client to fetch when the image has none; `stable` tracks latest.
+        required: false
+        type: string
+        default: stable
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # What `selection` means, decided once and handed to every shard. Hosted: it resolves a catalog
+  # and touches no cluster. Loud on failure by design -- a selection that resolves to nothing is a
+  # misconfigured request, and finding that out after an hour of measuring helps nobody.
+  resolve:
+    name: Resolve the selection
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      shards: ${{ steps.shards.outputs.shards }}
+      # Both the pool size and the matrix width, so the two cannot disagree.
+      replicas: ${{ steps.shards.outputs.replicas || 1 }}
+      cases: ${{ steps.plan.outputs.cases }}
+      legacy: ${{ steps.plan.outputs.legacy }}
+    steps:
+      # The engine, at the root.
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v5.0.0
+        with:
+          repository: torch-spyre/torch-spyre
+          ref: ${{ inputs.engine_ref }}
+          persist-credentials: false
+          sparse-checkout: |
+            extensions/spyre-bench
+          sparse-checkout-cone-mode: false
+
+      # The caller's catalog, beside it.
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v5.0.0
+        with:
+          repository: ${{ inputs.catalog_repository || github.repository }}
+          ref: ${{ inputs.catalog_ref }}
+          path: catalog
+          persist-credentials: false
+          sparse-checkout: |
+            Makefile
+            mk
+            ${{ inputs.catalog }}
+          sparse-checkout-cone-mode: false
+
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        with:
+          version: latest-known
+
+      - name: Resolve the selection to its cases
+        id: plan
+        env:
+          SELECTION: ${{ inputs.selection }}
+          CATALOG: ${{ inputs.catalog }}
+        run: |
+          set -euo pipefail
+          # A `sendnn-*` name predates the shared catalog and resolves nothing; `scope` drives it.
+          # Kept working so whatever already dispatches those is not broken by this change.
+          case "${SELECTION}" in
+            sendnn*) echo "legacy=true" >> "$GITHUB_OUTPUT"
+                     echo "::notice::'${SELECTION}' is the legacy label route: no catalog resolves it, so the whole suite is measured and recorded. Pass a real Selection to measure the same cases as the new stack."
+                     exit 0 ;;
+          esac
+          [[ "${SELECTION}" =~ ^[A-Za-z0-9][A-Za-z0-9._,-]{0,300}$ ]] \
+            || { echo "::error::selection is a Selection name or a comma list of case names"; exit 1; }
+          uv venv .bench-venv
+          uv pip install --python .bench-venv/bin/python ./extensions/spyre-bench
+          export PATH="${GITHUB_WORKSPACE}/.bench-venv/bin:${PATH}"
+          # The caller's make, not ours. --no-print-directory because -C turns on -w,
+          # whose "Entering directory" banner goes to STDOUT and into the JSON below.
+          make --no-print-directory -C catalog bench-cases BENCH_DIR="${CATALOG}" \
+            BENCH_SELECTION="${SELECTION}" BENCH_REQUIRED=1 > cases.json
+          # Named here rather than left to jq's tokeniser: anything a catalog's own makefile
+          # prints on stdout lands in this file, and `Invalid numeric literal at line 1`
+          # says nothing about which line that was or where it came from.
+          jq -e 'type == "object" and (.cases | type) == "array"' cases.json > /dev/null || {
+            echo '::error::the selection resolved to no case list; bench-cases wrote this instead:'
+            head -5 cases.json
+            exit 1
+          }
+          echo "legacy=false" >> "$GITHUB_OUTPUT"
+          {
+            echo 'cases<<CASES_EOF'
+            cat cases.json
+            echo CASES_EOF
+          } >> "$GITHUB_OUTPUT"
+          jq -r '"\(.cases | length) case(s): \([.cases[].name] | join(", "))"' cases.json
+
+      - name: Plan the shards
+        id: shards
+        env:
+          LEGACY: ${{ steps.plan.outputs.legacy }}
+          MAX_REPLICAS: ${{ inputs.max_replicas }}
+        run: |
+          set -euo pipefail
+          # One shard, no selection: the legacy route measures the suite in one go, as it always did.
+          if [ "${LEGACY}" = true ]; then
+            echo 'shards=[""]' >> "$GITHUB_OUTPUT"
+            echo 'replicas=1' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python3 extensions/spyre-bench/scripts/sendnn_bench.py shards \
+            --cases-file cases.json --max "${MAX_REPLICAS}" --json
+
+  sendnn:
+    name: sendnn-stack benchmarks (advisory)${{ matrix.shard != '' && format(' / {0}', matrix.shard) || '' }}
+    needs: [resolve]
+    # No card: it belongs to the sendnn pod, so this asks for none. The ingest
+    # pool carries no spyre_pf label at all ("cardless ingest pool ... isolated"
+    # in its values file), so adding spyre_pf_x0 here matches no runner and the
+    # job queues for ever -- those labels belong to the card-image pools.
+    runs-on:
+      - x86_64
+      - linux
+      - ${{ inputs.runner_label }}
+    timeout-minutes: 180
+    # Deliberately NOT continue-on-error at the job level. Setup -- fetching a
+    # client, logging in, finding a Ready replica -- is configuration, and a leg
+    # that can never work should be visible rather than a quiet green. Only the
+    # measurement and the recording below are advisory, step by step.
+    strategy:
+      # A model that cannot be measured must not take the rest of the list with it.
+      fail-fast: false
+      # Exactly the pool `resolve` sized: each shard holds a replica, and so a card, for its whole
+      # measurement, and a wider matrix than the pool would only queue while holding nothing extra.
+      max-parallel: ${{ fromJSON(needs.resolve.outputs.replicas) }}
+      matrix:
+        shard: ${{ fromJSON(needs.resolve.outputs.shards) }}
+    env:
+      OUT: ${{ github.workspace }}/sendnn-results
+      BENCH: extensions/spyre-bench/scripts/sendnn_bench.py
+      SHARD: ${{ matrix.shard }}
+      # One owner per shard per attempt, so a retried shard reclaims its own replica
+      # instead of queueing behind the claim its predecessor left behind.
+      SENDNN_CLAIM_OWNER: r${{ github.run_id }}-a${{ github.run_attempt }}-${{ matrix.shard || 'all' }}
+      # The ingest reads these from the environment, not
+      # from its inputs, so a job using the action must
+      # export them or the write takes local defaults.
+      CH_REQUIRE_V2_HOST: ${{ vars.CH_REQUIRE_V2_HOST }}
+      CH_V2_DATABASES: ${{ vars.CH_V2_DATABASES }}
+      CH_WRITE_RESILIENCE: ${{ vars.CH_WRITE_RESILIENCE }}
+      CH_WRITE_STRICT: ${{ vars.CH_WRITE_STRICT }}
+      CH_WRITE_DEADLINE_S: ${{ vars.CH_WRITE_DEADLINE_S || '120' }}
+    steps:
+      # Ours, not the caller's.
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v5.0.0
+        with:
+          repository: torch-spyre/torch-spyre
+          ref: ${{ inputs.engine_ref }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github
+            extensions/spyre-bench
+            extensions/clickhouse-ingest
+          sparse-checkout-cone-mode: false
+
+      - name: Write out the cases this shard measures
+        if: ${{ needs.resolve.outputs.legacy != 'true' }}
+        env:
+          CASES: ${{ needs.resolve.outputs.cases }}
+        run: printf '%s' "${CASES}" > cases.json
+
+      # No workflow here has needed a client before; name the gap early.
+      # The ingest pool runs the stock ghcr.io/actions/actions-runner image, which
+      # carries curl, tar, git and python3 but no cluster client -- so fetch one
+      # into RUNNER_TEMP, the same way push-to-clickhouse.yaml fetches gh. No root
+      # and no image change needed; egress works from this pool, which those
+      # workflows already rely on.
+      - name: Find or fetch a cluster client
+        id: client
+        env:
+          OC_VERSION: ${{ inputs.oc_version }}
+        run: |
+          set -euo pipefail
+          for bin in oc kubectl; do
+            if command -v "$bin" > /dev/null 2>&1; then
+              echo "bin=$bin" >> "$GITHUB_OUTPUT"
+              echo "using the image's $bin ($("$bin" version --client 2>&1 | head -1))"
+              exit 0
+            fi
+          done
+          # github.com and the mirror both 403 intermittently from this pool.
+          CURL_RETRY=(--retry 5 --retry-delay 5 --retry-all-errors)
+          url="https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/${OC_VERSION}/openshift-client-linux.tar.gz"
+          echo "no client in the image; fetching oc ${OC_VERSION}"
+          curl -fsSL "${CURL_RETRY[@]}" "$url" -o "${RUNNER_TEMP}/oc.tar.gz"
+          mkdir -p "${RUNNER_TEMP}/oc"
+          tar -xzf "${RUNNER_TEMP}/oc.tar.gz" -C "${RUNNER_TEMP}/oc" oc
+          echo "${RUNNER_TEMP}/oc" >> "${GITHUB_PATH}"
+          echo "bin=oc" >> "$GITHUB_OUTPUT"
+          "${RUNNER_TEMP}/oc/oc" version --client | head -1
+
+      - name: Log in to the cluster
+        env:
+          OC_TOKEN: ${{ secrets.OC_SENDNN_TOKEN }}
+          OC_SERVER: ${{ secrets.OC_SERVER }}
+          CLIENT: ${{ steps.client.outputs.bin }}
+        run: |
+          set -euo pipefail
+          # Trim whitespace: a secret pasted through the web form keeps its
+          # trailing newline, and `oc login` then dies with the unhelpful
+          # `not a valid URL: parse "***\n": invalid control character in URL`,
+          # which masking makes impossible to read. Cheap to strip, and the
+          # alternative is every future re-paste hitting the same wall.
+          OC_TOKEN="$(printf '%s' "${OC_TOKEN}" | tr -d '[:space:]')"
+          OC_SERVER="$(printf '%s' "${OC_SERVER}" | tr -d '[:space:]')"
+          if [ -z "${OC_TOKEN}" ] || [ -z "${OC_SERVER}" ]; then
+            echo "::error::OC_SENDNN_TOKEN and OC_SERVER are not set. Mint one with: oc create token sendnn-bench -n torch-spyre-cicd (see extensions/spyre-bench/deploy/sendnn/rbac.yaml)."
+            exit 1
+          fi
+          case "${OC_SERVER}" in
+            https://*) ;;
+            *) echo "::error::OC_SERVER must be an https:// URL; got something else (value masked). Expected https://api.torch-cicd.spyre.res.ibm.com:6443"; exit 1 ;;
+          esac
+          # This account can only read pods and exec; it cannot take a card.
+          "${CLIENT}" login --token="${OC_TOKEN}" --server="${OC_SERVER}" > /dev/null
+          echo "logged in as $("${CLIENT}" whoami)"
+
+      # One replica per shard, floored at the manifest's 2 and capped by the engine, so a wide
+      # model list measures wide instead of end to end in one pod. Every shard asks for the same
+      # number from the same cases.json, so the writes are identical and the order does not matter.
+      # The real waiting is the claim below; this only has to have asked.
+      - name: Size the pool to this selection
+        if: ${{ needs.resolve.outputs.legacy != 'true' }}
+        # Width, not the measurement: a pool that cannot grow still has replicas
+        # to measure on, and the claim below waits for a free one. The claim is
+        # the load-bearing step, and it reports its own grant.
+        continue-on-error: true
+        env:
+          OC_BIN: ${{ steps.client.outputs.bin }}
+          # The number resolve already derived, so the pool and the matrix are the same width.
+          REPLICAS: ${{ needs.resolve.outputs.replicas }}
+        run: python3 "${BENCH}" scale --replicas "${REPLICAS}" --wait 120
+
+      # Part of setup, so this one is loud: no Ready replica means the Deployment is scaled to 0 or
+      # the image cannot run torch_sendnn, and the leg is misconfigured rather than merely unlucky.
+      # The claim is also what keeps parallel shards off one another's card -- it is a
+      # compare-and-set on a pod label, so two runners cannot both win the same replica.
+      - name: Claim a replica for this shard
+        id: claim
+        env:
+          OC_BIN: ${{ steps.client.outputs.bin }}
+        run: |
+          set -euo pipefail
+          python3 "${BENCH}" status
+          python3 "${BENCH}" claim --wait 1800
+
+      - name: Pin the image
+        if: ${{ inputs.image != '' }}
+        env:
+          OC_BIN: ${{ steps.client.outputs.bin }}
+          CLIENT: ${{ steps.client.outputs.bin }}
+        run: |
+          set -euo pipefail
+          # A write the Role does not grant, so it fails loudly by design.
+          "${CLIENT}" set image deployment/sendnn-bench "sendnn=${{ inputs.image }}" -n torch-spyre-cicd
+
+      # The orchestrator refuses an empty report, so a silently-skipped sendnn stack fails here
+      # instead of recording nothing. With a selection the report is then filtered to its cases:
+      # the same named cases the new stack measured, which is what makes the two comparable.
+      - name: Run the suite on the sendnn stack
+        id: run
+        # Advisory: a benchmark that cannot be measured -- a wedged card, a suite
+        # error -- must not turn someone's run red. The summary says what happened.
+        continue-on-error: true
+        env:
+          OC_BIN: ${{ steps.client.outputs.bin }}
+          POD: ${{ steps.claim.outputs.pod }}
+          LEGACY: ${{ needs.resolve.outputs.legacy }}
+          SCOPE: ${{ inputs.scope }}
+        run: |
+          set -euo pipefail
+          args=(--out "${OUT}" --pod "${POD}")
+          # An explicit scope wins; otherwise the selection's own cases decide, so nobody has to
+          # keep a second knob in step with the selection.
+          case "${SCOPE}" in
+            ops)    args+=(--ops-only) ;;
+            models) args+=(--hf-only) ;;
+            '')     ;;
+            *) echo "::error::scope must be ops, models or empty, not '${SCOPE}'"; exit 1 ;;
+          esac
+          if [ "${LEGACY}" = true ]; then
+            # No catalog resolves a `sendnn-*` label, so it needs a scope of its own.
+            [ "${SCOPE}" != "" ] || args+=(--ops-only)
+          else
+            args+=(--cases-file cases.json)
+            [ -z "${SHARD}" ] || args+=(--shard "${SHARD}")
+          fi
+          python3 "${BENCH}" run "${args[@]}"
+
+      # always(): a shard that failed or was cancelled still holds a card, and the next shard is
+      # waiting for it. A claim left behind is only reaped by --steal-after, hours later.
+      - name: Release the replica
+        if: ${{ always() && steps.claim.outputs.pod != '' }}
+        continue-on-error: true
+        env:
+          OC_BIN: ${{ steps.client.outputs.bin }}
+        run: python3 "${BENCH}" release --pod "${{ steps.claim.outputs.pod }}"
+
+      # The subject of a sendnn run is the image it ran, which no pipeline of ours
+      # built -- hence origin upstream. `ensure` resolves an existing record and
+      # only registers when there is none, so this is idempotent and the id tracks
+      # the image instead of a variable someone has to remember to update.
+      - name: Register the sendnn image as the subject
+        id: subject
+        if: ${{ inputs.ingest && inputs.artifact_id == '' && steps.run.outputs.image != '' }}
+        continue-on-error: true
+        uses: ./.github/actions/v2-artifact
+        with:
+          artifact: image:${{ steps.run.outputs.image }};component=torch-spyre;name=sendnn
+          arch: x86_64
+          origin: upstream
+          prop: |
+            stack=sendnn
+          clickhouse-v2-host: ${{ fromJSON(inputs.clickhouse_env == 'prod' && toJSON(secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST) || toJSON(secrets.CLICKHOUSE_V2_HOST_DEV
+            || secrets.CLICKHOUSE_HOST_DEV)) }}
+          # Paired with the host above: that one falls back
+          # to the legacy secret, and a legacy host on a v2
+          # port is a different server.
+          clickhouse-v2-port: ${{ fromJSON(inputs.clickhouse_env == 'prod' && toJSON((secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_V2_PORT) || (!secrets.CLICKHOUSE_V2_HOST
+            && secrets.CLICKHOUSE_PORT) || '') || toJSON((secrets.CLICKHOUSE_V2_HOST_DEV && secrets.CLICKHOUSE_V2_PORT_DEV) || (!secrets.CLICKHOUSE_V2_HOST_DEV
+            && secrets.CLICKHOUSE_PORT_DEV) || '')) }}
+          # No dev twin; dev/prod is the host and db.
+          clickhouse-v2-user: ${{ secrets.CLICKHOUSE_V2_USER }}
+          clickhouse-v2-pass: ${{ secrets.CLICKHOUSE_V2_PASSWORD }}
+          clickhouse-db-v2: ${{ fromJSON(inputs.clickhouse_env == 'prod' && toJSON(secrets.CLICKHOUSE_DB_V2) || toJSON(secrets.CLICKHOUSE_DB_V2_DEV)) }}
+
+      - name: Ingest into ClickHouse (${{ inputs.clickhouse_env }})
+        id: ingest
+        if: ${{ inputs.ingest && steps.run.outputs.report != '' && (inputs.artifact_id || steps.subject.outputs.artifact-id) != '' }}
+        continue-on-error: true
+        uses: ./.github/actions/ingest-xml-to-clickhouse
+        with:
+          # Routes through sendnn.py: same id, backend='sendnn'.
+          sendnn-report: ${{ steps.run.outputs.report }}
+          # The suite's start; the 7-day pairing window uses it.
+          triggered-at: ${{ steps.run.outputs.triggered-at }}
+          workflow: bench-sendnn
+          branch: ${{ github.ref_name }}
+          sha: ${{ github.sha }}
+          gha-run-id: ${{ github.run_id }}
+          run-attempt: ${{ github.run_attempt }}
+          # sendnn.py fixes this at torch-spyre; stated to match.
+          component: torch-spyre
+          trigger-type: perf
+          # No purpose: the ingest records it for the perf report.xml path only
+          # and refuses it outright for a sendnn report (results.py). A scheduled
+          # run is told apart by `workflow` and its run id instead.
+          platform: x86_64
+          artifact-id: ${{ inputs.artifact_id || steps.subject.outputs.artifact-id }}
+          torch-spyre-dir: ${{ github.workspace }}
+          clickhouse-v2-host: ${{ fromJSON(inputs.clickhouse_env == 'prod' && toJSON(secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST) || toJSON(secrets.CLICKHOUSE_V2_HOST_DEV
+            || secrets.CLICKHOUSE_HOST_DEV)) }}
+          # Paired with the host above: that one falls back
+          # to the legacy secret, and a legacy host on a v2
+          # port is a different server.
+          clickhouse-v2-port: ${{ fromJSON(inputs.clickhouse_env == 'prod' && toJSON((secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_V2_PORT) || (!secrets.CLICKHOUSE_V2_HOST
+            && secrets.CLICKHOUSE_PORT) || '') || toJSON((secrets.CLICKHOUSE_V2_HOST_DEV && secrets.CLICKHOUSE_V2_PORT_DEV) || (!secrets.CLICKHOUSE_V2_HOST_DEV
+            && secrets.CLICKHOUSE_PORT_DEV) || '')) }}
+          # No dev twin; dev/prod is the host and db.
+          clickhouse-v2-user: ${{ secrets.CLICKHOUSE_V2_USER }}
+          clickhouse-v2-pass: ${{ secrets.CLICKHOUSE_V2_PASSWORD }}
+          clickhouse-db-v2: ${{ fromJSON(inputs.clickhouse_env == 'prod' && toJSON(secrets.CLICKHOUSE_DB_V2) || toJSON(secrets.CLICKHOUSE_DB_V2_DEV)) }}
+
+      # From the report, not the database, so it survives the ingest being off.
+      - name: Summarise
+        # Also when a shard measured nothing: `missing` names what the old stack never had, and
+        # that has to be readable as an expected N/A rather than as a silent success.
+        if: ${{ always() && (steps.run.outputs.report != '' || steps.run.outputs.missing != '') }}
+        env:
+          REPORT: ${{ steps.run.outputs.report }}
+          SECTIONS: ${{ steps.run.outputs.sections }}
+          MATCHED: ${{ steps.run.outputs.matched }}
+          MISSING: ${{ steps.run.outputs.missing }}
+          POD: ${{ steps.claim.outputs.pod }}
+          INGEST_OUTCOME: ${{ steps.ingest.outcome }}
+          HAVE_ARTIFACT: ${{ (inputs.artifact_id || steps.subject.outputs.artifact-id) != '' }}
+        run: |
+          # Say why nothing was recorded; otherwise it reads like a failed run.
+          if [ -z "${REPORT}" ]; then
+            ingested='skipped — nothing measured on the old stack'
+          elif [ -n "${INGEST_OUTCOME}" ]; then
+            ingested="${INGEST_OUTCOME} (${{ inputs.clickhouse_env }})"
+          elif [ "${{ inputs.ingest }}" != "true" ]; then
+            ingested='not requested'
+          elif [ "${HAVE_ARTIFACT}" != "true" ]; then
+            ingested='skipped — the image could not be registered as a subject'
+          else
+            ingested='skipped — no report'
+          fi
+          {
+            echo "### sendnn-stack benchmarks${SHARD:+ / ${SHARD}}"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| selection | \`${{ inputs.selection }}\` |"
+            echo "| shard | ${SHARD:-(the whole selection)} |"
+            echo "| scope | ${{ inputs.scope || '(from the selection)' }} |"
+            echo "| replica | \`${POD:-none}\` |"
+            echo "| cases measured | ${MATCHED:-n/a} |"
+            echo "| sections measured | ${SECTIONS:-0} |"
+            echo "| purpose | ${{ inputs.purpose }} (shown, not stored) |"
+            echo "| started | \`${{ steps.run.outputs.triggered-at }}\` |"
+            echo "| ingested | ${ingested} |"
+            if [ -n "${MISSING}" ]; then
+              echo
+              # Expected for an HF model: the suite looks for a sendnn counterpart only for
+              # granite, so those rows are N/A and the filter drops them. Named, so a short
+              # report reads as that rather than as a broken run.
+              echo "Selected but **not measured on the old stack**: \`${MISSING//,/\`, \`}\`"
+            fi
+            echo
+            if [ -z "${REPORT}" ]; then
+              echo "Nothing recorded for this shard: the old stack has no counterpart for its cases."
+            else
+              echo "Rows land at \`backend='sendnn'\` on torch-spyre's own benchmark ids."
+              echo "The comparison is \`v_benchmark_backend_compare\` where \`pairing = 'cross_run'\`;"
+              echo "it pairs a torch-spyre run with the newest sendnn run **within 7 days**, so this"
+              echo "leg has to run at least weekly or the comparison rows quietly disappear."
+              echo
+              echo "<details><summary>Version info the suite recorded</summary>"
+              echo
+              echo '```'
+              sed -n '/Version Info/,/^=\{10,\}$/p' "${REPORT}" | head -25
+              echo '```'
+              echo
+              echo "</details>"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          # One name per shard: parallel shards each upload, and a shared name is a conflict
+          # that loses all but one of them.
+          name: sendnn-results-${{ github.run_id }}-${{ github.run_attempt }}${{ matrix.shard && format('-{0}', matrix.shard) || '' }}
+          path: ${{ env.OUT }}
+          if-no-files-found: warn
+          retention-days: 14
+
+  # The run widens the pool to one replica per shard -- one card each -- and nothing gave the
+  # surplus back: a three-model selection left three replicas holding three cards until the next
+  # run or someone's `down`. This puts the pool back at the manifest's floor after the LAST shard,
+  # which is why it is a job rather than a step: a shard cannot know it is the last one.
+  #
+  # `shrink` itself stands down while any replica is still claimed, so a concurrent leg measuring
+  # on the shared pool keeps its card.
+  #
+  # Deliberately a no-op for the legacy route: it never sized the pool, so it has nothing to give
+  # back, and shrinking a pool it did not widen could take a card from whoever did.
+  shrink:
+    name: Shrink the pool back
+    needs: [resolve, sendnn]
+    if: ${{ always() && needs.resolve.result == 'success' && needs.resolve.outputs.legacy != 'true' }}
+    runs-on:
+      - x86_64
+      - linux
+      - ${{ inputs.runner_label }}
+    timeout-minutes: 15
+    env:
+      BENCH: extensions/spyre-bench/scripts/sendnn_bench.py
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v5.0.0
+        with:
+          repository: torch-spyre/torch-spyre
+          ref: ${{ inputs.engine_ref }}
+          persist-credentials: false
+          sparse-checkout: |
+            extensions/spyre-bench
+          sparse-checkout-cone-mode: false
+
+      # Same two setup steps as the shard above: this job runs on the cardless ingest pool,
+      # which carries no cluster client. Kept in step with that copy rather than factored out,
+      # so a change here cannot alter the measurement path.
+      - name: Find or fetch a cluster client
+        id: client
+        env:
+          OC_VERSION: ${{ inputs.oc_version }}
+        run: |
+          set -euo pipefail
+          for bin in oc kubectl; do
+            if command -v "$bin" > /dev/null 2>&1; then
+              echo "bin=$bin" >> "$GITHUB_OUTPUT"
+              echo "using the image's $bin ($("$bin" version --client 2>&1 | head -1))"
+              exit 0
+            fi
+          done
+          CURL_RETRY=(--retry 5 --retry-delay 5 --retry-all-errors)
+          url="https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/${OC_VERSION}/openshift-client-linux.tar.gz"
+          echo "no client in the image; fetching oc ${OC_VERSION}"
+          curl -fsSL "${CURL_RETRY[@]}" "$url" -o "${RUNNER_TEMP}/oc.tar.gz"
+          mkdir -p "${RUNNER_TEMP}/oc"
+          tar -xzf "${RUNNER_TEMP}/oc.tar.gz" -C "${RUNNER_TEMP}/oc" oc
+          echo "${RUNNER_TEMP}/oc" >> "${GITHUB_PATH}"
+          echo "bin=oc" >> "$GITHUB_OUTPUT"
+          "${RUNNER_TEMP}/oc/oc" version --client | head -1
+
+      - name: Log in to the cluster
+        env:
+          OC_TOKEN: ${{ secrets.OC_SENDNN_TOKEN }}
+          OC_SERVER: ${{ secrets.OC_SERVER }}
+          CLIENT: ${{ steps.client.outputs.bin }}
+        run: |
+          set -euo pipefail
+          OC_TOKEN="$(printf '%s' "${OC_TOKEN}" | tr -d '[:space:]')"
+          OC_SERVER="$(printf '%s' "${OC_SERVER}" | tr -d '[:space:]')"
+          if [ -z "${OC_TOKEN}" ] || [ -z "${OC_SERVER}" ]; then
+            echo "::error::OC_SENDNN_TOKEN and OC_SERVER are not set. Mint one with: oc create token sendnn-bench -n torch-spyre-cicd (see extensions/spyre-bench/deploy/sendnn/rbac.yaml)."
+            exit 1
+          fi
+          case "${OC_SERVER}" in
+            https://*) ;;
+            *) echo "::error::OC_SERVER must be an https:// URL; got something else (value masked). Expected https://api.torch-cicd.spyre.res.ibm.com:6443"; exit 1 ;;
+          esac
+          "${CLIENT}" login --token="${OC_TOKEN}" --server="${OC_SERVER}" > /dev/null
+          echo "logged in as $("${CLIENT}" whoami)"
+
+      - name: Scale back to the manifest's floor
+        env:
+          OC_BIN: ${{ steps.client.outputs.bin }}
+        # Advisory: the measurement is over, so a refusal here wastes cards but must not turn a
+        # green leg red -- the next run's `scale` sizes the pool again either way.
+        continue-on-error: true
+        run: python3 "${BENCH}" shrink
