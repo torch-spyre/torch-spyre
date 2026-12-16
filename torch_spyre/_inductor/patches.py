@@ -31,6 +31,7 @@ from torch._inductor.virtualized import V
 from . import pass_counters
 from .constants import DEVICE_NAME
 from .errors import Unsupported
+from .indirect_fusion import indirect_fusion_patches
 from .logging_utils import get_inductor_logger
 
 logger = get_inductor_logger("patches")
@@ -457,12 +458,6 @@ def enable_spyre_context(
         "loop_reindexing_after_fusion": False,
     }
 
-    from torch._inductor.ir import Loops
-
-    # Force all operations to be realized when LoopLevel IR is initially constructed
-    old_loop = Loops.has_large_inner_fn
-    Loops.has_large_inner_fn = lambda self, threshold=None: True
-
     from torch._inductor.fx_passes import joint_graph
 
     origin_pass = list(joint_graph.pass_patterns)
@@ -538,6 +533,7 @@ def enable_spyre_context(
         # First in the header: the same ``with`` closes it however the body, or
         # the entry of a later manager, exits.
         loop_scheduler_patches_for_compile(),
+        indirect_fusion_patches(),
         _declared_dims_for_compile(declared_dims),
         spyre_data_types(),
         _preserve_spyre_input_storage_offsets(),
@@ -557,7 +553,6 @@ def enable_spyre_context(
             yield
         finally:
             joint_graph.pass_patterns[:] = origin_pass
-            Loops.has_large_inner_fn = old_loop
             GraphLowering._update_scheduler = old_update_scheduler  # type: ignore[method-assign]
             SchedulerNode.has_side_effects = old_scheduler_node_has_side_effects  # type: ignore[method-assign]
 

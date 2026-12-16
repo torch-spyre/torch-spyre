@@ -28,11 +28,6 @@ _INT32_TO_INT64_CONV = rejection(
     "Eager Spyre aten::index.Tensor does not support bool source tensors.",
     r"does not support bool source tensors",
 )
-_BOOL_OPERANDS = rejection(
-    4332,
-    "torch.bool result from operands with device format(s) {SEN169_FP16, IEEE_INT32}.",
-    r"torch\.bool result from operands with device format",
-)
 _DOUBLE_UNSUPPORTED = rejection(
     1228,
     "Spyre backend does not support dtype Double.",
@@ -80,11 +75,7 @@ class TestGatherValueAndIndexDtypeCoverage:
     def test_gather_bool_value(self, execution_mode):
         """Boolean value gather; 1-byte elements."""
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4332
-        _xfail_existing(
-            execution_mode,
-            eager=_INT32_TO_INT64_CONV,
-            compiled=_BOOL_OPERANDS,
-        )
+        _xfail_existing(execution_mode, eager=_INT32_TO_INT64_CONV)
         x = torch.randint(0, 2, (32, 64)).bool()
         idx = torch.randint(0, 32, (16,), dtype=torch.int32)
         compare_mode(execution_mode, lambda x, i: x[i], x, idx, atol=0, rtol=0)
