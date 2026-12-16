@@ -47,6 +47,34 @@ class SpyreDeviceFault(Exception):
     """A prior test left the device in an error state; this test cannot run."""
 
 
+@pytest.fixture(autouse=True)
+def lx_plan_reports(monkeypatch):
+    """Fail a test whose compile commits an LX plan the check reports on.
+
+    Production only logs the report. A test that means to provoke one requests this
+    fixture and clears the list.
+    """
+    found: list = []
+    allocator = sys.modules.get("torch_spyre._inductor.scratchpad.allocator")
+    if allocator is None:
+        try:
+            from torch_spyre._inductor.scratchpad import allocator
+        except ImportError:
+            yield found
+            return
+    report = allocator.report_plan_violations
+
+    def record(violations):
+        found.extend(violations)
+        report(violations)
+
+    monkeypatch.setattr(allocator, "report_plan_violations", record)
+    yield found
+    assert not found, "the LX plan check reported: " + "; ".join(
+        f"{v.rule} on {v.subject}: {v.detail}" for v in found[:10]
+    )
+
+
 def _device_in_stream_error() -> bool:
     """True when the runtime reports StreamError.
 
