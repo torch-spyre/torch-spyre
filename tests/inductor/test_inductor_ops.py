@@ -16111,38 +16111,55 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         self.compare_with_cpu(fn, x, scale, run_eager=False)
 
     def test_chunk_view_of_output_buffer_repro(self):
-        """Reproducer for torch-spyre#7008 (currently crashes; pins the failure).
+        """torch-spyre#7008: a channel-chunk view consumed in-graph by a block
+        that chunks and cats again, while the BASE buffer of the views is also
+        a graph output.
 
-        A channel-chunk view of a fused conv+SiLU output is consumed in-graph
-        by a block that chunks and cats again, while the BASE buffer of the
-        views is also a graph output. Today this fails to compile in
-        ``_pad_restickify_input`` (``assert len(syms) == 1``: the new-stick
-        host coordinate carries more than one free symbol). The model-shaped
-        variant of this graph (YOLO26 C3k2, same issue) passes that assert and
-        silently computes wrong values instead. When fixed, replace the
-        ``assertRaises`` with ``compare_with_cpu`` of the same graph.
+        The restickify input pad chose the device dim through the producer's
+        write-dep host coordinates, indexed by a READ-view dim index: a
+        permuted view (a channel chunk of a transposed-layout buffer) pointed
+        at the wrong device dim, and the cat-via-mutation buffer's placeholder
+        producer (a zero-range ``constant(0)`` op) exposed no symbol at all,
+        crashing the assert. The pad now reuses the gate's read-side dim.
         """
         import torch.nn.functional as F
 
-        convs = []
-        for ci, co in ((128, 128), (64, 64), (32, 32), (32, 32), (64, 64)):
-            m = torch.nn.Conv2d(ci, co, 1).eval()
-            torch.nn.init.normal_(m.weight)
-            torch.nn.init.zeros_(m.bias)
-            convs.append(m)
-        A, C, D, E, Fc = convs
+        def make_convs():
+            convs = []
+            for ci, co in ((128, 128), (64, 64), (32, 32), (32, 32), (64, 64)):
+                m = torch.nn.Conv2d(ci, co, 1).eval()
+                torch.nn.init.normal_(m.weight, std=math.sqrt(1.0 / ci))
+                torch.nn.init.zeros_(m.bias)
+                convs.append(m)
+            return convs
+
+        def body(convs, x):
+            A, C, D, E, Fc = convs
+
+            def fn(x):
+                b = F.silu(A(x))
+                v = b.chunk(2, 1)[1]
+                h = F.silu(C(v))
+                c = h.chunk(2, 1)
+                d = F.silu(D(c[0])) + F.silu(E(c[1]))
+                return b, Fc(torch.cat([c[0], d], 1))
+
+            return fn(x)
+
+        x32 = torch.randn(1, 128, 40, 40)
+        # Reseed so the CPU and device conv copies get the same weights.
+        torch.manual_seed(7008)
+        cpu_convs = make_convs()
+        torch.manual_seed(7008)
+        dev_convs = [m.half().to(utils_inductor.DEVICE) for m in make_convs()]
+        ref = tuple(t.half() for t in body(cpu_convs, x32))
 
         def fn(x):
-            b = F.silu(A(x))
-            v = b.chunk(2, 1)[1]
-            h = F.silu(C(v))
-            c = h.chunk(2, 1)
-            d = F.silu(D(c[0])) + F.silu(E(c[1]))
-            return b, Fc(torch.cat([c[0], d], 1))
+            return body(dev_convs, x)
 
-        x = torch.randn(1, 128, 40, 40)
-        with self.assertRaises(torch._inductor.exc.InductorError):
-            torch.compile(fn, dynamic=False)(x.to("spyre").half())
+        self.compare_with_cpu(
+            fn, x32.half(), run_eager=False, cpu_eager_result=ref
+        )
 
     def test_interleaved_rope_cpu(self, x, cos_cache, sin_cache):
         """Interleaved RoPE as vLLM's ``ApplyRotaryEmb.forward_static`` reads it."""
