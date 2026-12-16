@@ -3936,8 +3936,17 @@ def test_implied_base_size_of_a_row_sub_region(base_shape, size, stride, offset)
         ((4, 64, 140), (4, 32, 70), (8960, 140, 1), 70, (4, 64, 140)),
         # A device layout that does not step by the 130-wide rows.
         ((8, 130), (8, 65), (130, 1), 65, (8, 65)),
+        # The 260 stride is the outer dim's: the layout has it, but its rows
+        # hold 3 sticks (130 wide), not the 5 a 260-wide row needs.
+        ((4, 2, 130), (4, 65), (260, 1), 65, (4, 2, 130)),
     ],
-    ids=["no_gap", "transposed", "outer_dim_not_dense", "layout_other_rows"],
+    ids=[
+        "no_gap",
+        "transposed",
+        "outer_dim_not_dense",
+        "layout_other_rows",
+        "row_stride_of_an_outer_dim",
+    ],
 )
 def test_implied_base_size_none(base_shape, size, stride, offset, stl_shape):
     from torch_spyre._inductor.propagate_layouts import _implied_base_size

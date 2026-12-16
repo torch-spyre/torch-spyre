@@ -3740,12 +3740,25 @@ def _implied_base_size(
 
     ``[8, 65]`` with stride ``[130, 1]`` steps over rows of 130: it is
     ``[:, k:k + 65]`` of an ``[8, 130]`` tensor, so the base size is
-    ``[8, 130]``.  Only the innermost dim may be narrower than the step of the
-    dim outside it; every outer dim must be dense.  When ``stl`` is given, the
-    input's device layout must also step by the same rows (a device stride
-    equal to the row stride), so the base is the tensor that layout was built
-    for; without it (an FX pass, before device layouts) only the strides are
-    checked.
+    ``[8, 130]``.
+
+    The layout does not record the host size it was built for, so the base is
+    inferred, under these assumptions, each checked here:
+
+    * the innermost dim is dense and narrower than the step of the dim outside
+      it (the row stride), and every other outer dim is dense, so the strides
+      describe one row-major tensor whose last dim is the row stride;
+    * when ``stl`` is given, it was built for rows of that width: it has a
+      device dim with the row stride as its host stride, and its stick dim
+      holds ``ceil(row / elems_per_stick)`` sticks.  ``[:, 0, 65:]`` of a
+      ``[4, 2, 130]`` tensor has stride ``[260, 1]`` and its layout has a 260
+      stride (the outer dim's), but 3 sticks per row, not 5, so it is refused.
+
+    Without ``stl`` (an FX pass, before device layouts) only the strides are
+    checked.  When a check fails the input keeps its own size, as before this
+    inference: a graph that needs the offset removed is then refused at
+    compile time ("no mechanism to resolve stick incompatibility"), not
+    computed wrong.
     """
     sizes, strides = list(real_input.shape), list(real_input.stride())
     if len(sizes) < 2 or strides[-1] != 1:
@@ -3756,6 +3769,11 @@ def _implied_base_size(
     # Any other stride pattern keeps the input's own size, as before.
     for d in range(len(sizes) - 2):
         if sizes[d] != 1 and strides[d] != strides[d + 1] * sizes[d + 1]:
+            return None
+    if stl is not None:
+        per_stick = stl.elems_per_stick()
+        sticks = [n for n, s in zip(stl.device_size, stl.stride_map) if s == per_stick]
+        if -(-row // per_stick) not in sticks:
             return None
     return [*sizes[:-1], row]
 

@@ -2683,6 +2683,30 @@ class TestUnalignedChunkIntoCatCompiled:
         ):
             torch.compile(lambda u: torch.stack([u, u * 2.0]), dynamic=False)(chunk)
 
+    @expects_raise
+    def test_chunk_whose_row_stride_is_an_outer_dims_is_rejected(self, dtype):
+        """A compiled chunk ``(t * 1.0)[:, 0, 65:]`` of a ``[4, 2, 130]`` tensor
+        ([4, 65], stride [260, 1], offset 65, no ``_base``), stacked with its
+        double.  Its device layout has the 260 stride, but as the outer dim's,
+        with 130-wide rows, so ``_implied_base_size`` does not take it for a
+        ``[4, 260]`` tensor; the input keeps its own size and raises as on
+        ``main``.
+        TODO(#7079): compiles once the planner removes an in-stick offset on
+        an edge into a fixed layout."""
+        x = cached_randn(
+            (4, 2, 130), dtype=dtype, differentiation=f"chunk_outer_row_{dtype}"
+        )
+        torch.compiler.reset()
+        chunk = torch.compile(lambda t: (t * 1.0)[:, 0, 65:], dynamic=False)(
+            x.to("spyre")
+        )
+        assert chunk.stride() == (260, 1) and chunk.storage_offset() == 65
+        torch.compiler.reset()
+        with pytest.raises(
+            InductorError, match="no mechanism to resolve stick incompatibility"
+        ):
+            torch.compile(lambda u: torch.stack([u, u * 2.0]), dynamic=False)(chunk)
+
 
 @pytest.mark.parametrize("dtype", DTYPES)
 class TestSize1RestickifyOfALaterStick:
