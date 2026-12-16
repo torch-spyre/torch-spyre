@@ -25,6 +25,9 @@ class Rule(Flag):
 
     ONE_REDUCTION_SPLIT = auto()  # at most one reduction axis is split
     TILES_OFF_STICK = auto()  # no tile of an output axis cuts a stick
+    RESIDENT_TILE_UNREDUCED = auto()  # a copied-out tile that stays resident has no
+    # reduction split
+    COPY_OUT_IN_HBM = auto()  # a copy-out lives in HBM
 
 
 class Optimization(Flag):

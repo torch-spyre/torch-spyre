@@ -12,37 +12,111 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from abc import ABC
+from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from enum import Enum
+from typing import TYPE_CHECKING, ClassVar
 
+from torch_spyre._inductor.core_mapping import PerCoreView
+from torch_spyre._inductor.ir import FixedTiledLayout
 
 if TYPE_CHECKING:
     from torch_spyre._inductor.work_division import Axis, CoreDivision
+
+
+class Memory(Enum):
+    LX = "lx"
+    HBM = "hbm"
 
 
 @dataclass(eq=False, kw_only=True)
 class Step(ABC):
     """One transform on a data edge. Never instantiated; each kind subclasses it.
 
-    ``name`` is the op's buffer name when the step was already an op, which
-    ``pinned`` marks.
+    ``layout`` and ``view`` are what the step writes; ``None`` keeps the input's.
+    ``position`` is the step's place on its edge. ``name`` is the op's buffer name
+    when the step was already an op. ``footprint`` is the per-core bytes the solve
+    placed, ``None`` while undecided.
     """
 
+    CHANGES: ClassVar[frozenset[str]]  # what it changes: "layout", "view", "memory"
     resident: bool | None = None
     offset: int | None = None
     footprint: int | None = None
     pinned: bool = False
+    position: int | None = None
+    layout: FixedTiledLayout | None = None
+    view: PerCoreView | None = None
     name: str | None = None
+
+    @abstractmethod
+    def accepts(
+        self, layout: FixedTiledLayout, view: PerCoreView | None, memory: Memory
+    ) -> bool:
+        """Whether the step may read an input with this layout and view from memory."""
+
+    @abstractmethod
+    def output(
+        self, layout: FixedTiledLayout, view: PerCoreView | None
+    ) -> tuple[FixedTiledLayout, PerCoreView | None]:
+        """The layout and view the step writes from the ones it reads."""
+
+
+@dataclass(eq=False, kw_only=True)
+class CopyOut(Step):
+    CHANGES = frozenset({"memory"})
+
+    def accepts(
+        self, layout: FixedTiledLayout, view: PerCoreView | None, memory: Memory
+    ) -> bool:
+        return True
+
+    def output(
+        self, layout: FixedTiledLayout, view: PerCoreView | None
+    ) -> tuple[FixedTiledLayout, PerCoreView | None]:
+        return layout, view
 
 
 @dataclass(eq=False, kw_only=True)
 class Restickify(Step):
+    CHANGES = frozenset({"layout"})
     # The op's iteration axes and its committed division; ``core_division`` is None when
     # the solve decides it. ``split_domain`` is the factors each axis may take.
     axes: tuple["Axis", ...] = ()
     core_division: "CoreDivision | None" = None
     split_domain: "dict[Axis, tuple[int, ...]] | None" = None
+    # How the op slices what it reads: a core-sliced resident source is safe to
+    # read when this is the source's own partition.
+    read_view: PerCoreView | None = None
     # The axis that walks the stick dim of what the op reads and of what it writes.
     read_stick_axis: "Axis | None" = None
     write_stick_axis: "Axis | None" = None
+
+    def accepts(
+        self, layout: FixedTiledLayout, view: PerCoreView | None, memory: Memory
+    ) -> bool:
+        # A resident source sliced across cores is the cross-frame hazard.
+        return not (memory is Memory.LX and view is not None and view.split_product > 1)
+
+    def output(
+        self, layout: FixedTiledLayout, view: PerCoreView | None
+    ) -> tuple[FixedTiledLayout, PerCoreView | None]:
+        return (
+            layout if self.layout is None else self.layout,
+            view if self.view is None else self.view,
+        )
+
+
+@dataclass(eq=False, kw_only=True)
+class Relayout(Step):
+    CHANGES = frozenset({"view"})
+
+    def accepts(
+        self, layout: FixedTiledLayout, view: PerCoreView | None, memory: Memory
+    ) -> bool:
+        return memory is Memory.LX
+
+    def output(
+        self, layout: FixedTiledLayout, view: PerCoreView | None
+    ) -> tuple[FixedTiledLayout, PerCoreView | None]:
+        return layout, view if self.view is None else self.view

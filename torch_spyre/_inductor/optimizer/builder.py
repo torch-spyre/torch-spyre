@@ -25,6 +25,7 @@ from torch._inductor.ir import (
 from torch._inductor.virtualized import V
 
 from torch_spyre._inductor.errors import Unsupported
+from torch_spyre._inductor.ir import FixedTiledLayout
 from torch_spyre._inductor.loop_facts import counted_loop_path, enclosing_loops
 from torch_spyre._inductor.loop_node import all_ops, is_loop_carry_storage
 from torch_spyre._inductor.padding import _restickify_input, is_restickify_op
@@ -80,20 +81,25 @@ def committed_core_division(
 
 
 def split_domain(
-    op: Operation, axes: tuple[Axis, ...]
+    op: Operation, axes: tuple[Axis, ...], tiling: TileSpec | None = None
 ) -> dict[Axis, tuple[int, ...]] | None:
     """The factors each axis of ``op`` may be split by: whole sticks where the axis
     is stuck, inside the op's allowed splits and its span floors, and only 1 where
-    the op blocks splitting. ``None`` for an op the work-division pass never
-    divides, or one whose span floors cannot be met."""
+    the op blocks splitting. Under a ``tiling`` they are the factors of one tile,
+    the frame the solve judges that tiling's divisions in: a tile can lift a span
+    floor the whole op has. ``None`` for an op the work-division pass never
+    divides, one whose span floors cannot be met, or a tiling with no per-tile
+    frame."""
     if not _has_span_floors(op):
         return None
     assert isinstance(op, ComputedBuffer)
     try:
-        context = work_division_context_for_op(op)
+        context = work_division_context_for_op(op, tiling=tiling)
     except Unsupported:
         return None
-    assert context is not None, "an untiled op always has a context"
+    if context is None:
+        assert tiling is not None, "an untiled op always has a context"
+        return None
     domain: dict[Axis, tuple[int, ...]] = {}
     for axis in axes:
         if axis.symbol not in context.it_space_adjusted:
@@ -223,7 +229,9 @@ class _Build:
         self.node_of[op.get_name()] = node
 
     def _add_restickify(self, op: ComputedBuffer) -> None:
+        assert isinstance(op.layout, FixedTiledLayout)
         source = _restickify_input(op, self.lowering)[0].name
+        depth = self.depth_of[source] + 1 if source in self.depth_of else 0
         axes = op_axes(op)
         by_symbol = {axis.symbol: axis for axis in axes}
         (read,) = [
@@ -237,10 +245,13 @@ class _Build:
             core_division=committed_core_division(op, axes, self.deferred),
             split_domain=split_domain(op, axes),
             pinned=True,
+            position=depth,
+            layout=op.layout,
         )
         self.graph.add_pinned_step(step)
         self.step_of[op.get_name()] = step
         self.restickify_source[op.get_name()] = source
+        self.depth_of[op.get_name()] = depth
 
     def _connect_edges(self) -> None:
         for node in self.graph.nodes:

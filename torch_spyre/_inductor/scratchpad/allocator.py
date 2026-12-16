@@ -2504,7 +2504,7 @@ class ScratchpadAllocator:
         - A buffer that is neither a graph input nor a graph output gets the LX allocation assigned
         to itself.  If it is a loop carry whose drain plan names a collective, a post-loop clone C
         is also inserted and the collective is made to read C."""
-        self._report_plan_violations(buffers)
+        self._report_plan_violations(graph, buffers, accepted_lx_relayouts)
         outputs = set(graph.get_output_names())
         inputs = set(graph.graph_input_names)
 
@@ -2641,13 +2641,24 @@ class ScratchpadAllocator:
         # the original graph, and post-grad no-op elimination has already run.
         materialize_lx_relayouts(graph, accepted_lx_relayouts)
 
-    def _report_plan_violations(self, buffers: Sequence[LifetimeBoundBuffer]) -> None:
+    def _report_plan_violations(
+        self,
+        graph: GraphLowering,
+        buffers: Sequence[LifetimeBoundBuffer],
+        accepted_lx_relayouts: Sequence[LXRelayoutPlan],
+    ) -> None:
         """Read the plan onto the optimization graph and report what the check
         finds, along with each op no node class matched."""
         if self._optimization_graph is None or self._hardware is None:
             return
         with timing_recorder.stage("stage:Scratchpad:check_plan"):
-            read_back_allocation(self._optimization_graph, self._hardware, buffers)
+            read_back_allocation(
+                self._optimization_graph,
+                self._hardware,
+                graph,
+                buffers,
+                accepted_lx_relayouts,
+            )
             violations = [
                 Violation("unmatched_op", name, f"no node class matches {kind}")
                 for name, kind in self._unmatched_ops

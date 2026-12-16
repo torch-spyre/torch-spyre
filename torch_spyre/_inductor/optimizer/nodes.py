@@ -34,6 +34,7 @@ from torch._inductor.ir import (
 )
 from torch._inductor.virtualized import V
 
+from torch_spyre._inductor.core_mapping import PerCoreView
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.ir import FixedTiledLayout
 from torch_spyre._inductor.loop_node import LoopCarryRecord
@@ -90,6 +91,7 @@ class OpNode(ABC):
     resident: bool | None = None
     offset: int | None = None
     footprint: int | None = None
+    view: PerCoreView | None = None
 
     def in_ports(self) -> tuple[InPort, ...]:
         """Every in port, in operand order."""
