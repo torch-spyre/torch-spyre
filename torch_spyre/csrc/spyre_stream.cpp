@@ -262,16 +262,28 @@ void SpyreStream::copyAsync(const at::Tensor& src, const at::Tensor& dst,
   const at::Tensor* cpu_tensor = host2device ? &src : &dst;
 
   if (host2device || device2host) {
+    // A D2H conversion first zero-fills dst's element count from the host
+    // pointer, so a dense destination at a storage offset is aliased to start
+    // at its first element. A view with gaps is passed as is.
+    at::Tensor host_alias;
+    if (device2host && cpu_tensor->storage_offset() != 0 &&
+        cpu_tensor->is_non_overlapping_and_dense()) {
+      host_alias = at::from_blob(cpu_tensor->data_ptr(), cpu_tensor->sizes(),
+                                 cpu_tensor->strides(), cpu_tensor->options());
+    }
+    // The alias owns no storage: lifetimes below hold cpu_tensor's.
+    const at::Tensor* host_view =
+        host_alias.defined() ? &host_alias : cpu_tensor;
     // DCI offsets are relative to storage, so pass the storage base and its
     // complete accessible extent rather than the tensor's logical view.
-    void* cpu_ptr = const_cast<void*>(cpu_tensor->storage().data());
-    const size_t host_capacity = cpu_tensor->storage().nbytes();
+    void* cpu_ptr = const_cast<void*>(host_view->storage().data());
+    const size_t host_capacity = host_view->storage().nbytes();
 
     // Get SpyreTensorLayout using the public API
     SpyreTensorLayout stl = get_spyre_tensor_layout(*dev_tensor);
 
     DataConversionInfo dci =
-        generate_dci(cpu_tensor, dev_tensor, stl, host2device);
+        generate_dci(host_view, dev_tensor, stl, host2device);
 
     // A DCI that describes a dense same-format copy is a no-op conversion.
     // Dropping it skips flex's host-side staging (deeptools::ConvertData runs

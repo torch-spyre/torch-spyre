@@ -1912,6 +1912,25 @@ class TestSpyre(TestCase):
             gap_nonzero = int(gap.ne(0).sum())
             self.assertEqual(gap_nonzero, 0, "device data spilled into the gap columns")
 
+    @parametrize("dtype", [torch.float16, torch.float32])
+    @parametrize(
+        "pinned", [False, True], name_fn=lambda p: "pinned" if p else "pageable"
+    )
+    def test_d2h_copy_leaves_host_before_the_view(self, pinned, dtype):
+        """D2H into a dense host view at a storage offset writes the view and
+        leaves the elements before it alone."""
+        ref = (torch.arange(64 * 64) % 900 + 1).reshape(64, 64).to(dtype)
+        dev = ref.to("spyre")
+        host_base = torch.full((256, 64), -1, dtype=dtype)
+        if pinned:
+            host_base = host_base.pin_memory()
+        expected = host_base.clone()
+        expected[64:128] = ref
+
+        host_base[64:128].copy_(dev)
+
+        torch.testing.assert_close(host_base, expected, rtol=0, atol=0)
+
     def test_scalar_tensor(self):
         """Test to ensure we have scalar tensor on Spyre"""
         scalar = torch.tensor(3.14, dtype=torch.float16, device="spyre")
