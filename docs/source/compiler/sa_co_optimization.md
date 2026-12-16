@@ -169,7 +169,7 @@ The tiling half is attached only where `CoOptimizingAllocator._solver_chooses_ti
 solver that both `generates_divisions()` and `chooses_tilings()` (this engine), and
 `config.auto_coarse_tiling` (off by default; see its comment).
 
-Three move types:
+Four move types:
 
 * **reorder** (weight 1.0) — a best-first reinsertion sweep. Lift one buffer out, probe every
   legal reinsertion position, and try them in descending packer-`quality()` order, accepting the
@@ -199,11 +199,16 @@ Three move types:
   `_trim_tilings_to_anchor_run` strips the `TileSpec` from every op outside the anchor's run and
   leaves its splits alone. Flip moves a boundary; recolor repaints a region.
 
-Both structural moves carry a short cold layout burst, so `pi` has adapted to the new footprints
-before the compound move is judged as a unit by one Metropolis test. The burst stops early for the
-same reason reorder does — as soon as every eligible buffer is resident.
+* **relayout** (weight 0.1) — switch one relayout copy on or off, together with the divisions it
+  needs to pay. Offered only on a graph with relayout copies and a cost objective; see
+  [LX relayouts](#lx-relayouts).
 
-Once no move applies at all (every eligible buffer resident and neither structural move
+The structural moves (flip, recolor and relayout) carry a short cold layout burst, so `pi` has
+adapted to the new footprints before the compound move is judged as a unit by one Metropolis test.
+The burst stops early for the same reason reorder does — as soon as every eligible buffer is
+resident.
+
+Once no move applies at all (every eligible buffer resident and no structural move
 available), nothing can change the state again, so the cool ends there rather than spending its
 remaining budget.
 

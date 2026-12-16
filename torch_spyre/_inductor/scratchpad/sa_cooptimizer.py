@@ -166,11 +166,12 @@ def _step_budget(n: int) -> int:
 # while every eligible buffer is resident, and relayout's on a graph with no
 # relayout copy (see :meth:`_applicable_moves`).
 #
-# These and the three knobs below are the best point of the #5528 sweep (a
-# fractional factorial over all six, with best-of-N restarts). Against the
-# earlier setting (reorder 0.5, recolor 0.2, relayout 0.2, burst 0.1, anchor
-# 0.5, cooling span 1000) they anneal about 10% faster at equal steps; the
-# energy is no worse, but its gain was not significant on held-out models.
+# These and the three knobs below are a point on the #5528 sweep's energy /
+# solve-time front (a fractional factorial over all six, with best-of-N
+# restarts), chosen for speed. Against the earlier setting (reorder 0.5,
+# recolor 0.2, relayout 0.2, burst 0.1, anchor 0.5, cooling span 1000) at the
+# same budget, they take about 10% less solve time on tuning and held-out
+# models alike; their energy cannot be told apart from it on held-out models.
 _MOVE_WEIGHTS = {"reorder": 1.0, "flip": 0.3, "recolor": 0.1, "relayout": 0.1}
 
 # Layout-burst length as a fraction of the buffer count. The burst warms ``pi`` to
