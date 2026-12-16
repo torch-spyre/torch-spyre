@@ -56,6 +56,7 @@ from torch_spyre._inductor.pass_utils import (
     op_short_name,
 )
 from torch_spyre._C import get_device_size_in_bytes
+from torch_spyre._inductor.core_mapping import CompletedReduction
 from torch_spyre._inductor.work_division import (
     OpSplitSpace,
     ResidencyEdge,
@@ -70,6 +71,7 @@ from torch_spyre._inductor.work_division import (
     work_division_context_for_op,
     work_division_splits_are_legal,
     _core_division,
+    _completed_reduction_for_div,
     _reduction_syms,
     _view_for_div,
 )
@@ -159,15 +161,18 @@ from torch_spyre._inductor.scratchpad.lx_relayout import (
     _unsupported_relayout_transition_reason,
     collect_lx_relayout_plans,
     materialized_lx_relayouts,
+    check_completed_reduction_plans,
     FiredRelayoutGroup,
     core_domain_rejection,
+    completed_reduction_pair_price,
     grouped_gather_rejection,
     LXRelayoutPlan,
     materialize_lx_relayouts,
     partition_footprint,
     RelayoutCandidate,
+    RelayoutPrice,
     solver_relayout_edge_context,
-    solver_relayout_pair_cost,
+    solver_relayout_pair_price,
     prefix_lx_contraction_axis,
     prefix_lx_gather_source,
     local_lx_subrange_source,
@@ -3561,8 +3566,10 @@ def check_priced_footprints(
     predicted tile by ``output_partition`` (``tile_sizes``); the apply divides
     the op's ranges per dim and rebuilds the device layout through
     ``_resize_device_layout``. Those agree only if resizing divides the
-    device byte size exactly -- plausible, since ``build_tiling_space`` never
-    tiles the stick dim, but per-dim device padding could re-round. An
+    device byte size exactly. That is plausible: ``build_tiling_space`` never
+    tiles the stick dim, and the one stick-dim tiling a span-overflow menu
+    holds is the planner's, which ``_post_tile_stick_alignment_error`` keeps to
+    whole sticks. But per-dim device padding could re-round. An
     applied footprint *larger* than the priced one would overlap whatever
     was packed above this buffer's LX interval; a smaller one only leaves
     part of the interval unused, so it is logged rather than refused.
@@ -4022,10 +4029,12 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 [bufmap[name] for name in feature_names]
             )
             # Then the tilings of the span-overflow menus: among plans priced
-            # equally, an op takes the fewest tiles.
+            # equally, an op takes the fewest tiles, then the tiling first on
+            # its menu (the planner's, when the solve did not refuse it).
+            menu_buffers = [bufmap[name] for name in sorted(menus) if name in bufmap]
             tile_tiebreak = self._extra_tile_tiebreak(
-                [bufmap[name] for name in sorted(menus) if name in bufmap]
-            )
+                menu_buffers
+            ) + self._planner_tiling_tiebreak(menu_buffers, menus)
             cost_expr = cost_expr + core_tiebreak + tile_tiebreak
         result = solver.plan_layout_and_core_divisions(cost_expr)
         if any(buffer.lx_relayout_plans for buffer in result):
@@ -4130,6 +4139,38 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 for buf in buffers
                 if isinstance(buf, CoreDivisionBuffer)
                 for count in buf.sym_tile_counts.values()
+            )
+        )
+
+    @staticmethod
+    def _planner_tiling_tiebreak(
+        buffers: Sequence[LifetimeBoundBuffer],
+        menus: Mapping[str, tuple[TileSpec, ...]],
+    ):
+        """``CostParams.planner_tiling_tiebreak_ns`` for each of ``buffers``' ops
+        that takes a tiling other than the first on its span-overflow menu. It
+        orders the ties the extra-tile term leaves, such as the same count on
+        two dims, which the solver would otherwise break by whichever search
+        worker finishes first.
+
+        The first on the menu is the planner's tiling, unless
+        ``_tiling_refusal`` refused it (an axis that lowers to no loop, or no
+        legal core split per tile). Then it is the first of the other tilings,
+        and the plan is still deterministic."""
+        rate = _COST_PARAMS.planner_tiling_tiebreak_ns
+        return sympy.sympify(
+            sum(
+                rate
+                * (
+                    1
+                    - sum(
+                        sympy.KroneckerDelta(buf.sym_division, i)
+                        for i, division in enumerate(buf.core_divisions)
+                        if division.tiling == menus[buf.name][0]
+                    )
+                )
+                for buf in buffers
+                if isinstance(buf, CoreDivisionBuffer) and len(menus[buf.name]) > 1
             )
         )
 
@@ -4290,6 +4331,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         # solve committed no division to keeps the split the pass would have
         # given it, exactly as when the pass ran up front.
         divide_deferred_ops(graph)
+        check_completed_reduction_plans(graph, accepted_lx_relayouts)
         commit_lx_views(
             graph,
             allocation,
@@ -4989,7 +5031,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         relayout_view_groups: dict[str, dict[object, int]] = {}
         # Relayout prices by geometry, shared by every consumer of this plan
         # (see _cd_parent_relayouts).
-        relayout_pair_costs: dict[tuple, Optional[float]] = {}
+        relayout_pair_costs: dict[tuple, Optional[RelayoutPrice]] = {}
         program.check_current(graph, where="_build_cd_bound_buffers")
         uses_by_buffer = liveness(program)
         live_ranges = buffer_lifetimes(program)
@@ -5954,7 +5996,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         cd_parent_matches: Optional[dict[str, list[tuple[int, int]]]] = None,
         *,
         carry_writers: Mapping[str, Sequence[str]],
-        pair_costs: dict[tuple, Optional[float]],
+        pair_costs: dict[tuple, Optional[RelayoutPrice]],
         view_groups: dict[str, dict[object, int]],
         program: LoopProgram,
     ) -> dict[str, list[RelayoutCandidate]]:
@@ -5973,16 +6015,16 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         ``_add_carry_writer_edges`` returns; it is a required argument, so the
         writers are recorded before any candidate is built. The per-pair gates
         (permutation compatibility, projectable ownership on both frames, the
-        law's fitted split range) live in ``solver_relayout_pair_cost``. Gated
-        on the solver's ``decides_lx_relayouts`` and on
-        ``config.lx_solver_relayout``.
+        law's fitted split range) live in ``solver_relayout_pair_price``. Gated
+        on the solver's ``decides_lx_relayouts``, ``config.lx_planner_relayout``
+        and ``config.lx_solver_relayout``.
 
         ``cd_parent_matches`` (the caller's own ``_cd_parent_matches`` result)
         gives a coarse-tiled parent's cap-and-rank step the other parents'
         already-free divisions, so it won't drop the one group that would let
         this parent join them.
 
-        ``pair_costs`` caches ``solver_relayout_pair_cost`` by geometry for the
+        ``pair_costs`` caches ``solver_relayout_pair_price`` by geometry for the
         whole plan; the caller owns it.
 
         ``view_groups`` is the plan's interning table of destination views,
@@ -5996,6 +6038,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         """
         if (
             not self._decides_lx_relayouts
+            or not config.lx_planner_relayout
             or not config.lx_solver_relayout
             or config.ktir_emitter
         ):
@@ -6038,14 +6081,33 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             parent_divs = divisions[parent]
             # Same per-candidate view screens as _cd_parent_matches: the source
             # gets LX-pinned exactly like a matched producer, so the same
-            # coherence bars apply (partial-reduction write, unrepresentable
-            # slicing). Movement is checked on the complete per-core views.
-            prod_views: list[Optional[PerCoreView]] = [
-                view if repr_ok and not partial else None
-                for view, partial, repr_ok in self._views_for_divs(
+            # coherence bars apply (unrepresentable slicing). A partial-reduction
+            # write is the exception: a matmul's finished value is offered only
+            # as the source of a completed-reduction copy. Movement is checked
+            # on the complete per-core views.
+            prod_views: list[Optional[PerCoreView]] = []
+            prod_reductions: list[Optional[CompletedReduction]] = []
+            for cd, (view, partial, repr_ok) in zip(
+                parent_divs,
+                self._views_for_divs(
                     parent_op, write_dep, parent, parent_divs, prep_cache
+                ),
+            ):
+                reduction = None
+                if repr_ok and partial:
+                    # A split reduction leaves its finished value on one core of
+                    # each reduction group. The copy reads only those cores, so
+                    # the source stays pinned for it. No consumer reads the
+                    # buffer directly. A local subrange of the result is not
+                    # certified after a completed-reduction copy.
+                    if not local_subrange and config.lx_completed_reduction_relayout:
+                        reduction = _completed_reduction_for_div(
+                            parent_op, write_dep, parent, cd, prep_cache
+                        )
+                prod_views.append(
+                    view if repr_ok and (not partial or reduction is not None) else None
                 )
-            ]
+                prod_reductions.append(reduction)
             cons_views: list[Optional[PerCoreView]] = [
                 view if repr_ok else None
                 for view, _partial, repr_ok in self._views_for_divs(
@@ -6123,10 +6185,11 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             for i, pv in enumerate(prod_views):
                 if pv is None or _candidate_tiled(parent_divs[i]):
                     continue
+                reduction = prod_reductions[i]
                 for j, cv in enumerate(cons_views):
                     # Physical ownership, not structural equality: two slot
                     # spellings of one partition are a match, never a shuffle.
-                    if cv is None or pv.same_partition(cv):
+                    if cv is None or (reduction is None and pv.same_partition(cv)):
                         continue
                     if (
                         padded_axis is not None
@@ -6150,10 +6213,13 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                     # The committed collector's consumer rules (#3440): the core
                     # domains, then the gather rule on the destination view; the
                     # geometric half is movement_supported's, inside the pair cost.
-                    if core_domain_rejection(ncores, dst_cores):
-                        continue
-                    if grouped_gather_rejection(consumer_op, ncores, cv):
-                        continue
+                    # A split-reduction source takes the completed-reduction
+                    # route rules in its pair cost instead.
+                    if reduction is None:
+                        if core_domain_rejection(ncores, dst_cores):
+                            continue
+                        if grouped_gather_rejection(consumer_op, ncores, cv):
+                            continue
                     if _projected(pv, prod_coords, prod_space, "prod") is None:
                         continue
                     # The relayout copy iterates the producer's shape, so the
@@ -6178,9 +6244,11 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                     # Distinct per-core views that collapse to one logical work
                     # division would codegen as a plain identity copy with the
                     # cross-core movement silently omitted (#3926); the solver
-                    # must never be offered such a pair.
+                    # must never be offered such a pair. A completed reduction
+                    # is exempt: its source cores are named explicitly.
                     if (
-                        _unsupported_relayout_transition_reason(
+                        reduction is None
+                        and _unsupported_relayout_transition_reason(
                             src_division, dst_division
                         )
                         is not None
@@ -6199,6 +6267,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                     key = (
                         pv,
                         cv,
+                        reduction,
                         ncores,
                         dst_cores,
                         tuple(device_dims),
@@ -6206,23 +6275,44 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                         dtype_bytes,
                     )
                     if key not in pair_costs:
-                        pair_costs[key] = solver_relayout_pair_cost(
-                            pv,
-                            cv,
-                            ncores,
-                            device_dims,
-                            out_elems,
-                            dtype_bytes,
-                            destination_num_cores=dst_cores,
-                        )
-                    cost = pair_costs[key]
-                    if cost is None:
+                        if reduction is None:
+                            pair_costs[key] = solver_relayout_pair_price(
+                                pv,
+                                cv,
+                                ncores,
+                                device_dims,
+                                out_elems,
+                                dtype_bytes,
+                                destination_num_cores=dst_cores,
+                            )
+                        else:
+                            pair_costs[key] = completed_reduction_pair_price(
+                                pv,
+                                cv,
+                                reduction,
+                                ncores,
+                                device_dims,
+                                out_elems,
+                                dtype_bytes,
+                                destination_num_cores=dst_cores,
+                            )
+                    price = pair_costs[key]
+                    if price is None:
+                        continue
+                    # An ordinary relayout is offered only at a price the law was
+                    # fitted for: a gather into a matmul's replicated operand
+                    # measured well above it outside that range. A copy of a
+                    # finished split reduction has no fitted price; it is offered
+                    # at the law's estimate, which measured within 2% of the HBM
+                    # path it replaces on the replicated matmul-operand geometry
+                    # (see the PR description).
+                    if reduction is None and not price.fitted:
                         continue
                     # pair_costs is a plan-wide cache keyed on geometry alone
                     # (shared across parents), so the trip multiplier is
                     # applied to this candidate's own cost, never written
                     # back into the cached value.
-                    cost = cost * loop_trip_count
+                    cost = price.ns * loop_trip_count
                     candidates.append(
                         RelayoutCandidate(
                             parent=parent,
@@ -6235,6 +6325,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                             cost_ns=cost,
                             source_footprint_bytes=source_span,
                             destination_footprint_bytes=destination_span,
+                            reduction=reduction,
                         )
                     )
             consumer_costs = None
@@ -6441,21 +6532,18 @@ def allocator_plans_span_overflow(
     menus. That is CP-SAT with ortools. The annealer and the placement-only
     allocators keep the pass. Work division must
     be left to the solve as well (:func:`solve_decides_work_division`), because
-    the planner's tilings are then applied after work division. A graph with
-    sharded placements keeps the pass: the shard plan, which runs after the
-    pass, must see every op that reads a sharded buffer, and tiling adds such
-    ops.
-    """
-    from torch_spyre._inductor.sharded_hbm import graph_placements
+    the planner's tilings are then applied after work division.
 
+    A graph with sharded placements is planned here too, so the answer does not
+    depend on ``graph``; callers and tests still pass it.
+    """
+    del graph
     if config.ignore_span_overflow_hints or not solve_decides_work_division():
         return False
-    if not (
+    return (
         isinstance(allocator, CoOptimizingAllocator)
         and allocator.takes_span_overflow_tilings
-    ):
-        return False
-    return not graph_placements(graph)
+    )
 
 
 def solve_decides_span_overflow_tiling(graph: GraphLowering) -> bool:

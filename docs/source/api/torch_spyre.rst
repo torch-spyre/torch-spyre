@@ -730,8 +730,14 @@ Environment Variables
      - Use the co-optimizing LX allocator strategy (default ``1``)
    * - ``CPSAT_TIME_LIMIT_SECONDS``
      - Wall-clock budget for one CP-SAT solve (default ``60``; ``0``
-       disables the limit). Applies separately to each optimization phase.
-       A timeout may return a feasible plan without proving optimality.
+       disables the limit). Applies to the cost-objective solve, or to each
+       stage of the lexicographic ladder separately (the ladder runs without
+       a cost objective, or in its place under
+       ``CPSAT_TABLE_LOWERING_FALLBACK``). A solve that stops at the limit
+       with an incumbent returns a feasible plan not proven optimal and logs a
+       warning naming the solve: ``cost objective``, or the ladder stage
+       (``residency``, ``cut tiebreak``, ``parallelism``, ``division shape``,
+       ``tile count``).
    * - ``CPSAT_TABLE_CAP``
      - The largest table, in entries, that the table lowering of the CP-SAT
        cost objective (``scratchpad/cpsat_table_lowering.py``) makes
@@ -850,6 +856,11 @@ Environment Variables
        else about the plan changes. Unlike ``SPYRE_LX_PLANNER_RELAYOUT=0``,
        restickify residency and fused-axis views stay on. Used by the
        cost-model sweep to measure the spill side of an edge
+   * - ``SPYRE_LX_COMPLETED_REDUCTION_RELAYOUT``
+     - Let a split reduction's finished value stay in LX as the source of a
+       relayout copy that reads only the finishing cores (default ``1``). Set
+       ``0`` to keep those results in HBM while ordinary relayouts stay on,
+       rolling back only this feature
    * - ``SPYRE_LX_SOLVER_RELAYOUT_GROUPS_PER_EDGE``
      - Number of destination views the CP-SAT relayout enumeration keeps per
        (source, consumer) edge, cheapest first (default ``4``; ``0`` keeps

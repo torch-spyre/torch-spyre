@@ -23,7 +23,7 @@ from torch._inductor.virtualized import V
 from .ir import SpyreConstantFallback
 from .logging_utils import get_inductor_logger
 from .read_copy_elision import ReadCopyElisionRecord
-from .loop_node import OpsView, remove_op
+from .loop_node import OpsView, flat_view, hoist_to_front, remove_op
 from .pass_utils import NameSwapHandler, invalidate_op_read_writes, set_inner_fn
 from .provenance import merge_provenance
 
@@ -75,7 +75,7 @@ def _patch_inner_fn(consumer: ComputedBuffer, name_map: dict[str, str]) -> None:
 
 
 def _build_reverse_consumer_index(
-    operations: list[Operation],
+    operations: list[Operation] | OpsView,
     duplicate_names: set[str],
 ) -> dict[str, list[Operation]]:
     """Build a name -> [Operations that read this name] index for the given
@@ -163,7 +163,7 @@ def _redirect_consumers(
 
 
 def _drop_constant(
-    operations: list[Operation],
+    operations: list[Operation] | OpsView,
     dup: SpyreConstantFallback,
     canonical: SpyreConstantFallback,
 ) -> None:
@@ -216,7 +216,7 @@ def dedup_and_promote_constants(graph: GraphLowering) -> None:
     consumer-discovery term and is intentionally not batched in this
     change.
     """
-    operations = graph.operations
+    operations = flat_view(graph.operations)
 
     # --- Step 1: group by identity key ---
     groups: dict[tuple, list[SpyreConstantFallback]] = {}
@@ -290,17 +290,9 @@ def dedup_and_promote_constants(graph: GraphLowering) -> None:
     constants = [op for op in operations if isinstance(op, SpyreConstantFallback)]
     if not constants:
         return
-    if isinstance(operations, OpsView):
-        # A constant in a loop body leaves it: its key is a scalar, a dtype and a
-        # device, so it cannot depend on the iteration. A flat
-        # ``operations[:] = ...`` would only move it to the head of its own body.
-        operations.hoist_to_front(constants)
-    else:
-        # No nodes (the view branch above is the nested graph): a plain list.
-        non_constants = [
-            op for op in operations if not isinstance(op, SpyreConstantFallback)
-        ]
-        operations[:] = constants + non_constants
+    # A constant in a loop body leaves it: its key is a scalar, a dtype and a
+    # device, so it cannot depend on the iteration.
+    hoist_to_front(operations, constants)
     logger.debug(
         "dedup_and_promote_constants: %d constant(s) promoted to front of operations",
         len(constants),

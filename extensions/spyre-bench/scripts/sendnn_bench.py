@@ -22,6 +22,7 @@ torch-spyre's own benchmark_id, and v_benchmark_backend_compare pairs the two.
     sendnn_bench.py status
     sendnn_bench.py provision --suite ~/spyre-perf-suite
     sendnn_bench.py run --ops-only --out sendnn-results
+    sendnn_bench.py shrink                # back to the manifest's floor, surplus cards released
     sendnn_bench.py down                  # scale to 0, give the cards back
 
 `--cases-file` is what makes this the *same* benchmark as the new stack's: it
@@ -190,6 +191,31 @@ def why_not_ready():
     return "\n".join(lines)
 
 
+def _refused(proc):
+    """Whether the API refused this for want of a grant, read from what the client said.
+
+    Not a SelfSubjectAccessReview: this account may not create one, and `oc auth can-i` then
+    answers `no` for things it can in fact do -- gating on that would refuse every claim on a
+    correctly granted cluster. A real refusal is unambiguous in the output ("Error from server
+    (Forbidden): ... cannot patch resource ..."), so the attempt itself is the question.
+    """
+    text = ((proc.stderr or "") + (proc.stdout or "")).lower()
+    return "forbidden" in text or "cannot " in text
+
+
+def _grant_hint(verb, resource, subresource=""):
+    """What to run when a grant is missing. The Role ships beside the workload, so the usual
+    cause is a cluster copy left behind by a manifest change rather than a policy decision."""
+    sub = f" --subresource={subresource}" if subresource else ""
+    return (
+        f"the leg's ServiceAccount cannot {verb} {resource}{sub} in {NAMESPACE}; the cluster's "
+        f"Role is behind {DEPLOY_DIR.name}/rbac.yaml. Apply it, then confirm:\n"
+        f"  oc apply -f extensions/spyre-bench/deploy/sendnn/rbac.yaml\n"
+        f"  oc auth can-i {verb} {resource}{sub} -n {NAMESPACE} "
+        f"--as=system:serviceaccount:{NAMESPACE}:sendnn-bench"
+    )
+
+
 def _safe_owner(owner):
     """`owner` as the tail of a label value: alphanumerics and `-_.`, short enough to leave room."""
     safe = "".join(c if (c.isalnum() or c in "-_.") else "-" for c in owner).strip("-_.")
@@ -240,6 +266,10 @@ def claim_pod(owner, wait=0, steal_after=0):
             if took.returncode == 0:
                 log(f"claimed {name}")
                 return name
+            # A refusal is not contention: every retry is refused the same way, so waiting the
+            # full --wait and then reporting "no free replica" would blame the wrong thing.
+            if _refused(took):
+                raise Fail("a shard cannot claim a replica: " + _grant_hint("patch", "pods"))
             # Lost the race, or the pod changed under us; the next read sees the winner's label.
             log(f"{name}: claim not taken ({(took.stderr or '').strip()[:120]})")
         if time.monotonic() >= deadline:
@@ -296,6 +326,29 @@ def cmd_down(a):
     """Scale to zero so the cards go back, keeping the objects for next time."""
     oc("scale", DEPLOYMENT, "--replicas=0", capture=False)
     log("scaled to 0; cards released. `up` brings it back.")
+    return 0
+
+
+def cmd_shrink(a):
+    """Scale back to the manifest's floor once the run that widened the pool is over.
+
+    `scale` sizes the pool to the selection's shards (one replica per card), and nothing
+    took the surplus back afterwards, so every run left one card per shard checked out
+    until the next run or a manual `down`. The floor is the manifest's own replicas, kept
+    for failover.
+
+    Skipped while any replica is still claimed: the pool is shared with other legs, and a
+    claim is the only thing that says someone is measuring on it right now.
+    """
+    rows = pods(detail=True)
+    claimed = [name for name, _, _, claim, _ in rows if claim]
+    if claimed:
+        log(f"{len(claimed)} replica(s) still claimed ({', '.join(claimed)}); leaving the pool as it is")
+        print(f"replicas={len(rows)}")
+        return 0
+    oc("scale", DEPLOYMENT, f"--replicas={MIN_REPLICAS}", capture=False)
+    log(f"scaled back to {MIN_REPLICAS}; the surplus cards are released")
+    print(f"replicas={MIN_REPLICAS}")
     return 0
 
 
@@ -419,7 +472,25 @@ def cmd_scale(a):
     want = a.replicas if a.replicas is not None else replicas_for(shards, a.min, a.max)
     if shards and want < len(shards):
         log(f"{len(shards)} shard(s) but at most {want} replica(s): they will queue, not run short")
-    oc("scale", DEPLOYMENT, f"--replicas={want}", capture=False)
+    # Widening the pool is an optimisation; measuring is the job. A cluster that will not let this
+    # leg scale still has replicas to measure on, and `claim` below waits for a free one -- so a
+    # refusal costs width, not the run, and must not fail an advisory leg. Only the claim is
+    # load-bearing, and it reports its own grant.
+    scaled = oc("scale", DEPLOYMENT, f"--replicas={want}", check=False)
+    if scaled.returncode != 0:
+        standing = len([n for n, r, _ in pods() if r])
+        # `oc scale` is the one call that hides a refusal: it reports `error: no objects passed
+        # to scale` with the Forbidden nowhere in its output, because it could not read the
+        # Deployment first. So say what it said AND what the usual cause is, rather than guess.
+        why = (
+            (scaled.stderr or scaled.stdout or "").strip()[:200]
+            + "\n"
+            + _grant_hint("patch", "deployments.apps/sendnn-bench", "scale")
+        )
+        log(f"the pool stays at {standing} Ready replica(s); shards will share those.\n{why}")
+        print(f"replicas={standing}")
+        _github_output({"replicas": str(standing), "ready": str(standing), "scaled": "false"})
+        return 0
     log(f"scaled to {want}; waiting up to {a.wait}s for {want} Ready replica(s)")
     deadline = time.monotonic() + a.wait
     while True:
@@ -434,7 +505,7 @@ def cmd_scale(a):
             break
         time.sleep(10)
     print(f"replicas={want}")
-    _github_output({"replicas": str(want), "ready": str(len([n for n, r, _ in pods() if r]))})
+    _github_output({"replicas": str(want), "ready": str(len([n for n, r, _ in pods() if r])), "scaled": "true"})
     return 0
 
 
@@ -485,8 +556,14 @@ def cmd_run(a):
     scope = " ".join(suite_scope_args(asked))
     extra = " ".join(a.suite_arg or [])
     # --no-experimental matches the new stack's `make tests TEST_TYPE=perf`.
+    # HOME is "/" in the pod (the image's non-root uid has no writable home) and the
+    # root filesystem is read-only, so anything that caches under ~/. fails before it
+    # measures: the granite launcher's dependency checkout first of all, with
+    #   mkdir: cannot create directory '//.cache': Permission denied
+    # and then "sendnn setup failed". The emptyDir scratch is writable; point HOME there.
     suite_cmd = (
         f"source {PROFILE} >/dev/null 2>&1 || true; "
+        f"export HOME={WORK}; "
         f"rm -rf {OUT_DIR} && mkdir -p {OUT_DIR} && "
         f"{entry} --mode {SUITE_MODE} --no-experimental --stacks sendnn {scope} {extra} "
         f"--report {OUT_DIR}/{REPORT} 2>&1 | tee {OUT_DIR}/{SUITE_LOG}; "
@@ -524,6 +601,20 @@ def cmd_run(a):
             # looks for a sendnn counterpart only for granite), so a short report is expected for
             # some selections and has to be readable as that rather than as a broken run.
             log("not measured on the old stack: " + ", ".join(missing))
+    # A shard whose every selected case is absent from the old stack has nothing to record.
+    # That is an expected N/A, not a broken run: name the gap, record nothing (an empty report
+    # must not reach the ingest), and let the shard finish green with its `missing` output.
+    if cases and not matched:
+        stamp = started.isoformat().replace("+00:00", "Z")
+        log(f"none of this shard's {len(cases)} case(s) are measured on the old stack; nothing to record")
+        print("report=")
+        print(f"triggered-at={stamp}")
+        print("image=")
+        _github_output({
+            "report": "", "triggered-at": stamp, "sections": "0", "image": "",
+            "matched": "0", "missing": ",".join(missing),
+        })  # fmt: skip
+        return 0
     # After the filter, so a selection whose sections all got dropped fails here rather than
     # recording an empty report as a successful comparison.
     n = check_report(report)
@@ -742,6 +833,10 @@ def parser():
 
     down = sub.add_parser("down", help="scale to 0 and release the cards")
     down.set_defaults(fn=cmd_down)
+
+    shr = sub.add_parser("shrink", help="scale back to the manifest's floor after a run")
+    # No arguments: the floor is the manifest's own replica count (SENDNN_MIN_REPLICAS).
+    shr.set_defaults(fn=cmd_shrink)
 
     st = sub.add_parser("status", help="which replicas are Ready")
     st.set_defaults(fn=cmd_status)
