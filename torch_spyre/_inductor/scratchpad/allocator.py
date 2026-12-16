@@ -1293,6 +1293,8 @@ class ScratchpadAllocator:
     """
 
     _decides_lx_relayouts: bool = False
+    # Whether every op's work division is committed before the solve.
+    _division_is_fixed: bool = True
 
     def __init__(
         self,
@@ -1406,7 +1408,9 @@ class ScratchpadAllocator:
         )
         with timing_recorder.stage("stage:Scratchpad:build_graph"):
             builder = Builder(self._hardware)
-            self._optimization_graph = builder.build(graph)
+            self._optimization_graph = builder.build(
+                graph, division_is_fixed=self._division_is_fixed
+            )
             self._unmatched_ops = builder.unmatched
         buffers = self._prepare_buffers(
             graph,
@@ -3777,6 +3781,8 @@ class _DivisionMap(NamedTuple):
 
 @_time_hooks
 class CoOptimizingAllocator(ScratchpadAllocator):
+    _division_is_fixed = False
+
     def __init__(
         self,
         layout_planning: type[CoreDivisionLayoutSolver],

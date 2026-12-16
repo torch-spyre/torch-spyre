@@ -90,7 +90,7 @@ def chain(count=3, **fields):
             name=f"n{i}",
             layout=tiled_layout([4, 128]),
             axes=(ROWS, REDUCED),
-            out=OutPort(),
+            out=OutPort(index=sympy.Symbol("i")),
             inputs=ports if i else (),
             **fields,
         )
@@ -126,6 +126,8 @@ def test_always_names_one_function_per_always_on_rule():
         "core_budget",
         "residency",
         "lx_fit",
+        "lx_no_overlap",
+        "in_place",
         "restickify_where_stick_differs",
         "steps_read_their_input",
         "consumer_reads_the_edge_view",
@@ -205,6 +207,128 @@ def test_lx_fit_keeps_a_box_inside_the_card(offset, footprint, fits):
         assert rules(check_decisions(graph, HARDWARE)) == ["lx_fit"]
 
 
+def test_lx_no_overlap_rejects_two_live_boxes_sharing_bytes():
+    graph, (a, b, c) = chain()
+    placed(a, 0, 256)
+    placed(b, 128, 256)
+    (violation,) = check_decisions(graph, HARDWARE)
+    assert (violation.rule, violation.subject) == ("lx_no_overlap", "n1")
+    assert "n0" in violation.detail
+
+
+def test_lx_no_overlap_lets_boxes_that_are_never_live_together_share_bytes():
+    graph, (a, b, c) = chain()
+    placed(a, 0, 256)
+    placed(c, 0, 256)
+    assert check_decisions(graph, HARDWARE) == []
+
+
+def test_lx_no_overlap_lets_an_in_place_pair_share_its_bytes():
+    graph, (a, b, _) = chain()
+    placed(a, 0)
+    placed(b, 0)
+    b.in_ports()[0].edge.in_place = True
+    assert check_decisions(graph, HARDWARE) == []
+    b.in_ports()[0].edge.in_place = False
+    assert rules(check_decisions(graph, HARDWARE)) == ["lx_no_overlap"]
+
+
+def test_lx_no_overlap_holds_an_input_from_its_first_read():
+    graph = SpyreOptimizationGraph()
+    early = graph.add(
+        InputNode(name="early", layout=tiled_layout([4, 128]), out=OutPort())
+    )
+    late = graph.add(
+        InputNode(name="late", layout=tiled_layout([4, 128]), out=OutPort())
+    )
+    port = InPort(name="in0", operand=0, index=sympy.Symbol("i"), source="late")
+    consumer = graph.add(
+        PointwiseNode(
+            name="use",
+            layout=tiled_layout([4, 128]),
+            axes=(),
+            out=OutPort(),
+            inputs=(port,),
+        )
+    )
+    graph.connect(late.out, port)
+    placed(early, 0)
+    placed(late, 0)
+    early.live_from, early.live_until = 0, 1
+    late.live_from = 2
+    assert check_decisions(graph, HARDWARE) == []
+    late.live_from = None
+    assert rules(check_decisions(graph, HARDWARE)) == ["lx_no_overlap"]
+    assert consumer.name == "use"
+
+
+def test_a_live_until_holds_a_box_past_its_last_read():
+    graph, (a, b, c) = chain()
+    placed(a, 0)
+    placed(c, 0)
+    a.live_until = 2
+    assert rules(check_decisions(graph, HARDWARE)) == ["lx_no_overlap"]
+
+
+def handed_over():
+    graph, (a, b, c) = chain()
+    placed(a, 0)
+    placed(b, 0)
+    edge = b.in_ports()[0].edge
+    edge.in_place = True
+    return graph, a, b, edge
+
+
+def test_in_place_accepts_a_clean_handover():
+    graph, *_ = handed_over()
+    assert check_decisions(graph, HARDWARE) == []
+
+
+@pytest.mark.parametrize(
+    "spoil",
+    [
+        pytest.param(lambda a, b, e: setattr(b, "offset", 128), id="offset"),
+        pytest.param(lambda a, b, e: setattr(b, "footprint", 256), id="footprint"),
+        pytest.param(lambda a, b, e: setattr(b, "resident", None), id="residency"),
+        pytest.param(
+            lambda a, b, e: setattr(b, "layout", tiled_layout([4, 128], [1, 0])),
+            id="layout",
+        ),
+        pytest.param(
+            lambda a, b, e: setattr(e.dst, "index", sympy.Symbol("j")), id="index"
+        ),
+        pytest.param(lambda a, b, e: setattr(b, "live_from", 0), id="start"),
+    ],
+)
+def test_in_place_rejects_a_handover_that_breaks_a_condition(spoil):
+    graph, a, b, edge = handed_over()
+    spoil(a, b, edge)
+    assert "in_place" in rules(check_decisions(graph, HARDWARE))
+
+
+def test_in_place_allows_at_most_one_edge_into_and_out_of_a_node():
+    graph, (a, b, c) = chain()
+    for node in (a, b, c):
+        placed(node, 0)
+    second = InPort(name="in1", operand=1, index=sympy.Symbol("i"), source="n0")
+    c.inputs = (*c.inputs, second)
+    second.node = c
+    graph.connect(a.out, second)
+    for port in (*b.in_ports(), *c.in_ports()):
+        port.edge.in_place = True
+    found = [v for v in check_decisions(graph, HARDWARE) if v.rule == "in_place"]
+    assert any("into it" in v.detail for v in found)
+    assert any("out of it" in v.detail for v in found)
+
+
+def test_in_place_leaves_a_loop_carry_update_to_its_storage():
+    graph, (storage, update, _) = chain()
+    update.writes_into = storage
+    placed(storage, 0)
+    update.in_ports()[0].edge.in_place = True
+    assert check_decisions(graph, HARDWARE) == []
+
+
 def restickified():
     graph, (a, b, _) = chain()
     step = Restickify(
@@ -268,6 +392,78 @@ def test_a_relayout_reads_only_a_resident_source():
     ]
     placed(a, 0, view=per_core_view(4))
     assert check_decisions(graph, HARDWARE) == []
+
+
+def test_lx_no_overlap_times_a_relayout_by_the_restickify_that_reads_it():
+    # The copy is read when the restickify runs, before the consumer writes, so the
+    # consumer may take the copy's bytes; the restickify's own output may not.
+    graph = SpyreOptimizationGraph()
+    source = graph.add(
+        InputNode(name="src", layout=tiled_layout([4, 128]), out=OutPort())
+    )
+    step = graph.add_pinned_step(
+        Restickify(name="r", pinned=True, position=1, resident=True, offset=512)
+    )
+    port = InPort(name="in0", operand=0, index=sympy.Symbol("i"), source="src")
+    consumer = graph.add(
+        PointwiseNode(
+            name="use",
+            layout=tiled_layout([4, 128]),
+            axes=(),
+            out=OutPort(),
+            inputs=(port,),
+        )
+    )
+    relayout = Relayout(position=0, resident=True, offset=256, footprint=128)
+    graph.connect(source.out, port).steps.extend([relayout, step])
+    step.footprint = 128
+    placed(source, 0)
+    placed(consumer, 256)
+    assert "lx_no_overlap" not in rules(check_decisions(graph, HARDWARE))
+    step.offset, consumer.offset = 256, 768
+    assert [
+        (v.subject, "overlaps Relayout" in v.detail)
+        for v in check_decisions(graph, HARDWARE)
+        if v.rule == "lx_no_overlap"
+    ] == [("r", True)]
+
+
+def test_lx_no_overlap_reads_a_shared_relayouts_source_once():
+    # One copy serves both consumers, filled before the first, so the first may
+    # write over the source; it may not write over the copy the second still reads.
+    graph = SpyreOptimizationGraph()
+    source = graph.add(
+        InputNode(name="src", layout=tiled_layout([4, 128]), out=OutPort())
+    )
+    consumers = []
+    for name in ("first", "second"):
+        port = InPort(name="in0", operand=0, index=sympy.Symbol("i"), source="src")
+        consumers.append(
+            graph.add(
+                PointwiseNode(
+                    name=name,
+                    layout=tiled_layout([4, 128]),
+                    axes=(),
+                    out=OutPort(),
+                    inputs=(port,),
+                )
+            )
+        )
+        graph.connect(source.out, port)
+    relayout = Relayout(position=0, resident=True, offset=512, footprint=128)
+    for consumer in consumers:
+        consumer.in_ports()[0].edge.steps.append(relayout)
+    first, second = consumers
+    placed(source, 0)
+    placed(first, 0)
+    placed(second, 256)
+    assert "lx_no_overlap" not in rules(check_decisions(graph, HARDWARE))
+    first.offset = 512
+    assert [
+        (v.subject, "overlaps Relayout" in v.detail)
+        for v in check_decisions(graph, HARDWARE)
+        if v.rule == "lx_no_overlap"
+    ] == [("first", True)]
 
 
 def test_a_step_may_change_only_what_its_kind_names():
@@ -381,6 +577,10 @@ def test_a_copy_out_lives_in_hbm():
         ),
         (Optimization.LX_RESIDENCY, lambda g, a, b: placed(a, 0)),
         (
+            Optimization.IN_PLACE,
+            lambda g, a, b: setattr(b.in_ports()[0].edge, "in_place", True),
+        ),
+        (
             Optimization.COARSE_TILING,
             lambda g, a, b: setattr(a, "tiling", TileSpec((TileAxis(0, 2),))),
         ),
@@ -479,7 +679,33 @@ def test_read_back_gives_a_node_the_chosen_division_and_its_per_core_footprint()
     assert a.tiling is not None and a.tiling.is_untiled
 
 
-def test_read_back_puts_an_accepted_relayout_on_the_consumers_edge():
+def test_read_back_marks_a_shared_address_at_a_one_tick_handover_as_in_place():
+    graph, (a, b, c) = chain()
+    parent = solved("n0", 0, size=128)
+    parent.uses = [0, 1]
+    child = LifetimeBoundBuffer("n1", 128, [1, 2], address=0, in_place_parents=["n0"])
+    other = LifetimeBoundBuffer("n2", 128, [2, 3], address=128)
+    read_back_allocation(graph, HARDWARE, LOWERING, [parent, child, other], [])
+    edges = [e.in_place for e in graph.data_edges]
+    assert edges == [True, False]
+
+
+def test_read_back_does_not_mark_a_pair_that_got_different_addresses():
+    graph, _ = chain(2)
+    parent = solved("n0", 0, size=128)
+    child = LifetimeBoundBuffer("n1", 128, [1, 2], address=128, in_place_parents=["n0"])
+    read_back_allocation(graph, HARDWARE, LOWERING, [parent, child], [])
+    assert [e.in_place for e in graph.data_edges] == [False]
+
+
+def test_read_back_keeps_a_pinned_in_place_edge():
+    graph, _ = chain(2)
+    graph.data_edges[0].in_place = True
+    read_back_allocation(graph, HARDWARE, LOWERING, [], [])
+    assert graph.data_edges[0].in_place is True
+
+
+def test_read_back_does_not_mark_an_edge_that_goes_through_a_copy_as_in_place():
     graph, _ = chain(2)
     parent = solved("n0", 0, size=128)
     child = LifetimeBoundBuffer("n1", 128, [1, 2], address=0, in_place_parents=["n0"])
@@ -495,3 +721,4 @@ def test_read_back_puts_an_accepted_relayout_on_the_consumers_edge():
     read_back_allocation(graph, HARDWARE, LOWERING, [parent, child], [plan])
     (edge,) = graph.data_edges
     assert [type(step) for step in edge.steps] == [Relayout]
+    assert edge.in_place is False
