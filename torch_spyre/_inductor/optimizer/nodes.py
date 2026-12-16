@@ -15,7 +15,7 @@
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from dataclasses import dataclass, fields
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
 
 import sympy
 from torch._inductor.dependencies import MemoryDep
@@ -51,6 +51,7 @@ from torch_spyre._inductor.pass_utils import (
     op_read_writes,
     stick_dims,
 )
+from torch_spyre._inductor.optimizer.flags import Restriction
 from torch_spyre._inductor.optimizer.graph import (
     InPort,
     OutPort,
@@ -284,6 +285,7 @@ class ComputeNode(OpNode):
     read them (``operands_from_ir``).
     """
 
+    RESTRICTIONS: ClassVar[Restriction]
     axes: tuple[Axis, ...]
     out: OutPort
     writes_into: OpNode | None = None
@@ -291,6 +293,7 @@ class ComputeNode(OpNode):
     # The factors each axis may take, ``None`` for an op with no work division.
     split_domain: dict[Axis, tuple[int, ...]] | None = None
     tiling: TileSpec | None = None
+    deferred_write: OpNode | None = None
 
     @classmethod
     @abstractmethod
@@ -325,6 +328,7 @@ def _single(deps: list[MemoryDep], what: str, op: ComputedBuffer) -> MemoryDep:
 
 @dataclass(eq=False, kw_only=True)
 class PointwiseNode(ComputeNode):
+    RESTRICTIONS = Restriction.WHOLE_STICKS | Restriction.POINTWISE_STICKS
     inputs: tuple[InPort, ...]
 
     @classmethod
@@ -345,7 +349,10 @@ class PointwiseNode(ComputeNode):
 
 @dataclass(eq=False, kw_only=True)
 class ScanNode(PointwiseNode):
-    """A prefix scan: it reads and writes as a pointwise op does."""
+    """A prefix scan: it reads and writes as a pointwise op does, and the dim it
+    runs along stays on one core (the op's split domain says which)."""
+
+    RESTRICTIONS = PointwiseNode.RESTRICTIONS | Restriction.SCAN_AXIS_UNSPLIT
 
     @classmethod
     def matches(cls, op: "Operation | Buffer") -> bool:
@@ -354,6 +361,12 @@ class ScanNode(PointwiseNode):
 
 @dataclass(eq=False, kw_only=True)
 class MatmulNode(ComputeNode):
+    RESTRICTIONS = (
+        Restriction.WHOLE_STICKS
+        | Restriction.MATMUL_STICKS
+        | Restriction.PADDED_REDUCTION_UNSPLIT
+        | Restriction.ENCODED_K_UNSPLIT
+    )
     x: InPort
     y: InPort
     k: Axis
@@ -380,6 +393,7 @@ class MatmulNode(ComputeNode):
 
 @dataclass(eq=False, kw_only=True)
 class ReductionNode(ComputeNode):
+    RESTRICTIONS = Restriction.WHOLE_STICKS | Restriction.PADDED_REDUCTION_UNSPLIT
     src: InPort
     others: tuple[InPort, ...] = ()  # the reads after the first: a conv's weights
 
@@ -406,6 +420,7 @@ class ReductionNode(ComputeNode):
 
 @dataclass(eq=False, kw_only=True)
 class GatherNode(ComputeNode):
+    RESTRICTIONS = Restriction.WHOLE_STICKS | Restriction.INDIRECT_ACCESS
     table: InPort
     index: InPort
 
@@ -438,6 +453,7 @@ class GatherNode(ComputeNode):
 
 @dataclass(eq=False, kw_only=True)
 class ScatterNode(ComputeNode):
+    RESTRICTIONS = Restriction.WHOLE_STICKS | Restriction.INDIRECT_ACCESS
     dest: InPort
     index: InPort
     values: InPort | None  # None: the scatter stores a constant
@@ -469,3 +485,11 @@ class ScatterNode(ComputeNode):
             if values is None
             else _in_port("values", 2, values, op, axes),
         }
+
+
+# The card's op classes decide the restrictions here. For more than one card each
+# node should instead hold a card-side OpCard, chosen by the op factory, carrying
+# the restrictions and the behaviour that varies by card. See "Subclass per card, or
+# a bridge" in the spyre-roadmap plan plans/lx-allocator.md.
+def restrictions(node: ComputeNode) -> Restriction:
+    return type(node).RESTRICTIONS

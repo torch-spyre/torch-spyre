@@ -16,6 +16,7 @@
 check can judge it. It goes when the last solver becomes a family; it writes only
 the fields the builder left undecided."""
 
+import math
 from collections.abc import Sequence
 from typing import Any
 
@@ -210,6 +211,15 @@ def _fill_edge_in_place(edge: DataEdge, value: bool = True) -> None:
         edge.in_place = value
 
 
+def _reduction_split(
+    producer: OpNode | Step | None, plan: LXRelayoutPlan
+) -> int | None:
+    core_division = getattr(producer, "core_division", None)
+    if not plan.completed_producer_cores or core_division is None:
+        return None
+    return math.prod(factor for axis, factor in core_division.factors if axis.reduction)
+
+
 def _read_relayouts(
     graph: SpyreOptimizationGraph,
     accepted_relayouts: Sequence[LXRelayoutPlan],
@@ -228,6 +238,7 @@ def _read_relayouts(
                 plan.destination_footprint_bytes, alignment
             ),
             view=plan.destination_view,
+            reduction_split=_reduction_split(entries.get(plan.source_name), plan),
         )
         for consumer_name in plan.consumer_names:
             consumer = entries.get(consumer_name)
@@ -245,8 +256,11 @@ def _read_relayouts(
                         port.edge.steps.append(step)
 
 
-def _read_cuts(graph: SpyreOptimizationGraph, tiled: set[str]) -> None:
-    """A tiled node read by a node of another nest copies out on each edge across."""
+def _read_cuts(
+    graph: SpyreOptimizationGraph, tiled: set[str], outputs: set[str]
+) -> None:
+    """A cut is where a chosen tiling ends: a tiled node read by a node of another
+    nest, or written out as a graph output. Each edge across one copies out."""
     for node in graph.nodes:
         if node.name not in tiled or not isinstance(node, ComputeNode):
             continue
@@ -264,6 +278,8 @@ def _read_cuts(graph: SpyreOptimizationGraph, tiled: set[str]) -> None:
         ]
         for edge in crossing:
             edge.steps.append(CopyOut(resident=False, position=len(edge.steps)))
+        if crossing or node.name in outputs:
+            graph.cuts.add(graph.step(node))
 
 
 def _read_tiled_domains(
@@ -306,5 +322,5 @@ def read_back_allocation(
     _read_tiled_domains(graph, lowering, tiled)
     _read_views(graph, lowering)
     _read_relayouts(graph, accepted_relayouts, hardware.alignment)
-    _read_cuts(graph, tiled)
+    _read_cuts(graph, tiled, set(lowering.get_output_names()))
     _read_in_place(graph, allocation)
