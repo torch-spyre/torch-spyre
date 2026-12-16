@@ -499,8 +499,7 @@ PYBIND11_MODULE(_C, m) {
                                  return self.attr("stored_pool");
                                }
 
-                               // Extract the object's C++ AttachResult
-                               // reference
+                               // Extract the object's AttachResult reference
                                auto& result = self.cast<flex::AttachResult&>();
 
                                // Check for nullptr
@@ -511,6 +510,9 @@ PYBIND11_MODULE(_C, m) {
                                // Move unique_ptr into Python and store it
                                py::object stored_pool =
                                    py::cast(std::move(result.pool));
+
+                               // result retains the pool in stored_pool;
+                               // use detach_pool() for explicit cleanup
                                self.attr("stored_pool") = stored_pool;
                                return stored_pool;
                              })
