@@ -51,9 +51,11 @@ case of its own.
 
 from __future__ import annotations
 
+import functools
 import itertools
 import math
 from contextlib import AbstractContextManager
+from fractions import Fraction
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
 import sympy
@@ -88,10 +90,8 @@ def _interval_mul(
     a: tuple[float, float], b: tuple[float, float]
 ) -> tuple[float, float]:
     """The bounds of a product of values within bounds ``a`` and ``b``. A
-    factor that is 0 throughout makes the product 0, even times an infinite
-    bound."""
-    if a == (0.0, 0.0) or b == (0.0, 0.0):
-        return 0.0, 0.0
+    bound of 0 times an infinite one counts as 0, so a factor that is 0
+    throughout makes the product 0."""
     ends = [0.0 if x == 0 or y == 0 else x * y for x in a for y in b]
     return min(ends), max(ends)
 
@@ -111,6 +111,34 @@ def _power(base: float, exponent: float) -> float:
     if math.isinf(base):
         return 0.0 if exponent < 0 else math.inf
     return base**exponent
+
+
+def _number_bounds(number) -> tuple[float, float]:
+    """The closest floats ``(lo, hi)`` with ``lo <= number <= hi``, for a real
+    symengine number: both are ``float(number)`` when it is exact, and a
+    rational it rounds is held between it and the next float the other way."""
+    value = float(number)
+    if not number.is_Rational or math.isinf(value):
+        return value, value
+    numer, denom = number.as_numer_denom()
+    exact = Fraction(int(numer), int(denom))
+    lo = hi = value
+    if Fraction(value) > exact:
+        lo = math.nextafter(value, -math.inf)
+    elif Fraction(value) < exact:
+        hi = math.nextafter(value, math.inf)
+    return lo, hi
+
+
+def _contains_piecewise(expr) -> bool:
+    """Whether a Piecewise is ``expr`` or among its subexpressions."""
+    stack = [expr]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, symengine.Piecewise):
+            return True
+        stack.extend(node.args)
+    return False
 
 
 class Expr(Protocol):
@@ -235,10 +263,22 @@ class SymengineAlgebra(_Algebra):
         self._integer: set[str] = set()
         self._nonnegative: set[str] = set()
         self._positive: set[str] = set()
+        self._assumptions: dict[str, tuple[bool, bool, bool]] = {}
 
     def symbol(self, name, integer=False, nonnegative=False, positive=False):
         """``sympy.Symbol(name, ...)``: a symengine symbol, its assumptions
-        recorded here."""
+        recorded here. A name can be asked for again with the same
+        assumptions, and is then the same symbol; with others it raises
+        ``ValueError``: sympy would make a second, distinct symbol, but a
+        symengine symbol is its name, so the two would be one under the
+        assumptions of both."""
+        assumptions = (bool(integer), bool(nonnegative or positive), bool(positive))
+        previous = self._assumptions.setdefault(name, assumptions)
+        if previous != assumptions:
+            raise ValueError(
+                f"symbol {name!r} already created with other assumptions "
+                f"(integer, nonnegative, positive): {previous} != {assumptions}"
+            )
         if integer:
             self._integer.add(name)
         if nonnegative or positive:
@@ -253,13 +293,21 @@ class SymengineAlgebra(_Algebra):
         arms of the Piecewises it combined, under the conjunction of their
         conditions; nested Piecewise values are flattened the same way. sympy
         groups arms with identical conditions first, which can make its result
-        shorter, never different in value."""
+        shorter, never different in value. A Piecewise inside a condition is
+        not lifted, by sympy either; lifting it would mean splitting the
+        condition over that Piecewise's arms. None of the cost model's do
+        hold one, and one that does raises ``NotImplementedError`` rather
+        than be left behind in a condition the lowering cannot table."""
         expr = symengine.sympify(expr)
         if not expr.args:
             return expr
         if isinstance(expr, symengine.Piecewise):
             pairs = []
             for value, cond in self.piecewise_pairs(expr):
+                if _contains_piecewise(cond):
+                    raise NotImplementedError(
+                        f"piecewise_fold: a Piecewise in the condition {cond}"
+                    )
                 value = self.piecewise_fold(value)
                 if isinstance(value, symengine.Piecewise):
                     pairs.extend(
@@ -312,8 +360,7 @@ class SymengineAlgebra(_Algebra):
         if expr.is_Number:
             if not expr.is_real:
                 return unknown
-            value = float(expr)
-            return value, value
+            return _number_bounds(expr)
         if expr.is_Symbol:
             if expr.name in self._positive:
                 return (1.0 if expr.name in self._integer else 0.0), math.inf
@@ -358,10 +405,13 @@ class SymengineAlgebra(_Algebra):
         lo = self._bounds(expr)[0]
         return None if math.isinf(lo) else lo
 
-    def _settled(self, args, keep_symbolic: bool):
-        """``args`` without those the assumptions settle: for ``Max`` the
-        numbers some symbolic argument is at least, for ``Min`` the symbolic
-        arguments at least some number. sympy does this through its
+    def _settled(self, args, is_max: bool):
+        """The args of ``Max(*args)`` (``is_max``) or ``Min(*args)`` without
+        those that cannot be its value. Of the numbers only the largest (for
+        ``Max``) or the smallest (for ``Min``) is kept. For ``Max`` that number
+        is dropped too when the recorded assumptions show some symbolic
+        argument is at least it; for ``Min`` a symbolic argument is dropped
+        when they show it is at least that number. sympy does this through its
         assumptions (``Max(1, s)`` is ``s`` for a positive integer ``s``), and
         the cost model counts on it: ``max(1, split)`` cancels against a
         ``1/split`` into a number it rounds."""
@@ -371,14 +421,18 @@ class SymengineAlgebra(_Algebra):
         if not numbers or not symbolic:
             return args
         bounds = [self._lower_bound(s) for s in symbolic]
-        if keep_symbolic:
-            top = float(max(numbers, key=float))
-            if any(b is not None and b >= top for b in bounds):
+        if is_max:
+            top = functools.reduce(lambda a, b: b if b > a else a, numbers)
+            # An upper bound of top, so that ``b >= top_hi`` proves ``>= top``
+            # for a number float() rounds down.
+            top_hi = _number_bounds(top)[1]
+            if any(b is not None and b >= top_hi for b in bounds):
                 return symbolic
-            return args
-        bottom = float(min(numbers, key=float))
-        kept = [s for s, b in zip(symbolic, bounds) if b is None or b < bottom]
-        return kept + numbers
+            return [top] + symbolic
+        bottom = functools.reduce(lambda a, b: b if b < a else a, numbers)
+        bottom_hi = _number_bounds(bottom)[1]
+        kept = [s for s, b in zip(symbolic, bounds) if b is None or b < bottom_hi]
+        return kept + [bottom]
 
     def _decided(self, cond):
         """``cond`` as ``true`` or ``false`` when the recorded assumptions decide
@@ -428,15 +482,17 @@ class SymengineAlgebra(_Algebra):
         return symengine.Piecewise(*kept)
 
     def max(self, *args):
-        """``symengine.Max``, after dropping the numbers the recorded
-        assumptions show some symbolic argument is at least (:meth:`_settled`).
+        """``symengine.Max``, after dropping all numbers but the largest, and
+        that one too when the recorded assumptions show some symbolic argument
+        is at least it (:meth:`_settled`).
         ``Max`` stays the class, as the table lowering tests nodes against it."""
-        return symengine.Max(*self._settled(args, keep_symbolic=True))
+        return symengine.Max(*self._settled(args, is_max=True))
 
     def min(self, *args):
-        """``symengine.Min``, after dropping the symbolic arguments the
-        recorded assumptions show are at least some number (:meth:`_settled`)."""
-        return symengine.Min(*self._settled(args, keep_symbolic=False))
+        """``symengine.Min``, after dropping all numbers but the smallest, and
+        the symbolic arguments the recorded assumptions show are at least it
+        (:meth:`_settled`)."""
+        return symengine.Min(*self._settled(args, is_max=False))
 
     # A lazy sympy Min skips an assumptions-based dominance check; symengine's
     # Min has none to skip.
