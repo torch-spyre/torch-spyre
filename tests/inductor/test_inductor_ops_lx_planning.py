@@ -196,17 +196,15 @@ _LX_KNOWN_FAILURES = (
         raises=AssertionError,
     ),
     _LxKnownFailure(
+        r"test_log1p_fp16_log1p_special_fp16_lx_planning_pointwise",
+        "#5190: log1p(-1) = -inf, and the wrap's -inf + -inf gives NaN on the device",
+        raises=AssertionError,
+    ),
+    _LxKnownFailure(
         r"test_t_2d_contiguous_4096x49280_lx_planning_reduction",
         "#5719: a column of the sum(dim=0) wrap nearly cancels, so its DLFloat16 "
         "accumulation error exceeds atol 1.0",
         raises=AssertionError,
-    ),
-    _LxKnownFailure(
-        r"test_(to_dtype|round_trip_to_dtype_copy)_float32_to_float16_100"
-        r"_lx_planning_reduction",
-        "TODO(#4014): the wrap sums the FP32_TO_DL16 result over an unaligned "
-        "100-element stick, which is rejected until #4014 lands",
-        match="sum over a stick dim of 100 elements of a FP32_TO_DL16 input",
     ),
 )
 

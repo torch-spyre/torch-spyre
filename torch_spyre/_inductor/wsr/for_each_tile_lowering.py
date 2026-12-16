@@ -108,10 +108,12 @@ from torch._inductor.virtualized import V
 from .. import timing_recorder
 from ..deadcode_elimination import deadcode_elimination
 from ..logging_utils import get_inductor_logger
+from ..loop_node import OpsView, flat_view, remove_op, walk_ops
 from ..pass_utils import (
     format_operations,
     identity_load,
     invalidate_op_read_writes,
+    set_inner_fn,
 )
 
 if TYPE_CHECKING:
@@ -807,6 +809,11 @@ def _body_loop_var(while_op: "ir.WhileLoop") -> sympy.Symbol | None:
 _MARKER_MAPS: dict[int, dict[tuple[str, "Dep"], int]] = {}
 """Per-compile marker-map registry, keyed by id(operations).
 
+splice_while_loops edits graph.operations in place (through the loop_node
+helpers), so every loop's map, sibling or nested, merges under the one key
+lookup_marker_dim reads: the live list's. A pass that put a new list in
+graph.operations here would strand the maps recorded before it.
+
 NOT safe to let outlive one compile: CPython aggressively reuses a freed
 list's id, so a stale entry left behind by a prior compile can collide
 with -- and be silently mistaken for -- a live compile's own entry sharing
@@ -1480,7 +1487,7 @@ class _InlineMarkerHandler(WrapperHandler):
 def _inline_marker_into_consumer(
     consumer_op: "ir.Operation",
     marker_op: "ir.Operation",
-    operations: list["ir.Operation"],
+    operations: list["ir.Operation"] | OpsView,
 ) -> "tuple[ir.Operation, list[sympy.Expr]]":
     """Erase marker_op by inlining its body into consumer_op's load of it.
 
@@ -1522,7 +1529,7 @@ def _inline_marker_into_consumer(
         ):
             return _orig_inner(*args)
 
-    object.__setattr__(consumer_op.data, "inner_fn", new_inner_fn)
+    set_inner_fn(consumer_op.data, new_inner_fn)
     if isinstance(consumer_op.data, Scatter):
         orig_indexer = consumer_op.data.output_indexer
 
@@ -1563,7 +1570,7 @@ def _inline_marker_into_consumer(
 
 def _consume_tile_dim_markers(
     group_ops: list["ir.Operation"],
-    operations: list["ir.Operation"],
+    operations: list["ir.Operation"] | OpsView,
 ) -> dict[tuple[str, "Dep"], int]:
     """Find every tile_dim_marker-tagged op in group_ops, erase it, map its dim.
 
@@ -2028,9 +2035,7 @@ def _consume_tile_dim_markers(
             # `_marker_dim(op) is not None` individually -- or, where the finer INLINE_ERASED/STAR_DEP_KEPT distinction
             # matters, on `_marker_resolution(op)`.
             marker_op.tile_marker_resolution = MarkerResolution.INLINE_ERASED
-            # A plain list edit is right here: this runs inside splice_while_loops,
-            # before ``collapse`` builds any LoopNode, so there is no node to tell.
-            operations.remove(marker_op)
+            remove_op(operations, marker_op)
             if marker_op in group_ops:
                 group_ops.remove(marker_op)
             group_op_ids.discard(id(marker_op))
@@ -2610,7 +2615,7 @@ def _recordable_op_names(group_ops: list["ir.Operation"]) -> list[str]:
     This exclusion must NOT apply to the top-level `group_ops` this function
     is originally called with (as opposed to a nested body's operations,
     reached only via the recursive call above): `splice_while_loops` always
-    calls `_consume_tile_dim_markers(group_ops, graph.operations)` for
+    calls `_consume_tile_dim_markers(group_ops, flat_view(graph.operations))` for
     THIS level's own group_ops before calling this function, so by the time
     this function sees them, every one of this level's own markers has
     already been resolved one of two ways (see MarkerResolution): a
@@ -2998,7 +3003,7 @@ def _contract_cross_scope_input_materializations(
         return steps
 
     while True:
-        operations = graph.operations
+        operations = flat_view(graph.operations)
         identities = {
             op.get_name(): identity
             for op in operations
@@ -3273,8 +3278,7 @@ def _contract_cross_scope_input_materializations(
                     None,
                 )
                 if dead_identity is not None:
-                    # Plain list edit: before ``collapse`` (see _consume_tile_dim_markers).
-                    operations.remove(dead_identity)
+                    remove_op(operations, dead_identity)
                     graph.removed_buffers.add(name)
             transformed = True
             break
@@ -3367,7 +3371,7 @@ def _contract_exact_stride_input_materializations(
 
     _contract_cross_scope_input_materializations(graph, pending_levels)
 
-    operations = graph.operations
+    operations = flat_view(graph.operations)
     direct_read_roots: list[str] = []
     contracted_names: set[str] = set()
 
@@ -3619,7 +3623,7 @@ def _contract_exact_stride_input_materializations(
                     with V.set_ops_handler(_AddLoopTermHandler(V.ops, _src, _term)):
                         return _o(*args)
 
-                object.__setattr__(producer.data, "inner_fn", _inner_with_loop_term)
+                set_inner_fn(producer.data, _inner_with_loop_term)
                 invalidate_op_read_writes(producer)
 
         if not contracted_level_names:
@@ -3796,7 +3800,7 @@ def split_multi_ops_in_while_loop_bodies(graph) -> None:
             with V.set_graph_handler(body_graph):
                 split_multi_ops(body_graph)
 
-    visit(graph.operations)
+    visit(flat_view(graph.operations))
 
 
 def splice_while_loops(graph) -> None:
@@ -3888,7 +3892,9 @@ def splice_while_loops(graph) -> None:
     pending_levels: list[tuple[sympy.Symbol, sympy.Expr, int, list[str]]] = []
 
     while True:
-        while_ops = [op for op in graph.operations if isinstance(op, ir.WhileLoop)]
+        while_ops = [
+            op for op in flat_view(graph.operations) if isinstance(op, ir.WhileLoop)
+        ]
         if not while_ops:
             break
 
@@ -3936,7 +3942,7 @@ def splice_while_loops(graph) -> None:
                 while_op,
                 _stacking_carry_indices(while_op, loop_var, result.trip_count),
             )
-            names_before_splice = {op.get_name() for op in graph.operations}
+            names_before_splice = {op.get_name() for op in flat_view(graph.operations)}
             group_ops = splice_while_loop(
                 graph,
                 while_op,
@@ -3950,12 +3956,12 @@ def splice_while_loops(graph) -> None:
             group_names = {op.get_name() for op in group_ops}
             pre_loop_names = [
                 op.get_name()
-                for op in graph.operations
+                for op in flat_view(graph.operations)
                 if op.get_name() not in names_before_splice
                 and op.get_name() not in group_names
             ]
 
-            _consume_tile_dim_markers(group_ops, graph.operations)
+            _consume_tile_dim_markers(group_ops, flat_view(graph.operations))
 
             recordable_names = _recordable_op_names(group_ops)
             for ancestor_idx in ancestor_level_indices:
@@ -3990,7 +3996,7 @@ def splice_while_loops(graph) -> None:
     # objects recorded during the splice phase above, which may have gone
     # stale (see this function's own docstring) -- and stamp in level order
     # (group_idx ascending, i.e. outermost first).
-    name_to_op = {op.get_name(): op for op in graph.operations}
+    name_to_op = {op.get_name(): op for op in flat_view(graph.operations)}
     for loop_var, trip_count, level_group_idx, op_names in pending_levels:
         missing = [name for name in op_names if name not in name_to_op]
         if missing:
@@ -4113,7 +4119,8 @@ def _take_active_counts(graph) -> None:
                         "after the loop"
                     )
 
-    visit(graph.operations)
+    # The top-level loops in program order; a loop with no leaf has no marker.
+    visit(dict.fromkeys(chain[0] for _, chain in walk_ops(graph.operations) if chain))
     stray = [op.get_name() for op in all_ops(graph.operations) if is_marker(op)]
     if stray:
         raise Unsupported(f"active_count marker(s) {stray} outside any loop")

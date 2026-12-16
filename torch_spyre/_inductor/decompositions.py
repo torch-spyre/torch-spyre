@@ -2017,21 +2017,29 @@ def spyre_topk(
             input = torch.constant_pad_nd(
                 input, [0, 0] * (input.dim() - 1 - dim) + [0, pad], float("-inf")
             )
-    # The index is counted in the input dtype, so a longer fp16 or bf16 search dim
-    # returns wrong indices without an error (#5847). The way around it is to
-    # search in float32, but the device float16 to float32 cast is not reliable
-    # yet (it permutes elements within a stick pair, #5856), so reject instead.
-
     max_dim = {
         torch.float16: FP16_TOPK_MAX_DIM,
         torch.bfloat16: BF16_TOPK_MAX_DIM,
     }.get(input.dtype)
+    value_dtype = input.dtype
+    one_row, row_dim = False, 0
     if max_dim is not None and n + pad > max_dim:
-        name = str(input.dtype).removeprefix("torch.")
-        raise Unsupported(
-            f"topk along a {name} dim of size {n + pad}: the indices are held in {name}, "
-            f"which is exact only up to {max_dim}; use a float32 input"
-        )
+        # TODO(#5847): rank in the input dtype once topkindex returns an exact
+        # integer index. The index is counted in the input dtype, exact only up
+        # to max_dim, so a longer dim is ranked in float32, which holds every
+        # float16/bfloat16 value and so keeps every tie; the values are cast back.
+        one_row = all(s == 1 for d, s in enumerate(input.shape) if d != dim)
+        if one_row:
+            # TODO: rank one row in place once the size-1 restickify of the
+            # staggered upcast is planned within the per-core span. With one row,
+            # topk's reduced stick can only move onto a size-1 dim, and that
+            # restickify's layout exceeds the span at 128K elements, so a second
+            # row, dropped afterwards, is padded on.
+            row_dim = 1 if dim == 0 else 0
+            input = torch.constant_pad_nd(
+                input, [0, 0] * (input.dim() - 1 - row_dim) + [0, 1], 0.0
+            )
+        input = _nan_first_key(input, largest=True).to(torch.float32)
 
     # sorted=False is a no-op: our reduction always returns sorted output.
     # Index stays in the input dtype (not int64) all the way out; topkindex's
@@ -2044,6 +2052,11 @@ def spyre_topk(
     if padded_k != k:
         values = values.narrow(dim, 0, k)
         indices = indices.narrow(dim, 0, k)
+    if one_row:
+        values = values.narrow(row_dim, 0, 1)
+        indices = indices.narrow(row_dim, 0, 1)
+    if values.dtype != value_dtype:
+        values = values.to(value_dtype)
     # Undo in the reverse order: swap back, then squeeze.
     if swapped:
         # contiguous() puts the stick back on the search dim: left on the
@@ -2099,6 +2112,24 @@ def spyre_sort(
     if not isinstance(n, int):
         # k = n must be a concrete topk size.
         raise Unsupported(f"sort along a dim of symbolic size {n}")
+    max_dim = {
+        torch.float16: FP16_TOPK_MAX_DIM,
+        torch.bfloat16: BF16_TOPK_MAX_DIM,
+    }.get(input.dtype)
+    if (
+        max_dim is not None
+        and n > max_dim
+        and all(s == 1 for d, s in enumerate(input.shape) if d != dim)
+    ):
+        # A wider topk is ranked in float32 (see ``spyre_topk``), but a one-row sort
+        # then fails with an assertion in padding.py (_pad_restickify_input). A
+        # sort has k = n, so it is peeled, which a one-row topk of small k is not.
+        # TODO: remove this check once that sort compiles.
+        name = str(input.dtype).removeprefix("torch.")
+        raise Unsupported(
+            f"sort of one {name} row of size {n}: the indices are held in {name}, "
+            f"which is exact only up to {max_dim}; use a float32 input"
+        )
     orig_dtype = input.dtype
     if not orig_dtype.is_floating_point:
         # topkvalue/topkindex (and neg) only bind fp16/fp32 in DeepTools, so

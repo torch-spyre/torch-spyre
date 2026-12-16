@@ -13,9 +13,11 @@
 # limitations under the License.
 
 import dataclasses
+from fractions import Fraction
 from functools import partial
 import logging
 import math
+import random
 from types import SimpleNamespace
 from unittest import mock
 
@@ -28,7 +30,7 @@ import torch_spyre._inductor.pass_utils as pass_utils_module
 import torch_spyre._inductor.spyre_kernel as spyre_kernel_module
 from torch_spyre._C import DataFormats, ElementArrangement
 from torch_spyre._inductor.codegen.opspec_utils import per_core_extent
-from torch_spyre._inductor.codegen.superdsc import parse_op_spec
+from torch_spyre._inductor.codegen.superdsc import compile_op_spec, parse_op_spec
 from torch_spyre._inductor.constants import (
     ABSMAX_OP,
     BATCH_MATMUL_FP8_OP,
@@ -45,6 +47,7 @@ from torch_spyre._inductor.core_mapping import (
     finalize_tensor_work_divisions,
     matmul_reduction_dim,
     select_unique_partition_division,
+    transfer_edges,
 )
 from torch_spyre._inductor.op_spec import (
     OpSpec,
@@ -157,6 +160,63 @@ def test_owner_slots_must_be_concrete_integers(slot):
 
     with pytest.raises(ValueError, match="non-integral"):
         _core_slices(view, 2)
+
+
+def _pairwise_transfer_edges(source_splits, destination_splits, source, destination):
+    """One core pair at a time: slot ``a`` of ``n`` covers ``[a/n, (a+1)/n)``."""
+
+    def interval(slice_, splits, dim):
+        slot, split = slice_.get(dim, 0), splits.get(dim, 1)
+        return Fraction(slot, split), Fraction(slot + 1, split)
+
+    dims = source_splits.keys() | destination_splits.keys()
+    edges = set()
+    for s_core, s_slice in source.items():
+        for d_core, d_slice in destination.items():
+            if all(
+                max(lo_s, lo_d) < min(hi_s, hi_d)
+                for dim in dims
+                for (lo_s, hi_s), (lo_d, hi_d) in [
+                    (
+                        interval(s_slice, source_splits, dim),
+                        interval(d_slice, destination_splits, dim),
+                    )
+                ]
+            ):
+                edges.add((s_core, d_core))
+    return edges
+
+
+def _random_owner_map(rng, splits, all_dims, num_cores):
+    owners = {}
+    for core in range(num_cores):
+        # A row may omit any dimension (slot 0), split or not.
+        row = {dim: rng.randrange(splits.get(dim, 1)) for dim in all_dims}
+        owners[core] = {dim: v for dim, v in row.items() if rng.random() < 0.8}
+    return owners
+
+
+def test_transfer_edges_matches_pairwise_reference():
+    rng = random.Random(6632)
+    names = ("a", "b", "c")
+    for _ in range(2000):
+        all_dims = names[: rng.randint(0, 3)]
+        # Either side may leave a dimension out of its splits.
+        source_splits = {d: rng.randint(1, 6) for d in all_dims if rng.random() < 0.8}
+        destination_splits = {
+            d: rng.randint(1, 6) for d in all_dims if rng.random() < 0.8
+        }
+        source = _random_owner_map(rng, source_splits, all_dims, rng.randint(0, 9))
+        destination = _random_owner_map(
+            rng, destination_splits, all_dims, rng.randint(0, 9)
+        )
+        # Completed-reduction copies read from only some source cores.
+        source = {c: row for c, row in source.items() if rng.random() < 0.7}
+        assert transfer_edges(
+            source_splits, destination_splits, source, destination
+        ) == _pairwise_transfer_edges(
+            source_splits, destination_splits, source, destination
+        ), (source_splits, destination_splits, source, destination)
 
 
 def test_owner_evaluation_reuse_keeps_domain_and_range_checks():
@@ -642,6 +702,81 @@ def test_relayouts_are_finished_on_the_operation_split_space():
         finish(division(3, sympy.Mod(_CORE_ID, 3), 3), wide)
     with pytest.raises(ValueError, match="split exceeds its aligned extent"):
         finish(source, division(4, sympy.Mod(_CORE_ID, 4), 32))
+
+
+@pytest.mark.parametrize(
+    "destination_slices,destination_cores,completed",
+    [
+        (4, 8, True),
+        (2, 2, True),
+        (4, 16, True),
+        (1, 8, True),
+        (2, 4, True),
+        (2, 4, False),
+    ],
+    ids=[
+        "equal-replicated",
+        "contraction",
+        "expansion",
+        "whole-result",
+        "contraction-replicated",
+        "ordinary-contraction-replicated",
+    ],
+)
+def test_relayout_schedule_keeps_the_physical_destination_domain(
+    destination_slices, destination_cores, completed
+):
+    """Source-only scheduling cores repeat the destination domain, not its owners.
+
+    A destination with two cores per slice must retain slices on the higher cores.
+    """
+    dim = sympy.Symbol("dim")
+    tensor = {
+        "size": [4, 64],
+        "coordinates": [sympy.floor(dim / 64), sympy.Mod(dim, 64)],
+    }
+    source = TensorWorkDivision({dim: 4}, {dim: sympy.floor(_CORE_ID / 2)}, num_cores=8)
+    destination_slot = sympy.floor(_CORE_ID / (destination_cores // destination_slices))
+    destination = TensorWorkDivision(
+        {dim: destination_slices},
+        {dim: destination_slot},
+        num_cores=destination_cores,
+    )
+    op_spec = _lx_op_spec(
+        "identity",
+        {dim: (sympy.Integer(256), destination_slices)},
+        [tensor, tensor],
+        (source, destination),
+        certified=True,
+    )
+    op_spec.args[-1].allocation = {"lx": 128}
+    if completed:
+        op_spec.completed_producer_cores = (1, 3, 5, 7)
+        op_spec.completed_reduction_positions = (0, 1) * 4
+    simplify_op_spec(op_spec)
+    sdsc, _ = parse_op_spec(op_spec)
+    (label,) = sdsc.work_slices
+    execution_cores = max(8, destination_cores)
+    assert [
+        int(sdsc.core_id_to_work_slice[label].xreplace({_CORE_ID: core}))
+        for core in range(execution_cores)
+    ] == [
+        core % destination_cores // (destination_cores // destination_slices)
+        for core in range(execution_cores)
+    ]
+    emitted, *_ = compile_op_spec(0, op_spec, [])
+    (root,) = emitted.values()
+    (body,) = root["dscs_"][0].values()
+    if completed:
+        assert body["coreIdsUsed_"] == [1, 3, 5, 7]
+    (output,) = [
+        node
+        for node in body["scheduleTree_"]
+        if node.get("nodeType_") == "allocate" and node["ldsIdx_"] == 1
+    ]
+    assert set(output["coordinates_"]["coreIdToWkSlice_"]) == {
+        str(core) for core in range(destination_cores)
+    }
 
 
 def _bmm_op_spec(op: str) -> OpSpec:

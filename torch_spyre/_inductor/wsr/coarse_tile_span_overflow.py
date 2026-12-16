@@ -28,7 +28,13 @@ import sympy
 
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.graph import GraphLowering
-from torch._inductor.ir import ComputedBuffer, Operation, Pointwise, Reduction
+from torch._inductor.ir import (
+    ComputedBuffer,
+    Operation,
+    Pointwise,
+    Reduction,
+    Scan,
+)
 
 from ..errors import Unsupported
 from ..logging_utils import get_inductor_logger
@@ -534,7 +540,7 @@ def span_overflow_groups(
         if not isinstance(op, ComputedBuffer):
             flush_current_group()
             continue
-        if not isinstance(op.data, (Pointwise, Reduction)):
+        if not isinstance(op.data, (Pointwise, Scan, Reduction)):
             flush_current_group()
             continue
         if isinstance(op.data, Reduction) and not list(op.data.ranges):
