@@ -949,11 +949,12 @@ class TestMatmulReuseDims(InductorTestCase):
 
 
 class TestMatmulCoordinateMask(InductorTestCase):
-    """A matmul masks the pure-padding lanes of one padded dim with 0.
+    """A matmul masks the pure-padding lanes of its padded dims with 0.
 
-    The masked dim is K (iterated by both inputs but not the output) or,
-    failing that, N (iterated by the output and the kernel but not the
-    activation). The mask covers the lanes past the dim's logical extent.
+    Two dims can be masked, and both are when both are padded: K (iterated by
+    both inputs but not the output) and N (iterated by the output and the
+    kernel but not the activation). The mask covers the lanes past the dim's
+    logical extent.
     """
 
     def _compiled_matmul_specs(self, fn, *inputs) -> list:
@@ -999,7 +1000,7 @@ class TestMatmulCoordinateMask(InductorTestCase):
         w = torch.randn(3, 100, 90, dtype=torch.float16)
         for spec in self._compiled_matmul_specs(lambda a, b: a @ b, x, w):
             masks = {str(dim): m for dim, m in spec.coordinate_masking.items()}
-            self.assertEqual(masks, {"out": [[100, 28]], "in": [[100, 28]]})
+            self.assertEqual(masks, {"out": [[90, 38]], "in": [[100, 28]]})
             self.assertEqual(spec.constants["samv-maskvalue"], 0.0)
 
     def test_unaligned_k_is_masked(self):
