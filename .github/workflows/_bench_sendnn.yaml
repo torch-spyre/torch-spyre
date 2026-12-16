@@ -88,7 +88,10 @@ on:
         type: boolean
         default: true
       purpose:
-        description: Recorded on the rows so a scheduled run can be told from an ad-hoc one.
+        description: >-
+          What this run is for. Shown in the summary, not stored: the ingest takes a purpose for
+          the perf report.xml path only and refuses it for a sendnn report. Kept because the
+          dispatch contract passes it, and the rows are told apart by `workflow` and run id.
         required: false
         type: string
         default: on-demand
@@ -327,6 +330,10 @@ jobs:
       # The real waiting is the claim below; this only has to have asked.
       - name: Size the pool to this selection
         if: ${{ needs.resolve.outputs.legacy != 'true' }}
+        # Width, not the measurement: a pool that cannot grow still has replicas
+        # to measure on, and the claim below waits for a free one. The claim is
+        # the load-bearing step, and it reports its own grant.
+        continue-on-error: true
         env:
           OC_BIN: ${{ steps.client.outputs.bin }}
           # The number resolve already derived, so the pool and the matrix are the same width.
@@ -421,10 +428,9 @@ jobs:
           clickhouse-v2-port: ${{ fromJSON(inputs.clickhouse_env == 'prod' && toJSON((secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_V2_PORT) || (!secrets.CLICKHOUSE_V2_HOST
             && secrets.CLICKHOUSE_PORT) || '') || toJSON((secrets.CLICKHOUSE_V2_HOST_DEV && secrets.CLICKHOUSE_V2_PORT_DEV) || (!secrets.CLICKHOUSE_V2_HOST_DEV
             && secrets.CLICKHOUSE_PORT_DEV) || '')) }}
-          clickhouse-v2-user: ${{ fromJSON(inputs.clickhouse_env == 'prod' && toJSON(secrets.CLICKHOUSE_V2_USER) || toJSON(secrets.CLICKHOUSE_V2_USER_DEV))
-            }}
-          clickhouse-v2-pass: ${{ fromJSON(inputs.clickhouse_env == 'prod' && toJSON(secrets.CLICKHOUSE_V2_PASSWORD) || toJSON(secrets.CLICKHOUSE_V2_PASSWORD_DEV))
-            }}
+          # No dev twin; dev/prod is the host and db.
+          clickhouse-v2-user: ${{ secrets.CLICKHOUSE_V2_USER }}
+          clickhouse-v2-pass: ${{ secrets.CLICKHOUSE_V2_PASSWORD }}
           clickhouse-db-v2: ${{ fromJSON(inputs.clickhouse_env == 'prod' && toJSON(secrets.CLICKHOUSE_DB_V2) || toJSON(secrets.CLICKHOUSE_DB_V2_DEV)) }}
 
       - name: Ingest into ClickHouse (${{ inputs.clickhouse_env }})
@@ -445,7 +451,9 @@ jobs:
           # sendnn.py fixes this at torch-spyre; stated to match.
           component: torch-spyre
           trigger-type: perf
-          purpose: ${{ inputs.purpose }}
+          # No purpose: the ingest records it for the perf report.xml path only
+          # and refuses it outright for a sendnn report (results.py). A scheduled
+          # run is told apart by `workflow` and its run id instead.
           platform: x86_64
           artifact-id: ${{ inputs.artifact_id || steps.subject.outputs.artifact-id }}
           torch-spyre-dir: ${{ github.workspace }}
@@ -457,10 +465,9 @@ jobs:
           clickhouse-v2-port: ${{ fromJSON(inputs.clickhouse_env == 'prod' && toJSON((secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_V2_PORT) || (!secrets.CLICKHOUSE_V2_HOST
             && secrets.CLICKHOUSE_PORT) || '') || toJSON((secrets.CLICKHOUSE_V2_HOST_DEV && secrets.CLICKHOUSE_V2_PORT_DEV) || (!secrets.CLICKHOUSE_V2_HOST_DEV
             && secrets.CLICKHOUSE_PORT_DEV) || '')) }}
-          clickhouse-v2-user: ${{ fromJSON(inputs.clickhouse_env == 'prod' && toJSON(secrets.CLICKHOUSE_V2_USER) || toJSON(secrets.CLICKHOUSE_V2_USER_DEV))
-            }}
-          clickhouse-v2-pass: ${{ fromJSON(inputs.clickhouse_env == 'prod' && toJSON(secrets.CLICKHOUSE_V2_PASSWORD) || toJSON(secrets.CLICKHOUSE_V2_PASSWORD_DEV))
-            }}
+          # No dev twin; dev/prod is the host and db.
+          clickhouse-v2-user: ${{ secrets.CLICKHOUSE_V2_USER }}
+          clickhouse-v2-pass: ${{ secrets.CLICKHOUSE_V2_PASSWORD }}
           clickhouse-db-v2: ${{ fromJSON(inputs.clickhouse_env == 'prod' && toJSON(secrets.CLICKHOUSE_DB_V2) || toJSON(secrets.CLICKHOUSE_DB_V2_DEV)) }}
 
       # From the report, not the database, so it survives the ingest being off.
@@ -496,6 +503,7 @@ jobs:
             echo "| replica | \`${POD:-none}\` |"
             echo "| cases measured | ${MATCHED:-n/a} |"
             echo "| sections measured | ${SECTIONS:-0} |"
+            echo "| purpose | ${{ inputs.purpose }} (shown, not stored) |"
             echo "| started | \`${{ steps.run.outputs.triggered-at }}\` |"
             echo "| ingested | ${ingested} |"
             if [ -n "${MISSING}" ]; then
