@@ -96,9 +96,12 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     relayout_copy_name,
 )
 from torch_spyre._inductor.optimizer.builder import Builder
-from torch_spyre._inductor.optimizer.check import Violation
+from torch_spyre._inductor.optimizer.check import Violation, check_decisions
 from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
-from torch_spyre._inductor.optimizer.hardware import HARDWARE
+from torch_spyre._inductor.optimizer.hardware import HARDWARE, Hardware
+from torch_spyre._inductor.optimizer.read_back_allocation import (
+    read_back_allocation,
+)
 from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.scratchpad.residency_rules import buffer_residency_reason
 from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
@@ -1348,6 +1351,7 @@ class ScratchpadAllocator:
         self._collective_output_stages: dict[str, tuple[Operation, ...]] = {}
         # The graph and card of the plan being made, set by plan_allocation.
         self._optimization_graph: SpyreOptimizationGraph | None = None
+        self._hardware: Hardware | None = None
         self._unmatched_ops: list[tuple[str, str]] = []
 
     @staticmethod
@@ -1411,8 +1415,9 @@ class ScratchpadAllocator:
         # made in place to the same op object is not.
         # An op the program does not hold raises ``KeyError``.
         program = LoopProgram(graph)
+        self._hardware = replace(HARDWARE[config.hardware], cores=config.sencores)
         with timing_recorder.stage("stage:Scratchpad:build_graph"):
-            builder = Builder(HARDWARE[config.hardware])
+            builder = Builder(self._hardware)
             self._optimization_graph = builder.build(graph)
             self._unmatched_ops = builder.unmatched
         buffers = self._prepare_buffers(
@@ -2497,7 +2502,7 @@ class ScratchpadAllocator:
         - A buffer that is neither a graph input nor a graph output gets the LX allocation assigned
         to itself.  If it is a loop carry whose drain plan names a collective, a post-loop clone C
         is also inserted and the collective is made to read C."""
-        self._report_plan_violations()
+        self._report_plan_violations(buffers)
         outputs = set(graph.get_output_names())
         inputs = set(graph.graph_input_names)
 
@@ -2634,15 +2639,18 @@ class ScratchpadAllocator:
         # the original graph, and post-grad no-op elimination has already run.
         materialize_lx_relayouts(graph, accepted_lx_relayouts)
 
-    def _report_plan_violations(self) -> None:
-        """Report each op no node class matched."""
-        if self._optimization_graph is None:
+    def _report_plan_violations(self, buffers: Sequence[LifetimeBoundBuffer]) -> None:
+        """Read the plan onto the optimization graph and report what the check
+        finds, along with each op no node class matched."""
+        if self._optimization_graph is None or self._hardware is None:
             return
         with timing_recorder.stage("stage:Scratchpad:check_plan"):
+            read_back_allocation(self._optimization_graph, buffers)
             violations = [
                 Violation("unmatched_op", name, f"no node class matches {kind}")
                 for name, kind in self._unmatched_ops
             ]
+            violations += check_decisions(self._optimization_graph, self._hardware)
         report_plan_violations(violations)
 
     def _set_one_allocation(

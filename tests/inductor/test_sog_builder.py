@@ -26,13 +26,21 @@ import torch
 from torch._inductor import config as inductor_config
 
 from torch_spyre._inductor import config as ts_config
+from torch_spyre._inductor.scratchpad import allocator as allocator_module
 from torch_spyre._inductor.loop_node import all_ops
 from torch_spyre._inductor.optimizer.builder import Builder
 from torch_spyre._inductor.optimizer.nodes import (
+    ComputeNode,
     PointwiseNode,
 )
 from torch_spyre._inductor.optimizer import hardware as hardware_module
-from torch_spyre._inductor.work_division import deferred_work_division
+from torch_spyre._inductor.optimizer.read_back_allocation import (
+    read_back_allocation,
+)
+from torch_spyre._inductor.work_division import (
+    _core_division,
+    deferred_work_division,
+)
 
 from utils_inductor import DEVICE
 
@@ -90,6 +98,8 @@ def builds(monkeypatch):
         return graph
 
     monkeypatch.setattr(Builder, "build", recording_build)
+    # The plan is not read onto the graph, so each test sees what the builder made.
+    monkeypatch.setattr(allocator_module, "read_back_allocation", lambda *args: None)
     return recorded
 
 
@@ -122,6 +132,69 @@ def test_a_pointwise_chain_is_inputs_first_then_the_ops_in_program_order(builds)
     assert names[:2] == list(build.lowering.graph_input_names)
 
 
+@pytest.mark.parametrize(
+    "fn, shapes, reduces",
+    [
+        (lambda a, b: a @ b, [(64, 128), (128, 256)], True),
+        (lambda a: a.sum(0), [(64, 128)], True),
+        (lambda a: a.sum(-1), [(64, 128)], True),
+        (lambda a, b: a + b, [(64, 128), (64, 128)], False),
+    ],
+    ids=["matmul", "sum_outer", "sum_stick", "pointwise"],
+)
+def test_a_reduction_axis_is_the_one_the_solver_calls_a_reduction(
+    builds, fn, shapes, reduces
+):
+    """``op_axes`` and the solver's ``_core_division`` name the same axes."""
+    build = compile_and_build(builds, fn, *(rand(*shape) for shape in shapes))
+    ops = {op.get_name(): op for op in all_ops(build.lowering.operations)}
+    found = False
+    for node in build.graph.nodes:
+        if not isinstance(node, ComputeNode):
+            continue
+        marked = {axis.symbol for axis in node.axes if axis.reduction}
+        division = _core_division(ops[node.name], {a.symbol: 2 for a in node.axes})
+        assert marked == division.reduction_syms
+        found = found or bool(marked)
+    assert found == reduces
+
+
+def test_work_division_is_pinned_when_committed_and_open_when_deferred(builds):
+    solved = compile_and_build(builds, lambda a, b: a + b, rand(64, 128), rand(64, 128))
+    assert solved.deferred
+    (node,) = [n for n in solved.graph.nodes if isinstance(n, PointwiseNode)]
+    assert node.core_division is None
+    committed = compile_and_build(
+        builds,
+        lambda a, b: a + b,
+        rand(64, 128),
+        rand(64, 128),
+        co_optimizing_lx_planning=False,
+        sencores=4,
+    )
+    assert not committed.deferred
+    (node,) = [n for n in committed.graph.nodes if isinstance(n, PointwiseNode)]
+    assert node.core_division is not None
+    assert 1 <= node.core_division.cores_used <= 4
+
+
+def test_a_committed_core_division_is_one_of_the_factors_its_domain_allows(builds):
+    build = compile_and_build(
+        builds,
+        lambda a, b: (a + a, a @ b.t()),
+        rand(64, 128),
+        rand(128, 128),
+        co_optimizing_lx_planning=False,
+        sencores=4,
+    )
+    computed = [n for n in build.graph.nodes if isinstance(n, ComputeNode)]
+    assert computed
+    for node in computed:
+        assert node.core_division is not None and node.split_domain
+        for axis, factors in node.split_domain.items():
+            assert node.core_division.factor(axis) in factors
+
+
 def test_a_build_leaves_the_lowering_as_it_found_it(builds):
     build = compile_and_build(
         builds, lambda a, b: (a + b.t(), a @ b), rand(128, 128), rand(128, 128)
@@ -138,6 +211,8 @@ def test_an_op_no_node_class_matches_is_opaque_and_reported(
         "spyre_v1",
         tuple(c for c in hardware_module.SHARED_NODE_CLASSES if c is not PointwiseNode),
     )
+    # Let the plan reach the report: the fixture above stubs the read back.
+    monkeypatch.setattr(allocator_module, "read_back_allocation", read_back_allocation)
     build = compile_and_build(builds, lambda a, b: a + b, rand(64, 128), rand(64, 128))
     assert [type(n).__name__ for n in build.graph.nodes][-1] == "OpaqueNode"
     assert "unmatched_op" in {v.rule for v in lx_plan_reports}

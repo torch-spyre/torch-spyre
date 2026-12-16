@@ -3270,6 +3270,16 @@ class TestOpCoreDivision(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"unknown axes: \['x'\]"):
             CoreDivision.over((rows,), {sympy.Symbol("x"): 8})
 
+    def test_core_division_reports_the_factor_per_axis_and_the_cores_it_uses(self):
+        rows = Axis(sympy.Symbol("d0"), sympy.Integer(64))
+        cols = Axis(sympy.Symbol("d1"), sympy.Integer(128))
+        depth = Axis(sympy.Symbol("d2"), sympy.Integer(32), reduction=True)
+        split = CoreDivision(((rows, 4), (depth, 2)))
+        self.assertEqual([split.factor(a) for a in (rows, cols, depth)], [4, 1, 2])
+        self.assertEqual(split.cores_used, 8)
+        self.assertEqual(CoreDivision().cores_used, 1)
+        self.assertEqual({split: 1}[CoreDivision(((rows, 4), (depth, 2)))], 1)
+
     class _Reduction:
         """A reduction stand-in: the write ranges over i0, the read over i0 and r0."""
 

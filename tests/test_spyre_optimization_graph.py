@@ -42,6 +42,16 @@ from torch._inductor.virtualized import V, ops
 from torch_spyre._C import SpyreTensorLayout
 from torch_spyre._inductor import config
 from torch_spyre._inductor.ir import FixedTiledLayout
+from torch_spyre._inductor.pass_utils import (
+    iteration_space_from_op,
+    make_iteration_space_ownership,
+)
+from torch_spyre._inductor.optimizer.builder import (
+    committed_core_division,
+)
+from torch_spyre._inductor.work_division import Axis, CoreDivision
+from torch_spyre._inductor.optimizer.check import check_decisions
+from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
 from torch_spyre._inductor.optimizer.hardware import (
     HARDWARE,
     NODE_CLASSES,
@@ -201,6 +211,38 @@ def test_each_ir_op_shape_maps_to_its_node_class(ir, factory, node_class):
     assert type(node) is node_class
 
 
+def test_a_split_of_two_scatter_entry_axes_is_not_two_reduction_splits(ir, factory):
+    """A 2-d index gives a scatter two entry axes, and the planner may split both."""
+    _, load_values = ir.input_buffer("values", [4, 64, 128])
+    _, load_index = ir.input_buffer("idx", [4, 64], torch.int32)
+    dest = ir.pointwise(
+        "dest", [100, 128], lambda i: load_values([i[0] % 4, i[0] % 64, i[1]])
+    )
+    data = Scatter(
+        device=CPU,
+        dtype=torch.float16,
+        inner_fn=load_values,
+        ranges=[4, 64, 128],
+        output_indexer=lambda i: [
+            ops.indirect_indexing(load_index([i[0], i[1]]), 100),
+            i[2],
+        ],
+        scatter_mode=None,
+    )
+    op = ir.computed("scatter", MutationLayoutSHOULDREMOVE(dest), data)
+    node = factory.make(op)
+    rows, columns, _ = node.axes
+    assert rows.reduction and columns.reduction
+    assert node.entry_axes == (rows, columns)
+
+    graph = SpyreOptimizationGraph()
+    graph.add(node)
+    node.core_division = CoreDivision(((rows, 2), (columns, 2)))
+    assert check_decisions(graph, SPYRE_V1) == []
+    node.entry_axes = ()
+    assert [v.rule for v in check_decisions(graph, SPYRE_V1)] == ["ONE_REDUCTION_SPLIT"]
+
+
 def test_the_first_matching_class_is_the_intended_one_for_each_ir_op_shape(ir):
     # A matmul is also a Reduction and a gather a Pointwise, to the broad classes.
     for node_class, make in OPS.items():
@@ -310,3 +352,16 @@ def test_an_in_place_write_that_no_loop_carry_declares_is_opaque(ir):
     )
     update = ir.computed("update", MutationLayoutSHOULDREMOVE(target), data.data.data)
     assert OpaqueNode.matches(update)
+
+
+def test_committed_core_division_reads_the_ownership_and_leaves_a_deferred_op_open(ir):
+    op = make_pointwise_op(ir)
+    axes = tuple(
+        Axis(symbol, extent) for symbol, extent in iteration_space_from_op(op).items()
+    )
+    assert committed_core_division(op, axes, set()) == CoreDivision()
+    op.iteration_space_ownership = make_iteration_space_ownership(
+        op, {axes[0].symbol: 2}
+    )
+    assert committed_core_division(op, axes, set()) == CoreDivision(((axes[0], 2),))
+    assert committed_core_division(op, axes, {"add"}) is None
