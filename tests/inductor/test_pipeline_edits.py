@@ -258,10 +258,6 @@ def test_the_read_check_flags_each_plain_read():
 # check fails on a read that is not listed, and on an entry that no longer reads.
 # It compares counts per function, so a read swapped for another in the same
 # function, or moved within it, passes.
-_DUAL_WINDOW = (
-    "Bfinal: also runs after the Scheduler, on the real nested list (a loop is one "
-    "entry there; its body is not visited)"
-)
 _RUNNER = "Bfinal: the pass runner, or __call__ before the guard is installed"
 _PROBE = "Bfinal: a type probe or an identity key"
 _NESTING = (
@@ -286,10 +282,6 @@ _UNMIGRATED_READS: dict[str, tuple[str, ...]] = {
         _NESTING,
         _NESTING,
     ),
-    "scratchpad/lx_relayout.py::_is_activation_source": (_DUAL_WINDOW,),
-    "scratchpad/lx_relayout.py::_persistent_scatter_storage_safe": (_DUAL_WINDOW,),
-    "scratchpad/lx_relayout.py::local_lx_subrange_geometry": (_DUAL_WINDOW,),
-    "scratchpad/utils.py::storage_has_single_writer": (_DUAL_WINDOW,),
     "wsr/for_each_tile_lowering.py::_index_buffers": (_SUBGRAPH,),
     "wsr/for_each_tile_lowering.py::_counter_indexed_writes": (_SUBGRAPH,),
     "wsr/for_each_tile_lowering.py::_write_at_loop_var": (_SUBGRAPH,),

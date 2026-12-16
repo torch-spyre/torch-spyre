@@ -741,7 +741,7 @@ def _is_activation_source(
     # Require an earlier, ordinary in-graph mutation. This is eligibility,
     # not an ordering repair: we never rewrite the restickification's load.
     updated = False
-    for previous in graph.operations:
+    for previous in all_ops(graph.operations):
         if previous is op:
             return updated
         if (
@@ -896,7 +896,7 @@ def _persistent_scatter_storage_safe(graph, producer, consumer, source_name):
         or "lx" in getattr(target.get_layout(), "allocation", {})
     ):
         return False
-    operations = graph.operations
+    operations = flat_view(graph.operations)
     if producer not in operations or consumer not in operations:
         return False
     # Program order, used as a decision order and not as execution: the producer
@@ -1480,7 +1480,7 @@ def local_lx_subrange_geometry(graph, producer, consumer):
         or not storage_has_single_writer(graph, producer)
         or not storage_has_single_writer(graph, consumer)
         or not _is_activation_source(
-            graph, {op.get_name(): op for op in graph.operations}, producer
+            graph, {op.get_name(): op for op in all_ops(graph.operations)}, producer
         )
     ):
         return None

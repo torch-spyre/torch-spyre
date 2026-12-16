@@ -231,7 +231,7 @@ def storage_has_single_writer(
     dependencies.
     """
     name = producer.get_name()
-    for op in graph.operations:
+    for op in all_ops(graph.operations):
         if any(op is moved for moved in transferred_mutations):
             continue
         try:
