@@ -581,7 +581,10 @@ class _Pool:
                     _install_output_report()
                 _child_setup(self.workers)
                 compile_fn()
-                code = _TIME_LIMITED_EXIT if _time_limited else 0
+                if report_only:  # a cache hit returns without reaching the report
+                    code = _REPORT_ONLY_EXIT
+                else:
+                    code = _TIME_LIMITED_EXIT if _time_limited else 0
             except BaseException:  # noqa: BLE001 - the caller compiles it again
                 logger.warning("parallel precompile: a compile failed", exc_info=True)
             finally:

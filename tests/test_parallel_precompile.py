@@ -519,6 +519,19 @@ def test_ranks_without_placeholders_fork_no_child_for_a_graph_left(monkeypatch):
             pass
 
 
+@spyre_config.patch(device_agnostic_cache=True)
+def test_a_graph_left_does_not_count_ok_when_its_child_hits_the_cache(monkeypatch):
+    """A cache hit skips codegen, so the report-only child returns without reporting."""
+    monkeypatch.setattr(spyre_inductor, "_spyre_inner_compile", lambda *a, **k: None)
+    monkeypatch.setattr(pp, "_fx_cache_key", lambda *a, **k: "g")
+    monkeypatch.setattr(pp, "_fx_cache_has", lambda key: False)
+    other = 1 - pp._owner("g", 2)
+    gm = _graph_with_outputs(((1,), torch.float32))
+    with pp.fork_inner_compiles(1, placeholders=True, ranks=(other, 2)) as pool:
+        spyre_inductor._spyre_inner_compile(gm, [])([])
+    assert (pool.submitted, pool.ok, pool.failed, pool.left) == (1, 0, 0, 1)
+
+
 @spyre_config.patch(device_agnostic_cache=False)
 def test_ranks_need_device_agnostic_keys(monkeypatch):
     """Keys that hold the device index differ per rank, so no rank would compile a
