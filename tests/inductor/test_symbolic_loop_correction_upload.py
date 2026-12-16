@@ -37,7 +37,10 @@ read-back in between.
 The counters are read around each launch of the declared kernel alone. They
 confirm that a launch below the maximum leaves out exactly one copy per
 iteration it does not run, and that a launch at the maximum, a static
-correction and a loop correction above 1 MiB stay whole.
+correction and a loop correction above 1 MiB stay whole. On a stream that
+batches its corrections with the compute launch (a flex VF device) every
+correction stays whole, and the ``batched`` counter tells the tests which
+stream they ran on.
 
 A static loop around the declared loop (heads around pages) uploads whole:
 when the backend keeps it as a loop, one correction holds every head's copies
@@ -98,7 +101,6 @@ SPEC = {"min": TILE, "max": MAX_ROWS, "granularity": TILE}
 # Trip counts going up and down: the maximum twice, so a launch below it
 # follows one that filled every slot, and the minimum in between.
 TILES = [32, 4, 1, 9, 2, 32, 3, 1, 16, 5]
-BELOW_MAX = sum(1 for c in TILES if c < MAX_TILES)
 # A fresh kernel whose first launches run below the maximum, so the copies past
 # them have never been written when the program first reads its prefix.
 TILES_FIRST_BELOW_MAX = [1, 4, 2, MAX_TILES, 3]
@@ -393,8 +395,19 @@ def _launch_counted(fn, *args):
 
 def _total(launches):
     """The counters summed over a sequence of ``(count, change)`` launches."""
-    keys = ("launches", "prefixed", "bytes_full", "bytes_sent")
+    keys = ("launches", "prefixed", "bytes_full", "bytes_sent", "batched")
     return {key: sum(delta[key] for _count, delta in launches) for key in keys}
+
+
+def _cut_expected(count, delta, max_tiles=MAX_TILES):
+    """Whether a launch's loop correction is cut: below the maximum, on a
+    stream that uploads its corrections apart from the compute launch.
+
+    A stream that batches them (a flex VF device) uploads them whole.
+    TODO: a batched correction is cut too once flex accepts a correction
+    shorter than its region; these expectations then drop the batched case.
+    """
+    return count < max_tiles and delta["batched"] == 0
 
 
 class TestCorrectionUploadFollowsTheCount(unittest.TestCase):
@@ -420,11 +433,21 @@ class TestCorrectionUploadFollowsTheCount(unittest.TestCase):
         the other ``max - n`` copies, so it is a whole number of bytes per idle
         iteration, the same at every count, and nothing at the maximum. A cut
         of one copy more or fewer breaks the proportion.
+
+        A launch on a stream that batches its corrections uploads them whole
+        (``_cut_expected``).
         """
         per_idle_iteration = set()
         for count, delta in launches:
             left_out = delta["bytes_full"] - delta["bytes_sent"]
             idle = max_tiles - count
+            if delta["batched"]:
+                self.assertEqual(
+                    (delta["prefixed"], left_out),
+                    (0, 0),
+                    f"cut a batched correction at {count} tiles",
+                )
+                continue
             if idle == 0:
                 self.assertEqual(
                     (delta["prefixed"], left_out), (0, 0), "cut at the maximum"
@@ -435,6 +458,8 @@ class TestCorrectionUploadFollowsTheCount(unittest.TestCase):
                 left_out % idle, 0, f"{left_out} bytes left out at {count} tiles"
             )
             per_idle_iteration.add(left_out // idle)
+        if all(delta["batched"] for _count, delta in launches):
+            return
         self.assertEqual(len(per_idle_iteration), 1, per_idle_iteration)
         (copy_bytes,) = per_idle_iteration
         self.assertGreater(copy_bytes, 0)
@@ -582,8 +607,11 @@ class TestCorrectionUploadFollowsTheCount(unittest.TestCase):
     def test_one_op_body(self):
         launches = self._launch(tiled_gelu, static_gelu, ref_gelu, with_w=False)
         # One loop has one correction step, cut at every launch below the
-        # maximum.
-        self.assertEqual(_total(launches)["prefixed"], BELOW_MAX)
+        # maximum on a stream that does not batch it.
+        self.assertEqual(
+            _total(launches)["prefixed"],
+            sum(_cut_expected(count, delta) for count, delta in launches),
+        )
 
     def test_two_op_body_shares_one_cut_loop_step(self):
         launches = self._launch(
@@ -596,7 +624,10 @@ class TestCorrectionUploadFollowsTheCount(unittest.TestCase):
         # A pointwise kernel and an extern matmul inside one loop share one
         # correction step, so the launches below the maximum cut as many steps
         # as the one-op body's do.
-        self.assertEqual(_total(launches)["prefixed"], BELOW_MAX)
+        self.assertEqual(
+            _total(launches)["prefixed"],
+            sum(_cut_expected(count, delta) for count, delta in launches),
+        )
 
     def test_matmul_body(self):
         self._launch(
@@ -615,7 +646,7 @@ class TestCorrectionUploadFollowsTheCount(unittest.TestCase):
         # kernel's own, and only the loop's is ever cut.
         for count, delta in launches:
             self.assertGreater(delta["launches"], 1)
-            self.assertEqual(delta["prefixed"], int(count < MAX_TILES))
+            self.assertEqual(delta["prefixed"], int(_cut_expected(count, delta)))
 
     def test_a_static_loop_beside_the_declared_loop_stays_whole(self):
         # With backend unrolling off the static loop is a loop of its own with
@@ -669,7 +700,7 @@ class TestCorrectionUploadFollowsTheCount(unittest.TestCase):
                 )
             torch.spyre.synchronize()
         for count, delta in launches:
-            self.assertEqual(delta["prefixed"], int(count < MAX_TILES))
+            self.assertEqual(delta["prefixed"], int(_cut_expected(count, delta)))
         self._assert_cut_to_the_count(launches, MAX_TILES)
 
     def test_queued_launches_each_read_their_own_prefix(self):

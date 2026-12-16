@@ -42,6 +42,7 @@ struct CorrectionUploadCounters {
   std::atomic<uint64_t> prefixed{0};
   std::atomic<uint64_t> bytes_full{0};
   std::atomic<uint64_t> bytes_sent{0};
+  std::atomic<uint64_t> batched{0};
 };
 
 CorrectionUploadCounters& correction_upload_counters() {
@@ -58,6 +59,7 @@ CorrectionUploadStats correction_upload_stats() {
   stats.prefixed = counters.prefixed.load();
   stats.bytes_full = counters.bytes_full.load();
   stats.bytes_sent = counters.bytes_sent.load();
+  stats.batched = counters.batched.load();
   return stats;
 }
 
@@ -467,9 +469,16 @@ void JobPlanStepHostCompute::construct(LaunchContext& ctx,
   counters.launches++;
   counters.bytes_full += host_buffer->size();
   // A launch at the maximum runs every copy, so it takes the whole path
-  // below. So does a correction the stream batches with its compute launch:
-  // the cut was measured against a separate upload only, and a batched
-  // correction keeps the path it has.
+  // below. So does a correction the stream batches with its compute launch
+  // (a flex VF device): flex requires a batched correction to fill its whole
+  // region, and taking the cut correction out of the batch costs an upload of
+  // its own, which measured slower than the bytes it saves for corrections of
+  // a few hundred KiB.
+  // TODO: cut a batched correction once flex accepts a correction shorter
+  // than its region, and change the tests that assert the whole upload here.
+  if (ctx.batch_program_corrections) {
+    counters.batched++;
+  }
   size_t upload_bytes = host_buffer->size();
   bool cut = symbolic && !ctx.batch_program_corrections &&
              loopCorrectionPrefix(ctx, &upload_bytes) &&
