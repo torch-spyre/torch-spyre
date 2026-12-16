@@ -101,9 +101,8 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionBuffer,
     CoreDivisionLayoutSolver,
     LifetimeBoundBuffer,
-    TileAxis,
-    TileSpec,
 )
+from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.scratchpad.utils import (
     is_empty_tiled_layout,
 )

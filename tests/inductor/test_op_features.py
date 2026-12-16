@@ -146,9 +146,8 @@ class CandidateDivisionTest(TestCase):
         from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
         from torch_spyre._inductor.scratchpad.plan_solver import (
             CoreDivisionBuffer,
-            TileAxis,
-            TileSpec,
         )
+        from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
 
         row = sympy.Symbol("row", integer=True, positive=True)
         uneven = TileSpec((TileAxis(0, 3),))
