@@ -470,9 +470,11 @@ def _graph_label(gm: Any, kwargs: dict) -> str:
 
 
 def _has_collective(gm: Any) -> bool:
-    return hasattr(gm, "graph") and any(
+    return isinstance(gm, torch.fx.GraphModule) and any(
         node.op == "call_function" and "_c10d_functional" in str(node.target)
-        for node in gm.graph.nodes
+        for mod in gm.modules()  # with the bodies of invoke_subgraph, while_loop, ...
+        if isinstance(mod, torch.fx.GraphModule)
+        for node in mod.graph.nodes
     )
 
 
@@ -500,7 +502,9 @@ class _Pool:
 
     ``submitted``, ``ok`` and ``failed`` count the children; ``time_limited`` the ok
     ones whose LX planning stopped at its time limit (``_count_time_limited_solves``).
-    ``left`` counts the graphs left to the other ranks (``fork_inner_compiles(ranks=)``).
+    Under ``fork_inner_compiles(ranks=)``, ``left`` counts the graphs left to the other
+    ranks and ``deferred`` the cached graphs with a collective, whose stand-ins have no
+    child.
     """
 
     def __init__(
@@ -517,6 +521,7 @@ class _Pool:
         self.submitted = 0
         self.time_limited = 0
         self.left = 0
+        self.deferred = 0
 
     @staticmethod
     def _kill(pid: int) -> None:
@@ -900,10 +905,18 @@ def fork_inner_compiles(
     the real run (a recompile in the second run, nothing wrong); see the module
     docstring for the contract and the serialization on each child's frontend.
 
-    ``ranks=(rank, world)`` compiles only the graphs whose key hashes to ``rank``
-    (needs ``config.device_agnostic_cache``); the caller barriers the ranks before the
-    pool and before the second run. A graph with a collective is then never loaded in
-    place: its owner compiles it in a child and the other ranks run stand-ins.
+    ``ranks=(rank, world)`` compiles only the graphs whose key hashes to ``rank``. It
+    needs ``config.device_agnostic_cache`` and one FX graph cache directory for all
+    ranks: with a directory per rank (vLLM's, without ``aot_compile``) each rank's
+    second run compiles the graphs it left, which is slower than no split. The caller
+    barriers the ranks before the second run.
+
+    The device-agnostic cache shares keys between the ranks, so whether a graph is
+    cached can differ between them. A graph with a collective then never runs in the
+    pool, as a rank running it would wait for ranks that run stand-ins. Under ``ranks``
+    a cached one gets a stand-in without a child (``pool.deferred``); without, it is
+    compiled in a child as on a miss. A caller that keeps the graphs of a pool that
+    submitted nothing must also check ``pool.deferred``.
     """
     import torch_spyre._inductor as spyre_inductor
     from torch_spyre._inductor import config as spyre_config
@@ -941,10 +954,13 @@ def fork_inner_compiles(
         else:
             key, held = None, _fx_cache_holds(*args, **kwargs)
         gm = kwargs.get("gm", args[0] if args else None)
-        if held and ranks is not None and _has_collective(gm):
-            # Whether another rank has written it yet varies by rank: a rank loading it
-            # would run the collective while the others run stand-ins, and hang.
-            held = False
+        if held and spyre_config.device_agnostic_cache and _has_collective(gm):
+            if ranks is None:
+                held = False  # counted in pool.submitted, which callers already check
+            else:
+                pool.deferred += 1
+                outputs = _output_metadata(gm) if pool.placeholders else None
+                return _StandIn(pool, outputs)
         if held:
             # A graph AOTAutograd would not cache (it bypasses graphs that call
             # torch-spyre's Tensor.to) reaches the inner compile on every start, and
@@ -985,11 +1001,13 @@ def fork_inner_compiles(
         logger.info("aot_compile reuse: the pool noted %d FX keys", len(_pool_fx_keys))
     logger.info(
         "parallel precompile: %d compiles ok (%d with an LX planning solve at its time "
-        "limit), %d failed, %d left to the other ranks, %d workers, %.1f s",
+        "limit), %d failed, %d left to the other ranks, %d cached with a collective "
+        "deferred, %d workers, %.1f s",
         pool.ok,
         pool.time_limited,
         pool.failed,
         pool.left,
+        pool.deferred,
         pool.workers,
         time.time() - started,
     )

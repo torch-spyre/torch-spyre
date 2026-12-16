@@ -533,7 +533,7 @@ def test_a_graph_left_does_not_count_ok_when_its_child_hits_the_cache(monkeypatc
 
 
 @spyre_config.patch(device_agnostic_cache=False)
-def test_ranks_need_device_agnostic_keys(monkeypatch):
+def test_ranks_need_device_agnostic_keys(monkeypatch, caplog):
     """Keys that hold the device index differ per rank, so no rank would compile a
     graph the others wait for: the split is dropped."""
     monkeypatch.setattr(spyre_inductor, "_spyre_inner_compile", lambda *a, **k: None)
@@ -542,6 +542,7 @@ def test_ranks_need_device_agnostic_keys(monkeypatch):
         for i in range(4):
             spyre_inductor._spyre_inner_compile(f"g{i}", [])
     assert (pool.submitted, pool.left) == (4, 0)
+    assert "ranks=(0, 4) ignored" in caplog.text
 
 
 def _graph_with_collective():
@@ -555,11 +556,27 @@ def _graph_with_collective():
     return torch.fx.GraphModule(torch.nn.Module(), g)
 
 
+def _graph_calling_a_collective_subgraph():
+    g = torch.fx.Graph()
+    x = g.placeholder("x")
+    body = g.get_attr("body")
+    g.output(
+        (g.call_function(torch.ops.higher_order.invoke_subgraph, (body, "body", x)),)
+    )
+    return torch.fx.GraphModule({"body": _graph_with_collective()}, g)
+
+
 @spyre_config.patch(device_agnostic_cache=True)
 @pytest.mark.parametrize("owner", [True, False])
-def test_ranks_never_load_a_graph_with_a_collective_in_place(monkeypatch, owner):
-    """Whether another rank has written the entry yet varies by rank; loaded on one
-    rank, the graph would run its collective there while the others run stand-ins."""
+@pytest.mark.parametrize(
+    "graph", [_graph_with_collective, _graph_calling_a_collective_subgraph]
+)
+def test_ranks_never_run_a_cached_graph_with_a_collective_in_the_pool(
+    monkeypatch, owner, graph
+):
+    """Whether another rank has written the entry yet varies by rank; run on one rank,
+    the graph would run its collective there while the others run stand-ins. Its
+    stand-in needs no child, so a warm start forks nothing."""
     calls = []
     monkeypatch.setattr(
         spyre_inductor, "_spyre_inner_compile", lambda *a, **k: calls.append(1)
@@ -568,14 +585,33 @@ def test_ranks_never_load_a_graph_with_a_collective_in_place(monkeypatch, owner)
     monkeypatch.setattr(pp, "_fx_cache_has", lambda key: True)
     rank = pp._owner("k", 2) if owner else 1 - pp._owner("k", 2)
     with pp.fork_inner_compiles(1, ranks=(rank, 2)) as pool:
-        out = spyre_inductor._spyre_inner_compile(_graph_with_collective(), [])
+        out = spyre_inductor._spyre_inner_compile(graph(), [])
         plain = spyre_inductor._spyre_inner_compile(
             _graph_with_outputs(((1,), torch.float32)), []
         )
     # A graph without a collective is loaded from any entry, as without ranks.
     assert plain is None and calls == [1]
     assert isinstance(out, pp._StandIn)
-    assert (pool.submitted, pool.left) == ((1, 0) if owner else (0, 1))
+    assert (pool.submitted, pool.deferred, pool.left) == (0, 1, 0)
+
+
+@pytest.mark.parametrize("agnostic", [True, False])
+def test_without_ranks_shared_keys_compile_a_cached_collective_in_a_child(
+    monkeypatch, agnostic
+):
+    """Device-agnostic keys are shared by the ranks as under ranks; the child shows in
+    pool.submitted, so a caller keeping the graphs of a pool that submitted nothing
+    does not keep this stand-in."""
+    monkeypatch.setattr(spyre_inductor, "_spyre_inner_compile", lambda *a, **k: "real")
+    monkeypatch.setattr(pp, "_fx_cache_holds", lambda *a, **k: True)
+    with spyre_config.patch(device_agnostic_cache=agnostic):
+        with pp.fork_inner_compiles(1) as pool:
+            out = spyre_inductor._spyre_inner_compile(_graph_with_collective(), [])
+    if agnostic:
+        assert isinstance(out, pp._StandIn) and pool.submitted == 1
+    else:
+        assert out == "real" and pool.submitted == 0
+    assert pool.deferred == 0
 
 
 def test_an_in_flight_temp_file_is_not_a_cache_entry(monkeypatch, tmp_path):
