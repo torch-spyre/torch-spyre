@@ -16157,9 +16157,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         def fn(x):
             return body(dev_convs, x)
 
-        self.compare_with_cpu(
-            fn, x32.half(), run_eager=False, cpu_eager_result=ref
-        )
+        self.compare_with_cpu(fn, x32.half(), run_eager=False, cpu_eager_result=ref)
 
     def test_interleaved_rope_cpu(self, x, cos_cache, sin_cache):
         """Interleaved RoPE as vLLM's ``ApplyRotaryEmb.forward_static`` reads it."""
