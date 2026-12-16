@@ -28,17 +28,25 @@ import sympy
 
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.graph import GraphLowering
-from torch._inductor.ir import ComputedBuffer, Operation, Pointwise, Reduction
+from torch._inductor.ir import (
+    ComputedBuffer,
+    Operation,
+    Pointwise,
+    Reduction,
+    Scan,
+)
 
 from ..errors import Unsupported
 from ..logging_utils import get_inductor_logger
 from ..propagate_hints import DimHint
 from ..pass_utils import op_out_coords, host_coordinates, indirect_sizes_from_op
 from ..ir import FixedTiledLayout
+from ..loop_node import all_ops
 from .coarse_tile import _loop_var_to_reduction_ranges_pos
 from .span_overflow_hint_analysis import (
     SpanOverflowTilePlan,
     _bmm_k_symbol,
+    _is_indirect_access_related,
     can_conform_pointwise_tile,
     plan_span_overflow_tile,
 )
@@ -440,12 +448,9 @@ def span_overflow_groups(
     """
     from .. import config
 
-    if config.ignore_span_overflow_hints:
-        logger.debug(
-            "[span-overflow groups] disabled ignore_span_overflow_hints=%s",
-            config.ignore_span_overflow_hints,
-        )
-        return [], []
+    # Indirect access is considered even with hints off: work division cannot
+    # bring a large one under the span limit. Every other op waits for the opt-in.
+    indirect_only = config.ignore_span_overflow_hints
 
     logger.debug(
         "[span-overflow groups] begin ops=%d sencores=%s",
@@ -470,7 +475,7 @@ def span_overflow_groups(
     # entry, so both sets guard the same conflict checks below.
     loop_tiled_producers: set[str] = {
         op.get_name()
-        for op in graph.operations
+        for op in all_ops(graph.operations)
         if isinstance(op, ComputedBuffer) and getattr(op, "dim_hints", [])
     }
     _PwDims = tuple[tuple[int, int, bool], ...]
@@ -532,11 +537,11 @@ def span_overflow_groups(
         current_signature = None
         current_root_is_reduction = False
 
-    for op in graph.operations:
+    for op in all_ops(graph.operations):
         if not isinstance(op, ComputedBuffer):
             flush_current_group()
             continue
-        if not isinstance(op.data, (Pointwise, Reduction)):
+        if not isinstance(op.data, (Pointwise, Scan, Reduction)):
             flush_current_group()
             continue
         if isinstance(op.data, Reduction) and not list(op.data.ranges):
@@ -546,6 +551,9 @@ def span_overflow_groups(
             flush_current_group()
             continue
         if getattr(op, "dim_hints", []):
+            flush_current_group()
+            continue
+        if indirect_only and not _is_indirect_access_related(op):
             flush_current_group()
             continue
 

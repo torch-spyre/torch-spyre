@@ -44,6 +44,7 @@ from torch._inductor.ir import (
     Operation,
     Pointwise,
     Reduction,
+    Scan,
     StorageBox,
     TensorBox,
 )
@@ -55,7 +56,7 @@ from .. import config
 from ..errors import Unsupported
 from ..ir import FixedTiledLayout, SpyreConstantFallback
 from ..loop_facts import counted_loop_path, is_looped
-from ..loop_node import insert_after, move_after
+from ..loop_node import all_ops, flat_view, insert_after, move_after
 from ..loop_node import LoopMember
 from ..loop_node import LoopCarryRecord
 from ..pass_utils import invalidate_op_read_writes, op_read_writes
@@ -79,14 +80,19 @@ from .coarse_tile import (
     _reduction_identity_value,
     _validate_contiguous,
     _validate_planned_reduction_tiling,
+    padded_full_device_layout,
     reject_nested_loops,
     resolve_level_positions,
+    uneven_tiling_reason,
 )
 from .loop_tiling_common import (
     _AddLoopTermHandler,
     _divide_ranges,
+    _loop_var_hinted_ranges,
     _patch_retiled_load_indexes,
     _RetiledBufferInfo,
+    is_uneven_tiling,
+    tile_extent,
 )
 
 logger = logging.getLogger(__name__)
@@ -95,6 +101,24 @@ logger = logging.getLogger(__name__)
 # ``coarse_tile_fill_<buf>`` and ``coarse_tile_combine_<buf>``. No source file keys on
 # those prefixes (comments mention them); 19 test files match them, so the names stay
 # until those tests are rewritten together (stage 9).
+
+
+def _register_synthetic_buffer(name: str, buf: ComputedBuffer) -> None:
+    """Register a coarse-tile synthetic buffer on the graph.
+
+    Keeps ``name_to_op`` and the issued-name set consistent with
+    ``operations`` for buffers whose name the caller chooses
+    (``coarse_tile_copy_*``, ``coarse_tile_combine_*``, etc.), mirroring the
+    bookkeeping of ``register_operation_after_graph_edit``, which never sees
+    these buffers. The ``name_to_op`` entry is what #4265's graph invariant
+    validator will check for, and it lets ``_register_replacement`` repoint
+    the buffer when it is rebuilt.
+    """
+    V.graph.name_to_buffer[name] = buf
+    V.graph.name_to_op[name] = buf
+    issued = getattr(V.graph, "_spyre_issued_op_names", None)
+    if issued is not None:
+        issued.add(name)
 
 
 @dataclass(frozen=True)
@@ -146,8 +170,9 @@ def build_loop_tiling_plan(
     ``op_name`` in the plan is ``get_operation_name()``. Raises ``Unsupported`` for a
     nested group (one loop level only), reduction tiling while
     ``config.enable_reduction_tiling`` is off, a mixed or multi-dim reduction level,
-    an op that reads a reduction before it is complete, and a matmul tiled across a
-    broadcast batch.
+    an op that reads a reduction before it is complete, a matmul tiled across a
+    broadcast batch, and an output dim the trip count does not divide where the
+    last tile cannot run into padding (``uneven_tiling_reason``).
     """
     reject_nested_loops(groups, "build_loop_tiling_plan")
     planned_groups: list[LoopTilingGroup] = []
@@ -163,12 +188,32 @@ def build_loop_tiling_plan(
         group_op_names = {
             o.get_name() for o in group_ops if isinstance(o, ComputedBuffer)
         }
+        positions = {
+            id(op): resolve_level_positions(op, levels)
+            for op in group_ops
+            if isinstance(op, ComputedBuffer)
+        }
+        # The tiles the loop rewrites every trip: a read of one does not advance.
+        scratch_names = {
+            op.get_name()
+            for op in group_ops
+            if isinstance(op, ComputedBuffer)
+            and (any(positions[id(op)][0]) or any(positions[id(op)][1]))
+        }
+        trip = int(levels[0][1])
         siblings: dict[int, _PartialResult] = {}
         planned_ops: list[OpTiling] = []
         for op in group_ops:
             if not isinstance(op, ComputedBuffer):
                 continue
-            tiled_dims, tiled_reduction_dims, _ = resolve_level_positions(op, levels)
+            tiled_dims, tiled_reduction_dims, _ = positions[id(op)]
+            hinted = _loop_var_hinted_ranges(op)
+            for d in tiled_dims[0]:
+                if d in hinted or not is_uneven_tiling(op.data.ranges[d], trip):
+                    continue
+                reason = uneven_tiling_reason(op, d, trip, scratch_names)
+                if reason is not None:
+                    raise Unsupported(reason)
             if any(tiled_reduction_dims) and not config.enable_reduction_tiling:
                 raise Unsupported(
                     f"reduction-dim tiling for op {op.get_name()} "
@@ -387,7 +432,7 @@ def _plan_carries(
         )
     # By buffer name (``get_name``), as the record, the allocator and
     # ``apply_loop_carries`` key it: an extern op's name is op1, its buffer's buf1.
-    live = {op.get_name(): op for op in graph.operations}
+    live = {op.get_name(): op for op in all_ops(graph.operations)}
     touched = {}
     for op in members:
         rw = op_read_writes(op)
@@ -448,20 +493,22 @@ def _outer_key(op: Any) -> int | None:
 
 
 def _extent(op: ComputedBuffer, tiled: TiledDim, trip: sympy.Integer) -> sympy.Integer:
-    """The tile's extent along the tiled dim, from the undivided range."""
+    """The tile's extent along the tiled dim, from the undivided range: rounded
+    up on an output dim the trip count does not divide (``tile_extent``), exact on
+    a reduction dim."""
     position = tiled.position
     size = sympy.sympify(
         op.data.reduction_ranges[position]
         if tiled.in_reduction
         else op.data.ranges[position]
     )
-    if not isinstance(size, sympy.Integer) or size % trip != 0:
+    if not isinstance(size, sympy.Integer) or (tiled.in_reduction and size % trip != 0):
         raise Unsupported(
             f"lower_loop_tiling: op {op.get_name()!r} loop var d{position} range "
-            f"{size} is not divisible by loop_count {trip}.  All tiled dimensions "
-            "must be evenly divisible by the loop trip count."
+            f"{size} is not divisible by loop_count {trip}.  All tiled reduction "
+            "dimensions must be evenly divisible by the loop trip count."
         )
-    return sympy.Integer(int(size) // int(trip))
+    return sympy.Integer(tile_extent(size, trip))
 
 
 def _tile_step(
@@ -538,7 +585,7 @@ def _facts(
     for member in members:
         name = member.get_operation_name()
         tiled = tiling[name]
-        if not isinstance(member.data, (Pointwise, Reduction)) or (
+        if not isinstance(member.data, (Pointwise, Scan, Reduction)) or (
             tiled and tiled.in_reduction and not isinstance(member.data, Reduction)
         ):
             raise Unsupported(
@@ -588,6 +635,29 @@ def _facts(
                 "spliced loop body); the plan does not tile it."
             )
         full_ranges = list(member.data.ranges)
+        if (
+            tiled is not None
+            and not tiled.in_reduction
+            and is_uneven_tiling(full_ranges[tiled.position], trip)
+        ):
+            # Checked again here, not only by the builder: the lowering is
+            # what reads past the range.
+            reason = uneven_tiling_reason(
+                member, tiled.position, int(trip), scratch_names
+            )
+            if reason is not None:
+                raise Unsupported(f"lower_loop_tiling: {reason}")
+        full_device_layout = _planned_full_device_layout(member, full_ranges)
+        if (
+            kind == "copy_out"
+            and tiled is not None
+            and full_device_layout is not None
+            and is_uneven_tiling(full_ranges[tiled.position], trip)
+        ):
+            # The last trip drains a tile that runs past the range.
+            full_device_layout = padded_full_device_layout(
+                member, full_device_layout, tiled.position, int(trip)
+            )
         if tiled is None:
             reads_a_tile = sorted(
                 {
@@ -639,7 +709,7 @@ def _facts(
                 write_step,
                 full_ranges,
                 tuple(member.layout.stride),
-                _planned_full_device_layout(member, full_ranges),
+                full_device_layout,
                 is_graph_output,
             )
         )
@@ -673,7 +743,7 @@ def _insert_copy_out(
     copy_buf.origins = tiled_op.origins
     copy_buf.operation_name = copy_name
     copy_buf.loop_member = _loop_info(group, tiled)  # type: ignore[attr-defined]
-    V.graph.name_to_buffer[copy_name] = copy_buf
+    _register_synthetic_buffer(copy_name, copy_buf)
     insert_after(operations, tiled_op, copy_buf)
     return copy_buf
 
@@ -732,7 +802,7 @@ def _insert_fill(
     # would drop it. The attribute keeps its legacy name because ``patches.py`` reads
     # it (the scheduler's dead-node check); it is live code, not a leftover.
     fill_buf._coarse_tile_force_live = True  # type: ignore[attr-defined]
-    V.graph.name_to_buffer[fill_name] = fill_buf
+    _register_synthetic_buffer(fill_name, fill_buf)
     # The scalar was appended to the operations when it was created: move it to
     # just after the accumulator, then the fill after it.
     move_after(operations, accum, scalar_op)
@@ -771,7 +841,7 @@ def _lower_reduction(
     )
     combine = _make_combine_buffer(op, accum)
     combine.loop_member = _loop_info(group, fact.tiled)  # type: ignore[attr-defined]
-    V.graph.name_to_buffer[combine.get_name()] = combine
+    _register_synthetic_buffer(combine.get_name(), combine)
     insert_after(operations, op, combine)
 
     # insert_restickify.finalize_layouts reads this to give the accumulator the
@@ -804,7 +874,7 @@ def _resolve(operations: list[Operation], names: list[str]) -> list[ComputedBuff
 
 
 def _lower_group(graph: Any, group: LoopTilingGroup, induction: sympy.Symbol) -> None:
-    operations = graph.operations
+    operations = flat_view(graph.operations)
     trip = sympy.Integer(group.trip_count)
     names = [o.op_name for o in group.ops]
     members = _resolve(operations, names)
@@ -829,7 +899,10 @@ def _lower_group(graph: Any, group: LoopTilingGroup, induction: sympy.Symbol) ->
                 fact.op, _divide_reduction_ranges(fact.op, trip, [fact.tiled.position])
             )
         elif fact.tiled is not None:
-            result = _divide_ranges(fact.op, trip, [fact.tiled.position])
+            # build_loop_tiling_plan checked any uneven dim (uneven_tiling_reason).
+            result = _divide_ranges(
+                fact.op, trip, [fact.tiled.position], allow_uneven=True
+            )
             _apply_work_div_symbol_remap(fact.op, result.symbol_remap)
             if result.retiled_info is not None:
                 retiled[fact.op.get_name()] = result.retiled_info
@@ -924,7 +997,7 @@ def lower_loop_tiling(graph: Any, plan: LoopTilingPlan) -> dict[int, sympy.Symbo
     index. Everything the lowering needs (consumers, ranges, strides, steps) is read
     from the graph as it stands when the group is lowered, never from the plan.
     """
-    taken = _taken_symbols(graph, list(graph.operations))
+    taken = _taken_symbols(graph, list(all_ops(graph.operations)))
     inductions: dict[int, sympy.Symbol] = {}
     for group in plan.groups:
         induction = mint_induction(taken)
@@ -941,5 +1014,6 @@ def tile_groups(
     the span-overflow pass and of the allocator's tiling. Plans them, lowers the plan
     and returns ``{group index: loop variable}`` for ``request_loop_nodes``."""
     return lower_loop_tiling(
-        graph, build_loop_tiling_plan(graph.operations, groups, group_idx_offset)
+        graph,
+        build_loop_tiling_plan(flat_view(graph.operations), groups, group_idx_offset),
     )

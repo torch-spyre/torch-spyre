@@ -96,10 +96,25 @@ def get_id():
     dead code elimination because the counter is not
     used for any computation. The counter is thread
     local.
+
+    With no active Dynamo trace it returns 0. Under
+    aot_compile (which runs the graph's leaves again after
+    the trace) that id is never used. Under non-strict
+    torch.export it is used, so every spyre_hint scope
+    gets id 0.
     """
 
-    tx = InstructionTranslator.current_tx()
-    assert tx is not None
+    try:
+        tx = InstructionTranslator.current_tx()
+    except AttributeError:  # no Dynamo trace is active on this thread
+        tx = None
+    if tx is None:
+        # Under aot_compile: the graph's own call of this leaf, run after the trace.
+        # The id was taken during the trace; this one is unused. Under non-strict
+        # torch.export it is used (see the docstring). pytorch/pytorch#209410 does
+        # not make this branch removable: _compile_session_context() sets only
+        # is_compiling(), and the backend still runs with no current_tx.
+        return 0, torch.empty(0, device="cpu")
 
     counter = getattr(tx, "__spyre_hint_counter", 0)
     setattr(tx, "__spyre_hint_counter", counter + 1)

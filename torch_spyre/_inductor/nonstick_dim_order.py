@@ -88,8 +88,7 @@ from torch_spyre._C import (
 
 from .constants import BATCH_MATMUL_FP8_OP, MATMUL_REDUCTION_OPS
 from .errors import Unsupported
-from .loop_facts import enclosing_loops
-from .loop_node import move_after, move_before, record_member
+from .loop_node import flat_view, move_after, move_before
 from .insert_restickify import (
     _create_restickify_node,
     _fixed_tiled,
@@ -107,6 +106,7 @@ from .pass_utils import (
     get_matmul_m_size,
     get_matmul_n_size,
     indirect_info_from_op,
+    join_consumer_loops,
     reorder_valid_elements,
     try_device_coordinates,
 )
@@ -567,7 +567,9 @@ def _retile_entry_per_stick(
     the indexed coordinate becomes an outer device dim. This is the layout a
     host ``[N, 1]`` input already receives.
     """
-    retiled_stl = compute_size1_restickify_target(value_stl, host_layout, dep, op)
+    retiled_stl = compute_size1_restickify_target(
+        value_stl, host_layout, dep, op, indirect_sizes=sizes
+    )
     if retiled_stl is None:
         raise Unsupported(
             f"cannot re-tile {dep.name}: no size-1 stick target for {value_stl}"
@@ -770,7 +772,7 @@ def _apply_qfp8wt_k_constraint(
     both raise Unsupported instead of leaving K wrong.
     """
     decided: dict[str, sympy.Symbol] = {}  # buffer -> K symbol of first matmul
-    for op in graph.operations:
+    for op in flat_view(graph.operations):
         if not isinstance(op, ComputedBuffer) or not hasattr(op, "data"):
             continue
         if not (
@@ -977,7 +979,7 @@ def _apply_correctness_constraints(
     output_names = set(graph.get_output_names())
     # Backward walk: consumers are visited before their producers, so all
     # downstream constraints are recorded before a producer's layout is rotated.
-    for op in reversed(graph.operations):
+    for op in reversed(flat_view(graph.operations)):
         if not isinstance(op, ComputedBuffer):
             continue
         if not hasattr(op, "data"):
@@ -1075,7 +1077,7 @@ def _apply_perf_reorders(
     # Backward walk: each matmul is visited before its producer inputs, so
     # flat-M projection decisions are made at the consumer before inspecting
     # the producer's layout.
-    for op in reversed(graph.operations):
+    for op in reversed(flat_view(graph.operations)):
         if not isinstance(op, ComputedBuffer):
             continue
         if not hasattr(op, "data"):
@@ -1215,7 +1217,7 @@ def _insert_mutation_relayout_copy(
     else:
         mutation_op.layout = MutationLayoutSHOULDREMOVE(buf_tmp)
 
-    operations = graph.operations
+    operations = flat_view(graph.operations)
     move_before(operations, mutation_op, buf_tmp)
 
     # Step 3: copy-back: buf_tmp (required_stl) -> target_buf (original layout).
@@ -1237,10 +1239,8 @@ def _insert_mutation_relayout_copy(
     # A loop-carried destination changes on every trip, even though its base
     # address is fixed. Both full-buffer copies must stay inside the scatter's
     # loop so other carry readers observe the preceding iteration's updates.
-    levels = enclosing_loops(mutation_op)
-    if levels:
-        for copy_op in (buf_tmp, buf_copyback):
-            record_member(copy_op, [((), ()) for _ in levels])
+    for copy_op in (buf_tmp, buf_copyback):
+        join_consumer_loops(copy_op, mutation_op, tiled=False)
 
     logger.info(
         "nonstick_dim_order: inserted mutation relayout copy for %s "

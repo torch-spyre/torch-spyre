@@ -115,6 +115,7 @@ class _StopBeforeDedupPasses(CustomPreSchedulingPasses):
     @override
     def __call__(self, graph: GraphLowering) -> None:
         # Import here so we don't shadow module-level names.
+        from torch_spyre._inductor.loop_node import build_pending_loop_nodes
         from torch_spyre._inductor.passes import (
             _flat_operations,
             _get_pass_name,
@@ -138,12 +139,13 @@ class _StopBeforeDedupPasses(CustomPreSchedulingPasses):
         except StopIteration:
             raise AssertionError("dedup_and_promote_constants missing from pipeline")
 
-        # Run everything before dedup -- verbatim, no extra observers. Each
-        # pass sees the flat view of any LoopNodes, as in _run_pass_loop:
-        # no pass before dedup is node-aware.
+        # Run everything before dedup as the pipeline does: each pass under
+        # the flat view (a pass never sees the raw nested list), then the
+        # loop nodes it left pending are built. No extra observers.
         for pass_fn in pass_list[:dedup_idx]:
             with _flat_operations(graph, _get_pass_name(pass_fn)):
                 pass_fn(graph)
+            build_pending_loop_nodes(graph)
 
         # Hand off to the test. Access via type() so Python does not
         # bind self as the first positional arg to a function stored

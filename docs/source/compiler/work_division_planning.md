@@ -561,16 +561,16 @@ When any planner selects a K-split, the compiler permutes physical
 core IDs so the cores collaborating on the K reduction occupy adjacent
 ring positions. The permutation is implemented in
 `core_to_slice_mapping` in `core_mapping.py`, invoked from
-`pass_utils.py` with a `contiguous_dim` argument, and gated by the
-`core_id_k_fast_emission` config flag (checked in `pass_utils.py` and
-`spyre_kernel.py`). It drops PSUM accumulation hops from
+`pass_utils.py` and `spyre_kernel.py` with a `contiguous_dim` argument.
+It drops PSUM accumulation hops from
 `m × n` to 1, which is what makes cross-core K reductions cheap at
-runtime. The flag `SPYRE_CORE_ID_K_FAST_EMISSION` (default on)
-controls this codegen-side permutation. The name is legacy from when
-k-fast was also a planner. The permutation runs whenever any planner
+runtime. The permutation runs whenever any planner
 picks a K-split. It takes K as the matmul's last loop. Alignment can add
 range-1 loops after K, for example for a batch-1 matmul in a `for_each_tile`
 body. `simplify_op_spec` moves these batch loops to the front, so K stays last.
+Split plain reductions (`K_FAST_REDUCTION_OPS`: sum, mean, max, min, prod,
+exx2, absmax and quantscalepertokenfp8) get the same order unless
+`SPYRE_K_FAST_PLAIN_REDUCTIONS=0`.
 
 :::{figure} ../_static/images/work-division/core-id-k-mapping.svg
 :alt: Default core order places the two K slices of one output tile four cores apart; contiguous_dim on K places them on adjacent cores.
@@ -596,6 +596,8 @@ a carry that no other op writes after the loop. If the solve takes it and
 kernel preparation keeps it, the carry and its in-loop updates stay in LX.
 Existing core-domain, capacity, lifetime and whole-source fallback
 restrictions still apply; this does not change the work chooser's policy.
+
+(split-k-results-in-lx)=
 
 #### Split-K results in LX
 
@@ -624,6 +626,16 @@ those cores as holders of the input. The existing backend derives the
 connections and byte ranges from the producer and consumer placements.
 There is no separate producer-consumer list stored or emitted by the frontend.
 
+The copy keeps the source and destination physical core domains separate from
+their slice counts. If several destination cores hold the same slice, the
+schedule frame repeats over the destination's physical core domain, not over
+the number of slices. Source-only scheduling cores do not add destination
+copies.
+
+Consumers with the same destination ownership share one copy. Different
+destination ownerships require separate copies. Each copy must satisfy the LX
+capacity and lifetime checks.
+
 Different dimensions can require different movements in one copy. For an
 8×8 tensor, a 2×4 producer partition holds 4×2 pieces; a 4×2 consumer partition
 needs 2×4 pieces. Each producer splits its rows between two consumers, and
@@ -633,20 +645,36 @@ Completed-result copies use the same intersections, subject to the limits below.
 
 **Current limits:**
 
-- The producer must have a supported native reduction and a proven finished
-  core for each output piece. This path admits single-corelet matmuls with contiguous K-fast
-  groups; other reductions need their own finished-producer rule, not a new
-  copying mechanism.
-- Every consumer must receive its requested pieces exactly once. Each
-  consumer must use the same number of producers, and each finished producer
-  must serve the same number of consumers. Uneven cases are not supported.
-- The copy uses either the producer's full core count or one consumer core
-  per finished producer. Copies to fewer cores currently require one
-  finished producer per consumer. Thus the ordinary 2×4 → 4×2 example above
-  does **not** imply support for a split-K producer shrinking from 16 physical
-  cores to eight consumers while each consumer collects two pieces.
+- The core at the last position of each reduction group holds the finished
+  value. Position, not core number, decides: the cores of a group need not be
+  adjacent. The K-fast order is a placement preference, not a requirement.
+- The consumer can take the producer's own ownership. With the K-fast order, a
+  pointwise consumer that uses the same division reads the slice of its group
+  on every core of the group, but only the last core of the group holds it. The
+  copy is certified by its finished producer cores, so it is built even though
+  the two ownerships are equal. An ordinary copy with equal ownerships is still
+  rejected: nothing would move.
+- The producer is a matmul, or a `sum`, `max`, `min`, `prod`, `mean` or
+  `absmax` (`any`, `all`) reduction. It can use fewer cores than the machine.
+  Other reductions keep their result in HBM, including a reduction over the
+  stick dimension and a `sum` in fp32.
+- The consumer core count must divide the producer's core count or be a
+  multiple of it. A consumer core can collect several finished pieces, and
+  several consumer cores can read the same piece. The numbers do not need to
+  match across cores: with 24 cores, 12 output slices and 8 consumer cores, some
+  finished pieces feed one consumer and some feed two.
+- A consumer core can collect at most as many pieces as the producer has
+  finishing cores. The reduction split is at least 2, so this is at most half
+  of the producer's cores (16 on 32 cores). The eight-source limit of ordinary
+  copies does not apply. Fan-in 16 was run on 32 cores.
+- A consumer that reads only part of the result does not use this copy.
+- A producer inside a counted loop needs `SPYRE_LX_SAME_TILE_GROUP_RELAYOUT=1`.
+  An in-place update of a loop carry can read the copy when the producer is
+  fresh storage written once in the same loop body.
 - Existing LX capacity, lifetime, layout and whole-source fallback checks
   still apply. A legal copy is not a promise that LX has space or is faster.
+  The solver prices these copies with the ordinary relayout cost law, which
+  was not fitted for them.
 
 Without a supported relayout, different producer and consumer partitions
 prevent direct LX reuse. The following example shows that HBM fallback.
@@ -723,6 +751,11 @@ dimension the hint does not name stays unsplit, and `raise_if_per_core_overflow`
 then raises `Unsupported` if the resulting per-core span exceeds the hardware
 limit.
 
+`fits_span_without_tiling(op, max_cores)` answers the same question without
+committing anything: it runs the search `work_distribution_pass` runs, applies
+the check above, and returns whether the span fits. Span-overflow tiling uses it
+to tile only what work division cannot place on its own.
+
 Set `SPYRE_INDUCTOR_IGNORE_WORK_DIV_HINTS=1` to ignore `spyre_hint(work_div={...})`
 annotations and use the automatic work-distribution planner.
 
@@ -757,9 +790,14 @@ dimensions are not pinned.
   because pricing the broadcast of the shared weight needs weight-rank
   awareness the current cost function does not have. Those bmms fall
   through to Pass 2.
-- Padding is approximated rather than retrieved from the layout (FIXME
-  in `adjust_it_space_for_sticks`). Improved padding handling is being
-  added in [#2359](https://github.com/torch-spyre/torch-spyre/pull/2359).
+- Stick-dim padding is approximated rather than retrieved from the
+  layout: `adjust_it_space_for_sticks` rounds each stick variable up to
+  a whole number of sticks (FIXME there). Non-stick dims do read their
+  padding from the layout: `adjust_it_space_for_padding` grows an
+  output dim into its device padding when every tensor using it agrees
+  on the padded size and the output's `valid_elements` shows the extra
+  rows are padding, not live data (`pad_iteration_space` in
+  `padding.py`, [#741](https://github.com/torch-spyre/torch-spyre/issues/741)).
 
 **Potential future enhancements:**
 

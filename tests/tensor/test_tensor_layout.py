@@ -16,6 +16,7 @@
 
 import copy
 import json
+import math
 import pickle
 
 import sympy
@@ -33,6 +34,7 @@ from torch_spyre._C import (
     DataFormats,
     ElementArrangement,
     get_device_size_in_bytes,
+    reinterpret_tensor_with_layout,
 )
 
 
@@ -772,6 +774,23 @@ class TestSpyreTensorLayout(TestCase):
         # Once this is implemented, this test should pass.
         self.assertEqual(x_expanded.contiguous(), x_dev.cpu())
 
+    def test_to_spyre_layout_explicit_expanded_d2d(self):
+        """A device-to-device copy into a layout that stores the broadcast.
+
+        ``dst`` keeps the 0 strides to match the layout, and the compiled copy
+        rejects writing through them.
+        TODO: make this a positive test when ``copy_from_d2d`` supports it.
+        """
+        x_stl = SpyreTensorLayout(
+            [1, 512, 64],
+            [60, 0, 1],
+            get_device_dtype(torch.float16),
+            _valid_elements_from_host([1, 60], [60, 1], [1, 512, 64], [60, 0, 1]),
+        )
+        x = torch.rand(1, 60, dtype=torch.float16).to("spyre").expand(512, 60)
+        with self.assertRaisesRegex(RuntimeError, "refers to a single memory location"):
+            x.to("spyre", device_layout=x_stl, copy=True)
+
     def _assert_d2h_bytes(self, prof, expected):
         with TemporaryFileName(mode="w+") as trace_path:
             prof.export_chrome_trace(trace_path)
@@ -1392,6 +1411,35 @@ class TestSpyreTensorLayout(TestCase):
         self.assertTrue(
             _can_rescale_input_stl(in_layout, output, dep, output_dep, heads_stl)
         )
+
+    def test_convert_of_a_resized_reservation_reads_as_a_slice(self):
+        """A tensor reserved for 512 rows and resized to 128 keeps the 512-row
+        layout. Rescaling it would give the fp32 result a 512-row layout over 128
+        rows, which crashes the copy to the host (#6728), so it reads as a slice.
+        At 512 rows the same layout reads whole. Needs no device.
+        """
+        from torch_spyre._inductor.propagate_layouts import _can_rescale_input_stl
+
+        reserved = SpyreTensorLayout(
+            [1, 512, 64],
+            [64, 64, 1],
+            get_device_dtype(torch.float16),
+            {(0, 2): 64, (1,): 512},
+            ElementArrangement.STANDARD,
+        )
+        for rows, whole in ((128, False), (512, True)):
+            with self.subTest(rows=rows):
+                host_size = [rows, 64]
+                self.assertEqual(
+                    _can_rescale_input_stl(
+                        _host_layout(torch.float16, host_size),
+                        _host_layout(torch.float32, host_size),
+                        _dep("buf", host_size),
+                        _dep("out", host_size),
+                        reserved,
+                    ),
+                    whole,
+                )
 
     def test_qfp8ch_layout_rounds_a_partial_stick_up(self):
         """qfp8ch's fp16 -> fp8 output may end in a partially filled fp8 stick:
@@ -2083,6 +2131,75 @@ class TestComputeValidElements(TestCase):
             SpyreTensorLayout(*args)
         with self.assertRaises(TypeError):
             SpyreTensorLayout(*args, ElementArrangement.STANDARD)
+
+
+def _with_gap_dim(stl, at):
+    """``stl`` with a size-64 gap dim inserted at device dim ``at``, recorded as
+    the padding pass records a size-1 restickify's gap dim: stride_map 0 and
+    one valid element."""
+    stick = stl.elems_per_stick()
+    shifted = {
+        tuple(d + (d >= at) for d in key): val
+        for key, val in stl.valid_elements.items()
+    }
+    shifted[(at,)] = 1
+    return SpyreTensorLayout(
+        [*stl.device_size[:at], stick, *stl.device_size[at:]],
+        [*stl.stride_map[:at], 0, *stl.stride_map[at:]],
+        stl.device_dtype,
+        shifted,
+    )
+
+
+def _raw_sticks(dev, stl):
+    """The device memory under ``dev``, read back as flat sticks and shaped as
+    ``stl.device_size``."""
+    n = math.prod(stl.device_size)
+    eps = stl.elems_per_stick()
+    flat = SpyreTensorLayout(
+        [n // eps, eps], [eps, 1], stl.device_dtype, {(0,): n // eps, (1,): eps}
+    )
+    raw = reinterpret_tensor_with_layout(dev, [n], [1], 0, flat).cpu()
+    return raw.reshape(list(stl.device_size))
+
+
+@instantiate_parametrized_tests
+class TestCopyWithInnerGapDim(TestCase):
+    """Host<->device copies of a layout whose size-1 restickify gap dim sits
+    just outside the stick dim, where the padding pass places it.
+
+    The copy finds the stick-count dim by its position outside the stick and
+    skips such a padding dim on the way out."""
+
+    @parametrize(
+        "sizes,dim_order",
+        [
+            ([256], [0]),
+            ([4, 256], [0, 1]),
+            ([2, 3, 256], [0, 1, 2]),
+            ([3, 5, 70], [0, 1, 2]),
+            ([2, 3, 4, 67], [0, 1, 2, 3]),
+            ([3, 5, 64], [2, 0, 1]),
+            ([2, 3, 128], [1, 0, 2]),
+        ],
+    )
+    def test_copy_places_values_as_with_the_gap_dim_outermost(self, sizes, dim_order):
+        strides = _contiguous(sizes)
+        n = math.prod(sizes)
+        # Small integers, exact in fp16, so the comparisons can be exact.
+        x = ((torch.arange(n) * 3 + 1) % 257).to(torch.float16).reshape(sizes)
+        base = SpyreTensorLayout(sizes, strides, torch.float16, dim_order)
+        stick_dim = len(base.device_size) - 1
+        inner = _with_gap_dim(base, stick_dim)
+        outer = _with_gap_dim(base, 0)
+
+        x_inner = x.to(device_layout=inner)
+        x_outer = x.to(device_layout=outer)
+
+        self.assertEqual(x_inner.cpu(), x)
+        raw_inner = _raw_sticks(x_inner, inner).movedim(stick_dim, 0)
+        raw_outer = _raw_sticks(x_outer, outer)
+        self.assertEqual(raw_inner[0], raw_outer[0])
 
 
 if __name__ == "__main__":

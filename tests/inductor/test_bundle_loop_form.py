@@ -120,6 +120,33 @@ class TestDecompose(unittest.TestCase):
                 f"{expr} should not be treated as a trip count",
             )
 
+    def test_a_chained_tiling_is_read_by_its_value(self):
+        """A loop over an earlier loop's output, in both spellings.
+
+        sympy folds the chain into a shape the spelling rules do not know, so
+        the step is read from the count's value instead.
+        """
+        s = _sym()
+        for count, step in (
+            (2 * FloorDiv(s, 128), 64),  # 128 then 64
+            (FloorDiv(2 * FloorDiv(s, 128), 3), 192),  # 128 then 192
+            (FloorDiv(3 * FloorDiv(s, 192), 2), 128),  # 192 then 128
+            (4 * FloorDiv(s, 256), 64),  # 256, then 128, then 64
+        ):
+            for spelled in (count, sympy.sympify(str(count))):
+                symbol, tile = decompose_tiled_count(spelled)
+                self.assertEqual((str(symbol), tile), (SYM, step), str(spelled))
+
+    def test_a_count_no_tile_size_produces_is_refused(self):
+        s = _sym()
+        for count in (
+            3 * FloorDiv(s, 128),  # 128 / 3 is no whole tile
+            FloorDiv(s, 64) + FloorDiv(s, 128),  # a sum
+            FloorDiv(s, 64) * FloorDiv(s, 128),  # a product of two counts
+        ):
+            for spelled in (count, sympy.sympify(str(count))):
+                self.assertIsNone(decompose_tiled_count(spelled), str(spelled))
+
 
 class TestLoopLevel(unittest.TestCase):
     """The emitted form, per kind of count."""
@@ -254,26 +281,13 @@ class TestStrideScaling(unittest.TestCase):
 
 
 class TestLoopDimensionSymbolKind(unittest.TestCase):
-    """The new symbol kind, and the gate it deliberately does not trip."""
+    """The loop_dimension symbol kind."""
 
-    def test_loop_dimension_is_not_a_dimension(self):
-        """This is load-bearing, not a naming detail.
-
-        `execution/async_compile` refuses any bundle carrying an SDSC
-        dimension symbol, because that route's runtime payload was never
-        built. A loop bound never reaches an SDSC, so it must not answer True
-        here or the whole feature is refused at the compile boundary.
-        """
+    def test_loop_dimension_is_a_loop_dimension(self):
         sk = SymbolKind.loop_dimension(
             granularity=G, max_value=MAX, pytorch_sym=SYM, arg_index=0, dim_index=0
         )
-        self.assertFalse(sk.is_dimension, "must not trip the async_compile gate")
         self.assertTrue(sk.is_loop_dimension)
-
-    def test_the_old_dimension_kind_still_trips_it(self):
-        sk = SymbolKind.dimension(granularity=G, max_value=MAX, pytorch_sym=SYM)
-        self.assertTrue(sk.is_dimension, "the old route must stay gated")
-        self.assertFalse(sk.is_loop_dimension)
 
     def test_loop_dimension_carries_where_to_read_the_value(self):
         # The runtime fills this from inputs_outputs[arg_index].size(dim_index).
@@ -285,13 +299,12 @@ class TestLoopDimensionSymbolKind(unittest.TestCase):
         self.assertEqual(sk.granularity, G)
         self.assertEqual(sk.max_value, MAX)
 
-    def test_other_kinds_are_neither(self):
+    def test_other_kinds_are_not_loop_dimensions(self):
         for sk in (
             SymbolKind.kernel(0),
             SymbolKind.kernel_slice(0, 128),
             SymbolKind.pool(),
         ):
-            self.assertFalse(sk.is_dimension)
             self.assertFalse(sk.is_loop_dimension)
 
 

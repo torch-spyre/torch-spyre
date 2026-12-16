@@ -1,0 +1,55 @@
+{
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "$id": "https://schemas.bench.invalid/v1alpha1/packs/llm-serving/system-engine.json",
+ "title": "llm/engine",
+ "description": "A model served by an inference engine. `engine` is the only field that says which one, so one serve, latency or throughput definition measures vLLM, SGLang or any other implementation and the results stay separate series.",
+ "type": "object",
+ "additionalProperties": false,
+ "properties": {
+  "engine": {
+   "type": "string",
+   "pattern": "^[a-z][a-z0-9.-]*$",
+   "description": "the serving engine or runtime under test (vllm, sglang, hf-transformers, ...); not an enum, so a new engine needs no pack change"
+  },
+  "model": {
+   "type": "string",
+   "minLength": 1,
+   "description": "name of a Model resource"
+  },
+  "precision": {
+   "enum": [
+    "fp32",
+    "bf16",
+    "fp16",
+    "fp8",
+    "fp4",
+    "int8",
+    "int4"
+   ]
+  },
+  "tp": {
+   "type": "integer",
+   "minimum": 1
+  },
+  "pp": {
+   "type": "integer",
+   "minimum": 1
+  },
+  "features": {
+   "type": "array",
+   "items": {
+    "type": "string",
+    "pattern": "^[a-z_]+=[a-z0-9_.-]+$"
+   }
+  },
+  "flags": {
+   "type": "object",
+   "description": "tool flags verbatim (native names); identity unless listed in non_identity"
+  }
+ },
+ "required": [
+  "engine",
+  "model",
+  "precision"
+ ]
+}

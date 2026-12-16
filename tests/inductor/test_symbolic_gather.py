@@ -49,7 +49,7 @@ from torch._inductor.utils import run_and_get_code
 
 import torch_spyre  # noqa: F401  registers the "spyre" device
 from torch_spyre._C import SymbolicArgKind, _resolve_symbolic_args
-from torch_spyre._inductor import insert_restickify, pass_utils
+from torch_spyre._inductor import pass_utils
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.wsr import coarse_tile
 from torch_spyre._inductor.wsr.for_each_tile import for_each_tile
@@ -600,18 +600,18 @@ class TestPinFixedCopyExtent(unittest.TestCase):
             data=SimpleNamespace(ranges=[s, PAGE_SIZE, PAGE_HS]),
             get_name=lambda: "buf_restick",
         )
-        with patch.object(insert_restickify, "declared_max_or_none", return_value=None):
+        with patch.object(pass_utils, "declared_max_or_none", return_value=None):
             with self.assertRaisesRegex(Unsupported, UNDECLARED_MAX_REFUSAL):
-                insert_restickify._pin_fixed_copy_extent_to_declared_max(restick_buff)
+                pass_utils.pin_fixed_copy_extent_to_declared_max(restick_buff)
             with self.assertRaisesRegex(Unsupported, r"buf_restick.*s9"):
-                insert_restickify._pin_fixed_copy_extent_to_declared_max(restick_buff)
+                pass_utils.pin_fixed_copy_extent_to_declared_max(restick_buff)
 
     def test_static_extent_is_left_alone(self):
         restick_buff = SimpleNamespace(
             data=SimpleNamespace(ranges=[sympy.Integer(16), PAGE_SIZE, PAGE_HS]),
             get_name=lambda: "buf_restick",
         )
-        insert_restickify._pin_fixed_copy_extent_to_declared_max(restick_buff)
+        pass_utils.pin_fixed_copy_extent_to_declared_max(restick_buff)
         self.assertEqual(list(restick_buff.data.ranges), [16, PAGE_SIZE, PAGE_HS])
 
     def test_clears_every_cached_method(self):
@@ -635,14 +635,14 @@ class TestPinFixedCopyExtent(unittest.TestCase):
         )
         cleared = []
         with (
-            patch.object(insert_restickify, "declared_max_or_none", return_value=16),
+            patch.object(pass_utils, "declared_max_or_none", return_value=16),
             patch.object(
                 coarse_tile,
                 "_clear_cache",
                 side_effect=lambda obj, key: cleared.append((obj, key)),
             ),
         ):
-            insert_restickify._pin_fixed_copy_extent_to_declared_max(restick_buff)
+            pass_utils.pin_fixed_copy_extent_to_declared_max(restick_buff)
 
         self.assertEqual(list(restick_buff.data.ranges), [16, PAGE_SIZE, PAGE_HS])
         self.assertEqual(

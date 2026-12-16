@@ -141,6 +141,13 @@ def dl16_round(t: torch.Tensor) -> torch.Tensor:
     return t.bfloat16().float()
 
 
+def assert_layout_equal(
+    tc: unittest.TestCase, actual: SpyreTensorLayout, expected: SpyreTensorLayout
+) -> None:
+    """Assert two SpyreTensorLayouts are equal, valid_elements included."""
+    tc.assertEqual(actual, expected)
+
+
 @functools.lru_cache(maxsize=None)
 def unique_randn_along_dim(
     shape,
@@ -483,9 +490,10 @@ def shapes2key(shapes):
 
 
 # cases: Tuple of cases. Each case is defined by shapes of tensors
-def make_param_dict(cases, rand_type="randn"):
+def make_param_dict(cases, rand_type="randn", dtype=torch.float16):
     return {
-        shapes2key(shapes): init_helper(shapes, rand_type=rand_type) for shapes in cases
+        shapes2key(shapes): init_helper(shapes, dtype=dtype, rand_type=rand_type)
+        for shapes in cases
     }
 
 
@@ -1328,3 +1336,127 @@ def loop_member_view(op):
         ],
         strict_loop_vars=strict_loop_vars(op),
     )
+
+
+def total_core_split(source: str) -> int:
+    """Return the product of split factors in the emitted ``iteration_space``.
+
+    Co-optimization spreads the work division across several ``c`` dims rather
+    than loading all cores onto ``c0``, so the total core usage is the product
+    of the per-dim split factors (e.g. ``c0:(256, 2), c1:(128, 4), c2:(512, 4)``
+    uses ``2 * 4 * 4 == 32`` cores).
+
+    Reads the first ``iteration_space`` in ``source``, i.e. the first kernel;
+    pass a source with one kernel or slice it first.
+    """
+    match = re.search(r"iteration_space=\{([^}]*)\}", source)
+    assert match, "no iteration_space found in emitted source"
+    factors = [
+        int(f) for f in re.findall(r"sympify\('\d+'\),\s*(\d+)\)", match.group(1))
+    ]
+    assert factors, f"no split factors found in {match.group(1)!r}"
+    product = 1
+    for f in factors:
+        product *= f
+    return product
+
+
+_INDUCTOR_DIR = Path(__file__).resolve().parents[2] / "torch_spyre" / "_inductor"
+
+
+class EditRecordingList(list):
+    """A list that records each in-place edit made from a production module.
+
+    An edit is a call of one of the methods in ``_EDITS`` whose calling frame
+    belongs to a module under ``torch_spyre._inductor`` other than
+    ``torch_spyre._inductor.loop_node``, the one module allowed to edit the
+    operation list directly. Each entry of ``edits`` is ``(method, path relative
+    to torch_spyre/_inductor, line)``. The call is then performed. ``append`` and
+    reads are not recorded.
+    """
+
+    _EDITS = (
+        "insert",
+        "remove",
+        "pop",
+        "extend",
+        "clear",
+        "sort",
+        "reverse",
+        "__setitem__",
+        "__delitem__",
+        "__iadd__",
+    )
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.edits: list[tuple[str, str, int]] = []
+
+    def _record(self, method):
+        import sys
+
+        frame = sys._getframe(2)
+        module = frame.f_globals.get("__name__", "")
+        if not module.startswith("torch_spyre._inductor.") or (
+            module == "torch_spyre._inductor.loop_node"
+        ):
+            return
+        path = Path(frame.f_code.co_filename)
+        try:
+            where = str(path.resolve().relative_to(_INDUCTOR_DIR))
+        except ValueError:
+            where = str(path)
+        self.edits.append((method, where, frame.f_lineno))
+
+
+def _recording(method):
+    base = getattr(list, method)
+
+    def edit(self, *args, **kwargs):
+        self._record(method)
+        result = base(self, *args, **kwargs)
+        return self if method == "__iadd__" else result
+
+    edit.__name__ = method
+    return edit
+
+
+for _method in EditRecordingList._EDITS:
+    setattr(EditRecordingList, _method, _recording(_method))
+del _method
+
+
+@contextmanager
+def record_raw_edits():
+    """Record raw edits of ``graph.operations`` during pre-scheduling.
+
+    At the entry of each ``CustomPreSchedulingPasses`` call ``graph.operations``
+    becomes an :class:`EditRecordingList` of its contents. Yields a list that
+    collects every such list's ``edits``. Fails if a pass rebinds
+    ``graph.operations`` to another list (later edits would go unrecorded) or if
+    the pipeline never runs (nothing was checked).
+    """
+    from torch_spyre._inductor import passes
+
+    edits: list[tuple[str, str, int]] = []
+    calls = 0
+    original = passes.CustomPreSchedulingPasses.__call__
+
+    def call(self, graph):
+        nonlocal calls
+        calls += 1
+        recorded = EditRecordingList(graph.operations)
+        graph.operations = recorded
+        try:
+            result = original(self, graph)
+        finally:
+            edits.extend(recorded.edits)
+        assert graph.operations is recorded, (
+            "a pre-scheduling pass rebound graph.operations, so its later edits "
+            "went unrecorded"
+        )
+        return result
+
+    with mock_patch.object(passes.CustomPreSchedulingPasses, "__call__", call):
+        yield edits
+    assert calls, "CustomPreSchedulingPasses never ran: no edit was checked"

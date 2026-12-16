@@ -36,6 +36,7 @@ from pathlib import Path
 from spyre_bench import engine, quality
 
 PIN_KEY = "run.exec.cpu_pinning"
+PROFILE_KEY = "run.profile_level"
 
 
 class AnalysisError(Exception):
@@ -92,6 +93,16 @@ def _pinnings(result):
     return {_props(result, r).get(PIN_KEY) or label for r in st["repeats"] if r.get("status", "ok") == "ok"}
 
 
+def _profile_levels(result):
+    """Profile levels seen across the ok repeats; a repeat without the property counts as `off`.
+
+    A profiled run carries the profiler's own cost in every wall-clock number, so it is not the same measurement as
+    an unprofiled one even though it shares the benchmark id (profile level is a run property, never identity).
+    """
+    st = result["status"]
+    return {_props(result, r).get(PROFILE_KEY) or "off" for r in st["repeats"] if r.get("status", "ok") == "ok"}
+
+
 def _labels(result, pinning):
     """Environment labels; a missing pinning label is `none`, and it is left out when pinning is not compared."""
     labels = {**(result["status"]["environment"].get("labels") or {})}
@@ -111,13 +122,14 @@ def _strict(labels, relax):
 
 
 def incomparable(a, b, pinning=True, relax=()):
-    """Why two Results cannot be combined: empty means same subject, environment, node and pinning.
+    """Why two Results cannot be combined: empty means same subject, environment, node, pinning and profile level.
 
     pinning=False leaves the pinning policy out (the compared dimension itself); a Result whose own repeats disagree
-    on pinning is never comparable.
+    on pinning or profile level is never comparable. Relax `run.profile_level` to compare across levels on purpose.
     """
     sa, sb = a["status"], b["status"]
     why = [f"mixed cpu pinning within {_case(r)}" for r in (a, b) if len(_pinnings(r)) > 1]
+    why += [f"mixed profile levels within {_case(r)}" for r in (a, b) if len(_profile_levels(r)) > 1]
     if sa["subject"]["artifact_id"] != sb["subject"]["artifact_id"] and not _relaxed(relax, "subject.id"):
         why.append("different subject")
     if sa["environment"]["env_id"] != sb["environment"]["env_id"] and not _relaxed(relax, "env.id"):
@@ -130,6 +142,8 @@ def incomparable(a, b, pinning=True, relax=()):
         why.append("different node")
     if pinning and _pinnings(a) != _pinnings(b):
         why.append("different cpu pinning")
+    if _profile_levels(a) != _profile_levels(b) and not _relaxed(relax, PROFILE_KEY):
+        why.append("different profile level")
     return why
 
 
@@ -291,10 +305,10 @@ def _reading(effect, direction):
 def compare(cmp_, rows, unit="1", direction=None, relax=()):
     """Per (across, by) cell: n, mean, median, cv_pct, effect_pct vs the baseline cell, within_noise, reading.
 
-    relax: attributes (subject.id, env.id, env.node, env.label.<k>, trailing * allowed) that may differ between cells,
-    for a comparison whose point is that difference (card count, build); a cell itself still holds one Result.
-    Relaxing env.id drops the whole environment fingerprint from the check, not only the attribute being compared;
-    derive pairs stay strict."""
+    relax: attributes (subject.id, env.id, env.node, env.label.<k>, run.profile_level, trailing * allowed) that may
+    differ between cells, for a comparison whose point is that difference (card count, build, profiler cost); a cell
+    itself still holds one Result. Relaxing env.id drops the whole environment fingerprint from the check, not only
+    the attribute being compared; derive pairs stay strict."""
     across = cmp_.get("across", [])
     cells = {}
     for row in rows:
@@ -429,9 +443,10 @@ def main(argv=None):
     ap.add_argument("--results", required=True, action="append", help="Results JSON or a run output directory")
     ap.add_argument("--pack", action="append", default=[])
     ap.add_argument("--central", action="append", default=[])
+    ap.add_argument("--suite-dir", action="append", default=[], help="extra benchmark bundle directory")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
-    cat = engine.Catalog([a.catalog], a.pack, a.central)
+    cat = engine.Catalog([a.catalog], a.pack, a.central, a.suite_dir)
     if cat.errors:
         print("\n".join(cat.errors), file=sys.stderr)
         return 2

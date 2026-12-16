@@ -56,7 +56,14 @@ Per purpose:
 | `max_cv_pct` | the repeat-to-repeat coefficient of variation is at most this | `suspect`, `cv_above_max` |
 | `discard_warmup` | at least that many warm-up iterations were discarded | `suspect`, `warmup_not_discarded` |
 | `placement: required` | a placement was observed | `suspect`, `placement_missing` |
+| `throttle: none` | the run's cgroup was not observed to be CPU-bandwidth throttled | `suspect`, `cpu_throttled` |
 | pinning (from the Environment) | a `require_verified` request was observed to hold | `suspect`, `pinning_violated` / `pinning_unverified` |
+
+  `throttle` defaults to `any`, which ignores bandwidth. Under `none`, only an observed throttle caps: a host whose
+  cgroup cannot be read records `run.clean.throttled: unknown` and keeps the validity it would have had, so turning
+  the requirement on never reclassifies results measured before the observation existed. A `cpu_throttled` reason,
+  like a pinning one, also makes the metric verdict `suspected` whatever the floor — a throttled number must not read
+  as a clean regression or improvement.
 
   Other caps: `gate_failed` (a pack gate such as a card health check failed, `suspect`), `not_measured` (`invalid`) and
   external trust (`external`). The order, worst first, is `invalid`, `suspect`, `external`, `unqualified_env`,
@@ -98,7 +105,7 @@ spec:
 A reference purpose needs `floor: valid`, `qualification: current`, a real clean requirement (not `any`) and
 `baseline: true`. One ValidityPolicy normally lives in a central catalog; a catalog's own policy wins over a central
 one, and with several loaded the Project must name one with `validity_policy`. Purposes are the registered vocabulary
-(`pr`, `nightly`, `weekly`, `release`, `reference`, `qualification`, `investigate`).
+(`pr`, `nightly`, `weekly`, `release`, `reference`, `qualification`, `investigate`, `on-demand`).
 
 ## Expectation: judging one metric
 

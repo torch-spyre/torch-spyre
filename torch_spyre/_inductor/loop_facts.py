@@ -208,16 +208,36 @@ def counted_loop_path(
     """The counted-loop group path ``op`` runs in, outermost first; ``()`` if none.
 
     An op that :func:`runs_once_outside_loops` (a Spyre extern kernel that does
-    work) yields ``()`` unless ``include_extern`` is set: node build moves it out
-    of its loop and deletes its ``loop_member``, so before the build ``include_extern``
-    reads the lowering's record. An extern kernel on another device sits in its
-    loop like any op.  A malformed id yields ``()`` rather than raising.
+    work) yields ``()`` unless ``include_extern`` is set: node build places it
+    outside its loop and deletes its ``loop_member`` (also when it already sat
+    before the loop's first member or after its last), so before the build
+    ``include_extern`` reads the lowering's record. An extern kernel on another
+    device sits in its loop like any op.  A malformed id yields ``()`` rather
+    than raising.
     """
     if not include_extern and runs_once_outside_loops(op):
         return ()
     if _in_built_node(op):
         return tuple(node.group_id for node in op._loop_chain)  # type: ignore[attr-defined]
     return _group_path(getattr(op, "loop_member", None))
+
+
+def shared_loop_depth(a: Operation, b: Operation) -> int:
+    """How many outermost counted loops ``a`` and ``b`` share.
+
+    The length of the common prefix of their membership paths
+    (:func:`counted_loop_path`). It is a membership question: the caller pairs it
+    with the consumer's loop variables. An extern kernel runs once, outside its
+    loop, so its path is empty and it shares none.
+    """
+    depth = 0
+    for level_a, level_b in zip(
+        counted_loop_path(a), counted_loop_path(b), strict=False
+    ):
+        if level_a != level_b:
+            break
+        depth += 1
+    return depth
 
 
 # ---------------------------------------------------------------------------
