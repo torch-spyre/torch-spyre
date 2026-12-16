@@ -88,7 +88,10 @@ on:
         type: boolean
         default: true
       purpose:
-        description: Recorded on the rows so a scheduled run can be told from an ad-hoc one.
+        description: >-
+          What this run is for. Shown in the summary, not stored: the ingest takes a purpose for
+          the perf report.xml path only and refuses it for a sendnn report. Kept because the
+          dispatch contract passes it, and the rows are told apart by `workflow` and run id.
         required: false
         type: string
         default: on-demand
@@ -448,7 +451,9 @@ jobs:
           # sendnn.py fixes this at torch-spyre; stated to match.
           component: torch-spyre
           trigger-type: perf
-          purpose: ${{ inputs.purpose }}
+          # No purpose: the ingest records it for the perf report.xml path only
+          # and refuses it outright for a sendnn report (results.py). A scheduled
+          # run is told apart by `workflow` and its run id instead.
           platform: x86_64
           artifact-id: ${{ inputs.artifact_id || steps.subject.outputs.artifact-id }}
           torch-spyre-dir: ${{ github.workspace }}
@@ -498,6 +503,7 @@ jobs:
             echo "| replica | \`${POD:-none}\` |"
             echo "| cases measured | ${MATCHED:-n/a} |"
             echo "| sections measured | ${SECTIONS:-0} |"
+            echo "| purpose | ${{ inputs.purpose }} (shown, not stored) |"
             echo "| started | \`${{ steps.run.outputs.triggered-at }}\` |"
             echo "| ingested | ${ingested} |"
             if [ -n "${MISSING}" ]; then
