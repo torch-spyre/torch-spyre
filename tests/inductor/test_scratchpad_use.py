@@ -38,6 +38,7 @@ from torch._inductor.ir import (
 )
 
 from torch_spyre._inductor.passes import CustomPreSchedulingPasses
+from torch_spyre._inductor.loop_node import LoopNode
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor import passes
 from torch_spyre._inductor import config as ts_inductor_config
@@ -46,7 +47,6 @@ from torch_spyre._inductor.patches import enable_spyre_context
 from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
 from torch_spyre._inductor.scratchpad.utils import liveness
 
-from legacy_loop_lifetimes import calculate_liveness
 
 try:
     from ortools.sat.python import cp_model  # noqa: F401
@@ -1215,8 +1215,9 @@ class TestLivenessIndicesAreDistinct(BaseTestScratchpadUsage):
     """``liveness`` records one distinct op index per accessing op.
 
     ``scratchpad.utils.liveness`` is the production producer, built from a
-    ``LoopProgram``; ``calculate_liveness`` (``legacy_loop_lifetimes``) is the
-    test oracle it replaced, and must agree with it on this loop-free graph.
+    ``LoopProgram``. On this loop-free graph a slot is an op's position, so it
+    must equal the positions of the ops that name each buffer, read straight off
+    ``graph.operations``.
 
     ``rw.reads | rw.writes`` is a set of *dependencies*, not of names, so an op
     touching one buffer through two index expressions contributes two deps naming
@@ -1238,11 +1239,14 @@ class TestLivenessIndicesAreDistinct(BaseTestScratchpadUsage):
 
         def visitor(graph: GraphLowering) -> None:
             seen.update(liveness(LoopProgram(graph)))
-            oracle.update(calculate_liveness(graph))
-            for op in graph.operations:
+            # A slot is a position only while no op is a loop.
+            assert not any(isinstance(op, LoopNode) for op in graph.operations)
+            for i, op in enumerate(graph.operations):
                 rw = op_read_writes(op)
                 names = [dep.name for dep in rw.reads | rw.writes]
                 multi_dep.extend(n for n in set(names) if names.count(n) > 1)
+                for n in dict.fromkeys(names):
+                    oracle.setdefault(n, []).append(i)
 
         def fn(x):
             # One fused add reading x at offset 0 and at offset 512: two deps on
@@ -1265,8 +1269,8 @@ class TestLivenessIndicesAreDistinct(BaseTestScratchpadUsage):
             # Distinct *and* ascending in one assertion: exactly what
             # LifetimeBoundBuffer requires of ``uses``.
             self.assertEqual(uses, sorted(set(uses)), name)
-        # No loops here, so the program-based producer and the oracle agree.
-        self.assertEqual(seen, oracle)
+        # No loops here, so each use is an accessing op's position.
+        self.assertEqual({n: u for n, u in seen.items() if u}, oracle)
 
 
 class TestCpSatAllocatorFallback(
