@@ -24,12 +24,16 @@ class Rule(Flag):
     """What is special about a card, rather than about arithmetic."""
 
     ONE_REDUCTION_SPLIT = auto()  # at most one reduction axis is split
+    TILES_OFF_STICK = auto()  # no tile of an output axis cuts a stick
 
 
 class Optimization(Flag):
     """A decision axis the solve may use."""
 
     CORE_SPLIT = auto()  # work division across cores
+    LX_RESIDENCY = auto()  # keeping a buffer in LX
+    PREFETCH = auto()  # LX prefetch of a graph input
+    COARSE_TILING = auto()  # coarse tiles and their nests
 
 
 def every(flag_type: type[_F]) -> _F:

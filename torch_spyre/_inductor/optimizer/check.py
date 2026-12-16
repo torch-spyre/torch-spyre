@@ -15,16 +15,19 @@
 """Judges a decided optimization graph, with no solver. It reads graph data only and
 returns what it finds."""
 
+import math
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
 from torch_spyre._inductor.optimizer.flags import Optimization, Rule, has
+from torch_spyre._inductor.pass_utils import concretize_expr
 from torch_spyre._inductor.optimizer.graph import (
     SpyreOptimizationGraph,
 )
 from torch_spyre._inductor.optimizer.hardware import Hardware
 from torch_spyre._inductor.optimizer.nodes import (
     ComputeNode,
+    InputNode,
     OpNode,
     ScatterNode,
 )
@@ -73,6 +76,12 @@ def _split_holders(
             yield entry, subject
 
 
+def _is_chosen_tiled(node: OpNode) -> bool:
+    """A tiling the solve chose, not one a ``for_each_tile`` loop wrote."""
+    tiling = getattr(node, "tiling", None)
+    return tiling is not None and not tiling.is_untiled and not node.loop_path
+
+
 def _split_in_domain(
     graph: SpyreOptimizationGraph, hardware: Hardware
 ) -> list[Violation]:
@@ -107,6 +116,51 @@ def _core_budget(graph: SpyreOptimizationGraph, hardware: Hardware) -> list[Viol
     ]
 
 
+def _residency(graph: SpyreOptimizationGraph, hardware: Hardware) -> list[Violation]:
+    found = []
+    for entry, subject in _entries(graph):
+        if entry.resident and (entry.footprint is None or entry.offset is None):
+            found.append(
+                Violation(
+                    "residency",
+                    subject,
+                    f"is resident with offset {entry.offset} and footprint "
+                    f"{entry.footprint}",
+                )
+            )
+        if entry.resident is False and entry.offset is not None:
+            found.append(
+                Violation(
+                    "residency",
+                    subject,
+                    f"is not resident but has offset {entry.offset}",
+                )
+            )
+    return found
+
+
+def _resident_boxes(
+    graph: SpyreOptimizationGraph,
+) -> Iterator[tuple[OpNode | Step, str, int, int]]:
+    """Every resident entry that has an address and a size, as (entry, subject,
+    offset, footprint)."""
+    for entry, subject in _entries(graph):
+        if entry.resident and entry.offset is not None and entry.footprint is not None:
+            yield entry, subject, entry.offset, entry.footprint
+
+
+def _lx_fit(graph: SpyreOptimizationGraph, hardware: Hardware) -> list[Violation]:
+    return [
+        Violation(
+            "lx_fit",
+            subject,
+            f"occupies [{offset}, {offset + footprint}) of {hardware.lx_bytes} bytes",
+        )
+        for _, subject, offset, footprint in _resident_boxes(graph)
+        if offset < 0 or offset + footprint > hardware.lx_bytes
+    ]
+
+
 def _restickify_where_stick_differs(
     graph: SpyreOptimizationGraph, hardware: Hardware
 ) -> list[Violation]:
@@ -126,6 +180,8 @@ def _restickify_where_stick_differs(
 ALWAYS: tuple[Check, ...] = (
     _split_in_domain,
     _core_budget,
+    _residency,
+    _lx_fit,
     _restickify_where_stick_differs,
 )
 
@@ -156,8 +212,49 @@ def _one_reduction_split(
     ]
 
 
+def _cuts_a_stick(node: ComputeNode) -> bool:
+    """Whether the node's tiles end inside a stick. The dim's full size comes from
+    the axes that walk it, because applying a tiling divides the layout's size. A dim
+    of unknown size counts as cut."""
+    assert node.tiling is not None and node.stick is not None
+    count = node.tiling.count_for((node.stick, False))
+    if count == 1:
+        return False
+    extents = [
+        concretize_expr(axis.extent)
+        for axis, dim in node.out.axis_map.items()
+        if dim == node.stick
+    ]
+    if not extents or node.layout is None:
+        return True
+    tile, rest = divmod(math.prod(extents), count)
+    return rest != 0 or tile % node.layout.device_layout.elems_per_stick() != 0
+
+
+def _tiles_off_stick(
+    graph: SpyreOptimizationGraph, hardware: Hardware
+) -> list[Violation]:
+    """A tiling the solve chose never cuts a stick. The solve's own tilings leave the
+    stick dim alone; the planner's, from a span-overflow menu, may tile it into whole
+    sticks. One a ``for_each_tile`` loop wrote is the program's, and is not judged."""
+    return [
+        Violation(
+            "TILES_OFF_STICK",
+            node.name,
+            f"its tiles cut a stick of dim {node.stick}",
+        )
+        for node in graph.nodes
+        if isinstance(node, ComputeNode)
+        and node.tiling is not None
+        and _is_chosen_tiled(node)
+        and node.stick is not None
+        and _cuts_a_stick(node)
+    ]
+
+
 RULE_CHECKS: dict[Rule, Check] = {
     Rule.ONE_REDUCTION_SPLIT: _one_reduction_split,
+    Rule.TILES_OFF_STICK: _tiles_off_stick,
 }
 
 
@@ -169,8 +266,33 @@ def _uses_core_split(graph: SpyreOptimizationGraph) -> list[str]:
     ]
 
 
+def _uses_residency(graph: SpyreOptimizationGraph) -> list[str]:
+    return [subject for entry, subject in _entries(graph) if entry.resident]
+
+
+def _uses_prefetch(graph: SpyreOptimizationGraph) -> list[str]:
+    return [
+        node.name
+        for node in graph.nodes
+        if isinstance(node, InputNode) and node.resident
+    ]
+
+
+def _uses_coarse_tiling(graph: SpyreOptimizationGraph) -> list[str]:
+    return [
+        node.name
+        for node in graph.nodes
+        if isinstance(node, ComputeNode)
+        and node.tiling is not None
+        and not node.tiling.is_untiled
+    ]
+
+
 OPTIMIZATION_USES: dict[Optimization, Callable[[SpyreOptimizationGraph], list[str]]] = {
     Optimization.CORE_SPLIT: _uses_core_split,
+    Optimization.LX_RESIDENCY: _uses_residency,
+    Optimization.PREFETCH: _uses_prefetch,
+    Optimization.COARSE_TILING: _uses_coarse_tiling,
 }
 
 

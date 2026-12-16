@@ -28,11 +28,13 @@ from torch_spyre._inductor.optimizer.graph import (
     SpyreOptimizationGraph,
 )
 from torch_spyre._inductor.work_division import CoreDivision
+from torch_spyre._inductor.optimizer.hardware import Hardware
 from torch_spyre._inductor.optimizer.nodes import ComputeNode, OpNode
 from torch_spyre._inductor.optimizer.steps import (
     Restickify,
     Step,
 )
+from torch_spyre._inductor.scratchpad.utils import round_up_to_alignment
 
 
 def _fill(entry: OpNode | Step, **values: Any) -> None:
@@ -40,6 +42,17 @@ def _fill(entry: OpNode | Step, **values: Any) -> None:
     for name, value in values.items():
         if getattr(entry, name) is None:
             setattr(entry, name, value)
+
+
+def _footprint(buffer: LifetimeBoundBuffer, alignment: int) -> int | None:
+    """The per-core bytes the solver placed for ``buffer``, in its aligned form."""
+    if isinstance(buffer, CoreDivisionBuffer) and buffer.core_divisions:
+        if buffer.chosen_division is None:
+            return None
+        return round_up_to_alignment(
+            buffer.per_core_size(buffer.chosen_division), alignment
+        )
+    return round_up_to_alignment(buffer.size, alignment)
 
 
 def _core_division(node: ComputeNode | Restickify, buffer: CoreDivisionBuffer):
@@ -57,24 +70,42 @@ def _core_division(node: ComputeNode | Restickify, buffer: CoreDivisionBuffer):
             for axis in node.axes
             if division.splits.get(axis.symbol, 1) > 1
         )
-    )
+    ), division.tiling
 
 
-def _read_buffer(entry: OpNode | Step, buffer: LifetimeBoundBuffer) -> None:
-    """Write what the solver decided for one buffer."""
+def _read_buffer(
+    entry: OpNode | Step, buffer: LifetimeBoundBuffer, alignment: int
+) -> bool:
+    """Write what the solver decided for one buffer; whether it chose a tiling."""
+    resident = buffer.address is not None
+    _fill(entry, resident=resident)
+    if resident:
+        _fill(
+            entry,
+            offset=buffer.address,
+            footprint=_footprint(buffer, alignment),
+        )
+    tiled = False
     if (
         isinstance(buffer, CoreDivisionBuffer)
         and buffer.chosen_division is not None
         and isinstance(entry, (ComputeNode, Restickify))
     ):
-        _fill(entry, core_division=_core_division(entry, buffer))
+        split, tiling = _core_division(entry, buffer)
+        _fill(entry, core_division=split)
+        if isinstance(entry, ComputeNode) and entry.tiling is None:
+            entry.tiling = tiling
+            tiled = not tiling.is_untiled
+    return tiled
 
 
 def read_back_allocation(
     graph: SpyreOptimizationGraph,
+    hardware: Hardware,
     allocation: Sequence[LifetimeBoundBuffer],
 ) -> None:
-    """Write the solver's plan onto ``graph``: the chosen division per node."""
+    """Write the solver's plan onto ``graph``: residency, address and size per
+    buffer, and the chosen division and tiling."""
     entries: dict[str, OpNode | Step] = {n.name: n for n in graph.nodes}
     entries.update(
         {s.name: s for s in graph.order if isinstance(s, Step) and s.name is not None}
@@ -82,4 +113,4 @@ def read_back_allocation(
     for buffer in allocation:
         entry = entries.get(buffer.name)
         if entry is not None:
-            _read_buffer(entry, buffer)
+            _read_buffer(entry, buffer, hardware.alignment)

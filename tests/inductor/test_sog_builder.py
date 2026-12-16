@@ -35,6 +35,7 @@ from torch_spyre._inductor.optimizer.nodes import (
     GatherNode,
     InputNode,
     MatmulNode,
+    OpaqueNode,
     PointwiseNode,
     ReductionNode,
     ScatterNode,
@@ -154,6 +155,8 @@ def test_a_pointwise_chain_is_inputs_first_then_the_ops_in_program_order(builds)
         (1, 2, "in1"),
         (2, 3, "in0"),
     ]
+    assert [n.stick for n in build.graph.nodes] == [1, 1, 1, 1]
+    assert [n.loop_path for n in build.graph.nodes] == [()] * 4
 
 
 def test_a_matmul_binds_x_and_y_to_the_operands_and_names_k_and_n(builds):
@@ -173,6 +176,9 @@ def test_a_reduction_reads_its_one_operand_over_a_reduction_axis(builds):
     assert build.kinds() == ["InputNode", "ReductionNode"]
     assert [axis.reduction for axis in node.axes] == [False, True]
     assert node.src.edge.src.node is build.graph.nodes[0]
+    assert build.graph.nodes[0].stick == 1
+    # The sum collapses the stick, so the output has none on a host dim.
+    assert node.stick is None
 
 
 def test_an_embedding_is_a_gather_with_a_table_and_an_index(builds):
@@ -234,6 +240,16 @@ def test_a_loop_carry_whose_storage_is_a_restickify_copy_is_a_node_of_its_own(bu
     updates = [n for n in graph.nodes if getattr(n, "writes_into", None)]
     assert updates
     assert all(update.writes_into in graph.nodes for update in updates)
+
+
+def test_an_op_the_device_does_not_run_is_an_opaque_node_kept_out_of_lx(builds):
+    build = compile_and_build(
+        builds,
+        lambda a: a + torch.arange(128, dtype=HALF, device=DEVICE),
+        rand(64, 128),
+    )
+    opaque = [n for n in build.graph.nodes if isinstance(n, OpaqueNode)]
+    assert opaque and all(n.resident is False for n in opaque)
 
 
 @pytest.mark.parametrize(

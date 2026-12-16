@@ -25,10 +25,12 @@ from torch._inductor.ir import (
 from torch._inductor.virtualized import V
 
 from torch_spyre._inductor.errors import Unsupported
+from torch_spyre._inductor.loop_facts import counted_loop_path, enclosing_loops
 from torch_spyre._inductor.loop_node import all_ops, is_loop_carry_storage
 from torch_spyre._inductor.padding import _restickify_input, is_restickify_op
 from torch_spyre._inductor.pass_utils import (
     op_read_writes,
+    trip_count_estimate,
 )
 from torch_spyre._inductor.optimizer.graph import (
     SpyreOptimizationGraph,
@@ -53,8 +55,10 @@ from torch_spyre._inductor.optimizer.nodes import (
     OpaqueNode,
     _write,
     stick_axis,
+    stick_host_dim,
 )
 from torch_spyre._inductor.optimizer.steps import Restickify
+from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
 
 
 def committed_core_division(
@@ -99,6 +103,25 @@ def split_domain(
             factors = [factor for factor in factors if factor == 1]
         domain[axis] = tuple(factors)
     return domain
+
+
+def loop_tiling(op: Operation) -> TileSpec | None:
+    """The tiling of the counted loops around ``op``; ``None`` outside a loop."""
+    levels = enclosing_loops(op)
+    if not levels:
+        return None
+    count = [trip_count_estimate(level.trip_count) for level in levels]
+    return TileSpec(
+        tuple(
+            TileAxis(host_dim=dim, count=trips, is_reduction=reduction)
+            for level, trips in zip(levels, count)
+            for dims, reduction in (
+                (level.tiled_dims, False),
+                (level.tiled_reduction_dims, True),
+            )
+            for dim in dims
+        )
+    )
 
 
 def _unwrapped(buffer):
@@ -174,8 +197,14 @@ class _Build:
                 raise Unsupported(f"{name}: read, but no buffer of that name exists")
             node = self.factory.make(buffer)
             assert isinstance(node, InputNode)
+            if name not in graph_inputs:
+                node.resident = False
+            node.stick = self._stick(node)
             self.graph.add(node)
             self.node_of[name] = node
+
+    def _stick(self, node: OpNode) -> int | None:
+        return None if node.layout is None else stick_host_dim(node.layout)
 
     def _add_node(self, op: Operation) -> None:
         try:
@@ -184,9 +213,12 @@ class _Build:
             # The rest of the graph is still planned: the op's output stays in HBM.
             self.unmatched.append((op.get_name(), type(op).__name__))
             node = OpaqueNode.from_ir(op, self.factory)
+        node.loop_path = counted_loop_path(op)
+        node.stick = self._stick(node)
         if isinstance(node, ComputeNode):
             node.core_division = committed_core_division(op, node.axes, self.deferred)
             node.split_domain = split_domain(op, node.axes)
+            node.tiling = loop_tiling(op)
         self.graph.add(node)
         self.node_of[op.get_name()] = node
 
