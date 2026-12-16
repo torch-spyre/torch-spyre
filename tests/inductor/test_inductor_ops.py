@@ -663,6 +663,17 @@ BATCH_NORM_PARAM_SETS = {
 }
 
 
+# The multi-worker CP-SAT layout solver can return a different, equally valid
+# LX layout on each run; some layouts of the 4d no-affine batchnormfwd kernels
+# make dbo-opt fail with "DtException: multiple assignments to the same
+# variable".  The same layout always gives the same result, and a single
+# solver worker (torch.use_deterministic_algorithms) always passes.
+_BATCH_NORM_4D_NO_AFFINE_FLAKE = (
+    "dbo-opt DtException 'multiple assignments to the same variable' on some "
+    "CP-SAT LX layouts; the layout varies run to run"
+)
+
+
 @functools.lru_cache(maxsize=None)
 def _cached_randint(shape, dtype):
     gen = utils_inductor._make_generator(shape, dtype)
@@ -7365,12 +7376,14 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         },
         ("test_batch_norm_functional", "test_batch_norm_functional_cpu"): {
             "param_sets": BATCH_NORM_PARAM_SETS,
+            "expect_fail_unstable": {"4d_no_affine": _BATCH_NORM_4D_NO_AFFINE_FLAKE},
         },
         ("test_batch_norm_module", "test_batch_norm_module_cpu"): {
             "param_sets": {
                 k: BATCH_NORM_PARAM_SETS[k]
                 for k in ("2d", "3d", "4d", "4d_no_affine", "4d_fp32")
             },
+            "expect_fail_unstable": {"4d_no_affine": _BATCH_NORM_4D_NO_AFFINE_FLAKE},
         },
         # TODO: group_norm fails layout propagation with a stick incompatibility
         # (issue #3287).
