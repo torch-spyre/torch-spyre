@@ -190,6 +190,31 @@ def why_not_ready():
     return "\n".join(lines)
 
 
+def _refused(proc):
+    """Whether the API refused this for want of a grant, read from what the client said.
+
+    Not a SelfSubjectAccessReview: this account may not create one, and `oc auth can-i` then
+    answers `no` for things it can in fact do -- gating on that would refuse every claim on a
+    correctly granted cluster. A real refusal is unambiguous in the output ("Error from server
+    (Forbidden): ... cannot patch resource ..."), so the attempt itself is the question.
+    """
+    text = ((proc.stderr or "") + (proc.stdout or "")).lower()
+    return "forbidden" in text or "cannot " in text
+
+
+def _grant_hint(verb, resource, subresource=""):
+    """What to run when a grant is missing. The Role ships beside the workload, so the usual
+    cause is a cluster copy left behind by a manifest change rather than a policy decision."""
+    sub = f" --subresource={subresource}" if subresource else ""
+    return (
+        f"the leg's ServiceAccount cannot {verb} {resource}{sub} in {NAMESPACE}; the cluster's "
+        f"Role is behind {DEPLOY_DIR.name}/rbac.yaml. Apply it, then confirm:\n"
+        f"  oc apply -f extensions/spyre-bench/deploy/sendnn/rbac.yaml\n"
+        f"  oc auth can-i {verb} {resource}{sub} -n {NAMESPACE} "
+        f"--as=system:serviceaccount:{NAMESPACE}:sendnn-bench"
+    )
+
+
 def _safe_owner(owner):
     """`owner` as the tail of a label value: alphanumerics and `-_.`, short enough to leave room."""
     safe = "".join(c if (c.isalnum() or c in "-_.") else "-" for c in owner).strip("-_.")
@@ -240,6 +265,10 @@ def claim_pod(owner, wait=0, steal_after=0):
             if took.returncode == 0:
                 log(f"claimed {name}")
                 return name
+            # A refusal is not contention: every retry is refused the same way, so waiting the
+            # full --wait and then reporting "no free replica" would blame the wrong thing.
+            if _refused(took):
+                raise Fail("a shard cannot claim a replica: " + _grant_hint("patch", "pods"))
             # Lost the race, or the pod changed under us; the next read sees the winner's label.
             log(f"{name}: claim not taken ({(took.stderr or '').strip()[:120]})")
         if time.monotonic() >= deadline:
@@ -419,7 +448,25 @@ def cmd_scale(a):
     want = a.replicas if a.replicas is not None else replicas_for(shards, a.min, a.max)
     if shards and want < len(shards):
         log(f"{len(shards)} shard(s) but at most {want} replica(s): they will queue, not run short")
-    oc("scale", DEPLOYMENT, f"--replicas={want}", capture=False)
+    # Widening the pool is an optimisation; measuring is the job. A cluster that will not let this
+    # leg scale still has replicas to measure on, and `claim` below waits for a free one -- so a
+    # refusal costs width, not the run, and must not fail an advisory leg. Only the claim is
+    # load-bearing, and it reports its own grant.
+    scaled = oc("scale", DEPLOYMENT, f"--replicas={want}", check=False)
+    if scaled.returncode != 0:
+        standing = len([n for n, r, _ in pods() if r])
+        # `oc scale` is the one call that hides a refusal: it reports `error: no objects passed
+        # to scale` with the Forbidden nowhere in its output, because it could not read the
+        # Deployment first. So say what it said AND what the usual cause is, rather than guess.
+        why = (
+            (scaled.stderr or scaled.stdout or "").strip()[:200]
+            + "\n"
+            + _grant_hint("patch", "deployments.apps/sendnn-bench", "scale")
+        )
+        log(f"the pool stays at {standing} Ready replica(s); shards will share those.\n{why}")
+        print(f"replicas={standing}")
+        _github_output({"replicas": str(standing), "ready": str(standing), "scaled": "false"})
+        return 0
     log(f"scaled to {want}; waiting up to {a.wait}s for {want} Ready replica(s)")
     deadline = time.monotonic() + a.wait
     while True:
@@ -434,7 +481,7 @@ def cmd_scale(a):
             break
         time.sleep(10)
     print(f"replicas={want}")
-    _github_output({"replicas": str(want), "ready": str(len([n for n, r, _ in pods() if r]))})
+    _github_output({"replicas": str(want), "ready": str(len([n for n, r, _ in pods() if r])), "scaled": "true"})
     return 0
 
 
