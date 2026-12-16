@@ -15546,11 +15546,18 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
     # 13/9.
     def test_nanmean_all_dims(self):
         x = _nanmean_input()
-        self.compare_with_cpu(lambda x: torch.nanmean(x), x, run_eager=False)
+        self.compare_with_cpu(lambda x: torch.nanmean(x), x)
 
     def test_nanmean_dim1(self):
         x = _nanmean_input()
-        self.compare_with_cpu(lambda x: torch.nanmean(x, dim=1), x, run_eager=False)
+        self.compare_with_cpu(lambda x: torch.nanmean(x, dim=1), x)
+
+    # A row that is all NaN has a nansum and a count of 0, so its mean is 0 / 0.
+    # CPU returns NaN for it, and so must the device, eager and compiled.
+    def test_nanmean_dim1_all_nan_row(self):
+        x = _nanmean_input().clone()
+        x[1] = float("nan")
+        self.compare_with_cpu(lambda x: torch.nanmean(x, dim=1), x)
 
     # fp32 max, min and softmax over a stick dim that needs padding (100 is not a
     # multiple of the 32 elements in an fp32 stick). With coordinate masking
