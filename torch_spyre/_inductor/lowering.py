@@ -14,7 +14,6 @@
 
 
 import operator
-import os
 import logging
 import math
 import sys
@@ -359,6 +358,30 @@ def _ensure_synthetic_origin(result, target, args: tuple) -> None:
     with V.fake_mode:
         fx_node.meta["val"] = ir.ir_node_to_tensor(result)
     V.graph.env[fx_node] = result
+
+
+def _spyre_pointwise(op, *inputs, consts=(), dtype=None):
+    """A pointwise ``spyre::`` op over broadcast ``inputs``, with constant args.
+
+    The result has ``dtype``, or the first input's dtype when it is None.
+    """
+    fn = lowering.ops_wrapper(op.__name__)
+    inputs = lowering.broadcast_tensors(*inputs)
+    loaders = [x.make_loader() for x in inputs]
+
+    def inner_fn(index):
+        return fn(*(load(index) for load in loaders), *consts)
+
+    pw = Pointwise.create(
+        device=inputs[0].get_device(),
+        dtype=dtype or inputs[0].get_dtype(),
+        inner_fn=inner_fn,
+        ranges=inputs[0].get_size(),
+        origin_node=inputs[0].get_origin_node(),
+        traceback=inputs[0].get_traceback(),
+    )
+    pw.realize()
+    return pw
 
 
 # type_promotion_kind=None: the default promotion casts both operands to their
@@ -1174,7 +1197,7 @@ def _lower_pool2d(
     if (
         (H_out == 1 or W_out == 1)
         and (n_batch is None or n_batch > 1)
-        and os.environ.get("TORCH_SPYRE_POOL_UNSAFE") != "1"
+        and not config.pool_unsafe
     ):
         raise Unsupported(
             f"pool with batch={n_batch if n_batch is not None else N} "
@@ -1754,6 +1777,28 @@ def lower_softplus(x, beta=1.0, threshold=20.0):
     )
     pw.realize()
     return pw
+
+
+@register_spyre_lowering(torch.ops.spyre.addi16)
+def lower_addi16(x, y):
+    return _spyre_pointwise(torch.ops.spyre.addi16, x, y)
+
+
+@register_spyre_lowering(torch.ops.spyre.rotlxori16)
+def lower_rotlxori16(x, y, n):
+    return _spyre_pointwise(torch.ops.spyre.rotlxori16, x, y, consts=(n,))
+
+
+@register_spyre_lowering(torch.ops.spyre.i16_low24_to_fp32)
+def lower_i16_low24_to_fp32(x):
+    return _spyre_pointwise(torch.ops.spyre.i16_low24_to_fp32, x, dtype=torch.float32)
+
+
+@register_spyre_lowering(torch.ops.spyre.i16_top3_to_fp32)
+def lower_i16_top3_to_fp32(a, b, c):
+    return _spyre_pointwise(
+        torch.ops.spyre.i16_top3_to_fp32, a, b, c, dtype=torch.float32
+    )
 
 
 @register_spyre_lowering(torch.ops.spyre.clamp)

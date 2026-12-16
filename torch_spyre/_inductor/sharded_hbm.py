@@ -71,6 +71,7 @@ from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import (
     ComputedBuffer,
     MutationLayoutSHOULDREMOVE,
+    Operation,
     Pointwise,
     Reduction,
     ReinterpretView,
@@ -1491,3 +1492,13 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
                 "shard-local reductions on sharded operands only (this consumer "
                 "of sharded storage is not one)"
             )
+
+
+def touches_sharded_storage(graph: GraphLowering, op: Operation) -> bool:
+    """Whether ``op`` reads or writes a buffer in the graph's shard plan."""
+    placements = graph_placements(graph)
+    if not placements:
+        return False
+    rw = op_read_writes(op)
+    names = {op.get_name(), *(dep.name for dep in (*rw.reads, *rw.writes))}
+    return not names.isdisjoint(placements)

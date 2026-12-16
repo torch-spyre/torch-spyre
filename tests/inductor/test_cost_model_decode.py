@@ -638,7 +638,7 @@ def test_operand_geometry_preserves_the_single_pass_read_estimate(monkeypatch, t
     )
     # The operand-specific proof can find a different run than the general one.
     monkeypatch.setattr(dcm, "_operand_read_geometry", lambda *_: (128, 4096))
-    monkeypatch.setattr(dcm, "_read_run_bytes", lambda *_: 256)
+    monkeypatch.setattr(dcm, "_read_runs_bytes", lambda *_, **__: (256, None))
     read = _read(_features(monkeypatch, op, {d0: 64, d1: 64, d2: 64}), "arg0")
     expected = (128, 4096) if trips == 8 else (256, None)
     assert (read.read_run_bytes, read.read_tile_elems) == expected
@@ -1479,7 +1479,7 @@ def test_operand_geometry_declines_an_indirect_bank_index(monkeypatch):
     feature = _features(monkeypatch, op, space, **kwargs)
     read = _read(feature, "arg1")
     with V.set_graph_handler(graph):
-        previous_run = dcm._read_run_bytes(op, bank, _ONE_STICK)
+        previous_run, _ = dcm._read_runs_bytes(op, bank, _ONE_STICK)
     assert (read.read_run_bytes, read.read_tile_elems) == (previous_run, None)
 
 
@@ -1493,7 +1493,8 @@ def test_operand_geometry_needs_a_menu_for_symbolic_stick_splits(monkeypatch):
         "arg0",
     )
     with V.set_graph_handler(graph):
-        previous_run = dcm._read_run_bytes(op, op.get_read_writes().reads[0], splits)
+        read_dep = op.get_read_writes().reads[0]
+        previous_run, _ = dcm._read_runs_bytes(op, read_dep, splits)
     assert (unknown.read_run_bytes, unknown.read_tile_elems) == (previous_run, None)
     assert proven.read_run_bytes is not None
     assert proven.read_tile_elems == _T * _K

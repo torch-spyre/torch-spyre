@@ -274,12 +274,19 @@ class TileSpec:
     def is_clean(self) -> bool:
         """True when no reduction axis is tiled, so every tile produces a
         finished slice of the output rather than a partial accumulation.
+        ``not is_clean`` is how the CP-SAT solve tells a reduction (K) tiling
+        apart (``_k_tiled_literal``, ``_k_tile_traffic_terms``,
+        ``_tiling_refusal``).
 
-        Landed with stage 1 and removed again by #4519 as unused; the
-        solver-driven tiling path in ``CoOptimizingAllocator._tiling_candidates``
-        is the caller that makes it live, and it is the single filter that keeps
-        reduction tilings (numerically fragile on e.g. softmax's max/sum) out of
-        the candidate menu."""
+        A K tiling adds up partial results tile by tile, which is numerically
+        fragile on some ops, such as softmax's max and sum. So auto coarse
+        tiling (``CoOptimizingAllocator._tiling_candidates``) offers only clean
+        tilings. A span-overflow menu also offers K tilings, but only where
+        ``_reduction_range_tiling_active`` holds. That is the gate the planner
+        uses before it tiles an op's reduction range itself, so the solve gets
+        a K tiling only where the pass could already apply one. The gate also
+        honours the ``config.enable_reduction_tiling`` kill switch (BMM aside;
+        for BMM, ``enumerate_tile_options`` emits no K tiling without it)."""
         return not any(a.is_reduction for a in self.axes)
 
     @property
@@ -688,7 +695,8 @@ def cost_expr_record(
     ``core_tiebreak`` is the allocator's idle-core term, already part of
     ``cost_expr``: not a latency, so it is recorded apart from the bundles, and
     ``objective_ns`` exceeds the bundle and relayout terms by its value.
-    ``tile_tiebreak`` is its extra-tile term, recorded the same way.
+    ``tile_tiebreak`` is its two tiling terms (extra tiles, then the tiling
+    first on the menu), recorded the same way.
 
     ``context`` is whatever the caller knows and this function cannot see -- the
     environment the plan was made in, and how the solve went -- so a reader gets

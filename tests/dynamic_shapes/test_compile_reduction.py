@@ -839,7 +839,6 @@ _ISSUE_6497_CASES = {
 
 _ISSUE_6487_XFAIL = _loop_structure_xfail(6487)
 _ISSUE_6487_CASES = {
-    "a8_mean_r2_d0_bf16",
     "d1_prod_r4_d1_3_kd_false_fp32",
 }
 
