@@ -1,1123 +1,1661 @@
 {
  "version": 1,
- "generated_at": "2026-11-03T13:20:46Z",
+ "generated_at": "2026-12-11T07:19:13Z",
  "window_days": 30,
- "source": "ClickHouse spyre_v2.test_case_runs, median of per-run summed case minutes",
+ "last_runs": 50,
+ "triggers": [
+  "merge-queue"
+ ],
+ "source": "ClickHouse spyre_v2.test_case_runs, median of per-run summed case minutes over each config's last 50 passing runs",
  "configs": {
+  "inductor/test_active_count_config.yaml": {
+   "p50_min": 0.399,
+   "p90_min": 0.426,
+   "runs": 50,
+   "cases": 43
+  },
+  "inductor/test_active_count_e2e_config.yaml": {
+   "p50_min": 0.339,
+   "p90_min": 0.361,
+   "runs": 50,
+   "cases": 7
+  },
+  "inductor/test_arange_tensor_cache_config.yaml": {
+   "p50_min": 0.174,
+   "p90_min": 0.18,
+   "runs": 50,
+   "cases": 11
+  },
   "inductor/test_building_blocks_config.yaml": {
-   "p50_min": 7.638,
-   "p90_min": 9.276,
-   "runs": 3566,
-   "cases": 70
+   "p50_min": 7.116,
+   "p90_min": 7.466,
+   "runs": 50,
+   "cases": 72
+  },
+  "inductor/test_bundle_loop_form_config.yaml": {
+   "p50_min": 0.101,
+   "p90_min": 0.102,
+   "runs": 50,
+   "cases": 25
   },
   "inductor/test_cache_config.yaml": {
-   "p50_min": 0.193,
-   "p90_min": 0.206,
-   "runs": 3569,
+   "p50_min": 0.187,
+   "p90_min": 0.196,
+   "runs": 50,
    "cases": 2
   },
   "inductor/test_coarse_tile_split_config.yaml": {
    "p50_min": 0.099,
-   "p90_min": 0.1,
-   "runs": 12,
-   "cases": 23
+   "p90_min": 0.101,
+   "runs": 50,
+   "cases": 20
   },
   "inductor/test_coarse_tiling_config.yaml": {
-   "p50_min": 0.143,
-   "p90_min": 0.16,
-   "runs": 3380,
-   "cases": 435
+   "p50_min": 0.134,
+   "p90_min": 0.138,
+   "runs": 50,
+   "cases": 413
   },
   "inductor/test_codegen_config.yaml": {
-   "p50_min": 0.236,
-   "p90_min": 0.254,
-   "runs": 3380,
-   "cases": 56
+   "p50_min": 0.24,
+   "p90_min": 0.253,
+   "runs": 50,
+   "cases": 35
+  },
+  "inductor/test_collective_kernels_config.yaml": {
+   "p50_min": 0.005,
+   "p90_min": 0.006,
+   "runs": 50,
+   "cases": 15
   },
   "inductor/test_compact.yaml": {
-   "p50_min": 0.772,
-   "p90_min": 1.025,
-   "runs": 3567,
+   "p50_min": 0.736,
+   "p90_min": 0.776,
+   "runs": 50,
    "cases": 24
   },
   "inductor/test_constant_tensor_cache_config.yaml": {
-   "p50_min": 0.099,
-   "p90_min": 0.1,
-   "runs": 3380,
+   "p50_min": 0.1,
+   "p90_min": 0.102,
+   "runs": 50,
    "cases": 9
   },
+  "inductor/test_contiguity_patch_config.yaml": {
+   "p50_min": 0.104,
+   "p90_min": 0.107,
+   "runs": 50,
+   "cases": 3
+  },
   "inductor/test_cooptimization_types_config.yaml": {
-   "p50_min": 0.179,
-   "p90_min": 0.197,
-   "runs": 3380,
+   "p50_min": 0.166,
+   "p90_min": 0.177,
+   "runs": 50,
    "cases": 18
   },
   "inductor/test_copy_back_elision_config.yaml": {
-   "p50_min": 0.263,
-   "p90_min": 0.281,
-   "runs": 3568,
+   "p50_min": 0.247,
+   "p90_min": 0.258,
+   "runs": 50,
    "cases": 6
   },
   "inductor/test_copy_from_d2d_offsets.yaml": {
-   "p50_min": 0.326,
-   "p90_min": 0.352,
-   "runs": 3567,
-   "cases": 20
+   "p50_min": 0.36,
+   "p90_min": 0.378,
+   "runs": 50,
+   "cases": 21
   },
   "inductor/test_core_mapping_config.yaml": {
-   "p50_min": 0.104,
-   "p90_min": 0.426,
-   "runs": 3379,
-   "cases": 88
+   "p50_min": 0.437,
+   "p90_min": 0.443,
+   "runs": 50,
+   "cases": 167
   },
   "inductor/test_cost_expr_dump_config.yaml": {
    "p50_min": 0.099,
-   "p90_min": 0.1,
-   "runs": 3382,
-   "cases": 11
+   "p90_min": 0.102,
+   "runs": 50,
+   "cases": 17
   },
   "inductor/test_cost_model_decode_config.yaml": {
-   "p50_min": 0.132,
-   "p90_min": 0.14,
-   "runs": 3381,
-   "cases": 68
+   "p50_min": 0.115,
+   "p90_min": 0.12,
+   "runs": 50,
+   "cases": 64
   },
   "inductor/test_cost_model_loop_operands_config.yaml": {
-   "p50_min": 0.302,
-   "p90_min": 0.323,
-   "runs": 3140,
+   "p50_min": 0.267,
+   "p90_min": 0.279,
+   "runs": 50,
    "cases": 20
   },
   "inductor/test_cost_model_pass_config.yaml": {
-   "p50_min": 0.1,
+   "p50_min": 0.101,
    "p90_min": 0.103,
-   "runs": 3381,
-   "cases": 62
+   "runs": 50,
+   "cases": 65
   },
   "inductor/test_cost_model_replication_config.yaml": {
-   "p50_min": 0.199,
-   "p90_min": 0.214,
-   "runs": 3379,
+   "p50_min": 0.19,
+   "p90_min": 0.198,
+   "runs": 50,
    "cases": 83
   },
+  "inductor/test_count_symbol_bounds_config.yaml": {
+   "p50_min": 0.102,
+   "p90_min": 0.104,
+   "runs": 50,
+   "cases": 64
+  },
+  "inductor/test_cross_kernel_reserved_dims_config.yaml": {
+   "p50_min": 0.327,
+   "p90_min": 0.336,
+   "runs": 50,
+   "cases": 9
+  },
   "inductor/test_data_transfer_config.yaml": {
-   "p50_min": 0.209,
-   "p90_min": 0.226,
-   "runs": 3385,
-   "cases": 16
+   "p50_min": 0.21,
+   "p90_min": 0.223,
+   "runs": 50,
+   "cases": 18
   },
   "inductor/test_deadcode_elimination_config.yaml": {
-   "p50_min": 0.191,
-   "p90_min": 0.204,
-   "runs": 3179,
-   "cases": 7
+   "p50_min": 0.185,
+   "p90_min": 0.193,
+   "runs": 50,
+   "cases": 13
   },
   "inductor/test_decomp_config.yaml": {
-   "p50_min": 0.393,
-   "p90_min": 0.421,
-   "runs": 3381,
+   "p50_min": 0.399,
+   "p90_min": 0.432,
+   "runs": 50,
    "cases": 4
   },
   "inductor/test_dedup_constants_config.yaml": {
-   "p50_min": 0.233,
-   "p90_min": 0.25,
-   "runs": 3565,
-   "cases": 18
+   "p50_min": 0.285,
+   "p90_min": 0.294,
+   "runs": 50,
+   "cases": 24
   },
   "inductor/test_dtype_scalars_config.yaml": {
-   "p50_min": 1.171,
-   "p90_min": 1.245,
-   "runs": 3378,
+   "p50_min": 1.072,
+   "p90_min": 1.176,
+   "runs": 50,
    "cases": 128
   },
-  "inductor/test_ea_bidirectional_conversion_config.yaml": {
-   "p50_min": 1.53,
-   "p90_min": 1.703,
-   "runs": 3565,
-   "cases": 114
+  "inductor/test_dynamic_reservation_compile_config.yaml": {
+   "p50_min": 0.261,
+   "p90_min": 0.38,
+   "runs": 50,
+   "cases": 11
+  },
+  "inductor/test_dynamic_shapes_module_level_compile_config.yaml": {
+   "p50_min": 8.331,
+   "p90_min": 9.851,
+   "runs": 30,
+   "cases": 59
+  },
+  "inductor/test_dynamic_shapes_module_level_eager_config.yaml": {
+   "p50_min": 17.09,
+   "p90_min": 18.824,
+   "runs": 29,
+   "cases": 59
+  },
+  "inductor/test_dynamic_true_refused_config.yaml": {
+   "p50_min": 0.251,
+   "p90_min": 0.509,
+   "runs": 50,
+   "cases": 9
+  },
+  "inductor/test_element_arrangement_config.yaml": {
+   "p50_min": 5.807,
+   "p90_min": 6.118,
+   "runs": 50,
+   "cases": 1014
   },
   "inductor/test_enumerate_tilings_config.yaml": {
-   "p50_min": 0.108,
-   "p90_min": 0.111,
-   "runs": 3381,
-   "cases": 38
+   "p50_min": 0.105,
+   "p90_min": 0.109,
+   "runs": 50,
+   "cases": 48
   },
   "inductor/test_eval_model_config.yaml": {
    "p50_min": 0.099,
-   "p90_min": 0.1,
-   "runs": 247,
+   "p90_min": 0.103,
+   "runs": 50,
    "cases": 15
   },
   "inductor/test_expect_fail_reason_config.yaml": {
-   "p50_min": 0.099,
-   "p90_min": 0.101,
-   "runs": 2717,
-   "cases": 6
+   "p50_min": 0.1,
+   "p90_min": 0.104,
+   "runs": 50,
+   "cases": 7
   },
   "inductor/test_expect_fail_unstable_config.yaml": {
-   "p50_min": 0.098,
-   "p90_min": 0.1,
-   "runs": 3093,
+   "p50_min": 0.099,
+   "p90_min": 0.102,
+   "runs": 50,
    "cases": 6
   },
   "inductor/test_expect_raise_config.yaml": {
-   "p50_min": 0.099,
-   "p90_min": 0.1,
-   "runs": 2997,
-   "cases": 11
+   "p50_min": 0.1,
+   "p90_min": 0.103,
+   "runs": 50,
+   "cases": 12
   },
   "inductor/test_explicit_conversion_config.yaml": {
-   "p50_min": 0.336,
-   "p90_min": 0.36,
-   "runs": 3388,
+   "p50_min": 0.304,
+   "p90_min": 0.319,
+   "runs": 50,
    "cases": 27
   },
   "inductor/test_fallback_kernel_config.yaml": {
-   "p50_min": 0.94,
-   "p90_min": 1.0,
-   "runs": 3570,
-   "cases": 18
+   "p50_min": 0.459,
+   "p90_min": 0.485,
+   "runs": 50,
+   "cases": 19
+  },
+  "inductor/test_fft_config.yaml": {
+   "p50_min": 0.331,
+   "p90_min": 0.383,
+   "runs": 50,
+   "cases": 14
+  },
+  "inductor/test_flat_index_inserts_config.yaml": {
+   "p50_min": 0.184,
+   "p90_min": 0.192,
+   "runs": 50,
+   "cases": 5
   },
   "inductor/test_for_each_tile_config.yaml": {
-   "p50_min": 1.174,
-   "p90_min": 1.325,
-   "runs": 3382,
-   "cases": 29
+   "p50_min": 1.645,
+   "p90_min": 1.889,
+   "runs": 50,
+   "cases": 83
   },
   "inductor/test_for_each_tile_e2e_config.yaml": {
-   "p50_min": 1.862,
-   "p90_min": 2.16,
-   "runs": 3571,
-   "cases": 65
+   "p50_min": 2.551,
+   "p90_min": 2.817,
+   "runs": 50,
+   "cases": 99
   },
   "inductor/test_for_each_tile_lowering_config.yaml": {
-   "p50_min": 1.477,
-   "p90_min": 1.852,
-   "runs": 3379,
-   "cases": 118
+   "p50_min": 3.845,
+   "p90_min": 4.124,
+   "runs": 50,
+   "cases": 303
   },
   "inductor/test_for_each_tile_view_spellings_config.yaml": {
-   "p50_min": 0.105,
+   "p50_min": 0.104,
    "p90_min": 0.107,
-   "runs": 146,
+   "runs": 50,
    "cases": 18
   },
+  "inductor/test_fp8_gemma4_modules_config.yaml": {
+   "p50_min": 3.642,
+   "p90_min": 4.073,
+   "runs": 50,
+   "cases": 86
+  },
+  "inductor/test_fp8_paged_attention_config.yaml": {
+   "p50_min": 4.326,
+   "p90_min": 4.453,
+   "runs": 50,
+   "cases": 69
+  },
+  "inductor/test_fp8_paged_attention_semantics_config.yaml": {
+   "p50_min": 2.791,
+   "p90_min": 3.173,
+   "runs": 50,
+   "cases": 38
+  },
+  "inductor/test_fp8_paged_attention_shapes_config.yaml": {
+   "p50_min": 5.881,
+   "p90_min": 6.235,
+   "runs": 50,
+   "cases": 68
+  },
   "inductor/test_fp8_prequantized_load_config.yaml": {
-   "p50_min": 0.495,
-   "p90_min": 0.525,
-   "runs": 3212,
-   "cases": 22
+   "p50_min": 1.932,
+   "p90_min": 2.21,
+   "runs": 50,
+   "cases": 90
+  },
+  "inductor/test_fp8_quantize_dequantize_config.yaml": {
+   "p50_min": 1.734,
+   "p90_min": 1.842,
+   "runs": 50,
+   "cases": 177
+  },
+  "inductor/test_fp8_scaled_mm_config.yaml": {
+   "p50_min": 2.472,
+   "p90_min": 2.695,
+   "runs": 50,
+   "cases": 96
   },
   "inductor/test_frontend_only_config.yaml": {
-   "p50_min": 0.099,
+   "p50_min": 0.1,
    "p90_min": 0.103,
-   "runs": 3085,
+   "runs": 50,
    "cases": 15
   },
+  "inductor/test_frontend_timing_workloads_config.yaml": {
+   "p50_min": 0.27,
+   "p90_min": 0.271,
+   "runs": 5,
+   "cases": 16
+  },
   "inductor/test_frontend_work_bounds_config.yaml": {
-   "p50_min": 0.335,
-   "p90_min": 0.363,
-   "runs": 1674,
+   "p50_min": 0.386,
+   "p90_min": 0.402,
+   "runs": 50,
    "cases": 6
   },
   "inductor/test_fusion_config.yaml": {
-   "p50_min": 0.099,
-   "p90_min": 0.1,
-   "runs": 3380,
-   "cases": 15
+   "p50_min": 0.1,
+   "p90_min": 0.103,
+   "runs": 50,
+   "cases": 23
   },
   "inductor/test_hash_coverage_config.yaml": {
-   "p50_min": 0.101,
-   "p90_min": 0.102,
-   "runs": 127,
+   "p50_min": 0.1,
+   "p90_min": 0.105,
+   "runs": 50,
    "cases": 17
   },
   "inductor/test_hbm_pool_planning_config.yaml": {
-   "p50_min": 0.158,
-   "p90_min": 0.168,
-   "runs": 3381,
-   "cases": 28
+   "p50_min": 0.151,
+   "p90_min": 0.159,
+   "runs": 50,
+   "cases": 33
   },
   "inductor/test_hint_flags_config.yaml": {
-   "p50_min": 0.49,
-   "p90_min": 0.518,
-   "runs": 2070,
+   "p50_min": 0.516,
+   "p90_min": 0.543,
+   "runs": 50,
    "cases": 4
   },
   "inductor/test_implicit_promotion_config.yaml": {
-   "p50_min": 0.32,
-   "p90_min": 0.343,
-   "runs": 3381,
-   "cases": 29
+   "p50_min": 0.596,
+   "p90_min": 0.618,
+   "runs": 50,
+   "cases": 30
   },
   "inductor/test_indirect_access_gather_config.yaml": {
-   "p50_min": 4.539,
-   "p90_min": 5.539,
-   "runs": 3562,
-   "cases": 190
+   "p50_min": 8.976,
+   "p90_min": 9.978,
+   "runs": 50,
+   "cases": 432
+  },
+  "inductor/test_indirect_access_gather_values_1_config.yaml": {
+   "p50_min": 4.849,
+   "p90_min": 5.141,
+   "runs": 50,
+   "cases": 276
+  },
+  "inductor/test_indirect_access_gather_values_2_config.yaml": {
+   "p50_min": 2.36,
+   "p90_min": 4.983,
+   "runs": 50,
+   "cases": 309
+  },
+  "inductor/test_indirect_access_gather_values_3_config.yaml": {
+   "p50_min": 3.098,
+   "p90_min": 4.123,
+   "runs": 50,
+   "cases": 264
   },
   "inductor/test_indirect_access_internals_config.yaml": {
-   "p50_min": 0.103,
+   "p50_min": 0.104,
    "p90_min": 0.105,
-   "runs": 3379,
-   "cases": 74
+   "runs": 50,
+   "cases": 82
   },
   "inductor/test_indirect_access_scatter_config.yaml": {
-   "p50_min": 1.644,
-   "p90_min": 1.973,
-   "runs": 3564,
-   "cases": 75
+   "p50_min": 3.803,
+   "p90_min": 4.277,
+   "runs": 50,
+   "cases": 199
+  },
+  "inductor/test_indirect_access_scatter_paged_attn.yaml": {
+   "p50_min": 1.54,
+   "p90_min": 1.741,
+   "runs": 50,
+   "cases": 118
+  },
+  "inductor/test_indirect_access_scatter_values_config.yaml": {
+   "p50_min": 0.519,
+   "p90_min": 0.545,
+   "runs": 50,
+   "cases": 87
   },
   "inductor/test_inductor_fx_passes_config.yaml": {
-   "p50_min": 0.39,
-   "p90_min": 0.415,
-   "runs": 3376,
-   "cases": 26
+   "p50_min": 0.356,
+   "p90_min": 0.385,
+   "runs": 50,
+   "cases": 16
+  },
+  "inductor/test_inductor_ops_arg_reduce_argmin_config.yaml": {
+   "p50_min": 13.147,
+   "p90_min": 14.483,
+   "runs": 50,
+   "cases": 49
+  },
+  "inductor/test_inductor_ops_arg_reduce_long_config.yaml": {
+   "p50_min": 11.701,
+   "p90_min": 12.191,
+   "runs": 50,
+   "cases": 18
   },
   "inductor/test_inductor_ops_fp8_config.yaml": {
-   "p50_min": 0.854,
-   "p90_min": 1.067,
-   "runs": 3377,
-   "cases": 75
+   "p50_min": 1.037,
+   "p90_min": 1.104,
+   "runs": 50,
+   "cases": 113
   },
   "inductor/test_inductor_ops_lx_matmul_config.yaml": {
-   "p50_min": 6.082,
-   "p90_min": 6.548,
-   "runs": 3377,
+   "p50_min": 6.044,
+   "p90_min": 6.425,
+   "runs": 50,
    "cases": 114
   },
   "inductor/test_inductor_ops_lx_misc_compute_a_config.yaml": {
-   "p50_min": 5.718,
-   "p90_min": 7.723,
-   "runs": 3373,
-   "cases": 280
+   "p50_min": 13.174,
+   "p90_min": 14.025,
+   "runs": 50,
+   "cases": 398
   },
   "inductor/test_inductor_ops_lx_misc_compute_b_config.yaml": {
-   "p50_min": 6.35,
-   "p90_min": 10.983,
-   "runs": 3376,
-   "cases": 348
+   "p50_min": 18.076,
+   "p90_min": 18.885,
+   "runs": 50,
+   "cases": 734
   },
   "inductor/test_inductor_ops_lx_misc_compute_c_config.yaml": {
-   "p50_min": 14.43,
-   "p90_min": 18.666,
-   "runs": 3370,
+   "p50_min": 10.115,
+   "p90_min": 10.571,
+   "runs": 50,
    "cases": 46
   },
   "inductor/test_inductor_ops_lx_misc_shape_a_config.yaml": {
-   "p50_min": 3.254,
-   "p90_min": 3.583,
-   "runs": 3376,
-   "cases": 332
+   "p50_min": 4.298,
+   "p90_min": 4.496,
+   "runs": 50,
+   "cases": 402
   },
   "inductor/test_inductor_ops_lx_misc_shape_b_config.yaml": {
-   "p50_min": 5.396,
-   "p90_min": 5.973,
-   "runs": 3375,
-   "cases": 560
+   "p50_min": 6.542,
+   "p90_min": 6.795,
+   "runs": 50,
+   "cases": 720
   },
   "inductor/test_inductor_ops_lx_misc_shape_c_config.yaml": {
-   "p50_min": 7.316,
-   "p90_min": 8.438,
-   "runs": 3376,
-   "cases": 350
+   "p50_min": 8.934,
+   "p90_min": 9.451,
+   "runs": 50,
+   "cases": 388
   },
   "inductor/test_inductor_ops_lx_misc_shape_d_config.yaml": {
-   "p50_min": 1.912,
-   "p90_min": 2.442,
-   "runs": 3377,
-   "cases": 82
+   "p50_min": 3.389,
+   "p90_min": 3.527,
+   "runs": 50,
+   "cases": 146
   },
   "inductor/test_inductor_ops_lx_misc_shape_slice_config.yaml": {
-   "p50_min": 8.312,
-   "p90_min": 8.993,
-   "runs": 3371,
-   "cases": 630
+   "p50_min": 7.501,
+   "p90_min": 7.863,
+   "runs": 50,
+   "cases": 632
   },
   "inductor/test_inductor_ops_lx_pointwise_a_config.yaml": {
-   "p50_min": 10.756,
-   "p90_min": 12.275,
-   "runs": 3074,
-   "cases": 744
+   "p50_min": 12.109,
+   "p90_min": 13.517,
+   "runs": 50,
+   "cases": 878
   },
   "inductor/test_inductor_ops_lx_pointwise_b_config.yaml": {
-   "p50_min": 8.71,
-   "p90_min": 9.821,
-   "runs": 3078,
-   "cases": 792
+   "p50_min": 10.838,
+   "p90_min": 11.463,
+   "runs": 50,
+   "cases": 972
   },
   "inductor/test_inductor_ops_lx_reduction_index_a_config.yaml": {
-   "p50_min": 4.176,
-   "p90_min": 4.664,
-   "runs": 3371,
+   "p50_min": 7.217,
+   "p90_min": 7.534,
+   "runs": 50,
    "cases": 324
   },
   "inductor/test_inductor_ops_lx_reduction_index_b_config.yaml": {
-   "p50_min": 5.408,
-   "p90_min": 6.154,
-   "runs": 3378,
-   "cases": 398
+   "p50_min": 14.969,
+   "p90_min": 15.624,
+   "runs": 50,
+   "cases": 416
+  },
+  "inductor/test_inductor_ops_lx_reduction_index_c_config.yaml": {
+   "p50_min": 5.547,
+   "p90_min": 5.799,
+   "runs": 50,
+   "cases": 28
   },
   "inductor/test_inductor_ops_lx_reduction_multidim0_config.yaml": {
-   "p50_min": 5.471,
-   "p90_min": 5.889,
-   "runs": 3373,
+   "p50_min": 5.678,
+   "p90_min": 6.006,
+   "runs": 50,
    "cases": 306
   },
   "inductor/test_inductor_ops_lx_reduction_multidim1_config.yaml": {
-   "p50_min": 4.643,
-   "p90_min": 4.999,
-   "runs": 3376,
+   "p50_min": 4.868,
+   "p90_min": 5.161,
+   "runs": 50,
    "cases": 266
   },
   "inductor/test_inductor_ops_lx_reduction_scalar_config.yaml": {
-   "p50_min": 2.674,
-   "p90_min": 6.036,
-   "runs": 3371,
-   "cases": 172
+   "p50_min": 22.808,
+   "p90_min": 25.767,
+   "runs": 50,
+   "cases": 714
   },
   "inductor/test_inductor_ops_lx_reduction_singledim0_config.yaml": {
-   "p50_min": 5.247,
-   "p90_min": 5.785,
-   "runs": 3374,
+   "p50_min": 5.742,
+   "p90_min": 5.969,
+   "runs": 50,
    "cases": 248
   },
   "inductor/test_inductor_ops_lx_reduction_singledim1_config.yaml": {
-   "p50_min": 4.138,
-   "p90_min": 4.58,
-   "runs": 3373,
+   "p50_min": 4.654,
+   "p90_min": 4.93,
+   "runs": 50,
    "cases": 200
   },
   "inductor/test_inductor_ops_matmul_config.yaml": {
-   "p50_min": 6.577,
-   "p90_min": 8.368,
-   "runs": 3562,
-   "cases": 144
+   "p50_min": 7.591,
+   "p90_min": 8.051,
+   "runs": 50,
+   "cases": 179
   },
   "inductor/test_inductor_ops_misc_compute_a_config.yaml": {
-   "p50_min": 2.071,
-   "p90_min": 2.845,
-   "runs": 3377,
-   "cases": 141
+   "p50_min": 4.894,
+   "p90_min": 5.251,
+   "runs": 50,
+   "cases": 205
   },
   "inductor/test_inductor_ops_misc_compute_b_config.yaml": {
-   "p50_min": 2.57,
-   "p90_min": 6.026,
-   "runs": 3564,
-   "cases": 191
+   "p50_min": 10.799,
+   "p90_min": 17.725,
+   "runs": 50,
+   "cases": 464
   },
   "inductor/test_inductor_ops_misc_compute_c_config.yaml": {
-   "p50_min": 6.522,
-   "p90_min": 8.538,
-   "runs": 3564,
+   "p50_min": 4.894,
+   "p90_min": 5.231,
+   "runs": 50,
    "cases": 23
   },
   "inductor/test_inductor_ops_misc_shape_a_config.yaml": {
-   "p50_min": 5.167,
-   "p90_min": 5.669,
-   "runs": 3364,
-   "cases": 541
+   "p50_min": 6.002,
+   "p90_min": 6.408,
+   "runs": 50,
+   "cases": 610
   },
   "inductor/test_inductor_ops_misc_shape_b_config.yaml": {
-   "p50_min": 5.025,
-   "p90_min": 6.008,
-   "runs": 3377,
-   "cases": 565
+   "p50_min": 6.035,
+   "p90_min": 6.524,
+   "runs": 50,
+   "cases": 678
   },
   "inductor/test_inductor_ops_misc_shape_c_config.yaml": {
-   "p50_min": 0.79,
-   "p90_min": 0.941,
-   "runs": 3381,
-   "cases": 47
+   "p50_min": 2.166,
+   "p90_min": 2.337,
+   "runs": 50,
+   "cases": 135
   },
   "inductor/test_inductor_ops_pointwise_config.yaml": {
-   "p50_min": 8.38,
-   "p90_min": 9.924,
-   "runs": 3564,
-   "cases": 847
+   "p50_min": 12.535,
+   "p90_min": 13.222,
+   "runs": 50,
+   "cases": 1036
   },
   "inductor/test_inductor_ops_reduction_keepdim_index_norm_eager_config.yaml": {
-   "p50_min": 4.625,
-   "p90_min": 5.258,
-   "runs": 3564,
-   "cases": 361
+   "p50_min": 21.925,
+   "p90_min": 23.427,
+   "runs": 50,
+   "cases": 429
   },
   "inductor/test_inductor_ops_reduction_keepdim_multidim0_config.yaml": {
-   "p50_min": 3.589,
-   "p90_min": 3.896,
-   "runs": 3482,
+   "p50_min": 3.504,
+   "p90_min": 3.667,
+   "runs": 50,
    "cases": 153
   },
   "inductor/test_inductor_ops_reduction_keepdim_multidim1_config.yaml": {
-   "p50_min": 3.098,
-   "p90_min": 3.379,
-   "runs": 3483,
+   "p50_min": 3.018,
+   "p90_min": 3.242,
+   "runs": 50,
    "cases": 133
   },
   "inductor/test_inductor_ops_reduction_keepdim_singledim0_config.yaml": {
-   "p50_min": 3.377,
-   "p90_min": 3.71,
-   "runs": 3378,
+   "p50_min": 3.431,
+   "p90_min": 3.662,
+   "runs": 50,
    "cases": 124
   },
   "inductor/test_inductor_ops_reduction_keepdim_singledim1_config.yaml": {
-   "p50_min": 2.689,
-   "p90_min": 2.974,
-   "runs": 3381,
+   "p50_min": 2.781,
+   "p90_min": 2.982,
+   "runs": 50,
    "cases": 100
   },
   "inductor/test_inductor_ops_reduction_scalar_config.yaml": {
-   "p50_min": 1.508,
-   "p90_min": 4.237,
-   "runs": 3562,
-   "cases": 109
+   "p50_min": 12.174,
+   "p90_min": 14.435,
+   "runs": 50,
+   "cases": 404
   },
   "inductor/test_inductor_scalar_config.yaml": {
-   "p50_min": 2.068,
-   "p90_min": 2.719,
-   "runs": 3382,
-   "cases": 30
+   "p50_min": 2.246,
+   "p90_min": 2.454,
+   "runs": 50,
+   "cases": 32
   },
   "inductor/test_inductor_transpose_edge_config.yaml": {
-   "p50_min": 0.411,
-   "p90_min": 0.469,
-   "runs": 3376,
+   "p50_min": 0.394,
+   "p90_min": 0.429,
+   "runs": 50,
    "cases": 47
   },
   "inductor/test_inplace_op_kernels.yaml": {
-   "p50_min": 0.35,
-   "p90_min": 0.383,
-   "runs": 3566,
-   "cases": 73
+   "p50_min": 0.361,
+   "p90_min": 0.747,
+   "runs": 50,
+   "cases": 79
   },
   "inductor/test_invoke_subgraph_split_config.yaml": {
-   "p50_min": 0.184,
-   "p90_min": 0.199,
-   "runs": 3380,
-   "cases": 1
+   "p50_min": 0.191,
+   "p90_min": 0.197,
+   "runs": 50,
+   "cases": 3
+  },
+  "inductor/test_kernel_cost_sidecar_config.yaml": {
+   "p50_min": 0.196,
+   "p90_min": 0.204,
+   "runs": 50,
+   "cases": 16
+  },
+  "inductor/test_kernel_key_verify_config.yaml": {
+   "p50_min": 0.4,
+   "p90_min": 0.447,
+   "runs": 50,
+   "cases": 47
+  },
+  "inductor/test_kernel_level_symbol_config.yaml": {
+   "p50_min": 0.098,
+   "p90_min": 0.1,
+   "runs": 50,
+   "cases": 3
   },
   "inductor/test_kernel_preparation_config.yaml": {
-   "p50_min": 0.113,
-   "p90_min": 0.116,
-   "runs": 3379,
-   "cases": 3
+   "p50_min": 0.112,
+   "p90_min": 0.115,
+   "runs": 50,
+   "cases": 4
   },
   "inductor/test_kernel_provenance_config.yaml": {
    "p50_min": 0.1,
-   "p90_min": 0.103,
-   "runs": 3377,
-   "cases": 49
+   "p90_min": 0.104,
+   "runs": 50,
+   "cases": 51
   },
   "inductor/test_ktir_compile_config.yaml": {
-   "p50_min": 0.098,
-   "p90_min": 0.099,
-   "runs": 3380,
-   "cases": 9
+   "p50_min": 0.099,
+   "p90_min": 0.103,
+   "runs": 50,
+   "cases": 11
   },
   "inductor/test_ktir_validate_config.yaml": {
-   "p50_min": 0.107,
-   "p90_min": 0.116,
-   "runs": 3376,
-   "cases": 143
+   "p50_min": 0.106,
+   "p90_min": 0.108,
+   "runs": 50,
+   "cases": 144
   },
   "inductor/test_kv_window_config.yaml": {
-   "p50_min": 0.154,
-   "p90_min": 0.208,
-   "runs": 3376,
+   "p50_min": 0.152,
+   "p90_min": 0.231,
+   "runs": 50,
    "cases": 106
   },
+  "inductor/test_linear_attention_config.yaml": {
+   "p50_min": 1.546,
+   "p90_min": 3.458,
+   "runs": 50,
+   "cases": 69
+  },
   "inductor/test_log_op_specs_config.yaml": {
-   "p50_min": 0.098,
-   "p90_min": 0.1,
-   "runs": 3376,
-   "cases": 13
+   "p50_min": 0.099,
+   "p90_min": 0.103,
+   "runs": 50,
+   "cases": 12
   },
   "inductor/test_log_passes_config.yaml": {
-   "p50_min": 0.198,
-   "p90_min": 0.206,
-   "runs": 3374,
+   "p50_min": 0.206,
+   "p90_min": 0.217,
+   "runs": 50,
    "cases": 12
   },
   "inductor/test_logging_config.yaml": {
    "p50_min": 0.098,
-   "p90_min": 0.101,
-   "runs": 3379,
+   "p90_min": 0.103,
+   "runs": 50,
    "cases": 6
   },
   "inductor/test_loop_advance_config.yaml": {
-   "p50_min": 1.25,
-   "p90_min": 1.283,
-   "runs": 4,
-   "cases": 34
+   "p50_min": 1.15,
+   "p90_min": 1.222,
+   "runs": 50,
+   "cases": 20
+  },
+  "inductor/test_loop_advance_index_config.yaml": {
+   "p50_min": 0.101,
+   "p90_min": 0.103,
+   "runs": 50,
+   "cases": 30
+  },
+  "inductor/test_loop_carries_config.yaml": {
+   "p50_min": 0.1,
+   "p90_min": 0.103,
+   "runs": 50,
+   "cases": 14
+  },
+  "inductor/test_loop_checker_config.yaml": {
+   "p50_min": 0.102,
+   "p90_min": 0.104,
+   "runs": 50,
+   "cases": 52
   },
   "inductor/test_loop_facts_config.yaml": {
-   "p50_min": 0.098,
-   "p90_min": 0.099,
-   "runs": 12,
-   "cases": 10
+   "p50_min": 0.099,
+   "p90_min": 0.103,
+   "runs": 50,
+   "cases": 14
+  },
+  "inductor/test_loop_index_advance_config.yaml": {
+   "p50_min": 1.411,
+   "p90_min": 1.484,
+   "runs": 50,
+   "cases": 43
   },
   "inductor/test_loop_node_config.yaml": {
-   "p50_min": 0.102,
-   "p90_min": 0.102,
-   "runs": 4,
+   "p50_min": 0.302,
+   "p90_min": 0.311,
+   "runs": 50,
+   "cases": 127
+  },
+  "inductor/test_loop_queries_config.yaml": {
+   "p50_min": 0.1,
+   "p90_min": 0.103,
+   "runs": 50,
+   "cases": 68
+  },
+  "inductor/test_loop_queries_parity_config.yaml": {
+   "p50_min": 1.967,
+   "p90_min": 2.02,
+   "runs": 50,
+   "cases": 34
+  },
+  "inductor/test_loop_scheduler_config.yaml": {
+   "p50_min": 0.106,
+   "p90_min": 0.108,
+   "runs": 50,
    "cases": 41
   },
-  "inductor/test_loop_node_equivalence_config.yaml": {
-   "p50_min": 1.508,
-   "p90_min": 1.576,
-   "runs": 81,
-   "cases": 7
+  "inductor/test_loop_scheduler_readers_config.yaml": {
+   "p50_min": 0.102,
+   "p90_min": 0.105,
+   "runs": 50,
+   "cases": 18
+  },
+  "inductor/test_loop_scheduler_review_config.yaml": {
+   "p50_min": 3.723,
+   "p90_min": 3.877,
+   "runs": 50,
+   "cases": 26
+  },
+  "inductor/test_loop_shim_config.yaml": {
+   "p50_min": 0.099,
+   "p90_min": 0.102,
+   "runs": 50,
+   "cases": 24
+  },
+  "inductor/test_loop_shim_readers_config.yaml": {
+   "p50_min": 0.258,
+   "p90_min": 0.269,
+   "runs": 50,
+   "cases": 5
+  },
+  "inductor/test_loop_tiling_cases_config.yaml": {
+   "p50_min": 0.373,
+   "p90_min": 0.41,
+   "runs": 50,
+   "cases": 15
+  },
+  "inductor/test_loop_tiling_lowering_config.yaml": {
+   "p50_min": 0.594,
+   "p90_min": 0.644,
+   "runs": 50,
+   "cases": 40
   },
   "inductor/test_lx_context_switching_config.yaml": {
-   "p50_min": 0.56,
-   "p90_min": 0.6,
-   "runs": 3563,
-   "cases": 7
+   "p50_min": 0.496,
+   "p90_min": 0.525,
+   "runs": 50,
+   "cases": 14
   },
   "inductor/test_lx_extern_kernel_clobber.yaml": {
-   "p50_min": 0.287,
-   "p90_min": 0.305,
-   "runs": 3562,
-   "cases": 3
+   "p50_min": 0.293,
+   "p90_min": 0.31,
+   "runs": 50,
+   "cases": 5
   },
   "inductor/test_lx_inplace_layout_config.yaml": {
-   "p50_min": 0.141,
-   "p90_min": 0.149,
-   "runs": 3562,
-   "cases": 3
+   "p50_min": 0.194,
+   "p90_min": 0.201,
+   "runs": 50,
+   "cases": 6
   },
   "inductor/test_lx_planning_suite_config.yaml": {
-   "p50_min": 0.005,
-   "p90_min": 0.006,
-   "runs": 3225,
-   "cases": 9
+   "p50_min": 0.006,
+   "p90_min": 0.007,
+   "runs": 50,
+   "cases": 15
   },
   "inductor/test_matmul_config.yaml": {
-   "p50_min": 0.258,
-   "p90_min": 0.275,
-   "runs": 3377,
+   "p50_min": 0.235,
+   "p90_min": 0.241,
+   "runs": 50,
    "cases": 12
   },
   "inductor/test_matmul_rewrites_config.yaml": {
-   "p50_min": 0.098,
-   "p90_min": 0.1,
-   "runs": 3373,
+   "p50_min": 0.099,
+   "p90_min": 0.101,
+   "runs": 50,
    "cases": 6
   },
+  "inductor/test_moe_gemma4_config.yaml": {
+   "p50_min": 7.205,
+   "p90_min": 9.057,
+   "runs": 50,
+   "cases": 104
+  },
+  "inductor/test_narrowing_check_config.yaml": {
+   "p50_min": 0.24,
+   "p90_min": 0.252,
+   "runs": 50,
+   "cases": 11
+  },
   "inductor/test_normalization_scalars_config.yaml": {
-   "p50_min": 2.713,
-   "p90_min": 3.281,
-   "runs": 3384,
+   "p50_min": 2.934,
+   "p90_min": 3.237,
+   "runs": 50,
    "cases": 112
   },
   "inductor/test_offset_view_eager_ops.yaml": {
-   "p50_min": 0.466,
-   "p90_min": 0.512,
-   "runs": 3563,
+   "p50_min": 0.448,
+   "p90_min": 0.507,
+   "runs": 50,
    "cases": 19
   },
   "inductor/test_op_features_config.yaml": {
-   "p50_min": 0.174,
-   "p90_min": 0.189,
-   "runs": 3375,
-   "cases": 22
+   "p50_min": 0.333,
+   "p90_min": 0.35,
+   "runs": 50,
+   "cases": 30
   },
   "inductor/test_op_spec_validation_config.yaml": {
-   "p50_min": 0.102,
-   "p90_min": 0.105,
-   "runs": 3374,
+   "p50_min": 0.103,
+   "p90_min": 0.104,
+   "runs": 50,
    "cases": 72
   },
   "inductor/test_opspec_tiling.yaml": {
-   "p50_min": 1.291,
-   "p90_min": 2.081,
-   "runs": 3562,
+   "p50_min": 1.641,
+   "p90_min": 2.014,
+   "runs": 50,
    "cases": 1
   },
   "inductor/test_opspec_utils_config.yaml": {
    "p50_min": 0.101,
-   "p90_min": 0.103,
-   "runs": 3377,
+   "p90_min": 0.101,
+   "runs": 50,
    "cases": 41
   },
   "inductor/test_overwrite.yaml": {
-   "p50_min": 0.342,
-   "p90_min": 0.361,
-   "runs": 3379,
+   "p50_min": 0.301,
+   "p90_min": 0.32,
+   "runs": 50,
    "cases": 10
   },
   "inductor/test_padding_config.yaml": {
-   "p50_min": 0.383,
-   "p90_min": 0.741,
-   "runs": 3377,
-   "cases": 23
+   "p50_min": 2.367,
+   "p90_min": 2.556,
+   "runs": 50,
+   "cases": 236
   },
   "inductor/test_pass_counters_config.yaml": {
-   "p50_min": 0.098,
-   "p90_min": 0.099,
-   "runs": 1585,
+   "p50_min": 0.099,
+   "p90_min": 0.1,
+   "runs": 50,
    "cases": 16
   },
   "inductor/test_pass_utils_swa_tiling_config.yaml": {
-   "p50_min": 0.198,
-   "p90_min": 0.201,
-   "runs": 3378,
-   "cases": 31
+   "p50_min": 0.291,
+   "p90_min": 0.298,
+   "runs": 50,
+   "cases": 65
   },
   "inductor/test_perm_layout_solver_config.yaml": {
-   "p50_min": 0.287,
-   "p90_min": 1.72,
-   "runs": 3370,
-   "cases": 99
+   "p50_min": 0.298,
+   "p90_min": 0.311,
+   "runs": 50,
+   "cases": 103
+  },
+  "inductor/test_precision_cast_emulation_config.yaml": {
+   "p50_min": 0.371,
+   "p90_min": 0.387,
+   "runs": 50,
+   "cases": 10
   },
   "inductor/test_propagate_named_dims_config.yaml": {
-   "p50_min": 0.719,
-   "p90_min": 0.773,
-   "runs": 3378,
-   "cases": 43
+   "p50_min": 0.546,
+   "p90_min": 0.575,
+   "runs": 50,
+   "cases": 44
   },
   "inductor/test_provenance_config.yaml": {
-   "p50_min": 0.098,
+   "p50_min": 0.099,
    "p90_min": 0.1,
-   "runs": 3564,
+   "runs": 50,
    "cases": 38
   },
   "inductor/test_provenance_integration_config.yaml": {
-   "p50_min": 0.133,
-   "p90_min": 0.149,
-   "runs": 3563,
+   "p50_min": 0.12,
+   "p90_min": 0.13,
+   "runs": 50,
    "cases": 3
   },
   "inductor/test_provenance_observer_config.yaml": {
    "p50_min": 0.1,
-   "p90_min": 0.104,
-   "runs": 3378,
+   "p90_min": 0.101,
+   "runs": 50,
    "cases": 41
   },
   "inductor/test_qfp8wt_k_constraint_config.yaml": {
    "p50_min": 0.1,
-   "p90_min": 0.102,
-   "runs": 613,
+   "p90_min": 0.104,
+   "runs": 50,
    "cases": 5
   },
+  "inductor/test_recompile_check_config.yaml": {
+   "p50_min": 0.296,
+   "p90_min": 0.313,
+   "runs": 50,
+   "cases": 32
+  },
+  "inductor/test_reserved_dims_propagation_config.yaml": {
+   "p50_min": 0.101,
+   "p90_min": 0.103,
+   "runs": 50,
+   "cases": 15
+  },
   "inductor/test_restickify_config.yaml": {
-   "p50_min": 3.739,
-   "p90_min": 6.874,
-   "runs": 3561,
-   "cases": 372
+   "p50_min": 6.073,
+   "p90_min": 6.431,
+   "runs": 50,
+   "cases": 842
   },
   "inductor/test_sa_cooptimizer_config.yaml": {
-   "p50_min": 1.171,
-   "p90_min": 1.294,
-   "runs": 3370,
-   "cases": 111
+   "p50_min": 3.099,
+   "p90_min": 3.3,
+   "runs": 50,
+   "cases": 127
+  },
+  "inductor/test_scaled_bmm_semantics_config.yaml": {
+   "p50_min": 6.593,
+   "p90_min": 7.502,
+   "runs": 50,
+   "cases": 168
+  },
+  "inductor/test_scaled_bmm_shapes_config.yaml": {
+   "p50_min": 5.932,
+   "p90_min": 6.845,
+   "runs": 50,
+   "cases": 178
   },
   "inductor/test_scan_cache_flag_config.yaml": {
-   "p50_min": 0.421,
-   "p90_min": 0.445,
-   "runs": 2114,
+   "p50_min": 0.353,
+   "p90_min": 0.375,
+   "runs": 50,
    "cases": 6
   },
   "inductor/test_scan_cache_spyre_config.yaml": {
-   "p50_min": 0.212,
-   "p90_min": 0.224,
-   "runs": 2113,
+   "p50_min": 0.198,
+   "p90_min": 0.205,
+   "runs": 50,
    "cases": 1
   },
+  "inductor/test_scan_shape_proxies_config.yaml": {
+   "p50_min": 0.101,
+   "p90_min": 0.102,
+   "runs": 50,
+   "cases": 11
+  },
   "inductor/test_scatter_copy_insertion_config.yaml": {
-   "p50_min": 0.2,
-   "p90_min": 0.215,
-   "runs": 3564,
+   "p50_min": 0.185,
+   "p90_min": 0.191,
+   "runs": 50,
    "cases": 4
   },
   "inductor/test_scatter_layout_helpers_config.yaml": {
-   "p50_min": 0.099,
+   "p50_min": 0.1,
    "p90_min": 0.101,
-   "runs": 3379,
-   "cases": 12
+   "runs": 50,
+   "cases": 20
   },
   "inductor/test_scratchpad_patterns_config.yaml": {
    "p50_min": 0.1,
-   "p90_min": 0.101,
-   "runs": 3379,
+   "p90_min": 0.102,
+   "runs": 50,
    "cases": 35
   },
   "inductor/test_scratchpad_solver_config.yaml": {
-   "p50_min": 0.317,
-   "p90_min": 0.336,
-   "runs": 3376,
-   "cases": 310
+   "p50_min": 0.77,
+   "p90_min": 0.822,
+   "runs": 50,
+   "cases": 360
   },
   "inductor/test_scratchpad_use_config.yaml": {
-   "p50_min": 2.659,
-   "p90_min": 2.893,
-   "runs": 3563,
-   "cases": 160
+   "p50_min": 2.523,
+   "p90_min": 2.655,
+   "runs": 50,
+   "cases": 189
   },
   "inductor/test_scratchpad_utils_config.yaml": {
-   "p50_min": 0.099,
-   "p90_min": 0.102,
-   "runs": 3378,
-   "cases": 15
+   "p50_min": 0.737,
+   "p90_min": 0.824,
+   "runs": 50,
+   "cases": 35
   },
   "inductor/test_sdpa_tiling_config.yaml": {
-   "p50_min": 1.205,
-   "p90_min": 1.772,
-   "runs": 3377,
-   "cases": 42
+   "p50_min": 1.465,
+   "p90_min": 1.56,
+   "runs": 50,
+   "cases": 44
   },
   "inductor/test_sdsc_logging_config.yaml": {
    "p50_min": 0.098,
-   "p90_min": 0.1,
-   "runs": 3377,
+   "p90_min": 0.103,
+   "runs": 50,
    "cases": 7
   },
   "inductor/test_simulated_annealing_config.yaml": {
    "p50_min": 0.102,
-   "p90_min": 0.104,
-   "runs": 3371,
+   "p90_min": 0.103,
+   "runs": 50,
    "cases": 18
   },
   "inductor/test_sliding_window_attention_config.yaml": {
-   "p50_min": 16.408,
-   "p90_min": 20.061,
-   "runs": 3561,
+   "p50_min": 14.686,
+   "p90_min": 15.135,
+   "runs": 50,
    "cases": 48
   },
   "inductor/test_solver_auto_coarse_tiling_config.yaml": {
-   "p50_min": 2.137,
-   "p90_min": 2.677,
-   "runs": 3564,
-   "cases": 43
+   "p50_min": 2.056,
+   "p90_min": 2.188,
+   "runs": 50,
+   "cases": 77
   },
   "inductor/test_solver_cost_model_config.yaml": {
    "p50_min": 0.261,
-   "p90_min": 0.271,
-   "runs": 3379,
-   "cases": 112
+   "p90_min": 0.267,
+   "runs": 50,
+   "cases": 156
   },
   "inductor/test_solver_relayout_config.yaml": {
-   "p50_min": 0.688,
-   "p90_min": 1.453,
-   "runs": 3375,
-   "cases": 74
+   "p50_min": 1.876,
+   "p90_min": 2.013,
+   "runs": 50,
+   "cases": 257
+  },
+  "inductor/test_span_overflow_gate_config.yaml": {
+   "p50_min": 0.757,
+   "p90_min": 0.825,
+   "runs": 50,
+   "cases": 50
   },
   "inductor/test_span_overflow_hint_analysis_config.yaml": {
-   "p50_min": 0.596,
-   "p90_min": 0.649,
-   "runs": 3562,
-   "cases": 201
+   "p50_min": 0.501,
+   "p90_min": 0.547,
+   "runs": 50,
+   "cases": 206
+  },
+  "inductor/test_span_overflow_loop_terms_config.yaml": {
+   "p50_min": 1.028,
+   "p90_min": 1.134,
+   "runs": 50,
+   "cases": 67
   },
   "inductor/test_spyre_hint_keys_config.yaml": {
    "p50_min": 0.1,
    "p90_min": 0.101,
-   "runs": 2069,
+   "runs": 50,
    "cases": 10
+  },
+  "inductor/test_stick_relocation_config.yaml": {
+   "p50_min": 1.038,
+   "p90_min": 1.104,
+   "runs": 50,
+   "cases": 23
   },
   "inductor/test_subgraph_wrapper_config.yaml": {
    "p50_min": 0.1,
-   "p90_min": 0.102,
-   "runs": 3377,
+   "p90_min": 0.101,
+   "runs": 50,
    "cases": 4
   },
   "inductor/test_symbolic_dim_bundle_config.yaml": {
+   "p50_min": 0.16,
+   "p90_min": 0.166,
+   "runs": 50,
+   "cases": 12
+  },
+  "inductor/test_symbolic_gather_config.yaml": {
+   "p50_min": 0.412,
+   "p90_min": 0.435,
+   "runs": 50,
+   "cases": 20
+  },
+  "inductor/test_symbolic_loop_bundle_config.yaml": {
+   "p50_min": 0.102,
+   "p90_min": 0.103,
+   "runs": 50,
+   "cases": 54
+  },
+  "inductor/test_symbolic_loop_correction_upload_config.yaml": {
+   "p50_min": 1.445,
+   "p90_min": 1.528,
+   "runs": 50,
+   "cases": 32
+  },
+  "inductor/test_symbolic_loop_e2e_config.yaml": {
+   "p50_min": 0.274,
+   "p90_min": 0.288,
+   "runs": 50,
+   "cases": 14
+  },
+  "inductor/test_symbolic_multi_loop_config.yaml": {
+   "p50_min": 0.332,
+   "p90_min": 0.349,
+   "runs": 41,
+   "cases": 11
+  },
+  "inductor/test_symbolic_trip_count_config.yaml": {
    "p50_min": 0.099,
-   "p90_min": 0.158,
-   "runs": 3377,
-   "cases": 21
+   "p90_min": 0.103,
+   "runs": 50,
+   "cases": 13
   },
   "inductor/test_taylor_cossin_config.yaml": {
-   "p50_min": 1.282,
-   "p90_min": 1.456,
-   "runs": 3377,
+   "p50_min": 1.348,
+   "p90_min": 1.43,
+   "runs": 50,
    "cases": 52
+  },
+  "inductor/test_tensor_wrapper_cache_flag_config.yaml": {
+   "p50_min": 0.374,
+   "p90_min": 0.395,
+   "runs": 40,
+   "cases": 6
   },
   "inductor/test_timing_recorder_config.yaml": {
    "p50_min": 0.1,
-   "p90_min": 0.101,
-   "runs": 3377,
-   "cases": 30
+   "p90_min": 0.104,
+   "runs": 50,
+   "cases": 31
+  },
+  "inductor/test_torch_phases_config.yaml": {
+   "p50_min": 0.315,
+   "p90_min": 0.384,
+   "runs": 50,
+   "cases": 17
+  },
+  "inductor/test_validate_graph_config.yaml": {
+   "p50_min": 0.101,
+   "p90_min": 0.104,
+   "runs": 50,
+   "cases": 14
   },
   "inductor/test_view_backed_loop_codegen_config.yaml": {
-   "p50_min": 0.099,
+   "p50_min": 0.098,
    "p90_min": 0.1,
-   "runs": 3377,
-   "cases": 3
+   "runs": 50,
+   "cases": 6
+  },
+  "inductor/test_view_ops_config.yaml": {
+   "p50_min": 7.673,
+   "p90_min": 8.364,
+   "runs": 50,
+   "cases": 1684
   },
   "inductor/test_work_division_config.yaml": {
-   "p50_min": 0.203,
-   "p90_min": 0.23,
-   "runs": 3378,
-   "cases": 121
+   "p50_min": 0.285,
+   "p90_min": 0.307,
+   "runs": 50,
+   "cases": 207
   },
   "inductor/test_work_division_hint_config.yaml": {
-   "p50_min": 0.756,
-   "p90_min": 0.879,
-   "runs": 3564,
-   "cases": 127
+   "p50_min": 1.392,
+   "p90_min": 1.527,
+   "runs": 50,
+   "cases": 378
+  },
+  "sharding/test_sharding_config.yaml": {
+   "p50_min": 0.742,
+   "p90_min": 0.789,
+   "runs": 50,
+   "cases": 618
   },
   "tensors/test_coordinates_config.yaml": {
-   "p50_min": 0.119,
-   "p90_min": 0.126,
-   "runs": 3381,
-   "cases": 42
+   "p50_min": 0.236,
+   "p90_min": 0.245,
+   "runs": 50,
+   "cases": 99
+  },
+  "tensors/test_dynamic_declaration_config.yaml": {
+   "p50_min": 0.1,
+   "p90_min": 0.101,
+   "runs": 50,
+   "cases": 28
+  },
+  "tensors/test_eager_op_declared_dynamic_config.yaml": {
+   "p50_min": 0.522,
+   "p90_min": 0.557,
+   "runs": 50,
+   "cases": 28
   },
   "tensors/test_it_space_splits_config.yaml": {
    "p50_min": 0.097,
-   "p90_min": 0.098,
-   "runs": 3377,
-   "cases": 12
+   "p90_min": 0.099,
+   "runs": 50,
+   "cases": 15
+  },
+  "tensors/test_mark_dynamic_bare_config.yaml": {
+   "p50_min": 0.096,
+   "p90_min": 0.097,
+   "runs": 50,
+   "cases": 2
   },
   "tensors/test_memory_format_config.yaml": {
    "p50_min": 0.0,
    "p90_min": 0.0,
-   "runs": 3566,
+   "runs": 50,
    "cases": 4
   },
   "tensors/test_model_utils_config.yaml": {
-   "p50_min": 0.004,
-   "p90_min": 0.009,
-   "runs": 3564,
-   "cases": 26
+   "p50_min": 0.095,
+   "p90_min": 0.113,
+   "runs": 50,
+   "cases": 38
+  },
+  "tensors/test_reservation_resize_guards_config.yaml": {
+   "p50_min": 0.107,
+   "p90_min": 0.118,
+   "runs": 50,
+   "cases": 29
+  },
+  "tensors/test_reserved_dims_config.yaml": {
+   "p50_min": 0.228,
+   "p90_min": 0.369,
+   "runs": 50,
+   "cases": 15
   },
   "tensors/test_resize_config.yaml": {
    "p50_min": 0.097,
-   "p90_min": 0.098,
-   "runs": 3565,
+   "p90_min": 0.101,
+   "runs": 50,
    "cases": 32
   },
   "tensors/test_safetensors_patch_monkey_patch_config.yaml": {
-   "p50_min": 0.096,
-   "p90_min": 0.097,
-   "runs": 3561,
+   "p50_min": 0.097,
+   "p90_min": 0.099,
+   "runs": 50,
    "cases": 56
   },
   "tensors/test_safetensors_patch_monkey_patch_spyre_config.yaml": {
    "p50_min": 0.0,
    "p90_min": 0.0,
-   "runs": 3563,
+   "runs": 50,
    "cases": 19
   },
   "tensors/test_tensor_layout_config.yaml": {
-   "p50_min": 0.378,
-   "p90_min": 0.446,
-   "runs": 3563,
-   "cases": 137
+   "p50_min": 0.308,
+   "p90_min": 0.419,
+   "runs": 50,
+   "cases": 235
   },
   "test_allocator_e2e_config.yaml": {
-   "p50_min": 0.751,
-   "p90_min": 0.985,
-   "runs": 3580,
+   "p50_min": 0.859,
+   "p90_min": 1.018,
+   "runs": 50,
    "cases": 16
   },
+  "test_aot_compile_reuse_fx_config.yaml": {
+   "p50_min": 0.622,
+   "p90_min": 0.659,
+   "runs": 50,
+   "cases": 14
+  },
   "test_async_compile_config.yaml": {
-   "p50_min": 0.061,
-   "p90_min": 0.068,
-   "runs": 3391,
-   "cases": 21
+   "p50_min": 0.065,
+   "p90_min": 0.074,
+   "runs": 50,
+   "cases": 42
+  },
+  "test_collect_retry_suites_config.yaml": {
+   "p50_min": 0.003,
+   "p90_min": 0.004,
+   "runs": 50,
+   "cases": 23
   },
   "test_composite_address_config.yaml": {
-   "p50_min": 0.1,
-   "p90_min": 0.102,
-   "runs": 3571,
+   "p50_min": 0.101,
+   "p90_min": 0.104,
+   "runs": 50,
    "cases": 5
   },
+  "test_cost_expr_numpy_config.yaml": {
+   "p50_min": 0.001,
+   "p90_min": 0.001,
+   "runs": 50,
+   "cases": 37
+  },
+  "test_cpsat_table_lowering_config.yaml": {
+   "p50_min": 0.036,
+   "p90_min": 0.04,
+   "runs": 50,
+   "cases": 148
+  },
   "test_derive_artifact_id_config.yaml": {
-   "p50_min": 0.002,
-   "p90_min": 0.004,
-   "runs": 3383,
+   "p50_min": 0.004,
+   "p90_min": 0.006,
+   "runs": 50,
    "cases": 15
   },
   "test_device_enum_config.yaml": {
-   "p50_min": 0.691,
-   "p90_min": 0.745,
-   "runs": 3384,
+   "p50_min": 0.757,
+   "p90_min": 0.793,
+   "runs": 50,
    "cases": 10
   },
   "test_device_error_skip_config.yaml": {
-   "p50_min": 0.28,
-   "p90_min": 0.299,
-   "runs": 3383,
+   "p50_min": 0.301,
+   "p90_min": 0.321,
+   "runs": 50,
    "cases": 26
   },
   "test_eager_compile_guards_config.yaml": {
-   "p50_min": 0.363,
-   "p90_min": 0.386,
-   "runs": 3382,
+   "p50_min": 0.375,
+   "p90_min": 0.4,
+   "runs": 50,
    "cases": 11
   },
   "test_execution_trace_config.yaml": {
-   "p50_min": 0.187,
-   "p90_min": 0.201,
-   "runs": 3568,
+   "p50_min": 0.181,
+   "p90_min": 0.19,
+   "runs": 50,
    "cases": 1
   },
+  "test_fake_tensor_config.yaml": {
+   "p50_min": 0.096,
+   "p90_min": 0.1,
+   "runs": 50,
+   "cases": 3
+  },
   "test_fallbacks_config.yaml": {
-   "p50_min": 0.207,
-   "p90_min": 0.231,
-   "runs": 3381,
-   "cases": 10
+   "p50_min": 0.135,
+   "p90_min": 0.139,
+   "runs": 50,
+   "cases": 5
   },
   "test_ffdc_config.yaml": {
-   "p50_min": 0.1,
-   "p90_min": 0.11,
-   "runs": 3382,
-   "cases": 63
+   "p50_min": 0.018,
+   "p90_min": 0.02,
+   "runs": 50,
+   "cases": 69
+  },
+  "test_frontend_timing_config.yaml": {
+   "p50_min": 0.103,
+   "p90_min": 0.105,
+   "runs": 50,
+   "cases": 125
   },
   "test_gha_composite_action_manifests_config.yaml": {
-   "p50_min": 0.003,
-   "p90_min": 0.004,
-   "runs": 3377,
-   "cases": 46
+   "p50_min": 0.01,
+   "p90_min": 0.013,
+   "runs": 50,
+   "cases": 48
+  },
+  "test_gha_run_tests_gate_config.yaml": {
+   "p50_min": 0.0,
+   "p90_min": 0.0,
+   "runs": 50,
+   "cases": 2
   },
   "test_hw_diagnostics_scripts_config.yaml": {
-   "p50_min": 0.001,
-   "p90_min": 0.001,
-   "runs": 3379,
+   "p50_min": 0.002,
+   "p90_min": 0.003,
+   "runs": 50,
    "cases": 25
   },
+  "test_import_order_config.yaml": {
+   "p50_min": 0.224,
+   "p90_min": 0.243,
+   "runs": 50,
+   "cases": 7
+  },
   "test_ingest_kernel_xml_config.yaml": {
-   "p50_min": 0.001,
-   "p90_min": 0.005,
-   "runs": 3378,
+   "p50_min": 0.002,
+   "p90_min": 0.003,
+   "runs": 50,
    "cases": 12
   },
   "test_ingest_xml_config.yaml": {
-   "p50_min": 0.004,
+   "p50_min": 0.009,
    "p90_min": 0.011,
-   "runs": 3378,
+   "runs": 50,
    "cases": 85
   },
+  "test_input_spec_randperm_config.yaml": {
+   "p50_min": 0.1,
+   "p90_min": 0.103,
+   "runs": 48,
+   "cases": 3
+  },
   "test_kernel_caching_config.yaml": {
-   "p50_min": 0.371,
-   "p90_min": 0.409,
-   "runs": 3565,
+   "p50_min": 0.37,
+   "p90_min": 0.387,
+   "runs": 50,
    "cases": 22
   },
+  "test_kv_offload.yaml": {
+   "p50_min": 0.206,
+   "p90_min": 0.254,
+   "runs": 50,
+   "cases": 10
+  },
   "test_launch_jobplan_config.yaml": {
-   "p50_min": 0.199,
-   "p90_min": 0.221,
-   "runs": 3560,
-   "cases": 11
+   "p50_min": 0.196,
+   "p90_min": 0.205,
+   "runs": 50,
+   "cases": 19
   },
   "test_layout_config.yaml": {
-   "p50_min": 0.003,
-   "p90_min": 0.003,
-   "runs": 1,
-   "cases": 23
+   "p50_min": 0.007,
+   "p90_min": 0.008,
+   "runs": 50,
+   "cases": 48
+  },
+  "test_layout_guard_config.yaml": {
+   "p50_min": 0.181,
+   "p90_min": 0.187,
+   "runs": 40,
+   "cases": 18
   },
   "test_logging_patterns_config.yaml": {
-   "p50_min": 1.74,
-   "p90_min": 1.904,
-   "runs": 3373,
+   "p50_min": 1.947,
+   "p90_min": 2.101,
+   "runs": 50,
    "cases": 44
   },
   "test_mark_retried_config.yaml": {
-   "p50_min": 0.001,
-   "p90_min": 0.004,
-   "runs": 3297,
+   "p50_min": 0.002,
+   "p90_min": 0.002,
+   "runs": 50,
    "cases": 9
   },
   "test_memory_pressure_gc_config.yaml": {
-   "p50_min": 0.41,
-   "p90_min": 0.449,
-   "runs": 3564,
+   "p50_min": 0.392,
+   "p90_min": 0.517,
+   "runs": 50,
    "cases": 5
   },
   "test_model_ops_capability_config.yaml": {
    "p50_min": 0.0,
-   "p90_min": 0.001,
-   "runs": 3296,
+   "p90_min": 0.0,
+   "runs": 50,
    "cases": 4
   },
   "test_model_ops_v1_parity_config.yaml": {
-   "p50_min": 0.0,
-   "p90_min": 0.0,
-   "runs": 3300,
-   "cases": 2
+   "p50_min": 0.001,
+   "p90_min": 0.001,
+   "runs": 50,
+   "cases": 3
   },
   "test_modules_config.yaml": {
-   "p50_min": 0.201,
-   "p90_min": 0.217,
-   "runs": 3563,
+   "p50_min": 0.188,
+   "p90_min": 0.197,
+   "runs": 50,
    "cases": 2
   },
   "test_oot_framework_utils_config.yaml": {
-   "p50_min": 0.0,
-   "p90_min": 0.0,
-   "runs": 1687,
-   "cases": 8
+   "p50_min": 0.001,
+   "p90_min": 0.001,
+   "runs": 50,
+   "cases": 27
   },
   "test_op_spec_lab_config.yaml": {
-   "p50_min": 0.101,
-   "p90_min": 0.108,
-   "runs": 3377,
-   "cases": 35
+   "p50_min": 0.102,
+   "p90_min": 0.105,
+   "runs": 50,
+   "cases": 56
+  },
+  "test_parallel_precompile_config.yaml": {
+   "p50_min": 0.265,
+   "p90_min": 0.277,
+   "runs": 50,
+   "cases": 33
+  },
+  "test_precomputed_kernel_key_config.yaml": {
+   "p50_min": 0.106,
+   "p90_min": 0.107,
+   "runs": 50,
+   "cases": 31
   },
   "test_prepare_kernel_config.yaml": {
    "p50_min": 0.097,
-   "p90_min": 0.099,
-   "runs": 3563,
-   "cases": 45
+   "p90_min": 0.101,
+   "runs": 50,
+   "cases": 60
   },
   "test_regex_config.yaml": {
    "p50_min": 0.0,
    "p90_min": 0.0,
-   "runs": 3377,
+   "runs": 50,
    "cases": 1
   },
   "test_reuse_copy_config.yaml": {
    "p50_min": 0.0,
-   "p90_min": 0.0,
-   "runs": 3378,
+   "p90_min": 0.001,
+   "runs": 50,
    "cases": 11
   },
   "test_shared_host_pool_config.yaml": {
    "p50_min": 0.1,
    "p90_min": 0.102,
-   "runs": 29,
+   "runs": 50,
    "cases": 26
   },
+  "test_split_execution_config.yaml": {
+   "p50_min": 2.093,
+   "p90_min": 2.184,
+   "runs": 50,
+   "cases": 7
+  },
   "test_spyre_config.yaml": {
-   "p50_min": 0.302,
-   "p90_min": 0.336,
-   "runs": 3564,
-   "cases": 54
+   "p50_min": 0.711,
+   "p90_min": 0.77,
+   "runs": 50,
+   "cases": 251
   },
   "test_spyre_generator_config.yaml": {
    "p50_min": 0.0,
    "p90_min": 0.0,
-   "runs": 3564,
+   "runs": 50,
    "cases": 6
   },
+  "test_spyre_hint_aot_compile_config.yaml": {
+   "p50_min": 0.367,
+   "p90_min": 0.399,
+   "runs": 34,
+   "cases": 5
+  },
   "test_spyre_lazy_init_config.yaml": {
-   "p50_min": 0.194,
-   "p90_min": 0.214,
-   "runs": 3377,
-   "cases": 2
+   "p50_min": 0.459,
+   "p90_min": 0.474,
+   "runs": 50,
+   "cases": 4
   },
   "test_spyre_lazy_silent_config.yaml": {
-   "p50_min": 0.151,
-   "p90_min": 0.156,
-   "runs": 3377,
+   "p50_min": 0.154,
+   "p90_min": 0.164,
+   "runs": 50,
    "cases": 1
   },
-  "test_spyre_profiler_config.yaml": {
-   "p50_min": 18.43,
-   "p90_min": 19.778,
-   "runs": 85,
-   "cases": 33
+  "test_spyre_to_under_aot_autograd_config.yaml": {
+   "p50_min": 0.001,
+   "p90_min": 0.001,
+   "runs": 35,
+   "cases": 1
   },
   "test_stream_config.yaml": {
-   "p50_min": 0.185,
-   "p90_min": 0.199,
-   "runs": 3562,
+   "p50_min": 0.173,
+   "p90_min": 0.182,
+   "runs": 50,
    "cases": 26
+  },
+  "test_symbolic_launch_payload_config.yaml": {
+   "p50_min": 0.096,
+   "p90_min": 0.099,
+   "runs": 50,
+   "cases": 10
+  },
+  "test_sympify_cache_config.yaml": {
+   "p50_min": 0.002,
+   "p90_min": 0.002,
+   "runs": 50,
+   "cases": 8
   },
   "test_version_config.yaml": {
    "p50_min": 0.0,
    "p90_min": 0.0,
-   "runs": 3377,
+   "runs": 50,
    "cases": 3
   }
  }

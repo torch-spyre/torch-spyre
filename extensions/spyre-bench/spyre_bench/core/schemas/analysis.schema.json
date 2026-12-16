@@ -236,6 +236,54 @@
       "metric"
      ],
      "description": "a table of per-cell statistics over `by` within each `across` combination; metric may be derive.name"
+    },
+    "reference": {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "case": {
+       "$ref": "#/$defs/case_name"
+      },
+      "value": {
+       "type": "number"
+      },
+      "stderr": {
+       "type": "number",
+       "minimum": 0
+      },
+      "n": {
+       "type": "integer",
+       "minimum": 1
+      },
+      "label": {
+       "type": "string",
+       "description": "abstract name of an inline reference, e.g. cpu-fp32-ref"
+      },
+      "stderr_metric": {
+       "$ref": "#/$defs/metric"
+      },
+      "tolerance": {
+       "type": "object",
+       "additionalProperties": false,
+       "properties": {
+        "stderr": {
+         "type": "number",
+         "minimum": 0,
+         "description": "allowed shortfall in combined standard errors; a single run is `regressed` only from 4 combined standard errors, a smaller shortfall past the allowance is `suspected`"
+        },
+        "abs": {
+         "type": "number",
+         "minimum": 0,
+         "description": "practical floor: a shortfall below it is never worse"
+        }
+       },
+       "description": "at least one of stderr, abs; both set = the larger allowance"
+      }
+     },
+     "required": [
+      "tolerance"
+     ],
+     "description": "quality: compare the score of each selected Result with a reference (the Result of `case`, or an inline value with its stderr or n); `metric` is the score. Advisory: never gates, and a Result whose validity is suspect or invalid is reported as such, never as regressed"
     }
    },
    "required": [
@@ -954,12 +1002,15 @@
     },
     "profile": {
      "enum": [
+      "kernel",
+      "serve",
+      "serve-sweep",
+      "generic",
       "perf-kernel",
       "vllm",
-      "vllm-sweep",
-      "generic"
+      "vllm-sweep"
      ],
-     "description": "which ingest producer's key list is hashed; default perf-kernel"
+     "description": "which ingest producer's key list is hashed; default perf-kernel. Prefer the generic names (kernel, serve, serve-sweep); perf-kernel, vllm and vllm-sweep are their product-named equivalents, kept for existing catalogs and hashing identically"
     },
     "component": {
      "type": "string",
@@ -1307,6 +1358,43 @@
     "path"
    ]
   },
+  "axis_slot": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "slot": {
+     "type": "string",
+     "pattern": "^[a-z0-9]([a-z0-9._@-]{0,126}[a-z0-9])?$",
+     "description": "a slot the adopting Project fills in spec.adopts[].slots; each row is one axis value"
+    },
+    "set": {
+     "type": "object",
+     "additionalProperties": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "number"
+       },
+       {
+        "type": "boolean"
+       }
+      ]
+     },
+     "description": "dotted patch path -> template over the row's keys; a lone {key} keeps the row's type"
+    },
+    "token": {
+     "type": "string",
+     "description": "template over the row's keys; default {name}"
+    }
+   },
+   "required": [
+    "slot",
+    "set"
+   ],
+   "description": "an axis a bundle leaves open: the bundle owns the field paths, the Project supplies the rows"
+  },
   "matrix": {
    "type": "object",
    "additionalProperties": false,
@@ -1329,6 +1417,9 @@
        },
        {
         "$ref": "#/$defs/axis_sweep"
+       },
+       {
+        "$ref": "#/$defs/axis_slot"
        }
       ]
      }

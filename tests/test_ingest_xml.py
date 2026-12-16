@@ -373,6 +373,7 @@ FULL_RUN_SCHEMA = {
 
 def _run_main(ingest, monkeypatch, xml_path, client, extra_argv=None):
     monkeypatch.setenv("CLICKHOUSE_HOST", "stub")
+    monkeypatch.setenv("INGEST_SCHEMA", "v1")  # these tests cover the legacy v1 writer
     monkeypatch.setattr(ingest, "get_client", lambda: client)
     argv = ["ingest_xml.py", "--xml-file", str(xml_path)]
     if extra_argv:
@@ -865,8 +866,7 @@ def test_ingest_uses_the_shared_library_not_a_local_copy(ingest):
     for name in (
         "component_of",
         "run_id_for",
-        "cases_already_ingested",
-        "insert_test_results",
+        "replace_case_attempt",
         "extract_properties",
         "promote_xpass",
         "source_and_external_run_id",
@@ -1142,7 +1142,7 @@ def test_strict_fails_on_a_misc_fallback(ingest, monkeypatch, tmp_path, strict, 
     xml.write_text("<testsuites><testsuite name='pytest'><testcase classname='tests.test_ops' "
                    "name='test_a' time='1'/></testsuite></testsuites>", encoding="utf-8")  # fmt: skip
 
-    def verdicts(c, db, args, legs):
+    def verdicts(c, db, args, legs, incomplete=frozenset()):
         args.misc_tags = ["v1.2"]
         return True
 
@@ -1156,26 +1156,31 @@ def test_strict_fails_on_a_misc_fallback(ingest, monkeypatch, tmp_path, strict, 
     assert caught.value.code == code
 
 
-def test_a_tag_that_cannot_be_filed_costs_the_tag_not_the_verdicts(ingest):
+def test_a_tag_in_a_new_family_is_filed_under_it(ingest):
     c = _ArtifactClient()
     legs = {(_RUN_ID, "svt"): {"failed": 0, "total": 1, "duration_s": 1.0}}
     args = _named_image_args(tags=["v1.2"], tag_family="no-such-family")
     assert ingest._write_artifact_verdicts(c, "db", args, legs)
     rows = {t: [dict(zip(cols, r)) for r in rs] for t, rs, cols in c.inserts}
-    assert "artifact_tags" not in rows
+    assert [(t["tag"], t["tag_family"]) for t in rows["artifact_tags"]] == [
+        ("v1.2", "no-such-family")
+    ]
     assert len(rows["artifact_results"]) == 1
 
 
-def test_a_bad_tag_costs_only_itself(ingest):
+def test_a_tag_in_a_new_family_does_not_displace_the_other_tags(ingest):
     c = _ArtifactClient()
     legs = {(_RUN_ID, "svt"): {"failed": 0, "total": 1, "duration_s": 1.0}}
     args = _named_image_args(tags=["release-2026-10-08", ("v1.2", "no-such-family")])
     assert ingest._write_artifact_verdicts(c, "db", args, legs)
-    rows = {t: [dict(zip(cols, r)) for r in rs] for t, rs, cols in c.inserts}
-    assert [(t["tag"], t["tag_family"]) for t in rows["artifact_tags"]] == [
-        ("release-2026-10-08", "release")
+    tags = [
+        (d["tag"], d["tag_family"])
+        for t, rs, cols in c.inserts
+        if t == "artifact_tags"
+        for d in (dict(zip(cols, r)) for r in rs)
     ]
-    assert len(rows["artifact_results"]) == 1
+    assert tags == [("release-2026-10-08", "release"), ("v1.2", "no-such-family")]
+    assert sum(len(rs) for t, rs, _ in c.inserts if t == "artifact_results") == 1
 
 
 def test_verdicts_that_were_not_recorded_are_reported_for_strict(ingest):
@@ -1295,7 +1300,9 @@ def test_the_tag_date_defaults_to_the_runs_start_day(ingest, monkeypatch, tmp_pa
     )
     seen = []
     monkeypatch.setattr(
-        ingest, "_write_artifact_verdicts", lambda c, db, args, legs: seen.append(args)
+        ingest,
+        "_write_artifact_verdicts",
+        lambda c, db, args, legs, incomplete=frozenset(): seen.append(args),
     )
     _run_main(ingest, monkeypatch, xml, FakeClient(dict(FULL_RUN_SCHEMA)))
     _run_main(ingest, monkeypatch, xml, FakeClient(dict(FULL_RUN_SCHEMA)),

@@ -15,11 +15,24 @@
 """``LoopNode``: a counted loop held as one operation in ``graph.operations``.
 
 ``splice_while_loops`` flattens each ``for_each_tile`` loop into ordinary ops
-stamped with ``loop_info``.  Its final step, :func:`collapse`, wraps each loop's
-ops into a ``LoopNode`` (nested for a nested loop), so a loop is a structural
-unit from the first pass after the splice.  ``loop_info`` stays on the leaf
-ops: the node adds structure and the per-loop facts (induction variable, trip
-count, carries) but replaces nothing yet.
+carrying a build-time record, ``loop_member`` (:class:`LoopMember`).  Its final
+step, :func:`collapse`, wraps each loop's ops into a ``LoopNode`` (nested for a
+nested loop), so a loop is a structural unit from the first pass after the splice,
+and records the loop's facts in the node (group id, trip count, induction variable,
+carries, each member's tiled dims, ``strict_loop_vars``) and the chain of nodes
+around each leaf op (``_loop_chain``).  The record is then deleted from every op a
+node holds, and from each Spyre extern kernel of the loop, which runs outside it
+(below): after the build the nodes are the only owner of the facts, and a pass
+that adds an op to a loop says what it tiles with :func:`record_member`.
+
+A node's body is the span from the loop's first member to its last.  An op that
+sits in that span but is not a member is kept there, in place, with one exception:
+a Spyre extern kernel (:func:`runs_once_outside_loops`) cannot run inside
+a counted loop, so node build moves it immediately before the outermost node of its
+loop, keeping the program order of the ops it moves.  Where an op is placed then
+says how it runs.  One that reads a buffer the loop writes cannot go before the
+loop, and node build refuses it (``Unsupported``); so does one that writes a
+buffer the loop reads or writes.
 
 Passes that read the graph flat run against :class:`OpsView`, which iterates
 the leaf ops in program order and refuses edits: a pass that changes the graph
@@ -27,15 +40,22 @@ names the position with the helpers below (``insert_before``, ``move_after``,
 ``remove_op``, ...), each of which finds the list that owns the anchor.
 After the pass loop the nodes stay: each reaches Inductor's scheduler as one
 ``LoopSchedulerNode`` (``loop_scheduler.py``), and the readers in between
-descend into them.  :func:`expand` flattens them only on a pass error and in
-the equivalence tests that compare against the flat path.
+descend into them.  :func:`expand` flattens them only on a pass error and once the
+scheduler has built its own nodes.
 """
 
 from __future__ import annotations
 
 import contextlib
 import contextvars
-from collections.abc import Iterable, Iterator, Mapping, MutableSequence
+from collections.abc import (
+    Callable,
+    Iterable,
+    Iterator,
+    Mapping,
+    MutableSequence,
+    Sequence,
+)
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -43,7 +63,8 @@ import sympy
 from torch._inductor import dependencies, ir
 from torch.utils._ordered_set import OrderedSet
 
-from .loop_facts import counted_loop_path
+from .errors import Unsupported
+from .loop_facts import counted_loop_path, runs_once_outside_loops
 
 if TYPE_CHECKING:
     import torch.fx
@@ -81,10 +102,66 @@ class LoopCarryRecord:
     storage_view: Any = field(default=None, compare=False, repr=False)
 
 
-# Set to False only by the no-behaviour-change test, to compare the pipeline
-# with and without nodes.  With it off, ``collapse`` builds nothing, so no
-# pass sees a view and ``expand`` has nothing to do.
-BUILD_LOOP_NODES = True
+@dataclass(frozen=True)
+class LoopCountSource:
+    """Where a loop whose trip count is read on the device finds that count.
+
+    Set by ``splice_while_loops`` from ``for_each_tile(active_count=...)``. The
+    count is the FP32 value at element ``index`` of ``buffer``; ``index`` is over
+    the enclosing loops' induction variables, so a nested loop can read a
+    different count on each outer trip. ``max_value`` is the static trip count,
+    the most trips the loop can take. Kernel codegen turns it into the loop's
+    ``CountSource`` once pooling has placed ``buffer``.
+    """
+
+    buffer: str
+    index: sympy.Expr
+    max_value: int
+
+
+@dataclass
+class LoopMember:
+    """What a loop lowering says about an op it puts in a loop: ``op.loop_member``.
+
+    The lowerings (``for_each_tile`` and the loop-tiling lowering) write it as they
+    build a loop; ``collapse`` / ``build_pending_loop_nodes`` read it to build the
+    ``LoopNode``s and record the facts in them, then delete it from every op a node
+    holds: from then on the nodes own the facts. (A member is an op whose nodes hold
+    a tiling entry for it; this record is what the lowerings write BEFORE that.) It
+    holds the loop's own facts only. An access's per-trip advance is the loop
+    variable's coefficient in the access's index (``loop_facts.read_advance``).
+
+    Attributes
+    ----------
+    loop_group_id:
+        Tuple encoding the nesting path, e.g. ``(0,)`` for an outermost
+        group, ``(0, 0)`` for a nested group inside group 0.
+    loop_count:
+        List of trip counts, one per nesting level from outermost to
+        innermost.  ``len(loop_count) == len(loop_group_id)`` always holds.
+    loop_tiled_dims:
+        List of lists, one sub-list per nesting level.  Each sub-list
+        contains the ``data.ranges`` positional indices that are tiled at
+        that level.  An empty sub-list means the op is loop-invariant at
+        that level.
+    loop_tiled_reduction_dims:
+        List of lists, one sub-list per nesting level.  Each sub-list
+        contains the ``data.reduction_ranges`` positional indices that are
+        tiled at that level.  An empty sub-list means no reduction dim is
+        tiled at that level.  Parallel to ``loop_tiled_dims``.
+    strict_loop_vars:
+        True on an op the loop-tiling lowering made: its ``dim_hints`` list the
+        loop variable of EVERY level, so an op that lists none is a compiler bug
+        and not a loop-invariant op. False on a ``for_each_tile`` op, where an op
+        that lists no loop variable (the loop's fill, say) simply does not move
+        with the loop. Read by ``loop_facts`` and the kernel's advance lookup.
+    """
+
+    loop_group_id: tuple[int, ...]
+    loop_count: list[sympy.Expr]
+    loop_tiled_dims: list[list[int]]
+    loop_tiled_reduction_dims: list[list[int]] = field(default_factory=list)
+    strict_loop_vars: bool = False
 
 
 class LoopNode(ir.Operation):
@@ -107,6 +184,7 @@ class LoopNode(ir.Operation):
         induction: sympy.Symbol | None,
         trip_count: Any,
         carries: Iterable[Any] = (),
+        group_id: int | None = None,
         origin_node: Any = None,
         origins: OrderedSet[Any] | None = None,
     ) -> None:
@@ -118,12 +196,34 @@ class LoopNode(ir.Operation):
         self.induction = induction
         self.trip_count = trip_count
         self.carries: tuple[Any, ...] = tuple(carries)
+        # This loop's index among its siblings (its entry in a member's
+        # ``loop_group_id``), and for each leaf op of the body, by name, what that
+        # op tiles at this level: ``(tiled_dims, tiled_reduction_dims)``. A tiled dim
+        # is not recoverable from the op's own index (the range is already divided
+        # and an access need not move with the loop), so the lowering that divided
+        # it records it here.
+        # INVARIANT (stage 9.3a): ``tiling`` is written only by ``_fill_tiling`` /
+        # ``record_member`` / ``_wrap`` (from the op's ``loop_member``), and each leaf op's
+        # ``_loop_chain`` only by ``_set_chain``, which the node builder (``_wrap``),
+        # the edit helpers below and ``expand`` call. A new edit site calls one of
+        # those helpers; it never assigns either directly.
+        self.group_id = group_id
+        # True on a loop the loop-tiling lowering made: every member's dim_hints list
+        # the loop variable of every level, so a member that lists none is a compiler
+        # bug and not a loop-invariant op (a for_each_tile loop's fill, say).
+        self.strict_loop_vars = False
+        # False on a node built by hand (unit tests), whose facts nothing recorded.
+        self.facts_recorded = False
+        self.tiling: dict[str, tuple[tuple[int, ...], tuple[int, ...]]] = {}
         self.origin_node = origin_node
         self.origins: OrderedSet[Any] = (
             OrderedSet(origins) if origins is not None else OrderedSet()
         )
         self.stream_idx: int | None = None
         self.mempool: Any = None
+        # Set when the trip count is read on the device (``for_each_tile``'s
+        # ``active_count``); None for a loop that always runs ``trip_count`` trips.
+        self.count_source: LoopCountSource | None = None
 
     # ir.Operation's dataclass __eq__ compares (empty) field tuples, so any two
     # LoopNodes would compare equal and ``list.remove`` could take the wrong
@@ -177,7 +277,8 @@ class LoopNode(ir.Operation):
     def get_read_writes(self) -> dependencies.ReadWrites:
         """The plain union of the body's reads and writes, plus one ``StarDep``
         write per body mutation target, so a pass that judges liveness by
-        writes sees that the loop writes into storage it does not own."""
+        writes sees that the loop writes into storage it does not own, and a
+        ``StarDep`` read of the count buffer when ``count_source`` is set."""
         reads: OrderedSet[dependencies.Dep] = OrderedSet()
         writes: OrderedSet[dependencies.Dep] = OrderedSet()
         for op in self.body:
@@ -186,6 +287,10 @@ class LoopNode(ir.Operation):
             writes |= OrderedSet(rw.writes)
         for target in self.mutation_targets():
             writes.add(dependencies.StarDep(target))
+        if self.count_source is not None:
+            # The loop reads its count before every trip, so the count's
+            # producer stays live and runs first.
+            reads.add(dependencies.StarDep(self.count_source.buffer))
         return dependencies.ReadWrites(reads, writes, OrderedSet())
 
     def has_side_effects(self) -> bool:
@@ -209,6 +314,52 @@ def all_ops(operations: Iterable[ir.Operation]) -> Iterator[ir.Operation]:
             yield from all_ops(op.body)
         else:
             yield op
+
+
+def flat_view(
+    operations: "list[ir.Operation] | OpsView",
+) -> "list[ir.Operation] | OpsView":
+    """Every leaf op, in program order, for a pass that does not care which
+    loops an op runs in.
+
+    Naming the flat iteration is the point: a pass that writes
+    ``for op in flat_view(graph.operations)`` says it is loop-blind. An
+    ``OpsView`` comes back as itself, so an op a helper inserts while the
+    pass iterates is seen; a plain list (a graph with no loop) comes back
+    as itself too. A plain list that holds a ``LoopNode`` raises ``ValueError``:
+    only the pass runner's view flattens, so iterate it with ``walk_ops`` or
+    ``all_ops``. Edit through the ``loop_node`` helpers, never the view.
+
+    Flat order is program order, not execution count or time: ask
+    ``loop_queries.LoopProgram`` how often an op runs, which loops two ops
+    share, or when a buffer is live.
+    """
+    if not isinstance(operations, OpsView) and has_loop_nodes(operations):
+        raise ValueError(
+            "flat_view of a list that holds LoopNodes would yield the nodes, not "
+            "their ops: iterate it with walk_ops or all_ops"
+        )
+    return operations
+
+
+def walk_ops(
+    operations: "list[ir.Operation] | OpsView",
+    enclosing: tuple["LoopNode", ...] = (),
+) -> Iterator[tuple[ir.Operation, tuple["LoopNode", ...]]]:
+    """Each leaf op with the ``LoopNode``s that enclose it, outermost first,
+    in program order: for a pass that needs to know which loops an op is in.
+
+    A generator over the real nested lists: take ``list(walk_ops(...))``
+    before editing them. Program order is not execution count or time; ask
+    ``loop_queries.LoopProgram`` for those.
+    """
+    if isinstance(operations, OpsView):
+        operations = operations.real
+    for op in operations:
+        if isinstance(op, LoopNode):
+            yield from walk_ops(op.body, (*enclosing, op))
+        else:
+            yield op, enclosing
 
 
 def has_loop_nodes(operations: Iterable[ir.Operation]) -> bool:
@@ -241,6 +392,12 @@ class OpsView(MutableSequence):
     pass that edits the graph says where an op goes with ``insert_before`` /
     ``insert_after`` / ``move_before`` / ``move_after`` / ``remove_op`` /
     ``replace_op``.
+
+    The order is program order, not execution count or time: an op's position
+    says nothing about how often it runs. Ask ``loop_queries.LoopProgram`` for
+    that, for shared loops, a loop's span and a buffer's uses and lifetime (build it
+    from the graph, or pass ``input_names=`` when building from this view); ask
+    ``loop_facts`` for what a loop tiles and how an access advances.
     """
 
     def __init__(self, real: list[ir.Operation]) -> None:
@@ -330,12 +487,35 @@ class OpsView(MutableSequence):
         ``view[:] = ...`` cannot express: it only permutes ops within the list
         that holds them. ``dedup_and_promote_constants`` uses it to take
         loop-invariant constants out of their loops. Drops the flat cache.
+
+        One pass over the nesting, not a search per op. Raises ``ValueError``,
+        moving nothing, if an op is not in the list.
         """
         ops = list(ops)
+        wanted = {id(op) for op in ops}
+        found: set[int] = set()
+
+        def find(lst: list[ir.Operation]) -> None:
+            for entry in lst:
+                if id(entry) in wanted:
+                    found.add(id(entry))
+                elif isinstance(entry, LoopNode):
+                    find(entry.body)
+
+        def drop(lst: list[ir.Operation]) -> None:
+            lst[:] = [entry for entry in lst if id(entry) not in wanted]
+            for entry in lst:
+                if isinstance(entry, LoopNode):
+                    drop(entry.body)
+
+        find(self.real)
         for op in ops:
-            lst, i = self._locate(op)
-            lst.pop(i)
+            if id(op) not in found:
+                raise ValueError(f"{op!r} is not in the operations list")
+        drop(self.real)
         self.real[:0] = ops
+        for op in ops:
+            _set_chain(op, ())
         self._changed()
 
 
@@ -391,7 +571,10 @@ def in_building_loop() -> bool:
 #   * ``move_before`` / ``move_after`` take an op that is already in the graph (a
 #     freshly lowered op was appended at the top level by
 #     ``GraphLowering.register_operation``) out of its list and apply the same rule;
-#   * ``remove_op`` removes an op from whichever list holds it.
+#   * ``remove_op`` removes an op from whichever list holds it, and
+#     ``remove_ops`` every op a predicate selects;
+#   * ``replace_op`` puts one op where another is, and ``replace_with_ops``
+#     several.
 #
 # ``OpsView.append`` stays for the one caller that cannot choose, op registration.
 
@@ -428,6 +611,129 @@ def _holder(
     return found
 
 
+def _set_chain(entry: ir.Operation, chain: tuple["LoopNode", ...]) -> None:
+    """Point every leaf op under ``entry`` at its enclosing nodes, outermost first
+    (``chain`` is what encloses ``entry`` itself)."""
+    if isinstance(entry, LoopNode):
+        inner = (*chain, entry)
+        for child in entry.body:
+            _set_chain(child, inner)
+    else:
+        entry._loop_chain = chain  # type: ignore[attr-defined]
+
+
+def record_member(
+    op: ir.Operation,
+    tiling: Iterable[tuple[Iterable[int], Iterable[int]]],
+) -> None:
+    """``op``, already placed in built nodes, is a member of their loops, and tiles
+    ``tiling[level] = (tiled_dims, tiled_reduction_dims)`` at each level, outermost
+    first. This is how a pass that puts a new op into a loop says what the op is
+    to the loop; nothing is stamped on the op. Raises ``ValueError`` if the op is in
+    no node or ``tiling`` does not have one entry per node around it.
+    """
+    chain = getattr(op, "_loop_chain", ())
+    tiling = [(tuple(dims), tuple(reduction)) for dims, reduction in tiling]
+    if not chain or len(chain) != len(tiling):
+        raise ValueError(
+            f"{op.get_name()} is in {len(chain)} loop node(s), not {len(tiling)}"
+        )
+    for node, entry in zip(chain, tiling):
+        node.tiling[op.get_name()] = entry
+
+
+def inherit_loop_membership(source: ir.Operation, target: ir.Operation) -> None:
+    """``target`` stands in for ``source`` (a rebuilt or a probe copy of it, same
+    name): it is a member of the same loops. The nodes' tiling is keyed by name, so
+    only the pointer to the nodes needs copying."""
+    target._loop_chain = tuple(getattr(source, "_loop_chain", ()))  # type: ignore[attr-defined]
+    if hasattr(target, "_member_like"):  # a copy made by copy_op_metadata
+        del target._member_like  # type: ignore[attr-defined]
+
+
+def _drop_spent_records(entry: ir.Operation) -> None:
+    """Remove a lowering's ``loop_member`` from the leaf ops under ``entry`` that sit
+    in built nodes: the nodes hold the facts, so the record would be read by nothing."""
+    for leaf in all_ops([entry]):
+        chain = getattr(leaf, "_loop_chain", ())
+        if (
+            chain
+            and all(node.facts_recorded for node in chain)
+            and hasattr(leaf, "loop_member")
+        ):
+            del leaf.loop_member  # type: ignore[attr-defined]
+
+
+def _fill_tiling(entry: ir.Operation, overwrite: bool = False) -> None:
+    """Give each node enclosing a leaf op of ``entry`` the op's tiled dims at that
+    level, read from the op's ``loop_member``, unless the node already has them
+    (``overwrite`` replaces them)."""
+    for leaf in all_ops([entry]):
+        info = getattr(leaf, "loop_member", None)
+        if info is None:
+            continue
+        name = leaf.get_name()
+        for level, node in enumerate(getattr(leaf, "_loop_chain", ())):
+            if overwrite or name not in node.tiling:
+                node.tiling[name] = (
+                    _level_dims(getattr(info, "loop_tiled_dims", None) or (), level),
+                    _level_dims(
+                        getattr(info, "loop_tiled_reduction_dims", None) or (), level
+                    ),
+                )
+
+
+def _level_dims(lists: Any, level: int) -> tuple[int, ...]:
+    return tuple(lists[level]) if level < len(lists) else ()
+
+
+def _adopt(operations: list[ir.Operation], entry: ir.Operation) -> None:
+    """``entry`` was just put in ``operations``: record which nodes enclose it."""
+    chain = _enclosing_chain(operations, entry)
+    assert chain is not None
+    _set_chain(entry, tuple(chain))
+    _fill_tiling(entry)
+    _drop_spent_records(entry)
+    _take_donor_tiling(entry)
+
+
+def _take_donor_tiling(entry: ir.Operation) -> None:
+    """An op built by ``copy_op_metadata`` from a member (``_member_like``) that is now
+    in the same nodes tiles what the member tiles."""
+    for leaf in all_ops([entry]):
+        donor = getattr(leaf, "_member_like", None)
+        if donor is None:
+            continue
+        del leaf._member_like  # type: ignore[attr-defined]
+        for node in getattr(leaf, "_loop_chain", ()):
+            if donor.get_name() in node.tiling and leaf.get_name() not in node.tiling:
+                node.tiling[leaf.get_name()] = node.tiling[donor.get_name()]
+
+
+def _extern_entry(
+    real: list[ir.Operation], anchor: ir.Operation, op: ir.Operation
+) -> ir.Operation | None:
+    """The top-level entry ``op`` must go before, when ``op`` runs once and
+    ``anchor`` sits in a loop body; ``None`` when ``op`` goes next to ``anchor``.
+    Raises ``Unsupported`` if ``op`` reads what that loop writes."""
+    if not runs_once_outside_loops(op):
+        return None
+    entry = top_level_entry(real, anchor)
+    if entry is anchor:
+        return None
+    assert isinstance(entry, LoopNode)
+    _refuse_before_loop(entry, [op])
+    return entry
+
+
+def _refuse_extern_in_body(op: ir.Operation) -> None:
+    if runs_once_outside_loops(op):
+        raise ValueError(
+            f"{type(op).__name__} {op.get_name()} is an extern kernel; an extern "
+            "kernel cannot run in a loop body"
+        )
+
+
 def insert_before(
     operations: "list[ir.Operation] | OpsView",
     anchor: ir.Operation,
@@ -441,9 +747,28 @@ def insert_before(
     ``operations`` may be the flat :class:`OpsView` a pass is handed. Unlike
     ``view.insert(view.index(x), op)``, naming a node puts the op outside it even
     when the node's first member is the next flat op.
+
+    An extern kernel (:func:`runs_once_outside_loops`) never goes in a body: next
+    to a body op it goes before the anchor's outermost loop, or ``Unsupported``
+    is raised if it reads what that loop writes. That refusal comes from the
+    graph's content (an extern that needs data from inside the loop, which Spyre
+    cannot run there), a limit and not an API misuse; a misuse, such as naming a
+    body position, raises ``ValueError``.
     """
-    lst, i = _holder(_real_list(operations), anchor)
+    real = _real_list(operations)
+    _insert_before(real, anchor, op, _extern_entry(real, anchor, op))
+
+
+def _insert_before(
+    real: list[ir.Operation],
+    anchor: ir.Operation,
+    op: ir.Operation,
+    entry: ir.Operation | None,
+) -> None:
+    """:func:`insert_before` with ``entry`` (:func:`_extern_entry`) already computed."""
+    lst, i = _holder(real, anchor if entry is None else entry)
     lst.insert(i, op)
+    _adopt(real, op)
 
 
 def insert_after(
@@ -460,9 +785,31 @@ def insert_after(
     goes next to its anchor in the nested list. ``view.insert`` cannot say that, and
     puts an op inserted past the last flat position at the top level, outside the
     loop it was meant for.
+
+    An extern kernel never goes in a body: next to a body op it goes before the
+    anchor's outermost loop (see :func:`insert_before`), not after the anchor.
+    The redirect is sound because it succeeds only when the extern reads nothing
+    the loop writes, and the anchor's output is among those: so before the loop is
+    equivalent to after the anchor. A pass (padding's fill constant, via
+    ``move_before``) relies on it.
     """
-    lst, i = _holder(_real_list(operations), anchor)
+    real = _real_list(operations)
+    _insert_after(real, anchor, op, _extern_entry(real, anchor, op))
+
+
+def _insert_after(
+    real: list[ir.Operation],
+    anchor: ir.Operation,
+    op: ir.Operation,
+    entry: ir.Operation | None,
+) -> None:
+    """:func:`insert_after` with ``entry`` (:func:`_extern_entry`) already computed."""
+    if entry is not None:
+        _insert_before(real, anchor, op, entry)
+        return
+    lst, i = _holder(real, anchor)
     lst.insert(i + 1, op)
+    _adopt(real, op)
 
 
 def remove_op(operations: "list[ir.Operation] | OpsView", op: ir.Operation) -> None:
@@ -472,6 +819,16 @@ def remove_op(operations: "list[ir.Operation] | OpsView", op: ir.Operation) -> N
     node, empty: nothing here decides what an empty node means. Raises
     ``ValueError`` if ``op`` is not in ``operations``.
     """
+    _detach(operations, op)
+    for leaf in all_ops([op]):
+        for node in getattr(leaf, "_loop_chain", ()):
+            node.tiling.pop(leaf.get_name(), None)
+        leaf._loop_chain = ()  # type: ignore[attr-defined]
+
+
+def _detach(operations: "list[ir.Operation] | OpsView", op: ir.Operation) -> None:
+    """Take ``op`` out of the list that holds it, keeping its recorded facts (a
+    move puts it back)."""
     lst, i = _holder(_real_list(operations), op)
     del lst[i]
 
@@ -479,12 +836,95 @@ def remove_op(operations: "list[ir.Operation] | OpsView", op: ir.Operation) -> N
 def replace_op(
     operations: "list[ir.Operation] | OpsView", old: ir.Operation, new: ir.Operation
 ) -> None:
-    """Put ``new`` where ``old`` is, in whichever list holds ``old``.
+    """Put ``new`` where ``old`` is, in whichever list holds ``old``:
+    ``replace_with_ops`` with one new op.
 
-    Raises ``ValueError`` if ``old`` is not in ``operations``.
+    When ``new`` has another name and ``old`` sits in a node, ``old`` is
+    forgotten (its nodes' tiling entry and its chain go); a ``new`` of the same
+    name takes the entry over. Raises ``ValueError`` if ``old`` is not in
+    ``operations``, or if ``new`` is an extern kernel and ``old`` is in a loop
+    body (an extern cannot run there).
     """
-    lst, i = _holder(_real_list(operations), old)
-    lst[i] = new
+    replace_with_ops(operations, old, [new])
+
+
+def replace_with_ops(
+    operations: "list[ir.Operation] | OpsView",
+    old: ir.Operation,
+    new_ops: Sequence[ir.Operation],
+) -> None:
+    """Put ``new_ops``, in order, where ``old`` is, in whichever list holds
+    ``old``. The new ops join the nodes that enclose ``old`` (each new op's
+    ``loop_member``, if any, gives its tiling there).
+
+    ``old`` may be a :class:`LoopNode`; replacing a nested node by its body
+    moves those ops into the enclosing loop, keeping their entries there. Every
+    leaf op of ``old`` that is not among the new ops is forgotten as
+    ``remove_op`` forgets it (its nodes' tiling entries and its chain), unless a
+    new op takes its name, which takes the entries over. An empty ``new_ops``
+    removes ``old``. Raises ``ValueError`` if ``old`` is not in ``operations``,
+    or if any new op is an extern kernel and ``old`` is in a loop body; nothing
+    is changed then.
+    """
+    new_ops = list(new_ops)
+    if not new_ops:
+        remove_op(operations, old)
+        return
+    real = _real_list(operations)
+    lst, i = _holder(real, old)
+    if lst is not real:
+        for new in new_ops:
+            _refuse_extern_in_body(new)
+    # Where ``old`` sits, not ``old._loop_chain``: a node has no chain of its own.
+    chain = tuple(_enclosing_chain(real, old) or ())
+    lst[i : i + 1] = new_ops
+    kept = {id(leaf) for leaf in all_ops(new_ops)}
+    # A new op can take over only entries that outlive ``old``: those in the
+    # nodes enclosing it. Outside every node there are none.
+    taken = {leaf.get_name() for leaf in all_ops(new_ops) if chain}
+    for leaf in all_ops([old]):
+        leaf_chain = getattr(leaf, "_loop_chain", ())
+        # Only an op in a node has an entry to forget.
+        if id(leaf) in kept or not leaf_chain or leaf.get_name() in taken:
+            continue
+        for node in leaf_chain:
+            node.tiling.pop(leaf.get_name(), None)
+        leaf._loop_chain = ()  # type: ignore[attr-defined]
+    for new in new_ops:
+        _set_chain(new, chain)
+        _fill_tiling(new, overwrite=True)
+        _drop_spent_records(new)
+        _take_donor_tiling(new)
+
+
+def remove_ops(
+    operations: "list[ir.Operation] | OpsView",
+    select: Callable[[ir.Operation], bool],
+) -> list[ir.Operation]:
+    """Remove every leaf op for which ``select`` is true, from whichever list
+    holds it, and return them in program order.
+
+    ``select`` is asked about each leaf op (never a ``LoopNode``) before any is
+    removed. A ``LoopNode`` whose body this empties stays; removing it is the
+    caller's decision.
+    """
+    chosen = [op for op in all_ops(_real_list(operations)) if select(op)]
+    for op in chosen:
+        remove_op(operations, op)
+    return chosen
+
+
+def hoist_to_front(
+    operations: "list[ir.Operation] | OpsView", ops: Iterable[ir.Operation]
+) -> None:
+    """Move ``ops``, in the order given, to the head of the top-level list, taking
+    each out of whichever list holds it (a loop body included).
+
+    The free form of :meth:`OpsView.hoist_to_front`, so a plain list (a graph
+    with no loop) and the view take the same call.
+    """
+    view = operations if isinstance(operations, OpsView) else OpsView(operations)
+    view.hoist_to_front(ops)
 
 
 def top_level_entry(
@@ -519,11 +959,12 @@ def _move(
     # Find both before touching either list, so a missing one changes nothing.
     _holder(real, op)
     _holder(real, anchor)
+    entry = _extern_entry(real, anchor, op)  # refuse before anything is detached
     if isinstance(op, LoopNode) and owning_list(op.body, anchor) is not None:
         # Taking the node out would take the anchor with it.
         raise ValueError(f"cannot move {op!r} relative to {anchor!r}, which it holds")
-    remove_op(real, op)
-    (insert_after if after else insert_before)(real, anchor, op)
+    _detach(real, op)
+    (_insert_after if after else _insert_before)(real, anchor, op, entry)
 
 
 def move_before(
@@ -538,7 +979,8 @@ def move_before(
     placement rule is :func:`insert_before`'s: before a node the op is outside the
     loop, before a body op it is in that body. ``op`` may come from any list, and
     may be a :class:`LoopNode` (it moves with its body) as long as ``anchor`` is not
-    inside it.
+    inside it. An extern kernel goes before the anchor's outermost loop, or is
+    refused (:func:`insert_before`).
     """
     _move(operations, anchor, op, after=False)
 
@@ -549,14 +991,24 @@ def move_after(
     op: ir.Operation,
 ) -> None:
     """Move ``op``, already in the graph, to immediately after ``anchor``
-    (:func:`insert_after`'s placement rule)."""
+    (:func:`insert_after`'s placement rule: an extern kernel goes before the
+    anchor's outermost loop, or is refused). The redirect is sound because it
+    succeeds only when the extern reads nothing the loop writes, and the anchor's
+    output is among those, so before the loop is equivalent to after the anchor.
+    The refusal is ``Unsupported`` (the graph needs data from inside the loop, a
+    limit and not an API misuse)."""
     _move(operations, anchor, op, after=True)
 
 
 def insert_at_start(node: LoopNode, op: ir.Operation) -> None:
     """Insert ``op`` as the first entry of ``node``'s body: it runs every trip,
-    before the rest of the body."""
+    before the rest of the body. An extern kernel cannot run there: ``ValueError``."""
+    _refuse_extern_in_body(op)
     node.body.insert(0, op)
+    _set_chain(op, _chain_of(node))
+    _fill_tiling(op)
+    _drop_spent_records(op)
+    _take_donor_tiling(op)
 
 
 def insert_on_back_edge(node: LoopNode, op: ir.Operation) -> None:
@@ -568,14 +1020,80 @@ def insert_on_back_edge(node: LoopNode, op: ir.Operation) -> None:
     0.785). The position is the guarantee, so there is nothing to search for
     and nothing to check; a caller that wants an op NEAR an update, not at the
     end, wants :func:`insert_after` and owns that choice.
+
+    An extern kernel cannot run in a body: ``ValueError``.
     """
+    _refuse_extern_in_body(op)
     node.body.append(op)
+    _set_chain(op, _chain_of(node))
+    _fill_tiling(op)
+    _drop_spent_records(op)
+    _take_donor_tiling(op)
+
+
+def _chain_of(node: LoopNode) -> tuple[LoopNode, ...]:
+    """The nodes enclosing the body of ``node``, outermost first, ``node`` last.
+    Read from a leaf of ``node`` that is already placed; ``(node,)`` if it has none."""
+    for leaf in all_ops(node.body):
+        chain = getattr(leaf, "_loop_chain", None)
+        if chain and node in chain:
+            return chain[: chain.index(node) + 1]
+    return (node,)
 
 
 def _group_path(op: ir.Operation) -> tuple[int, ...]:
-    # An ExternKernel keeps its loop_info (e.g. a hoisted loop-body constant)
-    # but runs once, outside the loop, so it is not a member of any loop.
+    # A Spyre extern kernel runs once, outside every loop, so it is not a member of
+    # one (``counted_loop_path``); an extern on another device is.
     return counted_loop_path(op)
+
+
+def _refuse_before_loop(node: LoopNode, ops: list[ir.Operation]) -> None:
+    """Raise ``Unsupported`` if an op of ``ops`` cannot run once, before ``node``:
+    it reads a buffer a leaf of ``node`` writes (its output, or the storage it
+    mutates), which before the loop would read a value the loop has not produced
+    yet; or it writes a buffer the loop reads or writes (a mutation), which before
+    the loop would change what the body reads, or be overwritten by it. An op's
+    own output is not counted: no body op touches it before the op runs.
+
+    The refusal comes from the graph's content, an extern kernel that needs data
+    from inside the loop, which Spyre cannot run there. It is a limit of the
+    hardware, not a misuse of the API, so it is ``Unsupported``; naming a body
+    position for an extern kernel is a misuse and raises ``ValueError``."""
+    if not ops:
+        return
+    rw = node.get_read_writes()
+    written = {d.name for d in rw.writes}
+    written |= {buf.get_name() for buf in node.get_outputs()}
+    touched = written | {d.name for d in rw.reads}
+    for op in ops:
+        produced = {d.name for d in op.get_read_writes().reads} & written
+        if produced:
+            raise Unsupported(
+                f"{type(op).__name__} {op.get_name()} in counted loop "
+                f"{node.get_name()} reads {sorted(produced)}, which the loop "
+                "writes, so it cannot be placed before the loop"
+            )
+        mutated = {d.name for d in op.get_read_writes().writes}
+        get_mutation_names = getattr(op, "get_mutation_names", None)
+        if callable(get_mutation_names):
+            mutated |= set(get_mutation_names())
+        mutated.discard(op.get_name())
+        clobbered = mutated & touched
+        if clobbered:
+            raise Unsupported(
+                f"{type(op).__name__} {op.get_name()} in counted loop "
+                f"{node.get_name()} writes {sorted(clobbered)}, which the loop "
+                "reads or writes, so it cannot be placed before the loop"
+            )
+
+
+def _place_before_loop(
+    out: list[ir.Operation], node: LoopNode, ops: list[ir.Operation]
+) -> None:
+    """Append ``ops``, in order, to ``out`` ahead of ``node``: they run once, before
+    the loop. Raises ``Unsupported`` as :func:`_refuse_before_loop` does."""
+    _refuse_before_loop(node, ops)
+    out.extend(ops)
 
 
 def _carries_of(body: list[ir.Operation]) -> tuple[Any, ...]:
@@ -600,11 +1118,23 @@ def _wrap(
     ``depth + 1`` (and extending ``prefix``) into ``LoopNode``s, recursively.
 
     A node's body is the span from its first member to its last member.  An
-    op that sits between two members but is not one (no ``loop_info``, an
-    ``ExternKernel``, or an op of another loop) is kept in that span, where it
-    is: moving it would change the program order, and :func:`expand` must give
-    back exactly the list it was given.  Inside the node it is an ordinary
-    body entry; it is wrapped further only if its own path extends the node's.
+    op that sits between two members but is not one (no ``loop_member``, an
+    op of another loop) is kept in that span, where it is.  Inside the node it
+    is an ordinary body entry; it is wrapped further only if its own path
+    extends the node's.
+
+    An op with a ``loop_member`` that sits just before the first member or after
+    the last is in no span (``_group_path`` gives ``()`` for it, or it is outside
+    the run), so it stays where it is.
+
+    The exception is an op that :func:`runs_once_outside_loops` (an extern
+    kernel that does work): it is taken out of the span and placed immediately
+    before the OUTERMOST node, the ops moved out of one loop in their program
+    order (:func:`_place_before_loop`, which refuses one that reads a buffer the
+    loop writes).  A depth-0 span holds its nested loops' ops too, so only the
+    depth-0 call filters; a deeper call never sees such an op.
+    :func:`expand` does not restore a moved op's original position: the moved
+    order is the program.
     """
     out: list[ir.Operation] = []
     i = 0
@@ -622,17 +1152,27 @@ def _wrap(
         last = max(
             k for k in range(i, len(ops)) if _group_path(ops[k])[: depth + 1] == key
         )
-        run = ops[i : last + 1]
+        span = ops[i : last + 1]
+        if depth == 0:
+            # The depth-0 span holds the nested loops' ops too, so this takes out
+            # every runs-once op; a deeper call never sees one.
+            run = [op for op in span if not runs_once_outside_loops(op)]
+            hoisted = [op for op in span if runs_once_outside_loops(op)]
+        else:
+            run, hoisted = span, []
         group_idx = key[-1]
         node = LoopNode(
             f"loopnode{counter[0]}",
             (),
+            group_id=group_idx,
             induction=inductions.get(group_idx),
-            trip_count=ops[i].loop_info.loop_count[depth],  # type: ignore[attr-defined]
+            trip_count=ops[i].loop_member.loop_count[depth],  # type: ignore[attr-defined]
         )
         counter[0] += 1
         node.body = _wrap(run, depth + 1, key, inductions, counter, only)
         node.carries = _carries_of(node.body)
+        if depth == 0:
+            _place_before_loop(out, node, hoisted)
         out.append(node)
         i = last + 1
     return out
@@ -667,8 +1207,6 @@ def build_pending_loop_nodes(graph: Any) -> None:
     if not pending:
         return
     setattr(graph, _PENDING_ATTR, None)
-    if not BUILD_LOOP_NODES:
-        return
     operations = graph.operations
     assert not isinstance(operations, OpsView), "needs the real list"
     existing = sum(1 for _ in _nodes_in(operations))
@@ -676,6 +1214,7 @@ def build_pending_loop_nodes(graph: Any) -> None:
         operations[:] = _wrap(
             list(operations), 0, (), pending, [existing], frozenset(pending)
         )
+        _record_node_facts(operations)
 
 
 def _nodes_in(operations: Iterable[ir.Operation]) -> Iterator["LoopNode"]:
@@ -683,6 +1222,71 @@ def _nodes_in(operations: Iterable[ir.Operation]) -> Iterator["LoopNode"]:
         if isinstance(op, LoopNode):
             yield op
             yield from _nodes_in(op.body)
+
+
+def _record_node_facts(operations: list[ir.Operation]) -> None:
+    """Fill every node's per-member tiling and every leaf's node chain, after the
+    nodes were built from the ops' ``loop_member``, then drop that record from the
+    ops the nodes hold and from the extern kernels of those loops left outside them
+    (:func:`_spend_extern_records`)."""
+    for entry in operations:
+        _set_chain(entry, ())
+        _fill_tiling(entry)
+    # Only the nodes this build made: a node an earlier build recorded has already
+    # lost its leaves' records, so reading them again would find none and turn its
+    # ``strict_loop_vars`` off.
+    new = [n for n in _nodes_in(operations) if not n.facts_recorded]
+    for node in new:
+        node.facts_recorded = True
+        flags = {
+            bool(leaf.loop_member.strict_loop_vars)
+            for leaf in all_ops(node.body)
+            if getattr(leaf, "loop_member", None) is not None
+        }
+        if len(flags) > 1:
+            # strict_loop_vars is a property of the loop, not of an op: the
+            # loop-tiling lowering makes whole loops and refuses an op that is
+            # already in one. A node that mixes the two would read a for_each_tile
+            # op's "lists no loop variable" as a compiler bug.
+            raise RuntimeError(
+                f"{node.get_name()} holds ops of the loop-tiling lowering and of "
+                "another lowering"
+            )
+        node.strict_loop_vars = flags == {True}
+    # The nodes own the facts now: the lowering's record is spent. Removing it
+    # means nothing after the build can read it by accident. After every node's
+    # flag is set, so an outer node does not delete what an inner node still reads.
+    for node in new:
+        for leaf in all_ops(node.body):
+            if hasattr(leaf, "loop_member"):
+                del leaf.loop_member  # type: ignore[attr-defined]
+    # Outermost nodes only: a path's first entry names an outermost loop, and a
+    # nested loop's group index can repeat an outer one's.
+    fresh = {id(n) for n in new}
+    _spend_extern_records(
+        operations,
+        {
+            op.group_id
+            for op in operations
+            if isinstance(op, LoopNode) and id(op) in fresh
+        },
+    )
+
+
+def _spend_extern_records(operations: list[ir.Operation], built: set[Any]) -> None:
+    """Drop ``loop_member`` from each top-level op that :func:`runs_once_outside_loops`
+    and whose record names an outermost loop in ``built``. Such an op runs once,
+    outside the loop, so the nodes own the facts and its record is spent: whether
+    ``_wrap`` moved it out of the span or it sat before the first member or after
+    the last, where no span reaches it (#7044). An extern of a loop this build did
+    not wrap (``build_pending_loop_nodes``) keeps its record for that loop's build.
+    """
+    for op in operations:
+        if isinstance(op, LoopNode) or not runs_once_outside_loops(op):
+            continue
+        path = counted_loop_path(op, include_extern=True)
+        if path and path[0] in built:
+            del op.loop_member  # type: ignore[attr-defined]
 
 
 def collapse(
@@ -694,22 +1298,25 @@ def collapse(
     to its loop variable; a level missing from it gets ``induction=None``.
     The list is rewritten in place, so its identity is kept.
     """
-    if not BUILD_LOOP_NODES:
-        return
     operations = graph.operations
     assert not isinstance(operations, OpsView), "collapse needs the real list"
     if not any(_group_path(op) for op in operations):
         return
     with building_loop():
-        operations[:] = _wrap(list(operations), 0, (), inductions or {}, [0])
+        operations[:] = _wrap(list(operations), 0, (), inductions or {}, [0], None)
+        _record_node_facts(operations)
 
 
 def expand(graph: Any) -> None:
     """Flatten every ``LoopNode`` in ``graph.operations`` back to its leaf ops,
-    in program order, in place.  The inverse of :func:`collapse`."""
+    in program order, in place.  The inverse of :func:`collapse`, except that an
+    extern kernel :func:`collapse` moved before its loop stays there."""
     operations = graph.operations
     assert not isinstance(operations, OpsView), "expand needs the real list"
     if not has_loop_nodes(operations):
         return
     with building_loop():
         operations[:] = list(all_ops(operations))
+        # The ops keep their ``_loop_chain``: the nodes still exist (the scheduler
+        # patch calls this after it built its nodes, and each LoopNode keeps its
+        # body), so the chain and the node's tiling stay true for kernel codegen.

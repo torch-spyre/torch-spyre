@@ -33,7 +33,7 @@ from pathlib import Path
 import regex as re
 import yaml
 
-from spyre_bench import ingest_adapter, placement
+from spyre_bench import ingest_adapter, metric_context, pinning_plan, placement, quality, throttling
 from spyre_bench.ingest_adapter import IngestUnavailable
 from spyre_bench.placement import parse_cpu_list
 
@@ -146,7 +146,7 @@ PY = {
 }
 ATTR_ROOTS = {
     "identity": ("case.", "system.", "input."),
-    "run": ("run.", "case.", "system.", "input."),
+    "run": ("run.", "case.", "system.", "input.", "role."),
     "subject": ("subject.",),
     "label": ("env.label.",),
     "environment": ("env.",),
@@ -351,17 +351,50 @@ LEGACY_TAG_ALIASES = {
 # ingest_adapter.profile_keys). `generic` has no fixed list: the keys are the sorted prop names the block gives.
 INGEST_DISC_KEYS = ("record_type", "config_name", "input_shapes", "run_mode", "kernel_name", "is_total")
 _VLLM_KEYS = ("record_type", "run_mode", "tensor_parallel", "input_len", "output_len")
+_SWEEP_KEYS = _VLLM_KEYS + ("concurrency", "num_prompts", "max_model_len", "max_num_seqs")
+# A profile names a key list, never a product: `kernel` is any op or layer component's list and `serve`
+# any serving engine's, so a second engine reuses one definition. The product spellings stay valid for
+# the catalogs that already carry them. The name itself is not hashed, so an alias moves no id.
 ID_PROFILES = {
+    "kernel": INGEST_DISC_KEYS,
+    "serve": _VLLM_KEYS,
+    "serve-sweep": _SWEEP_KEYS,
     "perf-kernel": INGEST_DISC_KEYS,
     "vllm": _VLLM_KEYS,
-    "vllm-sweep": _VLLM_KEYS + ("concurrency", "num_prompts", "max_model_len", "max_num_seqs"),
+    "vllm-sweep": _SWEEP_KEYS,
 }
 GENERIC_PROFILE = "generic"
 DEFAULT_PROFILE = "perf-kernel"
+# How a profile binds its keys when a definition does not; only keys every producer reads the same way.
+_SERVE_BINDINGS = {
+    "record_type": {"key": "record_type", "value": "model"},
+    "tensor_parallel": {"key": "tensor_parallel", "from": "system.tp"},
+    "input_len": {"key": "input_len", "value": ""},
+    "output_len": {"key": "output_len", "value": ""},
+}
+PROFILE_BINDINGS = {
+    "serve": _SERVE_BINDINGS,
+    "serve-sweep": _SERVE_BINDINGS,
+    "vllm": _SERVE_BINDINGS,
+    "vllm-sweep": _SERVE_BINDINGS,
+}
 ID_SOURCES = ("case.", "system.", "input.")
 TAG_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,62}\Z"
 IDENT_NAME = r"^[a-z0-9_][a-z0-9._@:/-]{0,199}\Z"
 RUN_LEVEL_TAGS = ("tier", "suite", "run")
+
+
+def profile_discriminators(blk):
+    """A block's discriminators in profile order, with the keys it leaves to its profile filled in."""
+    discs = list(blk.get("discriminators", []))
+    profile = blk.get("profile", DEFAULT_PROFILE)
+    fill = PROFILE_BINDINGS.get(profile)
+    if not fill:
+        return discs
+    given = {d.get("key"): d for d in discs}
+    order = ID_PROFILES[profile]
+    done = [given[k] if k in given else dict(fill[k]) for k in order if k in given or k in fill]
+    return done + [d for d in discs if d.get("key") not in order]
 
 
 def check_profile(profile):
@@ -638,6 +671,7 @@ class Registry:
     def __init__(self):
         self.packs, self.types, self.ext, self.attrs, self.metrics = {}, {}, {}, {}, {}
         self.device_classes, self.relations, self.analyzers, self.resolvers = {}, set(), {}, {}
+        self.builtin_metrics = set()
         self.vocab = {"test_types": set(), "levels": set(), "purposes": set()}
         self.runners, self.probes, self.gates, self.errors = {}, {}, {}, []
         self.load(CORE_DIR)
@@ -684,6 +718,10 @@ class Registry:
                     f"{p.where}: metric {m['name']}: unit {m['unit']!r} is not a UCUM unit in the allowed subset"
                 )
             self.metrics[m["name"]] = m
+            if pack_dir.resolve() == CORE_DIR.resolve() or pack_dir.resolve().parent == PACKS_DIR.resolve():
+                self.builtin_metrics.add(m["name"])
+        vocab = metric_context.default_vocab()
+        self.errors += [f"{p.where}: {e}" for e in metric_context.pack_errors(sp.get("metrics", []), vocab)]
         self.relations |= {f"{prefix}/{r}" for r in sp.get("relations", [])}
         for kind, reg in (("runners", self.runners), ("probes", self.probes)):
             for r in sp.get(kind, []):
@@ -825,10 +863,43 @@ class Registry:
         }
 
 
+# ------------------------------------------------------------- suite bundles
+SUITES_ROOT = Path(__file__).resolve().parent / "suites"
+
+
+def available_suites():
+    """Benchmark bundles this package ships: a directory of Suites and Benchmarks, no Project."""
+    if not SUITES_ROOT.is_dir():
+        return []
+    return sorted(p.name for p in SUITES_ROOT.iterdir() if p.is_dir() and any(p.rglob("*.yaml")))
+
+
+def suite_dir(name, extra=()):
+    """Directory of a bundle: a --suite-dir naming it or holding it, else one this package ships."""
+    for root in [*map(Path, extra), SUITES_ROOT]:
+        for d in ((root,) if root.name == name else ()) + (root / name,):
+            if d.is_dir() and any(d.rglob("*.yaml")):
+                return d
+    return None
+
+
 # ------------------------------------------------------------------ catalog
 class Catalog:
-    def __init__(self, paths, packs=(), central=()):
+    def __init__(self, paths, packs=(), central=(), suites=()):
         self.docs, self.errors = read_docs(paths)
+        # A bundle the Project adopts is just another catalog root: its Benchmarks expand, its Suites
+        # register and the one-Benchmark-per-Suite-folder rule holds exactly as for a local file.
+        self.adopt_defaults, self.slots = {}, {}
+        adopted = self._resolve_adopts(suites)
+        if adopted:
+            bdocs, berr = read_docs(adopted)
+            self.docs += bdocs
+            self.errors += berr
+            self.errors += [
+                f"{d.where}: a benchmark bundle ships Suites and Benchmarks, never a Project"
+                for d in bdocs
+                if d.kind == "Project"
+            ]
         self.errors += [
             f"{p}: expected a catalog directory, not a file" for p in [*paths, *central] if Path(p).is_file()
         ]
@@ -851,6 +922,7 @@ class Catalog:
         self.groupings = {g["name"]: g for g in self.project.spec.get("groupings", DEFAULT_GROUPINGS)}
         self.component = self.project.spec.get("component", self.project.name)
         self.policy = None
+        self.quality_policy = None
         for d in [self.project] + [x for x in cdocs if x.kind == "Project"]:
             for want in d.spec["packs"]:
                 found = self.reg.find(want["name"], packs)
@@ -886,6 +958,40 @@ class Catalog:
         self._check_relations()
         self._check_analyses()
         self.errors = dedupe(self.errors)
+
+    # ------------------------------------------------------------- bundles
+    def _resolve_adopts(self, extra):
+        """Bundle directories `Project.spec.adopts` names, recording each one's defaults and slots.
+
+        Runs before the envelope check, so it reads defensively; a malformed or missing Project is
+        left to the usual one-Project error rather than reported twice.
+        """
+        projects = [d for d in self.docs if d.kind == "Project"]
+        if len(projects) != 1:
+            return []
+        dirs = []
+        for i, a in enumerate(projects[0].spec.get("adopts") or []):
+            where = f"{projects[0].where} adopts[{i}]"
+            if not isinstance(a, dict) or not isinstance(a.get("bundle"), str):
+                self.errors.append(f"{where}: needs a bundle name")
+                continue
+            found = suite_dir(a["bundle"], extra)
+            if found is None:
+                self.errors.append(
+                    f"{where}: no benchmark bundle {a['bundle']!r} (ships: "
+                    f"{', '.join(available_suites()) or 'none'}); pass --suite-dir for one of your own"
+                )
+                continue
+            dirs.append(found)
+            for suite, defaults in (a.get("defaults") or {}).items():
+                if suite in self.adopt_defaults:
+                    self.errors.append(f"{where}: defaults for suite {suite!r} given twice")
+                self.adopt_defaults[suite] = defaults
+            for slot, rows in (a.get("slots") or {}).items():
+                if slot in self.slots:
+                    self.errors.append(f"{where}: slot {slot!r} filled twice")
+                self.slots[slot] = rows
+        return dirs
 
     # ------------------------------------------------------------- lookup
     def of(self, kind):
@@ -1180,17 +1286,7 @@ class Catalog:
                 self.errors.append(f"{w}: host.clean.max_hold must be positive")
         pin = pin_block(env)
         if pin:
-            if (pin["policy"] == "explicit") != ("cpus" in pin):
-                self.errors.append(f"{w}: host.cpu_pinning: cpus is required for, and only valid with, policy explicit")
-            if pin.get("require_verified") and pin["policy"] == "none":
-                self.errors.append(f"{w}: host.cpu_pinning: require_verified needs a policy other than none")
-            if "cpus" in pin:
-                try:
-                    parse_cpu_list(pin["cpus"])
-                except ValueError as x:
-                    self.errors.append(f"{w}: host.cpu_pinning.cpus: {x}")
-            if pin["policy"] in ("device_local", "per_device") and not self.accelerator_count(env):
-                self.errors.append(f"{w}: host.cpu_pinning: policy {pin['policy']} needs an accelerator request")
+            self.errors += [f"{w}: {x}" for x in pin_problems(pin, self.accelerator_count(env))]
             if "cpu_pinning" in (env.get("labels") or {}):
                 self.errors.append(f"{w}: labels.cpu_pinning is derived from host.cpu_pinning; remove it")
         if host.get("node_class"):
@@ -1387,7 +1483,7 @@ class Catalog:
             elif not re.match(TAG_PATTERN, t):
                 bad.append(f"tags: {t!r} does not match {TAG_PATTERN}")
         profile = blk.get("profile", DEFAULT_PROFILE)
-        discs = blk.get("discriminators", [])
+        discs = profile_discriminators(blk)
         keys = [d.get("key") for d in discs]
         for k in dict.fromkeys(keys):
             nk = norm(k)
@@ -1404,9 +1500,16 @@ class Catalog:
         if not bad and profile == GENERIC_PROFILE and keys != sorted(keys):
             bad.append(f"discriminators: profile generic hashes the sorted prop names; list {sorted(keys)}, not {keys}")
         if not bad and profile in ID_PROFILES and keys != list(ID_PROFILES[profile]):
+            missing = [k for k in ID_PROFILES[profile] if k not in keys]
+            how = (
+                f"so bind {missing} too (use value: '' for an empty one); it fills "
+                f"{sorted(PROFILE_BINDINGS.get(profile, {}))} on its own"
+                if missing
+                else f"not {keys}"
+            )
             bad.append(
-                f"discriminators: profile {profile} hashes exactly {list(ID_PROFILES[profile])} in that order "
-                f"(use value: '' for an empty one), not {keys}: any other list derives an id that producer never writes"
+                f"discriminators: profile {profile} hashes exactly {list(ID_PROFILES[profile])} in that order, "
+                f"{how}: any other list derives an id that producer never writes"
             )
         for n, d in enumerate(discs):
             at = f"discriminators[{n}] ({d.get('key')})"
@@ -1440,10 +1543,27 @@ class Catalog:
                 ok = False
         return ok
 
-    COMMON = ("tier", "groupings", "system", "workload", "environment", "metrics", "env", "run", "profile")
+    COMMON = (
+        "tier",
+        "groupings",
+        "system",
+        "workload",
+        "environment",
+        "metrics",
+        "env",
+        "run",
+        "profile",
+        "identity",
+        "est_hours",
+    )
 
     def common(self, b):
         out = {k: copy.deepcopy(b.spec[k]) for k in self.COMMON if k in b.spec}
+        # A bundle Benchmark carries no command and no ingest identity: those belong to whoever
+        # adopts it, who supplies them once per suite. Anything the Benchmark does set still wins.
+        base = self.adopt_defaults.get(b.path.parent.name)
+        if base:
+            out = merge_patch(copy.deepcopy(base), out)
         if b.meta.get("tags"):
             out["tags"] = list(b.meta["tags"])
         return out
@@ -1471,11 +1591,52 @@ class Catalog:
                 return []
         return out
 
+    def _slot_axis(self, spec, where, axis):
+        """An axis a bundle leaves open and the adopting Project fills: {slot, token, set}.
+
+        The bundle owns the field paths (`set: {workload.model: "{model}"}`), because where a value
+        belongs is portable; the Project supplies flat rows, because which models it has is not.
+        A one-placeholder template keeps the row's own type, so est_hours stays a number.
+        """
+        rows = self.slots.get(spec["slot"])
+        if rows is None:
+            self.errors.append(
+                f"{where}: axis {axis}: no slot {spec['slot']!r} is filled by this Project "
+                f"(filled: {', '.join(sorted(self.slots)) or 'none'})"
+            )
+            return []
+        out = []
+        for n, row in enumerate(rows):
+            at = f"{where}: axis {axis}: slot {spec['slot']}[{n}]"
+            if not isinstance(row, dict):
+                self.errors.append(f"{at}: each row is a mapping of values this axis substitutes")
+                continue
+            patch, bad = {}, False
+            for path, tmpl in (spec.get("set") or {}).items():
+                try:
+                    value = row[tmpl[1:-1]] if re.fullmatch(r"\{[^{}]+\}", str(tmpl)) else str(tmpl).format(**row)
+                except KeyError as e:
+                    self.errors.append(f"{at}: {path}: row has no {e.args[0]!r} (has: {', '.join(sorted(row))})")
+                    bad = True
+                    continue
+                patch = merge_patch(patch, nested(path, value))
+            if bad:
+                continue
+            try:
+                token = str(spec.get("token", "{name}")).format(**row)
+            except KeyError as e:
+                self.errors.append(f"{at}: token needs {e.args[0]!r}")
+                continue
+            out.append({"token": token, "patch": patch})
+        return out
+
     def _matrix(self, b):
         m = b.spec["matrix"]
         axes = []
         for a, vals in m["axes"].items():
-            if isinstance(vals, dict):  # sweep: {path, values|range, token}
+            if isinstance(vals, dict) and "slot" in vals:  # filled by the adopting Project
+                vals = self._slot_axis(vals, b.where, a)
+            elif isinstance(vals, dict):  # sweep: {path, values|range, token}
                 fmt = vals.get("token", a + "{}")
                 vals = [
                     {"token": fmt.format(v), "patch": nested(vals["path"], v)}
@@ -1577,8 +1738,10 @@ class Catalog:
             "analyze": b.spec.get("analyze", []),
             "derived_metrics": b.spec.get("derived_metrics", []),
             "requires_reference": bool(suite.spec.get("requires_reference")),
-            "identity": b.spec.get("identity"),
-            "est_hours": b.spec.get("est_hours"),
+            # From inst, not b.spec: an adopting Project supplies it, and a slot row names the
+            # series per model, so thirty models stay thirty series instead of collapsing into one.
+            "identity": inst.get("identity"),
+            "est_hours": inst.get("est_hours", b.spec.get("est_hours")),
         }
 
     def _add(self, b, name, patch, extra):
@@ -1686,6 +1849,7 @@ class Catalog:
                 if c["sys"].get(f_) is not None:
                     self.get(kind, c["sys"][f_], w, f"system.{f_}")
             self._check_case_metrics(c, t, w)
+            self.errors += [f"{w}: {e}" for e in quality.case_errors(c)]
             env = None
             if c["environment"]:
                 env = self.effective("Environment", c["environment"], w, "environment")
@@ -1838,6 +2002,7 @@ class Catalog:
                         self.errors.append(f"{w}: {p!r} is in both {seen[p]} and {k}")
                     seen[p] = k
             self._check_derive_compare(d)
+            self.errors += quality.reference_errors(sp, {c["name"] for c in self.cases}, self.reg.metrics, w)
             dec = sp.get("decompose")
             if dec:
                 linked = {
@@ -1884,10 +2049,25 @@ class Catalog:
 
     # ------------------------------------------------------------- validity policy and expectations
     def _check_policies(self):
-        pols = self.of("ValidityPolicy")
+        allp = self.of("ValidityPolicy")
+        pols = []
+        quals = []
+        for d in allp:
+            kinds = set(d.spec.get("applies_to") or ["perf"])
+            if kinds == {"quality"}:
+                quals.append(d)
+            elif kinds == {"perf"}:
+                pols.append(d)
+            else:
+                self.errors.append(f"{d.where}: applies_to must be [perf] or [quality], not a mixed list")
         want = self.project.spec.get("validity_policy")
         if want:
             self.policy = self.get("ValidityPolicy", want, self.project.where, "validity_policy")
+            if self.policy is not None and id(self.policy) in {id(q) for q in quals}:
+                self.errors.append(
+                    f"{self.project.where}: validity_policy names a quality policy; it must be a perf one"
+                )
+                self.policy = None
         elif len(pols) == 1:
             self.policy = pols[0]
         elif len(pols) > 1:
@@ -1898,12 +2078,24 @@ class Catalog:
                 self.errors.append(
                     f"{self.project.where}: {len(pols)} ValidityPolicies loaded; set Project.spec.validity_policy"
                 )
+        if len(quals) == 1:
+            self.quality_policy = quals[0]
+        elif len(quals) > 1:
+            local = [d for d in quals if id(d) in self.local]
+            if len(local) == 1:
+                self.quality_policy = local[0]
+            else:
+                self.errors.append(f"{self.project.where}: {len(quals)} quality ValidityPolicies loaded; keep one")
+        for d in quals:
+            self.errors += quality.policy_errors(d, self.reg)
         for d in pols:
             for name, row in d.spec["purposes"].items():
                 w = f"{d.where} purposes.{name}"
                 if name not in self.reg.vocab["purposes"]:
                     self.errors.append(f"{w}: not a registered purpose {sorted(self.reg.vocab['purposes'])}")
                 req = row["requires"]
+                if "gates" in req:
+                    self.errors.append(f"{w}: requires.gates belongs to a quality policy (applies_to: [quality])")
                 if name == "pr" and (row["baseline"] or row["reference"]):
                     self.errors.append(f"{w}: a PR run can never be a baseline or reference")
                 if row["reference"]:
@@ -1948,12 +2140,16 @@ class Catalog:
                     self.errors.append(f"{w}: a rolling baseline needs window and purposes")
                 if b.get("min_n", 1) > b.get("window", 1):
                     self.errors.append(f"{w}: min_n exceeds window")
+                pols = {id(p): p for p in (self.policy_of(c) for c in hit) if p} or (
+                    {id(self.policy): self.policy} if self.policy else {}
+                )
                 for pu in b.get("purposes", []):
-                    row = (self.policy.spec["purposes"].get(pu)) if self.policy else None
-                    if self.policy and (row is None or not row["baseline"]):
-                        self.errors.append(
-                            f"{w}: baseline purpose {pu!r} is not baseline-eligible in the ValidityPolicy"
-                        )
+                    for pol in pols.values():
+                        row = pol.spec["purposes"].get(pu)
+                        if row is None or not row["baseline"]:
+                            self.errors.append(
+                                f"{w}: baseline purpose {pu!r} is not baseline-eligible in ValidityPolicy/{pol.name}"
+                            )
             elif b.get("window") or b.get("purposes"):
                 self.errors.append(f"{w}: window/purposes apply to a rolling baseline only")
 
@@ -1986,6 +2182,10 @@ class Catalog:
             if k in ("Environment", "NodeClass", "ValidityPolicy", "Expectation")
         ]
 
+    def policy_of(self, c):
+        """The ValidityPolicy that judges a case: the quality one for a quality case, else the perf one."""
+        return self.quality_policy if c["type"] == "quality" else self.policy
+
     def validity_view(self, c, purpose, env=None):
         """What a case needs to earn each validity under the policy, and which expectations judge it."""
         out = {
@@ -2000,13 +2200,14 @@ class Catalog:
                 for d in self.expectations_for(c)
             ]
         }
-        if self.policy and purpose in self.policy.spec["purposes"]:
-            row = self.policy.spec["purposes"][purpose]
+        pol = self.policy_of(c)
+        if pol and purpose in pol.spec["purposes"]:
+            row = pol.spec["purposes"][purpose]
             out["policy"] = {
-                "name": self.policy.name,
-                "spec_digest": self.digest("ValidityPolicy", self.policy.name),
+                "name": pol.name,
+                "spec_digest": self.digest("ValidityPolicy", pol.name),
                 "purpose": purpose,
-                "floor": effective_floor(self.policy.spec, purpose, env),
+                "floor": effective_floor(pol.spec, purpose, env),
                 "requires": row["requires"],
                 "baseline": row["baseline"],
                 "reference": row["reference"],
@@ -2132,7 +2333,7 @@ class Catalog:
         raw = self._identity(c)["disc"]
         bad = [] if errs is None else errs
         disc, keys = {}, []
-        for n, d in enumerate(blk.get("discriminators", [])):
+        for n, d in enumerate(profile_discriminators(blk)):
             keys.append(d.get("key"))
             if "from" not in d:
                 disc[d.get("key")] = dstr(d.get("value"))
@@ -2391,7 +2592,7 @@ def validity_of(policy, purpose, facts, trust="internal"):
     """(state, reasons): the worst validity any failed gate caps the result at. External trust never earns more than external.
 
     facts: measured, gates_pass, qualified, clean (run.clean.* map), repeats, cv_pct, warmup_discarded, placement,
-    pinning_required, pinning_verified (see placement.validity_facts).
+    pinning_required, pinning_verified (see placement.validity_facts), throttled (see throttling.validity_facts).
     """
     row = policy["purposes"][purpose]
     req, caps = row["requires"], []
@@ -2414,6 +2615,8 @@ def validity_of(policy, purpose, facts, trust="internal"):
     if req.get("placement") == "required" and not facts.get("placement"):
         caps.append(("suspect", "placement_missing"))
     if cap := pinning_cap(facts):
+        caps.append(cap)
+    if cap := throttle_cap({**facts, "throttle_required": req.get("throttle", "any") == "none"}):
         caps.append(cap)
     if trust == "external":
         caps.append(("external", "trust_external"))
@@ -2439,8 +2642,8 @@ def baseline_eligible(policy, row, events=()):
 
 
 def select_baseline(policy, exp, rows, current, events=()):
-    """The prior runs a rolling Expectation compares against: same benchmark, environment and pinning policy, eligible,
-    purpose-filtered, newest first."""
+    """The prior runs a rolling Expectation compares against: same benchmark, environment, pinning policy and profile
+    level, eligible, purpose-filtered, newest first."""
     b = exp["baseline"]
     env = b.get("match", {}).get("environment", "id")
     out = []
@@ -2452,6 +2655,9 @@ def select_baseline(policy, exp, rows, current, events=()):
         ):
             continue
         if r.get("purpose") not in b.get("purposes", []) or not baseline_eligible(policy, r, events):
+            continue
+        # Anchoring an unprofiled run against a profiled one would read the profiler's cost as a regression.
+        if r.get("profile_level", "off") != current.get("profile_level", "off"):
             continue
         if env == "id":
             if not current.get("env_id") or r.get("env_id") != current["env_id"]:
@@ -2480,7 +2686,8 @@ def judge(
 
     Maps onto benchmark_metric_verdicts (baseline_kind, n_baseline, n_current, baseline_value, current_value, delta_pct, worse_pct,
     floor_pct, status, reason, policy_version); pass is the table's `unchanged`. A single run is capped at suspected.
-    reasons: the validity reasons; a placement reason (PINNING_REASONS) always gives suspected, whatever the floor.
+    reasons: the validity reasons; a placement or CPU-bandwidth reason (PINNING_REASONS, THROTTLE_REASONS) always
+    gives suspected, whatever the floor.
     """
     b, sev = exp["baseline"], exp.get("severity", "advisory")
     cur = statistics.median(current)
@@ -2500,9 +2707,9 @@ def judge(
     }
     if not validity_at_least(validity, floor):
         return {**rec, "status": "suspected", "reason": f"validity_{validity}_below_{floor}"}
-    placement_reason = next((r for r in reasons if r in PINNING_REASONS), None)
-    if placement_reason:
-        return {**rec, "status": "suspected", "reason": placement_reason}
+    observed_reason = next((r for r in reasons if r in PINNING_REASONS + THROTTLE_REASONS), None)
+    if observed_reason:
+        return {**rec, "status": "suspected", "reason": observed_reason}
     if b["kind"] == "fixed":
         base, n_base = b["value"], 1
     else:
@@ -2556,6 +2763,59 @@ def pin_block(env):
     return pin if isinstance(pin, dict) and isinstance(pin.get("policy"), str) else None
 
 
+def pin_problems(pin, accelerators):
+    """What is wrong with a host.cpu_pinning block, as messages (empty when it is consistent)."""
+    out, policy = [], pin["policy"]
+    if (policy == "explicit") != ("cpus" in pin):
+        out.append("host.cpu_pinning: cpus is required for, and only valid with, policy explicit")
+    if pin.get("require_verified") and policy == "none":
+        out.append("host.cpu_pinning: require_verified needs a policy other than none")
+    if pin.get("require_verified") and policy == "platform":
+        out.append(
+            "host.cpu_pinning: require_verified cannot be met by policy platform (the engine does not verify it)"
+        )
+    for key in ("cpus_by_device", "assign", "layout"):
+        if key in pin and policy != "per_device":
+            out.append(f"host.cpu_pinning: {key} is only valid with policy per_device")
+    if "launcher" in pin and policy in ("none", "platform"):
+        out.append(f"host.cpu_pinning: launcher is not valid with policy {policy}")
+    if "cpus_by_device" in pin and "assign" in pin:
+        out.append("host.cpu_pinning: give cpus_by_device or assign, not both")
+    if pin.get("layout") == "ranks" and not ("cpus_by_device" in pin or "assign" in pin):
+        out.append("host.cpu_pinning: layout ranks needs cpus_by_device or assign")
+    by = pin.get("cpus_by_device")
+    if by is not None and not (isinstance(by, list) and all(isinstance(x, str) for x in by)):
+        out.append("host.cpu_pinning.cpus_by_device: a list of CPU list strings")
+        by = None
+    for key, lists in (("cpus", [pin["cpus"]] if "cpus" in pin else []), ("cpus_by_device", by)):
+        for x in lists or []:
+            try:
+                parse_cpu_list(x)
+            except ValueError as e:
+                out.append(f"host.cpu_pinning.{key}: {e}")
+    if "assign" in pin:
+        try:
+            pinning_plan.Policy.from_dict(pin["assign"])
+        except (pinning_plan.PinningError, TypeError) as e:
+            out.append(f"host.cpu_pinning.assign: {e}")
+    if policy in ("device_local", "per_device") and not accelerators:
+        out.append(f"host.cpu_pinning: policy {policy} needs an accelerator request")
+    return out
+
+
+def overlay_pinning(env, pin):
+    """The Environment with host.cpu_pinning replaced by a request-level block (None leaves it as is)."""
+    if not pin:
+        return env
+    return {**env, "host": {**(env.get("host") or {}), "cpu_pinning": pin}}
+
+
+def request_digest(cat, name, pin):
+    """spec_digest of an Environment as requested: the authored one with a request-level pinning block laid over it."""
+    env = cat.effective("Environment", name)
+    return hid("spec", normal_env(overlay_pinning(env, pin))) if env is not None else None
+
+
 def normal_env(env):
     """An explicit cpu_pinning policy none (not required verified) means the same request as no block: both digest alike."""
     pin = pin_block(env)
@@ -2591,7 +2851,8 @@ def labels_match(have, want, patterns):
 def reuse_lookup(rows, events, want, now=None):
     """(row, why): the stored result that satisfies a request, or None and the reason it was rejected.
 
-    want: benchmark_id, subject_id, env_id, labels, repeats, floor, environment (id | {labels: [...]}), max_age, prefer.
+    want: benchmark_id, subject_id, env_id, labels, repeats, floor, environment (id | {labels: [...]}), max_age,
+    prefer, profile_level.
     """
     why = "no_result_for_case"
     for row in sorted(rows, key=lambda r: str(r.get("ts")), reverse=True):
@@ -2599,6 +2860,10 @@ def reuse_lookup(rows, events, want, now=None):
             continue
         why = "different_subject"
         if row["subject_id"] != want["subject_id"]:
+            continue
+        why = "different_profile_level"
+        # The profiler's own cost is in every number, so a profiled run never stands in for an unprofiled request.
+        if row.get("profile_level", "off") != want.get("profile_level", "off"):
             continue
         why = "different_environment"
         env = want["environment"]
@@ -2623,19 +2888,17 @@ def reuse_lookup(rows, events, want, now=None):
     return None, why
 
 
-def plan(cat, request, leg, existing=(), invalidations=(), now=None):
-    """Request + leg facts + stored results -> plan (cases with action run | reuse | skip | missing and a reason)."""
-    if cat.errors:
-        raise PlanError("\n".join(cat.errors))
-    now = now or datetime.now(timezone.utc)
-    pol = cat.policy.spec if cat.policy else None
-    if pol and request.get("purpose") and request["purpose"] not in pol["purposes"]:
-        raise PlanError(
-            f"purpose {request['purpose']!r} is not in ValidityPolicy/{cat.policy.name} ({sorted(pol['purposes'])})"
-        )
-    sel, ov = request.get("selection") or {}, request.get("overrides") or {}
+def resolve_selection(cat, sel):
+    """A request's `selection` block -> (cases, {case name: the Selection that chose it}).
+
+    The one place a selection becomes a case list. Anything that has to agree with a plan on *which*
+    cases a name means -- `list --cases --selection`, and through it the sendnn leg, which measures
+    the same named cases on the old stack -- resolves it here rather than reimplementing the rules.
+    """
     sels = {d.name: d for d in cat.docs if d.kind == "Selection"}
     chosen, sel_of = [], {}
+    # Named by the request, or by a Selection stating its own `types`: the default type must not drop these.
+    asked_for = set()
     if sel.get("cases"):
         for n in sel["cases"]:
             if n in sels:
@@ -2645,14 +2908,18 @@ def plan(cat, request, leg, existing=(), invalidations=(), now=None):
                     if "cases" in s.spec
                     else cat.select(s.spec["selector"])
                 )
+                declares_type = bool((s.spec.get("selector") or {}).get("types"))
                 for c in found:
                     chosen.append(c)
                     sel_of[c["name"]] = s
+                    if declares_type:
+                        asked_for.add(c["name"])
             else:
                 hit = [c for c in cat.cases if c["name"] == n]
                 if not hit:
                     raise PlanError(f"unknown case or selection {n!r}")
                 chosen += hit
+                asked_for.update(c["name"] for c in hit)
     else:
         groupings = dict(sel.get("groupings") or {})
         if "tier" in sel:
@@ -2665,12 +2932,41 @@ def plan(cat, request, leg, existing=(), invalidations=(), now=None):
         chosen = cat.select(
             {"suites": sel.get("suites") or cat.project.spec.get("default_suites", []), "groupings": groupings}
         )
-    ttype = sel.get("type", "perf")
-    chosen = [c for c in dict((c["name"], c) for c in chosen).values() if c["type"] == ttype]
+    # An explicit type narrows everything; the `perf` default only filters what nothing asked for.
+    ttype, explicit = sel.get("type", "perf"), "type" in sel
+    chosen = [
+        c
+        for c in dict((c["name"], c) for c in chosen).values()
+        if c["type"] == ttype or (not explicit and c["name"] in asked_for)
+    ]
+    return chosen, sel_of
+
+
+def plan(cat, request, leg, existing=(), invalidations=(), now=None):
+    """Request + leg facts + stored results -> plan (cases with action run | reuse | skip | missing and a reason)."""
+    if cat.errors:
+        raise PlanError("\n".join(cat.errors))
+    now = now or datetime.now(timezone.utc)
+    pol = cat.policy.spec if cat.policy else None
+    known = set((pol or {}).get("purposes", {})) | set(
+        (cat.quality_policy.spec["purposes"] if cat.quality_policy else {})
+    )
+    if (pol or cat.quality_policy) and request.get("purpose") and request["purpose"] not in known:
+        raise PlanError(
+            f"purpose {request['purpose']!r} is not in ValidityPolicy/{(cat.policy or cat.quality_policy).name} ({sorted(known)})"
+        )
+    sel, ov = request.get("selection") or {}, request.get("overrides") or {}
+    chosen, sel_of = resolve_selection(cat, sel)
     records = []
     for c in chosen:
         env_name = request.get("environment") or c["environment"]
         env = cat.effective("Environment", env_name) if env_name else None
+        if env is None and request.get("cpu_pinning"):
+            raise PlanError(f"{c['name']}: a cpu_pinning request needs the case to have an Environment")
+        if env is not None and request.get("cpu_pinning"):
+            env = overlay_pinning(env, request["cpu_pinning"])
+            if problems := pin_problems(request["cpu_pinning"], cat.accelerator_count(env)):
+                raise PlanError(f"{c['name']}: {'; '.join(problems)}")
         if env_name and env is not None and (env.get("host") or {}).get("arch") not in (None, leg["arch"]):
             continue
         records.append(
@@ -2699,6 +2995,12 @@ def plan(cat, request, leg, existing=(), invalidations=(), now=None):
 
 
 def _plan_case(cat, c, env_name, env, request, ov, s, leg, existing, invalidations, now):
+    pol = cat.policy_of(c)
+    if pol and request.get("purpose") and request["purpose"] not in pol.spec["purposes"]:
+        raise PlanError(
+            f"purpose {request['purpose']!r} is not in ValidityPolicy/{pol.name} ({sorted(pol.spec['purposes'])}), "
+            f"which judges case {c['name']}"
+        )
     ids = cat.ids(c)
     t = cat.reg.types.get(("Workload", c["workload"]["type"]), {})
     required, _ = cat.case_metrics(c, t)
@@ -2742,7 +3044,9 @@ def _plan_case(cat, c, env_name, env, request, ov, s, leg, existing, invalidatio
         "run_props": {
             **cat.run_props(c),
             **({"run.purpose": request["purpose"]} if request.get("purpose") else {}),
-            **({"run.validity_policy": cat.digest("ValidityPolicy", cat.policy.name)} if cat.policy else {}),
+            **(
+                {"run.validity_policy": cat.digest("ValidityPolicy", cat.policy_of(c).name)} if cat.policy_of(c) else {}
+            ),
             "run.profile_level": level,
         },
         "action": "skip" if reason else "run",
@@ -2785,12 +3089,17 @@ def _plan_case(cat, c, env_name, env, request, ov, s, leg, existing, invalidatio
                 "labels": labels,
                 "repeats": repeats,
                 "environment": match.get("environment", "id"),
-                "floor": effective_floor(cat.policy.spec if cat.policy else None, request.get("purpose"), env),
+                "floor": effective_floor(
+                    cat.policy_of(c).spec if cat.policy_of(c) else None, request.get("purpose"), env
+                ),
                 "max_age": max_age_seconds(cfg["max_age"]) if cfg.get("max_age") is not None else None,
                 "prefer": cfg["mode"] == "prefer",
+                "profile_level": level,
             }
             row, why = reuse_lookup(existing, invalidations, want, now)
-            rec["reuse_key"] = {k: want[k] for k in ("benchmark_id", "subject_id", "env_id", "environment")}
+            rec["reuse_key"] = {
+                k: want[k] for k in ("benchmark_id", "subject_id", "env_id", "environment", "profile_level")
+            }
             if row:
                 rec.update(action="reuse", reason=why, reused_from=row["run_id"])
             elif cfg["mode"] == "only":
@@ -2866,6 +3175,14 @@ def aggregate(repeats, units, statistic="median", outliers="none"):
     return {"statistic": statistic, "outliers": outliers, "n": len(ok), "metrics": out}
 
 
+def _observed_caps(cat, case, validity, pinning, reps):
+    """validity with every cap the repeats' own observations impose: placement, then CPU bandwidth."""
+    pol = cat.policy_of(case)
+    purpose = validity[2] if validity else None
+    requirement = throttle_requirement(pol.spec if pol else None, purpose)
+    return throttle_capped(pinning_capped(validity, pinning, reps), requirement, reps)
+
+
 def build_result(
     cat,
     case,
@@ -2904,6 +3221,7 @@ def build_result(
         "tags": ident["tags"],
         "disc": ident["disc"],
         "props": ident["props"],
+        **({"case": case["name"]} if case["type"] == "quality" else {}),
     }
     if ingest:
         case_block = {
@@ -2949,12 +3267,17 @@ def build_result(
             "repeats": reps,
             "aggregate": aggregate(reps, units, statistic, outliers),
             "reused_from": reused_from,
-            **_validity_block(cat, pinning_capped(validity, pinning, reps)),
+            **_validity_block(
+                cat,
+                validity if case["type"] == "quality" else _observed_caps(cat, case, validity, pinning, reps),
+                cat.policy_of(case),
+            ),
         },
     }
 
 
 PINNING_REASONS = ("pinning_violated", "pinning_unverified")
+THROTTLE_REASONS = ("cpu_throttled",)
 
 
 def pinning_cap(facts):
@@ -2967,9 +3290,19 @@ def pinning_cap(facts):
     return "suspect", "pinning_violated" if seen == "false" else "pinning_unverified"
 
 
-def pinning_capped(validity, pinning, repeats):
-    """validity with the placement cap applied from the repeats' run.exec.* props; unchanged without a request."""
-    cap = pinning_cap(placement.validity_facts(pinning, [r.get("props") for r in repeats]))
+def throttle_cap(facts):
+    """(state, reason) an observed CPU throttle caps the result at, or None.
+
+    Only `true` caps. `unknown` is neutral by design: a host whose cgroup cannot be read keeps the validity it had
+    before bandwidth was ever measured, so adding the observation reclassifies no stored history.
+    """
+    if not facts.get("throttle_required"):
+        return None
+    return ("suspect", "cpu_throttled") if facts.get("throttled") == "true" else None
+
+
+def _capped(validity, cap):
+    """validity with one cap applied; unchanged when there is no cap."""
     if not validity or not cap:
         return validity
     state, reasons, purpose, trust = validity
@@ -2981,12 +3314,32 @@ def pinning_capped(validity, pinning, repeats):
     )
 
 
-def _validity_block(cat, validity):
+def pinning_capped(validity, pinning, repeats):
+    """validity with the placement cap applied from the repeats' run.exec.* props; unchanged without a request."""
+    return _capped(validity, pinning_cap(placement.validity_facts(pinning, [r.get("props") for r in repeats])))
+
+
+def throttle_capped(validity, requirement, repeats):
+    """validity with the throttle cap applied from the repeats' run.clean.throttled props.
+
+    requirement is the purpose's `requires.throttle`; only `none` (must not be throttled) caps anything.
+    """
+    return _capped(validity, throttle_cap(throttling.validity_facts(requirement, [r.get("props") for r in repeats])))
+
+
+def throttle_requirement(policy, purpose):
+    """The purpose's `requires.throttle`, or `any` when no policy judges it."""
+    row = ((policy or {}).get("purposes") or {}).get(purpose) or {}
+    return (row.get("requires") or {}).get("throttle", "any")
+
+
+def _validity_block(cat, validity, policy=None):
     """validity = (state, reasons, purpose, trust) from validity_of(); stored as run.validity / run.validity_policy."""
-    if not validity or not cat.policy:
+    policy = policy or cat.policy
+    if not validity or not policy:
         return {}
     state, reasons, purpose, trust = validity
-    dg = cat.digest("ValidityPolicy", cat.policy.name)
+    dg = cat.digest("ValidityPolicy", policy.name)
     return {
         "validity": {"state": state, "reasons": reasons, "policy_digest": dg, "purpose": purpose},
         "run_props": {"run.validity": state, "run.validity_policy": dg, "run.purpose": purpose, "run.trust": trust},

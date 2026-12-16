@@ -35,24 +35,52 @@ unlike a menu draw it depends on the state.
 Best-seen over ``(pi, W)`` from the seed state (every op at its seed config,
 ``pi`` from FirstFit) keeps every returned state no worse than that baseline.
 
+Multi-start: a solve runs ``config.sa_coopt_restarts`` anneals, restart k with
+seed ``_SEED + k``, each from a fresh copy of the same seed state, and keeps
+the lowest ``(score, seed)``. The per-buffer memo caches the restarts share
+return the same value whichever restart fills them, so restart k is exactly a
+one-restart solve with ``_SEED = _SEED + k``.
+
+Parallel restarts: with ``config.sa_coopt_parallel`` the restarts run in
+``os.fork`` children, each sending back its best state in a compact picklable
+form (:class:`_ChildResult`) that the parent rebuilds only for the winner. The
+solver state holds live Inductor objects and lambdified closures, so it cannot
+be pickled for ``spawn``; and ``multiprocessing`` refuses to start children
+from a daemonic process, which is where vLLM's tensor-parallel workers compile.
+By the restart-k invariant above, the result does not depend on the number of
+workers, and a child that fails or runs past its deadline costs only time: its
+seeds run again in the parent.
+
 Determinism: a seeded ``Random`` over index-ordered domains and the integer
-fixed-point score make a run bit-for-bit reproducible.
+fixed-point score make each anneal, and so the best of the fixed seed set,
+bit-for-bit reproducible.
 
 Design notes: ``docs/source/compiler/sa_co_optimization.md``.
 """
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import ctypes
+import gc
 import heapq
 import keyword
 import math
+import os
+import pickle
 import random as rnd
+import selectors
+import signal
 import statistics
+import sys
+import threading
+import time
+import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Iterator, Sequence, Set as AbstractSet
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Callable, Optional, cast
+from typing import TYPE_CHECKING, Any, Callable, NoReturn, Optional, Union, cast
 
 import sympy
 
@@ -78,8 +106,9 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
 )
 from torch_spyre._inductor.scratchpad.lx_relayout import ChosenRelayout
 from torch_spyre._C import NativePermutationLayoutSolver
+from torch_spyre._inductor import config as spyre_config
 from torch_spyre._inductor.scratchpad import utils
-from torch_spyre._inductor.logging_utils import get_inductor_logger
+from torch_spyre._inductor.logging_utils import get_inductor_logger, warn_once
 from torch_spyre._inductor.pass_utils import iteration_space_from_op
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -89,20 +118,48 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 
 logger = get_inductor_logger("scratchpad.sa_cooptimizer")
 
-# RNG seed; fixes the (deterministic) search trajectory.
+# Base of the restart seeds: restart k runs from ``_SEED + k``, which fixes the
+# (deterministic) set of trajectories. See ``config.sa_coopt_restarts``.
 _SEED = 0
 
-# Step budget, see _step_budget. The ceiling sits above the layout-only
-# annealer's clamp (``SelfCalibratingReheatingSchedule.max_steps``, 5_000) since
-# this engine searches divisions too, and binds only well past the validated
-# corpus. It bounds *steps*, not wall-clock.
-_STEPS_PER_BUFFER = 200
+# Ceiling on the per-restart step budget, see _step_budget. It sits above the
+# layout-only annealer's clamp (``SelfCalibratingReheatingSchedule.max_steps``,
+# 5_000) since this engine searches divisions too, and binds only well past the
+# validated corpus. It bounds *steps*, not wall-clock.
 _MAX_STEPS = 50_000
 
 
+def _positive_config(name: str) -> int:
+    """``config.<name>``, which must be an integer of at least 1. Checked at
+    solve time rather than at import, so a ``config.patch`` value is checked
+    too."""
+    value = getattr(spyre_config, name)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"config.{name} must be an integer >= 1, got {value!r}")
+    return value
+
+
+def _fixed_to_ns(score: int) -> float:
+    """A fixed-point score (see :meth:`SaCoOptimizingSolver._score`) in ns."""
+    return score * 1000.0 / utils.US_FIXED_POINT_SCALE
+
+
 def _step_budget(n: int) -> int:
-    """The anneal's step count for ``n`` buffers that carry a division decision."""
-    return min(_MAX_STEPS, _STEPS_PER_BUFFER * n)
+    """One restart's step count for ``n`` buffers that carry a division
+    decision: ``config.sa_coopt_steps_per_buffer`` each, capped at
+    ``_MAX_STEPS``. Logs when the cap binds."""
+    per_buffer = _positive_config("sa_coopt_steps_per_buffer")
+    if per_buffer * n > _MAX_STEPS:
+        logger.debug(
+            "SA co-optimizer step budget clamped to %d for %d buffers (%d "
+            "steps/buffer would ask for %d); layout quality is traded for "
+            "bounded compile time.",
+            _MAX_STEPS,
+            n,
+            per_buffer,
+            per_buffer * n,
+        )
+    return min(_MAX_STEPS, per_buffer * n)
 
 
 # Fixed proposal weights over the move types. Reorder's weight is effectively 0
@@ -703,7 +760,8 @@ class _ViewRelation(_EdgeRelation):
 
 # The joint state ``(pi, W)`` as :meth:`SaCoOptimizingSolver._snapshot` takes it:
 # the packer, the division vector, the eligible count and mask, the relayout copies
-# switched on, and the ones eligible.
+# switched on, and the ones eligible. Only ``_snapshot``, ``_copy_snapshot``,
+# ``_adopt`` and ``_adopt_child_result`` (which builds one by position) look inside.
 _Snapshot = tuple[
     NativePermutationLayoutSolver,
     list[DivisionConfig],
@@ -714,6 +772,189 @@ _Snapshot = tuple[
 ]
 
 
+@dataclass
+class _RestartResult:
+    """One anneal's outcome: its best-seen state and that state's score."""
+
+    seed: int
+    score: int  # fixed point, as :meth:`SaCoOptimizingSolver._score` returns it
+    steps: int  # steps run; below the budget when no move applied any more
+    snapshot: _Snapshot
+
+
+@dataclass(frozen=True)
+class _ChildResult:
+    """One anneal's outcome as a forked child sends it back: the best-seen
+    state in a picklable form, which the parent rebuilds.
+
+    No config, packer or source crosses the process boundary: only plain
+    values and, for a generated division, the ``CoreDivision`` itself. The
+    permutation, with the sizes, eligibility and lifetimes, determines the
+    placement, so the parent can rebuild the packer from it; it then checks
+    the addresses and score it gets against ``addresses`` and ``score``. The
+    relayout and eligibility state is sent as the child tracked it, so the
+    write-back's recount still checks that tracking.
+    """
+
+    seed: int
+    score: int  # fixed point, as :meth:`SaCoOptimizingSolver._score` returns it
+    steps: int
+    permutation: tuple[int, ...]
+    # :meth:`SaCoOptimizingSolver._resident_addresses` of the state.
+    addresses: tuple[Optional[int], ...]
+    # Per buffer, ``("menu", menu_index)`` for a config from its menu, else
+    # ``("gen", division)`` for one its generated source made.
+    divisions: tuple[tuple[str, Any], ...]
+    relayout_on: tuple[int, ...]
+    n_eligible: int
+    eligible_mask: bytes
+    eligible_copies: tuple[int, ...]
+
+
+_AnyRestartResult = Union[_RestartResult, _ChildResult]
+
+# ``prctl`` option that sends the calling process a signal when the thread that
+# forked it exits (``<linux/prctl.h>``).
+_PR_SET_PDEATHSIG = 1
+
+# A forked restart worker still running this many times as long as the first
+# worker to finish took, per restart, is killed and its restarts run again in
+# the parent; never before _STRAGGLER_FLOOR_S seconds. Anneals of one graph take
+# about as long as each other, so only a hung or starved worker gets that far.
+# config.sa_coopt_parallel_timeout_seconds bounds every worker, including when
+# none finishes.
+_STRAGGLER_FACTOR = 4.0
+_STRAGGLER_FLOOR_S = 10.0
+
+
+class _DeferredSignals:
+    """Holds back the Python-level signal handlers while the parent forks a
+    child and records its pid, and while it reaps one and forgets it, so that a
+    ``KeyboardInterrupt`` (or a ``SystemExit`` from a host's ``SIGTERM``
+    handler) cannot land between the two and leave a child unknown, or kill a
+    pid already reaped.
+
+    Blocking the signals with ``pthread_sigmask`` would not do it: the mask is
+    per thread, the kernel then delivers the signal to another thread of a
+    multithreaded process, and CPython still runs the Python handler in the main
+    thread at its next bytecode check. So while active, every Python-level
+    handler is swapped for one that records the signal, and :meth:`release`
+    puts the handlers back and runs them for what was recorded. Only the main
+    thread runs Python handlers, so on any other thread no signal can raise
+    into this code at all, and this does nothing.
+
+    A forked child inherits the recording handlers and calls :meth:`release`
+    itself, with ``since`` so it replays only the signals it caught after the
+    fork, not the parent's.
+    """
+
+    def __init__(self) -> None:
+        self._saved: dict[int, Callable[..., Any]] = {}
+        self._caught: list[tuple[int, Any]] = []
+
+    def __enter__(self) -> _DeferredSignals:
+        if threading.current_thread() is not threading.main_thread():
+            return self
+        for signum in signal.valid_signals():
+            try:
+                handler = signal.getsignal(signum)
+                if callable(handler):
+                    signal.signal(signum, self._record)
+                    self._saved[signum] = handler
+            except (OSError, ValueError):  # not settable, or not the main interpreter
+                continue
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.release()
+
+    def _record(self, signum: int, frame: Any) -> None:
+        self._caught.append((signum, frame))
+
+    @property
+    def caught(self) -> int:
+        """How many signals were recorded so far."""
+        return len(self._caught)
+
+    def release(self, since: int = 0) -> None:
+        """Put the handlers back and run each for the signals recorded, from
+        the ``since``-th on, in order; a handler that raises (as
+        ``default_int_handler`` does) stops the rest."""
+        saved, self._saved = self._saved, {}
+        caught, self._caught = self._caught[since:], []
+        for signum, handler in saved.items():
+            signal.signal(signum, handler)
+        for signum, frame in caught:
+            saved[signum](signum, frame)
+
+
+def _die_with_parent(parent: int) -> None:
+    """In a forked child: have the kernel kill this process when ``parent``
+    dies, so a parent killed mid-solve leaves no anneal running.
+
+    Best-effort, and Linux only. The signal fires when the *thread* that
+    forked exits, which here is the one waiting on the children. The parent
+    can die between the fork and the ``prctl``, so ``getppid`` is checked
+    after it.
+
+    ``prctl`` is variadic. Its fixed argument is declared and the rest are
+    passed typed, so ctypes makes a variadic call (``ffi_prep_cif_var``): on
+    some ABIs, ppc64le among them, a variadic callee expects stack space from
+    its caller that a plain call does not provide."""
+    if sys.platform.startswith("linux"):
+        try:
+            prctl = ctypes.CDLL(None).prctl
+            prctl.argtypes = [ctypes.c_int]
+            prctl.restype = ctypes.c_int
+            ulong = ctypes.c_ulong
+            prctl(
+                _PR_SET_PDEATHSIG, ulong(signal.SIGKILL), ulong(0), ulong(0), ulong(0)
+            )
+        except (OSError, AttributeError):
+            pass
+    if os.getppid() != parent:
+        os._exit(1)
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view) :]
+
+
+def _reap(pid: int) -> Optional[int]:
+    """Wait for child ``pid`` and return its wait status, or ``None`` if it
+    cannot be had: with ``SIGCHLD`` ignored, the kernel reaps children
+    itself."""
+    try:
+        return os.waitpid(pid, 0)[1]
+    except ChildProcessError:
+        return None
+
+
+def _decode_child(
+    data: bytes, status: Optional[int], seeds: Sequence[int]
+) -> Optional[list[_ChildResult]]:
+    """What a child that ran ``seeds`` sent back, or ``None`` if it failed:
+    it exited non-zero or by a signal (``status`` as ``waitpid`` reports it;
+    ``None`` when unknown, which leaves the payload to decide), or what it
+    sent is truncated, does not unpickle, or is not one result per seed, in
+    order."""
+    if status is not None and os.waitstatus_to_exitcode(status) != 0:
+        return None
+    try:
+        results = pickle.loads(data)
+    except Exception:
+        return None
+    if not isinstance(results, list) or not all(
+        isinstance(r, _ChildResult) for r in results
+    ):
+        return None
+    if [r.seed for r in results] != list(seeds):
+        return None
+    return results
+
+
 class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
     """SA joint core-division + LX-placement engine.
 
@@ -721,8 +962,11 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
     relayout group, the search switches each on or off, and a consumer reading
     a resident parent through a resident copy gets ``chosen_relayouts``.
 
-    The search is fully determined by the module constants above; there is
-    nothing to configure per call.
+    The search is fully determined by the module constants above and by
+    ``config.sa_coopt_restarts`` and ``config.sa_coopt_steps_per_buffer``: the
+    result is the best of a fixed seed set, so it is bit-for-bit reproducible.
+    ``config.sa_coopt_parallel`` and the CPU count decide only where the
+    restarts run. There is nothing to configure per call.
 
     Args:
         buffers: the buffers to plan, in the allocator's order. Declared as
@@ -764,8 +1008,8 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         return False
 
     @classmethod
-    def linear_cost_only(cls) -> bool:
-        return False
+    def ranks_auto_tilings_by_cost(cls) -> bool:
+        return True
 
     def __init__(
         self,
@@ -787,10 +1031,24 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         # The division vector ``W``: one config per buffer, positionally. Set at
         # the seed (see :meth:`_seed_configs`); declared here for the types.
         self.chosen: list[DivisionConfig]
-        # Best-seen over the anneal (set in _anneal, read in _step); declared for
-        # the types.
+        # Each restart's step budget, computed once per solve (set in _prepare).
+        self._steps: int
+        # The seed state every restart starts from (set in _prepare); never
+        # adopted itself, only copies of it.
+        self._seed_state: _Snapshot
+        # Best-seen over the current restart (set in _begin_restart, read in
+        # _step); declared for the types.
         self._best_score: int
         self._best_snap: _Snapshot
+        # Per-restart (seed, score, steps), the winner's seed, and timing; the
+        # allocator copies it into the cost-expression dump.
+        self.last_solve_stats: dict = {}
+        # The processes the restarts ran in, and the forked ones that failed
+        # (set in _solve_restarts).
+        self._workers = 1
+        self._failed_workers = 0
+        # Of the failed ones, those killed past their deadline (see _collect).
+        self._timed_out_workers = 0
         # Number of buffers passing :meth:`_eligible` under the live ``W``,
         # carried by the two ripple sites as the change over the buffers a move
         # can change.
@@ -817,31 +1075,374 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
     def plan_layout_and_core_divisions(
         self, cost_expr: Optional[sympy.Expr] = None
     ) -> list[CoreDivisionBuffer]:
-        """Anneal the joint ``(pi, W)`` state and write ``chosen_division`` /
-        ``address`` / ``spill_reason`` back to each buffer. Returns the
-        solver's own buffers. Single-use: construct a fresh solver per set.
+        """Anneal the joint ``(pi, W)`` state ``config.sa_coopt_restarts``
+        times from the same seed state, keep the lowest ``(score, seed)``, and
+        write its ``chosen_division`` / ``address`` / ``spill_reason`` back to
+        each buffer. Returns the solver's own buffers. Single-use: construct a
+        fresh solver per set.
         """
-        n = len(self._bufs)
-        if n == 0:
+        restarts = _positive_config("sa_coopt_restarts")
+        if not self._bufs:
             return list(self._bufs)
 
+        self._prepare(cost_expr)
+        start = time.perf_counter()
+        results = self._solve_restarts(range(_SEED, _SEED + restarts))
+        wall_s = time.perf_counter() - start
+        results.sort(key=lambda r: (r.score, r.seed))
+        self._install(results[0])
+        self._record_restarts(results, wall_s)
+
+        self._log_tilings()
+        self._write_back()
+        return list(self._bufs)
+
+    def _n_decisions(self) -> int:
+        """The buffers that carry a division decision, which the step budget
+        is per. Per decision, not per slot: a relayout copy carries no division
+        decision (which one an edge reads is the divisions' call), and a graph
+        can carry thousands."""
+        return sum(not isinstance(b, RelayoutCopyBuffer) for b in self._bufs)
+
+    # -- restarts ------------------------------------------------------------
+
+    def _prepare(self, cost_expr: Optional[sympy.Expr]) -> None:
+        """Everything up to the anneal, shared by every restart: the step
+        budget, the objective, the static topology, and the seed state (every
+        op at its committed division, ``pi`` from FirstFit), kept as
+        :attr:`_seed_state`."""
+        self._steps = _step_budget(self._n_decisions())
         self._score_fn = self._build_score_fn(cost_expr)
         if self._score_fn is None:
             logger.info(
                 "no usable cost expression; falling back to the memory-only objective"
             )
-
-        self._rng = rnd.Random(_SEED)
         self._precompute_topology()
-
-        # Seed: every op at its committed division; pi from FirstFit.
         self.chosen = self._seed_configs()
         self.packer = self._build_seed_packer()
+        self._flippable_ops = self._flippable()
+        self._seed_state = self._snapshot()
 
-        self._anneal()
-        self._log_tilings()
-        self._write_back()
-        return list(self._bufs)
+    def _solve_restarts(self, seeds: Iterable[int]) -> list[_AnyRestartResult]:
+        """One restart per seed: in forked children when
+        :meth:`_pool_size` allows more than one process, else in sequence, in
+        seed order. Records the pool in ``_workers`` and ``_failed_workers``
+        for the stats."""
+        seeds = list(seeds)
+        workers = self._pool_size(len(seeds))
+        self._workers = workers
+        self._failed_workers = 0
+        self._timed_out_workers = 0
+        if workers == 1:
+            return [self._run_restart(seed) for seed in seeds]
+        return self._fork_restarts(seeds, workers)
+
+    @staticmethod
+    def _pool_size(n: int) -> int:
+        """Processes to spread ``n`` restarts over: 1 (run in sequence) for a
+        single restart, with ``config.sa_coopt_parallel`` off, with one CPU, or
+        where ``os.fork`` does not exist; else one per CPU of this rank's share
+        (``config.get_rank_cpu_count``: every tensor-parallel rank on the host
+        solves at once), at most one per restart. A daemonic caller forks too
+        (see :meth:`_fork_restarts`)."""
+        if n == 1 or not spyre_config.sa_coopt_parallel or not hasattr(os, "fork"):
+            return 1
+        return max(1, min(n, spyre_config.get_rank_cpu_count()))
+
+    def _fork_restarts(self, seeds: list[int], workers: int) -> list[_AnyRestartResult]:
+        """Run ``seeds`` in ``workers`` forked children, child j running
+        ``seeds[j::workers]`` in sequence, and collect their results; re-run
+        in this process the seeds of any child that failed.
+
+        Plain ``os.fork``, not ``multiprocessing``: a daemonic process (a vLLM
+        tensor-parallel worker, which compiles) may not start
+        ``multiprocessing`` children, and the solver state cannot be pickled
+        for anything but a fork. Round-robin and static, with no work queue:
+        anneals of one graph take about as long as each other, and a child
+        running several seeds reuses the memo caches its first one warmed,
+        which by the restart-k invariant changes no trajectory.
+
+        A failed child, whatever the cause (refused fork, non-zero exit, a
+        signal, a bad payload, or a deadline passed: see :meth:`_collect`),
+        costs only time: its seeds run again here and, by determinism, give the
+        same results, while a real bug in the anneal raises again here with its
+        own exception and traceback.
+        """
+        shares = [seeds[j::workers] for j in range(workers)]
+        parent = os.getpid()
+        # Per share whose child started: its pid until reaped, and the read
+        # end of its pipe until closed.
+        pids: dict[int, int] = {}
+        fds: dict[int, int] = {}
+        sent: list[Optional[list[_ChildResult]]] = [None] * workers
+        started = time.monotonic()
+        try:
+            # Forking a multi-threaded process warns (Python 3.12+), since a
+            # child that takes a lock another thread held can hang. The child
+            # here runs only Python, sympy and the native packer: no torch op,
+            # OpenMP pool or device call, so it takes none of those locks, and
+            # torch_spyre's own after-fork hook marks it unable to start the
+            # runtime. CPython re-initialises the logging locks itself. Should
+            # a child hang all the same, its deadline ends it (_collect).
+            # catch_warnings swaps the process-wide filters, so while the
+            # children are forked this also hides the same warning from any
+            # other thread's fork; it is the standard idiom, and the only
+            # warning it hides is this one.
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore", message=r".*fork\(\)", category=DeprecationWarning
+                )
+                for j, share in enumerate(shares):
+                    self._fork_child(j, share, parent, pids, fds)
+            self._collect(shares, pids, fds, sent, started)
+        finally:
+            # Only when interrupted (KeyboardInterrupt, say): leave no child
+            # behind, running or unreaped.
+            with _DeferredSignals():
+                for fd in fds.values():
+                    os.close(fd)
+                for pid in pids.values():
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(pid, signal.SIGKILL)
+                    _reap(pid)
+                fds.clear()
+                pids.clear()
+
+        results: list[_AnyRestartResult] = []
+        for share, got in zip(shares, sent):
+            if got is None:
+                self._failed_workers += 1
+                results.extend(self._run_restart(seed) for seed in share)
+            else:
+                results.extend(got)
+        if self._failed_workers:
+            warn_once(
+                logger,
+                "restart_child_failed",
+                "SA co-optimizer: %d of %d forked restart worker(s) failed, %d of "
+                "them past their deadline; their restarts ran again in this "
+                "process (same result, more time)",
+                self._failed_workers,
+                workers,
+                self._timed_out_workers,
+            )
+        return results
+
+    def _collect(
+        self,
+        shares: list[list[int]],
+        pids: dict[int, int],
+        fds: dict[int, int],
+        sent: list[Optional[list[_ChildResult]]],
+        started: float,
+    ) -> None:
+        """Read every child's pipe as data arrives, until each one's write end
+        closes or its deadline passes, and set ``sent[j]`` to what child j sent
+        (``None`` if it failed). Each child is reaped, and dropped from
+        ``pids`` and ``fds``, as it finishes.
+
+        A child's deadline is ``config.sa_coopt_parallel_timeout_seconds``
+        after ``started`` (none if non-positive). Once the first child
+        finishes, every other one's deadline also becomes
+        ``_STRAGGLER_FACTOR`` times as long as that child took, scaled by the
+        number of seeds each runs, and at least ``_STRAGGLER_FLOOR_S``. A child
+        past its deadline is killed, counted in ``_timed_out_workers``, and its
+        seeds re-run like any failed child's. The pipes are read all at once
+        rather than in order, so a child's write never waits on another's.
+        """
+        limit = spyre_config.sa_coopt_parallel_timeout_seconds
+        deadline = {j: started + limit if limit > 0 else math.inf for j in fds}
+        chunks: dict[int, list[bytes]] = {j: [] for j in fds}
+        straggler_set = False
+        with selectors.DefaultSelector() as selector:
+            for j, fd in fds.items():
+                selector.register(fd, selectors.EVENT_READ, j)
+            while fds:
+                now = time.monotonic()
+                for j in [j for j in fds if deadline[j] <= now]:
+                    self._end_child(j, pids, fds, selector, kill=True)
+                    self._timed_out_workers += 1
+                if not fds:
+                    break
+                wait = min(deadline[j] for j in fds) - now
+                ready = selector.select(None if wait == math.inf else max(0.0, wait))
+                for key, _ in ready:
+                    j = key.data
+                    chunk = os.read(fds[j], 1 << 20)
+                    if chunk:
+                        chunks[j].append(chunk)
+                        continue
+                    status = self._end_child(j, pids, fds, selector, kill=False)
+                    sent[j] = _decode_child(b"".join(chunks.pop(j)), status, shares[j])
+                    if sent[j] is not None and not straggler_set:
+                        straggler_set = True
+                        took = time.monotonic() - started
+                        for k in fds:
+                            allowed = _STRAGGLER_FACTOR * took * len(shares[k])
+                            allowed /= len(shares[j])
+                            deadline[k] = min(
+                                deadline[k],
+                                started + max(_STRAGGLER_FLOOR_S, allowed),
+                            )
+
+    @staticmethod
+    def _end_child(
+        j: int,
+        pids: dict[int, int],
+        fds: dict[int, int],
+        selector: selectors.BaseSelector,
+        kill: bool,
+    ) -> Optional[int]:
+        """Close child j's pipe, kill it first if ``kill``, reap it, and drop
+        it from ``pids`` and ``fds``; return its wait status as :func:`_reap`
+        does. Signals are deferred, so an interrupt cannot leave a reaped pid
+        in ``pids`` for the cleanup to kill after its number is reused."""
+        with _DeferredSignals():
+            fd = fds.pop(j)
+            selector.unregister(fd)
+            os.close(fd)
+            pid = pids[j]
+            if kill:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
+            status = _reap(pid)
+            del pids[j]
+        return status
+
+    def _fork_child(
+        self,
+        j: int,
+        seeds: list[int],
+        parent: int,
+        pids: dict[int, int],
+        fds: dict[int, int],
+    ) -> None:
+        """Fork child j, which runs ``seeds`` and writes their results to a
+        pipe, and record its pid and the pipe's read end in ``pids`` and
+        ``fds``; record nothing if the pipe or the fork failed. The new child
+        closes the read ends of the children already in ``fds``.
+
+        Signals are deferred from the fork until the pid is recorded, so an
+        interrupt in between cannot leave a child that the cleanup does not
+        know about, and in the child until it is inside the ``try`` that ends
+        in ``os._exit``, so it cannot unwind into the parent's code."""
+        try:
+            read_fd, write_fd = os.pipe()
+        except OSError:
+            return
+        read_ends = list(fds.values())
+        with _DeferredSignals() as deferred:
+            before_fork = deferred.caught
+            try:
+                pid = os.fork()
+            except OSError:
+                os.close(read_fd)
+                os.close(write_fd)
+                return
+            if pid == 0:
+                # The child keeps only its own write end. An earlier child's
+                # read end held open here would keep that child's write from
+                # failing, which is how it stops if the parent dies where
+                # PR_SET_PDEATHSIG does not exist. Whatever happens, the child
+                # never returns into the parent's code.
+                try:
+                    deferred.release(since=before_fork)
+                    for fd in (read_fd, *read_ends):
+                        os.close(fd)
+                    self._child_main(seeds, write_fd, parent)
+                finally:
+                    os._exit(1)
+            pids[j], fds[j] = pid, read_fd
+            # Closed before the next fork, so no later child holds this write
+            # end open and the read sees EOF once this child exits.
+            os.close(write_fd)
+
+    def _child_main(self, seeds: list[int], fd: int, parent: int) -> NoReturn:
+        """The body of a forked child: run ``seeds``, write the pickled list
+        of their :class:`_ChildResult` to ``fd``, and exit.
+
+        First moves every object inherited from the parent into the garbage
+        collector's permanent generation (``gc.freeze``), so a collection here
+        never walks them: touching each one's header would copy most of a
+        large compiling process's heap, page by page.
+
+        Always ends in ``os._exit``, so no atexit handler, finalizer or
+        torch_spyre shutdown hook of the parent's runs here: 0 once everything
+        is written, 1 after any exception. The exception itself is not sent;
+        the parent re-runs the seeds and gets it first-hand."""
+        code = 1
+        try:
+            gc.freeze()
+            _die_with_parent(parent)
+            results = [self._child_result(self._run_restart(seed)) for seed in seeds]
+            _write_all(fd, pickle.dumps(results, protocol=pickle.HIGHEST_PROTOCOL))
+            code = 0
+        finally:
+            os._exit(code)
+
+    def _run_restart(self, seed: int) -> _RestartResult:
+        """One anneal from the seed state with ``seed``, returning its best-seen
+        state. Leaves the live state wherever the anneal ended."""
+        self._begin_restart(seed)
+        steps = self._anneal()
+        return _RestartResult(seed, self._best_score, steps, self._best_snap)
+
+    def _begin_restart(self, seed: int) -> None:
+        """Put the solver where an anneal starts: a fresh copy of the seed
+        state, a ``Random(seed)``, and best-seen at the seed state. Nothing
+        before the anneal draws from the RNG, so creating it here rather than
+        before :meth:`_prepare` changes no trajectory."""
+        self._adopt(self._copy_snapshot(self._seed_state))
+        self._rng = rnd.Random(seed)
+        self._best_score = self._score()
+        self._best_snap = self._snapshot()
+
+    def _install(self, result: _AnyRestartResult) -> None:
+        """Make ``result`` the live state and publish its score: adopt an
+        in-process restart's snapshot, or rebuild a forked child's state. The
+        engine must not mutate the state after this: ``best_score`` describes
+        it, and the write-back reads it."""
+        if isinstance(result, _ChildResult):
+            self._adopt_child_result(result)
+        else:
+            self._adopt(result.snapshot)
+        self.best_score = result.score
+
+    def _record_restarts(self, results: list[_AnyRestartResult], wall_s: float) -> None:
+        """Fill :attr:`last_solve_stats` from ``results`` (sorted, winner
+        first) and log the solve."""
+        ns = _fixed_to_ns
+        winner = results[0]
+        self.last_solve_stats = {
+            "restarts": [
+                {"seed": r.seed, "score_ns": ns(r.score), "steps": r.steps}
+                for r in results
+            ],
+            "winner_seed": winner.seed,
+            "steps_per_restart": self._steps,
+            # Processes the restarts were spread over (1: in sequence), and how
+            # many of those children failed and had their seeds re-run here.
+            "workers": self._workers,
+            "failed_workers": self._failed_workers,
+            "wall_s": wall_s,
+        }
+        for r in sorted(results, key=lambda r: r.seed):
+            logger.debug(
+                "SA co-optimizer restart seed %d: %.1f ns after %d steps",
+                r.seed,
+                ns(r.score),
+                r.steps,
+            )
+        logger.info(
+            "SA co-optimizer: best of %d restart(s) is seed %d at %.1f ns "
+            "(spread %.1f ns) in %.2f s on %d worker(s)",
+            len(results),
+            winner.seed,
+            ns(winner.score),
+            ns(results[-1].score - winner.score),
+            wall_s,
+            self._workers,
+        )
 
     def _build_score_fn(self, cost_expr: Optional[sympy.Expr]):
         """Compile ``cost_expr`` into a ``(chosen, resident) -> fixed-point ns``
@@ -887,6 +1488,10 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
                 value_of[sym] = lambda chosen, resident, idx=idx, key=key: chosen[
                     idx
                 ].tiling.count_for(key)
+            for dim, sym in buf.sym_paddings.items():
+                value_of[sym] = lambda chosen, resident, idx=idx, dim=dim, buf=buf: (
+                    buf.padding(dim, chosen[idx].tiling)
+                )
         charges, cost_expr = self._split_relayout_charges(cost_expr)
         try:
             free = sorted(cost_expr.free_symbols, key=str)
@@ -1364,7 +1969,9 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
 
     def _per_core_size(self, idx: int, config: DivisionConfig) -> int:
         """Per-core footprint of buffer ``idx`` under ``config``:
-        ``ceil_div(total_size, output_partition * output_tile_count)``, as
+        ``ceil_div(total_size, output_partition * output_tile_count)``, or the
+        predicted tile over ``output_partition`` for an uneven tiling
+        (``CoreDivisionBuffer.tile_sizes``), as
         :meth:`CoreDivisionBuffer.per_core_size` computes for a menu position.
         It is computed from ``config`` because a generated config has no
         position (``menu_index`` is ``None``).
@@ -1384,8 +1991,13 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         ``mem_usage`` ``-1`` sentinel; what stops an unsized buffer from looking
         *placeable* at zero footprint is
         :meth:`_assert_unsized_buffers_are_pinned`."""
+        buf = self._bufs[idx]
+        tiling = config.division.tiling
+        if tiling in buf.tile_sizes:
+            # An uneven tile is ceil(extent / count) long (#741 stage 2).
+            return max(0, ceil_div(buf.tile_sizes[tiling], config.output_partition))
         divisor = config.output_partition * config.output_tile_count
-        return max(0, ceil_div(self._bufs[idx].size, divisor))
+        return max(0, ceil_div(buf.size, divisor))
 
     def _eligible(self, idx: int) -> bool:
         """Whether buffer ``idx`` may be LX-resident under the current ``W``
@@ -1670,8 +2282,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
                         p for p in b.in_place_parents if p in self._name_to_idx
                     ],
                     residency_reason=b.residency_reason,
-                    lifetime_start_override=b.lifetime_start_override,
-                    lifetime_end_override=b.lifetime_end_override,
+                    lifetime=b.lifetime,
                 )
             )
         return out
@@ -1696,8 +2307,8 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         ff_bufs = self._lifetime_buffers(sizes)
         # FirstFit rejects an in-place child larger than its parent outright; the
         # packer instead skips such a pair per move, as sizes change with the
-        # division. Drop those pairs for the seed pass only, as
-        # ExhaustiveSearchSolver does (an unsized parent clamps to 0 here).
+        # division. Drop those pairs for the seed pass only (an unsized parent
+        # clamps to 0 here).
         for b in ff_bufs:
             child_size = sizes[self._name_to_idx[b.name]]
             b.in_place_parents = [
@@ -1774,7 +2385,9 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         tile count.
 
         Per escaping buffer of ``size`` bytes, with ``r`` consumers outside its
-        run, the difference between the applied graph and the extracted one is:
+        run, the difference between the applied graph and the extracted one is
+        as follows, where the copy op's two terms are of the padded size instead
+        under an uneven tiling (``CoreDivisionBuffer.padded_size``, #741):
 
         * the copy op's read of the per-tile scratch, ``size`` when that scratch
           is in HBM and free when it is resident;
@@ -1832,8 +2445,12 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
                 # scratch and allocates no full buffer at all.
                 continue
             size = max(0, buf.size)
-            copy_read = 0 if idx in resident else size
-            copy_write = copy_read if is_graph_output else size
+            # An uneven tiling pads the full buffer, and the copy op moves the
+            # padding with each tile; an outside consumer reads only its own
+            # extent of the padded buffer.
+            copied = max(0, buf.padded_size(self.chosen[idx].tiling))
+            copy_read = 0 if idx in resident else copied
+            copy_write = copy_read if is_graph_output else copied
             outside_reads = size * outside if idx in resident else 0
             yield (lo, hi), copy_read + copy_write + outside_reads
 
@@ -1852,7 +2469,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
     def score_ns(self) -> Optional[float]:
         if not self._bufs:
             return None
-        return self._score() * 1000.0 / utils.US_FIXED_POINT_SCALE
+        return _fixed_to_ns(self._score())
 
     def _score(self) -> int:
         """The shared objective for the current state, in integer fixed-point
@@ -2394,6 +3011,21 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
             set(self._eligible_copies),
         )
 
+    @staticmethod
+    def _copy_snapshot(snap: _Snapshot) -> _Snapshot:
+        """An independent copy of ``snap``, as :meth:`_snapshot` copies the live
+        state, so ``snap`` survives adopting the copy. Every mutable part is
+        copied; ``DivisionConfig`` is frozen, so the list's entries are shared."""
+        packer, chosen, n_eligible, eligible_mask, relayout_on, eligible_copies = snap
+        return (
+            packer.copy(),
+            list(chosen),
+            n_eligible,
+            bytearray(eligible_mask),
+            set(relayout_on),
+            set(eligible_copies),
+        )
+
     def _adopt(self, snap: _Snapshot) -> None:
         """Install ``snap`` as the live state by *taking ownership* of it -- no
         copy, so the engine goes on mutating those objects and the caller must
@@ -2408,6 +3040,88 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
             self._relayout_on,
             self._eligible_copies,
         ) = snap
+
+    def _child_result(self, result: _RestartResult) -> _ChildResult:
+        """``result`` in the form a forked child sends back. Adopts its
+        snapshot to read it, so the snapshot is dead afterwards, as after
+        :meth:`_adopt`; the next restart starts from a fresh copy of the seed
+        state anyway."""
+        self._adopt(result.snapshot)
+        return _ChildResult(
+            seed=result.seed,
+            score=result.score,
+            steps=result.steps,
+            permutation=tuple(self.packer.permutation),
+            addresses=tuple(self._resident_addresses()),
+            divisions=tuple(
+                ("gen", config.division)
+                if config.menu_index is None
+                else ("menu", config.menu_index)
+                for config in self.chosen
+            ),
+            relayout_on=tuple(sorted(self._relayout_on)),
+            n_eligible=self._n_eligible,
+            eligible_mask=bytes(self._eligible_mask),
+            eligible_copies=tuple(sorted(self._eligible_copies)),
+        )
+
+    def _adopt_child_result(self, result: _ChildResult) -> None:
+        """Rebuild the state a forked child sent back and make it the live
+        state, then check that it places and scores as the child said.
+
+        A menu config maps back to the menu's own object, which keeps its
+        ``menu_index`` and ``position_disambiguates``; a generated one goes
+        through its source's ``config_for``, the only source that makes
+        configs without a position. The tracked eligibility is installed as
+        sent, not recounted, so the write-back's recount
+        (:meth:`_check_tracked_eligibility`) still checks the child's tracking.
+        The packer is rebuilt the way the seed packer is built, from this
+        state's per-core sizes, the child's permutation, and the eligibility.
+
+        Raises ``RuntimeError`` if the rebuilt state's addresses or score
+        differ from the child's: that would mean the placement or the score
+        depends on something the result does not carry, and the plan written
+        back must be the one that was scored."""
+        chosen = []
+        for idx, (kind, value) in enumerate(result.divisions):
+            if kind == "menu":
+                chosen.append(self._menus[idx].configs[value])
+                continue
+            source = self._sources[idx]
+            if not isinstance(source, _GeneratedDivisions):
+                raise RuntimeError(
+                    f"SA co-optimizer: a forked restart sent a generated division "
+                    f"for {self._bufs[idx].name}, which only has a menu"
+                )
+            chosen.append(source.config_for(value))
+        sizes = [self._per_core_size(i, config) for i, config in enumerate(chosen)]
+        eligible_mask = bytearray(result.eligible_mask)
+        packer = NativePermutationLayoutSolver(
+            self._lifetime_buffers(sizes),
+            list(result.permutation),
+            self.limit,
+            self.alignment,
+            eligible=[bool(flag) for flag in eligible_mask],
+        )
+        self._adopt(
+            (
+                packer,
+                chosen,
+                result.n_eligible,
+                eligible_mask,
+                set(result.relayout_on),
+                set(result.eligible_copies),
+            )
+        )
+        addresses = tuple(self._resident_addresses())
+        score = self._score()
+        if addresses != result.addresses or score != result.score:
+            raise RuntimeError(
+                f"SA co-optimizer: the state rebuilt from restart seed "
+                f"{result.seed}'s forked child differs from the one it scored "
+                f"(score {score} vs {result.score}, addresses "
+                f"{'equal' if addresses == result.addresses else 'differ'})"
+            )
 
     # -- move selection & execution -----------------------------------------
 
@@ -2452,21 +3166,25 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
             options = self._sources[idx].neighbours(self.chosen[idx])
             if not options:
                 return
-            config = self._rng.choice(options)
-            # Two arms, two scopes. A step in the division lattice is this op's
-            # alone; a step in the tiling lattice moves a *boundary*, re-speccing
-            # a stretch that reaches one end of the op's run rather than the op
-            # alone (see ``_retile_boundary`` for where it stops short).
-            if config.tiling == self.chosen[idx].tiling:
-                seams = self._atomic_flip(idx, config, buy_seams=True)
-            else:
-                seams = self._retile_boundary(idx, config)
-            self._settle(seams)
+            self._flip_to(idx, self._rng.choice(options))
         elif name == "recolor":
             self._recolor()
         elif name == "relayout":
             self._relayout()
         # "none": no applicable move; no-op.
+
+    def _flip_to(self, idx: int, config: DivisionConfig) -> None:
+        """Move buffer ``idx`` to ``config``, a division one step from its own
+        (:meth:`_DivisionSource.neighbours`), and settle the seams that buys."""
+        # Two arms, two scopes. A step in the division lattice is this op's
+        # alone; a step in the tiling lattice moves a *boundary*, re-speccing
+        # a stretch that reaches one end of the op's run rather than the op
+        # alone (see ``_retile_boundary`` for where it stops short).
+        if config.tiling == self.chosen[idx].tiling:
+            seams = self._atomic_flip(idx, config, buy_seams=True)
+        else:
+            seams = self._retile_boundary(idx, config)
+        self._settle(seams)
 
     # -- annealing loop ------------------------------------------------------
 
@@ -2605,29 +3323,61 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         self._adopt(snap)  # this step's snapshot dies here
         return cur
 
-    def _anneal(self) -> None:
-        """One geometric cool over the clamped step budget, at fixed proposal
-        weights, publishing the best state seen."""
-        # Per decision, not per slot: a relayout copy carries no division
-        # decision (which one an edge reads is the divisions' call), and a graph
-        # can carry thousands.
-        n = sum(not isinstance(b, RelayoutCopyBuffer) for b in self._bufs)
-        steps = _step_budget(n)
-        if steps < _STEPS_PER_BUFFER * n:
-            logger.debug(
-                "SA co-optimizer step budget clamped to %d for %d buffers (%d "
-                "steps/buffer would ask for %d); layout quality is traded for "
-                "bounded compile time.",
-                _MAX_STEPS,
-                n,
-                _STEPS_PER_BUFFER,
-                _STEPS_PER_BUFFER * n,
-            )
-        self._flippable_ops = self._flippable()
+    def _quench(self, budget: int) -> int:
+        """Greedy descent from the live state: take any single flip that lowers
+        the score, until none does or ``budget`` flips have been tried. Returns
+        the score it stops at.
 
+        The cool ends at ``t0 / _COOLING_SPAN``, and ``t0`` is the size of a
+        typical move, tens of microseconds on a graph with a residency worth
+        winning. Differences far below that final temperature are never
+        resolved by the cool: it accepts them in either direction with near
+        equal odds, so the best state seen holds them at whatever values the
+        walk happened to pass through. The allocator's idle-core tie-break,
+        under a nanosecond per op, is the standing case (issue #6330): without
+        this pass an op whose core count the model does not price is left on
+        any number of cores.
+
+        A flip is the only move tried. It is the one-step move of the division
+        lattice, and every division of an op is a chain of them away, so a tie
+        that one op's own flips can break is broken; a gain that needs two ops
+        to move together is left to the cool, as before. Each accepted flip
+        strictly lowers an integer score, so the pass terminates.
+        """
         cur = self._score()
-        self._best_score = cur
-        self._best_snap = self._snapshot()
+        tried = 0
+        improved = True
+        while improved and tried < budget:
+            improved = False
+            for idx in self._flippable_ops:
+                # Re-read the neighbours after every accepted flip: they are
+                # the neighbours of the division the op holds now.
+                moved = True
+                while moved and tried < budget:
+                    moved = False
+                    for config in self._sources[idx].neighbours(self.chosen[idx]):
+                        if tried >= budget:
+                            break
+                        tried += 1
+                        snap = self._snapshot()
+                        self._flip_to(idx, config)
+                        new = self._score()
+                        if new < cur:
+                            cur = new
+                            moved = improved = True
+                            break
+                        self._adopt(snap)
+        return cur
+
+    def _anneal(self) -> int:
+        """One geometric cool over the clamped step budget, at fixed proposal
+        weights, from the state :meth:`_begin_restart` set up, then a greedy
+        descent from the best state seen (:meth:`_quench`); where that stops
+        ends up in ``_best_score`` / ``_best_snap``. Returns the number of
+        steps the cool ran."""
+        steps = self._steps
+        cur = self._best_score
+        run = 0
 
         if self._applicable_moves():
             t0 = self._calibrate_temperature()
@@ -2641,11 +3391,14 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
                     break
                 frac = step / (steps - 1) if steps > 1 else 1.0
                 cur = self._step(move, t0 * (t_end / t0) ** frac, cur)
+                run += 1
 
-        self.best_score = self._best_score
-        # Adopting is safe only because nothing mutates the state after this: the
-        # engine must not go on rewriting the layout that ``best_score`` describes.
+        # The live state is wherever the cool ended; the descent starts from the
+        # best state seen, and where it stops is this restart's result.
         self._adopt(self._best_snap)
+        self._best_score = self._quench(steps)
+        self._best_snap = self._snapshot()
+        return run
 
     # -- write-back ----------------------------------------------------------
 

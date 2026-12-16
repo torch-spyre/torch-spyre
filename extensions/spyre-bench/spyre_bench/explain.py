@@ -124,7 +124,7 @@ def explain(cat, name, a):
             doc["reuse_key"] = {
                 "benchmark_id": doc["benchmark_id"],
                 "subject_id": a.subject or "<artifact id at plan time>",
-                "environment": "env_id (exact, known after placement); label-key relaxation by Selection",
+                "environment": "env_id (exact, known after placement); label-key relaxation by Selection; an Analysis may relax env.id for compare",
             }
         if sets:
             doc["identity_diff"] = diff
@@ -140,6 +140,7 @@ def main(argv=None):
     ap.add_argument("--catalog", required=True)
     ap.add_argument("--pack", action="append", default=[])
     ap.add_argument("--central", action="append", default=[])
+    ap.add_argument("--suite-dir", action="append", default=[], help="extra benchmark bundle directory")
     ap.add_argument("--environment")
     ap.add_argument("--subject")
     ap.add_argument("--set", action="append", default=[])
@@ -149,7 +150,7 @@ def main(argv=None):
     src.add_argument("--dataset-meta-dir", help="directory holding <slug>/dataset.json")
     src.add_argument("--dataset-store", help="a Store of the catalog that holds <slug>/dataset.json")
     a = ap.parse_args(argv)
-    cat = engine.Catalog([a.catalog], a.pack, a.central)
+    cat = engine.Catalog([a.catalog], a.pack, a.central, a.suite_dir)
     if cat.errors:
         print("\n".join(cat.errors), file=sys.stderr)
         return 2

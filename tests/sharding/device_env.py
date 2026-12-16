@@ -42,6 +42,19 @@ _PROBE = (
 # cases share one probe per shape.
 _probe_cache: dict[tuple[str, int], tuple[bool, str]] = {}
 
+# Set by promote_vf_mode_to_emulation(): this process was launched in VF
+# mode and the sharding conftest rewrote it into the emulation shape before
+# the Flex runtime loaded. The wrapper (device_suite.py) reads it to tell a
+# promoted session (whose in-process tests cover one shape) from a process
+# the user launched directly in an emulation shape.
+_promoted_to_emulation = False
+
+
+def session_promoted() -> bool:
+    """Whether this session was promoted from VF mode into the emulation
+    shape by the sharding conftest (see promote_vf_mode_to_emulation)."""
+    return _promoted_to_emulation
+
 
 def mode_usable(mode_env: dict[str, str], shards: int) -> tuple[bool, str]:
     """Whether a child process in this device mode can open the card.
@@ -83,6 +96,48 @@ def mode_usable(mode_env: dict[str, str], shards: int) -> tuple[bool, str]:
 
 def num_shards() -> int:
     return int(os.environ.get("SENCORES", "0") or 0)
+
+
+def promote_vf_mode_to_emulation() -> bool:
+    """Rewrite a VF-mode environment into the emulation shape.
+
+    A VF-mode host can back the emulation device (the wrapper's probe and
+    children rely on that), but a process started with ``FLEX_DEVICE=VF``
+    loads the real-VF runtime instead of the emulation code. Call this
+    before anything loads the Flex runtime — the sharding ``conftest.py``
+    does so at import time — so a plain pytest run of ``tests/sharding/``
+    runs the whole suite (device tests and device-less tests alike) on
+    the emulator. ``SENCORES`` is forced to 8 when it is not already in
+    (8, 16) — the shapes that admit sharded allocations — so a full-core
+    VF environment (e.g. SENCORES=32) still yields the emulation shape.
+    Returns whether anything was rewritten. No-op once the runtime is
+    already open (the mode is fixed then), and for non-VF modes (PF stays
+    PF: a PF-only host has no VFs to emulate on).
+    """
+    if os.environ.get("FLEX_DEVICE") != "VF":
+        return False
+    try:
+        if torch.spyre.is_initialized():
+            return False
+    except Exception:
+        # Not loadable here (e.g. a plain-CPU process): nothing is open,
+        # so the rewrite is safe.
+        pass
+    os.environ["FLEX_DEVICE"] = "EMUL1p5"
+    global _promoted_to_emulation
+    _promoted_to_emulation = True
+    shards = num_shards()
+    if shards not in (8, 16):
+        os.environ["SENCORES"] = "8"
+        shards = 8
+    # torch_spyre._inductor.config captures SENCORES at import; the repo
+    # root's tests/conftest.py can import it before this directory's
+    # conftest runs. Fix the cached value too, or to_sharded would still
+    # see the ambient core count and reject every shard count.
+    config_module = sys.modules.get("torch_spyre._inductor.config")
+    if config_module is not None:
+        config_module.sencores = shards
+    return True
 
 
 def device_mode_admits_sharded() -> bool:

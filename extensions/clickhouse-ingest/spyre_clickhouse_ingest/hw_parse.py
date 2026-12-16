@@ -226,6 +226,9 @@ _RAS_NAME_TO_REASON = {
     "RAS::PCI::BusFence": "hardware_pci_busfence",
 }
 
+# Printed by the card-count probe on a runner with no card; not a device fault.
+_NO_CARD_PROBE_RAS = "RAS::PCI::MalformedPCIAddress"
+
 # Matches ANSI escape sequences (colour codes, cursor moves, resets, etc.)
 # and stray ASCII control characters (NUL, ETX, BEL, BS, ...) that GHA
 # injects into terminal-captured log lines.
@@ -580,6 +583,10 @@ class LogParser:
 
             # ------------------------ Extract ALL RAS events ------------------------
             ras_events = _extract_all_ras_events(chunk_lines)
+            if rec["outcome"] == "passed":
+                ras_events = [
+                    e for e in ras_events if e.get("name") != _NO_CARD_PROBE_RAS
+                ]
             rec["ras_events_json"] = json.dumps(ras_events)
 
             # Populate top-level fields from the FIRST (earliest) RAS event

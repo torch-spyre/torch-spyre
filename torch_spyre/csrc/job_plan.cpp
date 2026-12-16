@@ -16,6 +16,9 @@
 
 #include "job_plan.h"
 
+#include <algorithm>
+#include <atomic>
+#include <cstring>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -23,11 +26,40 @@
 #include <variant>
 #include <vector>
 
+#include "logging.h"
+#include "spyre_allocator.h"
 #include "spyre_composite_address.h"
 #include "spyre_mem.h"
+#include "spyre_pinned_allocator.h"
 #include "spyre_stream.h"
 
 namespace spyre {
+
+namespace {
+
+struct CorrectionUploadCounters {
+  std::atomic<uint64_t> launches{0};
+  std::atomic<uint64_t> prefixed{0};
+  std::atomic<uint64_t> bytes_full{0};
+  std::atomic<uint64_t> bytes_sent{0};
+};
+
+CorrectionUploadCounters& correction_upload_counters() {
+  static CorrectionUploadCounters counters;
+  return counters;
+}
+
+}  // namespace
+
+CorrectionUploadStats correction_upload_stats() {
+  const CorrectionUploadCounters& counters = correction_upload_counters();
+  CorrectionUploadStats stats;
+  stats.launches = counters.launches.load();
+  stats.prefixed = counters.prefixed.load();
+  stats.bytes_full = counters.bytes_full.load();
+  stats.bytes_sent = counters.bytes_sent.load();
+  return stats;
+}
 
 void JobPlanStepH2D::construct(LaunchContext&,
                                const SpyreStream& stream) const {
@@ -35,6 +67,11 @@ void JobPlanStepH2D::construct(LaunchContext&,
       flex::createDmaParams(host_address_, device_address_.total_size(),
                             /*to_device=*/true, &device_address_);
   params->pipeline_barrier = pipeline_barrier_;
+  // The DMA reads host_buffer_ after this returns; the callback's reference
+  // keeps the buffer alive until the transfer completes, even if the JobPlan
+  // is destroyed first.
+  params->callback = [host_buffer = host_buffer_](
+                         void*, const flex::FlexCallbackMetadata*) {};
   stream.launchH2D(params);
   flex::destroyDmaParams(params);
 }
@@ -56,6 +93,10 @@ void JobPlanStepD2H::construct(LaunchContext& ctx,
         flex::createDmaParams(host_address_, device_address.total_size(),
                               /*to_device=*/false, &device_address);
     params->pipeline_barrier = pipeline_barrier_;
+    // The DMA writes host_buffer_ after this returns; keep it alive until the
+    // transfer completes (see JobPlanStepH2D::construct).
+    params->callback = [host_buffer = host_buffer_](
+                           void*, const flex::FlexCallbackMetadata*) {};
     stream.launchD2H(params);
     flex::destroyDmaParams(params);
   } else {
@@ -87,8 +128,10 @@ void JobPlanStepD2H::construct(LaunchContext& ctx,
         flex::createDmaParams(host_address_, device_address->total_size(),
                               /*to_device=*/false, device_address.get());
     params->pipeline_barrier = pipeline_barrier_;
-    params->callback = [device_address](void*,
-                                        const flex::FlexCallbackMetadata*) {};
+    // Both the device address and the host buffer the DMA writes must outlive
+    // the transfer, which completes after this returns.
+    params->callback = [device_address, host_buffer = host_buffer_](
+                           void*, const flex::FlexCallbackMetadata*) {};
     stream.launchD2H(params);
     flex::destroyDmaParams(params);
   }
@@ -115,13 +158,32 @@ void JobPlanStepCompute::construct(LaunchContext& ctx,
       tensor_allocs.push_back(get_composite_address(tensor));
     }
   }
+  // Bind the job's per-launch dynamic region, if it has one. Every Compute step
+  // in the plan shares the same region and each captures the allocation in its
+  // completion callback, so the region outlives the last compute op to finish
+  // and no step has to know whether it is the last. This is safe because all
+  // Compute steps are Dev-role: per-stream FIFO serializes them, so two are
+  // never live in the region at once.
+  const flex::CompositeAddress* dynamic_address = nullptr;
+  if (ctx.dynamic_alloc) {
+    dynamic_address =
+        &(static_cast<SharedOwnerCtx*>(ctx.dynamic_alloc->get_context())
+              ->composite_addr);
+  }
+
   std::unique_ptr<flex::ComputeParams, decltype(&flex::destroyComputeParams)>
-      params(
-          flex::createComputeParams(&program_address_, std::move(tensor_allocs),
-                                    name_, bootstrap_offset_),
-          flex::destroyComputeParams);
+      params(flex::createComputeParams(
+                 &program_address_, std::move(tensor_allocs), name_,
+                 bootstrap_offset_, {}, /*op_name=*/"", dynamic_address),
+             flex::destroyComputeParams);
   params->program_corrections = std::move(ctx.program_corrections);
   params->pipeline_barrier = pipeline_barrier_;
+  if (ctx.dynamic_alloc) {
+    // Keeps the allocation alive until flex runs the completion callback for
+    // this op.
+    params->callback = [alloc = ctx.dynamic_alloc](
+                           void*, const flex::FlexCallbackMetadata*) {};
+  }
   stream.launchCompute(params.get());
 }
 
@@ -201,9 +263,163 @@ std::vector<flex::HostComputeArg> JobPlanStepHostCompute::resolveSymbolicArgs(
   return resolved;
 }
 
+bool JobPlanStepHostCompute::loopCorrectionPrefix(const LaunchContext& ctx,
+                                                  size_t* bytes) const {
+  // TODO(#3629): move the correction upload to the per-stream correction
+  // arena once it lands, re-measure this cut there, and most likely drop it.
+  if (!prefix_candidate_) {
+    return false;
+  }
+  // The loop dimension's slot and maximum live on the SymbolicArg, which
+  // arrives with the launch, so this lookup is the part of the gate that stays
+  // on the launch path. Exactly one loop dimension argument. Loops nested over
+  // that one dimension share it, and their copies are laid out per outer
+  // iteration, so the first n copies hold every inner copy those iterations
+  // run. Two different dimensions multiply the slots in an order this step
+  // does not know, so they stay whole.
+  //
+  // A loop the backend keeps around the dimension's loops would put its own
+  // trips outermost in this correction, and the first n copies would then be
+  // the wrong ones. The metadata does not carry the loop levels, and which
+  // loops the backend keeps is its own choice, so the compiler marks the
+  // argument only when no loop at all encloses the dimension's loops
+  // (outermost_loop), and an argument without the mark stays whole.
+  int dimensions = 0;
+  size_t slot = 0;
+  int64_t count = 0;
+  int64_t max_count = 0;
+  for (size_t i = 0; i < ctx.symbolic_args.size(); ++i) {
+    const SymbolicArg& arg = ctx.symbolic_args[i];
+    if (arg.kind != SymbolicArgKind::kDimension) {
+      continue;
+    }
+    ++dimensions;
+    slot = i;
+    if (!arg.outermost_loop) {
+      return false;
+    }
+    if (arg.granularity <= 0 || arg.max_value <= 0 || arg.tensor_id < 0 ||
+        static_cast<size_t>(arg.tensor_id) >= ctx.inputs_outputs.size()) {
+      return false;
+    }
+    const at::Tensor& tensor = ctx.inputs_outputs[arg.tensor_id];
+    if (arg.dim_index < 0 || arg.dim_index >= tensor.dim()) {
+      return false;
+    }
+    // The trip count the device derives, MIN(DIV_CEIL(dim, G), N).
+    // resolveSymbolicArgs has refused a size off the granularity for this
+    // launch, so this equals dim / G. Using the device's own formula keeps the
+    // two from drifting: an upload that rounded down while the device rounded
+    // up would leave the last trip reading a copy this launch did not send.
+    max_count = arg.max_value / arg.granularity;
+    count = std::min(
+        (tensor.size(arg.dim_index) + arg.granularity - 1) / arg.granularity,
+        max_count);
+  }
+  if (dimensions != 1 || count <= 0 || max_count <= 0) {
+    return false;
+  }
+  // This check carries the gate. The loop's own correction is the step whose
+  // definitions read the loop dimension input, because the trip count
+  // MIN(DIV_CEIL(dim, G), N) is derived from it, and a kernel's other
+  // correction steps never read it. The layout checks below cannot stand
+  // alone: at a maximum of 32 any blob whose body is a multiple of 4 KiB
+  // divides into stick-aligned copies, a static correction included.
+  if (slot >= reads_input_.size() || !reads_input_[slot]) {
+    return false;
+  }
+  // One stick-aligned copy per candidate iteration behind the table, whose
+  // own alignment was checked at construction. Any other layout stays whole.
+  //
+  // The bytes past copy n stay as an earlier launch left them, or as the
+  // region was before the kernel's first launch. The device reads a fixed
+  // window from each copy's start, and the entries past a copy's own flits go
+  // to dummy addresses by construction, so those bytes never reach the
+  // program. That is backend-internal: an explicit marker on the Hcm (slot
+  // count and bytes per slot) would replace this inference. The backend-side
+  // follow-up on this correction's launch cost is DeepTools issue 5016.
+  const size_t copies = static_cast<size_t>(max_count);
+  if (copies_bytes_ % copies != 0) {
+    return false;
+  }
+  const size_t stride = copies_bytes_ / copies;
+  if (stride == 0 || stride % kStickBytes != 0) {
+    return false;
+  }
+  *bytes = address_table_bytes_ + static_cast<size_t>(count) * stride;
+  return true;
+}
+
+bool JobPlanStepHostCompute::uploadPrefix(const SpyreStream& stream,
+                                          const flex::HostComputeBuffer& buffer,
+                                          size_t bytes) const {
+  // The gate admits a one-chunk destination only (the constructor), so this
+  // cannot fail for a step that passed it.
+  TORCH_INTERNAL_ASSERT(device_address_.chunks().size() == 1,
+                        "a prefix upload needs a one-chunk correction region, "
+                        "got ",
+                        device_address_.chunks().size());
+  // The prefix is sized from the step's correction size, the copy reads the
+  // host compute's buffer: both must hold it, in every build.
+  TORCH_CHECK(bytes <= buffer.size() && bytes <= device_address_.total_size(),
+              "correction prefix of ", bytes,
+              " bytes exceeds the host buffer (", buffer.size(),
+              " bytes) or the device region (", device_address_.total_size(),
+              " bytes)");
+  auto* allocator =
+      static_cast<SpyrePinnedAllocator*>(GetSpyrePinnedAllocator());
+  // A backend with no pinned staging cache (the mock device), or a cache that
+  // cannot give a buffer now, keeps the whole upload, as the tensor copy path
+  // falls back to its unstaged path in the same case.
+  c10::DataPtr staging;
+  try {
+    staging = allocator->allocate(bytes);
+  }
+  catch (const std::exception& error) {
+    TORCH_WARN_ONCE("Spyre correction upload: no pinned staging buffer (",
+                    error.what(), "); uploading the whole correction instead.");
+    return false;
+  }
+  std::memcpy(staging.get(), buffer.data(), bytes);
+  PinnedAllocation pinned = allocator->retain(staging.get());
+  TORCH_CHECK(pinned, "the pinned staging buffer is not registered");
+
+  // flex sizes a DMA from the address it is given, so the destination is a
+  // prefix-sized view of the region. As in the tensor copy path, the
+  // allocation state rides along as the host lifetime so the bytes outlive
+  // the transfer. The address rides with it, so it stays valid for as long
+  // as the transfer may refer to it.
+  const auto& region = device_address_.chunks()[0];
+  struct Lifetime {
+    std::shared_ptr<PinnedAllocationState> owner;
+    flex::CompositeAddress address;
+  };
+  auto lifetime = std::make_shared<Lifetime>(
+      Lifetime{pinned.owner, flex::CompositeAddress(flex::Chunk(
+                                 region.addr, bytes, region.domain_id))});
+  auto* dma_params = flex::createDmaParamsWithPinnedBuffer(
+      pinned.buffer, pinned.offset, /*host_capacity=*/bytes, bytes,
+      /*to_device=*/true, &lifetime->address,
+      /*dci=*/nullptr, /*use_compute_pipeline=*/false,
+      /*pipeline_barrier=*/pipeline_barrier_, /*skip_hazard=*/false,
+      std::static_pointer_cast<void>(lifetime));
+  // The transfer and its lifetime hold the staging buffer from here on.
+  pinned = PinnedAllocation{};
+  try {
+    stream.launchH2D(dma_params);
+  }
+  catch (...) {
+    flex::destroyDmaParams(dma_params);
+    throw;
+  }
+  flex::destroyDmaParams(dma_params);
+  return true;
+}
+
 void JobPlanStepHostCompute::construct(LaunchContext& ctx,
                                        const SpyreStream& stream) const {
   std::vector<flex::HostComputeArg> args;
+  bool symbolic = false;
 
   // Cases 1 and 2 need no address args, input_buffer_ and ishape_ carry
   // the distinction into HostComputeParams directly.
@@ -211,6 +427,7 @@ void JobPlanStepHostCompute::construct(LaunchContext& ctx,
     if (!ctx.symbolic_args.empty()) {
       // Case 3a: typed symbolic args — delegate to resolveSymbolicArgs.
       args = resolveSymbolicArgs(ctx.inputs_outputs, ctx.symbolic_args);
+      symbolic = true;
     } else {
       // Case 3b: legacy: one Address arg per context tensor in order.
       for (const auto& tensor : ctx.inputs_outputs) {
@@ -242,6 +459,35 @@ void JobPlanStepHostCompute::construct(LaunchContext& ctx,
   // Enforce that the host buffer correction size matches the expected device
   // allocation size.
   TORCH_DCHECK_EQ(host_buffer->size(), device_address_.total_size());
+
+  // A symbolic loop's correction holds one slot per candidate iteration and
+  // the device reads slot k at iteration k only, so the upload stops after the
+  // slots this launch runs. The host compute above still fills every slot.
+  CorrectionUploadCounters& counters = correction_upload_counters();
+  counters.launches++;
+  counters.bytes_full += host_buffer->size();
+  // A launch at the maximum runs every copy, so it takes the whole path
+  // below. So does a correction the stream batches with its compute launch:
+  // the cut was measured against a separate upload only, and a batched
+  // correction keeps the path it has.
+  size_t upload_bytes = host_buffer->size();
+  bool cut = symbolic && !ctx.batch_program_corrections &&
+             loopCorrectionPrefix(ctx, &upload_bytes) &&
+             upload_bytes < host_buffer->size();
+  if (cut) {
+    cut = uploadPrefix(stream, *host_buffer, upload_bytes);
+  }
+  if (!cut) {
+    upload_bytes = host_buffer->size();
+  }
+  counters.bytes_sent += upload_bytes;
+  SPYRE_RUNTIME_DEBUG() << "correction upload " << (cut ? "prefix " : "whole ")
+                        << upload_bytes << " of " << host_buffer->size()
+                        << " bytes";
+  if (cut) {
+    counters.prefixed++;
+    return;
+  }
 
   if (ctx.batch_program_corrections) {
     ctx.program_corrections.push_back(
@@ -290,12 +536,17 @@ std::ostream& operator<<(std::ostream& os, const JobPlan& plan) {
   size_t addr_idx = 0;
   for (const auto& addr : plan.job_allocation) {
     if (addr_idx == 0) {
-      os << "Job allocation: " << addr << "\n";
+      os << "Static job allocation: " << addr << "\n";
     } else {
       os << "Program " << addr_idx - 1 << ": " << addr << "\n";
     }
     ++addr_idx;
   }
+
+  // The dynamic region has no CompositeAddress to print here: it is allocated
+  // per launch in SpyreStream::launch(), so only its size is known at this
+  // point.
+  os << "Dynamic size: " << plan.dynamic_size << " bytes\n";
 
   // Expected input shapes
   if (!plan.expected_input_shapes.empty()) {
@@ -315,8 +566,8 @@ std::ostream& operator<<(std::ostream& os, const JobPlan& plan) {
   os << "Pinned buffers: " << plan.pinned_buffers.size() << "\n";
   for (size_t i = 0; i < plan.pinned_buffers.size(); ++i) {
     const auto& buf = plan.pinned_buffers[i];
-    os << "  Buffer " << i << ": ptr=" << buf.data() << ", size=" << buf.size()
-       << " bytes\n";
+    os << "  Buffer " << i << ": ptr=" << buf->data()
+       << ", size=" << buf->size() << " bytes\n";
   }
 
   // Detailed step information

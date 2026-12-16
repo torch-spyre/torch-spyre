@@ -19,7 +19,7 @@ EA shuffle
 
 **Shuffle:** Apply or restore STANDARD element arrangement in a D2H or H2D copy
 of a tensor whose SpyreTensorLayout has a staggered element arrangement
-(`DL16_TO_FP32` or `FP32_TO_DL16`).
+(`DL16_TO_FP32`, `FP32_TO_DL16` or `QFP8CH`).
 
 | Copy | Host | Device | Operation |
 | :--- | :--- | :--- | :--- |
@@ -56,7 +56,7 @@ generate_dci
        3. dimwise_ea[i] = identity_dim_ea(...)   for every host dim
           ea_shuffle(...)                        overwrites the stick dim
             -> ea_shuffle_fp16tofp32   (DL16_TO_FP32)
-            -> ea_shuffle_fp32tofp16   (FP32_TO_DL16)
+            -> ea_shuffle_fp32tofp16   (FP32_TO_DL16, QFP8CH)
   -> reverse dimwise_ea (the DCI shapes are innermost first)
   -> host2device ? dci.output_dimwise_ea_ : dci.input_dimwise_ea_
 ```
@@ -232,16 +232,20 @@ allocated and `dimShape_ = 128`. Host column 96 is in the second pair
 * **Stick pairs must be allocated:** the stick dim must be allocated as whole
   stick pairs (`allocated_sticks` is even). A stick dim of 96 uses 3 FP32
   sticks of data but 4 are allocated, so it is supported.
-* **Stick dims narrower than 64:** a 16-bit stick dim narrower than 64 elements
-  (for example 16, 32 or 44) is converted to a single FP32 stick, so half of
-  each pair has nowhere to go. These tensors are rejected instead of being
-  read or written wrong:
-
-```text
-  DL16_TO_FP32 element arrangement requires whole stick pairs along the stick
-  dimension, but 1 sticks are allocated
-```
-
+* **Stick dims of at most 32 elements:** a 16-bit stick dim of at most 32
+  elements is converted to a single FP32 stick. `insert_staggered_ea_padding`
+  completes its pair with an outermost device dim of size 2 and `stride_map` 0
+  that records `valid_elements[(0,)] == 1` (a `(4, 16)` result has
+  `device_size` `[2, 1, 4, 32]`), and the host copy reads that dim as the
+  second stick of the pair. Wider stick dims fill whole pairs without it: 33 to
+  64 elements take two FP32 sticks. Such a padded pair is copied only as the
+  whole tensor, to or from a host tensor with its strides. A D2H copy of a
+  slice therefore copies the whole tensor and takes the slice on the CPU (see
+  *Known limitations*). An H2D copy into a slice, a copy to or from a host
+  view with gaps between rows, and an H2D copy into a view that merges the
+  stick dim with another host dim (`y.view(-1)`) raise instead of being read
+  or written wrong ([#6705][issue-6705], [#6648][issue-6648],
+  [#6932][issue-6932], [#7094][issue-7094]).
 * **Stick dimension:** the stick dim must be identified unambiguously from the
   tile map, otherwise `Unable to determine the stick dimension for
   DL16_TO_FP32` is raised.
@@ -359,13 +363,47 @@ stick, 44 columns) host columns 32..43 are mapped to device positions 4..7,
   rejected at compile time with `cannot rescale device layout`, before any
   copy. The shuffle does not see these tensors.
 
+### EA QFP8CH
+
+`spyre::quantize_fp8_with_scale` (activation FP8 quantization) turns two fp16
+sticks (64 elements each) into one fp8 stick of 128 elements. Like
+`FP32_TO_DL16`, it interleaves the groups of the two halves inside a single
+stick, but its groups hold 8 elements:
+
+```text
+Columns:  [ 0..7 ] [ 8..15 ] ... [ 56..63 ] [ 64..71 ] ... [ 120..127 ]
+Groups:   [  G0  ] [  G1   ] ... [  G7   ] [  G8   ] ... [  G15    ]
+          |<------- half 0 -------->|<--------- half 1 --------->|
+
+Pos:      [ 0..7 ] [ 8..15 ] [ 16..23 ] [ 24..31 ] ... [ 112..119 ] [ 120..127 ]
+Groups:   [  G0  ] [  G8   ] [  G1    ] [  G9    ] ... [  G7     ] [  G15     ]
+```
+
+```
+host_col = (stick * 128) + (half_in_stick * 64) + (group_in_half * 8) + elem_in_group
+```
+
+`ea_shuffle` therefore calls `ea_shuffle_fp32tofp16` with 8 elements per group:
+
+| Piece | `subElems_` | `subStride_` | Meaning of the stride |
+| :--- | :---: | :---: | :--- |
+| `elem_in_group` | 8 | 1 | Next element in the stick. |
+| `group_in_half` | 8 | 16 | Skips the group of the other half. |
+| `half_in_stick` | 2 | 8 | Moves by one group. |
+| `stick` | N | 128 | Next fp8 stick. |
+
+As for `FP32_TO_DL16`, a partly filled last stick (for example 16 or 100
+columns) is handled by the same `p(c)` over the allocated extent, in both
+directions.
+
 ### Supported inputs
 
 | Conversion | Stick dim | Result |
 | :--- | :--- | :--- |
 | fp16 to fp32 | multiple of 64 (64, 128, ...) | Supported. |
 | | not a multiple of 64 but at least 64 (68, 96, 100, 160, ...) | Supported. The permutation covers the allocated pairs. |
-| | narrower than 64 (16, 32, 44, ...) | Rejected: `requires whole stick pairs`. |
+| | 33 to 63 (33, 44, 60) | Supported. The two FP32 sticks form one pair. |
+| | at most 32 (8, 16, 32) | Supported for whole-tensor copies. The pair is completed by padding; see *Constraints*. |
 | fp32 to fp16 | multiple of 64 (64, 128, ...) | Supported. |
 | | a whole stick plus a partial stick (100) | Supported. |
 | | a single partial stick (16, 44) | Supported. |
@@ -375,13 +413,38 @@ All of the above apply to any rank, and to both directions (restore on D2H,
 apply on H2D): the stick dim is the last dim and the other dims get an
 identity entry.
 
+### Ops that require STANDARD inputs
+
+`topk` and `spyre::non_zero_pos_to_idx` (a scan) only accept STANDARD operands.
+`insert_ea_shuffle` shuffles every staggered operand of these ops back to
+STANDARD, even when the op has a single operand.
+
 ### Known limitations
 
 * **Slices of a staggered tensor:** the shuffle assumes that the copy starts at
-  the beginning of a stick pair. A copy of a slice that starts on a stick
-  but not on a pair boundary (for example `y[:, 32:96]` of a `(4, 128)`
-  `DL16_TO_FP32` result) computes its device offset in standard order, so the
-  shuffle treats sticks 1 and 2 as a pair instead of sticks (0, 1) and (2, 3)
-  and produces wrong data without an error. See issue [#5556][issue-5556].
+  the beginning of a stick pair. A host tensor whose storage offset is not on a
+  stick (or, for `DL16_TO_FP32`, stick pair) boundary is rejected. See issue
+  [#5556][issue-5556].
+* **Slices of the device tensor:** the `dimwise_ea` entries describe the whole
+  device tensor, not the slice. For a slice, flex packs the sticks the copy
+  touches into a compact staging buffer and rebases the DCSIs onto it, but not
+  `dimwise_ea`, which the data conversion would then apply to the packed buffer
+  as if it were the whole tensor. A direct copy of a slice could therefore
+  return wrong values (`y[:, 32:96]` or `y[1:3]` of a `(4, 128)`
+  `DL16_TO_FP32` result) or fail in the data conversion and leave the stream in
+  an error state (`y[1]` of a 3D tensor). So, for every staggered arrangement:
+  * A D2H copy of a slice (`y[...].cpu()`) copies the whole tensor and takes the
+    slice on the CPU. It gives the right elements, but it moves the whole
+    tensor, even for a small slice.
+  * An H2D copy into a slice (`y[...].copy_(x)`) raises a `RuntimeError` and
+    leaves the tensor unchanged, including the few such copies that happened to
+    work. Update the whole tensor on the CPU and copy it back instead.
+
+  Both limits can go once flex rebases `dimwise_ea` onto the compact buffer
+  (issue [#6705][issue-6705]).
 
 [issue-5556]: https://github.com/torch-spyre/torch-spyre/issues/5556
+[issue-6648]: https://github.com/torch-spyre/torch-spyre/issues/6648
+[issue-6705]: https://github.com/torch-spyre/torch-spyre/issues/6705
+[issue-6932]: https://github.com/torch-spyre/torch-spyre/issues/6932
+[issue-7094]: https://github.com/torch-spyre/torch-spyre/issues/7094

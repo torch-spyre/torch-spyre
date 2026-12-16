@@ -40,12 +40,24 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from spyre_bench import cliutil, engine, ingest_adapter, placement, planfile, store as stores
+from spyre_bench import (
+    cliutil,
+    engine,
+    ingest_adapter,
+    pinning_plan,
+    pinning_run,
+    placement,
+    planfile,
+    quality,
+    store as stores,
+    throttling,
+)
 from spyre_bench.cliutil import UsageError
 
 POLL_S = 0.5
 DEFAULT_TIMEOUT_S = 3600
 LANDED_POLL_S = 5
+CASE_LABEL = "bench.case"
 INGEST_BASE = ["{python}", "-I", "-m", "spyre_clickhouse_ingest", "results"]
 # perf-kernel takes the engine's --run-id verbatim; the bundle profiles derive their own run_id from the run key.
 BUNDLE_TAIL = [
@@ -54,7 +66,7 @@ BUNDLE_TAIL = [
     "--arch",
     "{arch}",
     "--trigger-type",
-    "perf",
+    "{test_type}",
     "--jenkins-run-key",
     "{run_key}",
     "--schema",
@@ -142,6 +154,12 @@ def check_records(plan):
         pin = rec.get("pinning")
         if pin is not None and not (isinstance(pin, dict) and isinstance(pin.get("policy", "none"), str)):
             raise UsageError(f"{where} ({rec['name']}): pinning must be a mapping with a string policy or null")
+        if (pin or {}).get("layout") == "ranks" and not any(
+            "{" + pinning_run.WRAPPER_TOKEN + "}" in str(w) for w in rec.get("command") or ()
+        ):
+            raise UsageError(
+                f"{where} ({rec['name']}): cpu_pinning layout ranks needs the command to run behind {{pin_wrapper}}"
+            )
         labels = rec.get("labels")
         if labels is not None and not (
             isinstance(labels, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in labels.items())
@@ -162,6 +180,11 @@ def select_cases(plan, wanted):
     return [r for r in plan["cases"] if r["action"] == "run" and (not wanted or r["name"] in wanted)]
 
 
+def repeat_subdir(repeat):
+    """The one spelling of a repeat's directory name, shared by raw_repeat_dir and the repeat dir."""
+    return f"repeat-{int(repeat):03d}"
+
+
 def repeat_schedule(rec):
     """[(repeat, cache)]: engine-driven repeats, cold then warm for cache both; numbering is continuous from 1."""
     caches = ["cold", "warm"] if rec.get("cache") == "both" else [rec.get("cache") or "warm"]
@@ -178,9 +201,12 @@ def run_values(rec, ctx, repeat, cache, raw_dir, repeat_dir):
         "cache": cache,
         "profile_level": rec.get("profile_level") or "off",
         "raw_dir": raw_dir,
+        # Under raw_dir, so fixed output filenames stay per-repeat and still reach the ingest.
+        "raw_repeat_dir": str(Path(raw_dir) / repeat_subdir(repeat)),
         "repeat_dir": repeat_dir,
         "out_dir": ctx["out"],
         "python": sys.executable,
+        "pin_wrapper": str(Path(repeat_dir) / pinning_run.WRAPPER_NAME),
     }
 
 
@@ -193,7 +219,10 @@ def command_env(rec, vals, quiet, pass_env=(), pass_prefixes=()):
         "BENCH_REPEATS": str(vals["repeats"]),
         "BENCH_CACHE": vals["cache"],
         "BENCH_PROFILE_LEVEL": vals["profile_level"],
+        # Profiler bookkeeping makes GC pauses dominate a measured window.
+        "BENCH_GC_FREEZE": "1" if vals["profile_level"] != "off" else "0",
         "BENCH_RAW_DIR": vals["raw_dir"],
+        "BENCH_RAW_REPEAT_DIR": vals["raw_repeat_dir"],
         "BENCH_REPEAT_DIR": vals["repeat_dir"],
         "BENCH_SUBJECT_ID": vals["subject_id"],
         **({"BENCH_QUIET": "1"} if quiet else {}),
@@ -308,12 +337,32 @@ def finish_pumps(proc, pumps):
 
 
 def execute_command(
-    argv, env, cwd, out_path, err_path, timeout_s, pin, device_numa, popen, max_log=DEFAULT_LOG_BYTES, truncated=None
+    argv,
+    env,
+    cwd,
+    out_path,
+    err_path,
+    timeout_s,
+    pin,
+    device_numa,
+    popen,
+    max_log=DEFAULT_LOG_BYTES,
+    truncated=None,
+    markers=None,
+    sys_root="/sys",
+    proc_root="/proc",
+    throttle=None,
 ):
     """(returncode | None, reason, pinning props | None). Logs are capped; the group is killed on timeout or interrupt.
 
+    `pin` is the request the process tree is judged against; `markers` (wrapper paths, possibly empty) tells the observer
+    the engine launched the tree under a pinning tool, so samples taken while it is still that tool are skipped.
+
     `truncated`, when given, receives "stdout" / "stderr" for each capped log. A log that could not be written turns a
     zero exit into reason `log_write_failed:<errno>`; output a detached process writes after the command exits is dropped.
+
+    `throttle`, when given, receives the cgroup CPU bandwidth samples taken either side of the command as
+    [before, after]; either may be None when the cgroup is not observable (see throttling.sample).
     """
     samples = []
     try:
@@ -331,12 +380,19 @@ def execute_command(
     pumps = [Capture(proc.stdout, out_path, max_log), Capture(proc.stderr, err_path, max_log)]
     for pump in pumps:
         pump.start()
+    # Counters are cumulative, so the case is the difference across this pair.
+    before = throttling.sample(proc.pid, proc_root, sys_root) if throttle is not None else None
+    started = placement.starttime(proc.pid) if pin else None
     deadline = time.monotonic() + timeout_s
     result = None
     try:
         while result is None:
             if pin:
-                samples.append(placement.verify_pinning(pin, proc.pid, device_numa))
+                sample = placement.verify_pinning(
+                    pin, proc.pid, device_numa, sys_root=sys_root, expected_starttime=started, markers=markers
+                )
+                if sample is not None:
+                    samples.append(sample)
             try:
                 rc = proc.wait(timeout=max(0.01, min(POLL_S, deadline - time.monotonic())))
                 result = (rc, "" if rc == 0 else f"exit_{rc}")
@@ -348,6 +404,8 @@ def execute_command(
         kill_group(proc)  # an interrupt or SIGTERM to spyre-bench must not leave the benchmark on the device
         raise
     finally:
+        if throttle is not None:
+            throttle[:] = [before, throttling.resample(before)]
         reap_group(proc)
         finish_pumps(proc, pumps)
     if truncated is not None:
@@ -402,6 +460,47 @@ def read_sidecar(repeat_dir, max_bytes=DEFAULT_METRICS_BYTES):
     return samples, props, warm if isinstance(warm, int) and warm >= 0 else 0, notes
 
 
+def declared_cpu(rec, ctx):
+    """The Environment's requested host CPU count for the case, or None.
+
+    Declarative in the catalog and honoured by the placer, so it is what an
+    observed quota is held against.
+    """
+    env = rec.get("environment")
+    cat = ctx.get("catalog")
+    if not env or cat is None:
+        return None
+    spec = cat.effective("Environment", env) or {}
+    cpu = ((spec.get("host") or {}).get("resources") or {}).get("cpu")
+    return cpu if isinstance(cpu, int) and cpu > 0 else None
+
+
+def bandwidth_notes(rec, bw, ctx):
+    """Warnings about the CPU bandwidth a case actually got; never fatal.
+
+    A quota below what the Environment declares, or an affinity mask wider than
+    the quota, skews every wall-clock number: the stack sizes thread pools from
+    the mask and the kernel then freezes it periodically. The run proceeds and
+    the number lands flagged, so the evidence survives.
+    """
+    quota = bw.get("run.exec.cpu_quota_cores")
+    if quota is None:
+        return []
+    out = []
+    declared = declared_cpu(rec, ctx)
+    if declared is not None and float(quota) < declared:
+        out.append(f"cgroup CPU quota is {quota} cores but the Environment declares {declared}")
+    if bw.get("run.exec.cpu_oversubscribed") == "true":
+        out.append(f"affinity mask is wider than the {quota}-core quota, so threads will oversubscribe it")
+    if bw.get("run.clean.throttled") == "true":
+        pct = bw.get("run.clean.throttled_pct")
+        periods = bw.get("run.clean.throttle_periods")
+        out.append(f"the cgroup was CPU-throttled in {periods} periods ({pct}% of the case)")
+    for note in out:
+        print(f"warning: case {rec['name']}: {note}", file=sys.stderr)
+    return out
+
+
 def run_case(rec, ctx, popen):
     """Execute every repeat of one case; returns the case outcome (see run.json)."""
     out = ctx["out"]
@@ -439,20 +538,30 @@ def run_case(rec, ctx, popen):
     timeout_s = (float(rec.get("timeout_min") or 0) * 60) or DEFAULT_TIMEOUT_S
     if ctx["timeout"]:
         timeout_s = min(timeout_s, ctx["timeout"])
-    pin = rec.get("pinning")
-    pin = pin if pin and (pin.get("policy", "none") != "none" or pin.get("require_verified")) else None
     device_numa = (ctx["env_file"].get("fingerprint") or {}).get("env.fp.device.numa_node", "")
+    try:
+        pinned = pinning_run.prepare(rec.get("pinning"), device_numa, ctx["sys_root"])
+    except pinning_plan.PinningError as e:
+        raise UsageError(f"case {rec['name']}: {e}") from None
+    outcome["_notes"] += pinned.notes
+    pin = pinned.observer_request() if pinned.observes else None
+    uses_wrapper = any("{" + pinning_run.WRAPPER_TOKEN + "}" in str(w) for w in rec["command"])
+    # Only for a command that asks for it: raw/ stays untouched for every other case.
+    uses_raw_repeat = any("{raw_repeat_dir}" in str(w) for w in rec["command"])
     sidecar_seen = False
     for repeat, cache in schedule:
-        rdir = case_dir / f"repeat-{repeat:03d}"
+        rdir = case_dir / repeat_subdir(repeat)
         planfile.fresh_dir(out, rdir)
         vals = run_values(rec, ctx, repeat, cache, str(raw_dir), str(rdir))
+        if uses_raw_repeat:
+            planfile.ensure_dirs(out, Path(vals["raw_repeat_dir"]))
         try:
             argv = planfile.render_tokens(rec["command"], vals, RUN_PHASE_TOKENS, f"case {rec['name']}")
         except ValueError as e:
             raise UsageError(str(e)) from None
+        argv = pinned.wrap(argv, rdir, uses_wrapper)
         started = now()
-        capped = []
+        capped, bandwidth = [], []
         rc, reason, pinning = execute_command(
             argv,
             command_env(rec, vals, ctx["quiet"], ctx["pass_env"], ctx["pass_prefixes"]),
@@ -465,8 +574,17 @@ def run_case(rec, ctx, popen):
             popen,
             max_log=ctx["max_log"],
             truncated=capped,
+            markers=pinned.markers(rdir),
+            sys_root=ctx["sys_root"],
+            proc_root=ctx["proc_root"],
+            throttle=bandwidth,
         )
+        pinning = pinned.recorded(pinning)
         ended = now()
+        window_s = (ended - started).total_seconds()
+        bw = throttling.props(*(bandwidth or [None, None])[:2], window_s)
+        if repeat == schedule[0][0]:
+            outcome["_notes"] += bandwidth_notes(rec, bw, ctx)
         samples, props, warm, notes = read_sidecar(rdir, ctx["max_metrics"])
         sidecar_seen = sidecar_seen or (rdir / "metrics.json").is_file()
         notes += [f"{name} log truncated at {ctx['max_log']} bytes" for name in capped]
@@ -485,8 +603,9 @@ def run_case(rec, ctx, popen):
             "reason": reason,
             "started_at": cliutil.utc_stamp(started),
             "ended_at": cliutil.utc_stamp(ended),
-            "duration_s": round((ended - started).total_seconds(), 3),
+            "duration_s": round(window_s, 3),
             **({"pinning": pinning} if pinning else {}),
+            **({"bandwidth": bw} if bw else {}),
             **({"notes": notes} if notes else {}),
         }
         planfile.write_file(out, rdir / "status.json", planfile.dump(info))
@@ -496,7 +615,13 @@ def run_case(rec, ctx, popen):
                 "run.repeat": repeat,
                 "status": status,
                 "samples": samples if status == "ok" else {},
-                "props": {**props, "run.cache": cache, **(pinning or {})},
+                "props": {
+                    **props,
+                    "run.cache": cache,
+                    "run.profile_level": vals["profile_level"],
+                    **(pinning or {}),
+                    **bw,
+                },
                 "warmup_discarded": warm,
             }
         )
@@ -505,12 +630,13 @@ def run_case(rec, ctx, popen):
     outcome["reason"] = "repeats_failed" if failed else ""
     planfile.write_file(out, case_dir / "case.json", case_record)  # a benchmark may have replaced it meanwhile
     planfile.ensure_dirs(out, raw_dir)
-    empty = not any(raw_dir.iterdir())
+    # Files, not entries: the per-repeat subdirs exist before the command runs, so an empty tree has entries.
+    empty = not any(f.is_file() for f in raw_dir.rglob("*"))
     if not failed and empty and (ctx["ingest"] or not (sidecar_seen or rec.get("allow_empty"))):
         outcome.update(status="failed", reason="no_output")  # exit 0 with nothing recorded is not a run
     size = sum(f.stat().st_size for f in raw_dir.rglob("*") if f.is_file())
     if size > ctx["max_raw"]:
-        outcome["_notes"] = [f"raw output is {size} bytes, over the {ctx['max_raw']} byte warning threshold"]
+        outcome["_notes"] += [f"raw output is {size} bytes, over the {ctx['max_raw']} byte warning threshold"]
     return outcome
 
 
@@ -552,8 +678,16 @@ def build_case_result(cat, rec, outcome, ctx):
     ]
     purpose = ctx["plan"].get("purpose") or ""
     validity = None
-    policy = cat.policy.spec if cat.policy else None
-    if policy and purpose in policy["purposes"]:
+    pol_doc = cat.policy_of(case)
+    policy = pol_doc.spec if pol_doc else None
+    if policy and purpose in policy["purposes"] and case["type"] == "quality":
+        ok = [r for r in outcome["_repeats"] if r["status"] == "ok"]
+        want = quality.expected(case)
+        state, reasons = quality.validity_of(
+            policy, purpose, [quality.repeat_facts(r, want) for r in ok], measured=any(r["samples"] for r in ok)
+        )
+        validity = (state, reasons, purpose, "internal")
+    elif policy and purpose in policy["purposes"]:
         ok = [r for r in outcome["_repeats"] if r["status"] == "ok"]
         warm_ok = [r for r in ok if r["props"].get("run.cache") != "cold"]  # cold repeats discard nothing by design
         facts = {
@@ -565,6 +699,8 @@ def build_case_result(cat, rec, outcome, ctx):
             "cv_pct": cv_pct(outcome["_repeats"]),
             "warmup_discarded": min([r["warmup_discarded"] for r in warm_ok or ok] or [0]),
             "placement": bool(placement_["nodes"]),
+            # The requirement comes from the policy row; facts carry the observation only.
+            **throttling.validity_facts("any", [r["props"] for r in ok]),
         }
         state, reasons = engine.validity_of(policy, purpose, facts)
         validity = (state, reasons, purpose, "internal")
@@ -578,9 +714,13 @@ def build_case_result(cat, rec, outcome, ctx):
         envf.get("observations") or {},
         rec.get("labels") or {},
         reps,
-        request={"name": env_name, "spec_digest": cat.digest("Environment", env_name)} if env_name else None,
+        request={"name": env_name, "spec_digest": engine.request_digest(cat, env_name, rec.get("pinning"))}
+        if env_name
+        else None,
         validity=validity,
+        pinning=rec.get("pinning"),
     )
+    result["metadata"]["labels"] = {CASE_LABEL: rec["name"]}  # the Result is named after its run; analyses name cases
     dropped = sorted(set(envf.get("fingerprint") or {}) - set(fingerprint))
     return result, (f"fingerprint keys not in the registry were dropped: {dropped}" if dropped else "")
 
@@ -629,6 +769,7 @@ def ingest_commands(outcomes, recs, ctx):
             "out_dir": ctx["out"],
             "case": rec["name"],
             "profile": profile,
+            "test_type": rec.get("test_type") or "perf",
         }
         custom = bool(ctx["ingest_cmd"] or rec.get("ingest"))
         try:
@@ -815,6 +956,11 @@ def terminate_as_interrupt():
 def render_commands(plan, selected, ctx):
     lines = []
     for rec in selected:
+        device_numa = (ctx["env_file"].get("fingerprint") or {}).get("env.fp.device.numa_node", "")
+        try:
+            pinned = pinning_run.prepare(rec.get("pinning"), device_numa, ctx["sys_root"])
+        except pinning_plan.PinningError as e:
+            raise UsageError(f"case {rec['name']}: {e}") from None
         for repeat, cache in repeat_schedule(rec):
             vals = run_values(rec, ctx, repeat, cache, f"<out>/cases/{planfile.slug(rec['name'])}/raw", "<repeat_dir>")
             try:
@@ -825,6 +971,8 @@ def render_commands(plan, selected, ctx):
                 )
             except ValueError as e:
                 raise UsageError(str(e)) from None
+            if argv and pinned.launches:
+                argv = pinned.plan.prefix(pinned.tool) + argv
             lines.append({"case": rec["name"], "repeat": repeat, "cache": cache, "argv": argv})
     return lines
 
@@ -899,12 +1047,15 @@ def execute(a, st=None, popen=subprocess.Popen):
         "workdir": workdir,
         "timeout": timeout,
         "env_file": envf,
+        "sys_root": cliutil.pick(a.sys_root, "BENCH_SYS_ROOT", "/sys"),
+        "proc_root": cliutil.pick(a.proc_root, "BENCH_PROC_ROOT", "/proc"),
         "quiet": cliutil.flag_on(a.quiet, "BENCH_QUIET"),
         "ingest_cmd": cliutil.pick(a.ingest_cmd, "BENCH_INGEST_CMD"),
         "ingest_timeout": ingest_timeout,
     }
     # A catalog is used only when one is named: ./benchmarks of whatever directory we happen to be in is not.
-    cat = cliutil.open_catalog(a.catalog, a.central, a.pack, required=False, implicit=False)
+    cat = cliutil.open_catalog(a.catalog, a.central, a.pack, required=False, implicit=False, suites=a.suite_dir)
+    ctx["catalog"] = cat  # bandwidth_notes holds the observed quota against host.resources.cpu
     if cat is not None:
         check_catalog(cat, selected)
     if want_ingest and not a.dry_run:
@@ -1233,6 +1384,8 @@ def parser():
     ap.add_argument(
         "--max-raw-bytes", help="raw output size that triggers a warning (BENCH_MAX_RAW_BYTES, default 1 GiB)"
     )
+    ap.add_argument("--sys-root", help=argparse.SUPPRESS)  # test hook: a described host topology instead of /sys
+    ap.add_argument("--proc-root", help=argparse.SUPPRESS)  # test hook: a described process tree instead of /proc
     ap.add_argument("--dry-run", action="store_true", help="print the commands; create and run nothing")
     ap.add_argument("--json", action="store_true", help="print run.json (or the dry-run commands)")
     return ap
