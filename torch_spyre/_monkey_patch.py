@@ -681,9 +681,9 @@ def _patch_tensor_for_spyre():
                 "torch.full with device_layout= only supports float16 and float32, "
                 f"got {dtype}"
             )
-        from torch_spyre._inductor.customops import check_layout_size
-
-        check_layout_size(device_layout, size)
+        # The layout is checked against size inside spyre::full_with_layout (and its
+        # fake kernel), not here: Dynamo inlines this wrapper, and checking the size
+        # here would specialize a dynamic size before the lowering can reject it.
         return torch.ops.spyre.full_with_layout(
             list(size),
             float(fill_value),
