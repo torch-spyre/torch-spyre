@@ -186,14 +186,14 @@ from types import SimpleNamespace
 import torch
 from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
 from torch_spyre._inductor.scratchpad.plan_solver import (
-    BufferType, CoreDivision, CoreDivisionBuffer, TileAxis, TileSpec,
+    BufferType, CoreDivisionAndTiling, CoreDivisionBuffer, TileAxis, TileSpec,
 )
 
 import sitecustomize
 import _spyre_allocation_capture as hook
 buffer = CoreDivisionBuffer(
     name="cut_tile", size=8192, uses=[0, 2],
-    core_divisions=[CoreDivision(tiling=TileSpec((TileAxis(0, 2),)))],
+    core_divisions=[CoreDivisionAndTiling(tiling=TileSpec((TileAxis(0, 2),)))],
     op_position=0, boundary=BufferType.Output,
 )
 solver = CpSatLayoutSolver([buffer], 8192)

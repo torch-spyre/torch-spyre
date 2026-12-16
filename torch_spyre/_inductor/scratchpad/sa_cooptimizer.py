@@ -114,7 +114,7 @@ from torch_spyre._inductor.pass_utils import iteration_space_from_op
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from torch_spyre._inductor.scratchpad.coarse_tiling import TileReads
     from torch_spyre._inductor.scratchpad.lx_relayout import RelayoutCandidate
-    from torch_spyre._inductor.scratchpad.plan_solver import CoreDivision
+    from torch_spyre._inductor.scratchpad.plan_solver import CoreDivisionAndTiling
 
 logger = get_inductor_logger("scratchpad.sa_cooptimizer")
 
@@ -196,14 +196,14 @@ _SOLVER_CHOSE_SPILL = "spilled by solver (no residency benefit / no room)"
 _UNPRICED = -1
 
 
-def _work_slices(op, division: "CoreDivision") -> dict:
+def _work_slices(op, division: "CoreDivisionAndTiling") -> dict:
     """Restore a complete symbol-keyed split map from a sparse candidate."""
     return {
         symbol: division.splits.get(symbol, 1) for symbol in iteration_space_from_op(op)
     }
 
 
-def _canonical_key(division: "CoreDivision") -> tuple:
+def _canonical_key(division: "CoreDivisionAndTiling") -> tuple:
     """A hashable identity for ``division`` within its op's symbol namespace.
 
     Split keys are the producer's own iteration symbols, so this compares only
@@ -274,7 +274,7 @@ class DivisionConfig:
     objective's ``sym_division`` binding read it.
     """
 
-    division: "CoreDivision"
+    division: "CoreDivisionAndTiling"
     menu_index: Optional[int]
     position_disambiguates: bool = False
     key: tuple = field(init=False)
@@ -310,7 +310,9 @@ class DivisionConfig:
         return self.division.tiling.output_tile_count
 
 
-def _one_axis_apart(left: "CoreDivision", right: "CoreDivision") -> bool:
+def _one_axis_apart(
+    left: "CoreDivisionAndTiling", right: "CoreDivisionAndTiling"
+) -> bool:
     """Whether two divisions differ in exactly one axis's factor.
 
     Compared over the union of both split maps, since a factor of 1 is dropped
@@ -467,7 +469,7 @@ class _GeneratedDivisions(_DivisionSource):
     def seed(self) -> DivisionConfig:
         return self.seed_config
 
-    def config_for(self, division: "CoreDivision") -> DivisionConfig:
+    def config_for(self, division: "CoreDivisionAndTiling") -> DivisionConfig:
         """``division`` as a config of this buffer's."""
         key = _canonical_key(division)
         if key not in self._config_cache:
@@ -739,7 +741,7 @@ class _ViewRelation(_EdgeRelation):
             )
         return self._compatible[pair]
 
-    def _carried(self, division: "CoreDivision") -> "CoreDivision":
+    def _carried(self, division: "CoreDivisionAndTiling") -> "CoreDivisionAndTiling":
         if self.carries(division.tiling):
             return division
         return replace(division, tiling=_UNTILED)
@@ -795,7 +797,7 @@ class _ChildResult:
     state in a picklable form, which the parent rebuilds.
 
     No config, packer or source crosses the process boundary: only plain
-    values and, for a generated division, the ``CoreDivision`` itself. The
+    values and, for a generated division, the ``CoreDivisionAndTiling`` itself. The
     permutation, with the sizes, eligibility and lifetimes, determines the
     placement, so the parent can rebuild the packer from it; it then checks
     the addresses and score it gets against ``addresses`` and ``score``. The
