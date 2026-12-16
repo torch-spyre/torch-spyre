@@ -56,11 +56,6 @@ _EAGER_CONV_REJECT = (
     r"batchmatmul on DataFormats\.IEEE_FP32",
 )
 EAGER_REJECT = {
-    "yolo26_BatchNorm2d": (
-        NotImplementedError,
-        "#1889",
-        r"aten::native_batch_norm",
-    ),
     "yolo26_MaxPool2d": (
         NotImplementedError,
         "#6790",
