@@ -29,7 +29,7 @@ import dataclasses
 import math
 import operator
 import threading
-from typing import Any, Callable, Optional, Sequence, Union
+from typing import Any, Callable, NoReturn, Optional, Sequence, Union
 
 import numpy as np
 import torch
@@ -1926,13 +1926,33 @@ def spyre_batch_norm(
     cudnn_enabled: bool,
 ) -> torch.Tensor:
     if training or running_mean is None or running_var is None:
-        raise Unsupported(
-            "spyre_batch_norm: only inference mode (training=False with running "
-            "stats) is supported"
-        )
+        _reject_batch_norm_training()
     return _spyre_batch_norm_inference(
         input, weight, bias, running_mean, running_var, eps
     )
+
+
+def _reject_batch_norm_training() -> NoReturn:
+    raise Unsupported(
+        "spyre_batch_norm: only inference mode (training=False with running "
+        "stats) is supported"
+    )
+
+
+# Under torch.compile, aten.batch_norm is traced into one of the variants
+# below before Spyre decompositions run, so a training-mode call never reaches
+# spyre_batch_norm.  Without these overrides the stock decompositions would
+# lower batch statistics through a var_mean reduction, which fails later with
+# an unrelated error.  Reject them here with the same message.
+@register_spyre_decompositions(
+    [
+        torch.ops.aten._native_batch_norm_legit_functional.default,
+        torch.ops.aten._native_batch_norm_legit.default,
+        torch.ops.aten._native_batch_norm_legit.no_stats,
+    ]
+)
+def spyre_native_batch_norm_legit_training(*args: Any, **kwargs: Any) -> NoReturn:
+    _reject_batch_norm_training()
 
 
 @register_spyre_decompositions(

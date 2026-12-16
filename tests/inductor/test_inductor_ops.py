@@ -15975,7 +15975,11 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             x.dim(), torch.nn.BatchNorm2d
         )
         affine = weight is not None
-        bn = bn_cls(x.size(1), affine=affine, dtype=x.dtype).eval()
+        # Frozen params: spyre custom ops register no autograd formula, so a
+        # requires_grad weight would make AOTAutograd trace a backward.
+        bn = (
+            bn_cls(x.size(1), affine=affine, dtype=x.dtype).eval().requires_grad_(False)
+        )
         with torch.no_grad():
             bn.running_mean.copy_(running_mean)
             bn.running_var.copy_(running_var)
@@ -16002,20 +16006,29 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         x, running_mean, running_var, weight, bias = (
             t.to(dev) for t in (x, running_mean, running_var, weight, bias)
         )
+        ours = "only inference mode"
+        # name: (fn, eager message, compiled message).  Compiled without running
+        # stats, PyTorch's own meta check rejects the call while Dynamo traces,
+        # before any Spyre decomposition runs.
         cases = {
-            "training": lambda x: F.batch_norm(
-                x, running_mean, running_var, weight, bias, training=True
+            "training": (
+                lambda x: F.batch_norm(
+                    x, running_mean, running_var, weight, bias, training=True
+                ),
+                ours,
+                ours,
             ),
-            "no_running_stats": lambda x: F.batch_norm(
-                x, None, None, weight, bias, training=False
+            "no_running_stats": (
+                lambda x: F.batch_norm(x, None, None, weight, bias, training=False),
+                ours,
+                "running_mean must be defined in evaluation mode",
             ),
         }
-        msg = "only inference mode"
-        for name, fn in cases.items():
+        for name, (fn, eager_msg, compiled_msg) in cases.items():
             with self.subTest(case=name):
-                with pytest.raises(Exception, match=msg):
+                with pytest.raises(Exception, match=eager_msg):
                     fn(x)
-                with pytest.raises(Exception, match=msg):
+                with pytest.raises(Exception, match=compiled_msg):
                     torch.compile(fn)(x)
 
     @pytest.mark.filterwarnings("ignore::torch_spyre.ops.fallbacks.FallbackWarning")
