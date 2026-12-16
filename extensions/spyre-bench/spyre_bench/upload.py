@@ -33,7 +33,9 @@ from spyre_bench import cliutil, ingest_adapter
 from spyre_bench.cliutil import UsageError
 
 UPLOAD_SCHEMA = "bench.upload/1"
-TEST_TYPES = ("perf", "quality")
+# The tiers a results bundle may declare, as the ingest's offline.BENCHMARK_TEST_TYPES admits them:
+# the legacy pair plus this engine's own two legs, so a bench run can label its upload as one.
+TEST_TYPES = ("perf", "quality", "bench", "bench-quality")
 SEAL_TRUST = ("lab", "external")
 
 

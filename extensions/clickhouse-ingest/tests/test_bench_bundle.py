@@ -185,6 +185,18 @@ def ingest(path, trust="", dry_run=False, **over):
         return bundle._ingest(root, args)
 
 
+@pytest.mark.parametrize("tier", offline.BENCHMARK_TEST_TYPES)
+def test_a_bench_bundle_seals_at_every_benchmark_tier(tmp_path, tier):
+    """Its own two tiers included: spyre-bench's timing and score legs are what `bench` is for, so
+    refusing to seal them was the last thing stopping a leg from labelling its upload honestly."""
+    out = seal(
+        tmp_path, run_dir(tmp_path, result()), f"{tier}.tgz", "--trigger-type", tier
+    )
+    with offline.opened(out) as root:
+        meta = offline.check(root)
+    assert (meta["kind"], meta["test_type"]) == ("bench", tier)
+
+
 def test_sealing_drops_the_engines_trust_claim_and_keys_the_run_by_the_engine_run(
     tmp_path, capsys
 ):
