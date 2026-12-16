@@ -26,7 +26,11 @@ used around and inside a compiled graph:
 one call on the host (move it with `.to("spyre")`), and
 `torch_spyre.ops.stateless_uniform(keys, cols)` returns `[len(seeds), cols]`
 float32 uniforms in (0, 1) inside the graph. Element `[r, j]` depends only on
-`seeds[r]`, `offsets[r]` and `j`, so a row draws the same numbers in any batch.
+`seeds[r]`, `offsets[r]` and `j`, so a row draws the same numbers in any batch,
+and a narrower draw is a prefix of a wider one, so separate draws in one step
+need separate offsets or seeds. For an exponential variate use
+`-torch.log1p(-u)`: on the device `-torch.log(u)` is 0 at the largest uniform.
+The values may change between releases, for example with a different generator.
 
 ## Operations Table
 
