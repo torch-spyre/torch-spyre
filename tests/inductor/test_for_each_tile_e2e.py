@@ -1139,33 +1139,46 @@ class TestForEachTileE2E(_DynamoResetTestCase):
             out.cpu().float(), ref, atol=self.ATOL, rtol=self.RTOL
         )
 
-    def test_map_mode_high_rank_matmul_out_dim_2(self):
-        """A broadcast matmul tile stacked along dim 2: a seven-axis fold (#6726).
+    def test_map_mode_high_rank_matmul_every_out_dim(self):
+        """A broadcast matmul tile stacked along each non-zero dim: a seven-axis fold.
 
-        The tile is [2, 4, 24, 8, 32, 48], so scan's stacked output has seven
-        axes, and out_dim=2 makes the fold a copy. Unmerged, that copy failed
-        dbo-opt with "Not enough dimensions" in unary_parallel.ddl.
+        The tile is [2, 4, 24, 8, 32, 48], so scan's stacked output has seven axes,
+        and any out_dim != 0 makes the fold a copy. Unmerged, that copy has seven
+        dimensions, one more than Spyre's identity op takes, and failed with "Not
+        enough dimensions" (#6726). Each out_dim merges different groups, and codegen
+        may split a merged group back apart, so each one is compiled and checked.
         """
         x = cached_xavier((48, 8, 32, 64))
         b = cached_xavier((2, 4, 1, 8, 64, 48), differentiation=1)
         b_spyre = b.to(DEVICE_NAME)
+        tile = 24
+        ref_tiles = [
+            torch.matmul(dl16_round(x[i : i + tile].float()), dl16_round(b.float()))
+            for i in range(0, x.shape[0], tile)
+        ]
 
-        def fn(x):
-            def body(_, tiles):
-                (tile,) = tiles
-                return None, torch.matmul(tile, b_spyre)
+        for out_dim in range(1, 6):
+            with self.subTest(out_dim=out_dim):
+                torch._dynamo.reset()
 
-            _, out = for_each_tile(body, (x,), dims=(0,), tile_size=24, out_dim=2)
-            return out
+                def fn(x, out_dim=out_dim):
+                    def body(_, tiles):
+                        (t,) = tiles
+                        return None, torch.matmul(t, b_spyre)
 
-        compiled = torch.compile(fn, backend="inductor", fullgraph=True)
-        out = compiled(x.to(DEVICE_NAME))
+                    _, out = for_each_tile(
+                        body, (x,), dims=(0,), tile_size=tile, out_dim=out_dim
+                    )
+                    return out
 
-        ref = torch.matmul(dl16_round(x.float()), dl16_round(b.float()))
-        self.assertEqual(tuple(out.shape), (2, 4, 48, 8, 32, 48))
-        torch.testing.assert_close(
-            out.cpu().float(), ref, atol=self.ATOL, rtol=self.RTOL
-        )
+                compiled = torch.compile(fn, backend="inductor", fullgraph=True)
+                out = compiled(x.to(DEVICE_NAME))
+
+                ref = torch.cat(ref_tiles, dim=out_dim)
+                self.assertEqual(tuple(out.shape), tuple(ref.shape))
+                torch.testing.assert_close(
+                    out.cpu().float(), ref, atol=self.ATOL, rtol=self.RTOL
+                )
 
 
 class TestForEachTilePointwiseE2E(_DynamoResetTestCase):

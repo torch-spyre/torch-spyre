@@ -179,12 +179,12 @@ class TestConcreteBehaviourUnchanged(unittest.TestCase):
 
 
 class TestHighRankFold(unittest.TestCase):
-    """A dim != 0 fold copy past six axes is merged down to fit Spyre (#6726).
+    """A fold copy past six axes is merged down to fit Spyre (#6726).
 
-    Spyre lowers the copy to an identity op whose deeptools template has six
-    dimensions, so a seventh fails dbo-opt with "Not enough dimensions". The
-    merged spelling has to be the same tensor, and a fold that already fits has
-    to keep the spelling it always had.
+    Spyre's identity op, which the copy lowers to, takes at most six dimensions,
+    so a seventh fails with "Not enough dimensions". The merged spelling has to be
+    the same tensor, and a fold that already fits, or whose stack is not
+    contiguous, has to keep the spelling it always had.
     """
 
     def test_every_dim_of_a_rank_7_and_8_fold_matches_movedim_flatten(self):
@@ -256,6 +256,20 @@ class TestHighRankFold(unittest.TestCase):
 
         self.assertEqual(len(seen), 1)
         self.assertLessEqual(seen[0], 5)
+
+    def test_a_non_contiguous_stack_keeps_the_plain_spelling(self):
+        # Merging would reshape, and so copy, the whole stack at full rank first.
+        ys = torch.arange(2 * 3 * 2 * 3 * 4 * 5 * 7, dtype=torch.float32)
+        ys = ys.reshape(3, 2, 2, 3, 4, 5, 7).transpose(0, 1)
+        self.assertFalse(ys.is_contiguous())
+
+        with patch.object(fet, "_fold_copy_low_rank") as merged:
+            folded = _stacked_to_full(ys, 3)
+
+        merged.assert_not_called()
+        torch.testing.assert_close(
+            folded, ys.movedim(0, 3).flatten(3, 4), rtol=0, atol=0
+        )
 
     def test_a_fold_that_fits_keeps_the_plain_spelling(self):
         ys = torch.zeros(2, 2, 3, 4, 5, 7)
