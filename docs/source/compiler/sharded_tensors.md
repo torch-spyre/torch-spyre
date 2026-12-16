@@ -260,8 +260,9 @@ Copies a CPU tensor into a sharded Spyre tensor. Arguments:
 * **`non_blocking`** — keyword-only. When `True`, returns once every shard's
   DMA is enqueued, like `tensor.to("spyre", non_blocking=True)`: `tensor`
   may be reused at once, and a DMA error surfaces at
-  `torch.spyre.synchronize()`. Gathering back to the CPU is always
-  blocking.
+  `torch.spyre.synchronize()`. `.cpu()` is always blocking;
+  `.to("cpu", non_blocking=True)` of a `Shard(0)` tensor also returns once
+  every shard's DMA is enqueued.
 
 Returns a plain `torch.Tensor` on the `spyre` device carrying the global
 shape; its storage holds `num_shards` placement slots with shard *i*
@@ -409,8 +410,10 @@ implements:
   shard-local `SpyreTensorLayout`, and contiguous global strides.
 * `copy_sharded` — host↔device copy, one shard at a time through
   `spyre_shard_view`, a single-chunk view of one shard's allocation that
-  keeps the parent storage alive. Copies are blocking, except a
-  whole-tensor host-to-device copy with `non_blocking=True`. A
+  keeps the parent storage alive. Copies are blocking, except, with
+  `non_blocking=True`, a whole-tensor host-to-device copy or a
+  device-to-host copy into dense host slices (`Shard(0)` into a
+  contiguous host tensor). A
   whole-tensor copy avoids waiting on each shard in turn:
   host-to-device, every shard's DMA is enqueued before one synchronize;
   for each shard whose host slice needs repacking, the strided gather
@@ -427,11 +430,12 @@ implements:
   once as a whole-tensor host copy before the scatter (the extra host
   memory a caller pays for such a source); a transposed
   (permuted-contiguous) source keeps its strides in the DCI.
-  Device-to-host, the shards land in two shard-sized staging tensors and
-  each is written into the host tensor while the next shard's DMA is in
-  flight (a strided host slice cannot be a DMA destination, and a
-  contiguous one at a storage offset would be clobbered by the
-  conversion's zero-fill of the bytes before its offset). A box
+  Device-to-host into dense host slices, each shard's DMA writes its
+  slice directly and one synchronize ends the copy. Host slices with gaps
+  (`Shard(1)`) cannot be DMA destinations, because the conversion
+  zero-fills from the start of its destination and would wipe the gaps:
+  the shards land in two shard-sized staging tensors and each is written
+  into the host tensor while the next shard's DMA is in flight. A box
   view (below) is copied to the CPU from only the shards it overlaps, and
   of each only the part inside the box: the part is copied as a view of
   the shard, so the DMA covers only the sticks it spans where the transfer

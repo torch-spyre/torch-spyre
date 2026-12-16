@@ -2355,6 +2355,45 @@ def test_non_blocking_scatter(case):
 
 
 @requires_emulation
+def test_gather_into_host_view_leaves_the_rest():
+    """A Shard(0) gather into a dense view of a larger host tensor writes the
+    view and leaves the host elements around it alone."""
+    n = num_shards()
+    src = _exact_source((4 * n, 64), torch.float16)
+    x = torch.spyre.to_sharded(src, Shard(0), num_shards=n)
+    host_base = torch.full((4 * n + 8, 64), -1, dtype=torch.float16)
+    expected = host_base.clone()
+    expected[4 : 4 + 4 * n] = src
+
+    host_base[4 : 4 + 4 * n].copy_(x)
+
+    assert torch.equal(host_base, expected)
+
+
+@requires_emulation
+def test_non_blocking_gather():
+    """A non-blocking Shard(0) gather returns before its DMAs complete and
+    lands the shards by the next synchronize.
+
+    Compute queued first delays the gather's DMAs, so the stream is still
+    busy at return unless the gather waited for it.
+    """
+    n = num_shards()
+    expected = _exact_source((128 * n, 256), torch.float16)
+    x = torch.spyre.to_sharded(expected, Shard(0), num_shards=n)
+    busy = torch.zeros(4096, 4096, dtype=torch.float16).to("spyre")
+    for _ in range(20):
+        busy = busy + 1
+
+    out = x.to("cpu", non_blocking=True)
+    pending = not torch.spyre.current_stream().query()
+    torch.spyre.synchronize()
+
+    assert pending, "the gather waited for the queued compute"
+    assert torch.equal(out, expected)
+
+
+@requires_emulation
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("dim", [0, 1])
 @pytest.mark.parametrize("box", [False, True], ids=["whole", "box_view"])

@@ -313,7 +313,8 @@ def to_sharded(
     ``non_blocking=True`` returns once every shard's DMA is enqueued, like
     ``tensor.to("spyre", non_blocking=True)``: ``tensor`` may be reused at
     once, and a DMA error surfaces at ``torch.spyre.synchronize()``.
-    ``.cpu()`` is always blocking.
+    ``.cpu()`` is always blocking; ``.to("cpu", non_blocking=True)`` of a
+    ``Shard(0)`` tensor also returns once every shard's DMA is enqueued.
     """
 
     from torch.distributed.tensor import Replicate, Shard
