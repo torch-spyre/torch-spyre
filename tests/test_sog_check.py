@@ -15,6 +15,7 @@
 plan onto it. No device and no compile: graphs are small hand-built chains."""
 
 import dataclasses
+from types import SimpleNamespace
 
 import pytest
 import sympy
@@ -25,6 +26,7 @@ from torch._inductor.ir import FlexibleLayout
 from torch_spyre._C import SpyreTensorLayout
 from torch_spyre._inductor.core_mapping import PerCoreView
 from torch_spyre._inductor.ir import FixedTiledLayout
+from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionAndTiling,
     CoreDivisionBuffer,
@@ -47,7 +49,7 @@ from torch_spyre._inductor.optimizer.nodes import InputNode, PointwiseNode
 from torch_spyre._inductor.optimizer.read_back_allocation import (
     read_back_allocation,
 )
-from torch_spyre._inductor.optimizer.steps import Restickify
+from torch_spyre._inductor.optimizer.steps import CopyOut, Relayout, Restickify
 from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
 
 SPYRE = torch.device("spyre", 0)
@@ -70,8 +72,9 @@ def per_core_view(split):
     )
 
 
-def placed(node, offset, footprint=128):
+def placed(node, offset, footprint=128, view=None):
     node.resident, node.offset, node.footprint = True, offset, footprint
+    node.view = view
     return node
 
 
@@ -124,6 +127,8 @@ def test_always_names_one_function_per_always_on_rule():
         "residency",
         "lx_fit",
         "restickify_where_stick_differs",
+        "steps_read_their_input",
+        "consumer_reads_the_edge_view",
     ]
 
 
@@ -149,6 +154,7 @@ def test_split_in_domain_judges_a_restickify_step_too():
     step = Restickify(
         name="r",
         pinned=True,
+        position=0,
         axes=(ROWS,),
         core_division=CoreDivision(((ROWS, 3),)),
         split_domain={ROWS: (1, 2)},
@@ -204,6 +210,8 @@ def restickified():
     step = Restickify(
         name="r",
         pinned=True,
+        position=0,
+        layout=tiled_layout([4, 128], [1, 0]),
         read_stick_axis=REDUCED,
         write_stick_axis=ROWS,
     )
@@ -228,6 +236,74 @@ def test_restickify_where_stick_differs_rejects_the_same_stick():
 def test_restickify_where_stick_differs_leaves_an_unknown_stick_alone():
     graph, a, b, step = restickified()
     step.write_stick_axis = None
+    assert check_decisions(graph, HARDWARE) == []
+
+
+def test_a_restickify_may_not_read_a_core_sliced_resident_source():
+    graph, a, b, step = restickified()
+    placed(a, 0, view=per_core_view(2))
+    assert [(v.rule, v.subject) for v in check_decisions(graph, HARDWARE)] == [
+        ("steps_read_their_input", "r")
+    ]
+    a.view = per_core_view(1)
+    assert check_decisions(graph, HARDWARE) == []
+
+
+def test_a_restickify_that_slices_its_read_as_its_source_is_sliced_reads_locally():
+    graph, a, b, step = restickified()
+    placed(a, 0, view=per_core_view(2))
+    step.read_view = per_core_view(4)
+    assert rules(check_decisions(graph, HARDWARE)) == ["steps_read_their_input"]
+    step.read_view = per_core_view(2)
+    assert check_decisions(graph, HARDWARE) == []
+
+
+def test_a_relayout_reads_only_a_resident_source():
+    graph, (a, b, _) = chain()
+    relayout = Relayout(position=0, view=per_core_view(2), resident=True, offset=512)
+    relayout.footprint = 128
+    b.in_ports()[0].edge.steps.append(relayout)
+    assert [(v.rule, v.subject[:8]) for v in check_decisions(graph, HARDWARE)] == [
+        ("steps_read_their_input", "Relayout")
+    ]
+    placed(a, 0, view=per_core_view(4))
+    assert check_decisions(graph, HARDWARE) == []
+
+
+def test_a_step_may_change_only_what_its_kind_names():
+    graph, (a, b, _) = chain()
+    placed(a, 0, view=per_core_view(2))
+    relayout = Relayout(position=0, layout=tiled_layout([4, 128], [1, 0]))
+    b.in_ports()[0].edge.steps.append(relayout)
+    assert [v.detail for v in check_decisions(graph, HARDWARE)] == [
+        "changes the layout"
+    ]
+    relayout.layout = None
+    copy_out = CopyOut(position=1, view=per_core_view(4))
+    b.in_ports()[0].edge.steps.append(copy_out)
+    assert [v.detail for v in check_decisions(graph, HARDWARE)] == ["changes the view"]
+
+
+def test_the_consumer_must_read_the_view_its_resident_source_holds():
+    graph, (a, b, _) = chain()
+    placed(a, 0, view=per_core_view(2))
+    port = b.in_ports()[0]
+    port.view = per_core_view(2)
+    assert check_decisions(graph, HARDWARE) == []
+    port.view = per_core_view(4)
+    (violation,) = check_decisions(graph, HARDWARE)
+    assert (violation.rule, violation.subject) == (
+        "consumer_reads_the_edge_view",
+        "n1.in0",
+    )
+
+
+def test_the_consumer_view_is_waived_when_a_copy_out_cuts_the_edge():
+    graph, (a, b, _) = chain()
+    placed(a, 0, view=per_core_view(2))
+    port = b.in_ports()[0]
+    port.view = per_core_view(4)
+    port.edge.steps.append(CopyOut(position=0, resident=False))
     assert check_decisions(graph, HARDWARE) == []
 
 
@@ -274,6 +350,28 @@ def test_a_tile_on_the_stick_dim_holds_whole_sticks(extent, count, cuts):
     assert rules(check_decisions(graph, HARDWARE)) == expected
 
 
+def test_a_resident_tile_that_is_copied_out_may_not_split_a_reduction():
+    graph, (a, b, _) = chain()
+    placed(a, 0)
+    a.core_division = CoreDivision(((REDUCED, 2),))
+    assert check_decisions(graph, HARDWARE) == []
+    b.in_ports()[0].edge.steps.append(CopyOut(position=0, resident=False))
+    assert [(v.rule, v.subject) for v in check_decisions(graph, HARDWARE)] == [
+        ("RESIDENT_TILE_UNREDUCED", "n0")
+    ]
+    a.core_division = CoreDivision()
+    assert check_decisions(graph, HARDWARE) == []
+
+
+def test_a_copy_out_lives_in_hbm():
+    graph, (_, b, _) = chain()
+    copy_out = CopyOut(position=0, resident=True, offset=0, footprint=128)
+    b.in_ports()[0].edge.steps.append(copy_out)
+    assert "COPY_OUT_IN_HBM" in rules(check_decisions(graph, HARDWARE))
+    copy_out.resident, copy_out.offset, copy_out.footprint = False, None, None
+    assert check_decisions(graph, HARDWARE) == []
+
+
 @pytest.mark.parametrize(
     ("axis", "use"),
     [
@@ -318,22 +416,33 @@ def test_a_violation_names_its_rule_subject_and_detail():
     )
 
 
+LOWERING = SimpleNamespace(operations=[], get_output_names=lambda: [])
+
+
 def solved(name, address, size=130, **fields):
     return LifetimeBoundBuffer(name, size, [0, 1], address=address, **fields)
 
 
 def test_read_back_decides_residency_address_footprint_and_view():
     graph, (a, b, _) = chain()
-    read_back_allocation(graph, HARDWARE, [solved("n0", 256), solved("n1", None)])
-    assert (a.resident, a.offset, a.footprint) == (True, 256, 256)
+    view = per_core_view(2)
+    read_back_allocation(
+        graph,
+        HARDWARE,
+        LOWERING,
+        [solved("n0", 256, lx_view=view), solved("n1", None)],
+        [],
+    )
+    assert (a.resident, a.offset, a.footprint, a.view) == (True, 256, 256, view)
     assert (b.resident, b.offset, b.footprint) == (False, None, None)
 
 
 def test_read_back_leaves_every_pinned_field_as_it_was():
     graph, (a, _, _) = chain()
+    pinned_view = per_core_view(4)
     pinned_split = CoreDivision(((ROWS, 4),))
     pinned_tiling = TileSpec((TileAxis(0, 2),))
-    a.resident, a.offset, a.footprint = False, 64, 32
+    a.resident, a.offset, a.footprint, a.view = False, 64, 32, pinned_view
     a.core_division, a.tiling = pinned_split, pinned_tiling
     buffer = CoreDivisionBuffer(
         "n0",
@@ -344,8 +453,9 @@ def test_read_back_leaves_every_pinned_field_as_it_was():
         core_divisions=[CoreDivisionAndTiling({ROWS.symbol: 2})],
         chosen_division=0,
     )
-    read_back_allocation(graph, HARDWARE, [buffer])
+    read_back_allocation(graph, HARDWARE, LOWERING, [buffer], [])
     assert (a.resident, a.offset, a.footprint) == (False, 64, 32)
+    assert a.view is pinned_view
     assert a.core_division is pinned_split and a.tiling is pinned_tiling
 
 
@@ -363,7 +473,25 @@ def test_read_back_gives_a_node_the_chosen_division_and_its_per_core_footprint()
         core_divisions=[CoreDivisionAndTiling(), division],
         chosen_division=1,
     )
-    read_back_allocation(graph, HARDWARE, [buffer])
+    read_back_allocation(graph, HARDWARE, LOWERING, [buffer], [])
     assert a.core_division == CoreDivision(((ROWS, 2), (REDUCED, 2)))
     assert a.footprint == 512
     assert a.tiling is not None and a.tiling.is_untiled
+
+
+def test_read_back_puts_an_accepted_relayout_on_the_consumers_edge():
+    graph, _ = chain(2)
+    parent = solved("n0", 0, size=128)
+    child = LifetimeBoundBuffer("n1", 128, [1, 2], address=0, in_place_parents=["n0"])
+    plan = LXRelayoutPlan(
+        "n0",
+        ("n1",),
+        per_core_view(2),
+        per_core_view(4),
+        2,
+        destination_footprint_bytes=128,
+        destination_address=256,
+    )
+    read_back_allocation(graph, HARDWARE, LOWERING, [parent, child], [plan])
+    (edge,) = graph.data_edges
+    assert [type(step) for step in edge.steps] == [Relayout]

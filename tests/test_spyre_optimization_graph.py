@@ -23,6 +23,7 @@ from unittest.mock import MagicMock
 import pytest
 import sympy
 import torch
+from sympy import Mod
 from torch import fx
 from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import (
@@ -42,6 +43,7 @@ from torch._inductor.virtualized import V, ops
 
 from torch_spyre._C import ElementArrangement, SpyreTensorLayout, get_device_dtype
 from torch_spyre._inductor import config
+from torch_spyre._inductor.core_mapping import PerCoreView
 from torch_spyre._inductor.ir import FixedTiledLayout
 from torch_spyre._inductor.pass_utils import (
     iteration_space_from_op,
@@ -78,6 +80,9 @@ from torch_spyre._inductor.optimizer.nodes import (
     ScatterNode,
 )
 from torch_spyre._inductor.optimizer.steps import (
+    CopyOut,
+    Memory,
+    Relayout,
     Restickify,
 )
 
@@ -91,6 +96,12 @@ def tiled_layout(shape, dtype=torch.float16):
         list(shape), stride, dtype, list(range(len(shape)))
     )
     return FixedTiledLayout(SPYRE, dtype, list(shape), stride, device_layout)
+
+
+def per_core_view(split):
+    return PerCoreView(
+        ((0, split),), ((0, Mod(sympy.Symbol("core_id"), split)),), split
+    )
 
 
 class IrBuilder:
@@ -505,6 +516,36 @@ def test_data_edges_stay_in_consumer_then_port_order_whatever_the_connect_order(
     ]
 
 
+@pytest.mark.parametrize("memory", list(Memory))
+@pytest.mark.parametrize("split", [None, 1, 4], ids=["no view", "unsplit", "split"])
+def test_each_step_class_accepts_what_the_plan_says(memory, split):
+    layout = tiled_layout([4, 128])
+    view = None if split is None else per_core_view(split)
+    sliced_resident = memory is Memory.LX and split == 4
+    assert CopyOut(footprint=0).accepts(layout, view, memory)
+    assert Restickify(footprint=0).accepts(layout, view, memory) is (
+        not sliced_resident
+    )
+    assert Relayout(footprint=0).accepts(layout, view, memory) is (memory is Memory.LX)
+
+
+def test_each_step_class_changes_only_what_its_metadata_names():
+    layout, view = tiled_layout([4, 128]), per_core_view(2)
+    new_layout, new_view = layout.unallocated_copy(), per_core_view(4)
+    assert CopyOut(footprint=0).output(layout, view) == (layout, view)
+    assert Restickify(footprint=0, layout=new_layout).output(layout, view) == (
+        new_layout,
+        view,
+    )
+    assert Restickify(footprint=0, layout=new_layout, view=new_view).output(
+        layout, view
+    ) == (new_layout, new_view)
+    assert Relayout(footprint=0, view=new_view).output(layout, view) == (
+        layout,
+        new_view,
+    )
+
+
 def test_the_config_names_the_shipped_card():
     assert HARDWARE[config.hardware] is SPYRE_V1
 
@@ -582,8 +623,9 @@ def test_only_a_pinned_step_can_be_placed_in_the_program():
 
 def test_a_restickify_step_carries_the_axes_and_division_of_its_op():
     split = CoreDivision()
-    step = Restickify(name="r", core_division=split)
+    step = Restickify(footprint=0, name="r", core_division=split)
     assert step.axes == () and step.core_division is split and step.name == "r"
+    assert Relayout(footprint=0).name is None
 
 
 def padded_layout(shape, stick_dim_order):

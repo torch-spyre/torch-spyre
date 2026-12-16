@@ -225,7 +225,7 @@ def test_a_transposed_read_gets_a_pinned_restickify_step_on_its_edge(builds):
     assert steps
     names = [node.name for node in graph.nodes]
     for step in steps:
-        assert step.pinned
+        assert step.pinned and step.position == 0 and step.footprint is None
         assert step.name not in names
         carrying = [e for e in graph.data_edges if step in e.steps]
         assert carrying and all(e.steps == [step] for e in carrying)

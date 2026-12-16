@@ -19,22 +19,35 @@ the fields the builder left undecided."""
 from collections.abc import Sequence
 from typing import Any
 
+from torch._inductor.dependencies import MemoryDep
+from torch._inductor.graph import GraphLowering
+from torch._inductor.ir import ComputedBuffer
 
+from torch_spyre._inductor.loop_node import all_ops
+from torch_spyre._inductor.pass_utils import _per_core_view_on_buf, op_read_writes
+from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
 from torch_spyre._inductor.scratchpad.plan_solver import (
+    RELAYOUT_COPY_PREFIX,
     CoreDivisionBuffer,
     LifetimeBoundBuffer,
 )
+from torch_spyre._inductor.optimizer.builder import split_domain
 from torch_spyre._inductor.optimizer.graph import (
+    InPort,
     SpyreOptimizationGraph,
 )
 from torch_spyre._inductor.work_division import CoreDivision
 from torch_spyre._inductor.optimizer.hardware import Hardware
 from torch_spyre._inductor.optimizer.nodes import ComputeNode, OpNode
 from torch_spyre._inductor.optimizer.steps import (
+    CopyOut,
+    Relayout,
     Restickify,
     Step,
 )
 from torch_spyre._inductor.scratchpad.utils import round_up_to_alignment
+
+_RELAYOUT_DESTINATION_PREFIX = "__spyre_lx_relayout__"
 
 
 def _fill(entry: OpNode | Step, **values: Any) -> None:
@@ -84,6 +97,7 @@ def _read_buffer(
             entry,
             offset=buffer.address,
             footprint=_footprint(buffer, alignment),
+            view=buffer.lx_view,
         )
     tiled = False
     if (
@@ -99,18 +113,150 @@ def _read_buffer(
     return tiled
 
 
-def read_back_allocation(
-    graph: SpyreOptimizationGraph,
-    hardware: Hardware,
-    allocation: Sequence[LifetimeBoundBuffer],
+def _read_dependency(op: ComputedBuffer, port: InPort) -> MemoryDep | None:
+    """The op's read of the port's buffer: the one at the port's index, else the
+    only one (tiling rewrites the index)."""
+    reads = [
+        dep
+        for dep in op_read_writes(op).reads
+        if isinstance(dep, MemoryDep) and dep.name == port.source
+    ]
+    exact = [dep for dep in reads if dep.index == port.index]
+    return exact[0] if exact else reads[0] if len(reads) == 1 else None
+
+
+def _read_restickify_views(
+    graph: SpyreOptimizationGraph, ops: dict[str, Any], cache: dict
 ) -> None:
-    """Write the solver's plan onto ``graph``: residency, address and size per
-    buffer, and the chosen division and tiling."""
+    for step in graph.order:
+        if not isinstance(step, Restickify) or step.name is None:
+            continue
+        op = ops.get(step.name)
+        if not isinstance(op, ComputedBuffer) or step.read_view is not None:
+            continue
+        reads = [dep for dep in op_read_writes(op).reads if isinstance(dep, MemoryDep)]
+        if len(reads) != 1 or reads[0].is_indirect():
+            continue
+        view, partial, representable = _per_core_view_on_buf(
+            op, reads[0], reads[0].name, cache
+        )
+        if representable and not partial:
+            step.read_view = view
+
+
+def _read_views(graph: SpyreOptimizationGraph, lowering: GraphLowering) -> None:
+    ops = {op.get_name(): op for op in all_ops(lowering.operations)}
+    cache: dict = {}
+    _read_restickify_views(graph, ops, cache)
+    for node in graph.nodes:
+        op = ops.get(node.name)
+        if not isinstance(op, ComputedBuffer):
+            continue
+        for port in node.in_ports():
+            if port.view is not None or port.edge is None:
+                continue
+            dep = _read_dependency(op, port)
+            if dep is None:
+                continue
+            view, _, representable = _per_core_view_on_buf(op, dep, dep.name, cache)
+            if representable:
+                port.view = view
+
+
+def _read_relayouts(
+    graph: SpyreOptimizationGraph,
+    accepted_relayouts: Sequence[LXRelayoutPlan],
+    alignment: int,
+) -> None:
+    """One relayout step per accepted plan, shared by every consumer edge it serves."""
     entries: dict[str, OpNode | Step] = {n.name: n for n in graph.nodes}
     entries.update(
         {s.name: s for s in graph.order if isinstance(s, Step) and s.name is not None}
     )
+    for plan in accepted_relayouts:
+        step = Relayout(
+            resident=plan.destination_address is not None,
+            offset=plan.destination_address,
+            footprint=round_up_to_alignment(
+                plan.destination_footprint_bytes, alignment
+            ),
+            view=plan.destination_view,
+        )
+        for consumer_name in plan.consumer_names:
+            consumer = entries.get(consumer_name)
+            if isinstance(consumer, Restickify):
+                # The restickify op reads the copy, so the copy comes first.
+                assert consumer.position is not None
+                step.position = consumer.position - 1
+                for edge in graph.data_edges:
+                    if any(s is consumer for s in edge.steps):
+                        edge.steps.append(step)
+            elif isinstance(consumer, OpNode):
+                for port in consumer.in_ports():
+                    if port.source == plan.source_name and port.edge is not None:
+                        step.position = len(port.edge.steps)
+                        port.edge.steps.append(step)
+
+
+def _read_cuts(graph: SpyreOptimizationGraph, tiled: set[str]) -> None:
+    """A tiled node read by a node of another nest copies out on each edge across."""
+    for node in graph.nodes:
+        if node.name not in tiled or not isinstance(node, ComputeNode):
+            continue
+        assert node.tiling is not None
+        nest = node.tiling.level_counts
+        out = node.out_port()
+        crossing = [
+            edge
+            for edge in (out.edges if out is not None else ())
+            if not (
+                isinstance(edge.dst.node, ComputeNode)
+                and edge.dst.node.tiling is not None
+                and edge.dst.node.tiling.level_counts == nest
+            )
+        ]
+        for edge in crossing:
+            edge.steps.append(CopyOut(resident=False, position=len(edge.steps)))
+
+
+def _read_tiled_domains(
+    graph: SpyreOptimizationGraph, lowering: GraphLowering, tiled: set[str]
+) -> None:
+    """Give each op the solve tiled the factors its division may take in one tile.
+    The solve judged the division in that frame, where a span floor the whole op
+    has can be lifted, so the domain the builder read off the untiled op does not
+    apply."""
+    if not tiled:
+        return
+    ops = {op.get_name(): op for op in all_ops(lowering.operations)}
+    for entry in graph.order:
+        if entry.name in tiled and isinstance(entry, (ComputeNode, Restickify)):
+            assert entry.tiling is not None
+            entry.split_domain = split_domain(ops[entry.name], entry.axes, entry.tiling)
+
+
+def read_back_allocation(
+    graph: SpyreOptimizationGraph,
+    hardware: Hardware,
+    lowering: GraphLowering,
+    allocation: Sequence[LifetimeBoundBuffer],
+    accepted_relayouts: Sequence[LXRelayoutPlan],
+) -> None:
+    """Write the solver's plan onto ``graph``: residency, address, size and view per
+    buffer, the chosen division and tiling, the consumers' read views, the relayouts
+    and the copy-outs."""
+    entries: dict[str, OpNode | Step] = {n.name: n for n in graph.nodes}
+    entries.update(
+        {s.name: s for s in graph.order if isinstance(s, Step) and s.name is not None}
+    )
+    tiled: set[str] = set()
     for buffer in allocation:
+        if buffer.name.startswith((RELAYOUT_COPY_PREFIX, _RELAYOUT_DESTINATION_PREFIX)):
+            continue
         entry = entries.get(buffer.name)
-        if entry is not None:
-            _read_buffer(entry, buffer, hardware.alignment)
+        if entry is not None and _read_buffer(entry, buffer, hardware.alignment):
+            tiled.add(buffer.name)
+    _read_tiled_domains(graph, lowering, tiled)
+    _read_views(graph, lowering)
+    _read_relayouts(graph, accepted_relayouts, hardware.alignment)
+    _read_cuts(graph, tiled)

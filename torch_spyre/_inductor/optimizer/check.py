@@ -19,6 +19,7 @@ import math
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
+from torch_spyre._inductor.core_mapping import PerCoreView
 from torch_spyre._inductor.optimizer.flags import Optimization, Rule, has
 from torch_spyre._inductor.pass_utils import concretize_expr
 from torch_spyre._inductor.optimizer.graph import (
@@ -32,6 +33,8 @@ from torch_spyre._inductor.optimizer.nodes import (
     ScatterNode,
 )
 from torch_spyre._inductor.optimizer.steps import (
+    CopyOut,
+    Memory,
     Restickify,
     Step,
 )
@@ -57,6 +60,13 @@ def _steps(graph: SpyreOptimizationGraph) -> dict[Step, str]:
         for step in graph.order
         if isinstance(step, Step)
     }
+    for edge in graph.data_edges:
+        for step in edge.steps:
+            if step not in found:
+                src, dst = edge.src.node, edge.dst.node
+                found[step] = (
+                    f"{type(step).__name__}({src and src.name}->{dst and dst.name})"
+                )
     return found
 
 
@@ -177,12 +187,100 @@ def _restickify_where_stick_differs(
     ]
 
 
+def _reads_locally(step: Step, view: PerCoreView | None) -> bool:
+    """A restickify that slices its read as its resident source is sliced reads
+    only its own core's bytes, which is what the cross-frame hazard rules out."""
+    return (
+        isinstance(step, Restickify)
+        and step.read_view is not None
+        and view is not None
+        and step.read_view.same_partition(view)
+    )
+
+
+def _steps_read_their_input(
+    graph: SpyreOptimizationGraph, hardware: Hardware
+) -> list[Violation]:
+    """Walks each edge's steps by position: each accepts what the one before wrote,
+    and changes only what its kind names. A restickify may change the view its new
+    layout implies."""
+    names = _steps(graph)
+    found = []
+    for edge in graph.data_edges:
+        producer = edge.src.node
+        if producer is None or producer.layout is None:
+            continue
+        layout, view = producer.layout, producer.view
+        memory = Memory.LX if producer.resident else Memory.HBM
+        for step in sorted(edge.steps, key=lambda s: s.position or 0):
+            subject = names[step]
+            if not step.accepts(layout, view, memory) and not _reads_locally(
+                step, view
+            ):
+                found.append(
+                    Violation(
+                        "steps_read_their_input", subject, f"cannot read {memory.value}"
+                    )
+                )
+            if (
+                "layout" not in step.CHANGES
+                and step.layout is not None
+                and step.layout.device_layout != layout.device_layout
+            ):
+                found.append(
+                    Violation("steps_read_their_input", subject, "changes the layout")
+                )
+            if (
+                not {"view", "layout"} & step.CHANGES
+                and step.view is not None
+                and not (view is not None and step.view.same_partition(view))
+            ):
+                found.append(
+                    Violation("steps_read_their_input", subject, "changes the view")
+                )
+            new_layout, new_view = step.output(layout, view)
+            layout, view = new_layout, new_view
+            memory = (
+                Memory.HBM
+                if "memory" in step.CHANGES
+                else Memory.LX
+                if step.resident
+                else Memory.HBM
+            )
+    return found
+
+
+def _consumer_reads_the_edge_view(
+    graph: SpyreOptimizationGraph, hardware: Hardware
+) -> list[Violation]:
+    found = []
+    for edge in graph.data_edges:
+        steps = sorted(edge.steps, key=lambda s: s.position or 0)
+        source = steps[-1] if steps else edge.src.node
+        if source is None or not source.resident or edge.dst.view is None:
+            continue
+        expected = edge.read_view()
+        if expected is not None and not edge.dst.view.same_partition(expected):
+            consumer = edge.dst.node
+            found.append(
+                Violation(
+                    "consumer_reads_the_edge_view",
+                    f"{consumer.name if consumer else '?'}.{edge.dst.name}",
+                    f"reads {edge.dst.view} but {source.name or 'its producer'} "
+                    f"holds {expected}",
+                )
+            )
+    return found
+
+
 ALWAYS: tuple[Check, ...] = (
     _split_in_domain,
     _core_budget,
     _residency,
     _lx_fit,
     _restickify_where_stick_differs,
+    _steps_read_their_input,
+    _consumer_reads_the_edge_view,
 )
 
 
@@ -252,9 +350,48 @@ def _tiles_off_stick(
     ]
 
 
+def _cut_nodes(graph: SpyreOptimizationGraph) -> Iterator[ComputeNode]:
+    for node in graph.nodes:
+        out = node.out_port()
+        if (
+            isinstance(node, ComputeNode)
+            and out is not None
+            and any(isinstance(step, CopyOut) for e in out.edges for step in e.steps)
+        ):
+            yield node
+
+
+def _resident_tile_unreduced(
+    graph: SpyreOptimizationGraph, hardware: Hardware
+) -> list[Violation]:
+    return [
+        Violation(
+            "RESIDENT_TILE_UNREDUCED",
+            node.name,
+            "is resident, copied out per tile, and splits a reduction",
+        )
+        for node in _cut_nodes(graph)
+        if node.resident
+        and node.core_division is not None
+        and _reduction_splits(node) > 0
+    ]
+
+
+def _copy_out_in_hbm(
+    graph: SpyreOptimizationGraph, hardware: Hardware
+) -> list[Violation]:
+    return [
+        Violation("COPY_OUT_IN_HBM", subject, "is resident")
+        for step, subject in _steps(graph).items()
+        if isinstance(step, CopyOut) and step.resident
+    ]
+
+
 RULE_CHECKS: dict[Rule, Check] = {
     Rule.ONE_REDUCTION_SPLIT: _one_reduction_split,
     Rule.TILES_OFF_STICK: _tiles_off_stick,
+    Rule.RESIDENT_TILE_UNREDUCED: _resident_tile_unreduced,
+    Rule.COPY_OUT_IN_HBM: _copy_out_in_hbm,
 }
 
 
