@@ -1,7 +1,7 @@
 # This repository's half of the bench-* targets; the generic ones and the
 # BENCH_* plumbing ship with the engine. See `spyre-bench mk`.
 # Advisory only: nothing here depends on the architecture, card count or queue.
-#   make bench-validate | bench-list | bench-explain CASE=... | bench-plan
+#   make bench-validate | bench-list | bench-cases | bench-explain CASE=... | bench-plan
 #        bench-verdict | bench-smoke | bench-nightly-smoke | bench-kernel-cost
 #        bench-case BENCH_CASE_OP=... (the adapter a case's run.command calls)
 
@@ -19,7 +19,7 @@ _bench_fragment := $(shell $(BENCH_MK) mk --path 2>/dev/null)
 # Without the engine the fragment is absent, so the generic targets would not
 # exist and `make bench-validate` would die. Keep the graceful skip.
 ifeq ($(_bench_fragment),)
-bench-validate bench-list bench-explain bench-plan bench-run bench-verdict bench-smoke:
+bench-validate bench-list bench-cases bench-explain bench-plan bench-run bench-verdict bench-smoke:
 	@echo "bench: '$@' needs spyre-bench, which is not installed." >&2; \
 	if [ -n "$(BENCH_REQUIRED)" ] || [ -z "$(BENCH_OPTIONAL)" ]; then \
 		echo "bench: set BENCH_OPTIONAL=1 to skip instead of failing" >&2; exit 2; \

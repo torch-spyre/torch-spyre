@@ -133,10 +133,6 @@ SCALE_MIN = 1.1920928955078125e-07
 # XFAIL definitions: (reason, raises) with the exact exception each tracked issue raises.
 # Every compile failure surfaces from torch.compile as torch._inductor.exc.InductorError
 # (the inner AssertionError / KeyError / RuntimeError / Unsupported is wrapped by it).
-_LAYER_NORM_IN_LOOP = (
-    "F.layer_norm in for_each_tile body: Incompatible ElementArrangement in multi-arg op, op: while_loop, #6612",
-    InductorError,
-)
 _ROW_AXIS_RESHAPE = (
     "view changing the tile row axis: AssertionError affine stride is not divisible by the loop step, #6613",
     InductorError,
@@ -829,6 +825,8 @@ class Case:
     ] = None
     # (issue, message regex): a stable compile-time rejection, asserted not xfailed.
     reject: Optional[tuple[str, str]] = None
+    # A failure that kills the process (device page fault) is a skip, not an xfail.
+    skip_reason: str = ""
     note: str = ""  # models / modules this single test stands in for
 
     def __post_init__(self):
@@ -1494,7 +1492,6 @@ CASES: tuple[Case, ...] = (
         _make_emb_3table_inputs(30528, 768, tag="bert_emb"),
         op="norm",
         n_dyn=2,
-        xfail_reason=_LAYER_NORM_IN_LOOP,
         note="Models: BERT, RoBERTa",
     ),
     Case(
@@ -1562,7 +1559,6 @@ CASES: tuple[Case, ...] = (
         ),
         op="matmul",
         n_dyn=2,
-        xfail_reason=_LAYER_NORM_IN_LOOP,
     ),
     Case(
         "bert_intermediate",
@@ -1595,7 +1591,6 @@ CASES: tuple[Case, ...] = (
         ),
         op="matmul",
         n_dyn=2,
-        xfail_reason=_LAYER_NORM_IN_LOOP,
     ),
     Case(
         "bert_layer_norm",
@@ -1609,7 +1604,6 @@ CASES: tuple[Case, ...] = (
             (1.0 + _w((768,), "b_ln_w", scale=0.1), _w((768,), "b_ln_b", scale=0.1)),
         ),
         op="norm",
-        xfail_reason=_LAYER_NORM_IN_LOOP,
     ),
     Case(
         "bert_token_classifier",
@@ -1643,7 +1637,6 @@ CASES: tuple[Case, ...] = (
             ),
         ),
         op="matmul",
-        xfail_reason=_LAYER_NORM_IN_LOOP,
     ),
     Case(
         "self_output_linear_residual_layer_norm",
@@ -1663,7 +1656,6 @@ CASES: tuple[Case, ...] = (
         ),
         op="matmul",
         n_dyn=2,
-        xfail_reason=_LAYER_NORM_IN_LOOP,
         note="Models: RoBERTa, Granite Embedding",
     ),
     Case(
@@ -1719,7 +1711,6 @@ CASES: tuple[Case, ...] = (
         n_dyn=2,
         # exact: embedding gather copies rows, no arithmetic
         ref_native_dtype=True,
-        xfail_reason=_LAYER_NORM_IN_LOOP,
     ),
     Case(
         "granite_emb_bert_self_attention_qkv",

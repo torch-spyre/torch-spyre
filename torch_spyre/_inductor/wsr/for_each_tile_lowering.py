@@ -112,6 +112,7 @@ from ..pass_utils import (
     format_operations,
     identity_load,
     invalidate_op_read_writes,
+    set_inner_fn,
 )
 
 if TYPE_CHECKING:
@@ -806,6 +807,11 @@ def _body_loop_var(while_op: "ir.WhileLoop") -> sympy.Symbol | None:
 
 _MARKER_MAPS: dict[int, dict[tuple[str, "Dep"], int]] = {}
 """Per-compile marker-map registry, keyed by id(operations).
+
+splice_while_loops edits graph.operations in place (through the loop_node
+helpers), so every loop's map, sibling or nested, merges under the one key
+lookup_marker_dim reads: the live list's. A pass that put a new list in
+graph.operations here would strand the maps recorded before it.
 
 NOT safe to let outlive one compile: CPython aggressively reuses a freed
 list's id, so a stale entry left behind by a prior compile can collide
@@ -1522,7 +1528,7 @@ def _inline_marker_into_consumer(
         ):
             return _orig_inner(*args)
 
-    object.__setattr__(consumer_op.data, "inner_fn", new_inner_fn)
+    set_inner_fn(consumer_op.data, new_inner_fn)
     if isinstance(consumer_op.data, Scatter):
         orig_indexer = consumer_op.data.output_indexer
 
@@ -3619,7 +3625,7 @@ def _contract_exact_stride_input_materializations(
                     with V.set_ops_handler(_AddLoopTermHandler(V.ops, _src, _term)):
                         return _o(*args)
 
-                object.__setattr__(producer.data, "inner_fn", _inner_with_loop_term)
+                set_inner_fn(producer.data, _inner_with_loop_term)
                 invalidate_op_read_writes(producer)
 
         if not contracted_level_names:

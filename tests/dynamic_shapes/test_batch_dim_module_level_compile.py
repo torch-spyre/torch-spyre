@@ -52,6 +52,8 @@ from batch_dim_module_level_common import (
 def _case_param(case: Case):
     """Format pytest parameter with xfail mark if tracked by an open issue."""
     marks = []
+    if case.skip_reason:
+        marks.append(pytest.mark.skip(reason=case.skip_reason))
     if case.xfail_reason:
         reason, raises = case.xfail_reason
         marks.append(pytest.mark.xfail(strict=True, raises=raises, reason=reason))
