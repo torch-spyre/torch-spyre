@@ -857,13 +857,20 @@ def chosen_tilings(
 def apply_chosen_tilings(
     graph: GraphLowering, planned: Sequence[CoreDivisionBuffer]
 ) -> bool:
-    """Apply the coarse tilings ``planned`` carries; whether any was."""
+    """Apply the coarse tilings ``planned`` carries; whether any was.
+
+    A K tiling's fill op runs before the loop, and nothing in the solve's plan
+    divides it, so it joins the ops whose work division is still to do.
+    """
+    from ..work_division import deferred_work_division
+
     choices = chosen_tilings(graph, planned)
     if not choices:
         return False
     for name, spec in choices.items():
         logger.debug("chosen_tiling: %s -> %s", name, spec.label)
     op_count = len(graph.operations)
+    before = {op.get_name() for op in graph.operations}
     try:
         apply_tilings(choices, graph)
     except Unsupported as exc:
@@ -874,6 +881,16 @@ def apply_chosen_tilings(
         raise
     assert len(graph.operations) >= op_count, (
         "coarse tiling apply must not drop operations"
+    )
+    # Before work division nothing is deferred, and this updates a set nobody
+    # keeps, as in ``apply_planner_tilings``.
+    deferred_work_division(graph).update(
+        op.get_name()
+        for op in graph.operations
+        if op.get_name() not in before
+        and not is_looped(op)
+        and isinstance(op, ComputedBuffer)
+        and isinstance(op.data, (Pointwise, Reduction))
     )
     return True
 
@@ -910,7 +927,8 @@ def planned_splits(
 
     A cut's copy op, which the solve never saw, walks the output of the one op
     it drains: it takes that op's division over its output, so each core
-    copies the slice it wrote.
+    copies the slice it wrote. A K tiling's combine op takes it the same way. It
+    also reads the accumulator, which the solve never saw either.
     """
     chosen = {
         buf.name: buf.core_divisions[buf.chosen_division]
@@ -928,9 +946,10 @@ def planned_splits(
             op, JOINT_TILING_AND_DIVISION_ATTR, False
         ):
             reads = {dep.name for dep in op_read_writes(op).reads}
-            if len(reads) != 1 or not reads <= chosen.keys():
+            drains = reads & chosen.keys()
+            if len(drains) != 1 or (reads - drains) & planned_names:
                 continue
-            (drained,) = reads
+            (drained,) = drains
             source, division = ops[drained], chosen[drained]
             wanted = division.output_splits
         else:
@@ -1056,8 +1075,10 @@ def _span_overflow_candidates(
     """Every tiling of ``op`` that may stand in for the planner's (``planned``),
     before :func:`_span_overflow_menu` drops those the solve cannot take.
 
-    The planner's tiling comes first, then the output tilings auto tiling offers
-    the op, with auto tiling's span filter (``_spec_within_read_distance``). The
+    The planner's tiling comes first, then the tilings auto tiling offers the
+    op, with auto tiling's span filter (``_spec_within_read_distance``). Those
+    are output tilings, and reduction (K) tilings where the planner itself may
+    tile the op's reduction range (``_reduction_range_tiling_active``). The
     filter keeps a tiling it cannot evaluate. Whether a tiling is legal is
     checked per tile later: it needs a core split that keeps every span within
     the limit (:func:`_tiling_refusal`). Untiled is never a candidate.
@@ -1070,6 +1091,7 @@ def _span_overflow_candidates(
     if planned is None:
         return []
     from ..wsr.enumerate_tilings import enumerate_tile_options
+    from ..wsr.span_overflow_hint_analysis import _reduction_range_tiling_active
     from .allocator import _op_read_span_is_evaluable, _spec_within_read_distance
 
     max_cores = config.sencores
@@ -1085,10 +1107,11 @@ def _span_overflow_candidates(
         )
     except Unsupported:
         return [planned]
+    k_tiles = _reduction_range_tiling_active(op)
     others = [
         spec
         for spec in options
-        if spec.is_clean
+        if (spec.is_clean or k_tiles)
         and not spec.is_untiled
         and spec != planned
         and _spec_within_read_distance(op, spec, max_cores)
@@ -1097,13 +1120,14 @@ def _span_overflow_candidates(
 
 
 def _op_refusal(op: ComputedBuffer, ctx: _SolveTilingContext) -> Optional[str]:
-    """Why the solve can take no tiling of ``op`` at all, or ``None``: it never
-    tiles a restickify, cannot state a tiling on a division it pins, and leaves
-    ``for_each_tile`` regions to the user."""
+    """Why the solve can take no tiling of ``op`` at all, or ``None``: it cannot
+    state a tiling on a division it pins, and leaves ``for_each_tile`` regions to
+    the user. A restickify with a ``_read_copy_elision_record`` may still be
+    pinned untiled after the menus are fixed, so it is refused too."""
     from ..padding import is_restickify_op
 
-    if is_restickify_op(op, ctx.graph):
-        return "a restickify"
+    if is_restickify_op(op, ctx.graph) and hasattr(op, "_read_copy_elision_record"):
+        return "a restickify whose direct graph-input read is not decided yet"
     reason = ctx.pins.reason(op)
     if reason is not None:
         return f"the solve pins its division ({reason})"
@@ -1113,21 +1137,24 @@ def _op_refusal(op: ComputedBuffer, ctx: _SolveTilingContext) -> Optional[str]:
 
 
 def _tiling_refusal(
-    op: ComputedBuffer, spec: TileSpec, ctx: _SolveTilingContext
+    op: ComputedBuffer,
+    spec: TileSpec,
+    ctx: _SolveTilingContext,
+    *,
+    planned: Optional[TileSpec] = None,
 ) -> Optional[str]:
-    """Why the solve cannot take ``spec`` on ``op``, or ``None``: a reduction
-    (K) axis, for which the solve builds no accumulator nest; an axis that
-    lowers to no loop; a tiling the solver's own tiling space does not admit
-    (the stick dim, a count it does not offer); or one that leaves no legal core
-    split per tile."""
+    """Why the solve cannot take ``spec`` on ``op``, or ``None``: an axis that
+    lowers to no loop; an output tiling the solver's own tiling space does not
+    admit (the stick dim, a count it does not offer); or one that leaves no legal
+    core split per tile. The planner's own tiling (``planned``) need not be in
+    the space, because the pass applies it with the same lowering, and a K tiling
+    never is: ``enumerate_tile_options`` has checked it."""
     from ..work_division import enumerate_work_division_candidates
 
-    if any(axis.is_reduction for axis in spec.axes):
-        return "a reduction-range (K) tile"
     _, reason = try_resolve_tile_axis_loop_vars(op, spec)
     if reason is not None:
         return reason
-    if not ctx.tiling_space(op).admits(spec):
+    if spec.is_clean and spec != planned and not ctx.tiling_space(op).admits(spec):
         return "the solver's tiling space does not admit it"
     try:
         splits = enumerate_work_division_candidates(op, config.sencores, tiling=spec)
@@ -1158,7 +1185,7 @@ def _span_overflow_menu(
     menu: list[TileSpec] = []
     refused: list[str] = []
     for spec in _span_overflow_candidates(op, planned, ctx):
-        reason = _tiling_refusal(op, spec, ctx)
+        reason = _tiling_refusal(op, spec, ctx, planned=planned)
         if reason is None:
             menu.append(spec)
         else:
@@ -1176,9 +1203,23 @@ def span_overflow_tilings(graph: GraphLowering) -> SpanOverflowTilings:
     group is left only whole, because it is one loop nest. The other groups are
     kept: the caller tiles them before the solve, with the planner's tilings.
     """
+    from ..sharded_hbm import touches_sharded_storage
+
     groups, dim_hint_assignments = span_overflow_groups(graph)
     # The pass refuses a nested group whoever would tile it; so does this.
     reject_nested_loops(groups, "span-overflow coarse tiling")
+    # The shard plan has pinned and checked its ops untiled.
+    sharded = [
+        op.get_name()
+        for group_ops, _levels in groups
+        for op in group_ops
+        if touches_sharded_storage(graph, op)
+    ]
+    if sharded:
+        raise Unsupported(
+            "span-overflow coarse tiling of ops on sharded storage is not "
+            f"supported: {', '.join(sharded)}"
+        )
     hints_of = {op.get_name(): hints for op, hints in dim_hint_assignments}
     ctx = _SolveTilingContext(graph)
     menus: dict[str, tuple[TileSpec, ...]] = {}
