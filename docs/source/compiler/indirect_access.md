@@ -329,8 +329,10 @@ scanning other args' coordinates for `IndirectAccess` atoms whose name matches.
 
 A gather stays inlineable, so Inductor splices its `inner_fn` into the consumer.
 So does a pointwise producer whose only use is as the value tensor of a gather.
-Both are set up by `_gather_fusion_patches` in `patches.py`. Every other op is
-still realized when it is lowered. Nothing names a gather or scatter op:
+Both are set up by `gather_fusion_patches` in
+[`gather_fusion.py`](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/_inductor/gather_fusion.py),
+which states the rules in its module docstring. Every other op is still realized
+when it is lowered. Nothing names a gather or scatter op:
 
 - A node is a gather when the `Pointwise` just built for it has more indirect
   symbols (`is_indirect`, from `torch._inductor.dependencies`) in its reads than
@@ -357,6 +359,8 @@ the rest are realized into buffers. So:
   would put two indirect accesses in one op.
 - `x[y[i]]`, `x[i]` feeding a matmul or a scatter: the inner gather is an
   `identity` copy.
+- `(w[i] * s[:, None, None]).sum(0)`: the gather is realized, because `s` is
+  broadcast along the trailing dim and the gather cannot share its stick.
 - `x[i].float()`, `x[i].sin()` (which decomposes into casts): the gather is
   realized first, as an `identity` copy. Fusing a gather into a dtype cast gives
   wrong values (`x[i].float()` is off by about 1), so `_run_node` gives a cast a

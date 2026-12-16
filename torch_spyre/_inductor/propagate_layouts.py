@@ -2504,7 +2504,7 @@ def _multi_arg_pointwise_layouts(
 
     # Bool physical format resolution: see resolve_output_formats's docstring.
     bool_device_dtype = (
-        infer_bool_device_dtype(args) if output.dtype == torch.bool else None
+        infer_bool_device_dtype(ea_args) if output.dtype == torch.bool else None
     )
     out_device_dtype, out_dtype_for_layout = resolve_output_formats(
         output.dtype, bool_device_dtype

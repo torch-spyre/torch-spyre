@@ -73,11 +73,6 @@ _NONZERO = rejection(
     "Eager Spyre aten::index.Tensor supports only x[index] with a single 1-D int32/int64 index tensor on dim 0.",
     r"supports only x\[index\] with a single 1-D int32/int64 index tensor on dim 0",
 )
-_BOOL_OPERANDS = rejection(
-    4332,
-    "torch.bool result from operands with device format(s) {SEN169_FP16, IEEE_INT32}.",
-    r"torch\.bool result from operands with device format",
-)
 _RESTICKIFY_3ARGS = rejection(
     4327,
     "compile gather / index_select / take_along_dim at dim>=1: cannot re-tile the source, no size-1 stick target (the issue reported an 'op_spec has 3 args' abort).",
@@ -299,9 +294,7 @@ class TestGatherBoundaryNumericsAndAPIForms:
     def test_gather_from_bool_tensor(self, execution_mode):
         """Gather from a bool tensor; exact output."""
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4332
-        _xfail_existing(
-            execution_mode, eager=_BOOL_SOURCE_EAGER, compiled=_BOOL_OPERANDS
-        )
+        _xfail_existing(execution_mode, eager=_BOOL_SOURCE_EAGER)
         x = torch.randint(0, 2, (64, 32)).bool()
         idx = torch.randint(0, 64, (16,), dtype=torch.int64)
         compare_mode(execution_mode, lambda x, i: x[i], x, idx, atol=0, rtol=0)
