@@ -23,6 +23,7 @@ lays each step's result tile back into a full-size output along one axis.
 
 import contextlib
 import enum
+import math
 import platform
 import sys
 from dataclasses import dataclass
@@ -709,6 +710,51 @@ def _stacked_to_full(ys: torch.Tensor, dim: int) -> torch.Tensor:
     return _movedim(ys, 0, dim).flatten(dim, dim + 1)
 
 
+_ROWS_KEY_PREFIX = "for_each_tile rows of a tile of shape "
+
+
+def _rows_key(shape) -> str:
+    """The dict key a tile stacked as its rows travels under: its shape, spelled."""
+    return _ROWS_KEY_PREFIX + "x".join(str(int(s)) for s in shape)
+
+
+def _shape_of_rows_key(key: str) -> tuple[int, ...]:
+    return tuple(int(s) for s in key[len(_ROWS_KEY_PREFIX) :].split("x"))
+
+
+def _is_rows(v) -> bool:
+    """Whether `v` is a tile stacked as its rows, as `_rows_key` wraps it."""
+    return (
+        isinstance(v, dict)
+        and len(v) == 1
+        and isinstance(next(iter(v)), str)
+        and next(iter(v)).startswith(_ROWS_KEY_PREFIX)
+    )
+
+
+def _rows_to_tiles(rows: torch.Tensor, tile_shape: tuple[int, ...]) -> torch.Tensor:
+    """Give tiles stacked as their contiguous rows their own shape back.
+
+    `rows` is [num_tiles * R, C], each tile's elements in order, and `tile_shape`
+    one tile's shape, whose elements number R * C. The result is
+    [num_tiles * tile_shape[0], *tile_shape[1:]], the tiles stacked along dim 0.
+
+    It folds with `as_strided` for the reason `_stacked_to_full` does: on a
+    symbolic leading extent `reshape` and `view` add `Ne(count, 1)`. The strides
+    are the contiguous ones of `tile_shape`, which hold because `rows` is
+    contiguous, checked without installing a guard.
+    """
+    strides = [1] * len(tile_shape)
+    for d in range(len(tile_shape) - 2, -1, -1):
+        strides[d] = strides[d + 1] * tile_shape[d + 1]
+    folded = (rows.size(0) // math.prod(tile_shape[1:-1]), *tile_shape[1:])
+    if statically_known_true(rows.stride(0) == rows.size(1)) and statically_known_true(
+        rows.stride(1) == 1
+    ):
+        return rows.as_strided(folded, strides)
+    return rows.reshape(folded)
+
+
 def _zero_tile_walk(init, out_dim, out):
     """``for_each_tile`` over a static count of zero tiles: no loop to run.
 
@@ -1004,6 +1050,37 @@ def for_each_tile(
     # Operands every step reads whole: invariants, and the pools Gather rows index.
     lifted_idx = [i for i, s in enumerate(specs) if s.kind is not Kind.SLICE]
 
+    # Under a declared trip count, a stacked output tile whose leading axis is not
+    # the tile's rows (a view such as unsqueeze(0) or reshape(-1, 512, 768), or a
+    # head split) would stack along a new axis. Its device layout puts that axis
+    # just above the stick, so it advances by less than one tile per trip, and the
+    # bundle refuses a symbolic step it cannot divide (#6613). Such a tile is
+    # stacked as its contiguous rows instead and given its shape back after the
+    # loop, which is a view of the same storage. The body cannot record that shape
+    # anywhere (scan refuses a side effect in its body), so the tile travels as a
+    # one-entry dict whose key spells it (`_rows_key`).
+    row_extents = {s.extent for s in specs if s.kind is Kind.SLICE}
+    stacks_rows = (
+        emits_ys
+        and isinstance(out_dim, int)
+        and not isinstance(out_dim, bool)
+        and any(
+            not has_static_value(o.shape[s.dim])
+            for o, s in zip(operands, specs)
+            if s.kind is Kind.SLICE
+        )
+    )
+
+    def _as_rows(t):
+        if (
+            t.ndim < 3
+            or utils.canonicalize_dim(t.ndim, out_dim, wrap_scalar=False) != 0
+            or t.shape[0] in row_extents
+            or not all(has_static_value(s) for s in t.shape)
+        ):
+            return t
+        return {_rows_key(t.shape): t.contiguous().reshape(-1, t.shape[-1])}
+
     def combine_fn(carry, sliced, lifted):
         # In map mode, the step counter is the whole carry (with out=, its first
         # leaf).
@@ -1039,6 +1116,8 @@ def for_each_tile(
             next_carry = step + 1 if pad is None else (step + 1, pad + 1)
         elif count_mode:
             next_carry = (step + 1, next_carry)
+        if stacks_rows:
+            y = tree_map(_as_rows, y)
         return next_carry, (y if emits_ys else ())
 
     # The out= destinations come last, after the operands read whole.
@@ -1077,6 +1156,9 @@ def for_each_tile(
         return (None if map_mode else final_carry), None
 
     def stack_output(path, y):
+        if _is_rows(y):
+            ((key, rows),) = y.items()
+            return _rows_to_tiles(_stacked_to_full(rows, 0), _shape_of_rows_key(key))
         rank = y.ndim - 1  # scan adds the leading step axis.
         try:
             dim = utils.canonicalize_dim(rank, out_dim, wrap_scalar=False)
@@ -1094,5 +1176,5 @@ def for_each_tile(
             )
         return _stacked_to_full(y, dim)
 
-    out = tree_map_with_path(stack_output, ys)
+    out = tree_map_with_path(stack_output, ys, is_leaf=_is_rows)
     return (None if map_mode else final_carry), out
