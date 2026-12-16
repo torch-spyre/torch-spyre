@@ -115,10 +115,9 @@ from torch_spyre._inductor.scratchpad.coarse_tiling import (
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionAndTiling,
     CoreDivisionBuffer,
-    TileAxis,
-    TileSpec,
     ceil_div,
 )
+from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.op_spec import LoopSpec, OpSpec, TensorArg, UnimplementedOp
 from torch_spyre._inductor.fusion import spyre_fuse_nodes
 from torch_spyre._inductor.scheduler import CountedLoopSchedulerNode

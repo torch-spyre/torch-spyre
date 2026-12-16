@@ -77,10 +77,9 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionAndTiling,
     CoreDivisionBuffer,
     RelayoutCharge,
-    TileAxis,
-    TileSpec,
     cost_expr_record,
 )
+from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
 from synthetic_cooptimization_graphs import synthetic_graphs
 from utils_inductor import (
     ir_computed_buffer,

@@ -44,10 +44,9 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionAndTiling,
     CoreDivisionBuffer,
     LifetimeBoundBuffer,
-    TileAxis,
-    TileSpec,
     solved_bindings,
 )
+from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
 from utils_inductor import cached_randn, compare_with_cpu
 
 try:
