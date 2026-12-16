@@ -80,8 +80,11 @@ def _ports_of_type(node: "OpNode", port_type: type[_Port]) -> Iterator[_Port]:
 class OpNode(ABC):
     """What every node has. Never instantiated: every node is a concrete subclass.
 
-    ``matches`` tests an IR op with the predicates codegen uses; ``from_ir`` reads
-    the node from it.
+    ``view`` is the node's own per-core view and ``footprint`` the per-core bytes
+    the solve placed. ``live_from`` and ``live_until`` are the program steps its
+    lifetime starts at and is held to when that is not its first write and last
+    read. ``matches`` tests an IR op with the predicates codegen uses; ``from_ir``
+    reads the node from it.
     """
 
     name: str  # the op's buffer name in the GraphLowering
@@ -92,6 +95,8 @@ class OpNode(ABC):
     offset: int | None = None
     footprint: int | None = None
     view: PerCoreView | None = None
+    live_from: int | None = None
+    live_until: int | None = None
 
     def in_ports(self) -> tuple[InPort, ...]:
         """Every in port, in operand order."""
@@ -282,6 +287,7 @@ class ComputeNode(OpNode):
 
     axes: tuple[Axis, ...]
     out: OutPort
+    writes_into: OpNode | None = None
     core_division: CoreDivision | None = None
     # The factors each axis may take, ``None`` for an op with no work division.
     split_domain: dict[Axis, tuple[int, ...]] | None = None
@@ -301,6 +307,7 @@ class ComputeNode(OpNode):
         by_symbol = {axis.symbol: axis for axis in axes}
         out = OutPort(
             axis_map=_axis_map(_host_layout(op), _write(op), op, by_symbol),
+            index=_write(op).index,
         )
         return cls(
             name=op.get_name(),

@@ -50,6 +50,7 @@ from torch_spyre._inductor.work_division import (
     deferred_work_division,
 )
 
+from for_each_tile_fixtures import split_k_fn
 from utils_inductor import DEVICE
 
 HALF = torch.float16
@@ -157,6 +158,14 @@ def test_a_pointwise_chain_is_inputs_first_then_the_ops_in_program_order(builds)
     ]
     assert [n.stick for n in build.graph.nodes] == [1, 1, 1, 1]
     assert [n.loop_path for n in build.graph.nodes] == [()] * 4
+    graph = build.graph
+    # An input is live from its first read, not from its place in the order.
+    assert [graph.lifetime(entry) for entry in graph.order] == [
+        (2, 3),
+        (2, 2),
+        (2, 3),
+        (3, 3),
+    ]
 
 
 def test_a_matmul_binds_x_and_y_to_the_operands_and_names_k_and_n(builds):
@@ -229,6 +238,9 @@ def test_a_transposed_read_gets_a_pinned_restickify_step_on_its_edge(builds):
         assert step.name not in names
         carrying = [e for e in graph.data_edges if step in e.steps]
         assert carrying and all(e.steps == [step] for e in carrying)
+        first, last = graph.lifetime(step)
+        assert first == graph.step(step)
+        assert last == max(graph.step(e.dst.node) for e in carrying)
         assert graph.order.index(step) < min(graph.step(e.dst.node) for e in carrying)
 
 
@@ -250,6 +262,23 @@ def test_an_op_the_device_does_not_run_is_an_opaque_node_kept_out_of_lx(builds):
     )
     opaque = [n for n in build.graph.nodes if isinstance(n, OpaqueNode)]
     assert opaque and all(n.resident is False for n in opaque)
+
+
+def test_a_loop_carry_update_writes_into_its_storage_through_an_in_place_edge(builds):
+    build = compile_and_build(builds, split_k_fn, rand(256, 256), rand(256, 64))
+    graph = build.graph
+    (update,) = [n for n in graph.nodes if getattr(n, "writes_into", None)]
+    storage = update.writes_into
+    assert update.layout is None and storage.layout is not None
+    assert update.loop_path != () and storage.loop_path == ()
+    in_place = [e for e in graph.data_edges if e.in_place]
+    assert [(e.src.node, e.dst.node) for e in in_place] == [(storage, update)]
+    matmul = build.node(MatmulNode)
+    assert matmul.loop_path == update.loop_path
+    (axis,) = matmul.tiling.axes
+    assert axis.is_reduction and axis.count == 4
+    assert update.tiling.is_untiled
+    assert storage.tiling is None
 
 
 @pytest.mark.parametrize(
@@ -313,6 +342,21 @@ def test_a_committed_core_division_is_one_of_the_factors_its_domain_allows(build
         assert node.core_division is not None and node.split_domain
         for axis, factors in node.split_domain.items():
             assert node.core_division.factor(axis) in factors
+
+
+def test_a_value_that_crosses_a_counted_loop_is_held_for_the_whole_loop(builds):
+    build = compile_and_build(builds, split_k_fn, rand(256, 256), rand(256, 64))
+    graph = build.graph
+    loop = [n for n in graph.nodes if n.loop_path]
+    loop_end = max(graph.step(n) for n in loop)
+    crossing = [
+        edge.src.node
+        for edge in graph.data_edges
+        if edge.dst.node.loop_path and not edge.src.node.loop_path
+    ]
+    assert crossing
+    for producer in crossing:
+        assert graph.lifetime(producer)[1] >= loop_end
 
 
 def test_a_build_leaves_the_lowering_as_it_found_it(builds):

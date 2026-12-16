@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from collections.abc import Iterable
+from typing import TYPE_CHECKING
 
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.graph import GraphLowering
@@ -33,6 +34,7 @@ from torch_spyre._inductor.pass_utils import (
     op_read_writes,
     trip_count_estimate,
 )
+from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.optimizer.graph import (
     SpyreOptimizationGraph,
 )
@@ -54,12 +56,19 @@ from torch_spyre._inductor.optimizer.nodes import (
     InputNode,
     OpNode,
     OpaqueNode,
+    is_loop_carry_update,
     _write,
     stick_axis,
     stick_host_dim,
 )
-from torch_spyre._inductor.optimizer.steps import Restickify
+from torch_spyre._inductor.optimizer.steps import Restickify, Step
 from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
+from torch_spyre._inductor.scratchpad.utils import (
+    buffer_lifetimes,
+)
+
+if TYPE_CHECKING:
+    from torch_spyre._inductor.scratchpad.allocator import DrainPlan
 
 
 def committed_core_division(
@@ -147,18 +156,25 @@ class Builder:
         # matched.
         self.unmatched: list[tuple[str, str]] = []
 
-    def build(self, lowering: GraphLowering) -> SpyreOptimizationGraph:
+    def build(
+        self, lowering: GraphLowering, *, division_is_fixed: bool = False
+    ) -> SpyreOptimizationGraph:
+        """``division_is_fixed`` is the allocator's: a drain is planned only when the
+        solve chooses the division."""
         with V.set_graph_handler(lowering):
-            state = _Build(self, lowering)
+            state = _Build(self, lowering, division_is_fixed)
             graph = state.run()
         self.unmatched = state.unmatched
         return graph
 
 
 class _Build:
-    def __init__(self, builder: Builder, lowering: GraphLowering) -> None:
+    def __init__(
+        self, builder: Builder, lowering: GraphLowering, division_is_fixed: bool
+    ) -> None:
         self.factory = builder.ops
         self.lowering = lowering
+        self.division_is_fixed = division_is_fixed
         self.graph = SpyreOptimizationGraph()
         self.leaf_ops = list(all_ops(lowering.operations))
         self.op_of = {op.get_name(): op for op in self.leaf_ops}
@@ -185,6 +201,8 @@ class _Build:
             else:
                 self._add_node(op)
         self._connect_edges()
+        self._set_deferred_writes()
+        self._set_lifetimes()
         return self.graph
 
     def _read_names(self) -> Iterable[str]:
@@ -225,6 +243,8 @@ class _Build:
             node.core_division = committed_core_division(op, node.axes, self.deferred)
             node.split_domain = split_domain(op, node.axes)
             node.tiling = loop_tiling(op)
+            if is_loop_carry_update(op):
+                node.writes_into = self.node_of[op._loop_carry_record.storage_name]
         self.graph.add(node)
         self.node_of[op.get_name()] = node
 
@@ -270,3 +290,51 @@ class _Build:
                     continue
                 edge = self.graph.connect(out, port)
                 edge.steps.extend(reversed(steps))
+                if isinstance(node, ComputeNode) and node.writes_into is producer:
+                    edge.in_place = True
+
+    def _set_deferred_writes(self) -> None:
+        from torch_spyre._inductor.scratchpad.allocator import validated_drain_plans
+
+        plans: dict[str, DrainPlan] = validated_drain_plans(
+            self.lowering,
+            division_is_fixed=self.division_is_fixed,
+            program=LoopProgram(self.lowering),
+        )
+        for storage_name, plan in plans.items():
+            storage = self.node_of[storage_name]
+            if isinstance(storage, ComputeNode):
+                if plan.collective is None:
+                    # The storage is held to the graph exit so nothing shares its
+                    # address before the drain reads it.
+                    storage.live_until = len(self.graph.order) - 1
+
+    def _set_lifetimes(self) -> None:
+        """Record where a lifetime is not first write to last read: a graph input
+        is live from its first read, and a loop holds a value that crosses it for
+        as long as :func:`buffer_lifetimes` says. Only a widening is recorded: the
+        last read is the graph's own, and a relayout ends its source's life at the
+        copy, before the read."""
+        graph = self.graph
+        entry_of: dict[str, OpNode | Step] = {**self.node_of, **self.step_of}
+        program = LoopProgram(self.lowering)
+        lifetimes = buffer_lifetimes(program)
+        position = [graph.step(entry_of[op.get_name()]) for op in self.leaf_ops]
+        for node in graph.nodes:
+            if isinstance(node, InputNode):
+                reads = [graph.step(r) for _, r in graph.readers(node)]
+                if reads:
+                    node.live_from = min(reads)
+        for name, (start, end) in lifetimes.items():
+            entry = entry_of.get(name)
+            if entry is None:
+                continue
+            uses = program.uses(name)
+            if start < uses[0]:
+                first = (
+                    graph.step(entry) if entry.live_from is None else entry.live_from
+                )
+                entry.live_from = min(first, position[start])
+            if end > uses[-1] + 1:
+                last = position[min(end, len(position)) - 1]
+                entry.live_until = max(last, entry.live_until or 0)

@@ -19,6 +19,7 @@ description, so it can be built and tested without either.
 """
 
 import bisect
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -69,7 +70,17 @@ class DataEdge:
 
     src: OutPort
     dst: InPort
+    in_place: bool | None = None
     steps: list[Step] = field(default_factory=list)
+
+    def step_after(self, entry: "OpNode | Step") -> Step | None:
+        """The step that reads ``entry``'s value on this edge: the first one for the
+        producer, the next one by position for a step; ``None`` when the consumer
+        reads it."""
+        ordered = sorted(self.steps, key=_position)
+        if isinstance(entry, Step):
+            ordered = ordered[ordered.index(entry) + 1 :]
+        return ordered[0] if ordered else None
 
     def read_view(self) -> PerCoreView | None:
         """The view the consumer reads: the last step's, else the producer's."""
@@ -126,6 +137,40 @@ class SpyreOptimizationGraph:
     def step(self, entry: "OpNode | Step") -> int:
         """The entry's position in program order."""
         return self._steps[entry]
+
+    def readers(self, entry: "OpNode | Step") -> list[tuple[DataEdge, "OpNode | Step"]]:
+        """Each edge that carries the entry's value, with what reads it there: the
+        first step after it that was an op, else the consumer."""
+        if isinstance(entry, Step):
+            edges: Iterable[DataEdge] = (
+                edge
+                for edge in self.data_edges
+                if any(step is entry for step in edge.steps)
+            )
+        else:
+            out = entry.out_port()
+            edges = () if out is None else out.edges
+        found: list[tuple[DataEdge, OpNode | Step]] = []
+        for edge in edges:
+            following = edge.step_after(entry)
+            while following is not None and not following.pinned:
+                following = edge.step_after(following)
+            found.append((edge, _consumer(edge) if following is None else following))
+        return found
+
+    def lifetime(self, entry: "OpNode | Step") -> tuple[int, int]:
+        """The program steps the entry's output is live over, first write to last
+        read, widened by its ``live_from`` and ``live_until``."""
+        assert getattr(entry, "writes_into", None) is None, (
+            "a node that writes into another has no lifetime of its own"
+        )
+        first = self.step(entry) if entry.live_from is None else entry.live_from
+        last = max(
+            (self.step(reader) for _, reader in self.readers(entry)), default=first
+        )
+        if entry.live_until is not None:
+            last = max(last, entry.live_until)
+        return first, last
 
     def _place(self, entry: "OpNode | Step") -> None:
         self._steps[entry] = len(self.order)

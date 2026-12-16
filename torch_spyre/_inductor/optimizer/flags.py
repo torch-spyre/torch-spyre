@@ -35,6 +35,7 @@ class Optimization(Flag):
 
     CORE_SPLIT = auto()  # work division across cores
     LX_RESIDENCY = auto()  # keeping a buffer in LX
+    IN_PLACE = auto()  # in-place overwrite
     PREFETCH = auto()  # LX prefetch of a graph input
     COARSE_TILING = auto()  # coarse tiles and their nests
 
