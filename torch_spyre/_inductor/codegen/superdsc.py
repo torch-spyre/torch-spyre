@@ -2844,7 +2844,6 @@ def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
             padding,
             op_spec,
             args[:-1],
-            symbolic_dim_names=symbolic_dims,
         )
         if coordinate_masking:
             # Constant ids follow insertion order, so capture the index here rather
