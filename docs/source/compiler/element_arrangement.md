@@ -417,60 +417,6 @@ identity entry.
 `insert_ea_shuffle` shuffles every staggered operand of these ops back to
 STANDARD, even when the op has a single operand.
 
-### Slices read by a compiled op
-
-The tables above are about copies between host and device. Inside a compiled
-graph, an op can also read part of a `DL16_TO_FP32` tensor, as fp32
-`rotate_half` does with `-x[..., 64:]`. What the compiler does depends on where
-the read starts on the stick dim:
-
-| Read of the stick dim | Example on a width of 128 | What the op reads |
-| :--- | :--- | :--- |
-| Starts at a stick pair (a multiple of 64) | `x[:, 64:]`, `x[1:3]` | The staggered tensor as it is. A pointwise op's output keeps `DL16_TO_FP32`. |
-| Splits a pair at a stick (an odd multiple of 32) | `x[:, 32:96]`, `x[:, 32:33]`, `x.view(-1, 4, 32)`, `x[:, idx]`, `x.flatten()` at a width of 96 | An un-staggered copy. The output is `STANDARD`, or `FP32_TO_DL16` for a conversion to 16-bit. |
-| Starts inside a stick (any other column) | `x[:, 40:104]` | The staggered tensor with its stick on another dim, if it has one that can hold it. A pointwise op's output keeps `DL16_TO_FP32`. |
-
-A pair interleaves the groups of 64 host columns across its two sticks, so the
-two sticks a slice such as `x[:, 32:96]` covers do not hold columns 32 to 95,
-and no arrangement describes them. `insert_ea_shuffle` therefore inserts a
-shuffle that copies the whole operand to `STANDARD` on the device, and the op
-reads the slice from that copy. Layout propagation finds such a read from its
-host coordinate along the stick (`reads_inside_stick_pair`), lays out the op's
-output as for a `STANDARD` operand, and marks the op, so the operand is
-shuffled whichever of its layouts the optimizer commits.
-
-A copy that moves the stick to another dim, such as
-`x.t().contiguous()`, is a restickify. It moves whole lanes, so its staggered
-operand is un-staggered first too. So are the operand of an index through a
-transpose, `x.t()[:, idx]`, and a staggered value written by index into a
-`STANDARD` tensor, `out[idx] = x`.
-
-When one op takes several slices, it un-staggers only if the first stick dim that
-all of them can use splits a pair: `x[:, 40:104] + x[:, 32:96]` keeps the stagger,
-with the stick on the rows. Separate ops are judged one by one, so the same two
-slices in two ops can cost a shuffle that is not strictly needed.
-
-Rejected at compile time:
-
-* A `cat` whose inputs disagree, one staggered and one `STANDARD`, with
-  `mixed element arrangements`. fp32 `rotate_half` at a width of 64 is such a
-  case: it halves a single stick pair, so its negated half is un-staggered and
-  its other half is not.
-* A `cat` that starts or ends a staggered input inside a pair, such as
-  `rotate_half` at a width of 96, with `not whole units`.
-* A conversion to 16-bit of a single fp32 stick at an odd stick index, such as
-  `(x * 2)[:, 32:64].half()`, with `inside a stick pair`.
-* Reads of one tensor that need different layouts of it, where the only layout
-  that serves one splits a pair for another, such as `x[32:33] + x` next to
-  `-x[:, 40:104]`.
-* A slice starting inside a stick of a tensor with no other layout, such as
-  `x[:, 40:104]` of a staggered graph input.
-* A loop whose step along the stick dim is not a whole number of sticks, such as 16
-  or 48 columns per trip, or four rows per trip of `x[:, 40:104]`, whose stick is on
-  the rows.
-* An index into the rows of a tensor at most one stick (32 columns) wide, with
-  `at most one stick wide`.
-
 ### Known limitations
 
 * **Slices of a staggered tensor:** the shuffle assumes that the copy starts at
