@@ -16023,26 +16023,38 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         # name: (fn, eager message, compiled message).  Compiled without running
         # stats, PyTorch's own meta check rejects the call while Dynamo traces,
         # before any Spyre decomposition runs.
+        # An eval-mode BatchNorm2d without running stats still normalizes with
+        # batch stats: nn.BatchNorm calls batch_norm with training=True.
+        x4 = cached_randn((2, 64, 8, 64), differentiation="bn_reject").to(dev)
+        bn_no_stats = (
+            torch.nn.BatchNorm2d(64, track_running_stats=False, dtype=x4.dtype)
+            .eval()
+            .requires_grad_(False)
+            .to(dev)
+        )
         cases = {
             "training": (
                 lambda x: F.batch_norm(
                     x, running_mean, running_var, weight, bias, training=True
                 ),
+                x,
                 ours,
                 ours,
             ),
+            "module_no_running_stats": (bn_no_stats, x4, ours, ours),
             "no_running_stats": (
                 lambda x: F.batch_norm(x, None, None, weight, bias, training=False),
+                x,
                 ours,
                 "running_mean must be defined in evaluation mode",
             ),
         }
-        for name, (fn, eager_msg, compiled_msg) in cases.items():
+        for name, (fn, inp, eager_msg, compiled_msg) in cases.items():
             with self.subTest(case=name):
                 with pytest.raises(Exception, match=eager_msg):
-                    fn(x)
+                    fn(inp)
                 with pytest.raises(Exception, match=compiled_msg):
-                    torch.compile(fn)(x)
+                    torch.compile(fn)(inp)
 
     @pytest.mark.filterwarnings("ignore::torch_spyre.ops.fallbacks.FallbackWarning")
     def test_group_norm_functional_cpu(self, x, weight, bias):
