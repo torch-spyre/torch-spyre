@@ -38,6 +38,11 @@ from torch._inductor.ir import MultiOutput, Operation
 from torch._inductor.scheduler import BaseSchedulerNode
 
 from . import timing_recorder
+
+# Re-exported for its historical import site (tests, callers import it from
+# passes). Defined in errors.py so graph_validation can subclass it without an
+# import cycle (passes imports graph_validation).
+from .errors import InvalidGraphError
 from .graph_validation import validate_graph
 from .logging_utils import get_inductor_logger
 from .parallel_precompile import report_output_layouts
@@ -744,6 +749,30 @@ class CustomPreSchedulingPasses:
                     expand(graph)
                     raise
 
+            # The invariant validator's one deep run. The structural checks ran
+            # after every pass in the loop; the read-set checks (INV-5/8) run
+            # only here, once, unless config.validate_every_pass opts them in
+            # per pass. Same shape as the order check above: its own region,
+            # and a violation that names no pass says how to find one.
+            if config.validate_graph_invariants:
+                with timing_recorder.stage(f"stage:{pipeline}:validate_graph"):
+                    try:
+                        validate_graph(
+                            graph,
+                            pass_name=pipeline,
+                            deep=True,
+                            hint=(
+                                "A pass left the GraphLowering inconsistent. To "
+                                "find which, rerun with SPYRE_VALIDATE_EVERY_PASS=1 "
+                                "(or torch_spyre._inductor.config.validate_every_pass "
+                                "= True), which validates deeply after every pass "
+                                "and names the one that broke it."
+                            ),
+                        )
+                    except BaseException:
+                        expand(graph)
+                        raise
+
             if logger.isEnabledFor(logging.INFO):
                 with timing_recorder.stage(f"stage:{pipeline}:log_after"):
                     logger.info(
@@ -795,12 +824,18 @@ class CustomPreSchedulingPasses:
             # violation then names the pass that left it.
             check_loops(graph, where=pass_name)
 
+            # Structural checks only, by default: the read-set checks (INV-5/8)
+            # re-extract every operation's dependencies, so per pass they run
+            # only under the same opt-in as check_operation_order below. In
+            # their own region, so the pass's time is the pass's alone.
             if config.validate_graph_invariants:
-                validate_graph(
-                    graph,
-                    pass_name=pass_name,
-                    prev_buffer_count=prev_buf_count,
-                )
+                with timing_recorder.stage(f"validate_graph:{pipeline}:{pass_name}"):
+                    validate_graph(
+                        graph,
+                        pass_name=pass_name,
+                        prev_buffer_count=prev_buf_count,
+                        deep=config.validate_every_pass,
+                    )
             prev_buf_count = _buffer_count_snapshot(graph)
 
     def _run_one_pass(
@@ -845,10 +880,6 @@ class CustomPreSchedulingPasses:
 
     def uuid(self) -> Any | None:
         return _uuid(self.passes)
-
-
-class InvalidGraphError(AssertionError):
-    """A pre-scheduling pass left ``graph.operations`` ill formed."""
 
 
 def _output_names(op: Operation) -> list[str]:

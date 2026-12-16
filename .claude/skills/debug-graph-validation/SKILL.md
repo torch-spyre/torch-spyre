@@ -6,9 +6,11 @@ description: "Debugging GraphValidationError exceptions from the graph invariant
 # Debugging GraphValidationError
 
 When `config.validate_graph_invariants` is enabled (default), the graph
-validator runs after every compiler pass in `CustomPreSchedulingPasses`.
-A `GraphValidationError` means a pass left the `GraphLowering` IR in an
-inconsistent state.
+validator runs in `CustomPreSchedulingPasses`: the cheap structural
+checks (INV-1, 2, 3, 4, 6, 7, 10) after every pass, and the read-set
+checks (INV-5, 8), which re-extract every operation's dependencies, once
+at the end of the pipeline. A `GraphValidationError` means a pass left
+the `GraphLowering` IR in an inconsistent state.
 
 ## Reading the Error
 
@@ -21,8 +23,12 @@ Every `GraphValidationError` has three parts:
 ```
 
 - **`pass_name`**: the pass that just finished — the invariant held
-  before it ran and broke after, so start investigating there.
-- **`invariant`**: the INV code (INV-1 through INV-8).
+  before it ran and broke after, so start investigating there. When the
+  pass name is the pipeline itself (`CustomPreSchedulingPasses`), the
+  error came from the final deep check and names no pass; its message
+  says to rerun with `SPYRE_VALIDATE_EVERY_PASS=1`, which runs every
+  check after every pass and names the one that broke it.
+- **`invariant`**: the INV code (INV-1 through INV-8, and INV-10).
 - **`detail`**: the specific buffer, operation, or name involved.
 
 For multiple violations, the error collects them all:
@@ -43,6 +49,10 @@ SPYRE_VALIDATE_GRAPH=0 python3 my_script.py
 
 # Enable (default)
 SPYRE_VALIDATE_GRAPH=1 python3 my_script.py
+
+# Run every check (including the read-set checks) after every pass,
+# naming the pass that broke an invariant the final check caught
+SPYRE_VALIDATE_EVERY_PASS=1 python3 my_script.py
 ```
 
 Or in code:

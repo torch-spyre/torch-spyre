@@ -86,6 +86,11 @@ DEVICE_COORDINATES_REQUESTS = "device_coordinates.requests"
 # doing 200 extractions per op is not necessarily dominated by them. Measured at
 # ~143 us a call, which made that distinction decidable.
 READ_WRITES_EXTRACT_NS = "read_writes.extract_ns"
+# Operations the graph validator could not check: their get_read_writes()
+# raised, so the validator skipped them for INV-5/8 rather than fail the
+# compile on the checker itself. Zero in a healthy compile; anything else
+# means the validator is silently not seeing those ops' reads.
+VALIDATION_READ_WRITES_SKIPPED = "validation.read_writes_skipped"
 
 
 class PassCounters:
@@ -222,6 +227,7 @@ __all__ = [
     "READ_WRITES_EXTRACT_NS",
     "READ_WRITES_MISSES",
     "READ_WRITES_REQUESTS",
+    "VALIDATION_READ_WRITES_SKIPPED",
     "counted_region",
     "counting",
     "paused",

@@ -2,10 +2,29 @@
 
 The `graph_validation` module
 (`torch_spyre/_inductor/graph_validation.py`) validates structural
-invariants of the `GraphLowering` IR after each compiler pass in the
-pre-scheduling pipeline. Validation is gated by the config flag
-`validate_graph_invariants` (env var `SPYRE_VALIDATE_GRAPH`, default
-enabled).
+invariants of the `GraphLowering` IR during the pre-scheduling pipeline.
+Validation is gated by the config flag `validate_graph_invariants`
+(env var `SPYRE_VALIDATE_GRAPH`, default enabled).
+
+## When the checks run
+
+The checks split by cost, mirroring the operation-order checks in
+`passes.py` (`check_operation_order` / `check_final_operation_order`):
+
+- The **structural checks** (INV-1, 2, 3, 4, 6, 7, 10) walk dictionaries
+  and lists only. They run after every pass, default-on, each in its own
+  `timing_recorder` region (`validate_graph:<Pipeline>:<pass>`).
+- The **read-set checks** (INV-5, 8) re-extract every operation's
+  dependencies (`get_read_writes()`, sympy index analysis), which is not
+  cheap. They run once at the end of the pipeline
+  (`stage:<Pipeline>:validate_graph`), default-on, and after every pass
+  only with `validate_every_pass` (env var `SPYRE_VALIDATE_EVERY_PASS=1`)
+  — the same opt-in that governs the per-pass operation-order check.
+
+`SPYRE_VALIDATE_GRAPH=0` disables the validator entirely. The checks'
+time lands in their own timing regions and their dependency extractions
+are paused out of the pass counters, so neither a pass's timing nor its
+counter deltas are charged for validation.
 
 ## Design Contract: `graph.buffers` vs `name_to_buffer`
 
@@ -22,10 +41,13 @@ essential for writing correct passes:
   name consistency (does `get_name()` match the key?) rather than object
   identity (`is`).
 - **`graph.removed_buffers`** is the set of buffer names that have been
-  logically removed. Passes should also pop removed names from
-  `name_to_buffer`, but some passes (`deadcode_elimination`,
-  `propagate_layouts`) do not yet do this — hence the validator
-  downgrades stale-entry detection to a debug log rather than an error.
+  logically removed. Under the removed-buffers convention
+  (`deadcode_elimination`, `dedup_constants`, `propagate_layouts`,
+  `hbm_pool_planning`, `for_each_tile_lowering`), a pass marks a buffer
+  dead by naming it here while leaving its `name_to_buffer` entry in
+  place, so an entry whose name is in `removed_buffers` is the graph's
+  normal state, not corruption. INV-3 logs such entries at debug level
+  for visibility and does not raise.
 
 ## Invariant Reference
 
@@ -66,7 +88,8 @@ Two sub-checks:
    that name.
 
 Stale entries (a removed name still present in `name_to_buffer`) are
-currently logged at debug level, not raised as errors.
+intentionally tolerated — see the removed-buffers convention above — and
+logged at debug level for visibility, not raised as errors.
 
 ### INV-4: `name_to_op` Consistency
 
@@ -125,6 +148,26 @@ For every `MemoryDep` in an operation's read set, the dependency name
 must not appear in `removed_buffers`. This catches operations that were
 not properly updated when their input was removed by dead-code
 elimination or another pass.
+
+INV-5 and INV-8 are the deep checks: they share one pass over the
+operations (the removed-buffer test runs first, so its error is the more
+specific one) and run only as described under [When the checks run]
+(#when-the-checks-run). An operation whose `get_read_writes()` raises is
+skipped for both — counted in the `validation.read_writes_skipped` pass
+counter and logged once at warning level, never silently, because a skip
+hides exactly the corruption the checker exists to find.
+
+### INV-10: Operation Name Uniqueness
+
+> Operation names in `graph.operations` must be unique.
+
+**Fields:** `graph.operations`
+
+INV-4 checks that `name_to_op` entries are correct, but `name_to_op` is
+a dictionary: when two operations share a name, the second silently
+overwrites the first, so INV-4 sees only the survivor. This check scans
+the operations directly (descending into `LoopNode`s) and catches the
+duplicate that INV-4 misses.
 
 ## Planned Future Work
 
@@ -210,3 +253,10 @@ collected into a single exception:
 
 The exception's `.violations` attribute provides programmatic access to
 the individual `GraphValidationError` instances.
+
+`GraphValidationError` subclasses `InvalidGraphError` (what the
+operation-order checks in `passes.py` raise), so a caller can catch every
+graph-validation failure as one type. A violation found by the
+pipeline's final check names no pass, so its error carries a hint to
+rerun with `SPYRE_VALIDATE_EVERY_PASS=1`, which validates deeply after
+every pass and names the one that broke it.

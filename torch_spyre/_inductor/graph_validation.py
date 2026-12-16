@@ -16,21 +16,39 @@
 """GraphLowering invariant validation.
 
 Call ``validate_graph(graph, pass_name=...)`` after a compiler pass to
-catch consistency violations early. Gated by
-``config.validate_graph_invariants``.
+catch consistency violations early. Gated by ``config.validate_graph_invariants``
+(``SPYRE_VALIDATE_GRAPH=0`` disables the validator entirely).
+
+Cost splits the checks in two, mirroring the operation-order checks in
+``passes.py``:
+
+- The structural checks (INV-1, 2, 3, 4, 6, 7, 10) walk dictionaries and
+  lists only. They run after every pass, default-on.
+- The read-set checks (INV-5, 8) re-extract every operation's dependencies
+  (``get_read_writes()``, sympy index analysis), which is not cheap. They run
+  once at the end of the pipeline, default-on, and after every pass only with
+  ``config.validate_every_pass`` (``SPYRE_VALIDATE_EVERY_PASS=1``) — the same
+  opt-in that governs ``check_operation_order``.
 
 Invariants checked:
 
 - INV-1: Buffer names in ``graph.buffers`` are unique.
 - INV-2: Buffers are never removed from ``graph.buffers`` (append-only).
 - INV-3: ``name_to_buffer`` is consistent with ``buffers`` and
-  ``removed_buffers``.
+  ``removed_buffers``. An entry whose name is in ``removed_buffers`` is
+  tolerated on purpose: the removed-buffers convention (deadcode elimination,
+  ``dedup_constants``, ``propagate_layouts``, ``hbm_pool_planning``,
+  ``for_each_tile_lowering``) marks a buffer dead by naming it in
+  ``removed_buffers`` while leaving its ``name_to_buffer`` entry in place, so
+  such an entry is the graph's normal state, not corruption. What IS a
+  violation: an entry whose buffer's name does not match its key, or a live
+  buffer (not removed) missing from the dict.
 - INV-4: ``name_to_op`` is consistent with ``operations``.
 - INV-5: Operations only read from defined buffers (in ``name_to_buffer``,
-  ``graph_inputs``, or ``constants``).
+  ``graph_inputs``, or ``constants``). Deep check.
 - INV-6: Graph outputs reference valid buffers.
 - INV-7: ``name_to_users`` keys reference defined or removed names.
-- INV-8: No live operation reads from a removed buffer.
+- INV-8: No live operation reads from a removed buffer. Deep check.
 - INV-10: Operation names in ``graph.operations`` are unique.
 
 Planned future work:
@@ -51,6 +69,10 @@ from torch._inductor.ir import (
     Operation,
     ShapeAsConstantBuffer,
 )
+
+from . import pass_counters
+from .errors import InvalidGraphError
+from .pass_counters import COUNTERS
 
 logger = logging.getLogger(__name__)
 
@@ -90,8 +112,13 @@ def _leaf_operations(graph: GraphLowering) -> Iterable[Operation]:
     return all_ops(graph.operations)
 
 
-class GraphValidationError(ValueError):
-    """Raised when a GraphLowering invariant is violated."""
+class GraphValidationError(InvalidGraphError):
+    """Raised when a GraphLowering invariant is violated.
+
+    Subclasses :class:`~torch_spyre._inductor.errors.InvalidGraphError` so a
+    caller can catch every graph-validation failure — the operation-order
+    checks in ``passes.py`` raise the base type — as one type.
+    """
 
     def __init__(
         self,
@@ -110,11 +137,22 @@ class GraphValidationError(ValueError):
         self.violations: list[GraphValidationError] = violations or []
 
 
+def _with_hint(error: GraphValidationError, hint: str) -> GraphValidationError:
+    """Append ``hint`` to the error's message, for the caller that knows how
+    to diagnose the failure (the final check names no pass, so its errors
+    say which flag reruns the per-pass checks)."""
+    if hint and error.args:
+        error.args = (f"{error.args[0]}\n{hint}",)
+    return error
+
+
 def validate_graph(
     graph: GraphLowering,
     *,
     pass_name: str = "",
     prev_buffer_count: int | None = None,
+    deep: bool = True,
+    hint: str = "",
 ) -> None:
     """Validate GraphLowering invariants.
 
@@ -124,6 +162,12 @@ def validate_graph(
         prev_buffer_count: If provided, the length of ``graph.buffers``
             before the pass ran.  Used by INV-2 to verify that the buffer
             list is append-only.
+        deep: Also run the read-set checks (INV-5, INV-8), which re-extract
+            every operation's dependencies. Cheap to skip when the caller
+            only wants the structural checks; see the module docstring for
+            when the pass loop pays for the deep ones.
+        hint: Appended to a raised error's message, for call sites whose
+            errors name no pass.
 
     Raises:
         GraphValidationError: If any invariant is violated.
@@ -140,7 +184,8 @@ def validate_graph(
     violations.extend(_check_name_to_buffer_consistency(graph, pass_name))
     violations.extend(_check_name_to_op_consistency(graph, pass_name))
     violations.extend(_check_operation_name_uniqueness(graph, pass_name))
-    violations.extend(_check_reads_from_defined_buffers(graph, pass_name))
+    if deep:
+        violations.extend(_check_reads_from_defined_buffers(graph, pass_name))
     violations.extend(_check_graph_outputs_valid(graph, pass_name))
     violations.extend(_check_name_to_users_consistency(graph, pass_name))
 
@@ -148,18 +193,21 @@ def validate_graph(
         return
 
     if len(violations) == 1:
-        raise violations[0]
+        raise _with_hint(violations[0], hint)
 
     suffix = f" after {pass_name}" if pass_name else ""
     n = len(violations)
     lines = [f"{n} invariant violations detected{suffix}:"]
     for i, v in enumerate(violations, 1):
         lines.append(f"  {i}. {v.invariant}: {v.detail}")
-    raise GraphValidationError(
-        invariant="multiple violations",
-        detail="\n".join(lines),
-        pass_name=pass_name,
-        violations=violations,
+    raise _with_hint(
+        GraphValidationError(
+            invariant="multiple violations",
+            detail="\n".join(lines),
+            pass_name=pass_name,
+            violations=violations,
+        ),
+        hint,
     )
 
 
@@ -235,9 +283,13 @@ def _check_name_to_buffer_consistency(
                 )
             )
         if name in removed:
+            # Tolerated on purpose: the removed-buffers convention marks a
+            # buffer dead by naming it in removed_buffers while leaving its
+            # name_to_buffer entry in place (see the module docstring). The
+            # debug line is visibility, not a complaint.
             logger.debug(
                 "INV-3: name_to_buffer retains entry for removed buffer %r "
-                "(after %s) — pass should clean up name_to_buffer",
+                "(after %s) — expected under the removed-buffers convention",
                 name,
                 pass_name,
             )
@@ -357,41 +409,61 @@ def _check_reads_from_defined_buffers(
     violations: list[GraphValidationError] = []
     defined = _defined_names(graph)
     removed = graph.removed_buffers
+    # Operations whose read set could not be extracted, with the failure:
+    # (label, exception). Reported below, not silently dropped.
+    skipped: list[tuple[str, Exception]] = []
 
-    for op in _leaf_operations(graph):
-        op_label = op.operation_name if op.operation_name is not None else repr(op)
-        try:
-            rw = _peek_read_writes(op)
-        except Exception as e:
-            logger.debug(
-                "validate_graph: skipping read/write check for %r: %s",
-                op_label,
-                e,
-            )
-            continue
-        for dep in rw.reads:
-            if not isinstance(dep, MemoryDep):
+    # The extractions are the check's own work, not the enclosing pass's, so
+    # counting is paused meanwhile (as ``_order_violation`` in passes.py does):
+    # otherwise the check would be charged to the pass's counter deltas and
+    # move the bounds in test_frontend_work_bounds.py.
+    with pass_counters.paused():
+        for op in _leaf_operations(graph):
+            op_label = op.operation_name if op.operation_name is not None else repr(op)
+            try:
+                rw = _peek_read_writes(op)
+            except Exception as e:
+                skipped.append((op_label, e))
                 continue
-            name = dep.name
-            if name in removed:
-                violations.append(
-                    GraphValidationError(
-                        "INV-8: live operation reads from removed buffer",
-                        f"Operation {op_label!r} reads buffer "
-                        f"{name!r} which is in removed_buffers",
-                        pass_name,
+            for dep in rw.reads:
+                if not isinstance(dep, MemoryDep):
+                    continue
+                name = dep.name
+                if name in removed:
+                    violations.append(
+                        GraphValidationError(
+                            "INV-8: live operation reads from removed buffer",
+                            f"Operation {op_label!r} reads buffer "
+                            f"{name!r} which is in removed_buffers",
+                            pass_name,
+                        )
                     )
-                )
-            elif name not in defined:
-                violations.append(
-                    GraphValidationError(
-                        "INV-5: operation reads from undefined buffer",
-                        f"Operation {op_label!r} reads buffer "
-                        f"{name!r} which is not in name_to_buffer, "
-                        f"graph_inputs, or constants",
-                        pass_name,
+                elif name not in defined:
+                    violations.append(
+                        GraphValidationError(
+                            "INV-5: operation reads from undefined buffer",
+                            f"Operation {op_label!r} reads buffer "
+                            f"{name!r} which is not in name_to_buffer, "
+                            f"graph_inputs, or constants",
+                            pass_name,
+                        )
                     )
-                )
+
+    if skipped:
+        # Bumped outside the pause above, or the paused counter would drop it.
+        # A skip hides exactly the corruption this checker exists to find, so
+        # it is counted (visible in timing records as a counter) and warned
+        # about, never silently tolerated.
+        COUNTERS.bump(pass_counters.VALIDATION_READ_WRITES_SKIPPED, len(skipped))
+        first_label, first_error = skipped[0]
+        logger.warning(
+            "validate_graph: skipped the read/write check for %d operation(s) "
+            "after %s (get_read_writes failed); first: %r: %s",
+            len(skipped),
+            pass_name,
+            first_label,
+            first_error,
+        )
 
     return violations
 

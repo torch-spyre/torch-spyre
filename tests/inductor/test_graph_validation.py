@@ -31,6 +31,8 @@ from torch._inductor.ir import ComputedBuffer, FlexibleLayout, Pointwise
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
 
+from torch_spyre._inductor import pass_counters
+from torch_spyre._inductor.errors import InvalidGraphError
 from torch_spyre._inductor.graph_validation import (
     GraphValidationError,
     validate_graph,
@@ -265,10 +267,12 @@ class TestNameToBufferConsistency(unittest.TestCase):
     def test_stale_name_to_buffer_for_removed_buffer(self):
         """A removed buffer still in name_to_buffer is logged, not an error.
 
-        Stale entries are downgraded to logger.debug because some passes
-        (deadcode_elimination, propagate_layouts) add to removed_buffers
-        without cleaning name_to_buffer. Follow-up PR will fix those passes
-        and promote this back to an error.
+        Tolerated on purpose: the removed-buffers convention (deadcode
+        elimination, dedup_constants, propagate_layouts, hbm_pool_planning,
+        for_each_tile_lowering) marks a buffer dead by naming it in
+        removed_buffers while leaving its name_to_buffer entry in place, so
+        such an entry is the graph's normal state. See the graph_validation
+        module docstring.
         """
         buf = _make_buffer("placeholder")
         name = _register_buffer(self.graph, buf)
@@ -550,6 +554,94 @@ class TestNoReadsFromRemovedBuffers(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# Tests: deep parameter (read-set checks skipped unless asked for)
+# ---------------------------------------------------------------------------
+
+
+class TestDeepParameter(unittest.TestCase):
+    """deep=False skips the read-set checks (INV-5/8); deep=True runs them.
+
+    The pass loop calls with deep=False by default and deep=True only under
+    SPYRE_VALIDATE_EVERY_PASS, mirroring check_operation_order's gating.
+    """
+
+    def setUp(self):
+        self.graph = _enter_fresh_graph(self)
+
+    def test_deep_false_skips_undefined_read(self):
+        buf = _make_buffer("placeholder")
+        _register_and_add_operation(self.graph, buf)
+        mock_rw = _make_read_writes(reads=["nonexistent_buf"], writes=[buf.get_name()])
+        buf.get_read_writes = lambda: mock_rw
+
+        validate_graph(self.graph, deep=False)
+        with self.assertRaises(GraphValidationError):
+            validate_graph(self.graph, deep=True)
+
+    def test_deep_false_skips_removed_read(self):
+        producer = _make_buffer("placeholder")
+        prod_name = _register_and_add_operation(self.graph, producer)
+        consumer = _make_buffer("placeholder")
+        _register_and_add_operation(self.graph, consumer)
+        self.graph.removed_buffers.add(prod_name)
+        self.graph.name_to_buffer.pop(prod_name, None)
+        self.graph.operations.remove(producer)
+        mock_rw = _make_read_writes(reads=[prod_name], writes=[consumer.get_name()])
+        consumer.get_read_writes = lambda: mock_rw
+
+        validate_graph(self.graph, deep=False)
+        with self.assertRaises(GraphValidationError):
+            validate_graph(self.graph, deep=True)
+
+    def test_deep_false_still_runs_structural_checks(self):
+        """Skipping the read-set checks must not skip the structural ones."""
+        buf = _make_buffer("placeholder")
+        _register_and_add_operation(self.graph, buf)
+        op_name = buf.get_operation_name()
+        self.graph.name_to_op.pop(op_name)
+
+        with self.assertRaises(GraphValidationError) as ctx:
+            validate_graph(self.graph, deep=False)
+        self.assertIn("INV-4", str(ctx.exception))
+
+
+# ---------------------------------------------------------------------------
+# Tests: skipped read/write extractions are counted and warned
+# ---------------------------------------------------------------------------
+
+
+class TestSkippedReadWritesReported(unittest.TestCase):
+    """A get_read_writes failure must not silently hide an op from INV-5/8.
+
+    The skip is counted (counter visible in timing records) and logged once
+    at warning level, per review item 4 on PR #4265.
+    """
+
+    def setUp(self):
+        self.graph = _enter_fresh_graph(self)
+
+    def test_skip_counted_and_warned(self):
+        buf = _make_buffer("placeholder")
+        _register_and_add_operation(self.graph, buf)
+
+        def _raise():
+            raise RuntimeError("synthetic extraction failure")
+
+        buf.get_read_writes = _raise
+
+        with pass_counters.counted_region() as counts:
+            with self.assertLogs(
+                "torch_spyre._inductor.graph_validation", level="WARNING"
+            ) as logs:
+                validate_graph(self.graph)
+        self.assertEqual(counts.get(pass_counters.VALIDATION_READ_WRITES_SKIPPED), 1)
+        self.assertIn("synthetic extraction failure", "\n".join(logs.output))
+        # The op itself is not a violation: the checker's failure is not the
+        # graph's.
+        self.assertEqual(counts.get(pass_counters.READ_WRITES_EXTRACTIONS), None)
+
+
+# ---------------------------------------------------------------------------
 # Tests: GraphValidationError attributes
 # ---------------------------------------------------------------------------
 
@@ -583,6 +675,27 @@ class TestGraphValidationErrorAttributes(unittest.TestCase):
         self.assertEqual(len(err.violations), 2)
         self.assertIs(err.violations[0], v1)
         self.assertIs(err.violations[1], v2)
+
+    def test_is_invalid_graph_error(self):
+        """Catching InvalidGraphError (what the operation-order checks in
+        passes.py raise) catches the validator's error too: one type for
+        every graph-validation failure."""
+        err = GraphValidationError("INV-1", "detail")
+        self.assertIsInstance(err, InvalidGraphError)
+        with self.assertRaises(InvalidGraphError):
+            raise err
+
+    def test_hint_appended_to_error(self):
+        """hint lands in the raised message, for call sites whose errors name
+        no pass (the pipeline's final check)."""
+        graph = _enter_fresh_graph(self)
+        mock_output = MagicMock()
+        mock_output.get_name.return_value = "nonexistent_output"
+        graph.graph_outputs = [mock_output]
+
+        with self.assertRaises(GraphValidationError) as ctx:
+            validate_graph(graph, hint="rerun with SPYRE_VALIDATE_EVERY_PASS=1")
+        self.assertIn("rerun with SPYRE_VALIDATE_EVERY_PASS=1", str(ctx.exception))
 
 
 # ---------------------------------------------------------------------------

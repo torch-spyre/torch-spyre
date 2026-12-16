@@ -16,7 +16,7 @@
 ``config.validate_every_pass``), and for the split_multi_ops ordering bug that
 motivated it (PR #5982)."""
 
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -231,10 +231,14 @@ def _out_of_order_pass(graph):
     graph.operations[:] = [b, a]
 
 
+def _no_op_pass(graph):
+    pass
+
+
 class TestRunsAfterEveryPass:
-    def _passes(self):
+    def _passes(self, pass_fn=_out_of_order_pass):
         obj = CustomPreSchedulingPasses.__new__(CustomPreSchedulingPasses)
-        obj.passes = [_out_of_order_pass]
+        obj.passes = [pass_fn]
         return obj
 
     def _graph_ops(self, graph):
@@ -253,6 +257,49 @@ class TestRunsAfterEveryPass:
         self._graph_ops(graph)
         with ts_config.patch("validate_every_pass", False):
             self._passes()._run_pass_loop(graph)
+
+
+class TestValidatorWiringInPassLoop:
+    """The invariant validator's integration: called once per pass, cheap
+    checks only by default, deep checks per pass only under
+    validate_every_pass, not called when disabled (PR #4265 review item 5)."""
+
+    def _passes(self, pass_fn=_no_op_pass):
+        obj = CustomPreSchedulingPasses.__new__(CustomPreSchedulingPasses)
+        obj.passes = [pass_fn]
+        return obj
+
+    def _graph_ops(self, graph):
+        x = _input("x")
+        a = _pointwise("a", x)
+        graph.operations[:] = [a, _pointwise("b", a)]
+
+    def test_called_once_per_pass_with_structural_checks(self, graph):
+        self._graph_ops(graph)
+        validator = MagicMock()
+        with patch("torch_spyre._inductor.passes.validate_graph", validator):
+            self._passes()._run_pass_loop(graph)
+        validator.assert_called_once()
+        kwargs = validator.call_args.kwargs
+        assert kwargs["pass_name"] == "_no_op_pass"
+        assert kwargs["deep"] is False
+
+    def test_not_called_when_validator_disabled(self, graph):
+        self._graph_ops(graph)
+        validator = MagicMock()
+        with ts_config.patch("validate_graph_invariants", False):
+            with patch("torch_spyre._inductor.passes.validate_graph", validator):
+                self._passes()._run_pass_loop(graph)
+        validator.assert_not_called()
+
+    def test_deep_per_pass_only_with_validate_every_pass(self, graph):
+        self._graph_ops(graph)
+        validator = MagicMock()
+        with ts_config.patch("validate_every_pass", True):
+            with patch("torch_spyre._inductor.passes.validate_graph", validator):
+                self._passes()._run_pass_loop(graph)
+        validator.assert_called_once()
+        assert validator.call_args.kwargs["deep"] is True
 
 
 class TestFinalCheck:
