@@ -1182,29 +1182,19 @@ def _lower_pool2d(
 
     N, C, H_in, W_in = x.get_size()
 
-    H_out = (H_in - kH) // sH + 1
-    W_out = (W_in - kW) // sW + 1
+    H_out = (H_in + 2 * pH - kH) // sH + 1
+    W_out = (W_in + 2 * pW - kW) // sW + 1
 
-    # A pool whose batch is 2 or more AND whose output has a size-1 spatial
-    # extent reads from the WRONG BATCH: output batch n takes its window from
-    # another batch's image.  The SDSC compiles and the values are real input
-    # elements, so this is invisible without a positional-ramp input -- raise
-    # rather than fall back, because a silent wrong answer is what this guard
-    # exists to prevent.
-    #
-    # ``x.get_size()`` yields sympy Integers, so ``isinstance(N, int)`` is False
-    # even for a static batch -- concretize instead, and treat a genuinely
-    # symbolic batch as potentially > 1.
-    from .pass_utils import concretize_expr
-
-    try:
-        n_batch: int | None = int(concretize_expr(N))
-    except (TypeError, ValueError):
-        n_batch = None
-    if (
-        (H_out == 1 or W_out == 1)
-        and (n_batch is None or n_batch > 1)
-        and not config.pool_unsafe
+    # inner_fn reads ``ho * s + kh`` without the ``-pad`` shift, so on a padded
+    # axis with ``out * s > in`` the index runs past the input extent and
+    # views.py splits it into a second coordinate (codegen then fails with
+    # "pool dim label count ... does not match iteration-space rank").  An
+    # unpadded axis with stride > kernel overshoots too, but views.py clamps
+    # that residual, so only padded axes are rejected.
+    # TODO: support this by giving views.py per-dim window coordinates.
+    for axis, pad, out, s, size in (
+        ("H", pH, H_out, sH, H_in),
+        ("W", pW, W_out, sW, W_in),
     ):
         if pad > 0 and out * s > size:
             raise Unsupported(
