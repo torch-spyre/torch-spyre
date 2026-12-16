@@ -42,6 +42,14 @@ from torch._inductor.virtualized import V, ops
 from torch_spyre._C import SpyreTensorLayout
 from torch_spyre._inductor import config
 from torch_spyre._inductor.ir import FixedTiledLayout
+from torch_spyre._inductor.pass_utils import (
+    iteration_space_from_op,
+    make_iteration_space_ownership,
+)
+from torch_spyre._inductor.optimizer.builder import (
+    committed_core_division,
+)
+from torch_spyre._inductor.work_division import Axis, CoreDivision
 from torch_spyre._inductor.optimizer.hardware import (
     HARDWARE,
     NODE_CLASSES,
@@ -310,3 +318,16 @@ def test_an_in_place_write_that_no_loop_carry_declares_is_opaque(ir):
     )
     update = ir.computed("update", MutationLayoutSHOULDREMOVE(target), data.data.data)
     assert OpaqueNode.matches(update)
+
+
+def test_committed_core_division_reads_the_ownership_and_leaves_a_deferred_op_open(ir):
+    op = make_pointwise_op(ir)
+    axes = tuple(
+        Axis(symbol, extent) for symbol, extent in iteration_space_from_op(op).items()
+    )
+    assert committed_core_division(op, axes, set()) == CoreDivision()
+    op.iteration_space_ownership = make_iteration_space_ownership(
+        op, {axes[0].symbol: 2}
+    )
+    assert committed_core_division(op, axes, set()) == CoreDivision(((axes[0], 2),))
+    assert committed_core_division(op, axes, {"add"}) is None

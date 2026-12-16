@@ -16,7 +16,13 @@ from dataclasses import dataclass
 
 from torch._inductor.ir import Buffer, Operation
 
+from torch_spyre._inductor.constants import SPYRE_CORES
 from torch_spyre._inductor.errors import Unsupported
+from torch_spyre._inductor.optimizer.flags import (
+    Optimization,
+    Rule,
+    every,
+)
 from torch_spyre._inductor.optimizer.nodes import (
     GatherNode,
     InputNode,
@@ -35,10 +41,16 @@ class Hardware:
     """One accelerator card: everything about it the optimizer depends on."""
 
     name: str
+    cores: int
+    rules: Rule | None
+    optimizations: Optimization | None
 
 
 SPYRE_V1 = Hardware(
     name="spyre_v1",
+    cores=SPYRE_CORES,
+    rules=every(Rule),
+    optimizations=every(Optimization),
 )
 
 HARDWARE = {hardware.name: hardware for hardware in (SPYRE_V1,)}

@@ -1021,10 +1021,18 @@ class CoreDivision:
             )
         )
 
+    def factor(self, axis: Axis) -> int:
+        """The factor on ``axis``: 1 when it is not split."""
+        return next((factor for a, factor in self.factors if a == axis), 1)
+
     def by_symbol(self) -> dict[Symbol, int]:
         """The factor of each split axis, keyed by its iteration symbol: the form
         the work-division transport and the ownership commit read."""
         return {axis.symbol: factor for axis, factor in self.factors}
+
+    @property
+    def cores_used(self) -> int:
+        return math.prod(factor for _, factor in self.factors)
 
 
 def op_axes(op: ComputedBuffer) -> tuple[Axis, ...]:
@@ -1038,7 +1046,7 @@ def op_axes(op: ComputedBuffer) -> tuple[Axis, ...]:
     space = iteration_space_from_op(op)
     if not isinstance(op.data, Reduction):
         return tuple(Axis(sym, extent) for sym, extent in space.items())
-    (write,) = op_read_writes(op).writes
+    write = next(iter(op_read_writes(op).writes))
     return tuple(
         Axis(sym, extent, reduction=sym not in write.ranges)
         for sym, extent in space.items()

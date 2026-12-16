@@ -16,6 +16,7 @@ from collections.abc import Iterable
 
 from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import (
+    ComputedBuffer,
     Operation,
     StorageBox,
     TensorBox,
@@ -30,15 +31,67 @@ from torch_spyre._inductor.pass_utils import (
 from torch_spyre._inductor.optimizer.graph import (
     SpyreOptimizationGraph,
 )
+from torch_spyre._inductor.work_division import (
+    Axis,
+    CoreDivision,
+    _has_span_floors,
+    deferred_work_division,
+    work_division_context_for_op,
+)
 from torch_spyre._inductor.optimizer.hardware import (
     Hardware,
     OpFactory,
     UnsupportedOp,
 )
 from torch_spyre._inductor.optimizer.nodes import (
+    ComputeNode,
     InputNode,
     OpaqueNode,
 )
+
+
+def committed_core_division(
+    op: Operation, axes: tuple[Axis, ...], deferred: set[str]
+) -> CoreDivision | None:
+    """The division the work-division pass committed for ``op``; ``None`` while the
+    solve still owns it."""
+    if op.get_name() in deferred:
+        return None
+    ownership = getattr(op, "iteration_space_ownership", None)
+    slices = {} if ownership is None else ownership.work_slices
+    return CoreDivision(
+        tuple(
+            (axis, int(slices[axis.symbol]))
+            for axis in axes
+            if int(slices.get(axis.symbol, 1)) > 1
+        )
+    )
+
+
+def split_domain(
+    op: Operation, axes: tuple[Axis, ...]
+) -> dict[Axis, tuple[int, ...]] | None:
+    """The factors each axis of ``op`` may be split by: whole sticks where the axis
+    is stuck, inside the op's allowed splits and its span floors, and only 1 where
+    the op blocks splitting. ``None`` for an op the work-division pass never
+    divides, or one whose span floors cannot be met."""
+    if not _has_span_floors(op):
+        return None
+    assert isinstance(op, ComputedBuffer)
+    try:
+        context = work_division_context_for_op(op)
+    except Unsupported:
+        return None
+    assert context is not None, "an untiled op always has a context"
+    domain: dict[Axis, tuple[int, ...]] = {}
+    for axis in axes:
+        if axis.symbol not in context.it_space_adjusted:
+            continue
+        factors = context.factor_domain(axis.symbol)
+        if axis.symbol in context.constraints.blocked:
+            factors = [factor for factor in factors if factor == 1]
+        domain[axis] = tuple(factors)
+    return domain
 
 
 def _unwrapped(buffer):
@@ -73,6 +126,7 @@ class _Build:
         self.graph = SpyreOptimizationGraph()
         self.leaf_ops = list(all_ops(lowering.operations))
         self.op_of = {op.get_name(): op for op in self.leaf_ops}
+        self.deferred = deferred_work_division(lowering)
         self.unmatched: list[tuple[str, str]] = []
 
     def run(self) -> SpyreOptimizationGraph:
@@ -106,4 +160,7 @@ class _Build:
             # The rest of the graph is still planned: the op's output stays in HBM.
             self.unmatched.append((op.get_name(), type(op).__name__))
             node = OpaqueNode.from_ir(op, self.factory)
+        if isinstance(node, ComputeNode):
+            node.core_division = committed_core_division(op, node.axes, self.deferred)
+            node.split_domain = split_domain(op, node.axes)
         self.graph.add(node)

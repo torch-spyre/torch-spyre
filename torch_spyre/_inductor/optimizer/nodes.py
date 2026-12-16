@@ -37,6 +37,7 @@ from torch_spyre._inductor.pass_utils import (
     is_scan,
     op_read_writes,
 )
+from torch_spyre._inductor.work_division import Axis, CoreDivision, op_axes
 
 if TYPE_CHECKING:
     from torch._inductor.ir import Buffer
@@ -118,15 +119,27 @@ def _memory_reads(op: ComputedBuffer) -> list[MemoryDep]:
     return [dep for dep in op_read_writes(op).reads if isinstance(dep, MemoryDep)]
 
 
+def _write(op: ComputedBuffer) -> MemoryDep:
+    (write,) = op_read_writes(op).writes
+    assert isinstance(write, MemoryDep)
+    return write
+
+
 @dataclass(eq=False, kw_only=True)
 class ComputeNode(OpNode):
     """An op that runs. Never instantiated; each subclass says which IR ops it
     represents (``matches``)."""
 
+    axes: tuple[Axis, ...]
+    core_division: CoreDivision | None = None
+    # The factors each axis may take, ``None`` for an op with no work division.
+    split_domain: dict[Axis, tuple[int, ...]] | None = None
+
     @classmethod
     def from_ir(cls, op: "Operation | Buffer", factory: "OpFactory") -> "ComputeNode":
         assert isinstance(op, ComputedBuffer)
-        return cls(name=op.get_name(), layout=_tiled_layout_or_none(op))
+        axes = op_axes(op)
+        return cls(name=op.get_name(), layout=_tiled_layout_or_none(op), axes=axes)
 
 
 @dataclass(eq=False, kw_only=True)

@@ -22,6 +22,7 @@ SHUFFLE_OP = "shuffle"
 RESTICKIFY_OP = "ReStickifyOpHBM"
 
 # The card's physical figures.
+SPYRE_CORES = 32
 SPYRE_LX_BYTES = 2 << 20  # per core
 SPYRE_LX_ALLOCATION_GRANULARITY_BYTES = 128
 SPYRE_STICK_BYTES = 128  # for every DataFormats
