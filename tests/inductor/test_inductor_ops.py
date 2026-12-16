@@ -14928,7 +14928,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         )
         self.assertEqual(copies(lambda t: index(t.view(8, 256), 0), (2, 4, 256)), 1)
 
-    def test_index_masking_of_merged_view(self):
+    def test_keep_by_index_and_mask_of_merged_view(self):
         # #6880: keep_by_index and mask_by_index compare the given indices with a
         # count along the searched dim, so over a view that merges dims they kept
         # and masked the wrong rows, as the topk returned the wrong ones.
@@ -15451,7 +15451,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 rtol=0,
             )
 
-    def test_arg_reduce_dim_none_of_merged_view(self):
+    def test_arg_reduce_of_merged_view_dim_none(self):
         # dim=None of a view that merges dims, taken in the graph and on the
         # device before the call: its rows are ranked by a topk over dim 0, which
         # reads the view in place, so the compiler puts them in host order
