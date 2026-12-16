@@ -21,6 +21,7 @@ import sys
 from unittest.mock import MagicMock
 
 import pytest
+import sympy
 import torch
 from torch import fx
 from torch._inductor.graph import GraphLowering
@@ -49,6 +50,11 @@ from torch_spyre._inductor.pass_utils import (
 from torch_spyre._inductor.optimizer.builder import (
     committed_core_division,
 )
+from torch_spyre._inductor.optimizer.graph import (
+    InPort,
+    OutPort,
+    SpyreOptimizationGraph,
+)
 from torch_spyre._inductor.work_division import Axis, CoreDivision
 from torch_spyre._inductor.optimizer.hardware import (
     HARDWARE,
@@ -68,6 +74,9 @@ from torch_spyre._inductor.optimizer.nodes import (
     ReductionNode,
     ScanNode,
     ScatterNode,
+)
+from torch_spyre._inductor.optimizer.steps import (
+    Restickify,
 )
 
 CPU = torch.device("cpu")
@@ -203,6 +212,14 @@ OPS = {
 }
 
 
+def node_names(ports):
+    return [port.name for port in ports]
+
+
+def axis_dims(port):
+    return {axis.symbol.name: dim for axis, dim in port.axis_map.items()}
+
+
 @pytest.mark.parametrize("node_class", list(OPS), ids=lambda c: c.__name__)
 def test_each_ir_op_shape_maps_to_its_node_class(ir, factory, node_class):
     node = factory.make(OPS[node_class](ir))
@@ -225,6 +242,115 @@ def test_a_scan_is_a_pointwise_node_picked_before_the_broad_class():
     assert SHARED_NODE_CLASSES.index(ScanNode) < SHARED_NODE_CLASSES.index(
         PointwiseNode
     )
+
+
+def test_pointwise_node_reads_each_operand_in_read_order(ir, factory):
+    node = factory.make(make_pointwise_op(ir))
+    assert node.name == "add"
+    assert isinstance(node.layout, FixedTiledLayout)
+    assert [(a.symbol.name, a.extent, a.reduction) for a in node.axes] == [
+        ("d0", 4, False),
+        ("d1", 128, False),
+    ]
+    assert node_names(node.inputs) == ["in0", "in1"]
+    assert [port.operand for port in node.inputs] == [0, 1]
+    assert [axis_dims(port) for port in node.inputs] == [{"d0": 0, "d1": 1}] * 2
+    assert axis_dims(node.out) == {"d0": 0, "d1": 1}
+    assert node.core_division is None
+
+
+def test_reduction_node_flags_its_reduction_axis(ir, factory):
+    node = factory.make(make_reduction_op(ir))
+    assert [(a.symbol.name, a.reduction) for a in node.axes] == [
+        ("d0", False),
+        ("d1", True),
+    ]
+    assert axis_dims(node.src) == {"d0": 0, "d1": 1}
+    assert axis_dims(node.out) == {"d0": 0}
+
+
+def test_reduction_over_two_reads_keeps_the_first_as_src_and_the_rest_as_others(
+    ir, factory
+):
+    _, load_a = ir.input_buffer("a", [4, 128])
+    _, load_b = ir.input_buffer("b", [4, 128])
+    op = ir.reduction(
+        "dot", [4], [128], lambda i, r: load_a([i[0], r[0]]) * load_b([i[0], r[0]])
+    )
+    node = factory.make(op)
+    assert isinstance(node, ReductionNode)
+    assert [port.name for port in node.in_ports()] == ["src", "other1"]
+    assert [port.operand for port in node.in_ports()] == [0, 1]
+    assert [node.src, *node.others] == list(node.in_ports())
+
+
+def test_matmul_node_binds_x_y_k_and_n(ir, factory):
+    node = factory.make(make_matmul_op(ir))
+    assert (node.x.name, node.x.operand, axis_dims(node.x)) == (
+        "x",
+        0,
+        {"d0": 0, "d1": 1, "d3": 2},
+    )
+    assert (node.y.name, node.y.operand, axis_dims(node.y)) == (
+        "y",
+        1,
+        {"d0": 0, "d3": 1, "d2": 2},
+    )
+    assert (node.k.symbol.name, node.k.reduction) == ("d3", True)
+    assert (node.n.symbol.name, node.n.reduction) == ("d2", False)
+    assert node.k in node.axes and node.n in node.axes
+    assert axis_dims(node.out) == {"d0": 0, "d1": 1, "d2": 2}
+
+
+def test_gather_node_binds_table_and_index(ir, factory):
+    node = factory.make(make_gather_op(ir))
+    assert (node.table.operand, node.index.operand) == (0, 1)
+    assert "tmp" in str(node.table.index)
+    assert axis_dims(node.table) == {"d1": 1}
+    assert axis_dims(node.index) == {"d0": 0}
+
+
+def test_scatter_node_binds_dest_index_and_values(ir, factory):
+    node = factory.make(make_scatter_op(ir))
+    assert node_names(node.in_ports()) == ["dest", "index", "values"]
+    assert node.layout is None
+    assert axis_dims(node.dest) == {"d1": 1}
+    assert axis_dims(node.index) == {"d0": 0}
+    assert axis_dims(node.values) == {"d0": 0, "d1": 1}
+
+
+def make_constant_scatter_op(ir, rows=100):
+    """``dest.scatter_(0, idx, 0.0)``: the store reads only its index."""
+    _, load_index = ir.input_buffer("idx", [4], torch.int32)
+    dest = ir.pointwise("dest", [rows, 128], lambda i: ops.constant(1.0, torch.float16))
+
+    def output_indexer(i):
+        return [ops.indirect_indexing(load_index([i[0]]), rows), i[1]]
+
+    data = Scatter(
+        device=CPU,
+        dtype=torch.float16,
+        inner_fn=lambda i: ops.constant(0.0, torch.float16),
+        ranges=[4, 128],
+        output_indexer=output_indexer,
+        scatter_mode=None,
+    )
+    return ir.computed("scatter", MutationLayoutSHOULDREMOVE(dest), data)
+
+
+def test_a_scatter_of_a_constant_has_an_index_and_no_values(ir, factory):
+    node = factory.make(make_constant_scatter_op(ir))
+    assert node_names(node.in_ports()) == ["dest", "index"]
+    assert node.values is None
+    assert node.index.source == "idx"
+
+
+def test_input_node_has_a_layout_and_no_in_ports(ir, factory):
+    node = factory.make(make_input_op(ir))
+    assert node.name == "a"
+    assert isinstance(node.layout, FixedTiledLayout)
+    assert node.in_ports() == ()
+    assert node.out.axis_map == {}
 
 
 def test_an_op_no_class_matches_raises_unsupported_op(ir, monkeypatch):
@@ -260,6 +386,89 @@ def test_shared_classes_are_ordered_specific_before_broad():
 
 def test_input_node_is_not_a_compute_node():
     assert not issubclass(InputNode, ComputeNode)
+
+
+def hand_node(node_class, **fields):
+    defaults = dict(name="n", layout=None, axes=(), out=OutPort())
+    return node_class(**{**defaults, **fields})
+
+
+def test_in_ports_come_back_in_operand_order_with_a_tuple_field_flattened():
+    late = InPort(name="late", operand=2, index=sympy.Integer(0))
+    early = InPort(name="early", operand=0, index=sympy.Integer(0))
+    middle = InPort(name="middle", operand=1, index=sympy.Integer(0))
+    node = hand_node(PointwiseNode, inputs=(late, early, middle))
+    assert node.in_ports() == (early, middle, late)
+
+
+def test_in_ports_of_a_matmul_are_x_then_y_and_exclude_the_out_port():
+    k, n = (
+        Axis(sympy.Symbol("k"), sympy.Integer(8), True),
+        Axis(sympy.Symbol("n"), sympy.Integer(8)),
+    )
+    y = InPort(name="y", operand=1, index=sympy.Integer(0))
+    x = InPort(name="x", operand=0, index=sympy.Integer(0))
+    node = hand_node(MatmulNode, x=x, y=y, k=k, n=n)
+    assert node.in_ports() == (x, y)
+    assert node.out_port() is node.out
+
+
+def pointwise_chain(count):
+    """``count`` pointwise nodes; node i reads node i-1 (node 0 reads nothing)."""
+    graph = SpyreOptimizationGraph()
+    nodes = []
+    for i in range(count):
+        port = InPort(name="in0", operand=0, index=sympy.Integer(0))
+        nodes.append(graph.add(hand_node(PointwiseNode, name=f"n{i}", inputs=(port,))))
+    return graph, nodes
+
+
+def test_add_records_program_order_and_attaches_ports_to_their_node():
+    graph, nodes = pointwise_chain(3)
+    assert graph.nodes == nodes
+    assert [graph.step(node) for node in nodes] == [0, 1, 2]
+    for node in nodes:
+        assert node.out.node is node
+        assert all(port.node is node for port in node.in_ports())
+
+
+def test_connect_sets_both_ends_and_an_in_port_takes_one_edge():
+    graph, (first, second, _) = pointwise_chain(3)
+    (in_port,) = second.in_ports()
+    edge = graph.connect(first.out, in_port)
+    assert in_port.edge is edge and first.out.edges == [edge]
+    assert (edge.src, edge.dst, edge.steps) == (first.out, in_port, [])
+    with pytest.raises(AssertionError, match="one edge"):
+        graph.connect(first.out, in_port)
+
+
+def test_data_edges_stay_in_consumer_then_port_order_whatever_the_connect_order():
+    graph = SpyreOptimizationGraph()
+    sources = [
+        graph.add(hand_node(PointwiseNode, name=f"s{i}", inputs=())) for i in "01"
+    ]
+    ports = {
+        (consumer, operand): InPort(name=f"in{operand}", operand=operand, index=0)
+        for consumer in "AB"
+        for operand in (1, 0)
+    }
+    for consumer in "AB":
+        graph.add(
+            hand_node(
+                PointwiseNode,
+                name=consumer,
+                inputs=(ports[consumer, 1], ports[consumer, 0]),
+            )
+        )
+    order = [("B", 1), ("A", 1), ("B", 0), ("A", 0)]
+    for consumer, operand in order:
+        graph.connect(sources[operand].out, ports[consumer, operand])
+    assert [(e.dst.node.name, e.dst.operand) for e in graph.data_edges] == [
+        ("A", 0),
+        ("A", 1),
+        ("B", 0),
+        ("B", 1),
+    ]
 
 
 def test_the_config_names_the_shipped_card():
@@ -318,6 +527,17 @@ def test_an_in_place_write_that_no_loop_carry_declares_is_opaque(ir):
     )
     update = ir.computed("update", MutationLayoutSHOULDREMOVE(target), data.data.data)
     assert OpaqueNode.matches(update)
+
+
+def test_only_a_pinned_step_can_be_placed_in_the_program():
+    with pytest.raises(AssertionError, match="was an op"):
+        SpyreOptimizationGraph().add_pinned_step(Restickify())
+
+
+def test_a_restickify_step_carries_the_axes_and_division_of_its_op():
+    split = CoreDivision()
+    step = Restickify(name="r", core_division=split)
+    assert step.axes == () and step.core_division is split and step.name == "r"
 
 
 def test_committed_core_division_reads_the_ownership_and_leaves_a_deferred_op_open(ir):
