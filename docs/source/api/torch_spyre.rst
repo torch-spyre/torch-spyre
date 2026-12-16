@@ -730,8 +730,14 @@ Environment Variables
      - Use the co-optimizing LX allocator strategy (default ``1``)
    * - ``CPSAT_TIME_LIMIT_SECONDS``
      - Wall-clock budget for one CP-SAT solve (default ``60``; ``0``
-       disables the limit). Applies separately to each optimization phase.
-       A timeout may return a feasible plan without proving optimality.
+       disables the limit). Applies to the cost-objective solve, or to each
+       stage of the lexicographic ladder separately (the ladder runs without
+       a cost objective, or in its place under
+       ``CPSAT_TABLE_LOWERING_FALLBACK``). A solve that stops at the limit
+       with an incumbent returns a feasible plan not proven optimal and logs a
+       warning naming the solve: ``cost objective``, or the ladder stage
+       (``residency``, ``cut tiebreak``, ``parallelism``, ``division shape``,
+       ``tile count``).
    * - ``CPSAT_TABLE_CAP``
      - The largest table, in entries, that the table lowering of the CP-SAT
        cost objective (``scratchpad/cpsat_table_lowering.py``) makes
