@@ -82,7 +82,7 @@ from torch_spyre._inductor.work_division_constraints import (
 from torch_spyre._inductor.scratchpad.plan_solver import (
     ceil_div,
     cost_expr_record,
-    CoreDivision,
+    CoreDivisionAndTiling,
     CoreDivisionBuffer,
     CoreDivisionLayoutSolver,
     LifetimeBoundBuffer,
@@ -2865,13 +2865,15 @@ class _DivisionPins:
         return None
 
 
-def _fixed_core_division(op: Operation) -> CoreDivision:
+def _fixed_core_division(op: Operation) -> CoreDivisionAndTiling:
     """The op's committed symbol-keyed division, or a one-core division."""
     ownership = getattr(op, "iteration_space_ownership", None)
     return _core_division(op, ownership.work_slices if ownership is not None else {})
 
 
-def _upstream_core_division(graph: GraphLowering | None, op: Operation) -> CoreDivision:
+def _upstream_core_division(
+    graph: GraphLowering | None, op: Operation
+) -> CoreDivisionAndTiling:
     """:func:`_fixed_core_division`, for a pin.
 
     When work division was left to the joint solve (``defer_work_division``),
@@ -2885,8 +2887,8 @@ def _upstream_core_division(graph: GraphLowering | None, op: Operation) -> CoreD
 
 
 def _legal_fixed_division(
-    op: Operation, fixed: list[CoreDivision], reason: str
-) -> list[CoreDivision]:
+    op: Operation, fixed: list[CoreDivisionAndTiling], reason: str
+) -> list[CoreDivisionAndTiling]:
     """Return upstream division when it satisfies hard constraints."""
     division = fixed[0]
     if not isinstance(op, ComputedBuffer) or _split_option_is_legal(
@@ -2907,7 +2909,7 @@ def _split_option_is_legal(op: Operation, splits: dict[sympy.Symbol, int]) -> bo
 def _hard_domain_violation(
     op: Operation,
     splits: dict[sympy.Symbol, int],
-    division: Optional[CoreDivision],
+    division: Optional[CoreDivisionAndTiling],
     split_kind: str = "chosen",
 ) -> str:
     """The ``Unsupported`` message for ``splits`` failing ``op``'s hard domains."""
@@ -3699,7 +3701,7 @@ class _DivisionMap(NamedTuple):
     space, and is absent.
     """
 
-    divisions: dict[str, list[CoreDivision]]
+    divisions: dict[str, list[CoreDivisionAndTiling]]
     enumerated: set[str]
 
 
@@ -4220,7 +4222,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
 
         op = graph.get_buffer(output_name) if op is None else op
         buffer = buffers[output_name]
-        division = CoreDivision(
+        division = CoreDivisionAndTiling(
             splits=buffer.sym_core_divs,
             reduction_syms=_reduction_syms(op, buffer.sym_core_divs),
         )
@@ -4538,8 +4540,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
     ) -> "_DivisionMap":
         """Per-op core-division candidates for the joint-division solve.
 
-        Every op gets at least one ``CoreDivision`` so the slicing-match gate can
-        constrain it. Pointwise / Reduction ops get the enumerated candidates;
+        Every op gets at least one ``CoreDivisionAndTiling`` so the slicing-match
+        gate can constrain it. Pointwise / Reduction ops get the enumerated candidates;
         every other op falls back to its committed symbol-keyed division. No
         op-kind pre-filter -- residency is
         gated per buffer (``_residency_by_buf``) and by the solver, so ineligible
@@ -4593,7 +4595,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             reason = pins.reason(op)
             menu = menus.get(op.name)
 
-            aligned: Optional[CoreDivision] = None
+            aligned: Optional[CoreDivisionAndTiling] = None
             if reason == _DivisionPins.FP8_GROUP and op.name in fp8_consumer_seeds:
                 aligned = self._seed_aligned_division(
                     op,
@@ -4672,7 +4674,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         prep_cache: dict,
         graph: GraphLowering | None = None,
         tiling_menu: Sequence[TileSpec] | None = None,
-    ) -> Optional[CoreDivision]:
+    ) -> Optional[CoreDivisionAndTiling]:
         """A division for an fp8 matmul consumer that slices the matmul output
         the way the matmul does, or ``None`` to keep the consumer's fixed one.
 
@@ -4737,7 +4739,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         max_cores: int,
         graph: GraphLowering | None = None,
         tiling_menu: Sequence[TileSpec] | None = None,
-    ) -> tuple[list[CoreDivision], bool]:
+    ) -> tuple[list[CoreDivisionAndTiling], bool]:
         """Enumerate and deduplicate symbol-keyed candidates for one operation,
         with whether they are the *whole* legal cross product.
 
@@ -4753,7 +4755,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         :meth:`_tiling_candidates`.
         """
 
-        def fixed() -> list[CoreDivision]:
+        def fixed() -> list[CoreDivisionAndTiling]:
             # Only a pin reads the committed division, so a deferred op is
             # divided here, never for a menu the solve chooses from.
             return [_upstream_core_division(graph, op)]
@@ -4774,7 +4776,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             except Unsupported as exc:
                 return _legal_fixed_division(op, fixed(), str(exc)), False
             tilings = self._tiling_candidates(op, max_cores)
-        cds: list[CoreDivision] = []
+        cds: list[CoreDivisionAndTiling] = []
         seen: set[tuple] = set()
         # Each tiling option gets its own division enumeration: the legal split
         # set is tiling-relative -- a tiled dim has fewer/other divisors and a
@@ -5683,9 +5685,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         self,
         input_name: str,
         consumers: list[Operation],
-        divisions: dict[str, list[CoreDivision]],
+        divisions: dict[str, list[CoreDivisionAndTiling]],
         prep_cache: dict,
-    ) -> tuple[list[CoreDivision], dict[str, list[tuple[int, int]]]]:
+    ) -> tuple[list[CoreDivisionAndTiling], dict[str, list[tuple[int, int]]]]:
         """Determine the core divisions which are applicable to the clone
         node based on the read per core views of the clone's consumers.
 
@@ -5701,14 +5703,14 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         view *is* the consumer's.
 
         The applicable core divisions are found and returned as a list of
-        ``CoreDivision`` objects. The mapping such that the clone output
+        ``CoreDivisionAndTiling`` objects. The mapping such that the clone output
         per core view matches a given op's read per core view is returned
         where the mapping exists for each consumer. When solved the parent
         output per core view must match that of all consumers to be placed.
         This forces correctness at solve time rather than pre-pruning by
         finding the intersection of core divisions.
         """
-        clone_divs: list[CoreDivision] = []
+        clone_divs: list[CoreDivisionAndTiling] = []
         clone_views: list[PerCoreView] = []
         matches: dict[str, list[tuple[int, int]]] = {}
         for consumer in consumers:
@@ -5758,7 +5760,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                     read_syms = read_dep.index.free_symbols
                     k = len(clone_divs)
                     clone_divs.append(
-                        CoreDivision(
+                        CoreDivisionAndTiling(
                             splits={
                                 sym: split
                                 for sym, split in per_sym.items()
@@ -5826,8 +5828,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
     def _cd_parent_matches(
         self,
         edges: dict[str, ResidencyEdge],
-        consumer_divs: list[CoreDivision],
-        divisions: dict[str, list[CoreDivision]],
+        consumer_divs: list[CoreDivisionAndTiling],
+        divisions: dict[str, list[CoreDivisionAndTiling]],
     ) -> dict[str, list[tuple[int, int]]]:
         """Physical slicing-match pairs for each divided producer this op reads:
         the pair-table materialization of :meth:`_parent_residency_edges`.
@@ -5849,7 +5851,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         parent: str,
         consumer: str,
         candidates: list[RelayoutCandidate],
-        consumer_divs: list[CoreDivision],
+        consumer_divs: list[CoreDivisionAndTiling],
         consumer_costs: dict[int, float] | None = None,
         pinned_consumer_divisions: frozenset[int] = frozenset(),
     ) -> list[RelayoutCandidate]:
@@ -5987,9 +5989,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         self,
         graph: GraphLowering,
         consumer_op: Optional[Operation],
-        consumer_divs: list[CoreDivision],
+        consumer_divs: list[CoreDivisionAndTiling],
         parent_names: list[str],
-        divisions: dict[str, list[CoreDivision]],
+        divisions: dict[str, list[CoreDivisionAndTiling]],
         op_by_name: dict[str, Operation],
         prep_cache: dict,
         residency_by_buf: dict[str, Optional[str]],
@@ -6370,7 +6372,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         return relayouts
 
     @staticmethod
-    def _views_for_divs(op, dep, buf_name, divs: list[CoreDivision], prep_cache: dict):
+    def _views_for_divs(
+        op, dep, buf_name, divs: list[CoreDivisionAndTiling], prep_cache: dict
+    ):
         """Per-core views of ``buf_name`` for each candidate division of ``op``.
 
         The candidate-invariant prep is computed once and shared through

@@ -32,9 +32,9 @@ parameters are config knobs, `sa_coopt_restarts` and `sa_coopt_steps_per_buffer`
 
 The state is the pair `(pi, W)`: the layout permutation `pi`, held in a composed
 `NativePermutationLayoutSolver` packer, and the division vector `W`, one `DivisionConfig` per
-buffer. A config is a division as a *value* — the `CoreDivision` itself, a canonical hashable key
-identifying the choice it makes, and the menu position it came from, if any. The seed is every
-buffer at its first candidate with `pi` from a FirstFit pass. One geometric cool runs
+buffer. A config is a division as a *value* — the `CoreDivisionAndTiling` itself, a canonical
+hashable key identifying the choice it makes, and the menu position it came from, if any. The
+seed is every buffer at its first candidate with `pi` from a FirstFit pass. One geometric cool runs
 `min(sn, 50000)` steps at fixed proposal weights, where `n` counts the buffers that carry a division
 decision and `s` is `config.sa_coopt_steps_per_buffer` (default 200, env
 `SPYRE_SA_COOPT_STEPS_PER_BUFFER`).
@@ -59,8 +59,8 @@ With `config.sa_coopt_parallel` (default on, env `SPYRE_SA_COOPT_PARALLEL`), the
 `w = min(sa_coopt_restarts, config.get_rank_cpu_count())` forked child processes. Child `j` runs
 seeds `j, j + w, ...` in sequence. Each child sends back, for each of its restarts, the best state
 in a compact form: the score, the permutation, the addresses, one division per buffer (a menu
-position, or the generated `CoreDivision` itself), the relayout copies switched on, and the
-eligibility it tracked. The parent rebuilds only the winner. It maps each division back to its
+position, or the generated `CoreDivisionAndTiling` itself), the relayout copies switched on, and
+the eligibility it tracked. The parent rebuilds only the winner. It maps each division back to its
 config, builds the packer from the permutation, and raises if the rebuilt state places or scores
 differently from what the child reported. It installs the tracked eligibility as sent, so the
 recount the write-back starts with still checks the child's tracking.
@@ -129,10 +129,10 @@ which is the path a tiled division always takes, since the enumeration carries n
 
 ### The coarse tiling rides on the same candidate
 
-`CoreDivision.tiling` is a `TileSpec`, and `OpSplitSpace` chooses it jointly with the splits. It has
-to be joint: tiling rewrites index expressions and `splits_by_index_coeff` keys the output splits by
-each symbol's coefficient in the write index, so a `CoreDivision` carried across tilings is
-uninterpretable rather than merely illegal. The tiling half of the space is `TilingSpace`
+`CoreDivisionAndTiling.tiling` is a `TileSpec`, and `OpSplitSpace` chooses it jointly with the
+splits. It has to be joint: tiling rewrites index expressions and `splits_by_index_coeff` keys the
+output splits by each symbol's coefficient in the write index, so a `CoreDivisionAndTiling`
+carried across tilings is uninterpretable rather than merely illegal. The tiling half of the space is `TilingSpace`
 (`wsr/enumerate_tilings.py`), whose predicates `enumerate_tile_options` is the cross product over.
 
 The space is **ragged**. Each tiling is judged in its own per-tile frame, the context
