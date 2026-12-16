@@ -43,6 +43,7 @@ from torch._inductor.ir import (
 from torch_spyre._C import ElementArrangement, get_device_size_in_bytes
 
 from . import config
+from .core_mapping import CompletedReduction
 from .constants import BATCH_MATMUL_FP8_OP, BATCH_MATMUL_OP, DEVICE_NAME
 from .errors import Unsupported
 from .ir import (
@@ -71,6 +72,8 @@ from .pass_utils import (
     is_restickify_coords,
     iteration_space_from_op,
     commit_iteration_space_ownership,
+    completed_reduction_for_splits,
+    completed_reduction_op_supported,
     op_out_coords,
     op_read_writes,
     unrepresentable_splits_by_index_coeff,
@@ -441,7 +444,6 @@ def adjust_it_space_for_sticks(
 
 
 def adjust_it_space_for_padding(
-    op: Operation,
     it_space: dict[Symbol, Expr],
     input_tds: list[TensorDep],
     output_td: TensorDep,
@@ -452,7 +454,6 @@ def adjust_it_space_for_padding(
         for td in input_tds + [output_td]
     ]
     return pad_iteration_space(
-        op,
         it_space,
         output_td.device_coords,
         dict(output_td.layout.device_layout.valid_elements),
@@ -515,7 +516,7 @@ def make_op_iteration_space(
     if it_space is None:
         it_space = iteration_space_from_op(op)
         # Unlike the stick adjustment below, nothing needs the unpadded extents.
-        it_space = adjust_it_space_for_padding(op, it_space, input_tds, output_td)
+        it_space = adjust_it_space_for_padding(it_space, input_tds, output_td)
 
     it_space_adjusted, stick_vars = adjust_it_space_for_sticks(
         it_space, input_tds + [output_td]
@@ -555,7 +556,7 @@ def padded_iteration_space(op: ComputedBuffer) -> dict[Symbol, Expr]:
     args = _apply_input_layout_overrides(op, get_mem_deps_from_rw(op_read_writes(op)))
     input_tds, output_td = collect_tensor_deps(op, args)
     return adjust_it_space_for_padding(
-        op, iteration_space_from_op(op), input_tds, output_td
+        iteration_space_from_op(op), input_tds, output_td
     )
 
 
@@ -1359,6 +1360,25 @@ def _prep_for(op: Operation, dep: MemoryDep, buf_name: str, prep_cache: dict):
     if key not in prep_cache:
         prep_cache[key] = _prepare_per_core_view(op, dep, buf_name)
     return prep_cache[key]
+
+
+def _completed_reduction_for_div(
+    op: Operation,
+    dep: MemoryDep,
+    buf_name: str,
+    division: CoreDivision,
+    prep_cache: dict,
+) -> CompletedReduction | None:
+    """The split reduction ``division`` gives ``op``, or ``None`` when it has
+    none, the reduction is not one whose finished value is certified, or the
+    geometry is not certified. See :func:`completed_reduction_for_splits`."""
+    if not completed_reduction_op_supported(op):
+        return None
+    return completed_reduction_for_splits(
+        _prep_for(op, dep, buf_name, prep_cache),
+        division.splits,
+        division.cores_used,
+    )
 
 
 @dataclasses.dataclass
@@ -3121,7 +3141,7 @@ def _cost_model_divide_op(op: ComputedBuffer, max_cores: int) -> bool:
     all_tds = input_tds + [output_td]
 
     it_space = iteration_space_from_op(op)
-    it_space = adjust_it_space_for_padding(op, it_space, input_tds, output_td)
+    it_space = adjust_it_space_for_padding(it_space, input_tds, output_td)
 
     it_space_adjusted, stick_vars = adjust_it_space_for_sticks(it_space, all_tds)
 

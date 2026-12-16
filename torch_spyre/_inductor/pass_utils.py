@@ -78,12 +78,15 @@ from torch_spyre._inductor.op_spec import IndirectAccess, TensorWorkDivision
 
 from . import config
 from .core_mapping import (
+    CompletedReduction,
     PerCoreView as PerCoreView,
     core_to_slice_mapping,
     decompose_fused_split_view,
+    owner_slots,
     split_reduction_dim,
 )
 from .constants import (
+    ABSMAX_OP,
     ELIDED_COPY_BACK_ATTR,
     INDEX_MASKING_OPS,
     INDIRECT_RELAYOUT_ATTR,
@@ -96,7 +99,7 @@ from .constants import (
 from .ir import FixedTiledLayout, SpyreConstantFallback
 from .logging_utils import get_inductor_logger, warn_once
 from .loop_facts import enclosing_loops, is_looped, shared_loop_depth
-from .loop_node import LoopNode, all_ops, record_member, replace_op
+from .loop_node import LoopNode, OpsView, all_ops, record_member, replace_op
 from .pass_counters import (
     COUNTERS,
     DEVICE_COORDINATES,
@@ -754,7 +757,21 @@ def decompose_tiled_count(count) -> "tuple[sympy.Symbol, int] | None":
     has to outlive the reload is keyed by ``str(symbol)``.** The symbol itself is
     returned because the scheduler needs it to query the ShapeEnv, which only
     happens before the reload.
+
+    A count that is neither shape is read by its value instead
+    (``_decompose_by_value``). A loop over an earlier loop's output with a
+    smaller or non-dividing tile gets such a count, because sympy folds the
+    chain: 128 then 64 gives ``2*(s//128)``, and 128 then 192 gives
+    ``(2*(s//128))//3``.
     """
+    found = _decompose_by_spelling(count)
+    if found is None:
+        found = _decompose_by_value(count)
+    return found
+
+
+def _decompose_by_spelling(count) -> "tuple[sympy.Symbol, int] | None":
+    """The two shapes a single tiling spells: ``s // tile`` and the bare ``s``."""
     if isinstance(count, sympy.Symbol):
         return count, 1
 
@@ -770,6 +787,97 @@ def decompose_tiled_count(count) -> "tuple[sympy.Symbol, int] | None":
         if tile_size > 0:
             return numerator, tile_size
     return None
+
+
+def _is_tiling_chain(expr, symbol, inside_floor: bool = False) -> bool:
+    """True when ``expr`` is built only the way chained tilings build a count.
+
+    That is the one symbol, positive whole-number factors, and floor division
+    by positive whole numbers. A fraction is allowed only inside a floor, which
+    makes it whole again. A sum such as ``s + 1`` never comes from tiling.
+    """
+    if expr == symbol:
+        return True
+    if expr.is_Integer:
+        return int(expr) > 0
+    if expr.is_Rational:
+        return inside_floor and expr > 0
+    if isinstance(expr, sympy.Mul):
+        return all(_is_tiling_chain(arg, symbol, inside_floor) for arg in expr.args)
+    if isinstance(expr, FloorDiv):
+        numerator, denominator = expr.args
+        return (
+            denominator.is_Integer
+            and int(denominator) > 0
+            and _is_tiling_chain(numerator, symbol)
+        )
+    if isinstance(expr, sympy.floor):
+        return _is_tiling_chain(expr.args[0], symbol, inside_floor=True)
+    return False
+
+
+def _divisor_product(expr) -> int:
+    """Every divisor in ``expr`` multiplied together, once per place it occurs.
+
+    At a size that is a multiple of this product every floor divides exactly.
+    """
+    product = 1
+    if isinstance(expr, FloorDiv):
+        product *= int(expr.args[1])
+    elif expr.is_Rational:
+        product *= int(expr.q)
+    for arg in expr.args:
+        product *= _divisor_product(arg)
+    return product
+
+
+def _decompose_by_value(count) -> "tuple[sympy.Symbol, int] | None":
+    """Read the step of a chained tiling's trip count from its value.
+
+    Put ``s = L*m``, with L the product of the count's divisors. Every floor
+    then divides exactly and the count becomes ``a*m``: a trips per L, so the
+    step is ``L // a``. That is exact at sizes that are multiples of L, and
+    ``symbolic_count_bounds`` checks every declared size against it.
+    """
+    symbols = getattr(count, "free_symbols", None) or set()
+    if len(symbols) != 1:
+        return None
+    (symbol,) = symbols
+    if not _is_tiling_chain(count, symbol):
+        return None
+    period = _divisor_product(count)
+    m = sympy.Dummy("m", integer=True, positive=True)
+    per_period = sympy.simplify(count.subs(symbol, period * m) / m)
+    if not per_period.is_Integer:
+        return None
+    trips = int(per_period)
+    if trips <= 0 or period % trips:
+        return None
+    return symbol, period // trips
+
+
+def _check_every_declared_size(count, symbol, step: int) -> None:
+    """Refuse a count read by value that is not size / step at a declared size.
+
+    The device runs size / step trips, so at such a size it would silently
+    disagree with the count. A size off the step is left to the launch check,
+    which refuses it cleanly.
+    """
+    declared = declared_dim_of(symbol)
+    if declared is None:
+        return
+    lo, hi, granularity = declared
+    for size in range(lo, hi + 1, granularity):
+        if size % step:
+            continue
+        trips = int(count.subs(symbol, size))
+        if trips * step != size:
+            raise Unsupported(
+                f"symbolic loop count {count} gives {trips} trips at the "
+                f"declared size {size}, but its loop steps by {step} and would "
+                f"run {size // step}. Declare {symbol} with a granularity that "
+                f"is a multiple of {_divisor_product(count)}."
+            )
 
 
 def with_shape_env_replacements(count):
@@ -811,7 +919,9 @@ def symbolic_count_bounds(count) -> "dict[str, tuple[int, int]]":
             ShapeEnv's replacements are applied (what ``torch._check(a == b)``
             records, so a tied pair counts as one). The backend asserts exactly
             one per symbolic loop, so that is a check failure there rather than
-            a degraded kernel here.
+            a degraded kernel here. Also when a count read by its value is
+            not size / step at some declared size (_check_every_declared_size),
+            because the device would run a different number of trips there.
     """
     count = with_shape_env_replacements(count)
     free_symbols = getattr(count, "free_symbols", None) or set()
@@ -828,6 +938,8 @@ def symbolic_count_bounds(count) -> "dict[str, tuple[int, int]]":
         return {}
 
     symbol, tile_size = decomposed
+    if _decompose_by_spelling(count) is None:
+        _check_every_declared_size(count, symbol, tile_size)
     shape_env = V.graph.sizevars.shape_env
     if shape_env is None:
         return {}
@@ -3054,7 +3166,12 @@ def compute_restickify_target_layout(
         return None
     host_size = [concretize_expr(s) for s in host_layout.size]
     host_stride = [concretize_expr(s) for s in host_layout.stride]
-    stick_size = get_elem_in_stick(host_layout.dtype)
+    # The stick width of the buffer stl describes, not of its logical dtype: a
+    # torch.bool host layout is stored in its producing format (fp16 or fp32,
+    # _BOOL_EQUIVALENT_DTYPES in dtype_ops.py), and get_elem_in_stick(bool)
+    # hardcodes the fp16 width, which would size an fp32-format target's stick
+    # at 64 elements instead of 32.
+    stick_size = stl.elems_per_stick()
     new_sd_size_stride = _host_size_stride_for_expr(
         target_stick_expr, ic, host_size, host_stride, arg, label, stick_size
     )
@@ -3167,7 +3284,9 @@ def compute_size1_restickify_layout(
     host_size = [concretize_expr(s) for s in host_layout.size]
     host_stride = [concretize_expr(s) for s in host_layout.stride]
     old_stick_expr = idc[-1]
-    stick_size = get_elem_in_stick(host_layout.dtype)
+    # As in compute_restickify_target_layout: the stick width of the buffer
+    # itself, so a bool stored in the fp32 format is not sized as fp16.
+    stick_size = stl.elems_per_stick()
     ss = _host_size_stride_for_expr(
         old_stick_expr, ic, host_size, host_stride, arg, label, stick_size
     )
@@ -3827,6 +3946,25 @@ def compute_restickify_needed(
     # restickifying a staggered input (e.g. DL16_TO_FP32, FP32_TO_DL16) would
     # silently drop the stagger and produce wrong data after the conversion.
     if in_stl.element_arrangement != ElementArrangement.STANDARD:
+        if (
+            out_idc[-1] == sympy.S.Zero
+            and op is not None
+            and isinstance(op.data, Pointwise)
+        ):
+            # A copy that moves the stick onto a size-1 dim (the back-pad of a
+            # topk whose k is bumped past a 1-D length). The stagger is not
+            # dropped: insert_ea_shuffle shuffles the input back to STANDARD
+            # first (restickify_requires_STANDARD), so the target is the one a
+            # STANDARD input of the same shape gets, as for topk's own input
+            # edge (EdgeCostMap._compute_and_cache_cost).
+            return compute_restickify_needed(
+                in_stl.with_element_arrangement(ElementArrangement.STANDARD),
+                in_host,
+                in_dep,
+                out_stl,
+                out_dep,
+                op,
+            )
         return True, None
 
     if factorized_layout_mismatch:
@@ -3980,7 +4118,7 @@ def copy_fx_custom_meta(src: "torch.fx.Node", dst: "torch.fx.Node") -> None:
 
 
 def _repoint_direct_references(
-    operations: list[Operation], old_buf: Buffer, new_buf: Buffer
+    operations: list[Operation] | OpsView, old_buf: Buffer, new_buf: Buffer
 ) -> None:
     """Repoint any direct object reference to ``old_buf`` still held elsewhere.
 
@@ -4091,7 +4229,7 @@ def _repoint_direct_references(
 def replace_computed_buffer_body(
     op: ComputedBuffer,
     new_data: Loops,
-    operations: list[Operation],
+    operations: list[Operation] | OpsView,
     *,
     pass_name: str,
     reason: str | None = None,
@@ -4212,7 +4350,7 @@ class NameSwapHandler(WrapperHandler):
 def redirect_computed_buffer_reads(
     op: ComputedBuffer,
     name_map: dict[str, str],
-    operations: list[Operation],
+    operations: list[Operation] | OpsView,
     *,
     pass_name: str,
     reason: str | None = None,
@@ -5067,6 +5205,30 @@ def _per_core_view_from_prep(
     return result
 
 
+def _default_core_to_slot(
+    prep: _ViewPrep, splits: Mapping[sympy.Symbol, int], num_cores: int
+) -> dict[sympy.Symbol, Expr]:
+    """The owner slot of every loop symbol on every core, for candidate splits.
+
+    A K-fast op puts the cores of one reduction group on adjacent core IDs (see
+    ``_k_fast_dim``). This is the mapping a committed division gets, so a
+    candidate and its commitment agree on which core owns what.
+    """
+    iter_symbols = tuple(prep.iter_space)
+    dim_splits = tuple(int(splits[sym]) for sym in iter_symbols)
+    reduced = (
+        split_reduction_dim(
+            dict(zip(iter_symbols, dim_splits)), prep.write_index.free_symbols
+        )
+        if prep.k_fast
+        else None
+    )
+    contiguous_dim = None if reduced is None else iter_symbols.index(reduced)
+    return core_to_slice_mapping(
+        iter_symbols, dim_splits, num_cores, contiguous_dim=contiguous_dim
+    )
+
+
 def _per_core_view_from_prep_uncached(
     prep: Optional[_ViewPrep],
     splits: dict[sympy.Symbol, int],
@@ -5134,16 +5296,6 @@ def _per_core_view_from_prep_uncached(
         if core_to_slot is not None:
             return core_to_slot
         iter_symbols = tuple(iter_space)
-        dim_splits = tuple(int(per_sym[sym]) for sym in iter_symbols)
-        # _k_fast_dim's rule, read off the prep.
-        reduced = (
-            split_reduction_dim(
-                dict(zip(iter_symbols, dim_splits)), prep.write_index.free_symbols
-            )
-            if prep.k_fast
-            else None
-        )
-        contiguous_dim = None if reduced is None else iter_symbols.index(reduced)
         if ownership is not None:
             if set(ownership.work_slices) != set(iter_symbols) or set(
                 ownership.core_id_to_work_slice
@@ -5151,12 +5303,7 @@ def _per_core_view_from_prep_uncached(
                 return None
             core_to_slot = dict(ownership.core_id_to_work_slice)
         else:
-            core_to_slot = core_to_slice_mapping(
-                iter_symbols,
-                dim_splits,
-                num_cores,
-                contiguous_dim=contiguous_dim,
-            )
+            core_to_slot = _default_core_to_slot(prep, per_sym, num_cores)
         return core_to_slot
 
     # Step 3: place each split on a device dim via stride lookup.
@@ -5758,32 +5905,20 @@ def _per_core_view_on_buf(
     return result
 
 
-def completed_reduction_split_on_buf(
-    op: Operation,
-    dep: MemoryDep,
-    buf_name: str,
-) -> int | None:
-    """Return the committed reduction split for a matmul result.
+def _completed_reduction_symbol(
+    prep: _ViewPrep, work_slices: Mapping[sympy.Symbol, int]
+) -> tuple[sympy.Symbol, int] | None:
+    """The one split reduction symbol of a matmul and its split, or ``None``.
 
-    The completed value is on the last reduction slice regardless of OUT.
     Retain the output-axis ambiguity check when certifying this geometry.
-    Other reductions need their own native-combine and finished-writer rules;
-    a partial output alone does not establish this matmul contract.
     """
-
-    if not _is_matmul_op(op):
-        return None
-    prep = _prepare_per_core_view(op, dep, buf_name)
-    ownership = getattr(op, "iteration_space_ownership", None)
-    if prep is None or ownership is None:
-        return None
     write_index_syms = prep.write_index.free_symbols
-    reduction_splits = [
-        int(ownership.work_slices.get(sym, 1))
+    reductions = [
+        (sym, int(work_slices.get(sym, 1)))
         for sym in prep.iter_space
-        if sym not in write_index_syms and int(ownership.work_slices.get(sym, 1)) > 1
+        if sym not in write_index_syms and int(work_slices.get(sym, 1)) > 1
     ]
-    if len(reduction_splits) != 1 or prep.stick_host_stride is None:
+    if len(reductions) != 1 or prep.stick_host_stride is None:
         return None
 
     # Matmul OUT is the output tensor's stick dimension; size-one OUT can
@@ -5795,7 +5930,89 @@ def completed_reduction_split_on_buf(
     ]
     if len(output_symbols) > 1:
         return None
-    return reduction_splits[0]
+    return reductions[0]
+
+
+def _reduction_positions(
+    symbol: sympy.Symbol, split: int, formula: Expr | None, num_cores: int
+) -> CompletedReduction | None:
+    """Each core's position in the reduction, from the symbol's owner formula."""
+    if formula is None:
+        return None
+    try:
+        rows = owner_slots({symbol: formula}, {symbol: split}, num_cores)
+    except ValueError:
+        return None
+    return CompletedReduction(split, tuple(row[symbol] for row in rows))
+
+
+# Reductions, besides a matmul, whose finished value is held by the core at the
+# last reduction position. Each was run on the device with the reduction split
+# across cores. A reduction not listed keeps its result in HBM.
+_COMPLETED_REDUCTION_TYPES = frozenset({"sum", "max", "min", "prod", "mean", ABSMAX_OP})
+
+
+def completed_reduction_op_supported(op: Operation) -> bool:
+    """Whether a split reduction of ``op`` leaves its finished value on one core."""
+    data = getattr(op, "data", None)
+    return _is_matmul_op(op) or (
+        isinstance(data, Reduction)
+        and data.reduction_type in _COMPLETED_REDUCTION_TYPES
+    )
+
+
+def completed_reduction_on_buf(
+    op: Operation,
+    dep: MemoryDep,
+    buf_name: str,
+) -> CompletedReduction | None:
+    """Return the committed split reduction of ``op``'s result, if certified.
+
+    The result carries each core's position in the reduction. The core at the
+    last position holds the finished value regardless of OUT. Only the
+    reductions of :func:`completed_reduction_op_supported` qualify; a partial
+    output alone does not establish this contract.
+    """
+
+    if (
+        not config.lx_completed_reduction_relayout
+        or not completed_reduction_op_supported(op)
+    ):
+        return None
+    prep = _prepare_per_core_view(op, dep, buf_name)
+    ownership = getattr(op, "iteration_space_ownership", None)
+    if prep is None or ownership is None:
+        return None
+    found = _completed_reduction_symbol(prep, ownership.work_slices)
+    if found is None:
+        return None
+    symbol, split = found
+    return _reduction_positions(
+        symbol,
+        split,
+        ownership.core_id_to_work_slice.get(symbol),
+        ownership.physical_core_count,
+    )
+
+
+def completed_reduction_for_splits(
+    prep: _ViewPrep | None, splits: Mapping[sympy.Symbol, int], num_cores: int
+) -> CompletedReduction | None:
+    """The split reduction of a candidate division, or ``None``.
+
+    The caller has checked :func:`completed_reduction_op_supported`. Gives the
+    same answer as :func:`completed_reduction_on_buf` once the division is
+    committed: both read the reduction's owner formula from the same mapping.
+    """
+    if prep is None:
+        return None
+    found = _completed_reduction_symbol(prep, splits)
+    if found is None:
+        return None
+    symbol, split = found
+    per_sym = {sym: int(splits.get(sym, 1)) for sym in prep.iter_space}
+    slots = _default_core_to_slot(prep, per_sym, num_cores)
+    return _reduction_positions(symbol, split, slots.get(symbol), num_cores)
 
 
 # torch._inductor.ir.IRNode.common_repr() appends one "stack_traces = { ... }"

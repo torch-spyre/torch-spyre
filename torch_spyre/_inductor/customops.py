@@ -20,6 +20,13 @@ import torch._higher_order_ops.effects
 from torch._inductor.fx_passes.reinplace import InplaceableOp, inplaceable_ops
 from torch._prims_common import canonicalize_dim
 
+from torch_spyre._C import (
+    DataFormats,
+    ElementArrangement,
+    SpyreTensorLayout,
+    empty_with_layout,
+    get_device_dtype,
+)
 from torch_spyre.ops.eager import compile_once
 from torch_spyre.ops.fallbacks import warn_fallback
 
@@ -667,6 +674,83 @@ def _(
     dtype: Optional[torch.dtype] = None,
 ):
     return torch.empty(size, dtype=dtype, device="spyre")
+
+
+def _stl_fx_repr(stl):
+    """Source that rebuilds ``stl`` in generated FX code (opaque registration)."""
+    code = (
+        f"SpyreTensorLayout({list(stl.device_size)}, {list(stl.stride_map)}, "
+        f"{stl.device_dtype}, {dict(stl.valid_elements)}, {stl.element_arrangement})"
+    )
+    return code, {
+        "SpyreTensorLayout": SpyreTensorLayout,
+        "DataFormats": DataFormats,
+        "ElementArrangement": ElementArrangement,
+    }
+
+
+def _register_stl_as_constant() -> None:
+    """Let a ``SpyreTensorLayout`` be an argument of a custom op under torch.compile.
+
+    Dynamo cannot hold a pybind11 object in the graph unless torch knows it as an
+    opaque constant, which needs ``__eq__``, ``__hash__`` (both bound in C++) and
+    ``__fx_repr__``.  A layout is immutable, so a constant is safe, and a different
+    layout is a different guard, so it recompiles.
+
+    ``torch._library.opaque_object`` is a private API (torch 2.14); recheck this on a
+    PyTorch upgrade.
+    """
+    from torch._library.opaque_object import register_custom_class
+
+    SpyreTensorLayout.__fx_repr__ = _stl_fx_repr
+    register_custom_class(SpyreTensorLayout, typ="constant")
+
+
+_register_stl_as_constant()
+
+
+def check_layout_dtype(layout: SpyreTensorLayout, dtype: torch.dtype) -> None:
+    """Reject a layout whose device data format is not the one ``dtype`` uses.
+
+    ``empty_with_layout`` does not compare the two and would allocate with the
+    mismatch, so the mistake would only show as wrong values.
+    """
+    expected = get_device_dtype(dtype)
+    if layout.device_dtype != expected:
+        raise TypeError(
+            f"spyre::full_with_layout: layout device_dtype {layout.device_dtype} "
+            f"does not match dtype {dtype}, which uses {expected}"
+        )
+
+
+# No device_types="spyre" here: this op also runs on CPU (the device.type check
+# below is the intentional fallback), so don't add device_types= to it.
+@torch.library.custom_op("spyre::full_with_layout", mutates_args=())
+def spyre_full_with_layout(
+    size: Sequence[int],
+    fill_value: float,
+    device: torch.device,
+    dtype: torch.dtype,
+    layout: SpyreTensorLayout,
+) -> torch.Tensor:
+    check_layout_dtype(layout, dtype)
+    if device.type != "spyre":
+        return torch.full(list(size), fill_value, dtype=dtype, device=device)
+    t = empty_with_layout(tuple(size), layout, dtype, device, False, None)
+    t.fill_(fill_value)
+    return t
+
+
+@spyre_full_with_layout.register_fake
+def _(
+    size: Sequence[int],
+    fill_value: float,
+    device: torch.device,
+    dtype: torch.dtype,
+    layout: SpyreTensorLayout,
+) -> torch.Tensor:
+    check_layout_dtype(layout, dtype)
+    return torch.empty(size, dtype=dtype, device=device)
 
 
 @torch.library.custom_op("spyre::logical_not", mutates_args=(), device_types="spyre")

@@ -17,6 +17,7 @@ test_suite_config:
             - TestOps::test_linalg_norm_keepdim.*
             - TestOps::test_argmin_keepdim0
             - TestOps::test_argmax_of_staggered_input_.*
+            - TestOps::test_arg_reduce_of_staggered_.*
             - TestOps::test_argmax_of_too_long_dim_rejected
             # argmin and the long cases run in the arg_reduce_argmin and
             # arg_reduce_long shards.
