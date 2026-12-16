@@ -3943,3 +3943,68 @@ def test_a_kernel_source_shares_its_common_loop_prefix():
 
     assert shared_loop_depth(_LoopStub((0, 1), [2, 3]), _LoopStub((0, 2), [2, 3])) == 1
     assert shared_loop_depth(_LoopStub((0,), [4]), _LoopStub((0,), [4])) == 1
+
+
+# ------- Restickify of a slice that starts on a stick boundary (#6239) ---------
+#
+# ``x[:, 64:128]`` of an fp16 [128, 128] reads the second stick of every row, so its
+# device coordinates are [1, d0, d1]: the dim that counts the sticks holds the
+# constant 1, not 0. The restickify target looked only for a zero coordinate to
+# reuse for the old stick's count, found none, and the edge was reported as having
+# no restickify (``no mechanism to resolve stick incompatibility``). No dtype
+# conversion is involved, so these guard the shared target code outside conversions.
+
+SLICE_WINDOW = 64
+# (id, row offset, column offset): the second stick of every row, with and without a
+# row offset. Both read the constant 1 on the stick-count dim.
+STICK_BOUNDARY_SLICES = [("row0", 0, 64), ("row64", 64, 64)]
+
+
+def _window(t, row, col):
+    return t[row : row + SLICE_WINDOW, col : col + SLICE_WINDOW]
+
+
+@pytest.fixture(params=STICK_BOUNDARY_SLICES, ids=lambda p: p[0])
+def stick_boundary_slice(request):
+    _, row, col = request.param
+    # Two bands of 256 values: a sum of two stays under 1024, where every fp16
+    # integer is exact, so a misplaced element shows up as a wrong value.
+    x = _arange(128, 128, span=256)
+    y = _arange(128, 128, base=256, span=256)
+    return x, y, row, col
+
+
+def test_add_of_a_slice_and_the_transpose_of_another_slice(stick_boundary_slice):
+    x, y, row, col = stick_boundary_slice
+    _strict(
+        lambda a, b: _window(a, row, col) + _window(b, row, col).t(),
+        x,
+        y,
+    )
+
+
+def test_multiply_a_slice_by_its_own_transpose(stick_boundary_slice):
+    x, _, row, col = stick_boundary_slice
+    # Products of values below 32 stay under 1024, exact in fp16.
+    _strict(lambda a: _window(a, row, col) * _window(a, row, col).t(), x % 32)
+
+
+def test_sum_over_the_rows_of_a_slice_plus_a_transposed_slice(stick_boundary_slice):
+    x, y, row, col = stick_boundary_slice
+    _compare(
+        lambda a, b: (_window(a, row, col) + _window(b, row, col).t()).sum(1),
+        x * 0.01,
+        y * 0.01,
+    )
+
+
+def test_matmul_of_the_transpose_of_a_slice(stick_boundary_slice):
+    x, _, row, col = stick_boundary_slice
+    w = torch.randn((SLICE_WINDOW, SLICE_WINDOW), dtype=torch.float16) * 0.1
+    _compare(lambda a, w: _window(a, row, col).t() @ w, x * 0.01, w)
+
+
+def test_matmul_with_the_transpose_of_a_slice_on_the_right(stick_boundary_slice):
+    x, _, row, col = stick_boundary_slice
+    w = torch.randn((SLICE_WINDOW, SLICE_WINDOW), dtype=torch.float16) * 0.1
+    _compare(lambda a, w: w @ _window(a, row, col).t(), x * 0.01, w)

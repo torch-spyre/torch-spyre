@@ -2738,9 +2738,9 @@ def _adjust_for_staggered_ea(op_spec: OpSpec) -> None:
                 f"staggered read starting at a varying stick {stick_index_offset}: {arg}"
             )
         if stick_index_offset % 2 != 0:
-            # TODO: support a slice starting at the second stick of a pair, e.g.
-            # ``x32[..., 32:64]``, unlike ``64:96``; its lanes run into the next
-            # pair.
+            # A slice starting at the second stick of a pair, e.g.
+            # ``x32[..., 32:64]``, unlike ``64:96``, is not supported (#7299): its
+            # lanes run into the next pair.
             raise Unsupported(
                 f"staggered read starting at stick {stick_index_offset}, inside a stick "
                 f"pair: {arg}"

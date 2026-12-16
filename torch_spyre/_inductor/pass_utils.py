@@ -3024,11 +3024,27 @@ def _zero_outer_dim_for_stick(stl: SpyreTensorLayout, idc: list) -> int | None:
     restickify rewrites the stick group rather than an unrelated size-1 dim (which
     would leave one dim in two valid_elements keys).  Falls back to the first
     zero-coordinate dim.
+
+    A read of a slice that starts on a stick boundary pins the dim that counts the
+    sticks to the stick the offset names, so its coordinate is a nonzero constant
+    (``x[:, 64:128]`` of an fp16 ``[128, 128]`` reads at ``[1, d0, d1]``).  With no
+    zero coordinate, that dim is the one: it steps one stick of the stick's host dim.
     """
     zeros = [j for j in range(len(idc) - 1) if idc[j] == sympy.S.Zero]
     stick_dim = len(stl.device_size) - 1
     stick_key = next((k for k in stl.valid_elements if stick_dim in k), ())
-    return next((j for j in zeros if j in stick_key), next(iter(zeros), None))
+    zero_dim = next((j for j in zeros if j in stick_key), next(iter(zeros), None))
+    if zero_dim is not None:
+        return zero_dim
+    stick_step = stl.stride_map[stick_dim] * stl.device_size[stick_dim]
+    return next(
+        (
+            j
+            for j in range(len(idc) - 1)
+            if idc[j].is_Integer and stl.stride_map[j] == stick_step
+        ),
+        None,
+    )
 
 
 def restickify_device_size(

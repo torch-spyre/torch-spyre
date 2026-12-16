@@ -98,6 +98,7 @@ from .loop_node import remove_op
 from .pass_utils import (
     collapse_valid_elements,
     compute_restickify_target_layout,
+    compute_size1_restickify_layout,
     compute_size1_restickify_target,
     concretize_expr,
     dense_relocation_serves_read,
@@ -743,7 +744,10 @@ def _typecast_layouts(
     wider buffer: it builds the layout from the output's host size with the
     source's stick dim instead, which may reorder the non-stick device dims. The
     conversion works on whole sticks, so a slice skips a source whose stick it
-    starts mid-stick.
+    starts mid-stick. When it skips one, the input's sparse layout (one element per
+    stick, so no offset) is the last source, since two such reads cannot otherwise
+    agree on a stick dim (#6239); it costs ``elems_per_stick`` times the input's
+    memory.
 
     Either layout holds only the sticks the live elements reach;
     ``insert_staggered_ea_padding`` adds the rest.
@@ -829,8 +833,8 @@ def _typecast_layouts(
             )
             if target_stl is not None:
                 sources.append(target_stl)
-
     layouts: list[SpyreTensorLayout] = []
+    sparse_source_added = False
     for source_stl in sources:
         candidate: SpyreTensorLayout | None
         if _can_rescale_input_stl(in_layout, output, dep, output_dep, source_stl):
@@ -847,8 +851,8 @@ def _typecast_layouts(
             # The source's stride_map steps through the wider buffer, so only
             # its stick dim carries over; the non-stick device dims are rebuilt
             # from the output's host size and may come out permuted.
-            # TODO(#6239): offer restickify candidates for a sliced read too;
-            # compute_restickify_target_layout cannot match its offset coordinates.
+            # A sliced read gets its restickified sources the same way, as far as
+            # compute_restickify_target_layout matches its coordinates.
             source_device_coords = try_device_coordinates(source_stl, dep, None)
             if source_device_coords is None:
                 continue
@@ -856,6 +860,28 @@ def _typecast_layouts(
             if not is_stick_expr_offset_free(
                 source_stick_expr, source_stl.elems_per_stick()
             ):
+                # No dense candidate comes from a source that starts mid-stick, so
+                # two such reads (a slice and the transpose of another) cannot
+                # agree on a stick dim. A sparse source (one element per stick)
+                # has no offset to start mid-stick, so offer it as a last resort.
+                # It costs elems_per_stick times the memory of the input.
+                if (
+                    not sparse_source_added
+                    and relocated is None
+                    and stl.device_dtype == DataFormats.SEN169_FP16
+                    and input_ea == ElementArrangement.STANDARD
+                    and in_stick_expr.free_symbols
+                ):
+                    sparse_source_added = True
+                    sparse_source = compute_size1_restickify_layout(
+                        stl,
+                        in_layout,
+                        host_coordinates(in_layout, dep, None),
+                        in_device_coords,
+                        arg=PropArg(dep, in_layout, [stl]),
+                    )
+                    if sparse_source is not None:
+                        sources.append(sparse_source)
                 continue
             stick_dim = _pick_stick_dim(source_stick_expr, out_coords)
             if source_stick_expr.free_symbols and stick_dim < 0:
