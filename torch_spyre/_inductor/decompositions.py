@@ -1897,14 +1897,20 @@ def _spyre_batch_norm_inference(
     eps: float,
 ) -> torch.Tensor:
     # Fold the running stats and affine params into one per-channel scale/shift
-    # so the full-size tensor goes through a single batchnormfwd pass.
-    scale = torch.rsqrt(running_var + eps)
+    # so the full-size tensor goes through a single batchnormfwd pass.  The fold
+    # runs in fp32: in fp16, var + eps drops eps whenever var is much larger
+    # than it, and loses precision when var is on the order of eps.  Only the
+    # C-sized scale/shift are computed in fp32, then cast back to input's dtype.
+    acc = torch.float32
+    scale = torch.rsqrt(running_var.to(acc) + eps)
     if weight is not None:
-        scale = scale * weight
-    shift = -running_mean * scale
+        scale = scale * weight.to(acc)
+    shift = -running_mean.to(acc) * scale
     if bias is not None:
-        shift = shift + bias
-    return torch.ops.spyre.batchnormfwd(input, scale, shift)
+        shift = shift + bias.to(acc)
+    return torch.ops.spyre.batchnormfwd(
+        input, scale.to(input.dtype), shift.to(input.dtype)
+    )
 
 
 @register_spyre_decompositions([torch.ops.aten.batch_norm.default])

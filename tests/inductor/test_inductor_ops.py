@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import functools
 import math
 import os
@@ -615,14 +616,19 @@ def _dtype_name(dt):
     return str(dt).split(".")[-1]
 
 
-@functools.lru_cache(maxsize=None)
-def _batch_norm_args(shape, dtype=torch.float16):
-    """(x, running_mean, running_var, weight, bias) with channels at dim 1."""
+def _batch_norm_args(shape, dtype=torch.float16, var_scale=1.0, var_offset=0.5):
+    """(x, running_mean, running_var, weight, bias) with channels at dim 1.
+
+    running_var is ``|randn| * var_scale + var_offset``.
+    """
     c = shape[1]
+    var = cached_randn(
+        (c,), differentiation="var", abs=True, dtype=dtype, scale=var_scale
+    )
     return (
         cached_randn(shape, dtype=dtype),
         cached_randn((c,), differentiation="mean", dtype=dtype),
-        cached_randn((c,), differentiation="var", abs=True, dtype=dtype) + 0.5,
+        var + var_offset,
         cached_randn((c,), differentiation="weight", dtype=dtype),
         cached_randn((c,), differentiation="bias", dtype=dtype),
     )
@@ -650,9 +656,14 @@ BATCH_NORM_PARAM_SETS = {
     "4d_no_affine": _batch_norm_args_no_affine((2, 64, 8, 64)),
     "4d_singleton_n_no_affine": _batch_norm_args_no_affine((1, 64, 8, 64)),
     "2d_fp32_no_affine": _batch_norm_args_no_affine((64, 256), dtype=torch.float32),
+    # running_var ~1e-3, so eps (1e-5) is ~1% of var + eps and the folded scale
+    # is ~30x; exercises the fp32 fold of the running stats.
+    "2d_small_var": _batch_norm_args((64, 256), var_scale=1e-4, var_offset=1e-3),
+    "4d_small_var": _batch_norm_args((2, 64, 8, 64), var_scale=1e-4, var_offset=1e-3),
 }
 
 
+@functools.lru_cache(maxsize=None)
 def _cached_randint(shape, dtype):
     gen = utils_inductor._make_generator(shape, dtype)
     return torch.randint(0, 512, shape, dtype=dtype, generator=gen)
@@ -7354,6 +7365,12 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         },
         ("test_batch_norm_functional", "test_batch_norm_functional_cpu"): {
             "param_sets": BATCH_NORM_PARAM_SETS,
+        },
+        ("test_batch_norm_module", "test_batch_norm_module_cpu"): {
+            "param_sets": {
+                k: BATCH_NORM_PARAM_SETS[k]
+                for k in ("2d", "3d", "4d", "4d_no_affine", "4d_fp32")
+            },
         },
         # TODO: group_norm fails layout propagation with a stick incompatibility
         # (issue #3287).
@@ -15949,6 +15966,57 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             )
 
         self.compare_with_cpu(fn, x, running_mean, running_var, weight, bias)
+
+    @pytest.mark.filterwarnings("ignore::torch_spyre.ops.fallbacks.FallbackWarning")
+    def test_batch_norm_module_cpu(self, x, running_mean, running_var, weight, bias):
+        # An eval-mode nn.BatchNorm{1,2}d with loaded running stats, the way a
+        # trained model reaches the op.
+        bn_cls = {2: torch.nn.BatchNorm1d, 3: torch.nn.BatchNorm1d}.get(
+            x.dim(), torch.nn.BatchNorm2d
+        )
+        affine = weight is not None
+        bn = bn_cls(x.size(1), affine=affine, dtype=x.dtype).eval()
+        with torch.no_grad():
+            bn.running_mean.copy_(running_mean)
+            bn.running_var.copy_(running_var)
+            if affine:
+                bn.weight.copy_(weight)
+                bn.bias.copy_(bias)
+
+        # One module per device, built outside the compiled fn.
+        dev = torch.device(utils_inductor.DEVICE)
+        mods = {"cpu": bn, dev.type: copy.deepcopy(bn).to(dev)}
+
+        def fn(x):
+            return mods[x.device.type](x)
+
+        self.compare_with_cpu(fn, x)
+
+    @expects_raise
+    def test_batch_norm_unsupported_rejected(self):
+        # Only inference with running stats lowers to batchnormfwd; training-mode
+        # batch statistics and missing running stats are rejected, in eager and
+        # compiled mode.
+        x, running_mean, running_var, weight, bias = _batch_norm_args((64, 256))
+        dev = utils_inductor.DEVICE
+        x, running_mean, running_var, weight, bias = (
+            t.to(dev) for t in (x, running_mean, running_var, weight, bias)
+        )
+        cases = {
+            "training": lambda x: F.batch_norm(
+                x, running_mean, running_var, weight, bias, training=True
+            ),
+            "no_running_stats": lambda x: F.batch_norm(
+                x, None, None, weight, bias, training=False
+            ),
+        }
+        msg = "only inference mode"
+        for name, fn in cases.items():
+            with self.subTest(case=name):
+                with pytest.raises(Exception, match=msg):
+                    fn(x)
+                with pytest.raises(Exception, match=msg):
+                    torch.compile(fn)(x)
 
     @pytest.mark.filterwarnings("ignore::torch_spyre.ops.fallbacks.FallbackWarning")
     def test_group_norm_functional_cpu(self, x, weight, bias):

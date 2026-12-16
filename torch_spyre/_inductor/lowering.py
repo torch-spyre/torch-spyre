@@ -1765,7 +1765,9 @@ def lower_batchnormfwd(x, scale, shift):
     fn = lowering.ops_wrapper(torch.ops.spyre.batchnormfwd.__name__)
 
     def inner_fn(index):
-        # scale/shift are per-channel (dim 1) and broadcast over every other dim.
+        # scale/shift are per-channel and broadcast over every other dim.  This
+        # assumes rank >= 2 with channels at dim 1 (N, C, *), the layout
+        # aten.batch_norm requires; index[1:2] is then the channel index.
         return fn(
             x.make_loader()(index),
             scale.make_loader()(index[1:2]),
