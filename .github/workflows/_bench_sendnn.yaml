@@ -327,6 +327,10 @@ jobs:
       # The real waiting is the claim below; this only has to have asked.
       - name: Size the pool to this selection
         if: ${{ needs.resolve.outputs.legacy != 'true' }}
+        # Width, not the measurement: a pool that cannot grow still has replicas
+        # to measure on, and the claim below waits for a free one. The claim is
+        # the load-bearing step, and it reports its own grant.
+        continue-on-error: true
         env:
           OC_BIN: ${{ steps.client.outputs.bin }}
           # The number resolve already derived, so the pool and the matrix are the same width.
