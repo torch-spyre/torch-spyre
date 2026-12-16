@@ -48,6 +48,7 @@ from torch.utils._ordered_set import OrderedSet
 from ..errors import Unsupported
 from ..logging_utils import get_logger
 from ..loop_facts import counted_loop_path, enclosing_loops, is_looped
+from ..loop_node import OpsView
 from ..propagate_hints import DimHint
 from ..pass_utils import (
     op_out_coords,
@@ -1714,7 +1715,7 @@ def _patch_retiled_load_indexes(
     group_id: tuple[int, ...],
     group_ops: list[Operation],
     retiled_infos: dict[str, _RetiledBufferInfo],
-    operations: list[Operation],
+    operations: list[Operation] | OpsView,
 ) -> None:
     """Rewrite stale load indexes for consumers of buffers retiled by coarse tiling."""
     infos_by_name = {

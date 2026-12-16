@@ -24,6 +24,10 @@ VERBS = {
         "spyre_bench.upload",
         "seal a results directory and send it to the results inbox (dry run unless --apply)",
     ),
+    "convert-vllm": (
+        "spyre_bench.convert_vllm",
+        "convert native `vllm bench {latency,throughput,serve}` JSON into a benchmarks results file",
+    ),
     "ondemand": (
         "spyre_bench.ondemand",
         "parse a PR comment, authorize it, render the plan preview (on-demand PR runs)",
