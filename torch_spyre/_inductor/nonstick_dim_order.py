@@ -1275,7 +1275,7 @@ def _insert_mutation_relayout_copy(
     else:
         mutation_op.layout = MutationLayoutSHOULDREMOVE(buf_tmp)
 
-    operations = graph.operations
+    operations = flat_view(graph.operations)
     move_before(operations, mutation_op, buf_tmp)
 
     # Step 3: copy-back: buf_tmp (required_stl) -> target_buf (original layout).

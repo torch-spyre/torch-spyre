@@ -188,9 +188,9 @@ def _operations_have_spyre_device(operations: list[Operation]) -> bool:
     )
 
 
-def _count_ops(operations) -> int:
-    """Leaf op count; the splice leaves LoopNodes in the real list it returns."""
-    return sum(1 for _ in all_ops(operations))
+def _count_ops(operations: Iterable[Any]) -> int:
+    """How many ops ``operations`` yields (pass ``all_ops`` for the leaf count)."""
+    return sum(1 for _ in operations)
 
 
 def _uuid(passes: list[Callable]) -> Optional[Any]:
@@ -663,7 +663,9 @@ class CustomPreSchedulingPasses:
             # Invariant: this must run before any pass that could insert a
             # consumer of a sharded buffer (its rejection loops only see the
             # graph as of this point); compute_ops' all-sharded check is the
-            # second net. Every division computes the op's span floors itself.
+            # second net. LX planning tiles only span-overflow groups that touch
+            # no sharded storage (span_overflow_tilings), so it adds no such
+            # consumer. Every division computes the op's span floors itself.
             plan_sharded_hbm,
             _distribute_work,
             #
@@ -759,7 +761,7 @@ class CustomPreSchedulingPasses:
                 finalize_work_division_for_scheduler(graph)
 
         # Leaf ops, as the per-pass counts are: the list may now hold LoopNodes.
-        pipeline_event.meta["output_operations"] = _count_ops(graph.operations)
+        pipeline_event.meta["output_operations"] = _count_ops(all_ops(graph.operations))
         pipeline_event.meta.update(COUNTERS.since(pipeline_counts))
 
     def _run_pass_loop(self, graph: GraphLowering) -> None:
@@ -800,7 +802,7 @@ class CustomPreSchedulingPasses:
                 elapsed_ms = (time.perf_counter() - t0) * 1000
             # Counted after the region closes, so counting is never charged
             # to the work it describes.
-            event.meta["output_operations"] = _count_ops(graph.operations)
+            event.meta["output_operations"] = _count_ops(all_ops(graph.operations))
             event.meta.update(COUNTERS.since(pass_counts))
 
         # Opt-in, to name the pass that broke the order once the check after the

@@ -49,7 +49,7 @@ import pytest
 import torch
 from torch._inductor.virtualized import V
 
-from utils_inductor import expects_raise, loop_member_view
+from utils_inductor import EditRecordingList, expects_raise, loop_member_view
 
 from for_each_tile_fixtures import (
     PAGE_HS,
@@ -1668,6 +1668,12 @@ class TestCarryRealInputOwnership(unittest.TestCase):
 
 
 class TestSpliceWhileLoops(unittest.TestCase):
+    def tearDown(self):
+        # Every graph _run_graph lowered records the raw edits splicing made: a
+        # pass edits graph.operations only through the loop_node helpers.
+        for recorded in getattr(self, "_recorded", []):
+            self.assertEqual(recorded.edits, [], "raw edits of graph.operations")
+
     def test_nested_reduction_result_survives_splicing_and_deadcode(self):
         from torch_spyre._inductor.wsr.for_each_tile_lowering import splice_while_loops
 
@@ -1773,6 +1779,8 @@ class TestSpliceWhileLoops(unittest.TestCase):
         )
         with V.set_graph_handler(graph), V.set_fake_mode(fake_mode):
             graph.run(*placeholders)
+        graph.operations = EditRecordingList(graph.operations)
+        self._recorded = [*getattr(self, "_recorded", []), graph.operations]
         return graph
 
     def _rewrite_counter_constant(self, while_op, which, mapping, carry=0):

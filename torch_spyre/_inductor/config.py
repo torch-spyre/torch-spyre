@@ -212,6 +212,22 @@ lx_solver_relayout: bool = os.getenv("SPYRE_LX_SOLVER_RELAYOUT", "1").lower() in
     "yes",
 )
 
+# Let a split reduction's finished value stay in LX as the source of a relayout
+# copy that reads only the finishing cores (the last reduction position of each
+# group). Set SPYRE_LX_COMPLETED_REDUCTION_RELAYOUT=0 to keep those results in
+# HBM while ordinary relayouts stay on, so this one feature can be rolled back
+# alone. Independent of SPYRE_LX_PLANNER_RELAYOUT (which turns off every
+# optional relayout) and SPYRE_LX_SOLVER_RELAYOUT (which gates the solver's
+# relayout offers in general): this switch is read where a completed-reduction
+# copy is discovered, on both the solver path and the committed collector.
+lx_completed_reduction_relayout: bool = os.getenv(
+    "SPYRE_LX_COMPLETED_REDUCTION_RELAYOUT", "1"
+).lower() in (
+    "1",
+    "true",
+    "yes",
+)
+
 # How many destination views the CP-SAT relayout enumeration keeps per
 # (source, consumer) edge, cheapest first: a consumer with many equal-core
 # divisions induces one distinct destination partition (one relayout copy the
@@ -472,12 +488,20 @@ layout_solver: Literal["bestfit", "firstfit", "cpsat", "simulated_annealing"] = 
 # "cpsat" without ortools -- raises ValueError in select_allocator(); set
 # co_optimizing_lx_planning=False to use placement-only solving.
 
-# Wall-clock budget for one CP-SAT solve, in seconds. This applies to the cost
-# objective or to each phase of the fallback lexicographic objective, not the
-# whole compilation. A timeout can return a feasible plan without proving
-# optimality; without an incumbent it raises SolveError and scratchpad_planning
-# falls back to first-fit placement. Override for difficult graphs; 0 disables
-# the limit.
+# Wall-clock budget for one CP-SAT solve, in seconds, not for the whole pass.
+# The co-optimizing allocator normally passes a cost expression, which is
+# minimized in a single solve (CpSatLayoutSolver._minimize_cost_expr). Automatic
+# coarse-tiling discovery can omit it when the solver chooses tilings using a
+# linear cost. Without an expression, or when the table lowering refuses it
+# and cpsat_table_lowering_fallback is on, CpSatLayoutSolver._run solves a
+# lexicographic ladder instead, in stages named as the time-limit warning names
+# them: residency, cut tiebreak, parallelism, division shape, tile count. Each
+# stage that runs gets the full budget, so a graph that times out in every
+# stage takes a multiple of it.
+# A solve that times out with an incumbent returns that feasible but unproven
+# plan and logs a warning; one without an incumbent raises SolveError, and
+# scratchpad_planning falls back to first-fit placement. Raise it for graphs
+# that warn or fall back; 0 disables it.
 cpsat_time_limit_seconds: float = float(
     os.environ.get("CPSAT_TIME_LIMIT_SECONDS", "60")
 )

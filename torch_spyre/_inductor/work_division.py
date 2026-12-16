@@ -43,8 +43,10 @@ from torch._inductor.ir import (
 from torch_spyre._C import ElementArrangement, get_device_size_in_bytes
 
 from . import config
+from .core_mapping import CompletedReduction
 from .constants import BATCH_MATMUL_FP8_OP, BATCH_MATMUL_OP, DEVICE_NAME
 from .errors import Unsupported
+from .loop_node import all_ops, flat_view
 from .ir import (
     FixedTiledLayout,
     SpyreConstantFallback,
@@ -70,6 +72,8 @@ from .pass_utils import (
     is_restickify_coords,
     iteration_space_from_op,
     commit_iteration_space_ownership,
+    completed_reduction_for_splits,
+    completed_reduction_op_supported,
     op_out_coords,
     op_read_writes,
     unrepresentable_splits_by_index_coeff,
@@ -440,7 +444,6 @@ def adjust_it_space_for_sticks(
 
 
 def adjust_it_space_for_padding(
-    op: Operation,
     it_space: dict[Symbol, Expr],
     input_tds: list[TensorDep],
     output_td: TensorDep,
@@ -451,7 +454,6 @@ def adjust_it_space_for_padding(
         for td in input_tds + [output_td]
     ]
     return pad_iteration_space(
-        op,
         it_space,
         output_td.device_coords,
         dict(output_td.layout.device_layout.valid_elements),
@@ -520,7 +522,7 @@ def make_op_iteration_space(
     if it_space is None:
         it_space = iteration_space_from_op(op)
         # Unlike the stick adjustment below, nothing needs the unpadded extents.
-        it_space = adjust_it_space_for_padding(op, it_space, input_tds, output_td)
+        it_space = adjust_it_space_for_padding(it_space, input_tds, output_td)
 
     it_space_adjusted, stick_vars = adjust_it_space_for_sticks(
         it_space, input_tds + [output_td]
@@ -541,7 +543,7 @@ def padded_iteration_space(op: ComputedBuffer) -> dict[Symbol, Expr]:
     args = _apply_input_layout_overrides(op, get_mem_deps_from_rw(op_read_writes(op)))
     input_tds, output_td = collect_tensor_deps(op, args)
     return adjust_it_space_for_padding(
-        op, iteration_space_from_op(op), input_tds, output_td
+        iteration_space_from_op(op), input_tds, output_td
     )
 
 
@@ -1345,6 +1347,25 @@ def _prep_for(op: Operation, dep: MemoryDep, buf_name: str, prep_cache: dict):
     if key not in prep_cache:
         prep_cache[key] = _prepare_per_core_view(op, dep, buf_name)
     return prep_cache[key]
+
+
+def _completed_reduction_for_div(
+    op: Operation,
+    dep: MemoryDep,
+    buf_name: str,
+    division: CoreDivision,
+    prep_cache: dict,
+) -> CompletedReduction | None:
+    """The split reduction ``division`` gives ``op``, or ``None`` when it has
+    none, the reduction is not one whose finished value is certified, or the
+    geometry is not certified. See :func:`completed_reduction_for_splits`."""
+    if not completed_reduction_op_supported(op):
+        return None
+    return completed_reduction_for_splits(
+        _prep_for(op, dep, buf_name, prep_cache),
+        division.splits,
+        division.cores_used,
+    )
 
 
 @dataclasses.dataclass
@@ -2991,7 +3012,7 @@ def _validate_max_cores() -> int:
     return max_cores
 
 
-def _iter_computed_buffers(operations: list[Operation]):
+def _iter_computed_buffers(operations: Iterable[Operation]):
     """Yield ComputedBuffer ops, handling FallbackKernel/ExternKernel dispatch."""
     for op in operations:
         if op.is_no_op():
@@ -3062,7 +3083,7 @@ def work_distribution(
     Ops in `preassigned_ops` were already divided by cost_model_matmul_division;
     they are left untouched so every op is divided by exactly one pass.
     """
-    operations = graph.operations
+    operations = flat_view(graph.operations)
     preassigned_ops = preassigned_ops or []
     max_cores = _validate_max_cores()
     for op in _iter_computed_buffers(operations):
@@ -3122,7 +3143,7 @@ def _cost_model_divide_op(op: ComputedBuffer, max_cores: int) -> bool:
     all_tds = input_tds + [output_td]
 
     it_space = iteration_space_from_op(op)
-    it_space = adjust_it_space_for_padding(op, it_space, input_tds, output_td)
+    it_space = adjust_it_space_for_padding(it_space, input_tds, output_td)
 
     it_space_adjusted, stick_vars = adjust_it_space_for_sticks(it_space, all_tds)
 
@@ -3195,7 +3216,7 @@ def cost_model_matmul_division(graph: GraphLowering) -> list[Operation]:
     re-split so passes.py can exclude them from work_distribution — every op is
     divided by exactly one pass.
     """
-    operations = graph.operations
+    operations = flat_view(graph.operations)
     max_cores = _validate_max_cores()
     cost_model_ops: list[Operation] = []
     for op in _iter_computed_buffers(operations):
@@ -3226,7 +3247,7 @@ def defer_work_division(graph: GraphLowering) -> None:
         _DEFERRED_WORK_DIVISION,
         {
             op.get_name()
-            for op in _iter_computed_buffers(graph.operations)
+            for op in _iter_computed_buffers(all_ops(graph.operations))
             if isinstance(op.data, (Pointwise, Scan, Reduction))
         },
     )
@@ -3259,5 +3280,5 @@ def divide_deferred_ops(graph: GraphLowering) -> None:
     order: the ones the solve neither pinned nor committed."""
     if not deferred_work_division(graph):
         return
-    for op in graph.operations:
+    for op in flat_view(graph.operations):
         divide_deferred_op(graph, op)

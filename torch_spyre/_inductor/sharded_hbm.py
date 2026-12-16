@@ -71,6 +71,7 @@ from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import (
     ComputedBuffer,
     MutationLayoutSHOULDREMOVE,
+    Operation,
     Pointwise,
     Reduction,
     ReinterpretView,
@@ -81,6 +82,7 @@ from . import config
 from .constants import BATCH_MATMUL_OP
 from .errors import Unsupported
 from .ir import SpyreConstantFallback
+from .loop_node import all_ops
 from .pass_utils import op_read_writes
 from torch_spyre.sharding import _require_exact_int, _require_int_list
 
@@ -1271,7 +1273,7 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
     # Cross-shard reductions planned for the ring: they read sharded storage
     # but produce an ordinary (unsharded) result.
     ring_reductions: set[str] = set()
-    for op in graph.operations:
+    for op in all_ops(graph.operations):
         if not isinstance(op, ComputedBuffer):
             continue
         target = _mutation_target(op)
@@ -1481,7 +1483,7 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
     # consumer (a fallback op, an unshaped buffer) would compile as a unified
     # kernel over sharded storage and fail only at launch, with an error that
     # names neither the op nor the sharding: reject it here instead.
-    for op in graph.operations:
+    for op in all_ops(graph.operations):
         if op.get_name() in placements or op.get_name() in ring_reductions:
             continue
         rw = op_read_writes(op)
@@ -1491,3 +1493,13 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
                 "shard-local reductions on sharded operands only (this consumer "
                 "of sharded storage is not one)"
             )
+
+
+def touches_sharded_storage(graph: GraphLowering, op: Operation) -> bool:
+    """Whether ``op`` reads or writes a buffer in the graph's shard plan."""
+    placements = graph_placements(graph)
+    if not placements:
+        return False
+    rw = op_read_writes(op)
+    names = {op.get_name(), *(dep.name for dep in (*rw.reads, *rw.writes))}
+    return not names.isdisjoint(placements)
