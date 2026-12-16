@@ -75,7 +75,6 @@ from __future__ import annotations
 
 import os
 import sys
-from collections.abc import Iterator
 from typing import Any
 
 import sympy
@@ -84,7 +83,13 @@ from torch._inductor.dependencies import MemoryDep
 
 from .logging_utils import get_inductor_logger
 from .loop_facts import counted_loop_path
-from .loop_node import LoopNode, all_ops, in_building_loop, runs_once_outside_loops
+from .loop_node import (
+    LoopNode,
+    all_ops,
+    in_building_loop,
+    runs_once_outside_loops,
+    walk_ops,
+)
 
 logger = get_inductor_logger("loop_checker")
 
@@ -132,16 +137,6 @@ def checking_enabled() -> bool:
             f"{sorted(_TRUE | _FALSE - {''})}"
         )
     return "pytest" in sys.modules
-
-
-def _walk(
-    operations: list[ir.Operation], enclosing: tuple[LoopNode, ...] = ()
-) -> Iterator[tuple[ir.Operation, tuple[LoopNode, ...]]]:
-    for op in operations:
-        if isinstance(op, LoopNode):
-            yield from _walk(op.body, (*enclosing, op))
-        else:
-            yield op, enclosing
 
 
 def _inductions(operations: list[ir.Operation]) -> set[sympy.Symbol]:
@@ -315,7 +310,7 @@ def _count_source_problems(
     inputs and constants); ``None`` skips that part (no graph at hand)."""
     order: dict[str, int] = {}
     position: dict[int, int] = {}
-    for i, (op, _enclosing) in enumerate(_walk(operations)):
+    for i, (op, _enclosing) in enumerate(walk_ops(operations)):
         position[id(op)] = i
         for buf in op.get_outputs():
             order.setdefault(buf.get_name(), i)
@@ -365,7 +360,7 @@ def find_violations(
     all_inductions = _inductions(operations)
 
     seen: set[int] = set()
-    for op, enclosing in _walk(operations):
+    for op, enclosing in walk_ops(operations):
         if id(op) in seen:
             problems.append(f"{op.get_name()} appears more than once in the tree")
         seen.add(id(op))
@@ -413,7 +408,7 @@ def find_violations(
             carries(entry.body)
 
     carries(operations)
-    for op, enclosing in _walk(operations):
+    for op, enclosing in walk_ops(operations):
         _node_chain_problems(op, enclosing, problems)
     _membership_problems(operations, 0, (), problems, _covered_keys(operations))
     _non_members(operations, 0, problems)

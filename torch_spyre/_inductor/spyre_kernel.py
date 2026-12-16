@@ -42,14 +42,20 @@ from torch._inductor.virtualized import V
 from .constants import (
     BATCH_MATMUL_OP,
     SPYRE_FP32_OPS,
+    INT16_WORDS_KEY,
+    SPYRE_INT16_OPS,
+    SPYRE_I16_TO_FP32_OPS,
     SPYRE_INT32_OPS,
     CONV_OPS,
     DEPTHWISE_CONV_REDUCTION_OPS,
     IDENTITY_OP,
+    K_FAST_REDUCTION_OPS,
     MATMUL_REDUCTION_OPS,
+    NON_ZERO_POS_TO_IDX_OP,
     POOL_OPS,
     RESTICKIFY_OP,
     RESTICKIFY_SUPPORTED_DEVICE_DTYPES,
+    SCAN_OPS,
     SEGMENT_OFFSETS,
     TWO_INPUT_REDUCTION_OPS,
     SHUFFLE_OP,
@@ -62,8 +68,10 @@ from .core_mapping import (
     finalize_tensor_work_divisions,
     matmul_reduction_dim,
     remap_work_division,
+    split_reduction_dim,
     work_division_from_view,
 )
+from .device_agnostic import device_expr
 from .errors import Unsupported
 from .lx_read_contracts import (
     LocalReadEmission,
@@ -71,6 +79,7 @@ from .lx_read_contracts import (
     normalize_local_read as normalize_local_lx_subrange,
 )
 from .ir import FixedTiledLayout, SpyreConstantFallback
+from .padding import stick_reduction_reads_padding, write_group_elems
 from .sharded_hbm import placement_of
 from .scratchpad.lx_relayout import (
     materialized_lx_relayout_for_destination,
@@ -82,6 +91,7 @@ from .pass_utils import (
     op_read_writes,
     max_trip_count,
     require_declared_count,
+    find_scan_var,
     symbolic_count_bounds,
     with_shape_env_replacements,
     iteration_space,
@@ -226,6 +236,11 @@ def _has_int32_operands(*operands: RValue) -> bool:
     return True
 
 
+def _i16_to_fp32_format(is_input: bool) -> DataFormats:
+    """The format an i16-to-fp32 op binds: int32 elements in, fp32 out."""
+    return DataFormats.IEEE_INT32 if is_input else DataFormats.IEEE_FP32
+
+
 class SpyreOpFuncs:
     """
     Pointwise torch ops that are directly supported by the backend compiler for the Spyre device.
@@ -307,6 +322,10 @@ class SpyreOpFuncs:
         return PointwiseOp("log", [x])
 
     @staticmethod
+    def log1p(x):
+        return PointwiseOp("log1p", [x])
+
+    @staticmethod
     def logical_and(x, y):
         return PointwiseOp("mul", [x, y])
 
@@ -372,6 +391,14 @@ class SpyreOpFuncs:
         return ReductionOp("quantscalepertokenfp8", [x])
 
     @staticmethod
+    def non_zero_pos_to_idx(x, carry, padval):
+        # Combiner of the ``spyre::non_zero_pos_to_idx`` scan. ``scan`` below
+        # reads the op name and constants from the combiner and emits one op over
+        # the whole scan dim; the combiner is never expanded into a loop.
+        op_info = {"constants": {"padval": padval}}
+        return PointwiseOp(NON_ZERO_POS_TO_IDX_OP, [x, carry], op_info)
+
+    @staticmethod
     def relu(x):
         return PointwiseOp("relufwd", [x])
 
@@ -382,6 +409,22 @@ class SpyreOpFuncs:
     @staticmethod
     def sigmoid(x):
         return PointwiseOp("sigmoid", [x])
+
+    @staticmethod
+    def addi16(a, b):
+        return PointwiseOp("add", [a, b], {INT16_WORDS_KEY: True})
+
+    @staticmethod
+    def i16_low24_to_fp32(x):
+        return PointwiseOp("i16_low24_to_fp32", [x])
+
+    @staticmethod
+    def i16_top3_to_fp32(a, b, c):
+        return PointwiseOp("i16_top3_to_fp32", [a, b, c])
+
+    @staticmethod
+    def rotlxori16(x, y, n):
+        return PointwiseOp("rotlxori16", [x, y], {"constants": {"shiftAmount": int(n)}})
 
     @staticmethod
     def softplus(x, beta, threshold):
@@ -543,7 +586,20 @@ class SpyreKernelOpsHandler(DefaultHandler):
         ],
         values: tuple[RValue, ...],
     ) -> tuple[RValue, ...]:
-        raise NotImplementedError
+        """Lower ``ir.Scan`` to one op over the whole scan dim (no loop).
+
+        The scan axis is not an argument here: ``ir.Scan`` splices the scan
+        symbol into the load and store indices, so the op's iteration space
+        carries it. The combiner only names the scan (``SCAN_OPS``).
+        """
+        if len(values) != 1:
+            raise Unsupported(f"scan with {len(values)} inputs")
+        (combined,) = combine_fn(values, values)
+        # ``ops.<name>(...)`` in the combiner returns an OpsValue wrapper.
+        combined = getattr(combined, "value", combined)
+        if not isinstance(combined, PointwiseOp) or combined.op not in SCAN_OPS:
+            raise Unsupported(f"unsupported scan combiner {combined}")
+        return (PointwiseOp(combined.op, list(values), combined.op_info),)
 
 
 def _tile_advance_expr_from_dep(
@@ -663,7 +719,7 @@ def _non_unified_shard_bytes(name: str, layout: FixedTiledLayout) -> int:
     return placement.shard_device_bytes
 
 
-# TODO(#6175): share one symbol finder with sharded_hbm._plain_pointwise_index
+# TODO(#7023): share one symbol finder with sharded_hbm._plain_pointwise_index
 # (and fold _reduced_input_dims in) when the matmul work shapes it.
 def _non_unified_shard_dim(
     name: str,
@@ -1261,6 +1317,14 @@ class SpyreKernel(Kernel[CSEVariable]):
                 or (
                     op in SPYRE_INT32_OPS and arg.device_dtype == DataFormats.IEEE_INT32
                 )
+                or (
+                    (op in SPYRE_INT16_OPS or op_info.get(INT16_WORDS_KEY))
+                    and arg.device_dtype == DataFormats.SENINT16
+                )
+                or (
+                    op in SPYRE_I16_TO_FP32_OPS
+                    and arg.device_dtype == _i16_to_fp32_format(arg.is_input)
+                )
                 or arg.device_dtype == DataFormats.SEN169_FP16
                 or (
                     op in SPYRE_FP8_OPS
@@ -1286,7 +1350,6 @@ class SpyreKernel(Kernel[CSEVariable]):
             "output's create_tensor_arg"
         )
         it_space = pad_iteration_space(
-            ir_node,
             it_space,
             output_args[0].device_coordinates,
             self._output_valid_elements,
@@ -1472,6 +1535,11 @@ class SpyreKernel(Kernel[CSEVariable]):
             completed_producer_cores=(
                 relayout_plans[0].completed_producer_cores if relayout_plans else ()
             ),
+            completed_reduction_positions=(
+                relayout_plans[0].completed_reduction_positions
+                if relayout_plans
+                else ()
+            ),
             debug_handle=debug_handle,
         )
         # Finish the operation here, while its inputs and its node are live.
@@ -1609,6 +1677,15 @@ class SpyreKernel(Kernel[CSEVariable]):
                     raise Unsupported(f"unexpected argument {input} to {value.op}")
             args.append(self.create_tensor_arg(False, real_dst_name, dst))
             op_info.update(value.op_info)
+            if value.op in SCAN_OPS:
+                # Name of the scanned iteration symbol (a string, so it survives
+                # op-spec cloning and serializes like other op_info values).
+                op_info["scan_dim"] = str(
+                    find_scan_var(
+                        self.current_node.node,  # type: ignore[arg-type]
+                        self.current_node.read_writes,
+                    )
+                )
             self.op_specs.append(
                 self.create_op_spec(
                     value.op, False, args, op_info, self.indirect_var_names()
@@ -1979,7 +2056,7 @@ class SpyreKernel(Kernel[CSEVariable]):
                 f"SpyreTensorLayout(device_size=[{self.pool_size}], "
                 f"stride_map=[1], device_dtype=DataFormats.SENINT8, "
                 f"valid_elements={{(0,): {self.pool_size}}}), "
-                f"device=torch.device('{device}'))"
+                f"device={device_expr(device)})"
             )
             call_args.append(pool_var_name)
 
@@ -2245,6 +2322,11 @@ def _codegen_op_spec_list(specs, buf: IndentedBuffer, sympy_str) -> None:
                     buf.writeline(
                         f"completed_producer_cores={op_spec.completed_producer_cores!r},"
                     )
+                if op_spec.completed_reduction_positions:
+                    buf.writeline(
+                        "completed_reduction_positions="
+                        f"{op_spec.completed_reduction_positions!r},"
+                    )
                 if op_spec.debug_handle is not None:
                     # Source-to-kernel provenance must survive the OpSpec ->
                     # generated-source -> exec round-trip. DebugHandle/SourceLoc
@@ -2338,12 +2420,12 @@ def _restickify_restore_elided_dim(op_spec) -> None:
 
     - ELIDED operand: its stick is rebuilt as
       ``[floor(new_sym/64)] + real_dims + [Mod(new_sym, 64)]``.
-    - INTACT operand: ``new_sym`` binds to the outermost size-64 gap dim that
-      covers the 64-plane sweep (``restickify_sweep_dim``), the one the padding
-      pass (``_pad_elided_dim``) prepends.  ``new_sym`` has iteration RANGE 1, so
-      it only ever takes the value 0: SDSC codegen's back-gap mechanism absorbs
-      the size-64-vs-range-1 gap and it contributes no real stride to either
-      operand.
+    - INTACT operand: ``new_sym`` binds to the size-64 gap dim that covers the
+      64-plane sweep (``restickify_sweep_dim``), the one the padding pass
+      (``_pad_elided_dim``) adds just outside the stick dim.  ``new_sym`` has
+      iteration RANGE 1, so it only ever takes the value 0: SDSC codegen's
+      back-gap mechanism absorbs the size-64-vs-range-1 gap and it contributes
+      no real stride to either operand.
     """
     assert len(op_spec.args) == 2, f"restickify op_spec has {len(op_spec.args)} args"
     in_arg, out_arg = op_spec.args[0], op_spec.args[1]
@@ -2461,9 +2543,9 @@ def _has_staggered_ea(op_spec: OpSpec) -> bool:
     """Whether this op reads or writes a staggered arrangement, as padding decides.
 
     Mirrors ``insert_staggered_ea_padding``: a typecast, one input and one output
-    differing in elements per stick, or an op writing a DL16_TO_FP32 value.  A
-    reduction is never a typecast: it keeps its input dtype, and a separate
-    pointwise op converts the result.
+    differing in elements per stick, an op writing a DL16_TO_FP32 value, or a
+    shuffle out of one.  A reduction is never a typecast: it keeps its input
+    dtype, and a separate pointwise op converts the result.
     """
     if not op_spec.args:
         return False
@@ -2473,7 +2555,56 @@ def _has_staggered_ea(op_spec: OpSpec) -> bool:
     is_typecast = (
         not op_spec.is_reduction and len(op_spec.args) == 2 and in_eps != out_eps
     )
-    return is_typecast or out_arg.element_arrangement == ElementArrangement.DL16_TO_FP32
+    is_unstagger = op_spec.op == SHUFFLE_OP and any(
+        arg.element_arrangement == ElementArrangement.DL16_TO_FP32
+        for arg in op_spec.args
+    )
+    return (
+        is_typecast
+        or is_unstagger
+        or out_arg.element_arrangement == ElementArrangement.DL16_TO_FP32
+    )
+
+
+def _check_staggered_reduction_reads_live_elements(op_spec: OpSpec) -> None:
+    """Refuse a reduction over a staggered stick dim whose live lanes masking misses.
+
+    A staggered arrangement interleaves runs of 4 elements within each write group
+    of 64, and the backend masks one tail interval, so only an extent within 4 of a
+    multiple of 64 leaves the padding at the end (``stick_reduction_reads_padding``).
+    ``insert_ea_shuffle`` shuffles any other operand to STANDARD first, so this
+    catches only a reduction it does not recognize.
+    """
+    if not op_spec.is_reduction:
+        return
+    output_vars = set().union(
+        *(coord.free_symbols for coord in op_spec.args[-1].device_coordinates)
+    )
+    for arg in op_spec.args[:-1]:
+        if arg.element_arrangement not in (
+            ElementArrangement.DL16_TO_FP32,
+            ElementArrangement.FP32_TO_DL16,
+        ):
+            continue
+        stick_vars = arg.device_coordinates[-1].free_symbols
+        if len(stick_vars) != 1:
+            continue
+        (stick_var,) = stick_vars
+        if stick_var in output_vars or stick_var not in op_spec.iteration_space:
+            continue
+        extent = sympy.sympify(op_spec.iteration_space[stick_var][0])
+        if extent.is_Integer and stick_reduction_reads_padding(
+            arg.element_arrangement, arg.device_size[-1], int(extent)
+        ):
+            group_elems = write_group_elems(
+                {arg.element_arrangement}, [arg.device_size[-1]]
+            )
+            # TODO(#4014): mask the live lanes of each stick of a staggered group.
+            raise Unsupported(
+                f"{op_spec.op} over a stick dim of {extent} elements of a "
+                f"{arg.element_arrangement.name} input, which holds them in "
+                f"groups of {group_elems}"
+            )
 
 
 def _holds_stick_pair(arg: TensorArg, max_eps: int) -> bool:
@@ -2522,10 +2653,12 @@ def _add_size1_stick_var(op_spec: OpSpec, max_eps: int) -> None:
 def _adjust_for_staggered_ea(op_spec: OpSpec) -> None:
     """Make an op with a staggered arrangement iterate whole sticks.
 
-    ``insert_staggered_ea_padding`` pads such an op's buffers to whole sticks, but
-    the op's iteration space still spans only the live elements.  This rounds the
-    range of each stick var up to match, and binds the stick index of an operand
-    with fewer elements per stick to the dim holding its stick pair.
+    ``insert_staggered_ea_padding`` pads such an op's buffers to whole write
+    groups (``write_group_elems``), but the op's iteration space still spans only
+    the live elements.  This rounds the range of each stick var up to match, binds
+    the stick index of an operand with fewer elements per stick to the dim holding
+    its stick pair, and raises ``Unsupported`` when the rounded range reaches past
+    a buffer padding could not grow.
 
     Runs before ``align_tensors``, which re-intersects the split work division
     planned with each stick var's stick count on the first operand.  On an
@@ -2535,15 +2668,10 @@ def _adjust_for_staggered_ea(op_spec: OpSpec) -> None:
     were placed on, and kernel preparation moves those operands to HBM and
     prepares the kernels again.
     """
-    # A typecast converts whole sticks of its side with more elements per stick.
-    max_eps = max(arg.device_size[-1] for arg in op_spec.args)
-    if any(
-        arg.element_arrangement == ElementArrangement.DL16_TO_FP32
-        for arg in op_spec.args
-    ):
-        # A DL16_TO_FP32 value spreads each FP16 stick over an FP32 stick pair, so
-        # an op whose operands are all FP32 still iterates whole FP16 sticks.
-        max_eps = max(max_eps, DataFormats.SEN169_FP16.elems_per_stick())
+    max_eps = write_group_elems(
+        {arg.element_arrangement for arg in op_spec.args},
+        [arg.device_size[-1] for arg in op_spec.args],
+    )
     _add_size1_stick_var(op_spec, max_eps)
 
     rounded_stick_vars = set()
@@ -2556,8 +2684,8 @@ def _adjust_for_staggered_ea(op_spec: OpSpec) -> None:
         # The stick-expression check upstream admits only one stick var.
         assert len(stick_coord.free_symbols) == 1, stick_coord
         (stick_var,) = stick_coord.free_symbols
-        # Round the stick var's extent up to whole sticks of the side with more
-        # elements per stick, e.g. 96 -> 128 for an FP32 <-> FP16 typecast.
+        # Round the stick var's extent up to whole write groups, e.g. 96 -> 128 for
+        # an FP32 <-> FP16 typecast.
         if stick_var in op_spec.iteration_space and stick_var not in rounded_stick_vars:
             extent, split = op_spec.iteration_space[stick_var]
             op_spec.iteration_space[stick_var] = (
@@ -2617,7 +2745,6 @@ def _adjust_for_staggered_ea(op_spec: OpSpec) -> None:
                 f"staggered read starting at stick {stick_index_offset}, inside a stick "
                 f"pair: {arg}"
             )
-        assert size[stick_index_dim] >= stick_index_offset + 2, arg
 
         # The rounded stick var spans a pair of the operand's sticks, so its stick
         # coordinate becomes two: the stick index, on the dim holding the pair, and
@@ -2627,6 +2754,36 @@ def _adjust_for_staggered_ea(op_spec: OpSpec) -> None:
         coords[stick_index_dim] = stick_index_offset + sympy.floor(stick_coord / eps)
         coords[-1] = sympy.Mod(stick_coord, eps)
         arg.device_coordinates = coords
+
+    _check_rounded_extent_fits(op_spec, rounded_stick_vars)
+
+
+def _check_rounded_extent_fits(op_spec: OpSpec, stick_vars: set) -> None:
+    """Raise unless each operand holds every stick the rounded iteration reaches.
+
+    ``_adjust_for_staggered_ea`` rounds the stick vars up to whole write groups,
+    which the padding passes allocate for the buffers they own. A buffer they
+    cannot pad, e.g. a graph input written by ``copy_``, ends at its live sticks,
+    and an op iterating past them would read or write the memory behind it.
+    Checks each device coordinate that varies only with one stick var, at the
+    last value of that var. It covers static extents only: a coordinate or
+    device size that is still symbolic passes unchecked.
+    """
+    for arg in op_spec.args:
+        for dim, coord in enumerate(arg.device_coordinates):
+            if len(coord.free_symbols) != 1:
+                continue
+            (var,) = coord.free_symbols
+            if var not in stick_vars:
+                continue
+            last = coord.subs(var, op_spec.iteration_space[var][0] - 1)
+            size = sympy.sympify(arg.device_size[dim])
+            if last.is_Integer and size.is_Integer and last >= size:
+                raise Unsupported(
+                    f"{op_spec.op} iterates whole write groups up to device index "
+                    f"{last} of dim {dim}, past the {size} of argument "
+                    f"{arg.arg_index}: {arg}"
+                )
 
 
 def simplify_op_spec(
@@ -2644,6 +2801,7 @@ def simplify_op_spec(
         # symbol on both operands, so align_tensors matches them by that symbol.
         _restickify_restore_elided_dim(op_spec)
 
+    _check_staggered_reduction_reads_live_elements(op_spec)
     if _has_staggered_ea(op_spec):
         # Iterate whole sticks before align_tensors re-intersects the planned split
         # with the first operand's stick count, so the split and LX placement survive.
@@ -2678,7 +2836,12 @@ def simplify_op_spec(
     if op_spec.op in MATMUL_REDUCTION_OPS:
         _restore_matmul_loop_order(op_spec)
     _finalize_tensor_work_divisions(op_spec)
-    is_relayout = is_lx_relayout_identity(op_spec.op, op_spec.args, op_spec.op_info)
+    is_relayout = is_lx_relayout_identity(
+        op_spec.op,
+        op_spec.args,
+        op_spec.op_info,
+        completed_producer_cores=op_spec.completed_producer_cores,
+    )
     if is_relayout:
         source, destination = (arg.work_division for arg in op_spec.args)
         assert source is not None and destination is not None
@@ -2743,13 +2906,21 @@ def _finalize_core_mapping(
 ) -> None:
     """Assign physical cores from an OpSpec's final aligned dimensions."""
 
-    contiguous_dim = (
-        next(reversed(op_spec.iteration_space))
-        if op_spec.iteration_space
-        and op_spec.op in MATMUL_REDUCTION_OPS
-        and _spyre_config.core_id_k_fast_emission
-        else None
-    )
+    contiguous_dim = None
+    plain = _spyre_config.k_fast_plain_reductions and op_spec.op in K_FAST_REDUCTION_OPS
+    if op_spec.iteration_space:
+        if op_spec.op in MATMUL_REDUCTION_OPS:
+            contiguous_dim = next(reversed(op_spec.iteration_space))
+        elif plain:
+            # The planner's rule (pass_utils._k_fast_dim), so the two maps agree.
+            output = next(arg for arg in op_spec.args if not arg.is_input)
+            indexed = {
+                symbol
+                for coordinate in output.device_coordinates
+                for symbol in sympy.sympify(coordinate).free_symbols
+            }
+            splits = {dim: split for dim, (_, split) in op_spec.iteration_space.items()}
+            contiguous_dim = split_reduction_dim(splits, indexed)
     op_spec.core_id_to_work_slice = derive_operation_mapping(
         op_spec.iteration_space,
         [arg.work_division for arg in op_spec.args] if use_tensor_constraints else (),

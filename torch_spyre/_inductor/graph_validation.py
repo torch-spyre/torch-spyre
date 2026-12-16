@@ -85,12 +85,9 @@ def _leaf_operations(graph: GraphLowering) -> Iterable[Operation]:
     ``name_to_op``.  The validator must check the leaf ops inside them, not the
     nodes themselves.
     """
-    from .loop_node import all_ops, has_loop_nodes
+    from .loop_node import all_ops
 
-    ops = graph.operations
-    if has_loop_nodes(ops):
-        return all_ops(ops)
-    return ops
+    return all_ops(graph.operations)
 
 
 class GraphValidationError(ValueError):

@@ -422,6 +422,34 @@ See the [tensor layout example](https://github.com/torch-spyre/torch-spyre/blob/
 script that builds a `SpyreTensorLayout` with an explicit `dim_order` and
 moves a tensor to the device with `.to(device_layout=...)`.
 
+### Pinning the Layout of a Constant
+
+A constant made with `torch.full` has no stick orientation of its own, so the layout optimizer is free to give it whichever layout is cheapest for its consumers. Pass `device_layout=` to pin it instead, for example when you want a constant to match the layout of a transposed operand so the add needs no restickify:
+
+```python
+import torch
+from torch_spyre._C import SpyreTensorLayout
+
+S = 128
+# The layout of x.t() for a [S, S] fp16 tensor: stickified along dim 0.
+layout = SpyreTensorLayout([S, S], [S, 1], torch.float16, [1, 0])
+
+
+@torch.compile
+def fn(x):
+    c = torch.full((S, S), 0.5, dtype=torch.float16, device=x.device, device_layout=layout)
+    return c + x.t()  # no restickify
+```
+
+`device_layout=` takes a `SpyreTensorLayout`, built the same way as for `torch.empty(device_layout=)` and `Tensor.to(device_layout=)`. The layout is a constant of the compiled graph, so a different layout compiles a different graph.
+
+- Only `torch.float16` and `torch.float32` are supported. `dtype` defaults to `torch.float16` rather than being inferred from `fill_value`, so pass `dtype=torch.float32` for a float32 constant.
+- The layout's device data format must be the one `dtype` uses. A mismatch raises `TypeError` (reported as a `TorchRuntimeError` under `torch.compile`).
+- `device=` defaults to `spyre` when `device_layout=` is given, unlike `torch.full`, which defaults to the CPU. On the CPU the layout is ignored and an ordinary CPU tensor is returned, so a CPU reference run of the same function works.
+- `fill_value` must be a Python `bool`, `int` or `float`, not a tensor.
+- The layout is not checked against the shape: it must describe the tensor you ask for, as with `torch.empty(device_layout=)`.
+- A `device_layout=` that is not a `SpyreTensorLayout` raises `TypeError`, as do `out=`, `requires_grad=True`, `pin_memory=True`, `names=` and a non-strided `layout=`, which `device_layout=` does not support.
+
 ### Reserving Memory for a Dynamic Dimension
 
 By default `to()` allocates exactly the memory the tensor needs, and the device
@@ -728,10 +756,14 @@ def fn(x, routing):
 ```
 
 - The loop runs the first `cnt[0, 0]` tiles, at least one and at most its
-  static trip count; a larger value runs every tile, a value below one runs one.
+  static trip count; a larger value runs every tile, a value below one runs one,
+  since the device loop tests its count only after the first trip. A walk that
+  may run no trip at all needs a statically empty operand instead.
 - The loop is still written for its static trip count, which is what runs on
   CPU and in eager mode. Trips past the count must therefore be harmless: read a
-  pad row and write to a row nobody reads.
+  pad row and write to a row nobody reads. With `out=`, use `out_dim=Gather`
+  and send those trips to a sink row; an int `out_dim` is refused, because on
+  CPU it would write them into `out`.
 - In a nested loop the count may move with the outer loops: each outer trip can
   read its own row, as in `for_each_tile(outer, (x, cnt), dims=(0, Slice(0, 1)),
   ...)` with an inner loop passed `active_count=` the outer tile of `cnt`.

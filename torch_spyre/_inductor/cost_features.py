@@ -14,13 +14,13 @@
 
 """Extract cost features without printing reports or recording dump state."""
 
-import contextlib
-import contextvars
+import functools
 import math
-from typing import Callable, Iterator, Mapping, Optional, Sequence, TypeVar
+from typing import Mapping, Optional, Sequence
 
 import sympy
 from torch._inductor.ir import ComputedBuffer, MutationLayoutSHOULDREMOVE, Operation
+from torch._inductor.utils import clear_on_fresh_cache
 
 
 from .constants import BATCH_MATMUL_OP
@@ -34,6 +34,7 @@ from .cost_model import (
 from .loop_facts import enclosing_loops, in_built_node, is_looped
 from .loop_queries import LoopProgram
 from .logging_utils import get_logger, warn_once
+from .pass_counters import COUNTERS, DEVICE_COORDINATES_REQUESTS
 from .pass_utils import (
     _build_indirect_store_subs,
     apply_splits_from_index_coeff,
@@ -46,69 +47,34 @@ from .pass_utils import (
 
 logger = get_logger("cost_model")
 
-_T = TypeVar("_T")
-
-# A memo for the work-division-independent parts of feature extraction, live
-# only inside :func:`feature_memo`. Off by default, so every other caller
-# recomputes as before.
-_FEATURE_MEMO: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar(
-    "_spyre_feature_memo", default=None
-)
-
-
-@contextlib.contextmanager
-def feature_memo() -> Iterator[None]:
-    """Reuse what feature extraction derives from an op's reads alone (device
-    coordinates, a read's contiguous axes) across the calls made inside.
-
-    For a caller that extracts the same op's features under many candidate
-    work divisions while nothing mutates the graph -- the relayout shortlist
-    pricing one consumer across its divisions. Only the parts that do not
-    depend on the division are reused, so every result is what an unscoped call
-    returns. A nested scope shares the outer one.
-
-    An op's reads need no scope: ``op_read_writes`` memoizes them for every
-    caller, the post-pass cost report included, under its own contract (an
-    in-place edit of an op's reads must call ``invalidate_op_read_writes``).
-    """
-    if _FEATURE_MEMO.get() is not None:
-        yield
-        return
-    token = _FEATURE_MEMO.set({})
-    try:
-        yield
-    finally:
-        _FEATURE_MEMO.reset(token)
-
-
-def _memoized(key: tuple, compute: Callable[[], _T]) -> _T:
-    """``compute()``, reused under ``key`` inside :func:`feature_memo`."""
-    memo = _FEATURE_MEMO.get()
-    if memo is None:
-        return compute()
-    if key not in memo:
-        memo[key] = compute()
-    return memo[key]
-
 
 def _read_device_coordinates(src, read, op):
-    """``device_coordinates(src, read, None, op=op)``, reused inside
-    :func:`feature_memo`: a function of the op and the read (``src`` is the
-    read buffer's layout, fixed while nothing mutates the graph).
+    """``device_coordinates(src, read, None, op=op)``, memoized on ``op`` for
+    every caller.
+
+    The result is a function of the read, the read buffer's device layout
+    ``src``, and the op's WhileLoop-splice loop variables, which
+    ``per_trip_index`` pins to trip zero. All three are in the key, because
+    each can change while the op instance stays: a stick pass replaces a
+    buffer's device layout, and loop lowering adds loop-variable hints to an
+    op (``_stamp_direct_loop_info``). ``V.graph``'s size hints, which
+    ``concretize_index`` reads, need no key: an op belongs to one graph.
 
     ``compute_coordinates`` has a memo of its own, but it declines a symbolic
     range or a dynamic size, and it sits below the index concretization and
-    the stick-expression check that every call here would repeat."""
-    # Outside a scope, exactly the plain call: the key needs the op's name,
-    # which only a scoped caller (the allocator, over real ops) promises.
-    if _FEATURE_MEMO.get() is None:
+    the stick-expression check, which the relayout shortlist would otherwise
+    repeat for the same read under each of a consumer's divisions. A call that
+    raises is not memoized."""
+    if COUNTERS.enabled:
+        COUNTERS.bump(DEVICE_COORDINATES_REQUESTS)
+    memo = getattr(op, "__dict__", None)
+    if memo is None:
         return device_coordinates(src, read, None, op=op)
-    return list(
-        _memoized(
-            ("device_coordinates", op.get_name(), read),
-            lambda: tuple(device_coordinates(src, read, None, op=op)),
-        )
-    )
+    key = (read, src, tuple(sorted(loop_var_ranges_from_dim_hints(op), key=str)))
+    cache = memo.setdefault("_ts_device_coordinates", {})
+    if key not in cache:
+        cache[key] = tuple(device_coordinates(src, read, None, op=op))
+    return list(cache[key])
 
 
 def _int(x, default: int = 1) -> int:
@@ -591,18 +557,11 @@ def _contiguous_device_run(
     """Elements in a core's contiguous input run, or None if not provable.
 
     The access's affine axes do not depend on the work division, only the run
-    does, so the axes are derived once per access inside :func:`feature_memo`
-    (:func:`_device_run_axes`).
+    does, so the axes are derived once per access (:func:`_device_run_axes`
+    is memoized) however many divisions ask.
     """
-    found = _memoized(
-        (
-            "device_run_axes",
-            tuple(coords),
-            tuple(dims),
-            tuple(iteration_space.items()),
-            stick_planes,
-        ),
-        lambda: _device_run_axes(coords, dims, iteration_space, stick_planes),
+    found = _device_run_axes(
+        tuple(coords), tuple(dims), tuple(iteration_space.items()), stick_planes
     )
     if found is None:
         return None
@@ -627,11 +586,17 @@ def _contiguous_device_run(
     return int(run) if run.is_Integer else run
 
 
-def _device_run_axes(coords, dims, iteration_space, stick_planes):
+@clear_on_fresh_cache
+@functools.lru_cache(maxsize=1 << 14)
+def _device_run_axes(coords: tuple, dims: tuple, space_items: tuple, stick_planes):
     """The affine axes of a device access, innermost first, as ``(stride,
     symbol, size)``, and the ``(dim, stick plane)`` symbol renames the work
     slices need; ``None`` if the access is not provably affine with a
-    stride-one axis.
+    stride-one axis. ``space_items`` is the iteration space's ``(symbol,
+    size)`` items, in order.
+
+    Memoized: a pure function of its arguments, which reads no graph state, so
+    an answer holds for every caller in every graph.
 
     Flatten the *device* access, not the host index. Adjacent stick-plane and
     stick coordinates cancel back into an affine index; a real transpose within
@@ -647,6 +612,7 @@ def _device_run_axes(coords, dims, iteration_space, stick_planes):
     """
     from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 
+    iteration_space = dict(space_items)
     index = sum(c * math.prod(dims[i + 1 :]) for i, c in enumerate(coords))
     index = sympy.sympify(index).replace(FloorDiv, lambda a, b: sympy.floor(a / b))
     index = index.replace(
@@ -900,13 +866,43 @@ def _operand_read_geometry(op, dep, work_slices, candidate_work_slices=None):
         return None, None
 
 
-def _read_run_bytes(op, read, work_slices=None):
-    """Bytes in one core's contiguous device run of ``read``, else None.
+def _batch_symbols(op, rw, it_space) -> set:
+    """Iteration symbols of a batched matmul's batch dims: written, and read by
+    both operands. A plain matmul has none (M, N and K each miss one of the
+    three), and so does a 3d-2d projection, whose weight has no batch dim."""
+    reads = list(rw.reads)
+    if len(reads) != 2 or len(rw.writes) != 1:
+        return set()
+    indices = [_dep_index(dep) for dep in reads]
+    write_index = _dep_index(next(iter(rw.writes)))
+    # Unknown dependencies cannot prove a batch axis. Do not silently drop
+    # one and classify the remaining reads as a complete pair of operands.
+    if write_index is None or any(index is None for index in indices):
+        return set()
+    indexed = [index.free_symbols for index in indices]
+    return {
+        symbol
+        for symbol, size in it_space.items()
+        if symbol in write_index.free_symbols
+        and all(symbol in symbols for symbols in indexed)
+        and sympy.sympify(size).is_Integer
+        and int(size) > 1
+    }
+
+
+def _read_runs_bytes(op, read, work_slices=None, *, include_batch=False):
+    """Plain and per-batch contiguous read runs in bytes, or None if unproven.
 
     The burst a core's DMA can issue for this operand: the run ends at the
     innermost split axis or a physical stride gap. Same geometry as
     ``_transport_read_geometry``, for any single read of any op, so the burst
     pricing reaches matmul operands and pointwise inputs too.
+
+    ``include_batch`` also measures the run inside one batch element of a batched
+    matmul (``_batch_symbols``), which the kernel loads one at a time: every
+    batch dim counts as split down to one element. A value cache stored
+    cache-position-first, ``[S, H, D]``, is one contiguous run across all
+    heads, but each head's ``[S, D]`` operand is ``S`` runs of ``D`` elements.
     """
     try:
         from torch._inductor.virtualized import V
@@ -917,15 +913,27 @@ def _read_run_bytes(op, read, work_slices=None):
         it_space = iteration_space_from_op(op)
         coords = _read_device_coordinates(src, read, op)
         slices = _work_slices(op, write.index, read.index, it_space, work_slices)
-        run = _contiguous_device_run(
-            coords, src.device_size, it_space, slices, stick_planes=True
+        itemsize = V.graph.get_buffer(read.name).get_dtype().itemsize
+
+        def run_bytes(split):
+            run = _contiguous_device_run(
+                coords, src.device_size, it_space, split, stick_planes=True
+            )
+            return None if run is None else run * itemsize
+
+        # Both estimates share the read/write trace and device coordinates.
+        # Only the contiguous-run proof differs for one batch element.
+        plain = run_bytes(slices)
+        batch = _batch_symbols(op, rw, it_space) if include_batch else set()
+        per_batch = (
+            run_bytes({**slices, **{symbol: it_space[symbol] for symbol in batch}})
+            if batch
+            else None
         )
-        if run is None:
-            return None
-        return run * V.graph.get_buffer(read.name).get_dtype().itemsize
+        return plain, per_batch
     except Exception:  # noqa: BLE001 - best-effort feature extraction
         logger.debug("read run geometry unavailable", exc_info=True)
-        return None
+        return None, None
 
 
 def _matmul_features(
@@ -1139,7 +1147,7 @@ def governing_run_split(source_view, destination_view, device_dims) -> tuple:
     equal run the higher split measured ~3.6x slower). Direction-symmetric, as
     the fitted law requires (8.721 vs 8.701 us with the pair reversed). Shared
     by the extractor here and the solver's candidate enumeration
-    (``lx_relayout.solver_relayout_pair_cost``) so the two paths cannot drift.
+    (``lx_relayout.solver_relayout_pair_price``) so the two paths cannot drift.
     """
     src = _per_core_run(source_view, device_dims)
     dst = _per_core_run(destination_view, device_dims)
@@ -1412,6 +1420,7 @@ def extract_op_features(
     stands_in_for: Optional[Operation] = None,
     is_lx: Optional[Mapping[str, bool]] = None,
     sym_tiling: Optional[Mapping] = None,
+    sym_padding: Optional[Mapping] = None,
     candidate_work_slices: Optional[Sequence[Mapping[sympy.Symbol, int]]] = None,
 ) -> OpFeatures:
     """Build OpFeatures for one ComputedBuffer op (best-effort).
@@ -1427,6 +1436,15 @@ def extract_op_features(
     ``sym_tiling`` is a candidate coarse tiling of the (untiled) op during LX
     planning: loop variable -> trip count, concrete or the solver's symbols, as
     ``work_slices`` is for the core split (see :func:`_candidate_tiling`).
+    ``sym_padding`` goes with it: output loop variable -> how much further
+    than the device extent the candidate tiling runs the op along the dim it
+    tiles, a ratio of at least 1, concrete or ``1 + padding / device extent``
+    over the solver's padding symbols (``CoreDivisionBuffer.sym_paddings``),
+    which stay small enough for CP-SAT's products. A count that does not
+    divide its range makes every tile ``ceil(extent / count)`` long, so the
+    last runs into padding (#741 stage 2): the op computes and writes that much
+    more output. Its reads need no such scaling, since a source it advances
+    through must already hold the padded extent, and is priced at its own.
     Otherwise the op's committed loops supply the tiling flags (membership,
     ``enclosing_loops``) and ``program`` the trip count
     (``LoopProgram.executions_estimate``); the caller builds it from the operations
@@ -1571,8 +1589,11 @@ def extract_op_features(
             # tiles. Not loop_trip, which also counts reduction tiles.
             rows = rows / output_tiles
         else:
-            # full-buffer alloc: per-tile slice is rows / loop_trip
-            rows = rows / loop_trip * (1 - out_is_lx) + rows * out_is_lx
+            # full-buffer alloc: per-tile slice is rows / loop_trip. A bool
+            # residency must enter as 0/1: a dynamic row count is a sympy
+            # Symbol, which does not multiply with a Python bool.
+            lx = int(out_is_lx) if isinstance(out_is_lx, bool) else out_is_lx
+            rows = rows / loop_trip * (1 - lx) + rows * lx
         # `loop_trip > 1` is guaranteed by the branch condition; `_row_split` can in
         # principle return 0 if a split map ever records one, and this term is a
         # diagnostic -- a ZeroDivisionError here would take down a compile for a number
@@ -1610,6 +1631,10 @@ def extract_op_features(
     if not is_reduction and (sym_tiling or loop_trip == 1) and out_is_lx is not True:
         out_write_elems = _indirect_write_elems(op, out_elems)
 
+    # The padding an uneven candidate tiling computes and writes past the
+    # output's device extent (see ``sym_padding`` above).
+    out_pad = _tile_count(_write_index, sym_padding)
+
     args: list = []
     # Against the op's BUFFER name (and its mutation target), not the operation
     # name the output arg carries. ``None`` means unstamped, not "not a
@@ -1635,7 +1660,7 @@ def extract_op_features(
             is_lx=out_is_lx,
             # `dims`/`logical` stay the destination's: they describe the buffer
             # this write lands in, while `elems` counts the bytes it moves.
-            elems=write_elems,
+            elems=write_elems * out_pad,
             dims=list(out_dims),
             logical=[int(s) if isinstance(s, sympy.Integer) else s for s in out_size],
             loop_factor=out_factor,
@@ -1719,6 +1744,9 @@ def extract_op_features(
             and not (isinstance(replication, int) and replication == 1)
         ):
             broadcast = True
+        read_run, batch_run = _read_runs_bytes(
+            op, dep, work_slices, include_batch=is_matmul
+        )
         args.append(
             ArgTraffic(
                 name=name,
@@ -1749,11 +1777,10 @@ def extract_op_features(
                 # Proven per-trip matmul geometry takes precedence. Otherwise
                 # retain the general read-burst extraction from main.
                 read_run_bytes=(
-                    operand_geometry[0]
-                    if operand_geometry[0] is not None
-                    else _read_run_bytes(op, dep, work_slices)
+                    operand_geometry[0] if operand_geometry[0] is not None else read_run
                 ),
                 read_tile_elems=operand_geometry[1],
+                batch_run_bytes=batch_run,
             )
         )
 
@@ -1784,6 +1811,7 @@ def extract_op_features(
         compute_op=_compute_op(op, is_reduction or is_matmul),
         is_reduction=is_reduction,
         out_elems=out_elems,
+        out_pad=out_pad,
         cores=cores,
         dtype_bytes=dtype_bytes,
         args=args,

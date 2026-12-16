@@ -1026,9 +1026,10 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.int64
                           device: cuda:0
-                          init: randint
+                          init: randperm
                           init_args:
                             high: 128
+                            numel: 11
                       - tensor:
                           shape: [1, 8, 11, 64]
                           stride: [5632, 704, 64, 1]
@@ -1059,9 +1060,10 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.int64
                           device: cuda:0
-                          init: randint
+                          init: randperm
                           init_args:
                             high: 128
+                            numel: 11
                       - tensor:
                           shape: [1, 8, 11, 64]
                           stride: [5632, 64, 512, 1]
@@ -2244,9 +2246,10 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.int64
                           device: cuda:0
-                          init: randint
+                          init: randperm
                           init_args:
                             high: 2048
+                            numel: 11
                       - tensor:
                           shape: [1, 8, 11, 64]
                           stride: [5632, 704, 64, 1]
@@ -2277,9 +2280,10 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.int64
                           device: cuda:0
-                          init: randint
+                          init: randperm
                           init_args:
                             high: 2048
+                            numel: 11
                       - tensor:
                           shape: [1, 8, 11, 64]
                           stride: [5632, 64, 512, 1]
@@ -3455,9 +3459,10 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.int64
                           device: cuda:0
-                          init: randint
+                          init: randperm
                           init_args:
                             high: 128
+                            numel: 1
                       - tensor:
                           shape: [1, 8, 1, 64]
                           stride: [512, 64, 64, 1]
@@ -3488,9 +3493,10 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.int64
                           device: cuda:0
-                          init: randint
+                          init: randperm
                           init_args:
                             high: 128
+                            numel: 1
                       - tensor:
                           shape: [1, 8, 1, 64]
                           stride: [512, 64, 512, 1]
@@ -4528,9 +4534,10 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.int64
                           device: cuda:0
-                          init: randint
+                          init: randperm
                           init_args:
                             high: 2048
+                            numel: 1
                       - tensor:
                           shape: [1, 8, 1, 64]
                           stride: [512, 64, 64, 1]
@@ -4561,9 +4568,10 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.int64
                           device: cuda:0
-                          init: randint
+                          init: randperm
                           init_args:
                             high: 2048
+                            numel: 1
                       - tensor:
                           shape: [1, 8, 1, 64]
                           stride: [512, 64, 512, 1]
