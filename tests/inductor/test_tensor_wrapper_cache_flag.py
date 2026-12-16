@@ -118,16 +118,19 @@ def process_group(tmp_path):
         yield
     finally:
         dist.destroy_process_group()
-        # init_process_group rebuilt Dynamo's trace rules with torch.empty already
-        # wrapped. Build them again from the builtin, as at import, so later tests
-        # see torch.empty inlined.
-        wrapper = torch.empty
-        torch.empty = torch._C._VariableFunctions.empty
+        # init_process_group rebuilt Dynamo's trace rules with torch.empty and
+        # torch.full already wrapped. Build them again from the builtins, as at
+        # import, so later tests see the wrappers inlined.
+        names = ("empty", "full")
+        wrappers = {n: getattr(torch, n) for n in names}
+        for n in names:
+            setattr(torch, n, getattr(torch._C._VariableFunctions, n))
         try:
             trace_rules.clear_lru_cache()
             trace_rules.get_torch_obj_rule_map()
         finally:
-            torch.empty = wrapper
+            for n, w in wrappers.items():
+                setattr(torch, n, w)
 
 
 @pytest.mark.parametrize(("flag", "counts"), [("1", (1, 0)), ("0", (0, 2))])
