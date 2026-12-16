@@ -28,6 +28,10 @@ from torch_spyre._inductor.optimizer.nodes import (
     OpNode,
     ScatterNode,
 )
+from torch_spyre._inductor.optimizer.steps import (
+    Restickify,
+    Step,
+)
 
 
 @dataclass(frozen=True)
@@ -43,18 +47,29 @@ class Violation:
 Check = Callable[[SpyreOptimizationGraph, Hardware], list[Violation]]
 
 
-def _entries(graph: SpyreOptimizationGraph) -> Iterator[tuple[OpNode, str]]:
+def _steps(graph: SpyreOptimizationGraph) -> dict[Step, str]:
+    """Every step of the graph with a name to report it by."""
+    found: dict[Step, str] = {
+        step: step.name or type(step).__name__
+        for step in graph.order
+        if isinstance(step, Step)
+    }
+    return found
+
+
+def _entries(graph: SpyreOptimizationGraph) -> Iterator[tuple[OpNode | Step, str]]:
     """Every node and step with the name to report it by."""
     for node in graph.nodes:
         yield node, node.name
+    yield from _steps(graph).items()
 
 
 def _split_holders(
     graph: SpyreOptimizationGraph,
-) -> Iterator[tuple[ComputeNode, str]]:
+) -> Iterator[tuple[ComputeNode | Restickify, str]]:
     """Every node and step that has a work division of its own."""
     for entry, subject in _entries(graph):
-        if isinstance(entry, ComputeNode):
+        if isinstance(entry, (ComputeNode, Restickify)):
             yield entry, subject
 
 
@@ -92,13 +107,30 @@ def _core_budget(graph: SpyreOptimizationGraph, hardware: Hardware) -> list[Viol
     ]
 
 
+def _restickify_where_stick_differs(
+    graph: SpyreOptimizationGraph, hardware: Hardware
+) -> list[Violation]:
+    return [
+        Violation(
+            "restickify_where_stick_differs",
+            subject,
+            f"keeps {step.write_stick_axis.symbol} in the stick",
+        )
+        for step, subject in _steps(graph).items()
+        if isinstance(step, Restickify)
+        and step.write_stick_axis is not None
+        and step.read_stick_axis is step.write_stick_axis
+    ]
+
+
 ALWAYS: tuple[Check, ...] = (
     _split_in_domain,
     _core_budget,
+    _restickify_where_stick_differs,
 )
 
 
-def _reduction_splits(holder: ComputeNode) -> int:
+def _reduction_splits(holder: ComputeNode | Restickify) -> int:
     """How many of the split axes leave partial results to combine. The planner does
     not count a scatter's entry axes either (``output_coord_vars``)."""
     assert holder.core_division is not None
