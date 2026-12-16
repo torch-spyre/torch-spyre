@@ -1493,6 +1493,7 @@ class TestSolveErrorFallback(unittest.TestCase):
                 any(isinstance(p, LxContextSwitchingPass) for p in post_passes)
             )
             with (
+                patch.object(allocator_module.Builder, "build"),
                 patch.object(
                     failing, "plan_allocation", side_effect=SolveError("forced")
                 ) as failed,

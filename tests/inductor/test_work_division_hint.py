@@ -911,6 +911,7 @@ def test_allocator_reuses_only_unmodified_plans(plans, prepass):
         mock_patch.object(
             allocator_module, "collect_lx_relayout_plans", return_value=[]
         ) as collect,
+        mock_patch.object(allocator_module.Builder, "build"),
         mock_patch.object(allocator, "_generate_buffers", return_value=[]) as generate,
         mock_patch.object(allocator, "_append_lx_relayout_destinations"),
         mock_patch.object(allocator, "_build_solver", side_effect=StopIteration),

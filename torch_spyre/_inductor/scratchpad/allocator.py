@@ -17,7 +17,7 @@ import logging
 import math
 import time
 from abc import ABC, abstractmethod
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import cached_property
@@ -95,6 +95,10 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     build_relayout_copy,
     relayout_copy_name,
 )
+from torch_spyre._inductor.optimizer.builder import Builder
+from torch_spyre._inductor.optimizer.check import Violation
+from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
+from torch_spyre._inductor.optimizer.hardware import HARDWARE
 from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.scratchpad.residency_rules import buffer_residency_reason
 from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
@@ -1342,6 +1346,9 @@ class ScratchpadAllocator:
         self._validated_drain_plans: dict[str, DrainPlan] = {}
         # Staged matmul result -> its collective (first) and every later access.
         self._collective_output_stages: dict[str, tuple[Operation, ...]] = {}
+        # The graph and card of the plan being made, set by plan_allocation.
+        self._optimization_graph: SpyreOptimizationGraph | None = None
+        self._unmatched_ops: list[tuple[str, str]] = []
 
     @staticmethod
     def _planned_lx_buffer_names(
@@ -1404,6 +1411,10 @@ class ScratchpadAllocator:
         # made in place to the same op object is not.
         # An op the program does not hold raises ``KeyError``.
         program = LoopProgram(graph)
+        with timing_recorder.stage("stage:Scratchpad:build_graph"):
+            builder = Builder(HARDWARE[config.hardware])
+            self._optimization_graph = builder.build(graph)
+            self._unmatched_ops = builder.unmatched
         buffers = self._prepare_buffers(
             graph,
             program=program,
@@ -2486,6 +2497,7 @@ class ScratchpadAllocator:
         - A buffer that is neither a graph input nor a graph output gets the LX allocation assigned
         to itself.  If it is a loop carry whose drain plan names a collective, a post-loop clone C
         is also inserted and the collective is made to read C."""
+        self._report_plan_violations()
         outputs = set(graph.get_output_names())
         inputs = set(graph.graph_input_names)
 
@@ -2622,6 +2634,17 @@ class ScratchpadAllocator:
         # the original graph, and post-grad no-op elimination has already run.
         materialize_lx_relayouts(graph, accepted_lx_relayouts)
 
+    def _report_plan_violations(self) -> None:
+        """Report each op no node class matched."""
+        if self._optimization_graph is None:
+            return
+        with timing_recorder.stage("stage:Scratchpad:check_plan"):
+            violations = [
+                Violation("unmatched_op", name, f"no node class matches {kind}")
+                for name, kind in self._unmatched_ops
+            ]
+        report_plan_violations(violations)
+
     def _set_one_allocation(
         self,
         buf: TensorBox | ComputedBuffer,
@@ -2635,6 +2658,26 @@ class ScratchpadAllocator:
         layout = buf.get_layout()
         layout.allocation["lx"] = address
         layout.lx_view = lx_view
+
+
+def report_plan_violations(violations: Sequence[Violation]) -> None:
+    """Log what the plan check found. Production does not fail on it; the test
+    suites replace this to fail the test."""
+    if not violations:
+        return
+    by_rule = Counter(violation.rule for violation in violations)
+    logger.warning(
+        "LX plan check found %d violations: %s",
+        len(violations),
+        ", ".join(f"{rule} x{count}" for rule, count in sorted(by_rule.items())),
+    )
+    for violation in violations:
+        logger.debug(
+            "LX plan check: %s on %s: %s",
+            violation.rule,
+            violation.subject,
+            violation.detail,
+        )
 
 
 def _lx_planning_size() -> int:

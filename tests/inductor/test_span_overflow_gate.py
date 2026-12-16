@@ -927,6 +927,8 @@ def test_plan_allocation_passes_the_menus_to_the_candidates_and_the_solve():
             _build_solver=MagicMock(),
             _solve=calls.solve,
         ),
+        # The build reads the lowering, which is not under test here.
+        mock.patch.object(allocator_module, "Builder"),
         pytest.raises(StopIteration),
     ):
         allocator.plan_allocation(
