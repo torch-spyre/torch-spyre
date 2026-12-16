@@ -1898,21 +1898,19 @@ def _pad_restickify_input(op: Operation, graph: GraphLowering) -> None:
     else:
         assert new_stick_dim is not None  # set in the size>1 gate above
         assert padded_dim_size is not None  # computed alongside it
-        # Bump device_size on the dim carrying new_stick_dim so the read window
-        # lands inside in_buf's own allocation.
-        layout = in_buf.get_layout()
-        write_dep = _write_dep(in_buf)
-        host_coords = host_coordinates(layout, write_dep, None)
-        syms = host_coords[new_stick_dim].free_symbols
-        assert len(syms) == 1
-        device_dim = _device_dim_carrying_sym(
-            layout.device_layout, write_dep, next(iter(syms))
+        # Bump device_size on the dim carrying the new-stick symbol so the read
+        # window lands inside in_buf's own allocation.  Reuse the gate's
+        # read-side device dim rather than re-deriving it from the write dep:
+        # the write-side host dim at index new_stick_dim can be a different dim
+        # (a view reorders the read coordinates; see torch-spyre#7008), and a
+        # cat-via-mutation buffer's nominal producer is a zero-range constant
+        # placeholder whose write dep carries no symbol at all.  A cloned input
+        # keeps the original device layout (lower_identity_clone copies the
+        # stl), so the read-side index stays valid for the clone.
+        assert device_dim is not None  # set in the size>1 gate above
+        in_buf.layout = _pad_device_dim(
+            in_buf.get_layout(), device_dim, padded_dim_size
         )
-        assert device_dim is not None, (
-            f"restickify padding: {in_buf.get_name()} exposed no paddable device "
-            f"dim for new stick dim {new_stick_dim}"
-        )
-        in_buf.layout = _pad_device_dim(layout, device_dim, padded_dim_size)
 
     logger.debug(
         "insert_restickify_padding: padded input %s to device_size %s%s",
