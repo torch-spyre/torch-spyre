@@ -18,6 +18,8 @@ from . import config
 
 import os
 import threading
+
+import torch
 from functools import wraps
 from typing import Any
 
@@ -66,12 +68,117 @@ def _spyre_inner_compile(*args: Any, **kwargs: Any) -> Any:
       the same table while keeping the FX graph cache key picklable.
 
     NOTE: We are working on improving this in upstream PyTorch
+
+    Under ``aot_compile`` with ``TORCH_SPYRE_AOT_REUSE_FX=1``, a graph the FX graph
+    cache holds (from a parallel precompile pool or a plain compile) is loaded from
+    there instead of compiled again (see
+    ``parallel_precompile.compile_reusing_pool_graph``).
     """
     from torch._inductor.compile_fx import compile_fx_inner
+    from torch_spyre._inductor import cost_model_pass
     from torch_spyre._inductor.decompositions import get_spyre_decomp_table
+    from torch_spyre._inductor.parallel_precompile import compile_reusing_pool_graph
 
     kwargs["get_decomp_fn"] = get_spyre_decomp_table
-    return compile_fx_inner(*args, **kwargs)
+    try:
+        return compile_reusing_pool_graph(compile_fx_inner, *args, **kwargs)
+    finally:
+        # Per GRAPH: buffer names restart at buf0, so a replayed graph that runs no
+        # cost model pass must find no report, not the previous graph's.
+        cost_model_pass._STATE.report = None
+
+
+def _declared_dims_of(
+    gm, example_inputs, reserved_dims_of=None
+) -> dict[str, tuple[int, int, int]]:
+    """{symbol name: (min, max, granularity)} for every graph input dimension
+    declared with ``tensor.to("spyre", dynamic=...)``.
+
+    A Dynamo placeholder carries the real input (``meta["grapharg"].example``),
+    which is where ``get_reserved_dims`` reads the reservation, and the fake
+    input (``meta["example_value"]``), whose symbolic size names the ShapeEnv
+    symbol this compile will see. Both come from one GraphArg, so they pair
+    without positional zipping. A graph that did not come through Dynamo has no
+    GraphArg and falls back to the real inputs by position when the counts
+    match. A declared dim whose fake size is a plain int was specialised and is
+    not symbolic in this compile, so it is not recorded.
+
+    Two things are refused rather than guessed. Two inputs declaring the same
+    symbol with different contracts: the registry holds one contract per
+    symbol, and picking either would build the other input's geometry wrong.
+    And a symbol shared by a declared dimension and an undeclared one (Dynamo's
+    duck shaping gives two dynamic dimensions of equal size one symbol): the
+    undeclared tensor's buffer was never reserved at the maximum the registry
+    would build for, so declare it too or keep their sizes apart.
+
+    ``reserved_dims_of`` is the reader of a tensor's reservation, injectable for
+    a test without a device. The fake tensors are read through ``dim()`` and
+    ``size(d)`` only.
+
+    Raises:
+        Unsupported: on a conflicting or a shared declaration, as above.
+    """
+    from torch_spyre._inductor.errors import Unsupported
+
+    if reserved_dims_of is None:
+        from torch_spyre._C import get_reserved_dims as reserved_dims_of
+
+    placeholders = [n for n in gm.graph.nodes if n.op == "placeholder"]
+    by_position = (
+        list(example_inputs)
+        if example_inputs is not None and len(example_inputs) == len(placeholders)
+        else None
+    )
+    declared: dict[str, tuple[int, int, int]] = {}
+    undeclared: set[str] = set()
+    for i, node in enumerate(placeholders):
+        grapharg = node.meta.get("grapharg")
+        real = getattr(grapharg, "example", None)
+        if real is None and by_position is not None:
+            real = by_position[i]
+        fake = node.meta.get("example_value")
+        if fake is None:
+            fake = getattr(grapharg, "fake_tensor", None)
+        if fake is None or not hasattr(fake, "size"):
+            continue
+        reserved = (
+            reserved_dims_of(real) if isinstance(real, torch.Tensor) else None
+        ) or {}
+        rank = fake.dim()
+        reserved = {d % rank: spec for d, spec in reserved.items()}
+        for dim in range(rank):
+            size = fake.size(dim)
+            if not isinstance(size, torch.SymInt):
+                continue
+            expr = size.node.expr
+            if not getattr(expr, "is_Symbol", False):
+                continue
+            name = str(expr)
+            spec = reserved.get(dim)
+            if spec is None:
+                undeclared.add(name)
+                continue
+            contract = (spec["min"], spec["max"], spec["granularity"])
+            previous = declared.get(name)
+            if previous is not None and previous != contract:
+                raise Unsupported(
+                    f"graph input {node.name} declares dimension {dim} ({name}) "
+                    f"as (min, max, granularity) {contract}, but an earlier input "
+                    f"declared the same symbol as {previous}. One symbol carries "
+                    f"one contract: give both inputs the same declaration."
+                )
+            declared[name] = contract
+    shared = sorted(declared.keys() & undeclared)
+    if shared:
+        raise Unsupported(
+            f'symbol(s) {shared} are declared with tensor.to("spyre", '
+            f"dynamic=...) on one graph input and undeclared on another that "
+            f"shares the symbol (two dynamic dimensions of equal size, or a "
+            f"torch._check tie). Geometry built at the declared maximum would "
+            f"address past the undeclared input's buffer, which was never "
+            f"reserved for it. Declare that input too, or keep its size distinct."
+        )
+    return declared
 
 
 def enable_spyre_compile_fx_wrapper():
@@ -86,9 +193,12 @@ def enable_spyre_compile_fx_wrapper():
             return
 
         patch_inductor_fusions()
+        from torch_spyre._inductor import device_agnostic
+
+        device_agnostic.install()
 
         _orig = cfx.compile_fx
-        from torch_spyre._inductor import timing_recorder
+        from torch_spyre._inductor import cost_model_pass, timing_recorder
         from torch_spyre._inductor.logging_utils import get_inductor_logger
 
         logger = get_inductor_logger("compile_fx_wrapper")
@@ -180,14 +290,29 @@ def enable_spyre_compile_fx_wrapper():
                     _prev_in_spyre = getattr(_compile_state, "in_spyre_compile", False)
                     _compile_state.in_spyre_compile = True
                     try:
-                        # The outermost region of one Spyre compile: every other
-                        # timed region nests inside it, so a frontend total is
-                        # this minus the per-kernel backend calls.
+                        # The outermost torch-spyre region of one compile; it
+                        # runs inside Dynamo's mirrored entire_frame_compile. A
+                        # frontend total is this minus the per-kernel backend calls.
                         with timing_recorder.stage("stage:compile_fx:spyre_compile"):
-                            with enable_spyre_context(example_inputs):
-                                return _orig(gm, example_inputs, *args, **kwargs)
+                            # Read before lowering: concretize_expr is called
+                            # during lowering, and a declared dimension's
+                            # geometry is built from its declared maximum.
+                            declared = _declared_dims_of(gm, example_inputs)
+                            with enable_spyre_context(
+                                example_inputs, declared_dims=declared
+                            ):
+                                compiled = _orig(gm, example_inputs, *args, **kwargs)
+                                from torch_spyre._inductor.narrowing_check import (
+                                    check_declared_ranges,
+                                )
+
+                                check_declared_ranges(declared)
+                                return compiled
                     finally:
                         _compile_state.in_spyre_compile = _prev_in_spyre
+                        if not _prev_in_spyre:
+                            # Backstop; _spyre_inner_compile clears it per graph.
+                            cost_model_pass._STATE.report = None
 
                 # Non-Spyre graphs: no FFDC — avoids capturing unrelated CPU
                 # compiles.
@@ -205,9 +330,13 @@ def enable_spyre_compile_fx_wrapper():
 
 def _light_autoload():
     from . import decompositions  # noqa: F401
-    from . import distributed as _distributed_init  # noqa: F401  registers spyre::broadcast_async/wait_work
+    from . import distributed as _distributed_init  # noqa: F401  registers spyre::*_run/wait_work fakes
+    from . import torch_phases
 
     enable_spyre_compile_fx_wrapper()
+    # Before any compile rather than inside enable_spyre_context, which opens too
+    # late to see Dynamo tracing.
+    torch_phases.install()
 
 
 # Name of the ``scan`` higher-order op as PyTorch's cache checks see it.
@@ -215,6 +344,13 @@ _SCAN_HOP_NAME = "torch.ops.higher_order.scan"
 # Salt for the cache key of graphs that contain ``scan``. Change it to drop
 # every cached graph that has a ``scan`` in it.
 _SCAN_CACHE_SALT = "torch-spyre-scan-v1"
+
+# torch-spyre's ``Tensor.to`` and ``torch.empty`` wrappers as PyTorch's cache checks
+# see them (``_patch_tensor_for_spyre`` publishes them under these names).
+_TENSOR_WRAPPER_NAMES = (
+    "torch_spyre._monkey_patch.spyre_to",
+    "torch_spyre._monkey_patch.spyre_empty",
+)
 
 
 def _allow_scan_graph_caching() -> None:
@@ -231,7 +367,8 @@ def _allow_scan_graph_caching() -> None:
     is safe to cache. Tensors used inside the body are hashed by value (or
     are graph inputs), except non-inlined frozen parameters, which are hashed
     by metadata only, as for any other graph. A change to ``scan`` in PyTorch
-    is not in the key: bump ``_SCAN_CACHE_SALT`` to drop old entries.
+    is covered by ``torch_key()``; bump ``_SCAN_CACHE_SALT`` only for a change
+    on our side that should drop old entries.
     """
     if os.environ.get("TORCH_SPYRE_CACHE_SCAN", "1") != "1":
         return
@@ -239,6 +376,39 @@ def _allow_scan_graph_caching() -> None:
 
     marked = dict(inductor_config.unsafe_marked_cacheable_functions)
     marked.setdefault(_SCAN_HOP_NAME, _SCAN_CACHE_SALT)
+    inductor_config.unsafe_marked_cacheable_functions = marked
+
+
+def _allow_tensor_wrapper_caching() -> None:
+    """Let AOTAutogradCache keep graphs that call torch-spyre's ``Tensor.to`` or
+    ``torch.empty`` wrapper.
+
+    On by default; turn off with ``TORCH_SPYRE_CACHE_TENSOR_WRAPPERS=0``. Dynamo keeps
+    ``.to`` as an allow_in_graph leaf, so the wrapper is itself a node of the graph,
+    and AOTAutogradCache bypasses any graph with a call it does not know is safe.
+    Such a graph is traced by AOTAutograd again in every process before its FX graph
+    cache hit, which a warm start pays for each one.
+
+    The wrappers depend only on their arguments and the target device, and their
+    arguments are graph inputs or constants in the graph, so a cached graph calls them
+    the same way a traced one does. Their code is not in the key: the salt is a hash
+    of ``_monkey_patch.py``, so a change to that file drops the old entries.
+    """
+    if os.environ.get("TORCH_SPYRE_CACHE_TENSOR_WRAPPERS", "1") != "1":
+        return
+    import hashlib
+    import importlib.util
+
+    import torch._inductor.config as inductor_config
+
+    spec = importlib.util.find_spec("torch_spyre._monkey_patch")
+    if spec is None or spec.origin is None:
+        return
+    with open(spec.origin, "rb") as f:
+        digest = hashlib.sha256(f.read()).hexdigest()[:16]
+    marked = dict(inductor_config.unsafe_marked_cacheable_functions)
+    for name in _TENSOR_WRAPPER_NAMES:
+        marked.setdefault(name, f"torch-spyre-tensor-wrappers-{digest}")
     inductor_config.unsafe_marked_cacheable_functions = marked
 
 
@@ -281,5 +451,13 @@ def _autoload():
         )
 
         _allow_scan_graph_caching()
+        _allow_tensor_wrapper_caching()
+        # torch keeps the marks for this thread only, so a worker thread that compiles
+        # would skip the caches for those graphs.
+        import torch._inductor.config as inductor_config
+
+        from torch_spyre._thread_config import set_for_all_threads
+
+        set_for_all_threads(inductor_config, ("unsafe_marked_cacheable_functions",))
 
         _autoload._ran = True

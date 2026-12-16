@@ -152,6 +152,7 @@ def _to_cache_position_first(tensor):
             1,
         ],
         device_dtype=get_device_dtype(tensor.dtype),
+        valid_elements={(0,): capacity, (1,): kvheads, (2, 4): head_dim, (3,): batch},
     )
     return tensor.to("spyre", device_layout=layout)
 
@@ -376,12 +377,6 @@ class TestSlidingWindowAttention(unittest.TestCase):
         query, key, value = _inputs(1, 8, 8, 128, 128)
         _compare_attention(query, key, value, 128)
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=AssertionError,
-        reason="a ragged query length together with a ragged window returns NaN and "
-        "wrong values; each alone is correct (#5362)",
-    )
     def test_ragged_query_and_window_together(self):
         # An off-by-one in the pad arithmetic can survive either alone.
         query, key, value = _inputs(1, 8, 2, 100, 512)

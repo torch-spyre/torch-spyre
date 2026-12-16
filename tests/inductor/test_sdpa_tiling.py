@@ -470,6 +470,25 @@ class TestSDPATiling(unittest.TestCase):
         self.assertEqual(config.num_kv_blocks, 1)
         self.assertIn("fewest DSC executes", config.reason)
 
+    def test_decode_single_block_is_judged_on_its_per_core_share(self):
+        """One decode block stays one block while its per-core share fits LX."""
+        shape = dict(
+            num_heads=16,
+            num_kvheads=1,
+            max_seqlen_q=1,
+            max_seqlen_kv=8192,
+            head_dim=512,
+        )
+        single = self._select(**shape, lx_budget_bytes=1 << 40)
+        self.assertEqual(single.num_kv_blocks, 1)
+        estimate = single.estimated_live_bytes_per_core
+
+        over_one_core = self._select(**shape, lx_budget_bytes=estimate - 1)
+        self.assertEqual(over_one_core.num_kv_blocks, 1)
+
+        over_every_core = self._select(**shape, lx_budget_bytes=estimate // 32 - 1)
+        self.assertGreater(over_every_core.num_kv_blocks, 1)
+
     def test_unknown_decode_geometry_is_not_forced_to_a_model_policy(self):
         config = self._select(
             num_heads=12,
@@ -1031,6 +1050,50 @@ class TestSDPAForEachTileIntegration(unittest.TestCase):
             )
         torch.testing.assert_close(actual.cpu().float(), expected, atol=0.05, rtol=0.05)
 
+    def test_gqa_group_loop_with_untiled_kv_heads(self):
+        """Several KV heads per group-loop body must each read their own query."""
+        generator = torch.Generator().manual_seed(0)
+        # Fused QKV projections. V comes from a second projection so that K and
+        # V do not share a storage.
+        query, key, value = (
+            torch.randn(1, 256, 8 * 64, dtype=torch.float16, generator=generator)
+            for _ in range(3)
+        )
+
+        def sdpa(qkv, qkv_k, qkv_v):
+            # Projection outputs: logical [B, H, S, D] over physical [B, S, H, D].
+            q = qkv[..., : 4 * 64].view(1, 256, 4, 64)
+            k = qkv_k[..., 4 * 64 : 6 * 64].view(1, 256, 2, 64)
+            v = qkv_v[..., 6 * 64 :].view(1, 256, 2, 64)
+            q, k, v = (t.transpose(1, 2) for t in (q, k, v))
+            return F.scaled_dot_product_attention(q, k, v, enable_gqa=True)
+
+        def group_and_kv_loops(**kwargs):
+            return dataclasses.replace(
+                _select_sdpa_tiling(**kwargs),
+                strategy="work_divided_tiled",
+                num_batch_tiles=1,
+                num_head_tiles=1,
+                num_group_tiles=2,
+                num_q_tiles=1,
+                q_tile_size=256,
+                num_kv_blocks=2,
+                kv_block_size=128,
+                kv_blocks_per_loop_group=2,
+            )
+
+        expected = sdpa(query.float(), key.float(), value.float())
+        with mock.patch.object(
+            _decompositions,
+            "_select_sdpa_tiling",
+            side_effect=group_and_kv_loops,
+        ):
+            actual = torch.compile(sdpa, fullgraph=True, dynamic=False)(
+                query.to("spyre"), key.to("spyre"), value.to("spyre")
+            )
+
+        torch.testing.assert_close(actual.cpu().float(), expected, atol=0.01, rtol=0.01)
+
     def test_gqa_decode_with_interleaved_kv_cache(self):
         """A tiled-away group must preserve query strides across KV heads."""
         generator = torch.Generator().manual_seed(123)
@@ -1049,10 +1112,12 @@ class TestSDPAForEachTileIntegration(unittest.TestCase):
 
         query_device = query.to("spyre")
         # Position-first cache layout used by decode: [L, Hkv, D/64, B, D%64].
+        _cache_ds = [512, 4, 2, 1, 64]
         cache_layout = SpyreTensorLayout(
-            device_size=[512, 4, 2, 1, 64],
+            device_size=_cache_ds,
             stride_map=[128, 512 * 128, 64, 4 * 512 * 128, 1],
             device_dtype=get_device_dtype(dtype),
+            valid_elements={(0,): 512, (1,): 4, (2, 4): 128, (3,): 1},
         )
         caches = [
             torch.empty(

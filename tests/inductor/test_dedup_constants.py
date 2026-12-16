@@ -115,7 +115,12 @@ class _StopBeforeDedupPasses(CustomPreSchedulingPasses):
     @override
     def __call__(self, graph: GraphLowering) -> None:
         # Import here so we don't shadow module-level names.
-        from torch_spyre._inductor.passes import _operations_have_spyre_device
+        from torch_spyre._inductor.loop_node import build_pending_loop_nodes
+        from torch_spyre._inductor.passes import (
+            _flat_operations,
+            _get_pass_name,
+            _operations_have_spyre_device,
+        )
 
         if not _operations_have_spyre_device(graph.operations):
             return
@@ -134,9 +139,13 @@ class _StopBeforeDedupPasses(CustomPreSchedulingPasses):
         except StopIteration:
             raise AssertionError("dedup_and_promote_constants missing from pipeline")
 
-        # Run everything before dedup -- verbatim, no extra observers.
+        # Run everything before dedup as the pipeline does: each pass under
+        # the flat view (a pass never sees the raw nested list), then the
+        # loop nodes it left pending are built. No extra observers.
         for pass_fn in pass_list[:dedup_idx]:
-            pass_fn(graph)
+            with _flat_operations(graph, _get_pass_name(pass_fn)):
+                pass_fn(graph)
+            build_pending_loop_nodes(graph)
 
         # Hand off to the test. Access via type() so Python does not
         # bind self as the first positional arg to a function stored
@@ -337,28 +346,10 @@ class TestDedupConstants(_DedupTestBase):
 # ===========================================================================
 
 
-class TestDedupConstantsPassLevel(_DedupTestBase):
-    """Deterministic pass-level tests.
+class _PassLevelBase(_DedupTestBase):
+    """Drives the real pipeline up to the dedup pass and hands the graph to a callback.
 
-    Each test runs the real pre-scheduling pipeline up to
-    insert_bmm_padding, then hands the GraphLowering to a callback
-    which:
-
-      1. Optionally mutates state into the exact condition the test
-         needs (drop consumers, install additional live reads, ...).
-      2. Invokes ``dedup_and_promote_constants(graph)`` directly.
-      3. Asserts on the resulting state.
-      4. Raises ``_TestStopSignal`` to stop the compile before
-         downstream passes see the deliberately mutated graph.
-
-    Fixture-shape assertions in these tests fail loudly with
-    ``PRECONDITION`` in the message when the pipeline no longer
-    produces the required incidental state (e.g. no duplicate group).
-    Those failures indicate the fixture no longer exercises the
-    intended dedup condition, NOT a dedup semantic failure. Do not
-    silence them with ``skipTest`` -- the loud failure is what keeps
-    the coverage honest.
-    """
+    Holds no tests, so a class that inherits it does not re-run another's."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -396,6 +387,30 @@ class TestDedupConstantsPassLevel(_DedupTestBase):
                     return
                 cur = cur.__cause__ or cur.__context__
             raise
+
+
+class TestDedupConstantsPassLevel(_PassLevelBase):
+    """Deterministic pass-level tests.
+
+    Each test runs the real pre-scheduling pipeline up to
+    insert_bmm_padding, then hands the GraphLowering to a callback
+    which:
+
+      1. Optionally mutates state into the exact condition the test
+         needs (drop consumers, install additional live reads, ...).
+      2. Invokes ``dedup_and_promote_constants(graph)`` directly.
+      3. Asserts on the resulting state.
+      4. Raises ``_TestStopSignal`` to stop the compile before
+         downstream passes see the deliberately mutated graph.
+
+    Fixture-shape assertions in these tests fail loudly with
+    ``PRECONDITION`` in the message when the pipeline no longer
+    produces the required incidental state (e.g. no duplicate group).
+    Those failures indicate the fixture no longer exercises the
+    intended dedup condition, NOT a dedup semantic failure. Do not
+    silence them with ``skipTest`` -- the loud failure is what keeps
+    the coverage honest.
+    """
 
     # ------------------------------------------------------------------
     # test_zero_consumer_duplicate
@@ -1315,6 +1330,295 @@ class TestBuildReverseConsumerIndex(unittest.TestCase):
             _ = idx["absent"]
         _ = idx.get("absent")
         self.assertNotIn("absent", idx)
+
+
+# ===========================================================================
+# TestDedupConstantsWithLoopNodes -- the pass with the nodes visible.
+# ===========================================================================
+
+
+class TestDedupConstantsWithLoopNodes(_PassLevelBase):
+    """The pass on a graph that holds ``LoopNode``s, reached the way production
+    reaches it: ``_flat_operations`` puts an ``OpsView`` over the nested list.
+
+    The pass used to run on the expanded list because the view could not express
+    its whole-graph hoist (it would move a constant to the head of its own body).
+    It now hoists across node boundaries itself, so these check the nested tree
+    after the pass: a constant leaves its loop, a duplicate in a body is removed,
+    and the order matches what the expanded path produced.
+    """
+
+    @staticmethod
+    def _tree_constants(real: list[Operation]) -> list[tuple[str, int, int]]:
+        """``(name, nesting depth, index)`` of every constant in the nested list."""
+        from torch_spyre._inductor.loop_node import LoopNode
+
+        found: list[tuple[str, int, int]] = []
+
+        def walk(ops: list[Operation], depth: int) -> None:
+            for i, op in enumerate(ops):
+                if isinstance(op, LoopNode):
+                    walk(op.body, depth + 1)
+                elif isinstance(op, SpyreConstantFallback):
+                    found.append((op.get_operation_name(), depth, i))
+
+        walk(real, 0)
+        return found
+
+    def _run_pass_on_view(self, graph: GraphLowering):
+        """Run the pass under the same view ``_flat_operations`` installs."""
+        from torch_spyre._inductor.loop_node import OpsView
+
+        real = graph.operations
+        graph.operations = OpsView(real)
+        try:
+            dedup_and_promote_constants(graph)
+        finally:
+            graph.operations = real
+        return real
+
+    def _nested_fixture(self):
+        from for_each_tile_fixtures import LK, LQ, D, nested_online_softmax_fn
+
+        def args():
+            return (
+                torch.randn(LQ, D, dtype=torch.float16, device="spyre"),
+                torch.randn(LK, D, dtype=torch.float16, device="spyre"),
+                torch.randn(LK, D, dtype=torch.float16, device="spyre"),
+            )
+
+        return nested_online_softmax_fn, args()
+
+    def test_body_constants_arrive_outside_their_loop_and_duplicates_are_removed(
+        self,
+    ) -> None:
+        """Node build already places a constant written in a loop body before its
+        loop (it is an extern kernel, which runs once), so the pass sees every
+        constant at the top level and removes the duplicates there. The pass's own
+        path for a constant inside a body is
+        ``test_a_constant_inside_a_body_is_hoisted_to_the_head``."""
+        fn, args = self._nested_fixture()
+        seen: dict[str, Any] = {}
+
+        def cb(graph: GraphLowering) -> None:
+            from torch_spyre._inductor.loop_node import LoopNode, all_ops
+
+            real = graph.operations
+            before = self._tree_constants(real)
+            # PRECONDITION: node build left no constant in a body, the graph holds
+            # a node, and it contains a duplicate, or this exercises nothing.
+            assert before and all(depth == 0 for _, depth, _ in before), (
+                "PRECONDITION: a constant inside a loop body after node build",
+                before,
+            )
+            assert any(isinstance(op, LoopNode) for op in real), "PRECONDITION: no node"
+            keys = [
+                (c.constant_args[0], c.layout.dtype)
+                for c in self._constants(list(all_ops(real)))
+            ]
+            assert len(keys) > len(set(keys)), ("PRECONDITION: no duplicate", keys)
+
+            after_real = self._run_pass_on_view(graph)
+            after = self._tree_constants(after_real)
+            seen.update(before=before, after=after, n_before=len(keys))
+            raise _TestStopSignal()
+
+        self._drive(cb, fn, args)
+        after = seen["after"]
+        self.assertEqual({depth for _, depth, _ in after}, {0}, after)
+        self.assertEqual([i for _, _, i in after], list(range(len(after))), after)
+        self.assertLess(len(after), seen["n_before"])
+
+    def test_a_constant_inside_a_body_is_hoisted_to_the_head(self) -> None:
+        """The pass's node-aware path: a constant inside a loop body (put there by
+        hand, since node build and the edit helpers keep extern kernels out of
+        bodies) leaves it through ``OpsView.hoist_to_front`` and lands with the
+        other constants at the head of the graph."""
+        fn, args = self._nested_fixture()
+        seen: dict[str, Any] = {}
+
+        def innermost(node):
+            from torch_spyre._inductor.loop_node import LoopNode
+
+            chain = [node]
+            while True:
+                inner = [op for op in chain[-1].body if isinstance(op, LoopNode)]
+                if not inner:
+                    return chain
+                chain.append(inner[0])
+
+        def cb(graph: GraphLowering) -> None:
+            from torch_spyre._inductor.loop_node import LoopNode, all_ops
+
+            real = graph.operations
+            constants = [op for op in real if isinstance(op, SpyreConstantFallback)]
+            keys = [(c.constant_args[0], c.layout.dtype) for c in constants]
+            unique = [c for c, k in zip(constants, keys) if keys.count(k) == 1]
+            assert unique, ("PRECONDITION: no constant without a duplicate", keys)
+            node = next((op for op in real if isinstance(op, LoopNode)), None)
+            assert node is not None, "PRECONDITION: no node"
+            # Bypass the edit helpers (they refuse an extern kernel in a body):
+            # put the constant at the head of the innermost body by hand.
+            const = unique[-1]
+            chain = innermost(node)
+            real.remove(const)
+            chain[-1].body.insert(0, const)
+            const._loop_chain = tuple(chain)  # type: ignore[attr-defined]
+            depths = {n: d for n, d, _ in self._tree_constants(real)}
+            assert depths[const.get_operation_name()] == len(chain), depths
+            # The pass keeps the first constant of each key (in flat program
+            # order) and hoists the survivors, in that order, to the head of the
+            # top-level list. ``const`` has no duplicate, so it survives, and its
+            # slot is the number of keys first seen before it in flat order.
+            keys_before: list[tuple] = []
+            for op in all_ops(real):
+                if op is const:
+                    break
+                if isinstance(op, SpyreConstantFallback):
+                    key = (op.constant_args[0], op.layout.dtype)
+                    if key not in keys_before:
+                        keys_before.append(key)
+
+            after_real = self._run_pass_on_view(graph)
+            seen["expected_index"] = len(keys_before)
+            seen["index"] = next(i for i, op in enumerate(after_real) if op is const)
+            seen["head"] = [isinstance(op, SpyreConstantFallback) for op in after_real]
+            seen["after"] = self._tree_constants(after_real)
+            seen["chain"] = const._loop_chain  # type: ignore[attr-defined]
+            raise _TestStopSignal()
+
+        self._drive(cb, fn, args)
+        after = seen["after"]
+        self.assertEqual({depth for _, depth, _ in after}, {0}, after)
+        # The top-level list is the constants, then the rest: no constant after
+        # the first non-constant entry.
+        n = len(after)
+        self.assertEqual(seen["head"][:n], [True] * n)
+        self.assertNotIn(True, seen["head"][n:])
+        self.assertLess(
+            n, len(seen["head"]), "PRECONDITION: the graph is all constants"
+        )
+        # The moved constant sits at its exact slot in that head block (its
+        # top-level index), not merely somewhere in the graph.
+        self.assertLess(seen["index"], n)
+        self.assertEqual(seen["index"], seen["expected_index"])
+        self.assertEqual(seen["chain"], ())
+
+    def test_constants_keep_their_relative_order(self) -> None:
+        fn, args = self._nested_fixture()
+        seen: dict[str, Any] = {}
+
+        def cb(graph: GraphLowering) -> None:
+            from torch_spyre._inductor.loop_node import all_ops
+
+            order_before: list[str] = []
+            keys_seen: set[tuple] = set()
+            for op in all_ops(graph.operations):
+                if isinstance(op, SpyreConstantFallback):
+                    key = (op.constant_args[0], op.layout.dtype)
+                    if key not in keys_seen:
+                        keys_seen.add(key)
+                        order_before.append(op.get_operation_name())
+            after_real = self._run_pass_on_view(graph)
+            seen["order_before"] = order_before
+            seen["order_after"] = [
+                op.get_operation_name()
+                for op in after_real
+                if isinstance(op, SpyreConstantFallback)
+            ]
+            raise _TestStopSignal()
+
+        self._drive(cb, fn, args)
+        self.assertEqual(seen["order_after"], seen["order_before"])
+
+    def test_nothing_but_constants_moves(self) -> None:
+        """The loops keep their shape: the same nodes, with the non-constant ops in
+        the same order, and every constant now ahead of all of them."""
+        fn, args = self._nested_fixture()
+        seen: dict[str, Any] = {}
+
+        def shape(ops: list[Operation]) -> list[Any]:
+            from torch_spyre._inductor.loop_node import LoopNode
+
+            return [
+                ["NODE", shape(op.body)]
+                if isinstance(op, LoopNode)
+                else op.get_operation_name()
+                for op in ops
+                if isinstance(op, LoopNode) or not isinstance(op, SpyreConstantFallback)
+            ]
+
+        def cb(graph: GraphLowering) -> None:
+            before = shape(graph.operations)
+            after_real = self._run_pass_on_view(graph)
+            seen["before"], seen["after"] = before, shape(after_real)
+            seen["first_non_constant"] = next(
+                i
+                for i, op in enumerate(after_real)
+                if not isinstance(op, SpyreConstantFallback)
+            )
+            seen["constants_after_first_non_constant"] = [
+                op
+                for op in after_real[seen["first_non_constant"] :]
+                if isinstance(op, SpyreConstantFallback)
+            ]
+            raise _TestStopSignal()
+
+        self._drive(cb, fn, args)
+        self.assertEqual(seen["after"], seen["before"])
+        self.assertEqual(seen["constants_after_first_non_constant"], [])
+
+    def test_the_view_agrees_with_the_nested_list_after_the_pass(self) -> None:
+        """The pass edits the nested list, so the view must not keep serving the
+        order it cached before: the observer and the INFO log read it afterwards."""
+        from torch_spyre._inductor.loop_node import OpsView, all_ops
+
+        fn, args = self._nested_fixture()
+        seen: dict[str, Any] = {}
+
+        def cb(graph: GraphLowering) -> None:
+            real = graph.operations
+            view = OpsView(real)
+            graph.operations = view
+            try:
+                before = list(view)  # fills the view's cache
+                dedup_and_promote_constants(graph)
+                seen["before"] = before
+                seen["view"] = [op.get_operation_name() for op in view]
+                seen["real"] = [op.get_operation_name() for op in all_ops(real)]
+            finally:
+                graph.operations = real
+            raise _TestStopSignal()
+
+        self._drive(cb, fn, args)
+        self.assertEqual(seen["view"], seen["real"])
+        self.assertNotEqual(
+            [op.get_operation_name() for op in seen["before"]],
+            seen["real"],
+            "PRECONDITION: the pass changed nothing, so this tests nothing",
+        )
+
+    def test_a_graph_without_nodes_is_unchanged(self) -> None:
+        """No ``LoopNode``: ``graph.operations`` is a plain list and the pass is the
+        one it always was."""
+        dtype = torch.float16
+
+        def fn(x: torch.Tensor) -> torch.Tensor:
+            return (x + 1.0) * 2.0 + 1.0
+
+        seen: dict[str, Any] = {}
+
+        def cb(graph: GraphLowering) -> None:
+            seen["is_view"] = type(graph.operations).__name__ == "OpsView"
+            dedup_and_promote_constants(graph)
+            ops = list(graph.operations)
+            consts = self._constants(ops)
+            seen["head"] = ops[: len(consts)] == consts
+            raise _TestStopSignal()
+
+        self._drive(cb, fn, (torch.randn(64, 64, dtype=dtype, device="spyre"),))
+        self.assertFalse(seen["is_view"])
+        self.assertTrue(seen["head"])
 
 
 if __name__ == "__main__":

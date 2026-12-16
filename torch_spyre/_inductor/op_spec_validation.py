@@ -30,7 +30,6 @@ Invariants checked:
 from __future__ import annotations
 
 import ast
-from collections import Counter
 from collections.abc import Sequence
 import functools
 import inspect
@@ -106,7 +105,9 @@ REDUCTION_OPS = (
 
 DTYPE_OPS = DtypeOpTable.op_names()
 
-SPECIAL_OPS = frozenset({constants.RESTICKIFY_OP})
+SPECIAL_OPS = (
+    frozenset({constants.RESTICKIFY_OP, constants.SHUFFLE_OP}) | constants.SCAN_OPS
+)
 
 BINARY_OPS = frozenset(
     {
@@ -146,6 +147,9 @@ def __getattr__(name: str):
 
 NORM_OPS = frozenset({"exx2"})
 TOPK_OPS = frozenset(constants.TOPK_OPS)
+# Same stick rule as topk: the reduced dim (kept with size 1 in the output)
+# and the reduction dim itself may not be in the stick.
+COUNT_NON_ZERO_OPS = constants.COUNT_NON_ZERO_OPS
 
 STICK_STAGE = "after_simplification"
 
@@ -204,9 +208,9 @@ def validate_op_specs(
         elif isinstance(item, OpSpec):
             _validate_op_spec(item, stage, loop_depth)
         elif isinstance(item, UnimplementedOp):
-            pass
+            pass  # placeholder op: nothing to validate
         elif _is_unimplemented_op(item):
-            pass
+            pass  # placeholder op: nothing to validate
         else:
             raise OpSpecValidationError(
                 item,
@@ -255,19 +259,43 @@ def _validate_op_spec(op_spec: OpSpec, stage: str, loop_depth: int) -> None:
     _check_stick_constraints(op_spec, stage)
     _check_completed_reduction_route(op_spec, stage)
     _check_op_specific_constraints(op_spec, stage)
+    _check_scan_constraints(op_spec, stage)
 
 
 def _check_completed_reduction_route(op_spec: OpSpec, stage: str) -> None:
     """Validate the completed-reduction route certified during planning."""
 
     producers = op_spec.completed_producer_cores
-    if not producers:
-        return
+    positions = op_spec.completed_reduction_positions
 
     def reject(message: str, detail: str = "") -> NoReturn:
         raise OpSpecValidationError(op_spec, message, detail, stage)
 
-    if not is_lx_relayout_identity(op_spec.op, op_spec.args, op_spec.op_info):
+    if not isinstance(producers, Sequence) or isinstance(producers, (str, bytes)):
+        reject(
+            "completed-reduction producers must name configured cores",
+            f"Got completed_producer_cores={producers!r}",
+        )
+    if not isinstance(positions, Sequence) or isinstance(positions, (str, bytes)):
+        reject(
+            "completed-reduction copies must carry one reduction position "
+            "per source core",
+            f"Got completed_reduction_positions={positions!r}",
+        )
+    if not producers:
+        if positions:
+            reject(
+                "completed-reduction sources must be the last core of each group",
+                "Reduction positions are present but no source core holds a result",
+            )
+        return
+
+    if not is_lx_relayout_identity(
+        op_spec.op,
+        op_spec.args,
+        op_spec.op_info,
+        completed_producer_cores=producers,
+    ):
         reject(
             "completed-reduction routes require a certified LX identity copy",
             f"Got op={op_spec.op!r}, args={len(op_spec.args)}",
@@ -279,7 +307,9 @@ def _check_completed_reduction_route(op_spec: OpSpec, stage: str) -> None:
     source_count = source_division.physical_core_count
     destination_count = destination_division.physical_core_count
     if not 0 < destination_count <= config.sencores or any(
-        not isinstance(core, int) or not 0 <= core < source_count <= config.sencores
+        not isinstance(core, int)
+        or isinstance(core, bool)
+        or not 0 <= core < source_count <= config.sencores
         for core in producers
     ):
         reject("completed-reduction producers must name configured cores")
@@ -306,11 +336,32 @@ def _check_completed_reduction_route(op_spec: OpSpec, stage: str) -> None:
     groups: dict[tuple, list[int]] = {}
     for core, row in enumerate(source_rows):
         groups.setdefault(tuple(row.items()), []).append(core)
-    # Planning proves contiguous K-fast groups: only their last core writes.
-    if len(groups) != math.prod(source_division.work_slices.values()) or sources != {
-        group[-1] for group in groups.values()
-    }:
-        reject("completed-reduction sources must cover every terminal owner")
+    # Each group of source cores shares one output slice and reduces it. The core
+    # at the last position of its group holds the finished value, and only that
+    # core is a producer.
+    if len(positions) != source_count:
+        reject(
+            "completed-reduction copies must carry one reduction position "
+            "per source core",
+            f"Got {len(positions)} positions for {source_count} source cores",
+        )
+    if any(
+        not isinstance(position, (int, sympy.Integer)) or isinstance(position, bool)
+        for position in positions
+    ):
+        reject(
+            "completed-reduction positions must be integers",
+            "Reduction positions must be integers, not bools",
+        )
+    finishers = set()
+    for group in groups.values():
+        if sorted(positions[core] for core in group) != list(range(len(group))):
+            reject("completed-reduction groups must hold each reduction position once")
+        finishers.add(next(c for c in group if positions[c] == len(group) - 1))
+    if len(groups) != math.prod(source_division.work_slices.values()):
+        reject("completed-reduction sources must cover every output slice")
+    if sources != finishers:
+        reject("completed-reduction sources must be the last core of each group")
     edges = transfer_edges(
         source_division.work_slices,
         destination_division.work_slices,
@@ -321,10 +372,6 @@ def _check_completed_reduction_route(op_spec: OpSpec, stage: str) -> None:
         range(destination_count)
     ):
         reject("completed-reduction routes must cover every producer and consumer")
-    if len(set(Counter(s for s, _ in edges).values())) != 1:
-        reject("completed-reduction routes require uniform fanout")
-    if len(set(Counter(d for _, d in edges).values())) != 1:
-        reject("completed-reduction routes require uniform fanin")
 
 
 def _check_mandatory_fields(op_spec: OpSpec, stage: str) -> None:
@@ -655,8 +702,10 @@ def _check_stick_constraints(op_spec: OpSpec, stage: str) -> None:
         _check_stick_matmul(op_spec, stage)
     elif op in NORM_OPS:
         _check_stick_norm(op_spec, stage)
-    elif op in TOPK_OPS:
+    elif op in TOPK_OPS or op in COUNT_NON_ZERO_OPS:
         _check_stick_topk(op_spec, stage)
+    elif op in constants.SCAN_OPS:
+        _check_stick_scan(op_spec, stage)
     elif op == constants.RESTICKIFY_OP:
         _check_stick_restickify(op_spec, stage)
     elif op in constants.CONV_OPS:
@@ -666,9 +715,10 @@ def _check_stick_constraints(op_spec: OpSpec, stage: str) -> None:
         # TODO: add a conv-specific stick check.
         return
     elif op in _pointwise_ops() | DTYPE_OPS | REDUCTION_OPS:
-        # avgpoolfwd is in REDUCTION_OPS but its full constraint (window dims
-        # must not appear in the stick) is deferred — _check_stick_all_same
-        # only catches the case where different args have different sticks.
+        # The POOL_OPS (avgpoolfwd/maxpoolfwd) are in REDUCTION_OPS but their
+        # full constraint (window dims must not appear in the stick) is deferred
+        # — _check_stick_all_same only catches the case where different args
+        # have different sticks.
         _check_stick_all_same(op_spec, stage)
 
 
@@ -759,7 +809,9 @@ def _check_stick_norm(op_spec: OpSpec, stage: str) -> None:
 
 
 def _check_stick_topk(op_spec: OpSpec, stage: str) -> None:
-    """topkvalue/topkindex: neither the reduction dim nor the k dim may be in the stick.
+    """topkvalue/topkindex (and count_non_zero_*): reduction dim and k dim not in stick.
+
+    For count_non_zero_* the kept size-1 output dim plays the role of k.
 
     reduction_sym = in input coords, absent from output coords.
     k_sym         = in output coords, absent from input coords (the kept-k axis).
@@ -799,6 +851,52 @@ def _check_stick_topk(op_spec: OpSpec, stage: str) -> None:
             f"stick symbols={stick_syms!r}, forbidden={forbidden_syms!r}",
             stage,
         )
+
+
+def _scan_dim_sym(op_spec: OpSpec) -> sympy.Symbol:
+    """The iteration symbol a scan op runs along, from op_info['scan_dim']."""
+    name = op_spec.op_info.get("scan_dim")
+    for sym in op_spec.iteration_space:
+        if name is not None and sym.name == name:
+            return sym
+    raise OpSpecValidationError(
+        op_spec,
+        "scan op has no scan dim in its iteration space",
+        f"op_info scan_dim={name!r}, iteration_space={list(op_spec.iteration_space)}",
+        "after_simplification",
+    )
+
+
+def _check_scan_constraints(op_spec: OpSpec, stage: str) -> None:
+    """Scan ops: the scanned dim is one iteration dim, and it is not split.
+
+    A prefix scan carries state along its dim, so no core may hold a part of it.
+    """
+    if op_spec.op not in constants.SCAN_OPS:
+        return
+    scan_sym = _scan_dim_sym(op_spec)
+    _, split = op_spec.iteration_space[scan_sym]
+    if split != 1:
+        raise OpSpecValidationError(
+            op_spec,
+            "scan dim must not be split across cores",
+            f"scan dim {scan_sym} has split {split}",
+            stage,
+        )
+
+
+def _check_stick_scan(op_spec: OpSpec, stage: str) -> None:
+    """Scan ops: the scanned dim may not be part of any arg's stick."""
+    scan_sym = _scan_dim_sym(op_spec)
+    for arg in op_spec.args:
+        if scan_sym in _arg_stick_syms(arg):
+            raise OpSpecValidationError(
+                op_spec,
+                "scan dim must not be in the stick",
+                f"arg {arg.arg_index} stick {_arg_stick_syms(arg)!r} contains "
+                f"scan dim {scan_sym}",
+                stage,
+            )
 
 
 def _check_stick_matmul(op_spec: OpSpec, stage: str) -> None:

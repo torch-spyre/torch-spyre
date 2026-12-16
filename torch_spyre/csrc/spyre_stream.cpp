@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <flex/flex.hpp>
 #include <memory>
 #include <mutex>
@@ -57,9 +58,9 @@ std::optional<flex::CompositeAddress> narrowD2HRange(
     const flex::CompositeAddress& allocation) {
   if (!allocation.is_single_chunk() ||
       layout.element_arrangement != ElementArrangement::STANDARD ||
-      (layout.device_dtype != DataFormats::SEN169_FP16 &&
-       layout.device_dtype != DataFormats::IEEE_FP32 &&
-       layout.device_dtype != DataFormats::IEEE_INT32) ||
+      (layout.device_dtype != deeptools::DataFormats::SEN169_FP16 &&
+       layout.device_dtype != deeptools::DataFormats::IEEE_FP32 &&
+       layout.device_dtype != deeptools::DataFormats::IEEE_INT32) ||
       dci.dcsi_.empty() || dci.input_shape_.empty()) {
     return std::nullopt;
   }
@@ -246,8 +247,8 @@ void SpyreStream::copyProgramAsync(
                 /*host2device=*/true);
 }
 
-void SpyreStream::copyAsync(const at::Tensor& src,
-                            const at::Tensor& dst) const {
+void SpyreStream::copyAsync(const at::Tensor& src, const at::Tensor& dst,
+                            bool stage_pageable_h2d) const {
   SPYRE_RUNTIME_DEBUG() << "src (" << src.scalar_type()
                         << ") is on:" << src.device();
   SPYRE_RUNTIME_DEBUG() << "dst (" << dst.scalar_type()
@@ -296,16 +297,59 @@ void SpyreStream::copyAsync(const at::Tensor& src,
     // two products are always equal here. Both halves are kept anyway as
     // defense-in-depth, in case the size precondition is ever relaxed or
     // copyAsync gains a caller that bypasses spyre_copy_'s check.
+    //
+    // On big-endian hosts the device is little-endian, and a raw DMA skips
+    // the byte-order conversion that deeptools::ConvertData performs, so
+    // multi-byte elements would arrive byte-swapped. Single-byte elements
+    // have no byte order, so they may still take the raw-DMA fast path.
+    // dci_is_identity_copy requires matching data formats, so the CPU and
+    // device element sizes are equal here.
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    const bool byte_order_safe = cpu_tensor->element_size() == 1;
+#else
+    const bool byte_order_safe = true;
+#endif
     const auto* allocation = get_composite_address(*dev_tensor);
     const size_t dev_total_size = static_cast<size_t>(allocation->total_size());
     const DataConversionInfo* dci_arg =
-        (dci_is_identity_copy(dci) &&
+        (byte_order_safe && dci_is_identity_copy(dci) &&
          static_cast<size_t>(cpu_tensor->numel() *
                              cpu_tensor->element_size()) == dev_total_size &&
          static_cast<size_t>(dev_tensor->numel() *
                              dev_tensor->element_size()) == dev_total_size)
             ? nullptr
             : &dci;
+
+    // Without a DCI, flex reads a pageable H2D source on the scheduler thread
+    // after this returns. A non-blocking caller may reuse the source right
+    // away, so copy it into a pinned buffer now; the pinned DMA then skips
+    // flex's own shadow-buffer copy. The identity checks above guarantee a
+    // dense source starting at the storage base and spanning dev_total_size.
+    if (host2device && dci_arg == nullptr && stage_pageable_h2d &&
+        dev_total_size > 0) {
+      auto* pinned =
+          static_cast<SpyrePinnedAllocator*>(GetSpyrePinnedAllocator());
+      if (!pinned->isPinnedPtr(cpu_ptr)) {
+        c10::DataPtr staged;
+        try {
+          staged = pinned->allocate(dev_total_size);
+        }
+        catch (const std::exception& error) {
+          TORCH_WARN_ONCE("Spyre non-blocking H2D: no pinned staging buffer (",
+                          error.what(),
+                          "); converting on the calling thread instead.");
+        }
+        if (staged) {
+          std::memcpy(staged.get(), cpu_ptr, dev_total_size);
+          // copyAsyncImpl's pinned branch holds the buffer until completion.
+          copyAsyncImpl(staged.get(), dev_total_size, allocation, nullptr,
+                        host2device);
+          return;
+        }
+        // The conversion path stages the source before returning.
+        dci_arg = &dci;
+      }
+    }
 
     // The narrowed-range path is a conversion-path optimization: it rebases
     // the DCI onto the sticks covering the view. It has nothing to offer a
@@ -365,7 +409,8 @@ void SpyreStream::copyAsyncImpl(void* cpu_ptr, size_t host_capacity,
                                 const DataConversionInfo* dci, bool host2device,
                                 std::shared_ptr<void> host_lifetime) const {
   // Wrap dci in shared_ptr for flex API
-  auto dci_ptr = dci ? std::make_shared<data_conversion_info>(*dci) : nullptr;
+  auto dci_ptr =
+      dci ? std::make_shared<deeptools::data_conversion_info>(*dci) : nullptr;
 
   // A pinned CPU source/destination skips flex's IOMMU shadow-buffer path:
   // the pre-mapped pinned buffer is submitted directly. The allocation state
@@ -437,14 +482,6 @@ void SpyreStream::copyAsyncImpl(void* cpu_ptr, size_t host_capacity,
           /*pipeline_barrier=*/false,
           /*skip_hazard=*/false, std::move(host_lifetime));
     }
-    // Neither factory forwards the D2H conversion out-buffer capacity: flex's
-    // handleDmaDataConversionD2H reads host_capacity_bytes (falling back to
-    // the device-format dma_size, which under-reports the host buffer for
-    // dtype-upscaling conversions like bf16 -> fp32).
-    // TODO(#2149-flex): writing a public DmaParams field after the factory is
-    // fragile — flex should take the D2H out-capacity as a factory argument.
-    // Tracked in a flex issue; remove this write once the factory is extended.
-    params->host_capacity_bytes = host_capacity;
     try {
       launchD2H(params);
     }
@@ -489,6 +526,11 @@ void SpyreStream::launchFillAsync(flex::FillAsyncParams* params) const {
   resolveRuntimeHandle()->launchOperation(params);
 }
 
+void SpyreStream::launchCopyRaw(flex::CopyRawParams* params) const {
+  RECORD_FUNCTION("launch::CopyRaw", {});
+  resolveRuntimeHandle()->launchOperation(params);
+}
+
 flex::HostComputeBuffer* SpyreStream::launchHostCompute(
     flex::HostComputeParams* params) const {
   RECORD_FUNCTION("launch::HostCompute", {});
@@ -524,6 +566,23 @@ void SpyreStream::launch(const JobPlan& plan,
   LaunchContext ctx{args, std::move(symbolic_args)};
   const size_t max_corrections =
       s_dev.resolveRuntimeHandle()->maxProgramCorrections();
+
+  // Allocate the job's dynamic region for this execution only. Unlike
+  // plan.job_allocation (allocated during PrepareKernel, alive for the
+  // JobPlan's lifetime), this is carved fresh per launch and released once the
+  // device is done with it — each Compute step keeps a refcount through its
+  // flex completion callback, so the last one to finish frees it.
+  //
+  // CompilerReserved selects flex's dedicated segment-6 region, which holds the
+  // dynamic program; Program uses the separate segment-7 region.
+  if (plan.dynamic_size > 0) {
+    auto& allocator = SpyreAllocator::instance();
+    flex::AllocationDirective directive(flex::PlacementPolicy::Bind, {},
+                                        std::nullopt,
+                                        flex::MemoryType::CompilerReserved);
+    ctx.dynamic_alloc = std::make_shared<c10::DataPtr>(
+        allocator.allocate(plan.dynamic_size, directive));
+  }
 
   // Split Prep-role steps onto S_prep only when the flex tracker is on; flex
   // then inserts the cross-stream edges. Off = every step on S_dev (the
@@ -599,7 +658,6 @@ void initializeStreamPoolImpl(c10::DeviceIndex device_index) {
         "supported.");
     pool.stream_handle_map[sid] =
         runtime->createStream(flex::RuntimeStreamPriority::NORMAL,
-                              flex::RuntimeStreamMode::STRICT_ORDERING,
                               /*track_hazards=*/get_hazard_tracker_enabled());
     pool.host_compute_streams[device_index].push_back(sid);
   }
@@ -752,8 +810,7 @@ SpyreStream getStreamFromPool(c10::Device device, int priority) {
         priority < 0 ? flex::RuntimeStreamPriority::HIGH
                      : flex::RuntimeStreamPriority::NORMAL;
     flex::RuntimeStream* flex_handle = runtime->createStream(
-        streamPriority, flex::RuntimeStreamMode::STRICT_ORDERING,
-        /*track_hazards=*/get_hazard_tracker_enabled());
+        streamPriority, /*track_hazards=*/get_hazard_tracker_enabled());
     pool.stream_handle_map[stream_id] = flex_handle;
   }
 

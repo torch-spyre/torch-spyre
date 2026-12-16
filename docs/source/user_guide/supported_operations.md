@@ -13,6 +13,21 @@ dot-product attention, the [RMS norm example](https://github.com/torch-spyre/tor
 [embedding example](https://github.com/torch-spyre/torch-spyre/blob/main/docs/source/user_guide/examples/embedding.py), and the
 [FP8 quantization example](https://github.com/torch-spyre/torch-spyre/blob/main/docs/source/user_guide/examples/fp8.py).
 
+The discrete Fourier transform
+([FFT example](https://github.com/torch-spyre/torch-spyre/blob/main/docs/source/user_guide/examples/fft.py))
+is a host library function (`torch_spyre.ops.fft` / `ifft` / `fft2` / `ifft2` /
+`fftn` / `ifftn`), not a `torch.compile` lowering: it runs the DFT as a real
+matmul on device, while the complex packing and the fp16 casts stay on the
+host. `torch.fft.*` itself is not supported on the device (it is complex).
+
+Stateless seeded random numbers on the device come from two library functions,
+used around and inside a compiled graph:
+`torch_spyre.ops.stateless_rng_keys(seeds, offsets)` builds the key tensor of
+one call on the host (move it with `.to("spyre")`), and
+`torch_spyre.ops.stateless_uniform(keys, cols)` returns `[len(seeds), cols]`
+float32 uniforms in (0, 1) inside the graph. Element `[r, j]` depends only on
+`seeds[r]`, `offsets[r]` and `j`, so a row draws the same numbers in any batch.
+
 ## Operations Table
 
 | Operation | Eager | Compiled | Execution | Notes |
@@ -24,14 +39,18 @@ dot-product attention, the [RMS norm example](https://github.com/torch-spyre/tor
 | `torch.bmm` | Y | Y | Spyre | |
 | `torch._grouped_mm` | Y | Y | Spyre | All four upstream shape variants; the ragged ones pack/`bmm`/unpack with host-computed routing tables. BF16 only; `offs` must be a Spyre tensor; raises if routing is too skewed for the static per-expert capacity. |
 | `torch._scaled_mm` | Y | Y | Spyre | Decomposed to `spyre.scaled_mm` (decomposition in `_inductor/decompositions.py`, lowering in `_inductor/lowering.py`); eager dispatch compiles the op through the `COMPILED_OPS` kernel in `ops/eager.py` |
-| `torch.ops.spyre.quantscalepertokenfp8` | | Y | Spyre | Compiled only; no eager fallback. Fused per-token amax + scale computation for FP8 activation quantization |
+| `torch.ops.spyre.quantscalepertokenfp8` | Y | Y | Spyre | Fused per-token amax + scale computation for FP8 activation quantization |
 | `torch.ops.spyre.quantize_fp8_with_scale` | Y | Y | Spyre | Quantize FP16 activation to FP8 using a pre-computed scale (`qfp8ch` layout) |
 | `torch.ops.spyre.quantize_weight_fp8_with_scale` | Y | Y | Spyre | Quantize FP16 weight to FP8 using a pre-computed scale (`qfp8wt` layout) |
 | `torch.ops.spyre.dequantize_fp8_with_scale` | Y | Y | Spyre | Dequantize FP8 tensor to FP16 using a pre-computed scale |
+| `torch.ops.spyre.scaled_bmm` | | Y | Spyre | Compiled-only FP8 batched matmul (3D@2D, 3D@3D, 4D@4D); batched counterpart to `spyre.scaled_mm`. `spyre.bmm_fp8` is the unscaled variant |
 | `torch.nn.functional.linear` | Y | Y | Spyre | Decomposed to `matmul` + `add` |
-| `torch.nn.functional.conv2d` | Y | Y | Spyre | Custom decomposition (`conv2d_via_bmm`); CPU fallback for the im2col step |
+| `torch.conv1d` | Y | Y | Spyre | Lowers through the `conv2d` path (`conv2d_via_bmm_decomp` or the native conv SDSC) |
+| `torch.nn.functional.conv2d` | Y | Y | Spyre | Custom decomposition (`conv2d_via_bmm_decomp`) running entirely on device; a native conv2d SDSC path (`lower_convolution`) is also available |
 | `torch.nn.functional.avg_pool2d` | | Y | Spyre | Compiled only; custom lowering |
-| `torch.triu` | Y | Y | Spyre | Compiled via mask-multiply decomposition; integer dtypes and `out=` variant fall back to CPU |
+| `torch.nn.functional.max_pool2d` | | Y | Spyre | Compiled only; native maxpool SDSC (`lower_max_pool2d_with_indices`) |
+| `torch.tril` | Y | Y | Spyre | Custom decomposition for float16, bfloat16, float32, int32, int64 and bool |
+| `torch.triu` | Y | Y | Spyre | Custom decomposition for float16, bfloat16, float32, int32, int64 and bool |
 | **Activation Functions** | | | | |
 | `torch.nn.functional.softmax` | Y | Y | Spyre | |
 | `torch.nn.functional.layer_norm` | Y | Y | Spyre | Custom decomposition |
@@ -44,11 +63,13 @@ dot-product attention, the [RMS norm example](https://github.com/torch-spyre/tor
 | `torch.nn.functional.dropout` | Y | Y | Spyre | |
 | `torch.nn.functional.scaled_dot_product_attention` | Y | Y | Spyre | Custom decomposition (flash-attention-style tiled online softmax) with native grouped-query attention: K/V keep their head count and gain a unit broadcast axis rather than materializing `Hq` copies; auto-registers a PrivateUse1 kernel for eager dispatch |
 | `torch.ops.spyre.sliding_window_attention` | | Y | Spyre | Compiled-only custom op; runtime additive mask, causal and non-causal paths, native GQA |
+| `torch.ops.spyre.linear_attention` | | Y | Spyre | Compiled-only custom op; chunkwise causal and non-causal linear attention with a carried `[B, H, Dk, Dv]` state. Phase 1: no GQA, no gating or decay (see [Linear attention custom op](#linear-attention-custom-op)) |
 | **Pointwise Unary** | | | | |
 | `torch.abs` | Y | Y | Spyre | |
 | `torch.neg` | Y | Y | Spyre | |
 | `torch.exp` | Y | Y | Spyre | |
 | `torch.log` | Y | Y | Spyre | |
+| `torch.log1p` | Y | Y | Spyre | |
 | `torch.sqrt` | Y | Y | Spyre | |
 | `torch.rsqrt` | Y | Y | Spyre | |
 | `torch.reciprocal` | Y | Y | Spyre | |
@@ -57,6 +78,7 @@ dot-product attention, the [RMS norm example](https://github.com/torch-spyre/tor
 | `torch.trunc` | Y | Y | Spyre | Custom lowering `floor(\|x\|) * clip(x, -1, 1)`, since the device has no native trunc op; a negative fraction gives `0.0`, not `-0.0` |
 | `torch.ceil` | Y | Y | Spyre | Custom decomposition |
 | `torch.sign` | Y | Y | Spyre | Custom decomposition |
+| `torch.signbit` | Y | Y | Spyre | Custom decomposition; `signbit(-0.0)` gives `False`, since the device cannot tell `-0.0` from `0.0` |
 | `torch.logical_not` | Y | Y | Spyre | Custom decomposition |
 | `torch.bitwise_not` | Y | Y | Spyre | Custom decomposition |
 | `torch.sin` | Y | Y | Spyre | Custom decomposition (Cody-Waite range reduction + degree-9 Taylor); max abs error ~5e-5 in fp32 |
@@ -65,15 +87,18 @@ dot-product attention, the [RMS norm example](https://github.com/torch-spyre/tor
 | `torch.pow` | Y | Y | Spyre | `pow.Tensor_Scalar` custom decomposition (`exp(n·log(x))` with an integer fast path); an integer base raises |
 | `torch.nn.functional.mish` | Y | Y | Spyre | Eager via `aten.mish.out` |
 | **Pointwise Binary** | | | | |
-| `torch.add` | Y | Y | Spyre | Supports `alpha` parameter; int32 runs natively via `addi32toi32` |
+| `torch.add` | Y | Y | Spyre | Supports `alpha` parameter; int32/int64 run natively via `addi32toi32` |
 | `torch.sub` | Y | Y | Spyre | Supports `alpha` parameter |
-| `torch.mul` | Y | Y | Spyre | int32 runs natively via `muli32toi32` |
-| `torch.div` / `torch.true_divide` | Y | Y | Spyre | `rounding_mode="floor"` supported with limits: quotient magnitude ≤1024 (fp16) or ≤2²⁴ (fp32); ~2.7% fp16 residual-blinding class (#5605); DL16 host input rounding applies. `rounding_mode="trunc"` not yet implemented (#3610). |
+| `torch.mul` | Y | Y | Spyre | int32/int64 run natively via `muli32toi32` |
+| `torch.div` / `torch.true_divide` | Y | Y | Spyre | `rounding_mode="floor"` supported with limits: quotient magnitude ≤1024 (fp16) or ≤2²⁴ (fp32); ~2.7% fp16 residual-blinding class (#5605); DL16 host input rounding applies. `rounding_mode="trunc"` supported with the same limits; computed as `sign(x)·sign(y)·floor(\|x\|/\|y\|)`; a zero quotient with operands of opposite sign gives `0.0`, not `-0.0` as on CPU. Zero and near-zero divisors are not tested for trunc and may differ from CPU. |
 | `torch.floor_divide` | Y | Y | Spyre | Alias for `torch.div(..., rounding_mode="floor")`; same limits apply. |
+| `torch.fmod` | Y | Y | Spyre | Custom decomposition `x - div(x, y, rounding_mode="trunc") * y`, so the trunc-division limits apply: quotient magnitude ≤1024 (fp16) or ≤2²⁴ (fp32) and the fp16 residual-blinding class (#5605), where a quotient off by one shifts the result by `\|y\|`. Exact for integer inputs and for integer-valued float inputs of magnitude ≤1024 (fp16) or ≤2²⁴ (fp32); otherwise about two ulps of `max\|x\|`. Zero and near-zero divisors are not tested and may differ from CPU. |
+| `torch.remainder` | Y | Y | Spyre | Custom decomposition `x - div(x, y, rounding_mode="floor") * y`; same limits and accuracy as `torch.fmod`. A Python scalar dividend (`5 % x`, `torch.remainder(5, x)`) is broadcast to the divisor's shape first. |
 | `torch.maximum` | Y | Y | Spyre | |
 | `torch.minimum` | Y | Y | Spyre | |
 | `torch.bitwise_and` | Y | Y | Spyre | Custom decomposition; boolean inputs run on Spyre (`logical_and`), integer inputs decompose through `bitwise_or`, which falls back to CPU |
-| `torch.where` | Y | Y | Spyre | `where.self` registered eagerly; `where.Scalar*` overloads via custom decomposition; `where.default` (condition-only form) falls back to CPU |
+| `torch.where` | Y | Y | Spyre | `where.self` registered eagerly; `where.Scalar*` overloads via custom decomposition; `where.default` (condition-only form) falls back to CPU. A host bool mask with fp32 or int32 values is refused as mixed EA (#5495) |
+| `torch.masked_fill` | Y | Y | Spyre | Lowers to `where`, so the same limitation applies: a host bool mask with fp32 or int32 values is refused as mixed EA (#5495) |
 | **Comparison** | | | | |
 | `torch.eq` | Y | Y | Spyre | |
 | `torch.ne` | Y | Y | Spyre | |
@@ -87,15 +112,22 @@ dot-product attention, the [RMS norm example](https://github.com/torch-spyre/tor
 | `torch.amax` | Y | Y | Spyre | |
 | `torch.amin` | | Y | Spyre | Custom decomposition |
 | `torch.prod` | | Y | Spyre | Requires `dim` argument; custom decomposition + lowering |
-| `torch.max` | Y | Y | Spyre | `max.dim` via custom decomposition; int64 falls back to CPU |
-| `torch.min` | | Y | Spyre | `min.dim` via custom decomposition; eager `aten::min.dim_min` is not yet supported; int64 falls back to CPU |
-| `torch.topk` | | Y | Spyre | Custom decomposition + custom ops (`spyre::topkvalue`, `spyre::topkindex`) |
+| `torch.max` | Y | Y | Spyre | `max.dim` via custom decomposition, its index as `torch.argmax`; int64 falls back to CPU |
+| `torch.min` | | Y | Spyre | `min.dim` via custom decomposition, its index as `torch.argmin`; eager `aten::min.dim_min` is not yet supported; int64 falls back to CPU |
+| `torch.topk` | Y | Y | Spyre | Custom decomposition + custom ops (`spyre::topkvalue`, `spyre::topkindex`). `largest=False` runs `topk` on the negated input. Any rank, `dim` and `k`: a `k` over 128 is rounded up to a multiple of 128, peeled in chunks of 128 by one `for_each_tile` loop (so the graph does not grow with `k`), and narrowed back. A `k` of 128 or less that cannot split across cores is padded up to a size that can and narrowed back (`Unsupported` if no size up to 128 splits). A search dim shorter than the padded `k` is back-padded with `-inf`. The index is held in the input dtype, so a float16 search dim over 1024 (bfloat16 over 256), counted after padding, raises `Unsupported`. Limit: when more than one chunk is peeled (`k` or the search dim over 128) and the data holds `-inf` (`+inf` for `largest=False`), an already-taken element ties with a real `-inf`, so its index is emitted twice and the real one's is lost (#7012). The values are right. |
+| `torch.sort` | Y | Y | Spyre | Custom decomposition: a full-length `topk` (`k` = size of `dim`), so it takes the same sizes and search dimension limits. Always stable (`stable` changes nothing). float16, bfloat16, float32, int32 and int64 input; integers are sorted as float32 and cast back. Limits: integers are exact only within float32's 24-bit significand, the same design point as the integer compares and `div`, so past ±`2**24` neighbouring values round together and the sort returns the rounded values, in index order among the ties. #7012: A peeled sort (dim over 128) over `-inf` (descending) or `+inf` (ascending) gives right values but duplicated and lost indices, as for `topk`. NaN in an ascending peeled sort comes back as `+inf` with a duplicated index (#7012). |
+| `spyre::non_zero_pos_to_idx` | | Y | Spyre | Compiled only; custom op; needs at least 2 dims and a static scan dim of 2 to 1024 (fp16, DL16 counter) or 2 to 2²⁴ (fp32); a length-1 scan dim is rejected |
+| `spyre::count_non_zero_round_up`, `spyre::count_non_zero_div_ceil` | | Y | Spyre | Custom ops with no aten counterpart. Count the non-zeros along `dim` (kept with size 1), then round up to a multiple of `roundup`, or divide by `divisor` and round up. The constant must be a power of two. fp16 or fp32. In fp16 at most 1023 elements can be reduced and the constant is at most 1024. Reducing along the stick dim is supported; the input is restickified first, as for `prod` |
+| `torch.histc` | Y | Y | Spyre | Custom decomposition + `spyre::histc_count`. 1-D int32, int64, float32 or float16 input; counts have the input's dtype. float16: at most 1024 elements and 1024 bins. The device counts with a compare table of N x bins (bins rounded up to a full stick) x the element size (4 bytes; 2 for float16), and its time grows with that table. A table over 16 MB, or an input whose length is not known at compile time, is counted on the CPU instead (`spyre::histc_cpu`). On the device a value within a float step of a bin edge may fall in the neighbouring bin, while the CPU applies torch's rule exactly, so the bin of such a value can depend on the input's size; integers are exact below `2**24`. DL16 host input rounding applies to float16. N-D input raises `Unsupported` |
+| `torch.argmax` | Y | Y | Spyre | Via k=1 `spyre::topkindex`, in chunks of 1024 past 1024 elements. float32, float16 and bfloat16; integer inputs are ranked in float32, exact for values of magnitude up to 2**24. Dims (or `dim=None` tensors) of more than 2**24 elements raise, as does a float16/bfloat16 dim of more than 1,049,599 elements that is not a multiple of 1024, and a dim of more than 1024 elements ranked in float32 (float32 and integer inputs, and float16/bfloat16 past 1,049,599 elements) whose float32 chunked buffer, about rows × elements × 4 bytes, exceeds 256 MiB: the chunk topk walks the whole buffer on every core (#6972) |
+| `torch.argmin` | Y | Y | Spyre | As `torch.argmax` |
 | `torch.linalg.vector_norm` | | Y | Spyre | Compiled only; eager misroutes the `ord` argument |
 | `torch.linalg.matrix_norm` | | Y | Spyre | Compiled only; eager misroutes the `ord` argument |
 | `torch.linalg.norm` | | Y | Spyre | Compiled only; eager misroutes the `ord` argument |
 | `torch.aminmax` | | Y | Spyre | Compiled only; eager not yet supported |
 | `torch.any` | Y | Y | Spyre | Custom lowering; reduces over `dim`/`dims` or the full tensor |
 | `torch.all` | Y | Y | Spyre | Custom decomposition (`abs` + `amin`) |
+| `torch.cumsum` | Y | Y | Spyre | Custom decomposition: matmul with a triangular matrix for fp16/bf16, a parallel prefix scan for fp32/int32/int64. A bool input, or a dtype conversion that changes the element width, falls back to CPU |
 | **View Ops** [^views] | | | | |
 | `torch.reshape` / `torch.view` | | Y | Spyre | Includes `_reshape_alias` (a C++ device view, not an Inductor lowering) |
 | `torch.transpose` | Y | Y | Spyre | |
@@ -123,9 +155,11 @@ dot-product attention, the [RMS norm example](https://github.com/torch-spyre/tor
 | `torch.zeros` | Y | Y | Spyre | Eager via `aten::zero_` (`ops/eager.py`) |
 | `torch.empty_like` | Y | Y | Spyre | |
 | `torch.full` | Y | Y | Spyre | Custom decomposition |
+| `torch.arange` | Y | Y | Spyre | Custom decomposition for float16, bfloat16, float32, int32 and int64; integer values past 2**24 raise `Unsupported` |
+| `torch.eye` | Y | Y | Spyre | Custom decomposition for float16, bfloat16, float32, int32, int64 and bool |
 | `torch.nn.functional.pad` / `torch.constant_pad_nd` | Y | Y | Spyre | Custom lowering |
 | **In-place / Initialization** | | | | |
-| `torch.Tensor.fill_` | | Y | Spyre | Compiled only; eager kernel registered but not yet stable |
+| `torch.Tensor.fill_` | | Y | Spyre | Compiled only; eager kernel registered but not yet stable. Eager `fill_`/`zero_` raise on a partial, broadcast or overlapping view; sharded tensors are filled one shard at a time |
 | `torch.Tensor.normal_` | Y | Y | CPU fallback | Runs on CPU, result transferred back |
 | `torch.Tensor.uniform_` | Y | | CPU fallback | Eager only; random values generated on CPU, copied back |
 | `torch.Tensor.random_` | Y | | CPU fallback | Eager only; `from` overload |
@@ -133,20 +167,16 @@ dot-product attention, the [RMS norm example](https://github.com/torch-spyre/tor
 | **Indexing** | | | | |
 | `torch.embedding` | Y | Y | Spyre | Registered on the compiled path (`ops/eager.py`) |
 | `torch.index_select` | Y | Y | Spyre | Registered on the compiled path (`ops/eager.py`) |
+| `x[index]` (`aten.index.Tensor`) | Y | Y | Spyre | Eager supports one 1-D int32/int64 index on dim 0 (CPU or Spyre), run as `index_select`; an index dtype other than long/int/byte/bool raises `IndexError` as on CPU, and other index forms (including boolean/uint8 masks) and bool source tensors raise `NotImplementedError`. The index is bounds-checked on the host, so a Spyre index takes a D2H round trip; `out=` is not supported. Inherits `index_select`'s limits and compiles once per index length and source shape/layout |
 | `torch.index_add` | | Y | Spyre | Compiled only; custom decomposition (gather + add + overwrite-scatter); requires unique indices |
 | `torch.masked_scatter` | Y | Y | Spyre | Custom decomposition; supported for masks that broadcast along the last (stick) dimension, other masks raise `Unsupported` |
 | **Utility** | | | | |
 | `torch.item` | Y | Y | Spyre | Copies to CPU, returns Python scalar |
 | `torch.Tensor.to` (dtype cast) | | Y | Spyre | Compiled only; eager dtype casts not yet supported. Converts fp16, bf16, int32, int64, and bool on device; int32 and int64 share one storage layout, so a cast between them is an identity |
 | **CPU Fallback** | | | | |
-| `torch.arange` | Y | Y | CPU fallback | Runs on CPU, result transferred back |
-| `torch.tril` | Y | Y | CPU fallback | Runs on CPU, result transferred back |
 | `torch.isin` | Y | Y | CPU fallback | Runs on CPU, result transferred back |
 | `torch.bitwise_xor` | Y | Y | CPU fallback | Runs on CPU, result transferred back |
 | `torch.bitwise_or` | Y | Y | CPU fallback | Runs on CPU, result transferred back |
-| `torch.argmax` | Y | Y | CPU fallback | Runs on CPU, result transferred back |
-| `torch.argmin` | Y | Y | CPU fallback | Runs on CPU, result transferred back |
-| `torch.cumsum` | Y | Y | CPU fallback | Runs on CPU, result transferred back |
 
 > **Column key:**
 >
@@ -211,6 +241,86 @@ are still computed before the additive mask is applied.
 The cache capacity must be positive and a multiple of 64, and `Lq` must be in
 `[1, Lk]`. The op has no eager implementation and must be called on Spyre under
 `torch.compile(backend="inductor")`.
+
+## Linear attention custom op
+
+`torch.ops.spyre.linear_attention` has the schema:
+
+```python
+linear_attention(
+    query, key, value, initial_state=None, chunk_size=64, is_causal=True, scale=None
+) -> tuple[Tensor, Tensor]  # (output, final_state)
+```
+
+Linear attention drops the softmax. With the feature map already applied by
+the caller, the causal form is the recurrence `S_t = S_{t-1} + k_tᵀ v_t`,
+`o_t = scale · q_t S_t`, where the current token is included. The state `S` has
+a fixed `[Dk, Dv]` size per head, so decode costs the same at any context
+length, unlike a KV cache.
+
+The query and key shape is `[B, H, L, Dk]` and the value shape is
+`[B, H, L, Dv]`. The result is `output` with shape `[B, H, L, Dv]` and
+`final_state` with shape `[B, H, Dk, Dv]`. Pass one call's `final_state` as the
+next call's `initial_state` (same dtype as the query) to continue a sequence,
+which is how chunked prefill and token-by-token decode work. `scale` defaults
+to `Dk ** -0.5`. With `is_causal=False` every row reads the state summed over
+the whole sequence.
+
+`chunk_size` is static configuration: a multiple of 64, at most 512. The
+sequence is padded at the end to a whole number of chunks and processed one
+chunk per step with plain matmuls plus a `[chunk_size, chunk_size]` lower
+triangular mask. Padding at the end leaves the output and final state exact.
+
+The caller owns the feature map (for example `elu(x) + 1`) and any
+normalization. [`linear_attention.py`](examples/linear_attention.py) shows how
+to get the normalizer from the same call by appending a block of ones to the
+value.
+
+Spyre has no kernel for `expm1`, and Inductor decomposes `F.elu` through it, so
+compiling `F.elu(x) + 1` on device fails with `unimplemented operation expm1`.
+For the default `alpha=1` feature map use operations Spyre already supports:
+
+```python
+def feature_map(x):
+    return torch.exp(torch.minimum(x, torch.zeros_like(x))) + torch.relu(x)
+```
+
+This equals `exp(x)` for negative inputs and `x + 1` for nonnegative ones. The
+argument of `exp` never exceeds zero, so a large positive input cannot
+overflow in the branch that is not selected. It computes `elu(x) + 1` directly,
+so it does not need the numerical care that replacing a general `expm1(x)` with
+`exp(x) - 1` would near zero.
+
+Phase 1 limits, each rejected with an `Unsupported` error that names the
+problem:
+
+- Query, key and value must share a dtype, device, batch, heads and length;
+  there is no grouped-query form and no cross-length form.
+- No gating or decay (so not GLA, RetNet, Mamba-2, or the delta-rule family).
+- The chunk loop is a `for_each_tile` loop with the state as its carry, so the
+  traced graph does not grow with `ceil(L / chunk_size)` and the number of
+  chunks is not capped. The backend compiler unrolls counted loops by default
+  (`SPYRE_BACKEND_LOOP_UNROLL`). On 1p0, compile time did not grow noticeably
+  between 64 and 512 chunks (about 14-20 s either way, with unrolling on or
+  off).
+- Precision: each chunk's matmuls accumulate in FP32, but the carried state is
+  stored in the 16-bit device format between chunks, so its relative error
+  grows slowly with the number of chunks. The IEEE fp16 overflow limit of 65504
+  does not apply on device; it matters only when `final_state` is read back to
+  the host as IEEE fp16. The 16-bit format has fewer mantissa bits on newer
+  hardware generations (BF16 on 1p5), where the drift is larger. This path has
+  been validated on 1p0 only; an FP32 carry is a possible follow-up.
+- Dtypes: on a Spyre device only `torch.float16` is accepted; other dtypes are
+  rejected with an `Unsupported` error. CPU calls accept any floating dtype.
+
+The op has no eager implementation on Spyre and must be called under
+`torch.compile(backend="inductor")`; an eager call on a Spyre device raises
+`Unsupported`. A single-token call (`L == 1`) is one state update plus one
+matmul, with no chunk loop, mask or score matmul. The update pads the token axis
+to one stick (a contraction-1 matmul does not lower yet), so decode costs a
+stick of rows per token, a constant factor above the ideal `O(Dk * Dv)`. On CPU
+it runs the fp32 token-by-token reference, which is the accuracy yardstick for
+the device path.
 
 ## Unsupported Operations
 

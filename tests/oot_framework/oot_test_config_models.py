@@ -6,6 +6,8 @@ Pydantic models for the OOT PyTorch test framework YAML config.
 Used by oot_test_parsing.py to validate and parse the YAML config.
 """
 
+import builtins
+import importlib
 import logging
 import math
 import os
@@ -21,6 +23,7 @@ from .oot_test_constants import (
     DTYPE_STR_MAP,
     MODE_MANDATORY_SUCCESS,
     MODE_XFAIL,
+    MODE_XFAIL_STRICT,
     _VALID_DTYPE_STRINGS,
     _VALID_INIT_STRATEGIES,
     _VALID_TEST_MODES,
@@ -60,8 +63,8 @@ def _resolve_device_dtype(device_dtype_str: str):
 class InputInitArgs(BaseModel):
     """Optional extra arguments for tensor initialization strategies."""
 
-    low: int = 0  # randint: lower bound
-    high: Optional[int] = None  # randint: upper bound (required)
+    low: Union[int, float] = 0  # randint / uniform: lower bound
+    high: Optional[Union[int, float]] = None  # randint (required) / uniform: upper
     total: Optional[int] = None  # cumsum_offsets: total (required)
     fill_value: Optional[float] = None  # full: fill value (required)
     path: Optional[str] = None  # file: path to .pt / .npy / .safetensors
@@ -148,6 +151,34 @@ class InputTensorSpec(BaseModel):
     def validate_cross_fields(self) -> "InputTensorSpec":
         if self.init == "randint" and self.init_args.high is None:
             raise ValueError("init_args.high is required when init: randint")
+        if self.init == "randperm":
+            if self.init_args.high is None:
+                raise ValueError("init_args.high is required when init: randperm")
+            if not isinstance(self.init_args.low, int) or not isinstance(
+                self.init_args.high, int
+            ):
+                raise ValueError(
+                    f"randperm requires integer bounds, got low={self.init_args.low!r} high={self.init_args.high!r}"
+                )
+            if self.init_args.low >= self.init_args.high:
+                raise ValueError(
+                    f"randperm requires low < high, got low={self.init_args.low} high={self.init_args.high}"
+                )
+            if self.stride is not None:
+                needed = (
+                    self.storage_offset
+                    + sum((s - 1) * st for s, st in zip(self.shape, self.stride))
+                    + 1
+                    if self.shape
+                    else 1
+                )
+            else:
+                needed = self.storage_offset + math.prod(self.shape)
+            available = self.init_args.high - self.init_args.low
+            if needed > available:
+                raise ValueError(
+                    f"randperm requires needed elements ({needed}) <= high - low ({available})"
+                )
         if self.init == "cumsum_offsets" and self.init_args.total is None:
             raise ValueError("init_args.total is required when init: cumsum_offsets")
         if self.init == "full" and self.init_args.fill_value is None:
@@ -162,6 +193,16 @@ class InputTensorSpec(BaseModel):
             raise ValueError(f"eye requires a square 2-D shape, got {self.shape}")
         if self.init == "xavier" and len(self.shape) < 2:
             raise ValueError(f"xavier requires 2-D or larger shape, got {self.shape}")
+        if self.init == "uniform":
+            if not self.resolved_dtype().is_floating_point:
+                raise ValueError(
+                    f"uniform requires a floating-point dtype, got {self.dtype!r}"
+                )
+            low, high = self._uniform_bounds()
+            if not low < high:
+                raise ValueError(
+                    f"uniform requires low < high, got low={low} high={high}"
+                )
         if self.stride is not None and len(self.stride) != len(self.shape):
             raise ValueError(
                 f"stride length {len(self.stride)} must match shape length {len(self.shape)}"
@@ -170,6 +211,54 @@ class InputTensorSpec(BaseModel):
 
     def resolved_dtype(self) -> torch.dtype:
         return _resolve_dtype_str(self.dtype)
+
+    def _uniform_bounds(self) -> tuple[float, float]:
+        """[low, high) for init: uniform; zero-mean [-1, 1) unless overridden."""
+        ia = self.init_args
+        low = float(ia.low) if "low" in ia.model_fields_set else -1.0
+        high = float(ia.high) if ia.high is not None else 1.0
+        return low, high
+
+    def _build_uniform(
+        self, *, seed: Optional[int], dtype: torch.dtype
+    ) -> torch.Tensor:
+        """Build an init: uniform tensor.
+
+        Values are drawn from U[low, high) in float32 and rounded once to
+        `dtype`, so every floating dtype (float8 included) gets the same
+        distribution from the same seed. Unlike `rand` (U[0, 1)), the default
+        range is signed and zero-mean: with all-positive inputs a reduction
+        such as a matmul sums to nearly the same value under any permutation
+        of the reduced elements, which hides element-order and sign bugs.
+        Values are clamped to the dtype's finite range, as float8_e4m3fn has
+        no inf and an out-of-range cast would produce NaN.
+        """
+        low, high = self._uniform_bounds()
+        shape = list(self.shape)
+        strided = self.stride is not None or self.storage_offset != 0
+        if strided:
+            stride = (
+                self.stride
+                if self.stride is not None
+                else list(torch.empty(shape).stride())
+            )
+            offset = self.storage_offset
+            numel = offset + (
+                sum((s - 1) * st for s, st in zip(shape, stride)) + 1 if shape else 1
+            )
+        else:
+            numel = math.prod(shape)
+
+        with torch.random.fork_rng(devices=[]):
+            if seed is not None:
+                torch.manual_seed(int(seed))
+            flat = torch.empty(numel, dtype=torch.float32).uniform_(low, high)
+        finfo = torch.finfo(dtype)
+        flat = flat.clamp(finfo.min, finfo.max).to(dtype)
+
+        if strided:
+            return torch.as_strided(flat, shape, stride, offset)
+        return flat.view(shape)
 
     def _effective_dtype(self, dtype_override: Optional[torch.dtype]) -> torch.dtype:
         """Resolve the dtype to build this tensor with.
@@ -223,6 +312,7 @@ class InputTensorSpec(BaseModel):
             device_size=device_size,
             stride_map=stride_map,
             device_dtype=device_dtype,
+            valid_elements={(i,): device_size[i] for i in range(len(device_size))},
         )
         logger.debug("Layout created: %s", stl)
 
@@ -302,6 +392,8 @@ class InputTensorSpec(BaseModel):
         # Special cases that don't use make_tensor
         if init == "file":
             return self._load_from_file()
+        elif init == "uniform":
+            return self._build_uniform(seed=seed, dtype=dtype)
         elif init == "arange":
             return torch.arange(shape[0], dtype=dtype)
         elif init == "eye":
@@ -349,6 +441,8 @@ class InputTensorSpec(BaseModel):
                 t = make_tensor(
                     *shape, dtype=dtype, device="cpu", low=ia.low, high=ia.high
                 )
+            elif init == "randperm":
+                t = self._randperm_values(ia, math.prod(shape), dtype).reshape(shape)
             else:
                 raise ValueError(f"Unknown init strategy: {init!r}")
 
@@ -384,6 +478,8 @@ class InputTensorSpec(BaseModel):
                             needed, dtype=dtype, device="cpu", low=ia.low, high=ia.high
                         )
                     )
+                elif init == "randperm":
+                    backing.copy_(self._randperm_values(ia, needed, dtype))
             t = torch.as_strided(backing, shape, stride, offset)  # view created after
 
         return t
@@ -396,6 +492,9 @@ class InputTensorSpec(BaseModel):
         dtype = self._effective_dtype(dtype)
         init = self.init
         ia = self.init_args
+
+        if init == "uniform":
+            return self._build_uniform(seed=seed, dtype=dtype)
 
         with torch.random.fork_rng(devices=[]):
             if seed is not None:
@@ -411,6 +510,8 @@ class InputTensorSpec(BaseModel):
                 t = torch.ones(shape, dtype=dtype)
             elif init == "randint":
                 t = torch.randint(ia.low, ia.high, shape, dtype=dtype)
+            elif init == "randperm":
+                t = self._randperm_values(ia, math.prod(shape), dtype).reshape(shape)
             elif init == "cumsum_offsets":
                 assert ia.total is not None  # enforced by validate_cross_fields
                 total = ia.total
@@ -446,8 +547,18 @@ class InputTensorSpec(BaseModel):
                     backing.copy_(torch.randn(needed, dtype=dtype))
                 elif init == "randint":
                     backing.copy_(torch.randint(ia.low, ia.high, [needed], dtype=dtype))
+                elif init == "randperm":
+                    backing.copy_(self._randperm_values(ia, needed, dtype))
 
         return t
+
+    @staticmethod
+    def _randperm_values(ia: InputInitArgs, n: int, dtype: torch.dtype) -> torch.Tensor:
+        """Distinct integer values in [low, high) of length n."""
+        assert ia.high is not None
+        low = int(ia.low)
+        high = int(ia.high)
+        return (torch.randperm(high - low)[:n] + low).to(dtype)
 
     def _load_from_file(self) -> torch.Tensor:
         """Load a tensor from disk (.pt, .npy, .safetensors)."""
@@ -1015,6 +1126,10 @@ class InputsEdits(BaseModel):
                     except (ValueError, SyntaxError):
                         # If conversion fails, keep as string
                         pass
+                # slice(...) recorded as a string (e.g. 'slice(None, 1, None)');
+                # ast.literal_eval cannot parse it, so use the restricted evaluator.
+                elif isinstance(val, str) and val.startswith("slice("):
+                    val = _eval_py_literal(val)
                 # Tuples and lists are already valid Python values
                 elif isinstance(val, (tuple, list)):
                     pass
@@ -1232,6 +1347,13 @@ class ModulesNamedItem(BaseModel):
     # layout concept (e.g. CPU).
     apply_device_layout: bool = False
 
+    # FP8 matmul support for the out-of-tree custom module tests, which interpret
+    # both; the framework only carries them. ``fp8_linears``: submodule paths
+    # (relative; "" = this module) production runs as FP8 linears. ``precision``:
+    # a per-module tolerance, as upstream's overrides are keyed by dtype only.
+    fp8_linears: List[str] = []
+    precision: Optional[Precision] = None
+
     sample_inputs_func: InputsEdits = InputsEdits()  # Legacy: forward inputs only
     constructor_inputs: Optional[InputsEdits] = None  # New: explicit constructor inputs
     forward_inputs: Optional[Union[InputsEdits, List[InputsEdits]]] = (
@@ -1350,12 +1472,76 @@ class ModulesNamedItem(BaseModel):
 
 
 class OpsNamedItem(BaseModel):
-    """A named item in an include list in an op"""
+    """A named item in an include list in an op.
+
+    One item is one test case (one op with one set of inputs), so `mode` is where
+    a known failure is declared, next to the inputs that fail. It overrides the
+    mode of the TestEntry the item sits in; None inherits it. An xfail must say
+    why: `reason` describes the failure as it reads today and cites an open
+    issue, and `raises` names the exception it must fail with, so any other
+    failure is a real failure.
+    """
 
     name: str
     description: Optional[str] = None
     tags: List[str] = []  # optional per-op tags
+    mode: Optional[str] = None
+    reason: Optional[str] = None
+    raises: Optional[str] = None
     sample_inputs_func: InputsEdits = InputsEdits()
+
+    @field_validator("mode")
+    @classmethod
+    def validate_mode(cls, v: Optional[str]) -> Optional[str]:
+        if v is not None and v not in _VALID_TEST_MODES:
+            raise ValueError(
+                f"Invalid mode {v!r}. Valid values: {sorted(_VALID_TEST_MODES)}"
+            )
+        return v
+
+    @field_validator("raises")
+    @classmethod
+    def validate_raises(cls, v: Optional[str]) -> Optional[str]:
+        # Only the shape is checked here; resolved_raises() does the import.
+        if v is not None and not all(p.isidentifier() for p in v.split(".")):
+            raise ValueError(
+                f"Invalid raises {v!r}, expected an exception name such as "
+                f"'RuntimeError' or 'torch._inductor.exc.InductorError'"
+            )
+        return v
+
+    @model_validator(mode="after")
+    def validate_expectation(self) -> "OpsNamedItem":
+        if self.mode is None and (self.reason is not None or self.raises is not None):
+            raise ValueError(
+                f"op {self.name!r}: reason/raises only apply to a case that sets "
+                f"mode; add mode (e.g. xfail_strict) or drop them"
+            )
+        if self.mode in (MODE_XFAIL, MODE_XFAIL_STRICT) and not self.reason:
+            raise ValueError(
+                f"op {self.name!r}: mode {self.mode!r} needs a reason saying what "
+                f"fails today and citing an open issue"
+            )
+        return self
+
+    def resolved_raises(self) -> Optional[type]:
+        """Resolve `raises` to the exception class the case must fail with."""
+        if self.raises is None:
+            return None
+        module, _, attr = self.raises.rpartition(".")
+        try:
+            namespace: Any = importlib.import_module(module) if module else builtins
+            exc = getattr(namespace, attr)
+        except (ImportError, AttributeError) as e:
+            raise ValueError(
+                f"op {self.name!r}: raises {self.raises!r} does not name an "
+                f"importable exception: {type(e).__name__}: {e}"
+            ) from e
+        if not (isinstance(exc, type) and issubclass(exc, BaseException)):
+            raise ValueError(
+                f"op {self.name!r}: raises {self.raises!r} is not an exception type"
+            )
+        return exc
 
     def build_sample_input(
         self,
@@ -1570,6 +1756,18 @@ class FileEntry(BaseModel):
     # OOTTestBase._load_test_suite_config(), which prefers this over
     # test_suite_config.labels when non-empty.
     labels: List[str] = []
+    # Not a real YAML field -- never set by a hand-written config. Populated
+    # by merge_yaml_configs() with the origin config's test_suite_config.global
+    # so each file keeps its own suite's global section in a multi-config
+    # merge. The merged document's top-level global is the UNION of every
+    # source config's lists (superset semantics), which silently widens
+    # supported_dtypes when suites with different dtype support are merged --
+    # e.g. an upstream-beta config (bfloat16/bool/float16/float32/int64)
+    # merged with a model-ops config (all dtypes, for reference comparison)
+    # stops skipping complex/float64/unsigned variants of the beta files
+    # (issues #7039/#7040). OOTTestBase._load_test_suite_config() prefers
+    # this over the merged top-level global when set.
+    suite_global: Optional["GlobalConfig"] = None
     tests: List[TestEntry] = []
 
     @field_validator("unlisted_test_mode")
@@ -1774,6 +1972,12 @@ class GlobalConfig(BaseModel):
         if self.supported_modules is None:
             return None
         return {m.name: m for m in self.supported_modules}
+
+
+# FileEntry.suite_global is annotated as a forward reference because
+# GlobalConfig is defined below FileEntry. Rebuild now that GlobalConfig
+# exists so Pydantic can resolve and validate the field.
+FileEntry.model_rebuild()
 
 
 class TestsBlock(BaseModel):

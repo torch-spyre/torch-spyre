@@ -22,7 +22,7 @@ import regex as re
 import torch
 from sympy import Integer
 from torch import fx
-from torch._inductor.dependencies import MemoryDep
+from torch._inductor.dependencies import MemoryDep, StarDep
 from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import ComputedBuffer, FlexibleLayout, Pointwise
 from torch._inductor.scheduler import (
@@ -34,17 +34,68 @@ from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import run_and_get_code
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
+from loop_stub_ops import _Op
 from utils_inductor import mock_backend_compiler
 
 from torch_spyre._C import ElementArrangement, SpyreTensorLayout
 from torch_spyre._inductor import config
 from torch_spyre._inductor.hbm_pool_planning import Allocator, hbm_pool_planning
 from torch_spyre._inductor.ir import FixedTiledLayout
+from torch_spyre._inductor.loop_node import (
+    LoopCarryRecord,
+    LoopCountSource,
+    LoopNode,
+)
 from torch_spyre._inductor.scheduler import CountedLoopSchedulerNode
+from torch_spyre.ops.fallbacks import register_fallback
 
 # Paths to mock for disabling actual device kernel execution.
 _LAUNCH_JOBPLAN = "torch_spyre.execution.kernel_runner.launch_jobplan"
 _PREPARE_KERNEL = "torch_spyre.execution.kernel_runner.prepare_kernel"
+
+
+def _standalone_alloc_lines(src: str, shape: str) -> list[str]:
+    """Wrapper lines allocating a standalone tensor of host shape `shape`."""
+    return [
+        line
+        for line in src.splitlines()
+        if "spyre_empty_with_layout(" in line and f"({shape})" in line
+    ]
+
+
+def _unbound_dels(src: str) -> list[str]:
+    """Names `del`-ed in the wrapper without a prior `name = ...` binding."""
+    assigned: set[str] = set()
+    unbound: list[str] = []
+    for line in src.splitlines():
+        stripped = line.strip()
+        if m := re.match(r"(buf\d+)\s*=", stripped):
+            assigned.add(m.group(1))
+        for name in re.findall(r"\bdel (buf\d+)\b", stripped):
+            if name not in assigned:
+                unbound.append(name)
+    return unbound
+
+
+@torch.library.custom_op("spyre::test_host_copy", mutates_args=())
+def _host_copy(x: torch.Tensor) -> torch.Tensor:
+    """A copy that always runs on the host, splitting a compiled graph's bundles.
+
+    The bundle-boundary tests need an op that falls back to the host. A real
+    op on the fallback list leaves it once it gains a Spyre implementation, so
+    these tests own one instead.
+    """
+    return x.clone()
+
+
+@_host_copy.register_fake
+def _(x: torch.Tensor) -> torch.Tensor:
+    return torch.empty_like(x)
+
+
+@register_fallback(["spyre::test_host_copy"])
+def _host_copy_fallback(x, **kwargs):
+    return x.clone()
 
 
 class TestAllocator(unittest.TestCase):
@@ -197,7 +248,19 @@ def _make_snode_with_rw(name, writes, reads, node_type=SchedulerNode):
     snode.read_writes = MagicMock()
     snode.read_writes.writes = {MemoryDep(w, Integer(0), (), ()) for w in writes}
     snode.read_writes.reads = {MemoryDep(r, Integer(0), (), ()) for r in reads}
+    # The IR op ScheduledProgram walks: the same accesses, no loop membership.
+    snode.node = _Op(name, reads=list(reads), writes=list(writes))
+    snode.mutation_renames = {}
     return snode
+
+
+def _counted_loop(snodes, trip=4):
+    """A CountedLoopSchedulerNode over ``snodes`` with the empty
+    ``mutation_renames`` a real LoopSchedulerNode starts with (the bare
+    constructor, which no production path uses, leaves it unset)."""
+    loop = CountedLoopSchedulerNode(MagicMock(), list(snodes), Integer(trip))
+    loop.mutation_renames = {}
+    return loop
 
 
 class TestHbmPoolPlanningPerBundle(unittest.TestCase):
@@ -348,43 +411,15 @@ class TestHbmPoolPlanningPerBundle(unittest.TestCase):
         self.assertEqual(V.graph.hbm_pool_sizes[bundle.get_name()], expected_pool_size)
 
     def test_counted_loop_accumulator_stays_live_across_the_loop(self):
-        """A buffer that is only ever read *inside* a CountedLoopScheduler
-        Node's own body (a loop-carried accumulator, e.g. a running-max/sum
-        pattern where each iteration reads the value the previous iteration
-        wrote) must be treated as live for the whole loop -- not as ending
-        right where that internal read/write happens to sit in a fully
-        flattened node list.
+        """A loop-carried accumulator stays live over the whole loop, so a
+        per-trip scratch buffer written in the same body never takes its bytes.
 
-        CountedLoopSchedulerNode represents a loop that runs loop_count
-        times at runtime as a *single* node in its containing bundle's own
-        node list (see CountedLoopSchedulerNode.unpack(), which refuses to
-        unpack itself). The IR only contains one copy of the loop body, so
-        there is no second, later textual read for a "did this survive
-        another iteration" check to find -- liveness across iterations has
-        to be inferred from the fact that this is a loop, i.e. by treating
-        it as one opaque step whose live buffers are live for that entire
-        step, not by fully flattening its body into separate timesteps.
-
-        Setup: "init" writes "acc" outside the loop. The loop's body reads
-        and writes "acc" (the accumulate step) and separately writes
-        "other" (e.g. a per-iteration scratch tile, freshly written on
-        every pass). After the loop, "final" reads only "other" -- "acc"
-        is never read again outside the loop.
-
-        With the buggy fully-flattened live-range computation, "acc"'s
-        only visible read is inside the loop body itself, so its computed
-        live range collapses to a single point (start == end) that ends
-        before "other"'s start -- the allocator frees "acc"'s block and
-        hands the identical byte offset to "other", even though the loop's
-        accumulator and the loop's own scratch tile are simultaneously
-        live at runtime throughout the loop's execution. With the fix
-        (bundle.get_nodes() -- one entry for the whole loop, not one per
-        body-op -- passed to _compute_live_ranges), the loop node's merged
-        read/write set (ReadWrites.merge_list) drops "acc" entirely, since
-        it is both written and read within the same node; with no visible
-        read, _compute_live_ranges conservatively keeps "acc" live through
-        the rest of the bundle, which safely overlaps "other" and gives the
-        two buffers distinct offsets.
+        "init" writes "acc" before the loop; the body reads and rewrites "acc"
+        (the accumulate step) and writes "other" (a scratch tile, fresh each
+        trip); "final" reads only "other". The pool's lifetimes come from
+        ScheduledProgram slot by slot, and "acc" is born outside the loop and
+        accessed inside it, so the loop rules widen it over the loop's whole
+        span: it overlaps "other", and the two get distinct offsets.
         """
         _make_ftl_buffer("acc")
         _make_ftl_buffer("other")
@@ -392,7 +427,7 @@ class TestHbmPoolPlanningPerBundle(unittest.TestCase):
         init = _make_snode_with_rw("init", writes=["acc"], reads=[])
         acc_step = _make_snode_with_rw("acc_step", writes=["acc"], reads=["acc"])
         other_step = _make_snode_with_rw("other_step", writes=["other"], reads=[])
-        loop = CountedLoopSchedulerNode(MagicMock(), [acc_step, other_step], Integer(4))
+        loop = _counted_loop([acc_step, other_step])
         final = _make_snode_with_rw("final", writes=[], reads=["other"])
         bundle = FusedSchedulerNode(MagicMock(), [init, loop, final])
 
@@ -411,28 +446,14 @@ class TestHbmPoolPlanningPerBundle(unittest.TestCase):
         )
 
     def test_counted_loop_accumulator_stays_live_as_bare_top_level_bundle(self):
-        """The opacity fix above relies on the loop appearing as one entry
-        inside an outer FusedSchedulerNode's own get_nodes() list. When a
-        CountedLoopSchedulerNode has no fusible neighbors, spyre_fuse_nodes's
-        _make_fused returns it directly as the top-level bundle (see
-        _make_fused in fusion.py: `len(nodes) == 1` returns `nodes[0]`
-        unwrapped, not a FusedSchedulerNode of one). In that case `bundle`
-        passed to hbm_pool_planning's per-bundle loop *is* the loop itself,
-        so `bundle.get_nodes()` would return the loop's own internal snodes
-        (acc_step, other_step, other_reader) instead of treating the loop as
-        one opaque step.
+        """A loop that is its own bundle (``_make_fused`` returns a lone loop
+        unwrapped) keeps its carried accumulator live over the whole loop.
 
-        Both "acc" and "other" are written and read entirely within the
-        loop body (a loop-carried accumulator and a same-iteration temp
-        respectively), so both are pool candidates. With the bug, "acc"'s
-        merged read/write set still hides its internal read (start=end=0
-        collapsed away by the opacity check design), but "other" is read by
-        a *distinct* body op (other_reader) at a later flattened index than
-        its writer -- exposing a real, non-degenerate live range that ends
-        before the loop's remaining iterations complete, so the allocator
-        frees and reuses its offset. This reproduces the same class of
-        offset collision as the nested-loop test above, via the
-        independently-reachable bare-top-level-bundle path.
+        "acc" is made and updated only inside the loop, so nothing before the
+        loop shows it crosses trips: the loop's carry record does, as a real
+        LoopNode declares it and as LoopProgram reads it before scheduling. The
+        pool trusts the carry record. "other" is written and read within a trip,
+        so it is live only over those slots and must not take "acc"'s bytes.
         """
         _make_ftl_buffer("acc")
         _make_ftl_buffer("other")
@@ -440,8 +461,13 @@ class TestHbmPoolPlanningPerBundle(unittest.TestCase):
         acc_step = _make_snode_with_rw("acc_step", writes=["acc"], reads=["acc"])
         other_step = _make_snode_with_rw("other_step", writes=["other"], reads=[])
         other_reader = _make_snode_with_rw("other_reader", writes=[], reads=["other"])
-        loop = CountedLoopSchedulerNode(
-            MagicMock(), [acc_step, other_step, other_reader], Integer(4)
+        loop = _counted_loop([acc_step, other_step, other_reader])
+        loop.loop_node = LoopNode(
+            "ir_loop",
+            [],
+            induction=None,
+            trip_count=4,
+            carries=(LoopCarryRecord(storage_name="acc", update_name="acc"),),
         )
 
         hbm_pool_planning([loop])
@@ -568,6 +594,47 @@ class TestHbmPoolPlanningPerBundle(unittest.TestCase):
         hbm_pool_planning([bundle])
 
         self.assertNotIn("hbm_pool", target.get_layout().allocation)
+
+    def test_fallback_output_mutated_in_bundle_is_not_pool_eligible(self):
+        """A compiled mutation must retain an opaque initializer's storage."""
+        target = _make_ftl_buffer("target")
+        initializer = _make_snode_with_rw(
+            "initializer",
+            writes=["target"],
+            reads=[],
+            node_type=ExternKernelSchedulerNode,
+        )
+        mutate = _make_snode_with_rw("mutate", writes=["target"], reads=[])
+        consume = _make_snode_with_rw("consume", writes=[], reads=["target"])
+        bundle = FusedSchedulerNode(MagicMock(), [mutate, consume])
+
+        hbm_pool_planning([initializer, bundle])
+
+        self.assertNotIn("hbm_pool", target.get_layout().allocation)
+
+    def test_alias_of_fallback_output_is_not_pool_eligible(self):
+        """Pooling a mutation alias must preserve its fallback initialization.
+
+        A full() fallback initializes the untouched rows of an index_put
+        destination. Pooling the mutation's shared allocation redirects its
+        writes and consumers into uninitialized scratch memory instead.
+        """
+        target = _make_ftl_buffer("target")
+        alias = _make_ftl_buffer_aliased("alias", alias_of=target)
+        initializer = _make_snode_with_rw(
+            "initializer",
+            writes=["target"],
+            reads=[],
+            node_type=ExternKernelSchedulerNode,
+        )
+        mutate = _make_snode_with_rw("mutate", writes=["alias"], reads=[])
+        consume = _make_snode_with_rw("consume", writes=[], reads=["alias"])
+        bundle = FusedSchedulerNode(MagicMock(), [mutate, consume])
+
+        hbm_pool_planning([initializer, bundle])
+
+        self.assertNotIn("hbm_pool", target.get_layout().allocation)
+        self.assertNotIn("hbm_pool", alias.get_layout().allocation)
 
     def test_aliased_buffer_within_same_bundle_shares_one_merged_live_range(self):
         """Regression test for issue #3980: two buffer *names* that share
@@ -720,9 +787,191 @@ class TestHbmPoolPlanningPerBundle(unittest.TestCase):
             buf1.get_layout().allocation["hbm_pool"],
         )
 
+    def _offset(self, name):
+        allocation = V.graph.get_buffer(name).get_layout().allocation
+        self.assertIn("hbm_pool", allocation, f"{name} was not pooled")
+        return allocation["hbm_pool"]
+
+    def test_body_temporaries_share_an_offset(self):
+        """Two temporaries used one after the other inside a loop body share
+        pool bytes: each is live only over its own uses (slots 1-2 and 3-4),
+        not over the whole loop."""
+        for name in ("x", "a", "b"):
+            _make_ftl_buffer(name)
+        init = _make_snode_with_rw("init", writes=["x"], reads=[])
+        w_a = _make_snode_with_rw("w_a", writes=["a"], reads=[])
+        r_a = _make_snode_with_rw("r_a", writes=[], reads=["a"])
+        w_b = _make_snode_with_rw("w_b", writes=["b"], reads=[])
+        r_b = _make_snode_with_rw("r_b", writes=[], reads=["b", "x"])
+        loop = _counted_loop([w_a, r_a, w_b, r_b])
+        final = _make_snode_with_rw("final", writes=[], reads=["x"])
+        bundle = FusedSchedulerNode(MagicMock(), [init, loop, final])
+
+        hbm_pool_planning([bundle])
+
+        self.assertEqual(self._offset("a"), self._offset("b"))
+        self.assertNotEqual(self._offset("x"), self._offset("a"))
+
+    def test_count_buffer_is_not_reused_while_the_loop_runs(self):
+        """A loop's count buffer is read only by the loop node (a fake StarDep,
+        as LoopSchedulerNode adds it), so it is live over the whole loop: the
+        body temporaries reuse each other's bytes but never the count's."""
+        for name in ("cnt", "t", "u"):
+            _make_ftl_buffer(name)
+        w_cnt = _make_snode_with_rw("w_cnt", writes=["cnt"], reads=[])
+        w_t = _make_snode_with_rw("w_t", writes=["t"], reads=[])
+        r_t = _make_snode_with_rw("r_t", writes=[], reads=["t"])
+        w_u = _make_snode_with_rw("w_u", writes=["u"], reads=[])
+        r_u = _make_snode_with_rw("r_u", writes=[], reads=["u"])
+        loop = _counted_loop([w_t, r_t, w_u, r_u])
+        loop.loop_node = LoopNode("ir_loop", [], induction=None, trip_count=4)
+        loop.loop_node.count_source = LoopCountSource(
+            buffer="cnt", index=Integer(0), max_value=4
+        )
+        loop.read_writes = loop.read_writes.with_read(StarDep("cnt"))
+        bundle = FusedSchedulerNode(MagicMock(), [w_cnt, loop])
+
+        hbm_pool_planning([bundle])
+
+        self.assertEqual(self._offset("t"), self._offset("u"))
+        self.assertNotIn(self._offset("cnt"), {self._offset("t"), self._offset("u")})
+
+    def test_a_buffer_read_where_another_is_written_keeps_its_block(self):
+        """One op that reads "a" and writes "b" needs both at once: a block is
+        freed only after its last slot, so "b" cannot take "a"'s bytes."""
+        _make_ftl_buffer("a")
+        _make_ftl_buffer("b")
+        w_a = _make_snode_with_rw("w_a", writes=["a"], reads=[])
+        f = _make_snode_with_rw("f", writes=["b"], reads=["a"])
+        r_b = _make_snode_with_rw("r_b", writes=[], reads=["b"])
+        bundle = FusedSchedulerNode(MagicMock(), [w_a, f, r_b])
+
+        hbm_pool_planning([bundle])
+
+        self.assertNotEqual(self._offset("a"), self._offset("b"))
+
+    def test_candidate_without_interval_lives_through_the_bundle(self):
+        """A candidate the program has no interval for is live over every slot
+        of the bundle, never dropped."""
+        from torch_spyre._inductor.hbm_pool_planning import _bundle_live_ranges
+
+        _make_ftl_buffer("a")
+        nodes = [
+            _make_snode_with_rw("w_a", writes=["a"], reads=[]),
+            _make_snode_with_rw("mid", writes=[], reads=[]),
+            _make_snode_with_rw("r_a", writes=[], reads=["a"]),
+        ]
+        with patch(
+            "torch_spyre._inductor.scheduled_queries.ScheduledProgram."
+            "storage_live_interval",
+            return_value=None,
+        ):
+            ranges = _bundle_live_ranges(nodes, {"a"}, lambda name: None)
+        self.assertEqual(ranges, {"a": (0, 2)})
+
+    def _two_disjoint_candidates(self):
+        """``a`` dies before ``b`` is written: they share bytes when the program
+        answers."""
+        _make_ftl_buffer("a")
+        _make_ftl_buffer("b")
+        return [
+            _make_snode_with_rw("w_a", writes=["a"], reads=[]),
+            _make_snode_with_rw("r_a", writes=["x"], reads=["a"]),
+            _make_snode_with_rw("w_b", writes=["b"], reads=[]),
+            _make_snode_with_rw("r_b", writes=["y"], reads=["b"]),
+        ]
+
+    def test_disjoint_candidates_get_disjoint_ranges(self):
+        """The control for the fallback tests: with the program answering, ``a``
+        and ``b`` are never live together."""
+        from torch_spyre._inductor.hbm_pool_planning import _bundle_live_ranges
+
+        ranges = _bundle_live_ranges(
+            self._two_disjoint_candidates(), {"a", "b"}, lambda name: None
+        )
+        self.assertLess(ranges["a"][1], ranges["b"][0], ranges)
+
+    def _broken_programs(self):
+        """Bundles over which no program can be built, each with the error the
+        real code raises, and where it raises it:
+
+        - ``depth``: a body op records two loop levels but runs in one loop. The
+          program is built; the engine raises at the first buffer query.
+        - ``no-ir-op``: a scheduler node with no IR op. Construction raises.
+        """
+        nodes = self._two_disjoint_candidates()
+        nodes[3].node = _Op("r_b", gid=(0, 0), counts=[4, 4], reads=["b"], writes=["y"])
+        yield "depth", [_counted_loop(nodes)], "membership and its placement disagree"
+        nodes = self._two_disjoint_candidates()
+        nodes[1].node = None
+        yield "no-ir-op", nodes, "has no IR op"
+
+    def test_program_error_falls_back_to_no_reuse(self):
+        """With the loop checks off (a model compile), a program that cannot be
+        built leaves every candidate live at once: no reuse, and the compile
+        goes on, with a warning that names the error."""
+        from torch_spyre._inductor.hbm_pool_planning import _bundle_live_ranges
+
+        for case, nodes, message in self._broken_programs():
+            with (
+                self.subTest(case=case),
+                patch(
+                    "torch_spyre._inductor.loop_checker.checking_enabled",
+                    return_value=False,
+                ),
+                self.assertLogs(
+                    "spyre.inductor.HBM_POOL_PLANNING", level="WARNING"
+                ) as logs,
+            ):
+                ranges = _bundle_live_ranges(nodes, {"a", "b"}, lambda name: None)
+                self.assertEqual(ranges["a"], ranges["b"])
+                self.assertIn(message, "\n".join(logs.output))
+
+    def test_program_error_raises_with_the_loop_checks_on(self):
+        """Under the loop checks (pytest, ``TORCH_SPYRE_CHECK_LOOPS=1``) the
+        program's error is raised, so a test still catches the compiler bug."""
+        from torch_spyre._inductor.hbm_pool_planning import _bundle_live_ranges
+
+        for case, nodes, message in self._broken_programs():
+            with (
+                self.subTest(case=case),
+                patch(
+                    "torch_spyre._inductor.loop_checker.checking_enabled",
+                    return_value=True,
+                ),
+                self.assertRaisesRegex(RuntimeError, message),
+            ):
+                _bundle_live_ranges(nodes, {"a", "b"}, lambda name: None)
+
 
 class TestHbmPoolPlanningE2E(InductorTestCase):
     """End-to-end compiled-path tests for hbm_pool threading into codegen."""
+
+    @config.patch({"lx_planning": False})
+    def test_index_put_gather_preserves_fallback_initialized_rows(self):
+        """A partial indexed write retains the full() sentinel in other rows.
+
+        Gathering the result makes the mutated destination an intermediate,
+        unlike returning index_put directly, which already excludes it from
+        pooling as a graph output. This is the RFC48 token-list failure without
+        routing or nested loops. A one-dimensional index needs no 2-D extension.
+        """
+
+        def fn(index, values, read_ids):
+            destination = torch.full(
+                (512, 32), 512, dtype=values.dtype, device=values.device
+            )
+            packed = destination.index_put((index,), values)
+            return packed.index_select(0, read_ids)
+
+        index = torch.arange(64, dtype=torch.int64) * 3
+        values = torch.arange(64, dtype=torch.int32)[:, None].expand(64, 32)
+        read_ids = torch.arange(512, dtype=torch.int64)
+        expected = fn(index, values, read_ids)
+        actual = torch.compile(fn, fullgraph=True)(
+            index.to("spyre"), values.contiguous().to("spyre"), read_ids.to("spyre")
+        ).cpu()
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
     @config.patch({"lx_planning": False})
     def test_bundle_pool_size_threaded_from_hbm_pool_sizes(self):
@@ -774,7 +1023,7 @@ class TestHbmPoolPlanningE2E(InductorTestCase):
     @config.patch({"lx_planning": False, "frontend_pool_allocation": False})
     @pytest.mark.filterwarnings("ignore::torch_spyre.ops.fallbacks.FallbackWarning")
     def test_pool_alloc_scoped_per_bundle_across_fallback_boundary(self):
-        """A CPU-fallback op (torch.tril) splits the graph into multiple
+        """A CPU-fallback op (spyre::test_host_copy) splits the graph into multiple
         bundles. With frontend_pool_allocation at its default (False), each
         bundle's pool (if any) is allocated inside that bundle's own
         generated MLIR via sdscbundle.device_mem_allocate -- there is no
@@ -784,7 +1033,7 @@ class TestHbmPoolPlanningE2E(InductorTestCase):
 
         def fn(t):
             a = torch.exp(t) * 2  # compiled bundle 1; `a` crosses the
-            b = torch.tril(a)  # fallback op -- forces a bundle boundary
+            b = torch.ops.spyre.test_host_copy(a)  # host fallback: a bundle boundary
             c = torch.exp(b) * 2  # compiled bundle 2
             return c
 
@@ -798,8 +1047,8 @@ class TestHbmPoolPlanningE2E(InductorTestCase):
         real_get_output_dir = async_compile_mod.get_output_dir
         output_dirs_by_kernel = {}
 
-        def _recording_get_output_dir(kernel_name):
-            output_dir = real_get_output_dir(kernel_name)
+        def _recording_get_output_dir(kernel_name, sdsc_bundle_dir_prefix=None):
+            output_dir = real_get_output_dir(kernel_name, sdsc_bundle_dir_prefix)
             output_dirs_by_kernel[kernel_name] = output_dir
             return output_dir
 
@@ -863,7 +1112,7 @@ class TestHbmPoolPlanningE2E(InductorTestCase):
 
         def fn(t):
             a = torch.exp(t) * 2
-            b = torch.tril(a)  # fallback op -- forces a bundle boundary
+            b = torch.ops.spyre.test_host_copy(a)  # host fallback: a bundle boundary
             c = torch.exp(b) * 2
             return c
 
@@ -1007,6 +1256,95 @@ class TestHbmPoolPlanningE2E(InductorTestCase):
             # Without the alias-read guard this raises InductorError from
             # generate_bundle's pool_size assertion.
             torch.compile(fn)(x, y)
+
+    # A cat/pad output is an empty NopKernelSchedulerNode whose storage the copy
+    # kernels write through MutationLayoutSHOULDREMOVE aliases sharing its
+    # allocation dict. When hbm_pool_planning pools that dict, the nop's own
+    # standalone spyre_empty_with_layout is dead and must not be emitted.
+
+    @config.patch({"lx_planning": False})
+    def test_pooled_cat_nop_not_allocated(self):
+        def fn(a, b):
+            z = torch.cat([a * 2, b + 1], dim=-1)  # read only inside the bundle
+            return z + 1
+
+        a = torch.randn(64, 128, dtype=torch.float16, device="spyre")
+        b = torch.randn(64, 128, dtype=torch.float16, device="spyre")
+        with (
+            mock_patch(_LAUNCH_JOBPLAN),
+            mock_patch(_PREPARE_KERNEL),
+            mock_backend_compiler(),
+        ):
+            _, source_codes = run_and_get_code(torch.compile(fn), a, b)
+        src = source_codes[0]
+        # The cat storage is pooled (match the allocation marker, not a bare
+        # "hbm_pool" substring: this file's own path appears in SourceLoc) ...
+        self.assertIn("allocation={'hbm_pool'", src)
+        self.assertRegex(src, r"pool_size=[1-9]\d*")
+        # ... so only the graph output keeps a standalone (64, 256) tensor.
+        self.assertEqual(len(_standalone_alloc_lines(src, "64, 256")), 1, src)
+        self.assertEqual(_unbound_dels(src), [])
+
+    @config.patch({"lx_planning": False})
+    def test_pooled_pad_nop_not_allocated(self):
+        def fn(a):
+            return torch.nn.functional.pad(a * 2, (0, 64)) + 1
+
+        a = torch.randn(64, 128, dtype=torch.float16, device="spyre")
+        with (
+            mock_patch(_LAUNCH_JOBPLAN),
+            mock_patch(_PREPARE_KERNEL),
+            mock_backend_compiler(),
+        ):
+            _, source_codes = run_and_get_code(torch.compile(fn), a)
+        src = source_codes[0]
+        self.assertIn("allocation={'hbm_pool'", src)
+        self.assertRegex(src, r"pool_size=[1-9]\d*")
+        self.assertEqual(len(_standalone_alloc_lines(src, "64, 192")), 1, src)
+        self.assertEqual(_unbound_dels(src), [])
+
+    @config.patch({"lx_planning": False})
+    @pytest.mark.filterwarnings("ignore::torch_spyre.ops.fallbacks.FallbackWarning")
+    def test_pooled_cat_nop_multi_bundle_no_dangling_del(self):
+        """With a later bundle, the nop's free is not a trailing memory-planning
+        line (those are popped), so it would be emitted as `del bufN`. It must be
+        dropped together with the allocation."""
+
+        def fn(a, b):
+            z = torch.cat([a * 2, b + 1], dim=-1) + 1
+            return torch.ops.spyre.test_host_copy(z) + 1  # a host fallback
+
+        a = torch.randn(64, 128, dtype=torch.float16, device="spyre")
+        b = torch.randn(64, 128, dtype=torch.float16, device="spyre")
+        with (
+            mock_patch(_LAUNCH_JOBPLAN),
+            mock_patch(_PREPARE_KERNEL),
+            mock_backend_compiler(),
+        ):
+            _, source_codes = run_and_get_code(torch.compile(fn), a, b)
+        src = source_codes[0]
+        self.assertGreaterEqual(src.count(".run("), 2, src)
+        self.assertIn("allocation={'hbm_pool'", src)
+        self.assertEqual(_unbound_dels(src), [])
+
+    @config.patch({"lx_planning": False, "hbm_pool_planning": False})
+    def test_unpooled_cat_nop_still_allocated(self):
+        """Control: without pooling the nop IS the cat storage and must stay."""
+
+        def fn(a, b):
+            return torch.cat([a * 2, b + 1], dim=-1) + 1
+
+        a = torch.randn(64, 128, dtype=torch.float16, device="spyre")
+        b = torch.randn(64, 128, dtype=torch.float16, device="spyre")
+        with (
+            mock_patch(_LAUNCH_JOBPLAN),
+            mock_patch(_PREPARE_KERNEL),
+            mock_backend_compiler(),
+        ):
+            _, source_codes = run_and_get_code(torch.compile(fn), a, b)
+        src = source_codes[0]
+        self.assertNotIn("allocation={'hbm_pool'", src)
+        self.assertEqual(len(_standalone_alloc_lines(src, "64, 256")), 2, src)
 
 
 if __name__ == "__main__":

@@ -27,6 +27,7 @@ import contextlib
 from collections.abc import Callable
 
 import torch
+import torch.nn.functional as F
 from torch._inductor.utils import run_and_get_code
 
 from torch_spyre._inductor import spyre_hint
@@ -34,6 +35,59 @@ from torch_spyre._inductor.wsr import for_each_tile
 
 
 M, K, N = 256, 256, 64
+
+
+def nested_forwarded_carry_fn(values, counts, init, *, active=True):
+    """The outer carry is the result of an inner reduction seeded from it."""
+
+    def outer(acc, operands):
+        values, count = operands
+
+        def inner(partial, tiles):
+            return partial + tiles[0].squeeze(0), None
+
+        result, _ = for_each_tile(
+            inner,
+            (values.squeeze(0),),
+            dims=(0,),
+            tile_size=1,
+            init=acc,
+            active_count=count.squeeze(0).abs() if active else None,
+        )
+        return result, None
+
+    return for_each_tile(outer, (values, counts), dims=(0, 0), tile_size=1, init=init)[
+        0
+    ]
+
+
+def nested_forwarded_carry_old_value_fn(values, counts, init):
+    """A second outer carry reads the accumulator's value before the inner loop."""
+
+    def outer(carry, operands):
+        acc, history = carry
+        values, count = operands
+
+        def inner(partial, tiles):
+            return partial + tiles[0].squeeze(0), None
+
+        result, _ = for_each_tile(
+            inner,
+            (values.squeeze(0),),
+            dims=(0,),
+            tile_size=1,
+            init=acc,
+            active_count=count.squeeze(0).abs(),
+        )
+        return (result, history + acc), None
+
+    return for_each_tile(
+        outer,
+        (values, counts),
+        dims=(0, 0),
+        tile_size=1,
+        init=(init, torch.zeros_like(init)),
+    )[0]
 
 
 def matmul_inputs() -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
@@ -1043,6 +1097,63 @@ def abs_tiled_reference(A: torch.Tensor) -> torch.Tensor:
     return A.abs()
 
 
+def upcast_add_tiled_fn(
+    A: torch.Tensor, tile_size: int, downcast_in_body: bool
+) -> torch.Tensor:
+    """Map mode: fp16 -> fp32 conversion inside the body, then ``+ 1``.
+
+    The result returns to fp16 inside the body or, with ``downcast_in_body``
+    false, after the loop, so the loop also writes an fp32 output.
+    """
+
+    def body(_, ops):
+        (a_tile,) = ops
+        out = a_tile.float() + 1.0
+        return None, out.half() if downcast_in_body else out
+
+    _, out = for_each_tile(body, (A,), dims=(0,), tile_size=tile_size, out_dim=0)
+    return out.half()
+
+
+def upcast_add_tiled_reference(A: torch.Tensor) -> torch.Tensor:
+    return (A.float() + 1.0).half()
+
+
+def mixed_ea_add_tiled_fn(
+    A: torch.Tensor, B: torch.Tensor, tile_size: int, upcast_in_body: bool
+) -> torch.Tensor:
+    """Map mode: a staggered fp16 -> fp32 upcast added to a STANDARD fp32 operand.
+
+    The add mixes element arrangements, so ``insert_ea_shuffle`` shuffles the
+    staggered operand inside the loop body. With ``upcast_in_body`` the upcast is
+    a stage of the same loop; otherwise it runs once before the loop and the body
+    reads a tile of it.
+    """
+    if upcast_in_body:
+
+        def body(_, ops):
+            a_tile, b_tile = ops
+            return None, a_tile.float() + b_tile
+
+        _, out = for_each_tile(
+            body, (A, B), dims=(0, 0), tile_size=tile_size, out_dim=0
+        )
+    else:
+
+        def body(_, ops):
+            a_tile, b_tile = ops
+            return None, a_tile + b_tile
+
+        _, out = for_each_tile(
+            body, (A.float(), B), dims=(0, 0), tile_size=tile_size, out_dim=0
+        )
+    return out.half()
+
+
+def mixed_ea_add_tiled_reference(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
+    return (A.float() + B).half()
+
+
 def abs_add_mul_tiled_fn(
     A: torch.Tensor, B: torch.Tensor, C: torch.Tensor, tile_size: int
 ) -> torch.Tensor:
@@ -1062,6 +1173,30 @@ def abs_add_mul_tiled_reference(
     A: torch.Tensor, B: torch.Tensor, C: torch.Tensor
 ) -> torch.Tensor:
     return (A + B).abs() * C
+
+
+def gate_up_silu_tiled_fn(X: torch.Tensor, tile_size: int) -> torch.Tensor:
+    """Map mode: a fused gate/up activation, splitting each tile's last dim
+    with `chunk` inside the body -- the Granite-style ``silu(gate) * up``
+    pattern from issue #6329. The upper half's load index is a loop symbol
+    PLUS the chunk boundary offset within the SAME tile dimension (e.g.
+    ``d1 + cols // 2``), which used to fail to delinearize back into
+    per-dim coordinates for the marker inlining and raised instead of
+    compiling.
+    """
+
+    def body(_, ops):
+        (x_tile,) = ops
+        gate, up = x_tile.chunk(2, dim=-1)
+        return None, F.silu(gate) * up
+
+    _, out = for_each_tile(body, (X,), dims=(0,), tile_size=tile_size, out_dim=0)
+    return out
+
+
+def gate_up_silu_tiled_reference(X: torch.Tensor) -> torch.Tensor:
+    gate, up = X.chunk(2, dim=-1)
+    return F.silu(gate) * up
 
 
 def softmax_row_tiled_fn(X: torch.Tensor, tile_size: int) -> torch.Tensor:
@@ -1084,6 +1219,104 @@ def softmax_row_tiled_fn(X: torch.Tensor, tile_size: int) -> torch.Tensor:
 
 def softmax_row_tiled_reference(X: torch.Tensor) -> torch.Tensor:
     return torch.softmax(X, dim=-1)
+
+
+def layer_norm_row_tiled_fn(
+    X: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, tile_size: int
+) -> torch.Tensor:
+    """Map mode: row-tile dim 0, layer_norm the (whole, untiled) last dim per
+    tile, with weight/bias carried into the body as untiled operands.
+
+    Regression fixture for #6612: ``spyre_layer_norm`` decomposes into
+    ``exx2`` -> ``layernormscale`` -> ``layernormnorm``, and ``layernormnorm``
+    legitimately mixes an ``EXX2``-arranged mean/norm_mean operand with the
+    ``STANDARD`` weight/bias -- a pattern ``validate_ops`` only recognizes as
+    legitimate when it can correctly name the producing op from the buffer's
+    FX origins. Inside a spliced for_each_tile/while_loop body that lookup
+    used to pick the enclosing ``while_loop`` HOP node instead, so this case
+    used to fail to compile even though the plain (non-tiled) layer_norm
+    always worked.
+    """
+
+    def body(_, ops):
+        x_tile, w, b = ops
+        return None, F.layer_norm(x_tile, (x_tile.shape[-1],), w, b, eps=1e-12)
+
+    _, out = for_each_tile(
+        body, (X, weight, bias), dims=(0, None, None), tile_size=tile_size, out_dim=0
+    )
+    return out
+
+
+def layer_norm_row_tiled_reference(
+    X: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor
+) -> torch.Tensor:
+    return F.layer_norm(X, (X.shape[-1],), weight, bias, eps=1e-12)
+
+
+def reshape_sum_tiled_fn(
+    X: torch.Tensor, tile_size: int, group: int, dim: int = 0
+) -> torch.Tensor:
+    """Map mode: reshape each tile to (group, -1, cols) and reduce dim 0.
+
+    The reduction axis exists only in the reshaped view of the tile, so its
+    input stride is a multiple of the tile's own row stride -- the load
+    shape whose reduce variable used to be dropped while inlining the tile
+    marker (issue #6407). ``dim=1`` tiles columns: the tile then reads its
+    input at a row stride different from its own layout's, so the read is
+    only right if the reduce term is folded into the row dim.
+    """
+
+    def body(_, ops):
+        (x_tile,) = ops
+        return None, x_tile.reshape(group, -1, x_tile.shape[-1]).sum(dim=0)
+
+    _, out = for_each_tile(body, (X,), dims=(dim,), tile_size=tile_size, out_dim=dim)
+    return out
+
+
+def reshape_sum_tiled_reference(
+    X: torch.Tensor, tile_size: int, group: int, dim: int = 0
+) -> torch.Tensor:
+    return torch.cat(
+        [
+            tile.reshape(group, -1, tile.shape[-1]).sum(dim=0)
+            for tile in X.split(tile_size, dim=dim)
+        ],
+        dim=dim,
+    )
+
+
+def reshape_mul_sum_tiled_fn(
+    X: torch.Tensor, W: torch.Tensor, tile_size: int, group: int
+) -> torch.Tensor:
+    """Map mode: reduce (row-tile * W) over a reshaped axis, W passed whole.
+
+    W's read keeps the reduce variable even where the tile's read loses it,
+    so issue #6407 did not crash here: it compiled and every reduce step read
+    the same window of the tile.
+    """
+
+    def body(_, ops):
+        x_tile, w = ops
+        shape = (group, -1, x_tile.shape[-1])
+        return None, (x_tile.reshape(shape) * w.reshape(shape)).sum(dim=0)
+
+    _, out = for_each_tile(body, (X, W), dims=(0, None), tile_size=tile_size, out_dim=0)
+    return out
+
+
+def reshape_mul_sum_tiled_reference(
+    X: torch.Tensor, W: torch.Tensor, tile_size: int, group: int
+) -> torch.Tensor:
+    shape = (group, -1, X.shape[-1])
+    return torch.cat(
+        [
+            (tile.reshape(shape) * W.reshape(shape)).sum(dim=0)
+            for tile in X.split(tile_size, dim=0)
+        ],
+        dim=0,
+    )
 
 
 def nested_add_outer_row_inner_col_fn(
@@ -1163,8 +1396,7 @@ def paged_gather_fn(
     stays invariant and only one page is live per trip. That index is a POINT
     read -- one int32 element whose address moves with the spliced loop var and
     which carries no iteration dim of its own -- so it is the shape coarse
-    tiling handles through squeezed_advance_per_read rather than a tiled dim
-    (see coarse_tile._point_splice_advance_for_dep). Pre-gathering the pages
+    tiling reads off the index rather than from a tiled dim. Pre-gathering the pages
     ahead of the loop would compile without any of that, at the cost of keeping
     the whole sequence's K/V live across it.
     """
@@ -1497,6 +1729,196 @@ def scatter_carry_old_value_fn(values, indices, output):
     )
 
 
+def kv_cache_write_tiled_fn(
+    key_cache, value_cache, key, value, positions, *, tile_size
+):
+    """A KV-cache write (``index_copy`` keyed by a data-dependent row) tiled
+    by ``for_each_tile`` -- issue #6483.
+
+    Unlike ``scatter_carry_fn``/``scatter_carry_old_value_fn`` above, the
+    carry here is written by ``index_copy`` ALONE: no accumulate, no
+    reduction op shares the loop body with it. That is what makes this
+    Scatter op's write index carry nothing but the data-dependent row
+    symbol (e.g. ``d1 + 128*tmp0``) -- the WhileLoop-splice loop var never
+    appears in it, even though ``for_each_tile`` still stamps that var's
+    ``dim_hints`` onto the op simply for being part of the spliced body.
+    ``pass_utils.op_out_coords`` used to fold that irrelevant loop var into
+    ``indirect_sizes`` unconditionally, turning the Scatter op's
+    deliberate "size unknown, skip" ``None`` into a dict missing the real
+    row symbol, and crashing with "indirect symbol tmp0 not found in
+    indirect_sizes {u0: N}".
+    """
+    from torch_spyre._inductor.wsr import for_each_tile
+
+    def body(carry, tiles):
+        key_tile, value_tile, position_tile = tiles
+        next_key = carry[0].index_copy(0, position_tile, key_tile)
+        next_value = carry[1].index_copy(0, position_tile, value_tile)
+        return (next_key, next_value), None
+
+    (result_key, result_value), _ = for_each_tile(
+        body,
+        (key, value, positions),
+        dims=(0, 0, 0),
+        tile_size=tile_size,
+        init=(key_cache, value_cache),
+    )
+    return result_key, result_value
+
+
+def index_copy_into_cloned_tile_fn(cache, value, slot, *, tile_size):
+    """``blk = tile.clone(); blk.index_copy_(...); return blk`` under
+    ``out_dim`` map-mode stacking -- issue #6412.
+
+    Unlike ``kv_cache_write_tiled_fn`` above (a carry written by
+    ``index_copy``), this body has NO user carry at all (``init=None``):
+    `for_each_tile` threads a synthetic step counter instead, and the
+    body's own tile output (``blk``) is stacked into the final result via
+    plain ``scan`` ``ys`` semantics. Upstream ``scan``'s own
+    ``while_loop`` lowering implements that stacking internally as a
+    SEPARATE carry mutated through a view (``select`` then ``copy_``) --
+    positionally indistinguishable from a real accumulator carry at the
+    ``ir.WhileLoop`` level, which `for_each_tile_lowering.py`'s
+    ``_stacking_carry_indices`` correctly classifies as ``stacking``, not
+    ``accumulator``.
+
+    The actual bug lived one level deeper: `blk`'s own tile is cache's
+    ``tile_dim_marker`` (a per-trip, local view of ``cache``), and
+    ``index_copy_`` mutates THAT marker buffer in place -- its destination
+    row (``slot``) is a loaded, data-dependent value, not an affine
+    function of the loop var, so the actual write is a genuine ``Scatter``
+    targeting the marker's own buffer via ``MutationLayoutSHOULDREMOVE``.
+    `_consume_tile_dim_markers` erases a marker by inlining its (read-only)
+    body into each consumer that reads it -- correct for an ordinary,
+    never-mutated marker, but this marker is ALSO the Scatter's mutation
+    target: inlining it into the consumer that stacks `blk` into the final
+    result substituted the marker's RAW, pre-mutation input for that read,
+    silently discarding the entire scatter with no error at all. Every
+    position outside the scattered row stayed correct (the marker's own
+    read-only transform is exact there); only the scattered row was wrong
+    -- stale at the old cache value for roughly half of it, and corrupted
+    by a mismatched row's value for the rest.
+    """
+    from torch_spyre._inductor.wsr import for_each_tile
+
+    def body(_carry, tiles):
+        tile, value_tile, slot_tile = tiles
+        blk = tile.clone()
+        blk.index_copy_(1, slot_tile, value_tile.unsqueeze(1))
+        return None, blk
+
+    _, result = for_each_tile(
+        body,
+        (cache, value, slot),
+        dims=(0, 0, None),
+        tile_size=tile_size,
+        out_dim=0,
+    )
+    return result
+
+
+def cast_to_int32_tiled_fn(x, *, tile_size):
+    """A plain cast to ``int32`` on each tile.
+
+    The device has no truncation op, so a float -> int cast routes through
+    ``lower_trunc``, synthesized as ``floor(|x|) * clip(x, -1, 1)``. A
+    ``float16``/``bfloat16`` source additionally round-trips through
+    ``float32`` first (``to_dtype``'s ``float16_format`` branch), fusing a
+    second conversion around the same ``lower_trunc`` body.
+    """
+    from torch_spyre._inductor.wsr import for_each_tile
+
+    def body(_carry, tiles):
+        return None, tiles[0].to(torch.int32)
+
+    _, out = for_each_tile(body, (x,), dims=(0,), tile_size=tile_size, out_dim=0)
+    return out
+
+
+def gather_by_body_index_tiled_fn(
+    entries: torch.Tensor, pool: torch.Tensor
+) -> torch.Tensor:
+    """Map mode, one token per trip: the body casts its index, then gathers with it.
+
+    ``entries`` is ``[T, K, 32]`` fp32 with entry ``k`` of token ``t`` in every lane
+    of its stick, as a gathered MoE builds them. The body reads the entry as the max
+    over the stick, casts it to int32 and gathers those ``K`` rows of ``pool``.
+    """
+
+    def body(_, ops):
+        e_tile, rows = ops
+        index = e_tile.amax(-1).to(torch.int32).reshape(-1)
+        return None, rows[index].unsqueeze(0)
+
+    _, out = for_each_tile(
+        body, (entries, pool), dims=(0, None), tile_size=1, out_dim=0
+    )
+    return out
+
+
+def gather_by_body_index_tiled_reference(
+    entries: torch.Tensor, pool: torch.Tensor
+) -> torch.Tensor:
+    return pool[entries[..., 0].to(torch.int64)]
+
+
+def gather_by_body_packed_index_tiled_fn(
+    rows: torch.Tensor, pool: torch.Tensor
+) -> torch.Tensor:
+    """Map mode, one token per trip: the body casts a packed row, then gathers.
+
+    ``rows`` is ``[T, K]`` fp32, so a trip's ``K`` entries land side by side in
+    one stick -- unlike ``gather_by_body_index_tiled_fn``'s ``amax`` over a
+    ``[T, K, 32]`` operand, whose reduction already spaces each entry its own
+    stick apart before the cast. The cast here keeps the packed layout, so the
+    gather reads ``K`` entries sharing a stick: the case
+    ``_spread_small_gather_index`` has to relayout before the entry dim can
+    split.
+    """
+
+    def body(_, ops):
+        (r,) = ops
+        index = r.reshape(-1).to(torch.int32)
+        return None, pool[index].unsqueeze(0)
+
+    _, out = for_each_tile(body, (rows,), dims=(0,), tile_size=1, out_dim=0)
+    return out
+
+
+def gather_by_body_packed_index_tiled_reference(
+    rows: torch.Tensor, pool: torch.Tensor
+) -> torch.Tensor:
+    return pool[rows.to(torch.int64)]
+
+
+def gather_by_loop_invariant_index_tiled_fn(
+    x: torch.Tensor, pool: torch.Tensor, idx: torch.Tensor
+) -> torch.Tensor:
+    """Map mode: each trip adds a tile of ``x`` to the same rows of ``pool``,
+    gathered through ``idx``, which is loop-invariant -- not computed inside the
+    loop and not sliced per trip. ``_spread_small_gather_index`` must leave this
+    index alone (its ``shared_loop_depth`` with the gather is 0, not the gather's
+    loop depth), rather than try to spread it: the restickify-padding clone in
+    front of the copy does not join the loop today, independent of that check
+    (issue #7036), and a wrong spread decision here hits that gap.
+    """
+
+    def body(_, ops):
+        x_tile, p, i = ops
+        return None, x_tile + p[i].unsqueeze(0)
+
+    _, out = for_each_tile(
+        body, (x, pool, idx), dims=(0, None, None), tile_size=1, out_dim=0
+    )
+    return out
+
+
+def gather_by_loop_invariant_index_tiled_reference(
+    x: torch.Tensor, pool: torch.Tensor, idx: torch.Tensor
+) -> torch.Tensor:
+    return x + pool[idx].unsqueeze(0)
+
+
 # ---------------------------------------------------------------------------
 # Graph-shape fixtures: for_each_tile bodies that interact with other passes
 # (restickify, views, broadcast, outside consumers, E-tiled matmul, carried
@@ -1556,6 +1978,64 @@ def restickify_matmul_xt_y_fn(X: torch.Tensor, Y: torch.Tensor) -> torch.Tensor:
         return None, x_tile.t() @ y_whole
 
     _, out = for_each_tile(body, (X, Y), dims=(1, None), tile_size=64, out_dim=0)
+    return out
+
+
+# -- Embedding gather with a loop-invariant restickified table (issue #6277) --
+
+EMBED_TABLE_ROWS, EMBED_TABLE_HIDDEN, EMBED_VOCAB = 49216, 4096, 49159
+EMBED_TOKENS, EMBED_TILE = 256, 64
+
+
+def embedding_restickify_inputs() -> tuple[torch.Tensor, torch.Tensor]:
+    """(table, ids) sized to reproduce issue #6277.
+
+    table is a (49216, 4096) fp16 gather source: 403 MB, over the 256 MB
+    per-core span limit were it ever resident on one core in full -- the
+    span insert_restickify's full-table copy carries before any
+    work-division split. ids draws EMBED_TOKENS random rows from it, tiled
+    EMBED_TILE at a time by the for_each_tile loop below.
+    """
+    gen = torch.Generator().manual_seed(0)
+    table = (
+        torch.randn(EMBED_TABLE_ROWS, EMBED_TABLE_HIDDEN, generator=gen) * 0.02
+    ).to(torch.float16)
+    ids = torch.randint(
+        0, EMBED_VOCAB, (EMBED_TOKENS, 1), generator=gen, dtype=torch.int64
+    )
+    return table, ids
+
+
+def embedding_restickify_table_fn(
+    table: torch.Tensor, ids: torch.Tensor
+) -> torch.Tensor:
+    """F.embedding(ids, table): ids tiled by for_each_tile, table invariant.
+
+    Regression fixture for issue #6277. `table` is not itself a tiled
+    operand (dims=(None, 0)): the indirect-access layout the embedding op
+    needs forces insert_restickify.py to materialize a full, untiled
+    relayout copy of `table` inside the loop body. Building that copy calls
+    the old _transfer_loop_info's `elif hasattr(op, "loop_member")` branch, which deep-
+    copies the embedding consumer's LoopMember onto the copy buffer.
+    Before the fix, the consumer's own `loop_tiled_dims` (its per-tile token
+    axis) survived that copy onto the table buffer's unrelated row dim;
+    work_division_constraints.py's coarse_tile_local_dim_split_domains then
+    read that as "the copy's row dim is loop-tiled" and pinned its core
+    split to 1 -- blocking the only split that keeps the 403 MB copy under
+    the 256 MB per-core span limit, so this failed with "per-core tensor
+    span 384.500 MB ... exceeds hardware limit of 256.00 MB" even though
+    plain (non-looped) embedding over the same table compiles fine (see
+    test_embedding_large_vocab_table_no_span_overflow in
+    test_indirect_access_gather.py).
+    """
+
+    def body(_, tiles):
+        table_whole, id_tile = tiles
+        return None, F.embedding(id_tile.flatten().long(), table_whole)
+
+    _, out = for_each_tile(
+        body, (table, ids), dims=(None, 0), tile_size=EMBED_TILE, out_dim=0
+    )
     return out
 
 
@@ -1627,6 +2107,82 @@ def matmul_xt_y_nested_fn(X: torch.Tensor, Y: torch.Tensor) -> torch.Tensor:
         return None, row_out
 
     _, out = for_each_tile(outer_body, (X, Y), dims=(1, None), tile_size=128, out_dim=0)
+    return out
+
+
+def gram_tile_fn(X: torch.Tensor, tile_size: int) -> torch.Tensor:
+    """Map mode: row-tile dim 0, self-contract each tile against its own
+    transpose (``tile @ tile.T``) inside the body -- issue #6479's shape.
+
+    The tile's marker is read from TWO load sites within the SAME matmul
+    consumer op (once plain, once through ``.transpose``), unlike
+    softmax_row_tiled_fn's amax/sub siblings above (two separate consumer
+    ops each reading the marker once) or test_carry_mode_split_k_self_
+    matmul in test_for_each_tile_e2e.py (which sidesteps this exact gap by
+    passing the one input as two separate for_each_tile operands instead
+    of letting the body read a single tiled operand twice).
+    """
+
+    def body(_, ops):
+        (x_tile,) = ops
+        return None, torch.matmul(x_tile, x_tile.transpose(0, 1))
+
+    _, out = for_each_tile(body, (X,), dims=(0,), tile_size=tile_size, out_dim=0)
+    return out
+
+
+def symmetric_self_add_tile_fn(X: torch.Tensor, tile_size: int) -> torch.Tensor:
+    """Map mode: row-tile a SQUARE input on dim 0, add each tile to its own
+    transpose inside the body (``tile + tile.T``) -- the same single-marker,
+    dual-load-site shape as gram_tile_fn's self-matmul above (issue #6479),
+    but elementwise rather than a matmul.
+
+    A matmul lowers on TestConsumeTileDimMarkers's CPU-only `_run_graph`
+    fixture as an aten-fallback ExternKernelOut -- a StarDep-shaped
+    consumer (see test_split_k_marker_resolves_reduction_dim's docstring in
+    test_for_each_tile_lowering.py) -- so it cannot exercise the
+    ComputedBuffer/_inline_marker_into_consumer branch this bug lives in
+    without a real Spyre-device compile. A plain elementwise add lowers to
+    a generic Pointwise ComputedBuffer on any device, including that
+    device-less CPU fixture, so this variant is what pins the bug's exact
+    mechanism (dedup'd consumer collection + multi-load-site marker_map
+    bookkeeping) at the fast, unit-test level; gram_tile_fn's self-matmul is
+    exercised end to end on a real device in test_for_each_tile_e2e.py.
+    """
+
+    def body(_, ops):
+        (x_tile,) = ops
+        return None, x_tile + x_tile.transpose(0, 1)
+
+    _, out = for_each_tile(body, (X,), dims=(0,), tile_size=tile_size, out_dim=0)
+    return out
+
+
+def mixed_consumed_and_retained_tile_fn(
+    X: torch.Tensor, tile_size: int
+) -> torch.Tensor:
+    """Map mode: one op reads the SAME marker from two load sites that
+    classify differently -- ``tile - tile[:1]`` retains the tiled axis on
+    the plain read but consumes it on the ``[:1]`` row-broadcast read.
+
+    Unlike gram_tile_fn/symmetric_self_add_tile_fn above (issue #6479,
+    where BOTH load sites of the one marker stay tiled), this fixture pins
+    the related but distinct classification bug _consume_tile_dim_markers
+    used to have for a MIXED op: ``_inline_marker_into_consumer`` returned
+    one ``consumed`` flag for the whole op (``all(...)`` over every
+    captured load-site coordinate), so a single non-constant coordinate
+    anywhere on the op made every one of its newly-inlined reads enter
+    marker_map -- including the ``[:1]`` read, whose own coordinate IS a
+    constant and should have been omitted (see
+    test_consumed_marker_axis_does_not_resolve_tiled_position's
+    consumed_row_fn for the single-load-site version of that same gap).
+    """
+
+    def body(_, ops):
+        (x_tile,) = ops
+        return None, x_tile - x_tile[:1]
+
+    _, out = for_each_tile(body, (X,), dims=(0,), tile_size=tile_size, out_dim=0)
     return out
 
 
@@ -1768,6 +2324,36 @@ def carried_expert_sum_fn(values: torch.Tensor, row_split: int) -> torch.Tensor:
     with spyre_hint(work_div={"T": row_split}):
         final, _ = for_each_tile(body, (values,), dims=(0,), tile_size=1, init=init)
     return final
+
+
+def grouped_carry_group_sum_fn(
+    values: torch.Tensor,
+    group: int,
+    cores: int,
+    init: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """values[E, T, C].sum(0) through a grouped carry: ``group`` slabs per trip
+    add into a carry [G, T, C], and one sum over G follows the loop.
+
+    The loop and its carry use the core map {G: group, T: cores // group}; the
+    sum uses {T: cores}. Each core of the sum then reads its rows from all
+    ``group`` parts of the carry, which are on ``group`` cores. ``init``
+    is the carry's first value (zeros when None); a caller-owned one makes the
+    loop write a compiler-made copy of it.
+    """
+
+    def body(acc, ops):
+        (tile,) = ops
+        return acc + tile, None
+
+    if init is None:
+        init = values.new_zeros(group, *values.shape[1:])
+    with spyre_hint(
+        named_dims=["G", "T", "C"], work_div={"G": group, "T": cores // group}
+    ):
+        final, _ = for_each_tile(body, (values,), dims=(0,), tile_size=group, init=init)
+    with spyre_hint(named_dims=["T", "C"], work_div={"T": cores}):
+        return final.sum(0)
 
 
 def carried_routed_expert_sum_fn(

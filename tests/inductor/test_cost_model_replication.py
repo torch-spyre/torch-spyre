@@ -137,10 +137,10 @@ def test_shared_load_keeps_consumer_degree_without_reloading_each_copy():
     excess = _shared_operand_read_excess([op, op], params)
     for count in (1, 8, 12, 16, 32):
         expected = BYTES * (_matmul_multicast_penalty(count) - 1) / params.bw_peak_gbps
-        assert float(excess.subs({degree: count, resident: 0})) == pytest.approx(
+        assert float(excess.xreplace({degree: count, resident: 0})) == pytest.approx(
             expected
         )
-        assert excess.subs({degree: count, resident: 1}) == 0
+        assert excess.xreplace({degree: count, resident: 1}) == 0
     arg.broadcast = False
     assert _shared_operand_read_excess([op], params) == 0
     assert arg.hbm_elems() == ELEMS * degree * (1 - resident)
@@ -244,7 +244,7 @@ def test_per_core_pricing_is_symbolic_and_matches_the_numeric_path():
     """The co-optimizer scores this expression with the solver's split and
     residency symbols; at the chosen point it must equal the committed-path
     number, and ``replication / cores`` must cancel to the inverse of the split
-    the operand indexes, the form the CP-SAT printer lowers (``inv_`` symbols)."""
+    the operand indexes."""
     p = CostParams()
     s_m, s_n, is_lx = sympy.symbols("s_m s_n is_lx")
     sym = _matmul(
@@ -635,7 +635,10 @@ def _solve_pinned(expr, menu, candidate, residency=None):
     buffer's candidate divisions, residency a solver variable -- and solve it
     with the division (and residency) pinned. Returns the objective value."""
     cp_model = pytest.importorskip("ortools.sat.python.cp_model")
-    from torch_spyre._inductor.scratchpad.cpsat_expr_printer import _SympyExprToCpSat
+    from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
+        COST_SCALE,
+        lower_cost_with_tables,
+    )
 
     model = cp_model.CpModel()
     division = model.new_int_var(0, len(menu) - 1, "div")
@@ -650,10 +653,10 @@ def _solve_pinned(expr, menu, candidate, residency=None):
     if residency is not None:
         sym_map["is_lx_w"] = model.new_bool_var("is_lx_w")
         model.add(sym_map["is_lx_w"] == residency)
-    model.minimize(_SympyExprToCpSat(model, sym_map, buffer_map).convert(expr))
+    model.minimize(lower_cost_with_tables(model, sym_map, buffer_map, expr, cap=8192))
     solver = cp_model.CpSolver()
     assert solver.Solve(model) == cp_model.OPTIMAL
-    return solver.ObjectiveValue()
+    return solver.ObjectiveValue() / COST_SCALE
 
 
 def test_cp_sat_keeps_the_term_at_every_candidate():
@@ -718,8 +721,8 @@ def test_loop_operand_requests_skip_resident_and_single_pass_reads():
     is_lx = sympy.Symbol("is_lx_w", integer=True, nonnegative=True)
     resident = _with_run(_expert_loop_projection(16), 128, is_lx=is_lx)
     term = sympy.sympify(_loop_operand_request_excess([resident], p))
-    assert term.subs(is_lx, 1) == 0
-    assert float(term.subs(is_lx, 0)) == pytest.approx(added, rel=1e-9)
+    assert term.xreplace({is_lx: 1}) == 0
+    assert float(term.xreplace({is_lx: 0})) == pytest.approx(added, rel=1e-9)
     assert _read_burst_excess_ns([resident], p) == 0
     single = _with_run(_projection(16, 1), 128)
     assert _loop_operand_request_excess([single], p) == 0
@@ -809,7 +812,7 @@ def test_cp_sat_composes_two_symbolic_readers_by_ownership(boundary):
         rows.append([max(a, b) for a, b in zip(parts, requests)])
         expected = aggregate(rows[-1])
         assert float(
-            (delivery + extra).subs(dict(zip((n, k), cores)))
+            (delivery + extra).xreplace(dict(zip((n, k), cores)))
         ) == pytest.approx(expected)
         assert _solve_pinned(delivery + extra, menu, i) == pytest.approx(
             expected, abs=2.0
@@ -838,8 +841,8 @@ def test_extractor_stamps_the_matmul_operand_the_core_split_replicates(monkeypat
     captured: dict = {}
     real = cmp.extract_op_features
 
-    def spy(op):
-        feats = real(op)
+    def spy(op, program=None):
+        feats = real(op, program=program)
         captured[feats.name] = feats
         return feats
 
@@ -970,6 +973,31 @@ def test_in_scope_the_cohort_excess_steps_aside():
     assert _shared_operand_read_excess([op], _COST_PARAMS) == 0
 
 
+@pytest.mark.parametrize("symbolic", [False, True])
+@pytest.mark.parametrize("weight_lx", [False, True])
+def test_decode_weight_delivery_and_stream_prices_are_disjoint(symbolic, weight_lx):
+    from torch_spyre._inductor.cost_model import _reused_operand_stream_excess_ns
+
+    op = (
+        _decode_symbolic(8, weight_lx=weight_lx)
+        if symbolic
+        else _gate_up(8, 8, 1, 1, weight_lx=weight_lx)
+    )
+    # The activation is below the stream threshold, but the 2D shared weight
+    # qualifies. Eight rows on few cores used to pay both delivery terms.
+    assert op.args[0].elems * 2 < _COST_PARAMS.mm_stream_min_bytes
+    assert op.args[1].elems * 2 > _COST_PARAMS.mm_stream_min_bytes
+    stream = _reused_operand_stream_excess_ns([op], _COST_PARAMS)
+    delivery = _decode_weight_delivery_excess([op], _COST_PARAMS)
+    for m, n, k in [(1, 1, 1), (8, 1, 1), (4, 8, 1)] if symbolic else [(8, 1, 1)]:
+        at = _at(m, n, k)
+        assert float(sympy.sympify(stream).xreplace(at)) == 0
+        expected = 0 if weight_lx else _decode_expected(m, k, m * n * k)
+        assert float(sympy.sympify(delivery).xreplace(at)) == pytest.approx(expected)
+        if not weight_lx and m == 8:
+            assert expected > 0
+
+
 DECODE_MENU = [
     (4, 8, 1),
     (8, 4, 1),
@@ -1088,7 +1116,10 @@ def _decode_buffer():
 @pytest.mark.parametrize("weight_lx", [False, True])
 def test_cp_sat_calls_the_functor_at_every_candidate(weight_lx):
     cp_model = pytest.importorskip("ortools.sat.python.cp_model")
-    from torch_spyre._inductor.scratchpad.cpsat_expr_printer import _SympyExprToCpSat
+    from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
+        COST_SCALE,
+        lower_cost_with_tables,
+    )
 
     is_lx = sympy.Symbol("is_lx_arg1_1", integer=True, nonnegative=True)
     expr = _decode_weight_delivery_excess(
@@ -1107,11 +1138,15 @@ def test_cp_sat_calls_the_functor_at_every_candidate(weight_lx):
             sym.name: (wrapper, [cd.splits.get(key, 1) for cd in buffer.core_divisions])
             for key, sym in buffer.sym_core_divs.items()
         }
-        model.minimize(_SympyExprToCpSat(model, sym_map, buffer_map).convert(expr))
+        model.minimize(
+            lower_cost_with_tables(model, sym_map, buffer_map, expr, cap=8192)
+        )
         solver = cp_model.CpSolver()
         assert solver.Solve(model) == cp_model.OPTIMAL
         expected = 0 if weight_lx else _decode_expected(m, k, m * n * k)
-        assert solver.ObjectiveValue() == pytest.approx(expected, rel=2e-3, abs=2.0), (
+        assert solver.ObjectiveValue() / COST_SCALE == pytest.approx(
+            expected, rel=2e-3, abs=2.0
+        ), (
             m,
             n,
             k,
@@ -1120,15 +1155,19 @@ def test_cp_sat_calls_the_functor_at_every_candidate(weight_lx):
 
 def test_cp_sat_leaves_a_split_without_an_owner_unpriced():
     cp_model = pytest.importorskip("ortools.sat.python.cp_model")
-    from torch_spyre._inductor.scratchpad.cpsat_expr_printer import _SympyExprToCpSat
+    from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
+        lower_cost_with_tables,
+    )
 
     expr = _decode_weight_delivery_excess([_decode_symbolic(8)], _COST_PARAMS)
-    assert _SympyExprToCpSat(cp_model.CpModel(), {}, {}).convert(expr) == 0
+    assert lower_cost_with_tables(cp_model.CpModel(), {}, {}, expr, cap=8192) == 0
 
 
 def test_cp_sat_gates_the_price_on_residency_without_a_product():
     cp_model = pytest.importorskip("ortools.sat.python.cp_model")
-    from torch_spyre._inductor.scratchpad.cpsat_expr_printer import _SympyExprToCpSat
+    from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
+        lower_cost_with_tables,
+    )
 
     is_lx = sympy.Symbol("is_lx_arg1_1", integer=True, nonnegative=True)
     expr = _decode_weight_delivery_excess(
@@ -1144,10 +1183,10 @@ def test_cp_sat_gates_the_price_on_residency_without_a_product():
         sym.name: (wrapper, [cd.splits.get(key, 1) for cd in buffer.core_divisions])
         for key, sym in buffer.sym_core_divs.items()
     }
-    _SympyExprToCpSat(model, sym_map, buffer_map).convert(expr)
+    lower_cost_with_tables(model, sym_map, buffer_map, expr, cap=8192)
     constraints = model.proto.constraints
-    # One lookup for the price, though ``expand`` repeats it under the gate,
-    # and the gate as enforced linear constraints rather than a product.
+    # One lookup for the price, and the gate as enforced linear constraints rather
+    # than a product.
     assert sum(c.has_element() for c in constraints) == 1
     assert not any(c.has_int_prod() for c in constraints)
 
@@ -1156,7 +1195,10 @@ def test_cp_sat_gates_the_price_on_residency_without_a_product():
 @pytest.mark.parametrize("value", [-3, 0, 5])
 def test_cp_sat_bool_times_int_is_the_int_while_the_bool_holds(resident, value):
     cp_model = pytest.importorskip("ortools.sat.python.cp_model")
-    from torch_spyre._inductor.scratchpad.cpsat_expr_printer import _SympyExprToCpSat
+    from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
+        COST_SCALE,
+        lower_cost_with_tables,
+    )
 
     b, x = sympy.symbols("b x", integer=True)
     model = cp_model.CpModel()
@@ -1164,18 +1206,21 @@ def test_cp_sat_bool_times_int_is_the_int_while_the_bool_holds(resident, value):
     model.add(bool_var == resident)
     model.add(int_var == value)
     sym_map = {"b": bool_var, "x": int_var}
-    model.minimize(_SympyExprToCpSat(model, sym_map, {}).convert(2 * b * x + 1))
+    model.minimize(lower_cost_with_tables(model, sym_map, {}, 2 * b * x + 1, cap=8192))
     assert not any(c.has_int_prod() for c in model.proto.constraints)
     solver = cp_model.CpSolver()
     assert solver.Solve(model) == cp_model.OPTIMAL
-    assert solver.ObjectiveValue() == 2 * resident * value + 1
+    assert solver.ObjectiveValue() / COST_SCALE == 2 * resident * value + 1
 
 
 @pytest.mark.parametrize("resident", [(0, 0), (0, 1), (1, 0), (1, 1)])
 @pytest.mark.parametrize("value", [None, -3, 5])
 def test_cp_sat_bools_times_int_is_the_int_while_every_bool_holds(resident, value):
     cp_model = pytest.importorskip("ortools.sat.python.cp_model")
-    from torch_spyre._inductor.scratchpad.cpsat_expr_printer import _SympyExprToCpSat
+    from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
+        COST_SCALE,
+        lower_cost_with_tables,
+    )
 
     b1, b2, x = sympy.symbols("b1 b2 x", integer=True)
     model = cp_model.CpModel()
@@ -1187,9 +1232,9 @@ def test_cp_sat_bools_times_int_is_the_int_while_every_bool_holds(resident, valu
     sym_map = {"b1": bool_vars[0], "b2": bool_vars[1], "x": int_var}
     # value=None leaves x out: a product of booleans alone.
     expr = 2 * b1 * b2 * (1 if value is None else x) + 1
-    model.minimize(_SympyExprToCpSat(model, sym_map, {}).convert(expr))
+    model.minimize(lower_cost_with_tables(model, sym_map, {}, expr, cap=8192))
     assert not any(c.has_int_prod() for c in model.proto.constraints)
     solver = cp_model.CpSolver()
     assert solver.Solve(model) == cp_model.OPTIMAL
     expected = resident[0] * resident[1] * (1 if value is None else value)
-    assert solver.ObjectiveValue() == 2 * expected + 1
+    assert solver.ObjectiveValue() / COST_SCALE == 2 * expected + 1

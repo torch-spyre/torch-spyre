@@ -37,18 +37,23 @@ a 534x ratio below any useful threshold.
 Bounds are calibrated on the two graphs below rather than on the sweep, because
 the sweep measures the pre-scheduling pipeline over model shapes while these
 tests count a whole ``torch.compile`` of a small graph. Measured per operation
-(``_calibrate``, torch 2.13 and torch-spyre main ``c30e6bc0`` on a Spyre pod):
+(``_calibrate``, torch 2.14.1 and the upgrade on main ``349135c9`` on a Spyre pod):
 
 =================  ====  ========  ============  ==================  ========
 workload            ops    misses   extractions  device coordinates  requests
 =================  ====  ========  ============  ==================  ========
-matmul_chain          4      1.50        135.50               52.50    270.50
-elementwise_chain    32      1.03        149.00               52.13    282.78
+matmul_chain          4      1.50        139.75               57.50    286.50
+elementwise_chain    32      1.03        156.28               57.94    300.22
 =================  ====  ========  ============  ==================  ========
 
 Taken with ``sencores=32``, ``lx_planning=True``, ``hbm_pool_planning=True``
 and ``layout_solver="cpsat"``, which ``_counted_compile`` pins so the bounds do
-not float on the shell's environment.
+not float on the shell's environment. These tests run with normal memoization
+enabled.
+
+The previous torch 2.13 calibration used main ``c30e6bc0``; differences from
+those historical counts include changes to both torch and torch-spyre, so they
+do not isolate the cost of the torch upgrade.
 
 At the first calibration (main ``1a56c846``), the sweep's figures over 4,443
 operations counted at pre-scheduling-pipeline entry -- 1.32 misses, 90.7
@@ -73,6 +78,7 @@ from torch_spyre._inductor import config as ts_inductor_config
 from torch_spyre._inductor import pass_counters
 from torch_spyre._inductor.pass_counters import (
     DEVICE_COORDINATES,
+    DEVICE_COORDINATES_REQUESTS,
     READ_WRITES_EXTRACTIONS,
     READ_WRITES_MISSES,
     READ_WRITES_REQUESTS,
@@ -83,16 +89,16 @@ WORKLOADS = ("matmul_chain", "elementwise_chain")
 
 #: Measured 1.03-1.50 here, 1.32 on the sweep, against a cold-cache floor of 1.0.
 MAX_MISSES_PER_OP = 4.0
-#: Per workload, because this is the bound a bypass has to breach and a single
-#: figure covering both has to sit above the looser one. Measured 135.50 and
-#: 149.00; each bound sits midway to what bypassing the memo at the 12
-#: ``op_read_writes(op)`` sites in ``scratchpad/utils.py`` measures (166.25 and
-#: 207.94), so it catches that bypass. A counter this reproducible -- 0.03%
-#: p90 across the sweep -- can carry a tight bound; a legitimate change that
-#: breaches it should re-measure and move it rather than widen it blindly.
+#: Per-workload limits above the normal 2.14.1 measurements of 139.75 and 156.28.
+#: See the module docstring for calibration.
+#: Re-measure legitimate work increases before adjusting these limits.
 MAX_EXTRACTIONS_PER_OP = {"matmul_chain": 150.0, "elementwise_chain": 175.0}
-#: Measured 52-53 here. Unmemoized, so the count is the work.
-MAX_DEVICE_COORDS_PER_OP = 100.0
+#: Counts constructions only (the cost-feature memo's misses and every direct
+#: caller), so the count is the work. Measured 21.3-24.5 with that memo and
+#: 48.9-49.5 with it bypassed (measured on #6827 over main ``c310c3bf``),
+#: so a caller that bypasses it fails the bound. The table above predates the memo
+#: (57-58).
+MAX_DEVICE_COORDS_PER_OP = 40.0
 
 
 def _workload(shape: str):
@@ -215,18 +221,15 @@ class TestFrontendWorkBounds(TestCase):
 
     @parametrize("shape", WORKLOADS)
     def test_extractions_per_operation_are_bounded(self, shape: str) -> None:
-        """The counter a memo bypass moves.
+        """Bound read/write-set extractions per lowered graph operation.
 
-        A caller switching from ``op_read_writes(op)`` to ``op.get_read_writes()``
-        leaves misses alone and raises this. Covers
-        ``ComputedBuffer.get_read_writes`` only: the scheduler extracts directly
-        in ``SchedulerNode._compute_attrs``, and so do several ``ir.py`` classes.
+        For example, the normal matmul compile performs 559 extractions over
+        four operations, giving 139.75 extractions/op. Repeated analysis across
+        passes counts each time, including upstream calls. Memoization remains
+        enabled during this test.
 
-        Scope, measured rather than claimed: bypassing 12 call sites in
-        ``scratchpad/utils.py`` raises this 23% on ``matmul_chain`` and 40% on
-        ``elementwise_chain``, which the bound catches. Bypassing a *single* site
-        moves it by a few percent and no bound with usable headroom would see it.
-        This guards wholesale memo failure and multi-site drift, not one call.
+        Counts ``ComputedBuffer.get_read_writes`` calls only. Direct extraction
+        in ``SchedulerNode._compute_attrs`` and other IR classes is not counted.
         """
         deltas, ops = self._counts(shape)
         extractions = deltas.get(READ_WRITES_EXTRACTIONS, 0)
@@ -251,7 +254,8 @@ class TestFrontendWorkBounds(TestCase):
 
     @parametrize("shape", WORKLOADS)
     def test_coordinate_construction_is_bounded(self, shape: str) -> None:
-        """Device coordinates are unmemoized, so their count is their cost."""
+        """Device-coordinate constructions are counted, not asks, so their count
+        is their cost. The cost-feature memo's hits are not constructions."""
         deltas, ops = self._counts(shape)
         coords = deltas.get(DEVICE_COORDINATES, 0)
         self.assertGreater(
@@ -265,8 +269,10 @@ class TestFrontendWorkBounds(TestCase):
             coords / ops,
             MAX_DEVICE_COORDS_PER_OP,
             f"{shape}: coordinate construction reached {coords / ops:.1f} per "
-            f"operation against a bound of {MAX_DEVICE_COORDS_PER_OP}. Nothing "
-            "memoizes these, so the count is the work.",
+            f"operation against a bound of {MAX_DEVICE_COORDS_PER_OP}. Only "
+            "constructions are counted, so the count is the work. The usual "
+            "cause is a caller of device_coordinates repeating work, or a "
+            "cost-feature caller bypassing _read_device_coordinates.",
         )
 
 
@@ -285,8 +291,11 @@ def _calibrate() -> None:
         READ_WRITES_EXTRACTIONS,
         DEVICE_COORDINATES,
         READ_WRITES_REQUESTS,
+        DEVICE_COORDINATES_REQUESTS,
     )
-    head = " ".join(f"{k.split('.')[-1]:>14}" for k in keys)
+    # The two "requests" counters are told apart by their full names.
+    labels = [k if k == DEVICE_COORDINATES_REQUESTS else k.split(".")[-1] for k in keys]
+    head = " ".join(f"{label:>14}" for label in labels)
     print(f"{'workload':<20} {'ops':>5} {head}")
     for shape in WORKLOADS:
         deltas, ops = _counted_compile(*_workload(shape))
