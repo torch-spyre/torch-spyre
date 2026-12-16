@@ -3339,13 +3339,9 @@ def _scan_mutation_layout_inputs(
                 consumer_counts[read.name] += 1
         if not isinstance(op.layout, MutationLayoutSHOULDREMOVE):
             continue
-        # A sliced mutate_to target collapses to a ReinterpretView.
-        target = op.layout.target
-        while isinstance(target, ReinterpretView):
-            target = target.data
         # An unnamed target has no buffer to key a group by; the main loop
         # skips it too.
-        name = target.get_name() if hasattr(target, "get_name") else ""
+        name = _mutation_target_name(op)
         if not name:
             continue
         groups.setdefault(name, []).append(op)
@@ -3421,6 +3417,9 @@ def _fresh_allocation_layout(
     allocation to its first reader or writer when they are not (see
     ``_has_unplaced_source``). A source still unplaced by then, a writer later
     in the walk than the first touch, keeps its arrangement lost as before.
+    No graph reaches that today: a ``for_each_tile`` body writes each stacked
+    output with a single ``index_copy_``, and the ``cat`` and
+    ``constant_pad_nd`` sources are lowered before the allocation.
     """
     stl = generic_layout(op)
     name = op.get_name()
@@ -3461,10 +3460,26 @@ def _has_unplaced_source(op: Operation, writers: list[ComputedBuffer]) -> bool:
     """
     name = op.get_name()
     return any(
-        not _get_prop_args([r], strict=False)
+        _is_unplaced_read(r)
         for writer in writers
         for r in op_read_writes(writer).reads
         if r.name != name and _carries_element_arrangement(r, op.get_dtype())
+    )
+
+
+def _is_unplaced_read(read) -> bool:
+    """Whether ``read``'s buffer has no device layout the walk can read yet.
+
+    A buffer is placed when an op the walk has already visited gave it
+    ``.layouts``, or when it carries a ``FixedTiledLayout`` fixed at
+    construction (an arange coordinate); ``_get_prop_args`` reads either. A
+    0-d constant counts as placed once visited even though ``_get_prop_args``
+    never offers it: it holds one element and carries no element arrangement,
+    so the allocation's tag is the same whether laid out eagerly or deferred.
+    """
+    buf = V.graph.get_buffer(read.name)
+    return not hasattr(buf, "layouts") and not isinstance(
+        buf.get_layout(), FixedTiledLayout
     )
 
 
@@ -3473,15 +3488,33 @@ def _lay_out_fresh_allocation(op: Operation, writers: list[ComputedBuffer]) -> N
     op.restick_cost_fn = AnyInNode.from_args()
 
 
-def _touched_buffer_names(op: ComputedBuffer) -> set[str]:
+def _unwrapped_mutation_target(op: ComputedBuffer):
+    """``op``'s mutation target, with sliced ReinterpretView layers removed."""
+    target = op.layout.target
+    while isinstance(target, ReinterpretView):
+        target = target.data
+    return target
+
+
+def _mutation_target_name(op: ComputedBuffer) -> str:
+    """Name of the buffer ``op`` mutates; ``""`` when the target is unnamed.
+
+    A sliced mutate_to target collapses to a ReinterpretView. An unnamed
+    target has no buffer to key a group by; the callers skip it too.
+    """
+    target = _unwrapped_mutation_target(op)
+    return target.get_name() if hasattr(target, "get_name") else ""
+
+
+def _touched_buffer_names(op: Operation) -> set[str]:
     """Buffers ``op`` reads, plus its target when it is a mutation."""
-    names = {r.name for r in op_read_writes(op).reads}
-    if isinstance(op.layout, MutationLayoutSHOULDREMOVE):
-        target = op.layout.target
-        while isinstance(target, ReinterpretView):
-            target = target.data
-        if hasattr(target, "get_name"):
-            names.add(target.get_name())
+    names = {r.name for r in op_read_writes(op).reads if hasattr(r, "name")}
+    if isinstance(op, ComputedBuffer) and isinstance(
+        op.layout, MutationLayoutSHOULDREMOVE
+    ):
+        target_name = _mutation_target_name(op)
+        if target_name:
+            names.add(target_name)
     return names
 
 
@@ -4162,7 +4195,15 @@ def propagate_spyre_tensor_layouts(
             else:
                 _lay_out_fresh_allocation(op, writers)
             continue
-        if deferred_allocations and isinstance(op, ComputedBuffer):
+        if deferred_allocations:
+            # Place a deferred allocation at the first op that touches it,
+            # whatever kind of op that is. In topological order the first
+            # toucher is one of the allocation's mutation writers -- a reader
+            # ahead of every writer would read uninitialized memory -- and
+            # the up-front scan collects those as ComputedBuffers. The check
+            # does not lean on that: an unexpected earlier toucher of another
+            # kind (a collective reading the buffer, say) still meets a
+            # laid-out allocation rather than one with no .layouts.
             for name in _touched_buffer_names(op) & deferred_allocations.keys():
                 _lay_out_fresh_allocation(
                     deferred_allocations.pop(name), mutation_writers.get(name, [])
@@ -4172,10 +4213,8 @@ def propagate_spyre_tensor_layouts(
             if layout is None or layout.device.type != DEVICE_NAME:
                 continue
             if isinstance(op.layout, MutationLayoutSHOULDREMOVE):
-                target = op.layout.target
-                while isinstance(target, ReinterpretView):
-                    target = target.data
-                target_name = target.get_name() if hasattr(target, "get_name") else ""
+                target = _unwrapped_mutation_target(op)
+                target_name = _mutation_target_name(op)
                 # Look up the actual buffer node (unwraps TensorBox/StorageBox
                 # wrappers that coarse_tile.py places around SpyreEmptyFallback).
                 target_buf = V.graph.get_buffer(target_name) if target_name else None
@@ -4449,7 +4488,15 @@ def propagate_spyre_tensor_layouts(
 
     # A deferred allocation nothing touched (dead writers removed after the
     # up-front scan, say) still needs a layout for the passes after this one.
+    # Warn rather than stay silent: if the no-toucher assumption ever breaks,
+    # an earlier reader the walk did not see was planned against a stale tag,
+    # and this is the only place that would show it.
     for name, alloc in deferred_allocations.items():
+        logger.warning(
+            "laying out deferred allocation %s after the walk: no op touched "
+            "it (writers dead, removed after the up-front scan, say)",
+            name,
+        )
         _lay_out_fresh_allocation(alloc, mutation_writers.get(name, []))
 
     _resolve_copy_back_candidates(operations)
