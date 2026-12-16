@@ -40,6 +40,7 @@ from torch._inductor.ir import (
     Pointwise,
     Reduction,
     Scan,
+    Scatter,
     ScatterFallback,
     StorageBox,
     TensorBox,
@@ -94,7 +95,7 @@ from .ir import (
     SpyreEmptyFallback,
     SpyreArangeFallback,
 )
-from .loop_node import remove_op
+from .loop_node import OpsView, all_ops, flat_view, remove_op
 from .pass_utils import (
     collapse_valid_elements,
     compute_restickify_target_layout,
@@ -3315,7 +3316,7 @@ def _align_single_source_producer(
 
 
 def _scan_mutation_layout_inputs(
-    operations: list[Operation],
+    operations: list[Operation] | OpsView,
 ) -> tuple[
     dict[str, SpyreTensorLayout], dict[str, int], dict[str, list[ComputedBuffer]]
 ]:
@@ -3697,7 +3698,9 @@ def _find_alt_target_stl(
     return candidates[0]
 
 
-def _resolve_copy_back_candidates(operations: list[Operation]) -> None:
+def _resolve_copy_back_candidates(
+    operations: list[Operation] | OpsView,
+) -> None:
     """Commit safe lowering-marked copy-back candidates.
 
     ``aten.copy_`` lowering marks structural candidates but leaves the explicit
@@ -4048,13 +4051,13 @@ def _handle_empty_fallback_mutation(
 def propagate_spyre_tensor_layouts(
     graph: GraphLowering,
 ) -> None:
-    operations = graph.operations
+    operations = flat_view(graph.operations)
     # Convert InputBuffers from FixedLayout to SpyreTensorLayouts
     if len(graph.graph_input_names) > 0:
         if getattr(graph, "parent", None) is not None:
             # SubgraphLowering: resolve input layouts from parent operands rather than V.get_real_inputs()
             parent_operands = None
-            for op in graph.parent.operations:
+            for op in all_ops(graph.parent.operations):
                 if hasattr(op, "get_subgraphs"):
                     subgraphs = op.get_subgraphs()
                     if any(getattr(sg, "graph", None) is graph for sg in subgraphs):
@@ -4096,7 +4099,7 @@ def propagate_spyre_tensor_layouts(
                         cur = next(
                             (
                                 o
-                                for o in graph.parent.operations
+                                for o in all_ops(graph.parent.operations)
                                 if o.get_name() == operand.get_name()
                             ),
                             None,
@@ -4402,9 +4405,13 @@ def propagate_spyre_tensor_layouts(
                 if is_constant_fill:
                     # Constant-fill ops (zeros_like, full, ones_like, ...) have no real
                     # memory layout — they can materialize in any stick orientation.
-                    # For now, using a single generic layout candidate to reduce beam
-                    # state space explosion.  Optimizations to follow.
-                    op.layouts = [generic_layout(op)]
+                    # spyre::full_with_layout stamps a FixedTiledLayout on the buffer
+                    # during lowering to pin it to a specific layout; otherwise fall
+                    # back to the generic single candidate.
+                    if isinstance(output, FixedTiledLayout):
+                        op.layouts = [output.device_layout]
+                    else:
+                        op.layouts = [generic_layout(op)]
                 else:
                     logger.warning(
                         f"{op.get_name()} has no propagatable args but reads non-constant "
@@ -4548,7 +4555,14 @@ def _real_layout_matches_op_size(
     strides, even when the offset is static, so it must use the clean logical
     layout built below.
     """
-    logical_size = list(node.data.get_size())
+    # A Scatter's size is its iteration space, not the region it writes: it
+    # stores into its target, so compare the target's rank instead. A scatter
+    # into a rank-changing view is still rejected (#6719).
+    logical_size = list(
+        node.get_layout().size
+        if isinstance(node.data, Scatter)
+        else node.data.get_size()
+    )
     if len(logical_size) != len(real.size):
         return False
     if list(node.get_layout().size) == list(real.size):

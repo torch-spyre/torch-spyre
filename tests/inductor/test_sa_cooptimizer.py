@@ -540,8 +540,8 @@ class GoldenSolveTest(TestCase):
     # (chosen_division per buffer, address per buffer, best_score)
     _GOLDEN = {
         ("multi_region", 4): (
-            [1, 1, 1, 0, 0, 0, 1, 1, 1],
-            [0, 65536, None, 0, 65536, None, 0, 32768, 65536],
+            [2, 2, 2, 2, 2, 2, 2, 2, 2],
+            [0, 16384, None, 32768, 0, None, 32768, 0, 16384],
             1280000,
         ),
         ("k_split_consumers", 2): (
@@ -625,7 +625,10 @@ class MultiStartDecompositionTest(TestCase):
                 tag = f"{case}[{gi}] cap={cap}"
                 singles = []
                 for seed in range(self._N):
-                    with mock.patch.object(sa_module, "_SEED", seed):
+                    with (
+                        mock.patch.object(sa_module, "_SEED", seed),
+                        ts_config.patch(sa_coopt_restarts=1),
+                    ):
                         singles.append((_solve_cost(buffers, cap)[1], seed))
                 expected, expected_seed = min(singles, key=lambda s: (s[0][0], s[1]))
                 with ts_config.patch(sa_coopt_restarts=self._N):
@@ -1545,20 +1548,20 @@ class SnapshotRestoreTest(TestCase):
 
 
 class StepBudgetTest(TestCase):
-    """``min(200 n, 50000)``. The literals pin the tuned constants: a retune
+    """``min(100 n, 50000)``. The literals pin the tuned constants: a retune
     has to update them here."""
 
     def test_no_buffers_get_no_steps(self):
         self.assertEqual(_step_budget(0), 0)
 
     def test_rate_applies_below_the_ceiling(self):
-        self.assertEqual(_step_budget(1), 200)
+        self.assertEqual(_step_budget(1), 100)
         # The largest captured graph: the ceiling is inert across the corpus.
-        self.assertEqual(_step_budget(79), 15_800)
+        self.assertEqual(_step_budget(79), 7_900)
 
     def test_ceiling_caps_large_graphs(self):
-        self.assertEqual(_step_budget(250), 50_000)
-        self.assertEqual(_step_budget(251), 50_000)
+        self.assertEqual(_step_budget(500), 50_000)
+        self.assertEqual(_step_budget(501), 50_000)
 
     @ts_config.patch(sa_coopt_steps_per_buffer=300)
     def test_rate_comes_from_config(self):
@@ -1568,7 +1571,7 @@ class StepBudgetTest(TestCase):
 
     def test_clamp_is_logged(self):
         with self.assertLogs(sa_module.logger, "DEBUG") as logs:
-            _step_budget(251)
+            _step_budget(501)
         self.assertIn("clamped to 50000", "\n".join(logs.output))
 
     def test_ceiling_is_higher_than_the_layout_only_annealer(self):
@@ -3203,8 +3206,9 @@ class CompanionBufferPricingTest(TestCase):
         # has to find that on its own, and the objective has to let it pay.
         # The seeded search depends on _SEED, _MOVE_WEIGHTS and the step budget.
         # It finds the tiling on seeds 0-19 under several weight mixes with 200
-        # or more steps (it gets 400), but on only 13 of 20 seeds with 80, so a
-        # retune that cuts a two-buffer budget may need to touch this test.
+        # or more steps (it gets 200 per restart, over 8 restarts), but on only
+        # 13 of 20 seeds with 80, so a retune that cuts a two-buffer budget may
+        # need to touch this test.
         bufs = [self._sized_run_buffer("A", 0), self._sized_run_buffer("B", 1)]
         bufs[1].parents = ["A"]
         bufs[1].residency_edges = {"A": self._identity_edge()}

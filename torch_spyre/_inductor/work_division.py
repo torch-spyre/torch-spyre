@@ -46,6 +46,7 @@ from . import config
 from .core_mapping import CompletedReduction
 from .constants import BATCH_MATMUL_FP8_OP, BATCH_MATMUL_OP, DEVICE_NAME
 from .errors import Unsupported
+from .loop_node import all_ops, flat_view
 from .ir import (
     FixedTiledLayout,
     SpyreConstantFallback,
@@ -66,6 +67,7 @@ from .pass_utils import (
     concretize_expr,
     device_coordinates,
     get_mem_deps_from_rw,
+    indirect_store_entry_syms,
     input_layout_for_operation,
     invert_per_core_view,
     is_restickify_coords,
@@ -75,6 +77,7 @@ from .pass_utils import (
     completed_reduction_op_supported,
     op_out_coords,
     op_read_writes,
+    stick_dims,
     unrepresentable_splits_by_index_coeff,
     work_division_transport_indexes,
     restickify_sweep_dim,
@@ -415,6 +418,20 @@ def adjust_it_space_for_sticks(
                     max_elems[stick_var] = fp8_stick_elems
             continue
 
+        # A stick can span several device dims: each stick dim's variable is
+        # atomic at the full stick size.
+        stick_coords = [
+            td.device_coords[d] for d in stick_dims(td.layout.device_layout)
+        ]
+        if len(stick_coords) > 1:
+            for coord in stick_coords:
+                if len(coord.free_symbols) == 1:
+                    stick_var = next(iter(coord.free_symbols))
+                    if stick_var in adjusted_space:
+                        elems = td.layout.device_layout.elems_per_stick()
+                        max_elems[stick_var] = max(max_elems.get(stick_var, 0), elems)
+            continue
+
         stick_expr = td.device_coords[-1]
         if len(stick_expr.free_symbols) != 1:
             continue
@@ -474,6 +491,8 @@ class OpIterationSpace:
             instead of elements (see :func:`adjust_it_space_for_sticks`).
         stick_vars: Maps each stick var to its largest elements-per-stick
             count across the tensor deps.
+        coord_vars: The iteration vars that index output rows (see
+            :func:`output_coord_vars`); the rest are reductions.
     """
 
     input_tds: list[TensorDep]
@@ -481,19 +500,11 @@ class OpIterationSpace:
     it_space: dict[Symbol, Expr]
     it_space_adjusted: dict[Symbol, Expr]
     stick_vars: dict[Symbol, int]
+    coord_vars: frozenset[Symbol]
 
     @property
     def tensor_deps(self) -> list[TensorDep]:
         return self.input_tds + [self.output_td]
-
-    @functools.cached_property
-    def coord_vars(self) -> set[Symbol]:
-        return {
-            v
-            for e in self.output_td.device_coords[:-1]
-            for v in e.free_symbols
-            if isinstance(v, Symbol)
-        }
 
     @functools.cached_property
     def reduction_vars(self) -> list[Symbol]:
@@ -533,7 +544,26 @@ def make_op_iteration_space(
         it_space=it_space,
         it_space_adjusted=it_space_adjusted,
         stick_vars=stick_vars,
+        coord_vars=frozenset(output_coord_vars(op, output_td)),
     )
+
+
+def output_coord_vars(op: ComputedBuffer, output_td: TensorDep) -> set[Symbol]:
+    """The iteration vars of ``op`` that index output rows, not reductions.
+
+    These are the vars in the output's non-stick device coordinates, plus a
+    scatter's index-entry vars (#6719). Each entry writes its own row, chosen at
+    runtime, so its var is missing from the output coordinates but is not a
+    reduction. This assumes an overwrite scatter's indices are unique, as
+    PyTorch does (duplicates with accumulate=False are undefined); with
+    duplicates, cores splitting an entry dim would race on the same row.
+    """
+    return {
+        v
+        for e in output_td.device_coords[:-1]
+        for v in e.free_symbols
+        if isinstance(v, Symbol)
+    } | indirect_store_entry_syms(op)
 
 
 def padded_iteration_space(op: ComputedBuffer) -> dict[Symbol, Expr]:
@@ -2174,12 +2204,7 @@ def _apply_user_hint(
         splits[sym] = split
         cores_used = next_cores
 
-    coord_vars = {
-        v
-        for e in output_td.device_coords[:-1]
-        for v in e.free_symbols
-        if isinstance(v, Symbol)
-    }
+    coord_vars = output_coord_vars(op, output_td)
     reduction_vars_to_split = {
         sym for sym, split in splits.items() if split > 1 and sym not in coord_vars
     }
@@ -2257,12 +2282,7 @@ def _compute_span_floors(
             dataclasses.replace(ctx, committed_splits=min_splits)
         )
 
-    coord_vars = {
-        v
-        for e in ctx.output_td.device_coords[:-1]
-        for v in e.free_symbols
-        if isinstance(v, Symbol)
-    }
+    coord_vars = output_coord_vars(ctx.op, ctx.output_td)
     reduction_vars_to_split = {
         v for v, split in min_splits.items() if split > 1 and v not in coord_vars
     }
@@ -2307,12 +2327,7 @@ def _default_split(
 
     # If the span floors already split a reduction dimension, grow only that
     # dimension; backend supports one reduction dimension split per op.
-    coord_vars = {
-        v
-        for e in output_td.device_coords[:-1]
-        for v in e.free_symbols
-        if isinstance(v, Symbol)
-    }
+    coord_vars = output_coord_vars(op, output_td)
     committed_reduction_vars = {v for v in committed_splits if v not in coord_vars}
     if committed_reduction_vars:
         reduction_dims = [v for v in reduction_dims if v in committed_reduction_vars]
@@ -3086,7 +3101,7 @@ def _validate_max_cores() -> int:
     return max_cores
 
 
-def _iter_computed_buffers(operations: list[Operation]):
+def _iter_computed_buffers(operations: Iterable[Operation]):
     """Yield ComputedBuffer ops, handling FallbackKernel/ExternKernel dispatch."""
     for op in operations:
         if op.is_no_op():
@@ -3157,7 +3172,7 @@ def work_distribution(
     Ops in `preassigned_ops` were already divided by cost_model_matmul_division;
     they are left untouched so every op is divided by exactly one pass.
     """
-    operations = graph.operations
+    operations = flat_view(graph.operations)
     preassigned_ops = preassigned_ops or []
     max_cores = _validate_max_cores()
     for op in _iter_computed_buffers(operations):
@@ -3225,12 +3240,7 @@ def _cost_model_divide_op(op: ComputedBuffer, max_cores: int) -> bool:
     # they see the input layout overrides.
     committed_splits = {s: v for s, v in span_floors(op).items() if v > 1}
 
-    coord_vars = {
-        v
-        for e in output_td.device_coords[:-1]
-        for v in e.free_symbols
-        if isinstance(v, Symbol)
-    }
+    coord_vars = output_coord_vars(op, output_td)
     reduction_vars = [v for v in it_space_adjusted if v not in coord_vars]
     constraint_result = collect_work_division_constraints(
         WorkDivConstraintContext(
@@ -3290,7 +3300,7 @@ def cost_model_matmul_division(graph: GraphLowering) -> list[Operation]:
     re-split so passes.py can exclude them from work_distribution — every op is
     divided by exactly one pass.
     """
-    operations = graph.operations
+    operations = flat_view(graph.operations)
     max_cores = _validate_max_cores()
     cost_model_ops: list[Operation] = []
     for op in _iter_computed_buffers(operations):
@@ -3321,7 +3331,7 @@ def defer_work_division(graph: GraphLowering) -> None:
         _DEFERRED_WORK_DIVISION,
         {
             op.get_name()
-            for op in _iter_computed_buffers(graph.operations)
+            for op in _iter_computed_buffers(all_ops(graph.operations))
             if isinstance(op.data, (Pointwise, Scan, Reduction))
         },
     )
@@ -3354,5 +3364,5 @@ def divide_deferred_ops(graph: GraphLowering) -> None:
     order: the ones the solve neither pinned nor committed."""
     if not deferred_work_division(graph):
         return
-    for op in graph.operations:
+    for op in flat_view(graph.operations):
         divide_deferred_op(graph, op)

@@ -825,8 +825,6 @@ class Case:
     ] = None
     # (issue, message regex): a stable compile-time rejection, asserted not xfailed.
     reject: Optional[tuple[str, str]] = None
-    # A failure that kills the process (device page fault) is a skip, not an xfail.
-    skip_reason: str = ""
     note: str = ""  # models / modules this single test stands in for
 
     def __post_init__(self):
