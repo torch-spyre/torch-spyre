@@ -840,6 +840,38 @@ def test_staggered_into_fresh_allocation(program, conversion):
     assert torch.equal(restored.cpu(), round_trip(a, b))
 
 
+@pytest.mark.parametrize("conversion", list(_STAGGERING_CONVERSIONS))
+def test_staggered_index_copy_into_fresh_allocation(conversion):
+    """index_copy_ of a converted tensor into a fresh empty keeps the arrangement.
+
+    The value the mutation writer stores (``convert(a)``) is computed after the
+    ``empty`` allocation, so the allocation is laid out only at that writer,
+    once the value carries its arrangement (issue #6462). Before that deferral
+    the allocation was tagged STANDARD while the writer stored staggered data,
+    and the mis-tagged rows read back wrong. A permutation index writes every
+    row, so the whole allocation is defined and the comparison is exact.
+    """
+    dtype, convert, expected_ea, restore = _STAGGERING_CONVERSIONS[conversion]
+    a = _small_int_fp16((4, 64), 7).to(dtype)
+    idx = torch.tensor([3, 0, 2, 1])
+
+    def fn(a, idx):
+        src = convert(a)
+        out = torch.empty_like(src)
+        out.index_copy_(0, idx, src)
+        return out
+
+    out = torch.compile(fn)(a.to(DEVICE_NAME), idx.to(DEVICE_NAME))
+    assert_ea(out, expected_ea)
+
+    def round_trip(a, idx):
+        return restore(fn(a, idx))
+
+    restored = torch.compile(round_trip)(a.to(DEVICE_NAME), idx.to(DEVICE_NAME))
+    assert_ea(restored, ElementArrangement.STANDARD)
+    assert torch.equal(restored.cpu(), round_trip(a, idx))
+
+
 _WHOLE_STICK_DIM_PROGRAMS = {
     # Width 100 is not a multiple of 64, but each write covers the whole stick dim.
     "dl16_to_fp32_cat_rows": (
