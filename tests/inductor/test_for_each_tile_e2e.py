@@ -1143,6 +1143,47 @@ class TestForEachTileE2E(_DynamoResetTestCase):
             out.cpu().float(), ref, atol=self.ATOL, rtol=self.RTOL
         )
 
+    def test_map_mode_high_rank_matmul_every_out_dim(self):
+        """A broadcast matmul tile stacked along each non-zero dim: a seven-axis fold.
+
+        The tile is [2, 4, 24, 8, 32, 48], so scan's stacked output has seven axes,
+        and any out_dim != 0 makes the fold a copy. Unmerged, that copy has seven
+        dimensions, one more than Spyre's identity op takes, and failed with "Not
+        enough dimensions" (#6726). Each out_dim merges different groups, and codegen
+        may split a merged group back apart, so each one is compiled and checked.
+        """
+        x = cached_xavier((48, 8, 32, 64))
+        b = cached_xavier((2, 4, 1, 8, 64, 48), differentiation=1)
+        b_spyre = b.to(DEVICE_NAME)
+        tile = 24
+        ref_tiles = [
+            torch.matmul(dl16_round(x[i : i + tile].float()), dl16_round(b.float()))
+            for i in range(0, x.shape[0], tile)
+        ]
+
+        for out_dim in range(1, 6):
+            with self.subTest(out_dim=out_dim):
+                torch._dynamo.reset()
+
+                def fn(x, out_dim=out_dim):
+                    def body(_, tiles):
+                        (t,) = tiles
+                        return None, torch.matmul(t, b_spyre)
+
+                    _, out = for_each_tile(
+                        body, (x,), dims=(0,), tile_size=tile, out_dim=out_dim
+                    )
+                    return out
+
+                compiled = torch.compile(fn, backend="inductor", fullgraph=True)
+                out = compiled(x.to(DEVICE_NAME))
+
+                ref = torch.cat(ref_tiles, dim=out_dim)
+                self.assertEqual(tuple(out.shape), tuple(ref.shape))
+                torch.testing.assert_close(
+                    out.cpu().float(), ref, atol=self.ATOL, rtol=self.RTOL
+                )
+
 
 class _CountEAShuffles(CustomPreSchedulingPasses):
     """Pre-scheduling pipeline that records the EA shuffles the pass left.
