@@ -114,6 +114,21 @@ class ScopeTest(unittest.TestCase):
         self.assertEqual(sb.scope_flag([PREFILL, GENERATE]), "--hf-only")
         self.assertEqual(sb.scope_flag([MATMUL, PREFILL]), "")
 
+    def test_the_scope_is_spelled_in_the_flags_the_suite_mode_takes(self):
+        """`--ops-only`/`--hf-only` belong to the suite's DEFAULT mode, and this runs fms.
+
+        fms is the only mode that reads `--stacks`; its op suite always runs and `--no-granite`
+        is what drops the models, so there is no models-only run to ask for.
+        """
+        self.assertEqual(sb.SUITE_MODE, "fms")
+        self.assertEqual(sb.suite_scope_args("--ops-only"), ["--no-granite"])
+        self.assertEqual(sb.suite_scope_args("--hf-only"), [])
+        self.assertEqual(sb.suite_scope_args(""), [])
+        # The default mode's own flags never reach the suite: there they would be read, and
+        # `--stacks sendnn` would not be, which is how the old stack went unmeasured.
+        for scope in ("--ops-only", "--hf-only", ""):
+            self.assertNotIn(scope, sb.suite_scope_args(scope))
+
     def test_shards_are_one_per_model_with_every_op_together(self):
         # Models are what exhaust a pod one after another; ops are one suite invocation regardless.
         self.assertEqual(sb.shards_of([MATMUL, SOFTMAX]), ["ops"])
@@ -151,6 +166,42 @@ class ReplicasTest(unittest.TestCase):
     def test_a_floor_above_the_ceiling_is_refused_instead_of_silently_picking_one(self):
         with self.assertRaises(sb.Fail):
             sb.replicas_for(["ops"], 8, 6)
+
+
+class GrantTest(unittest.TestCase):
+    """A missing grant is asked about, not inferred from an error, and named when it bites."""
+
+    def _answer(self, text, rc=0):
+        from types import SimpleNamespace
+
+        return lambda *a, **kw: SimpleNamespace(returncode=rc, stdout=text, stderr="")
+
+    def test_a_refusal_is_read_from_what_the_client_said(self):
+        """Not from a SelfSubjectAccessReview: this account may not create one, and `oc auth
+        can-i` then answers `no` for things it can in fact do -- verified on the cluster, where
+        it said `no` to `patch pods` while the label succeeded. Gating on that would refuse
+        every claim on a correctly granted cluster."""
+        forbidden = (
+            self._answer(
+                'Error from server (Forbidden): pods "x" is forbidden: User "system:serviceaccount:'
+                'torch-spyre-cicd:sendnn-bench" cannot patch resource "pods"',
+                rc=1,
+            )(),
+        )
+        self.assertTrue(sb._refused(forbidden[0]))
+        # A lost compare-and-set is not a refusal: that one is worth waiting out.
+        conflict = self._answer("Error from server (Conflict): the object has been modified", rc=1)()
+        self.assertFalse(sb._refused(conflict))
+        self.assertFalse(sb._refused(self._answer("pod/x labeled")()))
+
+    def test_the_hint_names_the_grant_and_how_to_apply_it(self):
+        hint = sb._grant_hint("patch", "deployments.apps", "scale")
+        self.assertIn("cannot patch deployments.apps --subresource=scale", hint)
+        self.assertIn("oc apply -f extensions/spyre-bench/deploy/sendnn/rbac.yaml", hint)
+        self.assertIn("auth can-i", hint)
+        self.assertIn(sb.NAMESPACE, hint)
+        # The pods form carries no --subresource, so the command it prints is runnable as written.
+        self.assertNotIn("--subresource", sb._grant_hint("patch", "pods"))
 
 
 class CasesFileTest(unittest.TestCase):
