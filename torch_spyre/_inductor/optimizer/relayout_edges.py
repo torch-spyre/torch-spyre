@@ -161,10 +161,9 @@ def read_relayout_edge(
     are EQUAL (residency is free): this records those whose views DIFFER but are
     relayout-compatible, so the producer could stay LX-resident by paying a shuffle,
     priced by the fitted relayout law. The division-independent edge gates (single
-    non-indirect write, activation source, pointwise-or-matmul consumer, ...) mirror
-    ``collect_lx_relayout_plans``, with one addition that only this path has: the sum
-    after a counted loop may read a copy of the loop's carry
-    (``solver_relayout_edge_context``). The per-pair gates (permutation
+    non-indirect write, activation source, pointwise-or-matmul consumer, ...) are
+    ``solver_relayout_edge_context``'s; the sum after a counted loop may read a copy
+    of the loop's carry. The per-pair gates (permutation
     compatibility, projectable ownership on both frames, the law's fitted split
     range) live in ``solver_relayout_pair_price``. ``capacity_bytes`` is the per-core
     LX a destination must fit.
@@ -315,7 +314,7 @@ def read_relayout_edge(
                 continue
             ncores = parent_divs[i].cores_used
             dst_cores = consumer_divs[j].cores_used
-            # The committed collector's consumer rules (#3440): the core
+            # The consumer rules (#3440): the core
             # domains, then the gather rule on the destination view; the
             # geometric half is movement_supported's, inside the pair cost.
             # A split-reduction source takes the completed-reduction

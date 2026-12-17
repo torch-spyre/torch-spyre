@@ -713,9 +713,9 @@ def test_destination_views_are_interned_by_ownership():
     assert _QUARTER_MOD.partition_key == _QUARTER_PLAIN.partition_key
 
 
-def test_consumer_rules_are_shared_with_the_committed_collector(monkeypatch):
+def test_consumer_rules_are_shared_by_the_enumeration_and_the_report(monkeypatch):
     """The consumer half of #3440's movement rules, one function per rule, used
-    by the committed collector and the solver's enumeration alike: the core
+    by the solver's enumeration and the reporting path alike: the core
     domains must be equal or the consumer must span every compute core, and a
     grouped gather (fewer destination owners than source cores) needs a matmul
     consumer, while a permutation or a broadcast destination does not."""
@@ -1489,3 +1489,62 @@ def test_direct_cache_snapshot_scatter_geometry(scheduled, violation):
         )
         assert update.get_read_writes().reads == OrderedSet(reads)
         assert graph.operations == [source, update]
+
+
+@pytest.mark.parametrize(
+    "case", ["a_plain_reader", "reads_twice", "indirect_access", "matmul_one_input"]
+)
+def test_an_edge_is_declined_for_a_consumer_it_cannot_rewire(monkeypatch, case):
+    """The solver's edge gate offers no relayout for a consumer that cannot
+    legally be rewired onto the copy: one that reads the source more than once,
+    reads through an indirect access, or is a matmul without exactly two inputs.
+    A plain reader of the same edge is admitted."""
+    source = SimpleNamespace(
+        name="source",
+        is_indirect=lambda: False,
+        get_numel=lambda: 1024,
+    )
+    other = {
+        "a_plain_reader": [],
+        "reads_twice": [source],
+        "indirect_access": [SimpleNamespace(name="idx", is_indirect=lambda: True)],
+        "matmul_one_input": [],
+    }[case]
+    producer = SimpleNamespace(
+        layout=SimpleNamespace(device_layout=SimpleNamespace(device_size=[32, 32])),
+        get_name=lambda: "source",
+        origins=(),
+    )
+    consumer = SimpleNamespace(get_name=lambda: "consumer", origins=())
+    reads = [source, *other]
+    m, n = Symbol("m"), Symbol("n")
+    for name, value in {
+        "ComputedBuffer": SimpleNamespace,
+        "FixedTiledLayout": SimpleNamespace,
+        "MemoryDep": SimpleNamespace,
+    }.items():
+        monkeypatch.setattr(lx_relayout, name, value)
+    for name, value in {
+        "is_looped": lambda op: False,
+        "_single_write": lambda op, name: source,
+        "_is_activation_source": lambda *a: True,
+        "origin_in_graph": lambda *a: object(),
+        "_supported_consumer_layout": lambda *a: True,
+        "_relayout_consumer_kind_supported": lambda *a, **k: True,
+        "op_read_writes": lambda op: SimpleNamespace(reads=reads, writes=[]),
+        "_is_matmul_op": lambda op: case == "matmul_one_input",
+        "is_partial_lx_read": lambda *a: False,
+        "try_device_coordinates": lambda *a: [m, n],
+        "iteration_space_from_op": lambda op: {m: 32, n: 32},
+    }.items():
+        monkeypatch.setattr(lx_relayout, name, value)
+    program = LoopProgram([producer, consumer], input_names=())
+    context = lx_relayout.solver_relayout_edge_context(
+        SimpleNamespace(graph=None),
+        producer,
+        consumer,
+        "source",
+        {"source": producer},
+        program=program,
+    )
+    assert (context is not None) == (case == "a_plain_reader")

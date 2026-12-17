@@ -79,7 +79,7 @@ from ..pass_utils import (
     try_device_coordinates,
 )
 from ..loop_node import is_loop_carry_storage
-from .utils import _op_num_cores, storage_has_single_writer
+from .utils import storage_has_single_writer
 
 logger = get_inductor_logger("lx_relayout")
 _DESTINATION_PREFIX = "__spyre_lx_relayout__"
@@ -168,7 +168,7 @@ class RelayoutCandidate:
     @property
     def num_cores(self) -> int:
         """The source's core count, carried by the source view (the plan's
-        ``num_cores``, as the committed collector records it)."""
+        ``num_cores``)."""
         return cast(int, self.source_view.num_cores)
 
     @property
@@ -284,7 +284,7 @@ class FiredRelayoutGroup:
 
     def plan(self, source_address: int) -> LXRelayoutPlan:
         c = self.candidate
-        # Recomputed from the views, as the committed collector does. The fired
+        # Recomputed from the views. The fired
         # members share one source division, so they share one reduction.
         completed_producer_cores = (
             tuple(
@@ -578,8 +578,8 @@ def core_domain_rejection(source_num_cores: int, consumer_num_cores: int) -> str
     domain must use every compute core. Contraction requires complete
     partitions, never replicated output.
     The geometric half of that rule is :func:`movement_supported`'s.
-    Shared by the committed collector and the solver's enumeration so the two
-    paths cannot drift."""
+    Shared by the solver's enumeration and its reporting so the two paths
+    cannot drift."""
     if not config.lx_extended_ownership and consumer_num_cores < source_num_cores:
         return "cannot emit: consumer uses fewer physical cores than producer"
     smaller, larger = sorted((source_num_cores, consumer_num_cores))
@@ -1030,12 +1030,9 @@ def solver_relayout_edge_context(
 ) -> tuple | None:
     """Division-independent relayout eligibility of one producer->consumer edge.
 
-    The same structural gates ``collect_lx_relayout_plans`` applies on the
-    committed graph, restricted to what does not depend on a chosen division, so
+    The structural gates of an edge that do not depend on a chosen division, so
     the solver's candidate enumeration can run them once per edge before any
-    per-division-pair work. Two things are the solver's alone. A counted-loop
-    carry is a source only here: the committed path never keeps a carry in
-    LX, and its collector rejects a source that an in-place update reads; of
+    per-division-pair work. A counted-loop carry may be a source; of
     the reductions, the sum after the loop may take the copy
     (``_relayout_consumer_kind_supported``). And both ends of an edge need an
     FX origin in the lowering graph. Returns ``(write_dep, read_dep, producer_coords,
@@ -1142,7 +1139,7 @@ def solver_relayout_edge_context(
         consumer_coords,
         # TODO(#741): host extents. A view split over a padded dim cannot
         # project onto them, so the solver offers no relayout for it. Pad these
-        # together with collect_lx_relayout_plans and materialize_lx_relayouts.
+        # together with materialize_lx_relayouts.
         iteration_space_from_op(producer),
         iteration_space_from_op(consumer),
     )
@@ -1763,374 +1760,6 @@ def completed_reduction_pair_price(
     if features.relayout_run_elems <= 0:
         return None
     return RelayoutPrice(relayout_ns(features, params or CostParams()), fitted=False)
-
-
-def collect_lx_relayout_plans(
-    graph: GraphLowering,
-    *,
-    source_names: set[str] | None = None,
-    ownership_overrides: Mapping[str, TensorWorkDivision] | None = None,
-    unprojectable_sources: list[str] | None = None,
-) -> list[LXRelayoutPlan]:
-    if not config.lx_planner_relayout or config.ktir_emitter:
-        return []
-    if materialized_lx_relayouts(graph):
-        raise RuntimeError("LX relayout planning requires an unmaterialized graph")
-
-    cache: dict = {}
-    operations = {op.get_name(): op for op in all_ops(graph.operations)}
-    reads: dict[str, list[tuple[Operation, MemoryDep]]] = {}
-    for consumer in all_ops(graph.operations):
-        deps = [d for d in op_read_writes(consumer).reads if isinstance(d, MemoryDep)]
-        for dep in deps:
-            reads.setdefault(dep.name, []).append((consumer, dep))
-
-    result: list[LXRelayoutPlan] = []
-    for source_name, consumer_reads in reads.items():
-        if source_names is not None and source_name not in source_names:
-            continue
-        producer = operations.get(source_name)
-        if (
-            not isinstance(producer, ComputedBuffer)
-            or not isinstance(producer.layout, FixedTiledLayout)
-            or (write := _single_write(producer, source_name)) is None
-        ):
-            continue
-        source_view, partial, representable = _per_core_view_on_buf(
-            producer,
-            write,
-            source_name,
-            cache,
-            ownership_override=(ownership_overrides or {}).get(source_name),
-        )
-        source_num_cores = _op_num_cores(producer)
-        # This discovery runs only under a paired-buffer solver (the unit
-        # tests' stub) or the non-co-optimizing anchor pass; no production
-        # solver supports paired buffers since #6951, so this collector and
-        # the completed-reduction offers it makes here are pending removal
-        # with the rest of the dead machinery (#7152). The co-optimizing
-        # path's own discovery (_completed_reduction_for_div) and the
-        # commit-time check (check_completed_reduction_plans) stay live.
-        reduction = (
-            completed_reduction_on_buf(producer, write, source_name)
-            if partial
-            else None
-        )
-        if (
-            source_view is None
-            or not representable
-            or source_view.num_cores != source_num_cores
-            or (partial and reduction is None)
-        ):
-            continue
-
-        # Activation eligibility belongs to the producer, not to an individual
-        # edge. Only updated input caches escape the graph-input exclusion.
-        if not _is_activation_source(graph, operations, producer):
-            continue
-
-        producer_coordinates = try_device_coordinates(
-            producer.layout.device_layout, write, None
-        )
-        if producer_coordinates is None:
-            logger.debug(
-                "rejected LX relayout candidate source=%s: "
-                "cannot represent: producer coordinates are unavailable",
-                source_name,
-            )
-            continue
-        # TODO(#741): host extents, as in solver_relayout_edge_context: a source
-        # split over a padded dim fails to project and the candidate is
-        # rejected.
-        try:
-            work_division_from_view(
-                source_view,
-                producer.layout.device_layout.device_size,
-                producer_coordinates,
-                iteration_space_from_op(producer),
-            )
-        except ValueError as exc:
-            logger.debug(
-                "rejected LX relayout candidate source=%s: "
-                "cannot represent: source ownership cannot be projected to producer: %s",
-                source_name,
-                exc,
-            )
-            continue
-
-        # Relayout copies sharing one source are allocated and materialized as
-        # one atomic group. Any unsupported consumer therefore rejects the
-        # group; supported consumers keep using the original buffer instead.
-        transfers = []
-        seen_consumers = set()
-        rejection_reason = None
-        source_unprojectable_to_consumer = False
-        for consumer, dep in consumer_reads:
-            consumer_name = consumer.get_name()
-            if consumer_name in seen_consumers:
-                rejection_reason = (
-                    "cannot emit: consumer reads the source more than once"
-                )
-                break
-            if not _supported_consumer_layout(graph, producer, consumer, source_name):
-                rejection_reason = (
-                    "cannot emit: consumer is not a supported computed buffer"
-                )
-                break
-            seen_consumers.add(consumer_name)
-            deps = [
-                d for d in op_read_writes(consumer).reads if isinstance(d, MemoryDep)
-            ]
-            if any(d.is_indirect() for d in deps):
-                rejection_reason = "cannot emit: consumer uses indirect access"
-                break
-            view, _, representable = _per_core_view_on_buf(
-                consumer, dep, source_name, cache
-            )
-            # A split reduction makes the consumer's output partial, not its input.
-            if view is None or not representable:
-                rejection_reason = (
-                    "cannot represent: consumer ownership is unrepresentable"
-                )
-                break
-            consumer_num_cores = _op_num_cores(consumer)
-            if reduction is None:
-                rejection_reason = core_domain_rejection(
-                    source_num_cores, consumer_num_cores
-                )
-                if rejection_reason is not None:
-                    break
-            consumer_coordinates = try_device_coordinates(
-                producer.layout.device_layout, dep, None
-            )
-            if consumer_coordinates is None:
-                rejection_reason = (
-                    "cannot represent: consumer coordinates are unavailable"
-                )
-                break
-            if (
-                is_partial_lx_read(producer, dep)
-                and prefix_lx_contraction_axis(producer, consumer) is None
-            ):
-                if not config.lx_extended_ownership:
-                    rejection_reason = "local subrange ownership is disabled"
-                    break
-                if (
-                    reduction is None
-                    and local_lx_subrange_certificate(
-                        graph, producer, consumer, source_view, view
-                    )
-                    is not None
-                ):
-                    continue
-                if (
-                    reduction is not None
-                    or local_lx_subrange_certificate(
-                        graph, producer, consumer, view, view
-                    )
-                    is None
-                ):
-                    rejection_reason = (
-                        "cannot emit: subrange is not local after full-parent relayout"
-                    )
-                    break
-            if reduction is None and view.same_partition(source_view):
-                continue
-            is_matmul = _is_matmul_op(consumer)
-            if is_matmul and len(deps) != 2:
-                rejection_reason = (
-                    "cannot emit: matmul consumer does not have two inputs"
-                )
-                break
-            if not is_matmul and not isinstance(consumer.data, Pointwise):
-                rejection_reason = (
-                    "cannot emit: consumer is neither pointwise nor matmul"
-                )
-                break
-
-            if reduction is None:
-                rejection_reason = grouped_gather_rejection(
-                    consumer, source_num_cores, view
-                )
-                if rejection_reason is not None:
-                    break
-            if consumer_num_cores > source_num_cores:
-                failure = (
-                    "cannot emit: grouped destination does not evenly "
-                    "broadcast the source"
-                )
-            elif reduction is None and view.split_product < source_num_cores:
-                failure = (
-                    "cannot emit: grouped destination does not evenly contract "
-                    "the source"
-                )
-            else:
-                failure = "cannot emit: unsupported ownership transfer"
-
-            try:
-                routes = (
-                    derive_completed_reduction_routes(source_view, view, reduction)
-                    if reduction is not None
-                    else ()
-                )
-                supported = (
-                    bool(routes)
-                    if reduction is not None
-                    else movement_supported(
-                        source_view, view, source_num_cores, consumer_num_cores
-                    )
-                )
-            except (TypeError, ValueError) as exc:
-                rejection_reason = (
-                    f"cannot represent: invalid ownership partition: {exc}"
-                )
-                break
-            if not supported:
-                rejection_reason = failure
-                break
-            consumer_space = iteration_space_from_op(consumer)
-            padded_axis = prefix_lx_contraction_axis(producer, consumer)
-            if padded_axis is not None:
-                if dict(view.work_slice_dims).get(padded_axis, 1) != 1:
-                    rejection_reason = "cannot emit: padded LX contraction splits K"
-                    break
-                # Copy the full physical domain before the logical-K read.
-                # Projecting 832-wide owners onto 800-wide logical quarters
-                # would invent different ownership; the reader owns all K.
-                consumer_coordinates = producer_coordinates
-                consumer_space = iteration_space_from_op(producer)
-            elif is_partial_lx_read(producer, dep):
-                # The local certificate above covers the compact read. The
-                # transfer itself always traverses the complete parent frame.
-                consumer_coordinates = producer_coordinates
-                consumer_space = iteration_space_from_op(producer)
-            transfers.append(
-                (consumer_name, consumer_coordinates, consumer_space, view, routes)
-            )
-
-        # Reuse the ownership comparison and preserve first-consumer order.
-        destinations: list[tuple[PerCoreView, int, tuple, list[str]]] = []
-        if rejection_reason is None:
-            # Both footprint checks are before placement: an invalid or
-            # unsupported candidate size declines this optional relayout,
-            # with the exact reason logged below, leaving the original buffer.
-            # This does not waive layout/codegen validation or catch assertions.
-            try:
-                source_footprint = partition_footprint(producer.layout, source_view)
-            except (TypeError, ValueError) as exc:
-                rejection_reason = f"allocation: source footprint is unavailable: {exc}"
-
-        if rejection_reason is None:
-            for (
-                consumer_name,
-                consumer_coordinates,
-                consumer_space,
-                destination_view,
-                routes,
-            ) in transfers:
-                try:
-                    source_work_division = work_division_from_view(
-                        source_view,
-                        producer.layout.device_layout.device_size,
-                        consumer_coordinates,
-                        consumer_space,
-                    )
-                except ValueError as exc:
-                    rejection_reason = (
-                        "cannot represent: source ownership cannot be projected "
-                        f"to consumer: {exc}"
-                    )
-                    source_unprojectable_to_consumer = True
-                    break
-                if source_work_division is None:
-                    raise RuntimeError(
-                        "LX relayout source lost its certified physical ownership"
-                    )
-                try:
-                    destination_work_division = work_division_from_view(
-                        destination_view,
-                        producer.layout.device_layout.device_size,
-                        consumer_coordinates,
-                        consumer_space,
-                    )
-                except ValueError as exc:
-                    rejection_reason = (
-                        "cannot represent: destination ownership cannot be projected "
-                        f"to consumer: {exc}"
-                    )
-                    break
-                if destination_work_division is None:
-                    raise RuntimeError(
-                        "LX relayout destination lost its certified physical ownership"
-                    )
-                # A completed reduction is exempt: only its finishing cores hold
-                # the source values, so equal ownerships still move data.
-                if reduction is None and (
-                    reason := _unsupported_relayout_transition_reason(
-                        source_work_division, destination_work_division
-                    )
-                ):
-                    rejection_reason = reason
-                    break
-                try:
-                    destination_footprint = partition_footprint(
-                        producer.layout, destination_view
-                    )
-                except (TypeError, ValueError) as exc:
-                    rejection_reason = (
-                        f"allocation: destination footprint is unavailable: {exc}"
-                    )
-                    break
-                for group_view, footprint, group_routes, consumers in destinations:
-                    if (
-                        footprint == destination_footprint
-                        and group_routes == routes
-                        and group_view.same_partition(destination_view)
-                    ):
-                        consumers.append(consumer_name)
-                        break
-                else:
-                    destinations.append(
-                        (
-                            destination_view,
-                            destination_footprint,
-                            routes,
-                            [consumer_name],
-                        )
-                    )
-
-        if rejection_reason is None:
-            result.extend(
-                LXRelayoutPlan(
-                    source_name=source_name,
-                    consumer_names=tuple(consumer_names),
-                    source_view=source_view,
-                    destination_view=destination_view,
-                    num_cores=source_num_cores,
-                    source_footprint_bytes=source_footprint,
-                    destination_footprint_bytes=destination_footprint,
-                    completed_producer_cores=tuple(core for core, _ in routes),
-                    completed_reduction_positions=(
-                        reduction.core_slots if reduction is not None else ()
-                    ),
-                )
-                for (
-                    destination_view,
-                    destination_footprint,
-                    routes,
-                    consumer_names,
-                ) in destinations
-            )
-        if rejection_reason is not None:
-            if unprojectable_sources is not None and source_unprojectable_to_consumer:
-                unprojectable_sources.append(source_name)
-            logger.debug(
-                "rejected LX relayout candidate source=%s consumers=%s: %s",
-                source_name,
-                tuple(consumer.get_name() for consumer, _ in consumer_reads),
-                rejection_reason,
-            )
-    return result
 
 
 def validate_relayout_spans(plan: LXRelayoutPlan) -> None:

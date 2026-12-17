@@ -218,7 +218,7 @@ lx_solver_relayout: bool = os.getenv("SPYRE_LX_SOLVER_RELAYOUT", "1").lower() in
 # alone. Independent of SPYRE_LX_PLANNER_RELAYOUT (which turns off every
 # optional relayout) and SPYRE_LX_SOLVER_RELAYOUT (which gates the solver's
 # relayout offers in general): this switch is read where a completed-reduction
-# copy is discovered, on both the solver path and the committed collector.
+# copy is discovered.
 lx_completed_reduction_relayout: bool = os.getenv(
     "SPYRE_LX_COMPLETED_REDUCTION_RELAYOUT", "1"
 ).lower() in (

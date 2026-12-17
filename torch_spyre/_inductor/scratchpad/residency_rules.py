@@ -404,7 +404,7 @@ TRANSFER_CERTIFICATES = (
         "integral core ratio; complete disjoint partitions; "
         "larger domain uses every compute core; physical spans stay separate",
         (
-            "test_solver_relayout_candidates.py::test_consumer_rules_are_shared_with_the_committed_collector",
+            "test_solver_relayout_candidates.py::test_consumer_rules_are_shared_by_the_enumeration_and_the_report",
         ),
         ("test_solver_relayout_e2e.py::test_k_projection_rope_complete_contraction",),
     ),
