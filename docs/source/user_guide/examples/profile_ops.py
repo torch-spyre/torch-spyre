@@ -890,10 +890,7 @@ def _relayout_workload():
     import torch_spyre._inductor.wsr.propagate_named_dims as pnd
     from torch._inductor.codecache import FxGraphCache
     from torch_spyre._inductor import config, spyre_hint
-    from torch_spyre._inductor.scratchpad.allocator import (
-        CoOptimizingAllocator,
-        select_allocator,
-    )
+    from torch_spyre._inductor.scratchpad.allocator import select_allocator
 
     global _PREPARE
     if RL_MODE not in ("on", "off"):
@@ -906,10 +903,7 @@ def _relayout_workload():
     # Ask the allocator the compile will use, so a solver that does not decide
     # relayouts stops here with its name rather than as a FAILED run per config.
     allocator = select_allocator()
-    if not (
-        isinstance(allocator, CoOptimizingAllocator)
-        and allocator.layout_planning.decides_lx_relayouts()
-    ):
+    if not allocator.decides_lx_relayouts:
         raise SystemExit(
             f"relayout needs a layout solver that decides LX relayouts; "
             f"LAYOUT_SOLVER={config.layout_solver!r} does not (use cpsat)"

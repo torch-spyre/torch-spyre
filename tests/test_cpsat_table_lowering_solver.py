@@ -203,14 +203,13 @@ def test_the_allocator_builds_no_cost_for_a_solver_that_ranks_auto_tilings_itsel
     solver.chooses_tilings.return_value = True
     solver.ranks_auto_tilings_by_cost.return_value = ranks_by_cost
     solver.plan.return_value = []
-    allocator = allocator_module.CoOptimizingAllocator(
-        # Never built: the test hands _solve the mock directly.
+    settings = allocator_module.AllocatorSettings(
+        # Never built: the test hands the solve the mock directly.
         layout_planning=allocator_module.SAFamily,
         size=0,
     )
     graph = SimpleNamespace(operations=[], get_output_names=lambda: [])
-    allocator._hardware = SPYRE_V1
-    allocator._optimization_graph = SpyreOptimizationGraph(solve=SolveFacts())
+    optimization_graph = SpyreOptimizationGraph(solve=SolveFacts())
     with (
         config.patch({"auto_coarse_tiling": auto_coarse_tiling}),
         mock.patch(
@@ -218,7 +217,14 @@ def test_the_allocator_builds_no_cost_for_a_solver_that_ranks_auto_tilings_itsel
             return_value=[],
         ) as mem_usage,
     ):
-        allocator._solve(solver, graph, program=LoopProgram([], input_names=()))
+        allocator_module.solve_allocation(
+            solver,
+            graph,
+            optimization_graph,
+            SPYRE_V1,
+            program=LoopProgram([], input_names=()),
+            settings=settings,
+        )
     solver.plan.assert_called_once_with(0 if built else None)
     assert mem_usage.called == built
 

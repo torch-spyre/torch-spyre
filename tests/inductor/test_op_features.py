@@ -328,7 +328,7 @@ class SymbolicTiledFeatureTest(TestCase):
     ``explain()`` (the ``SPYRE_DUMP_COST`` report path) is deliberately NOT
     covered here: it is reached only from ``dump_cost_model``'s dump hook on the
     deterministic pre-scheduling extraction, never from
-    ``CoOptimizingAllocator``'s symbolic path -- so it never sees a symbolic
+    ``plan_allocation``'s symbolic path -- so it never sees a symbolic
     feature and there is no regression surface to test.
 
     Tests that model the co-optimizer's objective take its derate settings from
@@ -576,7 +576,7 @@ class SymbolicTiledFeatureTest(TestCase):
         )
 
     def test_predict_by_bundle_handles_a_mixed_symbolic_and_concrete_bundle(self):
-        """``predict_by_bundle`` -- what ``CoOptimizingAllocator._solve`` actually
+        """``predict_by_bundle`` -- what ``allocator.solve_allocation`` actually
         calls (allocator.py:1845) -- groups ``operations`` via
         ``fusion.estimate_bundles`` before any op reaches ``predict_ops``. Real IR
         operations aren't available from this JSON fixture, so the grouping is

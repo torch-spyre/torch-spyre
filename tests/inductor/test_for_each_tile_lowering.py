@@ -3015,7 +3015,7 @@ class TestDrainMaterialization(unittest.TestCase):
 
         # The validator reads op read/writes, which need an active graph
         # handler (op.get_read_writes -> V.graph.sizevars), exactly as in the
-        # production call site inside _prepare_buffers.
+        # production call site inside prepare_buffers.
         with V.set_graph_handler(graph):
             return boundary_clones_module.validated_drain_plans(
                 graph,

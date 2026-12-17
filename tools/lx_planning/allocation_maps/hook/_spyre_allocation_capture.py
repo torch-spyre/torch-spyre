@@ -52,8 +52,8 @@ from torch_spyre._inductor.scratchpad import allocator as allocator_module
 from torch_spyre._inductor.optimizer.ortools_family import OrToolsFamily
 
 _FRAME_RE = regex.compile(r'File "([^"]+)", line (\d+)')
-_ORIGINAL_POST_SOLVE = allocator_module.CoOptimizingAllocator._post_solve
-_ORIGINAL_SOLVE = allocator_module.CoOptimizingAllocator._solve
+_ORIGINAL_POST_SOLVE = allocator_module.post_solve
+_ORIGINAL_SOLVE = allocator_module.solve_allocation
 _ORIGINAL_EXTRACT = OrToolsFamily._extract
 
 
@@ -72,12 +72,19 @@ def _capture_extract(self, solver, bufs):
     return result
 
 
-def _capture_solve(self, solver, graph, *args, **kwargs):
-    # Forward every other argument unchanged: the allocator's _solve signature
-    # gains keyword-only inputs over time, and this wrapper must not pin it.
-    allocation = _ORIGINAL_SOLVE(self, solver, graph, *args, **kwargs)
+# What the last solve left for the post-solve capture: the settings it was made
+# with and the CP-SAT slot spans. A compile plans one graph at a time, so the
+# solve and the post-solve that follows it are consecutive.
+_LAST_SOLVE: dict = {}
+
+
+def _capture_solve(solver, graph, optimization_graph, *args, **kwargs):
+    # Forward every other argument unchanged: solve_allocation's signature gains
+    # keyword-only inputs over time, and this wrapper must not pin it.
+    allocation = _ORIGINAL_SOLVE(solver, graph, optimization_graph, *args, **kwargs)
     family = getattr(solver, "family", None)
-    self._capture_slot_spans = (
+    _LAST_SOLVE["settings"] = kwargs.get("settings")
+    _LAST_SOLVE["slot_spans"] = (
         getattr(family, "_capture_slot_spans", {} if not allocation else None)
         if isinstance(family, OrToolsFamily)
         else None
@@ -86,7 +93,7 @@ def _capture_solve(self, solver, graph, *args, **kwargs):
 
 
 OrToolsFamily._extract = _capture_extract
-allocator_module.CoOptimizingAllocator._solve = _capture_solve
+allocator_module.solve_allocation = _capture_solve
 
 
 def _node_record(node: torch.fx.Node) -> dict:
@@ -300,6 +307,7 @@ def _graph_edges(graph):
 
 
 def _capture_pre_commit(allocator, graph, allocation, accepted_lx_relayouts):
+    # ``allocator`` is the AllocatorSettings of the solve that just ran.
     try:
         aot_path, model_name, nth_graph = get_aot_compilation_context()
         aot_graph_name = get_aot_graph_name()
@@ -333,7 +341,7 @@ def _capture_pre_commit(allocator, graph, allocation, accepted_lx_relayouts):
     }
     # CP-SAT boxes use solver slots: operation i writes at 2*i and a cut's
     # optional copy executes at 2*i+1. These are not buffer.uses indices.
-    spans = allocator._capture_slot_spans
+    spans = _LAST_SOLVE.get("slot_spans")
     if spans is None or set(spans) != {buffer.name for buffer in allocation}:
         raise ValueError("CP-SAT solved slot spans unavailable for capture")
 
@@ -502,7 +510,7 @@ def _capture_pre_commit(allocator, graph, allocation, accepted_lx_relayouts):
         "inductor_graph_name": getattr(graph, "name", None),
         "inductor_graph_id": getattr(graph, "graph_id", None),
         "inductor_post_grad_graph_id": getattr(graph, "post_grad_graph_id", None),
-        "allocator": type(allocator).__name__,
+        "allocator": "plan_allocation",
         "solver": (
             allocator.layout_planning.__name__
             if allocator.layout_planning is not None
@@ -535,9 +543,11 @@ def _capture_pre_commit(allocator, graph, allocation, accepted_lx_relayouts):
         stream.flush()
 
 
-def _capture_post_solve(self, graph, allocation, accepted_lx_relayouts):
+def _capture_post_solve(graph, allocation, accepted_lx_relayouts, drain_plans, carry):
     try:
-        _capture_pre_commit(self, graph, allocation, accepted_lx_relayouts)
+        _capture_pre_commit(
+            _LAST_SOLVE["settings"], graph, allocation, accepted_lx_relayouts
+        )
     except Exception:  # noqa: BLE001 - log capture errors; never break compilation
         # Inspection is best effort, but an omitted record must be visible.
         with _LOCK, _STATUS_PATH.open("a", encoding="utf-8") as stream:
@@ -551,7 +561,9 @@ def _capture_post_solve(self, graph, allocation, accepted_lx_relayouts):
                 )
                 + "\n"
             )
-    return _ORIGINAL_POST_SOLVE(self, graph, allocation, accepted_lx_relayouts)
+    return _ORIGINAL_POST_SOLVE(
+        graph, allocation, accepted_lx_relayouts, drain_plans, carry
+    )
 
 
-allocator_module.CoOptimizingAllocator._post_solve = _capture_post_solve
+allocator_module.post_solve = _capture_post_solve

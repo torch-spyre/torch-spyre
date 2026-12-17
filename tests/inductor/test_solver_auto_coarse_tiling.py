@@ -60,6 +60,7 @@ from torch_spyre._inductor.optimizer.division_menus import (
     _spec_within_read_distance,
 )
 from torch_spyre._inductor.scratchpad.allocator import (
+    division_menus,
     select_allocator,
 )
 from torch_spyre._inductor.scratchpad.coarse_tiling import (
@@ -833,7 +834,7 @@ class DiscoveryReadDistanceTests(unittest.TestCase):
         cfg = {**self._AUTO_CFG, **overrides}
         with ts_inductor_config.patch(cfg):
             alloc = select_allocator()
-            return alloc._division_menus()._tiling_candidates(op, cfg["sencores"])
+            return division_menus(alloc)._tiling_candidates(op, cfg["sencores"])
 
     def test_untiled_dropped_for_overspan_unhinted_op(self):
         op = _pointwise_op(_OVERFLOW_SHAPE)

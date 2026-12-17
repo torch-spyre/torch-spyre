@@ -93,7 +93,7 @@ from torch_spyre._inductor.optimizer import cd_buffers as cd_buffers_module
 from torch_spyre._inductor.scratchpad import boundary_clones as boundary_clones_module
 from torch_spyre._inductor.scratchpad import coarse_tiling as coarse_tiling_module
 from torch_spyre._inductor.scratchpad import lx_relayout
-from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+from torch_spyre._inductor.scratchpad.allocator import AllocatorSettings, division_menus
 from torch_spyre._inductor.scratchpad.plan_solver import CoreDivisionAndTiling
 from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
 from torch_spyre._inductor.optimizer.solver_inputs import cd_parent_relayout_candidates
@@ -4062,7 +4062,7 @@ class TestSpanFloors(unittest.TestCase):
         op = _computed_buffer((8,), name="infeasible_floors")
         output_td = _tensor_dep("infeasible_floors", (8,), (o,))
         graph = MagicMock(operations=[op])
-        allocator = CoOptimizingAllocator(_UNBUILT_SOLVER, size=1)
+        allocator = AllocatorSettings(_UNBUILT_SOLVER, size=1)
         with self._context_inputs(
             op,
             {o: 8, r0: 8, r1: 8},
@@ -4074,7 +4074,7 @@ class TestSpanFloors(unittest.TestCase):
                 _work_distribution_op(op, max_cores=32)
             defer_work_division(graph)
             with self.assertRaises(Unsupported) as solve:
-                allocator._division_menus()._enumerate_core_divisions(op, 32, graph)
+                division_menus(allocator)._enumerate_core_divisions(op, 32, graph)
         self.assertEqual(str(solve.exception), str(no_solve.exception))
         # Raised by the fallback, not by the menu alone: dividing the deferred
         # op took it off the deferred set.
@@ -4459,7 +4459,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
 
         Returns ``(plans, built, solved, editor_cls)``, with buffers by name.
         """
-        allocator = CoOptimizingAllocator(OrToolsFamily, size=4096)
+        allocator = AllocatorSettings(OrToolsFamily, size=4096)
         with ExitStack() as stack:
             stack.enter_context(self._patches())
             for target, kwargs in (
@@ -4517,16 +4517,15 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             plans = boundary_clones_module.validated_drain_plans(
                 graph, division_is_fixed=False, program=program
             )
-            allocator._validated_drain_plans = plans
             with patch.object(
                 reader_module, "validated_drain_plans", return_value=plans
             ):
-                allocator._optimization_graph = SpyreOptimizationGraph(
+                optimization_graph = SpyreOptimizationGraph(
                     solve=reader_module.read_solve_facts(
                         graph, SolveReadOptions(program), division_is_fixed=False
                     )
                 )
-            facts = allocator._optimization_graph.solve
+            facts = optimization_graph.solve
             facts.pairs = read_division_pairs(
                 graph,
                 {
@@ -4536,7 +4535,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                 facts,
             )
             built, carry = cd_buffers_module.build_cd_bound_buffers(
-                allocator._optimization_graph,
+                optimization_graph,
                 graph,
                 {},
                 division_inputs_module.DivisionMap(divisions, set()),
@@ -4962,7 +4961,6 @@ class TestCarryWriterEdges(unittest.TestCase):
         storage._loop_carry_record = record
         self.update._loop_carry_record = record
         self.graph.graph_outputs = [TensorBox(StorageBox(self.update))]
-        self.allocator = CoOptimizingAllocator(_UNBUILT_SOLVER, size=1)
         self.residency = {"storage": None}
 
     def _op(self, name, reads, size=SHAPE, body=Pointwise):
@@ -5033,7 +5031,7 @@ class TestCarryWriterEdges(unittest.TestCase):
         carry = carry_ownership(
             SpyreOptimizationGraph(solve=facts), indices, self.residency
         )
-        self.allocator._carry_ownership = carry
+        self.carry = carry
         self.facts = facts
         return carry
 
@@ -5072,16 +5070,12 @@ class TestCarryWriterEdges(unittest.TestCase):
         )
         storage = LifetimeBoundBuffer("storage", 2048, [0, 1])
         with self.assertLogs(allocator_module.logger, "WARNING") as logs:
-            allocator_module.warn_spilled_carries(
-                [storage], self.allocator._carry_ownership
-            )
+            allocator_module.warn_spilled_carries([storage], self.carry)
         self.assertEqual(len(logs.output), 1)
         self.assertIn("copy_back, copy_back_2", logs.output[0])
         storage.address = 0
         with self.assertNoLogs(allocator_module.logger, "WARNING"):
-            allocator_module.warn_spilled_carries(
-                [storage], self.allocator._carry_ownership
-            )
+            allocator_module.warn_spilled_carries([storage], self.carry)
 
     def test_writer_without_an_edge_keeps_the_storage_in_hbm_and_warns_once(self):
         """A ``Loops`` body records no write, so the second copy-back has no
@@ -5100,7 +5094,7 @@ class TestCarryWriterEdges(unittest.TestCase):
         with self.assertNoLogs(allocator_module.logger, "WARNING"):
             allocator_module.warn_spilled_carries(
                 [LifetimeBoundBuffer("storage", 2048, [0, 1])],
-                self.allocator._carry_ownership,
+                self.carry,
             )
 
     def _relayout_sources_offered(self):
@@ -5120,9 +5114,8 @@ class TestCarryWriterEdges(unittest.TestCase):
                 )
             }
         }
-        self.allocator._optimization_graph = SpyreOptimizationGraph(solve=self.facts)
         relayouts = cd_parent_relayout_candidates(
-            self.allocator._optimization_graph,
+            SpyreOptimizationGraph(solve=self.facts),
             "reader",
             [CoreDivisionAndTiling()],
             ["storage"],
@@ -5142,9 +5135,7 @@ class TestCarryWriterEdges(unittest.TestCase):
         copy-back could get the values from before it."""
         self._copy_back("copy_back")
         self.assertEqual(self._relayout_sources_offered(), [])
-        self.assertEqual(
-            self.allocator._carry_ownership.writers, {"storage": ["copy_back"]}
-        )
+        self.assertEqual(self.carry.writers, {"storage": ["copy_back"]})
 
 
 class TestCloneDivisionMatching(unittest.TestCase):
@@ -5239,13 +5230,13 @@ class TestCloneDivisionMatching(unittest.TestCase):
         self.assertEqual(matches, {"consumer": []})
 
 
-class TestCoOptimizingAllocator(unittest.TestCase):
+class TestAllocatorSettings(unittest.TestCase):
     def test_deferred_direct_read_restickify_keeps_committed_division(self):
         head, sequence = _isym("head"), _isym("sequence")
         op = _computed_buffer((2, 128, 1024), name="direct_read_restickify")
         op._read_copy_elision_record = MagicMock()
         graph = MagicMock(operations=[op])
-        allocator = CoOptimizingAllocator(_UNBUILT_SOLVER, size=1)
+        allocator = AllocatorSettings(_UNBUILT_SOLVER, size=1)
         fixed = CoreDivisionAndTiling(splits={head: 2, sequence: 16})
 
         with (
@@ -5273,7 +5264,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
             patch.object(DivisionMenus, "_enumerate_core_divisions") as enumerate_divs,
         ):
             divisions = division_map_of(
-                allocator._division_menus().build(graph, program=LoopProgram(graph))
+                division_menus(allocator).build(graph, program=LoopProgram(graph))
             ).divisions
 
         self.assertEqual(divisions[op.name], [fixed])
@@ -5366,7 +5357,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
         rw = MagicMock()
         rw.writes = [MagicMock(index=0)]
         rw.reads = []
-        allocator = CoOptimizingAllocator(_UNBUILT_SOLVER, size=1)
+        allocator = AllocatorSettings(_UNBUILT_SOLVER, size=1)
 
         fixed = CoreDivisionAndTiling(splits={1: 2})
         with (
@@ -5391,7 +5382,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
             # Not an enumeration, so a solver may not generate divisions for
             # this op: the committed one is all it is allowed.
             self.assertEqual(
-                allocator._division_menus()._enumerate_core_divisions(op, max_cores=32),
+                division_menus(allocator)._enumerate_core_divisions(op, max_cores=32),
                 ([fixed], False),
             )
 
@@ -5406,7 +5397,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
         batch, m = _isym("batch"), _isym("m")
         op = _computed_buffer((4, 64), name="over_budget_out")
         graph = MagicMock(operations=[op])
-        allocator = CoOptimizingAllocator(_UNBUILT_SOLVER, size=1)
+        allocator = AllocatorSettings(_UNBUILT_SOLVER, size=1)
         over_budget = {batch: 4, m: 16}  # 64 cores against a 32-core budget
         rw = MagicMock(
             writes=[MemoryDep(op.name, 64 * batch + m, (batch, m), (4, 64))],
@@ -5435,7 +5426,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
                 AssertionError, r"over_budget_out: .*over the 32-core budget"
             ),
         ):
-            allocator._division_menus().build(graph, program=LoopProgram(graph))
+            division_menus(allocator).build(graph, program=LoopProgram(graph))
 
     def test_a_tiling_the_applied_graph_outgrew_is_refused(self):
         """A tiled buffer's applied footprint must fit the one it was placed at."""
@@ -5482,8 +5473,8 @@ class TestDeferredWorkDivision(unittest.TestCase):
     """Work division left to the co-optimizing LX solve (``defer_work_division``)."""
 
     def test_solve_decides_work_division_matches_select_allocator(self):
-        """The predicate holds exactly where ``select_allocator`` builds a
-        ``CoOptimizingAllocator`` that chooses every split itself, and never
+        """The predicate holds exactly where ``select_allocator`` returns
+        settings whose solve chooses every split itself, and never
         when LX planning is off or the config is refused."""
         from torch_spyre._inductor.optimizer import ortools_family
 
@@ -5525,7 +5516,7 @@ class TestDeferredWorkDivision(unittest.TestCase):
                     allocator = None
                 expected = (
                     lx_planning
-                    and isinstance(allocator, CoOptimizingAllocator)
+                    and allocator is not None
                     and not allocator.pin_divisions
                 )
                 self.assertEqual(
@@ -5851,7 +5842,7 @@ class TestFp8MatmulConsumerAlignment(unittest.TestCase):
 
     def setUp(self):
         self.m, self.n = _isym("m"), _isym("n")
-        self.allocator = CoOptimizingAllocator(MagicMock(), size=1)
+        self.allocator = AllocatorSettings(MagicMock(), size=1)
 
     def test_consumer_map(self):
         """Only direct readers of an fp8 matmul are aligned; operand producers
@@ -5922,7 +5913,7 @@ class TestFp8MatmulConsumerAlignment(unittest.TestCase):
             ),
         ):
             consumer = _computed_buffer((4, 4096), "mul")
-            got = self.allocator._division_menus()._seed_aligned_division(
+            got = division_menus(self.allocator)._seed_aligned_division(
                 consumer, mm, 32, {}
             )
         return None if got is None else got.splits
@@ -5981,9 +5972,7 @@ class TestFp8MatmulConsumerAlignment(unittest.TestCase):
         ):
             graph = MagicMock(operations=list(ops.values()))
             division_map = division_map_of(
-                self.allocator._division_menus().build(
-                    graph, program=LoopProgram(graph)
-                )
+                division_menus(self.allocator).build(graph, program=LoopProgram(graph))
             )
         self.assertEqual(
             division_map.divisions,
@@ -6012,11 +6001,11 @@ class TestFp8MatmulConsumerAlignmentOnDevice(unittest.TestCase):
                 qa, qb, scale_a=sa, scale_b=sb, bias=bias, out_dtype=torch.float16
             )
 
-        plan = allocator_module.CoOptimizingAllocator.plan_allocation
+        plan = allocator_module.plan_allocation
         planned = []
 
-        def plan_and_record(allocator, graph, **kwargs):
-            plan(allocator, graph, **kwargs)
+        def plan_and_record(graph, settings, **kwargs):
+            plan(graph, settings, **kwargs)
             seeds = division_menus_module._fp8_matmul_consumer_seeds(graph)
             planned.extend(
                 "lx" in mm.get_layout().allocation for (mm,) in seeds.values()
@@ -6040,11 +6029,7 @@ class TestFp8MatmulConsumerAlignmentOnDevice(unittest.TestCase):
                     "torch_spyre._inductor.scheduler.demote_lx_relayout_group",
                     wraps=lx_relayout.demote_lx_relayout_group,
                 ) as demote,
-                patch.object(
-                    allocator_module.CoOptimizingAllocator,
-                    "plan_allocation",
-                    plan_and_record,
-                ),
+                patch.object(allocator_module, "plan_allocation", plan_and_record),
             ):
                 out = torch.compile(scaled_mm)(
                     qa, qb, s.to(dev), s.to(dev), bias.to(dev)

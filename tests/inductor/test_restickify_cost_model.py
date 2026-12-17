@@ -731,11 +731,40 @@ def test_projection_declines_without_a_universal_proof(
         ]
 
 
-def _prepared(allocator, graph, program):
+def _prepared(settings, graph, program):
     """The solve's buffers for ``graph``, built as ``plan_allocation`` builds them:
-    the optimization graph first, then the buffers read from it."""
-    allocator._build_optimization_graph(graph, program=program)
-    return allocator._prepare_buffers(graph, program=program)
+    the optimization graph first, then the buffers read from it. Returns the
+    buffers, the optimization graph and the card."""
+    from torch_spyre._inductor.optimizer.cd_buffers import prepare_buffers
+    from torch_spyre._inductor.scratchpad import allocator as am
+
+    optimization_graph, hardware = am.build_optimization_graph(
+        graph, settings, program=program
+    )
+    buffers, _ = prepare_buffers(
+        optimization_graph,
+        graph,
+        program=program,
+        size=settings.size,
+        layout_planning=settings.layout_planning,
+        cost_params=am._COST_PARAMS,
+    )
+    return buffers, optimization_graph, hardware
+
+
+def _solved(settings, graph, program, prepared):
+    """The solve over what ``_prepared`` returned."""
+    from torch_spyre._inductor.scratchpad import allocator as am
+
+    buffers, optimization_graph, hardware = prepared
+    return am.solve_allocation(
+        am.build_solver(settings, hardware, buffers),
+        graph,
+        optimization_graph,
+        hardware,
+        program=program,
+        settings=settings,
+    )
 
 
 def test_real_allocator_keeps_proven_priced_direct_read_candidates(
@@ -746,7 +775,10 @@ def test_real_allocator_keeps_proven_priced_direct_read_candidates(
         commit_iteration_space_ownership,
         iteration_space_from_op,
     )
-    from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+    from torch_spyre._inductor.scratchpad.allocator import (
+        AllocatorSettings,
+        division_menus,
+    )
     from torch_spyre._inductor.optimizer.ortools_family import OrToolsFamily
 
     graph, stage, consumer = staged_transport_graph
@@ -755,19 +787,19 @@ def test_real_allocator_keeps_proven_priced_direct_read_candidates(
     commit_iteration_space_ownership(consumer, committed)
     original_body = consumer.data
     original_ownership = consumer.iteration_space_ownership
-    allocator = CoOptimizingAllocator(OrToolsFamily, size=2**20)
-    ordinary, _ = allocator._division_menus()._enumerate_core_divisions(
+    allocator = AllocatorSettings(OrToolsFamily, size=2**20)
+    ordinary, _ = division_menus(allocator)._enumerate_core_divisions(
         consumer, config.sencores
     )
     assert len(ordinary) > 1
     # No hand-built menu: go through the same candidate, clone and relayout
     # construction as the real joint solve.
     program = LoopProgram(graph.operations, input_names=())
-    buffers = _prepared(allocator, graph, program)
+    prepared = _prepared(allocator, graph, program)
+    buffers = prepared[0]
     actual = next(buf for buf in buffers if buf.name == consumer.name)
     assert actual.core_divisions == ordinary
-    solver = allocator._build_solver(buffers)
-    result = allocator._solve(solver, graph, program=program)
+    result = _solved(allocator, graph, program, prepared)
     selected = next(buf for buf in result if buf.name == consumer.name)
     chosen = selected.core_divisions[selected.chosen_division]
     direct = pricing_operations(graph, buffers)[0]
@@ -795,7 +827,9 @@ def test_a_projected_direct_read_is_priced_with_its_consumer_s_executions(
         commit_iteration_space_ownership,
         iteration_space_from_op,
     )
-    from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+    from torch_spyre._inductor.scratchpad.allocator import (
+        AllocatorSettings,
+    )
     from torch_spyre._inductor.optimizer.ortools_family import OrToolsFamily
 
     graph, stage, consumer = staged_transport_graph
@@ -813,10 +847,9 @@ def test_a_projected_direct_read_is_priced_with_its_consumer_s_executions(
         return features
 
     monkeypatch.setattr(cost_features, "extract_op_features", spy)
-    allocator = CoOptimizingAllocator(OrToolsFamily, size=2**20)
+    allocator = AllocatorSettings(OrToolsFamily, size=2**20)
     with config.patch({"_cpsat_warn_on_cost_expr": False}):
-        buffers = _prepared(allocator, graph, program)
-        allocator._solve(allocator._build_solver(buffers), graph, program=program)
+        _solved(allocator, graph, program, _prepared(allocator, graph, program))
     stand_ins = [entry for entry in priced if not entry[0]]
     assert stand_ins, "no projected direct read was priced"
     for _is_consumer, stands_in_for, features in stand_ins:
@@ -906,7 +939,7 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
             monkeypatch.setattr(
                 dm, "has_resolved_work_div_hint", lambda op: op is consumer
             )
-        allocator = am.CoOptimizingAllocator(OrToolsFamily, size=2**20)
+        allocator = am.AllocatorSettings(OrToolsFamily, size=2**20)
         if failure in ("source_clone", "relayout"):
             from torch_spyre._inductor.scratchpad.plan_solver import (
                 CoreDivisionAndTiling,
@@ -945,7 +978,7 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
                     LoopProgram(graph.operations, input_names=()),
                 )
             return
-        buffers = _prepared(
+        buffers, _, _ = _prepared(
             allocator, graph, LoopProgram(graph.operations, input_names=())
         )
         actual = next(buf for buf in buffers if buf.name == consumer.name)

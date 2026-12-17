@@ -8843,7 +8843,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             division_inputs as division_inputs_module,
         )
         from torch_spyre._inductor.scratchpad import utils as utils_module
-        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+        from torch_spyre._inductor.scratchpad.allocator import AllocatorSettings
         from torch_spyre._inductor.scratchpad.plan_solver import (
             CoreDivisionAndTiling,
             _check_in_place_relationships,
@@ -8885,9 +8885,8 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             OrToolsFamily,
         )
 
-        allocator = CoOptimizingAllocator(OrToolsFamily, size=4096)
+        allocator = AllocatorSettings(OrToolsFamily, size=4096)
         drain_plans = {"carry": SimpleNamespace(storage_name="carry", collective=None)}
-        allocator._validated_drain_plans = drain_plans
         divisions = {op.name: [CoreDivisionAndTiling(splits={})] for op in ops}
         mem_usage = {
             name: {"size": 128, "op_inputs": reads} for name, reads in inputs.items()
@@ -8923,15 +8922,15 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             ),
         ):
             program = LoopProgram(graph.operations, input_names=())
-            allocator._optimization_graph = SpyreOptimizationGraph(
+            optimization_graph = SpyreOptimizationGraph(
                 solve=reader_module.read_solve_facts(
                     graph, SolveReadOptions(program), division_is_fixed=False
                 )
             )
-            in_place = in_place_candidates(allocator._optimization_graph)
+            in_place = in_place_candidates(optimization_graph)
             self.assertEqual(in_place["reader"], ["carry"])
             built, _ = cd_buffers_module.build_cd_bound_buffers(
-                allocator._optimization_graph,
+                optimization_graph,
                 graph,
                 in_place,
                 division_inputs_module.DivisionMap(divisions, set()),
@@ -8974,7 +8973,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         from torch_spyre._inductor.optimizer import (
             division_inputs as division_inputs_module,
         )
-        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+        from torch_spyre._inductor.scratchpad.allocator import AllocatorSettings
         from torch_spyre._inductor.optimizer.ortools_family import (
             OrToolsFamily,
         )
@@ -8983,7 +8982,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         graph = SimpleNamespace(operations=ops, graph_input_names=[])
         program = LoopProgram(graph.operations, input_names=())
         ops[0], ops[1] = ops[1], ops[0]
-        allocator = CoOptimizingAllocator(OrToolsFamily, size=4096)
+        allocator = AllocatorSettings(OrToolsFamily, size=4096)
         with (
             patch.dict(os.environ, {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
             self.assertRaisesRegex(RuntimeError, "_build_cd_bound_buffers.*stale"),

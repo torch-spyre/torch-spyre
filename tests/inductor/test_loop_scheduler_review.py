@@ -410,17 +410,17 @@ def test_deferred_division_when_the_solve_fails(case):
     the pass runs up front."""
     fn, make_args, extra_patch = _CASES[case]
     left: list = []
-    real_solve = allocator_module.CoOptimizingAllocator._solve
+    real_solve = allocator_module.solve_allocation
 
-    def fail(self, solver, graph, **kwargs):
-        if self.layout_planning is OrToolsFamily:
+    def fail(solver, graph, *args, settings, **kwargs):
+        if settings.layout_planning is OrToolsFamily:
             left.append(set(work_division.deferred_work_division(graph)))
             raise SolveError("forced by the test")
-        return real_solve(self, solver, graph, **kwargs)
+        return real_solve(solver, graph, *args, settings=settings, **kwargs)
 
     @contextlib.contextmanager
     def patch():
-        with mock.patch.object(allocator_module.CoOptimizingAllocator, "_solve", fail):
+        with mock.patch.object(allocator_module, "solve_allocation", fail):
             yield
 
     args = make_args()

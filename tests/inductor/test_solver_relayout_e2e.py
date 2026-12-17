@@ -2064,18 +2064,18 @@ def _run_prefix_linear_case(monkeypatch, *, mode):
                 removed_candidates.extend(result.pop(parent, []))
         return result
 
-    real_post_solve = alloc_mod.CoOptimizingAllocator._post_solve
+    real_post_solve = alloc_mod.post_solve
 
-    def post_solve(allocator, graph, allocation, plans):
+    def post_solve(graph, allocation, *args):
         source_residency.extend(
             (buffer.name, buffer.address)
             for buffer in allocation
             if buffer.name in prefix_sources
         )
-        return real_post_solve(allocator, graph, allocation, plans)
+        return real_post_solve(graph, allocation, *args)
 
     monkeypatch.setattr(cd_buffers_mod, "cd_parent_relayout_candidates", tables)
-    monkeypatch.setattr(alloc_mod.CoOptimizingAllocator, "_post_solve", post_solve)
+    monkeypatch.setattr(alloc_mod, "post_solve", post_solve)
 
     rejected, restored, final_kernels = [], [], []
     if mode == "demoted":

@@ -93,19 +93,19 @@ def test_capture_hook_patch_points_match_original_signatures(tmp_path):
 import inspect
 from pathlib import Path
 import torch
-from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+from torch_spyre._inductor.scratchpad import allocator as allocator_module
 from torch_spyre._inductor.optimizer.ortools_family import OrToolsFamily
 import sitecustomize
 import _spyre_allocation_capture as hook
 assert Path(sitecustomize.__file__).parent == Path(hook.__file__).parent
 
 original_solve = inspect.signature(hook._ORIGINAL_SOLVE)
-wrapped_solve = inspect.signature(CoOptimizingAllocator._solve)
+wrapped_solve = inspect.signature(allocator_module.solve_allocation)
 assert tuple(original_solve.parameters)[:3] == tuple(wrapped_solve.parameters)[:3]
 assert any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in wrapped_solve.parameters.values())
 assert any(p.kind is inspect.Parameter.VAR_KEYWORD for p in wrapped_solve.parameters.values())
 assert tuple(inspect.signature(hook._ORIGINAL_POST_SOLVE).parameters) == tuple(
-    inspect.signature(CoOptimizingAllocator._post_solve).parameters
+    inspect.signature(allocator_module.post_solve).parameters
 )
 assert tuple(inspect.signature(hook._ORIGINAL_EXTRACT).parameters) == tuple(
     inspect.signature(OrToolsFamily._extract).parameters
@@ -211,10 +211,8 @@ graph = SimpleNamespace(
     operations=[op], graph_input_names=[], env={},
     try_get_buffer=lambda _: None,
 )
-allocator = SimpleNamespace(
-    _capture_slot_spans=family._capture_slot_spans,
-    size=8192, layout_planning=OrToolsFamily,
-)
+allocator = SimpleNamespace(size=8192, layout_planning=OrToolsFamily)
+hook._LAST_SOLVE["slot_spans"] = family._capture_slot_spans
 hook._capture_pre_commit(allocator, graph, allocation, [])
 print(buffer.end_time)
 """

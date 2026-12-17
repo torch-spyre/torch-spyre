@@ -52,7 +52,6 @@ import sympy
 
 from torch_spyre._inductor import config as ts_config
 from torch_spyre._inductor import logging_utils
-from torch_spyre._inductor.scratchpad import allocator as allocator_module
 from torch_spyre._inductor.optimizer import sa_family as sa_module
 from torch_spyre._inductor.scratchpad import utils
 from torch_spyre._inductor.optimizer.sa_family import (
@@ -2041,7 +2040,7 @@ class ForeignParentTest(TestCase):
 
 class MemoryOnlyFallbackTest(TestCase):
     """With no ``cost_expr`` -- built by the caller from a live ``V.graph``,
-    see ``CoOptimizingAllocator._solve`` -- the engine falls back to the
+    see ``allocator.solve_allocation`` -- the engine falls back to the
     memory-only spill-traffic objective.
 
     That is the path the whole capture-driven suite above runs on, so it has to be
@@ -2080,7 +2079,7 @@ class CostExprScoringTest(TestCase):
     """``plan_layout_and_core_divisions(cost_expr)`` compiles the caller's
     symbolic cost expression into the per-step scorer (see
     ``SAFamily._build_score_fn``). ``cost_expr`` is built the same
-    way ``CoOptimizingAllocator._solve`` builds it: a sympy expression over
+    way ``allocator.solve_allocation`` builds it: a sympy expression over
     THESE buffers' own ``sym_is_lx``/``sym_core_divs`` -- so these tests build
     small ones by hand rather than needing a live Inductor graph.
     """
@@ -2888,12 +2887,6 @@ class MoveAlphabetTest(TestCase):
 class TestCoarseTilingIsGatedOnTheFlag(TestCase):
     """Only the annealer may choose a coarse tiling, and only with
     ``auto_coarse_tiling`` on."""
-
-    @staticmethod
-    def _allocator(layout_planning):
-        return allocator_module.CoOptimizingAllocator(
-            layout_planning=layout_planning, size=1
-        )
 
     def test_only_the_annealer_is_offered_them_and_only_with_the_flag_on(self):
         """Only a search that generates divisions can carry a ``TileSpec``:

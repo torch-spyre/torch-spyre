@@ -83,6 +83,6 @@ block escaping.
 
 ## Capture hook maintenance
 
-The hook depends on private methods in `CoOptimizingAllocator` and `OrToolsFamily`. The test suite checks the wrapped method signatures and the real CP-SAT slot-span path. Recheck these patch points when `allocator.py` or `ortools_family.py` changes. Capture exceptions are recorded in `processes.<pid>.jsonl` and do not interrupt compilation.
+The hook wraps `solve_allocation` and `post_solve` in `scratchpad/allocator.py` and `OrToolsFamily._extract`. The test suite checks the wrapped signatures and the real CP-SAT slot-span path. Recheck these patch points when `allocator.py` or `ortools_family.py` changes. Capture exceptions are recorded in `processes.<pid>.jsonl` and do not interrupt compilation.
 
 Review raw captures before sharing. They can include source paths, graph names, tensor shapes and layout metadata.

@@ -72,6 +72,8 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
 )
 from torch_spyre._inductor.optimizer import apply_plan as apply_plan_module
 from torch_spyre._inductor.optimizer import cd_buffers as cd_buffers_module
+from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
+from torch_spyre._inductor.optimizer.solver_inputs import CarryOwnership
 from torch_spyre._inductor.optimizer import division_menus as division_menus_module
 from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
 from torch_spyre._inductor.optimizer.solve_facts import SolveFacts
@@ -792,18 +794,18 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
     """Under CP-SAT ``scratchpad_planning`` runs the span-overflow planner. It
     tiles the kept groups with the planner's tilings and passes the menus of the
     others to the solve. If the solve fails, it tiles those groups too, then plans
-    the graph with the SA family. The allocator stores none of it: the same one
-    then plans a graph without menus."""
+    the graph with the SA family. The settings are immutable, so none of it is
+    stored: the same settings then plan a graph without menus."""
     allocator, graph, hints = _cpsat_allocator(), object(), [("op", [])]
-    stored = dict(vars(allocator))
     tilings = coarse_tiling.SpanOverflowTilings(
         {"buf0": (_D0,)}, left=["left"], kept=["kept"], dim_hint_assignments=hints
     )
 
     def steps(*, planner_in_pass=False, error=None):
         calls = MagicMock()
-        calls.solve.side_effect = error
-        fallback = allocator_module.CoOptimizingAllocator
+        # The first plan raises ``error`` when there is one; the second is the
+        # re-plan with the SA family.
+        calls.plan.side_effect = [error, None] if error else None
         with (
             mock.patch.multiple(
                 allocator_module,
@@ -811,14 +813,13 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
                 span_overflow_tilings=lambda g: tilings,
                 apply_planner_tilings=calls.tile,
             ),
-            mock.patch.object(allocator, "plan_allocation", calls.solve),
-            mock.patch.object(fallback, "plan_allocation", calls.fallback),
+            mock.patch.object(allocator_module, "plan_allocation", calls.plan),
         ):
             allocator_module.scratchpad_planning(graph, allocator)
         return calls.mock_calls
 
     def solve(menus):
-        return mock.call.solve(graph, span_overflow_menus=menus)
+        return mock.call.plan(graph, allocator, span_overflow_menus=menus)
 
     tile_kept = mock.call.tile(graph, ["kept"], hints)
     tile_left = mock.call.tile(graph, ["left"], hints)
@@ -827,10 +828,9 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
         tile_kept,
         solve(tilings.menus),
         tile_left,
-        mock.call.fallback(graph),
+        mock.call.plan(graph, allocator_module._annealing_allocator(allocator)),
     ]
     assert steps(planner_in_pass=True) == [solve({})]
-    assert vars(allocator) == stored
 
 
 @needs_ortools
@@ -841,27 +841,23 @@ def test_plan_allocation_passes_the_menus_to_the_candidates_and_the_solve():
     calls.solve.side_effect = StopIteration
     with (
         mock.patch.multiple(
-            allocator,
-            _build_optimization_graph=MagicMock(
+            allocator_module,
+            build_optimization_graph=MagicMock(
                 side_effect=lambda *a, **k: (
                     calls.divide(*a, **k),
-                    setattr(
-                        allocator,
-                        "_optimization_graph",
-                        SpyreOptimizationGraph(solve=SolveFacts()),
-                    ),
-                )
+                    (SpyreOptimizationGraph(solve=SolveFacts()), SPYRE_V1),
+                )[1]
             ),
-            _prepare_buffers=MagicMock(),
-            _build_solver=MagicMock(),
-            _solve=calls.solve,
+            prepare_buffers=MagicMock(return_value=([], CarryOwnership())),
+            build_solver=MagicMock(),
+            solve_allocation=calls.solve,
         ),
         # The build reads the lowering, which is not under test here.
         mock.patch.object(allocator_module, "Builder"),
         pytest.raises(StopIteration),
     ):
-        allocator.plan_allocation(
-            SimpleNamespace(operations=[]), span_overflow_menus=menus
+        allocator_module.plan_allocation(
+            SimpleNamespace(operations=[]), allocator, span_overflow_menus=menus
         )
     for call in (calls.divide, calls.solve):
         assert call.call_args.kwargs["span_overflow_menus"] is menus
@@ -891,7 +887,7 @@ def test_a_candidate_off_the_menu_fails_the_solve_instead_of_the_compile():
         pytest.raises(SolveError, match="buf0: candidates off its span-overflow menu"),
     ):
         graph = SimpleNamespace(operations=[op])
-        _cpsat_allocator()._division_menus().build(
+        allocator_module.division_menus(_cpsat_allocator()).build(
             graph,
             program=LoopProgram(graph),
             span_overflow_menus={"buf0": (_D0,)},

@@ -239,11 +239,13 @@ def test_family_for_makes_the_family_a_solver_name_selects():
 def test_the_allocator_plans_its_buffers_through_the_family_for_its_solver():
     from torch_spyre._inductor.optimizer.family_buffers import BufferedFamily
     from torch_spyre._inductor.optimizer.ortools_family import OrToolsFamily
-    from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+    from torch_spyre._inductor.scratchpad.allocator import (
+        AllocatorSettings,
+        build_solver,
+    )
 
-    allocator = CoOptimizingAllocator(OrToolsFamily, size=1 << 20)
-    allocator._hardware = replace(SPYRE_V1, lx_bytes=1 << 20)
-    planned = allocator._build_solver(_buffers())
+    settings = AllocatorSettings(OrToolsFamily, size=1 << 20)
+    planned = build_solver(settings, replace(SPYRE_V1, lx_bytes=1 << 20), _buffers())
     assert isinstance(planned, BufferedFamily)
     assert isinstance(planned.family, OrToolsFamily)
     result = planned.plan()

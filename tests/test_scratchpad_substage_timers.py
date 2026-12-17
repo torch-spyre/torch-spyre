@@ -27,6 +27,7 @@ It sits here rather than under ``tests/inductor`` deliberately: that directory's
 every test in it need a device. Nothing here does: every step is replaced.
 """
 
+import unittest
 from unittest import mock
 
 from torch.testing._internal.common_utils import TestCase, run_tests
@@ -34,7 +35,9 @@ from torch.testing._internal.common_utils import TestCase, run_tests
 from torch_spyre._inductor import config
 from torch_spyre._inductor.timing_recorder import RECORDER
 from torch_spyre._inductor.scratchpad import allocator as allocator_module
-from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
+from torch_spyre._inductor.optimizer.solve_facts import SolveFacts
+from torch_spyre._inductor.scratchpad.allocator import AllocatorSettings
 
 
 def regions(events):
@@ -58,45 +61,47 @@ EXPECTED_REGIONS = [
 ]
 
 
-class TestPlanAllocationRegions(TestCase):
+class TestPlanAllocationRegions(unittest.TestCase):
+    # Not the torch TestCase: its setUp seeds the Spyre device, and nothing here
+    # needs the card.
     def setUp(self):
-        super().setUp()
         RECORDER._reset()
         self.addCleanup(RECORDER._reset)
 
     def _plan(self, timing=True):
         from types import SimpleNamespace
 
+        from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
         from torch_spyre._inductor.optimizer.sa_family import SAFamily
+        from torch_spyre._inductor.optimizer.solver_inputs import CarryOwnership
 
-        allocator = CoOptimizingAllocator(SAFamily, size=1024)
-        cls = CoOptimizingAllocator
+        settings = AllocatorSettings(SAFamily, size=1024)
+        module = allocator_module
 
-        def build_graph(graph, **kwargs):
+        def build_graph(graph, settings, **kwargs):
             # The one region ``plan_allocation`` does not open itself.
-            with allocator_module.timing_recorder.stage("stage:Scratchpad:build_graph"):
+            with module.timing_recorder.stage("stage:Scratchpad:build_graph"):
                 pass
+            return SpyreOptimizationGraph(solve=SolveFacts()), SPYRE_V1
 
         with (
-            mock.patch.object(allocator_module, "LoopProgram"),
+            mock.patch.object(module, "LoopProgram"),
+            mock.patch.object(module, "build_optimization_graph", build_graph),
             mock.patch.object(
-                cls, "_build_optimization_graph", side_effect=build_graph
+                module, "prepare_buffers", return_value=([], CarryOwnership())
             ),
-            mock.patch.object(cls, "_prepare_buffers", return_value=[]),
-            mock.patch.object(cls, "_build_solver"),
-            mock.patch.object(cls, "_solve", return_value=[]),
-            mock.patch.object(
-                allocator_module, "finalize_lx_relayouts", return_value=[]
-            ),
-            mock.patch.object(cls, "_post_solve"),
-            mock.patch.object(cls, "_apply_allocation"),
-            mock.patch.object(allocator_module, "spill_reasons", return_value={}),
-            mock.patch.object(allocator_module, "log_solver_decisions"),
-            mock.patch.object(allocator_module, "warn_spilled_carries"),
-            mock.patch.object(cls, "_log_lx_pinning"),
+            mock.patch.object(module, "build_solver"),
+            mock.patch.object(module, "solve_allocation", return_value=[]),
+            mock.patch.object(module, "finalize_lx_relayouts", return_value=[]),
+            mock.patch.object(module, "post_solve"),
+            mock.patch.object(module, "apply_allocation"),
+            mock.patch.object(module, "spill_reasons", return_value={}),
+            mock.patch.object(module, "log_solver_decisions"),
+            mock.patch.object(module, "warn_spilled_carries"),
+            mock.patch.object(module, "log_lx_pinning"),
             config.patch({"timing": timing}),
         ):
-            allocator.plan_allocation(SimpleNamespace(operations=[]))
+            module.plan_allocation(SimpleNamespace(operations=[]), settings)
 
     def test_one_plan_records_every_region_in_order(self):
         self._plan()
@@ -104,7 +109,7 @@ class TestPlanAllocationRegions(TestCase):
 
     def test_no_region_is_recorded_when_timing_is_off(self):
         self._plan(timing=False)
-        self.assertEqual(RECORDER.events, [])
+        self.assertEqual(regions(RECORDER.events), [])
 
 
 class TestCpSatSolveStage(TestCase):

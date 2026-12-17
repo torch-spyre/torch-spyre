@@ -1406,9 +1406,9 @@ class TestSolveErrorFallback(unittest.TestCase):
     dispatch, no device needed."""
 
     def _plan_after(self, error, *, co_optimizing, graph=None, layout_solver="cpsat"):
-        """Run ``scratchpad_planning`` with an allocator whose solve raises
-        ``error``; return the allocator, the graph, the mock of its
-        ``plan_allocation`` and the one of the second allocator's."""
+        """Run ``scratchpad_planning`` with settings whose solve raises ``error``;
+        return the settings, the graph and the mock of ``plan_allocation``, whose
+        first call is the failed plan and whose second, if any, is the re-plan."""
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
 
         graph = object() if graph is None else graph
@@ -1421,15 +1421,13 @@ class TestSolveErrorFallback(unittest.TestCase):
             failing = allocator_module.select_allocator()
             with (
                 patch.object(allocator_module.Builder, "build"),
-                patch.object(failing, "plan_allocation", side_effect=error) as failed,
+                # The first plan raises ``error``; the second, if any, returns.
                 patch.object(
-                    allocator_module.CoOptimizingAllocator,
-                    "plan_allocation",
-                    autospec=True,
-                ) as second,
+                    allocator_module, "plan_allocation", side_effect=[error, None]
+                ) as plans,
             ):
                 allocator_module.scratchpad_planning(graph, failing)
-        return failing, graph, failed, second
+        return failing, graph, plans
 
     def test_a_solve_with_no_plan_is_planned_by_the_sa_family(self):
         """The second allocator keeps the failed allocator's post-allocation
@@ -1444,15 +1442,19 @@ class TestSolveErrorFallback(unittest.TestCase):
         from torch_spyre._inductor.scratchpad.plan_solver import SolveError
 
         with self.assertLogs(allocator_module.logger, level="WARNING") as logs:
-            failing, graph, failed, second = self._plan_after(
+            failing, graph, plans = self._plan_after(
                 SolveError("forced"), co_optimizing=True
             )
         post_passes = failing.post_optimization_passes
         self.assertTrue(any(isinstance(p, LxContextSwitchingPass) for p in post_passes))
-        failed.assert_called_once_with(graph, span_overflow_menus={})
-        second.assert_called_once()
-        second_alloc, replanned = second.call_args.args
-        self.assertIs(type(second_alloc), allocator_module.CoOptimizingAllocator)
+        self.assertEqual(plans.call_count, 2)
+        first, second = plans.call_args_list
+        # The args and kwargs, not the call: torch's assertEqual, which the OOT
+        # wrapper gives this class, compares a call item by item.
+        self.assertEqual(first.args, (graph, failing))
+        self.assertEqual(first.kwargs, {"span_overflow_menus": {}})
+        replanned, second_alloc = second.args
+        self.assertIs(type(second_alloc), allocator_module.AllocatorSettings)
         self.assertIs(second_alloc.layout_planning, SAFamily)
         self.assertIs(second_alloc.post_optimization_passes, post_passes)
         self.assertIs(replanned, graph)
@@ -1466,10 +1468,10 @@ class TestSolveErrorFallback(unittest.TestCase):
 
         for co_optimizing in (True, False):
             with self.subTest(co_optimizing=co_optimizing):
-                failing, graph, _, second = self._plan_after(
+                failing, graph, plans = self._plan_after(
                     SolveError("forced"), co_optimizing=co_optimizing
                 )
-                second_alloc, replanned = second.call_args.args
+                replanned, second_alloc = plans.call_args.args
                 self.assertIs(second_alloc.layout_planning, SAFamily)
                 self.assertEqual(second_alloc.pin_divisions, not co_optimizing)
                 self.assertIs(
@@ -1534,7 +1536,7 @@ class TestSelectAllocator(unittest.TestCase):
         from torch_spyre._inductor.optimizer.ortools_family import OrToolsFamily
         from torch_spyre._inductor.optimizer.sa_family import SAFamily
         from torch_spyre._inductor.scratchpad.allocator import (
-            CoOptimizingAllocator,
+            AllocatorSettings,
             select_allocator,
         )
 
@@ -1555,7 +1557,7 @@ class TestSelectAllocator(unittest.TestCase):
                     _cpsat_warn_on_cost_expr=False,
                 ):
                     a = select_allocator()
-                self.assertIs(type(a), CoOptimizingAllocator)
+                self.assertIs(type(a), AllocatorSettings)
                 self.assertIs(a.layout_planning, family)
                 self.assertEqual(a.pin_divisions, pins)
 
