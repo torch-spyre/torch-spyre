@@ -726,16 +726,18 @@ def generate_sdsc(
 ):
     """Generate SDSC JSON for one OpSpec.
 
-    Returns a 4-tuple ``(sdsc_json, base_symbol_values, affine_strides, symbol_kinds)``:
+    Returns a 4-tuple ``(sdsc_json, symbol_keys, affine_strides, symbol_kinds)``:
     - ``sdsc_json``: the JSON dict to write to ``sdsc_N.json``
-    - ``base_symbol_values``: list of HBM byte offsets registered in ``symbols``
+    - ``symbol_keys``: the dedup key (a tuple, see ``local_symbols``) of each
+      address symbol this SDSC registered, in registration order; its length is
+      the number of values appended to ``symbols``
     - ``affine_strides``: list (parallel to ``sdsc_spec.args``) of per-level
       stride lists.  Each element is a list of dicts, one per loop-nesting level
       (outermost first), where each dict maps ``tiled_sym -> stride_bytes`` for
       that level's tiled symbols.  Used by ``bundle.py`` to emit ``affine.apply``
       ops inside ``scf.for`` loops, with one stride per level mapped to the
       correct loop variable.
-    - ``symbol_kinds``: list of ``SymbolKind`` parallel to ``base_symbol_values``.
+    - ``symbol_kinds``: list of ``SymbolKind`` parallel to ``symbol_keys``.
       Classifies each symbol as a kernel base address, per-core derived
       address, or pool-allocated address.
 
