@@ -207,8 +207,9 @@ def test_the_allocator_builds_no_cost_for_a_solver_that_ranks_auto_tilings_itsel
     allocator._optimization_graph = SpyreOptimizationGraph(solve=SolveFacts())
     with (
         config.patch({"auto_coarse_tiling": auto_coarse_tiling}),
-        mock.patch.object(
-            allocator_module, "op_buffer_names", return_value=[]
+        mock.patch(
+            "torch_spyre._inductor.optimizer.solver_inputs.op_buffer_names",
+            return_value=[],
         ) as mem_usage,
     ):
         allocator._solve(solver, graph, program=LoopProgram([], input_names=()))
