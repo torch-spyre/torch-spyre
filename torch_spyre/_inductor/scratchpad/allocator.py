@@ -23,7 +23,6 @@ from typing import TYPE_CHECKING, Any, Callable, cast, Optional
 import sympy
 from torch._inductor.ir import (
     ComputedBuffer,
-    MutationLayoutSHOULDREMOVE,
     Operation,
 )
 from torch._inductor.dependencies import MemoryDep
@@ -38,7 +37,6 @@ from torch_spyre._C import get_device_size_in_bytes
 from torch_spyre._inductor.core_mapping import CompletedReduction
 from torch_spyre._inductor.work_division import (
     OpSplitSpace,
-    ResidencyEdge,
     build_op_split_space,
     divide_deferred_ops,
     _completed_reduction_for_div,
@@ -71,6 +69,9 @@ from torch_spyre._inductor.optimizer.buffer_reader import (
 from torch_spyre._inductor.optimizer.builder import Builder
 from torch_spyre._inductor.optimizer.solve_facts import SolveReadOptions
 from torch_spyre._inductor.optimizer.solver_inputs import (
+    CarryOwnership,
+    carry_ownership,
+    carry_read_pairs,
     clear_lx_relayout_groups,
     eligible_clone_inputs,
     in_place_candidates,
@@ -139,7 +140,6 @@ from torch_spyre._inductor.loop_facts import (
     is_looped,
 )
 from torch_spyre._inductor.loop_node import (
-    LoopCarryRecord,
     all_ops,
     flat_view,
 )
@@ -159,7 +159,6 @@ from torch_spyre._inductor.scratchpad.lx_relayout import (
     solver_relayout_edge_context,
     solver_relayout_pair_price,
     prefix_lx_contraction_axis,
-    local_lx_read_geometry,
     local_lx_subrange_geometry,
     local_lx_subrange_certificate,
     work_division_from_view,
@@ -294,25 +293,6 @@ def _in_place_handoff_children(
                 )
             children[parent_name] = child.name
     return children
-
-
-def _loop_carry_mutation_target(
-    op: Operation, op_by_name: Mapping[str, Operation]
-) -> Optional[str]:
-    """The loop-carry storage ``op`` writes in place, if any."""
-    layout = getattr(op, "layout", None)
-    if not isinstance(op, ComputedBuffer) or not isinstance(
-        layout, MutationLayoutSHOULDREMOVE
-    ):
-        return None
-    name = layout.get_buffer().get_name()
-    record = getattr(op_by_name.get(name), "_loop_carry_record", None)
-    if not isinstance(record, LoopCarryRecord) or name not in (
-        record.storage_name,
-        record.update_name,
-    ):
-        return None
-    return record.storage_name
 
 
 def _is_coarse_tiled(op: Any) -> bool:
@@ -933,18 +913,17 @@ def _uneven_padded_extents(
 
 
 def _assert_drain_division_pairs(
-    graph: GraphLowering,
+    carry: CarryOwnership,
     storage_buffer: LifetimeBoundBuffer,
     buffers_by_name: Mapping[str, LifetimeBoundBuffer],
     plan: DrainPlan,
 ) -> None:
     """A planned drain the solver committed to LX has an admitted carry pair.
 
-    The check recomputes the carry edge's admitted ``(storage, update)`` division
-    pairs from the chosen divisions -- the same geometry ``constrain_residency``
-    gated on -- so a resident storage whose update does not actually match its
-    slicing can never emit a drain. A failure is an internal error: all refusal
-    happens before the solve, in :func:`validated_drain_plans`.
+    The admitted ``(storage, update)`` division pairs are the ones
+    ``constrain_residency`` gated on, so a resident storage whose update does not
+    actually match its slicing can never emit a drain. A failure is an internal
+    error: all refusal happens before the solve, in :func:`validated_drain_plans`.
     """
     update_buffer = buffers_by_name.get(plan.update_name)
     if not isinstance(storage_buffer, CoreDivisionBuffer) or not isinstance(
@@ -959,29 +938,12 @@ def _assert_drain_division_pairs(
             f"drain plan for {plan.storage_name}: solver left the storage or "
             "update division unchosen"
         )
-    op_by_name = {op.name: op for op in all_ops(graph.operations)}
-    update_op = op_by_name.get(plan.update_name)
-    if update_op is None:
-        raise AssertionError(
-            f"drain plan for {plan.storage_name}: tagged update "
-            f"{plan.update_name} is missing from graph.operations"
-        )
-    edge = CoOptimizingAllocator._loop_carry_update_edge(
-        update_op, op_by_name, {}, graph=graph
-    )
-    pairs = (
-        edge.match_pairs(
-            storage_buffer.core_divisions,
-            update_buffer.core_divisions,
-        )
-        if edge is not None
-        else []
-    )
-    if (storage_buffer.chosen_division, update_buffer.chosen_division) not in pairs:
+    _, admitted = carry.writer_pairs.get(plan.update_name, ("", []))
+    chosen = (storage_buffer.chosen_division, update_buffer.chosen_division)
+    if chosen not in admitted:
         raise AssertionError(
             f"drain plan for {plan.storage_name}: committed divisions "
-            f"({storage_buffer.chosen_division}, "
-            f"{update_buffer.chosen_division}) are not an admitted carry pair"
+            f"{chosen} are not an admitted carry pair"
         )
 
 
@@ -1057,6 +1019,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         # entry point requires the core-division interface.
         self.layout_planning: Optional[type[CoreDivisionLayoutSolver]] = layout_planning
         self.prune = prune
+        # The loop carries the last buffer build tied to their writers.
+        self._carry_ownership = CarryOwnership()
         self._decides_lx_relayouts = layout_planning.decides_lx_relayouts()
         self._tilings_from_menu = layout_planning.tilings_from_menu()
         if config.lx_planner_relayout and not self._decides_lx_relayouts:
@@ -1657,7 +1621,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         for name, plan in self._validated_drain_plans.items():
             storage = by_name.get(name)
             if storage is not None and storage.address is not None:
-                _assert_drain_division_pairs(graph, storage, by_name, plan)
+                _assert_drain_division_pairs(
+                    self._carry_ownership, storage, by_name, plan
+                )
 
     def _log_plan(
         self, graph: GraphLowering, allocation: Sequence[LifetimeBoundBuffer]
@@ -1668,9 +1634,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
     def _warn_spilled_carries(self, allocation: Sequence[Any]) -> None:
         """Warn for each carry whose extra writers all had an ownership edge
         but which the solve still left in HBM."""
-        carry_writers = getattr(self, "_carry_writers", {})
         for buffer in allocation:
-            writers = carry_writers.get(buffer.name)
+            writers = self._carry_ownership.writers.get(buffer.name)
             if writers and buffer.address is None:
                 logger.warning(
                     "loop carry %s with writers %s spilled to HBM: %s",
@@ -1779,27 +1744,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         # edge, fail closed by leaving the storage in HBM.  The storage usually
         # precedes its update in graph order, so doing this up front avoids
         # discovering the malformed contract after its solver record is built.
-        carry_update_edges: dict[str, ResidencyEdge] = {}
-        for update_op in operations:
-            record = getattr(update_op, "_loop_carry_record", None)
-            if not isinstance(record, LoopCarryRecord):
-                continue
-            if record.update_name != update_op.get_name():
-                continue
-            edge = self._loop_carry_update_edge(
-                update_op, op_by_name, prep_cache, graph=graph
-            )
-            if edge is None:
-                if residency_by_buf.get(record.storage_name) is None:
-                    residency_by_buf[record.storage_name] = (
-                        "loop carry update ownership unavailable"
-                    )
-                continue
-            if residency_by_buf.get(record.storage_name) is None:
-                carry_update_edges[record.update_name] = edge
-        carry_writers = self._add_carry_writer_edges(
-            graph, op_by_name, prep_cache, residency_by_buf, carry_update_edges
-        )
+        carry = carry_ownership(self._optimization_graph, indices, residency_by_buf)
+        self._carry_ownership = carry
 
         input_clone_matches: dict[str, dict[str, list[tuple[int, int]]]] = {}
         # Consumer op name -> input clones for which it is the last reader, and so
@@ -1934,13 +1880,10 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             # names are appended to the real parent_proj only afterward.
             original_parent_proj = list(parent_proj)
             carry_storage_names: list[str] = []
-            carry_edge = carry_update_edges.get(output_name)
+            carry_edge = carry.writer_pairs.get(output_name)
             if carry_edge is not None:
-                storage_name = carry_edge.buf_name
-                update_matches = carry_edge.match_pairs(
-                    divisions[storage_name],
-                    buf_divisions,
-                )
+                storage_name, update_matches = carry_edge
+                update_matches = list(update_matches)
                 if storage_name in original_parent_proj:
                     # If the update also reads the carry directly, both that
                     # read and the aliased write must agree with its storage.
@@ -1958,13 +1901,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             # carry reaches a reader that slices it differently, and kernel
             # preparation demotes it (#4990). A relayout copy taken before the
             # update would be stale, so this edge also has match pairs only.
-            for storage_name, read_edge in self._loop_carry_read_edges(
-                op, carry_update_edges, prep_cache, graph=graph
+            for storage_name, read_matches in carry_read_pairs(
+                self._optimization_graph, carry, output_name, indices
             ).items():
-                read_matches = read_edge.match_pairs(
-                    divisions[storage_name],
-                    buf_divisions,
-                )
                 # Also checks carry_storage_names, not just original_parent_proj:
                 # a storage that is THIS op's own carry-update target (recorded
                 # above) but not a direct read never enters original_parent_proj,
@@ -2013,7 +1952,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 prep_cache,
                 residency_by_buf,
                 cd_parent_matches,
-                carry_writers=carry_writers,
+                carry_writers=carry.writers,
                 pair_costs=relayout_pair_costs,
                 view_groups=relayout_view_groups,
                 program=program,
@@ -2111,170 +2050,6 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             for name in sorted({read.name for read in op.get_read_writes().reads})
             if isinstance(producer := op_by_name.get(name), ComputedBuffer)
         }
-
-    @staticmethod
-    def _loop_carry_update_edge(
-        update_op: Optional[Operation],
-        op_by_name: dict[str, Operation],
-        prep_cache: dict,
-        *,
-        graph: GraphLowering | None = None,
-    ) -> Optional[ResidencyEdge]:
-        """Return the physical-ownership edge for an aliased carry update.
-
-        Inductor names the mutation write after ``update_op`` rather than the
-        storage it aliases.  Renaming that dependency lets the ordinary
-        :class:`ResidencyEdge` machinery interpret its index against the carry
-        storage's device layout.
-        """
-        if update_op is None:
-            return None
-        record = getattr(update_op, "_loop_carry_record", None)
-        if not isinstance(record, LoopCarryRecord):
-            return None
-        if record.update_name != update_op.get_name():
-            return None
-        return CoOptimizingAllocator._carry_writer_edge(
-            update_op, record.storage_name, op_by_name, prep_cache, graph=graph
-        )
-
-    def _add_carry_writer_edges(
-        self,
-        graph: GraphLowering,
-        op_by_name: dict[str, Operation],
-        prep_cache: dict,
-        residency_by_buf: dict[str, Optional[str]],
-        carry_update_edges: dict[str, ResidencyEdge],
-    ) -> dict[str, list[str]]:
-        """Give each other writer of a carry, e.g. the copy-back of an
-        all_reduce_ into the loop result, the storage's ownership edge.
-
-        A writer without one leaves the storage in HBM and drops every edge
-        on it. Records the writers of each storage in ``_carry_writers`` and
-        returns them.
-        """
-        self._carry_writers: dict[str, list[str]] = {}
-        for writer in all_ops(graph.operations):
-            storage_name = _loop_carry_mutation_target(writer, op_by_name)
-            if storage_name is None or writer.get_name() in carry_update_edges:
-                continue
-            if residency_by_buf.get(storage_name) is not None:
-                continue
-            edge = self._carry_writer_edge(
-                writer, storage_name, op_by_name, prep_cache, graph=graph
-            )
-            if edge is not None:
-                carry_update_edges[writer.get_name()] = edge
-                self._carry_writers.setdefault(storage_name, []).append(
-                    writer.get_name()
-                )
-                continue
-            logger.warning(
-                "loop carry %s stays in HBM: its writer %s has no ownership edge",
-                storage_name,
-                writer.get_name(),
-            )
-            # Warned here, so _warn_spilled_carries must not warn again.
-            self._carry_writers.pop(storage_name, None)
-            residency_by_buf[storage_name] = "loop carry writer ownership unavailable"
-            for name in [
-                name
-                for name, edge in carry_update_edges.items()
-                if edge.buf_name == storage_name
-            ]:
-                del carry_update_edges[name]
-        return self._carry_writers
-
-    @staticmethod
-    def _carry_writer_edge(
-        writer: Operation,
-        storage_name: str,
-        op_by_name: dict[str, Operation],
-        prep_cache: dict,
-        *,
-        graph: GraphLowering | None = None,
-    ) -> Optional[ResidencyEdge]:
-        """The ownership edge for ``writer``'s write through carry ``storage_name``."""
-        storage_op = op_by_name.get(storage_name)
-        if storage_op is None:
-            return None
-        storage_write = next(
-            (
-                dep
-                for dep in op_read_writes(storage_op).writes
-                if dep.name == storage_name and isinstance(dep, MemoryDep)
-            ),
-            None,
-        )
-        write = next(
-            (
-                dep
-                for dep in op_read_writes(writer).writes
-                if dep.name == writer.get_name() and isinstance(dep, MemoryDep)
-            ),
-            None,
-        )
-        if storage_write is None or write is None:
-            return None
-        return ResidencyEdge(
-            buf_name=storage_name,
-            parent_op=storage_op,
-            consumer_op=writer,
-            write_dep=storage_write,
-            read_deps=(write.rename({writer.get_name(): storage_name}),),
-            prep_cache=prep_cache,
-            local_read_geometry=local_lx_read_geometry(graph, storage_op, writer)
-            if graph is not None
-            else None,
-        )
-
-    @staticmethod
-    def _loop_carry_read_edges(
-        consumer_op: Optional[Operation],
-        carry_update_edges: dict[str, ResidencyEdge],
-        prep_cache: dict,
-        *,
-        graph: GraphLowering | None = None,
-    ) -> dict[str, ResidencyEdge]:
-        """Storage-ownership edges for ``consumer_op``'s reads of carry updates.
-
-        A carry update writes through the carry's storage, so a later read of the
-        update's name reads the storage's bytes. The update itself is never an LX
-        buffer, so its ordinary producer -> consumer edge is excluded, and without
-        this edge nothing ties a resident storage's ownership to that reader. Each
-        returned edge, keyed by storage name, compares the storage's write with the
-        reader's accesses renamed onto the storage, as
-        :meth:`_loop_carry_update_edge` does for the update's own write. A
-        reader that reaches one storage through several reads gets one edge
-        holding them all.
-        """
-        if consumer_op is None:
-            return {}
-        edges: dict[str, ResidencyEdge] = {}
-        for dep in op_read_writes(consumer_op).reads:
-            carry_edge = carry_update_edges.get(dep.name)
-            if carry_edge is None or not isinstance(dep, MemoryDep):
-                continue
-            storage_name = carry_edge.buf_name
-            read = dep.rename({dep.name: storage_name})
-            edge = edges.get(storage_name)
-            if edge is not None:
-                edge.read_deps += (read,)
-                continue
-            edges[storage_name] = ResidencyEdge(
-                buf_name=storage_name,
-                parent_op=carry_edge.parent_op,
-                consumer_op=consumer_op,
-                write_dep=carry_edge.write_dep,
-                read_deps=(read,),
-                prep_cache=prep_cache,
-                local_read_geometry=local_lx_read_geometry(
-                    graph, carry_edge.parent_op, consumer_op
-                )
-                if graph is not None
-                else None,
-            )
-        return edges
 
     @staticmethod
     def _relayout_copy_buffers(
@@ -2669,7 +2444,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         has: the sum after a counted loop may read a copy of the loop's carry
         (``solver_relayout_edge_context``). A carry that another op writes
         after the loop is no source. ``carry_writers`` is what
-        ``_add_carry_writer_edges`` returns; it is a required argument, so the
+        ``carry_ownership`` found; it is a required argument, so the
         writers are recorded before any candidate is built. The per-pair gates
         (permutation compatibility, projectable ownership on both frames, the
         law's fitted split range) live in ``solver_relayout_pair_price``. Gated

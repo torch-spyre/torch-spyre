@@ -105,10 +105,14 @@ from torch_spyre._inductor.optimizer import division_inputs as division_inputs_m
 from torch_spyre._inductor.optimizer import division_menus as division_menus_module
 from torch_spyre._inductor.optimizer import division_pairs as division_pairs_module
 from torch_spyre._inductor.optimizer.division_menus import division_option
+from torch_spyre._inductor.optimizer import solver_inputs as solver_inputs_module
 from torch_spyre._inductor.optimizer.division_pairs import (
+    loop_carry_read_edges,
+    loop_carry_update_edge,
     parent_residency_edges,
     read_division_pairs,
 )
+from torch_spyre._inductor.optimizer.solver_inputs import carry_ownership
 from torch_spyre._inductor.optimizer.division_inputs import (
     division_map as division_map_of,
 )
@@ -119,7 +123,12 @@ from torch_spyre._inductor.optimizer.buffer_reader import (
     residency_reason,
 )
 from torch_spyre._inductor.optimizer.graph import OutPort, SpyreOptimizationGraph
-from torch_spyre._inductor.optimizer.solve_facts import DivisionMenu, SolveReadOptions
+from torch_spyre._inductor.optimizer.solve_facts import (
+    BufferFacts,
+    DivisionMenu,
+    SolveFacts,
+    SolveReadOptions,
+)
 from torch_spyre._inductor.work_division import Axis, CoreDivision
 from torch_spyre._inductor.optimizer.nodes import OpaqueNode, PointwiseNode
 from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
@@ -3895,7 +3904,6 @@ class TestResidencyEdgeMatching(unittest.TestCase):
         )
 
     def test_loop_carry_update_is_a_storage_ownership_edge(self):
-        allocator = CoOptimizingAllocator(_UNBUILT_SOLVER, size=1)
         storage_op = self.op_by_name["plain"]
         record = LoopCarryRecord(
             storage_name=storage_op.get_name(),
@@ -3905,7 +3913,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
         self.consumer_op._loop_carry_record = record
 
         with self._patches():
-            edge = allocator._loop_carry_update_edge(
+            edge = loop_carry_update_edge(
                 self.consumer_op,
                 self.op_by_name,
                 {},
@@ -3940,18 +3948,15 @@ class TestResidencyEdgeMatching(unittest.TestCase):
         # The update writes through the carry's storage, so a later read of the
         # update's name reads the storage's LX bytes: it needs the storage's
         # ownership, although the update itself is never an LX buffer.
-        allocator = CoOptimizingAllocator(_UNBUILT_SOLVER, size=1)
         update_op = self._carry_update()
         x = _isym("x")
         self.rw[self.consumer_op].reads.append(MemoryDep("update", x, (x,), (8,)))
 
         with self._patches():
             carry_edges = {
-                "update": allocator._loop_carry_update_edge(
-                    update_op, self.op_by_name, {}
-                )
+                "update": loop_carry_update_edge(update_op, self.op_by_name, {})
             }
-            edges = allocator._loop_carry_read_edges(self.consumer_op, carry_edges, {})
+            edges = loop_carry_read_edges(self.consumer_op, carry_edges, {})
             self.assertEqual(set(edges), {"plain"})
             edge = edges["plain"]
             self.assertIs(edge.consumer_op, self.consumer_op)
@@ -3961,9 +3966,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                 [(0, 0), (1, 1)],
             )
             # The update's own write is the carry edge, not a read edge.
-            self.assertEqual(
-                allocator._loop_carry_read_edges(update_op, carry_edges, {}), {}
-            )
+            self.assertEqual(loop_carry_read_edges(update_op, carry_edges, {}), {})
 
     @staticmethod
     def _rw(reads, writes):
@@ -4112,7 +4115,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             for name, plan in plans.items():
                 if solved[name].address is not None:
                     allocator_module._assert_drain_division_pairs(
-                        graph, solved[name], solved, plan
+                        allocator._carry_ownership, solved[name], solved, plan
                     )
             sog = SpyreOptimizationGraph()
             for buffer in solved.values():
@@ -4213,6 +4216,10 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             self.assertIn(
                 (storage.chosen_division, solved["consumer"].chosen_division), matches
             )
+            # The reader's carry storage comes after the parents it reads directly,
+            # and its pairs after theirs.
+            self.assertEqual(built["consumer"].parents, ["update", "plain"])
+            self.assertEqual(list(built["consumer"].cd_parent_matches), ["plain"])
             # The drain plan keeps the storage live to the graph exit (4 ops),
             # past the loop's end (3) that the counted-loop rule alone gives.
             self.assertEqual(built["plain"].end_time, len(ops))
@@ -4558,19 +4565,34 @@ class TestCarryWriterEdges(unittest.TestCase):
         op.layout = MutationLayoutSHOULDREMOVE(target)
         return op
 
-    def _carry_edges(self):
-        """The carry edges ``_build_cd_bound_buffers`` would build."""
+    def _carry(self):
+        """The carry ownership ``_build_cd_bound_buffers`` would tie: each writer
+        mapped to its storage and the pairs of their divisions. The storage offers
+        its first three divisions, every other op all four."""
         apply_loop_carries(self.graph)
-        op_by_name = {op.get_name(): op for op in self.graph.operations}
-        update_edge = self.allocator._loop_carry_update_edge(
-            op_by_name["upd"], op_by_name, {}, graph=self.graph
+        divisions = self._divisions()
+        menus = {
+            op.get_name(): DivisionMenu(
+                tuple(
+                    division_option(cd)
+                    for cd in divisions[: 3 if op.get_name() == "storage" else 4]
+                )
+            )
+            for op in self.graph.operations
+        }
+        facts = SolveFacts(
+            buffers={
+                op.get_name(): BufferFacts(tick=tick)
+                for tick, op in enumerate(self.graph.operations)
+            }
         )
-        edges = {"upd": update_edge}
-        writers = self.allocator._add_carry_writer_edges(
-            self.graph, op_by_name, {}, self.residency, edges
+        facts.pairs = read_division_pairs(self.graph, menus, facts)
+        indices = {name: list(range(len(menu.options))) for name, menu in menus.items()}
+        carry = carry_ownership(
+            SpyreOptimizationGraph(solve=facts), indices, self.residency
         )
-        self.assertIs(writers, self.allocator._carry_writers)
-        return edges
+        self.allocator._carry_ownership = carry
+        return carry
 
     def _divisions(self):
         rows, sticks = sorted(
@@ -4585,14 +4607,10 @@ class TestCarryWriterEdges(unittest.TestCase):
         ]
 
     def test_copy_back_owns_the_storage_like_its_producer(self):
-        copy_back = self._copy_back("copy_back")
-        edge = self._carry_edges()["copy_back"]
-        self.assertEqual(edge.buf_name, "storage")
-        self.assertIs(edge.consumer_op, copy_back)
-        divisions = self._divisions()
+        self._copy_back("copy_back")
         self.assertEqual(
-            edge.match_pairs(divisions[:3], divisions),
-            [(0, 0), (1, 1), (2, 2)],
+            self._carry().writer_pairs["copy_back"],
+            ("storage", [(0, 0), (1, 1), (2, 2)]),
         )
         self.assertIsNone(self.residency["storage"])
 
@@ -4601,17 +4619,13 @@ class TestCarryWriterEdges(unittest.TestCase):
         partial write lands on the cores owning those rows, so the storage
         cannot be resident."""
         self._copy_back("copy_back", size=(4, 128), offset=512)
-        edge = self._carry_edges()["copy_back"]
-        self.assertEqual(edge.buf_name, "storage")
-        divisions = self._divisions()
-        self.assertEqual(edge.match_pairs(divisions, divisions), [])
+        self.assertEqual(self._carry().writer_pairs["copy_back"], ("storage", []))
 
     def test_spill_warning_names_every_writer_once(self):
         self._copy_back("copy_back")
         self._copy_back("copy_back_2")
-        self._carry_edges()
         self.assertEqual(
-            self.allocator._carry_writers, {"storage": ["copy_back", "copy_back_2"]}
+            self._carry().writers, {"storage": ["copy_back", "copy_back_2"]}
         )
         storage = LifetimeBoundBuffer("storage", 2048, [0, 1])
         with self.assertLogs(allocator_module.logger, "WARNING") as logs:
@@ -4628,11 +4642,11 @@ class TestCarryWriterEdges(unittest.TestCase):
         the first copy-back's."""
         self._copy_back("copy_back")
         self._copy_back("no_write", body=Loops)
-        with self.assertLogs(allocator_module.logger, "WARNING") as logs:
-            edges = self._carry_edges()
+        with self.assertLogs(solver_inputs_module.logger, "WARNING") as logs:
+            carry = self._carry()
         self.assertEqual(len(logs.output), 1)
         self.assertIn("no_write has no ownership edge", logs.output[0])
-        self.assertEqual(edges, {})
+        self.assertEqual(carry.writer_pairs, {})
         self.assertEqual(
             self.residency["storage"], "loop carry writer ownership unavailable"
         )
@@ -4645,8 +4659,7 @@ class TestCarryWriterEdges(unittest.TestCase):
         """The parents that the relayout enumeration hands to the edge gate
         for a reader of the carry after the loop."""
         reader = self._op("reader", ["storage"])
-        self._carry_edges()
-        carry_writers = self.allocator._carry_writers
+        carry_writers = self._carry().writers
         asked = []
         with (
             patch.object(self.allocator, "_decides_lx_relayouts", True),
@@ -4685,7 +4698,9 @@ class TestCarryWriterEdges(unittest.TestCase):
         copy-back could get the values from before it."""
         self._copy_back("copy_back")
         self.assertEqual(self._relayout_sources_asked(), [])
-        self.assertEqual(self.allocator._carry_writers, {"storage": ["copy_back"]})
+        self.assertEqual(
+            self.allocator._carry_ownership.writers, {"storage": ["copy_back"]}
+        )
 
 
 class TestCloneDivisionMatching(unittest.TestCase):

@@ -15,16 +15,22 @@
 
 """The placement solver's buffers built from the facts the optimization graph holds."""
 
+from unittest import mock
+
 import pytest
 
 from torch_spyre._inductor.core_mapping import PerCoreView
+from torch_spyre._inductor.optimizer import solver_inputs as solver_inputs_module
 from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
 from torch_spyre._inductor.optimizer.solve_facts import (
     BufferFacts,
+    CarryWrite,
     DivisionPairs,
     SolveFacts,
 )
 from torch_spyre._inductor.optimizer.solver_inputs import (
+    carry_ownership,
+    carry_read_pairs,
     eligible_clone_inputs,
     in_place_candidates,
     op_buffer_names,
@@ -221,3 +227,76 @@ def test_pairs_over_a_union_menu_are_filtered_and_renumbered_to_what_the_solve_k
     assert producer_division_pairs(graph, "c", ["a"], taken, reside) == {
         "a": [(0, 0), (0, 1)]
     }
+
+
+def graph_with_carries(writes, reads=None) -> SpyreOptimizationGraph:
+    return SpyreOptimizationGraph(
+        solve=SolveFacts(
+            pairs=DivisionPairs(carry_writes=writes, carry_reads=reads or {})
+        )
+    )
+
+
+def test_a_carry_update_and_its_writers_are_tied_to_the_storage_in_program_order():
+    graph = graph_with_carries(
+        {
+            "copy_back": CarryWrite("s", False, True, ((1, 1),)),
+            "upd": CarryWrite("s", True, True, ((0, 0), (1, 1))),
+        }
+    )
+    indices = {"s": [0, 1], "upd": [0, 1], "copy_back": [0, 1]}
+    carry = carry_ownership(graph, indices, {"s": None})
+    # The update first, then the other writers; only the other writers are listed.
+    assert list(carry.writer_pairs) == ["upd", "copy_back"]
+    assert carry.writer_pairs["upd"] == ("s", [(0, 0), (1, 1)])
+    assert carry.writers == {"s": ["copy_back"]}
+
+
+def test_pairs_of_a_carry_write_follow_the_divisions_the_solve_keeps():
+    graph = graph_with_carries({"upd": CarryWrite("s", True, True, ((0, 2), (1, 1)))})
+    carry = carry_ownership(graph, {"s": [0, 1], "upd": [1, 2]}, {"s": None})
+    assert carry.writer_pairs == {"upd": ("s", [(0, 1), (1, 0)])}
+
+
+def test_an_update_without_an_ownership_edge_leaves_its_storage_in_hbm():
+    graph = graph_with_carries({"upd": CarryWrite("s", True, True, None)})
+    residency = {"s": None}
+    carry = carry_ownership(graph, {"s": [0], "upd": [0]}, residency)
+    assert carry.writer_pairs == {}
+    assert residency["s"] == "loop carry update ownership unavailable"
+    # A storage already barred keeps its own reason.
+    residency = {"s": "spilled"}
+    carry_ownership(graph, {"s": [0], "upd": [0]}, residency)
+    assert residency["s"] == "spilled"
+
+
+def test_a_writer_without_an_edge_takes_every_edge_on_its_storage_with_it():
+    graph = graph_with_carries(
+        {
+            "upd": CarryWrite("s", True, True, ((0, 0),)),
+            "copy_back": CarryWrite("s", False, True, ((0, 0),)),
+            "no_edge": CarryWrite("s", False, True, None),
+            "other": CarryWrite("t", False, True, ((0, 0),)),
+        }
+    )
+    indices = {name: [0] for name in ("s", "t", "upd", "copy_back", "no_edge", "other")}
+    residency = {"s": None, "t": None}
+    with mock.patch.object(solver_inputs_module.logger, "warning") as warning:
+        carry = carry_ownership(graph, indices, residency)
+    assert carry.writer_pairs == {"other": ("t", [(0, 0)])}
+    assert carry.writers == {"t": ["other"]}
+    assert residency == {"s": "loop carry writer ownership unavailable", "t": None}
+    warning.assert_called_once()
+    assert warning.call_args.args[1:] == ("s", "no_edge")
+
+
+def test_a_carry_read_comes_in_the_order_of_its_reads_for_kept_storages_only():
+    graph = graph_with_carries(
+        {"upd": CarryWrite("s", True, True, ((0, 0),))},
+        reads={"c": {"t": ((0, 0),), "s": ((1, 0), (0, 1))}},
+    )
+    indices = {"s": [0, 1], "t": [0], "upd": [0], "c": [0, 1]}
+    carry = carry_ownership(graph, indices, {"s": None, "t": None})
+    pairs = carry_read_pairs(graph, carry, "c", indices)
+    assert pairs == {"s": [(1, 0), (0, 1)]}
+    assert carry_read_pairs(graph, carry, "other", indices) == {}

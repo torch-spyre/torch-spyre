@@ -81,6 +81,21 @@ class BufferFacts:
 PairTable = tuple[tuple[int, int], ...]
 
 
+@dataclass(frozen=True)
+class CarryWrite:
+    """One op's write into the storage of a loop carry.
+
+    ``tagged_update`` is the carry's recorded update, ``mutates_storage`` an op that
+    writes it in place. ``pairs`` are the (storage, writer) divisions that own the
+    storage alike, over the ops' full menus; ``None`` where no ownership edge exists.
+    """
+
+    storage_name: str
+    tagged_update: bool
+    mutates_storage: bool
+    pairs: PairTable | None
+
+
 @dataclass(eq=False)
 class DivisionPairs:
     """The division pairs the solve may use, indexed over every op's full menu (a
@@ -89,10 +104,14 @@ class DivisionPairs:
 
     ``producers`` is keyed by consumer, then by the producer it reads: the (producer,
     consumer) menu entries that slice the producer's buffer alike. A producer with no
-    entry can host no residency for that consumer.
+    entry can host no residency for that consumer. ``carry_writes`` is keyed by
+    writer, in program order. ``carry_reads`` is keyed by consumer, then by the carry
+    storage it reads through the writers.
     """
 
     producers: dict[str, dict[str, PairTable]] = field(default_factory=dict)
+    carry_writes: dict[str, CarryWrite] = field(default_factory=dict)
+    carry_reads: dict[str, dict[str, PairTable]] = field(default_factory=dict)
 
 
 @dataclass(eq=False)
