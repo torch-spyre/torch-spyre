@@ -29,7 +29,6 @@ from torch._inductor.graph import GraphLowering
 
 from torch_spyre._inductor.pass_utils import (
     PerCoreView,
-    op_read_writes,
     op_short_name,
 )
 from torch_spyre._C import get_device_size_in_bytes
@@ -100,6 +99,11 @@ from torch_spyre._inductor.optimizer.division_inputs import (
     pending_pin_menus,
 )
 from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
+from torch_spyre._inductor.optimizer.relayout_edges import (
+    intern_view_group,
+    is_coarse_tiled,
+    relayout_consumer_costs,
+)
 from torch_spyre._inductor.optimizer.hardware import HARDWARE, Hardware
 from torch_spyre._inductor.optimizer.read_back_allocation import (
     read_back_allocation,
@@ -130,14 +134,8 @@ from torch_spyre._inductor.constants import (
 
 from torch_spyre._inductor import config, timing_recorder
 from torch_spyre._inductor.logging_utils import get_inductor_logger, warn_once
-from torch_spyre._inductor.loop_facts import (
-    enclosing_loops,
-    is_looped,
-)
-from torch_spyre._inductor.loop_node import (
-    all_ops,
-    flat_view,
-)
+from torch_spyre._inductor.loop_facts import enclosing_loops
+from torch_spyre._inductor.loop_node import all_ops, flat_view
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.scratchpad.lx_relayout import (
     _unsupported_relayout_transition_reason,
@@ -290,10 +288,6 @@ def _in_place_handoff_children(
     return children
 
 
-def _is_coarse_tiled(op: Any) -> bool:
-    return is_looped(op)
-
-
 def _sibling_pinned_divisions(
     parent: str,
     parent_op: Any,
@@ -306,7 +300,7 @@ def _sibling_pinned_divisions(
     same-tile-group exception admits. Elsewhere a sibling usually matches most
     consumer divisions, and pinning them all would leave the edge uncapped.
     """
-    if not _is_coarse_tiled(parent_op):
+    if not is_coarse_tiled(parent_op):
         return frozenset()
     return frozenset(
         j
@@ -817,27 +811,6 @@ def _lx_planning_size() -> int:
 
     frontend_reservation = int(_LX_TRACKER_CAPACITY_BYTES * (1.0 - backend_fraction))
     return round_up_to_alignment(frontend_reservation, _LX_ALLOCATION_GRANULARITY_BYTES)
-
-
-def _intern_view_group(groups: dict[object, int], view: PerCoreView) -> int:
-    """Group index of ``view`` among ``groups``, keyed by physical ownership.
-
-    A dict keyed on ``PerCoreView`` interns by structural equality, so two slot
-    spellings of one partition (``core_id`` and ``core_id % 4`` over four cores)
-    would become two groups and the solver would price two shuffles where one
-    copy serves both consumers. ``groups`` is keyed by the view's
-    :attr:`~PerCoreView.partition_key` instead, which every spelling of one
-    partition shares, so the lookup agrees with ``same_partition``.
-    """
-    key: object = view.partition_key
-    if key is None:
-        # Matches no view, not even an identical one: a group of its own.
-        key = object()
-    index = groups.get(key)
-    if index is None:
-        index = len(groups)
-        groups[key] = index
-    return index
 
 
 def _uneven_tile_sizes(
@@ -2212,47 +2185,6 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         )
         return [c for c in candidates if c.group in kept]
 
-    @staticmethod
-    def _relayout_consumer_costs(
-        consumer_op, consumer_divs, parent, candidates, *, program: LoopProgram
-    ):
-        """Reuse the execution model to shortlist copies feeding this consumer.
-
-        Price this input in LX and the remaining arguments in HBM. The solver
-        still decides their actual placement and prices complete bundles.
-        Extract once per consumer division, not once per source/destination pair.
-        """
-        from torch_spyre._inductor.cost_model import predict_ops
-        from torch_spyre._inductor.cost_features import extract_op_features
-        from torch_spyre._inductor.scratchpad.sa_cooptimizer import _work_slices
-
-        is_lx = {dep.name: False for dep in op_read_writes(consumer_op).reads}
-        is_lx[consumer_op.get_name()] = False
-        is_lx[parent] = True
-        candidate_work_slices = [
-            _work_slices(consumer_op, division) for division in consumer_divs
-        ]
-        # The same op under every division: what its reads alone decide (their
-        # device coordinates and contiguous axes) is memoized by the feature
-        # extractor, so only the division-dependent part is recomputed.
-        return {
-            j: float(
-                predict_ops(
-                    [
-                        extract_op_features(
-                            consumer_op,
-                            _work_slices(consumer_op, consumer_divs[j]),
-                            program=program,
-                            is_lx=is_lx,
-                            candidate_work_slices=candidate_work_slices,
-                        )
-                    ],
-                    params=_COST_PARAMS,
-                )
-            )
-            for j in sorted({c.consumer_division for c in candidates})
-        }
-
     def _cd_parent_relayouts(
         self,
         graph: GraphLowering,
@@ -2589,7 +2521,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                             consumer=consumer_op.get_name(),
                             source_division=i,
                             consumer_division=j,
-                            group=_intern_view_group(parent_groups, cv),
+                            group=intern_view_group(parent_groups, cv),
                             source_view=pv,
                             destination_view=cv,
                             cost_ns=cost,
@@ -2602,11 +2534,12 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             cap = config.lx_solver_relayout_groups_per_edge
             if cap > 0 and len({c.group for c in candidates}) > cap:
                 try:
-                    consumer_costs = self._relayout_consumer_costs(
+                    consumer_costs = relayout_consumer_costs(
                         consumer_op,
                         consumer_divs,
                         parent,
                         candidates,
+                        _COST_PARAMS,
                         program=program,
                     )
                 except (ValueError, RuntimeError, TypeError) as exc:

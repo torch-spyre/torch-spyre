@@ -2365,7 +2365,7 @@ def test_shortlist_prices_a_consumer_with_dynamic_rows(monkeypatch, coopt):
     Symbol, which once failed to multiply (TypeError), so the allocator fell
     back to the copy cost alone on every such edge."""
     calls, errors = [], []
-    price = alloc_mod.CoOptimizingAllocator._relayout_consumer_costs
+    price = alloc_mod.relayout_consumer_costs
 
     def spy(*args, **kwargs):
         try:
@@ -2376,11 +2376,7 @@ def test_shortlist_prices_a_consumer_with_dynamic_rows(monkeypatch, coopt):
         calls.append(result)
         return result
 
-    monkeypatch.setattr(
-        alloc_mod.CoOptimizingAllocator,
-        "_relayout_consumer_costs",
-        staticmethod(spy),
-    )
+    monkeypatch.setattr(alloc_mod, "relayout_consumer_costs", spy)
 
     def fn(x, w):
         return torch.neg(x + torch.relu(w))
