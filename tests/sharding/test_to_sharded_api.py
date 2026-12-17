@@ -823,3 +823,34 @@ def test_device_replica_signatures_differ_by_copy_topology(active_cores):
     # Address-free: a second allocation has the same signature.
     again = torch.spyre.to_sharded(source, Replicate(), locality="core")
     assert _sharding_key(again) == keys["core"]
+
+
+@_requires_spyre
+@expects_raise
+@pytest.mark.parametrize("locality", ["hbm_group", "core"])
+def test_device_kv_page_reload_into_a_localized_replica_fails_closed(
+    active_cores, locality
+):
+    """A reload would write copy 0 only. The check runs before any layout or
+    pool check, so a one-slot pool is enough to reach it."""
+    from torch_spyre import _C
+
+    active_cores["cores"] = 8
+    result = torch.spyre.to_sharded(
+        _source((4, 64), torch.float16), Replicate(), locality=locality
+    )
+    config = _C.PoolConfig(
+        f"kv_replica_{locality}_{id(result)}", num_slots=1, slot_bytes=128
+    )
+    status, descriptor = _C.create_pool(config)
+    assert status == _C.PoolStatus.Ok
+    try:
+        status, pool = _C.attach_pool(descriptor)
+        assert status == _C.PoolStatus.Ok
+        try:
+            with pytest.raises(RuntimeError, match="would write copy 0 only"):
+                _C.copy_kv_page_raw(result, 0, pool, 0, to_device=True)
+        finally:
+            _C.detach_pool(pool)
+    finally:
+        _C.destroy_pool(descriptor)

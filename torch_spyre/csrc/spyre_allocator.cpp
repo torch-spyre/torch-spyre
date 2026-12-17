@@ -351,6 +351,13 @@ c10::DataPtr SpyreAllocator::allocateReplicatedStorage(
   const uint32_t num_domains =
       static_cast<uint32_t>(flex_alloc->topology().numDomains());
   TORCH_CHECK(num_domains > 0, "Flex topology has no memory domains");
+  // Core c reads copy c % D, so with more domains than cores some copies
+  // would be allocated and never read.
+  TORCH_CHECK(
+      locality != ReplicaLocality::kHbmGroup || num_domains <= num_cores,
+      "locality='hbm_group' needs at most one memory domain per core: this "
+      "device has ",
+      num_domains, " domains but only ", num_cores, " active cores");
 
   // Copy k's domain, and core c's copy. Core c's shard lives in domain
   // c % num_domains (allocateShardTable), so core c always reads the copy in
