@@ -27,6 +27,7 @@ import sympy
 from torch._inductor.ir import ComputedBuffer
 
 from torch_spyre._inductor import config
+from torch_spyre._inductor.constants import TOPK_MAX_K_PER_CORE
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.optimizer.division_frame import (
     ConstraintResult,
@@ -39,9 +40,11 @@ from torch_spyre._inductor.optimizer.nodes import (
     ComputeNode,
     GatherNode,
     ScatterNode,
+    TopKNode,
     restrictions,
 )
 from torch_spyre._inductor.pass_utils import concretize_expr
+from torch_spyre._inductor.work_division_constraints import legal_topk_k_splits
 
 ENCODED_FACTS = PortFact.QFP8WT | PortFact.STAGGERED_EA
 
@@ -151,11 +154,50 @@ def _indirect_access_unsplit(
     return ConstraintResult(allowed_splits={s: frozenset({1}) for s in unsplit})
 
 
+def _topk_output_k_var(frame: DivisionFrame) -> sympy.Symbol | None:
+    """The top-k's K var: the one output var absent from every input index."""
+    input_vars = {
+        var
+        for td in frame.input_tds
+        for var in td.dep.index.free_symbols
+        if isinstance(var, sympy.Symbol)
+    }
+    output_vars = {
+        var
+        for var in frame.output_td.dep.index.free_symbols
+        if isinstance(var, sympy.Symbol)
+    }
+    candidates = output_vars - input_vars
+    return next(iter(candidates)) if len(candidates) == 1 else None
+
+
+def _topk_splits(node: ComputeNode, frame: DivisionFrame) -> ConstraintResult:
+    """The search axes stay unsplit. The output K axis splits in every divisor that
+    fits within ``SENCORES`` and leaves at most ``TOPK_MAX_K_PER_CORE`` results per
+    core. Raises ``Unsupported`` when there is none."""
+    assert isinstance(node, TopKNode)
+    allowed_splits = {var: frozenset({1}) for var in frame.reduction_vars}
+    k_var = _topk_output_k_var(frame)
+    if k_var is None:
+        return ConstraintResult(allowed_splits=allowed_splits)
+
+    k_size = concretize_expr(frame.it_space[k_var])
+    legal_k_splits = legal_topk_k_splits(k_size)
+    if not legal_k_splits:
+        raise Unsupported(
+            f"topk(k={k_size}): no divisor within {config.sencores} cores gives "
+            f"k_per_core <= {TOPK_MAX_K_PER_CORE}."
+        )
+    allowed_splits[k_var] = legal_k_splits
+    return ConstraintResult(allowed_splits=allowed_splits)
+
+
 # In evaluation order; an error names the first rule that finds a conflict.
 SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.PADDED_REDUCTION_UNSPLIT: _padded_reduction_unsplit,
     Restriction.ENCODED_K_UNSPLIT: _encoded_k_unsplit,
     Restriction.INDIRECT_ACCESS: _indirect_access_unsplit,
+    Restriction.TOPK_SPLITS: _topk_splits,
 }
 
 
