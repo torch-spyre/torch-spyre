@@ -32,6 +32,8 @@ class Restriction(Flag):
     # stay unsplit; so does an entry dim whose last index stick is partial
     SCAN_AXIS_UNSPLIT = auto()  # the dim a scan runs along stays on one core
     ENCODED_K_UNSPLIT = auto()  # K stays unsplit when a port is QFP8WT or STAGGERED_EA
+    TOPK_SPLITS = auto()  # the reduction axes stay unsplit; the K axis splits only
+    # in the factors that leave a core few enough results
 
 
 class PortFact(Flag):
