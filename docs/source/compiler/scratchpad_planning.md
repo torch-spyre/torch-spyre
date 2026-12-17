@@ -383,7 +383,8 @@ The relevant code lives under `torch_spyre/_inductor/scratchpad/`:
 | `torch_spyre/csrc/perm_layout_native.cpp` | `NativePermutationLayoutSolver`, the C++ permutation packer |
 | `graph_editor.py` | `GraphEditor`, the clone/rewrite helper used by input- and output-boundary cloning |
 | `allocator.py` | `ScratchpadAllocator`, `CoOptimizingAllocator`, and the buffer construction around them |
-| `optimizer/buffer_reader.py` | the single LX-eligibility predicate (`residency_reasons`, one reason per buffer), the per-buffer checks and the in-place gates |
+| `optimizer/buffer_reader.py` | the single LX-eligibility predicate (`residency_reasons`, one reason per buffer), the per-buffer checks, the in-place gates and `read_solve_facts` |
+| `optimizer/solver_inputs.py` | `placement_buffers`, the placement solver's buffers built from the facts the graph holds |
 | `optimizer/buffer_reader.py` | the per-buffer residency checks (`residency_reason`, `input_residency_reason`) and the in-place gates |
 | `utils.py` | liveness, mem usage, op-name/eligibility helpers |
 
@@ -401,8 +402,10 @@ scratchpad_planning(graph, allocator=ScratchpadAllocator())
    becomes a fresh LX-eligible buffer. An input the graph writes in place is
    never cloned: the write lands in HBM, so the clone would go stale for every
    later read.
-2. **Buffer analysis.** `_generate_buffers` produces one
-   `LifetimeBoundBuffer` per buffer, *including* the ones that may not
+2. **Buffer analysis.** The builder reads the lowering once
+   (`read_solve_facts`, in `optimizer/buffer_reader.py`) and
+   `placement_buffers` (in `optimizer/solver_inputs.py`) turns what it read
+   into one `LifetimeBoundBuffer` per buffer, *including* the ones that may not
    reside. Nothing is filtered out; `residency_reasons`
    (in `optimizer/buffer_reader.py`) decides eligibility and the verdict rides along as
    `residency_reason` (see

@@ -1,0 +1,139 @@
+# Copyright 2026 The Torch-Spyre Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+
+"""The placement solver's buffers built from the facts the optimization graph holds."""
+
+import pytest
+
+from torch_spyre._inductor.core_mapping import PerCoreView
+from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
+from torch_spyre._inductor.optimizer.solve_facts import BufferFacts, SolveFacts
+from torch_spyre._inductor.optimizer.solver_inputs import placement_buffers
+from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
+
+
+def graph_of(*buffers: tuple[str, BufferFacts]) -> SpyreOptimizationGraph:
+    return SpyreOptimizationGraph(solve=SolveFacts(buffers=dict(buffers)))
+
+
+def op(tick: int, **facts) -> BufferFacts:
+    return BufferFacts(
+        tick=tick,
+        uses=(tick, tick + 1),
+        lifetime=(tick, tick + 2),
+        size_per_core=64,
+        **facts,
+    )
+
+
+def test_buffers_are_the_ops_in_program_order_then_the_inputs():
+    graph = graph_of(
+        ("b", op(0)),
+        ("a", op(1)),
+        ("x", BufferFacts(uses=(0, 1), lifetime=(0, 2), size_per_core=32)),
+    )
+    buffers = placement_buffers(graph)
+    assert [(b.name, b.first_use_is_read) for b in buffers] == [
+        ("b", False),
+        ("a", False),
+        ("x", True),
+    ]
+
+
+def test_a_buffer_with_no_use_is_not_handed_over():
+    graph = graph_of(("a", op(0)), ("unused", BufferFacts(size_per_core=32)))
+    assert [b.name for b in placement_buffers(graph)] == ["a"]
+
+
+def test_an_unsized_or_mismatched_buffer_has_no_footprint_and_keeps_its_reason():
+    graph = graph_of(
+        (
+            "unsized",
+            BufferFacts(
+                tick=0,
+                uses=(0, 1),
+                lifetime=(0, 2),
+                size_per_core=-1,
+                residency_reason="unsized (no device layout)",
+            ),
+        ),
+        (
+            "mismatch",
+            BufferFacts(
+                tick=1,
+                uses=(1, 2),
+                lifetime=(1, 3),
+                size_per_core=-8,
+                residency_reason="core div mismatch: reader",
+            ),
+        ),
+    )
+    buffers = placement_buffers(graph)
+    assert [(b.size, b.residency_reason) for b in buffers] == [
+        (0, "unsized (no device layout)"),
+        (0, "core div mismatch: reader"),
+    ]
+
+
+def test_the_buffer_copies_the_facts_it_may_edit():
+    view = PerCoreView(((0, 2),), ((0, 0),), num_cores=2)
+    facts = op(1, in_place_parents=("p", "q"), lx_view=view)
+    (buffer,) = placement_buffers(graph_of(("c", facts)))
+    assert buffer.in_place_parents == ["p", "q"]
+    assert buffer.lifetime == (1, 3)
+    assert buffer.lx_view is view
+    buffer.in_place_parents.append("r")
+    buffer.uses.append(9)
+    assert facts.in_place_parents == ("p", "q")
+    assert facts.uses == (1, 2)
+
+
+def test_a_graph_built_without_a_read_has_no_solver_inputs():
+    with pytest.raises(AssertionError, match="without a read"):
+        placement_buffers(SpyreOptimizationGraph())
+
+
+def relayout_plan(source: str, consumers: tuple[str, ...]) -> LXRelayoutPlan:
+    view = PerCoreView(((0, 2),), ((0, 0),), num_cores=2)
+    return LXRelayoutPlan(
+        source_name=source,
+        consumer_names=consumers,
+        source_view=view,
+        destination_view=view,
+        source_footprint_bytes=64,
+        destination_footprint_bytes=128,
+        num_cores=2,
+    )
+
+
+def test_a_relayout_destination_sits_before_its_source_on_odd_half_ticks():
+    graph = graph_of(("producer", op(0)), ("consumer", op(1)), ("s", op(0)))
+    buffers = placement_buffers(graph, [relayout_plan("s", ("consumer",))])
+    source = next(b for b in buffers if b.name == "s")
+    (destination,) = source.paired_with
+    assert buffers.index(destination) + 1 == buffers.index(source)
+    assert source.uses == [1, 2]
+    assert destination.uses == [2, 3]
+    assert destination.size == 128
+
+
+def test_a_relayout_of_a_barred_source_is_dropped():
+    graph = graph_of(
+        ("consumer", op(1)),
+        ("s", op(0, residency_reason="barred")),
+    )
+    buffers = placement_buffers(graph, [relayout_plan("s", ("consumer",))])
+    assert [b.name for b in buffers] == ["consumer", "s"]
+    assert buffers[1].lx_relayout_plans == []
