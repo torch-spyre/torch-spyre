@@ -49,7 +49,6 @@ from .constants import (
     CONV_OPS,
     DEPTHWISE_CONV_REDUCTION_OPS,
     IDENTITY_OP,
-    K_FAST_REDUCTION_OPS,
     MATMUL_REDUCTION_OPS,
     NON_ZERO_POS_TO_IDX_OP,
     POOL_OPS,
@@ -79,8 +78,8 @@ from .lx_read_contracts import (
     normalize_local_read as normalize_local_lx_subrange,
 )
 from .ir import FixedTiledLayout, SpyreConstantFallback
-from .padding import write_group_elems
-from .sharded_hbm import placement_of
+from .padding import stick_reduction_reads_padding, write_group_elems
+from .sharded_hbm import placement_of, shard_box_offset_bytes
 from .scratchpad.lx_relayout import (
     materialized_lx_relayout_for_destination,
 )
@@ -99,13 +98,14 @@ from .pass_utils import (
     indirect_access_subs_from_kernel,
     indirect_index_range,
     input_layout_for_operation,
+    is_k_fast_reduction,
     is_restickify_coords,
     restickify_sweep_dim,
     alignment_coordinates,
     loop_var_ranges_from_dim_hints,
     per_trip_index,
 )
-from .views import align_tensors, tiling_expr_to_device_expr
+from .views import align_tensors, stick_dims_from_size, tiling_expr_to_device_expr
 from .logging_utils import get_inductor_logger
 from .loop_facts import (
     _loop_coefficient,
@@ -719,6 +719,23 @@ def _non_unified_shard_bytes(name: str, layout: FixedTiledLayout) -> int:
     return placement.shard_device_bytes
 
 
+def _non_unified_offset_bytes(
+    name: str, layout: FixedTiledLayout, index: sympy.Expr
+) -> int:
+    """Device bytes from each core's chunk start to its read of ``name``.
+
+    Non-zero only for a box read of sharded storage (an in-graph slice on
+    non-shard dims, admitted by the sharded planner); 0 for ordinary
+    storage and for whole-shard reads and writes.
+    """
+    placement = placement_of(name)
+    if placement is None:
+        return 0
+    return shard_box_offset_bytes(
+        name, [int(s) for s in layout.size], layout.dtype, placement, index
+    )
+
+
 # TODO(#7023): share one symbol finder with sharded_hbm._plain_pointwise_index
 # (and fold _reduced_input_dims in) when the matmul work shapes it.
 def _non_unified_shard_dim(
@@ -1197,6 +1214,9 @@ class SpyreKernel(Kernel[CSEVariable]):
             non_unified_shard_dim=_non_unified_shard_dim(
                 name, tensor.layout, it_space, tensor.index
             ),
+            non_unified_offset_bytes=_non_unified_offset_bytes(
+                name, tensor.layout, tensor.index
+            ),
             stride_map=list(stl.stride_map),
         )
         if is_partial_lx_read:
@@ -1350,7 +1370,6 @@ class SpyreKernel(Kernel[CSEVariable]):
             "output's create_tensor_arg"
         )
         it_space = pad_iteration_space(
-            ir_node,
             it_space,
             output_args[0].device_coordinates,
             self._output_valid_elements,
@@ -1535,6 +1554,11 @@ class SpyreKernel(Kernel[CSEVariable]):
             node_output_ranges=node_output_ranges,
             completed_producer_cores=(
                 relayout_plans[0].completed_producer_cores if relayout_plans else ()
+            ),
+            completed_reduction_positions=(
+                relayout_plans[0].completed_reduction_positions
+                if relayout_plans
+                else ()
             ),
             debug_handle=debug_handle,
         )
@@ -2318,6 +2342,11 @@ def _codegen_op_spec_list(specs, buf: IndentedBuffer, sympy_str) -> None:
                     buf.writeline(
                         f"completed_producer_cores={op_spec.completed_producer_cores!r},"
                     )
+                if op_spec.completed_reduction_positions:
+                    buf.writeline(
+                        "completed_reduction_positions="
+                        f"{op_spec.completed_reduction_positions!r},"
+                    )
                 if op_spec.debug_handle is not None:
                     # Source-to-kernel provenance must survive the OpSpec ->
                     # generated-source -> exec round-trip. DebugHandle/SourceLoc
@@ -2351,6 +2380,11 @@ def _codegen_op_spec_list(specs, buf: IndentedBuffer, sympy_str) -> None:
                                 buf.writeline(
                                     "non_unified_shard_bytes="
                                     f"{arg.non_unified_shard_bytes},"
+                                )
+                            if arg.non_unified_offset_bytes:
+                                buf.writeline(
+                                    "non_unified_offset_bytes="
+                                    f"{arg.non_unified_offset_bytes},"
                                 )
                             if arg.non_unified_shard_dim is not None:
                                 buf.writeline(
@@ -2541,8 +2575,8 @@ def _has_staggered_ea(op_spec: OpSpec) -> bool:
     if not op_spec.args:
         return False
     in_arg, out_arg = op_spec.args[0], op_spec.args[-1]
-    in_eps = in_arg.device_size[-1]
-    out_eps = out_arg.device_size[-1]
+    in_eps = _arg_eps(in_arg)
+    out_eps = _arg_eps(out_arg)
     is_typecast = (
         not op_spec.is_reduction and len(op_spec.args) == 2 and in_eps != out_eps
     )
@@ -2557,36 +2591,14 @@ def _has_staggered_ea(op_spec: OpSpec) -> bool:
     )
 
 
-# Elements a staggered arrangement keeps together: it interleaves runs of this many
-# across the sticks of a write group.
-_STAGGER_RUN_ELEMS = 4
-
-
 def _check_staggered_reduction_reads_live_elements(op_spec: OpSpec) -> None:
-    """Refuse a staggered stick-dim reduction unless within 4 of a multiple of 64.
+    """Refuse a reduction over a staggered stick dim whose live lanes masking misses.
 
-    Issue #4014: Staggered arrangements interleave 4-element runs within 64-element
-    blocks:
-      - ``DL16_TO_FP32`` (DL16 -> FP32 conversion):
-          Input: elements 0..63 on stick 0 (1 DL16 stick of 64 elements).
-          Output: elements 0..3 on stick 0, 4..7 on stick 1, 8..11 on stick 0,
-                  12..15 on stick 1, ... (2 FP32 sticks of 32 elements).
-      - ``FP32_TO_DL16`` (FP32 -> DL16 conversion):
-          Input: elements 0..31 on stick 0, 32..63 on stick 1 (2 FP32 sticks).
-          Output: elements 0..3, 32..35, 4..7, 36..39, ... on stick 0
-                  (1 DL16 stick of 64 elements).
-
-    When reducing over the stick dimension, the backend applies a single tail-interval
-    coordinate mask at the end of the allocation to exclude padding:
-      - Safe: ``extent % 64 <= 4`` or ``extent % 64 >= 60``
-        (i.e. ``min(r, 64 - r) <= 4`` where ``r = extent % 64``).
-        All padding elements are placed contiguously at the very end of the physical
-        allocation, so the backend's single tail mask correctly excludes them.
-      - Unsafe: ``5 <= extent % 64 <= 59``.
-        The 4-element interleaving places padding lanes internally before valid lanes
-        (for example, missing elements in the second half leave padding holes while the
-        first half still has valid elements). A single tail mask cannot mask internal
-        holes without corrupting valid data.
+    A staggered arrangement interleaves runs of 4 elements within each write group
+    of 64, and the backend masks one tail interval, so only an extent within 4 of a
+    multiple of 64 leaves the padding at the end (``stick_reduction_reads_padding``).
+    ``insert_ea_shuffle`` shuffles any other operand to STANDARD first, so this
+    catches only a reduction it does not recognize.
     """
     if not op_spec.is_reduction:
         return
@@ -2606,24 +2618,37 @@ def _check_staggered_reduction_reads_live_elements(op_spec: OpSpec) -> None:
         if stick_var in output_vars or stick_var not in op_spec.iteration_space:
             continue
         extent = sympy.sympify(op_spec.iteration_space[stick_var][0])
-        group_elems = write_group_elems(
-            {arg.element_arrangement}, [arg.device_size[-1]]
-        )
-        if extent.is_Integer:
-            rem = extent % group_elems
-            if min(rem, group_elems - rem) > _STAGGER_RUN_ELEMS:
-                # TODO(#4014): reduce over the live lanes of a staggered stick.
-                raise Unsupported(
-                    f"{op_spec.op} over a stick dim of {extent} elements of a "
-                    f"{arg.element_arrangement.name} input, which holds them in "
-                    f"groups of {group_elems}"
-                )
+        if extent.is_Integer and stick_reduction_reads_padding(
+            arg.element_arrangement, arg.device_size[-1], int(extent)
+        ):
+            group_elems = write_group_elems(
+                {arg.element_arrangement}, [arg.device_size[-1]]
+            )
+            # TODO(#4014): mask the live lanes of each stick of a staggered group.
+            raise Unsupported(
+                f"{op_spec.op} over a stick dim of {extent} elements of a "
+                f"{arg.element_arrangement.name} input, which holds them in "
+                f"groups of {group_elems}"
+            )
+
+
+def _arg_eps(arg: TensorArg) -> int:
+    """Elements per stick of ``arg``'s layout.
+
+    A multi-dim stick (such as ``[.., 64, 2]``) spans several device dims, so its
+    element count is their product, not the last device dim. A single-dim stick
+    is its last device dim.
+    """
+    dims = stick_dims_from_size(arg.device_size, arg.device_dtype.elems_per_stick())
+    if len(dims) > 1:
+        return math.prod(int(arg.device_size[d]) for d in dims)
+    return int(arg.device_size[-1])
 
 
 def _holds_stick_pair(arg: TensorArg, max_eps: int) -> bool:
     """Whether ``arg`` keeps a stick pair on the gap dim ``_pad_num_sticks`` prepends."""
     return (
-        arg.device_size[-1] < max_eps
+        _arg_eps(arg) < max_eps
         and arg.stride_map is not None
         and arg.stride_map[0] == 0
         and arg.device_size[0] > 1
@@ -2650,7 +2675,7 @@ def _add_size1_stick_var(op_spec: OpSpec, max_eps: int) -> None:
     is_typecast = (
         not op_spec.is_reduction
         and len(op_spec.args) == 2
-        and len({arg.device_size[-1] for arg in op_spec.args}) == 2
+        and len({_arg_eps(arg) for arg in op_spec.args}) == 2
     )
     targets = op_spec.args if is_typecast else pair_args
     stick_var = next(
@@ -2683,7 +2708,7 @@ def _adjust_for_staggered_ea(op_spec: OpSpec) -> None:
     """
     max_eps = write_group_elems(
         {arg.element_arrangement for arg in op_spec.args},
-        [arg.device_size[-1] for arg in op_spec.args],
+        [_arg_eps(arg) for arg in op_spec.args],
     )
     _add_size1_stick_var(op_spec, max_eps)
 
@@ -2707,7 +2732,7 @@ def _adjust_for_staggered_ea(op_spec: OpSpec) -> None:
             )
             rounded_stick_vars.add(stick_var)
 
-        eps = arg.device_size[-1]
+        eps = _arg_eps(arg)
         if eps == max_eps:
             # The rounded stick var spans exactly one of the operand's sticks.
             continue
@@ -2823,7 +2848,11 @@ def simplify_op_spec(
     new_op_space_splits, new_tensors, work_division_remap = align_tensors(
         op_spec.iteration_space,
         [
-            {"size": arg.device_size, "coordinates": arg.device_coordinates}
+            {
+                "size": arg.device_size,
+                "coordinates": arg.device_coordinates,
+                "elems_per_stick": arg.device_dtype.elems_per_stick(),
+            }
             for arg in op_spec.args
         ],
         indirect_sizes,
@@ -2849,7 +2878,12 @@ def simplify_op_spec(
     if op_spec.op in MATMUL_REDUCTION_OPS:
         _restore_matmul_loop_order(op_spec)
     _finalize_tensor_work_divisions(op_spec)
-    is_relayout = is_lx_relayout_identity(op_spec.op, op_spec.args, op_spec.op_info)
+    is_relayout = is_lx_relayout_identity(
+        op_spec.op,
+        op_spec.args,
+        op_spec.op_info,
+        completed_producer_cores=op_spec.completed_producer_cores,
+    )
     if is_relayout:
         source, destination = (arg.work_division for arg in op_spec.args)
         assert source is not None and destination is not None
@@ -2915,11 +2949,10 @@ def _finalize_core_mapping(
     """Assign physical cores from an OpSpec's final aligned dimensions."""
 
     contiguous_dim = None
-    plain = _spyre_config.k_fast_plain_reductions and op_spec.op in K_FAST_REDUCTION_OPS
     if op_spec.iteration_space:
         if op_spec.op in MATMUL_REDUCTION_OPS:
             contiguous_dim = next(reversed(op_spec.iteration_space))
-        elif plain:
+        elif is_k_fast_reduction(op_spec.op):
             # The planner's rule (pass_utils._k_fast_dim), so the two maps agree.
             output = next(arg for arg in op_spec.args if not arg.is_input)
             indexed = {

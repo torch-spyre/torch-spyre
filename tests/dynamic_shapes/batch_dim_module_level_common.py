@@ -133,10 +133,6 @@ SCALE_MIN = 1.1920928955078125e-07
 # XFAIL definitions: (reason, raises) with the exact exception each tracked issue raises.
 # Every compile failure surfaces from torch.compile as torch._inductor.exc.InductorError
 # (the inner AssertionError / KeyError / RuntimeError / Unsupported is wrapped by it).
-_INSERT_RESTICKIFY_PADDING_LOOP = (
-    "bert_mlm_head in for_each_tile: LoopStructureError after insert_restickify_padding, a buf is in the body of loopnode0 but is not a member of the loop, #6487",
-    InductorError,
-)
 _ROW_AXIS_RESHAPE = (
     "view changing the tile row axis: AssertionError affine stride is not divisible by the loop step, #6613",
     InductorError,
@@ -829,8 +825,6 @@ class Case:
     ] = None
     # (issue, message regex): a stable compile-time rejection, asserted not xfailed.
     reject: Optional[tuple[str, str]] = None
-    # A failure that kills the process (device page fault) is a skip, not an xfail.
-    skip_reason: str = ""
     note: str = ""  # models / modules this single test stands in for
 
     def __post_init__(self):
@@ -1641,7 +1635,6 @@ CASES: tuple[Case, ...] = (
             ),
         ),
         op="matmul",
-        xfail_reason=_INSERT_RESTICKIFY_PADDING_LOOP,
     ),
     Case(
         "self_output_linear_residual_layer_norm",
@@ -2014,10 +2007,6 @@ CASES: tuple[Case, ...] = (
         _make_gemma4_attn_inputs,
         op="attention",
         n_dyn=6,
-        skip_reason=(
-            "device page fault (kills the process) in index_copy_ into a KV "
-            "block in for_each_tile, #7169"
-        ),
     ),
     Case(
         "gemma4_moe",
@@ -2042,10 +2031,6 @@ CASES: tuple[Case, ...] = (
         op="matmul",
         n_dyn=4,
         chunked_reference=True,
-        skip_reason=(
-            "device fault (kills the process) in index_copy_ into a KV block in "
-            "for_each_tile, as in gemma4_attention, #7169"
-        ),
     ),
     Case(
         "gemma4_vision_pool_proj",

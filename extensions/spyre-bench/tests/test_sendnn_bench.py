@@ -114,6 +114,21 @@ class ScopeTest(unittest.TestCase):
         self.assertEqual(sb.scope_flag([PREFILL, GENERATE]), "--hf-only")
         self.assertEqual(sb.scope_flag([MATMUL, PREFILL]), "")
 
+    def test_the_scope_is_spelled_in_the_flags_the_suite_mode_takes(self):
+        """`--ops-only`/`--hf-only` belong to the suite's DEFAULT mode, and this runs fms.
+
+        fms is the only mode that reads `--stacks`; its op suite always runs and `--no-granite`
+        is what drops the models, so there is no models-only run to ask for.
+        """
+        self.assertEqual(sb.SUITE_MODE, "fms")
+        self.assertEqual(sb.suite_scope_args("--ops-only"), ["--no-granite"])
+        self.assertEqual(sb.suite_scope_args("--hf-only"), [])
+        self.assertEqual(sb.suite_scope_args(""), [])
+        # The default mode's own flags never reach the suite: there they would be read, and
+        # `--stacks sendnn` would not be, which is how the old stack went unmeasured.
+        for scope in ("--ops-only", "--hf-only", ""):
+            self.assertNotIn(scope, sb.suite_scope_args(scope))
+
     def test_shards_are_one_per_model_with_every_op_together(self):
         # Models are what exhaust a pod one after another; ops are one suite invocation regardless.
         self.assertEqual(sb.shards_of([MATMUL, SOFTMAX]), ["ops"])
@@ -151,6 +166,42 @@ class ReplicasTest(unittest.TestCase):
     def test_a_floor_above_the_ceiling_is_refused_instead_of_silently_picking_one(self):
         with self.assertRaises(sb.Fail):
             sb.replicas_for(["ops"], 8, 6)
+
+
+class GrantTest(unittest.TestCase):
+    """A missing grant is asked about, not inferred from an error, and named when it bites."""
+
+    def _answer(self, text, rc=0):
+        from types import SimpleNamespace
+
+        return lambda *a, **kw: SimpleNamespace(returncode=rc, stdout=text, stderr="")
+
+    def test_a_refusal_is_read_from_what_the_client_said(self):
+        """Not from a SelfSubjectAccessReview: this account may not create one, and `oc auth
+        can-i` then answers `no` for things it can in fact do -- verified on the cluster, where
+        it said `no` to `patch pods` while the label succeeded. Gating on that would refuse
+        every claim on a correctly granted cluster."""
+        forbidden = (
+            self._answer(
+                'Error from server (Forbidden): pods "x" is forbidden: User "system:serviceaccount:'
+                'torch-spyre-cicd:sendnn-bench" cannot patch resource "pods"',
+                rc=1,
+            )(),
+        )
+        self.assertTrue(sb._refused(forbidden[0]))
+        # A lost compare-and-set is not a refusal: that one is worth waiting out.
+        conflict = self._answer("Error from server (Conflict): the object has been modified", rc=1)()
+        self.assertFalse(sb._refused(conflict))
+        self.assertFalse(sb._refused(self._answer("pod/x labeled")()))
+
+    def test_the_hint_names_the_grant_and_how_to_apply_it(self):
+        hint = sb._grant_hint("patch", "deployments.apps", "scale")
+        self.assertIn("cannot patch deployments.apps --subresource=scale", hint)
+        self.assertIn("oc apply -f extensions/spyre-bench/deploy/sendnn/rbac.yaml", hint)
+        self.assertIn("auth can-i", hint)
+        self.assertIn(sb.NAMESPACE, hint)
+        # The pods form carries no --subresource, so the command it prints is runnable as written.
+        self.assertNotIn("--subresource", sb._grant_hint("patch", "pods"))
 
 
 class CasesFileTest(unittest.TestCase):
@@ -244,6 +295,109 @@ class ClaimTest(unittest.TestCase):
 
     def test_an_empty_owner_still_makes_a_valid_label(self):
         self.assertTrue(sb._claim_value("").endswith("anon"))
+
+
+class RunCommandTest(unittest.TestCase):
+    """The command a shard sends the suite: what it asks for, and the HOME it runs under."""
+
+    def command(self, ops_only=False, hf_only=False, cases_file=None):
+        import tempfile
+        from types import SimpleNamespace
+
+        seen = {}
+
+        def fake_exec(pod, script, timeout=7200, capture=True):
+            seen["script"] = script
+            return SimpleNamespace(returncode=0)
+
+        def fake_oc(*args, check=True, capture=True, timeout=600):
+            if args and args[0] == "cp":
+                dest = Path(args[2])
+                dest.write_text(REPORT if dest.name == sb.REPORT else "suite log\n")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        originals = sb.oc, sb.exec_in, sb.suite_entry, sb.image_digest
+        sb.oc, sb.exec_in = fake_oc, fake_exec
+        sb.suite_entry, sb.image_digest = (lambda pod: "spyre-perf-suite"), (lambda pod: "")
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                a = SimpleNamespace(
+                    cases_file=str(cases_file) if cases_file else None,
+                    shard=None,
+                    pod="pod",
+                    ops_only=ops_only,
+                    hf_only=hf_only,
+                    suite_arg=[],
+                    timeout=10,
+                    out=tmp,
+                )
+                self.assertEqual(sb.cmd_run(a), 0)
+        finally:
+            sb.oc, sb.exec_in, sb.suite_entry, sb.image_digest = originals
+        return seen["script"]
+
+    def test_ops_only_still_measures_only_the_operators_on_sendnn(self):
+        script = self.command(ops_only=True)
+        self.assertIn(f"--mode {sb.SUITE_MODE}", script)
+        self.assertIn("--stacks sendnn", script)
+        self.assertIn("--no-granite", script)
+
+    def test_the_suite_runs_under_a_writable_home(self):
+        """The pod's HOME is "/" on a read-only root, and the granite launcher's dependency
+        cache is the first thing that dies of it (`//.cache: Permission denied`)."""
+        script = self.command(hf_only=True)
+        self.assertIn(f"export HOME={sb.WORK}", script)
+        # Models alone still measure the operators: fms has no models-only run.
+        self.assertNotIn("--no-granite", script)
+
+    def test_a_shard_with_no_counterpart_is_green_and_names_what_was_missing(self):
+        """The old stack has a sendnn counterpart only for granite, so a gemma or ministral
+        shard measures nothing. That is an expected N/A: it must not fail, and must not hand
+        an empty report to the ingest."""
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cases = cases_file(tmp, [("gpt2/config=full-model/mode=generate", model("gpt2", "full_model", "generate"))])
+            outputs = Path(tmp) / "github_output"
+            previous = os.environ.get("GITHUB_OUTPUT")
+            os.environ["GITHUB_OUTPUT"] = str(outputs)
+            try:
+                self.command(cases_file=cases)
+            finally:
+                if previous is None:
+                    os.environ.pop("GITHUB_OUTPUT", None)
+                else:
+                    os.environ["GITHUB_OUTPUT"] = previous
+            values = dict(line.split("=", 1) for line in outputs.read_text().splitlines() if "=" in line)
+        self.assertEqual(values["report"], "")
+        self.assertEqual(values["matched"], "0")
+        self.assertEqual(values["missing"], "gpt2/config=full-model/mode=generate")
+
+
+class ShrinkTest(unittest.TestCase):
+    """After the run, the pool goes back to the manifest's floor -- unless someone is on it."""
+
+    def calls_for(self, rows):
+        from types import SimpleNamespace
+
+        calls = []
+        originals = sb.oc, sb.pods
+        sb.pods = lambda detail=False: rows
+        sb.oc = lambda *a, **kw: (calls.append(a), SimpleNamespace(returncode=0, stdout="", stderr=""))[1]
+        try:
+            self.assertEqual(sb.cmd_shrink(SimpleNamespace()), 0)
+        finally:
+            sb.oc, sb.pods = originals
+        return calls
+
+    def test_it_scales_back_to_the_manifest_floor_when_nothing_is_claimed(self):
+        calls = self.calls_for([("pod-a", True, "Running", "", "1"), ("pod-b", True, "Running", "", "2")])
+        self.assertEqual(calls, [("scale", sb.DEPLOYMENT, f"--replicas={sb.MIN_REPLICAS}")])
+
+    def test_a_claimed_replica_keeps_the_pool_where_it_is(self):
+        # A concurrent leg is measuring on the shared pool; shrinking would take its card.
+        self.assertEqual(self.calls_for([("pod-a", True, "Running", "1700000000-r1-a1-ops", "1")]), [])
 
 
 if __name__ == "__main__":
