@@ -15543,6 +15543,33 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     dynamic=False,
                 )(x.to("spyre"))
 
+    def test_topk_wide_dim_against_cpu(self):
+        cases = (
+            (4, 2048, torch.float16, 4),
+            (1, 2048, torch.float16, 4),
+            (4, 512, torch.bfloat16, 4),
+            (4, 1024, torch.bfloat16, 8),
+            (1, 512, torch.bfloat16, 4),
+        )
+        for rows, n, dtype, k in cases:
+            g = torch.Generator().manual_seed(rows * n + k)
+            x = torch.zeros(rows, n, dtype=dtype)
+            positions = torch.stack(
+                [torch.randperm(n, generator=g)[:k] for _ in range(rows)]
+            )
+            values = torch.arange(k, 0, -1, dtype=dtype).expand(rows, k).contiguous()
+            x.scatter_(1, positions, values)
+
+            def fn(t):
+                return torch.topk(t, k, dim=-1)
+
+            torch._dynamo.reset()
+            got_v, got_i = torch.compile(fn, dynamic=False)(x.to("spyre"))
+            want_v, want_i = torch.topk(x, k, dim=-1)
+            assert got_i.dtype == torch.int64
+            assert torch.equal(got_v.cpu(), want_v)
+            assert torch.equal(got_i.cpu(), want_i)
+
     def test_argmin_keepdim0(self):
         x = unique_randn_along_dim((5, 7), dim=1)
         self.compare_with_cpu(
