@@ -95,7 +95,9 @@ class Restickify(Step):
     # A pinned restickify op the builder turned into a step is judged by the same
     # rule a pointwise node is.
     RESTRICTIONS: ClassVar[Restriction] = (
-        Restriction.RESTICKIFY_PADDING_UNSPLIT | Restriction.ALIGNED_OWNERSHIP
+        Restriction.RESTICKIFY_PADDING_UNSPLIT
+        | Restriction.ALIGNED_OWNERSHIP
+        | Restriction.OVERLAPPING_WINDOW_UNSPLIT
     )
     CHOSEN = False
     LOCATIONS = frozenset({Memory.LX, Memory.HBM})

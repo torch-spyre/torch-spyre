@@ -344,7 +344,9 @@ class ComputeNode(OpNode):
     # counts, and the padded-reduction rule has always judged all of them. Aligned
     # ownership judges every op's operands.
     COMMON_RESTRICTIONS: ClassVar[Restriction] = (
-        Restriction.PADDED_REDUCTION_UNSPLIT | Restriction.ALIGNED_OWNERSHIP
+        Restriction.PADDED_REDUCTION_UNSPLIT
+        | Restriction.ALIGNED_OWNERSHIP
+        | Restriction.OVERLAPPING_WINDOW_UNSPLIT
     )
     RESTRICTIONS: ClassVar[Restriction]
     axes: tuple[Axis, ...]
@@ -599,8 +601,9 @@ class WindowedReductionNode(ReductionNode):
     ``strided_spatial_syms`` are the output spatial vars of a strided window: the
     last two of a convolution, the last one of a pool, none when unstrided."""
 
+    # Their windows are realized through dedicated SDSC fields, not coordinates.
     RESTRICTIONS = (
-        STRUCTURED_REDUCTION_RESTRICTIONS
+        (STRUCTURED_REDUCTION_RESTRICTIONS & ~Restriction.OVERLAPPING_WINDOW_UNSPLIT)
         | Restriction.WINDOW_UNSPLIT
         | Restriction.STRIDED_SPATIAL_UNSPLIT
     )
