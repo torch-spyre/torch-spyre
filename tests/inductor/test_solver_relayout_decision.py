@@ -51,7 +51,6 @@ pytest.importorskip("ortools")
 
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor import config
-from torch_spyre._inductor.loop_node import LoopMember
 from torch_spyre._inductor.cost_model import CostParams
 from torch_spyre._inductor.optimizer import relayout_edges
 from torch_spyre._inductor.optimizer.relayout_edges import relayout_consumer_costs
@@ -206,18 +205,7 @@ def test_sibling_pins_are_kept_only_for_a_coarse_tiled_parent(tiled):
     """A sibling parent's free division keeps its group past the cap only when
     this parent is coarse-tiled, the same-tile-group case #5057 needs. Group 1
     is the costlier one, so the cap keeps it only if it is pinned."""
-    loop_member = (
-        LoopMember(
-            loop_group_id=(0,),
-            loop_count=[4],
-            loop_tiled_dims=[[]],
-            loop_tiled_reduction_dims=[[]],
-        )
-        if tiled
-        else None
-    )
-    parent_op = SimpleNamespace(loop_member=loop_member)
-    pinned = _sibling_pinned_divisions("P", parent_op, {"Q": [(0, 1)]})
+    pinned = _sibling_pinned_divisions("P", tiled, {"Q": [(0, 1)]})
     candidates = [
         _candidate("C", 0, 100, group=0, j=0),
         _candidate("C", 0, 200, group=1, j=1),

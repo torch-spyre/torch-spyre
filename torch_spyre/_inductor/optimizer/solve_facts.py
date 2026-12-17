@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING
 
 import sympy
 
-from torch_spyre._inductor.core_mapping import PerCoreView
+from torch_spyre._inductor.core_mapping import CompletedReduction, PerCoreView
 from torch_spyre._inductor.optimizer.tiling import TileSpec
 
 if TYPE_CHECKING:
@@ -136,6 +136,37 @@ class DivisionPairs:
     carry_writes: dict[str, CarryWrite] = field(default_factory=dict)
     carry_reads: dict[str, dict[str, PairTable]] = field(default_factory=dict)
     clone_reads: dict[str, tuple[CloneConsumerRead, ...]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class RelayoutOption:
+    """One priced way for a producer to stay LX-resident for a consumer: the
+    producer division ``source_division`` shuffled into the view the consumer's
+    ``consumer_division`` reads. ``cost_ns`` is the pair cost times the producer's
+    loop trips and the footprints are per-core spans. ``reduction`` is set where
+    the source is a split reduction, whose copy reads only the finishing cores."""
+
+    source_division: int
+    consumer_division: int
+    source_view: PerCoreView
+    destination_view: PerCoreView
+    cost_ns: float
+    source_footprint_bytes: int
+    destination_footprint_bytes: int
+    reduction: CompletedReduction | None = None
+
+
+@dataclass(frozen=True)
+class RelayoutEdge:
+    """The relayout options of one (consumer, producer) edge, in the order the solve
+    enumerates them. ``parent_coarse_tiled`` is whether the producer sits in a coarse
+    tiling loop. ``consumer_costs`` prices each consumer division the options use with
+    the producer in LX, kept only where the edge has more destination views than the
+    shortlist holds, and ``None`` where that price is unavailable."""
+
+    options: tuple[RelayoutOption, ...]
+    parent_coarse_tiled: bool
+    consumer_costs: dict[int, float] | None = None
 
 
 @dataclass(eq=False)

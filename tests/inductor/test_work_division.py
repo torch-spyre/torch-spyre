@@ -104,6 +104,7 @@ from torch_spyre._inductor.optimizer import buffer_reader as reader_module
 from torch_spyre._inductor.optimizer import division_inputs as division_inputs_module
 from torch_spyre._inductor.optimizer import division_menus as division_menus_module
 from torch_spyre._inductor.optimizer import division_pairs as division_pairs_module
+from torch_spyre._inductor.optimizer import relayout_edges as relayout_edges_module
 from torch_spyre._inductor.optimizer.division_menus import division_option
 from torch_spyre._inductor.optimizer import solver_inputs as solver_inputs_module
 from torch_spyre._inductor.optimizer.division_pairs import (
@@ -4486,7 +4487,7 @@ class TestCarryWriterEdges(unittest.TestCase):
             patch.object(self.allocator, "_decides_lx_relayouts", True),
             allocator_module.config.patch(lx_solver_relayout=True, ktir_emitter=False),
             patch.object(
-                allocator_module,
+                relayout_edges_module,
                 "solver_relayout_edge_context",
                 lambda graph, producer, *args, **kwargs: asked.append(
                     producer.get_name()
