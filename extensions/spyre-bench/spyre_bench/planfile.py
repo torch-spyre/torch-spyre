@@ -58,6 +58,8 @@ INGEST_TOKENS = (
     "case",
     "profile",
     "test_type",
+    "dataset",
+    "machine_config",
 )
 TOKEN = re.compile(r"\{\{|\}\}|\{([A-Za-z0-9_.-]+)\}")
 CASE_KEYS = ("case", "benchmark", "component", "environment")

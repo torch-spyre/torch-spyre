@@ -56,7 +56,7 @@ from .. import config
 from ..errors import Unsupported
 from ..ir import FixedTiledLayout, SpyreConstantFallback
 from ..loop_facts import counted_loop_path, is_looped
-from ..loop_node import insert_after, move_after
+from ..loop_node import all_ops, flat_view, insert_after, move_after
 from ..loop_node import LoopMember
 from ..loop_node import LoopCarryRecord
 from ..pass_utils import invalidate_op_read_writes, op_read_writes
@@ -432,7 +432,7 @@ def _plan_carries(
         )
     # By buffer name (``get_name``), as the record, the allocator and
     # ``apply_loop_carries`` key it: an extern op's name is op1, its buffer's buf1.
-    live = {op.get_name(): op for op in graph.operations}
+    live = {op.get_name(): op for op in all_ops(graph.operations)}
     touched = {}
     for op in members:
         rw = op_read_writes(op)
@@ -874,7 +874,7 @@ def _resolve(operations: list[Operation], names: list[str]) -> list[ComputedBuff
 
 
 def _lower_group(graph: Any, group: LoopTilingGroup, induction: sympy.Symbol) -> None:
-    operations = graph.operations
+    operations = flat_view(graph.operations)
     trip = sympy.Integer(group.trip_count)
     names = [o.op_name for o in group.ops]
     members = _resolve(operations, names)
@@ -997,7 +997,7 @@ def lower_loop_tiling(graph: Any, plan: LoopTilingPlan) -> dict[int, sympy.Symbo
     index. Everything the lowering needs (consumers, ranges, strides, steps) is read
     from the graph as it stands when the group is lowered, never from the plan.
     """
-    taken = _taken_symbols(graph, list(graph.operations))
+    taken = _taken_symbols(graph, list(all_ops(graph.operations)))
     inductions: dict[int, sympy.Symbol] = {}
     for group in plan.groups:
         induction = mint_induction(taken)
@@ -1014,5 +1014,6 @@ def tile_groups(
     the span-overflow pass and of the allocator's tiling. Plans them, lowers the plan
     and returns ``{group index: loop variable}`` for ``request_loop_nodes``."""
     return lower_loop_tiling(
-        graph, build_loop_tiling_plan(graph.operations, groups, group_idx_offset)
+        graph,
+        build_loop_tiling_plan(flat_view(graph.operations), groups, group_idx_offset),
     )

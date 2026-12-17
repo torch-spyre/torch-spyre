@@ -101,7 +101,15 @@ from .errors import Unsupported
 from .ir import FixedTiledLayout
 from .logging_utils import get_inductor_logger
 from .loop_facts import enclosing_loops, is_looped, read_advances_anywhere
-from .loop_node import LoopNode, move_before, record_member, top_level_entry
+from .loop_node import (
+    LoopNode,
+    OpsView,
+    all_ops,
+    flat_view,
+    move_before,
+    record_member,
+    top_level_entry,
+)
 from .op_spec import IndirectAccess
 from .pass_utils import (
     concretize_expr,
@@ -285,7 +293,7 @@ def pad_iteration_space(
 
 
 def _move_ops_before(
-    operations: list[Operation], new_ops: list[Operation], anchor: Operation
+    operations: list[Operation] | OpsView, new_ops: list[Operation], anchor: Operation
 ) -> None:
     """Relocate *new_ops* to sit immediately before *anchor* in *operations*.
 
@@ -413,7 +421,7 @@ def _rebuild_matmul(
     op: ComputedBuffer,
     y_buf: Buffer | ReinterpretView,
     y_padded_buf: Buffer,
-    operations: list[Operation],
+    operations: list[Operation] | OpsView,
 ) -> ComputedBuffer:
     """Rebuild the matmul ComputedBuffer so y's loader reads from the padded buffer.
 
@@ -607,7 +615,7 @@ def insert_bmm_padding(graph: GraphLowering) -> None:
     Deduplication of identical constants across multiple pad calls happens later
     at the IR level via dedup_and_promote_constants.
     """
-    operations = graph.operations
+    operations = flat_view(graph.operations)
     for op in list(operations):
         if not isinstance(op, ComputedBuffer):
             continue
@@ -1452,7 +1460,10 @@ def _clone_input_for_padding(
         if in_dep.name in loop_writes:
             anchor = op
             hoisting = False
-    _move_ops_before(graph.operations, new_ops, anchor)
+    # The same moves _move_ops_before makes, named as loop_node edits: the read
+    # check counts graph.operations handed to a non-loop_node helper.
+    for new_op in new_ops:
+        move_before(graph.operations, anchor, new_op)
     if not hoisting:
         # No-op if op is in no loop; else registers the fallback above.
         join_consumer_loops(clone_buf, op, tiled=False)
@@ -1471,7 +1482,7 @@ def _clone_input_for_padding(
     redirect_computed_buffer_reads(
         op,
         {in_dep.name: clone_buf.get_name()},
-        graph.operations,
+        flat_view(graph.operations),
         pass_name=pass_name,
         reason="redirect consumer to padded input",
         index_shift=index_shift,
@@ -1618,7 +1629,7 @@ def insert_restickify_padding(graph: GraphLowering) -> None:
     The restore asserts the prepended gap dim is present before binding the
     symbol, so swapping the pass order fails loudly rather than silently.
     """
-    for op in list(graph.operations):
+    for op in list(all_ops(graph.operations)):
         _raise_if_sliced_restickify(op, graph)
         if is_restickify_op(op, graph):
             _pad_restickify_output(op, graph)
@@ -1845,6 +1856,40 @@ def _pad_upcast_output(
     )
 
 
+def _pad_single_stick_shuffle_input(op: ComputedBuffer, graph: GraphLowering) -> None:
+    """Grow the one-stick input of a copy into ``DL16_TO_FP32`` to a stick pair.
+
+    A copy into ``DL16_TO_FP32`` (the shuffle ``insert_ea_shuffle`` inserts) writes
+    a whole FP32 stick pair, so it reads as many input elements as the pair holds.
+    An input of one stick has neither a gap dim nor a num-sticks dim for
+    ``_adjust_for_staggered_ea`` to bind the stick index to, as its output has
+    after ``_pad_upcast_output``; so it is padded to a pair the same way.  An input
+    of several sticks has a num-sticks dim and is left as it is.
+    """
+    if not isinstance(op.data, Pointwise):
+        return
+    reads = [r for r in op.get_read_writes().reads if hasattr(r, "name")]
+    if len(reads) != 1:
+        return
+    in_dep = reads[0]
+    in_buf = graph.get_buffer(in_dep.name)
+    if in_buf is None:
+        return
+    in_layout = in_buf.get_layout()
+    if not isinstance(in_layout, FixedTiledLayout):
+        return
+    in_stl = in_layout.device_layout
+    if in_stl.element_arrangement == ElementArrangement.DL16_TO_FP32:
+        return
+    num_sticks_dim = _num_sticks_dim(in_layout, in_dep)
+    if num_sticks_dim is None or in_stl.device_size[num_sticks_dim] != 1:
+        return
+    out_layout = op.get_layout()
+    if not isinstance(out_layout, FixedTiledLayout):
+        return
+    _pad_downcast_input(op, out_layout, in_dep, in_buf, in_layout, graph)
+
+
 def insert_staggered_ea_padding(graph: GraphLowering) -> None:
     """Pad the buffers that typecasts and staggered ops access to whole write groups.
 
@@ -1873,7 +1918,7 @@ def insert_staggered_ea_padding(graph: GraphLowering) -> None:
     instead has ``stride_map`` 0, and codegen binds the stick index to it.
     """
     fp16_eps = DataFormats.SEN169_FP16.elems_per_stick()
-    for op in list(graph.operations):
+    for op in list(all_ops(graph.operations)):
         if not isinstance(op, ComputedBuffer):
             continue
         out_layout = op.get_layout()
@@ -1885,6 +1930,7 @@ def insert_staggered_ea_padding(graph: GraphLowering) -> None:
         # FP32 stick pair holds one FP16 stick's elements.
         if out_stl.element_arrangement == ElementArrangement.DL16_TO_FP32:
             _pad_upcast_output(op, out_layout, fp16_eps)
+            _pad_single_stick_shuffle_input(op, graph)
             continue
 
         # Single-input ops: typecasts and copies out of DL16_TO_FP32.

@@ -150,6 +150,172 @@ def test_no_production_module_edits_operations_in_place():
     assert found == {}, f"raw edits of operations outside loop_node: {found}"
 
 
+# The public loop_node helpers, called by bare name or as ``loop_node.<name>``. A
+# method call (``x.expand(...)``) or a private helper is not one of them.
+_ALLOWED_CALLEES = {
+    name
+    for name, value in vars(loop_node).items()
+    if callable(value)
+    and getattr(value, "__module__", None) == loop_node.__name__
+    and not name.startswith("_")
+} | {"len", "id", "isinstance", "hasattr", "getattr"}
+
+
+def _callee(func):
+    if isinstance(func, ast.Name):
+        return func.id
+    if (
+        isinstance(func, ast.Attribute)
+        and isinstance(func.value, ast.Name)
+        and func.value.id == "loop_node"
+    ):
+        return func.attr
+    return None
+
+
+def _is_plain_read(node, parent):
+    """Whether the load ``node`` (``<x>.operations``) reads the list without
+    naming how: Bfinal's guarded container refuses such a read. ``len``, ``in``,
+    ``append``, a slice from a ``len()`` mark, and handing the list to a
+    ``loop_node`` accessor or helper are allowed."""
+    if isinstance(parent, ast.Attribute):
+        return parent.attr not in ("append", "real")
+    if isinstance(parent, ast.Call) and node in parent.args:
+        return _callee(parent.func) not in _ALLOWED_CALLEES
+    if isinstance(parent, ast.Compare) and node in parent.comparators:
+        return not all(isinstance(o, (ast.In, ast.NotIn)) for o in parent.ops)
+    if isinstance(parent, ast.Subscript) and parent.value is node:
+        sl = parent.slice
+        from_a_mark = (
+            isinstance(sl, ast.Slice)
+            and sl.lower is not None
+            and sl.upper is None
+            and sl.step is None
+        )
+        return not from_a_mark
+    return True
+
+
+def _plain_reads_in(source):
+    """Per enclosing function (its qualname, ``"<module>"`` at top level), the
+    number of plain reads of ``<x>.operations`` in ``source``.
+
+    Static, so it also sees paths no compiled case takes. It sees only an
+    attribute named ``operations``: ``getattr(graph, "operations")`` is
+    invisible, and a helper that iterates a parameter its caller filled with the
+    raw list is flagged at the call site, as an argument read."""
+    counts: dict[str, int] = {}
+
+    def visit(node, scope, parent):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            scope = (*scope, node.name)
+        if (
+            isinstance(node, ast.Attribute)
+            and node.attr == "operations"
+            and isinstance(node.ctx, ast.Load)
+            and _is_plain_read(node, parent)
+        ):
+            key = ".".join(scope) or "<module>"
+            counts[key] = counts.get(key, 0) + 1
+        for child in ast.iter_child_nodes(node):
+            visit(child, scope, node)
+
+    visit(ast.parse(source), (), None)
+    return counts
+
+
+def test_the_read_check_flags_each_plain_read():
+    read = {
+        "iterates": "for op in graph.operations:\n        pass",
+        "comprehends": "[op for op in graph.operations]",
+        "snapshots": "list(graph.operations)",
+        "indexes": "graph.operations[0]",
+        "asks_index": "graph.operations.index(x)",
+        "aliases": "ops = graph.operations",
+        "hands_on": "helper(graph.operations)",
+        "hands_to_a_method": "x.expand(graph.operations)",
+        "hands_to_a_private_helper": "_move(graph.operations, x)",
+    }
+    allowed = {
+        "counts": "len(graph.operations)",
+        "asks_in": "x in graph.operations",
+        "appends": "graph.operations.append(x)",
+        "slices_from_a_mark": "graph.operations[mark:]",
+        "names_flat_view": "flat_view(graph.operations)",
+        "names_all_ops": "all_ops(graph.operations)",
+        "names_walk_ops": "walk_ops(graph.operations)",
+        "names_the_module": "loop_node.all_ops(graph.operations)",
+        "edits_through_a_helper": "remove_op(graph.operations, x)",
+        "probes": "isinstance(graph.operations, list)",
+    }
+    source = "".join(
+        f"def {name}():\n    {body}\n" for name, body in {**read, **allowed}.items()
+    )
+    assert _plain_reads_in(source) == dict.fromkeys(read, 1)
+
+
+# Why a read is still plain. Each loop-queries stage deletes its entries; the
+# check fails on a read that is not listed, and on an entry that no longer reads.
+# It compares counts per function, so a read swapped for another in the same
+# function, or moved within it, passes.
+_RUNNER = "Bfinal: the pass runner, or __call__ before the guard is installed"
+_PROBE = "Bfinal: a type probe or an identity key"
+_NESTING = (
+    "Bfinal: reads the real nesting on purpose (format_operations, dump_cost_model, "
+    "deadcode_elimination on the nested list), so it needs a walk"
+)
+_SUBGRAPH = "a body subgraph's own list, not graph.operations"
+
+_UNMIGRATED_READS: dict[str, tuple[str, ...]] = {
+    "deadcode_elimination.py::live_operations": (_NESTING,),
+    "deadcode_elimination.py::deadcode_elimination": (_NESTING,),
+    "loop_carries.py::apply_loop_carries": (_PROBE,),
+    "loop_queries.py::LoopProgram.__init__": (_PROBE,),
+    "passes.py::_log_after_pass": (_NESTING,),
+    "passes.py::_flat_operations": (
+        _RUNNER,
+        _RUNNER,
+    ),
+    "passes.py::CustomPreSchedulingPasses.__call__": (
+        _RUNNER,
+        _NESTING,
+        _NESTING,
+        _NESTING,
+    ),
+    "wsr/for_each_tile_lowering.py::_index_buffers": (_SUBGRAPH,),
+    "wsr/for_each_tile_lowering.py::_counter_indexed_writes": (_SUBGRAPH,),
+    "wsr/for_each_tile_lowering.py::_write_at_loop_var": (_SUBGRAPH,),
+    "wsr/for_each_tile_lowering.py::_stacking_carry_indices": (_SUBGRAPH,),
+    "wsr/for_each_tile_lowering.py::lookup_marker_dim": (_PROBE,),
+    "wsr/for_each_tile_lowering.py::_recordable_op_names._walk": (_SUBGRAPH,),
+    "wsr/for_each_tile_lowering.py::split_multi_ops_in_while_loop_bodies.visit": (
+        _SUBGRAPH,
+    ),
+    "wsr/for_each_tile_lowering.py::splice_while_loops": (
+        _NESTING,
+        _NESTING,
+    ),
+    "wsr/while_loop_bridge.py::splice_while_loop": (_SUBGRAPH,),
+}
+
+
+def test_every_plain_read_of_operations_is_migrated_or_listed():
+    inductor = Path(passes.__file__).parent
+    found = {
+        f"{path.relative_to(inductor)}::{scope}": count
+        for path in sorted(inductor.rglob("*.py"))
+        if path.name != "loop_node.py"
+        for scope, count in _plain_reads_in(path.read_text()).items()
+    }
+    listed = {key: len(reasons) for key, reasons in _UNMIGRATED_READS.items()}
+    unlisted = {k: n for k, n in found.items() if listed.get(k) != n}
+    stale = {k: n for k, n in listed.items() if found.get(k) != n}
+    assert not unlisted and not stale, (
+        f"plain reads of operations not listed (or miscounted): {unlisted}; "
+        f"listed but not found (or miscounted): {stale}"
+    )
+
+
 def _padded_mm_constants():
     # The unaligned K of test_dedup_constants.test_constants_at_front: padding K
     # makes constants, which dedup_constants hoists to the front.
