@@ -809,12 +809,12 @@ class TestCoreDivisionCases:
         """CD14 (negative): ``t + t[i]`` on 61 rows padded to 64, ``i`` a
         permutation of the 61 rows, 4 cores.
 
-        The ops reading through ``i`` must not grow into rows 61-63: ``i``
-        holds 61 indices, so a grown op would read past its end. They stay at
-        61 rows (61/1). Their output is unpadded today, which also stops the
-        growth; the indirect-access guard on its own is covered by
-        ``test_work_division.py::TestPadIterationSpaceIndirect``. The 64-row
-        kernel is the input's LX clone (it is read twice), which may grow.
+        The gather is fused into the add, so the whole expression is one kernel.
+        The op reading through ``i`` must not grow into rows 61-63: ``i`` holds
+        61 indices, so a grown op would read past its end. It stays at 61 rows
+        (61/1), which is what the expected kernel checks. Its output is unpadded
+        today, which also stops the growth; the indirect-access guard on its own
+        is covered by ``test_work_division.py::TestPadIterationSpaceIndirect``.
         """
         index = torch.randperm(61, generator=torch.Generator().manual_seed(741))
         index_on_device = index.to(torch.int32).to(DEVICE_NAME)
@@ -829,11 +829,7 @@ class TestCoreDivisionCases:
         )
         _check_kernels(
             codes,
-            [
-                ("identity", "64/4", "64/1"),
-                ("identity", "61/1", "64/1"),
-                ("add", "61/1", "64/1"),
-            ],
+            [("add", "61/1", "64/1")],
         )
         _check_layout(out, [1, 61, 64], _row_valid(61))
 

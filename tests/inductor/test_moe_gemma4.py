@@ -257,10 +257,12 @@ INDEX_ADD_DUPLICATES = _xfail(
 )
 # At T=1 the routing flatten succeeds and the grouped path stops at bincount.
 SORT_AT_DECODE = dict(decode_eager=BINCOUNT, decode_compiled=BINCOUNT)
-INDIRECT_RESTICKIFY_ARGS = _xfail(
+MIXED_EA_INDIRECT_SHUFFLE = _xfail(
     InductorError,
-    "restickify of an indirect store keeps its index arg in op_spec",
-    "restickify op_spec has 3 args",
+    "the value of a gather is a DL16_TO_FP32 cast (fp16 -> fp32, read by the gather "
+    "in logical order), but the element-arrangement pass skips indirect ops and "
+    "rejects the mixed arrangements; no issue filed yet",
+    "Cannot shuffle buf4: mixed element arrangements",
 )
 SCATTER_IA_RETILE = _xfail(
     InductorError,
@@ -1105,8 +1107,8 @@ def test_G4_GM_003_grouped_mm_expert_ffn(execution_mode, T):
             "#692: aten::_index_put_impl_ has no Spyre kernel",
             "aten::_index_put_impl_",
         ),
-        compiled=INDIRECT_RESTICKIFY_ARGS,
-        decode_compiled=SCATTER_IA_RETILE,
+        compiled=MIXED_EA_INDIRECT_SHUFFLE,
+        decode_compiled=MIXED_EA_INDIRECT_SHUFFLE,
     ),
 )
 def test_G4_GM_004_inverse_permute_fp32_combine(execution_mode, T):

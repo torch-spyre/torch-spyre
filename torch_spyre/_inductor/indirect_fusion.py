@@ -120,7 +120,8 @@ def _feeds_a_gather(node) -> bool:
     mutates or takes a float values tensor.) ``_run_node`` checks the guess against
     the lowered IR.
     """
-    if len(node.users) != 1:
+    # A cast fused into a gather reads the wrong values (see the module docstring).
+    if len(node.users) != 1 or _is_dtype_cast(node):
         return False
     (user,) = node.users
     if (
@@ -139,6 +140,17 @@ def _feeds_a_gather(node) -> bool:
         if a is not node and isinstance(a.meta.get("val"), torch.Tensor)
     ]
     return bool(others) and all(_is_integer(t.dtype) for t in others)
+
+
+def _dtype_differs(inp, n) -> bool:
+    """Whether FX node ``inp`` and ``n`` produce tensors of different dtypes."""
+    a = inp.meta.get("val") if isinstance(inp, torch.fx.Node) else None
+    b = n.meta.get("val")
+    return (
+        isinstance(a, torch.Tensor)
+        and isinstance(b, torch.Tensor)
+        and a.dtype != b.dtype
+    )
 
 
 def _indirect_budget(n) -> int:
@@ -258,7 +270,14 @@ def indirect_fusion_patches():
             loads = _indirect_loads(box)
             if not loads:
                 continue
-            if (is_reduction and _reduces_index_dims(n, box)) or loads > budget:
+            # A gather whose consumer promotes its dtype is realized, so the cast
+            # runs on the gathered values, not the table (cast-then-gather is wrong).
+            promoted = _dtype_differs(inp, n)
+            if (
+                promoted
+                or (is_reduction and _reduces_index_dims(n, box))
+                or loads > budget
+            ):
                 box.realize()
             else:
                 budget -= loads
