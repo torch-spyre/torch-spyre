@@ -51,6 +51,7 @@ from torch_spyre._inductor.optimizer.graph import (
 from torch_spyre._inductor.work_division import (
     Axis,
     CoreDivision,
+    WorkDivisionContext,
     _has_span_floors,
     deferred_work_division,
     op_axes,
@@ -137,26 +138,31 @@ def committed_core_division(
     )
 
 
-def split_domain(
-    op: Operation, axes: tuple[Axis, ...], tiling: TileSpec | None = None
-) -> dict[Axis, tuple[int, ...]] | None:
-    """The factors each axis of ``op`` may be split by: whole sticks where the axis
-    is stuck, inside the op's allowed splits and its span floors, and only 1 where
-    the op blocks splitting. Under a ``tiling`` they are the factors of one tile,
-    the frame the solve judges that tiling's divisions in: a tile can lift a span
-    floor the whole op has. ``None`` for an op the work-division pass never
-    divides, one whose span floors cannot be met, or a tiling with no per-tile
-    frame."""
+def division_context(
+    op: Operation, tiling: TileSpec | None = None, node: ComputeNode | None = None
+) -> WorkDivisionContext | None:
+    """What ``op`` is divided by, under a ``tiling`` the factors of one tile (a tile
+    can lift a span floor the whole op has). ``None`` for an op the work-division
+    pass never divides, one whose span floors cannot be met, or a tiling with no
+    per-tile frame. ``node`` carries the op's rules, made from ``op`` when ``None``."""
     if not _has_span_floors(op):
         return None
     assert isinstance(op, ComputedBuffer)
     try:
-        context = work_division_context_for_op(op, tiling=tiling)
+        context = work_division_context_for_op(op, tiling=tiling, node=node)
     except Unsupported:
         return None
     if context is None:
         assert tiling is not None, "an untiled op always has a context"
-        return None
+    return context
+
+
+def domain_of(
+    context: WorkDivisionContext, axes: tuple[Axis, ...]
+) -> dict[Axis, tuple[int, ...]]:
+    """The factors each axis may be split by in ``context``: whole sticks where the
+    axis is stuck, inside the op's allowed splits and its span floors, and only 1
+    where the op blocks splitting."""
     domain: dict[Axis, tuple[int, ...]] = {}
     for axis in axes:
         if axis.symbol not in context.it_space_adjusted:
@@ -166,6 +172,15 @@ def split_domain(
             factors = [factor for factor in factors if factor == 1]
         domain[axis] = tuple(factors)
     return domain
+
+
+def split_domain(
+    op: Operation, axes: tuple[Axis, ...], tiling: TileSpec | None = None
+) -> dict[Axis, tuple[int, ...]] | None:
+    """The factors each axis of ``op`` may be split by (see :func:`domain_of`).
+    ``None`` where :func:`division_context` has no context."""
+    context = division_context(op, tiling)
+    return None if context is None else domain_of(context, axes)
 
 
 def loop_tiling(op: Operation) -> TileSpec | None:
@@ -345,7 +360,10 @@ class _Build:
             node.core_division = committed_core_division(
                 op, node.axes, self.deferred, self.division_is_fixed
             )
-            node.split_domain = split_domain(op, node.axes)
+            context = division_context(op, node=node)
+            if context is not None:
+                node.split_domain = domain_of(context, node.axes)
+                node.division_frame = context.frame()
             node.tiling = loop_tiling(op)
             if is_loop_carry_update(op):
                 node.writes_into = self.node_of[op._loop_carry_record.storage_name]

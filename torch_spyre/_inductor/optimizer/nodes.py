@@ -52,6 +52,7 @@ from torch_spyre._inductor.pass_utils import (
     op_read_writes,
     stick_dims,
 )
+from torch_spyre._inductor.optimizer.division_frame import DivisionFrame
 from torch_spyre._inductor.optimizer.flags import Restriction
 from torch_spyre._inductor.optimizer.graph import (
     InPort,
@@ -297,6 +298,10 @@ class ComputeNode(OpNode):
     read them (``operands_from_ir``).
     """
 
+    # The rules every op kind carries. A reduction var is any iteration var the
+    # output's device coordinates leave out, so a gather's or scatter's entry var
+    # counts, and the padded-reduction rule has always judged all of them.
+    COMMON_RESTRICTIONS: ClassVar[Restriction] = Restriction.PADDED_REDUCTION_UNSPLIT
     RESTRICTIONS: ClassVar[Restriction]
     axes: tuple[Axis, ...]
     out: OutPort
@@ -304,6 +309,9 @@ class ComputeNode(OpNode):
     core_division: CoreDivision | None = None
     # The factors each axis may take, ``None`` for an op with no work division.
     split_domain: dict[Axis, tuple[int, ...]] | None = None
+    # The frame the work-division rules judge the node in, ``None`` for an op the
+    # work-division pass never divides.
+    division_frame: DivisionFrame | None = None
     tiling: TileSpec | None = None
     deferred_write: OpNode | None = None
 
@@ -340,7 +348,11 @@ def _single(deps: list[MemoryDep], what: str, op: ComputedBuffer) -> MemoryDep:
 
 @dataclass(eq=False, kw_only=True)
 class PointwiseNode(ComputeNode):
-    RESTRICTIONS = Restriction.WHOLE_STICKS | Restriction.POINTWISE_STICKS
+    RESTRICTIONS = (
+        ComputeNode.COMMON_RESTRICTIONS
+        | Restriction.WHOLE_STICKS
+        | Restriction.POINTWISE_STICKS
+    )
     inputs: tuple[InPort, ...]
 
     @classmethod
@@ -374,9 +386,9 @@ class ScanNode(PointwiseNode):
 @dataclass(eq=False, kw_only=True)
 class MatmulNode(ComputeNode):
     RESTRICTIONS = (
-        Restriction.WHOLE_STICKS
+        ComputeNode.COMMON_RESTRICTIONS
+        | Restriction.WHOLE_STICKS
         | Restriction.MATMUL_STICKS
-        | Restriction.PADDED_REDUCTION_UNSPLIT
         | Restriction.ENCODED_K_UNSPLIT
     )
     x: InPort
@@ -405,7 +417,7 @@ class MatmulNode(ComputeNode):
 
 @dataclass(eq=False, kw_only=True)
 class ReductionNode(ComputeNode):
-    RESTRICTIONS = Restriction.WHOLE_STICKS | Restriction.PADDED_REDUCTION_UNSPLIT
+    RESTRICTIONS = ComputeNode.COMMON_RESTRICTIONS | Restriction.WHOLE_STICKS
     # The first read; ``None`` for a reduction that reads nothing, as one over an
     # empty input does once Inductor drops the read of no elements.
     src: InPort | None = None
@@ -434,7 +446,11 @@ class ReductionNode(ComputeNode):
 
 @dataclass(eq=False, kw_only=True)
 class GatherNode(ComputeNode):
-    RESTRICTIONS = Restriction.WHOLE_STICKS | Restriction.INDIRECT_ACCESS
+    RESTRICTIONS = (
+        ComputeNode.COMMON_RESTRICTIONS
+        | Restriction.WHOLE_STICKS
+        | Restriction.INDIRECT_ACCESS
+    )
     table: InPort
     index: InPort
 
@@ -467,7 +483,11 @@ class GatherNode(ComputeNode):
 
 @dataclass(eq=False, kw_only=True)
 class ScatterNode(ComputeNode):
-    RESTRICTIONS = Restriction.WHOLE_STICKS | Restriction.INDIRECT_ACCESS
+    RESTRICTIONS = (
+        ComputeNode.COMMON_RESTRICTIONS
+        | Restriction.WHOLE_STICKS
+        | Restriction.INDIRECT_ACCESS
+    )
     dest: InPort
     index: InPort
     values: InPort | None  # None: the scatter stores a constant
