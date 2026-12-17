@@ -39,7 +39,6 @@ from torch_spyre._inductor.pass_counters import (
 )
 from torch_spyre._inductor.scratchpad.allocator import (
     CoOptimizingAllocator,
-    ScratchpadAllocator,
     _lx_planning_size,
 )
 from torch_spyre._inductor.loop_node import LoopMember
@@ -132,19 +131,6 @@ class TestAllocatorSpillReasons(TestCase):
         )
         first = LifetimeBoundBuffer("first", 128, [0, 1])
         return FirstFitLayoutSolver([barred, first, *extra], 128, 1).plan_layout()
-
-    def test_placement_allocator(self):
-        # "first" and "late" contend for the one 128-byte slot. "first" has
-        # the shorter lifetime, so first-fit's shortest-first order places it
-        # and "late" cannot fit.
-        allocation = self._solve(LifetimeBoundBuffer("late", 128, [0, 2]))
-        graph = types.SimpleNamespace(operations=[])
-        reasons = ScratchpadAllocator(FirstFitLayoutSolver, 128)._get_spill_reasons(
-            graph, allocation
-        )
-        self.assertEqual(set(reasons), {"barred", "late"})
-        self.assertEqual(reasons["barred"], "op not allowed")
-        self.assertIn("no room on scratchpad", reasons["late"])
 
     def test_joint_allocator_reports_only_what_the_solver_said(self):
         allocation = self._solve(LifetimeBoundBuffer("late", 128, [0, 2]))

@@ -373,7 +373,7 @@ def _order_around_bracket(
 class LxContextSwitchingPass(ScratchpadOptimizationPass):
     """Bracket risky FallbackKernel calls with per-buffer LX dump/restore.
 
-    Registered as a ScratchpadAllocator post_optimization_pass by
+    Registered as a CoOptimizingAllocator post_optimization_pass by
     select_allocator() (allocator.py), gated on
     config.enable_lx_context_switching -- see the matching comments on
     PR3683's _extern_kernel_in_live_range residency guard, which this pass is

@@ -91,7 +91,7 @@ measured result is fixed per-bundle overhead.
 
 The four stages map onto code under `torch_spyre/_inductor/scratchpad/`:
 LX-eligible op outputs (stage 2), in-place reuse (stage 3), and
-input-boundary cloning (stage 4), which `ScratchpadAllocator` performs
+input-boundary cloning (stage 4), which `CoOptimizingAllocator` performs
 inline via `eligible_clone_inputs`, gated by `clone_at_graph_boundaries()`.
 
 ## Assumptions
@@ -361,14 +361,14 @@ stuck on HBM. That mismatch is what motivates co-optimization (below).
 Scratchpad planning has three layers with separate concerns:
 
 :::{figure} ../_static/images/lx/allocator-architecture.svg
-:alt: ScratchpadAllocator delegates to a pluggable MemoryPlanSolver and runs optional graph passes around it
+:alt: CoOptimizingAllocator builds the optimization graph, hands it to a solver family and applies the plan
 :width: 480px
 :align: center
 
-`ScratchpadAllocator` runs pre-passes (clone insertion), gathers
-`LifetimeBoundBuffer`s, hands them to a pluggable solver, then writes the
-chosen LX addresses onto buffer layouts. `CoOptimizingAllocator`
-extends this flow with a split-search step before the solver runs.
+`CoOptimizingAllocator` runs pre-passes, reads the lowering into the
+optimization graph, hands its buffers to a solver family, then writes the
+chosen divisions and LX addresses back with `apply_plan`. With
+`co_optimizing_lx_planning` off, every division is pinned.
 :::
 
 The relevant code lives under `torch_spyre/_inductor/scratchpad/`:
@@ -381,20 +381,20 @@ The relevant code lives under `torch_spyre/_inductor/scratchpad/`:
 | `cpsat_table_lowering.py` | `lower_cost_with_tables`, the sympy cost expression as the CP-SAT objective: exact element tables, linear sums and `lin_min`/`lin_max` |
 | `torch_spyre/csrc/perm_layout_native.cpp` | `NativePermutationLayoutSolver`, the C++ permutation packer |
 | `graph_editor.py` | `GraphEditor`, the clone/rewrite helper used by input- and output-boundary cloning |
-| `allocator.py` | `ScratchpadAllocator`, `CoOptimizingAllocator`, and the buffer construction around them |
+| `allocator.py` | `CoOptimizingAllocator`, and the buffer construction around it |
 | `optimizer/buffer_reader.py` | the single LX-eligibility predicate (`residency_reasons`, one reason per buffer), the per-buffer checks, the in-place gates and `read_solve_facts` |
 | `optimizer/ortools_family.py` | `OrToolsFamily` (OR-Tools CP-SAT) |
-| `optimizer/solver_inputs.py` | `placement_buffers`, the placement solver's buffers built from the facts the graph holds |
+| `optimizer/solver_inputs.py` | the solve's views of the facts the graph holds: in-place candidates, residency, division pairs, carry ownership |
 | `optimizer/buffer_reader.py` | the per-buffer residency checks (`residency_reason`, `input_residency_reason`) and the in-place gates |
 | `utils.py` | liveness, mem usage, op-name/eligibility helpers |
 
 ### Entry point
 
 ```python
-scratchpad_planning(graph, allocator=ScratchpadAllocator())
+scratchpad_planning(graph, allocator=select_allocator())
 ```
 
-`ScratchpadAllocator` runs the following pipeline:
+`CoOptimizingAllocator` runs the following pipeline:
 
 1. **Input-boundary cloning.** When `clone_at_graph_boundaries()` is set,
    `eligible_clone_inputs` walks graph inputs and inserts a `clone` for any
@@ -403,9 +403,8 @@ scratchpad_planning(graph, allocator=ScratchpadAllocator())
    never cloned: the write lands in HBM, so the clone would go stale for every
    later read.
 2. **Buffer analysis.** The builder reads the lowering once
-   (`read_solve_facts`, in `optimizer/buffer_reader.py`) and
-   `placement_buffers` (in `optimizer/solver_inputs.py`) turns what it read
-   into one `LifetimeBoundBuffer` per buffer, *including* the ones that may not
+   (`read_solve_facts`, in `optimizer/buffer_reader.py`) and the allocator
+   turns what it read into one `LifetimeBoundBuffer` per buffer, *including* the ones that may not
    reside. Nothing is filtered out; `residency_reasons`
    (in `optimizer/buffer_reader.py`) decides eligibility and the verdict rides along as
    `residency_reason` (see
@@ -941,7 +940,7 @@ Candidates under evaluation:
 - **Operation re-ordering.** Re-order independent ops to extend or
   shorten lifetimes for better packing.
 - **Driving cloning from the solver.** Input-boundary cloning currently
-  runs inline in `ScratchpadAllocator` with a heuristic. The longer-term
+  runs inline in `CoOptimizingAllocator` with a heuristic. The longer-term
   plan is for the solver to decide which clones pay off based on the
   global layout.
 

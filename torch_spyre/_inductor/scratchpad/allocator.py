@@ -63,13 +63,11 @@ from torch_spyre._inductor.optimizer.solver_inputs import (
     CarryOwnership,
     carry_ownership,
     carry_read_pairs,
-    clear_lx_relayout_groups,
     eligible_clone_inputs,
     in_place_candidates,
     input_clone_divisions,
     lifetimes_by_name,
     op_buffer_names,
-    placement_buffers,
     producer_division_pairs,
     relayout_edge_over_kept_divisions,
     residency_by_buffer,
@@ -226,9 +224,8 @@ def _in_place_handoff_children(
     The caller passes the graph inputs as ``parents``: only an input clone can be
     hoisted.  ``buffers`` are the objects the solve placed, so the names match
     the graph's and the addresses are the solve's.  Between the solve and the
-    apply an address only becomes ``None`` (a rejected relayout group,
-    ``clear_lx_relayout_groups``; never an input, whose child then writes
-    HBM); nothing renames a buffer or edits ``in_place_parents`` after
+    apply an address only becomes ``None`` (never an input's, whose child then
+    writes HBM); nothing renames a buffer or edits ``in_place_parents`` after
     ``_prepare_buffers``.
     """
     by_name = {b.name: b for b in buffers if b.address is not None}
@@ -365,380 +362,6 @@ def _time_hooks(cls: type) -> type:
         timed._ts_timed = True  # type: ignore[attr-defined]
         setattr(cls, name, kind(timed) if kind else timed)
     return cls
-
-
-@_time_hooks
-class ScratchpadAllocator:
-    """
-    Class for allocating on scratchpad
-    """
-
-    _decides_lx_relayouts: bool = False
-    # Whether every op's work division is committed before the solve.
-    _division_is_fixed: bool = True
-
-    def __init__(
-        self,
-        layout_planning: Any,
-        size: int,
-        pre_optimization_passes: list[ScratchpadOptimizationPass] | None = None,
-        post_optimization_passes: list[ScratchpadOptimizationPass] | None = None,
-    ):
-        """Configure the allocator with a solver class and graph passes.
-
-        Args:
-            layout_planning: Class of the solver that assigns LX addresses to
-                lifetime-bound buffers, asked for its capabilities before any
-                solve: a :class:`MemoryPlanSolver`, or a solver family
-                (``OrToolsFamily``). A solver is single-use -- buffers are required at its
-                construction -- so the allocator builds a fresh one per solve
-                (see :meth:`_build_solver`) rather than holding a live instance.
-            size: LX size
-            pre_optimization_passes: Graph passes applied before layout planning.
-                Defaults to no passes.
-            post_optimization_passes: Graph passes applied after layout planning.
-                Defaults to no passes.
-        """
-        if pre_optimization_passes is None:
-            pre_optimization_passes = []
-        if post_optimization_passes is None:
-            post_optimization_passes = []
-
-        # Populated during plan_allocation: maps buffer/op name → reason string.
-        # Stamped by _record_spill_reasons from the solver's own spill_reasons
-        # (the declared residency verdict, or its capacity check)
-        # (for the solver decision). Reset at the start of each plan_allocation.
-        self.pre_optimization_passes = pre_optimization_passes
-        self.post_optimization_passes = post_optimization_passes
-        self.layout_planning: Any = layout_planning
-        self.size = size
-        # Validated post-loop materialization plans, computed once per solve by
-        # the joint allocator's _prepare_buffers and retained through the
-        # residency gate, the lifetime extension and the post-solve push.  The
-        # placement path leaves this empty, which is its pre-change behavior.
-        self._validated_drain_plans: dict[str, DrainPlan] = {}
-        # The graph and card of the plan being made, set by plan_allocation.
-        self._optimization_graph: SpyreOptimizationGraph | None = None
-        self._hardware: Hardware | None = None
-
-    def _build_solver(
-        self, buffers: Sequence[Any]
-    ) -> MemoryPlanSolver | BufferedFamily:
-        """Build a fresh solver over ``buffers`` from :attr:`layout_planning`: the
-        family bound to the buffers when it is a solver family."""
-        assert self.layout_planning is not None
-        if not issubclass(self.layout_planning, MemoryPlanSolver):
-            assert self._hardware is not None
-            return BufferedFamily(
-                family_for(self.layout_planning.SOLVER, self._hardware), list(buffers)
-            )
-        return self.layout_planning(buffers, self.size)
-
-    def plan_allocation(
-        self,
-        graph: GraphLowering,
-        *,
-        span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
-    ):
-        """Run pre-passes, assign LX addresses to eligible buffers, then run post-passes.
-
-        This is a template method: the skeleton (pre-passes ->
-        generate buffers -> solve -> apply -> record reasons ->
-        log -> post-passes) is fixed, while subclasses override the
-        ``_prepare_buffers`` / ``_solve`` / ``_post_solve`` /
-        ``_get_spill_reasons`` hooks to swap in their buffer type, solver
-        call, and post-solve checks. The base hooks implement the
-        fixed-division, placement-only flow. ``_apply_allocation`` is shared:
-        it is the only step that writes the plan into ``graph``.
-
-        Subclasses override hooks, never this body: a copy silently misses
-        every later change to the shared steps (it already did, on
-        ``_solve``'s arity).
-
-        Args:
-            graph: Lowered graph whose buffers will be assigned LX scratchpad
-                addresses where viable.
-            span_overflow_menus: Name of each op whose span-overflow tiling is
-                left to the solve -> the tilings the solve picks from. Only an
-                allocator that takes them is given any
-                (:func:`allocator_plans_span_overflow`).
-        """
-        self._run_passes(self.pre_optimization_passes, graph)
-        # The state the solve prices: built once, after the pre-passes, and passed
-        # down as an argument (never kept on ``self``). Nothing edits the graph
-        # between here and the solve (measured over 419 plan_allocation runs for
-        # loop queries A1). While the loop checks are on, ``check_current``
-        # detects a change to the op list (an op's identity or order) or to the
-        # loops each op runs in (an op re-wrapped in a new node, or moved into or
-        # out of a body). A rewrite that reconstructs an op
-        # (``redirect_computed_buffer_reads``) is a new op and is caught; a change
-        # made in place to the same op object is not.
-        # An op the program does not hold raises ``KeyError``.
-        program = LoopProgram(graph)
-        self._build_optimization_graph(
-            graph,
-            program=program,
-            span_overflow_menus=span_overflow_menus,
-        )
-        buffers = self._prepare_buffers(
-            graph,
-            program=program,
-            span_overflow_menus=span_overflow_menus,
-        )
-        solver = self._build_solver(buffers)
-        allocation = self._solve(
-            solver, graph, program=program, span_overflow_menus=span_overflow_menus
-        )
-        accepted_lx_relayouts = self._finalize_lx_relayout_allocation(allocation, graph)
-        self._post_solve(graph, allocation, accepted_lx_relayouts)
-        self._apply_allocation(graph, allocation, accepted_lx_relayouts)
-        reasons = self._get_spill_reasons(graph, allocation)
-        self._log_plan(graph, allocation)
-        self._log_lx_pinning(graph, reasons)
-        self._run_passes(self.post_optimization_passes, graph)
-
-    @staticmethod
-    def _run_passes(
-        passes: Sequence[ScratchpadOptimizationPass], graph: GraphLowering
-    ) -> None:
-        for p in passes:
-            p.apply_pass(graph)
-
-    def _build_optimization_graph(
-        self,
-        graph: GraphLowering,
-        *,
-        program: LoopProgram,
-        span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
-    ) -> None:
-        """Read the lowering into the optimization graph the solve is built from.
-
-        ``program`` is ``graph``'s, built by ``plan_allocation``. What the solve
-        reads of each buffer, and the divisions it chooses from, are read with the
-        graph."""
-        self._hardware = replace(
-            HARDWARE[config.hardware], cores=config.sencores, lx_bytes=self.size
-        )
-        solve = SolveReadOptions(
-            program,
-            (),
-            self._decides_lx_relayouts,
-            self._relayout_pricing(),
-        )
-        with timing_recorder.stage("stage:Scratchpad:build_graph"):
-            builder = Builder(self._hardware)
-            self._optimization_graph = builder.build(
-                graph,
-                division_is_fixed=self._division_is_fixed,
-                solve=solve,
-                menus=self._division_menus(),
-                span_overflow_menus=span_overflow_menus,
-            )
-            report_unmatched_ops(builder.unmatched)
-
-    def _division_menus(self) -> DivisionMenus | None:
-        """How the divisions the solve chooses from are read, or ``None`` where the
-        solve chooses none. Base: the committed divisions stand."""
-        return None
-
-    def _relayout_pricing(self) -> RelayoutPricing | None:
-        """What the relayout candidates are priced and bounded by, or ``None`` where
-        the solve reads none: it does not decide relayouts, or they are off."""
-        if (
-            not self._decides_lx_relayouts
-            or not config.lx_planner_relayout
-            or not config.lx_solver_relayout
-            or config.ktir_emitter
-        ):
-            return None
-        return RelayoutPricing(self.size, _COST_PARAMS)
-
-    def _prepare_buffers(
-        self,
-        graph: GraphLowering,
-        *,
-        program: LoopProgram,
-        span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
-    ) -> Sequence[Any]:
-        """Buffers to hand the solver. Base: fixed-division LifetimeBoundBuffers.
-
-        ``program`` is ``graph``'s, built by ``plan_allocation``; the base prices
-        nothing and ignores it."""
-        assert self._optimization_graph is not None
-        return placement_buffers(self._optimization_graph)
-
-    def _solve(
-        self,
-        solver: MemoryPlanSolver | BufferedFamily,
-        graph: GraphLowering,
-        *,
-        program: LoopProgram,
-        span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
-    ) -> Sequence[Any]:
-        """Assign LX addresses. Base: placement-only ``plan_layout``, or the
-        family's plan of the buffers; ``program`` (``graph``'s) is unused."""
-        if isinstance(solver, BufferedFamily):
-            return solver.plan(joint=False)
-        return solver.plan_layout(log_lx_usage=True)
-
-    def _finalize_lx_relayout_allocation(
-        self,
-        allocation: Sequence[LifetimeBoundBuffer],
-        graph: GraphLowering,
-    ) -> list[LXRelayoutPlan]:
-        plans = [plan for buffer in allocation for plan in buffer.lx_relayout_plans]
-        if not plans:
-            return []
-        complete = self._allocated_lx_relayout_sources(allocation)
-        rejected = {plan.source_name for plan in plans} - complete
-        if rejected:
-            by_name = {buffer.name: buffer for buffer in allocation}
-            for source_name in sorted(rejected):
-                destinations = sorted(
-                    plan.destination_name
-                    for plan in plans
-                    if plan.source_name == source_name
-                )
-                allocations = {
-                    name: (by_name[name].address, by_name[name].size)
-                    for name in (source_name, *destinations)
-                }
-                logger.debug(
-                    "rejected LX relayout group source=%s allocations=%s; "
-                    "every member must be allocated and destinations must not "
-                    "overlap the source",
-                    source_name,
-                    allocations,
-                )
-            clear_lx_relayout_groups(allocation, rejected)
-        return self._accepted_plans(allocation)
-
-    def _post_solve(
-        self,
-        graph: GraphLowering,
-        allocation: Sequence[Any],
-        accepted_lx_relayouts: Sequence[LXRelayoutPlan],
-    ) -> None:
-        """Hook run after the solve and the relayout finalization, before the
-        plan is applied. Base: nothing to check."""
-
-    def _apply_allocation(
-        self,
-        graph: GraphLowering,
-        allocation: Sequence[LifetimeBoundBuffer],
-        accepted_lx_relayouts: Sequence[LXRelayoutPlan],
-    ) -> None:
-        """Read the solver's plan onto the optimization graph and apply it to
-        ``graph``. ``apply_plan`` checks every decision and raises
-        ``RuleViolation`` on a plan that breaks a rule."""
-        assert self._optimization_graph is not None and self._hardware is not None
-        read_back_allocation(
-            self._optimization_graph,
-            self._hardware,
-            graph,
-            allocation,
-            accepted_lx_relayouts,
-            handoffs=_in_place_handoff_children(
-                allocation, set(graph.graph_input_names)
-            ),
-        )
-        apply_plan(self._optimization_graph, graph, self._hardware)
-        # The logs read residency off the solver's buffers, so record on them what
-        # collective output staging placed.
-        staged = {n.name: n for n in self._optimization_graph.nodes if n.drain_readers}
-        for buffer in allocation:
-            node = staged.get(buffer.name)
-            if node is not None:
-                buffer.address, buffer.lx_view = node.offset, node.view
-                buffer.spill_reason = None
-
-    def _log_plan(
-        self, graph: GraphLowering, allocation: Sequence[LifetimeBoundBuffer]
-    ) -> None:
-        """Log what the solve decided, after it is applied. Base: nothing."""
-
-    def _get_spill_reasons(
-        self,
-        graph: GraphLowering,
-        allocation: Sequence[LifetimeBoundBuffer],
-    ) -> dict:
-        """Get spill reasons for every buffer that did not land in LX.
-
-        The ``spill_reason`` the solver left on a buffer is authoritative -- it
-        carries the declared verdict (``residency_reason``) or its capacity
-        check. Anything spilled without one simply did not fit once the
-        higher-value buffers were placed.
-        """
-        reasons: dict[str, str] = {}
-        for b in allocation:
-            if b.address is None:
-                reasons[b.name] = b.spill_reason or (
-                    f"no room on scratchpad (t={b.start_time}-{b.end_time},"
-                    f" size={b.size // 1024} KB)"
-                )
-        return reasons
-
-    def _get_op_name(self, op: Any) -> str:
-        return op_short_name(op)
-
-    def _allocated_lx_relayout_sources(
-        self, allocation: Sequence[LifetimeBoundBuffer]
-    ) -> set[str]:
-        by_name = {buffer.name: buffer for buffer in allocation}
-        complete = set()
-        for source in allocation:
-            if not source.lx_relayout_plans:
-                continue
-            source_name = source.name
-            plans = source.lx_relayout_plans
-            destinations = [by_name[plan.destination_name] for plan in plans]
-            allocated = [
-                buffer.address is not None for buffer in (source, *destinations)
-            ]
-            assert all(allocated) or not any(allocated), (
-                f"paired-buffer group for {source_name} was only partially allocated"
-            )
-            if not allocated[0]:
-                continue
-            assert source.address is not None
-            assert all(
-                destination.address is not None
-                and not (
-                    source.address < destination.address + destination.size
-                    and destination.address < source.address + source.size
-                )
-                for destination in destinations
-            ), f"paired-buffer group for {source_name} has overlapping placements"
-            complete.add(source_name)
-        return complete
-
-    def _accepted_plans(
-        self, allocation: Sequence[LifetimeBoundBuffer]
-    ) -> list[LXRelayoutPlan]:
-        by_name = {buffer.name: buffer for buffer in allocation}
-        return [
-            replace(
-                plan,
-                source_address=by_name[plan.source_name].address,
-                destination_address=by_name[plan.destination_name].address,
-            )
-            for buffer in allocation
-            for plan in buffer.lx_relayout_plans
-        ]
-
-    def _log_lx_pinning(self, graph: GraphLowering, reasons: dict) -> None:
-        """Log the final LX pinning decision for every op in the graph."""
-        # Skip the per-op getattr walk unless DEBUG is on.
-        if not logger.isEnabledFor(logging.DEBUG):
-            return
-        for op in all_ops(graph.operations):
-            reason = reasons.get(op.name, "lx")
-            logger.debug(
-                "lx_pinning: %s (%s) → %s",
-                op.name,
-                self._get_op_name(op),
-                reason,
-            )
 
 
 def report_unmatched_ops(unmatched: Sequence[tuple[str, str]]) -> None:
@@ -907,8 +530,13 @@ def log_solver_decisions(graph: GraphLowering, allocation: Sequence[Any]) -> Non
 
 
 @_time_hooks
-class CoOptimizingAllocator(ScratchpadAllocator):
-    _division_is_fixed = False
+class CoOptimizingAllocator:
+    """Plans LX scratchpad residency and the work division jointly (the divisions
+    pinned, with ``pin_divisions``)."""
+
+    _decides_lx_relayouts: bool = False
+    # Whether every op's work division is committed before the solve.
+    _division_is_fixed: bool = False
 
     def __init__(
         self,
@@ -924,22 +552,27 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             layout_planning: Class of a core-division-aware solver family -- the
                 OR-Tools ``OrToolsFamily`` (ILP) or ``SAFamily``. The
                 ortools-missing fallback to ``SAFamily`` lives in
-                :func:`select_allocator`.
+                :func:`select_allocator`. A solve is single-use, so the allocator
+                builds a fresh one per solve (see :meth:`_build_solver`) rather
+                than holding a live instance.
+            size: LX size
             pre_optimization_passes: Graph passes applied before layout planning.
             post_optimization_passes: Graph passes applied after layout planning.
             pin_divisions: Keep every op's division as work division committed it,
                 so the solve plans placement, relayouts and tilings only.
         """
-        super().__init__(
-            layout_planning=layout_planning,
-            size=size,
-            pre_optimization_passes=pre_optimization_passes,
-            post_optimization_passes=post_optimization_passes,
-        )
-        # Narrow the base's ``type[MemoryPlanSolver]`` annotation: the joint
-        # entry point requires the core-division interface.
-        self.layout_planning = layout_planning
+        self.pre_optimization_passes = pre_optimization_passes or []
+        self.post_optimization_passes = post_optimization_passes or []
+        self.layout_planning: Any = layout_planning
+        self.size = size
         self.pin_divisions = pin_divisions
+        # Validated post-loop materialization plans, computed once per solve by
+        # _prepare_buffers and retained through the residency gate, the lifetime
+        # extension and the post-solve push.
+        self._validated_drain_plans: dict[str, DrainPlan] = {}
+        # The graph and card of the plan being made, set by plan_allocation.
+        self._optimization_graph: SpyreOptimizationGraph | None = None
+        self._hardware: Hardware | None = None
         # The loop carries the last buffer build tied to their writers.
         self._carry_ownership = CarryOwnership()
         self._decides_lx_relayouts = layout_planning.decides_lx_relayouts()
@@ -948,6 +581,180 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             logger.debug(
                 "%s does not decide LX relayouts; continuing without relayout",
                 layout_planning.__name__,
+            )
+
+    def _build_solver(
+        self, buffers: Sequence[Any]
+    ) -> MemoryPlanSolver | BufferedFamily:
+        """Build a fresh solver over ``buffers`` from :attr:`layout_planning`: the
+        family bound to the buffers when it is a solver family."""
+        assert self.layout_planning is not None
+        if not issubclass(self.layout_planning, MemoryPlanSolver):
+            assert self._hardware is not None
+            return BufferedFamily(
+                family_for(self.layout_planning.SOLVER, self._hardware), list(buffers)
+            )
+        return self.layout_planning(buffers, self.size)
+
+    def plan_allocation(
+        self,
+        graph: GraphLowering,
+        *,
+        span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
+    ):
+        """Run pre-passes, assign LX addresses to eligible buffers, then run post-passes.
+
+        This is a template method: the skeleton (pre-passes ->
+        generate buffers -> solve -> apply -> record reasons ->
+        log -> post-passes) is fixed, while subclasses override the
+        ``_prepare_buffers`` / ``_solve`` / ``_post_solve`` /
+        ``_get_spill_reasons`` hooks to swap in their buffer type, solver
+        call, and post-solve checks. The base hooks implement the
+        fixed-division, placement-only flow. ``_apply_allocation`` is shared:
+        it is the only step that writes the plan into ``graph``.
+
+        Subclasses override hooks, never this body: a copy silently misses
+        every later change to the shared steps (it already did, on
+        ``_solve``'s arity).
+
+        Args:
+            graph: Lowered graph whose buffers will be assigned LX scratchpad
+                addresses where viable.
+            span_overflow_menus: Name of each op whose span-overflow tiling is
+                left to the solve -> the tilings the solve picks from. Only an
+                allocator that takes them is given any
+                (:func:`allocator_plans_span_overflow`).
+        """
+        self._run_passes(self.pre_optimization_passes, graph)
+        # The state the solve prices: built once, after the pre-passes, and passed
+        # down as an argument (never kept on ``self``). Nothing edits the graph
+        # between here and the solve (measured over 419 plan_allocation runs for
+        # loop queries A1). While the loop checks are on, ``check_current``
+        # detects a change to the op list (an op's identity or order) or to the
+        # loops each op runs in (an op re-wrapped in a new node, or moved into or
+        # out of a body). A rewrite that reconstructs an op
+        # (``redirect_computed_buffer_reads``) is a new op and is caught; a change
+        # made in place to the same op object is not.
+        # An op the program does not hold raises ``KeyError``.
+        program = LoopProgram(graph)
+        self._build_optimization_graph(
+            graph,
+            program=program,
+            span_overflow_menus=span_overflow_menus,
+        )
+        buffers = self._prepare_buffers(
+            graph,
+            program=program,
+            span_overflow_menus=span_overflow_menus,
+        )
+        solver = self._build_solver(buffers)
+        allocation = self._solve(
+            solver, graph, program=program, span_overflow_menus=span_overflow_menus
+        )
+        accepted_lx_relayouts = self._finalize_lx_relayout_allocation(allocation, graph)
+        self._post_solve(graph, allocation, accepted_lx_relayouts)
+        self._apply_allocation(graph, allocation, accepted_lx_relayouts)
+        reasons = self._get_spill_reasons(graph, allocation)
+        self._log_plan(graph, allocation)
+        self._log_lx_pinning(graph, reasons)
+        self._run_passes(self.post_optimization_passes, graph)
+
+    @staticmethod
+    def _run_passes(
+        passes: Sequence[ScratchpadOptimizationPass], graph: GraphLowering
+    ) -> None:
+        for p in passes:
+            p.apply_pass(graph)
+
+    def _build_optimization_graph(
+        self,
+        graph: GraphLowering,
+        *,
+        program: LoopProgram,
+        span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
+    ) -> None:
+        """Read the lowering into the optimization graph the solve is built from.
+
+        ``program`` is ``graph``'s, built by ``plan_allocation``. What the solve
+        reads of each buffer, and the divisions it chooses from, are read with the
+        graph."""
+        self._hardware = replace(
+            HARDWARE[config.hardware], cores=config.sencores, lx_bytes=self.size
+        )
+        solve = SolveReadOptions(
+            program,
+            (),
+            self._decides_lx_relayouts,
+            self._relayout_pricing(),
+        )
+        with timing_recorder.stage("stage:Scratchpad:build_graph"):
+            builder = Builder(self._hardware)
+            self._optimization_graph = builder.build(
+                graph,
+                division_is_fixed=self._division_is_fixed,
+                solve=solve,
+                menus=self._division_menus(),
+                span_overflow_menus=span_overflow_menus,
+            )
+            report_unmatched_ops(builder.unmatched)
+
+    def _relayout_pricing(self) -> RelayoutPricing | None:
+        """What the relayout candidates are priced and bounded by, or ``None`` where
+        the solve reads none: it does not decide relayouts, or they are off."""
+        if (
+            not self._decides_lx_relayouts
+            or not config.lx_planner_relayout
+            or not config.lx_solver_relayout
+            or config.ktir_emitter
+        ):
+            return None
+        return RelayoutPricing(self.size, _COST_PARAMS)
+
+    def _apply_allocation(
+        self,
+        graph: GraphLowering,
+        allocation: Sequence[LifetimeBoundBuffer],
+        accepted_lx_relayouts: Sequence[LXRelayoutPlan],
+    ) -> None:
+        """Read the solver's plan onto the optimization graph and apply it to
+        ``graph``. ``apply_plan`` checks every decision and raises
+        ``RuleViolation`` on a plan that breaks a rule."""
+        assert self._optimization_graph is not None and self._hardware is not None
+        read_back_allocation(
+            self._optimization_graph,
+            self._hardware,
+            graph,
+            allocation,
+            accepted_lx_relayouts,
+            handoffs=_in_place_handoff_children(
+                allocation, set(graph.graph_input_names)
+            ),
+        )
+        apply_plan(self._optimization_graph, graph, self._hardware)
+        # The logs read residency off the solver's buffers, so record on them what
+        # collective output staging placed.
+        staged = {n.name: n for n in self._optimization_graph.nodes if n.drain_readers}
+        for buffer in allocation:
+            node = staged.get(buffer.name)
+            if node is not None:
+                buffer.address, buffer.lx_view = node.offset, node.view
+                buffer.spill_reason = None
+
+    def _get_op_name(self, op: Any) -> str:
+        return op_short_name(op)
+
+    def _log_lx_pinning(self, graph: GraphLowering, reasons: dict) -> None:
+        """Log the final LX pinning decision for every op in the graph."""
+        # Skip the per-op getattr walk unless DEBUG is on.
+        if not logger.isEnabledFor(logging.DEBUG):
+            return
+        for op in all_ops(graph.operations):
+            reason = reasons.get(op.name, "lx")
+            logger.debug(
+                "lx_pinning: %s (%s) → %s",
+                op.name,
+                self._get_op_name(op),
+                reason,
             )
 
     def _prepare_buffers(
