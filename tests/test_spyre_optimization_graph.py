@@ -56,7 +56,9 @@ from torch_spyre._inductor.optimizer.builder import (
     layout_facts,
     stick_host_dim,
 )
+from torch_spyre._inductor.optimizer.division_frame import DivisionFrame
 from torch_spyre._inductor.optimizer.flags import PortFact, Restriction
+from torch_spyre._inductor.optimizer.rules import constraint_results_for_op
 from torch_spyre._inductor.optimizer.graph import (
     InPort,
     OutPort,
@@ -420,6 +422,25 @@ def test_an_op_no_class_matches_raises_unsupported_op(ir, monkeypatch):
     assert raised.value.op is op
 
 
+def test_an_op_no_class_matches_keeps_every_axis_unsplit(ir, monkeypatch):
+    monkeypatch.setitem(NODE_CLASSES, "inputs_only", (InputNode,))
+    monkeypatch.setitem(
+        HARDWARE, "inputs_only", dataclasses.replace(SPYRE_V1, name="inputs_only")
+    )
+    monkeypatch.setattr(config, "hardware", "inputs_only")
+    rows, cols = sympy.symbols("rows cols")
+    frame = DivisionFrame(
+        it_space={rows: 8, cols: 128},
+        it_space_adjusted={rows: 8, cols: 2},
+        output_td=None,
+        input_tds=[],
+        stick_vars={cols: 64},
+        reduction_vars=[],
+    )
+    ((_, result),) = constraint_results_for_op(make_pointwise_op(ir), frame)
+    assert result.blocked == {rows, cols}
+
+
 @pytest.mark.parametrize("name", list(NODE_CLASSES))
 def test_each_cards_tuple_is_the_shared_tuple_with_subclasses_swapped_in(name):
     classes = NODE_CLASSES[name]
@@ -488,7 +509,12 @@ def test_a_card_that_swaps_the_matmul_class_changes_only_matmul_nodes(ir, monkey
 @pytest.mark.parametrize(
     "node_class, expected",
     [
-        (PointwiseNode, Restriction.WHOLE_STICKS | Restriction.POINTWISE_STICKS),
+        (
+            PointwiseNode,
+            Restriction.WHOLE_STICKS
+            | Restriction.POINTWISE_STICKS
+            | Restriction.PADDED_REDUCTION_UNSPLIT,
+        ),
         (
             MatmulNode,
             Restriction.WHOLE_STICKS
@@ -500,8 +526,18 @@ def test_a_card_that_swaps_the_matmul_class_changes_only_matmul_nodes(ir, monkey
             ReductionNode,
             Restriction.WHOLE_STICKS | Restriction.PADDED_REDUCTION_UNSPLIT,
         ),
-        (GatherNode, Restriction.WHOLE_STICKS | Restriction.INDIRECT_ACCESS),
-        (ScatterNode, Restriction.WHOLE_STICKS | Restriction.INDIRECT_ACCESS),
+        (
+            GatherNode,
+            Restriction.WHOLE_STICKS
+            | Restriction.INDIRECT_ACCESS
+            | Restriction.PADDED_REDUCTION_UNSPLIT,
+        ),
+        (
+            ScatterNode,
+            Restriction.WHOLE_STICKS
+            | Restriction.INDIRECT_ACCESS
+            | Restriction.PADDED_REDUCTION_UNSPLIT,
+        ),
     ],
     ids=lambda value: getattr(value, "__name__", None),
 )

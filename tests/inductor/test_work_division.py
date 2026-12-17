@@ -125,7 +125,12 @@ from torch_spyre._inductor.optimizer.buffer_reader import (
     op_output_good_for_lx_reuse,
     residency_reason,
 )
-from torch_spyre._inductor.optimizer.graph import OutPort, SpyreOptimizationGraph
+from torch_spyre._inductor.optimizer.check import _restrictions_hold
+from torch_spyre._inductor.optimizer.graph import (
+    InPort,
+    OutPort,
+    SpyreOptimizationGraph,
+)
 from torch_spyre._inductor.optimizer.solve_facts import (
     BufferFacts,
     DivisionMenu,
@@ -135,7 +140,20 @@ from torch_spyre._inductor.optimizer.solve_facts import (
     SolveReadOptions,
 )
 from torch_spyre._inductor.work_division import Axis, CoreDivision
-from torch_spyre._inductor.optimizer.nodes import OpaqueNode, PointwiseNode
+from torch_spyre._inductor.optimizer import rules as sog_rules
+from torch_spyre._inductor.optimizer.division_frame import (
+    ConstraintResult,
+    DivisionFrame,
+)
+from torch_spyre._inductor.optimizer.flags import Restriction
+from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
+from torch_spyre._inductor.optimizer.nodes import (
+    ComputeNode,
+    OpaqueNode,
+    PointwiseNode,
+    ReductionNode,
+)
+from torch_spyre._inductor.optimizer.rules import splits_while_stuck
 from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.scratchpad.utils import (
     is_empty_tiled_layout,
@@ -170,13 +188,11 @@ from torch_spyre._inductor.op_spec import IndirectAccess
 from torch_spyre._inductor.padding import _pad_iteration_space
 from torch_spyre._inductor.work_division_constraints import (
     JOINT_TILING_AND_DIVISION_ATTR,
-    ConstraintResult,
     WorkDivConstraintContext,
     aligned_ownership_split_domains,
     coarse_tile_local_dim_split_domains,
     collect_work_division_constraints,
     conv_spatial_blocked_vars,
-    coordinate_mask_blocked_vars,
     direct_read_source_stick_split_domains,
     indirect_access_split_domains,
     keep_by_index_k_split_constraint,
@@ -917,6 +933,25 @@ class TestMutatedInputLxEligibility(unittest.TestCase):
             )
 
 
+def _rule_node(node_class=ReductionNode, **fields):
+    """A node of ``node_class`` with only what a rule under test reads."""
+    ports = (
+        {"src": InPort(name="src", operand=0, index=sympy.S.Zero)}
+        if node_class is ReductionNode
+        else {}
+    )
+    return node_class(
+        **{
+            "name": "rule_node",
+            "layout": None,
+            "axes": (),
+            "out": OutPort(),
+            **ports,
+            **fields,
+        }
+    )
+
+
 def _make_context(
     op,
     output_td,
@@ -926,10 +961,12 @@ def _make_context(
     stick_vars=None,
     reduction_vars=(),
     committed_splits=None,
+    node=None,
 ):
     it_space = it_space or {}
     return WorkDivConstraintContext(
         op=op,
+        node=node if node is not None else _rule_node(),
         it_space=it_space,
         it_space_adjusted=it_space_adjusted
         if it_space_adjusted is not None
@@ -2355,6 +2392,10 @@ class TestWorkDivisionSplitLegality(unittest.TestCase):
                 "torch_spyre._inductor.work_division.adjust_it_space_for_sticks",
                 return_value=({b: 4, m: 8, n: 128}, {}),
             ),
+            patch(
+                "torch_spyre._inductor.optimizer.rules.node_for_op",
+                return_value=_rule_node(),
+            ),
         ):
             self.assertFalse(work_division_splits_are_legal(op, {constrained_var: 2}))
             del op._input_layout_overrides
@@ -2673,8 +2714,8 @@ class TestCostModelConstraints(unittest.TestCase):
         self.assertAlmostEqual(separate_bytes_total, 105_332_736, delta=1.0)
 
 
-class TestCoordinateMaskBlockedVars(unittest.TestCase):
-    """coordinate_mask_blocked_vars only reads reduction_vars/stick_vars/it_space,
+class TestPaddedReductionUnsplit(unittest.TestCase):
+    """PADDED_REDUCTION_UNSPLIT only reads reduction_vars/stick_vars/it_space,
     so output_td/op are irrelevant here and stand in with a placeholder."""
 
     _PLACEHOLDER_OP = _computed_buffer((128,), name="placeholder_buf")
@@ -2689,7 +2730,7 @@ class TestCoordinateMaskBlockedVars(unittest.TestCase):
             stick_vars={r0: 64},
             reduction_vars=[r0],
         )
-        result = coordinate_mask_blocked_vars(ctx)
+        result = splits_while_stuck(ctx.node, Restriction.PADDED_REDUCTION_UNSPLIT, ctx)
         self.assertEqual(result.blocked, {r0})
 
     def test_stick_aligned_reduction_dim_is_not_blocked(self):
@@ -2701,7 +2742,7 @@ class TestCoordinateMaskBlockedVars(unittest.TestCase):
             stick_vars={r0: 64},
             reduction_vars=[r0],
         )
-        result = coordinate_mask_blocked_vars(ctx)
+        result = splits_while_stuck(ctx.node, Restriction.PADDED_REDUCTION_UNSPLIT, ctx)
         self.assertEqual(result.blocked, set())
 
     def test_non_stick_var_is_not_blocked(self):
@@ -2713,8 +2754,66 @@ class TestCoordinateMaskBlockedVars(unittest.TestCase):
             stick_vars={},
             reduction_vars=[r0],
         )
-        result = coordinate_mask_blocked_vars(ctx)
+        result = splits_while_stuck(ctx.node, Restriction.PADDED_REDUCTION_UNSPLIT, ctx)
         self.assertEqual(result.blocked, set())
+
+    def test_a_pointwise_node_blocks_a_padded_reduction_var(self):
+        r0 = _isym("r0")
+        node = _rule_node(PointwiseNode, inputs=())
+        ctx = _make_context(
+            self._PLACEHOLDER_OP,
+            self._PLACEHOLDER_TD,
+            it_space={r0: 10},
+            stick_vars={r0: 64},
+            reduction_vars=[r0],
+            node=node,
+        )
+        result = splits_while_stuck(node, Restriction.PADDED_REDUCTION_UNSPLIT, ctx)
+        self.assertEqual(result.blocked, {r0})
+
+    def test_the_card_classes_that_carry_the_flag_evaluate_it(self):
+        # Every op kind carries it: a gather's or scatter's iteration var absent from
+        # the output counts as a reduction var.
+        self.assertIn(
+            Restriction.PADDED_REDUCTION_UNSPLIT, ComputeNode.COMMON_RESTRICTIONS
+        )
+        self.assertEqual(
+            sog_rules.stuck_flags(_rule_node()),
+            [Restriction.PADDED_REDUCTION_UNSPLIT],
+        )
+
+
+class TestRestrictionsHold(unittest.TestCase):
+    """``check_decisions`` judges a decided split against each rule the node's
+    class names."""
+
+    def _graph_with(self, factor):
+        m, r0 = _isym("m"), _isym("r0")
+        axes = (Axis(m, sympy.Integer(8)), Axis(r0, sympy.Integer(10), reduction=True))
+        node = _rule_node(
+            axes=axes,
+            division_frame=DivisionFrame(
+                it_space={m: 8, r0: 10},
+                it_space_adjusted={m: 8, r0: 1},
+                output_td=_tensor_dep("out", (8,), (m,)),
+                input_tds=[_tensor_dep("x", (8, 10), (m, r0))],
+                stick_vars={r0: 64},
+                reduction_vars=[r0],
+            ),
+        )
+        node.core_division = CoreDivision(((axes[1], factor),))
+        graph = SpyreOptimizationGraph()
+        graph.add(node)
+        return graph
+
+    def test_a_split_of_a_padded_stuck_reduction_is_reported(self):
+        found = _restrictions_hold(self._graph_with(2), SPYRE_V1)
+        self.assertEqual([v.rule for v in found], ["PADDED_REDUCTION_UNSPLIT"])
+
+    def test_an_unsplit_padded_reduction_is_not(self):
+        graph = self._graph_with(2)
+        graph.nodes[0].core_division = CoreDivision()
+        self.assertEqual(_restrictions_hold(graph, SPYRE_V1), [])
 
 
 class TestConvSpatialBlockedVars(unittest.TestCase):
@@ -3268,7 +3367,7 @@ class TestCollectWorkDivisionConstraints(unittest.TestCase):
 
     def _collect(self, results, **context_kwargs):
         rules = (
-            "coordinate_mask_blocked_vars",
+            None,
             "conv_spatial_blocked_vars",
             "qfp8wt_split_domains",
             "qfp8wt_matmul_k_split_domains",
@@ -3276,6 +3375,18 @@ class TestCollectWorkDivisionConstraints(unittest.TestCase):
         )
         with ExitStack() as stack:
             for rule, result in zip(rules, results):
+                if rule is None:
+                    stack.enter_context(
+                        patch.dict(
+                            sog_rules.SPLIT_RULES,
+                            {
+                                Restriction.PADDED_REDUCTION_UNSPLIT: (
+                                    lambda _node, _frame, result=result: result
+                                )
+                            },
+                        )
+                    )
+                    continue
                 stack.enter_context(
                     patch(
                         f"{self._PATCH_TARGET}.{rule}",
