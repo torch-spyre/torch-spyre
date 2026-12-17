@@ -46,6 +46,7 @@ from torch_spyre._inductor.pass_utils import op_read_writes
 from torch_spyre._inductor.patches import enable_spyre_context
 from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
 from torch_spyre._inductor.scratchpad.utils import liveness
+from torch_spyre._inductor.loop_node import flat_view
 
 
 try:
@@ -2083,7 +2084,7 @@ class TestOffsetMutationCoOptimizing(BaseTestScratchpadUsage):
             divisions = division_map.divisions
             offset_writes = [
                 i
-                for i, op in enumerate(graph.operations)
+                for i, op in enumerate(flat_view(graph.operations))
                 if _writes_at_constant_offset(op)
             ]
             if offset_writes:
@@ -2092,7 +2093,7 @@ class TestOffsetMutationCoOptimizing(BaseTestScratchpadUsage):
                 captured.append(
                     any(
                         len(divisions[op.name]) > 1
-                        for op in graph.operations[: min(offset_writes)]
+                        for op in flat_view(graph.operations)[: min(offset_writes)]
                         if _is_matmul_op(op)
                     )
                 )
@@ -2150,7 +2151,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         def spy(self, graph, **kwargs):
             result = orig(self, graph, **kwargs)
             called[0] = True
-            op_by_name = {op.name: op for op in graph.operations}
+            op_by_name = {op.name: op for op in flat_view(graph.operations)}
             for buf_name, parents in result.items():
                 op = op_by_name.get(buf_name)
                 if op is None:
