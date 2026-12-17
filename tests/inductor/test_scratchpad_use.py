@@ -21,7 +21,7 @@ from types import SimpleNamespace
 from typing import Callable, TypeVarTuple, Unpack, Optional, override
 
 import unittest
-from unittest.mock import MagicMock, create_autospec, patch
+from unittest.mock import MagicMock, patch
 import torch
 
 from torch._inductor import config as t_inductor_config
@@ -42,9 +42,6 @@ from torch_spyre._inductor.loop_node import LoopNode
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor import passes
 from torch_spyre._inductor import config as ts_inductor_config
-from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
-from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
-from torch_spyre._inductor.optimizer.solve_facts import SolveFacts
 from torch_spyre._inductor.optimizer.buffer_reader import (
     handoff_child_start,
     handoff_parent_end,
@@ -195,37 +192,6 @@ def test_nested_spyre_context_runs_pre_scheduling_once():
         GraphLowering._update_scheduler(graph)
 
     assert calls == [graph]
-
-
-def test_cooptimizing_allocator_rejects_relayout_results_without_asserts():
-    """Unsupported paired plans remain fail-closed under ``python -O``."""
-
-    import torch_spyre._inductor.scratchpad.allocator as allocator_module
-
-    solver = create_autospec(allocator_module.CoreDivisionLayoutSolver, instance=True)
-    solver.buffers = []
-    solver.plan_layout_and_core_divisions.return_value = [
-        SimpleNamespace(lx_relayout_plans=[object()])
-    ]
-    allocator = allocator_module.CoOptimizingAllocator(
-        # Never built: the test hands _solve the mock directly.
-        layout_planning=allocator_module.SAFamily,
-        size=0,
-    )
-    graph = SimpleNamespace(operations=[], get_output_names=lambda: [])
-    allocator._hardware = SPYRE_V1
-    allocator._optimization_graph = SpyreOptimizationGraph(solve=SolveFacts())
-    with (
-        patch(
-            "torch_spyre._inductor.optimizer.solver_inputs.op_buffer_names",
-            return_value=[],
-        ),
-        unittest.TestCase().assertRaisesRegex(
-            AssertionError, "CoOptimizingAllocator does not support LX relayout"
-        ),
-    ):
-        allocator._solve(solver, graph, program=LoopProgram([], input_names=()))
-    solver.plan_layout_and_core_divisions.assert_called_once()
 
 
 class CustomPreSchedulingPassesWithOurPasses(CustomPreSchedulingPasses):
@@ -1461,9 +1427,7 @@ class TestSolveErrorFallback(unittest.TestCase):
                     autospec=True,
                 ) as second,
             ):
-                allocator_module.scratchpad_planning(
-                    graph, failing, lx_relayout_plans=[]
-                )
+                allocator_module.scratchpad_planning(graph, failing)
         return failing, graph, failed, second
 
     def test_a_solve_with_no_plan_is_planned_by_the_sa_family(self):
@@ -1484,9 +1448,7 @@ class TestSolveErrorFallback(unittest.TestCase):
             )
         post_passes = failing.post_optimization_passes
         self.assertTrue(any(isinstance(p, LxContextSwitchingPass) for p in post_passes))
-        failed.assert_called_once_with(
-            graph, lx_relayout_plans=[], span_overflow_menus={}
-        )
+        failed.assert_called_once_with(graph, span_overflow_menus={})
         second.assert_called_once()
         second_alloc, replanned = second.call_args.args
         self.assertIs(type(second_alloc), allocator_module.CoOptimizingAllocator)

@@ -131,8 +131,6 @@ from torch_spyre._inductor.loop_facts import enclosing_loops
 from torch_spyre._inductor.loop_node import all_ops, flat_view
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.scratchpad.lx_relayout import (
-    collect_lx_relayout_plans,
-    materialized_lx_relayouts,
     FiredRelayoutGroup,
     LXRelayoutPlan,
     RelayoutCandidate,
@@ -440,7 +438,6 @@ class ScratchpadAllocator:
         self,
         graph: GraphLowering,
         *,
-        lx_relayout_plans: list[LXRelayoutPlan] | None = None,
         span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
     ):
         """Run pre-passes, assign LX addresses to eligible buffers, then run post-passes.
@@ -466,11 +463,6 @@ class ScratchpadAllocator:
                 allocator that takes them is given any
                 (:func:`allocator_plans_span_overflow`).
         """
-        if self.pre_optimization_passes:
-            # A pre-pass may change layouts or ownership: reuse no earlier proof.
-            if lx_relayout_plans is not None:
-                logger.debug("Recollect LX relayout plans after allocator pre-passes")
-            lx_relayout_plans = None
         self._run_passes(self.pre_optimization_passes, graph)
         # The state the solve prices: built once, after the pre-passes, and passed
         # down as an argument (never kept on ``self``). Nothing edits the graph
@@ -483,17 +475,14 @@ class ScratchpadAllocator:
         # made in place to the same op object is not.
         # An op the program does not hold raises ``KeyError``.
         program = LoopProgram(graph)
-        lx_relayout_plans = self._relayout_plans_for_solve(graph, lx_relayout_plans)
         self._build_optimization_graph(
             graph,
-            lx_relayout_plans,
             program=program,
             span_overflow_menus=span_overflow_menus,
         )
         buffers = self._prepare_buffers(
             graph,
             program=program,
-            lx_relayout_plans=lx_relayout_plans,
             span_overflow_menus=span_overflow_menus,
         )
         solver = self._build_solver(buffers)
@@ -518,7 +507,6 @@ class ScratchpadAllocator:
     def _build_optimization_graph(
         self,
         graph: GraphLowering,
-        lx_relayout_plans: Sequence[LXRelayoutPlan],
         *,
         program: LoopProgram,
         span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
@@ -527,13 +515,13 @@ class ScratchpadAllocator:
 
         ``program`` is ``graph``'s, built by ``plan_allocation``. What the solve
         reads of each buffer, and the divisions it chooses from, are read with the
-        graph, after the relayout plans are known."""
+        graph."""
         self._hardware = replace(
             HARDWARE[config.hardware], cores=config.sencores, lx_bytes=self.size
         )
         solve = SolveReadOptions(
             program,
-            lx_relayout_plans,
+            (),
             self._decides_lx_relayouts,
             self._relayout_pricing(),
         )
@@ -565,50 +553,19 @@ class ScratchpadAllocator:
             return None
         return RelayoutPricing(self.size, _COST_PARAMS)
 
-    def _relayout_plans_for_solve(
-        self,
-        graph: GraphLowering,
-        lx_relayout_plans: list[LXRelayoutPlan] | None,
-    ) -> list[LXRelayoutPlan]:
-        """The relayout plans the solve is built around: collected here, or the
-        caller's when it already collected them. Base: the placement solver's."""
-        assert self.layout_planning is not None
-        # TODO(#7152): no solver supports paired buffers since the greedy
-        # solver's removal (#6951), so the placement-path relayout machinery
-        # this gate guards (collect_lx_relayout_plans, the paired-group
-        # handling, append_lx_relayout_destinations) has no route in and is
-        # pending removal. The unit tests exercise it through a test-local
-        # _PairedBufferSolver stub.
-        if not self.layout_planning.supports_paired_buffers():
-            if config.lx_planner_relayout:
-                logger.debug(
-                    "LX relayout is not supported by %s; continuing without relayout",
-                    self.layout_planning.__name__,
-                )
-            return []
-        if lx_relayout_plans is None:
-            return collect_lx_relayout_plans(graph)
-        if not config.lx_planner_relayout or config.ktir_emitter:
-            return []
-        if materialized_lx_relayouts(graph):
-            raise RuntimeError("LX relayout planning requires an unmaterialized graph")
-        return lx_relayout_plans
-
     def _prepare_buffers(
         self,
         graph: GraphLowering,
         *,
         program: LoopProgram,
-        lx_relayout_plans: list[LXRelayoutPlan] | None = None,
         span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
     ) -> Sequence[Any]:
         """Buffers to hand the solver. Base: fixed-division LifetimeBoundBuffers.
 
         ``program`` is ``graph``'s, built by ``plan_allocation``; the base prices
-        nothing and ignores it. ``lx_relayout_plans`` are the plans
-        :meth:`_relayout_plans_for_solve` gave."""
+        nothing and ignores it."""
         assert self._optimization_graph is not None
-        return placement_buffers(self._optimization_graph, lx_relayout_plans or ())
+        return placement_buffers(self._optimization_graph)
 
     def _solve(
         self,
@@ -993,20 +950,11 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 layout_planning.__name__,
             )
 
-    def _relayout_plans_for_solve(
-        self,
-        graph: GraphLowering,
-        lx_relayout_plans: list[LXRelayoutPlan] | None,
-    ) -> list[LXRelayoutPlan]:
-        # Joint selection derives its own divisions; fixed-division plans do not apply.
-        return []
-
     def _prepare_buffers(
         self,
         graph: GraphLowering,
         *,
         program: LoopProgram,
-        lx_relayout_plans: list[LXRelayoutPlan] | None = None,
         span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
     ) -> Sequence[Any]:
         # Joint selection derives its own divisions; fixed-division plans do not apply.
@@ -1141,12 +1089,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 "tilings by its own objective",
                 type(solver).__name__,
             )
-            result = self._plan_jointly(solver, None)
-            if any(buffer.lx_relayout_plans for buffer in result):
-                raise AssertionError(
-                    "CoOptimizingAllocator does not support LX relayout"
-                )
-            return result
+            return self._plan_jointly(solver, None)
         assert self._hardware is not None and self._optimization_graph is not None
         # Feature extraction and the bundle prices are built in one try: a candidate
         # tiling can raise Unsupported (an axis with no resolvable loop variable) or
@@ -1195,8 +1138,6 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             else self._hardware.cost_model(self._optimization_graph, inputs)
         )
         result = self._plan_jointly(solver, cost_expr)
-        if any(buffer.lx_relayout_plans for buffer in result):
-            raise AssertionError("CoOptimizingAllocator does not support LX relayout")
         if config.dump_cost_expr_file and cost_expr is not None:
             assert inputs is not None
             operations = flat_view(graph.operations)
@@ -2205,8 +2146,6 @@ def _plan_span_overflow(
 def scratchpad_planning(
     graph: GraphLowering,
     allocator: Optional[CoOptimizingAllocator] = None,
-    *,
-    lx_relayout_plans: list[LXRelayoutPlan] | None = None,
 ) -> None:
     """Assign LX scratchpad addresses to eligible buffers in a lowered graph.
 
@@ -2217,19 +2156,12 @@ def scratchpad_planning(
         graph: Lowered graph to plan scratchpad memory for.
         allocator: Allocator strategy to use. Defaults to the config-selected
             allocator (see :func:`select_allocator`).
-        lx_relayout_plans: Plans from immediately preceding ownership anchoring.
-            None requests collection; an empty list is a completed empty result.
-            The caller must not mutate the graph between collection and this call.
     """
     if allocator is None:
         allocator = select_allocator()
     span_overflow = _plan_span_overflow(allocator, graph)
     try:
-        allocator.plan_allocation(
-            graph,
-            lx_relayout_plans=lx_relayout_plans,
-            span_overflow_menus=span_overflow.menus,
-        )
+        allocator.plan_allocation(graph, span_overflow_menus=span_overflow.menus)
     except InfeasiblePlan as error:
         raise InfeasiblePlan(_infeasible_message(error, graph)) from error
     except SolveError as error:

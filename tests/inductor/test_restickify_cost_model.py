@@ -733,7 +733,7 @@ def test_projection_declines_without_a_universal_proof(
 def _prepared(allocator, graph, program):
     """The solve's buffers for ``graph``, built as ``plan_allocation`` builds them:
     the optimization graph first, then the buffers read from it."""
-    allocator._build_optimization_graph(graph, [], program=program)
+    allocator._build_optimization_graph(graph, program=program)
     return allocator._prepare_buffers(graph, program=program)
 
 
