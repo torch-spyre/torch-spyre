@@ -217,45 +217,47 @@ class TestCoordinates(TestCase):
         # A carry must not land on a dim another var walks, including one whose
         # step is a multiple of that dim's stride: p2 (step 2304) walks
         # d0 = [1152, 4608), so carrying p0's rows into d0 would put p0 and p2
-        # on one coordinate, and not carrying leaves p0 + 1 out of range on d1
-        # (wrong addresses).  It is rejected instead.
-        with self.assertRaisesRegex(Unsupported, "another loop variable"):
-            compute_coordinates(
-                [4, 2, 9, 64],
-                [1152, 576, 64, 1],
-                {p0: 2, p1: 576, p2: 2},
-                2304 * p2 + 576 * p0 + p1 + 576,
-            )
-        # Widening onto a dim whose stride is not a whole number of the var's
-        # steps (a padded layout: strides [2048, 100, 1], step 100) would wrap
-        # the var as 25*p0/512, which no coordinate can express, and the
-        # un-widened limit leaves p0 + 1 out of range: rejected.
-        with self.assertRaisesRegex(Unsupported, "not a whole number of steps"):
-            compute_coordinates(
+        # on one coordinate.  p0 keeps its un-widened term on d1.
+        cx = compute_coordinates(
+            [4, 2, 9, 64],
+            [1152, 576, 64, 1],
+            {p0: 2, p1: 576, p2: 2},
+            2304 * p2 + 576 * p0 + p1 + 576,
+        )
+        self.assertEqual(cx[0], 2 * p2)
+        self.assertEqual(cx[1], p0 + 1)
+        # A padded layout (strides [2048, 100, 1]): the var already runs past
+        # the dims it walks without the offset (the padding gap), so the offset
+        # needs no carry and nothing is widened (no 25*p0/512 wrap, which
+        # asserted in Term.from_coordinate).  Same as before the widening.
+        for rows in (20, 21):
+            cx = compute_coordinates(
                 [6, 2, 100],
                 [2048, 100, 1],
-                {p0: 21, p1: 100},
+                {p0: rows, p1: 100},
                 100 * p0 + p1 + 100,
             )
-        # A non-linear term (Mod(p2, 4) over 6 positions) makes the in-bounds
-        # check inexact, so a carry the offset needs cannot be told apart from
-        # a read of a stick's tail: rejected.  Before, p0 + 1 was left on the
-        # size-2 dim (wrong addresses).
-        with self.assertRaisesRegex(Unsupported, "in-bounds check inexact"):
-            compute_coordinates(
-                [2, 2, 9, 64],
-                [1152, 576, 64, 1],
-                {p0: 2, p1: 64, p2: 6},
-                576 * p0 + 64 * sympy.Mod(p2, 4) + p1 + 576,
-            )
-        # One row fewer reaches no further dim: no carry is needed, unchanged.
+            self.assertEqual(cx, [0, p0 + 1, p1])
+        # A row padded to a stick, read with a stick-padded iteration range
+        # (d1 over 100 for 99 real columns): the offset reaches the row's tail,
+        # not the next row, so there is no carry into the dim d0 walks.  A
+        # candidate layout of test_storage_offset_placeholder_stick_dim_padded.
         cx = compute_coordinates(
-            [6, 2, 100],
-            [2048, 100, 1],
-            {p0: 20, p1: 100},
-            100 * p0 + p1 + 100,
+            [1, 100, 64],
+            [6400, 1, 100],
+            {p0: 5, p1: 100},
+            100 * p0 + p1 + 1,
         )
-        self.assertEqual(cx, [0, p0 + 1, p1])
+        self.assertEqual(cx, [0, p1 + 1, p0])
+        # A non-linear term (Mod(p2, 4) over 6 positions) makes the in-bounds
+        # check inexact, so nothing is widened.
+        cx = compute_coordinates(
+            [2, 2, 9, 64],
+            [1152, 576, 64, 1],
+            {p0: 2, p1: 64, p2: 6},
+            576 * p0 + 64 * sympy.Mod(p2, 4) + p1 + 576,
+        )
+        self.assertEqual(cx[0], 0)
 
     def test_stepped_nonstick_coordinate_bounds(self):
         # A valid ::step slice reaches at most rows - 1, including when

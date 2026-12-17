@@ -582,32 +582,38 @@ def _compute_coordinates_uncached(
         # monotone). A repeat var such as Mod(v, m) with m < range peaks below
         # its last value, so the gate can pass while the true maximum runs
         # past the extent into a stick's tail. Then an in-bounds carry cannot
-        # be told apart from a read of the tail, and a carry that the offset
-        # needs is rejected (below) rather than guessed.
+        # be told apart from a read of the tail, and nothing is widened.
         var_terms = [
             (v, index.xreplace(dict.fromkeys(free_vars - {v}, 0))) for v in free_vars
         ]
         gate_exact = all(t == v * t.xreplace({v: 1}) for v, t in var_terms)
 
-    def offset_crosses_dim(step, limit) -> list[int]:
-        """Dims the offset pushes a term [step, limit) into.
+    def offset_needs_carry(step, max_pos) -> bool:
+        """Whether the offset pushes a term past the dims it walks.
 
-        The offset digits on the dims the term walks (strides in
-        [step, limit)) add ``digit * stride`` to its positions; any dim whose
-        stride lies in [limit, limit + that) is newly reached, so the term's
-        coordinate there needs a carry.
+        The term's positions run up to ``max_pos`` (multiples of ``step``) and
+        walk the dims whose stride lies in [step, max_pos], which together
+        cover positions below the largest ``stride * size`` among them. The
+        offset digits on those dims add ``digit * stride``. A carry is needed
+        only if the term fits that coverage on its own but not with the offset:
+        - an offset that stays inside the coverage needs none, including a
+          padded stick's tail (e.g. a 100-wide row in 2 sticks covers 128);
+        - a term that already runs past the coverage without the offset reads
+          past its dims (a padded layout's gap) independently of the offset,
+          and keeps the pre-widening behaviour.
         """
-        c_step, c_limit = _concretize_for_cmp(step), _concretize_for_cmp(limit)
-        walked = sum(
-            digit * stride[d]
-            for d, digit in offset_digits
-            if c_step <= stride[d] < c_limit
-        )
-        return [
-            d
-            for d in range(n)
-            if size[d] > 1 and c_limit <= stride[d] < c_limit + walked
+        c_step, c_max = _concretize_for_cmp(step), _concretize_for_cmp(max_pos)
+        walked_dims = [
+            d for d in range(n) if size[d] > 1 and c_step <= stride[d] <= c_max
         ]
+        if not walked_dims:
+            return False
+        coverage = max(stride[d] * size[d] for d in walked_dims)
+        walked = sum(
+            (digit * stride[d] for d, digit in offset_digits if d in walked_dims),
+            sympy.S.Zero,
+        )
+        return c_max < coverage <= c_max + walked
 
     def other_spans(var: sympy.Symbol) -> list[tuple[int, float]]:
         """``(step, last position)`` of each other loop var's own term.
@@ -706,19 +712,8 @@ def _compute_coordinates_uncached(
                 ]
             else:
                 repeat_terms = []
-            # A repeat term is not widened for the offset. If the offset still
-            # pushes it into a further dim of an in-bounds access, the
-            # coordinate would leave its dim without the carry (wrong
-            # addresses): reject instead.
-            if widen_for_offset:
-                for node, rstep, rlimit in repeat_terms:
-                    crossed = offset_crosses_dim(rstep, rlimit)
-                    if crossed:
-                        raise Unsupported(
-                            f"slice offset carries the repeat term {node} into "
-                            f"device dim {crossed[0]}, which it does not walk; "
-                            f"index {index + offset}"
-                        )
+            # Repeat terms are not widened for the offset (pre-widening
+            # behaviour).
             for node, rstep, rlimit in repeat_terms:
                 add_term(var=node, step=rstep, limit=rlimit)
             continue
@@ -752,13 +747,18 @@ def _compute_coordinates_uncached(
             # something for an in-bounds access, and only into dims no other
             # var walks: a padded layout reads a row's tail past its end, and
             # carrying that into the next row's dim would mix two vars.
-            # Widening only matters if some offset digit lies at or above this
-            # var's step (a lower digit is not on a dim the var walks).
+            # Widen only when the offset actually pushes this var past the
+            # dims it walks (see offset_needs_carry), and only when the
+            # in-bounds gate is exact; otherwise keep the un-widened
+            # coordinates (the pre-widening behaviour).
             concrete_step = _concretize_for_cmp(step)
-            widen = widen_for_offset and any(
-                stride[d] >= concrete_step for d, _ in offset_digits
+            widen = (
+                widen_for_offset
+                and gate_exact
+                and offset_needs_carry(step, step * (range_val - 1))
             )
             spans = other_spans(var) if widen else []
+            unwidened_limit = limit
             # Fixed point on ``limit``: widening by the digits on the walked
             # dims can bring a further dim (and its digit) into range, so
             # repeat until the widened limit stops changing.
@@ -781,46 +781,24 @@ def _compute_coordinates_uncached(
                     for d in range(n)
                     if size[d] > 1 and concrete_limit <= stride[d] < concrete_widened
                 ]
-                # The offset needs a carry here (the widened limit reaches a
-                # further dim). It cannot be done safely, and keeping the
-                # un-widened limit would leave an out-of-range coordinate
-                # (wrong addresses), so these are rejected:
-                # - the in-bounds gate is not exact (a non-linear term), so this
-                #   may be a read of a stick's tail rather than a carry;
-                # - the wrap onto a new dim is floor(step * var / stride), a
-                #   coordinate only when the stride is a whole number of steps
-                #   (not so on a padded layout, e.g. strides [2048, 100, 1]
-                #   with step 100).
-                if newly_walked and not gate_exact:
-                    raise Unsupported(
-                        f"slice offset may carry {var} into device dim "
-                        f"{newly_walked[0]}, but a non-linear term makes the "
-                        f"in-bounds check inexact; index {index + offset}"
-                    )
-                misaligned = [d for d in newly_walked if stride[d] % concrete_step]
-                if misaligned:
-                    raise Unsupported(
-                        f"slice offset carries {var} (step {concrete_step}) into "
-                        f"device dim {misaligned[0]}, whose stride "
-                        f"{stride[misaligned[0]]} is not a whole number of steps; "
-                        f"index {index + offset}"
-                    )
-                # Another var walks dim d if its positions [step, last] overlap
-                # the dim's range [stride, stride * size), which includes the
-                # dim its own step lands in and a step that is a multiple of
-                # this dim's stride. The carry is needed but would put two vars
-                # on one coordinate, and the un-widened limit would leave an
-                # out-of-range coordinate (wrong addresses): reject instead.
-                for d in newly_walked:
-                    if any(
-                        lo < stride[d] * size[d] and last_pos >= stride[d]
-                        for lo, last_pos in spans
-                    ):
-                        raise Unsupported(
-                            f"slice offset carries {var} into device dim {d} "
-                            f"(stride {stride[d]}), which another loop variable "
-                            f"also walks; index {index + offset}"
-                        )
+                # The carry cannot be expressed safely when the wrap onto a new
+                # dim is not a coordinate (floor(step * var / stride) with a
+                # stride that is not a whole number of steps, as on a padded
+                # layout), or when it would land on a dim another var walks
+                # (its positions [step, last] overlap the dim's range
+                # [stride, stride * size), including the dim its own step lands
+                # in). Then keep the un-widened limit, the pre-widening
+                # behaviour, rather than raise: compute_coordinates also runs on
+                # candidate layouts over iteration ranges padded to a stick, where
+                # an apparent carry can come from the padded tail iterations
+                # alone, and rejecting there would fail compiles that work.
+                if any(stride[d] % concrete_step for d in newly_walked) or any(
+                    lo < stride[d] * size[d] and last_pos >= stride[d]
+                    for d in newly_walked
+                    for lo, last_pos in spans
+                ):
+                    limit = unwidened_limit
+                    break
                 limit = widened
 
         add_term(var=var, step=step, limit=limit)
