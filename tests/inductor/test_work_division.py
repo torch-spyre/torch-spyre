@@ -92,11 +92,10 @@ from torch_spyre._inductor.scratchpad import allocator as allocator_module
 from torch_spyre._inductor.scratchpad import boundary_clones as boundary_clones_module
 from torch_spyre._inductor.scratchpad import coarse_tiling as coarse_tiling_module
 from torch_spyre._inductor.scratchpad import lx_relayout
-from torch_spyre._inductor.scratchpad.allocator import (
-    CoOptimizingAllocator,
-    CoreDivisionAndTiling,
-)
+from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+from torch_spyre._inductor.scratchpad.plan_solver import CoreDivisionAndTiling
 from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
+from torch_spyre._inductor.optimizer.solver_inputs import cd_parent_relayout_candidates
 from torch_spyre._inductor.optimizer.ortools_family import OrToolsFamily
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionBuffer,
@@ -4492,7 +4491,9 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                 stack.enter_context(patch.object(reader_module, name, **kwargs))
             stack.enter_context(
                 patch.object(
-                    allocator, "_cd_parent_relayouts", side_effect=lambda *a, **k: {}
+                    allocator_module,
+                    "cd_parent_relayout_candidates",
+                    side_effect=lambda *a, **k: {},
                 )
             )
             editor_cls = stack.enter_context(patch.object(reader_module, "GraphEditor"))
@@ -5104,7 +5105,8 @@ class TestCarryWriterEdges(unittest.TestCase):
             }
         }
         self.allocator._optimization_graph = SpyreOptimizationGraph(solve=self.facts)
-        relayouts = self.allocator._cd_parent_relayouts(
+        relayouts = cd_parent_relayout_candidates(
+            self.allocator._optimization_graph,
             "reader",
             [CoreDivisionAndTiling()],
             ["storage"],

@@ -31,7 +31,7 @@ from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
 from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
 from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.pass_utils import PerCoreView
-from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+from torch_spyre._inductor.optimizer.solver_inputs import relayout_copy_buffers
 from torch_spyre._inductor.scratchpad.lx_relayout import RelayoutCandidate
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionAndTiling,
@@ -89,7 +89,7 @@ def _buffers_and_copy():
             ]
         },
     )
-    (copy,) = CoOptimizingAllocator._relayout_copy_buffers([p, c])
+    (copy,) = relayout_copy_buffers([p, c])
     return p, c, copy
 
 

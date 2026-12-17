@@ -42,6 +42,8 @@ from torch_spyre._inductor.optimizer.solve_facts import (
     SolveFacts,
 )
 from torch_spyre._inductor.optimizer.solver_inputs import (
+    cd_parent_relayout_candidates,
+    relayout_copy_buffers,
     carry_ownership,
     carry_read_pairs,
     eligible_clone_inputs,
@@ -52,13 +54,11 @@ from torch_spyre._inductor.optimizer.solver_inputs import (
     relayout_edge_over_kept_divisions,
     residency_by_buffer,
 )
-from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionAndTiling,
     CoreDivisionBuffer,
     relayout_copy_name,
 )
-from torch_spyre._inductor.optimizer.ortools_family import OrToolsFamily
 
 ROW, COLUMN = sympy.symbols("ROW COLUMN")
 
@@ -397,12 +397,6 @@ def test_the_options_keep_the_order_of_the_divisions_the_solve_chooses_from():
     ]
 
 
-def relayout_allocator(graph: SpyreOptimizationGraph) -> CoOptimizingAllocator:
-    allocator = CoOptimizingAllocator(OrToolsFamily, size=1 << 20)
-    allocator._optimization_graph = graph
-    return allocator
-
-
 def test_group_ids_are_interned_per_parent_across_consumers_in_first_seen_order():
     # Slots 1 and 5 spell one partition over four owners.
     graph = graph_with_relayouts(
@@ -425,12 +419,12 @@ def test_group_ids_are_interned_per_parent_across_consumers_in_first_seen_order(
         }
     )
     indices = {name: [0, 1] for name in ("p", "c1", "c2")}
-    allocator = relayout_allocator(graph)
     view_groups: dict[str, dict[object, int]] = {}
     divisions = [CoreDivisionAndTiling(), CoreDivisionAndTiling()]
     with config.patch(lx_solver_relayout_groups_per_edge=0):
         first, second = (
-            allocator._cd_parent_relayouts(
+            cd_parent_relayout_candidates(
+                graph,
                 name,
                 divisions,
                 ["p"],
@@ -456,7 +450,8 @@ def test_a_barred_or_carry_written_parent_is_offered_no_relayout():
     edge = RelayoutEdge((relayout_option(0, 0, 1),), False)
     graph = graph_with_relayouts({"c": {"a": edge, "b": edge, "d": edge}})
     indices = {name: [0] for name in "abcd"}
-    offered = relayout_allocator(graph)._cd_parent_relayouts(
+    offered = cd_parent_relayout_candidates(
+        graph,
         "c",
         [CoreDivisionAndTiling()],
         ["a", "b", "d", "missing"],
@@ -478,7 +473,8 @@ def test_the_shortlist_keeps_the_cheapest_group_by_the_renumbered_consumer_price
     )
     graph = graph_with_relayouts({"c": {"p": edge}})
     with config.patch(lx_solver_relayout_groups_per_edge=1):
-        kept = relayout_allocator(graph)._cd_parent_relayouts(
+        kept = cd_parent_relayout_candidates(
+            graph,
             "c",
             [CoreDivisionAndTiling()] * 2,
             ["p"],
@@ -503,7 +499,6 @@ def test_the_copies_come_in_the_order_of_their_groups_and_skip_one_past_the_capa
         }
     )
     indices = {name: [0] for name in ("p", "q", "c1", "c2")}
-    allocator = relayout_allocator(graph)
     view_groups: dict[str, dict[object, int]] = {}
     consumers = []
     with config.patch(lx_solver_relayout_groups_per_edge=0):
@@ -515,7 +510,8 @@ def test_the_copies_come_in_the_order_of_their_groups_and_skip_one_past_the_capa
                     [2, 3],
                     core_divisions=[CoreDivisionAndTiling()],
                     parents=["p", "q"],
-                    cd_parent_relayouts=allocator._cd_parent_relayouts(
+                    cd_parent_relayouts=cd_parent_relayout_candidates(
+                        graph,
                         name,
                         [CoreDivisionAndTiling()],
                         ["p", "q"],
@@ -532,7 +528,7 @@ def test_the_copies_come_in_the_order_of_their_groups_and_skip_one_past_the_capa
         )
         for name in ("p", "q")
     ]
-    copies = CoOptimizingAllocator._relayout_copy_buffers([*consumers, *sources])
+    copies = relayout_copy_buffers([*consumers, *sources])
     # One copy per (source, group), sources in name order, whichever buffer
     # comes first; groups are interned per source in first-seen order.
     assert [copy.name for copy in copies] == [

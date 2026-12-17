@@ -40,6 +40,7 @@ import torch_spyre  # noqa: F401
 from torch_spyre._inductor import config
 from torch_spyre._inductor.loop_node import all_ops
 from torch._inductor.virtualized import V
+from torch_spyre._inductor.optimizer import solver_inputs as solver_inputs_mod
 from torch_spyre._inductor.scratchpad import allocator as alloc_mod
 from torch_spyre._inductor.optimizer import apply_plan as apply_plan_mod
 from torch_spyre._inductor.optimizer import relayout_edges as relayout_edges_mod
@@ -832,7 +833,7 @@ def test_cross_group_coarse_tiled_edges_are_never_offered(monkeypatch, coopt):
             f"{cons_info.loop_group_id}"
         )
 
-    orig_tables = alloc_mod.CoOptimizingAllocator._cd_parent_relayouts
+    orig_tables = alloc_mod.cd_parent_relayout_candidates
 
     def spy_tables(self, consumer, consumer_divs, parent_names, *args, **kwargs):
         out = orig_tables(self, consumer, consumer_divs, parent_names, *args, **kwargs)
@@ -847,9 +848,7 @@ def test_cross_group_coarse_tiled_edges_are_never_offered(monkeypatch, coopt):
                 assert_same_scope(op_by_name[parent], consumer_op)
         return out
 
-    monkeypatch.setattr(
-        alloc_mod.CoOptimizingAllocator, "_cd_parent_relayouts", spy_tables
-    )
+    monkeypatch.setattr(alloc_mod, "cd_parent_relayout_candidates", spy_tables)
 
     real_materialize = apply_plan_mod.materialize_lx_relayouts
 
@@ -945,7 +944,7 @@ def test_same_group_coarse_tiled_edge_is_offered_and_priced_per_trip(monkeypatch
 
     def run_and_collect_candidates(parents_run_once=False):
         tables = []
-        orig_tables = alloc_mod.CoOptimizingAllocator._cd_parent_relayouts
+        orig_tables = alloc_mod.cd_parent_relayout_candidates
 
         orig_edge = relayout_edges_mod.read_relayout_edge
 
@@ -960,9 +959,7 @@ def test_same_group_coarse_tiled_edge_is_offered_and_priced_per_trip(monkeypatch
             return orig_edge(graph, consumer_op, parent, *args, **kwargs)
 
         with monkeypatch.context() as m:
-            m.setattr(
-                alloc_mod.CoOptimizingAllocator, "_cd_parent_relayouts", spy_tables
-            )
+            m.setattr(alloc_mod, "cd_parent_relayout_candidates", spy_tables)
             if parents_run_once:
                 m.setattr(
                     relayout_edges_mod,
@@ -1022,16 +1019,14 @@ def test_sibling_pins_leave_an_untiled_edge_capped(monkeypatch):
     sum's other parent matches most of each add's divisions, so pinning them
     would leave most edges uncapped."""
     kept_per_edge = []
-    orig_cap = alloc_mod.CoOptimizingAllocator._cap_relayout_groups
+    orig_cap = solver_inputs_mod.cap_relayout_groups
 
     def spy_cap(*args):
         out = orig_cap(*args)
         kept_per_edge.append(len({c.group for c in out}))
         return out
 
-    monkeypatch.setattr(
-        alloc_mod.CoOptimizingAllocator, "_cap_relayout_groups", staticmethod(spy_cap)
-    )
+    monkeypatch.setattr(solver_inputs_mod, "cap_relayout_groups", spy_cap)
 
     def fn(x):
         producer = torch.relu(x)
@@ -2048,7 +2043,7 @@ def _run_prefix_linear_case(monkeypatch, *, mode):
 
     observed = _Observed(monkeypatch, force=False)
     prefix_sources, removed_candidates, source_residency = set(), [], []
-    real_tables = alloc_mod.CoOptimizingAllocator._cd_parent_relayouts
+    real_tables = alloc_mod.cd_parent_relayout_candidates
 
     def tables(allocator, consumer_name, consumer_divs, parents, *args, **kwargs):
         result = real_tables(
@@ -2078,7 +2073,7 @@ def _run_prefix_linear_case(monkeypatch, *, mode):
         )
         return real_post_solve(allocator, graph, allocation, plans)
 
-    monkeypatch.setattr(alloc_mod.CoOptimizingAllocator, "_cd_parent_relayouts", tables)
+    monkeypatch.setattr(alloc_mod, "cd_parent_relayout_candidates", tables)
     monkeypatch.setattr(alloc_mod.CoOptimizingAllocator, "_post_solve", post_solve)
 
     rejected, restored, final_kernels = [], [], []

@@ -116,7 +116,7 @@ class RelayoutCandidate:
     """One priced way for a divided producer to stay LX-resident for one consumer.
 
     Born in the allocator's conversion of the graph's relayout options
-    (``_cd_parent_relayouts``) and carried
+    (``cd_parent_relayout_candidates``) and carried
     unchanged through the CP-SAT model, the extraction and the commit path: the
     solver keys its pair literal by this record, extraction attaches the solved
     placement (:class:`ChosenRelayout`), and the commit path folds the fired

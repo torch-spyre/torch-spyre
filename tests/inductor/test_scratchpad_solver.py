@@ -163,7 +163,7 @@ class TestLxPlanningContract(TestCase):
 
 
 def _executions(op):
-    """The same-group relayout cost multiplier ``_cd_parent_relayouts`` asks the
+    """The same-group relayout cost multiplier ``cd_parent_relayout_candidates`` asks the
     program for, on a one-op program (the op's pending levels)."""
     return LoopProgram([op], input_names=()).executions_estimate(op)
 

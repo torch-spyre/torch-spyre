@@ -38,14 +38,11 @@ from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.loop_facts import JOINT_TILING_AND_DIVISION_ATTR
 from torch_spyre._inductor.scratchpad.plan_solver import (
     cost_expr_record,
-    CoreDivisionAndTiling,
     CoreDivisionBuffer,
     LifetimeBoundBuffer,
     InfeasiblePlan,
     SolveError,
     BufferType,
-    RelayoutCopyBuffer,
-    build_relayout_copy,
     relayout_copy_name,
 )
 from torch_spyre._inductor.optimizer.buffer_reader import (
@@ -61,15 +58,17 @@ from torch_spyre._inductor.optimizer.solver_inputs import (
     CarryOwnership,
     carry_ownership,
     carry_read_pairs,
+    cd_parent_relayout_candidates,
     eligible_clone_inputs,
     in_place_candidates,
     input_clone_divisions,
     lifetimes_by_name,
     op_buffer_names,
     producer_division_pairs,
-    relayout_edge_over_kept_divisions,
+    relayout_copy_buffers,
     residency_by_buffer,
     solve_facts,
+    tile_reads,
     uses_by_name,
 )
 from torch_spyre._inductor.scratchpad.boundary_clones import (
@@ -99,7 +98,6 @@ from torch_spyre._inductor.optimizer.cost_inputs import (
 from torch_spyre._inductor.optimizer.family import family_for
 from torch_spyre._inductor.optimizer.family_buffers import BufferedFamily
 from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
-from torch_spyre._inductor.optimizer.relayout_edges import intern_view_group
 from torch_spyre._inductor.optimizer.hardware import HARDWARE, Hardware
 from torch_spyre._inductor.optimizer.read_back_allocation import (
     read_back_allocation,
@@ -129,7 +127,6 @@ from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.scratchpad.lx_relayout import (
     FiredRelayoutGroup,
     LXRelayoutPlan,
-    RelayoutCandidate,
 )
 from torch_spyre._inductor.cost_model import CostParams
 from torch_spyre._inductor.wsr.coarse_tile import _uneven_output_dim
@@ -161,7 +158,7 @@ _COST_PARAMS = CostParams(
 )
 
 if TYPE_CHECKING:
-    from torch_spyre._inductor.scratchpad.coarse_tiling import TileReads
+    pass
 
 logger = get_inductor_logger("scratchpad.allocator")
 
@@ -259,28 +256,6 @@ def _in_place_handoff_children(
                 )
             children[parent_name] = child.name
     return children
-
-
-def _sibling_pinned_divisions(
-    parent: str,
-    parent_coarse_tiled: bool,
-    cd_parent_matches: Optional[dict[str, list[tuple[int, int]]]],
-) -> frozenset[int]:
-    """Consumer divisions another parent already matches for free, which
-    ``_cap_relayout_groups`` keeps past the cap.
-
-    Only for a coarse-tiled parent, the edges solver_relayout_edge_context's
-    same-tile-group exception admits. Elsewhere a sibling usually matches most
-    consumer divisions, and pinning them all would leave the edge uncapped.
-    """
-    if not parent_coarse_tiled:
-        return frozenset()
-    return frozenset(
-        j
-        for other_parent, pairs in (cd_parent_matches or {}).items()
-        if other_parent != parent
-        for _, j in pairs
-    )
 
 
 class ScratchpadOptimizationPass(ABC):
@@ -1146,7 +1121,7 @@ class CoOptimizingAllocator:
             else division_map.menu_indices
         )
         # Per-plan interning of relayout destination views, per parent (see
-        # _cd_parent_relayouts): group ids are only meaningful within one plan.
+        # cd_parent_relayout_candidates): group ids are only meaningful within one plan.
         relayout_view_groups: dict[str, dict[object, int]] = {}
         program.check_current(graph, where="_build_cd_bound_buffers")
         assert self._optimization_graph is not None
@@ -1285,7 +1260,7 @@ class CoOptimizingAllocator:
             # storage and every update.  A relayout cannot satisfy an in-place
             # write, so this edge deliberately has match pairs only.
             #
-            # Folded into cd_parent_matches BEFORE _cd_parent_relayouts runs
+            # Folded into cd_parent_matches BEFORE cd_parent_relayout_candidates runs
             # (not after, as a prior version of this did): a sibling parent's
             # own relayout candidates get capped against cd_parent_matches
             # inside that call, and a cap that ran before the carry's matches
@@ -1297,7 +1272,7 @@ class CoOptimizingAllocator:
             # also reads directly keeps getting the intersected (update AND
             # read) match pairs either block alone would have produced,
             # independent of which block runs first -- and is what
-            # _cd_parent_relayouts is called with: no carry-touched storage
+            # cd_parent_relayout_candidates is called with: no carry-touched storage
             # name is ever added to parent_proj before that call, so it is
             # never offered as a relayout candidate at all (a relayout copy
             # taken before the update would be stale, whether or not the
@@ -1351,7 +1326,7 @@ class CoOptimizingAllocator:
                 parent for parent in parent_proj if parent not in carry_storage_names
             ]
             # Merge clone-supplied free divisions BEFORE the call: the
-            # cap-and-rank step inside _cd_parent_relayouts pins the candidate
+            # cap-and-rank step inside cd_parent_relayout_candidates pins the candidate
             # group that would let a parent join a division another parent
             # already occupies for free, and an input clone's reusable slot
             # (#3212) is one such free division -- merged only after the call,
@@ -1367,7 +1342,8 @@ class CoOptimizingAllocator:
                     cd_parent_matches[input_name] = input_clone_matches[input_name][
                         output_name
                     ]
-            cd_parent_relayouts = self._cd_parent_relayouts(
+            cd_parent_relayouts = cd_parent_relayout_candidates(
+                self._optimization_graph,
                 output_name,
                 buf_divisions,
                 relayout_parent_names,
@@ -1441,76 +1417,10 @@ class CoOptimizingAllocator:
             if (self._solver_chooses_tilings or self._tilings_from_menu) and isinstance(
                 op, ComputedBuffer
             ):
-                buffer.tile_reads = self._tile_reads(graph, op, op_by_name)
+                buffer.tile_reads = tile_reads(graph, op, op_by_name)
             buffers.append(buffer)
-        buffers.extend(self._relayout_copy_buffers(buffers, self.size))
+        buffers.extend(relayout_copy_buffers(buffers, self.size))
         return buffers
-
-    @staticmethod
-    def _tile_reads(
-        graph: GraphLowering, op: ComputedBuffer, op_by_name: dict[str, Operation]
-    ) -> dict[str, "TileReads"]:
-        """``CoreDivisionBuffer.tile_reads`` for ``op``: one per computed
-        buffer it reads."""
-        # Local import: ``coarse_tiling`` imports this module.
-        from torch_spyre._inductor.scratchpad.coarse_tiling import TileReads
-
-        return {
-            name: TileReads(graph, producer, op)
-            for name in sorted({read.name for read in op.get_read_writes().reads})
-            if isinstance(producer := op_by_name.get(name), ComputedBuffer)
-        }
-
-    @staticmethod
-    def _relayout_copy_buffers(
-        buffers: Sequence[CoreDivisionBuffer],
-        capacity: int | None = None,
-    ) -> list[RelayoutCopyBuffer]:
-        """One :class:`RelayoutCopyBuffer` per relayout group enumerated across
-        ``buffers``: the destination the solver places, live from the group's
-        first consumer to its last, carrying every priced candidate that lands
-        on it. A group whose source is not among the buffers has nothing to
-        shuffle from and gets no copy; the solver then ignores its candidates.
-
-        ``capacity`` is the planner's per-core LX budget. A group whose
-        destination span alone exceeds it can never be resident, so building a
-        copy for it only adds a buffer the solver must place and prove out; such
-        groups get no copy either (the residency gate ignores candidates whose
-        group has none). On the 304-op decode attention graph these copies are a
-        measurable share of a model whose presolve alone outlived the time limit.
-        """
-        by_name = {b.name: b for b in buffers}
-        groups: dict[tuple[str, int], list[RelayoutCandidate]] = {}
-        for consumer in buffers:
-            for candidates in consumer.cd_parent_relayouts.values():
-                for candidate in candidates:
-                    groups.setdefault(candidate.group_key, []).append(candidate)
-        ticks = {b.name: b.start_time for b in buffers}
-        copies: list[RelayoutCopyBuffer] = []
-        oversized = 0
-        for (parent, group), candidates in sorted(groups.items()):
-            source = by_name.get(parent)
-            if source is None:
-                logger.debug(
-                    "[lx solver relayout] %s/g%d: source is not in the solve; "
-                    "no copy built",
-                    parent,
-                    group,
-                )
-                continue
-            copy = build_relayout_copy(source, group, candidates, ticks)
-            if capacity is not None and copy.per_core_footprint > capacity:
-                oversized += 1
-                continue
-            copies.append(copy)
-        if oversized:
-            logger.debug(
-                "[lx solver relayout] %d relayout group(s) skipped: destination "
-                "span exceeds the %d-byte LX budget",
-                oversized,
-                capacity,
-            )
-        return copies
 
     @property
     def _solver_generates_divisions(self) -> bool:
@@ -1559,210 +1469,6 @@ class CoOptimizingAllocator:
             else None
         )
         return build_op_split_space(op, config.sencores, tiling=tiling)
-
-    @staticmethod
-    def _cap_relayout_groups(
-        parent: str,
-        consumer: str,
-        candidates: list[RelayoutCandidate],
-        consumer_divs: list[CoreDivisionAndTiling],
-        consumer_costs: dict[int, float] | None = None,
-        pinned_consumer_divisions: frozenset[int] = frozenset(),
-    ) -> list[RelayoutCandidate]:
-        """Keep the candidates of the ``config.lx_solver_relayout_groups_per_edge``
-        cheapest destination views of one (source, consumer) edge, retaining
-        coverage of a fully replicated operand when one is available.
-
-        Each distinct consumer read partition is its own
-        relayout group, and every group becomes a copy buffer the solver must
-        place, though the consumer will read through at most one of them. A
-        group is ranked by copy plus consumer execution cost, not copy cost
-        alone: a cheap copy can feed an expensive matmul division. This is a
-        shortlist estimate, not the whole-graph objective. A full replica
-        serves consumer divisions that do not split this operand at all.
-        Partial views can crowd it out under this isolated-op estimate even
-        when the whole graph chooses such a division to preserve its other
-        LX handoffs. Reserve one of the existing slots for the cheapest full
-        replica if a slot remains after sibling-pinned groups; never add an
-        unpriced pair or increase the cap for a replica. Ties favor more
-        consumer cores, the solver's existing preference. Dropping a group only
-        removes an option:
-        a consumer division without a copy is treated exactly like an unpriced
-        pair (match for free or spill), and every fired relayout is still
-        certified at materialization.
-
-        ``pinned_consumer_divisions`` (divisions another parent already
-        matches for free, per ``producer_division_pairs``) are kept regardless of
-        cost rank: cost alone can't see that reaching one of them lets every
-        parent land on the same division, so the cap must not drop it.
-        """
-        cap = config.lx_solver_relayout_groups_per_edge
-        if cap <= 0 or not candidates:
-            return candidates
-        by_group: dict[int, list[RelayoutCandidate]] = {}
-        for candidate in candidates:
-            by_group.setdefault(candidate.group, []).append(candidate)
-        if len(by_group) <= cap:
-            return candidates
-
-        pinned_groups = {
-            group
-            for group, members in by_group.items()
-            if any(c.consumer_division in pinned_consumer_divisions for c in members)
-        }
-
-        def rank(item: tuple[int, list[RelayoutCandidate]]) -> tuple:
-            group, members = item
-            best = min(
-                c.cost_ns
-                + (
-                    consumer_costs[c.consumer_division]
-                    if consumer_costs is not None
-                    else 0.0
-                )
-                for c in members
-            )
-            cores = max(consumer_divs[c.consumer_division].cores_used for c in members)
-            return (best, -cores, group)
-
-        ranked = sorted(by_group.items(), key=rank)
-        remaining = max(cap - len(pinned_groups), 0)
-        unpinned = [group for group, _ in ranked if group not in pinned_groups]
-        cost_kept = set(unpinned[:remaining])
-        kept = pinned_groups | cost_kept
-        full_replica = next(
-            (
-                group
-                for group, members in ranked
-                if members[0].destination_view.split_product == 1
-                and members[0].destination_num_cores > 1
-            ),
-            None,
-        )
-        if (
-            config.lx_extended_ownership
-            and full_replica is not None
-            and full_replica not in kept
-            and cost_kept
-        ):
-            kept.remove(unpinned[remaining - 1])
-            kept.add(full_replica)
-        logger.debug(
-            "[lx solver relayout] %s -> %s: keeping %d of %d destination views"
-            " (%d pinned by a sibling parent match)",
-            parent,
-            consumer,
-            len(kept),
-            len(by_group),
-            len(pinned_groups),
-        )
-        return [c for c in candidates if c.group in kept]
-
-    def _cd_parent_relayouts(
-        self,
-        consumer: str,
-        consumer_divs: list[CoreDivisionAndTiling],
-        parent_names: list[str],
-        indices: Mapping[str, Sequence[int]],
-        residency_by_buf: dict[str, Optional[str]],
-        cd_parent_matches: Optional[dict[str, list[tuple[int, int]]]] = None,
-        *,
-        carry_writers: Mapping[str, Sequence[str]],
-        view_groups: dict[str, dict[object, int]],
-    ) -> dict[str, list[RelayoutCandidate]]:
-        """Priced relayout candidates for each divided producer this op reads.
-
-        Sibling of :func:`producer_division_pairs`: where that records the
-        division pairs whose per-core views are EQUAL (residency is free), this
-        one records the pairs whose views DIFFER but are relayout-compatible -
-        the producer could stay LX-resident by paying a shuffle - as
-        :class:`RelayoutCandidate` records priced by the fitted relayout law.
-        The graph holds the options (``read_relayout_edges``); this keeps those
-        of the divisions the solve chooses from, from the producers that may
-        reside in LX. A carry that another op writes after the loop is no
-        source. ``carry_writers`` is what ``carry_ownership`` found; it is a
-        required argument, so the writers are recorded before any candidate is
-        built. ``indices`` gives, for each op, the entry of its full menu that
-        each division the solve chooses from came from.
-
-        ``cd_parent_matches`` (the caller's own ``producer_division_pairs`` result)
-        gives a coarse-tiled parent's cap-and-rank step the other parents'
-        already-free divisions, so it won't drop the one group that would let
-        this parent join them.
-
-        ``view_groups`` is the plan's interning table of destination views,
-        per parent, shared by every consumer's call in one plan so that two
-        consumers reading the same view of a parent share one group. The caller
-        owns it; it is a required argument so a call cannot silently start a
-        fresh table and split a group.
-        """
-        assert self._optimization_graph is not None
-        relayouts: dict[str, list[RelayoutCandidate]] = {}
-        for parent in parent_names:
-            # The source must be residency-eligible: a relayout keeps it in LX.
-            if residency_by_buf.get(parent, "not in graph") is not None:
-                continue
-            # One copy serves every reader of its view. A carry that another op
-            # writes after the loop (the copy-back of an in-place collective)
-            # has readers before and after that write, so it is no source.
-            if parent in carry_writers:
-                if logger.isEnabledFor(logging.DEBUG):
-                    logger.debug(
-                        "relayout source %s declined for %s: written after its "
-                        "loop by %s",
-                        parent,
-                        consumer,
-                        ", ".join(carry_writers[parent]),
-                    )
-                continue
-            edge = relayout_edge_over_kept_divisions(
-                self._optimization_graph, consumer, parent, indices
-            )
-            if edge is None:
-                continue
-            # Destination views are interned per parent across every consumer
-            # of this solve: two consumers whose candidates land on the same
-            # physical view of the same parent share one group, hence one
-            # shuffle (interned by ownership, so spelling cannot split a group).
-            parent_groups = view_groups.setdefault(parent, {})
-            candidates = [
-                RelayoutCandidate(
-                    parent=parent,
-                    consumer=consumer,
-                    source_division=option.source_division,
-                    consumer_division=option.consumer_division,
-                    group=intern_view_group(parent_groups, option.destination_view),
-                    source_view=option.source_view,
-                    destination_view=option.destination_view,
-                    cost_ns=option.cost_ns,
-                    source_footprint_bytes=option.source_footprint_bytes,
-                    destination_footprint_bytes=option.destination_footprint_bytes,
-                    reduction=option.reduction,
-                )
-                for option in edge.options
-            ]
-            sibling_pinned = _sibling_pinned_divisions(
-                parent, edge.parent_coarse_tiled, cd_parent_matches
-            )
-            candidates = self._cap_relayout_groups(
-                parent,
-                consumer,
-                candidates,
-                consumer_divs,
-                edge.consumer_costs,
-                sibling_pinned,
-            )
-            if candidates:
-                relayouts[parent] = candidates
-                logger.debug(
-                    "[lx solver relayout] %s -> %s: %d priced candidate pair(s), "
-                    "cheapest %.1f ns",
-                    parent,
-                    consumer,
-                    len(candidates),
-                    min(c.cost_ns for c in candidates),
-                )
-        return relayouts
 
 
 _LAYOUT_SOLVERS = ("cpsat", "simulated_annealing")

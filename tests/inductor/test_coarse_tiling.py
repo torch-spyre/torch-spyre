@@ -8918,7 +8918,9 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
                 "op_inputs_good_for_lx_inplace",
                 side_effect=lambda op: inputs[op.name],
             ),
-            patch.object(allocator, "_cd_parent_relayouts", return_value={}),
+            patch.object(
+                allocator_module, "cd_parent_relayout_candidates", return_value={}
+            ),
         ):
             program = LoopProgram(graph.operations, input_names=())
             allocator._optimization_graph = SpyreOptimizationGraph(

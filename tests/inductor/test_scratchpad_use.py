@@ -2191,7 +2191,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
 
     def test_input_clone_matches_visible_to_relayout_candidate_capping(self):
         """Clone-supplied free divisions are merged into cd_parent_matches
-        BEFORE _cd_parent_relayouts runs, so its cap-and-rank sibling pinning
+        BEFORE cd_parent_relayout_candidates runs, so its cap-and-rank sibling pinning
         can preserve the candidate group that would let a parent join a
         division an input clone already occupies for free (#3212's reverse
         parent).
@@ -2204,7 +2204,6 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         import inspect
 
         import torch_spyre._inductor.scratchpad.allocator as allocator_module
-        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
 
         x = self.rand_device((64, 1024))
 
@@ -2212,13 +2211,13 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
             return x * 2.0 + x * 3.0
 
         captured: list[set] = []
-        orig = CoOptimizingAllocator._cd_parent_relayouts
+        orig = allocator_module.cd_parent_relayout_candidates
 
-        def spy(self, *a, **k):
-            bound = inspect.signature(orig).bind(self, *a, **k)
+        def spy(*a, **k):
+            bound = inspect.signature(orig).bind(*a, **k)
             matches = bound.arguments.get("cd_parent_matches") or {}
             captured.append(set(matches))
-            return orig(self, *a, **k)
+            return orig(*a, **k)
 
         # True input-clone names: the inputs that actually produced clone
         # divisions are exactly the keys input_clone_matches ends up with.
@@ -2236,7 +2235,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
             return divs, matches
 
         with (
-            patch.object(CoOptimizingAllocator, "_cd_parent_relayouts", spy),
+            patch.object(allocator_module, "cd_parent_relayout_candidates", spy),
             patch.object(allocator_module, "input_clone_divisions", spy_cdm),
         ):
             with ts_inductor_config.patch(
@@ -2247,7 +2246,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
             ):
                 result = torch.compile(fn, fullgraph=True)(x).to("cpu")
 
-        self.assertTrue(captured, "_cd_parent_relayouts was not called")
+        self.assertTrue(captured, "cd_parent_relayout_candidates was not called")
         self.assertTrue(
             clone_names,
             "expected at least one input clone with a valid core division",
@@ -2255,7 +2254,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         self.assertTrue(
             any(clone_names & seen for seen in captured),
             "input-clone matches were not visible in cd_parent_matches at "
-            "_cd_parent_relayouts call time (merged only after the call, so "
+            "cd_parent_relayout_candidates call time (merged only after the call, so "
             "the cap-and-rank sibling pinning cannot preserve the group "
             "matching the clone's free division)",
         )
