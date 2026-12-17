@@ -367,7 +367,8 @@ def _allow_scan_graph_caching() -> None:
     is safe to cache. Tensors used inside the body are hashed by value (or
     are graph inputs), except non-inlined frozen parameters, which are hashed
     by metadata only, as for any other graph. A change to ``scan`` in PyTorch
-    is not in the key: bump ``_SCAN_CACHE_SALT`` to drop old entries.
+    is covered by ``torch_key()``; bump ``_SCAN_CACHE_SALT`` only for a change
+    on our side that should drop old entries.
     """
     if os.environ.get("TORCH_SPYRE_CACHE_SCAN", "1") != "1":
         return

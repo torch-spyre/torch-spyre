@@ -14,7 +14,6 @@
 
 
 import operator
-import os
 import logging
 import math
 import sys
@@ -66,6 +65,7 @@ from .ir import (
     AllReduceKernel,
     AllToAllKernel,
     BroadcastKernel,
+    FixedTiledLayout,
     SpyreConstantFallback,
     SpyreEmptyFallback,
     ReduceScatterKernel,
@@ -1198,7 +1198,7 @@ def _lower_pool2d(
     if (
         (H_out == 1 or W_out == 1)
         and (n_batch is None or n_batch > 1)
-        and os.environ.get("TORCH_SPYRE_POOL_UNSAFE") != "1"
+        and not config.pool_unsafe
     ):
         raise Unsupported(
             f"pool with batch={n_batch if n_batch is not None else N} "
@@ -2533,6 +2533,39 @@ def lower_arange(length, dtype, device, column=False, owned=False):
     return clone(coord) if owned else coord
 
 
+@register_spyre_lowering(
+    torch.ops.spyre.full_with_layout.default, type_promotion_kind=None
+)
+def lower_full_with_layout(size, fill_value, device, dtype, layout):
+    if dtype not in (torch.float16, torch.float32):
+        raise Unsupported(
+            f"spyre::full_with_layout: unsupported dtype {dtype}; "
+            "device_layout= requires float16 or float32"
+        )
+    if any(isinstance(s, sympy.Expr) and s.free_symbols for s in size):
+        # The layout is a fixed constant, so it cannot follow a dynamic size.
+        raise Unsupported(
+            f"spyre::full_with_layout: size {list(size)} is dynamic; "
+            "device_layout= needs a static size"
+        )
+    result = lower_full(size, fill_value, dtype=dtype, device=device)
+    # lower_full returns an unrealized Pointwise; realize it so there is a
+    # ComputedBuffer to stamp the FixedTiledLayout on, which propagate_layouts reads
+    # through get_layout() in its is_constant_fill branch.
+    result.realize()
+    buf = result.data.data
+    if not isinstance(buf, ir.ComputedBuffer):
+        raise Unsupported(
+            f"spyre::full_with_layout: lower_full gave {type(buf).__name__}, "
+            "expected a ComputedBuffer to stamp the layout on"
+        )
+    # Host strides are placeholders — finalize_layouts overwrites them later;
+    # only device_layout matters here.
+    contiguous_strides = ir.FlexibleLayout.contiguous_strides(list(size))
+    buf.layout = FixedTiledLayout(device, dtype, list(size), contiguous_strides, layout)
+    return result
+
+
 @register_spyre_lowering(torch.ops.spyre.constant.default, type_promotion_kind=None)
 def lower_constant(value, dtype, device):
     op_overload = getattr(
@@ -2844,28 +2877,31 @@ def to_dtype(x, dst_dtype, use_compute_types=True, *, skip_trunc=False):
     )
 
 
-def with_int64_fallback(fn, *args, convert_output=True):
-    """
-    Helper to handle int64 operations by converting to fp32.
+def with_int_as_float32(fn, *args, convert_output=True, out_dtype=None):
+    """Run an integer lowering in float32 on the device, as the hardware has no
+    integer kernel for it.
+
+    int32 and int64 arguments are converted to float32, ``fn`` runs on them, and
+    the result is converted to the dtype the arguments promote to. It is exact
+    while every value, inputs and result, stays within a magnitude of 2**24.
 
     Args:
         fn: The lowering function to call
-        *args: Arguments to pass to fn
+        *args: Arguments to pass to fn; int and float literals pass through
         convert_output: If True, convert the output to the dtype the operands
-                       promote to: int64 when every operand is an integer,
-                       otherwise the float dtype (int64 - fp32 -> fp32).
+                       promote to: the integer dtype when every operand is an
+                       integer, otherwise the float dtype (int64 - fp32 -> fp32).
                        Set to False for operations like div that should return float.
+        out_dtype: The integer dtype to convert the output to, when it is not the
+                   input's (prod returns int64 for int32).
     """
-    # Skip constants (int/float literals) that don't have get_dtype()
-    has_int64 = False
-    for x in args:
-        if isinstance(x, (int, float)):
-            continue
-        if hasattr(x, "get_dtype") and x.get_dtype() == torch.int64:
-            has_int64 = True
-            break
-
-    if not has_int64:
+    has_int = any(
+        not isinstance(x, (int, float))
+        and hasattr(x, "get_dtype")
+        and x.get_dtype() in (torch.int32, torch.int64)
+        for x in args
+    )
+    if not has_int:
         return fn(*args)
 
     def convert(x):
@@ -2889,12 +2925,12 @@ def with_int64_fallback(fn, *args, convert_output=True):
     output = fn(*[convert(x) for x in args])
 
     if convert_output:
-        result_dtype = _promoted_dtype(
+        result_dtype = out_dtype or _promoted_dtype(
             *args, kind=ELEMENTWISE_TYPE_PROMOTION_KIND.NO_OPMATH
         )
-        if result_dtype == torch.int64:
+        if result_dtype in (torch.int32, torch.int64):
             # Integer operands combine into an integer value.
-            return to_dtype(output, torch.int64, skip_trunc=True)
+            return to_dtype(output, result_dtype, skip_trunc=True)
         if output.get_dtype() != result_dtype:
             # A cast to float16 changes the stick size, which layout propagation
             # handles only for a convert_element_type origin; fused into the
@@ -3122,7 +3158,7 @@ def lower_mul(x, y):
 
 
 # NOTE (follow-up): int64 sub still goes through the fp32 round-trip in
-# with_int64_fallback, so unlike add/mul it is inexact above 2**24. The planned
+# with_int_as_float32, so unlike add/mul it is inexact above 2**24. The planned
 # fix is to rewrite ``x - alpha * y`` as ``x + (-alpha) * y`` so that int64
 # sub reuses the native add/mul path, as int32 sub already does below.
 @register_spyre_lowering(
@@ -3147,9 +3183,9 @@ def lower_sub(x, y, *, alpha=1):
             device=y.get_device(),
         )
         alpha_tensor.realize()
-        y = with_int64_fallback(lowering.mul, y, alpha_tensor)
+        y = with_int_as_float32(lowering.mul, y, alpha_tensor)
         y.realize()
-    return with_int64_fallback(lowering.sub, x, y)
+    return with_int_as_float32(lowering.sub, x, y)
 
 
 def _realized(t):
@@ -3432,7 +3468,7 @@ def lower_floor_divide(x, y):
 )
 def lower_minimum(x, y):
     x, y = _broadcast_keeping_zero_dim_promotion(x, y)
-    return with_int64_fallback(lowering.minimum, x, y)
+    return with_int_as_float32(lowering.minimum, x, y)
 
 
 @register_spyre_lowering(
@@ -3442,7 +3478,7 @@ def lower_minimum(x, y):
 )
 def lower_maximum(x, y):
     x, y = _broadcast_keeping_zero_dim_promotion(x, y)
-    return with_int64_fallback(lowering.maximum, x, y)
+    return with_int_as_float32(lowering.maximum, x, y)
 
 
 # ---------------------------------------------------------------------------
@@ -3788,8 +3824,9 @@ def lower_quantscalepertokenfp8(x, scale_ub=FP8_E4M3FN_MAX):
     type_promotion_kind=None,
 )
 def lower_prod_dim(x, dim, keepdim=False):
-    # int64 is not natively supported by the hardware prod reduction; convert to
-    # fp32 via with_int64_fallback and cast the output back to int64.
+    # The hardware prod reduction has no integer kernel; with_int_as_float32
+    # runs it in fp32 and casts the output to int64, as torch.prod promotes
+    # every integer input to it.
     def _prod_dim_impl(x):
         kwargs = lowering._make_reduction_inner(
             x, axis=[dim], keepdims=keepdim, dtype=x.dtype, override_return_dtype=None
@@ -3798,7 +3835,7 @@ def lower_prod_dim(x, dim, keepdim=False):
         result.realize()
         return result
 
-    return with_int64_fallback(_prod_dim_impl, x)
+    return with_int_as_float32(_prod_dim_impl, x, out_dtype=torch.int64)
 
 
 @register_spyre_lowering(torch.ops.aten.any.dim, type_promotion_kind=None)

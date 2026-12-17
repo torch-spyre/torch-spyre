@@ -66,7 +66,7 @@ from torch_spyre._inductor.scratchpad.coarse_tiling import (
 )
 from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
 from torch_spyre._inductor.scratchpad.plan_solver import (
-    CoreDivision,
+    CoreDivisionAndTiling,
     CoreDivisionBuffer,
     RelayoutCopyBuffer,
     TileAxis,
@@ -690,7 +690,7 @@ class AutomatedCoarseTilingTests(
 
     def test_sa_parallel_restarts_send_back_a_generated_tiled_division(self):
         """A forked restart sends its divisions back pickled, and a generated
-        tiled ``CoreDivision`` carries Inductor index symbols; the card-free
+        tiled ``CoreDivisionAndTiling`` carries Inductor index symbols; the card-free
         corpus has no generated divisions at all. Parallel and sequential
         restarts must give the same plan, tiling and kernel results."""
         case = self._mlp_case()
@@ -1714,9 +1714,8 @@ class PaddedBufferTilingTests(unittest.TestCase):
         # 10 rows padded to 12, in 4 tiles of 3, under the solve's 4-way core
         # split of the rows. Codegen narrows the split to one that divides the
         # tile, gcd(4, 3) = 1: every kernel of a tile runs on one core.
-        # TODO(#741) stage 2, rounding a tile up to a multiple of the core split
-        # and growing a padded dim inside a tile loop: a tile of 4 rows (16 in
-        # all) would split 4/4.
+        # TODO(#741) stage 2, rounding a tile up to a multiple of the core split:
+        # a tile of 4 rows (16 in all) would split 4/4.
         _, codes = run_and_get_code(
             self._assert_tiled_keeping_padding, (10, 64), {1: 12}, _D0_BY_4
         )
@@ -1911,7 +1910,7 @@ class CommitLxViewsTests(unittest.TestCase):
     @staticmethod
     def _buf(name, address=None):
         return CoreDivisionBuffer(
-            name, 128, [0, 1], core_divisions=[CoreDivision()], address=address
+            name, 128, [0, 1], core_divisions=[CoreDivisionAndTiling()], address=address
         )
 
     def test_a_resident_buffer_takes_the_view_the_judge_accepted(self):
@@ -1937,7 +1936,7 @@ class CommitLxViewsTests(unittest.TestCase):
             relayout_copy_name("a", 0),
             128,
             [1, 2],
-            core_divisions=[CoreDivision()],
+            core_divisions=[CoreDivisionAndTiling()],
             address=256,
             relayout_parent="a",
             group=0,

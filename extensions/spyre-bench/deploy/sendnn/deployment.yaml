@@ -7,7 +7,8 @@
 #
 # A Deployment, not a Job per run: the image is large and a wedged pod should
 # cost a retry. Each replica holds a card for as long as it is up, so
-# `sendnn_bench.py down` ends a campaign and gives them back.
+# `sendnn_bench.py shrink` gives the surplus back after a run and `down` ends a
+# campaign and gives them all back.
 #
 # Cards come from DRA, through the shared spyre-x1 claim and the `dev` Kueue
 # queue that spyre-frameworks publishes into this namespace. This repo owns the

@@ -51,7 +51,7 @@ from .errors import Unsupported
 from .ir import FixedTiledLayout, SpyreConstantFallback
 from .logging_utils import get_inductor_logger
 from .loop_facts import enclosing_loops, is_looped
-from .loop_node import move_before
+from .loop_node import all_ops, flat_view, move_before
 from .pass_utils import (
     concretize_expr,
     drop_loop_terms,
@@ -320,7 +320,7 @@ def validate_ops(graph: GraphLowering) -> None:
     STANDARD/staggered pointwise op is accepted here; ``insert_ea_shuffle``
     later shuffles the operands that broadcast cannot reconcile.
     """
-    for op in graph.operations:
+    for op in all_ops(graph.operations):
         if not isinstance(getattr(op, "data", None), Pointwise):
             continue
 
@@ -497,8 +497,10 @@ def _mark_mismatched_ea(
 
     Returns ``(op, {operand name: target EA})`` for each such op.
     """
+    from .padding import is_restickify_op
+
     marked = []
-    for op in graph.operations:
+    for op in all_ops(graph.operations):
         if not (
             isinstance(op, ComputedBuffer)
             and isinstance(op.data, (Pointwise, Scan, Reduction))
@@ -553,6 +555,26 @@ def _mark_mismatched_ea(
             )
             marked.append((op, targets))
             continue
+        if out_stl.element_arrangement == EA.STANDARD and is_restickify_op(op, graph):
+            # ReStickifyOpHBM moves each element as if its stick were in STANDARD
+            # order, so a staggered operand is restored before it is moved.
+            targets = {
+                n: EA.STANDARD
+                for n, s in stls_no_const.items()
+                if s.element_arrangement in STAGGERED_EAS
+            }
+            if targets:
+                _log_ea_decision(
+                    op_name,
+                    op_type,
+                    out_shape,
+                    out_ea,
+                    in_str,
+                    targets,
+                    "restickify_requires_STANDARD",
+                )
+                marked.append((op, targets))
+                continue
         if _copies_into_partial_stick_pair(graph, op, stls_no_const):
             targets = {name: EA.STANDARD for name in stls_no_const}
             _log_ea_decision(
@@ -636,7 +658,7 @@ def insert_ea_shuffle(graph: GraphLowering) -> None:
         redirect_computed_buffer_reads(
             op,
             name_map,
-            graph.operations,
+            flat_view(graph.operations),
             pass_name=_PASS_NAME,
             reason="read EA-shuffled operands",
         )

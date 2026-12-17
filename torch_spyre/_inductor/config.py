@@ -113,6 +113,14 @@ def pool_allocated_by_frontend() -> bool:
 # lowering does not yet support (grouped/transposed/non-fp16).
 conv2d_direct_lowering: bool = os.environ.get("SPYRE_CONV2D_DIRECT", "0") == "1"
 
+# Allow the pool lowering to accept a geometrically unsafe shape: batch > 1
+# with a size-1 spatial output, whose result reads from the wrong batch (the
+# guard in lowering.py says which shapes are correct). It lives here, not as
+# an os.environ read next to the guard, so that save_config_portable folds it
+# into the Inductor cache key: the guard decides whether the lowering raises,
+# so an entry compiled under one value must not be reused under the other.
+pool_unsafe: bool = os.environ.get("TORCH_SPYRE_POOL_UNSAFE", "0") == "1"
+
 # Extend the phase-2 matmul perf reorder (NDO) to the matmul's own output
 # buffer in addition to its input buffers. Off by default until the
 # interaction with downstream span limits is fully validated.
@@ -199,6 +207,22 @@ lx_extended_ownership: bool = os.getenv("SPYRE_LX_EXTENDED_OWNERSHIP", "1").lowe
 # worth (the cost-model sweep's `relayout` op) and for tests that need the spill
 # side of an edge.
 lx_solver_relayout: bool = os.getenv("SPYRE_LX_SOLVER_RELAYOUT", "1").lower() in (
+    "1",
+    "true",
+    "yes",
+)
+
+# Let a split reduction's finished value stay in LX as the source of a relayout
+# copy that reads only the finishing cores (the last reduction position of each
+# group). Set SPYRE_LX_COMPLETED_REDUCTION_RELAYOUT=0 to keep those results in
+# HBM while ordinary relayouts stay on, so this one feature can be rolled back
+# alone. Independent of SPYRE_LX_PLANNER_RELAYOUT (which turns off every
+# optional relayout) and SPYRE_LX_SOLVER_RELAYOUT (which gates the solver's
+# relayout offers in general): this switch is read where a completed-reduction
+# copy is discovered, on both the solver path and the committed collector.
+lx_completed_reduction_relayout: bool = os.getenv(
+    "SPYRE_LX_COMPLETED_REDUCTION_RELAYOUT", "1"
+).lower() in (
     "1",
     "true",
     "yes",
@@ -363,6 +387,19 @@ timing: bool = os.getenv("TORCH_SPYRE_TIMING", "0").lower() in (
 # timing_recorder.RECORDER directly wants.
 timing_out: str = os.environ.get("TORCH_SPYRE_TIMING_OUT", "")
 
+# Frontend timing regions as spans in a torch.profiler trace.  When on and a
+# profiler is recording, every timing_recorder.stage() region (pipelines, passes,
+# per-kernel stages) also opens a span of the same name on the compiling thread,
+# where upstream's "(dynamo_timed)" spans already are.  Independent of ``timing``:
+# this needs no JSON record, and the record needs no profiler.  Region metadata
+# reaches the span's args only under record_shapes=True, a profiler rule.  Kept
+# out of the cache key by the "timing" prefix below.
+timing_trace: bool = os.getenv("TORCH_SPYRE_TIMING_TRACE", "0").lower() in (
+    "1",
+    "true",
+    "yes",
+)
+
 # Measurement mode: run a compile through backend-input generation and stop
 # before the backend compiler.  The frontend runs in full; every per-kernel
 # backend invocation is skipped, so the compile produces no runnable
@@ -464,12 +501,20 @@ layout_solver: Literal["bestfit", "firstfit", "cpsat", "simulated_annealing"] = 
 # "cpsat" without ortools -- raises ValueError in select_allocator(); set
 # co_optimizing_lx_planning=False to use placement-only solving.
 
-# Wall-clock budget for one CP-SAT solve, in seconds. This applies to the cost
-# objective or to each phase of the fallback lexicographic objective, not the
-# whole compilation. A timeout can return a feasible plan without proving
-# optimality; without an incumbent it raises SolveError and scratchpad_planning
-# falls back to first-fit placement. Override for difficult graphs; 0 disables
-# the limit.
+# Wall-clock budget for one CP-SAT solve, in seconds, not for the whole pass.
+# The co-optimizing allocator normally passes a cost expression, which is
+# minimized in a single solve (CpSatLayoutSolver._minimize_cost_expr). Automatic
+# coarse-tiling discovery can omit it when the solver chooses tilings using a
+# linear cost. Without an expression, or when the table lowering refuses it
+# and cpsat_table_lowering_fallback is on, CpSatLayoutSolver._run solves a
+# lexicographic ladder instead, in stages named as the time-limit warning names
+# them: residency, cut tiebreak, parallelism, division shape, tile count. Each
+# stage that runs gets the full budget, so a graph that times out in every
+# stage takes a multiple of it.
+# A solve that times out with an incumbent returns that feasible but unproven
+# plan and logs a warning; one without an incumbent raises SolveError, and
+# scratchpad_planning falls back to first-fit placement. Raise it for graphs
+# that warn or fall back; 0 disables it.
 cpsat_time_limit_seconds: float = float(
     os.environ.get("CPSAT_TIME_LIMIT_SECONDS", "60")
 )
@@ -492,13 +537,18 @@ cpsat_table_lowering_fallback: bool = (
 # "simulated_annealing" with co_optimizing_lx_planning). Each starts from the
 # same seed state with seed sa_cooptimizer._SEED + k; the lowest-energy plan
 # wins, ties to the lowest seed, so the result is still reproducible. Must be
-# at least 1. (#4857)
-sa_coopt_restarts: int = int(os.environ.get("SPYRE_SA_COOPT_RESTARTS", "1"))
+# at least 1. (#4857) The plan does not depend on how many cores run the
+# restarts (see sa_coopt_parallel); only the solve time does.
+#
+# The default pair, 8 restarts at 100 steps per buffer, came out of the #5528
+# re-tune: against 1 restart at 200 steps it lowers the predicted cost by about
+# 1% on held-out models, in 0.6x the solve time on 8 cores and 4x on 1.
+sa_coopt_restarts: int = int(os.environ.get("SPYRE_SA_COOPT_RESTARTS", "8"))
 
 # Anneal steps per buffer that carries a division decision, per restart; capped
 # by sa_cooptimizer._MAX_STEPS. Must be at least 1.
 sa_coopt_steps_per_buffer: int = int(
-    os.environ.get("SPYRE_SA_COOPT_STEPS_PER_BUFFER", "200")
+    os.environ.get("SPYRE_SA_COOPT_STEPS_PER_BUFFER", "100")
 )
 
 # Run the SA co-optimizer's restarts in forked child processes, at most
@@ -697,9 +747,9 @@ _cache_config_ignore_prefix: list[str] = [
     # the compiled code (spyre_kernel_cache only picks between the kernel disk
     # cache and a fresh backend compile). Without them, a run that only writes
     # its timing log to a new file cannot reuse any cached graph and compiles
-    # everything again. These are prefixes: "timing" covers both timing and
-    # timing_out. A test in test_solver_relayout_decision.py pins what each
-    # prefix matches.
+    # everything again. These are prefixes: "timing" covers timing, timing_out
+    # and timing_trace. A test in test_solver_relayout_decision.py pins what
+    # each prefix matches.
     "timing",
     "dump_cost_expr_file",
     "kernel_cost_dir",

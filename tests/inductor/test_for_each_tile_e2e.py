@@ -102,6 +102,10 @@ from for_each_tile_fixtures import (
     mixed_ea_add_tiled_reference,
     upcast_add_tiled_fn,
     upcast_add_tiled_reference,
+    upcast_add_chain_tiled_fn,
+    upcast_add_chain_tiled_reference,
+    upcast_add_fp32_out_tiled_fn,
+    upcast_add_fp32_out_tiled_reference,
     add_tiled_fn,
     add_tiled_reference,
     gate_up_silu_tiled_fn,
@@ -1139,6 +1143,67 @@ class TestForEachTileE2E(_DynamoResetTestCase):
             out.cpu().float(), ref, atol=self.ATOL, rtol=self.RTOL
         )
 
+    def test_map_mode_high_rank_matmul_every_out_dim(self):
+        """A broadcast matmul tile stacked along each non-zero dim: a seven-axis fold.
+
+        The tile is [2, 4, 24, 8, 32, 48], so scan's stacked output has seven axes,
+        and any out_dim != 0 makes the fold a copy. Unmerged, that copy has seven
+        dimensions, one more than Spyre's identity op takes, and failed with "Not
+        enough dimensions" (#6726). Each out_dim merges different groups, and codegen
+        may split a merged group back apart, so each one is compiled and checked.
+        """
+        x = cached_xavier((48, 8, 32, 64))
+        b = cached_xavier((2, 4, 1, 8, 64, 48), differentiation=1)
+        b_spyre = b.to(DEVICE_NAME)
+        tile = 24
+        ref_tiles = [
+            torch.matmul(dl16_round(x[i : i + tile].float()), dl16_round(b.float()))
+            for i in range(0, x.shape[0], tile)
+        ]
+
+        for out_dim in range(1, 6):
+            with self.subTest(out_dim=out_dim):
+                torch._dynamo.reset()
+
+                def fn(x, out_dim=out_dim):
+                    def body(_, tiles):
+                        (t,) = tiles
+                        return None, torch.matmul(t, b_spyre)
+
+                    _, out = for_each_tile(
+                        body, (x,), dims=(0,), tile_size=tile, out_dim=out_dim
+                    )
+                    return out
+
+                compiled = torch.compile(fn, backend="inductor", fullgraph=True)
+                out = compiled(x.to(DEVICE_NAME))
+
+                ref = torch.cat(ref_tiles, dim=out_dim)
+                self.assertEqual(tuple(out.shape), tuple(ref.shape))
+                torch.testing.assert_close(
+                    out.cpu().float(), ref, atol=self.ATOL, rtol=self.RTOL
+                )
+
+
+class _CountEAShuffles(CustomPreSchedulingPasses):
+    """Pre-scheduling pipeline that records the EA shuffles the pass left.
+
+    ``insert_ea_shuffle`` tags every copy it inserts with ``ea_shuffle``
+    (an entry of ``_SPYRE_METADATA_ATTRS`` in pass_utils.py), so counting the
+    tagged ops after the pipeline says whether a compiled graph needed any
+    element-arrangement reorder at all.
+    """
+
+    shuffles: list[str] = []
+
+    def __call__(self, graph) -> None:
+        super().__call__(graph)
+        type(self).shuffles = [
+            op.get_name()
+            for op in all_ops(graph.operations)
+            if getattr(op, "ea_shuffle", False)
+        ]
+
 
 class TestForEachTilePointwiseE2E(_DynamoResetTestCase):
     """Single-level map-mode pointwise/softmax fixtures, simpler than TestForEachTileE2E.
@@ -1251,27 +1316,96 @@ class TestForEachTilePointwiseE2E(_DynamoResetTestCase):
             out.cpu(), upcast_add_tiled_reference(A), atol=0, rtol=0
         )
 
+    def _check_upcast_tiled_exact(self, fn, reference, expect_ea_shuffles):
+        # Same exactness contract as _check_upcast_add_tiled: the reference
+        # stays on multiples of 1/64, exact through fp16 and fp32.
+        #
+        # The EA-shuffle count is what separates this fix from #5495's
+        # compensating shuffle (#6462): a value check alone passes either way,
+        # because a shuffle makes a STANDARD-tagged stacked output read back
+        # correctly too. With the allocation deferred to its writers the
+        # stacked output is tagged with the body's staggered arrangement, so
+        # insert_ea_shuffle has nothing to reorder.
+        A = (torch.arange(STICK_ROWS * STICK_COLS) % 257 / 64).to(torch.float16)
+        A = A.reshape(STICK_ROWS, STICK_COLS)
+        _CountEAShuffles.shuffles = []
+        with (
+            patch.object(ts_passes, "CustomPreSchedulingPasses", _CountEAShuffles),
+            # A cache hit would skip the pipeline this test inspects.
+            torch._inductor.config.patch(force_disable_caches=True),
+        ):
+            compiled = torch.compile(
+                fn, backend="inductor", fullgraph=True, dynamic=False
+            )
+            out = compiled(A.to(DEVICE_NAME), 64)
+
+        self.assertEqual(
+            len(_CountEAShuffles.shuffles),
+            expect_ea_shuffles,
+            f"expected {expect_ea_shuffles} EA shuffle(s), got "
+            f"{_CountEAShuffles.shuffles}",
+        )
+        torch.testing.assert_close(out.cpu(), reference(A), atol=0, rtol=0)
+
     def test_upcast_add_downcast_in_body(self):
         self._check_upcast_add_tiled(downcast_in_body=True)
 
     def test_upcast_add_in_body_downcast_after_loop(self):
         self._check_upcast_add_tiled(downcast_in_body=False)
 
+    def test_upcast_add_chain_after_loop(self):
+        # #6462: fp32 readers between the loop's stacked output and the final
+        # downcast must carry the stacked output's staggered arrangement, not
+        # only the first reader after the loop. No EA shuffle may compensate
+        # for a STANDARD tag on the stacked output.
+        self._check_upcast_tiled_exact(
+            upcast_add_chain_tiled_fn,
+            upcast_add_chain_tiled_reference,
+            expect_ea_shuffles=0,
+        )
+
+    def test_upcast_add_fp32_out_after_loop(self):
+        # #6462: D2H of the loop's staggered fp32 stacked output, read one
+        # pointwise op after the loop, restores standard element order without
+        # an EA shuffle compensating for a STANDARD tag on the stacked output.
+        self._check_upcast_tiled_exact(
+            upcast_add_fp32_out_tiled_fn,
+            upcast_add_fp32_out_tiled_reference,
+            expect_ea_shuffles=0,
+        )
+
     def _check_mixed_ea_add_tiled(self, upcast_in_body):
         """A mixed-EA add in a loop body: the shuffle joins the consumer's loop.
 
         Multiples of 1/64 below 5 are exact in fp16 and fp32, so a staggered
         stick read as standard cannot hide inside a tolerance.
+
+        The add mixes a staggered upcast with a STANDARD operand, so the body
+        needs exactly one EA shuffle for the staggered one. That count is also
+        the control for the zero-shuffle assertions above: it shows the
+        recorder sees a shuffle when the pass inserts one.
         """
         A = (torch.arange(STICK_ROWS * STICK_COLS) % 257 / 64).to(torch.float16)
         A = A.reshape(STICK_ROWS, STICK_COLS)
         B = (torch.arange(STICK_ROWS * STICK_COLS) % 131 / 64).float()
         B = B.reshape(STICK_ROWS, STICK_COLS)
-        compiled = torch.compile(
-            mixed_ea_add_tiled_fn, backend="inductor", fullgraph=True, dynamic=False
-        )
-        out = compiled(A.to(DEVICE_NAME), B.to(DEVICE_NAME), 64, upcast_in_body)
+        _CountEAShuffles.shuffles = []
+        with (
+            patch.object(ts_passes, "CustomPreSchedulingPasses", _CountEAShuffles),
+            # A cache hit would skip the pipeline this test inspects.
+            torch._inductor.config.patch(force_disable_caches=True),
+        ):
+            compiled = torch.compile(
+                mixed_ea_add_tiled_fn, backend="inductor", fullgraph=True, dynamic=False
+            )
+            out = compiled(A.to(DEVICE_NAME), B.to(DEVICE_NAME), 64, upcast_in_body)
 
+        self.assertEqual(
+            len(_CountEAShuffles.shuffles),
+            1,
+            "expected 1 EA shuffle for the staggered operand, got "
+            f"{_CountEAShuffles.shuffles}",
+        )
         torch.testing.assert_close(
             out.cpu(), mixed_ea_add_tiled_reference(A, B), atol=0, rtol=0
         )
@@ -2937,6 +3071,29 @@ class TestASymbolicTripCountRunsAtEverySize(_DynamoResetTestCase):
             # the rows and not of the rounding.
             torch.testing.assert_close(
                 out, x[:rows].float() * 2, atol=1e-2, rtol=1e-2, msg=f"at {rows} rows"
+            )
+        self.assertEqual(counters["stats"]["unique_graphs"], 1)
+
+    def test_softmax_row_tiled_dynamic_sizes(self):
+        """Row-tiled softmax with a reduction body spanning two sticks per row."""
+        from torch._dynamo.utils import counters
+
+        counters.clear()
+        torch.manual_seed(0)
+        x = torch.randn(512, 128, dtype=torch.float16)
+        y = x.to(DEVICE_NAME, dynamic={0: self.SPEC})
+        compiled = torch.compile(
+            lambda tensor: softmax_row_tiled_fn(tensor, tile_size=32),
+            fullgraph=True,
+        )
+
+        for rows in (128, 64, 512, 96, 256):
+            y.resize_((rows, 128))
+            out = compiled(y).cpu().float()
+            ref = torch.softmax(x[:rows].float(), dim=-1)
+            # Match the fp16 static suite tolerance bounds (atol=2e-2, rtol=2e-2).
+            torch.testing.assert_close(
+                out, ref, atol=2e-2, rtol=2e-2, msg=f"at {rows} rows"
             )
         self.assertEqual(counters["stats"]["unique_graphs"], 1)
 

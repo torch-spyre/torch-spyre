@@ -41,7 +41,7 @@ from .logging_utils import get_inductor_logger
 from .errors import Unsupported
 from .loop_facts import enclosing_loops, read_advance, strict_loop_vars
 from .pass_utils import copy_op_metadata
-from .loop_node import inherit_loop_membership, remove_op
+from .loop_node import all_ops, flat_view, inherit_loop_membership, remove_op
 from .pass_utils import (
     _per_core_view_on_buf,
     commit_iteration_space_ownership,
@@ -451,7 +451,7 @@ def project_transport_read_copies(graph, division_splits, *, relayout_sources=()
     candidate, declining the projection if any candidate or graph check fails.
     No assumption about a preferred split or final LX placement is needed.
     """
-    operations = list(graph.operations)
+    operations = list(all_ops(graph.operations))
     if not config.read_copy_elision:
         return operations
     graph_output_names = set(graph.get_output_names())
@@ -504,7 +504,7 @@ def elide_proven_read_copies(graph: GraphLowering) -> None:
     if not config.read_copy_elision:
         return
 
-    operations = graph.operations
+    operations = flat_view(graph.operations)
     graph_output_names = set(graph.get_output_names())
     for consumer in list(operations):
         record = getattr(consumer, "_read_copy_elision_record", None)
