@@ -21,7 +21,9 @@ enumerator, the passes that divide before planning, and ``check_decisions``.
 """
 
 from collections.abc import Callable, Iterator
+from typing import TYPE_CHECKING
 
+import sympy
 from torch._inductor.ir import ComputedBuffer
 
 from torch_spyre._inductor import config
@@ -29,12 +31,16 @@ from torch_spyre._inductor.optimizer.division_frame import (
     ConstraintResult,
     DivisionFrame,
 )
-from torch_spyre._inductor.optimizer.flags import PortFact, Restriction
+from torch_spyre._inductor.optimizer.flags import PortFact, Restriction, has
+from torch_spyre._inductor.optimizer.graph import InPort, OutPort
 from torch_spyre._inductor.optimizer.hardware import HARDWARE, OpFactory, UnsupportedOp
 from torch_spyre._inductor.optimizer.nodes import ComputeNode, restrictions
 from torch_spyre._inductor.pass_utils import concretize_expr
 
 ENCODED_FACTS = PortFact.QFP8WT | PortFact.STAGGERED_EA
+
+if TYPE_CHECKING:
+    from torch_spyre._inductor.work_division import TensorDep
 
 SplitRule = Callable[[ComputeNode, DivisionFrame], ConstraintResult]
 
@@ -70,6 +76,60 @@ def _encoded_k_unsplit(node: ComputeNode, frame: DivisionFrame) -> ConstraintRes
     )
 
 
+def _qfp8wt_unsplittable_coords(td: "TensorDep") -> list[sympy.Expr]:
+    """The batch dims are returned too. Splitting one gives wrong results on
+    device: with a [2, 12, 128, 128] weight written by qfp8wt in 12 head slices
+    and read by batchmatmulfp8 in 4, only the first head of each read slice is
+    correct, while the same graph on one core is exact.
+
+    TODO: this pin is a workaround. The fix is to adjust the strides to reflect
+    the 2D stick layout, which is not currently represented in the tensor's
+    device_size; that would make the per-core addressing correct and let the
+    pin be dropped.
+    """
+    if len(td.layout.size) <= 2:
+        return [td.device_coords[-2]]
+    return list(td.device_coords)
+
+
+def _reads_with_fact(node: ComputeNode, td: "TensorDep", fact: PortFact) -> bool:
+    """Whether a port that reads ``td`` carries ``fact``."""
+    return any(
+        has(port.facts, fact)
+        for port in node.in_ports()
+        if port.source == td.dep.name and port.index == td.dep.index
+    )
+
+
+def _qfp8wt_unsplit(node: ComputeNode, frame: DivisionFrame) -> ConstraintResult:
+    """A QFP8WT tensor's second stick dimension and batch dims stay unsplit.
+
+    QFP8WT uses a 2D stick layout (2x64 elements, 128 bytes); both stick dims must
+    stay atomic 128-byte units, so any iteration var indexing the second stick
+    coordinate of the matmul kernel tensor (the second input) or the output has the
+    singleton legal domain ``{1}``. So does any var indexing one of the tensor's
+    batch dims (see ``_qfp8wt_unsplittable_coords``).
+    """
+    pinned: list["TensorDep"] = []
+    if len(frame.input_tds) > 1:
+        kernel_td = frame.input_tds[1]
+        if len(kernel_td.device_coords) > 1 and _reads_with_fact(
+            node, kernel_td, PortFact.QFP8WT
+        ):
+            pinned.append(kernel_td)
+    if len(frame.output_td.device_coords) > 1 and has(node.out.facts, PortFact.QFP8WT):
+        pinned.append(frame.output_td)
+    return ConstraintResult(
+        allowed_splits={
+            var: frozenset({1})
+            for td in pinned
+            for coord in _qfp8wt_unsplittable_coords(td)
+            for var in coord.free_symbols
+            if isinstance(var, sympy.Symbol)
+        }
+    )
+
+
 # In evaluation order; an error names the first rule that finds a conflict.
 SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.PADDED_REDUCTION_UNSPLIT: _padded_reduction_unsplit,
@@ -82,6 +142,25 @@ def node_for_op(op: ComputedBuffer) -> ComputeNode:
     return OpFactory(HARDWARE[config.hardware]).make_compute(op)
 
 
+# The rules a port fact names. They hold on every card that has the fact, whatever
+# the node's class, through each port that carries it.
+FACT_RULES: dict[PortFact, SplitRule] = {
+    PortFact.QFP8WT: _qfp8wt_unsplit,
+}
+
+
+def _ports(node: ComputeNode) -> tuple[InPort | OutPort, ...]:
+    return (*node.in_ports(), node.out)
+
+
+def _frame_or_default(node: ComputeNode, frame: DivisionFrame | None) -> DivisionFrame:
+    if frame is not None:
+        return frame
+    default = node.division_frame
+    assert default is not None, f"{node.name} has no division frame"
+    return default
+
+
 def splits_while_stuck(
     node: ComputeNode, flag: Restriction, frame: DivisionFrame | None = None
 ) -> ConstraintResult:
@@ -92,23 +171,48 @@ def splits_while_stuck(
     rule = SPLIT_RULES.get(flag)
     if rule is None or flag not in restrictions(node):
         return ConstraintResult()
-    if frame is None:
-        frame = node.division_frame
-        assert frame is not None, f"{node.name} has no division frame"
-    return rule(node, frame)
+    return rule(node, _frame_or_default(node, frame))
 
 
-def stuck_flags(node: ComputeNode) -> list[Restriction]:
-    """The flags of ``node``'s class that carry a split rule, in evaluation order."""
-    return [flag for flag in SPLIT_RULES if flag in restrictions(node)]
+def splits_for_port_fact(
+    node: ComputeNode, fact: PortFact, frame: DivisionFrame | None = None
+) -> ConstraintResult:
+    """The split domains the rule of ``fact`` forces on ``node``, empty when no port
+    of the node carries the fact."""
+    rule = FACT_RULES.get(fact)
+    if rule is None or not any(has(port.facts, fact) for port in _ports(node)):
+        return ConstraintResult()
+    return rule(node, _frame_or_default(node, frame))
+
+
+def node_rules(node: ComputeNode) -> list[tuple[str, PortFact | Restriction]]:
+    """Every rule that applies to ``node``, with its name: the flags of its class
+    that carry a split rule, then the facts its ports carry that name one."""
+    return [
+        *((str(flag.name), flag) for flag in SPLIT_RULES if flag in restrictions(node)),
+        *(
+            (str(fact.name), fact)
+            for fact in FACT_RULES
+            if any(has(port.facts, fact) for port in _ports(node))
+        ),
+    ]
+
+
+def splits_by_rule(
+    node: ComputeNode, rule: PortFact | Restriction, frame: DivisionFrame | None = None
+) -> ConstraintResult:
+    """The split domains one of ``node_rules`` forces."""
+    if isinstance(rule, Restriction):
+        return splits_while_stuck(node, rule, frame)
+    return splits_for_port_fact(node, rule, frame)
 
 
 def node_constraint_results(
     node: ComputeNode, frame: DivisionFrame
 ) -> Iterator[tuple[str, ConstraintResult]]:
-    """Every rule of ``node``'s class against ``frame``, each with its name."""
-    for flag in stuck_flags(node):
-        yield str(flag.name), splits_while_stuck(node, flag, frame)
+    """Every rule that applies to ``node`` against ``frame``, each with its name."""
+    for name, rule in node_rules(node):
+        yield name, splits_by_rule(node, rule, frame)
 
 
 def constraint_results_for_op(

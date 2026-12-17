@@ -155,7 +155,6 @@ def collect_work_division_constraints(
         direct_read_source_stick_split_domains,
         aligned_ownership_split_domains,
         restickify_padding_blocked_vars,
-        qfp8wt_split_domains,
         topk_split_domains,
         scan_split_domains,
         keep_by_index_k_split_constraint,
@@ -600,7 +599,7 @@ def coarse_tile_local_dim_split_domains(
         # loop" (see TensorWorkDivision.work_slices' docstring). Pinning to
         # {1} is what forces work_division to leave this coarse-tile-local
         # dim whole rather than fragmenting it across cores -- every sibling
-        # constraint in this file (qfp8wt_split_domains, topk_split_domains,
+        # constraint in this file (topk_split_domains,
         # indirect_access_split_domains) uses the same frozenset({1}) idiom.
         # Pinning to the extent itself (the old code here) asks
         # work_division for a split count equal to the dim's size, which
@@ -663,54 +662,6 @@ def _has_ea_tensor(
 def has_qfp8wt_tensor(tds: "list[TensorDep]") -> bool:
     """True if any tensor carries the QFP8WT (2D stick) element arrangement."""
     return _has_ea_tensor(tds, frozenset({ElementArrangement.QFP8WT}))
-
-
-def _qfp8wt_unsplittable_coords(td: "TensorDep") -> list[Expr]:
-    """The batch dims are returned too. Splitting one gives wrong results on
-    device: with a [2, 12, 128, 128] weight written by qfp8wt in 12 head slices
-    and read by batchmatmulfp8 in 4, only the first head of each read slice is
-    correct, while the same graph on one core is exact.
-
-    TODO: this pin is a workaround. The fix is to adjust the strides to reflect
-    the 2D stick layout, which is not currently represented in the tensor's
-    device_size; that would make the per-core addressing correct and let the
-    pin be dropped.
-    """
-    if len(td.layout.size) <= 2:
-        return [td.device_coords[-2]]
-    return list(td.device_coords)
-
-
-def qfp8wt_split_domains(ctx: WorkDivConstraintContext) -> ConstraintResult:
-    """Restrict QFP8WT tensors' second stick dimension and batch dims to split=1.
-
-    QFP8WT uses a 2D stick layout (2x64 elements, 128 bytes); both stick dims
-    must stay atomic 128-byte units, so any iteration var indexing the second
-    stick coordinate of the matmul kernel tensor (second input) or the output
-    has the singleton legal domain ``{1}``. So does any var indexing one of the
-    tensor's batch dims (see ``_qfp8wt_unsplittable_coords``).
-    """
-    all_tds = ctx.input_tds + [ctx.output_td]
-    if not has_qfp8wt_tensor(all_tds):
-        return ConstraintResult()
-
-    allowed_splits: dict[Symbol, frozenset[int]] = {}
-
-    if len(ctx.input_tds) > 1:
-        kernel_td = ctx.input_tds[1]
-        if len(kernel_td.device_coords) > 1 and has_qfp8wt_tensor([kernel_td]):
-            for coord in _qfp8wt_unsplittable_coords(kernel_td):
-                for var in coord.free_symbols:
-                    if isinstance(var, Symbol):
-                        allowed_splits[var] = frozenset({1})
-
-    if len(ctx.output_td.device_coords) > 1 and has_qfp8wt_tensor([ctx.output_td]):
-        for coord in _qfp8wt_unsplittable_coords(ctx.output_td):
-            for var in coord.free_symbols:
-                if isinstance(var, Symbol):
-                    allowed_splits[var] = frozenset({1})
-
-    return ConstraintResult(allowed_splits=allowed_splits)
 
 
 def legal_topk_k_splits(k: int) -> frozenset[int]:
