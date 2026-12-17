@@ -60,6 +60,7 @@ from torch_spyre._inductor.dtype_ops import DtypeOpTable, bool_equivalent_dtype
 from torch_spyre._inductor.constants import IDENTITY_OP
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.op_spec import spyre_arange_tensor
+from torch_spyre._inductor.loop_node import flat_view
 from torch_spyre._inductor.split_multi_ops import (
     _index_syms,
     _unused_load_redirects,
@@ -14870,7 +14871,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     sum(
                         isinstance(op, ComputedBuffer)
                         and isinstance(op.data, _Pointwise)
-                        for op in graph.operations
+                        for op in flat_view(graph.operations)
                     )
                 )
 
