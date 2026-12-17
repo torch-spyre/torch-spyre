@@ -52,6 +52,7 @@ import torch
 import torch_spyre  # noqa: F401
 from torch._inductor.ir import ExternKernel
 from torch_spyre._inductor.ir import SpyreEmptyFallback
+from torch_spyre._inductor.optimizer import buffer_reader as reader_module
 from torch_spyre._inductor.scratchpad import allocator as allocator_module
 from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
 from torch_spyre._inductor.scratchpad.boundary_clones import (
@@ -136,19 +137,15 @@ def test_extern_check_uses_the_live_interval():
     allocator = ScratchpadAllocator(FirstFitLayoutSolver, 2**20)
     with (
         allocator_module.config.patch(enable_lx_context_switching=False),
-        patch.object(
-            allocator_module, "op_output_good_for_lx_reuse", return_value=True
-        ),
-        patch.object(allocator_module, "is_empty_tiled_layout", return_value=False),
-        patch.object(allocator_module, "_is_loop_carry_storage", return_value=False),
-        patch.object(allocator_module, "_is_tiled_advancing", return_value=False),
-        patch.object(
-            allocator_module, "_is_read_advancing_anywhere", return_value=False
-        ),
+        patch.object(reader_module, "op_output_good_for_lx_reuse", return_value=True),
+        patch.object(reader_module, "is_empty_tiled_layout", return_value=False),
+        patch.object(reader_module, "is_loop_carry_storage", return_value=False),
+        patch.object(reader_module, "_is_tiled_advancing", return_value=False),
+        patch.object(reader_module, "_is_read_advancing_anywhere", return_value=False),
         patch.object(allocator_module, "_get_buffer_user_deps", return_value={}),
         # The next rule after the extern ones stops a check that clears them.
         patch.object(
-            allocator_module, "is_index_or_indirectly_accessed", return_value=True
+            reader_module, "is_index_or_indirectly_accessed", return_value=True
         ),
     ):
 

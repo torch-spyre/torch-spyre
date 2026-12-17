@@ -383,6 +383,7 @@ The relevant code lives under `torch_spyre/_inductor/scratchpad/`:
 | `torch_spyre/csrc/perm_layout_native.cpp` | `NativePermutationLayoutSolver`, the C++ permutation packer |
 | `graph_editor.py` | `GraphEditor`, the clone/rewrite helper used by input- and output-boundary cloning |
 | `allocator.py` | `ScratchpadAllocator`, `CoOptimizingAllocator`, and the single LX-eligibility predicate (`_residency_reasons`, one reason per buffer) |
+| `optimizer/buffer_reader.py` | the per-buffer residency checks (`residency_reason`, `input_residency_reason`) and the in-place gates |
 | `utils.py` | liveness, mem usage, op-name/eligibility helpers |
 
 ### Entry point
@@ -504,7 +505,7 @@ Reason labels group related diagnostics. A returned reason can include more
 detail, such as the restickify proof failure or the mismatched core division.
 The adapter tests check the returned strings; the table does not replace them.
 
-Graph inputs use `_input_residency_reason`. They also require boundary cloning,
+Graph inputs use `input_residency_reason` (in `optimizer/buffer_reader.py`). They also require boundary cloning,
 rewritable uses, complete reads and useful LX reuse, and must not be written in
 place.
 
