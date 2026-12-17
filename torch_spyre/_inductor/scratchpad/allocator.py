@@ -2242,6 +2242,12 @@ def scratchpad_planning(
         # span-overflow groups the solve cannot take, tiled with the planner's
         # tilings, which the fallback keeps. So a second allocator can plan the
         # graph from the start.
+        # A second solve with the SA family differs from a first one only when
+        # the failed solve was not SA's, or when the groups left to it are tiled
+        # now: SAFamily raises no SolveError of its own, so the only one it can
+        # meet is the menu check above, which fires after those groups were tiled.
+        if allocator.layout_planning is SAFamily and not span_overflow.left:
+            raise
         # Keep the failed allocator's post-allocation passes: select_allocator
         # adds LxContextSwitchingPass under the same flag that lets residency skip
         # the extern-kernel liveness guard, so dropping it would leave LX buffers

@@ -1438,7 +1438,7 @@ class TestSolveErrorFallback(unittest.TestCase):
     """What ``scratchpad_planning`` does when the solve ends with no plan. Pure
     dispatch, no device needed."""
 
-    def _plan_after(self, error, *, co_optimizing, graph=None):
+    def _plan_after(self, error, *, co_optimizing, graph=None, layout_solver="cpsat"):
         """Run ``scratchpad_planning`` with an allocator whose solve raises
         ``error``; return the allocator, the graph, the mock of its
         ``plan_allocation`` and the one of the second allocator's."""
@@ -1446,7 +1446,7 @@ class TestSolveErrorFallback(unittest.TestCase):
 
         graph = object() if graph is None else graph
         with ts_inductor_config.patch(
-            layout_solver="cpsat",
+            layout_solver=layout_solver,
             co_optimizing_lx_planning=co_optimizing,
             enable_lx_context_switching=True,
             _cpsat_warn_on_cost_expr=False,
@@ -1541,6 +1541,18 @@ class TestSolveErrorFallback(unittest.TestCase):
                     self.assertIn("no plan: lx_no_overlap", message)
                     self.assertIn("buf0, buf2", message)
                     self.assertNotIn("buf1", message)
+
+    def test_an_sa_solve_with_no_plan_is_not_solved_again_by_sa(self):
+        """SAFamily raises no SolveError of its own: with no group left to the
+        solve there is nothing a second SA solve would see differently."""
+        from torch_spyre._inductor.scratchpad.plan_solver import SolveError
+
+        with self.assertRaisesRegex(SolveError, "forced"):
+            self._plan_after(
+                SolveError("forced"),
+                co_optimizing=True,
+                layout_solver="simulated_annealing",
+            )
 
     def test_an_infeasible_plan_without_a_hint_is_called_a_compiler_bug(self):
         from torch_spyre._inductor.scratchpad.plan_solver import InfeasiblePlan
