@@ -240,8 +240,8 @@ solver adds the cut copies' traffic, which the expression cannot see. The
 model is flat in the tile count where every input follows the tiled dim, so
 tilings that differ only in their count tie. The allocator adds a tie-break term
 to the objective, `CostParams.extra_tile_tiebreak_ns` for every trip past the
-first (`CoOptimizingAllocator._extra_tile_tiebreak`), so the tie goes to the
-fewest tiles. A second, smaller term (`_planner_tiling_tiebreak`) sends the ties
+first (`optimizer.cost.extra_tile_tiebreak`), so the tie goes to the
+fewest tiles. A second, smaller term (`planner_tiling_tiebreak`) sends the ties
 left after that to the tiling first on the menu: the planner's, unless the solve
 refused it. Like the idle-core term (see
 [co_optimizer.md](co_optimizer.md)), both are too small to outweigh a difference

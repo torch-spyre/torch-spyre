@@ -395,7 +395,7 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
         The per-axis split symbols (:attr:`sym_core_divs`) carry the division's
         *shape* into the cost model; this carries its *identity*, for terms that
         are tables over candidates rather than functions of the splits - the
-        relayout price (:meth:`RelayoutCopyBuffer.cost_term`) is one. Engines
+        relayout price (:func:`optimizer.cost.relayout_charge`) is one. Engines
         bind it to their division variable (CP-SAT) or to the chosen index (the
         annealer's ``chosen``)."""
         return Sym.division(self.name)
@@ -587,6 +587,8 @@ def cost_expr_record(
     the record's own."""
     import dataclasses
 
+    from torch_spyre._inductor.optimizer.cost import relayout_charge
+
     bindings = solved_bindings(buffers)
     copies = [b for b in buffers if isinstance(b, RelayoutCopyBuffer)]
     bundles = [
@@ -601,8 +603,8 @@ def cost_expr_record(
         {
             "copy": copy.name,
             "source": copy.relayout_parent,
-            "expr": sympy.srepr(copy.cost_term()),
-            "value_ns": _evaluate(copy.cost_term(), bindings),
+            "expr": sympy.srepr(relayout_charge(copy)),
+            "value_ns": _evaluate(relayout_charge(copy), bindings),
             "resident": copy.address is not None,
         }
         for copy in copies
@@ -753,8 +755,8 @@ class RelayoutCopyBuffer(CoreDivisionBuffer):
       already runs, so capacity vetoes it like any other buffer. One copy serves
       every consumer of the group: the model never re-shuffles a view it
       released, it spills the source instead.
-    * **The price is a plain objective term.** :meth:`cost_term` charges the
-      shuffle, priced by the SOURCE's chosen division, through the shared sympy
+    * **The price is a plain objective term.** :func:`optimizer.cost.relayout_charge`
+      charges the shuffle, priced by the SOURCE's chosen division, through the shared sympy
       objective, so every engine charges it the same way and none needs a
       private cost binding.
 
@@ -821,27 +823,6 @@ class RelayoutCopyBuffer(CoreDivisionBuffer):
                 f"{known} vs {c.cost_ns}"
             )
         return prices
-
-    def cost_term(self) -> sympy.Expr:
-        """The group's objective contribution: the fitted shuffle price of the
-        source's chosen division, charged once, only while the copy is resident.
-
-        ``RelayoutCharge(is_lx_copy, division_source, price_0, ..., price_n)``,
-        the table of prices in nanoseconds (rounded to the objective's integer
-        unit) indexed by the source's division, 0 where a division is unpriced.
-        Every argument is a symbol an engine already binds (:attr:`sym_is_lx`,
-        :attr:`sym_division`) or a constant, so it lowers wherever the rest of
-        the objective does; see :class:`RelayoutCharge` for why it is one node
-        rather than a sum of deltas.
-        """
-        prices = self.cost_by_source_division
-        table = [
-            sympy.Integer(round(prices.get(i, 0.0)))
-            for i in range(max(prices, default=-1) + 1)
-        ]
-        return RelayoutCharge(
-            self.sym_is_lx, Sym.division(self.relayout_parent), *table
-        )
 
 
 def build_relayout_copy(
@@ -1190,7 +1171,7 @@ class CoreDivisionLayoutSolver(MemoryPlanSolver):
         carry its enumerated candidate core divisions.
 
         ``cost_expr`` carries every :class:`RelayoutCopyBuffer`'s price as one
-        :class:`RelayoutCharge` node (:meth:`RelayoutCopyBuffer.cost_term`),
+        :class:`RelayoutCharge` node (:func:`optimizer.cost.relayout_charge`),
         which each engine lowers in its own vocabulary.
 
         Returns:

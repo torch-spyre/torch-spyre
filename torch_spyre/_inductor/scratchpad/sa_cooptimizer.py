@@ -1479,7 +1479,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
                 1 if name in resident else 0
             )
             # The division's identity, for table terms over candidates (the
-            # relayout price is one; see RelayoutCopyBuffer.cost_term): the menu
+            # relayout price is one; see optimizer.cost.relayout_charge): the menu
             # position naming the choice, which a generated config finds by its
             # key. One the menu does not carry binds outside every table, which
             # reads as unpriced (RelayoutCharge).
