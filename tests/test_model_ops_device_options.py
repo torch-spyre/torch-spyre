@@ -22,7 +22,10 @@ that kind of weight (``_dma_to_spyre_indirect_access`` /
 ``_dma_to_spyre_dim_order_swapped``) instead of a plain ``.to(device)``.
 
 These tests check the parsing, validation and dispatch on the host. The DMA
-helpers are replaced by recording stubs, so no Spyre device is needed.
+helpers are replaced by recording stubs, so nothing is uploaded to a Spyre
+device. The suite still needs a card runner: importing ``models.runner`` loads
+``torch.testing._internal``, which asks torch_spyre for its device count at
+import time, and that raises on a cardless runner.
 """
 
 from __future__ import annotations
