@@ -58,7 +58,10 @@ from torch_spyre._inductor.optimizer.buffer_reader import (
     handoff_parent_end,
 )
 from torch_spyre._inductor.optimizer.builder import Builder
-from torch_spyre._inductor.optimizer.solve_facts import SolveReadOptions
+from torch_spyre._inductor.optimizer.solve_facts import (
+    RelayoutPricing,
+    SolveReadOptions,
+)
 from torch_spyre._inductor.optimizer.solver_inputs import (
     CarryOwnership,
     carry_ownership,
@@ -71,6 +74,7 @@ from torch_spyre._inductor.optimizer.solver_inputs import (
     op_buffer_names,
     placement_buffers,
     producer_division_pairs,
+    relayout_edge_over_kept_divisions,
     residency_by_buffer,
     solve_facts,
     uses_by_name,
@@ -94,10 +98,7 @@ from torch_spyre._inductor.optimizer.division_inputs import (
     pending_pin_menus,
 )
 from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
-from torch_spyre._inductor.optimizer.relayout_edges import (
-    intern_view_group,
-    read_relayout_edge,
-)
+from torch_spyre._inductor.optimizer.relayout_edges import intern_view_group
 from torch_spyre._inductor.optimizer.hardware import HARDWARE, Hardware
 from torch_spyre._inductor.optimizer.read_back_allocation import (
     read_back_allocation,
@@ -137,7 +138,6 @@ from torch_spyre._inductor.scratchpad.lx_relayout import (
     FiredRelayoutGroup,
     LXRelayoutPlan,
     RelayoutCandidate,
-    RelayoutPrice,
 )
 from torch_spyre._inductor.cost_model import CostParams
 from torch_spyre._inductor.wsr.coarse_tile import _uneven_output_dim
@@ -533,7 +533,12 @@ class ScratchpadAllocator:
         self._hardware = replace(
             HARDWARE[config.hardware], cores=config.sencores, lx_bytes=self.size
         )
-        solve = SolveReadOptions(program, lx_relayout_plans, self._decides_lx_relayouts)
+        solve = SolveReadOptions(
+            program,
+            lx_relayout_plans,
+            self._decides_lx_relayouts,
+            self._relayout_pricing(),
+        )
         with timing_recorder.stage("stage:Scratchpad:build_graph"):
             builder = Builder(self._hardware)
             self._optimization_graph = builder.build(
@@ -549,6 +554,18 @@ class ScratchpadAllocator:
         """How the divisions the solve chooses from are read, or ``None`` where the
         solve chooses none. Base: the committed divisions stand."""
         return None
+
+    def _relayout_pricing(self) -> RelayoutPricing | None:
+        """What the relayout candidates are priced and bounded by, or ``None`` where
+        the solve reads none: it does not decide relayouts, or they are off."""
+        if (
+            not self._decides_lx_relayouts
+            or not config.lx_planner_relayout
+            or not config.lx_solver_relayout
+            or config.ktir_emitter
+        ):
+            return None
+        return RelayoutPricing(self.size, _COST_PARAMS)
 
     def _relayout_plans_for_solve(
         self,
@@ -1653,9 +1670,6 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         # Per-plan interning of relayout destination views, per parent (see
         # _cd_parent_relayouts): group ids are only meaningful within one plan.
         relayout_view_groups: dict[str, dict[object, int]] = {}
-        # Relayout prices by geometry, shared by every consumer of this plan
-        # (see _cd_parent_relayouts).
-        relayout_pair_costs: dict[tuple, Optional[RelayoutPrice]] = {}
         program.check_current(graph, where="_build_cd_bound_buffers")
         assert self._optimization_graph is not None
         facts = solve_facts(self._optimization_graph).buffers
@@ -1876,19 +1890,14 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                         output_name
                     ]
             cd_parent_relayouts = self._cd_parent_relayouts(
-                graph,
-                op,
+                output_name,
                 buf_divisions,
                 relayout_parent_names,
-                divisions,
-                op_by_name,
-                prep_cache,
+                indices,
                 residency_by_buf,
                 cd_parent_matches,
                 carry_writers=carry.writers,
-                pair_costs=relayout_pair_costs,
                 view_groups=relayout_view_groups,
-                program=program,
             )
             for storage_name in carry_storage_names:
                 if storage_name not in parent_proj:
@@ -2169,20 +2178,15 @@ class CoOptimizingAllocator(ScratchpadAllocator):
 
     def _cd_parent_relayouts(
         self,
-        graph: GraphLowering,
-        consumer_op: Optional[Operation],
+        consumer: str,
         consumer_divs: list[CoreDivisionAndTiling],
         parent_names: list[str],
-        divisions: dict[str, list[CoreDivisionAndTiling]],
-        op_by_name: dict[str, Operation],
-        prep_cache: dict,
+        indices: Mapping[str, Sequence[int]],
         residency_by_buf: dict[str, Optional[str]],
         cd_parent_matches: Optional[dict[str, list[tuple[int, int]]]] = None,
         *,
         carry_writers: Mapping[str, Sequence[str]],
-        pair_costs: dict[tuple, Optional[RelayoutPrice]],
         view_groups: dict[str, dict[object, int]],
-        program: LoopProgram,
     ) -> dict[str, list[RelayoutCandidate]]:
         """Priced relayout candidates for each divided producer this op reads.
 
@@ -2190,49 +2194,29 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         division pairs whose per-core views are EQUAL (residency is free), this
         one records the pairs whose views DIFFER but are relayout-compatible -
         the producer could stay LX-resident by paying a shuffle - as
-        :class:`RelayoutCandidate` records priced by the fitted relayout law. The division-independent edge gates (single non-indirect
-        write, activation source, pointwise-or-matmul consumer, ...) mirror
-        ``collect_lx_relayout_plans``, with one addition that only this path
-        has: the sum after a counted loop may read a copy of the loop's carry
-        (``solver_relayout_edge_context``). A carry that another op writes
-        after the loop is no source. ``carry_writers`` is what
-        ``carry_ownership`` found; it is a required argument, so the
-        writers are recorded before any candidate is built. The per-pair gates
-        (permutation compatibility, projectable ownership on both frames, the
-        law's fitted split range) live in ``solver_relayout_pair_price``. Gated
-        on the solver's ``decides_lx_relayouts``, ``config.lx_planner_relayout``
-        and ``config.lx_solver_relayout``.
+        :class:`RelayoutCandidate` records priced by the fitted relayout law.
+        The graph holds the options (``read_relayout_edges``); this keeps those
+        of the divisions the solve chooses from, from the producers that may
+        reside in LX. A carry that another op writes after the loop is no
+        source. ``carry_writers`` is what ``carry_ownership`` found; it is a
+        required argument, so the writers are recorded before any candidate is
+        built. ``indices`` gives, for each op, the entry of its full menu that
+        each division the solve chooses from came from.
 
         ``cd_parent_matches`` (the caller's own ``producer_division_pairs`` result)
         gives a coarse-tiled parent's cap-and-rank step the other parents'
         already-free divisions, so it won't drop the one group that would let
         this parent join them.
 
-        ``pair_costs`` caches ``solver_relayout_pair_price`` by geometry for the
-        whole plan; the caller owns it.
-
         ``view_groups`` is the plan's interning table of destination views,
         per parent, shared by every consumer's call in one plan so that two
         consumers reading the same view of a parent share one group. The caller
         owns it; it is a required argument so a call cannot silently start a
         fresh table and split a group.
-
-        ``program`` is the graph's; it scales a candidate's copy cost by how
-        often the parent runs.
         """
-        if (
-            not self._decides_lx_relayouts
-            or not config.lx_planner_relayout
-            or not config.lx_solver_relayout
-            or config.ktir_emitter
-        ):
-            return {}
-        if consumer_op is None:
-            return {}
+        assert self._optimization_graph is not None
         relayouts: dict[str, list[RelayoutCandidate]] = {}
         for parent in parent_names:
-            if parent not in op_by_name:
-                continue
             # The source must be residency-eligible: a relayout keeps it in LX.
             if residency_by_buf.get(parent, "not in graph") is not None:
                 continue
@@ -2245,22 +2229,12 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                         "relayout source %s declined for %s: written after its "
                         "loop by %s",
                         parent,
-                        consumer_op.get_name(),
+                        consumer,
                         ", ".join(carry_writers[parent]),
                     )
                 continue
-            edge = read_relayout_edge(
-                graph,
-                consumer_op,
-                parent,
-                consumer_divs,
-                divisions[parent],
-                op_by_name,
-                prep_cache,
-                pair_costs,
-                self.size,
-                _COST_PARAMS,
-                program=program,
+            edge = relayout_edge_over_kept_divisions(
+                self._optimization_graph, consumer, parent, indices
             )
             if edge is None:
                 continue
@@ -2272,7 +2246,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             candidates = [
                 RelayoutCandidate(
                     parent=parent,
-                    consumer=consumer_op.get_name(),
+                    consumer=consumer,
                     source_division=option.source_division,
                     consumer_division=option.consumer_division,
                     group=intern_view_group(parent_groups, option.destination_view),
@@ -2285,16 +2259,15 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 )
                 for option in edge.options
             ]
-            consumer_costs = edge.consumer_costs
             sibling_pinned = _sibling_pinned_divisions(
                 parent, edge.parent_coarse_tiled, cd_parent_matches
             )
             candidates = self._cap_relayout_groups(
                 parent,
-                consumer_op.get_name(),
+                consumer,
                 candidates,
                 consumer_divs,
-                consumer_costs,
+                edge.consumer_costs,
                 sibling_pinned,
             )
             if candidates:
@@ -2303,7 +2276,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                     "[lx solver relayout] %s -> %s: %d priced candidate pair(s), "
                     "cheapest %.1f ns",
                     parent,
-                    consumer_op.get_name(),
+                    consumer,
                     len(candidates),
                     min(c.cost_ns for c in candidates),
                 )

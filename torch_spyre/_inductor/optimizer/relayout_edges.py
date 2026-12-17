@@ -12,10 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The relayout options of a producer for one consumer, with the views they are
-interned by and the priced shortlist of a consumer."""
+"""The relayout options of each producer and consumer, read from the lowering once
+the menus exist, with the views they are interned by and the priced shortlist of a
+consumer.
+
+An option indexes the menus of its two ops, where a menu that may be pinned lists its
+pin last, so the solve keeps the options of the entries it keeps (``solver_inputs``).
+"""
 
 import math
+from collections.abc import Mapping
 from typing import Any, Optional
 
 from torch._inductor.graph import GraphLowering
@@ -29,7 +35,15 @@ from torch_spyre._inductor.loop_facts import is_looped
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.op_spec import TensorWorkDivision
 from torch_spyre._inductor.optimizer.division_pairs import views_for_divisions
-from torch_spyre._inductor.optimizer.solve_facts import RelayoutEdge, RelayoutOption
+from torch_spyre._inductor.loop_node import all_ops
+from torch_spyre._inductor.optimizer.division_inputs import core_division
+from torch_spyre._inductor.optimizer.solve_facts import (
+    DivisionMenu,
+    RelayoutEdge,
+    RelayoutOption,
+    RelayoutPricing,
+    SolveFacts,
+)
 from torch_spyre._inductor.pass_utils import op_read_writes
 from torch_spyre._inductor.scratchpad.lx_relayout import (
     RelayoutPrice,
@@ -45,6 +59,7 @@ from torch_spyre._inductor.scratchpad.lx_relayout import (
     solver_relayout_pair_price,
     work_division_from_view,
 )
+from torch_spyre._inductor.scratchpad.boundary_clones import _drained_accesses
 from torch_spyre._inductor.scratchpad.plan_solver import CoreDivisionAndTiling
 from torch_spyre._inductor.work_division import _completed_reduction_for_div
 
@@ -136,6 +151,7 @@ def read_relayout_edge(
     cost_params: CostParams,
     *,
     program: LoopProgram,
+    consumer_chosen: int | None = None,
 ) -> RelayoutEdge | None:
     """The relayout options of ``consumer_op``'s read of ``parent``, over the two
     ops' divisions, in the order ``(parent division, consumer division)``; ``None``
@@ -156,6 +172,12 @@ def read_relayout_edge(
     ``pair_costs`` caches ``solver_relayout_pair_price`` by geometry; the caller owns
     it. ``program`` is the graph's; it scales an option's copy cost by how often the
     parent runs.
+
+    Where the consumer's menu also lists a division the solve may only take later (a
+    pin, last), ``consumer_chosen`` is the number of leading divisions it chooses from
+    now (default: all). The shortlist is priced over those alone, and for every one of
+    them any producer division reaches, so it is complete for whichever producer
+    divisions the solve keeps.
     """
     parent_op = op_by_name[parent]
     padded_axis = prefix_lx_contraction_axis(parent_op, consumer_op)
@@ -412,13 +434,18 @@ def read_relayout_edge(
         return None
     consumer_costs = None
     cap = config.lx_solver_relayout_groups_per_edge
-    if cap > 0 and len(view_groups) > cap:
+    consumers = len(consumer_divs) if consumer_chosen is None else consumer_chosen
+    chosen = [option for option in options if option.consumer_division < consumers]
+    chosen_groups: dict[object, int] = {}
+    for option in chosen:
+        intern_view_group(chosen_groups, option.destination_view)
+    if cap > 0 and len(chosen_groups) > cap:
         try:
             consumer_costs = relayout_consumer_costs(
                 consumer_op,
-                consumer_divs,
+                consumer_divs[:consumers],
                 parent,
-                options,
+                chosen,
                 cost_params,
                 program=program,
             )
@@ -430,3 +457,118 @@ def read_relayout_edge(
                 exc,
             )
     return RelayoutEdge(tuple(options), is_coarse_tiled(parent_op), consumer_costs)
+
+
+def read_relayout_edges(
+    lowering: GraphLowering,
+    menus: Mapping[str, DivisionMenu],
+    facts: SolveFacts,
+    pricing: RelayoutPricing,
+    *,
+    program: LoopProgram,
+) -> dict[str, dict[str, RelayoutEdge]]:
+    """The relayout options of every producer a consumer reads, over the full
+    ``menus``, keyed by consumer and then by producer in the order the consumer reads
+    them. A producer the solve can never keep in LX has none. ``program`` is the
+    lowering's.
+
+    An option indexes the menus of its two ops, where a menu that may be pinned lists
+    its pin last, so the solve keeps the options of the entries it keeps
+    (``solver_inputs``).
+    """
+    return _RelayoutReader(lowering, menus, facts, pricing, program).read()
+
+
+class _RelayoutReader:
+    def __init__(
+        self,
+        lowering: GraphLowering,
+        menus: Mapping[str, DivisionMenu],
+        facts: SolveFacts,
+        pricing: RelayoutPricing,
+        program: LoopProgram,
+    ) -> None:
+        self.lowering = lowering
+        self.facts = facts
+        self.pricing = pricing
+        self.program = program
+        self.op_by_name = {op.get_name(): op for op in all_ops(lowering.operations)}
+        self.divisions = {
+            name: [core_division(option) for option in menu.options]
+            for name, menu in menus.items()
+        }
+        # How many leading entries of a menu the solve chooses from while no pin is
+        # taken, and the ops whose menu tiles one of them.
+        self.chosen = {name: len(menu.candidates) for name, menu in menus.items()}
+        self.tileable = {
+            name
+            for name, menu in menus.items()
+            if any(not option.tiling.is_untiled for option in menu.candidates)
+        }
+        # The reads no relayout serves: a collective's read of a drained carry reads
+        # the drain instead, and a carry's own writers and readers through an
+        # update are tied to its storage by ownership, which a copy cannot satisfy.
+        drained = _drained_accesses(facts.drain_plans)
+        self.unserved = {
+            (consumer, storage)
+            for storage, consumers in drained.items()
+            for consumer in consumers
+        }
+        pairs = facts.pairs
+        self.unserved.update(
+            (writer, write.storage_name) for writer, write in pairs.carry_writes.items()
+        )
+        self.unserved.update(
+            (consumer, storage)
+            for consumer, storages in pairs.carry_reads.items()
+            for storage in storages
+        )
+        self.prep_cache: dict = {}
+        # Relayout prices by geometry, shared by every edge of this read.
+        self.pair_costs: dict[tuple, Optional[RelayoutPrice]] = {}
+
+    def _may_reside(self, name: str) -> bool:
+        """The verdict the solve takes for the op: the tiled one where its menu
+        tiles it, as ``residency_by_buffer`` does."""
+        buffer = self.facts.buffers[name]
+        reason = (
+            buffer.tiled_residency_reason
+            if name in self.tileable
+            else buffer.residency_reason
+        )
+        return reason is None
+
+    def read(self) -> dict[str, dict[str, RelayoutEdge]]:
+        relayouts: dict[str, dict[str, RelayoutEdge]] = {}
+        for name, buffer in self.facts.buffers.items():
+            if buffer.tick is None or name not in self.divisions:
+                continue
+            consumer_op = self.op_by_name[name]
+            edges = {}
+            for parent in dict.fromkeys(buffer.read_names):
+                if (
+                    parent not in self.op_by_name
+                    or parent not in self.divisions
+                    or (name, parent) in self.unserved
+                    or not self._may_reside(parent)
+                ):
+                    continue
+                edge = read_relayout_edge(
+                    self.lowering,
+                    consumer_op,
+                    parent,
+                    self.divisions[name],
+                    self.divisions[parent],
+                    self.op_by_name,
+                    self.prep_cache,
+                    self.pair_costs,
+                    self.pricing.capacity_bytes,
+                    self.pricing.cost_params,
+                    program=self.program,
+                    consumer_chosen=self.chosen[name],
+                )
+                if edge is not None:
+                    edges[parent] = edge
+            if edges:
+                relayouts[name] = edges
+        return relayouts

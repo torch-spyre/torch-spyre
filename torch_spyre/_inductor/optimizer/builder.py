@@ -72,6 +72,7 @@ from torch_spyre._inductor.optimizer.nodes import (
     stick_axis,
     stick_host_dim,
 )
+from torch_spyre._inductor.optimizer.relayout_edges import read_relayout_edges
 from torch_spyre._inductor.optimizer.solve_facts import SolveReadOptions
 from torch_spyre._inductor.optimizer.steps import Restickify, Step
 from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
@@ -297,6 +298,14 @@ class _Build:
         self.graph.solve.pairs = read_division_pairs(
             self.lowering, menus, self.graph.solve
         )
+        if self.solve.relayout_pricing is not None:
+            self.graph.solve.relayouts = read_relayout_edges(
+                self.lowering,
+                menus,
+                self.graph.solve,
+                self.solve.relayout_pricing,
+                program=self.solve.program,
+            )
 
     def _read_names(self) -> Iterable[str]:
         for op in self.leaf_ops:

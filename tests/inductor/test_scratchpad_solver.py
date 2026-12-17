@@ -273,11 +273,16 @@ class TestRelayoutTripMultiplier(TestCase):
             self.assertEqual(_loop_features(op, None)[0], 32)
 
 
-def _relayout_candidate_costs(place_parent_in_body):
-    """The real ``_cd_parent_relayouts`` on one parent/consumer edge, with every
-    geometry gate stubbed to admit one candidate whose pair cost is 10 ns. The
+def _relayout_edge(
+    place_parent_in_body=False, destinations=1, groups_per_edge=0, **read_kwargs
+):
+    """The real relayout reader on one parent/consumer edge, with every
+    geometry gate stubbed to admit one option per consumer division, each of
+    whose pair cost is 10 ns and whose destination is a view of its own. The
     parent has no loop membership; it is placed in a 4-trip body or at top level.
+    ``read_kwargs`` go to the reader. Returns the edge, or ``None`` for none.
     """
+    from torch_spyre._inductor.cost_model import CostParams
     from torch_spyre._inductor.loop_node import LoopNode
     from torch_spyre._inductor.optimizer import relayout_edges
     from torch_spyre._inductor.scratchpad.lx_relayout import RelayoutPrice
@@ -306,6 +311,11 @@ def _relayout_candidate_costs(place_parent_in_body):
         ((0, sympy.floor(core / 2)), (2, sympy.Mod(core, 2))),
         num_cores=8,
     )
+    # Further consumer divisions read the parent by views no other division shares.
+    others = [
+        PerCoreView(((0, 8),), ((0, sympy.Mod(core + slot, 8)),), num_cores=8)
+        for slot in range(1, destinations)
+    ]
 
     parent, consumer = op("parent"), op("consumer")
     tree = (
@@ -315,8 +325,6 @@ def _relayout_candidate_costs(place_parent_in_body):
     )
     program = LoopProgram(tree, input_names=())
     division = CoreDivisionAndTiling(splits={sympy.Symbol("m"): 8})
-    allocator = CoOptimizingAllocator(FirstFitLayoutSolver, size=2**20)
-    allocator._decides_lx_relayouts = True
     patches = {
         "solver_relayout_edge_context": lambda *a, **kw: (None,) * 6,
         "prefix_lx_contraction_axis": lambda *a: None,
@@ -328,15 +336,14 @@ def _relayout_candidate_costs(place_parent_in_body):
         "partition_footprint": lambda *a: 64,
         "solver_relayout_pair_price": lambda *a, **k: RelayoutPrice(10.0, True),
     }
-    views = iter([[(source, False, True)], [(destination, False, True)]])
+    views = iter(
+        [
+            [(source, False, True)],
+            [(view, False, True) for view in [destination, *others]],
+        ]
+    )
     with (
-        config.patch(
-            {
-                "lx_solver_relayout": True,
-                "ktir_emitter": False,
-                "lx_solver_relayout_groups_per_edge": 0,
-            }
-        ),
+        config.patch(lx_solver_relayout_groups_per_edge=groups_per_edge),
         mock.patch.multiple(relayout_edges, **patches),
         mock.patch.object(
             relayout_edges,
@@ -344,21 +351,27 @@ def _relayout_candidate_costs(place_parent_in_body):
             side_effect=lambda *a, **k: next(views),
         ),
     ):
-        relayouts = allocator._cd_parent_relayouts(
+        edge = relayout_edges.read_relayout_edge(
             None,
             consumer,
+            "parent",
+            [division] * destinations,
             [division],
-            ["parent"],
-            {"parent": [division]},
             {"parent": parent},
             {},
-            {"parent": None},
-            carry_writers={},
-            pair_costs={},
-            view_groups={},
+            {},
+            2**20,
+            CostParams(),
             program=program,
+            **read_kwargs,
         )
-    return [candidate.cost_ns for candidate in relayouts["parent"]]
+    return edge
+
+
+def _relayout_candidate_costs(place_parent_in_body):
+    edge = _relayout_edge(place_parent_in_body)
+    assert edge is not None
+    return [option.cost_ns for option in edge.options]
 
 
 def test_relayout_copy_cost_scales_by_a_non_member_parent_s_executions():
@@ -366,6 +379,45 @@ def test_relayout_copy_cost_scales_by_a_non_member_parent_s_executions():
     candidate's copy is paid 4 times; at top level it runs once."""
     assert _relayout_candidate_costs(place_parent_in_body=True) == [40.0]
     assert _relayout_candidate_costs(place_parent_in_body=False) == [10.0]
+
+
+def test_the_shortlist_is_priced_over_the_divisions_the_solve_chooses_from():
+    """The menu's last entry may be a pin the solve takes only later: it is no
+    division of the shortlist, and an edge whose chosen views fit the cap needs
+    none, however many views the whole menu has."""
+    from torch_spyre._inductor.optimizer import relayout_edges
+
+    seen = []
+
+    def costs(consumer_op, divisions, parent, options, params, *, program):
+        seen.append((len(divisions), [option.consumer_division for option in options]))
+        return {option.consumer_division: 1.0 for option in options}
+
+    with mock.patch.object(relayout_edges, "relayout_consumer_costs", costs):
+        edge = _relayout_edge(destinations=3, groups_per_edge=1, consumer_chosen=2)
+        assert [o.consumer_division for o in edge.options] == [0, 1, 2]
+        assert edge.consumer_costs == {0: 1.0, 1: 1.0}
+        assert seen == [(2, [0, 1])]
+        seen.clear()
+        edge = _relayout_edge(destinations=3, groups_per_edge=1, consumer_chosen=1)
+        assert [o.consumer_division for o in edge.options] == [0, 1, 2]
+        assert edge.consumer_costs is None
+        assert seen == []
+
+
+@pytest.mark.parametrize("error", [ValueError, RuntimeError, TypeError])
+def test_an_edge_whose_shortlist_cannot_be_priced_keeps_its_options(error):
+    """A consumer the cost model cannot price (a dynamic row count once raised
+    ``TypeError``) leaves the edge ranked by copy cost alone; it is no error of
+    the read."""
+    from torch_spyre._inductor.optimizer import relayout_edges
+
+    with mock.patch.object(
+        relayout_edges, "relayout_consumer_costs", side_effect=error("unpriced")
+    ):
+        edge = _relayout_edge(destinations=2, groups_per_edge=1)
+    assert [o.consumer_division for o in edge.options] == [0, 1]
+    assert edge.consumer_costs is None
 
 
 class TestTripCountEstimate(TestCase):

@@ -21,16 +21,25 @@ from unittest import mock
 import pytest
 import sympy
 
+from torch_spyre._inductor import config
 from torch_spyre._inductor.core_mapping import PerCoreView
+from torch_spyre._inductor.cost_model import CostParams
+from torch_spyre._inductor.optimizer import relayout_edges
 from torch_spyre._inductor.optimizer import buffer_reader as reader_module
 from torch_spyre._inductor.optimizer import solver_inputs as solver_inputs_module
 from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
+from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.optimizer.solve_facts import (
     BufferFacts,
     CarryWrite,
     CloneConsumerRead,
     CloneReadEntry,
+    DivisionMenu,
+    DivisionOption,
     DivisionPairs,
+    RelayoutEdge,
+    RelayoutOption,
+    RelayoutPricing,
     SolveFacts,
 )
 from torch_spyre._inductor.optimizer.solver_inputs import (
@@ -42,9 +51,17 @@ from torch_spyre._inductor.optimizer.solver_inputs import (
     op_buffer_names,
     placement_buffers,
     producer_division_pairs,
+    relayout_edge_over_kept_divisions,
     residency_by_buffer,
 )
+from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
 from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
+from torch_spyre._inductor.scratchpad.plan_solver import (
+    CoreDivisionAndTiling,
+    CoreDivisionBuffer,
+    relayout_copy_name,
+)
+from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
 
 ROW, COLUMN = sympy.symbols("ROW COLUMN")
 
@@ -400,3 +417,333 @@ def test_an_op_takes_an_input_clones_slot_only_for_a_pointwise_read_in_its_layou
         "a": ("x", "w"),
         "b": ("w",),
     }
+
+
+def core_view(slot: int, owners: int = 4) -> PerCoreView:
+    """``owners`` ways of device dim 1, rotated by ``slot``: distinct slots are
+    distinct partitions, equal slots one partition."""
+    core = sympy.Symbol("core_id")
+    return PerCoreView(((1, owners),), ((1, sympy.Mod(core + slot, owners)),), 4)
+
+
+def relayout_option(i: int, j: int, slot: int, cost: float = 1.0) -> RelayoutOption:
+    return RelayoutOption(i, j, core_view(0), core_view(slot), cost, 16, 16)
+
+
+def graph_with_relayouts(
+    relayouts: dict[str, dict[str, RelayoutEdge]],
+) -> SpyreOptimizationGraph:
+    return SpyreOptimizationGraph(solve=SolveFacts(relayouts=relayouts))
+
+
+def kept_pairs(edge: RelayoutEdge | None) -> list[tuple[int, int]]:
+    assert edge is not None
+    return [(o.source_division, o.consumer_division) for o in edge.options]
+
+
+def test_a_pinned_menu_entry_renumbers_the_relayout_options_and_their_prices():
+    # ``p`` lists its pin last (entry 2); ``c`` offers three entries.
+    edge = RelayoutEdge(
+        (
+            relayout_option(0, 1, 1),
+            relayout_option(1, 2, 2),
+            relayout_option(2, 0, 3),
+            relayout_option(2, 2, 3),
+        ),
+        parent_coarse_tiled=True,
+        consumer_costs={0: 10.0, 1: 11.0, 2: 12.0},
+    )
+    graph = graph_with_relayouts({"c": {"p": edge}})
+    kept = relayout_edge_over_kept_divisions(
+        graph, "c", "p", {"p": [0, 1], "c": [1, 2]}
+    )
+    assert kept is not None
+    assert kept_pairs(kept) == [(0, 0), (1, 1)]
+    assert kept.consumer_costs == {0: 11.0, 1: 12.0}
+    assert kept.parent_coarse_tiled
+    # Taking the pin leaves the options of the pin alone.
+    kept = relayout_edge_over_kept_divisions(
+        graph, "c", "p", {"p": [2], "c": [0, 1, 2]}
+    )
+    assert kept_pairs(kept) == [(0, 0), (0, 2)]
+    # An edge none of whose options survive has nothing left, nor has an unknown one.
+    assert (
+        relayout_edge_over_kept_divisions(graph, "c", "p", {"p": [0, 1], "c": [0]})
+        is None
+    )
+    assert relayout_edge_over_kept_divisions(graph, "c", "other", {}) is None
+
+
+def test_the_options_keep_the_order_of_the_divisions_the_solve_chooses_from():
+    """The solvers break ties by position: whatever order the menu entries are
+    kept in, the options come out by (producer, consumer) division."""
+    edge = RelayoutEdge(
+        (
+            relayout_option(0, 0, 1),
+            relayout_option(0, 1, 2),
+            relayout_option(1, 0, 3),
+            relayout_option(1, 1, 1),
+        ),
+        False,
+    )
+    graph = graph_with_relayouts({"c": {"p": edge}})
+    kept = relayout_edge_over_kept_divisions(
+        graph, "c", "p", {"p": [1, 0], "c": [0, 1]}
+    )
+    assert kept_pairs(kept) == [(0, 0), (0, 1), (1, 0), (1, 1)]
+    # Position 0 of the producer is now entry 1, so its options come first.
+    assert [o.cost_ns for o in kept.options] == [1.0] * 4
+    assert [o.destination_view for o in kept.options] == [
+        core_view(3),
+        core_view(1),
+        core_view(1),
+        core_view(2),
+    ]
+
+
+def relayout_allocator(graph: SpyreOptimizationGraph) -> CoOptimizingAllocator:
+    allocator = CoOptimizingAllocator(CpSatLayoutSolver, size=1 << 20)
+    allocator._optimization_graph = graph
+    return allocator
+
+
+def test_group_ids_are_interned_per_parent_across_consumers_in_first_seen_order():
+    # Slots 1 and 5 spell one partition over four owners.
+    graph = graph_with_relayouts(
+        {
+            "c1": {
+                "p": RelayoutEdge(
+                    (
+                        relayout_option(0, 0, 2),
+                        relayout_option(0, 1, 1),
+                        relayout_option(1, 1, 5),
+                    ),
+                    False,
+                )
+            },
+            "c2": {
+                "p": RelayoutEdge(
+                    (relayout_option(0, 0, 1), relayout_option(0, 1, 3)), False
+                )
+            },
+        }
+    )
+    indices = {name: [0, 1] for name in ("p", "c1", "c2")}
+    allocator = relayout_allocator(graph)
+    view_groups: dict[str, dict[object, int]] = {}
+    divisions = [CoreDivisionAndTiling(), CoreDivisionAndTiling()]
+    with config.patch(lx_solver_relayout_groups_per_edge=0):
+        first, second = (
+            allocator._cd_parent_relayouts(
+                name,
+                divisions,
+                ["p"],
+                indices,
+                {"p": None},
+                carry_writers={},
+                view_groups=view_groups,
+            )
+            for name in ("c1", "c2")
+        )
+    assert [(c.source_division, c.consumer_division, c.group) for c in first["p"]] == [
+        (0, 0, 0),
+        (0, 1, 1),
+        (1, 1, 1),
+    ]
+    assert [(c.source_division, c.consumer_division, c.group) for c in second["p"]] == [
+        (0, 0, 1),
+        (0, 1, 2),
+    ]
+
+
+def test_a_barred_or_carry_written_parent_is_offered_no_relayout():
+    edge = RelayoutEdge((relayout_option(0, 0, 1),), False)
+    graph = graph_with_relayouts({"c": {"a": edge, "b": edge, "d": edge}})
+    indices = {name: [0] for name in "abcd"}
+    offered = relayout_allocator(graph)._cd_parent_relayouts(
+        "c",
+        [CoreDivisionAndTiling()],
+        ["a", "b", "d", "missing"],
+        indices,
+        {"a": None, "b": "no room", "d": None},
+        carry_writers={"d": ["copy_back"]},
+        view_groups={},
+    )
+    assert list(offered) == ["a"]
+
+
+def test_the_shortlist_keeps_the_cheapest_group_by_the_renumbered_consumer_price():
+    # Two groups, one kept. The copy costs favour group 0; the consumer prices,
+    # keyed by the full menu and renumbered with it, favour group 1.
+    edge = RelayoutEdge(
+        (relayout_option(0, 1, 1, 100.0), relayout_option(0, 2, 2, 200.0)),
+        False,
+        consumer_costs={1: 9000.0, 2: 10.0},
+    )
+    graph = graph_with_relayouts({"c": {"p": edge}})
+    with config.patch(lx_solver_relayout_groups_per_edge=1):
+        kept = relayout_allocator(graph)._cd_parent_relayouts(
+            "c",
+            [CoreDivisionAndTiling()] * 2,
+            ["p"],
+            {"p": [0], "c": [1, 2]},
+            {"p": None},
+            carry_writers={},
+            view_groups={},
+        )
+    assert [(c.consumer_division, c.group) for c in kept["p"]] == [(1, 1)]
+
+
+def test_the_copies_come_in_the_order_of_their_groups_and_skip_one_past_the_capacity():
+    graph = graph_with_relayouts(
+        {
+            "c1": {
+                "q": RelayoutEdge(
+                    (relayout_option(0, 0, 2), relayout_option(0, 0, 1)), False
+                ),
+                "p": RelayoutEdge((relayout_option(0, 0, 3),), False),
+            },
+            "c2": {"q": RelayoutEdge((relayout_option(0, 0, 3),), False)},
+        }
+    )
+    indices = {name: [0] for name in ("p", "q", "c1", "c2")}
+    allocator = relayout_allocator(graph)
+    view_groups: dict[str, dict[object, int]] = {}
+    consumers = []
+    with config.patch(lx_solver_relayout_groups_per_edge=0):
+        for name in ("c1", "c2"):
+            consumers.append(
+                CoreDivisionBuffer(
+                    name,
+                    64,
+                    [2, 3],
+                    core_divisions=[CoreDivisionAndTiling()],
+                    parents=["p", "q"],
+                    cd_parent_relayouts=allocator._cd_parent_relayouts(
+                        name,
+                        [CoreDivisionAndTiling()],
+                        ["p", "q"],
+                        indices,
+                        {"p": None, "q": None},
+                        carry_writers={},
+                        view_groups=view_groups,
+                    ),
+                )
+            )
+    sources = [
+        CoreDivisionBuffer(
+            name, 64, [0, 1], core_divisions=[CoreDivisionAndTiling()], parents=[]
+        )
+        for name in ("p", "q")
+    ]
+    copies = CoOptimizingAllocator._relayout_copy_buffers([*consumers, *sources])
+    # One copy per (source, group), sources in name order, whichever buffer
+    # comes first; groups are interned per source in first-seen order.
+    assert [copy.name for copy in copies] == [
+        relayout_copy_name(parent, group)
+        for parent, group in (("p", 0), ("q", 0), ("q", 1), ("q", 2))
+    ]
+
+
+def reader_for(menus, buffers, **facts):
+    ops = [SimpleNamespace(get_name=(lambda n=name: n)) for name in menus]
+    return relayout_edges._RelayoutReader(
+        SimpleNamespace(operations=ops),
+        menus,
+        SolveFacts(buffers=buffers, **facts),
+        RelayoutPricing(1 << 20, CostParams()),
+        program=None,
+    )
+
+
+TILED = DivisionOption(tiling=TileSpec((TileAxis(host_dim=0, count=2),)))
+UNTILED = DivisionOption()
+
+
+def test_the_reader_asks_for_each_edge_of_a_producer_that_may_reside_in_the_menu_it_has():
+    """A producer is asked about under the verdict its menu earns it: the one that
+    lifts the untiled bars only where the menu tiles it, as the solve does, so an
+    op whose menu cannot tile (a dynamic extent) is never asked about under a
+    verdict that needs it to."""
+    bar = "needs a tile"
+    menus = {
+        "tiles": DivisionMenu((UNTILED, TILED)),
+        "stays": DivisionMenu((UNTILED, UNTILED)),
+        "free": DivisionMenu((UNTILED,)),
+        "pinned": DivisionMenu((UNTILED, TILED), pin_index=1),
+        "c": DivisionMenu((UNTILED, UNTILED, UNTILED), pin_index=2),
+    }
+
+    def producer(tick, residency, tiled):
+        return BufferFacts(
+            tick=tick, residency_reason=residency, tiled_residency_reason=tiled
+        )
+
+    buffers = {
+        "tiles": producer(0, bar, None),
+        "stays": producer(1, bar, None),
+        "free": producer(2, None, None),
+        "pinned": producer(3, bar, None),
+        "c": BufferFacts(
+            tick=4, read_names=("stays", "tiles", "free", "x", "pinned", "tiles")
+        ),
+    }
+    asked = []
+
+    def edge(graph, consumer_op, parent, *args, **kwargs):
+        asked.append((consumer_op.get_name(), parent, kwargs))
+        return RelayoutEdge((relayout_option(0, 0, 1),), False)
+
+    with mock.patch.object(relayout_edges, "read_relayout_edge", edge):
+        edges = reader_for(menus, buffers).read()
+    # In the order of the reads, a producer read twice once, and an input not at all.
+    assert list(edges) == ["c"]
+    # A tiling offered only by a pin is not one the solve takes yet.
+    assert list(edges["c"]) == ["tiles", "free"]
+    assert [(c, p) for c, p, _ in asked] == [("c", "tiles"), ("c", "free")]
+    # What the solve chooses from now: the consumer's pin is not among it.
+    assert [kwargs["consumer_chosen"] for _, _, kwargs in asked] == [2, 2]
+
+
+def test_an_edge_without_options_is_not_recorded_and_a_menuless_op_is_skipped():
+    menus = {"p": DivisionMenu((UNTILED,)), "c": DivisionMenu((UNTILED,))}
+    buffers = {
+        "p": BufferFacts(tick=0),
+        "c": BufferFacts(tick=1, read_names=("p",)),
+        "d": BufferFacts(tick=2, read_names=("p",)),
+    }
+    reader = reader_for(menus | {"d": DivisionMenu((UNTILED,))}, buffers)
+    del reader.divisions["d"]
+    with mock.patch.object(relayout_edges, "read_relayout_edge", return_value=None):
+        assert reader.read() == {}
+
+
+def test_the_reader_leaves_out_the_reads_a_copy_cannot_serve():
+    """A carry's writers and the readers through its updates are tied to its
+    storage by ownership, and a collective reads a drained carry's drain: none of
+    those reads is asked about, whatever the storage's verdict."""
+    menus = {
+        name: DivisionMenu((UNTILED,)) for name in ("s", "update", "reader", "coll")
+    }
+    buffers = {
+        "s": BufferFacts(tick=0),
+        "update": BufferFacts(tick=1, read_names=("s",)),
+        "reader": BufferFacts(tick=2, read_names=("s",)),
+        "coll": BufferFacts(tick=3, read_names=("s",)),
+    }
+    coll = SimpleNamespace(get_name=lambda: "coll")
+    reader = reader_for(
+        menus,
+        buffers,
+        drain_plans={
+            "s": SimpleNamespace(collective=object(), post_loop_accesses=[coll])
+        },
+        pairs=DivisionPairs(
+            carry_writes={"update": CarryWrite("s", True, True, ((0, 0),))},
+            carry_reads={"reader": {"s": ((0, 0),)}},
+        ),
+    )
+    assert reader.unserved == {("coll", "s"), ("update", "s"), ("reader", "s")}
+    with mock.patch.object(relayout_edges, "read_relayout_edge") as read:
+        assert reader.read() == {}
+    read.assert_not_called()

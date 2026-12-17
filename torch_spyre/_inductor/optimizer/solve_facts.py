@@ -29,20 +29,31 @@ from torch_spyre._inductor.core_mapping import CompletedReduction, PerCoreView
 from torch_spyre._inductor.optimizer.tiling import TileSpec
 
 if TYPE_CHECKING:
+    from torch_spyre._inductor.cost_model import CostParams
     from torch_spyre._inductor.loop_queries import LoopProgram
     from torch_spyre._inductor.scratchpad.boundary_clones import DrainPlan
     from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
 
 
 @dataclass(frozen=True)
+class RelayoutPricing:
+    """What the solve's relayout candidates are priced and bounded by: the per-core
+    LX capacity a destination must fit and the cost model's parameters."""
+
+    capacity_bytes: int
+    cost_params: CostParams
+
+
+@dataclass(frozen=True)
 class SolveReadOptions:
     """What the allocator knows before the read: the loop program of the graph it
-    reads, the relayout plans it collected, and whether its solve decides relayouts
-    itself."""
+    reads, the relayout plans it collected, whether its solve decides relayouts
+    itself, and how it prices them (``None`` where it reads no relayout candidates)."""
 
     program: LoopProgram
     lx_relayout_plans: Sequence[LXRelayoutPlan] = ()
     decides_lx_relayouts: bool = False
+    relayout_pricing: RelayoutPricing | None = None
 
 
 @dataclass(eq=False, kw_only=True)
@@ -175,12 +186,15 @@ class SolveFacts:
 
     ``drain_plans`` holds the post-loop drains the solve validated, by storage name.
     Only a solve that chooses the work division plans any. ``output_names`` holds the
-    graph outputs. ``pairs`` is filled once the graph holds the division menus."""
+    graph outputs. ``pairs`` and ``relayouts`` are filled once the graph holds the
+    division menus; ``relayouts`` is keyed by consumer, then by the producer it reads,
+    and is empty where the solve reads no relayout candidates."""
 
     buffers: dict[str, BufferFacts] = field(default_factory=dict)
     drain_plans: dict[str, DrainPlan] = field(default_factory=dict)
     output_names: frozenset[str] = frozenset()
     pairs: DivisionPairs = field(default_factory=DivisionPairs)
+    relayouts: dict[str, dict[str, RelayoutEdge]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

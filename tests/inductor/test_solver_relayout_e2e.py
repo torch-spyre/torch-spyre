@@ -38,6 +38,8 @@ import torch
 
 import torch_spyre  # noqa: F401
 from torch_spyre._inductor import config
+from torch_spyre._inductor.loop_node import all_ops
+from torch._inductor.virtualized import V
 from torch_spyre._inductor.scratchpad import allocator as alloc_mod
 from torch_spyre._inductor.optimizer import apply_plan as apply_plan_mod
 from torch_spyre._inductor.optimizer import relayout_edges as relayout_edges_mod
@@ -899,28 +901,10 @@ def test_cross_group_coarse_tiled_edges_are_never_offered(monkeypatch, coopt):
 
     orig_tables = alloc_mod.CoOptimizingAllocator._cd_parent_relayouts
 
-    def spy_tables(
-        self,
-        graph,
-        consumer_op,
-        consumer_divs,
-        parent_names,
-        divisions,
-        op_by_name,
-        *args,
-        **kwargs,
-    ):
-        out = orig_tables(
-            self,
-            graph,
-            consumer_op,
-            consumer_divs,
-            parent_names,
-            divisions,
-            op_by_name,
-            *args,
-            **kwargs,
-        )
+    def spy_tables(self, consumer, consumer_divs, parent_names, *args, **kwargs):
+        out = orig_tables(self, consumer, consumer_divs, parent_names, *args, **kwargs)
+        op_by_name = {op.get_name(): op for op in all_ops(V.graph.operations)}
+        consumer_op = op_by_name[consumer]
         for op in [consumer_op, *(op_by_name.get(name) for name in parent_names)]:
             info = loop_member_view(op)
             if isinstance(info, LoopMember):
@@ -1030,19 +1014,28 @@ def test_same_group_coarse_tiled_edge_is_offered_and_priced_per_trip(monkeypatch
         tables = []
         orig_tables = alloc_mod.CoOptimizingAllocator._cd_parent_relayouts
 
+        orig_edge = relayout_edges_mod.read_relayout_edge
+
         def spy_tables(self, *args, **kwargs):
-            if parents_run_once:
-                # args: graph, consumer_op, consumer_divs, parent_names, ...
-                kwargs["program"] = _ParentsRunOnce(kwargs["program"], args[3])
             out = orig_tables(self, *args, **kwargs)
             if out:
                 tables.append(out)
             return out
 
+        def edge_whose_parent_runs_once(graph, consumer_op, parent, *args, **kwargs):
+            kwargs["program"] = _ParentsRunOnce(kwargs["program"], [parent])
+            return orig_edge(graph, consumer_op, parent, *args, **kwargs)
+
         with monkeypatch.context() as m:
             m.setattr(
                 alloc_mod.CoOptimizingAllocator, "_cd_parent_relayouts", spy_tables
             )
+            if parents_run_once:
+                m.setattr(
+                    relayout_edges_mod,
+                    "read_relayout_edge",
+                    edge_whose_parent_runs_once,
+                )
             torch._inductor.codecache.FxGraphCache.clear()
             torch._dynamo.reset()
             a = ha.to("spyre")
@@ -2124,30 +2117,14 @@ def _run_prefix_linear_case(monkeypatch, *, mode):
     prefix_sources, removed_candidates, source_residency = set(), [], []
     real_tables = alloc_mod.CoOptimizingAllocator._cd_parent_relayouts
 
-    def tables(
-        allocator,
-        graph,
-        consumer,
-        consumer_divs,
-        parents,
-        divisions,
-        op_by_name,
-        *args,
-        **kwargs,
-    ):
+    def tables(allocator, consumer_name, consumer_divs, parents, *args, **kwargs):
         result = real_tables(
-            allocator,
-            graph,
-            consumer,
-            consumer_divs,
-            parents,
-            divisions,
-            op_by_name,
-            *args,
-            **kwargs,
+            allocator, consumer_name, consumer_divs, parents, *args, **kwargs
         )
+        op_by_name = {op.get_name(): op for op in all_ops(V.graph.operations)}
+        consumer = op_by_name[consumer_name]
         for parent in parents:
-            if parent not in op_by_name or consumer is None:
+            if parent not in op_by_name:
                 continue
             if prefix_lx_contraction_axis(op_by_name[parent], consumer) is None:
                 continue
