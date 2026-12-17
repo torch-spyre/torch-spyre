@@ -378,7 +378,7 @@ def parser():
 
 def execute(a, st=None):
     now = datetime.fromisoformat(a.now.replace("Z", "+00:00")) if a.now else datetime.now(timezone.utc)
-    cat = cliutil.open_catalog(a.catalog, a.central, a.pack)
+    cat = cliutil.open_catalog(a.catalog, a.central, a.pack, suites=a.suite_dir)
     request, leg = build_request(a), build_leg(a)
     store_name = cliutil.pick(a.store, "BENCH_STORE", "none")
     try:

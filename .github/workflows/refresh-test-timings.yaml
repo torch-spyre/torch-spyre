@@ -21,6 +21,8 @@ concurrency:
 
 permissions:
   contents: read
+  # The failure alert below opens or updates an issue with this run's token.
+  issues: write
 
 jobs:
   refresh:
@@ -34,18 +36,22 @@ jobs:
     timeout-minutes: 20
     env:
       BRANCH: bot/refresh-test-timings
-      # The client library's single-connection names, carrying the scoped v2 login.
+      # The client library's single-connection names, carrying the read-only v2 login: the
+      # refresh only reads, and the scoped write login cannot read the views the query joins.
       CLICKHOUSE_HOST: ${{ secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST }}
       CLICKHOUSE_PORT: ${{ (secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_V2_PORT) || (!secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_PORT) || ''
         }}
-      CLICKHOUSE_USER: ${{ secrets.CLICKHOUSE_V2_USER }}
-      CLICKHOUSE_PASS: ${{ secrets.CLICKHOUSE_V2_PASSWORD }}
+      CLICKHOUSE_USER: ${{ secrets.CLICKHOUSE_V2_RO_USER }}
+      CLICKHOUSE_PASS: ${{ secrets.CLICKHOUSE_V2_RO_PASSWORD }}
       CLICKHOUSE_DB: ${{ secrets.CLICKHOUSE_DB_V2 || 'spyre_v2' }}
+      # Same database: when CLICKHOUSE_DB names a v2 database, the client refuses to connect unless
+      # CLICKHOUSE_DB_V2 names it too.
+      CLICKHOUSE_DB_V2: ${{ secrets.CLICKHOUSE_DB_V2 || 'spyre_v2' }}
       CLICKHOUSE_V2_HOST: ${{ secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST }}
       CLICKHOUSE_V2_PORT: ${{ (secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_V2_PORT) || (!secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_PORT) ||
         '' }}
-      CLICKHOUSE_V2_USER: ${{ secrets.CLICKHOUSE_V2_USER }}
-      CLICKHOUSE_V2_PASSWORD: ${{ secrets.CLICKHOUSE_V2_PASSWORD }}
+      CLICKHOUSE_V2_USER: ${{ secrets.CLICKHOUSE_V2_RO_USER }}
+      CLICKHOUSE_V2_PASSWORD: ${{ secrets.CLICKHOUSE_V2_RO_PASSWORD }}
       CH_REQUIRE_V2_HOST: ${{ vars.CH_REQUIRE_V2_HOST }}
       CH_V2_DATABASES: ${{ vars.CH_V2_DATABASES }}
       # Kill switch, red-on-park and the per-call retry deadline of the v2 write path.
@@ -56,8 +62,8 @@ jobs:
       - uses: actions/create-github-app-token@f8d387b68d61c58ab83c6c016672934102569859 # v3.0.0
         id: app-token
         with:
-          app-id: ${{ vars.SPYRE_BOT_APP_ID }}
-          private-key: ${{ secrets.SPYRE_BOT_PRIVATE_KEY }}
+          app-id: ${{ vars.SPYRE_CI_APP_ID }}
+          private-key: ${{ secrets.SPYRE_CI_PRIVATE_KEY }}
 
       # The script walks tests/configs/torch_spyre_tests/ to key the timings, so it needs those
       # configs as well as the ingest library.
@@ -76,6 +82,33 @@ jobs:
           extra-scripts: tests/scripts/refresh_test_timings.py
 
       - uses: ./.github/actions/setup-gh-cli
+
+      # Fails fast, naming every source the login cannot read, instead of the query stopping at the
+      # first. Keep the list in step with QUERY and TRIGGER_FILTER in refresh_test_timings.py.
+      - name: Check the ClickHouse login can read the query's sources
+        run: |
+          set -euo pipefail
+          source .venv/bin/activate
+          python3 - <<'PYEOF'
+          import os, sys
+          sys.path.insert(0, "extensions/clickhouse-ingest")
+          from spyre_clickhouse_ingest.client import ClickHouse
+          if not (os.environ.get("CLICKHOUSE_V2_USER") and os.environ.get("CLICKHOUSE_V2_PASSWORD")):
+              print("::error title=ClickHouse login missing::CLICKHOUSE_V2_RO_USER / CLICKHOUSE_V2_RO_PASSWORD are not set")
+              sys.exit(1)
+          db = os.environ["CLICKHOUSE_DB"]
+          client = ClickHouse.connect()
+          missing = []
+          for table in ("test_case_runs", "test_cases", "v_result_run_context", "ci_run_timings"):
+              try:
+                  client.query(f"SELECT 1 FROM {db}.{table} LIMIT 1")
+              except Exception as exc:
+                  missing.append(f"{table}: {str(exc).splitlines()[0][:200]}")
+          if missing:
+              print("::error title=ClickHouse login cannot read the timings sources::" + " | ".join(missing))
+              sys.exit(1)
+          print("login can read every source")
+          PYEOF
 
       - name: Regenerate timings
         env:
@@ -134,7 +167,7 @@ jobs:
             -f 'tree[][type]=blob' -f "tree[][sha]=${BLOB_SHA}" --jq .sha)"
           COMMIT_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/commits" -f tree="${TREE_SHA}" \
             -f 'parents[]='"${BASE_SHA}" \
-            -f message="$(printf 'ci(tests): refresh test_timings.json from ClickHouse\n\nSigned-off-by: spyre-bot[bot] <spyre-bot[bot]@users.noreply.github.com>')" \
+            -f message="$(printf 'ci(tests): refresh test_timings.json from ClickHouse\n\nSigned-off-by: spyre-ci[bot] <265771840+spyre-ci[bot]@users.noreply.github.com>')" \
             --jq .sha)"
           if gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${BRANCH}" >/dev/null 2>&1; then
             gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/heads/${BRANCH}" \
@@ -152,4 +185,26 @@ jobs:
           else
             gh pr create --head "${BRANCH}" --base main \
               --title "ci(tests): refresh test timings" --body "${BODY}"
+          fi
+
+      # A scheduled run fails silently otherwise: open (or comment on) one issue. curl and this run's
+      # own token, so the alert still works when the app token or the gh CLI setup is what failed.
+      - name: Report a failed scheduled refresh
+        if: failure() && github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          API="${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}"
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          TITLE="refresh-test-timings: scheduled run failed"
+          auth=(-H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json")
+          num="$(curl -fsS "${auth[@]}" "${API}/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100" \
+            | python3 -c 'import json,sys; t=sys.argv[1]; print(next((str(i["number"]) for i in json.load(sys.stdin) if i["title"]==t), ""))' "${TITLE}")"
+          body="$(python3 -c 'import json,sys; print(json.dumps({"body": sys.argv[1]}))' "The weekly timings refresh failed: ${RUN_URL}. .github/test_timings.json was not refreshed.")"
+          if [ -n "${num}" ]; then
+            curl -fsS "${auth[@]}" -X POST "${API}/issues/${num}/comments" -d "${body}" >/dev/null
+          else
+            curl -fsS "${auth[@]}" -X POST "${API}/issues" \
+              -d "$(python3 -c 'import json,sys; print(json.dumps({"title": sys.argv[1], "body": json.loads(sys.argv[2])["body"]}))' "${TITLE}" "${body}")" >/dev/null
           fi

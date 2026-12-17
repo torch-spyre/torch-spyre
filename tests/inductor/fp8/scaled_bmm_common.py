@@ -33,6 +33,7 @@ core count, so they run at CORES_SEMANTIC only.
 """
 
 import contextlib
+import traceback
 from typing import NamedTuple
 
 import regex as re
@@ -643,22 +644,39 @@ class StaleKnownFailure(Exception):
     """A _KNOWN_FAILURES case raised its exception type, but not its message."""
 
 
-@contextlib.contextmanager
-def _expect_known_failure(request):
-    """Run the body as an xfail if a _KNOWN_FAILURES entry matches this case.
-
-    The xfail is strict with ``raises=entry.raises``. An error of that type whose
-    message lacks ``entry.match`` is re-raised as StaleKnownFailure, which the xfail
-    does not accept, so the run fails and the stale entry gets noticed.
-    """
-    test, case = request.node.originalname, request.node.callspec.id
-    entry = next(
-        (
-            k
-            for k in _KNOWN_FAILURES
-            if k.test == test and re.fullmatch(k.pattern, case)
-        ),
+def _known_failure(table, test, case):
+    """The first entry of ``table`` for ``test`` whose pattern matches ``case``."""
+    return next(
+        (k for k in table if k.test == test and re.fullmatch(k.pattern, case)),
         None,
+    )
+
+
+def _error_text(e):
+    """The error's message, then the traceback of where it was raised.
+
+    An empty message (an internal ``assert``, a ``StopIteration``) carries no text
+    to match, so a fragment may also name the raising function or the failing
+    source line. Inductor re-raises with the original traceback attached.
+    """
+    return f"{e}\n{''.join(traceback.format_tb(e.__traceback__))}"
+
+
+@contextlib.contextmanager
+def _expect_known_failure(request, table=None):
+    """Run the body as an xfail if an entry of ``table`` matches this case.
+
+    ``table`` defaults to this suite's _KNOWN_FAILURES; other FP8 suites pass their
+    own. The xfail is strict with ``raises=entry.raises``. An error of that type
+    whose message and traceback lack ``entry.match`` is re-raised as
+    StaleKnownFailure, which the xfail does not accept, so the run fails and the
+    stale entry gets noticed.
+    """
+    callspec = getattr(request.node, "callspec", None)
+    entry = _known_failure(
+        _KNOWN_FAILURES if table is None else table,
+        request.node.originalname,
+        callspec.id if callspec else "",
     )
     if entry is None:
         yield
@@ -672,7 +690,7 @@ def _expect_known_failure(request):
     try:
         yield
     except entry.raises as e:
-        if entry.match not in str(e):
+        if entry.match not in _error_text(e):
             raise StaleKnownFailure(
                 f"{entry.reason}: expected {entry.match!r} in the error, got "
                 f"{type(e).__name__}: {str(e)[:500]}"

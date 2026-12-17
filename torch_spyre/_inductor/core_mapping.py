@@ -17,11 +17,11 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property, lru_cache
 from itertools import permutations, product
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
 
 import sympy
 from sympy import Expr, Integer, Mod, Symbol, floor, sympify
@@ -114,6 +114,30 @@ def _overlap(a: int, an: int, b: int, bn: int) -> bool:
     return a * bn < (b + 1) * an and b * an < (a + 1) * bn
 
 
+class _DimReach(NamedTuple):
+    """One dimension's view of the destination cores in ``transfer_edges``."""
+
+    dim: Any
+    source_split: int
+    destination_split: int
+    # Destination slot -> bitmask of the destination cores that own it.
+    cores_by_slot: dict[int, int]
+    # Source slot -> bitmask of the destination cores it overlaps; filled lazily.
+    reach: dict[int, int]
+
+    def cores_overlapping(self, source_slot: int) -> int:
+        cores = self.reach.get(source_slot)
+        if cores is None:
+            cores = 0
+            for slot, holders in self.cores_by_slot.items():
+                if _overlap(
+                    source_slot, self.source_split, slot, self.destination_split
+                ):
+                    cores |= holders
+            self.reach[source_slot] = cores
+        return cores
+
+
 def transfer_edges(
     source_splits: Mapping[Any, int],
     destination_splits: Mapping[Any, int],
@@ -131,14 +155,14 @@ def transfer_edges(
     """
     all_splits = source_splits.keys() | destination_splits.keys()
     destination_cores = list(destination_map)
-    per_dim: list[tuple[Any, int, int, dict[int, int], dict[int, int]]] = []
+    per_dim: list[_DimReach] = []
     for dim in all_splits:
         cores_by_slot: dict[int, int] = {}
         for bit, d_slice in enumerate(destination_map.values()):
             slot = d_slice.get(dim, 0)
             cores_by_slot[slot] = cores_by_slot.get(slot, 0) | (1 << bit)
         per_dim.append(
-            (
+            _DimReach(
                 dim,
                 source_splits.get(dim, 1),
                 destination_splits.get(dim, 1),
@@ -150,16 +174,8 @@ def transfer_edges(
     result = set()
     for s_core, s_slice in source_map.items():
         mask = everyone
-        for dim, source_split, destination_split, cores_by_slot, reach in per_dim:
-            a = s_slice.get(dim, 0)
-            cores = reach.get(a)
-            if cores is None:
-                cores = 0
-                for b, holders in cores_by_slot.items():
-                    if _overlap(a, source_split, b, destination_split):
-                        cores |= holders
-                reach[a] = cores
-            mask &= cores
+        for dim_reach in per_dim:
+            mask &= dim_reach.cores_overlapping(s_slice.get(dim_reach.dim, 0))
             if not mask:
                 break
         while mask:
@@ -656,6 +672,18 @@ def matmul_reduction_dim(
     return reduced[0] if len(reduced) == 1 else None
 
 
+def split_reduction_dim(
+    splits: Mapping[Symbol, int], output_symbols: Collection[Symbol]
+) -> Symbol | None:
+    """Return the one split loop that the output does not index, or None.
+
+    The planner splits at most one reduction loop, so this is that loop. The
+    planner and codegen both use this rule to pick the K-fast loop.
+    """
+    split = [dim for dim, n in splits.items() if n > 1 and dim not in output_symbols]
+    return split[0] if len(split) == 1 else None
+
+
 def derive_core_mapping(
     dims: Sequence[Symbol],
     dim_splits: Sequence[int],
@@ -811,6 +839,18 @@ def aligned_split_keeps_blocks(split: int, bases: Sequence[int]) -> bool:
             return False
         split_inside = split_inside or factor < int(basis)
     return True
+
+
+def aligned_split_segment_count(split: int, bases: Sequence[int]) -> int:
+    """How many aligned segments of one loop dimension ``split`` divides.
+
+    Each segment becomes a loop dimension of its own in the kernel, so this is
+    the number of kernel dimensions the split spreads over cores. A 4-way split
+    of ``d0 < 8`` cut into segments of extent 4 and 2 (a read at ``Mod(d0, 4)``
+    and ``d0 // 4``) divides both: 2 ways each.
+    """
+    factors, _ = distribute_aligned_split(split, bases)
+    return sum(1 for factor in factors if factor > 1)
 
 
 def remap_work_division(
@@ -1133,6 +1173,27 @@ class PerCoreView:
 
         key = self.partition_key
         return key is not None and key == other.partition_key
+
+
+@dataclass(frozen=True)
+class CompletedReduction:
+    """A reduction split across cores whose finished value sits on one core.
+
+    ``split`` is how many cores reduce one output slice. ``core_slots[core]``
+    is that core's position in its reduction, from ``0`` to ``split - 1``. The
+    core at the last position holds the finished value. The other cores of the
+    group hold no value another operation may read.
+
+    The position decides, not the core id. The cores of one group need not be
+    adjacent or in ascending order.
+    """
+
+    split: int
+    core_slots: tuple[int, ...]
+
+    @property
+    def finisher_slot(self) -> int:
+        return self.split - 1
 
 
 def core_slices(view: PerCoreView, num_cores: int) -> dict[int, dict[int, int]]:

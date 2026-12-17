@@ -32,25 +32,85 @@ parameters are config knobs, `sa_coopt_restarts` and `sa_coopt_steps_per_buffer`
 
 The state is the pair `(pi, W)`: the layout permutation `pi`, held in a composed
 `NativePermutationLayoutSolver` packer, and the division vector `W`, one `DivisionConfig` per
-buffer. A config is a division as a *value* — the `CoreDivision` itself, a canonical hashable key
-identifying the choice it makes, and the menu position it came from, if any. The seed is every
-buffer at its first candidate with `pi` from a FirstFit pass. One geometric cool runs
+buffer. A config is a division as a *value* — the `CoreDivisionAndTiling` itself, a canonical
+hashable key identifying the choice it makes, and the menu position it came from, if any. The
+seed is every buffer at its first candidate with `pi` from a FirstFit pass. One geometric cool runs
 `min(sn, 50000)` steps at fixed proposal weights, where `n` counts the buffers that carry a division
-decision and `s` is `config.sa_coopt_steps_per_buffer` (default 200, env
+decision and `s` is `config.sa_coopt_steps_per_buffer` (default 100, env
 `SPYRE_SA_COOPT_STEPS_PER_BUFFER`).
 
-A solve runs `config.sa_coopt_restarts` such cools (default 1, env `SPYRE_SA_COOPT_RESTARTS`), in
-sequence. Restart `k` draws from seed `_SEED + k` and starts from its own copy of the same seed
-state, which is built once. Each restart keeps the best state it saw, and the solve writes back
-the restart with the lowest `(score, seed)`, so a tie goes to the lowest seed. The result is never
-worse than the seed state.
+A solve runs `config.sa_coopt_restarts` such cools (default 8, env `SPYRE_SA_COOPT_RESTARTS`), in
+parallel where it can (see [Parallel restarts](#parallel-restarts)). Restart `k` draws from seed `_SEED + k` and starts from its own copy of the same seed
+state, which is built once. Each restart ends with a greedy descent from the best state it saw, and
+the solve writes back the restart with the lowest `(score, seed)`, so a tie goes to the lowest seed.
+The result is never worse than the seed state.
 
 The restarts share only the per-buffer memo caches, and those return the same value whichever
 restart fills them. So restart `k` is exactly the one-restart solve with `_SEED` set to `_SEED + k`,
-and adding restarts never makes the result worse. Each restart costs the whole step budget, so the
-solve takes about `sa_coopt_restarts` times as long. The solver records every restart's seed, score
-and step count, and the winner, in `last_solve_stats`, and logs the best score and its spread over
-the restarts at info level.
+and adding restarts never makes the result worse. Each restart costs the whole step budget, so in
+sequence the solve takes about `sa_coopt_restarts` times as long. The solver records every
+restart's seed, score and step count, the winner, the processes the restarts ran in (`workers`,
+1 in sequence) and how many of those forked children failed (`failed_workers`), in
+`last_solve_stats`, and logs the best score and its spread over the restarts at info level.
+
+### Parallel restarts
+
+With `config.sa_coopt_parallel` (default on, env `SPYRE_SA_COOPT_PARALLEL`), the restarts run in
+`w = min(sa_coopt_restarts, config.get_rank_cpu_count())` forked child processes. Child `j` runs
+seeds `j, j + w, ...` in sequence. Each child sends back, for each of its restarts, the best state
+in a compact form: the score, the permutation, the addresses, one division per buffer (a menu
+position, or the generated `CoreDivisionAndTiling` itself), the relayout copies switched on, and
+the eligibility it tracked. The parent rebuilds only the winner. It maps each division back to its
+config, builds the packer from the permutation, and raises if the rebuilt state places or scores
+differently from what the child reported. It installs the tracked eligibility as sent, so the
+recount the write-back starts with still checks the child's tracking.
+
+The restarts run in sequence instead when there is one restart, when `sa_coopt_parallel` is off,
+when `get_rank_cpu_count()` is 1, or where `os.fork` does not exist.
+
+The pool forks with `os.fork` directly, for two reasons:
+
+* The solver state cannot be pickled, so `spawn` cannot send it to a child. It holds live Inductor
+  operations that the memo caches read during the anneal, and the objective is a
+  `sympy.lambdify` closure.
+* `multiprocessing` refuses to start children from a daemonic process, and its pools start their
+  workers that way. vLLM runs each tensor-parallel rank, and so `torch.compile`, in a daemonic
+  worker process. A plain fork is not subject to that rule.
+
+Threads would not help: the step loop is Python around the native packer and holds the GIL. A child
+runs only Python, sympy and the native packer: no torch op, OpenMP pool or device call. It first
+freezes the objects it inherited (`gc.freeze`), so its garbage collections never touch them and copy
+the parent's heap. It always ends in `os._exit`, and on Linux it asks the kernel to kill it if the
+parent dies. The parent defers its Python signal handlers while it forks a child and records its
+pid, and while it reaps one, so an interrupt cannot leave a child it does not know about.
+
+The result does not depend on the number of workers. Restart `k` is the same anneal in whichever
+process it runs, and the winner is still the lowest `(score, seed)`. A child that fails (the fork
+is refused, it exits non-zero or by a signal, or it sends a truncated payload) costs only time:
+the parent logs a warning once per process and runs that child's seeds again itself. A bug in the
+anneal then raises in the parent with its own exception and traceback.
+
+A child that hangs fails the same way. The parent reads every child's pipe as its data arrives, and
+kills a child that runs past its deadline: `sa_coopt_parallel_timeout_seconds` after the fork
+(default 600, env `SPYRE_SA_COOPT_PARALLEL_TIMEOUT_SECONDS`; non-positive disables it), or, once
+the first child has finished, `_STRAGGLER_FACTOR` (4) times as long as that child took for the same
+number of seeds, and never sooner than `_STRAGGLER_FLOOR_S` (10 s). Anneals of one graph take
+about as long as each other, so only a hung or starved child gets that far. The likeliest hang is
+a lock another thread of the parent held at the fork, which the child would wait on forever; the
+deadline turns it into a warning and some lost time.
+
+`get_rank_cpu_count()` is `SPYRE_NUM_CPUS` when it is set: that is already this process's budget.
+Otherwise it is `get_cpu_count()`, the cgroup CPU quota or else the host's physical cores, capped by
+the CPUs the affinity mask allows, divided by the ranks on this host (`LOCAL_WORLD_SIZE`, else the
+process group's size). With tensor parallelism every rank on a host solves at once, so each forks
+for its share of the CPUs only.
+
+The descent (`_quench`) exists because the cool cannot resolve small differences.
+Its temperature starts at the size of a typical move and ends ten thousand times lower, which on a graph with a residency worth winning is still tens of nanoseconds.
+A difference far below that, such as the allocator's idle-core tie-break of under a nanosecond per op, is accepted in either direction with near equal odds, so the best state seen holds it at an arbitrary value.
+The descent tries each op's one-step flips, takes any that lowers the score, and stops when none does or after as many tries as the cool had steps.
+It settles what one op's own division can improve, and leaves a gain that needs two ops to move together to the cool.
+On four hf-adapters models it takes 0.8% to 2.0% of the anneal's time.
 
 ### Where the candidates come from
 
@@ -69,10 +129,10 @@ which is the path a tiled division always takes, since the enumeration carries n
 
 ### The coarse tiling rides on the same candidate
 
-`CoreDivision.tiling` is a `TileSpec`, and `OpSplitSpace` chooses it jointly with the splits. It has
-to be joint: tiling rewrites index expressions and `splits_by_index_coeff` keys the output splits by
-each symbol's coefficient in the write index, so a `CoreDivision` carried across tilings is
-uninterpretable rather than merely illegal. The tiling half of the space is `TilingSpace`
+`CoreDivisionAndTiling.tiling` is a `TileSpec`, and `OpSplitSpace` chooses it jointly with the
+splits. It has to be joint: tiling rewrites index expressions and `splits_by_index_coeff` keys the
+output splits by each symbol's coefficient in the write index, so a `CoreDivisionAndTiling`
+carried across tilings is uninterpretable rather than merely illegal. The tiling half of the space is `TilingSpace`
 (`wsr/enumerate_tilings.py`), whose predicates `enumerate_tile_options` is the cross product over.
 
 The space is **ragged**. Each tiling is judged in its own per-tile frame, the context
@@ -80,11 +140,12 @@ The space is **ragged**. Each tiling is judged in its own per-tile frame, the co
 cuts its axis's extent, so a core split of that axis must divide the smaller extent; it cuts the
 per-core span too, so `MAX_SPAN_BYTES` can admit a split map the untiled op cannot take. Each frame
 also computes its own span floors (`span_floors`), so a tiling that shrinks a span lowers them. The
-per-axis domains are therefore not nested: a divisor of the per-tile extent divides the whole one,
-but a per-tile domain can hold a factor below the untiled floor. Every move draws an axis's factors
-from the domain of the tiling at hand (`OpSplitSpace.factor_domains_at`): the flip, the recolor
-anchor and the view inverse alike. The joint verdict is not nested either, so whatever falls back
-from a tiled config to its untiled twin checks the twin, as the recolor anchor does.
+per-axis domains are therefore not nested: under a count that divides its axis, a divisor of the
+per-tile extent divides the whole one, but a per-tile domain can hold a factor below the untiled
+floor. Every move draws an axis's factors from the domain of the tiling at hand
+(`OpSplitSpace.factor_domains_at`): the flip, the recolor anchor and the view inverse alike. The
+joint verdict is not nested either, so whatever falls back from a tiled config to its untiled twin
+checks the twin, as the recolor anchor does.
 
 So a tiling can pair with smaller splits than the untiled op can take. An op that fits at no split
 untiled is still tiled, if at all, by the opt-in span-overflow pass before the search, and an op
@@ -95,15 +156,22 @@ That payoff is not a derate. Every tiling-sensitive derate in the cost model is 
 the objective's `_COST_PARAMS` pins them at 1.0 besides, so none can rank a tiling above not
 tiling. What a tiling does is divide `_per_core_size` by `output_tile_count` as well as
 `output_partition`, which can bring a buffer under `_eligible`'s capacity gate and be repaid in the
-HBM traffic residency then frees.
+HBM traffic residency then frees. A count that does not divide its axis (#741) has tiles of
+`ceil(extent / count)`, so its footprint is the tile the allocator predicts
+(`CoreDivisionBuffer.tile_sizes`) over `output_partition`. The padding its last tile computes is
+priced through `sym_paddings`: output traffic always, compute for a pointwise op only. The companion
+charge moves the padded full buffer (`CoreDivisionBuffer.padded_size`), while an outside consumer
+reads only its own extent of it. Such a count is offered only where every read advancing along the
+axis already holds the padding, never to a matmul (whose MACs the padding does not yet scale), and
+never to relieve a span: the span check judges it by the untiled op.
 
 The tiling half is attached only where `CoOptimizingAllocator._solver_chooses_tilings` holds: a
 solver that both `generates_divisions()` and `chooses_tilings()` (this engine), and
 `config.auto_coarse_tiling` (off by default; see its comment).
 
-Three move types:
+Four move types:
 
-* **reorder** (weight 0.5) — a best-first reinsertion sweep. Lift one buffer out, probe every
+* **reorder** (weight 1.0) — a best-first reinsertion sweep. Lift one buffer out, probe every
   legal reinsertion position, and try them in descending packer-`quality()` order, accepting the
   first that clears the Metropolis test. Ranking by the `quality()` proxy rather than the true
   objective is deliberate: it costs O(1) per position, and it breaks ties among the many
@@ -117,7 +185,7 @@ Three move types:
   over `CoreDivisionBuffer.op_position`. Tile levels are concatenated onto the neighbour list, not
   weighted against it (`OpSplitSpace.neighbours`).
 
-* **recolor** (weight 0.2) — draw a splitting anchor division, flood the residency relation
+* **recolor** (weight 0.1) — draw a splitting anchor division, flood the residency relation
   bidirectionally from it, and recolor everything it reaches.
 
   This is the search's **long-range** move: an op's legal divisions are not connected by
@@ -131,11 +199,16 @@ Three move types:
   `_trim_tilings_to_anchor_run` strips the `TileSpec` from every op outside the anchor's run and
   leaves its splits alone. Flip moves a boundary; recolor repaints a region.
 
-Both structural moves carry a short cold layout burst, so `pi` has adapted to the new footprints
-before the compound move is judged as a unit by one Metropolis test. The burst stops early for the
-same reason reorder does — as soon as every eligible buffer is resident.
+* **relayout** (weight 0.1) — switch one relayout copy on or off, together with the divisions it
+  needs to pay. Offered only on a graph with relayout copies and a cost objective; see
+  [LX relayouts](#lx-relayouts).
 
-Once no move applies at all (every eligible buffer resident and neither structural move
+The structural moves (flip, recolor and relayout) carry a short cold layout burst, so `pi` has
+adapted to the new footprints before the compound move is judged as a unit by one Metropolis test.
+The burst stops early for the same reason reorder does — as soon as every eligible buffer is
+resident.
+
+Once no move applies at all (every eligible buffer resident and no structural move
 available), nothing can change the state again, so the cool ends there rather than spending its
 remaining budget.
 

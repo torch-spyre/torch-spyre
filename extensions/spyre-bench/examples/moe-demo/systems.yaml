@@ -3,4 +3,4 @@
 apiVersion: bench/v1alpha1
 kind: System
 metadata: {name: moe-demo-fp16}
-spec: {type: kernel/op-library, backend: spyre, library: torch-spyre, precision: fp16, harness: harness-a, extensions: {spyre: {mode: a}}}
+spec: {type: kernel/op-library, backend: spyre, library: torch-spyre, precision: fp16, harness: kernel-bench, extensions: {spyre: {mode: a}}}

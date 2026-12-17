@@ -15,6 +15,7 @@
 import dataclasses
 import json
 import logging
+import math
 import os
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -76,7 +77,7 @@ def _dedup_syms(
     """First-seen canonicalization of symbol indices.
 
     Multiple SDSCs operating on different slices of the same logical tensor
-    (or the same dimension symbol) emit duplicate symbols that must map to one
+    emit duplicate symbols that must map to one
     function parameter. Returns the sym_idx of the first symbol matching each
     distinct ``key``, in first-seen order, and a map from duplicate sym_idx to
     its canonical (first-seen) sym_idx.
@@ -108,17 +109,15 @@ def _merge_loop_symbol_maps(specs, attr: str) -> dict:
     Both ``count_symbol_bounds`` and ``count_symbol_sources`` are per-loop, but a
     bundle declares ONE parameter per dimension, so the maps have to agree.
 
-    Conflicting values raise rather than silently picking one. For bounds that
-    means two loops disagree about a dimension's max or tile size, and the
-    parameter would be wrong for one of them. For sources it means two loops read
-    the same dimension off different launch arguments, and the parameter would
-    bind from the wrong tensor.
+    Bounds are ``(max, tile_size)``. Loops over one dimension may use different
+    tile sizes: the parameter then declares the lcm of their tile sizes as its
+    granularity, the one size every loop's tiles divide, and each loop keeps its
+    own step (see ``_loop_level``). Such a dimension uploads its correction whole
+    (``_mixed_tile_dims``). The maximum is the dimension's own and has to agree,
+    so a different maximum still raises.
 
-    The bounds conflict becomes reachable the moment tile sizes are chosen per
-    kernel, and the right answer then is the lcm of the steps together with the
-    rule that every tile size divides the declared granularity. Until that
-    exists, refusing is correct and deliberately stricter than necessary: it also
-    rejects the legal case where both steps divide the granularity.
+    Sources raise on any conflict: two loops reading the same dimension off
+    different launch arguments would bind the parameter from the wrong tensor.
 
     Values are normalised to tuples, because the reload path reconstructs them
     from generated source and a sequence literal there is not required to come
@@ -129,15 +128,85 @@ def _merge_loop_symbol_maps(specs, attr: str) -> dict:
         for sym_name, raw in (getattr(loop, attr, None) or {}).items():
             value = tuple(raw)
             existing = merged.get(sym_name)
-            if existing is not None and existing != value:
-                raise Unsupported(
-                    f"two loops in one kernel disagree about {sym_name}: "
-                    f"{attr} is {existing} on one and {value} on another. A "
-                    f"bundle declares one parameter per dimension, so it cannot "
-                    f"serve both. See _merge_loop_symbol_maps."
-                )
-            merged[sym_name] = value
+            if existing is None or existing == value:
+                merged[sym_name] = value
+                continue
+            if attr == "count_symbol_bounds" and existing[0] == value[0]:
+                merged[sym_name] = (value[0], math.lcm(existing[1], value[1]))
+                continue
+            raise Unsupported(
+                f"two loops in one kernel disagree about {sym_name}: "
+                f"{attr} is {existing} on one and {value} on another. A "
+                f"bundle declares one parameter per dimension, so it cannot "
+                f"serve both. See _merge_loop_symbol_maps."
+            )
     return merged
+
+
+def _mixed_tile_dims(specs) -> set[str]:
+    """The loop dimensions, by name, whose loops use more than one tile size.
+
+    The launch cuts a loop correction to ``size / granularity`` slots
+    (``JobPlanStepHostCompute::loopCorrectionPrefix`` in ``csrc/job_plan.cpp``),
+    which assumes one step per dimension. With several steps the declared
+    granularity is their lcm, and an outer loop with a larger tile around an
+    inner loop with a smaller one faulted the device with the cut on. These
+    dimensions are left out of the cut and upload their correction whole.
+    """
+    tiles: dict[str, set[int]] = {}
+    for loop in walk_loop_specs(specs):
+        for sym_name, (_max_value, tile_size) in (
+            loop.count_symbol_bounds or {}
+        ).items():
+            tiles.setdefault(sym_name, set()).add(int(tile_size))
+    return {sym_name for sym_name, sizes in tiles.items() if len(sizes) > 1}
+
+
+def _count_dims(count) -> set[str]:
+    """The names of the dimensions a loop's trip count varies with."""
+    return {str(sym) for sym in getattr(count, "free_symbols", ())}
+
+
+def _outermost_loop_dims(specs) -> set[str]:
+    """The loop dimensions, by name, whose loops have no other loop around them.
+
+    A symbolic loop's program correction holds one copy of its body's flits per
+    candidate trip, and the launch uploads only the copies the current trip
+    count reaches (``JobPlanStepHostCompute::loopCorrectionPrefix`` in
+    ``csrc/job_plan.cpp``). That is right when the dimension's trip is the
+    outermost index of the copies, so that n trips read the first n of them.
+
+    The backend lays a correction's copies out by every loop it keeps around
+    them, outermost loop first. A loop above the outermost loop over the
+    dimension, if the backend keeps it as a loop, therefore puts its own trips
+    outermost, and a prefix of the correction would send the wrong copies.
+    Whether the backend keeps such a loop is its own choice: it always keeps a
+    loop whose count is symbolic or read from device memory, and it unrolls a
+    constant-count loop or not by its unroll setting and cost model. So a
+    dimension is left out as soon as any loop at all sits above its outermost
+    loop, and nothing here depends on what the backend unrolls.
+
+    Loops below the outermost loop over the dimension, of any kind, only
+    multiply what each of its copies holds, so they do not matter.
+    """
+    dims: set[str] = set()
+    enclosed: set[str] = set()
+
+    def walk(entries, enclosing: list) -> None:
+        for entry in entries:
+            if not isinstance(entry, LoopSpec):
+                continue
+            for dim in _count_dims(entry.count):
+                dims.add(dim)
+                outermost = not any(
+                    dim in _count_dims(loop.count) for loop in enclosing
+                )
+                if outermost and enclosing:
+                    enclosed.add(dim)
+            walk(entry.body, [*enclosing, entry])
+
+    walk(specs, [])
+    return dims - enclosed
 
 
 def generate_bundle(
@@ -152,9 +221,7 @@ def generate_bundle(
     entries are supported).
 
     HBM tensor addresses are emitted as runtime symbols (``%sym_N``
-    constants) in ``bundle.mlir``. Dimension symbols (from ``mark_dynamic``)
-    always produce
-    ``!sdscbundle.input_arg<index, granularity=G, max_value=M>`` parameters.
+    constants) in ``bundle.mlir``.
 
     Requires ``config.bundle_symbolic_args`` to be True: the SDSC path
     (this function) unconditionally emits symbolic addresses, but
@@ -175,7 +242,7 @@ def generate_bundle(
       body — there is no ``%pool_base_addr`` function parameter.
     - ``True``: emitted as a ``%pool_base_addr: !sdscbundle.input_arg<index>``
       function parameter (ordered first, before any
-      ``kernel_arg_sym_indices``/``dimension_sym_indices`` params) plus an
+      ``kernel_arg_sym_indices`` params) plus an
       ``sdscbundle.input_arg_extract value from %pool_base_addr`` statement
       producing ``%pool`` as the first statement of the bundle body. The
       caller (``SpyreKernel.call_kernel()``) is then responsible for
@@ -287,20 +354,10 @@ def generate_bundle(
     compiled_iter = iter(compiled)
     addr_counter = [0]
 
-    # Flatten symbol kinds from all SDSCs. sym_idx_to_dim_origin records
-    # (sdsc_idx, ordinal) for each dimension symbol to generate its MLIR name.
-    symbol_kinds: list[SymbolKind] = []
-    sym_idx_to_dim_origin: dict[int, tuple[int, int]] = {}
-    for sdsc_idx, (_, _, _, local_kinds, _) in enumerate(compiled):
-        local_dim_ordinal = 0
-        for lk in local_kinds:
-            if lk.is_dimension:
-                local_dim_ordinal += 1
-                sym_idx_to_dim_origin[len(symbol_kinds)] = (
-                    sdsc_idx,
-                    local_dim_ordinal,
-                )
-            symbol_kinds.append(lk)
+    # Flatten symbol kinds from all SDSCs.
+    symbol_kinds: list[SymbolKind] = [
+        lk for (_, _, _, local_kinds, _) in compiled for lk in local_kinds
+    ]
 
     # Determine whether a pool parameter is needed (any pool symbol present).
     has_pool = any(sk.is_pool for sk in symbol_kinds)
@@ -346,22 +403,6 @@ def generate_bundle(
         for idx in shard_sym_indices
     }
 
-    # Deduplicate dimension symbols by pytorch_sym (same shape var may appear
-    # in every SDSC with a different local ID).
-    dimension_sym_indices, dimension_dup_canonical = _dedup_syms(
-        symbol_kinds,
-        matches=lambda sk: sk.is_dimension,
-        key=lambda sk: sk.pytorch_sym,
-    )
-    # MLIR name for each canonical dimension symbol, e.g. "%sym_0_1".
-    dim_param_names: dict[int, str] = {
-        sym_idx: (
-            f"%sym_{sym_idx_to_dim_origin[sym_idx][0]}"
-            f"_{sym_idx_to_dim_origin[sym_idx][1]}"
-        )
-        for sym_idx in dimension_sym_indices
-    }
-
     # Loop-bound dimensions come from the SPEC TREE, not from symbol_kinds. That
     # distinction is the whole reason this route exists: symbol_kinds is
     # flattened from the compiled SDSCs above, and a loop dimension never enters
@@ -378,6 +419,10 @@ def generate_bundle(
     loop_dim_ssa: dict[str, str] = {
         sym_name: f"%dim_{sym_name}" for sym_name in loop_dim_bounds
     }
+    # The dimensions whose correction upload the launch may cut to the trip
+    # count: the ones whose loops have no other loop around them and share one
+    # tile size.
+    cut_dims = _outermost_loop_dims(specs_list) - _mixed_tile_dims(specs_list)
 
     with open(os.path.join(output_dir, "bundle.mlir"), "w") as f:
         logger.info(f"Generating {f.name}")
@@ -398,20 +443,16 @@ def generate_bundle(
         #     present: one %pool_base_addr !sdscbundle.input_arg<index>
         #     param, emitted first
         #   - one !sdscbundle.input_arg<index> param per kernel tensor arg
-        #   - one !sdscbundle.input_arg<index, granularity=G, max_value=M> param
-        #     per unique dynamic-shape (mark_dynamic) symbol; emitted whenever
-        #     present.
         # Otherwise (default), pool allocation is emitted in the body as
         # device_mem_allocate, not as a function parameter.
         emit_pool_param = has_pool and _spyre_config.frontend_pool_allocation
         # Built in lock-step with the params list so the two can never diverge.
-        # Order: pool (when frontend_pool_allocation), kernel addresses, dimensions.
+        # Order: pool (when frontend_pool_allocation), kernel addresses, shards.
         param_symbol_kinds: list[SymbolKind] = []
         if (
             emit_pool_param
             or kernel_arg_sym_indices
             or shard_sym_indices
-            or dimension_sym_indices
             or loop_dim_bounds
         ):
             params = []
@@ -425,12 +466,6 @@ def generate_bundle(
             for sym_idx in shard_sym_indices:
                 params.append(
                     f"{shard_names[sym_idx]}_addr: !sdscbundle.input_arg<index>"
-                )
-                param_symbol_kinds.append(symbol_kinds[sym_idx])
-            for sym_idx in dimension_sym_indices:
-                dim_sk = symbol_kinds[sym_idx]
-                params.append(
-                    f"{dim_param_names[sym_idx]}_base: {_dim_input_arg_type(dim_sk)}"
                 )
                 param_symbol_kinds.append(symbol_kinds[sym_idx])
             # Last, so adding a loop dimension never shifts an existing
@@ -463,6 +498,7 @@ def generate_bundle(
                     pytorch_sym=sym_name,
                     arg_index=arg_index,
                     dim_index=dim_index,
+                    outermost_loop=sym_name in cut_dims,
                 )
                 params.append(
                     f"{loop_dim_ssa[sym_name]}_base: {_dim_input_arg_type(dim_kind)}"
@@ -500,14 +536,6 @@ def generate_bundle(
                 f"\t\t{name} = sdscbundle.input_arg_extract value from"
                 f" {name}_addr : !sdscbundle.input_arg<index> -> index\n"
             )
-        for sym_idx in dimension_sym_indices:
-            dim_sk = symbol_kinds[sym_idx]
-            name = dim_param_names[sym_idx]
-            f.write(
-                f"\t\t{name} = sdscbundle.input_arg_extract value from"
-                f" {name}_base : {_dim_input_arg_type(dim_sk)} -> index\n"
-            )
-
         # Before the loop constants on purpose: a symbolic bound IS one of these
         # SSA values, so it has to be in scope by the time the loop setup below
         # refers to it.
@@ -551,8 +579,6 @@ def generate_bundle(
         #                         deduped by (sliced_base_ssa, per_core_offset)
         #   - "pool"            → arith.addi %pool, <pool_offset>
         #                         deduped by pool offset value
-        #   - "dimension"       → skipped; replaced by function parameter above,
-        #                         resolved at use-sites via sym_canonical
         #   - anything else     → arith.constant (non-symbolic path)
         # All kernel sym indices to skip during emission (canonical + duplicates).
         kernel_arg_sym_set = set(kernel_arg_sym_indices) | set(kernel_dup_canonical)
@@ -576,14 +602,6 @@ def generate_bundle(
         sym_canonical.update(
             (dup_idx, shard_names[canon_idx])
             for dup_idx, canon_idx in shard_dup_canonical.items()
-        )
-        # Dimension symbols resolve to their input_arg_extract result.
-        sym_canonical.update(
-            (sym_idx, dim_param_names[sym_idx]) for sym_idx in dimension_sym_indices
-        )
-        sym_canonical.update(
-            (dup_idx, dim_param_names[canon_idx])
-            for dup_idx, canon_idx in dimension_dup_canonical.items()
         )
         # slice_addi_emitted[(arg_index, slice_offset)] → SSA name for sliced base
         slice_addi_emitted: dict[tuple[int, int], str] = {}
@@ -655,7 +673,7 @@ def generate_bundle(
                     )
                     pool_addi_emitted[value] = addi_ssa
                 sym_canonical[sym_idx] = pool_addi_emitted[value]
-            elif sk is not None and (sk.is_dimension or sk.is_shard_kernel):
+            elif sk is not None and sk.is_shard_kernel:
                 continue  # replaced by function parameter; resolved via sym_canonical
             else:
                 f.write(f"\t\t%sym_{sym_idx + 1} = arith.constant {value} : index\n")
@@ -1022,9 +1040,9 @@ def _loop_level(
     defining op, and only a constant, a query-map result or a symbol-creation
     result becomes a true symbolic loop count, so an authored divide would land
     on a generic dynamic-loop path instead. Keeping the dimension itself as the
-    bound would also let one dimension parameter drive two loops with different
-    tile sizes, each deriving its own count, but that case is refused today in
-    ``_merge_loop_symbol_maps`` and is not something this emitter supports yet.
+    bound also lets one dimension parameter drive two loops with different tile
+    sizes, each deriving its own count from its own step; the parameter then
+    declares the lcm of the tile sizes (``_merge_loop_symbol_maps``).
 
     Floor versus ceiling does not arise: G divides the size exactly, which the
     declared contract guarantees and the host checks before dispatch.
@@ -1065,7 +1083,7 @@ def _loop_level(
             f"free_symbols="
             f"{sorted(map(str, getattr(count, 'free_symbols', [])))}) is not a "
             "recognized trip-count shape. Expected a symbol divided by an "
-            "integer, or a bare symbol. Extend "
+            "integer, a bare symbol, or a chain of such tilings. Extend "
             "pass_utils.decompose_tiled_count if this shape is legitimate."
         )
 
@@ -1365,22 +1383,12 @@ def _emit_specs(
 
 
 def _extract_symbol_ids(sdsc_json: dict) -> list[int]:
-    """Extract all negative symbol IDs from an SDSC JSON, dimension IDs first.
-
-    Dimension IDs (``dimToSymbolMapping_``) have lower-magnitude negatives than
-    HBM address IDs, so scanning them first keeps ``ids`` sorted naturally.
-    """
+    """Extract all negative symbol IDs from an SDSC JSON."""
     ids: list[int] = []
     seen: set[int] = set()
     for top_val in sdsc_json.values():
         for dsc_entry in top_val.get("dscs_", []):
             for op_val in dsc_entry.values():
-                for dim_syms in op_val.get("dimToSymbolMapping_", {}).values():
-                    for v in dim_syms:
-                        sym_id = int(v)
-                        if sym_id < 0 and sym_id not in seen:
-                            ids.append(sym_id)
-                            seen.add(sym_id)
                 for node in op_val.get("scheduleTree_", []):
                     # NOTE: "hbm" is an sdsc component field and is
                     # distinct from and NOT to be confused with the internal

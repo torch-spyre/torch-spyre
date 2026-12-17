@@ -33,6 +33,7 @@ except ImportError:
 
 
 from torch._inductor.graph import GraphLowering
+from torch._inductor import ir
 from torch._inductor.ir import MultiOutput, Operation
 from torch._inductor.scheduler import BaseSchedulerNode
 
@@ -57,7 +58,11 @@ from .temp_passes import (
 )
 from .wsr.coarse_tile import validate_coarse_tile_groups
 from .wsr.coarse_tile_span_overflow import span_overflow_groups
-from .wsr.for_each_tile_lowering import clear_marker_maps, splice_while_loops
+from .wsr.for_each_tile_lowering import (
+    clear_marker_maps,
+    splice_while_loops,
+    split_multi_ops_in_while_loop_bodies,
+)
 from . import config
 from .propagate_hints import (
     collect_spyre_hints,
@@ -111,12 +116,14 @@ from .loop_node import (
     build_pending_loop_nodes,
     expand,
     has_loop_nodes,
+    known_loop_free,
 )
 from . import loop_scheduler
 from .dedup_constants import dedup_and_promote_constants
 from .read_copy_elision import elide_proven_read_copies
 from .materialize_hinted_views import materialize_hinted_views
 from .wsr.loop_tiling_lowering import tile_groups
+from .precision_cast_barriers import drop_precision_cast_barriers
 from .dump_cost_model import dump_cost_model
 
 # The module as well as the names: ``LAST_REPORT`` is per-thread storage resolved
@@ -124,6 +131,7 @@ from .dump_cost_model import dump_cost_model
 # ``from .cost_model_pass import LAST_REPORT`` would bind one thread's value forever.
 from . import cost_model_pass as cost_model_pass_module
 from .cost_model_pass import CostReport, cost_model_pass
+from .package_key import torch_spyre_key
 from .split_multi_ops import split_multi_ops
 from .element_arrangement import (
     insert_ea_shuffle,
@@ -182,19 +190,26 @@ def _operations_have_spyre_device(operations: list[Operation]) -> bool:
     )
 
 
-def _count_ops(operations) -> int:
-    """Leaf op count; the splice leaves LoopNodes in the real list it returns."""
-    return sum(1 for _ in all_ops(operations))
+def _count_ops(operations: Iterable[Any]) -> int:
+    """How many ops ``operations`` yields (pass ``all_ops`` for the leaf count)."""
+    return sum(1 for _ in operations)
 
 
 def _uuid(passes: list[Callable]) -> Optional[Any]:
-    # A pass is hashed by its own source file, unless it is a wrapper that
-    # declares the real passes it runs via @_runs — then we hash those.
+    # The key covers the whole installed torch_spyre package
+    # (torch_spyre_key, #5149), so an edit to a lowering, the codegen, or _C
+    # invalidates the Inductor caches, not just an edit to a pass.
+    #
+    # A pass is still hashed by its own source file on top of that, unless it
+    # is a wrapper that declares the real passes it runs via @_runs — then we
+    # hash those. The package hash already covers every in-package file; the
+    # per-pass hash remains for a @_runs entry that lives outside the package.
     files = [
         inspect.getfile(fn) for p in passes for fn in getattr(p, "_pass_sources", (p,))
     ]
     # Use dict.fromkeys instead of set for deterministic order.
-    return get_hash_for_files(tuple(dict.fromkeys(files + [__file__])))
+    pass_files = get_hash_for_files(tuple(dict.fromkeys(files + [__file__])))
+    return f"{torch_spyre_key()}:{pass_files}"
 
 
 class _SpyreGraphPassPipeline(CustomGraphPass):
@@ -212,8 +227,11 @@ class _SpyreGraphPassPipeline(CustomGraphPass):
         pipeline = type(self).__name__
         # len(graph.nodes) walks the node list, so only count when recording, and
         # count outside the region being described so the walk is not attributed
-        # to it.
-        counting = timing_recorder.is_enabled()
+        # to it. A profiler trace takes what a region starts with (pass names and
+        # input_nodes become span args); what it ends with is kept only by the
+        # JSON record, so the output counts are only taken for that.
+        recording = timing_recorder.is_enabled()
+        counting = recording or timing_recorder.is_trace_enabled()
         # FX-graph passes are already observed by upstream Inductor's
         # GraphTransformObserver (populates node.meta["from_node"]); no Spyre
         # observer is wrapped here.
@@ -234,10 +252,10 @@ class _SpyreGraphPassPipeline(CustomGraphPass):
                     input_nodes=len(graph.nodes) if counting else 0,
                 ) as event:
                     p(graph)
-                if counting:
+                if recording:
                     event.meta["output_nodes"] = len(graph.nodes)
                     event.meta.update(COUNTERS.since(pass_counts))
-        if counting:
+        if recording:
             pipeline_event.meta["output_nodes"] = len(graph.nodes)
             pipeline_event.meta.update(COUNTERS.since(pipeline_counts))
 
@@ -330,6 +348,9 @@ class CustomPostPasses(_SpyreGraphPassPipeline):
                 strided_stick_slice_to_index_select,
                 mm_to_bmm_pass.apply,
                 bmm_unflatten_pass.apply,
+                # Last, so it also clears marks that an earlier post-grad pass
+                # copied onto a node it created.
+                drop_precision_cast_barriers,
             ]
         )
 
@@ -410,11 +431,16 @@ def _maybe_coarse_tile_span_overflow(graph: GraphLowering) -> None:
     would only produce an HBM-to-HBM copy with no layout-reconciliation
     benefit.
 
+    With span-overflow hints off (the default) only ops taking part in an
+    indirect access are planned; see ``span_overflow_groups``.  That is why the
+    hints flag is not checked here: ``solve_decides_span_overflow_tiling``
+    already returns False while it is set, so this pass keeps those ops.
+
     Under CP-SAT (``solve_decides_span_overflow_tiling``) the pass does nothing:
     ``scratchpad_planning`` runs the planner instead, before the solve, so that
     the solve picks the tilings.
     """
-    if config.ignore_span_overflow_hints or solve_decides_span_overflow_tiling(graph):
+    if solve_decides_span_overflow_tiling(graph):
         return
     groups, dim_hint_assignments = span_overflow_groups(graph)
     apply_planner_tilings(graph, groups, dim_hint_assignments)
@@ -467,7 +493,9 @@ def _flat_operations(graph: GraphLowering, pass_name: str) -> Iterator[None]:
     """
     real = graph.operations
     if not has_loop_nodes(real):
-        yield
+        # No view to install; mark the list so flat_view need not rescan it.
+        with known_loop_free(real):
+            yield
         return
     view = OpsView(real)
     graph.operations = view
@@ -541,6 +569,12 @@ class CustomPreSchedulingPasses:
             # into this compile's ShapeEnv. Runs first so that every pass that
             # reads size bounds sees the declared range.
             apply_reserved_dims_contract,
+            #
+            # Split any fused multi-op body (e.g. lower_trunc's floor(abs(x)))
+            # inside each for_each_tile WhileLoop's own body_subgraph.graph
+            # while that body's FX graph is still intact. Must run before
+            # splice_while_loops, below -- see that function's own docstring.
+            split_multi_ops_in_while_loop_bodies,
             #
             # Convert for_each_tile WhileLoops bodies into inlined IR with loop_infos
             splice_while_loops,
@@ -640,7 +674,9 @@ class CustomPreSchedulingPasses:
             # Invariant: this must run before any pass that could insert a
             # consumer of a sharded buffer (its rejection loops only see the
             # graph as of this point); compute_ops' all-sharded check is the
-            # second net. Every division computes the op's span floors itself.
+            # second net. LX planning tiles only span-overflow groups that touch
+            # no sharded storage (span_overflow_tilings), so it adds no such
+            # consumer. Every division computes the op's span floors itself.
             plan_sharded_hbm,
             _distribute_work,
             #
@@ -713,11 +749,14 @@ class CustomPreSchedulingPasses:
                     )
 
             # Predicted runtime for this graph, or None when config.cost_model is off.
-            # Kept OUTSIDE self.passes on purpose: it only reads the IR, so hashing it
-            # into the Inductor cache key (see _uuid) would invalidate caches for a
-            # report that cannot change the compiled result. The pass stores the report
-            # per-thread, readable as `last_cost_report`, so another pass or an external
-            # tool can compare two plans by total_us without compiling or running it.
+            # Kept OUTSIDE self.passes on purpose: it only reads the IR, so it is not a
+            # graph transform and does not belong in the pass list. Its file is in the
+            # cache key anyway -- _uuid hashes the whole torch_spyre package
+            # (torch_spyre_key), and over-invalidating after an edit is the accepted
+            # trade-off, the one upstream's torch_key() makes too. The pass stores the
+            # report per-thread, readable as `last_cost_report`, so another pass or an
+            # external tool can compare two plans by total_us without compiling or
+            # running it.
             #
             # BEFORE the per-op dump on purpose: the report is the answer -- one number
             # and a per-kernel breakdown -- while the dump is the evidence behind it,
@@ -733,7 +772,7 @@ class CustomPreSchedulingPasses:
                 finalize_work_division_for_scheduler(graph)
 
         # Leaf ops, as the per-pass counts are: the list may now hold LoopNodes.
-        pipeline_event.meta["output_operations"] = _count_ops(graph.operations)
+        pipeline_event.meta["output_operations"] = _count_ops(all_ops(graph.operations))
         pipeline_event.meta.update(COUNTERS.since(pipeline_counts))
 
     def _run_pass_loop(self, graph: GraphLowering) -> None:
@@ -774,15 +813,17 @@ class CustomPreSchedulingPasses:
                 elapsed_ms = (time.perf_counter() - t0) * 1000
             # Counted after the region closes, so counting is never charged
             # to the work it describes.
-            event.meta["output_operations"] = _count_ops(graph.operations)
+            event.meta["output_operations"] = _count_ops(all_ops(graph.operations))
             event.meta.update(COUNTERS.since(pass_counts))
 
         # Opt-in, to name the pass that broke the order once the check after the
-        # last pass has said that one did. Outside the pass's region and its
+        # last pass has said that one did, or that left an op holding a buffer
+        # it replaced. Outside the pass's region and its
         # counter deltas, so neither is charged for the check.
         if config.validate_every_pass:
             with timing_recorder.stage(f"validate:{pipeline}:{pass_name}"):
                 check_operation_order(all_ops(graph.operations), pass_name)
+                check_buffer_references(graph, pass_name)
 
         if logger.isEnabledFor(logging.INFO):
             logger.info(
@@ -902,4 +943,75 @@ def check_final_operation_order(operations: Iterable[Operation], pipeline: str) 
             "rerun with SPYRE_VALIDATE_EVERY_PASS=1 (or "
             "torch_spyre._inductor.config.validate_every_pass = True), which "
             "checks the order after every pass and names the one that broke it."
+        )
+
+
+def _buffer_under(node: object) -> ir.Buffer | None:
+    """The buffer under ``node``'s ``TensorBox``/``StorageBox``/view wrappers."""
+    while isinstance(node, ir.IRNode) and not isinstance(node, ir.Buffer):
+        node = getattr(node, "data", None)
+    return node if isinstance(node, ir.Buffer) else None
+
+
+def stale_buffer_references(graph: GraphLowering) -> list[str]:
+    """One line per extern kernel input, mutation target or ``WhileLoop``
+    carry that is a buffer the graph has since replaced under the same name:
+    the references ``pass_utils._repoint_direct_references`` repoints.
+
+    A pass that rebuilds a buffer as a new object must repoint every op that
+    holds the old one; an op it misses keeps the old object, whose layout no
+    later pass updates (spyre-inference#1942). Graph inputs and constants are
+    not in ``name_to_buffer`` and are not checked.
+    """
+    current = graph.name_to_buffer
+    problems: list[str] = []
+
+    def label(op: Operation) -> str:
+        for get in ("get_name", "get_operation_name"):
+            try:
+                return f"{getattr(op, get)()} ({type(op).__name__})"
+            except Exception:  # noqa: BLE001 - an unnamed op is still reported
+                continue
+        return type(op).__name__
+
+    def check(op: Operation, role: str, node: object, seen: set[int]) -> None:
+        buf = _buffer_under(node)
+        if buf is None or id(buf) in seen:
+            return
+        name = buf.get_name()
+        if name in current and current[name] is not buf:
+            seen.add(id(buf))
+            problems.append(f"{label(op)} {role} is an old copy of {name}")
+
+    for op in all_ops(graph.operations):
+        # Each stale object once per op: a WhileLoop's ``inputs`` repeats its
+        # carries, so the carries go first and name the role.
+        seen: set[int] = set()
+        if isinstance(op, ir.WhileLoop):
+            for attr in ("carried_inputs", "additional_inputs"):
+                for inp in getattr(op, attr, None) or ():
+                    check(op, attr, inp, seen)
+        if isinstance(op, ir.InputsKernel):
+            for inp in op.inputs or ():
+                # An entry may itself be a list of inputs.
+                for item in inp if isinstance(inp, (list, tuple)) else (inp,):
+                    check(op, "input", item, seen)
+        layout = getattr(op, "layout", None)
+        if isinstance(layout, ir.MutationLayoutSHOULDREMOVE):
+            check(op, "mutation target", layout.target, seen)
+    return problems
+
+
+def check_buffer_references(graph: GraphLowering, pass_name: str) -> None:
+    """Raise :class:`InvalidGraphError` if an op holds a buffer the graph has
+    replaced after the pass ``pass_name``.
+
+    Runs after every pre-scheduling pass when ``config.validate_every_pass`` is
+    on, next to :func:`check_operation_order`.
+    """
+    problems = stale_buffer_references(graph)
+    if problems:
+        raise InvalidGraphError(
+            f"after pre-scheduling pass {pass_name}: an op holds a buffer the "
+            "graph has replaced:\n  " + "\n  ".join(problems)
         )

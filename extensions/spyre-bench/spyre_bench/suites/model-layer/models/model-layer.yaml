@@ -1,0 +1,43 @@
+# yaml-language-server: $schema=../../../core/schemas/resources.schema.json
+# The model axis is a slot: the bundle owns where a row's values land, the adopting Project owns
+# which rows exist. `identity.name` comes from the row so each model keeps its own stored series
+# rather than thirty models collapsing into one.
+apiVersion: bench/v1alpha1
+kind: Benchmark
+metadata:
+  name: model-layer
+  description: A model or one of its blocks, timed in prefill, decode and generate.
+spec:
+  type: perf
+  level: layer
+  system: op-library
+  workload:
+    type: kernel/layer
+    model: from-slot
+    layer: full_model
+  matrix:
+    name_template: '{model}/config={config}/mode={mode}'
+    axes:
+      model:
+        slot: models
+        token: '{name}'
+        set:
+          tier: '{tier}'
+          est_hours: '{est_hours}'
+          workload.model: '{model}'
+          # The short name the row is recorded under: the stored series, and a {case.flags.bench_name}
+          # token for runners whose report names a model by that name rather than by its full path.
+          workload.flags.bench_name: '{name}'
+          identity.name: '{name}'
+      config:
+        - token: full-model
+          patch: {workload: {layer: full_model}}
+        - token: one-block
+          patch: {workload: {layer: one_block}}
+      mode:
+        - token: prefill-only
+          patch: {workload: {bucket: [1, 512], flags: {run_mode: prefill_only}}}
+        - token: decode-only
+          patch: {workload: {bucket: [4, 128], flags: {run_mode: decode_only}}}
+        - token: generate
+          patch: {workload: {bucket: [4, 128], flags: {run_mode: generate}}}

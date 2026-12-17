@@ -40,6 +40,15 @@ pass, and ask it everything; after any edit (a list edit or an ``inner_fn``
 rewrite) build a new one. Building one per query inside a loop over candidates
 turns a linear walk into a quadratic one.
 
+``check_current(graph, where=...)`` fails loudly when a program is used after its
+graph's op list or loop structure changed: it compares the leaf ops and their loops
+the program was built from with a fresh program's walk of the graph now. It runs
+only while the loop checks are on (``loop_checker.checking_enabled``) and is a
+no-op, with no walk, otherwise.
+
+Buffer queries: ``accessed_buffers()`` lists the buffers some op names, then
+``uses``, ``runtime_reads`` and ``live_interval`` answer per buffer.
+
 Built from the graph, a program knows the graph's inputs. Built from
 ``graph.operations`` or a list, it answers the loop queries, but a buffer query
 raises ``ValueError`` unless ``input_names`` was given: an input written inside a
@@ -49,11 +58,11 @@ loop is born outside it, which the program could not know otherwise.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 import sympy
-from torch._inductor.dependencies import MemoryDep
+from torch._inductor.dependencies import MemoryDep, ReadWrites
 from torch._inductor.ir import MutationLayoutSHOULDREMOVE, Operation
 
 from .loop_facts import (
@@ -144,24 +153,47 @@ class _Leaf:
 class _BufferIndex:
     """Per-buffer accesses, built once from the program on the first buffer query."""
 
-    __slots__ = ("uses", "readers", "intervals")
+    __slots__ = ("uses", "accessed", "readers", "intervals")
 
     def __init__(self) -> None:
         self.uses: dict[str, list[int]] = {}  # buffer -> sorted distinct slots
+        self.accessed: list[str] = []  # buffers some op names, first access first
         self.readers: dict[str, list[Operation]] = {}  # each reading op once
         self.intervals: dict[str, tuple[int, int] | None] = {}
 
 
 class LoopProgram:
-    """The loop structure of a graph's operations, answered per op."""
+    """The loop structure of a graph's operations, answered per op.
 
-    def __init__(self, source, *, input_names: Iterable[str] | None = None) -> None:
+    A program describes one state of the graph; ``check_current`` raises
+    ``RuntimeError`` when it is used after the graph's ops or the loops they run in
+    changed (only while the loop checks are on)."""
+
+    def __init__(
+        self,
+        source,
+        *,
+        input_names: Iterable[str] | None = None,
+        accesses: Callable[[Operation], ReadWrites] | None = None,
+        exempt_from_depth_check: Callable[[Operation], bool] | None = None,
+    ) -> None:
         """``source`` is a graph, ``graph.operations`` or a list of ops/nodes.
 
         A graph supplies its own input names. For any other source, a buffer query
         needs ``input_names`` (``()`` when the ops touch no graph input) and raises
         ``ValueError`` without it. Giving both a graph and ``input_names`` raises
-        ``ValueError``."""
+        ``ValueError``.
+
+        The last two are for an adapter that answers over another IR level (see
+        ``scheduled_queries``). ``accesses`` gives an op's reads and writes in place
+        of ``op_read_writes``, so accesses that level records (a scheduler's fake
+        dependencies) go through the same rules. An op for which
+        ``exempt_from_depth_check`` is true skips the check that its ``loop_depth``
+        is the number of loops it runs in, and its writes are not judged as
+        advancing: it must be one that writes no data (an allocation-only op the
+        schedule placed outside its loops)."""
+        self._accesses = accesses or op_read_writes
+        self._exempt = exempt_from_depth_check or (lambda op: False)
         graph_inputs = getattr(source, "graph_input_names", None)
         if graph_inputs is not None and input_names is not None:
             raise ValueError(
@@ -185,6 +217,55 @@ class LoopProgram:
         self._pending: dict[tuple[int, ...], Loop] = {}
         self._span: dict[int, list[int]] = {}  # id(loop) -> [first, last]
         self._walk(list(source), ())
+        self._built_from = self._fingerprint()
+
+    def _fingerprint(self) -> tuple:
+        """Per leaf, the op's identity and its loops' (a node's identity, or a
+        pending loop's group path)."""
+        return tuple(
+            (
+                id(leaf.op),
+                tuple(
+                    id(lp.node) if lp.node is not None else lp.path for lp in leaf.loops
+                ),
+            )
+            for leaf in self._leaves
+        )
+
+    def check_current(self, source, *, where: str) -> None:
+        """Raise ``RuntimeError`` if ``source`` no longer has the leaf ops (in order)
+        and loop structure this program was built from. ``source`` is what
+        ``__init__`` takes. ``where`` names the caller. A no-op, with no walk,
+        unless the loop checks are on.
+
+        A fresh ``LoopProgram`` walks the source, so both sides come from the same
+        walk. An op inserted, removed, reordered or reconstructed is caught, and so
+        is a change of loop structure (an op wrapped in a new node, or moved into or
+        out of a body); a change made in place to the same op object or node is not,
+        including a trip count changed in place. Adding or removing an empty
+        ``LoopNode`` is not caught either; that is harmless, since an empty node has
+        no ops and no span. A source the fresh walk cannot walk at all raises the
+        same error, with the walk's exception chained."""
+        # Imported here, not at the top, so a patch of
+        # ``loop_checker.checking_enabled`` takes effect (no import cycle exists).
+        from .loop_checker import checking_enabled
+
+        if not checking_enabled():
+            return
+        stale = (
+            f"{where}: this LoopProgram is stale: the graph was edited after the "
+            "program was built (ops inserted, removed, reordered or re-nested); "
+            "build a new LoopProgram after an edit"
+        )
+        try:
+            now = LoopProgram(source)._built_from
+        except Exception as e:
+            raise RuntimeError(
+                f"{where}: this LoopProgram is stale, or the graph can no longer be "
+                f"walked: {type(e).__name__}: {e}"
+            ) from e
+        if now != self._built_from:
+            raise RuntimeError(stale)
 
     def _record(self, loop: Loop, slot: int) -> None:
         s = self._span.get(id(loop))
@@ -307,8 +388,12 @@ class LoopProgram:
         return loop
 
     # Buffer queries. The index is built lazily on the first one. The index
-    # belongs to this program; after an edit, build a new program (a stale one is not
-    # detected).
+    # belongs to this program; after an edit, build a new program. While the loop
+    # checks are on, ``check_current`` detects a change to the op list (an op's
+    # identity or order) or to the loop structure (the loops each op runs in). A
+    # rewrite that reconstructs an op (as ``redirect_computed_buffer_reads`` does)
+    # gives a new op and is caught; a change made in place to the same op object
+    # (its ``inner_fn`` or accesses) is not.
 
     def input_names(self) -> tuple[str, ...]:
         return self._known_inputs()
@@ -332,17 +417,20 @@ class LoopProgram:
         for leaf in self._leaves:
             op = leaf.op
             slot = leaf.slot
-            rw = op_read_writes(op)
+            rw = self._accesses(op)
             written = {d.name for d in rw.writes}
             read = {d.name for d in rw.reads}
-            for name in written | read:
+            # Reads then writes, in the op's own order (an OrderedSet), so the
+            # buffers' first-access order does not depend on PYTHONHASHSEED.
+            for name in dict.fromkeys(d.name for d in (*rw.reads, *rw.writes)):
                 slots.setdefault(name, set()).add(slot)
                 # The earliest leaf makes the buffer (the first one on a tie); one
                 # op that reads and writes it counts as a write.
                 cur = first.get(name)
                 if cur is None or slot < cur[0]:
                     first[name] = (slot, op, name in written)
-            if is_looped(op) and not runs_once_outside_loops(op):
+            exempt = self._exempt(op)
+            if is_looped(op) and not runs_once_outside_loops(op) and not exempt:
                 depth = loop_depth(op)
                 if depth != len(leaf.loops):
                     # The write's loop variables are paired with the op's levels;
@@ -353,7 +441,7 @@ class LoopProgram:
                         f"(loop_depth) but it runs in {len(leaf.loops)} loop(s): "
                         "its membership and its placement disagree"
                     )
-            if leaf.loops:
+            if leaf.loops and not exempt:
                 # A write that moves to the next tile each trip leaves the earlier
                 # tiles to survive the rest of the loop: the buffer is live over the
                 # outermost loop whose variable the write index uses. Every
@@ -373,6 +461,7 @@ class LoopProgram:
                         advancing.setdefault(name, []).append(leaf.loops[k])
             for name in read:
                 index.readers.setdefault(name, []).append(op)
+        index.accessed = list(slots)
         for name in inputs:
             slots.setdefault(name, set())
         index.uses = {name: sorted(ts) for name, ts in slots.items()}
@@ -428,6 +517,13 @@ class LoopProgram:
         self._index = index
         return index
 
+    def accessed_buffers(self) -> list[str]:
+        """Names of the buffers some op reads or writes, in order of first access.
+
+        A graph input no op names is not listed (``uses`` answers ``[]`` for it);
+        ``input_names`` lists the inputs."""
+        return list(self._buffers().accessed)
+
     def uses(self, buffer: str) -> list[int]:
         """Sorted distinct slots of the ops that read or write ``buffer``."""
         return list(self._buffers().uses.get(buffer, ()))
@@ -452,7 +548,9 @@ class LoopProgram:
         every trip does not widen. Every ``MemoryDep`` write of an op is judged; one
         whose variables cannot be paired with its loops widens to the outermost
         loop. An op whose ``loop_depth`` is not the number of loops it runs in
-        raises ``RuntimeError`` when the index is built.
+        raises ``RuntimeError`` when the index is built. An op for which the
+        program's ``exempt_from_depth_check`` is true is the exception to both: it
+        skips the depth check and its writes are not judged.
 
         The interval is per buffer name, with one exception. An in-place write
         (``MutationLayoutSHOULDREMOVE``) is named for its own op, but its tiles land

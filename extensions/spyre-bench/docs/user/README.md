@@ -43,6 +43,7 @@ Features move from design to use at different speeds. Each guide marks what it d
 | look at last night's run | [Checking a nightly run](check-nightly.md) |
 | compare two runs, two builds, two environments | [Comparing](compare.md) |
 | compare against a number that is not ours | [References](references.md) |
+| compare the torch-spyre and sendnn stacks | [Comparing stacks](compare-stacks.md) |
 | test whether CPU pinning matters | [Pinning experiments](pinning.md) |
 | find the slow rank or kernel of a multi-card run | [Multi-card and trace debugging](multi-card-trace.md) |
 | read accuracy or parity results | [Quality results](quality.md) |

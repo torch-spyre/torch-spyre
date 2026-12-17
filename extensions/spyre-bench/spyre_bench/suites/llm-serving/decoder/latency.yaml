@@ -1,0 +1,44 @@
+# yaml-language-server: $schema=../../../core/schemas/resources.schema.json
+# One batch end to end. `tensor_parallel` is read from the System the row names,
+# so the card count is written once; input_len and output_len are the workload's
+# own, so the stored id and the definition cannot disagree.
+apiVersion: bench/v1alpha1
+kind: Benchmark
+metadata:
+  name: latency
+  description: One batch end to end, at a declared input and output length.
+spec:
+  type: perf
+  level: model
+  system: from-slot
+  workload:
+    type: llm/latency
+    flags: {bench_type: latency}
+    shape: {batch_size: 1, input_len: 64, output_len: 64}
+    load: {executor: iterations, iterations: 2, warmup_iterations: 1}
+  run:
+    cache: warm
+  context:
+    length_mode: fixed
+    token_basis: tokenizer
+  identity:
+    mode: ingest
+    profile: serve
+    discriminators:
+      - {key: run_mode, value: latency}
+      - {key: input_len, from: case.shape.input_len}
+      - {key: output_len, from: case.shape.output_len}
+  matrix:
+    name_template: '{case}'
+    axes:
+      case:
+        slot: decoder_latency
+        token: '{name}'
+        set:
+          tier: '{tier}'
+          est_hours: '{est_hours}'
+          system: '{system}'
+          environment: '{environment}'
+          workload.shape.input_len: '{input_len}'
+          workload.shape.output_len: '{output_len}'
+          identity.name: '{name}'
