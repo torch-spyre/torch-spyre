@@ -1308,8 +1308,11 @@ class IngestHandoffTests(unittest.TestCase):
 
     def test_default_commands_per_profile(self):
         recs = {
+            "kernel": ("--xml-dir", "--trigger-type"),
             "perf-kernel": ("--xml-dir", "--trigger-type"),
+            "serve": ("--vllm-results-dir", None),
             "vllm": ("--vllm-results-dir", None),
+            "serve-sweep": ("--vllm-results-dir", None),
             "vllm-sweep": ("--vllm-results-dir", None),
             "generic": ("--benchmarks-dir", None),
             None: ("--benchmarks-dir", None),
@@ -1323,7 +1326,7 @@ class IngestHandoffTests(unittest.TestCase):
                 argv = cmd["argv"]
                 self.assertEqual(argv[:5], [sys.executable, "-I", "-m", "spyre_clickhouse_ingest", "results"])
                 self.assertIn(flag, argv)
-                if profile == "perf-kernel":
+                if profile in ("kernel", "perf-kernel"):
                     self.assertEqual(argv[argv.index("--run-id") + 1], RUN)
                 else:
                     self.assertNotIn("--run-id", argv)
@@ -1340,6 +1343,43 @@ class IngestHandoffTests(unittest.TestCase):
                 if extra:
                     self.assertIn(extra, argv)
                 self.assertEqual(argv[-2:], ["--schema", "v2"])
+
+    def test_case_identity_props_reads_the_dataset_and_environment(self):
+        rec = {"environment": "spyre-1card",
+               "case_props": {"input.a.dataset": "trace-db2", "input.b.dataset": "trace-cics",
+                              "input.a.subset": "x", "system.tp": "1"}}  # fmt: skip
+        self.assertEqual(run_cmd.case_identity_props(rec), ("trace-cics,trace-db2", "spyre-1card"))
+        self.assertEqual(run_cmd.case_identity_props({}), ("", ""))
+
+    def test_vllm_ingest_carries_the_cases_dataset_and_environment(self):
+        """The vLLM producer never sees these in the raw JSON, so the engine passes them to the ingest
+        as bundle props; they are labels, not hash inputs (see the ingest's CASE_PROPS)."""
+        ctx = ingest_ctx()
+        rec = {"name": "c", "id_profile": "serve", "ingest": None, "environment": "spyre-4card",
+               "case_props": {"input.prompts.dataset": "trace-cics", "system.tp": "4"}}  # fmt: skip
+        outs = [{"name": "c", "status": "ok", "dir": "cases/c"}]
+        argv = run_cmd.ingest_commands(outs, {"c": rec}, ctx)[0]["argv"]
+        props = [argv[i + 1] for i, a in enumerate(argv) if a == "--bundle-prop"]
+        self.assertEqual(props, ["dataset=trace-cics", "machine_config=spyre-4card"])
+
+    def test_a_generic_or_custom_ingest_carries_no_case_props(self):
+        ctx = ingest_ctx()
+        outs = [{"name": "c", "status": "ok", "dir": "cases/c"}]
+        for rec in (
+            {"name": "c", "id_profile": "generic", "ingest": None, "environment": "spyre-4card"},
+            {"name": "c", "id_profile": "serve", "ingest": ["tool", "{case}"], "environment": "spyre-4card"},
+        ):
+            with self.subTest(rec=rec):
+                argv = run_cmd.ingest_commands(outs, {"c": rec}, ctx)[0]["argv"]
+                self.assertNotIn("--bundle-prop", argv)
+
+    def test_a_custom_ingest_can_take_the_case_props_as_tokens(self):
+        ctx = ingest_ctx()
+        rec = {"name": "c", "id_profile": "serve", "ingest": ["tool", "{dataset}", "{machine_config}"],
+               "environment": "spyre-4card", "case_props": {"input.prompts.dataset": "trace-cics"}}  # fmt: skip
+        outs = [{"name": "c", "status": "ok", "dir": "cases/c"}]
+        self.assertEqual(run_cmd.ingest_commands(outs, {"c": rec}, ctx)[0]["argv"],
+                         ["tool", "trace-cics", "spyre-4card"])  # fmt: skip
 
     def test_case_ingest_override_and_cli_override_order(self):
         ctx = ingest_ctx()
@@ -1479,10 +1519,9 @@ class IngestFlagTests(unittest.TestCase):
                 )
                 args = parser.parse_args(cmd["argv"][5:])
                 self.assertEqual((args.artifact_id, args.arch, args.schema), (SUBJECT, "x86_64", "v2"))
-                self.assertEqual(args.run_id, RUN if profile == "perf-kernel" else "")
-                self.assertEqual(
-                    args.jenkins_run_key.startswith(f"manual:spyre-bench:{RUN}-"), profile != "perf-kernel"
-                )
+                kernel = profile in ("kernel", "perf-kernel")
+                self.assertEqual(args.run_id, RUN if kernel else "")
+                self.assertEqual(args.jenkins_run_key.startswith(f"manual:spyre-bench:{RUN}-"), not kernel)
 
 
 class PinningTests(unittest.TestCase):

@@ -16,6 +16,7 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 from unittest.mock import MagicMock
 
 import pytest
@@ -50,6 +51,7 @@ from torch_spyre._inductor.loop_facts import (
     node_levels,
     pending_levels,
 )
+from torch_spyre._inductor import loop_node
 from torch_spyre._inductor.loop_node import LoopMember
 from torch_spyre._inductor.loop_node import LoopCarryRecord
 from torch_spyre._inductor.loop_node import (
@@ -67,6 +69,7 @@ from torch_spyre._inductor.loop_node import (
     insert_at_start,
     insert_before,
     insert_on_back_edge,
+    known_loop_free,
     move_after,
     move_before,
     owning_list,
@@ -607,6 +610,51 @@ class TestAccessors(unittest.TestCase):
     def test_flat_view_of_a_plain_list_is_the_list(self):
         ops = [_Op("a"), _Op("b")]
         self.assertIs(flat_view(ops), ops)
+
+    def test_flat_view_skips_the_scan_of_a_list_marked_loop_free(self):
+        # The pass runner marks a loop-free list for one pass, so the per-buffer
+        # helpers that bind flat_view do not each rescan the whole list.
+        ops = [_Op("a"), _Op("b")]
+        with mock.patch.object(loop_node, "has_loop_nodes", side_effect=AssertionError):
+            with known_loop_free(ops):
+                self.assertIs(flat_view(ops), ops)
+            with self.assertRaises(AssertionError):
+                flat_view(ops)
+
+    def test_the_pass_runner_marks_a_loop_free_graph_for_one_pass(self):
+        from torch_spyre._inductor.passes import _flat_operations
+
+        graph = _graph([_Op("a"), _Op("b")])
+        with _flat_operations(graph, "a_pass"):
+            with mock.patch.object(
+                loop_node, "has_loop_nodes", side_effect=AssertionError
+            ):
+                self.assertIs(flat_view(graph.operations), graph.operations)
+        self.assertNotIn(id(graph.operations), loop_node._LOOP_FREE)
+
+    def test_the_mark_belongs_to_that_list_only(self):
+        marked, other = [_Op("a")], [_Op("b"), _node("n", [_Op("c")])]
+        with known_loop_free(marked):
+            with self.assertRaisesRegex(ValueError, "walk_ops"):
+                flat_view(other)
+
+    def test_collapse_clears_the_loop_free_mark(self):
+        # collapse is the one helper that wraps nodes into the list mid-pass
+        # (splice_while_loops); after it, flat_view must refuse the list again.
+        graph = _graph([_Op("a", (0,), [4]), _Op("b", (0,), [4])])
+        with known_loop_free(graph.operations):
+            collapse(graph)
+            with self.assertRaisesRegex(ValueError, "walk_ops"):
+                flat_view(graph.operations)
+
+    def test_build_pending_loop_nodes_clears_the_loop_free_mark(self):
+        graph = _graph([_Op("a", (0,), [4]), _Op("b", (0,), [4])])
+        request_loop_nodes(graph, {0: sympy.Symbol("u0")})
+        with known_loop_free(graph.operations):
+            build_pending_loop_nodes(graph)
+            self.assertTrue(any(isinstance(o, LoopNode) for o in graph.operations))
+            with self.assertRaisesRegex(ValueError, "walk_ops"):
+                flat_view(graph.operations)
 
     def test_flat_view_sees_an_op_inserted_by_a_helper_while_iterating(self):
         a, b, c = _Op("a"), _Op("b"), _Op("c")
