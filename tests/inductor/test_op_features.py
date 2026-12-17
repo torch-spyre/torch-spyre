@@ -47,6 +47,7 @@ from torch_spyre._inductor.cost_model import (
     predict_by_bundle,
     predict_ops,
 )
+from torch_spyre._inductor.optimizer.relayout_edges import relayout_consumer_costs
 from torch_spyre._inductor.scratchpad.plan_solver import CoreDivisionAndTiling
 from torch_spyre._inductor.scratchpad.sa_cooptimizer import _work_slices
 
@@ -101,7 +102,7 @@ class CandidateDivisionTest(TestCase):
             patch("torch_spyre._inductor.cost_features.extract_op_features") as extract,
             patch("torch_spyre._inductor.cost_model.predict_ops", return_value=1.0),
             patch(
-                "torch_spyre._inductor.scratchpad.allocator.op_read_writes",
+                "torch_spyre._inductor.optimizer.relayout_edges.op_read_writes",
                 return_value=SimpleNamespace(reads=[SimpleNamespace(name="weight")]),
             ),
             # The fake op has no read/writes to classify its split axes from;
@@ -124,11 +125,12 @@ class CandidateDivisionTest(TestCase):
 
             # Shortlisting prices only candidate 0, but applicability must still
             # see candidate 1. Otherwise symbolic and concrete prices disagree.
-            CoOptimizingAllocator._relayout_consumer_costs(
+            relayout_consumer_costs(
                 op,
                 divisions,
                 "weight",
                 [SimpleNamespace(consumer_division=0)],
+                CostParams(),
                 program=program,
             )
             extract.assert_called_once()

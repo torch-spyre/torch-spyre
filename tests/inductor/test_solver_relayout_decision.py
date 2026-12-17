@@ -49,10 +49,12 @@ import sympy
 
 pytest.importorskip("ortools")
 
-import torch_spyre._inductor.scratchpad.allocator as allocator_module
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor import config
 from torch_spyre._inductor.loop_node import LoopMember
+from torch_spyre._inductor.cost_model import CostParams
+from torch_spyre._inductor.optimizer import relayout_edges
+from torch_spyre._inductor.optimizer.relayout_edges import relayout_consumer_costs
 from torch_spyre._inductor.pass_utils import PerCoreView
 from torch_spyre._inductor.scratchpad import ilp_solver_ortools, sa_cooptimizer, utils
 from torch_spyre._inductor.scratchpad.allocator import (
@@ -106,7 +108,7 @@ def test_relayout_consumer_costs_prices_the_lx_source_only(monkeypatch):
     an ordinary HBM read too."""
     consumer_op = SimpleNamespace(get_name=lambda: "C")
     monkeypatch.setattr(
-        allocator_module,
+        relayout_edges,
         "op_read_writes",
         lambda op: SimpleNamespace(
             reads=[SimpleNamespace(name="P"), SimpleNamespace(name="other")]
@@ -132,7 +134,7 @@ def test_relayout_consumer_costs_prices_the_lx_source_only(monkeypatch):
         "torch_spyre._inductor.scratchpad.sa_cooptimizer._work_slices",
         fake_work_slices,
     )
-    # _relayout_consumer_costs imports extract_op_features from cost_features
+    # relayout_consumer_costs imports extract_op_features from cost_features
     # by name when it runs, so the patch has to land on that module; patching
     # dump_cost_model's re-export of the same function never reaches it.
     monkeypatch.setattr(
@@ -143,11 +145,12 @@ def test_relayout_consumer_costs_prices_the_lx_source_only(monkeypatch):
         Mock(side_effect=[10.0, 20.0]),
     )
 
-    costs = CoOptimizingAllocator._relayout_consumer_costs(
+    costs = relayout_consumer_costs(
         consumer_op,
         consumer_divs,
         "P",
         candidates,
+        CostParams(),
         program=programs[0],
     )
 
