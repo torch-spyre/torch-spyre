@@ -62,7 +62,6 @@ from .pass_utils import (
     build_operation_alignment_inputs,
     concretize_expr,
     device_coordinates,
-    is_restickify_coords,
     op_read_writes,
     stick_dims,
 )
@@ -144,7 +143,6 @@ def collect_work_division_constraints(
         coarse_tile_local_dim_split_domains,
         direct_read_source_stick_split_domains,
         aligned_ownership_split_domains,
-        restickify_padding_blocked_vars,
         overlapping_window_split_domains,
     )
     return merge_constraint_results(
@@ -526,28 +524,6 @@ def coarse_tile_local_dim_split_domains(
                 pin(n_output_dims + pos, reduction_ranges, raw_base=n_output_dims)
 
     return ConstraintResult(allowed_splits=allowed_splits)
-
-
-def restickify_padding_blocked_vars(
-    ctx: WorkDivConstraintContext,
-) -> ConstraintResult:
-    """Keep an unaligned restickify stick dimension on one core."""
-
-    if (
-        not isinstance(ctx.op.data, Pointwise)
-        or len(ctx.input_tds) != 1
-        or not is_restickify_coords(
-            ctx.input_tds[0].device_coords, ctx.output_td.device_coords
-        )
-    ):
-        return ConstraintResult()
-
-    padded = {
-        dim
-        for dim, stick_size in ctx.stick_vars.items()
-        if concretize_expr(ctx.it_space[dim]) % stick_size
-    }
-    return ConstraintResult(blocked=padded)
 
 
 def _has_ea_tensor(

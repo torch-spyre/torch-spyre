@@ -19,6 +19,8 @@ from typing import TYPE_CHECKING, ClassVar
 
 from torch_spyre._inductor.core_mapping import PerCoreView
 from torch_spyre._inductor.ir import FixedTiledLayout
+from torch_spyre._inductor.optimizer.division_frame import DivisionFrame
+from torch_spyre._inductor.optimizer.flags import Restriction
 
 if TYPE_CHECKING:
     from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
@@ -90,6 +92,9 @@ class CopyOut(Step):
 
 @dataclass(eq=False, kw_only=True)
 class Restickify(Step):
+    # A pinned restickify op the builder turned into a step is judged by the same
+    # rule a pointwise node is.
+    RESTRICTIONS: ClassVar[Restriction] = Restriction.RESTICKIFY_PADDING_UNSPLIT
     CHOSEN = False
     LOCATIONS = frozenset({Memory.LX, Memory.HBM})
     CHANGES = frozenset({"layout"})
@@ -109,6 +114,8 @@ class Restickify(Step):
     write_stick_axis: "Axis | None" = None
     # The divisions the solve chooses from, when the builder was asked for them.
     division_menu: "DivisionMenu | None" = None
+    # What the op was divided by, for the rules that judge its split.
+    division_frame: DivisionFrame | None = None
 
     def accepts(
         self, layout: FixedTiledLayout, view: PerCoreView | None, memory: Memory
