@@ -424,8 +424,11 @@ def owning_list(
 class OpsView(MutableSequence):
     """A flat READ-ONLY view over a nested op list.
 
-    Iteration, ``len``, indexing and ``index`` see the leaf ops in program
-    order, exactly the list a pass saw before nodes existed.  ``append`` (what
+    What a pass gets from ``flat_view(graph.operations)``: ``graph.operations``
+    itself is a :class:`GuardedOperations` during the pipeline, which refuses a
+    read that does not name how it reads. Iteration, ``len``, indexing and
+    ``index`` see the leaf ops in program order, exactly the list a pass saw
+    before nodes existed.  ``append`` (what
     ``GraphLowering.register_operation`` does with a newly lowered op) goes to
     the top level and ``hoist_to_front`` moves ops to the head of the graph.
     ``insert``, ``remove``, item assignment and ``del`` raise ``TypeError``: a
@@ -446,8 +449,8 @@ class OpsView(MutableSequence):
 
     def _flat(self) -> list[ir.Operation]:
         # Cached between edits: passes index the list in loops.  Every edit
-        # goes through this view (no pass knows about nodes), and each
-        # mutating method below drops the cache.
+        # goes through the loop_node helpers or this view's own methods, and
+        # each drops the cache.
         if self._cache is None:
             self._cache = list(all_ops(self.real))
         return self._cache
@@ -659,8 +662,8 @@ def in_building_loop() -> bool:
 # index expression is the caller's: it may use the variable of any enclosing
 # loop, and ``loop_checker`` rule 2 verifies that between passes.
 #
-# Passes are handed a flat :class:`OpsView`, and these functions accept it (and
-# drop its cached order): that is how a pass says WHERE an op belongs without
+# A pass hands these ``graph.operations`` (the guarded container) or a flat
+# :class:`OpsView`, and they accept either (and drop its cached order): that is how a pass says WHERE an op belongs without
 # going through ``view.insert``, which puts the op beside whatever op sits at a
 # flat position. The placement rule is the anchor's:
 #
@@ -855,7 +858,7 @@ def insert_before(
     ``anchor`` may be an ordinary op or a :class:`LoopNode`. Before a node, the
     op runs once, outside the loop; before a body op, it runs every trip.
 
-    ``operations`` may be the flat :class:`OpsView` a pass is handed. Unlike
+    ``operations`` may be ``graph.operations`` or a pass's flat view. Unlike
     ``view.insert(view.index(x), op)``, naming a node puts the op outside it even
     when the node's first member is the next flat op.
 
@@ -892,7 +895,7 @@ def insert_after(
     After a :class:`LoopNode` the op runs once, after the last trip (the
     allocator's post-loop drain). After a body op it runs every trip.
 
-    ``operations`` may be the flat :class:`OpsView` a pass is handed: the op then
+    ``operations`` may be ``graph.operations`` or a pass's flat view: the op then
     goes next to its anchor in the nested list. ``view.insert`` cannot say that, and
     puts an op inserted past the last flat position at the top level, outside the
     loop it was meant for.
