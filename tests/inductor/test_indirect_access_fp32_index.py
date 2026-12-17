@@ -30,7 +30,6 @@ import sys
 
 import pytest
 import torch
-from torch._dynamo.exc import BackendCompilerFailed
 from torch._inductor.exc import InductorError
 from torch._subclasses.fake_tensor import FakeTensorMode
 
@@ -44,8 +43,6 @@ from indirect_access_common import (  # noqa: E402
 from utils_inductor import expects_raise  # noqa: E402
 
 SENCORES = (1, 2, 4, 32)
-
-_COMPILE_ERRORS = (InductorError, BackendCompilerFailed, RuntimeError)
 
 topkvalue = torch.ops.spyre.topkvalue
 non_zero_pos_to_idx = torch.ops.spyre.non_zero_pos_to_idx
@@ -261,7 +258,7 @@ class _Fp32IndexScenarios:
             return out
 
         torch._dynamo.reset()
-        with pytest.raises(_COMPILE_ERRORS, match="exact float32"):
+        with pytest.raises(InductorError, match="exact float32"):
             torch.compile(self._kernel(body, 2))(out, src, idx)
 
     # -- RFC shapes: the index is made by non_zero_pos_to_idx ----------------------------
@@ -342,9 +339,7 @@ class _Fp32IndexScenarios:
             return out
 
         torch._dynamo.reset()
-        with pytest.raises(
-            _COMPILE_ERRORS, match="indices must be int64, byte or bool"
-        ):
+        with pytest.raises(InductorError, match="indices must be int64, byte or bool"):
             torch.compile(kernel)(out, src, idx)
 
     @expects_raise
@@ -355,7 +350,7 @@ class _Fp32IndexScenarios:
             return topkvalue(keys, 1, 1, True)
 
         torch._dynamo.reset()
-        with pytest.raises(_COMPILE_ERRORS, match="needs float32"):
+        with pytest.raises(InductorError, match="needs float32"):
             torch.compile(kernel)(keys)
 
     # -- reading the index back --------------------------------------------------------
@@ -469,7 +464,7 @@ class _Fp32IndexScenarios:
     def test_topkvalue_host_int32_rejects_bf16(self):
         keys = _keys(torch.arange(self.P)).to(torch.bfloat16).to("spyre")
         torch._dynamo.reset()
-        with pytest.raises(_COMPILE_ERRORS, match="needs float32"):
+        with pytest.raises(InductorError, match="needs float32"):
             torch.compile(lambda k: topkvalue(k, 1, 1, True))(keys)
 
     # -- the scan result in arithmetic and with a NaN padval ---------------------------------
@@ -488,7 +483,7 @@ class _Fp32IndexScenarios:
         """Pin the limit: an int constant is a real int32 buffer next to an fp32 one."""
         m = (torch.rand(64, 32) > 0.5).float().to("spyre")
         torch._dynamo.reset()
-        with pytest.raises(_COMPILE_ERRORS, match="IEEE_INT32 operand mixed"):
+        with pytest.raises(InductorError, match="IEEE_INT32 operand mixed"):
             torch.compile(lambda x: non_zero_pos_to_idx(x, 0, -1.0) + 1)(m)
 
     def test_scan_nan_padval_keeps_float(self):
@@ -590,14 +585,14 @@ class _Fp32IndexScenarios:
     def test_index_cast_to_int64_rejected(self):
         """``idx.to(int64)`` would label the fp32 bits int64: rejected, not wrong."""
         for make_idx in (self._scan_col, self._topk_col):
-            with pytest.raises(_COMPILE_ERRORS, match="fp32-held int32 index"):
+            with pytest.raises(InductorError, match="fp32-held int32 index"):
                 self._idx_through(make_idx, lambda i: i.to(torch.int64))
 
     @expects_raise
     def test_index_arithmetic_rejected(self):
         """``idx * 2`` and ``idx + 1`` take an int constant: a real int32 operand."""
         for fn in (lambda i: i * 2, lambda i: i + 1):
-            with pytest.raises(_COMPILE_ERRORS, match="IEEE_INT32 operand mixed"):
+            with pytest.raises(InductorError, match="IEEE_INT32 operand mixed"):
                 self._idx_through(self._scan_col, fn)
 
     def test_topkvalue_default_stays_float(self):
