@@ -40,12 +40,12 @@ from torch._inductor.graph import GraphLowering
 from .logging_utils import get_inductor_logger
 from .loop_node import LoopCarryRecord
 from .loop_node import (
-    LoopNode,
     OpsView,
     all_ops,
     flat_view,
     has_loop_nodes,
     remove_op,
+    walk_ops,
 )
 from .loop_queries import LoopProgram
 from .pass_utils import (
@@ -360,19 +360,14 @@ def elide_loop_carry_self_copies(graph: GraphLowering) -> None:
     # Records live on both storage/update ops and enclosing LoopNodes. Preserve
     # storage_view, origin and sharing by replacing every reference to the exact
     # record, rather than inventing a new outer carry or changing its lifetime.
-    def refresh(entries: list[ir.Operation]) -> None:
-        for entry in entries:
-            if isinstance(entry, LoopNode):
-                entry.carries = tuple(replacements.get(id(c), c) for c in entry.carries)
-                refresh(entry.body)
-            else:
-                carry = getattr(entry, "_loop_carry_record", None)
-                if id(carry) in replacements:
-                    entry._loop_carry_record = replacements[id(carry)]
-
-    real = (
-        graph.operations.real
-        if isinstance(graph.operations, OpsView)
-        else graph.operations
-    )
-    refresh(real)
+    seen: set[int] = set()
+    for entry, enclosing in walk_ops(graph.operations):
+        carry = getattr(entry, "_loop_carry_record", None)
+        if id(carry) in replacements:
+            entry._loop_carry_record = replacements[id(carry)]
+        # A node that lists a carry encloses that carry's update, so visiting
+        # each node through its leaves reaches every listing.
+        for node in enclosing:
+            if id(node) not in seen:
+                seen.add(id(node))
+                node.carries = tuple(replacements.get(id(c), c) for c in node.carries)
