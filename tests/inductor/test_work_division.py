@@ -5479,11 +5479,11 @@ class TestDeferredWorkDivision(unittest.TestCase):
         ortools_states = (
             (False, True) if ortools_family.cp_model is not None else (False,)
         )
-        solvers = ("bestfit", "firstfit", "simulated_annealing", "cpsat")
+        solvers = ("simulated_annealing", "cpsat", "bestfit", "firstfit")
         cases = itertools.product(
             (True, False),
             (True, False),
-            # "bogus" is unknown: select_allocator's ValueError to raise.
+            # The last three are not solvers: select_allocator's ValueError to raise.
             (*solvers, "bogus"),
             ortools_states,
         )
@@ -5510,7 +5510,11 @@ class TestDeferredWorkDivision(unittest.TestCase):
                 except ValueError:
                     # Refused: the compile fails and nothing is planned.
                     allocator = None
-                expected = lx_planning and isinstance(allocator, CoOptimizingAllocator)
+                expected = (
+                    lx_planning
+                    and isinstance(allocator, CoOptimizingAllocator)
+                    and not allocator.pin_divisions
+                )
                 self.assertEqual(
                     allocator_module.solve_decides_work_division(), expected
                 )

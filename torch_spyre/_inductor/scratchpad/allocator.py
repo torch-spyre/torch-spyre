@@ -109,13 +109,6 @@ from torch_spyre._inductor.optimizer.read_back_allocation import (
     read_back_allocation,
 )
 from torch_spyre._inductor.optimizer.tiling import TileSpec
-from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-    BestFitLayoutSolver,
-    FirstFitLayoutSolver,
-)
-from torch_spyre._inductor.scratchpad.simulated_annealing import (
-    SimulatedAnnealingLayoutSolver,
-)
 from torch_spyre._inductor.optimizer.sa_family import SAFamily
 from torch_spyre._inductor.scratchpad.utils import (
     round_up_to_alignment,
@@ -966,20 +959,19 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         size: int,
         pre_optimization_passes: list[ScratchpadOptimizationPass] | None = None,
         post_optimization_passes: list[ScratchpadOptimizationPass] | None = None,
+        pin_divisions: bool = False,
     ):
         """Joint core-division + LX-placement allocator.
 
         Args:
-            layout_planning: Class of a core-division-aware solver -- the
-                OR-Tools ``OrToolsFamily`` (ILP) or ``SAFamily``. This
-                allocator drives the *joint* entry point, so it needs a solver
-                that chooses core divisions rather than a plain
-                ``MemoryPlanSolver``. The
-                ortools-missing fallback to first-fit placement lives in
-                :func:`select_allocator`, which never constructs this
-                allocator without a valid factory.
+            layout_planning: Class of a core-division-aware solver family -- the
+                OR-Tools ``OrToolsFamily`` (ILP) or ``SAFamily``. The
+                ortools-missing fallback to ``SAFamily`` lives in
+                :func:`select_allocator`.
             pre_optimization_passes: Graph passes applied before layout planning.
             post_optimization_passes: Graph passes applied after layout planning.
+            pin_divisions: Keep every op's division as work division committed it,
+                so the solve plans placement, relayouts and tilings only.
         """
         super().__init__(
             layout_planning=layout_planning,
@@ -990,6 +982,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         # Narrow the base's ``type[MemoryPlanSolver]`` annotation: the joint
         # entry point requires the core-division interface.
         self.layout_planning = layout_planning
+        self.pin_divisions = pin_divisions
         # The loop carries the last buffer build tied to their writers.
         self._carry_ownership = CarryOwnership()
         self._decides_lx_relayouts = layout_planning.decides_lx_relayouts()
@@ -1080,7 +1073,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
     def _division_menus(self) -> DivisionMenus:
         """How the divisions the solve chooses from are read, as this solver asks
         for them."""
-        return DivisionMenus(tilings_from_menu=self._tilings_from_menu)
+        return DivisionMenus(
+            tilings_from_menu=self._tilings_from_menu, pin_all=self.pin_divisions
+        )
 
     @property
     def takes_span_overflow_tilings(self) -> bool:
@@ -2038,9 +2033,11 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         return relayouts
 
 
+_LAYOUT_SOLVERS = ("cpsat", "simulated_annealing")
+
+
 def _cpsat_solver_class() -> Any:
-    """``OrToolsFamily``, or ``FirstFitLayoutSolver`` when ortools is
-    unavailable.
+    """``OrToolsFamily``, or ``SAFamily`` when ortools is unavailable.
 
     Resolved to a class once, when the allocator is selected, so the
     capabilities the allocator asks of it are the chosen solver's.
@@ -2055,53 +2052,41 @@ def _cpsat_solver_class() -> Any:
     warn_once(
         logger,
         "cpsat_unavailable",
-        "cpsat layout solver unavailable (%s); falling back to first-fit placement.",
+        "cpsat layout solver unavailable (%s); falling back to the "
+        "simulated_annealing family.",
         ortools_family._CP_MODEL_IMPORT_ERROR or "ortools is not installed",
     )
-    return FirstFitLayoutSolver
+    return SAFamily
 
 
-_PLACEMENT_SOLVERS: dict[str, type[MemoryPlanSolver]] = {
-    "bestfit": BestFitLayoutSolver,
-    "firstfit": FirstFitLayoutSolver,
-    "simulated_annealing": SimulatedAnnealingLayoutSolver,
-}
+def _solver_family_class() -> Any:
+    """The solver family ``config.layout_solver`` names."""
+    if config.layout_solver not in _LAYOUT_SOLVERS:
+        raise ValueError(
+            f"Invalid layout_solver config option '{config.layout_solver}': "
+            "expected 'cpsat' or 'simulated_annealing'."
+        )
+    if config.layout_solver == "simulated_annealing":
+        return SAFamily
+    return _cpsat_solver_class()
 
 
-def select_allocator() -> ScratchpadAllocator:
+def select_allocator() -> CoOptimizingAllocator:
     """Build the scratchpad allocator and inject its layout solver from config.
 
     This is the single place that maps config to an (allocator, solver) pair, so
     the allocators themselves take an explicit solver factory and never inspect
-    config:
+    config. The solver is the family ``layout_solver`` names: ``"cpsat"`` is
+    :class:`OrToolsFamily` (:class:`SAFamily` when ortools is unavailable) and
+    ``"simulated_annealing"`` is :class:`SAFamily`.
 
-    * Without ``co_optimizing_lx_planning``, returns a :class:`ScratchpadAllocator`
-      instance that solves for LX placement only.
-    * With ``co_optimizing_lx_planning``, returns a :class:`CoOptimizingAllocator`
-      instance. ``"simulated_annealing"`` is served by
-      :class:`SAFamily`, the joint work-division + LX engine.
-      Otherwise a core-division-capable factory (currently only ``"cpsat"``, and
-      only when ortools is available) is used directly; every other factory is
-      placement-only, so co-optimization with it raises ``ValueError``.
-
-    The annealer is deliberately its own engine rather than one class in two
-    modes (unlike the cpsat pair, where the same solver simply does less work):
-    the layout-only annealer stays a usable :class:`MemoryPlanSolver`, while the
-    joint engine composes the same packer and adds the division moves. Do not
-    merge them.
+    The allocator is a :class:`CoOptimizingAllocator` either way. Without
+    ``co_optimizing_lx_planning`` it keeps every op's division as work division
+    committed (``pin_divisions``): the same model, solved for placement, relayouts
+    and tilings with a menu of one division per op.
     """
     size = _lx_planning_size()
-
-    if config.layout_solver == "cpsat":
-        solver_cls = _cpsat_solver_class()
-    else:
-        try:
-            solver_cls = _PLACEMENT_SOLVERS[config.layout_solver]
-        except KeyError:
-            raise ValueError(
-                f"Invalid layout_solver config option '{config.layout_solver}'. "
-                f"Valid options are: {', '.join(['cpsat', *_PLACEMENT_SOLVERS])}."
-            )
+    solver_cls = _solver_family_class()
 
     # LxContextSwitchingPass replaces PR3683's blanket "never pin a buffer to
     # LX across an extern kernel" guard with a real fix (bracket the risky
@@ -2118,32 +2103,13 @@ def select_allocator() -> ScratchpadAllocator:
         [LxContextSwitchingPass()] if config.enable_lx_context_switching else []
     )
 
-    if config.co_optimizing_lx_planning:
-        if config.layout_solver == "simulated_annealing":
-            return CoOptimizingAllocator(layout_planning=SAFamily, size=size)
-        if not solver_cls.chooses_core_divisions():
-            raise ValueError(
-                f"co_optimizing_lx_planning=True with layout_solver="
-                f"'{config.layout_solver}' has no core-division-capable "
-                "solver to co-optimize with (this requires layout_solver="
-                "'cpsat' with ortools installed, or "
-                "layout_solver='simulated_annealing'). Set "
-                "co_optimizing_lx_planning=False (or "
-                "CO_OPTIMIZING_LX_PLANNING=0) to use placement-only solving."
-            )
-        # chooses_core_divisions() holds exactly for CoreDivisionLayoutSolver
-        # subclasses (MemoryPlanSolver.__init_subclass__ checks it) and for a
-        # solver family.
-        return CoOptimizingAllocator(
-            layout_planning=solver_cls,
-            size=size,
-            post_optimization_passes=post_optimization_passes,
-        )
-
-    return ScratchpadAllocator(
+    if config.co_optimizing_lx_planning and solver_cls is SAFamily:
+        return CoOptimizingAllocator(layout_planning=SAFamily, size=size)
+    return CoOptimizingAllocator(
         layout_planning=solver_cls,
         size=size,
         post_optimization_passes=post_optimization_passes,
+        pin_divisions=not config.co_optimizing_lx_planning,
     )
 
 
@@ -2152,23 +2118,19 @@ def solve_decides_work_division() -> bool:
     enumerate, so work division can be left to it (``defer_work_division``).
 
     True exactly when :func:`select_allocator` builds a
-    :class:`CoOptimizingAllocator` with a native core-division engine: simulated
-    annealing, or CP-SAT with ortools. Keep the two in step. Every
-    placement-only allocator keeps the committed split as it is.
+    :class:`CoOptimizingAllocator` that does not pin the divisions: with
+    ``co_optimizing_lx_planning`` on and a known ``layout_solver``. An allocator
+    that pins them keeps the committed split as it is.
     """
-    if not (config.lx_planning and config.co_optimizing_lx_planning):
-        return False
-    if config.layout_solver == "simulated_annealing":
-        return True
-    if config.layout_solver == "cpsat":
-        return _cpsat_solver_class().chooses_core_divisions()
-    solver_cls = _PLACEMENT_SOLVERS.get(config.layout_solver)
-    # An unknown solver is select_allocator's error to raise, not this one's.
-    return solver_cls is not None and solver_cls.chooses_core_divisions()
+    return (
+        config.lx_planning
+        and config.co_optimizing_lx_planning
+        and config.layout_solver in _LAYOUT_SOLVERS
+    )
 
 
 def allocator_plans_span_overflow(
-    allocator: ScratchpadAllocator, graph: GraphLowering
+    allocator: CoOptimizingAllocator, graph: GraphLowering
 ) -> bool:
     """Whether LX planning with ``allocator`` runs the span-overflow planner on
     ``graph``, in place of the span-overflow pass, so that the solve picks the
@@ -2213,7 +2175,7 @@ def solve_decides_span_overflow_tiling(graph: GraphLowering) -> bool:
 
 
 def _plan_span_overflow(
-    allocator: ScratchpadAllocator, graph: GraphLowering
+    allocator: CoOptimizingAllocator, graph: GraphLowering
 ) -> SpanOverflowTilings:
     """Run the span-overflow planner here, in place of its pass, when
     ``allocator``'s solve picks the tilings. Otherwise return no tilings.
@@ -2242,7 +2204,7 @@ def _plan_span_overflow(
 
 def scratchpad_planning(
     graph: GraphLowering,
-    allocator: Optional[ScratchpadAllocator] = None,
+    allocator: Optional[CoOptimizingAllocator] = None,
     *,
     lx_relayout_plans: list[LXRelayoutPlan] | None = None,
 ) -> None:
@@ -2324,18 +2286,13 @@ def _infeasible_message(error: InfeasiblePlan, graph: GraphLowering) -> str:
     return f"LX planning proved that no plan meets the constraints. {cause} {error}"
 
 
-def _annealing_allocator(failed: ScratchpadAllocator) -> ScratchpadAllocator:
+def _annealing_allocator(failed: CoOptimizingAllocator) -> CoOptimizingAllocator:
     """The allocator that plans a graph after ``failed``'s solve found no plan: the
-    SA family where the solve chooses divisions, and the layout-only annealer, on
-    the divisions the passes committed, where it does not."""
-    if isinstance(failed, CoOptimizingAllocator):
-        return CoOptimizingAllocator(
-            SAFamily,
-            size=failed.size,
-            post_optimization_passes=failed.post_optimization_passes,
-        )
-    return ScratchpadAllocator(
-        SimulatedAnnealingLayoutSolver,
+    SA family, with the divisions pinned as they were."""
+    assert isinstance(failed, CoOptimizingAllocator)
+    return CoOptimizingAllocator(
+        SAFamily,
         size=failed.size,
         post_optimization_passes=failed.post_optimization_passes,
+        pin_divisions=failed.pin_divisions,
     )

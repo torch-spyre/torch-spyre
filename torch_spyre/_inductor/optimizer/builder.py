@@ -245,6 +245,10 @@ class _Build:
         self.solve = solve
         self.menus = menus
         self.span_overflow_menus = span_overflow_menus
+        # Whether every op's division is held at the one work division committed.
+        self.divisions_pinned = division_is_fixed or (
+            menus is not None and menus.pin_all
+        )
         self.graph = SpyreOptimizationGraph(division_is_fixed=division_is_fixed)
         self.leaf_ops = list(all_ops(lowering.operations))
         self.op_of = {op.get_name(): op for op in self.leaf_ops}
@@ -343,7 +347,7 @@ class _Build:
         node.stick = self._stick(node)
         if isinstance(node, ComputeNode):
             node.core_division = committed_core_division(
-                op, node.axes, self.deferred, self.division_is_fixed
+                op, node.axes, self.deferred, self.divisions_pinned
             )
             context = division_context(op, node=node)
             if context is not None:
@@ -371,7 +375,7 @@ class _Build:
             name=op.get_name(),
             axes=axes,
             core_division=committed_core_division(
-                op, axes, self.deferred, self.division_is_fixed
+                op, axes, self.deferred, self.divisions_pinned
             ),
             split_domain=split_domain(op, axes),
             division_frame=None if context is None else context.frame(),

@@ -100,16 +100,14 @@ The co-optimizer is reached through `CoOptimizingAllocator`
 runs as a pre-scheduling pass: `V.graph` is live but `V.graph.scheduler` is still `None`, so
 fusion hasn't happened yet. The cost model therefore can't read a kernel's real fused grouping
 off the scheduler — it has to *estimate* one from the flat, ordered operation list instead.
-Without `co_optimizing_lx_planning`, each solver can still be selected on its own, but then it
-only *places* buffers against divisions some earlier pass already fixed — it never searches
-divisions itself. The joint behavior is what `CoOptimizingAllocator` adds on top.
+Without `co_optimizing_lx_planning`, the same allocator and the same solver solve the same
+model with every op's division pinned to the one an earlier pass already fixed
+(`pin_divisions`): the solve places buffers, and decides relayouts and tilings, but never
+searches divisions.
 
-`layout_solver`'s options are `"cpsat"`, `"simulated_annealing"`, `"firstfit"`, and
-`"bestfit"`, but only `"simulated_annealing"`, and `"cpsat"` *with `ortools` installed*, are
-natively core-division-capable and reach a purpose-built joint solver directly.
-`select_allocator()` rejects every other combination with a `ValueError` naming the
-supported solvers; set `co_optimizing_lx_planning=False` to use placement-only solving
-instead.
+`layout_solver`'s options are `"cpsat"` and `"simulated_annealing"`. `"cpsat"` without
+`ortools` installed is served by `"simulated_annealing"`, with a warning. `select_allocator()`
+rejects every other value with a `ValueError` naming the two.
 
 ### The production solvers
 

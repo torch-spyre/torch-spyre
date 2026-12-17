@@ -484,10 +484,12 @@ def _drop_read_distance_violations(
 class DivisionMenus:
     """How the joint solve's core-division candidates are enumerated.
 
-    ``tilings_from_menu`` offers coarse tilings on the menu, as the solver asks.
+    ``tilings_from_menu`` offers coarse tilings on the menu, as the solver asks;
+    ``pin_all`` leaves every op the one division work division committed.
     """
 
-    def __init__(self, *, tilings_from_menu: bool) -> None:
+    def __init__(self, *, tilings_from_menu: bool, pin_all: bool = False) -> None:
+        self.pin_all = pin_all
         self._tilings_from_menu = tilings_from_menu
         self._committed_ops: dict[str, Operation] = {}
 
@@ -587,7 +589,9 @@ class DivisionMenus:
 
             aligned: Optional[CoreDivisionAndTiling] = None
             is_enumeration = False
-            if reason == DivisionPins.FP8_GROUP and op.name in fp8_consumer_seeds:
+            if self.pin_all:
+                reason = reason or "divisions pinned"
+            elif reason == DivisionPins.FP8_GROUP and op.name in fp8_consumer_seeds:
                 aligned = self._seed_aligned_division(
                     op,
                     fp8_consumer_seeds[op.name],

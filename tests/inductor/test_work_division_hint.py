@@ -949,7 +949,7 @@ def test_plan_reuse_keeps_materialization_guard_and_retry_recollects():
         mock_patch.object(
             allocator, "plan_allocation", side_effect=allocator_module.SolveError
         ),
-        mock_patch.object(allocator_module, "ScratchpadAllocator") as fallback,
+        mock_patch.object(allocator_module, "_annealing_allocator") as fallback,
     ):
         allocator_module.scratchpad_planning(graph, allocator, lx_relayout_plans=[])
     fallback.return_value.plan_allocation.assert_called_once_with(graph)
@@ -1169,9 +1169,9 @@ def test_restickify_lx_read_requires_the_same_physical_owners():
         "lx_planning": True,
         "allow_all_ops_in_lx_planning": True,
         "lx_planner_relayout": True,
-        "layout_solver": "firstfit",
-        # co_optimizing_lx_planning defaults on; firstfit has no
-        # core-division-capable solver to co-optimize with (select_allocator).
+        "layout_solver": "simulated_annealing",
+        # co_optimizing_lx_planning defaults on; off, the solve keeps every
+        # op's division.
         "co_optimizing_lx_planning": False,
     }
 )
@@ -1421,11 +1421,10 @@ def test_work_division_from_view_examples(
         "lx_planning": True,
         "allow_all_ops_in_lx_planning": True,
         # This checks core-mapping ordering (#4090), not relayout/co-opt --
-        # pin firstfit so the test doesn't also depend on ortools being
+        # pin the annealer so the test doesn't also depend on ortools being
         # installed for the unrelated default cpsat layout_solver, and turn
-        # the co-optimizing path off: firstfit has no core-division-capable
-        # solver to co-optimize with (select_allocator refuses the pair).
-        "layout_solver": "firstfit",
+        # the co-optimizing path off: the solve keeps every op's division.
+        "layout_solver": "simulated_annealing",
         "co_optimizing_lx_planning": False,
     }
 )
@@ -2165,9 +2164,8 @@ def test_lx_relayout_normalizes_ownership_and_lowers_only_in_superdsc():
         "sencores": 32,
         "lx_planning": True,
         "allow_all_ops_in_lx_planning": True,
-        "layout_solver": "firstfit",
-        # firstfit has no core-division-capable solver to co-optimize with
-        # (select_allocator).
+        "layout_solver": "simulated_annealing",
+        # Off, the solve keeps every op's division.
         "co_optimizing_lx_planning": False,
     }
 )
@@ -2292,7 +2290,7 @@ def test_unhinted_moe_down_route_preserves_the_chosen_split():
     assert bmm_sdsc["numWkSlicesPerDim_"]["in"] == 2
     # A paired-buffer solver would gather the finished pieces into LX (see the
     # completed-reduction copy coverage, pending the paired-relayout
-    # machinery's follow-up removal, #7152); under firstfit the boundary stays
+    # machinery's follow-up removal, #7152); with the annealer solving the boundary stays
     # in the HBM pool.
     assert not [spec for spec in specs if spec.completed_producer_cores]
     assert set(down_arg.allocation) == {"hbm_pool"}

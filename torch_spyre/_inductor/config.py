@@ -479,36 +479,25 @@ bundle_symbolic_args: bool = os.environ.get("BUNDLE_SYMBOLIC_ARGS", "1") == "1"
 # Set SPYRE_INDUCTOR_SDSC_CACHE=0 to disable.
 sdsc_cache: bool = os.environ.get("SPYRE_INDUCTOR_SDSC_CACHE", "1") == "1"
 
-# Layout solver class used by default in scratchpad.allocator.ScratchpadAllocator.
-# Options:
-#  "bestfit":      BestFitLayoutSolver,
-#  "firstfit":     FirstFitLayoutSolver,
-#  "simulated_annealing":  SimulatedAnnealingLayoutSolver, or -- when
-#              ``co_optimizing_lx_planning`` is set -- SAFamily, the
-#              joint work-division + LX-placement annealer. Two different
-#              solvers sharing one config value, not one solver in two modes.
+# Layout solver used by the LX planner. Options:
+#  "simulated_annealing":  SAFamily, the work-division + LX-placement annealer.
 #  "cpsat":    OrToolsFamily (OR-Tools CP-SAT joint core-division +
-#              LX placement, minimizing HBM transfer traffic) (default).
+#              LX placement, minimizing HBM transfer traffic) (default); SAFamily
+#              when ortools is not installed.
 #
-# For "cpsat" and "simulated_annealing" the value names a solver *family* whose
-# joint-ness is selected by ``co_optimizing_lx_planning``; the placement-only
-# solvers cannot co-optimize (see ``co_optimizing_lx_planning`` below). The
-# joint "simulated_annealing" solver's search effort is set by
-# ``sa_coopt_restarts`` and ``sa_coopt_steps_per_buffer`` below.
+# The value names a solver *family*. With ``co_optimizing_lx_planning`` off it
+# solves with every op's division pinned to the one work division committed.
+# The "simulated_annealing" solver's search effort is set by
+# ``sa_coopt_restarts`` and ``sa_coopt_steps_per_buffer`` below. Any other value
+# raises ValueError when the planner selects its allocator.
 
-layout_solver: Literal["bestfit", "firstfit", "cpsat", "simulated_annealing"] = (
-    os.environ.get("LAYOUT_SOLVER", "cpsat")  # type: ignore[assignment]
-)
+layout_solver: Literal["cpsat", "simulated_annealing"] = os.environ.get(
+    "LAYOUT_SOLVER", "cpsat"
+)  # type: ignore[assignment]
 
 # The accelerator card the scratchpad optimizer plans for: a key of
 # ``optimizer.hardware.HARDWARE``.
 hardware: Literal["spyre_v1"] = "spyre_v1"
-
-# co_optimizing_lx_planning requires a layout_solver whose solver is natively
-# core-division-capable ("cpsat" with ortools installed, or
-# "simulated_annealing"). Every other combination -- "bestfit"/"firstfit", or
-# "cpsat" without ortools -- raises ValueError in select_allocator(); set
-# co_optimizing_lx_planning=False to use placement-only solving.
 
 # Wall-clock budget for one CP-SAT solve, in seconds, not for the whole pass.
 # The co-optimizing allocator normally passes a cost expression, which is

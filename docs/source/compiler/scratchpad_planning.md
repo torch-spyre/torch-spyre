@@ -9,8 +9,8 @@ working on next.
 Scratchpad planning runs by default. The pass is gated by `lx_planning`,
 which has defaulted to `1` since [#2459](https://github.com/torch-spyre/torch-spyre/pull/2459).
 The OR-Tools CP-SAT solver (`config.layout_solver = "cpsat"`) is the
-default. First-fit and best-fit are available as opt-ins;
-`layout_solver` can also be set from the `LAYOUT_SOLVER` environment
+default; simulated annealing (`"simulated_annealing"`) is the other
+option. `layout_solver` can also be set from the `LAYOUT_SOLVER` environment
 variable.
 
 Co-optimization with work distribution is on by default.
@@ -658,13 +658,14 @@ Once `layout.allocation["lx"]` is set:
 ## Solvers
 
 `config.layout_solver`
-(`"firstfit" | "bestfit" | "cpsat" | "simulated_annealing"`)
+(`"cpsat" | "simulated_annealing"`)
 picks the solver; it defaults from the `LAYOUT_SOLVER` environment
 variable (falling back to `"cpsat"`).
 
 ### FirstFitLayoutSolver and BestFitLayoutSolver
 
-Both solvers see *all* buffers up front, sort them topologically with
+These packers are no longer values of `layout_solver`; the SA family uses
+first-fit to seed its search. Both see *all* buffers up front, sort them topologically with
 ties broken by ascending lifetime, and place them shortest-life-first
 into the free address space.
 
@@ -699,18 +700,15 @@ with no plan names those rules in its error.
 
 It requires the optional `ortools` package
 (`pip install torch-spyre[cpsat]`); when it is missing, the allocator logs
-a warning and falls back to first-fit placement, so a `"cpsat"` request
-without co-optimization always degrades to a correct plan. Without
-co-optimization the CP-SAT solver only *places* buffers on each op's
-pre-determined core division; with `co_optimizing_lx_planning` it is driven
-by the joint `CoOptimizingAllocator` (below), which additionally chooses
-each op's core division -- see [The co-optimizer](co_optimizer.md) for what
-happens to that fallback when `ortools` is missing *and* co-optimization is
-requested.
+a warning and `"cpsat"` is served by the simulated annealing family
+(`SAFamily`). It is driven by the `CoOptimizingAllocator` (below): without
+`co_optimizing_lx_planning` every op keeps the core division an earlier pass
+committed (`pin_divisions`), and with it the solve also chooses each op's core
+division -- see [The co-optimizer](co_optimizer.md).
 
-Those two modes minimize two different objectives:
+The solve minimizes one of two objectives:
 
-- **Placement-only** (no `co_optimizing_lx_planning`): a lexicographic
+- **No cost expression** (the ladder, when the cost objective is unavailable): a lexicographic
   ladder in `_run`, each level pinning the previous level's optimum as a
   constraint before optimizing the next -- (1) minimize total HBM transfer
   traffic, (2) fewest coarse-tiling loop-group cuts, (3) maximize total
@@ -724,7 +722,7 @@ Those two modes minimize two different objectives:
   either way. With no candidate divisions or tilings to choose, levels
   2--5 have nothing left to decide and the solve reduces to that traffic
   term.
-- **Co-optimizing** (`co_optimizing_lx_planning`, the default): the
+- **Cost expression** (the default, with or without `co_optimizing_lx_planning`): the
   objective is instead the symbolic `cost_expr` the allocator builds from
   the analytical cost model -- predicted runtime, not traffic alone, so
   the matmul roofline term can pay for a spill.
@@ -770,21 +768,11 @@ differently.
   solve was to tile are tiled with the planner's tilings first. A solve that
   ends at the time limit with a plan keeps it.
 
-### SimulatedAnnealingLayoutSolver
+### SAFamily
 
-`config.layout_solver = "simulated_annealing"` selects
-`SimulatedAnnealingLayoutSolver`, which takes a first-fit or best-fit
-placement as the initial layout and then runs a simulated-annealing
-search over buffer orderings to reduce fragmentation. Each step reinserts a
-buffer and keeps or rejects the new ordering according to a cooling
-schedule, so the search can escape the local minima that trap the
-single-pass solvers. See
-[Simulated Annealing Layout Planner](simulated_annealing_layout.md) for the
-algorithm and the tunable schedule parameters.
-
-Note this is placement-only. With `co_optimizing_lx_planning` the same config
-value instead selects `SAFamily`, a *different* class that anneals
-the core divisions and the placement jointly. See
+`config.layout_solver = "simulated_annealing"` selects `SAFamily`, which anneals
+the core divisions and the placement jointly (the divisions pinned when
+`co_optimizing_lx_planning` is off). See
 [Joint core-division + LX placement](sa_co_optimization.md).
 
 ## Co-optimization with work-distribution

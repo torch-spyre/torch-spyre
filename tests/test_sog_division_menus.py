@@ -248,3 +248,38 @@ def test_the_solver_divisions_are_the_menu_without_its_pin():
     assert core_division(pending.options[2]) == CoreDivisionAndTiling(
         splits={COLUMN: 8}
     )
+
+
+def test_pin_all_leaves_every_op_the_division_work_division_committed():
+    """With every division pinned, the menu of an op that could be enumerated is
+    its committed division alone, and nothing is enumerated."""
+    op = _computed_stand_in("buf0")
+    graph = SimpleNamespace(operations=[op])
+    menus = DivisionMenus(tilings_from_menu=False, pin_all=True)
+    committed = CoreDivisionAndTiling(splits={ROW: 4})
+    answers = {
+        "is_restickify_op": False,
+        "ops_in_offset_mutation_component": set(),
+        "_fused_layout_group_ops": {},
+        "_fp8_matmul_consumer_seeds": {},
+        "is_cpu_host_buffer": False,
+        "_is_windowed_pool": False,
+        "_is_indirect_access_op": False,
+        "_reads_offset_slice": False,
+        "has_resolved_work_div_hint": False,
+        "_legal_fixed_division": [committed],
+    }
+    with ExitStack() as stack:
+        for name, answer in answers.items():
+            stack.enter_context(patch.object(division_menus, name, return_value=answer))
+        stack.enter_context(
+            patch.object(menus, "_upstream_core_division", return_value=committed)
+        )
+        stack.enter_context(patch.object(menus, "_committed_op", return_value=op))
+        enumerate_divisions = stack.enter_context(
+            patch.object(menus, "_enumerate_core_divisions")
+        )
+        built = menus.build(graph, program=MagicMock())[op.name]
+    enumerate_divisions.assert_not_called()
+    assert built.options == (division_option(committed),)
+    assert built.pin_reason == "divisions pinned"
