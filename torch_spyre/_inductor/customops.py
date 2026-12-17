@@ -27,10 +27,12 @@ from torch_spyre._C import (
     empty_with_layout,
     get_device_dtype,
 )
+from torch_spyre._runtime import ensure_runtime_initialized
 from torch_spyre.ops.eager import compile_once
 from torch_spyre.ops.fallbacks import warn_fallback
 
 from .constants import FP8_E4M3FN_MAX
+from .dtype_ops import DtypeOpTable
 from .errors import Unsupported
 from .linear_attention import (
     DEFAULT_CHUNK_SIZE,
@@ -761,6 +763,20 @@ def _register_stl_as_constant() -> None:
 _register_stl_as_constant()
 
 
+# The dtypes torch.full(device_layout=) takes: every dtype the identity op handles.
+FULL_LAYOUT_DTYPES = DtypeOpTable.identity_dtypes()
+
+
+def check_full_dtype(dtype: torch.dtype) -> None:
+    """Reject a dtype that torch.full(device_layout=) does not take."""
+    if dtype not in FULL_LAYOUT_DTYPES:
+        names = ", ".join(sorted(str(d).split(".")[-1] for d in FULL_LAYOUT_DTYPES))
+        raise TypeError(
+            f"spyre::full_with_layout: device_layout= only supports {names}, "
+            f"got {dtype}"
+        )
+
+
 def check_layout_dtype(layout: SpyreTensorLayout, dtype: torch.dtype) -> None:
     """Reject a layout whose device data format is not the one ``dtype`` uses.
 
@@ -775,6 +791,29 @@ def check_layout_dtype(layout: SpyreTensorLayout, dtype: torch.dtype) -> None:
         )
 
 
+def check_layout_size(layout: SpyreTensorLayout, size: Sequence[int]) -> None:
+    """Reject a layout that was built for a different host shape than ``size``.
+
+    ``empty_with_layout`` does not compare them, so a mismatch would only show as a
+    confusing compile failure or wrong values.  ``valid_elements`` holds the host
+    extent of each host dim (1 for a sparse stick), so the check compares the
+    non-unit values of it with the non-unit extents of ``size``.  Size-1 extents are
+    dropped, so a layout for ``[1, 64]`` passes for ``[64]``, and neither the order of
+    the extents nor the strides is compared.
+    """
+    if not all(type(s) is int for s in size):
+        # A symbolic size: int() would specialize it to a constant and hide the
+        # dynamic dim, and lower_full_with_layout rejects it anyway.
+        return
+    want = sorted(s for s in size if s != 1)
+    have = sorted(int(v) for v in dict(layout.valid_elements).values() if v != 1)
+    if want != have:
+        raise TypeError(
+            f"spyre::full_with_layout: layout {layout} was built for host extents "
+            f"{have}, not size {list(size)}"
+        )
+
+
 # No device_types="spyre" here: this op also runs on CPU (the device.type check
 # below is the intentional fallback), so don't add device_types= to it.
 @torch.library.custom_op("spyre::full_with_layout", mutates_args=())
@@ -785,9 +824,15 @@ def spyre_full_with_layout(
     dtype: torch.dtype,
     layout: SpyreTensorLayout,
 ) -> torch.Tensor:
+    check_full_dtype(dtype)
     check_layout_dtype(layout, dtype)
+    check_layout_size(layout, size)
     if device.type != "spyre":
         return torch.full(list(size), fill_value, dtype=dtype, device=device)
+    # empty_with_layout is a direct pybind11 call and this op takes no tensor
+    # argument, so the dispatcher never starts the runtime for it: bring it up here
+    # or a first-op call fails with "RuntimeContext not created" (issue #6129).
+    ensure_runtime_initialized()
     t = empty_with_layout(tuple(size), layout, dtype, device, False, None)
     t.fill_(fill_value)
     return t
@@ -801,7 +846,12 @@ def _(
     dtype: torch.dtype,
     layout: SpyreTensorLayout,
 ) -> torch.Tensor:
+    check_full_dtype(dtype)
     check_layout_dtype(layout, dtype)
+    check_layout_size(layout, size)
+    # TODO: empty_with_layout follows the layout's stride_map, so for a non-row-major
+    # map the real strides differ from these contiguous ones (only visible on the
+    # eager and aot_eager backends).
     return torch.empty(size, dtype=dtype, device=device)
 
 

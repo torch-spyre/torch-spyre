@@ -75,6 +75,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
 from torch_spyre._inductor.wsr import span_overflow_hint_analysis
 from torch_spyre._inductor.wsr.coarse_tile import reject_nested_loops
 from torch_spyre.constants import DEVICE_NAME
+from torch_spyre._inductor.loop_node import flat_view
 
 from utils_inductor import expects_raise
 
@@ -158,7 +159,7 @@ def compile_span_overflow(fn, args, limit_bytes, *, in_solve=True):
 
     def spy(graph, groups, group_idx_offset=0):
         path = "solve" if in_solve_apply[0] else "pass"
-        before = {op.get_operation_name() for op in graph.operations}
+        before = {op.get_operation_name() for op in flat_view(graph.operations)}
         formed.extend(
             (
                 len(ops),
@@ -171,7 +172,7 @@ def compile_span_overflow(fn, args, limit_bytes, *, in_solve=True):
         result = original(graph, groups=groups, group_idx_offset=group_idx_offset)
         added.extend(
             op.get_operation_name()
-            for op in graph.operations
+            for op in flat_view(graph.operations)
             if op.get_operation_name() not in before
         )
         return result
