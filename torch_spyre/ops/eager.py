@@ -1082,6 +1082,7 @@ def spyre__fill_scalar(
 ) -> torch.Tensor:
     if isinstance(other, complex):
         raise TypeError("spyre fill_ does not support complex fill values")
+    forget_uploaded_range(self)
     fill_tensor(self, float(other))
     return self
 
@@ -1177,6 +1178,7 @@ def spyre__clone(self: torch.Tensor, *, memory_format=None) -> torch.Tensor:
 @torch.library.register_kernel("aten::zero_", ["spyre"])  # type:ignore
 def spyre__zero_(self: torch.Tensor) -> torch.Tensor:
     """Zero out the tensor in-place using device-side FillDMA."""
+    forget_uploaded_range(self)
     fill_tensor(self, 0.0)
     return self
 
@@ -1301,6 +1303,18 @@ def spyre__local_scalar_dense(self):
     return self.cpu().item()
 
 
+def record_uploaded_index_range(src, dst):
+    from torch_spyre.execution import kernel_runner
+
+    kernel_runner.record_uploaded_index_range(src, dst)
+
+
+def forget_uploaded_range(t):
+    from torch_spyre.execution import kernel_runner
+
+    kernel_runner.forget_uploaded_range(t)
+
+
 @torch.library.register_kernel("aten::_copy_from", ["spyre"])
 def spyre__copy_from(self, dst, non_blocking=False):
     if self.numel() == 0:
@@ -1338,8 +1352,11 @@ def spyre__copy_from(self, dst, non_blocking=False):
         self.device.type == "spyre" and dst.device.type == "cpu"
     ):
         copy_tensor(self, dst, non_blocking)
+        if self.device.type == "cpu":
+            record_uploaded_index_range(self, dst)
         return dst
     elif self.device.type == "spyre" and self.device == dst.device:
+        forget_uploaded_range(dst)
         # copy_from_d2d requires torch.compile, which cannot run inside
         # no_dispatch() or 2.14's eager-on-nested-compile tracing regions
         # (e.g. during FakeTensorMode constant propagation). Use a CPU

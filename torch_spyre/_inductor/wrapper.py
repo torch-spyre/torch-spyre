@@ -42,6 +42,7 @@ SPYRE_WRAPPER_IMPORTS = """
                 from torch_spyre._inductor.op_spec import wrapper_sympify as sympify
                 from torch_spyre._inductor.op_spec import TensorArg, TensorWorkDivision, OpSpec, UnimplementedOp, LoopSpec, CountSource, spyre_constant_tensor, spyre_arange_tensor, IndirectAccess, DebugHandle, SourceLoc, ProvenanceTransform
                 from torch_spyre.execution.async_compile import SpyreAsyncCompile
+                from torch_spyre.execution.kernel_runner import check_indirect_index_bounds, forget_uploaded_range
                 from torch_spyre._C import DataFormats, ElementArrangement, SpyreTensorLayout, spyre_empty_with_layout, set_spyre_tensor_layout, _spyre_empty_sharded
                 import subprocess
                 from torch_spyre.ops.eager import _run_compiled_fallback
