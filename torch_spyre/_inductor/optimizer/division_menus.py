@@ -619,8 +619,8 @@ class DivisionMenus:
                 # solve with the planner's tilings.
                 logger.warning(
                     "%s: core-division candidates off its span-overflow menu; "
-                    "falling back to the planner's tilings and first-fit "
-                    "placement",
+                    "falling back to the planner's tilings and the simulated "
+                    "annealing solver",
                     op.name,
                 )
                 raise SolveError(f"{op.name}: candidates off its span-overflow menu")

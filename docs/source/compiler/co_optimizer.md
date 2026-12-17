@@ -336,8 +336,8 @@ the tiled graph's ops, and the placement stands.
   reads is held from the nest's start. Once it picks a tiling, `apply_plan`
   applies it and each op takes the division the solve chose for it, a cut's copy op that of
   the op it drains. A division that splits a dim its tile no longer iterates raises
-  `Unsupported`: the tilings are already applied by then, so the first-fit fallback, which
-  catches only `SolveError`, cannot replan the graph.
+  `Unsupported`: the tilings are already applied by then, so the simulated annealing fallback,
+  which catches only `SolveError`, cannot replan the graph.
 
 - **Simulated annealing**: landed via `#4456` through `#4894`. `OpSplitSpace`'s `TilingSpace`
   half offers each op its tilings; the **flip** move shifts a tiled run's boundary, and the

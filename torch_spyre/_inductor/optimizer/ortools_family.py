@@ -143,6 +143,8 @@ from torch_spyre._inductor.optimizer.hardware import Hardware
 if TYPE_CHECKING:
     from ortools.sat.python import cp_model
 
+    from torch_spyre._inductor.scratchpad.coarse_tiling import TileReads
+
     _CP_MODEL_IMPORT_ERROR = ""
 else:
     # Why ortools failed to import: often a missing dependency of it, not ortools itself.
@@ -164,6 +166,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionBuffer,
     ceil_div,
     LifetimeBoundBuffer,
+    InfeasiblePlan,
     RelayoutCopyBuffer,
     SolveError,
     BufferType,
@@ -214,6 +217,21 @@ _COPY_OUT_IN_HBM = Rule.COPY_OUT_IN_HBM.name
 
 # A lifetime bound: fixed by op order, or chosen by the solve.
 _Bound = Union[int, "cp_model.IntVar"]
+
+
+def _no_plan(
+    solver: "cp_model.CpSolver", status: int, stage: str, model: "TaggedModel"
+) -> SolveError:
+    """The error for a solve that ended without a plan. ``INFEASIBLE`` is a proof
+    that none exists (:class:`InfeasiblePlan`); any other status, ``UNKNOWN`` when
+    the time ran out first, proves nothing, and the allocator solves again."""
+    message = (
+        f"CP-SAT returned {solver.StatusName(status)} without a plan "
+        f"after {solver.WallTime():.2f}s{stage}; {model.rules()}"
+    )
+    if status == cp_model.INFEASIBLE:
+        return InfeasiblePlan(message)
+    return SolveError(message)
 
 
 def _exclusions(buffers: Sequence[LifetimeBoundBuffer], capacity_bytes: int) -> dict:
@@ -297,6 +315,54 @@ class _PlacementUnit:
     end_time: int
     original_offset: int  # offset the solver chose, before bottom-justify
     justified_offset: int = 0  # final justified offset
+
+
+def _tiling_index(
+    model: TaggedModel, sb: "_LifetimeBufferWithCpVars", tilings: list
+) -> "cp_model.IntVar":
+    """The index in ``tilings`` of the tiling ``sb``'s division carries."""
+    var = model.new_int_var(0, len(tilings) - 1, f"tiling_{sb.name}")
+    index = [tilings.index(cd.tiling) for cd in sb.buffer.core_divisions]
+    model.add_element(sb.division, index, var)
+    return var
+
+
+def _misread(
+    model: TaggedModel,
+    producer: "_LifetimeBufferWithCpVars",
+    consumer: "_LifetimeBufferWithCpVars",
+    reads: "TileReads",
+) -> "cp_model.IntVar | bool | None":
+    """Whether ``consumer`` reads ``producer`` out of step with its tiles, when
+    both are tiled: ``None`` if never, ``True`` under every pair of their
+    tilings, else a literal tied to the pair their divisions choose."""
+    p_tilings = list(dict.fromkeys(cd.tiling for cd in producer.buffer.core_divisions))
+    c_tilings = list(dict.fromkeys(cd.tiling for cd in consumer.buffer.core_divisions))
+    tiled = {
+        (i, j)
+        for i, a in enumerate(p_tilings)
+        for j, b in enumerate(c_tilings)
+        if not a.is_untiled and not b.is_untiled
+    }
+    bad = {(i, j) for i, j in tiled if not reads.aligned(p_tilings[i], c_tilings[j])}
+    if not bad:
+        return None
+    if bad == tiled:
+        return True
+    lit = model.new_bool_var(f"misaligned_{producer.name}_{consumer.name}")
+    model.add_allowed_assignments(
+        [
+            _tiling_index(model, producer, p_tilings),
+            _tiling_index(model, consumer, c_tilings),
+            lit,
+        ],
+        [
+            (i, j, int((i, j) in bad))
+            for i in range(len(p_tilings))
+            for j in range(len(c_tilings))
+        ],
+    )
+    return lit
 
 
 @dataclass(frozen=True)
@@ -1089,10 +1155,7 @@ class OrToolsFamily:
         """Solve the model whose objective is the lowered cost expression."""
         status = self._solve_and_record(solver, model, objective=True)
         if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-            raise SolveError(
-                f"CP-SAT returned {solver.StatusName(status)} without a plan "
-                f"after {solver.WallTime():.2f}s; {model.rules()}"
-            )
+            raise _no_plan(solver, status, "", model)
         if (
             config.enable_uniqueness_check
             and status == cp_model.OPTIMAL
@@ -1356,6 +1419,12 @@ class OrToolsFamily:
         An op that can never be tiled -- one with only untiled candidates, or
         no op-output buffer in the solve at all -- always breaks the run, so it
         starts a new *segment* instead of a literal.
+
+        A run also breaks, as ``derive_tiling_groups`` breaks it, at an op that
+        does not read some op of its stretch tile by tile (``TileReads``): the
+        stretch is every op since the nest last changed, so ``joined`` is false
+        there although the nest is the same. Without that break, two ops whose
+        only tilings share a nest but not their tiles have no plan at all.
         """
         position = {
             name: sb.buffer.uses[0]
@@ -1369,6 +1438,7 @@ class OrToolsFamily:
         segment: dict[str, int] = {}
         runs: list[list[str]] = []
         joined_to_prev: dict[str, "cp_model.IntVar"] = {}
+        same_as_prev: dict[str, "cp_model.IntVar"] = {}
         segments = 0
         prev: Optional[str] = None
         for name, pos in sorted(position.items(), key=lambda item: item[1]):
@@ -1383,9 +1453,29 @@ class OrToolsFamily:
                 is_tiled = tiled[name]
                 model.add(prev_loop_id == loop_id).only_enforce_if(same)
                 model.add(prev_loop_id != loop_id).only_enforce_if(same.negated())
+                same_as_prev[name] = same
+                # Each producer of the stretch that ``name`` reads out of step.
+                breaks = []
+                for producer in runs[-1]:
+                    reads = divided[name].buffer.tile_reads.get(producer)
+                    if reads is None:
+                        continue
+                    misread = _misread(model, divided[producer], divided[name], reads)
+                    if misread is None:
+                        continue
+                    after = runs[-1][runs[-1].index(producer) + 1 :]
+                    stretch = [*(same_as_prev[n] for n in after), same]
+                    brk = model.new_bool_var(f"misread_{producer}_{name}")
+                    lits = stretch if misread is True else [*stretch, misread]
+                    model.add_bool_and(lits).only_enforce_if(brk)
+                    model.add_bool_or([lit.negated() for lit in lits]).only_enforce_if(
+                        brk.negated()
+                    )
+                    breaks.append(brk)
                 joined = model.new_bool_var(f"joined_{prev}_{name}")
-                model.add_bool_and([same, is_tiled]).only_enforce_if(joined)
-                model.add_bool_or([same.negated(), is_tiled.negated()]).only_enforce_if(
+                lits = [same, is_tiled, *(b.negated() for b in breaks)]
+                model.add_bool_and(lits).only_enforce_if(joined)
+                model.add_bool_or([lit.negated() for lit in lits]).only_enforce_if(
                     joined.negated()
                 )
                 var = model.new_int_var(0, len(position), f"tile_group_{name}")
@@ -1869,10 +1959,7 @@ class OrToolsFamily:
         def _solve_stage(stage: str) -> int:
             result = self._solve_and_record(solver, model, stage=stage)
             if result not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-                raise SolveError(
-                    f"CP-SAT returned {solver.StatusName(result)} without a plan "
-                    f"after {solver.WallTime():.2f}s ({stage}); {model.rules()}"
-                )
+                raise _no_plan(solver, result, f" ({stage})", model)
             return result
 
         if enc.priced:

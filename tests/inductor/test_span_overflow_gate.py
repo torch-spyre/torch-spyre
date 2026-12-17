@@ -445,12 +445,15 @@ def test_the_solve_takes_the_groups_it_can_and_builds_the_same_loops(case, in_so
 
 @needs_ortools
 def test_a_failed_solve_applies_the_groups_left_to_it():
-    """When the solve fails, the groups left to it are applied before
-    first-fit placement, by the pass's own apply, so the compile still tiles
-    them."""
+    """When the solve fails, the groups left to it are applied before the
+    simulated annealing solver plans the graph, by the pass's own apply, so the
+    compile still tiles them."""
     offered = []
+    real_plan = family_buffers.BufferedFamily.plan
 
-    def fail(solver, cost_expr, joint=True):
+    def fail(solver, cost_expr=None, settings=None, *, joint=True):
+        if type(solver.family).__name__ != "OrToolsFamily":
+            return real_plan(solver, cost_expr, settings, joint=joint)
         offered.append(
             sorted(
                 buf.name
@@ -787,9 +790,9 @@ def _cpsat_allocator():
 def test_lx_planning_runs_the_span_overflow_steps_in_order():
     """Under CP-SAT ``scratchpad_planning`` runs the span-overflow planner. It
     tiles the kept groups with the planner's tilings and passes the menus of the
-    others to the solve. If the solve fails, it tiles those groups too, then
-    divides what the solve left, then runs first-fit placement. The allocator
-    stores none of it: the same one then plans a graph without menus."""
+    others to the solve. If the solve fails, it tiles those groups too, then plans
+    the graph with the SA family. The allocator stores none of it: the same one
+    then plans a graph without menus."""
     allocator, graph, hints = _cpsat_allocator(), object(), [("op", [])]
     stored = dict(vars(allocator))
     tilings = coarse_tiling.SpanOverflowTilings(
@@ -799,14 +802,13 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
     def steps(*, planner_in_pass=False, error=None):
         calls = MagicMock()
         calls.solve.side_effect = error
-        fallback = allocator_module.ScratchpadAllocator
+        fallback = allocator_module.CoOptimizingAllocator
         with (
             mock.patch.multiple(
                 allocator_module,
                 allocator_plans_span_overflow=lambda a, g: not planner_in_pass,
                 span_overflow_tilings=lambda g: tilings,
                 apply_planner_tilings=calls.tile,
-                divide_deferred_ops=calls.divide,
             ),
             mock.patch.object(allocator, "plan_allocation", calls.solve),
             mock.patch.object(fallback, "plan_allocation", calls.fallback),
@@ -824,7 +826,6 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
         tile_kept,
         solve(tilings.menus),
         tile_left,
-        mock.call.divide(graph),
         mock.call.fallback(graph),
     ]
     assert steps(planner_in_pass=True) == [solve({})]
@@ -869,7 +870,8 @@ def test_plan_allocation_passes_the_menus_to_the_candidates_and_the_solve():
 def test_a_candidate_off_the_menu_fails_the_solve_instead_of_the_compile():
     """If the menus give an op with a menu a candidate off that menu
     (here the op became pinned after the filter ran), it raises ``SolveError``.
-    The fallback then tiles with the planner's tilings, so the compile goes on."""
+    The fallback then tiles with the planner's tilings and plans with the SA
+    family, so the compile goes on."""
     op = SimpleNamespace(name="buf0", get_name=lambda: "buf0")
     pins = MagicMock(**{"return_value.reason.return_value": "user work_div hint"})
     with (

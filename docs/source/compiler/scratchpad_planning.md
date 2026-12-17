@@ -189,7 +189,8 @@ Two ordering constraints fix this slot:
   - when it pins the op to a fixed division (a hint, indirect access, a
     host buffer, a layout group, an op it cannot enumerate);
   - after the solve, for an op the solve committed no split to;
-  - before the placement fallback, when the solve fails.
+  - by the simulated annealing solve that replaces a CP-SAT solve that found no
+    plan (below), which chooses the split of every op that is not pinned.
 
   Every op still ends with a committed split, and a pinned op keeps the one
   the pass would have given it.
@@ -259,7 +260,8 @@ fill is left to work division.
 Every other group is tiled with the planner's tilings right away
 (`apply_planner_tilings`), so the solve plans the graph the pass would have
 built for those groups. If the solve fails, `scratchpad_planning` tiles the
-groups left to it with the planner's tilings before first-fit placement.
+groups left to it with the planner's tilings, and a second allocator plans
+the graph with the simulated annealing solver (see "A solve with no plan" below).
 
 The tiling of a group the solve cannot take now runs after `plan_sharded_hbm`,
 work division and `report_output_layouts`, not before them. Under CP-SAT work
@@ -746,6 +748,27 @@ Those two modes minimize two different objectives:
   [The co-optimizer](co_optimizer.md#cost-model) for how both production
   solvers consume the same expression, and
   [Analytical Cost Model](cost_model.md) for the pricing itself.
+
+### A solve with no plan
+
+A CP-SAT solve can end without a plan in two ways, and they are handled
+differently.
+
+- **Proven infeasible.** Keeping every buffer in HBM is always a choice the model
+  allows, so infeasibility does not come from LX capacity. It comes from a
+  decision pinned before the solve that breaks a rule that holds wherever the
+  data lives, such as a hint that splits a padded reduction. No plan can meet the
+  constraints, so the solve raises `InfeasiblePlan` and the compile fails. The
+  message names the rules the model posted and every op that carries a user
+  `spyre_hint(work_div=...)`: a conflict among hints is a request the card cannot
+  meet, and with no hinted op it is a compiler bug.
+- **Anything else** (the time limit passed before any plan was found, or the
+  model was invalid). The allocator logs a warning and `scratchpad_planning`
+  plans the graph again with a second allocator: the simulated annealing solver
+  (`SAFamily`) where the solve chooses divisions, and the layout-only annealer,
+  on the divisions the passes committed, without co-optimization. The groups the
+  solve was to tile are tiled with the planner's tilings first. A solve that
+  ends at the time limit with a plan keeps it.
 
 ### SimulatedAnnealingLayoutSolver
 

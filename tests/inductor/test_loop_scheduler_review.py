@@ -21,7 +21,7 @@ reference:
 
 * work division left to the LX solve (#5695, ``defer_work_division``) and
   committed up front, on seven for_each_tile graphs, and divided by the
-  first-fit fallback when the solve fails;
+  simulated annealing solve that replaces a CP-SAT solve with no plan;
 * a scheduler-time reader of ``graph.operations`` (the LX local-read contract
   at kernel preparation) in a graph that also holds a loop;
 * a dead op inside a live loop, under numerics;
@@ -73,9 +73,11 @@ from torch_spyre._inductor.loop_node import (
 )
 from torch_spyre._inductor.loop_scheduler import LoopSchedulerNode
 from torch_spyre._inductor.scheduler import CountedLoopSchedulerNode
+from torch_spyre._inductor.optimizer.ortools_family import OrToolsFamily
 from torch_spyre._inductor.scratchpad import allocator as allocator_module
 from torch_spyre._inductor.scratchpad import lx_relayout
 from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
+from torch_spyre._inductor.scratchpad.plan_solver import SolveError
 from torch_spyre._inductor.wsr import for_each_tile
 from torch_spyre._inductor.loop_node import top_level
 
@@ -402,51 +404,36 @@ def test_work_division_with_and_without_deferral(case, solve_decides):
 
 @pytest.mark.parametrize("case", ["split_k", "nested_online_softmax"])
 def test_deferred_division_when_the_solve_fails(case):
-    """On these graphs the solve commits every deferred op, so
-    ``divide_deferred_ops`` divides nothing.  When the solve fails, the
-    first-fit fallback calls it with every op still deferred, loop bodies
-    included: each body op must be divided, as when the pass runs up
-    front."""
+    """On these graphs the CP-SAT solve commits every deferred op.  When it
+    fails, the simulated annealing solve that replaces it starts with every op
+    still deferred, loop bodies included: each body op must end divided, as when
+    the pass runs up front."""
     fn, make_args, extra_patch = _CASES[case]
     left: list = []
-    real_divide_all = allocator_module.divide_deferred_ops
-
-    def divide_all(graph):
-        left.append(set(work_division.deferred_work_division(graph)))
-        real_divide_all(graph)
-        # Nothing the pass recorded is left undecided.
-        assert not work_division.deferred_work_division(graph)
+    real_solve = allocator_module.CoOptimizingAllocator._solve
 
     def fail(self, solver, graph, **kwargs):
-        raise allocator_module.SolveError("forced by the test")
+        if self.layout_planning is OrToolsFamily:
+            left.append(set(work_division.deferred_work_division(graph)))
+            raise SolveError("forced by the test")
+        return real_solve(self, solver, graph, **kwargs)
 
     @contextlib.contextmanager
     def patch():
-        with (
-            mock.patch.object(allocator_module, "divide_deferred_ops", divide_all),
-            mock.patch.object(allocator_module.CoOptimizingAllocator, "_solve", fail),
-        ):
+        with mock.patch.object(allocator_module.CoOptimizingAllocator, "_solve", fail):
             yield
-
-    def upfront():
-        return config.patch({"co_optimizing_lx_planning": False})
 
     args = make_args()
     nodes = _compile(fn, args, patch)
-    # The fallback really divided body ops (everything was still deferred).
+    # The solve failed with the loop bodies' ops still deferred ...
     assert left and all(any("while_loop_body" in n for n in names) for names in left)
     _assert_compiled_with_nodes(nodes)
-    # And each op got the split the pass gives it when it runs up front.
-    # (The first-fit fallback may add ops of its own, so compare the ops the
-    # two compiles share; every body op is among them.)
-    reference = _compile(fn, args, upfront)
-    shared = nodes["splits"].keys() & reference["splits"].keys()
-    assert {n for n in nodes["splits"] if "while_loop_body" in n} <= shared
-    assert {n: nodes["splits"][n] for n in shared} == {
-        n: reference["splits"][n] for n in shared
-    }
+    # ... and each of them ended with a committed split.
+    body = {_mask(n) for names in left for n in names if "while_loop_body" in n}
+    assert body & nodes["splits"].keys()
+    assert all(nodes["splits"][n] != "None" for n in body & nodes["splits"].keys())
     # The answer.  Greedy placement used to give a wrong one on
-    # nested_online_softmax (#6633); the first-fit fallback does not.
+    # nested_online_softmax (#6633).
     _assert_matches_cpu(fn, args, nodes["out"])
 
 

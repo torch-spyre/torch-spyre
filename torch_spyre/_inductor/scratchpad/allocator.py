@@ -32,7 +32,7 @@ from torch_spyre._C import get_device_size_in_bytes
 from torch_spyre._inductor.work_division import (
     OpSplitSpace,
     build_op_split_space,
-    divide_deferred_ops,
+    has_work_div_hint,
 )
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.loop_facts import JOINT_TILING_AND_DIVISION_ATTR
@@ -43,6 +43,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionLayoutSolver,
     LifetimeBoundBuffer,
     MemoryPlanSolver,
+    InfeasiblePlan,
     SolveError,
     BufferType,
     RelayoutCopyBuffer,
@@ -1708,7 +1709,11 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             if isinstance(op, ComputedBuffer):
                 buffer.tile_sizes = _uneven_tile_sizes(op, buffer)
                 buffer.padded_extents = _uneven_padded_extents(op, buffer)
-            if self._solver_chooses_tilings and isinstance(op, ComputedBuffer):
+            # Where a run of one nest breaks, for whichever solver picks tilings:
+            # off its split space or off the menu.
+            if (self._solver_chooses_tilings or self._tilings_from_menu) and isinstance(
+                op, ComputedBuffer
+            ):
                 buffer.tile_reads = self._tile_reads(graph, op, op_by_name)
             buffers.append(buffer)
         buffers.extend(self._relayout_copy_buffers(buffers, self.size))
@@ -2263,35 +2268,74 @@ def scratchpad_planning(
             lx_relayout_plans=lx_relayout_plans,
             span_overflow_menus=span_overflow.menus,
         )
+    except InfeasiblePlan as error:
+        raise InfeasiblePlan(_infeasible_message(error, graph)) from error
     except SolveError as error:
-        # Strong exception guarantee: SolveError comes from the solve, or from the
-        # span-overflow menu check before it (``_division_map``), before the
-        # allocator commits divisions, relayouts or addresses, and select_allocator
-        # configures no pre-passes. The one change to the graph before it is
-        # _plan_span_overflow's: the span-overflow groups the solve cannot take,
-        # tiled with the planner's tilings, which the fallback keeps. So the
-        # first-fit fallback replans the graph with the work divisions already
-        # committed and plans no LX relayouts: no placement-only solver
-        # supports paired buffers.
+        # The solve ended with no plan and no proof that none exists, in time or
+        # for a reason of its own. Strong exception guarantee: SolveError comes
+        # from the solve, or from the span-overflow menu check before it
+        # (``DivisionMenus.build``), before the allocator commits divisions,
+        # relayouts or addresses, and select_allocator configures no pre-passes.
+        # The one change to the graph before it is _plan_span_overflow's: the
+        # span-overflow groups the solve cannot take, tiled with the planner's
+        # tilings, which the fallback keeps. So a second allocator can plan the
+        # graph from the start.
         # Keep the failed allocator's post-allocation passes: select_allocator
         # adds LxContextSwitchingPass under the same flag that lets residency skip
         # the extern-kernel liveness guard, so dropping it would leave LX buffers
         # unprotected across FallbackKernel calls.
-        logger.info(
-            "LX layout solve failed with layout_solver=%s (%s); falling back to "
-            "first-fit LX placement with the committed work divisions, without "
-            "LX relayouts",
+        logger.warning(
+            "LX layout solve failed with layout_solver=%s (%s); planning with the "
+            "simulated annealing solver instead",
             config.layout_solver,
             error,
         )
-        # Tile and divide what was left to the failed solve, in that order, so
-        # first-fit placement plans the graph the passes would have built.
+        # Tile what was left to the failed solve, as the pass would have.
         apply_planner_tilings(
             graph, span_overflow.left, span_overflow.dim_hint_assignments
         )
-        divide_deferred_ops(graph)
-        ScratchpadAllocator(
-            FirstFitLayoutSolver,
-            size=_lx_planning_size(),
-            post_optimization_passes=allocator.post_optimization_passes,
-        ).plan_allocation(graph)
+        _annealing_allocator(allocator).plan_allocation(graph)
+
+
+def work_div_hinted_op_names(graph: GraphLowering) -> list[str]:
+    """Names of the ops that carry a user ``spyre_hint(work_div=...)``, in
+    program order."""
+    return [
+        op.get_name()
+        for op in all_ops(graph.operations)
+        if has_work_div_hint(op)  # type: ignore[arg-type]
+    ]
+
+
+def _infeasible_message(error: InfeasiblePlan, graph: GraphLowering) -> str:
+    """The message of a compile that fails because no plan can meet the
+    constraints: the reason, and the ops whose user hints may be what made it so."""
+    hinted = work_div_hinted_op_names(graph)
+    if hinted:
+        cause = (
+            "Ops with user work_div hints, which the card may not be able to meet "
+            f"together: {', '.join(hinted)}."
+        )
+    else:
+        cause = (
+            "No op has a user work_div hint, so a decision a compiler pass pinned "
+            "breaks a rule; this is a compiler bug."
+        )
+    return f"LX planning proved that no plan meets the constraints. {cause} {error}"
+
+
+def _annealing_allocator(failed: ScratchpadAllocator) -> ScratchpadAllocator:
+    """The allocator that plans a graph after ``failed``'s solve found no plan: the
+    SA family where the solve chooses divisions, and the layout-only annealer, on
+    the divisions the passes committed, where it does not."""
+    if isinstance(failed, CoOptimizingAllocator):
+        return CoOptimizingAllocator(
+            SAFamily,
+            size=failed.size,
+            post_optimization_passes=failed.post_optimization_passes,
+        )
+    return ScratchpadAllocator(
+        SimulatedAnnealingLayoutSolver,
+        size=failed.size,
+        post_optimization_passes=failed.post_optimization_passes,
+    )
