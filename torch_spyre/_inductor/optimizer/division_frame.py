@@ -29,7 +29,7 @@ import sympy
 from torch_spyre._inductor.errors import Unsupported
 
 if TYPE_CHECKING:
-    from torch_spyre._inductor.work_division import TensorDep
+    from torch_spyre._inductor.work_division import OpIterationSpace, TensorDep
 
 
 @dataclasses.dataclass
@@ -45,6 +45,18 @@ class ConstraintResult:
     allowed_splits: dict[sympy.Symbol, frozenset[int]] = dataclasses.field(
         default_factory=dict
     )
+
+
+@dataclasses.dataclass(frozen=True)
+class CoarseTileLocal:
+    """What the coarse-tile loops an op sits in tile, for the rule that keeps those
+    dims whole: each tiled dim's iteration symbol with its extent in the op's own
+    ranges, and the user ``work_div`` hints (dim names, and the dim names each
+    iteration symbol walks) that let a dim split anyway."""
+
+    tiled: tuple[tuple[sympy.Symbol, sympy.Expr], ...] = ()
+    hinted_dims: frozenset[str] = frozenset()
+    loop_var_dims: tuple[tuple[sympy.Symbol, tuple[str, ...]], ...] = ()
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -65,6 +77,24 @@ class DivisionFrame:
     stick_vars: dict[sympy.Symbol, int]
     reduction_vars: list[sympy.Symbol]
     committed_splits: dict[sympy.Symbol, int] = dataclasses.field(default_factory=dict)
+
+    @classmethod
+    def from_op_iteration_space(
+        cls,
+        oi_space: "OpIterationSpace",
+        committed_splits: dict[sympy.Symbol, int] | None = None,
+    ) -> "DivisionFrame":
+        """The frame of ``oi_space``, whose extents (padded, or a tiled frame's) the
+        rules then judge."""
+        return cls(
+            it_space=oi_space.it_space,
+            it_space_adjusted=oi_space.it_space_adjusted,
+            output_td=oi_space.output_td,
+            input_tds=oi_space.input_tds,
+            stick_vars=oi_space.stick_vars,
+            reduction_vars=oi_space.reduction_vars,
+            committed_splits=committed_splits or {},
+        )
 
 
 def merge_constraint_results(

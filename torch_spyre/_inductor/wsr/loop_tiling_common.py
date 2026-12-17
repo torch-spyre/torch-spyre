@@ -860,7 +860,7 @@ def _divide_ranges(
     # pre-stickification (nothing has populated the memo yet), but the
     # solver-driven path applies tilings *during* scratchpad planning, after
     # the first solve has memoized every op -- where it surfaced as
-    # ``coarse_tile_local_dim_split_domains``'s extent assertion.
+    # the extent assertion of ``COARSE_TILE_LOCAL_UNSPLIT``.
     invalidate_op_read_writes(op)
 
     symbol_remap = None

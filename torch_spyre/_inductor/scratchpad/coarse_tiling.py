@@ -62,7 +62,7 @@ from ..pass_utils import (
 )
 from ..propagate_hints import DimHint
 from ..views import convert_modular_indexing
-from ..work_division_constraints import JOINT_TILING_AND_DIVISION_ATTR
+from ..loop_facts import JOINT_TILING_AND_DIVISION_ATTR
 from ..wsr.coarse_tile import (
     _loop_var_to_reduction_ranges_pos,
     reduction_loop_vars,
@@ -829,7 +829,7 @@ def apply_tilings(choices: Mapping[str, TileSpec], graph: GraphLowering) -> None
             }
     # The solve ties the divisions of a nest together edge by edge, so
     # ``apply_plan`` takes them as chosen for these ops, where
-    # ``coarse_tile_local_dim_split_domains`` would keep a tiled dim whole on
+    # ``COARSE_TILE_LOCAL_UNSPLIT`` would keep a tiled dim whole on
     # every core. The same holds for a cut's copy op, which has to read the
     # tile as its producer slices it.
     tiled = {name for name, spec in choices.items() if not spec.is_untiled}

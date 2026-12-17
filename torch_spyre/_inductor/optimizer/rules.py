@@ -22,7 +22,7 @@ enumerator, the passes that divide before planning, and ``check_decisions``.
 
 import math
 from collections.abc import Callable, Iterator
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeAlias
 
 import sympy
 from sympy import divisors
@@ -40,6 +40,7 @@ from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.optimizer.division_frame import (
     ConstraintResult,
     DivisionFrame,
+    merge_constraint_results,
 )
 from torch_spyre._inductor.optimizer.flags import PortFact, Restriction, has
 from torch_spyre._inductor.optimizer.graph import InPort, OutPort
@@ -81,7 +82,7 @@ if TYPE_CHECKING:
     from torch_spyre._inductor.work_division import TensorDep
 
 # What a rule applies to: a node, or the pinned step an op was already.
-SplitHolder = ComputeNode | Restickify
+SplitHolder: TypeAlias = ComputeNode | Restickify
 SplitRule = Callable[[SplitHolder, DivisionFrame], ConstraintResult]
 
 
@@ -712,6 +713,41 @@ def _direct_read_source_unsplit(
     return ConstraintResult(allowed_splits=allowed_splits)
 
 
+def _coarse_tile_local_unsplit(
+    node: SplitHolder, frame: DivisionFrame
+) -> ConstraintResult:
+    """Pin every coarse-tile-local dim's split to 1, on every op.
+
+    A tiled dim's extent is already the per-tile size the loop nest chose, and
+    ``allowed_splits`` values are core-partition counts, not the extent: ``{1}`` is
+    one partition covering the dim, walked serially inside the op's own loop.
+    Splitting such a dim across cores lets two ops in one loop body disagree about
+    which core owns which slice of it. Each op is divided independently, so without
+    this pin an op's own greedy search could split it (a coarse-tiled matmul over
+    batch and head produced stale cross-tile data when it did). A dim carrying a user
+    ``work_div`` hint stays unpinned: the hint's own validation applies it.
+    """
+    local = node.coarse_tile_local
+    if local is None:
+        return ConstraintResult()
+    hinted: set[sympy.Symbol] = set()
+    for name in local.hinted_dims:
+        for sym in frame.it_space:
+            if any(name in names for s, names in local.loop_var_dims if s == sym):
+                hinted.add(sym)
+                break
+    allowed_splits: dict[sympy.Symbol, frozenset[int]] = {}
+    for sym, extent in local.tiled:
+        if sym not in frame.it_space or sym in hinted:
+            continue
+        assert concretize_expr(extent) == concretize_expr(frame.it_space[sym]), (
+            f"{node.name}: tiled-dim extent {extent} for {sym} "
+            f"disagrees with its iteration-space extent {frame.it_space[sym]}."
+        )
+        allowed_splits[sym] = frozenset({1})
+    return ConstraintResult(allowed_splits=allowed_splits)
+
+
 # In evaluation order; an error names the first rule that finds a conflict.
 SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.PADDED_REDUCTION_UNSPLIT: _padded_reduction_unsplit,
@@ -719,8 +755,9 @@ SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.INDIRECT_ACCESS: _indirect_access_unsplit,
     Restriction.STRIDED_SPATIAL_UNSPLIT: _strided_spatial_unsplit,
     Restriction.WINDOW_UNSPLIT: _window_unsplit,
-    Restriction.ALIGNED_OWNERSHIP: _aligned_ownership,
+    Restriction.COARSE_TILE_LOCAL_UNSPLIT: _coarse_tile_local_unsplit,
     Restriction.DIRECT_READ_SOURCE_UNSPLIT: _direct_read_source_unsplit,
+    Restriction.ALIGNED_OWNERSHIP: _aligned_ownership,
     Restriction.OVERLAPPING_WINDOW_UNSPLIT: _overlapping_window_unsplit,
     Restriction.MULTI_AXIS_REDUCTION_UNSPLIT: _multi_axis_reduction_unsplit,
     Restriction.RESTICKIFY_PADDING_UNSPLIT: _restickify_padding_unsplit,
@@ -825,3 +862,19 @@ def constraint_results_for_op(
             yield "UNMATCHED_OP", ConstraintResult(blocked=set(frame.it_space))
             return
     yield from node_constraint_results(node, frame)
+
+
+def constraints_for_op(
+    op: ComputedBuffer, frame: DivisionFrame, node: ComputeNode | None = None
+) -> ConstraintResult:
+    """The merge of every rule that applies to ``op``'s node against ``frame``,
+    checked against the splits ``frame`` already commits.
+
+    Raises ``Unsupported`` if a blocked dimension or hard domain conflicts with a
+    prior span-limit commitment, or intersections between domains are empty.
+    """
+    return merge_constraint_results(
+        op.get_name(),
+        constraint_results_for_op(op, frame, node),
+        frame.committed_splits,
+    )
