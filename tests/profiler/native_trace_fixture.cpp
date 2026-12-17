@@ -21,6 +21,7 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <unistd.h>
+#include <util/sendefs/sendefs.h>
 
 #include <chrono>
 #include <cstring>
@@ -334,26 +335,57 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
     syntheticApi.runtime.back().has_coll_id = 1;
     syntheticApi.runtime.back().coll_id = 0;
     emitRuntime(AIUPTI_RUNTIME_TRACE_CBID_ARTIFACT_LOAD_TO_DEVICE, 49, 4096);
+    // Conversions: dtype_src / dtype_dst hold the DataFormats value + 1, and
+    // 0 means none. A value past NUM_DATA_FORMATS is shown raw.
+    constexpr auto dtype = [](deeptools::DataFormats format) {
+      return static_cast<uint8_t>(static_cast<int>(format) + 1);
+    };
+    emitRuntime(AIUPTI_RUNTIME_TRACE_CBID_DATA_CONVERT, 51, 0);
+    syntheticApi.runtime.back().direction = AIUPTI_ACTIVITY_MEMCPY_KIND_HTOD;
+    syntheticApi.runtime.back().dtype_src =
+        dtype(deeptools::DataFormats::IEEE_FP32);
+    syntheticApi.runtime.back().dtype_dst =
+        dtype(deeptools::DataFormats::SEN169_FP16);
+    emitRuntime(AIUPTI_RUNTIME_TRACE_CBID_DATA_CONVERT, 52, 0);
+    syntheticApi.runtime.back().direction = AIUPTI_ACTIVITY_MEMCPY_KIND_DTOH;
+    syntheticApi.runtime.back().dtype_dst =
+        dtype(deeptools::DataFormats::SEN169_FP16);
+    emitRuntime(AIUPTI_RUNTIME_TRACE_CBID_DATA_CONVERT, 53, 0);
+    syntheticApi.runtime.back().dtype_src = 250;
+    emitRuntime(AIUPTI_RUNTIME_TRACE_CBID_DATA_CONVERT, 54, 0);
   });
   module.def("emit_coll_events", [] {
     emitCollCopy(60, "Allreduce", AIUPTI_COLL_EVENT_SIGNAL_ACK, 1);
+    syntheticApi.copies.back().dmi_type = 3;
+    syntheticApi.copies.back().dmo_type = 5;
     emitCollCopy(61, "Allreduce", AIUPTI_COLL_EVENT_SEND_DATA, UINT32_MAX);
     emitCollCopy(62, "Allreduce", AIUPTI_COLL_EVENT_NONE, UINT32_MAX);
     // Not a collective: a stray peer value must not be reported.
     emitCollCopy(63, "", AIUPTI_COLL_EVENT_NONE, 0);
+    // Compute records carry coll_event but no coll_peer. Their peers are
+    // peer_mask / peer_rank, which flex sets to 0 / UINT32_MAX when unset.
     const auto now =
         libkineto::timeSinceEpoch(std::chrono::system_clock::now());
-    AIUpti_ActivityCompute kernel{};
-    kernel.activity_kind = AIUPTI_ACTIVITY_KIND_CMPT;
-    kernel.operation_kind = AIUPTI_ACTIVITY_CMPT_KIND_EXEC;
-    kernel.correlation_id = 65;
-    kernel.stream_id = 3;
-    kernel.start = now + 2000;
-    kernel.end = now + 4000;
-    std::memcpy(kernel.name, "coll_wait", sizeof("coll_wait"));
-    std::strncpy(kernel.coll_group, "Allreduce", sizeof(kernel.coll_group) - 1);
-    kernel.coll_event = AIUPTI_COLL_EVENT_WAIT_DATA;
-    syntheticApi.kernels.push_back(kernel);
+    AIUpti_ActivityCompute wait{};
+    wait.activity_kind = AIUPTI_ACTIVITY_KIND_CMPT;
+    wait.operation_kind = AIUPTI_ACTIVITY_CMPT_KIND_EXEC;
+    wait.correlation_id = 65;
+    wait.stream_id = 3;
+    wait.start = now + 2000;
+    wait.end = now + 4000;
+    std::memcpy(wait.name, "coll_wait", sizeof("coll_wait"));
+    std::strncpy(wait.coll_group, "Allreduce", sizeof(wait.coll_group) - 1);
+    wait.coll_event = AIUPTI_COLL_EVENT_WAIT_DATA;
+    wait.peer_mask = 0x6;  // An RDMA wait on ranks 1 and 2.
+    wait.peer_rank = UINT32_MAX;
+    syntheticApi.kernels.push_back(wait);
+    auto send = wait;
+    send.correlation_id = 66;
+    std::memcpy(send.name, "coll_send", sizeof("coll_send"));
+    send.coll_event = AIUPTI_COLL_EVENT_SEND_DATA;
+    send.peer_mask = 0;
+    send.peer_rank = 2;
+    syntheticApi.kernels.push_back(send);
   });
   module.def("emit_capture_window", [](int window) {
     at::RecordFunction origin(at::RecordScope::FUNCTION);

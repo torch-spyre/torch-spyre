@@ -176,6 +176,51 @@ def test_runtime_data_metadata(native_traces):
     assert tagged["args"]["coll_id"] == 0
     assert tagged["args"]["bytes"] == 4096
     assert "coll_id" not in untagged["args"]
+    # Conversions name each data format; 0 is "none", and an unknown value is
+    # shown as the raw field. No direction or format means neither key.
+    convert = spans[51]
+    assert convert["name"] == "aiuDataConvert"
+    assert convert["args"]["direction"] == "HtoD"
+    assert convert["args"]["dtype"] == "IEEE_FP32->SEN169_FP16"
+    assert spans[52]["args"]["direction"] == "DtoH"
+    assert spans[52]["args"]["dtype"] == "none->SEN169_FP16"
+    assert spans[53]["args"]["dtype"] == "250->none"
+    assert "direction" not in spans[53]["args"]
+    assert "direction" not in spans[54]["args"]
+    assert "dtype" not in spans[54]["args"]
+
+
+def test_coll_event_metadata(native_traces):
+    events = _read(native_traces / "coll-events.json")["traceEvents"]
+    spans = {
+        event["args"]["correlation"]: event
+        for event in events
+        if event.get("ph") == "X" and "correlation" in event.get("args", {})
+    }
+    signal = spans[60]
+    assert signal["name"] == "Memcpy (DtoH)"
+    assert signal["args"]["coll_group"] == "Allreduce"
+    assert signal["args"]["coll_event"] == "SIGNAL_ACK"
+    assert signal["args"]["coll_peer"] == 1
+    assert (signal["args"]["dmi_type"], signal["args"]["dmo_type"]) == (3, 5)
+    # A tagged copy that names no peer (UINT32_MAX) has no coll_peer.
+    assert spans[61]["args"]["coll_event"] == "SEND_DATA"
+    assert "coll_peer" not in spans[61]["args"]
+    # An untagged collective copy, and a non-collective copy with a stray peer.
+    for correlation in (62, 63):
+        assert "coll_event" not in spans[correlation]["args"]
+        assert "coll_peer" not in spans[correlation]["args"]
+    # Compute records carry coll_event but never coll_peer; their peers are
+    # peer_mask (when non-zero) and peer_rank (when not UINT32_MAX).
+    wait, send = spans[65], spans[66]
+    assert wait["name"] == "coll_wait"
+    assert wait["args"]["coll_event"] == "WAIT_DATA"
+    assert wait["args"]["peer_mask"] == "0x6"
+    assert "peer_rank" not in wait["args"]
+    assert send["args"]["coll_event"] == "SEND_DATA"
+    assert send["args"]["peer_rank"] == 2
+    assert "peer_mask" not in send["args"]
+    assert not {"coll_peer"} & (wait["args"].keys() | send["args"].keys())
 
 
 @pytest.mark.parametrize("prefix", ["reused", "scheduled-reused"])
@@ -291,6 +336,12 @@ def _capture_native_traces(output):
     ) as prof:
         fixture.emit_runtime_metadata()
     prof.export_chrome_trace(str(output / "runtime-metadata.json"))
+
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CPU]
+    ) as prof:
+        fixture.emit_coll_events()
+    prof.export_chrome_trace(str(output / "coll-events.json"))
 
     lookups = []
     for window in range(2):

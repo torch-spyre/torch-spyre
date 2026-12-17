@@ -504,13 +504,15 @@ struct HasRuntimeDetailFields<
                    decltype(std::declval<T&>().dtype_dst)>> : std::true_type {};
 
 // dtype_src / dtype_dst carry the deeptools DataFormats value + 1; 0 = none.
+// A value newer than this build's DataFormats is shown raw, as the field holds.
 inline std::string runtimeDtypeName(uint8_t dtype) {
+  if (dtype == 0) return "none";
   const int format = static_cast<int>(dtype) - 1;
-  if (format >= 0 && format < static_cast<int>(DataFormats::NUM_DATA_FORMATS)) {
-    return EnumsConversion::dataFormatsToString(
-        static_cast<DataFormats>(format));
+  if (format < static_cast<int>(deeptools::DataFormats::NUM_DATA_FORMATS)) {
+    return deeptools::EnumsConversion::dataFormatsToString(
+        static_cast<deeptools::DataFormats>(format));
   }
-  return std::to_string(format);
+  return std::to_string(dtype);
 }
 
 template <class trace_activity_type, class aiupti_activity_type>
@@ -891,7 +893,9 @@ void AiuptiActivityProfilerSession::handleRuntimeActivity(
       break;
 
     // spyre-comms WorkScheduleInfo: joins a collective's setup and
-    // bundle-generation spans to each of its _applyTensor spans.
+    // bundle-generation spans to each of its _applyTensor spans. Not
+    // COLL_BARRIER: a barrier has no setup span or WorkScheduleInfo, and
+    // spyre-comms leaves its data at 0.
     case AIUPTI_RUNTIME_TRACE_CBID_BUNDLE_GENERATE:
     case AIUPTI_RUNTIME_TRACE_CBID_COLL_ALLGATHER_SETUP:
     case AIUPTI_RUNTIME_TRACE_CBID_COLL_ALLREDUCE_SETUP:
@@ -1097,6 +1101,7 @@ void AiuptiActivityProfilerSession::handleMemcpyActivity(
   addCollMetadata(memcpy_activity, activity);
   addCbHardwareMetadata(memcpy_activity, activity);
   addDmaSectionMetadata(memcpy_activity, activity);
+  addCollEventMetadata(memcpy_activity, activity);
 
   if (memcpy_activity->resource == getBaseResourceId(activity)) {
     recordMemoryStream(memcpy_activity->device, memcpy_activity->resource,
@@ -1163,7 +1168,6 @@ void AiuptiActivityProfilerSession::handleMemcpyPtoPActivity(
   addCollMetadata(memcpy_activity, activity);
   addCbHardwareMetadata(memcpy_activity, activity);
   addDmaSectionMetadata(memcpy_activity, activity);
-  addCollEventMetadata(memcpy_activity, activity);
 
   if (memcpy_activity->resource == getBaseResourceId(activity)) {
     recordMemoryStream(memcpy_activity->device, memcpy_activity->resource,
