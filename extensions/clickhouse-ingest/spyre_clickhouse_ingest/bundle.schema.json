@@ -201,12 +201,16 @@
       }
     },
     "perf": {
-      "description": "vllm bundles: run context. tensor_parallel/input_len/output_len must agree with each file's <mode>_<model>_tp<N>_in<N>_out<N> name; model names a benchmark whose records name none; state is the verdict (default passed).",
+      "description": "vllm bundles: run context. tensor_parallel/input_len/output_len must agree with each file's <mode>_<model>_tp<N>_in<N>_out<N> name; model names a benchmark whose records name none; state is the verdict (default passed); device is the stack measured (default spyre), the backend column a cross-stack comparison pivots on and never a hash input.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
         "model": {
           "type": "string"
+        },
+        "device": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._-]*$"
         },
         "tensor_parallel": {
           "type": "string",
