@@ -14889,6 +14889,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         # merged dims the device already holds in host order, one otherwise.
         import torch_spyre._inductor.passes as _passes
         from torch._inductor.ir import ComputedBuffer
+        from torch_spyre._inductor.loop_node import all_ops
 
         def copies(fn, shape):
             counts = []
@@ -14904,7 +14905,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                             is torch.ops.spyre.restickify.default
                             for node in op.origins
                         )
-                        for op in graph.operations
+                        for op in all_ops(graph.operations)
                     )
                 )
 
@@ -15465,7 +15466,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             x = torch.randn(shape, generator=torch.Generator().manual_seed(rows))
             x[1, shape[1] - 2, 5] = 50.0  # the max in a late merged row
             x[0, 1, 7] = -50.0
-            xd = x.to(dtype).to("spyre")
+            xd = x.to(dtype).to(utils_inductor.DEVICE)
             host = xd.cpu().view(rows, shape[2])
             for op in (torch.argmax, torch.argmin):
                 want = op(host)

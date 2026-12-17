@@ -1432,7 +1432,7 @@ def _enforce_index_scan_order(graph: GraphLowering) -> None:
     operations = flat_view(graph.operations)
     # A copy, as insert_restickify_on_node_inputs edits operations.
     for op in list(operations):
-        if not isinstance(op, ComputedBuffer) or not hasattr(op, "data"):
+        if not isinstance(op, ComputedBuffer):
             continue
         read_writes = op.get_read_writes()
         out_dep = next(iter(read_writes.writes), None)
@@ -1449,10 +1449,12 @@ def _enforce_index_scan_order(graph: GraphLowering) -> None:
             layout = graph.get_buffer(dep.name).get_layout()
             if isinstance(layout, MutationLayoutSHOULDREMOVE):
                 layout = layout.real_layout()
-            stl = _device_layout(graph.get_buffer(dep.name))
-            if stl is None:
-                continue
-            assert isinstance(layout, FixedTiledLayout)
+            if not isinstance(layout, FixedTiledLayout):
+                raise Unsupported(
+                    f"{op.get_name()} counts along a dim of {dep.name}, which has "
+                    f"no device layout to check the order of that dim in"
+                )
+            stl = layout.device_layout
             required_stl = _index_scan_order_stl(
                 stl, device_coordinates(stl, dep, None, op=op), scan_syms
             )

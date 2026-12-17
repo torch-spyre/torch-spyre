@@ -27,7 +27,7 @@ import unittest
 import sympy
 import torch
 
-from torch_spyre._C import SpyreTensorLayout
+from torch_spyre._C import ElementArrangement, SpyreTensorLayout
 from torch_spyre._inductor.nonstick_dim_order import _index_scan_order_stl
 from torch_spyre._inductor.views import compute_coordinates
 
@@ -137,6 +137,31 @@ class TestIndexScanOrderStl(unittest.TestCase):
             sorted(new.valid_elements.values()), sorted(stl.valid_elements.values())
         )
         self.assertEqual(_scan_count(new, ranges, index, r), list(range(8)))
+
+    def test_stick_dims_keep_their_place(self):
+        """A stick held on two device dims stays innermost (#6845)."""
+        # Hand-built: host [K=2, A=2, B=4, N=32] held as device [B, A, K, N],
+        # the stick being the last two dims.
+        stl = SpyreTensorLayout(
+            [4, 2, 2, 32],
+            [32, 128, 256, 1],
+            _default_stl([64]).device_dtype,
+            {},
+            ElementArrangement.STANDARD,
+        )
+        ranges = {r: 16, c: 32}
+        index = 32 * r + c
+        coords = _coords(stl, ranges, index)
+        # The row is on both outer dims and on the outer stick dim.
+        self.assertTrue(all(r in coords[i].free_symbols for i in range(3)))
+
+        new = _index_scan_order_stl(stl, coords, {r})
+
+        # The outer dims trade places. The stick dim holds the most significant
+        # digit of the row, and still is not moved outside them.
+        self.assertIsNotNone(new)
+        self.assertEqual(list(new.device_size), [2, 4, 2, 32])
+        self.assertEqual(list(new.stride_map), [128, 32, 256, 1])
 
 
 if __name__ == "__main__":
