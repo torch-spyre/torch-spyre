@@ -50,6 +50,7 @@ from torch_spyre._inductor.pass_utils import (
     identify_matmul_inputs,
     indirect_info_from_op,
     input_layout_for_operation,
+    is_index_masking_op,
     partial_index_entry_syms,
     shared_indirect_data_syms,
     is_cpu_host_buffer,
@@ -527,6 +528,17 @@ class TopKNode(ReductionNode):
     @classmethod
     def matches(cls, op: "Operation | Buffer") -> bool:
         return is_topk(op)
+
+
+@dataclass(eq=False, kw_only=True)
+class KeepByIndexNode(ReductionNode):
+    """A keep_by_index or mask_by_index: ``others`` holds the indices operand."""
+
+    RESTRICTIONS = ReductionNode.RESTRICTIONS | Restriction.KEEP_BY_INDEX_K_SPLIT
+
+    @classmethod
+    def matches(cls, op: "Operation | Buffer") -> bool:
+        return is_index_masking_op(op)
 
 
 @dataclass(eq=False, kw_only=True)
