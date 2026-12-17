@@ -5246,11 +5246,6 @@ class TestCoOptimizingAllocator(unittest.TestCase):
                 return_value={},
             ),
             patch(
-                "torch_spyre._inductor.optimizer.division_menus."
-                "_find_distinct_matmul_splits",
-                return_value=((), ()),
-            ),
-            patch(
                 "torch_spyre._inductor.optimizer.division_menus.is_restickify_op",
                 return_value=True,
             ),
@@ -5313,57 +5308,9 @@ class TestCoOptimizingAllocator(unittest.TestCase):
             self.assertNotIn("op constraints", message)
             self.assertNotIn("span floors", message)
 
-    def test_pruned_candidates_and_commit_reject_illegal_division(self):
-        batch, m = _isym("batch"), _isym("m")
+    def test_commit_rejects_an_illegal_division(self):
+        batch = _isym("batch")
         op = _computed_buffer((4, 64), name="constrained_out")
-        graph = MagicMock(operations=[op])
-        allocator = CoOptimizingAllocator(_UNBUILT_SOLVER, size=1, prune=True)
-        safe = {batch: 1, m: 8}
-        unsafe = {batch: 4, m: 8}
-        rw = MagicMock(
-            writes=[MemoryDep(op.name, 64 * batch + m, (batch, m), (4, 64))],
-            reads=[],
-        )
-
-        with (
-            patch(
-                "torch_spyre._inductor.optimizer.division_menus."
-                "ops_in_offset_mutation_component",
-                return_value=set(),
-            ),
-            patch(
-                "torch_spyre._inductor.optimizer.division_menus."
-                "_find_distinct_matmul_splits",
-                return_value=((), ()),
-            ),
-            patch(
-                "torch_spyre._inductor.optimizer.division_menus._enum_split_options",
-                return_value=[safe, unsafe],
-            ),
-            patch(
-                "torch_spyre._inductor.optimizer.division_menus.op_read_writes",
-                return_value=rw,
-            ),
-            # ``_core_division`` reads the write dep from ``work_division``.
-            patch.object(work_division_module, "op_read_writes", return_value=rw),
-            patch(
-                "torch_spyre._inductor.optimizer.division_menus._split_fits_sticks",
-                return_value=True,
-            ),
-            patch(
-                "torch_spyre._inductor.optimizer.division_menus._split_option_is_legal",
-                side_effect=lambda _op, splits: splits == safe,
-            ) as is_legal,
-        ):
-            division_map = division_map_of(
-                allocator._division_menus().build(graph, program=LoopProgram(graph))
-            )
-            divisions = division_map.divisions[op.name]
-
-        self.assertEqual(divisions, [CoreDivisionAndTiling(splits={m: 8})])
-        self.assertEqual(is_legal.call_args_list[0].args[1], safe)
-        self.assertEqual(is_legal.call_args_list[1].args[1], unsafe)
-
         op.iteration_space_ownership = MagicMock()
         ctx = MagicMock(span_min_splits={batch: 8})
         ctx.obeys_op_constraints.return_value = True
@@ -5384,81 +5331,6 @@ class TestCoOptimizingAllocator(unittest.TestCase):
         self.assertNotIn("op constraints", message)
         label = CoreDivisionAndTiling(splits={batch: 4}).label
         self.assertIn(f"division {label}, tiling untiled", message)
-
-    def test_pruned_candidates_exclude_unrepresentable_transport_collision(self):
-        i0, i1, i2 = (_isym(name) for name in ("i0", "i1", "i2"))
-        op = _computed_buffer((8, 8, 64), name="transport_collision")
-        graph = MagicMock(operations=[op])
-        allocator = CoOptimizingAllocator(_UNBUILT_SOLVER, size=1, prune=True)
-        representable = {i0: 1, i1: 1, i2: 4}
-        unrepresentable = {i0: 4, i1: 1, i2: 1}
-        it_space = {i0: 8, i1: 8, i2: 64}
-        rw = MagicMock(
-            writes=[
-                MemoryDep(
-                    op.name,
-                    8 * i0 + 8 * i1 + i2,
-                    (i0, i1, i2),
-                    (8, 8, 64),
-                )
-            ],
-            reads=[],
-        )
-        output_td = _tensor_dep(op.name, (8, 8, 64), (i0, i1, i2))
-
-        with (
-            patch(
-                "torch_spyre._inductor.optimizer.division_menus."
-                "ops_in_offset_mutation_component",
-                return_value=set(),
-            ),
-            patch(
-                "torch_spyre._inductor.optimizer.division_menus."
-                "_find_distinct_matmul_splits",
-                return_value=((), ()),
-            ),
-            patch(
-                "torch_spyre._inductor.optimizer.division_menus._enum_split_options",
-                return_value=[representable, unrepresentable],
-            ),
-            patch(
-                "torch_spyre._inductor.optimizer.division_menus.op_read_writes",
-                return_value=rw,
-            ),
-            patch.object(work_division_module, "op_read_writes", return_value=rw),
-            patch.object(
-                work_division_module, "iteration_space_from_op", return_value=it_space
-            ),
-            patch.object(work_division_module, "get_mem_deps_from_rw", return_value=[]),
-            patch.object(
-                work_division_module,
-                "collect_tensor_deps",
-                return_value=([], output_td),
-            ),
-            patch.object(
-                work_division_module,
-                "adjust_it_space_for_sticks",
-                return_value=(it_space, {}),
-            ),
-            patch.object(
-                work_division_module,
-                "constraints_for_op",
-                return_value=ConstraintResult(),
-            ),
-            patch.object(work_division_module, "_compute_span_floors", return_value={}),
-            patch(
-                "torch_spyre._inductor.optimizer.division_menus._split_fits_sticks",
-                return_value=True,
-            ),
-        ):
-            division_map = division_map_of(
-                allocator._division_menus().build(graph, program=LoopProgram(graph))
-            )
-
-        self.assertEqual(
-            division_map.divisions[op.name],
-            [CoreDivisionAndTiling(splits={i2: 4})],
-        )
 
     def test_a_division_the_tiled_graph_cannot_state_is_unsupported(self):
         # The tilings are applied by then, so a SolveError would send the
@@ -5515,14 +5387,13 @@ class TestCoOptimizingAllocator(unittest.TestCase):
         catches one: both engines pin an op's split symbols to a single enumerated
         candidate, and ``_matmul_split_cost``'s budget guard no-ops on symbolic
         splits, so an over-budget candidate is scored NEGATIVE and a minimizing
-        solve prefers it (issue #4387). The prune path is the one that could admit
-        one -- ``_legal_split_options`` tests stick validity and hard domains, never
-        a core budget -- so it is the one exercised here.
+        solve prefers it (issue #4387). The enumerator returns one here, as a
+        regression in it would.
         """
         batch, m = _isym("batch"), _isym("m")
         op = _computed_buffer((4, 64), name="over_budget_out")
         graph = MagicMock(operations=[op])
-        allocator = CoOptimizingAllocator(_UNBUILT_SOLVER, size=1, prune=True)
+        allocator = CoOptimizingAllocator(_UNBUILT_SOLVER, size=1)
         over_budget = {batch: 4, m: 16}  # 64 cores against a 32-core budget
         rw = MagicMock(
             writes=[MemoryDep(op.name, 64 * batch + m, (batch, m), (4, 64))],
@@ -5538,11 +5409,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
             ),
             patch(
                 "torch_spyre._inductor.optimizer.division_menus."
-                "_find_distinct_matmul_splits",
-                return_value=((), ()),
-            ),
-            patch(
-                "torch_spyre._inductor.optimizer.division_menus._enum_split_options",
+                "enumerate_work_division_candidates",
                 return_value=[over_budget],
             ),
             patch(
@@ -5551,14 +5418,6 @@ class TestCoOptimizingAllocator(unittest.TestCase):
             ),
             # ``_core_division`` reads the write dep from ``work_division``.
             patch.object(work_division_module, "op_read_writes", return_value=rw),
-            patch(
-                "torch_spyre._inductor.optimizer.division_menus._split_fits_sticks",
-                return_value=True,
-            ),
-            patch(
-                "torch_spyre._inductor.optimizer.division_menus._split_option_is_legal",
-                return_value=True,
-            ),
             self.assertRaisesRegex(
                 AssertionError, r"over_budget_out: .*over the 32-core budget"
             ),
@@ -5651,11 +5510,7 @@ class TestDeferredWorkDivision(unittest.TestCase):
                 except ValueError:
                     # Refused: the compile fails and nothing is planned.
                     allocator = None
-                expected = (
-                    lx_planning
-                    and isinstance(allocator, CoOptimizingAllocator)
-                    and not allocator.prune
-                )
+                expected = lx_planning and isinstance(allocator, CoOptimizingAllocator)
                 self.assertEqual(
                     allocator_module.solve_decides_work_division(), expected
                 )
@@ -6051,7 +5906,7 @@ class TestFp8MatmulConsumerAlignment(unittest.TestCase):
         ):
             consumer = _computed_buffer((4, 4096), "mul")
             got = self.allocator._division_menus()._seed_aligned_division(
-                consumer, mm, (), (), 32, {}
+                consumer, mm, 32, {}
             )
         return None if got is None else got.splits
 
@@ -6097,7 +5952,6 @@ class TestFp8MatmulConsumerAlignment(unittest.TestCase):
             ),
             patch.multiple(
                 division_menus_module,
-                _find_distinct_matmul_splits=lambda ops: ((), ()),
                 _fp8_matmul_consumer_seeds=lambda g: {
                     name: [ops["mm"]] for name in ("mul", "mul2", "kbi")
                 },

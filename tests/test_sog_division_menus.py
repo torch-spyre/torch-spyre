@@ -46,7 +46,7 @@ ROW, COLUMN = sympy.Symbol("d0"), sympy.Symbol("d1")
 
 
 def _menus() -> DivisionMenus:
-    return DivisionMenus(prune=False, tilings_from_menu=False)
+    return DivisionMenus(tilings_from_menu=False)
 
 
 def _stand_in_op(name: str = "buf0") -> SimpleNamespace:
@@ -164,7 +164,6 @@ def _pending_restickify_menu(menu, pin, *, legal=True):
         "ops_in_offset_mutation_component": set(),
         "_fused_layout_group_ops": {},
         "_fp8_matmul_consumer_seeds": {},
-        "_find_distinct_matmul_splits": ((), ()),
         "_fixed_core_division": pin,
         "_split_option_is_legal": legal,
         "hard_domain_violation": "illegal",

@@ -1663,7 +1663,6 @@ class TestSelectAllocator(unittest.TestCase):
                 self.assertIn("cpsat", message)
                 self.assertIn("simulated_annealing", message)
                 self.assertIn("co_optimizing_lx_planning", message)
-                self.assertNotIn("allow_exhaustive_search", message)
 
     def test_cpsat_co_optimization_guard_with_ortools_forced_absent(self):
         """Forces the missing-ortools condition explicitly (rather than branching
