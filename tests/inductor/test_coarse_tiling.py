@@ -7005,7 +7005,7 @@ class TestPredictFrame(unittest.TestCase):
         """What the solve prices an uneven tiling by: its footprint is the
         predicted tile of 4 rows, not 10 / 3 of them, and it runs the op over
         12 rows of a device extent of 10."""
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.optimizer.cd_buffers import (
             _uneven_padded_extents,
             _uneven_tile_sizes,
         )

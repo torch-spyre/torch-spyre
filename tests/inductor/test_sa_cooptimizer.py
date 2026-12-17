@@ -2901,6 +2901,9 @@ class TestCoarseTilingIsGatedOnTheFlag(TestCase):
         from torch_spyre._inductor.optimizer.ortools_family import (
             OrToolsFamily,
         )
+        from torch_spyre._inductor.optimizer.cd_buffers import (
+            solver_chooses_tilings,
+        )
 
         for flag in (False, True):
             with (
@@ -2908,10 +2911,10 @@ class TestCoarseTilingIsGatedOnTheFlag(TestCase):
                 mock.patch.object(ts_config, "auto_coarse_tiling", flag),
             ):
                 self.assertEqual(
-                    self._allocator(SAFamily)._solver_chooses_tilings,
+                    solver_chooses_tilings(SAFamily),
                     flag,
                 )
-                self.assertFalse(self._allocator(OrToolsFamily)._solver_chooses_tilings)
+                self.assertFalse(solver_chooses_tilings(OrToolsFamily))
 
 
 def _run_buffer(name, position, space=None):

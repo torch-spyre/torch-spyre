@@ -71,6 +71,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     SolveError,
 )
 from torch_spyre._inductor.optimizer import apply_plan as apply_plan_module
+from torch_spyre._inductor.optimizer import cd_buffers as cd_buffers_module
 from torch_spyre._inductor.optimizer import division_menus as division_menus_module
 from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
 from torch_spyre._inductor.optimizer.solve_facts import SolveFacts
@@ -1027,9 +1028,8 @@ def test_the_allocator_asks_the_enumerator_for_one_level_only():
     tiling, so the search must not offer one the lowering will refuse (#6088).
 
     Runs the two real entry points, ``DivisionMenus._tiling_candidates`` (the menu)
-    and the allocator's ``_division_space`` (the solver's tiling space), on a
-    stand-in ``self``, with
-    the enumerator mocked. Each must reach it, and pass that bound. The enumerator's
+    and ``division_space`` (the solver's tiling space), with the enumerator
+    mocked. Each must reach it, and pass that bound. The enumerator's
     own behaviour at ``max_dims=1`` is tested in
     ``test_enumerate_tilings.test_max_dims_one_gives_no_nested_specs``."""
     from types import SimpleNamespace
@@ -1039,11 +1039,6 @@ def test_the_allocator_asks_the_enumerator_for_one_level_only():
 
     op = SimpleNamespace(
         loop_member=None, get_operation_name=lambda: "buf0", get_name=lambda: "buf0"
-    )
-    allocator = SimpleNamespace(
-        _tilings_from_menu=True,
-        _get_op_name=lambda o: "pointwise",
-        _solver_chooses_tilings=True,
     )
     menus = SimpleNamespace(_tilings_from_menu=True)
     calls = MagicMock()
@@ -1061,7 +1056,7 @@ def test_the_allocator_asks_the_enumerator_for_one_level_only():
         ),
     ):
         division_menus_module.DivisionMenus._tiling_candidates(menus, op, 4)
-        allocator_module.CoOptimizingAllocator._division_space(allocator, op)
+        cd_buffers_module.division_space(op, chooses_tilings=True)
 
     assert MAX_SEARCH_TILE_DEPTH == 1
     assert calls.mock_calls == [
@@ -1072,7 +1067,7 @@ def test_the_allocator_asks_the_enumerator_for_one_level_only():
 
 def test_no_third_enumerator_call_in_the_allocator_escapes_the_bound():
     """The test above covers the two known call sites. This is the structural
-    backstop for a new one: every call to the enumerator in ``allocator.py`` and ``division_menus.py`` must
+    backstop for a new one: every call to the enumerator in ``cd_buffers.py`` and ``division_menus.py`` must
     pass ``max_dims=MAX_SEARCH_TILE_DEPTH``, and so must the two in
     ``coarse_tiling.py``: the one that builds the tiling space the span-overflow
     menus are checked against, and the one that generates their candidates.
@@ -1080,8 +1075,6 @@ def test_no_third_enumerator_call_in_the_allocator_escapes_the_bound():
     these two modules are its only other callers.)"""
     import ast
     import inspect
-
-    from torch_spyre._inductor.scratchpad import allocator
 
     def enumerator_calls(module):
         return [
@@ -1092,7 +1085,9 @@ def test_no_third_enumerator_call_in_the_allocator_escapes_the_bound():
             in ("enumerate_tile_options", "build_tiling_space")
         ]
 
-    calls = enumerator_calls(allocator) + enumerator_calls(division_menus_module)
+    calls = enumerator_calls(cd_buffers_module) + enumerator_calls(
+        division_menus_module
+    )
     assert len(calls) == 2, [ast.unparse(c)[:60] for c in calls]
     menu_calls = enumerator_calls(coarse_tiling)
     assert len(menu_calls) == 2, [ast.unparse(c)[:60] for c in menu_calls]

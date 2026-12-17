@@ -171,7 +171,7 @@ reads only its own extent of it. Such a count is offered only where every read a
 axis already holds the padding, never to a matmul (whose MACs the padding does not yet scale), and
 never to relieve a span: the span check judges it by the untiled op.
 
-The tiling half is attached only where `CoOptimizingAllocator._solver_chooses_tilings` holds: a
+The tiling half is attached only where `solver_chooses_tilings` (`optimizer/cd_buffers.py`) holds: a
 solver that both `generates_divisions()` and `chooses_tilings()` (this engine), and
 `config.auto_coarse_tiling` (off by default; see its comment).
 
