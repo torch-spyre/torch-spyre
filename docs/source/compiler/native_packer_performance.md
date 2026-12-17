@@ -14,7 +14,7 @@ then-canonical Python `PermutationBasedLayoutSolver` and the C++ accelerator —
 selected by `config.native_layout_packer` / `TORCH_SPYRE_NATIVE_PACKER`. They were
 behaviourally identical, asserted bit-for-bit by the differential and
 SA-equivalence suites. See
-[Simulated annealing layout planner](simulated_annealing_layout.md) for the packer
+[The packer](sa_co_optimization.md#the-packer) for the packer
 as it stands now.
 
 That identity is what made the comparison clean: layout quality was not a random

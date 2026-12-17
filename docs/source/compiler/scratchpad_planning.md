@@ -379,8 +379,6 @@ The relevant code lives under `torch_spyre/_inductor/scratchpad/`:
 | `plan_solver.py` | `MemoryPlanSolver` ABC (declarative exclusion via `partition`/`excluded`), `LifetimeBoundBuffer` |
 | `firstfit_bestfit_solver.py` | `FirstFitLayoutSolver`, `BestFitLayoutSolver` |
 | `cpsat_table_lowering.py` | `lower_cost_with_tables`, the sympy cost expression as the CP-SAT objective: exact element tables, linear sums and `lin_min`/`lin_max` |
-| `simulated_annealing.py` | `SimulatedAnnealingLayoutSolver` |
-| `cooling_schedules.py` | cooling schedules for the annealing search |
 | `torch_spyre/csrc/perm_layout_native.cpp` | `NativePermutationLayoutSolver`, the C++ permutation packer |
 | `graph_editor.py` | `GraphEditor`, the clone/rewrite helper used by input- and output-boundary cloning |
 | `allocator.py` | `ScratchpadAllocator`, `CoOptimizingAllocator`, and the buffer construction around them |
@@ -763,10 +761,10 @@ differently.
 - **Anything else** (the time limit passed before any plan was found, or the
   model was invalid). The allocator logs a warning and `scratchpad_planning`
   plans the graph again with a second allocator: the simulated annealing solver
-  (`SAFamily`) where the solve chooses divisions, and the layout-only annealer,
-  on the divisions the passes committed, without co-optimization. The groups the
-  solve was to tile are tiled with the planner's tilings first. A solve that
-  ends at the time limit with a plan keeps it.
+  (`SAFamily`), with the divisions pinned where co-optimization is off. The
+  groups the solve was to tile are tiled with the planner's tilings first. A
+  solve that ends at the time limit with a plan keeps it. A failed `SAFamily`
+  solve is not repeated unless such a group was left to it.
 
 ### SAFamily
 
