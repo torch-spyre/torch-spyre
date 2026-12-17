@@ -2264,8 +2264,7 @@ def lower_spyre_from_d2d(src, dst, src_off, dst_off):
             # STANDARD layout unshuffled. Realized into a buffer of its own, the
             # cast keeps the staggered tag and the copy into dst restores the
             # order. TODO(#7288): drop the extra buffer and kernel once a staggered
-            # cast into a fixed STANDARD layout is shuffled. fp16 -> fp32 at some
-            # shapes, e.g. [4, 64], is wrong even when realized (#7288).
+            # cast into a fixed STANDARD layout is shuffled.
             src.realize()
     if list(src.get_size()) != list(dst.get_size()):
         # Broadcast src (narrowed in copy_from_d2d, or an unexpanded copy_ source).

@@ -1274,10 +1274,16 @@ def _single_arg_op_layout(
     assert isinstance(data, Pointwise)
     aten_op = _origin_target(data)
     match aten_op:
+        # A cast that changes the elements per stick. copy_from_d2d's lowering
+        # casts src to dst's dtype in a buffer of its own, which takes the
+        # lowering's origin. Laid out as a plain pointwise op, that buffer was
+        # tagged STANDARD over its staggered values, and dst read back permuted
+        # (#7288).
         case (
             prims.convert_element_type.default
             | aten.copy.default
             | torch.ops.spyre.to_dtype_d2d.default
+            | torch.ops.spyre.copy_from_d2d.default
             | spyreop.qfp8ch.default
         ) if output.dtype != torch.bool and stl.elems_per_stick() != get_elem_in_stick(
             output.dtype
