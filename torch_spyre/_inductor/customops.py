@@ -24,7 +24,7 @@ from torch._prims_common import canonicalize_dim
 from torch_spyre.ops.eager import compile_once
 from torch_spyre.ops.fallbacks import warn_fallback
 
-from .constants import FP8_E4M3FN_MAX
+from .constants import FLOAT32_EXACT_LIMIT, FP8_E4M3FN_MAX
 from .errors import Unsupported
 from .linear_attention import (
     DEFAULT_CHUNK_SIZE,
@@ -222,6 +222,16 @@ def _(
 def topkvalue(
     x: torch.Tensor, k: int, dim: int, host_int32: bool = False
 ) -> torch.Tensor:
+    """Values of the ``k`` largest elements of ``x`` along ``dim``, in descending order.
+
+    ``host_int32=True`` (float32 input only) returns them as an index: int32 on
+    the host and fp32 on the device, with no conversion, so they index a scatter
+    or a gather directly. The keys must be integers of magnitude below 2**24, and
+    each of the ``k`` results must be finite. This is not checked: a ``-inf``
+    result (a row with fewer than ``k`` finite keys) is not an index, and it reads
+    back to the host as ``INT32_MIN``, so scattering with it writes a wrong row
+    silently. The caller must guarantee ``k`` finite keys per row.
+    """
     pass  # Never runs: Inductor lowers this op (lowering.py); the fake gives shapes.
 
 
@@ -254,12 +264,19 @@ def _(x: torch.Tensor, k: int, dim: int) -> torch.Tensor:
 def non_zero_pos_to_idx_dtype(x_dtype: torch.dtype, padval: torch.types.Number):
     """Host dtype of the ``non_zero_pos_to_idx`` result.
 
-    An fp32 input with a finite ``padval`` gives an index: int32 on the host and
-    fp32 on the device. A non-finite ``padval`` (the RFC's prefill ``-inf``)
-    cannot be held by int32, so the result keeps the input dtype. The fake, the
-    CPU kernel and the lowering all use this, so they agree.
+    An fp32 input whose ``padval`` is an integer of magnitude at most 2**24 gives
+    an index: int32 on the host and fp32 on the device, where the counter and the
+    padval are both exact. Any other ``padval`` (``-inf`` in the RFC's prefill,
+    NaN, a fraction such as 0.5, or a value past 2**24 such as 1e30) cannot be
+    held by int32 without changing it, so the result keeps the input dtype. The
+    fake, the CPU kernel and the lowering all use this, so they agree.
     """
-    if x_dtype == torch.float32 and math.isfinite(padval):
+    if (
+        x_dtype == torch.float32
+        and math.isfinite(padval)
+        and float(padval).is_integer()
+        and abs(padval) <= FLOAT32_EXACT_LIMIT
+    ):
         return torch.int32
     return x_dtype
 
@@ -275,11 +292,12 @@ def non_zero_pos_to_idx(
     A counter starts at 0 along ``dim``. Each non-zero element gets the counter
     value and advances it; each zero element gets ``padval``. The output has the
     shape of ``x``: ``[0, 5, 0, 3]`` along dim 0 with ``padval=-1`` gives
-    ``[-1, 0, -1, 1]``. For an fp32 ``x`` and a finite ``padval`` the result is an
-    index: int32 on the host and fp32 on the device, so it indexes (scatter,
-    ``index_put``) with no copy or conversion. A non-finite ``padval`` (``-inf``
-    in the RFC's prefill) cannot be held by int32, so then, and for any other
-    ``x``, the result keeps the dtype of ``x``.
+    ``[-1, 0, -1, 1]``. For an fp32 ``x`` and an integral ``padval`` of magnitude
+    at most 2**24 the result is an index: int32 on the host and fp32 on the
+    device, so it indexes (scatter, ``index_put``) with no copy or conversion.
+    Any other ``padval`` (``-inf`` in the RFC's prefill, NaN, a fraction, or a
+    magnitude over 2**24) cannot be held by int32 as given, so then, and for any
+    other ``x``, the result keeps the dtype of ``x``.
 
     Compiled (``torch.compile``) only, run as a scan on Spyre. Needs at least 2
     dims, a static ``dim`` extent of 2 to 1024 for fp16 or 2 to 2**24 for fp32

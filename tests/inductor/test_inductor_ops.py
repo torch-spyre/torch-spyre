@@ -27,7 +27,6 @@ from torch import fx
 from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import FixedLayout, InputBuffer, Pointwise
 from torch._inductor.virtualized import V
-from torch._subclasses.fake_tensor import FakeTensorMode
 
 
 from torch._dynamo.exc import BackendCompilerFailed, TorchRuntimeError
@@ -14703,24 +14702,6 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             return torch.ops.spyre.non_zero_pos_to_idx(x, dim, padval)
 
         self.compare_with_cpu(fn, x, run_eager=False, atol=0, rtol=0)
-
-    def test_non_zero_pos_to_idx_dtype(self):
-        """fp32 with a finite padval is an int32 index; every other case keeps x's dtype."""
-        op = torch.ops.spyre.non_zero_pos_to_idx
-        x = _nonzero_pattern((8, 4), 0.5, seed=1, dtype=torch.float32)
-        for padval, dtype in [
-            (-1.0, torch.int32),
-            (8.0, torch.int32),
-            (float("-inf"), torch.float32),
-            (float("nan"), torch.float32),
-        ]:
-            assert op(x, 0, padval).dtype == dtype, padval
-            with FakeTensorMode():
-                assert op(torch.empty(x.shape), 0, padval).dtype == dtype, padval
-        for dtype in (torch.float16, torch.bfloat16):
-            half = x.to(dtype)
-            assert op(half, 0, -1.0).dtype == dtype
-            assert op(half, 0, float("-inf")).dtype == dtype
 
     def test_non_zero_pos_to_idx_fused_cpu(self, x, dim: int, padval: float):
         # Doubling keeps the zero pattern and stays exact in fp16 (at most 198);

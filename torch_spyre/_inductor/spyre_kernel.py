@@ -482,15 +482,24 @@ class SpyreOpFuncs:
                 x.layout.device_layout.device_dtype, dtype
             )
         else:
-            op = DtypeOpTable.get_operator(src_dtype, dtype)
             if (
-                (src_dtype, dtype) == (torch.int32, torch.float32)
+                src_dtype == torch.int32
                 and isinstance(x, TensorAccess)
                 and x.layout.device_layout.device_dtype == DataFormats.IEEE_FP32
             ):
                 # An index held in fp32 on the device (host int32, the result of
-                # spyre::non_zero_pos_to_idx) already is the float32 value.
+                # spyre::non_zero_pos_to_idx or topkvalue(host_int32=True))
+                # already is the float32 value. Only that conversion is exact:
+                # a wider integer would be labelled int64 over fp32 bits, which
+                # reads back as the bit pattern or faults the device.
+                if dtype != torch.float32:
+                    raise Unsupported(
+                        f"conversion of an fp32-held int32 index to {dtype}: "
+                        f"use it as given, or add to it as float32"
+                    )
                 op = IDENTITY_OP
+            else:
+                op = DtypeOpTable.get_operator(src_dtype, dtype)
 
         if op is None:
             raise Unsupported(f"type conversion from {src_dtype} to {dtype}")

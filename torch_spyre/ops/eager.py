@@ -1342,7 +1342,9 @@ def spyre__copy_from(self, dst, non_blocking=False):
             # spyre::non_zero_pos_to_idx): the D2H conversion table has no
             # fp32 -> int32 pair, so read it as fp32 and cast on the host.
             # Remove this host copy once the backend supports the pair: issue 5086
-            # Blocking: the cast below reads tmp on the host at once.
+            # Always blocking, even for non_blocking=True: the cast below reads
+            # tmp on the host at once, so the stream is synchronised here. Slow
+            # in a hot loop: read such an index back once, not per step.
             tmp = torch.empty(dst.shape, dtype=torch.float32)
             copy_tensor(self, tmp, False)
             dst.copy_(tmp.to(torch.int32))

@@ -24,6 +24,7 @@ the backend without a conversion and PyTorch accepts it as an index:
 The SDSC labels such an index IEEE_FP32.
 """
 
+import math
 import os
 import sys
 
@@ -82,13 +83,18 @@ class _Fp32IndexScenarios:
 
     M, N, P = 128, 256, 3
 
-    def _row_store(self, dtype=torch.float32, seed=0):
-        """``out, src`` and the index: fp32 keys (``dtype`` float32) or an int32 tensor."""
+    def _row_store(self, idx_dtype=torch.float32, seed=0):
+        """``out, src, idx`` for a row store of rows 5, 17 and 99.
+
+        ``idx_dtype=torch.float32`` makes ``idx`` the keys ``[P, 32]`` that
+        ``_kernel`` turns into the index on the device; ``torch.int32`` makes it
+        a plain int32 index ``[P]``.
+        """
         g = torch.Generator().manual_seed(seed)
         out = torch.zeros(self.M, self.N, dtype=torch.float16).to("spyre")
         src = torch.rand(self.P, self.N, generator=g).to(torch.float16).to("spyre")
         idx = torch.tensor([5, 17, 99])
-        idx = _keys(idx) if dtype == torch.float32 else idx.to(dtype)
+        idx = _keys(idx) if idx_dtype == torch.float32 else idx.to(idx_dtype)
         idx = idx.to("spyre")
         self.name_dims(out, {"M": self.M, "N": self.N})
         self.name_dims(src, {"P": self.P, "N": self.N})
@@ -113,14 +119,13 @@ class _Fp32IndexScenarios:
         ref = body(*cpu)
         torch._dynamo.reset()
         out = torch.compile(self._kernel(body, key_pos))(*dev_args).cpu()
-        self.assertEqual(out.shape, ref.shape)
-        self.assertEqual(out.dtype, ref.dtype)
+        assert out.shape == ref.shape
+        assert out.dtype == ref.dtype
         if rows is not None:
             out, ref = out[:rows], ref[:rows]
-        self.assertTrue(
-            torch.allclose(out.float(), ref.float(), atol=0.01, rtol=0.01),
+        assert torch.allclose(out.float(), ref.float(), atol=0.01, rtol=0.01), (
             f"fp32-index result differs from the int64-index reference "
-            f"(max abs diff {(out.float() - ref.float()).abs().max().item():.4g})",
+            f"(max abs diff {(out.float() - ref.float()).abs().max().item():.4g})"
         )
 
     # -- scatter spellings ---------------------------------------------------------
@@ -160,7 +165,7 @@ class _Fp32IndexScenarios:
         out = torch.compile(self._kernel(body, 1))(
             src.to("spyre"), _keys(perm).to("spyre")
         ).cpu()
-        self.assertTrue(torch.equal(out, ref))
+        assert torch.equal(out, ref)
 
     # -- SDSC format -----------------------------------------------------------------
     def test_sdsc_index_format_fp32(self):
@@ -171,7 +176,7 @@ class _Fp32IndexScenarios:
         r = self.check(
             self._kernel(body, 2), *self._row_store(), expect=SCATTER_OP_SPEC
         )
-        self.assertEqual(_index_formats(r.sdsc_jsons), {"IEEE_FP32"})
+        assert _index_formats(r.sdsc_jsons) == {"IEEE_FP32"}
 
     def test_sdsc_index_format_int32_unchanged(self):
         def kernel(out, src, idx):
@@ -179,7 +184,7 @@ class _Fp32IndexScenarios:
             return out
 
         r = self.check(kernel, *self._row_store(torch.int32), expect=SCATTER_OP_SPEC)
-        self.assertEqual(_index_formats(r.sdsc_jsons), {"SENUINT32"})
+        assert _index_formats(r.sdsc_jsons) == {"SENUINT32"}
 
     # -- gather: the host dtype is int32, so the same index feeds a gather ----------------
     def _table_and_rows(self):
@@ -201,10 +206,10 @@ class _Fp32IndexScenarios:
         kernel = self._kernel(body, 1)
         dev = (table.to("spyre"), _keys(rows).to("spyre"))
         r = self.check(kernel, *dev, expect=GATHER_OP_SPEC)
-        self.assertEqual(_index_formats(r.sdsc_jsons), {"IEEE_FP32"})
+        assert _index_formats(r.sdsc_jsons) == {"IEEE_FP32"}
         torch._dynamo.reset()
         out = torch.compile(kernel)(*dev).cpu()
-        self.assertTrue(torch.equal(out, table[rows]))
+        assert torch.equal(out, table[rows])
 
     def test_gather_getitem(self):
         table, rows = self._table_and_rows()
@@ -216,7 +221,7 @@ class _Fp32IndexScenarios:
         out = torch.compile(self._kernel(body, 1))(
             table.to("spyre"), _keys(rows).to("spyre")
         ).cpu()
-        self.assertTrue(torch.equal(out, table[rows]))
+        assert torch.equal(out, table[rows])
 
     # -- destination dtype equal to the index's host-independent fp32 format --------
     def test_fp32_destination(self):
@@ -283,18 +288,10 @@ class _Fp32IndexScenarios:
         torch._dynamo.reset()
         out = torch.compile(kernel)(src.to("spyre"), mask.to("spyre")).cpu()
         rows = int(picked.sum())
-        self.assertTrue(torch.equal(out[:rows], ref[:rows]))
+        assert torch.equal(out[:rows], ref[:rows])
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=_COMPILE_ERRORS,
-        reason="#6719: index_put with a 2-D index and a broadcast value",
-    )
     def test_rfc_b16_2d_index(self):
-        """run_pos [E, 32] (dummy stick), as the RFC writes it.
-
-        Fails on main with "Expected stride is not None", with an int32 index too.
-        """
+        """run_pos [E, 32] (dummy stick), as the RFC writes it (#6719, fixed by #6830)."""
         E, S, picked, mask, rp, src = self._rfc_b16_inputs()
         ref = torch.zeros((E + 1, S), dtype=torch.int32).index_put(
             (rp,), src.view(E, S)
@@ -308,7 +305,7 @@ class _Fp32IndexScenarios:
         torch._dynamo.reset()
         out = torch.compile(kernel)(src.to("spyre"), mask.to("spyre")).cpu()
         rows = int(picked.sum())
-        self.assertTrue(torch.equal(out[:rows], ref[:rows]))
+        assert torch.equal(out[:rows], ref[:rows])
 
     # -- the scan result as an index, through a view -------------------------------------
     def _scan_view_scatter(self, read, rows=128):
@@ -326,7 +323,7 @@ class _Fp32IndexScenarios:
         ref[:rows] = src[:rows]
         torch._dynamo.reset()
         out = torch.compile(kernel)(src.to("spyre"), ones.to("spyre")).cpu()
-        self.assertTrue(torch.equal(out, ref))
+        assert torch.equal(out, ref)
 
     def test_scan_view_column_slice(self):
         self._scan_view_scatter(lambda v: v[:, 0])
@@ -398,7 +395,7 @@ class _Fp32IndexScenarios:
         torch._dynamo.reset()
         out = torch.compile(lambda t: topkvalue(t, 8, 1, True))(x.to("spyre"))
         assert out.dtype == torch.int32
-        self.assertTrue(torch.equal(out.cpu(), ref))
+        assert torch.equal(out.cpu(), ref)
 
     def test_topkvalue_host_int32_short_row(self):
         """Fewer than K finite keys: the finite results are right and come first.
@@ -412,12 +409,10 @@ class _Fp32IndexScenarios:
         torch._dynamo.reset()
         out = torch.compile(lambda t: topkvalue(t, K, 1, True))(x.to("spyre"))
         assert out.dtype == torch.int32
-        self.assertEqual(out.shape, (64, K))
-        self.assertTrue(
-            torch.equal(
-                out.cpu()[:, :3],
-                torch.tensor([50, 40, 30], dtype=torch.int32).expand(64, 3),
-            )
+        assert out.shape == (64, K)
+        assert torch.equal(
+            out.cpu()[:, :3],
+            torch.tensor([50, 40, 30], dtype=torch.int32).expand(64, 3),
         )
 
     def _need_k8_cores(self):
@@ -432,7 +427,7 @@ class _Fp32IndexScenarios:
         torch._dynamo.reset()
         out = torch.compile(lambda t: topkvalue(t, 8, 0, True))(x.to("spyre"))
         assert out.dtype == torch.int32
-        self.assertTrue(torch.equal(out.cpu(), x.topk(8, dim=0).values.to(torch.int32)))
+        assert torch.equal(out.cpu(), x.topk(8, dim=0).values.to(torch.int32))
 
     def test_topk_values_2d_index_gather(self):
         """A [Tq, K] index of a gather, the shape of the RFC's addr_k."""
@@ -444,7 +439,7 @@ class _Fp32IndexScenarios:
         out = torch.compile(lambda t, b: b[topkvalue(t, 8, 1, True)])(
             x.to("spyre"), table.to("spyre")
         ).cpu()
-        self.assertTrue(torch.equal(out, table[x.topk(8, dim=1).values.long()]))
+        assert torch.equal(out, table[x.topk(8, dim=1).values.long()])
 
     def test_topk_values_exact_below_2p24(self):
         """The largest fp32 integers an index can hold are returned exactly."""
@@ -453,7 +448,7 @@ class _Fp32IndexScenarios:
         x = x.expand(64, 32).contiguous()
         torch._dynamo.reset()
         out = torch.compile(lambda t: topkvalue(t, 8, 1, True))(x.to("spyre"))
-        self.assertTrue(torch.equal(out.cpu(), x.topk(8, dim=1).values.to(torch.int32)))
+        assert torch.equal(out.cpu(), x.topk(8, dim=1).values.to(torch.int32))
 
     def test_topk_values_index_and_readback_in_one_graph(self):
         """The same index is scattered with and returned to the host."""
@@ -468,7 +463,7 @@ class _Fp32IndexScenarios:
         torch._dynamo.reset()
         _, idx = torch.compile(kernel)(x.to("spyre"), src.to("spyre"))
         want = x.topk(1, dim=1).values.reshape(64).to(torch.int32)
-        self.assertTrue(torch.equal(idx.cpu(), want))
+        assert torch.equal(idx.cpu(), want)
 
     @expects_raise
     def test_topkvalue_host_int32_rejects_bf16(self):
@@ -486,7 +481,7 @@ class _Fp32IndexScenarios:
             m.to("spyre")
         )
         assert out.dtype == torch.float32
-        self.assertTrue(torch.equal(out.cpu(), ref))
+        assert torch.equal(out.cpu(), ref)
 
     @expects_raise
     def test_scan_plus_int_constant_rejected(self):
@@ -504,14 +499,9 @@ class _Fp32IndexScenarios:
             m.to("spyre")
         ).cpu()
         assert out.dtype == torch.float32
-        self.assertTrue(torch.equal(out.nan_to_num(-7.0), ref.nan_to_num(-7.0)))
+        assert torch.equal(out.nan_to_num(-7.0), ref.nan_to_num(-7.0))
 
     # -- the RFC prefill: K=8 keys per token, a [Tq, K] index ------------------------------
-    @pytest.mark.xfail(
-        strict=True,
-        raises=_COMPILE_ERRORS,
-        reason="#6719: index_put with a 2-D index and a broadcast value",
-    )
     def test_rfc_prefill_k8_chain(self):
         """A11 -> A13 -> A15 -> A17b: scan(-inf), + seed, topk values K=8, scatter."""
         self._need_k8_cores()
@@ -536,7 +526,79 @@ class _Fp32IndexScenarios:
         out = torch.compile(kernel)(
             score.to("spyre"), tok.to("spyre"), seed.to("spyre")
         ).cpu()
-        self.assertTrue(torch.equal(out, ref))
+        assert torch.equal(out, ref)
+
+    # -- D2H into a non-contiguous destination ----------------------------------------
+    def test_index_reads_back_into_non_contiguous_dst(self):
+        """The host cast goes through a temporary, so a strided dst must still fill."""
+        ones = torch.ones(64, 32).to("spyre")
+        torch._dynamo.reset()
+        dev = torch.compile(lambda x: non_zero_pos_to_idx(x, 0, -1.0))(ones)
+        assert dev.dtype == torch.int32
+        want = list(range(64))
+        dst = torch.full((64, 32), 7, dtype=torch.int32)
+        dst[:, 0].copy_(dev[:, 0])  # a column view: stride 32
+        assert dst[:, 0].tolist() == want
+        assert set(dst[:, 1:].reshape(-1).tolist()) == {7}
+        dst = torch.full((32, 64), 7, dtype=torch.int32).t()  # a transposed whole dst
+        dst.copy_(dev)
+        assert dst[:, 5].tolist() == want
+
+    # -- the index through a pointwise op before its use ----------------------------------
+    def _idx_through(self, make_idx, fn):
+        """Scatter rows of ``src`` by ``fn(make_idx(...))``; read the result back."""
+        E, S = 128, 32
+        src = torch.arange(E, dtype=torch.int32).view(E, 1).expand(E, S).contiguous()
+        ones = torch.ones(E, S)
+
+        def kernel(src, ones):
+            d = torch.zeros((E, S), dtype=torch.int32, device=src.device)
+            return d.index_put((fn(make_idx(ones)),), src)
+
+        torch._dynamo.reset()
+        return torch.compile(kernel)(src.to("spyre"), ones.to("spyre")).cpu(), src
+
+    @staticmethod
+    def _scan_col(ones):
+        return non_zero_pos_to_idx(ones, 0, -1.0)[:, 0]
+
+    @staticmethod
+    def _topk_col(ones):
+        return topkvalue(
+            torch.arange(128, dtype=torch.float32, device=ones.device)
+            .view(128, 1)
+            .expand(128, 32)
+            .contiguous(),
+            1,
+            1,
+            True,
+        ).reshape(128)
+
+    def test_index_times_one_is_still_an_index(self):
+        """``idx * 1`` is a pointwise op on the fp32-held index: it must stay correct."""
+        for make_idx in (self._scan_col, self._topk_col):
+            out, src = self._idx_through(make_idx, lambda i: i * 1)
+            assert torch.equal(out, src)
+
+    def test_index_clone_keeps_the_fp32_format(self):
+        """``idx.clone()`` kept the fp32 bits but labelled them int32: garbage rows."""
+        for make_idx in (self._scan_col, self._topk_col):
+            out, src = self._idx_through(make_idx, lambda i: i.clone())
+            assert torch.equal(out, src)
+
+    @expects_raise
+    def test_index_cast_to_int64_rejected(self):
+        """``idx.to(int64)`` would label the fp32 bits int64: rejected, not wrong."""
+        for make_idx in (self._scan_col, self._topk_col):
+            with pytest.raises(_COMPILE_ERRORS, match="fp32-held int32 index"):
+                self._idx_through(make_idx, lambda i: i.to(torch.int64))
+
+    @expects_raise
+    def test_index_arithmetic_rejected(self):
+        """``idx * 2`` and ``idx + 1`` take an int constant: a real int32 operand."""
+        for fn in (lambda i: i * 2, lambda i: i + 1):
+            with pytest.raises(_COMPILE_ERRORS, match="IEEE_INT32 operand mixed"):
+                self._idx_through(self._scan_col, fn)
 
     def test_topkvalue_default_stays_float(self):
         x = (torch.rand(64, 32) * 100).floor()
@@ -544,7 +606,60 @@ class _Fp32IndexScenarios:
         torch._dynamo.reset()
         out = torch.compile(lambda t: topkvalue(t, 1, 1))(x.to("spyre"))
         assert out.dtype == torch.float32
-        self.assertTrue(torch.equal(out.cpu(), ref))
+        assert torch.equal(out.cpu(), ref)
+
+
+@pytest.mark.parametrize(
+    "padval, dtype",
+    [
+        (-1.0, torch.int32),
+        (-1, torch.int32),
+        (0.0, torch.int32),
+        (128.0, torch.int32),
+        (float(2**24), torch.int32),
+        (-float(2**24), torch.int32),
+        # an integer int32 cannot take as given, or that fp32 cannot hold exactly
+        (float(2**24 + 2), torch.float32),
+        (-3e9, torch.float32),
+        (1e30, torch.float32),
+        # a fraction int32 would truncate
+        (0.5, torch.float32),
+        (-0.5, torch.float32),
+        (float("-inf"), torch.float32),
+        (float("inf"), torch.float32),
+        (float("nan"), torch.float32),
+    ],
+)
+def test_non_zero_pos_to_idx_dtype(padval, dtype):
+    """An fp32 input gives int32 only for an integral padval of magnitude <= 2**24.
+
+    The CPU kernel, the fake kernel and the lowering share one rule, so a padval
+    that int32 cannot hold must give the same float32 on all of them.
+    """
+    x = torch.tensor([[0.0, 1.0], [2.0, 0.0], [0.0, 3.0]])
+    cpu = non_zero_pos_to_idx(x, 0, padval)
+    assert cpu.dtype == dtype
+    with FakeTensorMode():
+        assert non_zero_pos_to_idx(torch.empty(3, 2), 0, padval).dtype == dtype
+    # the zero positions hold the padval as given, in whichever dtype
+    zeros = cpu[x == 0]
+    if math.isnan(padval):
+        assert torch.isnan(zeros).all()
+    else:
+        assert (zeros == padval).all()
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("padval", [-1.0, 0.5, float("-inf")])
+def test_non_zero_pos_to_idx_dtype_not_fp32(dtype, padval):
+    """fp16 and bf16 keep their dtype whatever the padval."""
+    x = torch.tensor([[0.0, 1.0], [2.0, 0.0]]).to(dtype)
+    assert non_zero_pos_to_idx(x, 0, padval).dtype == dtype
+    with FakeTensorMode():
+        assert (
+            non_zero_pos_to_idx(torch.empty(2, 2, dtype=dtype), 0, padval).dtype
+            == dtype
+        )
 
 
 def test_topkvalue_fake_dtype():

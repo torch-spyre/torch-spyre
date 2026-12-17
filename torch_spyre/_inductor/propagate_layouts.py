@@ -1395,6 +1395,10 @@ def _clone_layout(
     # get_device_dtype(torch.bool) can't express that.
     if output.dtype == torch.bool:
         dtype_for_layout = bool_layout_dtype(in_stl.device_dtype, "clone")
+    elif output.dtype == torch.int32 and in_stl.device_dtype == DataFormats.IEEE_FP32:
+        # An index held in fp32 on the device (host int32): the copy keeps the
+        # fp32 format, or the fp32 bits would be labelled int32.
+        dtype_for_layout = torch.float32
     else:
         dtype_for_layout = output.dtype
     stick_size = get_elem_in_stick(dtype_for_layout)
