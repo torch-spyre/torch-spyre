@@ -21,6 +21,7 @@ import itertools
 import math
 import sympy
 from torch_spyre._inductor.logging_utils import get_inductor_logger
+from torch_spyre._inductor.optimizer.symbols import Sym
 from torch_spyre._inductor.optimizer.tiling import TileSpec
 
 from enum import Enum
@@ -196,7 +197,7 @@ class LifetimeBoundBuffer:
 
     @property
     def sym_is_lx(self) -> sympy.Symbol:
-        return sympy.Symbol(f"is_lx_{self.name}", integer=True, nonnegative=True)
+        return Sym.is_lx(self.name)
 
 
 @dataclass
@@ -397,7 +398,7 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
         relayout price (:meth:`RelayoutCopyBuffer.cost_term`) is one. Engines
         bind it to their division variable (CP-SAT) or to the chosen index (the
         annealer's ``chosen``)."""
-        return division_symbol(self.name)
+        return Sym.division(self.name)
 
     @property
     def sym_core_divs(self) -> dict[sympy.Symbol, sympy.Symbol]:
@@ -413,10 +414,7 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
 
         keys = unique(itertools.chain.from_iterable(cd.splits for cd in core_divs))
 
-        return {
-            key: sympy.Symbol(f"split_{self.name}_{key}", integer=True, positive=True)
-            for key in keys
-        }
+        return {key: Sym.split(self.name, key) for key in keys}
 
     @property
     def sym_tile_counts(self) -> dict[tuple[int, bool], sympy.Symbol]:
@@ -441,11 +439,7 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
         if space is not None and space.tiling is not None:
             keys.update(dict.fromkeys((dim, False) for dim in space.tiling.output_dims))
         return {
-            (dim, is_red): sympy.Symbol(
-                f"tile_{self.name}_{'r' if is_red else 'o'}{dim}",
-                integer=True,
-                positive=True,
-            )
+            (dim, is_red): Sym.tile_count(self.name, dim, is_red)
             # keys is an ordered set of (dim, is_red) tuples (dict.fromkeys).
             for (dim, is_red) in keys  # NOSONAR
         }
@@ -456,20 +450,7 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
         symbol per output range in :attr:`padded_extents`, bound like the tile
         counts (:attr:`sym_tile_counts`) are. The cost model scales the op's
         output work by ``1 + padding / device extent``."""
-        return {
-            dim: sympy.Symbol(
-                f"padding_{self.name}_o{dim}", integer=True, nonnegative=True
-            )
-            for dim in self.padded_extents
-        }
-
-
-def division_symbol(buffer_name: str) -> sympy.Symbol:
-    """The objective symbol for ``buffer_name``'s chosen division index (see
-    :attr:`CoreDivisionBuffer.sym_division`). One constructor so a term built
-    from a buffer's *name* (a relayout copy pricing its source) and the
-    engine's binding built from the buffer agree on name and assumptions."""
-    return sympy.Symbol(f"division_{buffer_name}", integer=True, nonnegative=True)
+        return {dim: Sym.padding(self.name, dim) for dim in self.padded_extents}
 
 
 class RelayoutCharge(sympy.Function):
@@ -859,7 +840,7 @@ class RelayoutCopyBuffer(CoreDivisionBuffer):
             for i in range(max(prices, default=-1) + 1)
         ]
         return RelayoutCharge(
-            self.sym_is_lx, division_symbol(self.relayout_parent), *table
+            self.sym_is_lx, Sym.division(self.relayout_parent), *table
         )
 
 
