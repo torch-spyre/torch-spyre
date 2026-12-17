@@ -36,6 +36,7 @@ from torch_spyre._inductor.loop_node import (
     LoopNode,
     all_ops,
     building_loop,
+    flat_view,
     insert_after,
     insert_at_start,
     insert_before,
@@ -531,8 +532,8 @@ class TestPipelineWiring(unittest.TestCase):
             pass
 
         def break_it(graph):
-            # Passes see the flat view, so operations[0] is the first leaf op.
-            graph.operations[0]._index = U1
+            # The flat view's first entry is the first leaf op.
+            flat_view(graph.operations)[0]._index = U1
 
         with self.assertRaises(LoopStructureError) as caught:
             self.run_passes([innocent, break_it], good)

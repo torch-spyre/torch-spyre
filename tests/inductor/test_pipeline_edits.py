@@ -342,3 +342,87 @@ def test_the_pipeline_edits_operations_only_through_loop_node(case):
         compiled = torch.compile(fn, backend="inductor", fullgraph=True)
         compiled(*(a.to(DEVICE_NAME) for a in args))
     assert edits == [], f"raw edits of graph.operations: {edits}"
+
+
+# ------------------------------------------------- the guard on graph.operations
+
+
+def _compile_with_probe(monkeypatch, case, probe):
+    """Compile ``case`` with ``probe`` appended to the pipeline as a pass named
+    ``probe``. Returns what the compile raised, or None."""
+    original = passes.CustomPreSchedulingPasses._run_pass_loop
+
+    def run_pass_loop(self, graph):
+        saved = self.passes
+        self.passes = [*saved, probe]
+        try:
+            return original(self, graph)
+        finally:
+            self.passes = saved
+
+    monkeypatch.setattr(
+        passes.CustomPreSchedulingPasses, "_run_pass_loop", run_pass_loop
+    )
+    fn, args, ctx = case()
+    torch._dynamo.reset()
+    with (
+        torch._inductor.config.patch(force_disable_caches=True),
+        ctx if ctx is not None else contextlib.nullcontext(),
+    ):
+        compiled = torch.compile(fn, backend="inductor", fullgraph=True)
+        compiled(*(a.to(DEVICE_NAME) for a in args))
+
+
+def _loop_free_add():
+    a = torch.randn(64, 64, dtype=torch.float16)
+    return torch.add, (a, a), None
+
+
+def test_the_guard_is_installed_for_a_loop_free_graph(monkeypatch):
+    seen = {}
+
+    def probe(graph):
+        seen["type"] = type(graph.operations)
+        with pytest.raises(TypeError, match="flat_view"):
+            list(graph.operations)
+        seen["checked"] = True
+
+    _compile_with_probe(monkeypatch, _loop_free_add, probe)
+    assert seen == {"type": loop_node.GuardedOperations, "checked": True}
+
+
+def test_the_scheduler_gets_the_real_list(monkeypatch):
+    from torch._inductor.scheduler import Scheduler
+
+    seen = []
+    original = Scheduler.__init__
+
+    def init(self, nodes, *a, **k):
+        seen.append(type(nodes))
+        return original(self, nodes, *a, **k)
+
+    monkeypatch.setattr(Scheduler, "__init__", init)
+    _compile_with_probe(monkeypatch, _loop_free_add, lambda graph: None)
+    assert seen and all(t is list for t in seen)
+
+
+def test_an_error_in_a_pass_leaves_the_real_flat_list(monkeypatch):
+    captured = []
+
+    def probe(graph):
+        captured.append(graph)
+        raise RuntimeError("probe failed on purpose")
+
+    with pytest.raises(Exception, match="probe failed on purpose"):
+        _compile_with_probe(monkeypatch, test_loop_advance.CORPUS["split_m"], probe)
+    (graph,) = captured
+    assert type(graph.operations) is list
+    assert not loop_node.has_loop_nodes(graph.operations)
+
+
+def test_a_pass_that_rebinds_operations_is_named(monkeypatch):
+    def probe(graph):
+        graph.operations = list(loop_node.top_level(graph.operations))
+
+    with pytest.raises(Exception, match="probe rebound graph.operations"):
+        _compile_with_probe(monkeypatch, _loop_free_add, probe)

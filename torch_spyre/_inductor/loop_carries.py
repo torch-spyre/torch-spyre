@@ -203,7 +203,7 @@ def apply_loop_carries(graph: GraphLowering) -> None:
     carry has no record (the splice keeps its write in place itself) and is
     not seen here.
 
-    Runs under ``passes._flat_operations``, or on a list holding
+    Runs under the pipeline's guarded ``graph.operations``, or on a list holding
     ``LoopNode``s: a rebuilt op replaces the old one in the list that owns it.
     Every reader of an update is found with one trace of each op per run (the
     names are batched into one ``redirect_computed_buffer_reads`` call); the
