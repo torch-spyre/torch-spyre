@@ -761,7 +761,7 @@ class SymbolicMatmulSplitCostTest(TestCase):
     def test_the_symbolic_split_cost_expression_linearizes(self):
         """Run the real table lowering, not a structural proxy.
 
-        ``sym_map``/``buffer_map`` mirror ``CpSatLayoutSolver._minimize_cost_expr``:
+        ``sym_map``/``buffer_map`` mirror ``CpSatLayoutSolver._lower_cost_expr``:
         the split variable in ``sym_map``, and a ``buffer_map`` entry giving its value
         at each candidate division.
         """
