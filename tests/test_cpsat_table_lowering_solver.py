@@ -198,13 +198,11 @@ def test_the_allocator_builds_no_cost_for_a_solver_that_ranks_auto_tilings_itsel
     import torch_spyre._inductor.scratchpad.allocator as allocator_module
     from torch_spyre._inductor.loop_queries import LoopProgram
 
-    solver = mock.create_autospec(
-        allocator_module.CoreDivisionLayoutSolver, instance=True
-    )
+    solver = mock.create_autospec(allocator_module.BufferedFamily, instance=True)
     solver.buffers = []
     solver.chooses_tilings.return_value = True
     solver.ranks_auto_tilings_by_cost.return_value = ranks_by_cost
-    solver.plan_layout_and_core_divisions.return_value = []
+    solver.plan.return_value = []
     allocator = allocator_module.CoOptimizingAllocator(
         # Never built: the test hands _solve the mock directly.
         layout_planning=allocator_module.SAFamily,
@@ -221,7 +219,7 @@ def test_the_allocator_builds_no_cost_for_a_solver_that_ranks_auto_tilings_itsel
         ) as mem_usage,
     ):
         allocator._solve(solver, graph, program=LoopProgram([], input_names=()))
-    solver.plan_layout_and_core_divisions.assert_called_once_with(0 if built else None)
+    solver.plan.assert_called_once_with(0 if built else None)
     assert mem_usage.called == built
 
 

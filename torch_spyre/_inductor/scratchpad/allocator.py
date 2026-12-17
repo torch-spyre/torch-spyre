@@ -40,9 +40,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     cost_expr_record,
     CoreDivisionAndTiling,
     CoreDivisionBuffer,
-    CoreDivisionLayoutSolver,
     LifetimeBoundBuffer,
-    MemoryPlanSolver,
     InfeasiblePlan,
     SolveError,
     BufferType,
@@ -583,18 +581,12 @@ class CoOptimizingAllocator:
                 layout_planning.__name__,
             )
 
-    def _build_solver(
-        self, buffers: Sequence[Any]
-    ) -> MemoryPlanSolver | BufferedFamily:
-        """Build a fresh solver over ``buffers`` from :attr:`layout_planning`: the
-        family bound to the buffers when it is a solver family."""
-        assert self.layout_planning is not None
-        if not issubclass(self.layout_planning, MemoryPlanSolver):
-            assert self._hardware is not None
-            return BufferedFamily(
-                family_for(self.layout_planning.SOLVER, self._hardware), list(buffers)
-            )
-        return self.layout_planning(buffers, self.size)
+    def _build_solver(self, buffers: Sequence[Any]) -> BufferedFamily:
+        """Bind a fresh solve to ``buffers``: :attr:`layout_planning`'s family."""
+        assert self.layout_planning is not None and self._hardware is not None
+        return BufferedFamily(
+            family_for(self.layout_planning.SOLVER, self._hardware), list(buffers)
+        )
 
     def plan_allocation(
         self,
@@ -874,13 +866,12 @@ class CoOptimizingAllocator:
 
     def _solve(
         self,
-        solver: MemoryPlanSolver | BufferedFamily,
+        solver: BufferedFamily,
         graph: GraphLowering,
         *,
         program: LoopProgram,
         span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
     ) -> Sequence[Any]:
-        assert isinstance(solver, (CoreDivisionLayoutSolver, BufferedFamily))
         if (
             config.auto_coarse_tiling
             and solver.chooses_tilings()
@@ -1002,21 +993,14 @@ class CoOptimizingAllocator:
             )
         return result
 
-    def _plan_jointly(
-        self, solver: MemoryPlanSolver | BufferedFamily, cost_expr: Any
-    ) -> Sequence[Any]:
+    def _plan_jointly(self, solver: BufferedFamily, cost_expr: Any) -> Sequence[Any]:
         """Choose each buffer's division and LX placement together."""
-        if isinstance(solver, BufferedFamily):
-            return solver.plan(cost_expr)
-        assert isinstance(solver, CoreDivisionLayoutSolver)
-        return solver.plan_layout_and_core_divisions(cost_expr)
+        return solver.plan(cost_expr)
 
     @staticmethod
-    def _solve_stats(solver: MemoryPlanSolver | BufferedFamily) -> dict:
+    def _solve_stats(solver: BufferedFamily) -> dict:
         """What the solve cost and returned, for the cost-expression dump."""
-        if isinstance(solver, BufferedFamily):
-            return dict(solver.solution.stats) if solver.solution else {}
-        return dict(getattr(solver, "last_solve_stats", {}) or {})
+        return dict(solver.solution.stats) if solver.solution else {}
 
     def _finalize_lx_relayout_allocation(
         self,

@@ -96,8 +96,7 @@ the fallback objective a shuffle is unpriced and would look free, so every copy
 is pinned out there.
 
 The same model also serves plain :class:`LifetimeBoundBuffer`s via
-``plan_layout`` (the ``MemoryPlanSolver`` contract the placement-only allocator
-calls). Those buffers carry no candidate divisions, so the division-dependent
+``plan_layout`` (the plain-buffer entry point the solver tests call). Those buffers carry no candidate divisions, so the division-dependent
 pieces -- per-core sizing, the slicing-match gate, the merge division gate and
 the parallelism and balance objectives -- simply drop out: the
 footprint is the buffer's ``size`` and the solve reduces to minimising HBM
@@ -931,14 +930,6 @@ class OrToolsFamily:
     SOLVER = "cpsat"
 
     # What the allocator asks of a solver before any solve.
-    @classmethod
-    def chooses_core_divisions(cls) -> bool:
-        return True
-
-    @classmethod
-    def supports_paired_buffers(cls) -> bool:
-        return False
-
     @classmethod
     def decides_lx_relayouts(cls) -> bool:
         return True
@@ -1817,9 +1808,6 @@ class OrToolsFamily:
         assert all(b.address is None for b in buffers), (
             "Buffers cannot be previously or partially planned"
         )
-        assert not any(b.paired_with for b in buffers), (
-            f"{type(self).__name__} does not support paired-buffer placement"
-        )
         self._buffer_count = len(buffers)
         self.last_solve_stats = {}
         if COUNTERS.enabled:
@@ -2352,7 +2340,7 @@ class OrToolsFamily:
         copies: dict[tuple[str, int], _CoreDivisionBufferWithCpVars],
     ) -> None:
         """Pin out every buffer ``forced`` non-resident (decided declaratively by
-        :meth:`MemoryPlanSolver.partition`) and install the per-buffer residency
+        the buffers' ``residency_reason``) and install the per-buffer residency
         gate. In the joint model that gate is the slicing match, driven entirely
         by the precomputed ``cd_parent_matches`` pairs; placement-only buffers
         have no gate.

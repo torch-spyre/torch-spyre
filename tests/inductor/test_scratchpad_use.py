@@ -1599,12 +1599,9 @@ class TestSelectAllocator(unittest.TestCase):
 
 
 class TestSolverCapabilities(unittest.TestCase):
-    """The capability class methods every concrete solver answers, and the
-    definition-time checks ``MemoryPlanSolver.__init_subclass__`` makes."""
+    """The capability class methods every solver family answers."""
 
     _NAMES = (
-        "chooses_core_divisions",
-        "supports_paired_buffers",
         "decides_lx_relayouts",
         "generates_divisions",
         "chooses_tilings",
@@ -1616,9 +1613,6 @@ class TestSolverCapabilities(unittest.TestCase):
         return {name: getattr(cls, name)() for name in self._NAMES}
 
     def test_production_solvers(self):
-        from torch_spyre._inductor.scratchpad.firstfit_solver import (
-            FirstFitLayoutSolver,
-        )
         from torch_spyre._inductor.optimizer.ortools_family import (
             OrToolsFamily,
         )
@@ -1627,18 +1621,16 @@ class TestSolverCapabilities(unittest.TestCase):
         )
 
         none = dict.fromkeys(self._NAMES, False)
-        joint = {**none, "chooses_core_divisions": True}
         expected = {
-            FirstFitLayoutSolver: none,
             SAFamily: {
-                **joint,
+                **none,
                 "decides_lx_relayouts": True,
                 "generates_divisions": True,
                 "chooses_tilings": True,
                 "ranks_auto_tilings_by_cost": True,
             },
             OrToolsFamily: {
-                **joint,
+                **none,
                 "decides_lx_relayouts": True,
                 "chooses_tilings": True,
                 "tilings_from_menu": True,
@@ -1647,66 +1639,6 @@ class TestSolverCapabilities(unittest.TestCase):
         for cls, answers in expected.items():
             with self.subTest(solver=cls.__name__):
                 self.assertEqual(self._answers(cls), answers)
-
-    def test_definition_time_checks(self):
-        from torch_spyre._inductor.scratchpad.plan_solver import (
-            CoreDivisionLayoutSolver,
-            MemoryPlanSolver,
-        )
-
-        def placement(**answers):
-            return {
-                "plan_layout": lambda self, log_lx_usage=False: [],
-                **{
-                    name: classmethod(lambda cls, v=value: v)
-                    for name, value in answers.items()
-                },
-            }
-
-        all_false = dict.fromkeys(self._NAMES[1:], False)
-        # An abstract intermediate class answers nothing and is not checked.
-        type("StillAbstract", (MemoryPlanSolver,), {})
-        type("Placement", (MemoryPlanSolver,), placement(**all_false))
-
-        missing = placement(**all_false)
-        del missing["ranks_auto_tilings_by_cost"]
-        with self.assertRaisesRegex(
-            TypeError, "must answer ranks_auto_tilings_by_cost"
-        ):
-            type("Missing", (MemoryPlanSolver,), missing)
-        for implied in ("decides_lx_relayouts", "generates_divisions"):
-            with (
-                self.subTest(implied=implied),
-                self.assertRaisesRegex(
-                    TypeError, f"{implied}\\(\\) requires chooses_core_divisions"
-                ),
-            ):
-                type(
-                    "WithoutDivisions",
-                    (MemoryPlanSolver,),
-                    placement(**{**all_false, implied: True}),
-                )
-
-        joint = placement(**all_false)
-        joint["plan_layout_and_core_divisions"] = lambda self, cost_expr=None: []
-        for implied in ("tilings_from_menu", "ranks_auto_tilings_by_cost"):
-            with (
-                self.subTest(implied=implied),
-                self.assertRaisesRegex(
-                    TypeError, f"{implied}\\(\\) requires chooses_tilings"
-                ),
-            ):
-                type(
-                    "WithoutTilings",
-                    (CoreDivisionLayoutSolver,),
-                    {**joint, implied: classmethod(lambda cls: True)},
-                )
-        with self.assertRaisesRegex(TypeError, "chooses_core_divisions"):
-            type(
-                "JointThatDenies",
-                (CoreDivisionLayoutSolver,),
-                {**joint, "chooses_core_divisions": classmethod(lambda cls: False)},
-            )
 
 
 class TestCpsatFallbackWarning(unittest.TestCase):

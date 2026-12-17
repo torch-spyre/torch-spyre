@@ -14,11 +14,11 @@
 
 import heapq
 from dataclasses import dataclass, field, replace
+from collections.abc import Sequence
 from typing import Optional, Callable
 
 from torch_spyre._inductor.scratchpad.plan_solver import (
     LifetimeBoundBuffer,
-    MemoryPlanSolver,
     _check_in_place_relationships,
 )
 from torch_spyre._inductor.scratchpad.utils import round_up_to_alignment
@@ -78,7 +78,7 @@ def _topological_sort(
     return result
 
 
-class FirstFitLayoutSolver(MemoryPlanSolver):
+class FirstFitLayoutSolver:
     """Allocates buffers by priority score, placing each in the first gap that fits.
 
     Buffers are sorted topologically (parents before children) with ties broken by ascending
@@ -94,29 +94,27 @@ class FirstFitLayoutSolver(MemoryPlanSolver):
     (address=None).
     """
 
-    @classmethod
-    def supports_paired_buffers(cls) -> bool:
-        return False
+    def __init__(
+        self, buffers: Sequence[LifetimeBoundBuffer], size: int, alignment: int = 128
+    ):
+        """``buffers`` are placed in a scratchpad of ``size`` bytes, each at a
+        multiple of ``alignment``; a buffer that does not fit is evicted
+        (``address=None``). A solver is single-use."""
+        self.buffers: list[LifetimeBoundBuffer] = list(buffers)
+        self.limit = size
+        self.alignment = alignment
 
-    @classmethod
-    def decides_lx_relayouts(cls) -> bool:
-        return False
-
-    @classmethod
-    def generates_divisions(cls) -> bool:
-        return False
-
-    @classmethod
-    def chooses_tilings(cls) -> bool:
-        return False
-
-    @classmethod
-    def tilings_from_menu(cls) -> bool:
-        return False
-
-    @classmethod
-    def ranks_auto_tilings_by_cost(cls) -> bool:
-        return False
+    def excluded(self, buffer: LifetimeBoundBuffer) -> Optional[str]:
+        """Why ``buffer`` may not reside in LX, or ``None`` if it may."""
+        if buffer.residency_reason is not None:
+            return buffer.residency_reason
+        if buffer.untiled_bar is not None:
+            return buffer.untiled_bar
+        if buffer.min_footprint > self.limit:
+            return (
+                f"min footprint {buffer.min_footprint} B > LX capacity {self.limit} B"
+            )
+        return None
 
     def _all_minus(
         self,
@@ -216,9 +214,12 @@ class FirstFitLayoutSolver(MemoryPlanSolver):
 
         # Barred buffers keep address=None and are never candidates for a gap,
         # nor obstacles in one (they occupy no LX).
-        placeable, _ = self.partition()
+        for buffer in buffers:
+            buffer.spill_reason = self.excluded(buffer)
         buffers_filtered = [
-            buffer for buffer in placeable if buffer.end_time >= buffer.start_time + 1
+            buffer
+            for buffer in buffers
+            if buffer.spill_reason is None and buffer.end_time >= buffer.start_time + 1
         ]
         parent_names = {p for b in buffers_filtered for p in b.in_place_parents}
 

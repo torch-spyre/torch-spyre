@@ -1138,14 +1138,6 @@ class SAFamily:
 
     # What the allocator asks of a solver before any solve.
     @classmethod
-    def chooses_core_divisions(cls) -> bool:
-        return True
-
-    @classmethod
-    def supports_paired_buffers(cls) -> bool:
-        return False
-
-    @classmethod
     def decides_lx_relayouts(cls) -> bool:
         return True
 
@@ -1220,9 +1212,6 @@ class SAFamily:
         each parent (``division_space`` and ``residency_edges`` where the
         allocator built them, ``cd_parent_matches`` otherwise), and its cost
         symbols."""
-        assert not any(b.paired_with for b in inputs), (
-            f"{type(self).__name__} does not support paired-buffer placement"
-        )
         nodes = [_node_of(cast(CoreDivisionBuffer, buf)) for buf in inputs]
         return AnnealModel(nodes, cost_expr, self.limit)
 
@@ -2166,7 +2155,7 @@ class SAFamily:
         producer writes a partial sum no child may read from LX -- so such a
         producer is always gated out here."""
         b = self._nodes[idx]
-        # Not ``MemoryPlanSolver.excluded()``: that folds in a ``min_footprint >
+        # Not ``FirstFitLayoutSolver.excluded()``: that folds in a ``min_footprint >
         # limit`` test, which is division-dependent and is the next gate down.
         if b.residency_reason is not None:
             return False
@@ -2420,7 +2409,7 @@ class SAFamily:
         """Plain lifetime buffers the packer and FirstFit consume; ``sizes`` are
         the current per-core footprints.
 
-        ``residency_reason`` is carried so ``MemoryPlanSolver.excluded()`` sees the
+        ``residency_reason`` is carried so ``FirstFitLayoutSolver.excluded()`` sees the
         fixed pins during the FirstFit seed pass; the packer ignores it, taking an
         explicit ``eligible`` mask instead.
         """

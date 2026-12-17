@@ -100,7 +100,6 @@ from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
 from torch_spyre._inductor.optimizer.ortools_family import OrToolsFamily
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionBuffer,
-    CoreDivisionLayoutSolver,
     LifetimeBoundBuffer,
 )
 from torch_spyre._inductor.optimizer import apply_plan as apply_plan_module
@@ -217,11 +216,7 @@ from torch_spyre._inductor.wsr.enumerate_tilings import (
 # A solver class for allocator tests that never solve: never built, only asked
 # for its capabilities. Answers the joint minimum -- it chooses core divisions
 # and nothing else.
-class _UnbuiltJointSolver(CoreDivisionLayoutSolver):
-    @classmethod
-    def supports_paired_buffers(cls) -> bool:
-        return False
-
+class _UnbuiltJointSolver:
     @classmethod
     def decides_lx_relayouts(cls) -> bool:
         return False

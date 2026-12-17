@@ -65,7 +65,7 @@ def test_family_for_gives_the_annealer_for_its_config_value():
     assert isinstance(family, SAFamily)
     assert family.hardware is HARDWARE
     assert (family.limit, family.alignment) == (1 << 20, 1)
-    assert family.chooses_core_divisions() and family.chooses_tilings()
+    assert family.chooses_tilings()
     assert family.ranks_auto_tilings_by_cost() and not family.tilings_from_menu()
 
 
@@ -81,13 +81,6 @@ def test_encode_reads_the_buffers_into_nodes_without_solving():
     assert (model.provenance, model.pruned) == ([], [])
     assert family.last_solve_stats == {}  # nothing was solved
     assert all(b.address is None and b.chosen_division is None for b in buffers)
-
-
-def test_encode_refuses_paired_buffers():
-    buffers = _buffers()
-    buffers[0].paired_with = [buffers[1]]
-    with pytest.raises(AssertionError, match="paired-buffer"):
-        SAFamily(HARDWARE).encode(buffers, None)
 
 
 def test_solve_decides_each_buffer_and_leaves_the_buffers_alone():

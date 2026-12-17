@@ -376,7 +376,7 @@ The relevant code lives under `torch_spyre/_inductor/scratchpad/`:
 | File | Responsibility |
 |---|---|
 | `passes.py` | `ScratchpadOptimizationPass` ABC, `_NameSwapHandler` |
-| `plan_solver.py` | `MemoryPlanSolver` ABC (declarative exclusion via `partition`/`excluded`), `LifetimeBoundBuffer` |
+| `plan_solver.py` | `LifetimeBoundBuffer`, `CoreDivisionBuffer`, the buffer vocabulary of the solve |
 | `firstfit_solver.py` | `FirstFitLayoutSolver`, the packer that seeds the SA family |
 | `cpsat_table_lowering.py` | `lower_cost_with_tables`, the sympy cost expression as the CP-SAT objective: exact element tables, linear sums and `lin_min`/`lin_max` |
 | `torch_spyre/csrc/perm_layout_native.cpp` | `NativePermutationLayoutSolver`, the C++ permutation packer |
@@ -409,9 +409,8 @@ scratchpad_planning(graph, allocator=select_allocator())
    (in `optimizer/buffer_reader.py`) decides eligibility and the verdict rides along as
    `residency_reason` (see
    [Declarative exclusion](#declarative-exclusion) below).
-3. **Layout planning.** The solver partitions off every barred buffer
-   (`MemoryPlanSolver.partition`), then assigns an `address` to each of the
-   rest it can fit; whatever is left gets `address=None` and stays on HBM.
+3. **Layout planning.** The solver pins every barred buffer out of LX, then
+   assigns an `address` to each of the rest it can fit; whatever is left gets `address=None` and stays on HBM.
 4. **Apply the plan.** The solver's choices are read onto the optimization
    graph, and `apply_plan` (`optimizer/apply_plan.py`) writes it into the
    lowered graph: the coarse tilings, the work divisions, then, once
@@ -466,16 +465,15 @@ to the solver as a single field, `LifetimeBoundBuffer.residency_reason`:
 solver so it keeps participating in slicing matching and in-place chains: a
 forced-out consumer keeps its producers' residency viable instead of
 orphaning them, and an in-place parent reference always resolves. Honouring
-the verdict is therefore each solver's responsibility, via
-`MemoryPlanSolver.excluded`, and every solver (first-fit,
-simulated annealing, CP-SAT) routes its exclusions through it.
+the verdict is therefore each solver's responsibility: every solver (first-fit,
+simulated annealing, CP-SAT) pins a barred buffer out of LX.
 
 **Where a check belongs.** Precomputable from the graph ⇒ it lives in
 `residency_reasons` as a reason string. Depends on the solver's free variables ⇒
 it stays a constraint in the solver: today that is only CP-SAT's per-edge
 slicing match over the division variables and its in-place merge gate.
 Capacity is the exception that belongs to neither allocator: it is solver
-state, so it lives on `MemoryPlanSolver.excluded` alongside the tag.
+state, so each solver checks it beside the tag.
 
 The checks, in evaluation order (the first failure is the reason reported):
 
@@ -897,14 +895,14 @@ class of problem to be solved:
 | GQ attention | Large/small buffer lifecycle alternation (Q_K, scores vs. max, denominators) | Size-aware packing exploiting lifecycle patterns |
 | MoE MLP | Many buffers of varying sizes and lifetimes, shared hidden state | Stack-like placement with complex lifetime management |
 
-Best-fit and first-fit pass several of these patterns. The remaining
+First-fit passes several of these patterns. The remaining
 `@expectedFailure` cases motivate the items in
 [Future work](#future-work).
 
 ## Future work
 
 The extensions below build on the current co-optimization flow through the
-`MemoryPlanSolver` and `ScratchpadOptimizationPass` interfaces, so they can
+solver families and the `ScratchpadOptimizationPass` interface, so they can
 be added without disturbing the rest of the planner.
 
 ### Richer co-optimization
