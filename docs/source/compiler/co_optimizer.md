@@ -384,7 +384,7 @@ solvers differ in what "substitute and evaluate" compiles down to:
   (`scratchpad/cpsat_table_lowering.py`), which computes the expression's values at the
   decisions' candidates before the solve and hands CP-SAT exact tables of them.
 - **Simulated annealing (compiled, then evaluated numerically per move)**: `_build_score_fn`
-  (`scratchpad/sa_cooptimizer.py`) instead compiles `cost_expr` once via `sympy.lambdify` into
+  (`optimizer/sa_family.py`) instead compiles `cost_expr` once via `sympy.lambdify` into
   a plain Python function of `(chosen, resident)`, and calls that function fresh for every
   candidate state the annealer visits — each move gets a real number back, not a symbolic
   rewrite.
@@ -590,7 +590,7 @@ Open items from drafting this page that are worth resolving before calling it do
 - The existing docs use "tiling" for two different things —
   `CoreDivisionAndTiling.tiling` (coarse tiling proper, a `TileSpec`), and `scratchpad_planning.md`'s co-optimization section calling
   core-division splits for matmuls "the matmuls' tilings." The code no longer does:
-  `sa_cooptimizer.py`'s `_flood_region`, whose division-menu index parameter was named `tiling`,
+  `sa_family.py`'s `_flood_region`, whose division-menu index parameter was named `tiling`,
   now takes a `DivisionConfig`. Worth a terminology pass across the documents, so
   "division"/"split" and "tiling" stay consistently distinct.
 
@@ -608,7 +608,7 @@ Open items from drafting this page that are worth resolving before calling it do
   cache before `plan_layout_and_core_divisions` runs, with a defined policy for a
   near-but-not-exact shape match (reuse as a warm start vs. require an exact key). No such
   layer, warm-start or otherwise, exists today in `allocator.py`, `ortools_family.py`, or
-  `sa_cooptimizer.py`.
+  `sa_family.py`.
 
 ## Related documents
 

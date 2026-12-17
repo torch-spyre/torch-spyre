@@ -53,9 +53,9 @@ import sympy
 from torch_spyre._inductor import config as ts_config
 from torch_spyre._inductor import logging_utils
 from torch_spyre._inductor.scratchpad import allocator as allocator_module
-from torch_spyre._inductor.scratchpad import sa_cooptimizer as sa_module
+from torch_spyre._inductor.optimizer import sa_family as sa_module
 from torch_spyre._inductor.scratchpad import utils
-from torch_spyre._inductor.scratchpad.sa_cooptimizer import (
+from torch_spyre._inductor.optimizer.sa_family import (
     _MAX_STEPS,
     DivisionConfig,
     SaCoOptimizingSolver,
@@ -1735,7 +1735,7 @@ import copy, json, math, sys
 sys.path.insert(0, {helper_dir!r})
 from cooptimization_capture_loader import load_captures
 from synthetic_cooptimization_graphs import synthetic_graphs
-from torch_spyre._inductor.scratchpad.sa_cooptimizer import SaCoOptimizingSolver
+from torch_spyre._inductor.optimizer.sa_family import SaCoOptimizingSolver
 case = {case!r}
 src = load_captures() if case in load_captures() else synthetic_graphs()
 g = src[case][0]

@@ -1133,7 +1133,7 @@ def test_sa_cooptimizer_binds_the_relayout_terms_it_is_handed(monkeypatch):
     numbers, fires the relayout, and scores with the real cost expression."""
     import torch_spyre._inductor.wsr.propagate_named_dims as _pnd
     from torch_spyre._inductor import spyre_hint
-    from torch_spyre._inductor.scratchpad import sa_cooptimizer as sa_mod
+    from torch_spyre._inductor.optimizer import sa_family as sa_mod
 
     observed = _Observed(monkeypatch, force=False)
     score_fns: list = []

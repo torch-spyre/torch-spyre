@@ -6827,7 +6827,7 @@ class TestResidencyEdgeInversion(unittest.TestCase):
         the SA co-optimizer's residency gate prices a disagreement as a buffer
         kept out of LX, and is the only thing that does. Both ends carry the
         same tiling, so only the splits tell the pairs apart."""
-        from torch_spyre._inductor.scratchpad.sa_cooptimizer import (
+        from torch_spyre._inductor.optimizer.sa_family import (
             SaCoOptimizingSolver,
         )
 

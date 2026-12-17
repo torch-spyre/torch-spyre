@@ -40,7 +40,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionLayoutSolver,
     MemoryPlanSolver,
 )
-from torch_spyre._inductor.scratchpad.sa_cooptimizer import SaCoOptimizingSolver
+from torch_spyre._inductor.optimizer.sa_family import SaCoOptimizingSolver
 
 from cooptimization_capture_loader import (
     DEFAULT_CAPTURE_PATH,
