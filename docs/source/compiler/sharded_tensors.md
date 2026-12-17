@@ -311,7 +311,8 @@ compile signature is `("replicate", locality, copies, core_to_replica)`,
 topology can never share a compiled entry with it.
 
 **Localized replicas.** `to_sharded(x, Replicate(), locality=...)` keeps
-whole-tensor copies close to the cores that read them:
+whole-tensor copies placed by the same convention as shards (copy *k* in
+memory domain `k % D`):
 
 | `locality` | Copies | Core *c* reads | Copy *k* lives in memory domain |
 | --- | --- | --- | --- |
@@ -320,21 +321,29 @@ whole-tensor copies close to the cores that read them:
 | `"core"` | one per active core (`SENCORES`, 8 or 16) | copy `c` | `k % D` |
 
 Shard *c* is allocated in domain `c % D`, so with either localized layout core
-*c* reads a copy in the domain of its own shard. The copies cost *D* or
-`SENCORES` times the tensor's device bytes: use them for small operands read
-by every core (biases, scales, replicated weights). Localized replicas are
-opt-in, and on the current stack they have measured slower than unified for small
-add and mm operations. The receipt (`replication_info`) records the locality,
-the copy count and the core map, and all three are part of the compile signature,
-so the three layouts never share a compiled entry, even on a one-domain backend.
-In a sharded kernel each core reads its own copy (see the placement table above).
+*c* reads a copy in the domain of its own shard. On a backend with one memory
+domain (*D* = 1), `"core"` still keeps `SENCORES` copies, all in that one
+domain, and `"hbm_group"` keeps one; the layouts differ in the receipt and the
+compile signature, not in where the bytes sit. `"hbm_group"` needs *D* no
+larger than the active core count and fails at allocation otherwise. The copies
+cost *D* or `SENCORES` times the tensor's device bytes: use them for small
+operands read by every core (biases, scales, replicated weights). Localized
+replicas are opt-in; no speedup over unified has been measured yet. The receipt
+(`replication_info`) records the locality, the copy count and the core map, and
+all three are part of the compile signature, so the three layouts never share a
+compiled entry, even on a one-domain backend. In a sharded kernel each core
+reads its own copy (see the placement table above).
 
 Reads of a localized replica see copy 0, an ordinary unified tensor
 (`.cpu()` and eager reads are unchanged). Writes must reach every copy:
 `copy_` from the CPU and `fill_` of the whole tensor write all of them;
 anything else that would write one copy (a copy from the device or into a
-view, a fill of a view, `resize_`, `set_`, and in-place writes in a compiled
-graph) fails closed. A `copy_` or `fill_` that fails partway (an allocation
+view, a fill of a view, `resize_`, `set_`, in-place writes in a compiled
+graph, and a `copy_kv_page_raw` reload into it) fails closed. Collectives
+(`dist.broadcast`, `dist.all_reduce` and the rest) also reach copy 0 only,
+so they reject a localized replica as input or output, read-only uses
+included; native collective support is not provided yet. A `copy_` or
+`fill_` that fails partway (an allocation
 or transfer error) may already have written some copies: after it, the
 replica's contents are undefined, and the whole tensor must be written again
 before it is read or launched. `locality` with a `Shard` placement raises

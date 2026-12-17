@@ -2404,12 +2404,20 @@ uint64_t replica_device_address(const at::Tensor& replicated,
                                 int64_t expected_copy_bytes) {
   // Launch-time check that the tensor is replicated the way the kernel was
   // compiled for: a localized replica with that copy count and copy size.
+  // The locality and core map are not checked here: the symbolic argument
+  // carries only the copy index, count and size, so checking them would need
+  // an ABI change across job_plan, the pybind and kernel_runner. They are in
+  // the layout guard key (ShardingKey), so a tensor with another topology
+  // never reaches a graph compiled for this one. The dtype is checked below.
   TORCH_CHECK(spyre_is_localized_replica(replicated),
               "the kernel was compiled for a per-core or per-HBM-group "
               "Replicate() tensor, but got another tensor");
   auto* owner = static_cast<SharedOwnerCtx*>(
       replicated.storage().data_ptr().get_context());
   const auto& info = *owner->replication;
+  TORCH_CHECK(replicated.scalar_type() == info.dtype,
+              "replicated tensor has dtype ", replicated.scalar_type(),
+              " but its storage was allocated for ", info.dtype);
   TORCH_CHECK(
       static_cast<int64_t>(info.num_copies) == expected_num_copies &&
           static_cast<int64_t>(info.copy_device_bytes) == expected_copy_bytes,
@@ -2619,6 +2627,11 @@ void copy_kv_page_raw(const at::Tensor& cache, size_t block_id,
   TORCH_CHECK(cache.is_privateuseone(),
               "copy_kv_page_raw: cache must be a Spyre tensor, got one on ",
               cache.device());
+  // A reload into a localized replica would write copy 0 alone and leave the
+  // other copies stale. Reading a page out (D2H) reads copy 0, which is fine.
+  TORCH_CHECK(!(to_device && spyre_is_localized_replica(cache)),
+              "copy_kv_page_raw: cannot reload into a per-core or "
+              "per-HBM-group Replicate() tensor: it would write copy 0 only");
   c10::Device device = cache.device();
   SpyreStream stream = getCurrentStream(device);
 

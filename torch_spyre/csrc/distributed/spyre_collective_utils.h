@@ -22,6 +22,7 @@
 #include <limits>
 #include <vector>
 
+#include "../spyre_mem.h"
 #include "../spyre_tensor_impl.h"
 
 namespace spyre {
@@ -29,6 +30,13 @@ namespace spyre {
 inline void check_collective_device(const at::Tensor& tensor) {
   TORCH_CHECK(tensor.is_privateuseone(),
               "Collective tensor must be on the Spyre device");
+  // A localized replica's composite address views copy 0 only, so a
+  // collective would read or write that copy alone and leave the others
+  // stale, with no error from spyre-comms.
+  TORCH_CHECK(!spyre_is_localized_replica(tensor),
+              "Collectives do not support per-core or per-HBM-group "
+              "Replicate() tensors: they would reach copy 0 only and leave "
+              "the other copies stale");
   if (tensor.scalar_type() == c10::ScalarType::BFloat16) {
     TORCH_CHECK(
         get_spyre_tensor_layout(tensor).device_dtype ==
