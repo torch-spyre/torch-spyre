@@ -101,7 +101,11 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
 )
 from torch_spyre._inductor.optimizer import apply_plan as apply_plan_module
 from torch_spyre._inductor.optimizer import buffer_reader as reader_module
+from torch_spyre._inductor.optimizer import division_inputs as division_inputs_module
 from torch_spyre._inductor.optimizer import division_menus as division_menus_module
+from torch_spyre._inductor.optimizer.division_inputs import (
+    division_map as division_map_of,
+)
 from torch_spyre._inductor.optimizer.division_menus import DivisionMenus
 from torch_spyre._inductor.optimizer.buffer_reader import (
     input_residency_reason,
@@ -3899,7 +3903,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             built = allocator._build_cd_bound_buffers(
                 graph,
                 {},
-                division_menus_module.DivisionMap(divisions, set()),
+                division_inputs_module.DivisionMap(divisions, set()),
                 program=program,
             )
             solver = allocator.layout_planning(built, allocator.size)
@@ -4568,7 +4572,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
                 return_value={},
             ),
             patch(
-                "torch_spyre._inductor.scratchpad.allocator."
+                "torch_spyre._inductor.optimizer.division_menus."
                 "_find_distinct_matmul_splits",
                 return_value=((), ()),
             ),
@@ -4586,8 +4590,8 @@ class TestCoOptimizingAllocator(unittest.TestCase):
             ),
             patch.object(DivisionMenus, "_enumerate_core_divisions") as enumerate_divs,
         ):
-            divisions = allocator._division_map(
-                graph, program=LoopProgram(graph)
+            divisions = division_map_of(
+                allocator._division_menus().build(graph, program=LoopProgram(graph))
             ).divisions
 
         self.assertEqual(divisions[op.name], [fixed])
@@ -4654,12 +4658,12 @@ class TestCoOptimizingAllocator(unittest.TestCase):
                 return_value=set(),
             ),
             patch(
-                "torch_spyre._inductor.scratchpad.allocator."
+                "torch_spyre._inductor.optimizer.division_menus."
                 "_find_distinct_matmul_splits",
                 return_value=((), ()),
             ),
             patch(
-                "torch_spyre._inductor.scratchpad.allocator._enum_split_options",
+                "torch_spyre._inductor.optimizer.division_menus._enum_split_options",
                 return_value=[safe, unsafe],
             ),
             patch(
@@ -4677,7 +4681,9 @@ class TestCoOptimizingAllocator(unittest.TestCase):
                 side_effect=lambda _op, splits: splits == safe,
             ) as is_legal,
         ):
-            division_map = allocator._division_map(graph, program=LoopProgram(graph))
+            division_map = division_map_of(
+                allocator._division_menus().build(graph, program=LoopProgram(graph))
+            )
             divisions = division_map.divisions[op.name]
 
         self.assertEqual(divisions, [CoreDivisionAndTiling(splits={m: 8})])
@@ -4733,12 +4739,12 @@ class TestCoOptimizingAllocator(unittest.TestCase):
                 return_value=set(),
             ),
             patch(
-                "torch_spyre._inductor.scratchpad.allocator."
+                "torch_spyre._inductor.optimizer.division_menus."
                 "_find_distinct_matmul_splits",
                 return_value=((), ()),
             ),
             patch(
-                "torch_spyre._inductor.scratchpad.allocator._enum_split_options",
+                "torch_spyre._inductor.optimizer.division_menus._enum_split_options",
                 return_value=[representable, unrepresentable],
             ),
             patch(
@@ -4771,7 +4777,9 @@ class TestCoOptimizingAllocator(unittest.TestCase):
                 return_value=True,
             ),
         ):
-            division_map = allocator._division_map(graph, program=LoopProgram(graph))
+            division_map = division_map_of(
+                allocator._division_menus().build(graph, program=LoopProgram(graph))
+            )
 
         self.assertEqual(
             division_map.divisions[op.name],
@@ -4855,12 +4863,12 @@ class TestCoOptimizingAllocator(unittest.TestCase):
                 return_value=set(),
             ),
             patch(
-                "torch_spyre._inductor.scratchpad.allocator."
+                "torch_spyre._inductor.optimizer.division_menus."
                 "_find_distinct_matmul_splits",
                 return_value=((), ()),
             ),
             patch(
-                "torch_spyre._inductor.scratchpad.allocator._enum_split_options",
+                "torch_spyre._inductor.optimizer.division_menus._enum_split_options",
                 return_value=[over_budget],
             ),
             patch(
@@ -4881,7 +4889,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
                 AssertionError, r"over_budget_out: .*over the 32-core budget"
             ),
         ):
-            allocator._division_map(graph, program=LoopProgram(graph))
+            allocator._division_menus().build(graph, program=LoopProgram(graph))
 
     def test_a_tiling_the_applied_graph_outgrew_is_refused(self):
         """A tiled buffer's applied footprint must fit the one it was placed at."""
@@ -5010,18 +5018,17 @@ class TestDeferredWorkDivision(unittest.TestCase):
             pins: dict[str, str] = {}
             divided_by_pin: set[str] = set()
             splits: dict[str, dict[str, int]] = {}
-            real_legal_fixed = allocator_module._legal_fixed_division
-            real_divide = division_menus_module.divide_deferred_op
+            real_legal_fixed = division_menus_module._legal_fixed_division
+            real_divide = division_menus_module.divided_copy_of_deferred_op
             real_finalize = passes.finalize_work_division_for_scheduler
 
             def legal_fixed(op, fixed, reason):
                 pins[op.get_name()] = reason
                 return real_legal_fixed(op, fixed, reason)
 
-            def divide(graph, op):
-                if op.get_name() in work_division_module.deferred_work_division(graph):
-                    divided_by_pin.add(op.get_name())
-                real_divide(graph, op)
+            def divide(op):
+                divided_by_pin.add(op.get_name())
+                return real_divide(op)
 
             def finalize(graph):
                 for op in graph.operations:
@@ -5039,12 +5046,15 @@ class TestDeferredWorkDivision(unittest.TestCase):
                 stack.enter_context(
                     torch._inductor.config.patch(force_disable_caches=True)
                 )
-                for module in (allocator_module, division_menus_module):
-                    stack.enter_context(
-                        patch.object(module, "_legal_fixed_division", legal_fixed)
-                    )
                 stack.enter_context(
-                    patch.object(division_menus_module, "divide_deferred_op", divide)
+                    patch.object(
+                        division_menus_module, "_legal_fixed_division", legal_fixed
+                    )
+                )
+                stack.enter_context(
+                    patch.object(
+                        division_menus_module, "divided_copy_of_deferred_op", divide
+                    )
                 )
                 stack.enter_context(
                     patch.object(
@@ -5414,7 +5424,7 @@ class TestFp8MatmulConsumerAlignment(unittest.TestCase):
                 _split_option_is_legal=lambda op, splits: True,
             ),
             patch.multiple(
-                allocator_module,
+                division_menus_module,
                 _find_distinct_matmul_splits=lambda ops: ((), ()),
                 _fp8_matmul_consumer_seeds=lambda g: {
                     name: [ops["mm"]] for name in ("mul", "mul2", "kbi")
@@ -5427,8 +5437,10 @@ class TestFp8MatmulConsumerAlignment(unittest.TestCase):
             ) as align,
         ):
             graph = MagicMock(operations=list(ops.values()))
-            division_map = self.allocator._division_map(
-                graph, program=LoopProgram(graph)
+            division_map = division_map_of(
+                self.allocator._division_menus().build(
+                    graph, program=LoopProgram(graph)
+                )
             )
         self.assertEqual(
             division_map.divisions,

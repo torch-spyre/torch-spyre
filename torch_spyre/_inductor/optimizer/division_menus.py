@@ -18,8 +18,8 @@ committed division, and the candidate divisions of the rest."""
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
-from typing import NamedTuple, Optional
+from collections.abc import Iterable, Mapping, Sequence
+from typing import Optional
 
 import sympy
 from torch._inductor.dependencies import MemoryDep
@@ -44,7 +44,7 @@ from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.ir import FixedTiledLayout
 from torch_spyre._inductor.logging_utils import get_inductor_logger
 from torch_spyre._inductor.loop_facts import is_looped
-from torch_spyre._inductor.loop_node import all_ops
+from torch_spyre._inductor.loop_node import all_ops, flat_view
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.padding import is_restickify_op
 from torch_spyre._inductor.pass_utils import (
@@ -59,8 +59,12 @@ from torch_spyre._inductor.pass_utils import (
 from torch_spyre._inductor.read_copy_elision import ReadCopyElisionRecord
 from torch_spyre._inductor.optimizer.tiling import TileSpec
 from torch_spyre._inductor.scratchpad.coarse_tiling import MAX_SEARCH_TILE_DEPTH
+from torch_spyre._inductor.optimizer.solve_facts import DivisionMenu, DivisionOption
 from torch_spyre._inductor.scratchpad.lx_relayout import core_domain_rejection
-from torch_spyre._inductor.scratchpad.plan_solver import CoreDivisionAndTiling
+from torch_spyre._inductor.scratchpad.plan_solver import (
+    CoreDivisionAndTiling,
+    SolveError,
+)
 from torch_spyre._inductor.scratchpad.utils import (
     dep_has_constant_offset,
     ops_in_offset_mutation_component,
@@ -70,7 +74,8 @@ from torch_spyre._inductor.wsr.loop_tiling_common import is_uneven_tiling
 from torch_spyre._inductor.work_division import (
     _core_division,
     build_residency_edge,
-    divide_deferred_op,
+    deferred_work_division,
+    divided_copy_of_deferred_op,
     enumerate_work_division_candidates,
     hard_domain_violation,
     has_resolved_work_div_hint,
@@ -79,6 +84,16 @@ from torch_spyre._inductor.work_division import (
 )
 
 logger = get_inductor_logger("scratchpad.allocator")
+
+
+def division_option(division: CoreDivisionAndTiling) -> DivisionOption:
+    """``division`` as plain data, its splits in the order the division holds them."""
+    return DivisionOption(
+        splits=tuple(division.splits.items()),
+        reduction_symbols=division.reduction_syms,
+        tiling=division.tiling,
+        tile_splits=division.tile_splits,
+    )
 
 
 def _is_windowed_pool(op: Operation) -> bool:
@@ -817,36 +832,6 @@ def _drop_read_distance_violations(
     return surviving
 
 
-def _upstream_core_division(
-    graph: GraphLowering | None, op: Operation
-) -> CoreDivisionAndTiling:
-    """:func:`_fixed_core_division`, for a pin.
-
-    When work division was left to the joint solve (``defer_work_division``),
-    ``op`` has no split from it yet, so divide it first: a pinned op keeps the
-    split work division would have committed. Without ``graph``, nothing is
-    divided.
-    """
-    if graph is not None:
-        divide_deferred_op(graph, op)
-    return _fixed_core_division(op)
-
-
-class DivisionMap(NamedTuple):
-    """Every op's core-division candidates, and which of those lists are the
-    whole legal space.
-
-    A generated division has to be one the enumeration would have carried, so a
-    solver may only generate for an op in ``enumerated``. An op pinned to its
-    committed division (an offset-mutation component) or one whose candidates
-    came from the pruning heuristic is deliberately narrower than its legal
-    space, and is absent.
-    """
-
-    divisions: dict[str, list[CoreDivisionAndTiling]]
-    enumerated: set[str]
-
-
 class DivisionMenus:
     """How the joint solve's core-division candidates are enumerated.
 
@@ -857,6 +842,23 @@ class DivisionMenus:
     def __init__(self, *, prune: bool, tilings_from_menu: bool) -> None:
         self.prune = prune
         self._tilings_from_menu = tilings_from_menu
+        self._committed_ops: dict[str, Operation] = {}
+
+    def _committed_op(self, graph: GraphLowering | None, op: Operation) -> Operation:
+        """``op`` carrying its committed division: itself, or for an op work division
+        left to the solve, a copy carrying the division it would commit."""
+        if graph is None or op.get_name() not in deferred_work_division(graph):
+            return op
+        name = op.get_name()
+        if name not in self._committed_ops:
+            self._committed_ops[name] = divided_copy_of_deferred_op(op)
+        return self._committed_ops[name]
+
+    def _upstream_core_division(
+        self, graph: GraphLowering | None, op: Operation
+    ) -> CoreDivisionAndTiling:
+        """The op's committed division, for a pin."""
+        return _fixed_core_division(self._committed_op(graph, op))
 
     def read_graph(
         self,
@@ -881,6 +883,152 @@ class DivisionMenus:
             for reader in operations:
                 for name in {dep.name for dep in reader.get_read_writes().reads}:
                     self._readers_by_name.setdefault(name, []).append(reader)
+
+    def build(
+        self,
+        graph: GraphLowering,
+        *,
+        program: LoopProgram,
+        allow_deferred_read_candidates: bool = False,
+        span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
+    ) -> dict[str, DivisionMenu]:
+        """Per-op core-division candidates for the joint-division solve.
+
+        Every op gets at least one division so the slicing-match gate can constrain
+        it. Pointwise / Reduction ops get the enumerated candidates;
+        every other op falls back to its committed symbol-keyed division. No
+        op-kind pre-filter -- residency is
+        gated per buffer (``residency_by_buffer``) and by the solver, so ineligible
+        ops still participate as producers/consumers in the match.
+
+        Constant-offset writes, their storage aliases and their forward
+        dependency closure keep their committed division. This protects offset
+        address arithmetic even in HBM, where residency edges do not constrain
+        division choices. Upstream producers remain free to optimize. See
+        ``utils.ops_in_offset_mutation_component``. As with every fixed pin,
+        an illegal committed division raises ``Unsupported`` rather than
+        bypassing hard work-division constraints.
+
+        An op in ``span_overflow_menus`` gets divisions of its menu's tilings
+        only; any other candidate for it raises ``SolveError``.
+
+        A restickify that may read a graph input directly keeps its menu and also
+        names the division it is pinned to if the solve cannot price that read
+        (``DivisionMenu.pin_index``).
+
+        Nothing is committed to ``graph``: an op whose work division was left to the
+        solve is read through a copy that carries the division work division would
+        commit. ``program`` is ``graph``'s; the for_each_tile regions are read from it.
+
+        Whatever the path, every candidate returned is within the ``sencores`` budget
+        -- asserted here because nothing downstream re-checks it (issue #4387).
+        """
+        max_cores = config.sencores
+        menus = span_overflow_menus or {}
+        operations = flat_view(graph.operations)
+        profiles, matmul_roles = _find_distinct_matmul_splits(operations)
+        self.read_graph(graph, operations, program)
+
+        pins = DivisionPins(
+            graph, allow_deferred_read_candidates=allow_deferred_read_candidates
+        )
+        fp8_consumer_seeds = _fp8_matmul_consumer_seeds(graph)
+        prep_cache: dict = {}
+        result: dict[str, DivisionMenu] = {}
+        for op in operations:
+            reason = pins.reason(op)
+            menu = menus.get(op.name)
+
+            aligned: Optional[CoreDivisionAndTiling] = None
+            is_enumeration = False
+            if reason == DivisionPins.FP8_GROUP and op.name in fp8_consumer_seeds:
+                aligned = self._seed_aligned_division(
+                    op,
+                    fp8_consumer_seeds[op.name],
+                    profiles,
+                    matmul_roles,
+                    max_cores,
+                    prep_cache,
+                    graph,
+                    menu,
+                )
+            if aligned is not None:
+                divs = [aligned]
+            elif reason is not None:
+                divs = _legal_fixed_division(
+                    self._committed_op(graph, op),
+                    [self._upstream_core_division(graph, op)],
+                    reason,
+                )
+            elif self.prune and isinstance(op, ComputedBuffer):
+                divs = [
+                    _core_division(op, splits)
+                    for splits in _legal_split_options(
+                        op, _enum_split_options(op, profiles, matmul_roles)
+                    )
+                ]
+                if not divs:
+                    divs = _legal_fixed_division(
+                        op, [_fixed_core_division(op)], "empty pruned candidate set"
+                    )
+            else:
+                divs, is_enumeration = self._enumerate_core_divisions(
+                    op, max_cores, graph, menu
+                )
+            if not divs:
+                raise Unsupported(f"{op.name}: no legal core-division candidates.")
+            if menu is not None and any(d.tiling not in menu for d in divs):
+                # The menu filter gives a pinned op no menu, so only a
+                # disagreement gets here: the graph changed after the filter ran
+                # (the groups the solve cannot take were tiled in between). Left
+                # untiled, the op would keep a span the hardware cannot address,
+                # so fail the solve. Its fallback tiles every group left to the
+                # solve with the planner's tilings.
+                logger.warning(
+                    "%s: core-division candidates off its span-overflow menu; "
+                    "falling back to the planner's tilings and first-fit "
+                    "placement",
+                    op.name,
+                )
+                raise SolveError(f"{op.name}: candidates off its span-overflow menu")
+            # The core budget is an invariant of the MENU, not of its consumers: both
+            # engines pin an op's split symbols to one enumerated candidate, so nothing
+            # downstream re-checks the product -- and `_matmul_split_cost`'s own budget
+            # guard no-ops on symbolic splits, scoring an over-budget division NEGATIVE.
+            # A minimizing solve then finds it maximally attractive rather than
+            # rejecting it (issue #4387). Only two of the three paths above take
+            # `max_cores` -- `_legal_split_options` asks nothing about a core budget --
+            # so check the menu itself, unconditionally: it is one product per candidate.
+            over = [d for d in divs if d.cores_used > max_cores]
+            assert not over, (
+                f"{op.name}: enumerated core divisions over the {max_cores}-core "
+                f"budget: "
+                + ", ".join(f"{d.label} ({d.cores_used} cores)" for d in over)
+            )
+            options = tuple(division_option(d) for d in divs)
+            pin_index = pin_violation = None
+            if allow_deferred_read_candidates and (
+                is_restickify_op(op, graph) and hasattr(op, "_read_copy_elision_record")
+            ):
+                pin = self._upstream_core_division(graph, op)
+                if divs != [pin]:
+                    pin_index = len(options)
+                    options += (division_option(pin),)
+                    committed = self._committed_op(graph, op)
+                    if not _split_option_is_legal(committed, pin.splits):
+                        described = f"division {pin.label}, tiling {pin.tiling.label}, "
+                        pin_violation = hard_domain_violation(
+                            committed, pin.splits, described, "fixed"
+                        )
+            result[op.name] = DivisionMenu(
+                options,
+                pin_reason=reason,
+                is_complete=is_enumeration,
+                pin_index=pin_index,
+                pin_violation=pin_violation,
+            )
+
+        return result
 
     def _seed_aligned_division(
         self,
@@ -916,8 +1064,9 @@ class DivisionMenus:
         )
         if edge is None:
             return None
-        seed_div = _upstream_core_division(graph, seed)
-        fixed = _upstream_core_division(graph, op)
+        seed_div = self._upstream_core_division(graph, seed)
+        fixed = self._upstream_core_division(graph, op)
+        op = self._committed_op(graph, op)
         if edge.match_pairs([seed_div], [fixed]):
             return None
         src, dst = seed_div.cores_used, fixed.cores_used
@@ -962,7 +1111,7 @@ class DivisionMenus:
         with whether they are the *whole* legal cross product.
 
         Operations without an enumerable concrete iteration space retain their
-        committed division, and say so (see :class:`DivisionMap`); with
+        committed division, and say so (see the menu's ``is_complete``); with
         ``graph``, one whose work division was deferred is divided first (see
         :func:`_upstream_core_division`). Deduplication uses local symbol names
         only within this operation; cross-operation compatibility is derived
@@ -976,7 +1125,7 @@ class DivisionMenus:
         def fixed() -> list[CoreDivisionAndTiling]:
             # Only a pin reads the committed division, so a deferred op is
             # divided here, never for a menu the solve chooses from.
-            return [_upstream_core_division(graph, op)]
+            return [self._upstream_core_division(graph, op)]
 
         if not isinstance(op, ComputedBuffer) or not isinstance(
             op.data, (Pointwise, Scan, Reduction)
@@ -992,7 +1141,12 @@ class DivisionMenus:
             try:
                 candidates = enumerate_work_division_candidates(op, max_cores)
             except Unsupported as exc:
-                return _legal_fixed_division(op, fixed(), str(exc)), False
+                return (
+                    _legal_fixed_division(
+                        self._committed_op(graph, op), fixed(), str(exc)
+                    ),
+                    False,
+                )
             tilings = self._tiling_candidates(op, max_cores)
         cds: list[CoreDivisionAndTiling] = []
         seen: set[tuple] = set()
@@ -1049,7 +1203,12 @@ class DivisionMenus:
                     cds.append(division)
         if cds:
             return cds, True
-        return _legal_fixed_division(op, fixed(), "no enumerable candidate"), False
+        return (
+            _legal_fixed_division(
+                self._committed_op(graph, op), fixed(), "no enumerable candidate"
+            ),
+            False,
+        )
 
     def _tiling_candidates(self, op: Operation, max_cores: int) -> list[TileSpec]:
         """Coarse-tiling options to pair with ``op``'s divisions.

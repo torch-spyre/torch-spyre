@@ -58,6 +58,7 @@ from torch_spyre._inductor.optimizer.graph import (
     OutPort,
 )
 from torch_spyre._inductor.work_division import Axis, CoreDivision, op_axes
+from torch_spyre._inductor.optimizer.solve_facts import DivisionMenu
 from torch_spyre._inductor.optimizer.tiling import TileSpec
 
 if TYPE_CHECKING:
@@ -101,6 +102,8 @@ class OpNode(ABC):
     # The ops that read this value's HBM drain, the collective first, when the
     # value is staged in LX and drained once before them.
     drain_readers: tuple[str, ...] = ()
+    # The divisions the solve chooses from, when the builder was asked for them.
+    division_menu: DivisionMenu | None = None
     # For a graph input: the node that took its LX address in place.
     handoff_child: str | None = None
 

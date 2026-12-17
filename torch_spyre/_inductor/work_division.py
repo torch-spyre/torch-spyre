@@ -14,6 +14,7 @@
 
 
 import builtins
+import copy
 import dataclasses
 import functools
 import itertools
@@ -3360,8 +3361,8 @@ def defer_work_division(graph: GraphLowering) -> None:
 
     The co-optimizing solve re-chooses the split of every op it can enumerate,
     so a split these passes commit up front is overwritten. Record the ops they
-    would have divided instead. The allocator divides one on demand when it pins
-    the op to that split (:func:`divide_deferred_op`), counts the solve's commit
+    would have divided instead. A menu pinned to that split reads it from a copy
+    (:func:`divided_copy_of_deferred_op`). The allocator counts the solve's commit
     as the op's division, and divides whatever the solve leaves
     (:func:`divide_deferred_ops`), so every op ends with the split it had when
     the passes ran up front. Span floors are unaffected: each division
@@ -3394,10 +3395,22 @@ def divide_deferred_op(graph: GraphLowering, op: Operation) -> None:
     if op.get_name() not in deferred:
         return
     deferred.discard(op.get_name())
+    _commit_default_division(op)
+
+
+def _commit_default_division(op: Operation) -> None:
     assert isinstance(op, ComputedBuffer)
     max_cores = _validate_max_cores()
     if not _cost_model_divide_op(op, max_cores):
         _work_distribution_op(op, max_cores)
+
+
+def divided_copy_of_deferred_op(op: Operation) -> Operation:
+    """A copy of ``op`` carrying the split :func:`divide_deferred_op` would commit,
+    so that the split can be read while ``op`` itself stays undivided."""
+    divided = copy.copy(op)
+    _commit_default_division(divided)
+    return divided
 
 
 def divide_deferred_ops(graph: GraphLowering) -> None:
