@@ -81,6 +81,7 @@ from .constants import (
     COPY_BACK_CANDIDATE_ATTR,
     DEVICE_NAME,
     ELIDED_COPY_BACK_ATTR,
+    is_fp32_held_index,
     MASK_BY_INDEX_OP,
     MATMUL_REDUCTION_OPS,
     REDUCTIONS_NON_STICK_DIM_ONLY,
@@ -1094,23 +1095,6 @@ def _reduction_layout_from_stl(
     return layouts
 
 
-def _holds_fp32_index(
-    in_layout: FixedLayout, output: FixedLayout, in_device_dtype: DataFormats
-) -> bool:
-    """True when an int32 output is a copy of an index held in fp32 on the device.
-
-    The input is host int32 with the IEEE_FP32 format (the result of
-    ``spyre::non_zero_pos_to_idx`` or ``topkvalue(host_int32=True)``). Data
-    movement keeps that format, or the fp32 bits would be labelled int32. A real
-    fp32 -> int32 conversion has a float32 host input, so it is not matched.
-    """
-    return (
-        in_layout.dtype == torch.int32
-        and output.dtype == torch.int32
-        and in_device_dtype == DataFormats.IEEE_FP32
-    )
-
-
 def _default_pointwise_layout(
     stl: SpyreTensorLayout,
     dep: MemoryDep,
@@ -1129,7 +1113,10 @@ def _default_pointwise_layout(
     # For a bool output this op is dtype-preserving data movement or a
     # same-width reinterpret (reshape/transpose/etc); reuse the input STL's
     # physical format directly.
-    if _holds_fp32_index(in_layout, output, stl.device_dtype):
+    if output.dtype == torch.int32 and is_fp32_held_index(
+        in_layout.dtype, stl.device_dtype
+    ):
+        # A copy of an fp32-held int32 index keeps the fp32 format.
         out_device_dtype, out_dtype_for_layout = DataFormats.IEEE_FP32, torch.float32
     else:
         out_device_dtype, out_dtype_for_layout = resolve_output_formats(
@@ -1416,7 +1403,9 @@ def _clone_layout(
     # get_device_dtype(torch.bool) can't express that.
     if output.dtype == torch.bool:
         dtype_for_layout = bool_layout_dtype(in_stl.device_dtype, "clone")
-    elif _holds_fp32_index(args[0].layout, output, in_stl.device_dtype):
+    elif output.dtype == torch.int32 and is_fp32_held_index(
+        args[0].layout.dtype, in_stl.device_dtype
+    ):
         # An index held in fp32 on the device (host int32): the copy keeps the
         # fp32 format, or the fp32 bits would be labelled int32.
         dtype_for_layout = torch.float32
@@ -2541,9 +2530,13 @@ def _multi_arg_pointwise_layouts(
         infer_bool_device_dtype(args) if output.dtype == torch.bool else None
     )
     value_args = [arg for arg in args if arg.dep.name not in ind_names]
-    if value_args and all(
-        _holds_fp32_index(arg.layout, output, next(iter(arg.layouts)).device_dtype)
-        for arg in value_args
+    if (
+        output.dtype == torch.int32
+        and value_args
+        and all(
+            is_fp32_held_index(arg.layout.dtype, next(iter(arg.layouts)).device_dtype)
+            for arg in value_args
+        )
     ):
         # A gather (flip, index_select) of an index held in fp32 on the device:
         # the values keep that format, as in _default_pointwise_layout.
@@ -2852,7 +2845,7 @@ def _topk_layouts(
             out_dim_order = [d for d in range(len(output.size)) if d != out_stick_dim]
             out_dim_order += [out_stick_dim]
         # Device format of the input: a host_int32 topkvalue is host int32 but
-        # device fp32.
+        # device fp32 (an fp32-held index, see is_fp32_held_index).
         results.append(
             SpyreTensorLayout(c_size, c_stride, x.layout.dtype, out_dim_order)
         )
@@ -2893,7 +2886,7 @@ def _scan_layouts(
         )
     # The result has the device format of the input. For an fp32 input the host
     # dtype is int32 (non_zero_pos_to_idx), so the layout is not built from
-    # ``output.dtype``.
+    # ``output.dtype``: an fp32-held index, see is_fp32_held_index.
     layout_dtype = x.layout.dtype
     stick_size = get_elem_in_stick(layout_dtype)
 

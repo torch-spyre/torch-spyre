@@ -49,6 +49,7 @@ from .constants import (
     CONV_OPS,
     DEPTHWISE_CONV_REDUCTION_OPS,
     FLOAT32_EXACT_LIMIT,
+    is_fp32_held_index,
     IDENTITY_OP,
     MATMUL_REDUCTION_OPS,
     NON_ZERO_POS_TO_IDX_OP,
@@ -482,10 +483,8 @@ class SpyreOpFuncs:
                 x.layout.device_layout.device_dtype, dtype
             )
         else:
-            if (
-                src_dtype == torch.int32
-                and isinstance(x, TensorAccess)
-                and x.layout.device_layout.device_dtype == DataFormats.IEEE_FP32
+            if isinstance(x, TensorAccess) and is_fp32_held_index(
+                src_dtype, x.layout.device_layout.device_dtype
             ):
                 # An index held in fp32 on the device (host int32, the result of
                 # spyre::non_zero_pos_to_idx or topkvalue(host_int32=True))
@@ -586,8 +585,10 @@ class SpyreKernelOpsHandler(DefaultHandler):
     ) -> sympy.Symbol:
         if isinstance(index_var, TensorAccess):
             extent = indirect_index_range(size)
+            # An index is int32 on the host, so its device format alone tells an
+            # fp32-held one apart (see is_fp32_held_index).
             if (
-                index_var.layout.device_layout.device_dtype == DataFormats.IEEE_FP32
+                is_fp32_held_index(None, index_var.layout.device_layout.device_dtype)
                 and extent > FLOAT32_EXACT_LIMIT
             ):
                 raise Unsupported(

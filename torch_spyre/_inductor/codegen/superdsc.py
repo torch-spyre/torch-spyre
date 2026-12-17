@@ -25,6 +25,7 @@ from torch._inductor.virtualized import V
 from torch_spyre._C import DataFormats, ElementArrangement
 from torch_spyre._inductor import config as _spyre_config
 from torch_spyre._inductor.constants import (
+    is_fp32_held_index,
     BATCH_MATMUL_OP,
     CONV2D_DIM_LABELS,
     CONV2D_FWD_OP,
@@ -2061,9 +2062,10 @@ def _create_sdsc_tensors(
         # Index tensors carry 32-bit integer indices; the backend's index
         # conversion reads SENUINT32 or IEEE_FP32 (integers held in a float).
         # Keep fp32 as it is: relabelling it would read the float bits as
-        # integers.
+        # integers. An index is int32 on the host (PyTorch refuses a float
+        # one), so its device format alone tells an fp32-held one apart.
         if has_indirect_access and i in index_tensor_indices:
-            if arg.device_dtype == DataFormats.IEEE_FP32:
+            if is_fp32_held_index(None, arg.device_dtype):
                 arg_data_format = DataFormats.IEEE_FP32
             else:
                 arg_data_format = DataFormats.SENUINT32

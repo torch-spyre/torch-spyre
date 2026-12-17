@@ -660,6 +660,49 @@ class _Fp32IndexScenarios:
             out, src = self._idx_through(make_idx, lambda i: i.clone())
             assert torch.equal(out, src)
 
+    # -- the index with another operand, no conversion of the index in between -----------
+    def _idx_readback(self, make_idx, fn, *extra):
+        """Read ``fn(index, *extra)`` back, with the index it is made from on the CPU."""
+        ones = torch.ones(128, 32)
+        torch._dynamo.reset()
+        out = torch.compile(lambda o, *e: fn(make_idx(o), *e))(
+            ones.to("spyre"), *[e.to("spyre") for e in extra]
+        ).cpu()
+        return out, torch.arange(128, dtype=torch.int32)
+
+    def test_index_with_itself_in_pointwise_ops(self):
+        """``where(i > 5, i, i)`` and ``i * i`` have no ``to_dtype`` on the index.
+
+        Both operands are the same fp32-held index, so the int32 result takes that
+        format and reads back as the integers.
+        """
+        for make_idx in (self._scan_col, self._topk_col):
+            for fn in (lambda i: torch.where(i > 5, i, i), lambda i: i * i):
+                out, ref = self._idx_readback(make_idx, fn)
+                assert out.dtype == torch.int32
+                assert torch.equal(out, fn(ref))
+
+    def test_index_with_plain_int32_in_where(self):
+        """``where(i > 5, i, plain)``: an fp32-held index beside a plain int32 tensor.
+
+        Not rejected, and correct: the plain operand is read as a number, not a
+        bit pattern (measured for both producers).
+        """
+        plain = torch.arange(127, -1, -1, dtype=torch.int32)
+        for make_idx in (self._scan_col, self._topk_col):
+            out, ref = self._idx_readback(
+                make_idx, lambda i, p: torch.where(i > 5, i, p), plain
+            )
+            assert torch.equal(out, torch.where(ref > 5, ref, plain))
+
+    @expects_raise
+    def test_index_arithmetic_with_plain_int32_rejected(self):
+        """``i * plain`` and ``i + plain`` mix an fp32 index with a real int32 operand."""
+        plain = torch.arange(127, -1, -1, dtype=torch.int32)
+        for fn in (lambda i, p: i * p, lambda i, p: i + p):
+            with pytest.raises(InductorError, match="IEEE_INT32 operand mixed"):
+                self._idx_readback(self._topk_col, fn, plain)
+
     @expects_raise
     def test_index_cast_to_int64_rejected(self):
         """``idx.to(int64)`` would label the fp32 bits int64: rejected, not wrong."""
