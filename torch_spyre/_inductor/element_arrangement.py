@@ -507,7 +507,7 @@ def _mark_mismatched_ea(
         ):
             continue
         out_stl = _committed_stl(graph, op.get_name())
-        indirect_names, _, _ = indirect_info_from_op(op)
+        indirect_names = indirect_info_from_op(op).layout_side.names
         stls = _operand_stls(graph, op, indirect_names)
         if out_stl is None:
             continue
