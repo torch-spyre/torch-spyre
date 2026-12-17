@@ -2263,14 +2263,14 @@ def _stamp_direct_loop_info(
     left at their dataclass defaults and unread by any consumer on this
     path). It exists only to keep ``loop_var_ranges_from_dim_hints`` (see
     pass_utils.py) working: that helper -- and its callers
-    ``op_out_coords`` and ``_build_indirect_store_subs`` -- reads
+    ``op_out_coords`` and ``_indirect_store_side`` -- reads
     ``{h.loop_var: h.loop_var_range for h in op.dim_hints}`` to recognize a
     WhileLoop-splice loop_var that is deliberately not a ``dep.ranges`` key.
-    Without this, ``_build_indirect_store_subs`` misclassifies loop_var as
+    Without this, ``_indirect_store_side`` misclassifies loop_var as
     a runtime scatter-row symbol (its only signal is "not a loop range
     key"), which crashed as "indirect symbol not found in indirect_sizes
     {}" once this function stopped populating dim_hints. See
-    _build_indirect_store_subs's own docstring for the identical bug this
+    _indirect_store_side's own docstring for the identical bug this
     once already fixed for the old mechanism.
     """
     from torch._inductor.dependencies import MemoryDep

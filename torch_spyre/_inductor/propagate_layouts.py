@@ -14,7 +14,7 @@
 
 
 from collections import Counter
-from typing import NamedTuple
+from typing import AbstractSet, NamedTuple
 
 import logging
 import math
@@ -2410,7 +2410,7 @@ def _is_supported_pointwise_layout(
     output_ndim: int,
     out_dtype_for_layout: torch.dtype,
     output_ea: ElementArrangement,
-    ind_names: set[str],
+    ind_names: AbstractSet[str],
     ind_sizes: dict | None,
     stick_size: int,
     op: Operation,
@@ -2463,7 +2463,8 @@ def _multi_arg_pointwise_layouts(
     Four phases, each described inline below.
     """
 
-    ind_names, _, ind_sizes = indirect_info_from_op(op)
+    side = indirect_info_from_op(op).layout_side
+    ind_names, ind_sizes = side.names, side.sizes
 
     # Phase 1 — index-operand pruning.
     # An index operand read only at lane 0 of each stick takes no part in the
@@ -2996,7 +2997,8 @@ def compute_layouts(
     # Log device coordinates for indirect value args. Useful for debugging
     # gather/scatter layout propagation.
     if logger.isEnabledFor(logging.DEBUG):
-        indirect_index_names, _, ind_sizes = indirect_info_from_op(op)
+        side = indirect_info_from_op(op).layout_side
+        indirect_index_names, ind_sizes = side.names, side.sizes
         if indirect_index_names:
             for arg in args:
                 if arg.dep.name in indirect_index_names:
@@ -4708,7 +4710,11 @@ def propagate_mutation_layouts(
             ):
                 n.node.layout = real
             else:
-                rw = n.read_writes
+                # The op's own (pre-scheduler) deps, not ``n.read_writes``: the
+                # scheduler renames loop vars and rebuilds indirect symbols, so
+                # its deps would not match the indirect sizes compute_layouts
+                # recovers from ``n.node``.
+                rw = op_read_writes(n.node)
                 output_dep = next(iter(rw.writes))
                 args = _get_prop_args(_resolve_none_layout_reads(rw.reads))
                 output = _clean_mutation_op_output_layout(n.node)
