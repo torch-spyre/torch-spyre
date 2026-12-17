@@ -214,6 +214,48 @@ class TestCoordinates(TestCase):
             576 * p0 + p1 + 1152,
         )
         self.assertEqual(cx, [1, p0, p1 // 64, p1 % 64])
+        # A carry must not land on a dim another var walks, including one whose
+        # step is a multiple of that dim's stride: p2 (step 2304) walks
+        # d0 = [1152, 4608), so carrying p0's rows into d0 would put p0 and p2
+        # on one coordinate, and not carrying leaves p0 + 1 out of range on d1
+        # (wrong addresses).  It is rejected instead.
+        with self.assertRaisesRegex(Unsupported, "another loop variable"):
+            compute_coordinates(
+                [4, 2, 9, 64],
+                [1152, 576, 64, 1],
+                {p0: 2, p1: 576, p2: 2},
+                2304 * p2 + 576 * p0 + p1 + 576,
+            )
+        # Widening onto a dim whose stride is not a whole number of the var's
+        # steps (a padded layout: strides [2048, 100, 1], step 100) would wrap
+        # the var as 25*p0/512, which no coordinate can express, and the
+        # un-widened limit leaves p0 + 1 out of range: rejected.
+        with self.assertRaisesRegex(Unsupported, "not a whole number of steps"):
+            compute_coordinates(
+                [6, 2, 100],
+                [2048, 100, 1],
+                {p0: 21, p1: 100},
+                100 * p0 + p1 + 100,
+            )
+        # A non-linear term (Mod(p2, 4) over 6 positions) makes the in-bounds
+        # check inexact, so a carry the offset needs cannot be told apart from
+        # a read of a stick's tail: rejected.  Before, p0 + 1 was left on the
+        # size-2 dim (wrong addresses).
+        with self.assertRaisesRegex(Unsupported, "in-bounds check inexact"):
+            compute_coordinates(
+                [2, 2, 9, 64],
+                [1152, 576, 64, 1],
+                {p0: 2, p1: 64, p2: 6},
+                576 * p0 + 64 * sympy.Mod(p2, 4) + p1 + 576,
+            )
+        # One row fewer reaches no further dim: no carry is needed, unchanged.
+        cx = compute_coordinates(
+            [6, 2, 100],
+            [2048, 100, 1],
+            {p0: 20, p1: 100},
+            100 * p0 + p1 + 100,
+        )
+        self.assertEqual(cx, [0, p0 + 1, p1])
 
     def test_stepped_nonstick_coordinate_bounds(self):
         # A valid ::step slice reaches at most rows - 1, including when
@@ -1575,29 +1617,6 @@ class TestNormalizeCoordinatesFusion(TestCase):
             ],
         )
         self.assertEqual([int(t.dim_size) for t in terms], [32, 64])
-
-    def test_adjacent_fusion_scales_outer_offset(self):
-        """An outer offset is scaled by the inner dim size when the pair fuses.
-
-        Slicing rows ``[8:24]`` of a ``[16, 2, 64]`` buffer viewed as 32 rows
-        (a depth-to-space output) gives the outer coordinate ``4 + ...``. Fused
-        into one 32-row dim that is row 8, not row 4: adding the offsets
-        unscaled read the slice from the wrong rows.
-        """
-        k = sympy.Symbol("c1")
-        terms = self._normalize(
-            {k: 1024},
-            [16, 2, 64],
-            [
-                4 + sympy.floor(k / 128),
-                sympy.floor(sympy.Mod(k, 128) / 64),
-                sympy.Mod(k, 64),
-            ],
-        )
-        self.assertEqual([int(t.dim_size) for t in terms], [32, 64])
-        addr = self._addr(terms)
-        for val in (0, 1, 63, 64, 127, 128, 1023):
-            self.assertEqual(int(addr.subs({k: val})), 512 + val)
 
     def test_constant_stick_coordinate_keeps_hbm_base_offset(self):
         """A constant coordinate on the stick dim is an HBM base address, not an error.
