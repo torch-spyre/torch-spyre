@@ -94,7 +94,7 @@ different solver backends can drive this search; the sections below cover each i
 [Cost model](#cost-model) covers the model itself — how it plugs into the solvers, how to
 inspect it, and how to recalibrate it.
 
-The co-optimizer is reached through `CoOptimizingAllocator`
+The co-optimizer is reached through the allocator settings (`AllocatorSettings`)
 (`torch_spyre/_inductor/scratchpad/allocator.py`), gated by `config.co_optimizing_lx_planning`
 (env `CO_OPTIMIZING_LX_PLANNING`, **on by default**) and selected via `config.layout_solver`. It
 runs as a pre-scheduling pass: `V.graph` is live but `V.graph.scheduler` is still `None`, so
@@ -348,7 +348,7 @@ the tiled graph's ops, and the placement stands.
   falling back, since `OpSplitSpace.admits` is meant to offer only tilings the apply can build.
   See [The apply round](sa_co_optimization.md#the-apply-round) for the mechanics.
 
-- **Span-overflow tilings (CP-SAT)**: `scratchpad_planning` runs the span-overflow planner
+- **Span-overflow tilings (CP-SAT)**: `plan_allocation` runs the span-overflow planner
   before the solve. Each op it tiles is offered the planner's tiling and the other tilings auto
   tiling offers, K tilings included, less those the solve cannot take, and the solve picks one
   with the split. `cost_expr` stays the objective, with the cut copies' and K accumulators' HBM
@@ -595,7 +595,7 @@ Open items from drafting this page that are worth resolving before calling it do
 ### Solver performance:
 
 - Nothing memoizes a co-optimizer solve across compiles. Every `torch.compile` that reaches
-  `CoOptimizingAllocator` runs a full CP-SAT solve or SA anneal from scratch, even for a graph
+  The allocator runs a full CP-SAT solve or SA anneal from scratch, even for a graph
   shape the search has already solved before. The caching that does exist
   (`torch_spyre/execution/kernel_cache.py`) is a different thing: its hash
   (`compute_specs_hash`) covers the *already-resolved* `OpSpec`/`LoopSpec` tree — the solver's

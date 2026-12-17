@@ -732,7 +732,7 @@ def test_projection_declines_without_a_universal_proof(
 
 
 def _prepared(settings, graph, program):
-    """The solve's buffers for ``graph``, built as ``plan_allocation`` builds them:
+    """The solve's buffers for ``graph``, built as ``plan_graph`` builds them:
     the optimization graph first, then the buffers read from it. Returns the
     buffers, the optimization graph and the card."""
     from torch_spyre._inductor.optimizer.cd_buffers import prepare_buffers

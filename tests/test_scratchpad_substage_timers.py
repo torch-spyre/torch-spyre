@@ -12,10 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The allocator's substage timers: the regions ``plan_allocation`` records.
+"""The allocator's substage timers: the regions ``plan_graph`` records.
 
 The per-pass timer sees the whole LX planning pass as one region, a significant
-fraction of frontend compile with nothing to say which part. ``plan_allocation``
+fraction of frontend compile with nothing to say which part. ``plan_graph``
 therefore wraps each of its steps in ``timing_recorder.stage("stage:Scratchpad:...")``.
 The nightly sweeps hold those names, so they are asserted here, in order: a rename
 or a dropped region fails on the change that made it rather than showing up as a
@@ -79,7 +79,7 @@ class TestPlanAllocationRegions(unittest.TestCase):
         module = allocator_module
 
         def build_graph(graph, settings, **kwargs):
-            # The one region ``plan_allocation`` does not open itself.
+            # The one region ``plan_graph`` does not open itself.
             with module.timing_recorder.stage("stage:Scratchpad:build_graph"):
                 pass
             return SpyreOptimizationGraph(solve=SolveFacts()), SPYRE_V1
@@ -101,7 +101,7 @@ class TestPlanAllocationRegions(unittest.TestCase):
             mock.patch.object(module, "log_lx_pinning"),
             config.patch({"timing": timing}),
         ):
-            module.plan_allocation(SimpleNamespace(operations=[]), settings)
+            module.plan_graph(SimpleNamespace(operations=[]), settings)
 
     def test_one_plan_records_every_region_in_order(self):
         self._plan()

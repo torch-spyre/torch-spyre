@@ -509,7 +509,7 @@ hardware: Literal["spyre_v1"] = "spyre_v1"
 # stage takes a multiple of it.
 # A solve that times out with an incumbent returns that feasible but unproven
 # plan and logs a warning; one without an incumbent raises SolveError, and
-# scratchpad_planning plans the graph with the simulated annealing solver
+# plan_allocation plans the graph with the simulated annealing solver
 # instead. Raise it for graphs that warn or fall back; 0 disables it.
 cpsat_time_limit_seconds: float = float(
     os.environ.get("CPSAT_TIME_LIMIT_SECONDS", "60")

@@ -94,7 +94,7 @@ from .work_division import (
 )
 from .pass_utils import format_operations, finalize_work_division_for_scheduler
 from .scratchpad.allocator import (
-    scratchpad_planning,
+    plan_allocation,
     solve_decides_span_overflow_tiling,
     solve_decides_work_division,
 )
@@ -430,7 +430,7 @@ def _maybe_coarse_tile_span_overflow(graph: GraphLowering) -> None:
     already returns False while it is set, so this pass keeps those ops.
 
     Under CP-SAT (``solve_decides_span_overflow_tiling``) the pass does nothing:
-    ``scratchpad_planning`` runs the planner instead, before the solve, so that
+    ``plan_allocation`` runs the planner instead, before the solve, so that
     the solve picks the tilings.
     """
     if solve_decides_span_overflow_tiling(graph):
@@ -451,15 +451,6 @@ def _distribute_work(graph: GraphLowering) -> None:
     # those so every op is divided by exactly one of the two passes.
     preassigned_ops = cost_model_matmul_division(graph)
     work_distribution(graph, preassigned_ops)
-
-
-@_runs(scratchpad_planning)
-def _maybe_scratchpad_planning(graph: GraphLowering) -> None:
-    if not config.lx_planning:
-        return
-    # The allocator (and its layout solver) is selected from config by
-    # scratchpad_planning -> select_allocator; no allocator wiring here.
-    scratchpad_planning(graph)
 
 
 def _log_after_pass(graph: GraphLowering, pass_name: str) -> None:
@@ -658,7 +649,7 @@ class CustomPreSchedulingPasses:
             # reports them to its parent before the planning below (parallel_precompile).
             report_output_layouts,
             # LX Planning
-            _maybe_scratchpad_planning,
+            plan_allocation,
             # Preserve copies through physical planning, then remove only
             # those whose direct-read form is proven equivalent.
             elide_proven_read_copies,

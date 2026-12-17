@@ -91,7 +91,7 @@ measured result is fixed per-bundle overhead.
 
 The four stages map onto code under `torch_spyre/_inductor/scratchpad/`:
 LX-eligible op outputs (stage 2), in-place reuse (stage 3), and
-input-boundary cloning (stage 4), which `CoOptimizingAllocator` performs
+input-boundary cloning (stage 4), which the allocator performs
 inline via `eligible_clone_inputs`, gated by `clone_at_graph_boundaries()`.
 
 ## Assumptions
@@ -155,7 +155,7 @@ dedup_and_promote_constants
 _maybe_coarse_tile_span_overflow      # span-overflow coarse tiling (post-stickification)
 cost_model_matmul_division            # work-division: matmul cost model (*)
 work_distribution                     # work-division: default distributor (*)
-_maybe_scratchpad_planning            # ← THIS PASS, gated by config.lx_planning
+plan_allocation                       # ← THIS PASS, gated by config.lx_planning
 ```
 
 (*) Run by `_distribute_work`, which leaves them to the LX solve when it
@@ -200,8 +200,8 @@ Two ordering constraints fix this slot:
 ### Span-overflow tiling in the solve
 
 Under CP-SAT with ortools, the span-overflow pass does nothing.
-`scratchpad_planning` runs the planner instead (`_plan_span_overflow`), before
-the co-optimizing allocator reads the graph. The pass and `scratchpad_planning`
+`plan_allocation` runs the planner instead (`_plan_span_overflow`), before
+the co-optimizing allocator reads the graph. The pass and `plan_allocation`
 ask one switch, `allocator_plans_span_overflow`, so they agree on who runs it.
 One function in `coarse_tiling.py`, `span_overflow_tilings(graph)`, does the
 work. It runs the planner, which decides which ops tile and groups them into
@@ -229,7 +229,7 @@ the copy op writes back.
 
 A group whose every op has a non-empty menu is left to the solve. The menus, a
 dict from op name to tilings, are passed to the allocator
-(`plan_allocation(span_overflow_menus=...)`), which does not store them.
+(`plan_graph(span_overflow_menus=...)`), which does not store them.
 `_enumerate_core_divisions` offers an op its menu in place of auto tiling's
 options. Each op's candidates are the divisions of each menu tiling's per-tile
 frame, so the solve picks a tiling with the split, and `apply_plan`
@@ -259,7 +259,7 @@ fill is left to work division.
 
 Every other group is tiled with the planner's tilings right away
 (`apply_planner_tilings`), so the solve plans the graph the pass would have
-built for those groups. If the solve fails, `scratchpad_planning` tiles the
+built for those groups. If the solve fails, `plan_allocation` tiles the
 groups left to it with the planner's tilings, and a second allocator plans
 the graph with the simulated annealing solver (see "A solve with no plan" below).
 
@@ -361,13 +361,14 @@ stuck on HBM. That mismatch is what motivates co-optimization (below).
 Scratchpad planning has three layers with separate concerns:
 
 :::{figure} ../_static/images/lx/allocator-architecture.svg
-:alt: CoOptimizingAllocator builds the optimization graph, hands it to a solver family and applies the plan
+:alt: The allocator builds the optimization graph, hands it to a solver family and applies the plan
 :width: 480px
 :align: center
 
-`CoOptimizingAllocator` runs pre-passes, reads the lowering into the
+`plan_graph` runs pre-passes, reads the lowering into the
 optimization graph, hands its buffers to a solver family, then writes the
-chosen divisions and LX addresses back with `apply_plan`. With
+chosen divisions and LX addresses back with `apply_plan`. What it plans with
+is an immutable `AllocatorSettings`, which `select_allocator` builds from config. With
 `co_optimizing_lx_planning` off, every division is pinned.
 :::
 
@@ -381,7 +382,7 @@ The relevant code lives under `torch_spyre/_inductor/scratchpad/`:
 | `cpsat_table_lowering.py` | `lower_cost_with_tables`, the sympy cost expression as the CP-SAT objective: exact element tables, linear sums and `lin_min`/`lin_max` |
 | `torch_spyre/csrc/perm_layout_native.cpp` | `NativePermutationLayoutSolver`, the C++ permutation packer |
 | `graph_editor.py` | `GraphEditor`, the clone/rewrite helper used by input- and output-boundary cloning |
-| `allocator.py` | `CoOptimizingAllocator`, and the buffer construction around it |
+| `allocator.py` | `plan_allocation`, the pass, `AllocatorSettings` and the planning steps |
 | `optimizer/buffer_reader.py` | the single LX-eligibility predicate (`residency_reasons`, one reason per buffer), the per-buffer checks, the in-place gates and `read_solve_facts` |
 | `optimizer/ortools_family.py` | `OrToolsFamily` (OR-Tools CP-SAT) |
 | `optimizer/solver_inputs.py` | the solve's views of the facts the graph holds: in-place candidates, residency, division pairs, carry ownership |
@@ -391,10 +392,10 @@ The relevant code lives under `torch_spyre/_inductor/scratchpad/`:
 ### Entry point
 
 ```python
-scratchpad_planning(graph, allocator=select_allocator())
+plan_allocation(graph, allocator=select_allocator())
 ```
 
-`CoOptimizingAllocator` runs the following pipeline:
+`plan_graph` runs the following pipeline:
 
 1. **Input-boundary cloning.** When `clone_at_graph_boundaries()` is set,
    `eligible_clone_inputs` walks graph inputs and inserts a `clone` for any
@@ -690,7 +691,7 @@ with no plan names those rules in its error.
 It requires the optional `ortools` package
 (`pip install torch-spyre[cpsat]`); when it is missing, the allocator logs
 a warning and `"cpsat"` is served by the simulated annealing family
-(`SAFamily`). It is driven by the `CoOptimizingAllocator` (below): without
+(`SAFamily`). It is driven by the allocator (below): without
 `co_optimizing_lx_planning` every op keeps the core division an earlier pass
 committed (`pin_divisions`), and with it the solve also chooses each op's core
 division -- see [The co-optimizer](co_optimizer.md).
@@ -750,7 +751,7 @@ differently.
   `spyre_hint(work_div=...)`: a conflict among hints is a request the card cannot
   meet, and with no hinted op it is a compiler bug.
 - **Anything else** (the time limit passed before any plan was found, or the
-  model was invalid). The allocator logs a warning and `scratchpad_planning`
+  model was invalid). The allocator logs a warning and `plan_allocation`
   plans the graph again with a second allocator: the simulated annealing solver
   (`SAFamily`), with the divisions pinned where co-optimization is off. The
   groups the solve was to tile are tiled with the planner's tilings first. A
@@ -770,7 +771,7 @@ Work division optimizes each op independently for parallelism. Adjacent
 ops sharing a buffer can get different splits (different shapes mean
 different optimal decompositions), which triggers `core_div_mismatch`
 and disqualifies the shared buffer from LX even when it would have fit.
-`CoOptimizingAllocator` (the default; gated by
+the allocator (the default; gated by
 `config.co_optimizing_lx_planning`, env var `CO_OPTIMIZING_LX_PLANNING`)
 treats split choices and LX placement jointly instead of leaving this
 interaction to two independent passes. See [The co-optimizer](co_optimizer.md)
@@ -848,7 +849,7 @@ compact the address space. Allocate/deallocate cycles fragment LX.
 
 ### Co-optimization is still limited
 
-`CoOptimizingAllocator` implements the joint
+The allocator implements the joint
 work-division + LX planning idea. It searches pointwise dim-flips, the
 matmuls' tilings offered to neighbours, cross-matmul split transfer, and a
 shared batch-major `B/M` split for matmuls and reductions. It still never
@@ -938,7 +939,7 @@ Candidates under evaluation:
 - **Operation re-ordering.** Re-order independent ops to extend or
   shorten lifetimes for better packing.
 - **Driving cloning from the solver.** Input-boundary cloning currently
-  runs inline in `CoOptimizingAllocator` with a heuristic. The longer-term
+  runs inline in the allocator with a heuristic. The longer-term
   plan is for the solver to decide which clones pay off based on the
   global layout.
 

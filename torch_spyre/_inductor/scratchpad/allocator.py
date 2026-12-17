@@ -608,7 +608,7 @@ class AllocatorSettings:
 
     @property
     def takes_span_overflow_tilings(self) -> bool:
-        """Takes span-overflow menus (``plan_allocation``'s
+        """Takes span-overflow menus (``plan_graph``'s
         ``span_overflow_menus``): it takes tilings off its menus."""
         return self.tilings_from_menu
 
@@ -623,7 +623,7 @@ def build_solver(
     )
 
 
-def plan_allocation(
+def plan_graph(
     graph: GraphLowering,
     settings: AllocatorSettings,
     *,
@@ -648,7 +648,7 @@ def plan_allocation(
         run_passes(settings.pre_optimization_passes, graph)
     # The state the solve prices: built once, after the pre-passes, and passed
     # down as an argument. Nothing edits the graph
-    # between here and the solve (measured over 419 plan_allocation runs for
+    # between here and the solve (measured over 419 plan_graph runs for
     # loop queries A1). While the loop checks are on, ``check_current``
     # detects a change to the op list (an op's identity or order) or to the
     # loops each op runs in (an op re-wrapped in a new node, or moved into or
@@ -728,7 +728,7 @@ def build_optimization_graph(
     """Read the lowering into the optimization graph the solve is built from, and
     the card it is for.
 
-    ``program`` is ``graph``'s, built by ``plan_allocation``. What the solve
+    ``program`` is ``graph``'s, built by ``plan_graph``. What the solve
     reads of each buffer, and the divisions it chooses from, are read with the
     graph."""
     hardware = replace(
@@ -947,7 +947,7 @@ def solve_decides_span_overflow_tiling(graph: GraphLowering) -> bool:
     try:
         allocator = select_allocator()
     except ValueError:
-        # A solver config select_allocator refuses; scratchpad_planning raises it.
+        # A solver config select_allocator refuses; plan_allocation raises it.
         return False
     return allocator_plans_span_overflow(allocator, graph)
 
@@ -964,7 +964,7 @@ def _plan_span_overflow(
 
     A group the solve cannot take is tiled at once, with the planner's
     tilings, before the allocator reads the graph. The caller passes the menus
-    of the other groups' ops to ``plan_allocation``, and tiles those groups
+    of the other groups' ops to ``plan_graph``, and tiles those groups
     (``left``) itself if the solve fails.
     """
     if not allocator_plans_span_overflow(allocator, graph):
@@ -978,25 +978,29 @@ def _plan_span_overflow(
     return tilings
 
 
-def scratchpad_planning(
-    graph: GraphLowering,
+def plan_allocation(
+    lowering: GraphLowering,
     allocator: Optional[AllocatorSettings] = None,
 ) -> None:
-    """Assign LX scratchpad addresses to eligible buffers in a lowered graph.
+    """The LX planning pass: assign LX scratchpad addresses to eligible buffers
+    in a lowered graph. It does nothing unless ``config.lx_planning`` is set.
 
     Called after stickification and core-division are complete. Graph operations
     are expected to be in topological order as guaranteed by GraphLowering.
 
     Args:
-        graph: Lowered graph to plan scratchpad memory for.
-        allocator: Allocator strategy to use. Defaults to the config-selected
-            allocator (see :func:`select_allocator`).
+        lowering: Lowered graph to plan scratchpad memory for.
+        allocator: Settings to plan with. Defaults to the config-selected ones
+            (see :func:`select_allocator`).
     """
+    if not config.lx_planning:
+        return
+    graph = lowering
     if allocator is None:
         allocator = select_allocator()
     span_overflow = _plan_span_overflow(allocator, graph)
     try:
-        plan_allocation(graph, allocator, span_overflow_menus=span_overflow.menus)
+        plan_graph(graph, allocator, span_overflow_menus=span_overflow.menus)
     except InfeasiblePlan as error:
         raise InfeasiblePlan(_infeasible_message(error, graph)) from error
     except SolveError as error:
@@ -1029,7 +1033,7 @@ def scratchpad_planning(
         apply_planner_tilings(
             graph, span_overflow.left, span_overflow.dim_hint_assignments
         )
-        plan_allocation(graph, _annealing_allocator(allocator))
+        plan_graph(graph, _annealing_allocator(allocator))
 
 
 def work_div_hinted_op_names(graph: GraphLowering) -> list[str]:

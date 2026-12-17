@@ -1314,7 +1314,7 @@ class TestCpSatTimeoutFallback(BaseTestScratchpadUsage):
     def _zero_solver_timeout(self):
         """Force every CP-SAT solve to run with a 0-second budget so it returns
         ``UNKNOWN`` and ``OrToolsFamily`` raises ``SolveError`` -- the timeout
-        condition that must drive ``scratchpad_planning``'s annealing fallback.
+        condition that must drive ``plan_allocation``'s annealing fallback.
         """
         from torch_spyre._inductor.optimizer import ortools_family
 
@@ -1402,17 +1402,18 @@ class TestCpSatTimeoutFallback(BaseTestScratchpadUsage):
 
 
 class TestSolveErrorFallback(unittest.TestCase):
-    """What ``scratchpad_planning`` does when the solve ends with no plan. Pure
+    """What ``plan_allocation`` does when the solve ends with no plan. Pure
     dispatch, no device needed."""
 
     def _plan_after(self, error, *, co_optimizing, graph=None, layout_solver="cpsat"):
-        """Run ``scratchpad_planning`` with settings whose solve raises ``error``;
-        return the settings, the graph and the mock of ``plan_allocation``, whose
+        """Run ``plan_allocation`` with settings whose solve raises ``error``;
+        return the settings, the graph and the mock of ``plan_graph``, whose
         first call is the failed plan and whose second, if any, is the re-plan."""
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
 
         graph = object() if graph is None else graph
         with ts_inductor_config.patch(
+            lx_planning=True,
             layout_solver=layout_solver,
             co_optimizing_lx_planning=co_optimizing,
             enable_lx_context_switching=True,
@@ -1423,10 +1424,10 @@ class TestSolveErrorFallback(unittest.TestCase):
                 patch.object(allocator_module.Builder, "build"),
                 # The first plan raises ``error``; the second, if any, returns.
                 patch.object(
-                    allocator_module, "plan_allocation", side_effect=[error, None]
+                    allocator_module, "plan_graph", side_effect=[error, None]
                 ) as plans,
             ):
-                allocator_module.scratchpad_planning(graph, failing)
+                allocator_module.plan_allocation(graph, failing)
         return failing, graph, plans
 
     def test_a_solve_with_no_plan_is_planned_by_the_sa_family(self):
@@ -2639,7 +2640,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
                     "reads": [d.name for d in op.get_read_writes().reads],
                 }
 
-        # The joint solve is what this test is about, but ``scratchpad_planning``
+        # The joint solve is what this test is about, but ``plan_allocation``
         # plans the graph again with the annealing solver when the CP-SAT solve
         # ends without a plan, so without this the whole test could pass on the
         # fallback path.

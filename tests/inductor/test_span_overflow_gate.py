@@ -791,7 +791,7 @@ def _cpsat_allocator():
 
 @needs_ortools
 def test_lx_planning_runs_the_span_overflow_steps_in_order():
-    """Under CP-SAT ``scratchpad_planning`` runs the span-overflow planner. It
+    """Under CP-SAT ``plan_allocation`` runs the span-overflow planner. It
     tiles the kept groups with the planner's tilings and passes the menus of the
     others to the solve. If the solve fails, it tiles those groups too, then plans
     the graph with the SA family. The settings are immutable, so none of it is
@@ -813,9 +813,10 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
                 span_overflow_tilings=lambda g: tilings,
                 apply_planner_tilings=calls.tile,
             ),
-            mock.patch.object(allocator_module, "plan_allocation", calls.plan),
+            mock.patch.object(allocator_module, "plan_graph", calls.plan),
         ):
-            allocator_module.scratchpad_planning(graph, allocator)
+            with config.patch(lx_planning=True):
+                allocator_module.plan_allocation(graph, allocator)
         return calls.mock_calls
 
     def solve(menus):
@@ -834,7 +835,7 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
 
 
 @needs_ortools
-def test_plan_allocation_passes_the_menus_to_the_candidates_and_the_solve():
+def test_plan_graph_passes_the_menus_to_the_candidates_and_the_solve():
     """The menus reach the build of the optimization graph, which reads the
     candidates, and ``_solve``, which prices them."""
     allocator, calls, menus = _cpsat_allocator(), MagicMock(), {"buf0": (_D0,)}
@@ -856,7 +857,7 @@ def test_plan_allocation_passes_the_menus_to_the_candidates_and_the_solve():
         mock.patch.object(allocator_module, "Builder"),
         pytest.raises(StopIteration),
     ):
-        allocator_module.plan_allocation(
+        allocator_module.plan_graph(
             SimpleNamespace(operations=[]), allocator, span_overflow_menus=menus
         )
     for call in (calls.divide, calls.solve):

@@ -6001,7 +6001,7 @@ class TestFp8MatmulConsumerAlignmentOnDevice(unittest.TestCase):
                 qa, qb, scale_a=sa, scale_b=sb, bias=bias, out_dtype=torch.float16
             )
 
-        plan = allocator_module.plan_allocation
+        plan = allocator_module.plan_graph
         planned = []
 
         def plan_and_record(graph, settings, **kwargs):
@@ -6029,7 +6029,7 @@ class TestFp8MatmulConsumerAlignmentOnDevice(unittest.TestCase):
                     "torch_spyre._inductor.scheduler.demote_lx_relayout_group",
                     wraps=lx_relayout.demote_lx_relayout_group,
                 ) as demote,
-                patch.object(allocator_module, "plan_allocation", plan_and_record),
+                patch.object(allocator_module, "plan_graph", plan_and_record),
             ):
                 out = torch.compile(scaled_mm)(
                     qa, qb, s.to(dev), s.to(dev), bias.to(dev)

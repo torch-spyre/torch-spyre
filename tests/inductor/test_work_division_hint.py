@@ -864,16 +864,23 @@ def _allocation_graph(*operation_names):
 
 @pytest.mark.parametrize("enabled", [False, True])
 def test_the_planning_pass_respects_the_planning_switch(enabled):
-    from torch_spyre._inductor import passes
+    from torch_spyre._inductor.scratchpad import allocator as allocator_module
 
     graph = SimpleNamespace()
+    settings = object()
     with (
         config.patch({"lx_planning": enabled}),
-        mock_patch.object(passes, "scratchpad_planning") as allocate,
+        mock_patch.object(allocator_module, "select_allocator", return_value=settings),
+        mock_patch.object(
+            allocator_module,
+            "_plan_span_overflow",
+            return_value=SimpleNamespace(menus={}, left=[]),
+        ),
+        mock_patch.object(allocator_module, "plan_graph") as allocate,
     ):
-        passes._maybe_scratchpad_planning(graph)
+        allocator_module.plan_allocation(graph)
     if enabled:
-        allocate.assert_called_once_with(graph)
+        allocate.assert_called_once_with(graph, settings, span_overflow_menus={})
     else:
         allocate.assert_not_called()
 
