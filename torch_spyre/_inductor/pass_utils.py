@@ -2609,22 +2609,15 @@ def shared_indirect_data_syms(op: "ComputedBuffer") -> set[Symbol]:
     return syms
 
 
-def indirect_forbidden_split_syms(op: "ComputedBuffer") -> set[Symbol]:
-    """Iteration dims that must not be core-split for an indirect op.
+def partial_index_entry_syms(op: "ComputedBuffer") -> set[Symbol]:
+    """The index-entry dims whose count is not a whole number of index sticks.
 
-    1. **Shared-table data dims** — the non-row dims of a shared gather/scatter
-       table must not advance per core (all cores share the same base address).
-
-    2. **Partial-last-stick entry dims** — an index-entry dim whose count is not
-       a whole number of index sticks stays on one core, for gathers and
-       scatters alike. Work division splits the entry dim in whole index
-       sticks, so the last core would iterate the padding lanes of the index's
-       last stick and use whatever they hold as rows; an invalid value faults
-       the card.
+    Work division splits the entry dim in whole index sticks, so the last core
+    would iterate the padding lanes of the index's last stick and use whatever
+    they hold as rows; an invalid value faults the card. Keys off the index's
+    logical entry count (``d.ranges[stick_var]``).
     """
-    syms = shared_indirect_data_syms(op)  # (1)
-
-    # (2) keys off the index's logical entry count (d.ranges[stick_var]).
+    syms: set[Symbol] = set()
     index_names = indirect_info_from_op(op).names
     for d in op_read_writes(op).reads:
         if not (isinstance(d, MemoryDep) and d.name in index_names):
@@ -2640,8 +2633,21 @@ def indirect_forbidden_split_syms(op: "ComputedBuffer") -> set[Symbol]:
         )
         if partial:
             syms.add(stick_var)
-
     return syms
+
+
+def indirect_forbidden_split_syms(op: "ComputedBuffer") -> set[Symbol]:
+    """Iteration dims that must not be core-split for an indirect op.
+
+    1. **Shared-table data dims** (``shared_indirect_data_syms``) — the non-row
+       dims of a shared gather/scatter table must not advance per core (all cores
+       share the same base address).
+
+    2. **Partial-last-stick entry dims** (``partial_index_entry_syms``) — an
+       index-entry dim whose count is not a whole number of index sticks stays on
+       one core, for gathers and scatters alike.
+    """
+    return shared_indirect_data_syms(op) | partial_index_entry_syms(op)
 
 
 def indirect_store_entry_syms(

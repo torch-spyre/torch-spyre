@@ -67,7 +67,6 @@ from .pass_utils import (
     build_operation_alignment_inputs,
     concretize_expr,
     device_coordinates,
-    indirect_forbidden_split_syms,
     is_restickify_coords,
     is_scan,
     op_read_writes,
@@ -160,7 +159,6 @@ def collect_work_division_constraints(
         keep_by_index_k_split_constraint,
         keep_by_index_pinned_search_space_vars,
         keep_by_index_search_adjacent_blocked_vars,
-        indirect_access_split_domains,
         plain_reduction_k_split_domains,
         overlapping_window_split_domains,
     )
@@ -599,8 +597,8 @@ def coarse_tile_local_dim_split_domains(
         # loop" (see TensorWorkDivision.work_slices' docstring). Pinning to
         # {1} is what forces work_division to leave this coarse-tile-local
         # dim whole rather than fragmenting it across cores -- every sibling
-        # constraint in this file (topk_split_domains,
-        # indirect_access_split_domains) uses the same frozenset({1}) idiom.
+        # constraint in this file (topk_split_domains) uses the
+        # same frozenset({1}) idiom.
         # Pinning to the extent itself (the old code here) asks
         # work_division for a split count equal to the dim's size, which
         # fails outright once that exceeds max_cores.
@@ -948,21 +946,6 @@ def plain_reduction_k_split_domains(
             allowed_splits={v: frozenset({1}) for v in ctx.reduction_vars}
         )
     return ConstraintResult()
-
-
-def indirect_access_split_domains(ctx: WorkDivConstraintContext) -> ConstraintResult:
-    """Keep indirect shared-data and unsafe partial-stick dims unsplit.
-
-    A gather value table and scatter destination have one shared base on every
-    core. Their data dims must therefore stay at split=1. A partial index stick
-    also stays unsplit. Other index-entry dims remain available for multicore
-    work.
-    """
-    return ConstraintResult(
-        allowed_splits={
-            sym: frozenset({1}) for sym in indirect_forbidden_split_syms(ctx.op)
-        }
-    )
 
 
 def _ordered_affine_coordinate_terms(

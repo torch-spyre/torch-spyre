@@ -13,7 +13,7 @@
 # limitations under the License.
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, fields
 from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
 
@@ -49,6 +49,8 @@ from torch_spyre._inductor.pass_utils import (
     identify_matmul_inputs,
     indirect_info_from_op,
     input_layout_for_operation,
+    partial_index_entry_syms,
+    shared_indirect_data_syms,
     is_cpu_host_buffer,
     indirect_store_entry_syms,
     is_scan,
@@ -61,7 +63,12 @@ from torch_spyre._inductor.optimizer.graph import (
     InPort,
     OutPort,
 )
-from torch_spyre._inductor.work_division import Axis, CoreDivision, op_axes
+from torch_spyre._inductor.work_division import (
+    Axis,
+    CoreDivision,
+    _has_span_floors,
+    op_axes,
+)
 from torch_spyre._inductor.optimizer.solve_facts import DivisionMenu
 from torch_spyre._inductor.optimizer.tiling import TileSpec
 
@@ -375,6 +382,20 @@ class ComputeNode(OpNode):
         return node
 
 
+def _derived(
+    derive: Callable[[ComputedBuffer], set[sympy.Symbol]], op: ComputedBuffer
+) -> "frozenset[sympy.Symbol] | Unsupported":
+    """What ``derive`` finds for ``op``, or the ``Unsupported`` it raises: a rule
+    reads the field when it runs, and raises it then. Only an op the work-division
+    pass divides is asked, as before the rule moved here."""
+    if not _has_span_floors(op):
+        return frozenset()
+    try:
+        return frozenset(derive(op))
+    except Unsupported as error:
+        return error
+
+
 def _single(deps: list[MemoryDep], what: str, op: ComputedBuffer) -> MemoryDep:
     if len(deps) != 1:
         raise Unsupported(f"{op.get_name()}: expected one {what}, got {len(deps)}")
@@ -488,6 +509,10 @@ class GatherNode(ComputeNode):
     )
     table: InPort
     index: InPort
+    # The iteration vars the table's data dims and a partial index stick's entry dim
+    # walk, or the ``Unsupported`` that deriving them raised.
+    shared_data_syms: "frozenset[sympy.Symbol] | Unsupported" = frozenset()
+    partial_entry_syms: "frozenset[sympy.Symbol] | Unsupported" = frozenset()
 
     @classmethod
     def matches(cls, op: "Operation | Buffer") -> bool:
@@ -513,6 +538,8 @@ class GatherNode(ComputeNode):
         return {
             "table": _in_port("table", 0, table, op, axes),
             "index": _in_port("index", 1, index, op, axes),
+            "shared_data_syms": _derived(shared_indirect_data_syms, op),
+            "partial_entry_syms": _derived(partial_index_entry_syms, op),
         }
 
 
@@ -526,6 +553,9 @@ class ScatterNode(ComputeNode):
     dest: InPort
     index: InPort
     values: InPort | None  # None: the scatter stores a constant
+    # As for a gather, for the destination's data dims.
+    shared_data_syms: "frozenset[sympy.Symbol] | Unsupported" = frozenset()
+    partial_entry_syms: "frozenset[sympy.Symbol] | Unsupported" = frozenset()
     # The axes that walk the index's entries. The write index lacks them, as it lacks
     # a reduction axis, but each entry writes a row of its own: no split of them
     # leaves partial results to combine.
@@ -565,6 +595,8 @@ class ScatterNode(ComputeNode):
             "values": None
             if values is None
             else _in_port("values", 2, values, op, axes),
+            "shared_data_syms": _derived(shared_indirect_data_syms, op),
+            "partial_entry_syms": _derived(partial_index_entry_syms, op),
         }
 
 

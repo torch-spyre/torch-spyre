@@ -131,11 +131,12 @@ Four changes, in order of importance.
 
 ### Where the rules live: the work-division constraint framework
 
-The split rules are expressed as a single op constraint in the centralized
-work-division constraint framework
-([work_division_constraints.py](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/_inductor/work_division_constraints.py)).
-`indirect_access_split_domains(ctx)` maps every symbol returned by
-`indirect_forbidden_split_syms(op)` to `allowed_splits={symbol: {1}}`.
+The split rules are expressed as one rule on the gather and scatter node
+classes, the `INDIRECT_ACCESS` restriction
+([optimizer/rules.py](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/_inductor/optimizer/rules.py)).
+It maps every symbol the node holds in `shared_data_syms` and `partial_entry_syms`
+(the two halves of `indirect_forbidden_split_syms(op)`) to
+`allowed_splits={symbol: {1}}`.
 
 `allowed_splits` is the common hard-legality mechanism: it is intersected with
 other constraints and consumed by the span floors, default and cost-model
@@ -159,7 +160,7 @@ indirect tensor of an op:
 `shared_indirect_data_syms` then takes the non-`IndirectAccess` coordinate
 symbols of those coordinates — the same extraction for both directions.
 `indirect_forbidden_split_syms` combines them with the partial-last-stick rule,
-and `indirect_access_split_domains` restricts each to `{1}`. Every planner then
+and the `INDIRECT_ACCESS` rule restricts each to `{1}`. Every planner then
 considers only the remaining legal dimensions — **divide by the index, not the
 table.**
 
@@ -428,8 +429,8 @@ In both cases the index sets the parallelism:
 
 | File | Change |
 |---|---|
-| `_inductor/pass_utils.py` | indirect load/store discovery; partial-stick helpers; shared-table and partial-stick detection (`indirect_forbidden_split_syms`); overwrite-scatter entry detection (`indirect_store_entry_syms`); `first_non_indirect_read_index` |
-| `_inductor/work_division_constraints.py` | `indirect_access_split_domains` maps hard indirect restrictions to `allowed_splits={symbol: {1}}` |
+| `_inductor/pass_utils.py` | indirect load/store discovery; partial-stick helpers; shared-table and partial-stick detection (`shared_indirect_data_syms`, `partial_index_entry_syms`, `indirect_forbidden_split_syms`); overwrite-scatter entry detection (`indirect_store_entry_syms`); `first_non_indirect_read_index` |
+| `_inductor/optimizer/rules.py` | the `INDIRECT_ACCESS` rule maps hard indirect restrictions to `allowed_splits={symbol: {1}}` |
 | `_inductor/work_division.py` | consumes generic legal split domains; `prioritize_indirect_scatter_dimensions` promotes overwrite-scatter entry dims; split encoding and recovery use direct-read reference |
 | `_inductor/spyre_kernel.py` | non-indirect read index in `create_op_spec` |
 | `_inductor/enforce_indirect_access_layout.py` | `_spread_small_gather_index` lays a short 1-D int32 gather index out one entry per stick |
