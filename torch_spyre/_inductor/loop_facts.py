@@ -290,6 +290,20 @@ def _loop_coefficient(index: sympy.Expr, variable: sympy.Symbol) -> sympy.Expr:
     return step
 
 
+def loop_variables(op: Operation) -> tuple[sympy.Symbol, ...]:
+    """The loop variables ``op`` lists, outermost first: its ``dim_hints`` entries
+    that carry a ``loop_var_range``. An ordinary iteration-symbol hint is not one.
+
+    These are the symbols whose coefficients in an index are the access's advance
+    per trip (:func:`read_advance`); with each set to 0 the index addresses trip 0
+    of every level. ``()`` for an op that lists none."""
+    return tuple(
+        h.loop_var
+        for h in getattr(op, "dim_hints", None) or ()
+        if h.loop_var is not None and h.loop_var_range is not None
+    )
+
+
 class LoopVariablePairingError(RuntimeError):
     """An op's loop variables cannot be paired with the levels of its loop nest, so
     its advances cannot be read from an index."""
@@ -309,11 +323,7 @@ def _index_advance(op, dep: MemoryDep) -> tuple[sympy.Expr, ...]:
     did before part A. Otherwise the count must equal the loop depth, else the
     pairing of variable to level is unknown and nothing here can guess it.
     """
-    variables = [
-        h.loop_var
-        for h in getattr(op, "dim_hints", None) or ()
-        if h.loop_var is not None and h.loop_var_range is not None
-    ]
+    variables = loop_variables(op)
     depth = loop_depth(op)
     if not variables:
         if strict_loop_vars(op):

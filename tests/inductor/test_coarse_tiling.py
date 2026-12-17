@@ -4974,6 +4974,60 @@ class TestReadCopyElisionProof(unittest.TestCase):
 
         self.assertEqual(_affine_bounds(dep), (0, 4095))
 
+    def test_local_bounds_measure_trip_zero_of_the_enclosing_loops(self):
+        # A direct read of an enclosing loop's tile keeps the loop term in its
+        # index; one invocation is measured at trip 0, the advance separately.
+        from torch._inductor.dependencies import MemoryDep
+        from torch_spyre._inductor.read_copy_elision import _affine_bounds
+
+        d1, d2 = sympy.symbols("d1 d2", integer=True)
+        u0 = sympy.Symbol("u0", integer=True, nonnegative=True)
+        dep = MemoryDep(
+            name="weight",
+            index=4096 * u0 + 64 * d1 + d2,
+            var_names=(d1, d2),
+            size=(Integer(64), Integer(64)),
+        )
+
+        self.assertIsNone(_affine_bounds(dep))
+        self.assertEqual(_affine_bounds(dep, frozenset({u0})), (0, 4095))
+
+    def test_loop_bound_ignores_a_level_the_read_does_not_move_at(self):
+        # Nested for_each_tile: an expert tile advances with the outer loop, and
+        # the inner loop's trip count is read from the device (active_count), so
+        # it has no bound. The read does not move with the inner loop, so the
+        # inner level adds nothing and the outer advance alone bounds it.
+        from torch._inductor.dependencies import MemoryDep
+        from torch_spyre._inductor.read_copy_elision import _loop_advance_bound
+
+        u0 = sympy.Symbol("u0", integer=True, nonnegative=True)
+        u1 = sympy.Symbol("u1", integer=True, nonnegative=True)
+        unbounded = sympy.Symbol("n_tiles", integer=True, positive=True)
+        dep = MemoryDep(name="weight", index=4096 * u0, var_names=(), size=())
+        info = LoopMember(
+            loop_group_id=(0, 1),
+            loop_count=[Integer(3), unbounded],
+            loop_tiled_dims=[[], []],
+        )
+        op = SimpleNamespace(
+            loop_member=info,
+            dim_hints=[
+                DimHint(
+                    dim_names=[],
+                    split_count=1,
+                    loop_var=var,
+                    is_reduction=False,
+                    loop_var_range=trips,
+                )
+                for var, trips in ((u0, Integer(3)), (u1, unbounded))
+            ],
+            get_read_writes=lambda: SimpleNamespace(
+                reads=OrderedSet([dep]), writes=OrderedSet()
+            ),
+        )
+
+        self.assertEqual(_loop_advance_bound(op, dep), (0, 8192))
+
     @staticmethod
     def _looped_read(index, trips, *, var_names=(), size=()):
         """A stub op in a one-level loop (variable ``u0``) and its read of ``weight``
