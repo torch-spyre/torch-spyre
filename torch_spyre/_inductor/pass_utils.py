@@ -89,6 +89,7 @@ from .constants import (
     ABSMAX_OP,
     CONV2D_FWD_OP,
     ELIDED_COPY_BACK_ATTR,
+    GATHER_EDGE_STL_ATTR,
     INDEX_MASKING_OPS,
     INDIRECT_RELAYOUT_ATTR,
     K_FAST_REDUCTION_OPS,
@@ -176,6 +177,7 @@ _SPYRE_LAYOUT_STATE_ATTRS = (
     "layouts",
     "restick_cost_fn",
     "committed_stl",
+    GATHER_EDGE_STL_ATTR,
 )
 
 
