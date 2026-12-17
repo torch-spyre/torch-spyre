@@ -54,6 +54,7 @@ from .insert_restickify import (
 )
 from .ir import FixedTiledLayout
 from .logging_utils import get_inductor_logger
+from .loop_node import all_ops, flat_view
 from .loop_facts import is_looped, loop_depth, read_advances_anywhere, shared_loop_depth
 from .op_spec import IndirectAccess
 from .pass_utils import (
@@ -163,7 +164,7 @@ def _insert_relayout_copy(
     graph.operations (insert_restickify_on_node_inputs invalidates the
     original instance).
     """
-    operations = graph.operations
+    operations = flat_view(graph.operations)
     arg_name = value_buf.get_name()
     consumer_name = consumer_op.get_name()
     before = {o.get_name() for o in operations}
@@ -579,7 +580,7 @@ def enforce_indirect_access_layout(graph: GraphLowering) -> None:
     Scatter destination dim ordering for mutation targets is handled by
     reorder_nonstick_dims_mutation (after insert_restickify).
     """
-    for original_op in list(graph.operations):
+    for original_op in list(all_ops(graph.operations)):
         if not isinstance(original_op, ComputedBuffer):
             continue
         is_scatter = isinstance(original_op.data, Scatter)

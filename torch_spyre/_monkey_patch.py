@@ -405,6 +405,9 @@ def _patch_tensor_for_spyre():
             # DeviceCopy nodes into the compiled graph. A FunctionalTensor is
             # AOTAutograd tracing outside Dynamo: aot_compile runs the backend
             # after the Dynamo trace has ended, so is_compiling() is False there.
+            # TODO(pytorch/pytorch#209410): drop the FunctionalTensor check once
+            # aot_compile_fullgraph calls the backend under
+            # _compile_session_context().
             if (
                 torch.compiler.is_compiling()
                 or isinstance(self, torch._subclasses.FakeTensor)

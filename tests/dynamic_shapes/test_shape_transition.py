@@ -611,15 +611,15 @@ SD_REJECTION_CASES = (
         r"aten::nonzero",
         id="eager-S-SD2",
     ),
-    # TODO(#6745): data-dependent identity iteration spaces without a
-    #              for_each_tile declaration; when they land S-SD2 compile
-    #              becomes a positive test.
+    # TODO(#6745): data-dependent sizes without a for_each_tile declaration;
+    #              when they land S-SD2 compile becomes a positive test.
     pytest.param(
         "S-SD2",
         sd2_nonzero_then_gather,
         "compile",
         InductorError,
-        r"Spyre backend does not support: identity",
+        r"Spyre backend does not support: indirect symbol .* not found in "
+        r"indirect_sizes",
         id="compile-S-SD2",
     ),
     # TODO(#4645): aten::_unique2; when it lands S-SD3 compile becomes a
