@@ -341,8 +341,11 @@ class ComputeNode(OpNode):
 
     # The rules every op kind carries. A reduction var is any iteration var the
     # output's device coordinates leave out, so a gather's or scatter's entry var
-    # counts, and the padded-reduction rule has always judged all of them.
-    COMMON_RESTRICTIONS: ClassVar[Restriction] = Restriction.PADDED_REDUCTION_UNSPLIT
+    # counts, and the padded-reduction rule has always judged all of them. Aligned
+    # ownership judges every op's operands.
+    COMMON_RESTRICTIONS: ClassVar[Restriction] = (
+        Restriction.PADDED_REDUCTION_UNSPLIT | Restriction.ALIGNED_OWNERSHIP
+    )
     RESTRICTIONS: ClassVar[Restriction]
     axes: tuple[Axis, ...]
     out: OutPort

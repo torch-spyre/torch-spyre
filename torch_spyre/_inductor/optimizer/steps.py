@@ -94,7 +94,9 @@ class CopyOut(Step):
 class Restickify(Step):
     # A pinned restickify op the builder turned into a step is judged by the same
     # rule a pointwise node is.
-    RESTRICTIONS: ClassVar[Restriction] = Restriction.RESTICKIFY_PADDING_UNSPLIT
+    RESTRICTIONS: ClassVar[Restriction] = (
+        Restriction.RESTICKIFY_PADDING_UNSPLIT | Restriction.ALIGNED_OWNERSHIP
+    )
     CHOSEN = False
     LOCATIONS = frozenset({Memory.LX, Memory.HBM})
     CHANGES = frozenset({"layout"})
