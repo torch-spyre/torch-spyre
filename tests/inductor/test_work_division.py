@@ -3106,7 +3106,7 @@ class TestOpCoreDivision(unittest.TestCase):
         def get_read_writes(self):
             return self._rw
 
-    def test_a_reduction_axis_is_one_its_write_does_not_range_over(self):
+    def test_a_reduction_axis_is_one_absent_from_the_write_index(self):
         i0, r0 = _isym("i0"), _isym("r0")
         self.assertEqual(
             op_axes(self._Reduction()),
@@ -5676,6 +5676,23 @@ class TestOpSplitSpace(unittest.TestCase):
                     self.assertEqual(_division_key(actual), _division_key(expected))
                     reductions += bool(expected.reduction_splits)
         self.assertGreater(reductions, 0, "no case splits a reduction axis")
+
+    def test_op_axes_agree_with_the_classifier(self):
+        """:func:`op_axes`, the space and the classifier name the same reduction
+        axes, over the same corpus."""
+        reductions = 0
+        for case in _candidate_cases():
+            with self.subTest(case.name), _space_for(case) as space:
+                axes = op_axes(case.op)
+                self.assertEqual([a.symbol for a in axes], list(case.it_space))
+                marked = {a.symbol for a in axes if a.reduction}
+                expected = work_division_module._core_division(
+                    case.op, {a.symbol: 2 for a in axes}
+                ).reduction_syms
+                self.assertEqual(marked, expected)
+                self.assertEqual(marked, set(space.axes) - space.output_axes)
+                reductions += len(marked)
+        self.assertGreater(reductions, 0, "no case has a reduction axis")
 
     def test_neighbours_are_the_one_axis_moves_inside_the_space(self):
         local = []
