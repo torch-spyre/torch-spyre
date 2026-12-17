@@ -194,20 +194,32 @@ def _scalars(node, key=""):
 _SECRET = re.compile(r"secrets\.(CLICKHOUSE_\w+)")
 _EXPR = re.compile(r"\$\{\{(.*?)\}\}", re.S)
 PROD_GUARD = "== 'prod' &&"
+# The v2 login has no _DEV twin: dev and prod share the account, and the host and db pick the
+# instance, so it is read unguarded by design (see #7269). Everything else with a dev twin must
+# keep its guard. Pinned to these two names so a new secret is never exempt by accident.
+SHARED_V2_LOGIN = {"CLICKHOUSE_V2_USER", "CLICKHOUSE_V2_PASSWORD"}
 
 
 def unguarded_prod_secret_expressions(text):
-    """Every `${{ }}` expression that reads a non-_DEV CLICKHOUSE secret without the explicit prod guard."""
+    """Every `${{ }}` expression that reads a prod-only CLICKHOUSE secret without the explicit prod
+    guard. The shared v2 login (SHARED_V2_LOGIN) is exempt; anything with a dev twin is not."""
     bad = []
     for key, value in _scalars(yaml.safe_load(text)):
         if key == "PROD_SET":
             continue
         for expr in _EXPR.findall(value):
             expr = " ".join(expr.split())
-            prod_refs = [n for n in _SECRET.findall(expr) if not n.endswith("_DEV")]
+            prod_refs = [n for n in _SECRET.findall(expr)
+                         if not n.endswith("_DEV") and n not in SHARED_V2_LOGIN]  # fmt: skip
             if prod_refs and PROD_GUARD not in expr:
                 bad.append(expr)
     return bad
+
+
+def test_only_the_shared_v2_login_is_exempt_from_the_prod_guard():
+    text = "${{ secrets.CLICKHOUSE_V2_USER }} ${{ secrets.CLICKHOUSE_DB_V2 }}"
+    assert unguarded_prod_secret_expressions(text) == ["secrets.CLICKHOUSE_DB_V2"]
+    assert SHARED_V2_LOGIN == {"CLICKHOUSE_V2_USER", "CLICKHOUSE_V2_PASSWORD"}
 
 
 def test_prod_credentials_are_reachable_only_through_an_explicit_prod():
@@ -543,10 +555,30 @@ def test_a_bare_validate_and_plan_work_with_the_engine_installed(tmp_path):
     assert (tmp_path / "r" / "plan" / "plan.json").is_file()
 
 
-def test_the_default_environment_is_one_the_catalog_defines():
+def test_the_default_environment_is_the_shared_catalogs_and_mk_agrees():
+    """The card-count Environments live in the catalog the engine ships, not here.
+
+    The catalog defines no Environment of its own, so the name has to resolve in
+    the shared catalog `mk/bench.mk` passes as --central, and the make default
+    has to be that same name or a bare `make bench-run` asks for another box.
+    """
     text = (ROOT / "benchmarks" / "project.yaml").read_text()
-    assert "kind: Environment\nmetadata:\n  name: one-device" in text
-    assert "BENCH_ENVIRONMENT ?= one-device" in (ROOT / "mk" / "bench.mk").read_text()
+    docs = [d for d in yaml.safe_load_all(text) if d]
+    spec = next(d for d in docs if d["kind"] == "Project")["spec"]
+    assert spec["default_environment"] == "spyre-1card"
+    assert [d for d in docs if d["kind"] == "Environment"] == []
+    shared = (
+        ROOT
+        / "extensions"
+        / "spyre-bench"
+        / "spyre_bench"
+        / "catalogs"
+        / "llm"
+        / "environments.yaml"
+    )
+    names = {d["metadata"]["name"] for d in yaml.safe_load_all(shared.read_text())}
+    assert spec["default_environment"] in names, sorted(names)
+    assert "BENCH_ENVIRONMENT ?= spyre-1card" in (ROOT / "mk" / "bench.mk").read_text()
 
 
 def test_the_pre_commit_hook_stays_soft_without_the_engine():

@@ -20,9 +20,18 @@ request patch_sencores (eager once at default config; compiled at 1 and chip-max
 Small dests stay eager + compiled at default config. Eager is never a SENCORES variant.
 """
 
+import math
+
 import pytest
 import torch
 
+from indirect_access_common import (
+    arg_has_indirect_access,
+    capture_op_specs,
+    flatten_op_specs,
+    op_spec_has_indirect_output,
+)
+from torch_spyre._C import SpyreTensorLayout
 from utils_inductor import DEVICE, cached_randn
 from conftest import (
     gap_one_core,
@@ -163,15 +172,14 @@ _SHARDING_INPUT_COUNT = rejection(
     "compile on a view with a non-zero storage offset: the graph has 3 inputs but 4 real inputs.",
     r"graph has 3 inputs but 4 real inputs; cannot resolve sharding",
 )
-_RESTICKIFY_IN_SLICE = rejection(
-    4474,
-    "insert_restickify_padding cannot write a restickify into a slice of another buffer.",
-    r"insert_restickify_padding: restickify written into a slice of another buffer",
-)
-_STICK_EXPRESSION = rejection(
-    3455,
-    "compile of a zero-volume copy fails the stick-expression check.",
-    r"Unexpected stick expression",
+# The dbo-opt backend does not implement index_put with more than one index tensor. The
+# error reaches pytest wrapped in a SubprocException; the match is the DtException that
+# dbo-opt prints inside it.
+_DBO_OPT_INDEX_PUT_MULTI_INDEX = rejection(
+    7310,
+    "compile index_put with three index tensors on a 4D destination is rejected in dbo-opt: "
+    "the backend supports only one index tensor.",
+    r"DtException: Support only one index tensor",
 )
 
 # Real bugs: strict xfails that must fail with this message (a different failure of
@@ -193,15 +201,15 @@ _SCATTER_KEYERROR = (
     "compile 1D scatter of a single element fails in SDSC generation with KeyError: arg1_1.",
     r"KeyError: arg1_1",
 )
+_ZERO_VOLUME_STICK_STRIDE = (
+    7314,
+    "index_copy_ on a zero-volume destination divides by a zero stride in validate_stick_dims.",
+    r"ZeroDivisionError: integer modulo by zero",
+)
 _OPSPEC_SLICED_VIEW = (
     6210,
     "indirect indexing on a sliced view with a non-zero storage offset fails OpSpec validation.",
     r"OpSpecValidationError",
-)
-_INDEX_PUT_STRIDE_ASSERT = (
-    6748,
-    "compile index_put on a 4D destination: output indexer stride assertion.",
-    r"Expected stride is not None and len\(index\) == len\(stride\)",
 )
 _INDEX_PUT_COLLISION_COMPILED = (
     4411,
@@ -1706,12 +1714,18 @@ class TestIndexPutShapesEagerCompile:
         """4D index_put on (batch, kv_heads, seq, head_dim), out-of-place and in-place.
 
         Model shape: Granite-4.1-20B (kv_heads=8, head_dim=128). Eager is rejected
-        (aten::_index_put_impl_ is not registered, #692); compile fails the output
-        indexer stride assertion (#6748). The 6D variant fails the same way and was cut.
+        (aten::_index_put_impl_ is not registered, #692); compile fails in dbo-opt
+        because three index tensors are not supported (#7310). The 6D variant fails
+        the same way and was cut.
         Each form is its own test so a fix that covers only one form is visible.
         """
+        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/7310
+        # Multi-index index_put is a missing feature: when it is supported the compiled
+        # cases become positive tests and the compiled= rejection is dropped.
         _xfail_existing(
-            execution_mode, eager=_INDEX_PUT_EAGER, compiled=_INDEX_PUT_STRIDE_ASSERT
+            execution_mode,
+            eager=_INDEX_PUT_EAGER,
+            compiled=_DBO_OPT_INDEX_PUT_MULTI_INDEX,
         )
         self_t = torch.zeros(2, 8, 8, 128, dtype=torch.bfloat16)
         n = 4
@@ -1784,11 +1798,14 @@ class TestIndexCopyEagerCompile:
         """Zero-volume trailing dimension — index_copy must be a safe no-op.
 
         Model shape: Ministral-3-14B (kv_heads=8, seq=4, head_dim=0 zero-volume).
-        Eager fails restickify padding (#4474); compile fails the stick-expression
-        check (#3455).
+        Eager and compile both fail with a ZeroDivisionError in validate_stick_dims
+        (#7314). The old failures (#4474 eager, #3455 compile) may return once it is
+        fixed.
         """
         _xfail_existing(
-            execution_mode, eager=_RESTICKIFY_IN_SLICE, compiled=_STICK_EXPRESSION
+            execution_mode,
+            eager=_ZERO_VOLUME_STICK_STRIDE,
+            compiled=_ZERO_VOLUME_STICK_STRIDE,
         )
         self_t = torch.zeros(8, 4, 0, dtype=torch.bfloat16)
         src_t = torch.zeros(8, 2, 0, dtype=torch.bfloat16)
@@ -1820,3 +1837,175 @@ class TestIndexCopyEagerCompile:
 
         for fn in (fn_oop, fn_ip):
             compare_mode(execution_mode, fn, self_t, idx_t, src_t, **_EXACT)
+
+
+# int32 elements per stick, from the device layout rather than hardcoded.
+_STICK = SpyreTensorLayout([1], torch.int32).elems_per_stick()
+
+
+def _token_ids(Tq):
+    """[Tq, 1, _STICK] int32 value: row t holds t, broadcast over the index's K dim."""
+    return (
+        torch.arange(Tq, dtype=torch.int32)
+        .view(Tq, 1, 1)
+        .expand(Tq, 1, _STICK)
+        .contiguous()
+    )
+
+
+def _router_dest_rows(Tq, E, K, seed=0):
+    """[Tq, K] int32 destination rows, unique: expert e's j-th token is row e*Tq + j.
+
+    The rows must be unique: index_put with repeated indices has no defined
+    winner, and the scatter's entry dims are split across cores on that basis.
+    """
+    g = torch.Generator().manual_seed(seed)
+    sel = torch.rand(Tq, E, generator=g).topk(K, dim=1).indices
+    picked = torch.zeros(Tq, E, dtype=torch.bool)
+    picked.scatter_(1, sel, True)
+    slot = (picked.cumsum(0) - 1).gather(1, sel)
+    return (sel * Tq + slot).to(torch.int32)
+
+
+def _assert_one_scatter_unmaterialized_source(fn, src, addr, Tq):
+    """Check fn compiles to a single scatter reading the [Tq, 1, _STICK] value
+    in place.
+
+    Values alone would not catch a regression that materializes the source
+    broadcast over the index's last dim (a [Tq*K, _STICK] copy) before
+    scattering it: the result is the same, only slower.
+
+    The kernel also holds the destination's int32 torch.full, which runs on
+    the device since #7106 (a broadcast identity plus copies of the filled
+    buffer). Those ops have no indirect access, so the scatter is the one op
+    with an indirect output.
+    """
+    torch._dynamo.reset()
+    with capture_op_specs() as captured:
+        torch.compile(fn, dynamic=False)(src, addr)
+    torch._dynamo.reset()
+    assert len(captured) == 1, f"expected one kernel, got {len(captured)}"
+    specs = flatten_op_specs(captured)
+    assert all(s.op == "identity" for s in specs), [s.op for s in specs]
+    scatters = [s for s in specs if op_spec_has_indirect_output(s)]
+    assert len(scatters) == 1, f"expected one scatter, got {len(scatters)}"
+    (spec,) = scatters
+    for other in specs:
+        if other is not spec:
+            assert not any(arg_has_indirect_access(a) for a in other.args), (
+                "only the scatter should access memory indirectly"
+            )
+    # Arg order: index, value, output.
+    value = spec.args[1]
+    assert value.is_input and not arg_has_indirect_access(value)
+    value_elems = math.prod(value.device_size)
+    assert value_elems == Tq * _STICK, (
+        f"value read as {list(value.device_size)} ({value_elems} elements), "
+        f"expected the unbroadcast [Tq, 1, _STICK] ({Tq * _STICK} elements)"
+    )
+
+
+class TestIndexPut2DIndexBroadcastValue:
+    """index_put with a 2-D index and a value broadcast over the index's last dim.
+
+    The sparse MoE router's per-expert token lists (RFC #5979, step A17b): one
+    scatter writes token t's id to each of its K expert rows, reading a single
+    [Tq, 1, 32] value with scale -1 instead of a materialized [Tq*K, 32] source.
+    Covers the four failures of issue #6719: the scatter's layout taking the
+    rank of its iteration space, the source dropping the broadcast dim in the
+    SDSC, only the first stick of an index row wider than one stick being
+    converted to addresses, and a work division that splits two index-entry
+    dims being rejected as two reduction splits.
+    """
+
+    @pytest.mark.parametrize("stick_on_tq", [True, False], ids=["stick_tq", "stick_k"])
+    @pytest.mark.parametrize(
+        "Tq,E,K", [(64, 4, 2), (512, 16, 8), (1024, 32, 8), (2048, 64, 8)]
+    )
+    def test_router_token_lists(self, Tq, E, K, stick_on_tq, patch_sencores):
+        """[Tq, K] index, stick on Tq (as topk emits it) or on K.
+
+        At the small shapes Tq has fewer index sticks than there are cores, so
+        at chip-max work division splits both entry dims, Tq and K; at 1 core
+        nothing is split.
+        """
+        addr = _router_dest_rows(Tq, E, K)
+        src = _token_ids(Tq)
+
+        def fn(src, addr):
+            dest = torch.full(
+                (E * Tq, _STICK), Tq, dtype=torch.int32, device=src.device
+            )
+            return dest.index_put((addr,), src)
+
+        ref = fn(src, addr)
+        layout = (
+            SpyreTensorLayout([Tq, K], [K, 1], torch.int32, [1, 0])
+            if stick_on_tq
+            else None
+        )
+        addr_dev = addr.to(DEVICE, device_layout=layout) if layout else addr.to(DEVICE)
+        got = torch.compile(fn, dynamic=False)(src.to(DEVICE), addr_dev).cpu()
+        torch.testing.assert_close(got, ref, atol=0, rtol=0)
+        _assert_one_scatter_unmaterialized_source(fn, src.to(DEVICE), addr_dev, Tq)
+
+    def test_work_div_hint_splits_both_entry_dims(self):
+        """A work_div hint splitting both entry dims, Tq and K, is accepted.
+
+        Neither appears in the destination's coordinates, but each entry writes
+        its own row, so they are not reductions: the hint is not rejected as
+        two reduction splits.
+        """
+        import torch_spyre._inductor.wsr.propagate_named_dims as _pnd
+        from torch_spyre._inductor import config, spyre_hint
+
+        Tq, E, K = 512, 16, 8
+        addr = _router_dest_rows(Tq, E, K)
+        src = _token_ids(Tq)
+
+        def fn(src, addr):
+            dest = torch.full(
+                (E * Tq, _STICK), Tq, dtype=torch.int32, device=src.device
+            )
+            with spyre_hint(work_div={"Tq": 16, "K": 2}):
+                return dest.index_put((addr,), src)
+
+        ref = fn(src, addr)
+        # Stick on Tq: K is not a stick dim, so it can be split.
+        layout = SpyreTensorLayout([Tq, K], [K, 1], torch.int32, [1, 0])
+        addr_dev = addr.to(DEVICE, device_layout=layout)
+        _pnd.reset()
+        try:
+            _pnd.declare_tensor_dim("Tq", Tq)
+            _pnd.declare_tensor_dim("K", K)
+            _pnd.name_tensor_dims(addr_dev, ["Tq", "K"])
+            torch._dynamo.reset()
+            with (
+                config.patch({"sencores": 32}),
+                torch._inductor.config.patch({"force_disable_caches": True}),
+            ):
+                got = torch.compile(fn, dynamic=False)(src.to(DEVICE), addr_dev)
+        finally:
+            _pnd.reset()
+            torch._dynamo.reset()
+        torch.testing.assert_close(got.cpu(), ref, atol=0, rtol=0)
+
+    @pytest.mark.parametrize("Tq,E", [(512, 16), (256, 64), (512, 64)])
+    def test_index_row_spans_sticks(self, Tq, E, patch_sencores):
+        """[Tq, E] index, stick on E: E=64 rows span two index sticks."""
+        g = torch.Generator().manual_seed(0)
+        addr = torch.randperm(Tq * E, generator=g).to(torch.int32).view(Tq, E)
+        src = _token_ids(Tq)
+
+        def fn(src, addr):
+            dest = torch.full(
+                (Tq * E, _STICK), -1, dtype=torch.int32, device=src.device
+            )
+            return dest.index_put((addr,), src)
+
+        ref = fn(src, addr)
+        got = torch.compile(fn, dynamic=False)(src.to(DEVICE), addr.to(DEVICE)).cpu()
+        torch.testing.assert_close(got, ref, atol=0, rtol=0)
+        _assert_one_scatter_unmaterialized_source(
+            fn, src.to(DEVICE), addr.to(DEVICE), Tq
+        )

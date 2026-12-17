@@ -50,6 +50,7 @@ from torch._inductor.ir import (
     Pointwise,
     Reduction,
     ReinterpretView,
+    Scan,
     Scatter,
     StorageBox,
     TensorBox,
@@ -59,7 +60,11 @@ from torch._inductor.scheduler import SchedulerNode
 from torch._inductor.graph import GraphLowering
 from torch._inductor.utils import sympy_subs
 from torch.utils._sympy.functions import FloorDiv
-from torch._inductor.dependencies import MemoryDep, ReadWrites, is_indirect
+from torch._inductor.dependencies import (
+    MemoryDep,
+    ReadWrites,
+    is_indirect,
+)
 from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
@@ -73,12 +78,16 @@ from torch_spyre._inductor.op_spec import IndirectAccess, TensorWorkDivision
 
 from . import config
 from .core_mapping import (
+    CompletedReduction,
     PerCoreView as PerCoreView,
     core_to_slice_mapping,
     decompose_fused_split_view,
+    owner_slots,
     split_reduction_dim,
 )
 from .constants import (
+    ABSMAX_OP,
+    CONV2D_FWD_OP,
     ELIDED_COPY_BACK_ATTR,
     INDEX_MASKING_OPS,
     INDIRECT_RELAYOUT_ATTR,
@@ -91,7 +100,7 @@ from .constants import (
 from .ir import FixedTiledLayout, SpyreConstantFallback
 from .logging_utils import get_inductor_logger, warn_once
 from .loop_facts import enclosing_loops, is_looped, shared_loop_depth
-from .loop_node import LoopNode, all_ops, record_member, replace_op
+from .loop_node import LoopNode, OpsView, all_ops, record_member, replace_op
 from .pass_counters import (
     COUNTERS,
     DEVICE_COORDINATES,
@@ -104,6 +113,7 @@ from .views import (
     AlignmentInputs,
     build_alignment_inputs,
     compute_coordinates,
+    validate_stick_dims,
 )
 
 
@@ -380,10 +390,24 @@ def prepend_dim_valid_elements(
     Shifts all existing dim indices by +1. The new dim at index 0 has
     new_dim_size valid elements.
     """
+    return insert_dim_valid_elements(stl, 0, new_dim_size)
+
+
+def insert_dim_valid_elements(
+    stl: SpyreTensorLayout,
+    dim: int,
+    new_dim_size: int,
+) -> dict[tuple[int, ...], int]:
+    """Add a new device dimension at index ``dim``.
+
+    Shifts the existing dim indices at or after ``dim`` by +1. The new dim has
+    new_dim_size valid elements.
+    """
     shifted = {
-        tuple(d + 1 for d in key): val for key, val in stl.valid_elements.items()
+        tuple(d + 1 if d >= dim else d for d in key): val
+        for key, val in stl.valid_elements.items()
     }
-    shifted[(0,)] = new_dim_size
+    shifted[(dim,)] = new_dim_size
     return shifted
 
 
@@ -735,7 +759,21 @@ def decompose_tiled_count(count) -> "tuple[sympy.Symbol, int] | None":
     has to outlive the reload is keyed by ``str(symbol)``.** The symbol itself is
     returned because the scheduler needs it to query the ShapeEnv, which only
     happens before the reload.
+
+    A count that is neither shape is read by its value instead
+    (``_decompose_by_value``). A loop over an earlier loop's output with a
+    smaller or non-dividing tile gets such a count, because sympy folds the
+    chain: 128 then 64 gives ``2*(s//128)``, and 128 then 192 gives
+    ``(2*(s//128))//3``.
     """
+    found = _decompose_by_spelling(count)
+    if found is None:
+        found = _decompose_by_value(count)
+    return found
+
+
+def _decompose_by_spelling(count) -> "tuple[sympy.Symbol, int] | None":
+    """The two shapes a single tiling spells: ``s // tile`` and the bare ``s``."""
     if isinstance(count, sympy.Symbol):
         return count, 1
 
@@ -751,6 +789,97 @@ def decompose_tiled_count(count) -> "tuple[sympy.Symbol, int] | None":
         if tile_size > 0:
             return numerator, tile_size
     return None
+
+
+def _is_tiling_chain(expr, symbol, inside_floor: bool = False) -> bool:
+    """True when ``expr`` is built only the way chained tilings build a count.
+
+    That is the one symbol, positive whole-number factors, and floor division
+    by positive whole numbers. A fraction is allowed only inside a floor, which
+    makes it whole again. A sum such as ``s + 1`` never comes from tiling.
+    """
+    if expr == symbol:
+        return True
+    if expr.is_Integer:
+        return int(expr) > 0
+    if expr.is_Rational:
+        return inside_floor and expr > 0
+    if isinstance(expr, sympy.Mul):
+        return all(_is_tiling_chain(arg, symbol, inside_floor) for arg in expr.args)
+    if isinstance(expr, FloorDiv):
+        numerator, denominator = expr.args
+        return (
+            denominator.is_Integer
+            and int(denominator) > 0
+            and _is_tiling_chain(numerator, symbol)
+        )
+    if isinstance(expr, sympy.floor):
+        return _is_tiling_chain(expr.args[0], symbol, inside_floor=True)
+    return False
+
+
+def _divisor_product(expr) -> int:
+    """Every divisor in ``expr`` multiplied together, once per place it occurs.
+
+    At a size that is a multiple of this product every floor divides exactly.
+    """
+    product = 1
+    if isinstance(expr, FloorDiv):
+        product *= int(expr.args[1])
+    elif expr.is_Rational:
+        product *= int(expr.q)
+    for arg in expr.args:
+        product *= _divisor_product(arg)
+    return product
+
+
+def _decompose_by_value(count) -> "tuple[sympy.Symbol, int] | None":
+    """Read the step of a chained tiling's trip count from its value.
+
+    Put ``s = L*m``, with L the product of the count's divisors. Every floor
+    then divides exactly and the count becomes ``a*m``: a trips per L, so the
+    step is ``L // a``. That is exact at sizes that are multiples of L, and
+    ``symbolic_count_bounds`` checks every declared size against it.
+    """
+    symbols = getattr(count, "free_symbols", None) or set()
+    if len(symbols) != 1:
+        return None
+    (symbol,) = symbols
+    if not _is_tiling_chain(count, symbol):
+        return None
+    period = _divisor_product(count)
+    m = sympy.Dummy("m", integer=True, positive=True)
+    per_period = sympy.simplify(count.subs(symbol, period * m) / m)
+    if not per_period.is_Integer:
+        return None
+    trips = int(per_period)
+    if trips <= 0 or period % trips:
+        return None
+    return symbol, period // trips
+
+
+def _check_every_declared_size(count, symbol, step: int) -> None:
+    """Refuse a count read by value that is not size / step at a declared size.
+
+    The device runs size / step trips, so at such a size it would silently
+    disagree with the count. A size off the step is left to the launch check,
+    which refuses it cleanly.
+    """
+    declared = declared_dim_of(symbol)
+    if declared is None:
+        return
+    lo, hi, granularity = declared
+    for size in range(lo, hi + 1, granularity):
+        if size % step:
+            continue
+        trips = int(count.subs(symbol, size))
+        if trips * step != size:
+            raise Unsupported(
+                f"symbolic loop count {count} gives {trips} trips at the "
+                f"declared size {size}, but its loop steps by {step} and would "
+                f"run {size // step}. Declare {symbol} with a granularity that "
+                f"is a multiple of {_divisor_product(count)}."
+            )
 
 
 def with_shape_env_replacements(count):
@@ -792,7 +921,9 @@ def symbolic_count_bounds(count) -> "dict[str, tuple[int, int]]":
             ShapeEnv's replacements are applied (what ``torch._check(a == b)``
             records, so a tied pair counts as one). The backend asserts exactly
             one per symbolic loop, so that is a check failure there rather than
-            a degraded kernel here.
+            a degraded kernel here. Also when a count read by its value is
+            not size / step at some declared size (_check_every_declared_size),
+            because the device would run a different number of trips there.
     """
     count = with_shape_env_replacements(count)
     free_symbols = getattr(count, "free_symbols", None) or set()
@@ -809,6 +940,8 @@ def symbolic_count_bounds(count) -> "dict[str, tuple[int, int]]":
         return {}
 
     symbol, tile_size = decomposed
+    if _decompose_by_spelling(count) is None:
+        _check_every_declared_size(count, symbol, tile_size)
     shape_env = V.graph.sizevars.shape_env
     if shape_env is None:
         return {}
@@ -1293,9 +1426,31 @@ def op_out_coords(op: ComputedBuffer) -> list[sympy.Expr]:
     eff = _effective_output_layout(op)
     sizes = indirect_sizes_from_op(op)
 
+    # Only fold in a loop var's range when this dep's own index actually
+    # carries that var: merging unconditionally would turn `sizes=None` --
+    # a Scatter op's deliberate "I can't size the scatter-row symbol, skip
+    # unknowns silently" signal (see indirect_sizes_from_op /
+    # _build_indirect_store_subs) -- into a real-but-incomplete dict the
+    # moment for_each_tile stamps a dim_hints loop var onto the op, even
+    # when that var plays no part in THIS op's write index. compute_coordinates
+    # then raises Unsupported for the still-unresolved scatter symbol instead
+    # of skipping it, e.g. an index_copy write whose destination row is a
+    # loaded, data-dependent position (tmp0) rather than an affine function
+    # of the spliced loop var.
+    # This covers only the case where the write index carries no OTHER
+    # unresolved symbol besides the loop var: a write index carrying both
+    # the loop var and a data-dependent row (e.g. a scattered index_copy
+    # whose destination mixes a loaded position with the spliced loop var)
+    # would still leave sizes incomplete and hit the same Unsupported path
+    # this fix avoids for the loop-var-only case.
     loop_var_ranges = loop_var_ranges_from_dim_hints(op)
     if loop_var_ranges:
-        sizes = {**(sizes or {}), **loop_var_ranges}
+        free_syms = output_dep.index.free_symbols
+        relevant_loop_var_ranges = {
+            lv: rng for lv, rng in loop_var_ranges.items() if lv in free_syms
+        }
+        if relevant_loop_var_ranges:
+            sizes = {**(sizes or {}), **relevant_loop_var_ranges}
 
     return host_coordinates(eff, output_dep, sizes)
 
@@ -1309,19 +1464,26 @@ def restickify_sweep_dim(
     """Index of the gap dim a size-1 restickify sweeps on its intact operand, if any.
 
     When the host dim on one side of a restickify has size 1, the padding pass
-    (``_pad_elided_dim``) gives the other, intact operand an outermost
-    size-``elems_per_stick`` dim that holds no data (``stride_map`` 0) and that
-    nothing indexes (coordinate 0). Codegen (``_restickify_restore_elided_dim``)
+    (``_pad_elided_dim``) gives the other, intact operand a size-``elems_per_stick``
+    dim just outside the stick dim that holds no data (``stride_map`` 0) and that
+    nothing indexes (coordinate 0).  Codegen (``_restickify_restore_elided_dim``)
     later binds a loop variable to it, and the kernel sweeps all its slices on
     every core.  Work division and codegen both find the dim through this rule, so
-    the span check counts the same dim the kernel sweeps.  Without a stride map
-    there is no gap dim to find.
+    the span check counts the same dim the kernel sweeps.  It is the innermost
+    non-stick dim of that kind.  Without a stride map there is no gap dim to find.
     """
     if stride_map is None:
         return None
-    if len(device_size) < 2 or device_size[0] != elems_per_stick:
-        return None
-    return 0 if stride_map[0] == 0 and device_coords[0] == 0 else None
+    return next(
+        (
+            i
+            for i in range(len(device_size) - 2, -1, -1)
+            if device_size[i] == elems_per_stick
+            and stride_map[i] == 0
+            and device_coords[i] == 0
+        ),
+        None,
+    )
 
 
 def is_restickify_coords(in_coords: list[Expr], out_coords: list[Expr]) -> bool:
@@ -2055,10 +2217,13 @@ def _is_stick_expr_with_offset(stick_expr: sympy.Expr, elems_per_stick: int) -> 
     )
 
 
-def _check_stick_expr_supported(stick_expr: sympy.Expr, elems_per_stick: int) -> None:
-    """Raise Unsupported for stick expressions may be valid but are not yet supported."""
-    offset_free = is_stick_expr_offset_free(stick_expr, elems_per_stick)
-    has_offset = _is_stick_expr_with_offset(stick_expr, elems_per_stick)
+def _check_stick_expr_supported(stick_expr: sympy.Expr, modulus: int) -> None:
+    """Raise Unsupported for stick expressions may be valid but are not yet supported.
+
+    ``modulus`` is the size of the stick dimension the expression indexes.
+    """
+    offset_free = is_stick_expr_offset_free(stick_expr, modulus)
+    has_offset = _is_stick_expr_with_offset(stick_expr, modulus)
     if not (offset_free or has_offset):
         # Check for the sub-stick-aligned view pattern: Mod(var, N) where N is
         # smaller than the required elems_per_stick. This arises
@@ -2072,21 +2237,35 @@ def _check_stick_expr_supported(stick_expr: sympy.Expr, elems_per_stick: int) ->
             isinstance(stick_expr, sympy.Mod)
             and len(stick_expr.args[0].free_symbols) == 1
             and isinstance(stick_expr.args[1], sympy.Integer)
-            and int(stick_expr.args[1]) < elems_per_stick
+            and int(stick_expr.args[1]) < modulus
         ):
             actual_stride = int(stick_expr.args[1])
             _sub_stick_hint = (
                 f"The expression may result from a sub-stick-aligned allocation "
                 f"being viewed into a wider shape. The innermost allocation "
                 f"stride ({actual_stride}) is smaller than elems_per_stick "
-                f"({elems_per_stick}). Ensure the innermost allocation "
-                f"dimension is aligned to elems_per_stick ({elems_per_stick})."
+                f"({modulus}). Ensure the innermost allocation "
+                f"dimension is aligned to elems_per_stick ({modulus})."
             )
         raise Unsupported(
             f"Unexpected stick expression {stick_expr!r}: expected "
-            f"Mod(var, {elems_per_stick}), a bare variable, 0, or any of those "
+            f"Mod(var, {modulus}), a bare variable, 0, or any of those "
             f"with a constant offset.{_sub_stick_hint}"
         )
+
+
+def stick_dims(stl: SpyreTensorLayout) -> list[int]:
+    """Indices of the stick device dimensions of ``stl``, outermost first.
+
+    A layout with a multi-dim stick, such as ``[N/64, K/2, 64, 2]``, has two stick
+    dimensions, ``[64, 2]`` in its trailing dims. Returns an empty list when no
+    dimension is below the stick size. See ``views.stick_dims_from_size`` for the
+    definition.
+
+    Raises:
+        Unsupported: the stick dimensions do not hold exactly one stick.
+    """
+    return validate_stick_dims(stl.device_size, stl.elems_per_stick())
 
 
 def device_coordinates(
@@ -2122,7 +2301,12 @@ def device_coordinates(
     index = per_trip_index(op, dep.index) if op is not None else dep.index
     coords = alignment_coordinates(stl, index, dep.ranges, indirect_sizes)
     if check_stick_expr:
-        _check_stick_expr_supported(coords[-1], stl.elems_per_stick())
+        dims = stick_dims(stl)
+        if dims:
+            for d in dims:
+                _check_stick_expr_supported(coords[d], stl.device_size[d])
+        else:
+            _check_stick_expr_supported(coords[-1], stl.elems_per_stick())
     return coords
 
 
@@ -2194,6 +2378,7 @@ def build_operation_alignment_inputs(
     tensors = [
         {
             "size": list(access.device_layout.device_size),
+            "elems_per_stick": access.device_layout.elems_per_stick(),
             "coordinates": alignment_coordinates(
                 access.device_layout,
                 access.index,
@@ -2406,8 +2591,10 @@ def _scatter_iteration_space(rw: ReadWrites) -> dict[sympy.Symbol, sympy.Expr]:
 def iteration_space(n: SchedulerNode) -> dict[sympy.Symbol, sympy.Expr]:
     if isinstance(n.node.data, Scatter):
         return _scatter_iteration_space(n.read_writes)
-    elif isinstance(n.node.data, Pointwise):
-        # The iteration space of a Pointwise is that of its output
+    elif isinstance(n.node.data, (Pointwise, Scan)):
+        # The iteration space of a Pointwise is that of its output. A Scan's
+        # output index also carries the scan symbol, so its write dep already
+        # covers every loop (see find_scan_var for which one is the scan).
         return next(iter(n.read_writes.writes)).ranges.copy()
     elif isinstance(n.node.data, Reduction):
         # Output dims from the write dep; reduction dims appended from read deps.
@@ -2434,7 +2621,7 @@ def iteration_space_from_op(op: ComputedBuffer) -> dict[sympy.Symbol, sympy.Expr
     rw = op_read_writes(op)
     if isinstance(op.data, Scatter):
         return _scatter_iteration_space(rw)
-    elif isinstance(op.data, Pointwise):
+    elif isinstance(op.data, (Pointwise, Scan)):
         return next(iter(rw.writes)).ranges.copy()
     elif isinstance(op.data, Reduction):
         # Output dims from write dep; reduction dims appended from read deps.
@@ -3004,7 +3191,12 @@ def compute_restickify_target_layout(
         return None
     host_size = [concretize_expr(s) for s in host_layout.size]
     host_stride = [concretize_expr(s) for s in host_layout.stride]
-    stick_size = get_elem_in_stick(host_layout.dtype)
+    # The stick width of the buffer stl describes, not of its logical dtype: a
+    # torch.bool host layout is stored in its producing format (fp16 or fp32,
+    # _BOOL_EQUIVALENT_DTYPES in dtype_ops.py), and get_elem_in_stick(bool)
+    # hardcodes the fp16 width, which would size an fp32-format target's stick
+    # at 64 elements instead of 32.
+    stick_size = stl.elems_per_stick()
     new_sd_size_stride = _host_size_stride_for_expr(
         target_stick_expr, ic, host_size, host_stride, arg, label, stick_size
     )
@@ -3117,7 +3309,9 @@ def compute_size1_restickify_layout(
     host_size = [concretize_expr(s) for s in host_layout.size]
     host_stride = [concretize_expr(s) for s in host_layout.stride]
     old_stick_expr = idc[-1]
-    stick_size = get_elem_in_stick(host_layout.dtype)
+    # As in compute_restickify_target_layout: the stick width of the buffer
+    # itself, so a bool stored in the fp32 format is not sized as fp16.
+    stick_size = stl.elems_per_stick()
     ss = _host_size_stride_for_expr(
         old_stick_expr, ic, host_size, host_stride, arg, label, stick_size
     )
@@ -3197,24 +3391,37 @@ def compute_size1_restickify_layout(
     return SpyreTensorLayout(device_size, stride_map, stl.device_dtype, new_ve)
 
 
-def stick_compatible(coords: "list[list[sympy.Expr]]") -> bool:
+def stick_compatible(
+    coords: "list[list[sympy.Expr]]", stls: "list[SpyreTensorLayout]"
+) -> bool:
     """Return True if all tensors are stick-compatible.
 
     coords: list of device_coordinates() results, one per tensor.
+    stls: the layout of each tensor, in the same order, used to find its stick
+        dims. A stick can span several device dims, so a tensor may contribute
+        several stick variables.
 
-    Compatible means: the union of stick variables (free symbols in the last
-    device coordinate) across all tensors has at most one element, and is
-    disjoint from the union of nonstick variables (free symbols in all other
-    device coordinates, excluding each tensor's own stick variable).
+    Compatible means: the union of stick variables (free symbols in the stick-dim
+    coordinates) across all tensors has at most as many elements as the largest
+    stick-dim count of any tensor (at least one), and is disjoint from the union
+    of nonstick variables (free symbols in all other device coordinates,
+    excluding each tensor's own stick variables). For single-dim sticks this is
+    the original rule: at most one stick variable, disjoint from the others.
     """
     stick_vars: set[sympy.Symbol] = set()
     nonstick_vars: set[sympy.Symbol] = set()
-    for dc in coords:
-        tensor_stick_vars = dc[-1].free_symbols
+    max_stick_dims = 1
+    for dc, stl in zip(coords, stls):
+        sticks = set(stick_dims(stl)) or {len(dc) - 1}
+        max_stick_dims = max(max_stick_dims, len(sticks))
+        tensor_stick_vars: set[sympy.Symbol] = set()
+        for d in sticks:
+            tensor_stick_vars |= dc[d].free_symbols
         stick_vars |= tensor_stick_vars
-        for coord in dc[:-1]:
-            nonstick_vars |= coord.free_symbols - tensor_stick_vars
-    return len(stick_vars) <= 1 and stick_vars.isdisjoint(nonstick_vars)
+        for d, coord in enumerate(dc):
+            if d not in sticks:
+                nonstick_vars |= coord.free_symbols - tensor_stick_vars
+    return len(stick_vars) <= max_stick_dims and stick_vars.isdisjoint(nonstick_vars)
 
 
 def is_sparse_stl(stl) -> bool:
@@ -3413,7 +3620,7 @@ def output_is_indirectly_mutated(op: "Operation | None") -> bool:
         return False
     out_name = get_name()
     try:
-        operations = list(V.graph.operations)
+        operations = list(all_ops(V.graph.operations))
     except (AttributeError, KeyError, RuntimeError):
         return False
     for other in operations:
@@ -3697,7 +3904,7 @@ def compute_restickify_needed(
             if (
                 dense_idc is not None
                 and out_idc is not None
-                and stick_compatible([dense_idc, out_idc])
+                and stick_compatible([dense_idc, out_idc], [dense, out_stl])
             ):
                 return True, dense
         sparse = sparse_target_for_unservable_read(
@@ -3735,14 +3942,25 @@ def compute_restickify_needed(
     assert idc, "device_coordinates returned empty list for input"
     assert out_idc, "device_coordinates returned empty list for output"
     # Input stick with an offset always needs restickify to remove the offset.
-    in_stick_offset_free = is_stick_expr_offset_free(idc[-1], in_stl.elems_per_stick())
+    in_sticks = stick_dims(in_stl)
+    if in_sticks:
+        in_stick_offset_free = all(
+            is_stick_expr_offset_free(idc[d], in_stl.device_size[d]) for d in in_sticks
+        )
+    else:
+        in_stick_offset_free = is_stick_expr_offset_free(
+            idc[-1], in_stl.elems_per_stick()
+        )
     # A factorized layout places the stick variable on outer axes as well as the
     # stick; the backend would see two contraction dimensions and produce wrong output.
     # Such a layout is not truly compatible with any target that has a clean stick,
     # so skip the stick_compatible short-circuit when the layouts differ.
-    stick_syms = idc[-1].free_symbols
+    stick_axes = set(in_sticks) or {len(idc) - 1}
+    stick_syms = set().union(*(idc[d].free_symbols for d in stick_axes))
     outer_axes_with_stick_var = [
-        c for c in idc[:-1] if bool(c.free_symbols & stick_syms)
+        c
+        for d, c in enumerate(idc)
+        if d not in stick_axes and bool(c.free_symbols & stick_syms)
     ]
     is_factorized = (
         _is_matmul_op(op)
@@ -3757,7 +3975,7 @@ def compute_restickify_needed(
     if (
         not factorized_layout_mismatch
         and in_stick_offset_free
-        and stick_compatible([idc, out_idc])
+        and stick_compatible([idc, out_idc], [in_stl, out_stl])
     ):
         return False, None
 
@@ -3777,6 +3995,25 @@ def compute_restickify_needed(
     # restickifying a staggered input (e.g. DL16_TO_FP32, FP32_TO_DL16) would
     # silently drop the stagger and produce wrong data after the conversion.
     if in_stl.element_arrangement != ElementArrangement.STANDARD:
+        if (
+            out_idc[-1] == sympy.S.Zero
+            and op is not None
+            and isinstance(op.data, Pointwise)
+        ):
+            # A copy that moves the stick onto a size-1 dim (the back-pad of a
+            # topk whose k is bumped past a 1-D length). The stagger is not
+            # dropped: insert_ea_shuffle shuffles the input back to STANDARD
+            # first (restickify_requires_STANDARD), so the target is the one a
+            # STANDARD input of the same shape gets, as for topk's own input
+            # edge (EdgeCostMap._compute_and_cache_cost).
+            return compute_restickify_needed(
+                in_stl.with_element_arrangement(ElementArrangement.STANDARD),
+                in_host,
+                in_dep,
+                out_stl,
+                out_dep,
+                op,
+            )
         return True, None
 
     if factorized_layout_mismatch:
@@ -3789,7 +4026,9 @@ def compute_restickify_needed(
         # queries this function with that canonical result.
         return True, out_stl
     ic = host_coordinates(in_host, in_dep, ind_sizes, op=op)
-    target_stick = out_idc[-1]
+    # The target stick is the innermost stick dim's coordinate.
+    out_sticks = stick_dims(out_stl)
+    target_stick = out_idc[out_sticks[-1] if out_sticks else -1]
 
     if target_stick == sympy.S.Zero and in_stick_offset_free and _is_matmul_op(op):
         # The output stick is 0 (sparse) and the input is clean-dense.  For
@@ -3874,7 +4113,9 @@ def compute_restickify_needed(
             expanded_idc = try_device_coordinates(
                 expanded_stl, in_dep, ind_sizes, op=op
             )
-            if expanded_idc is not None and stick_compatible([expanded_idc, out_idc]):
+            if expanded_idc is not None and stick_compatible(
+                [expanded_idc, out_idc], [expanded_stl, out_stl]
+            ):
                 return True, expanded_stl
             sparse_target = expanded_stl
 
@@ -3930,7 +4171,7 @@ def copy_fx_custom_meta(src: "torch.fx.Node", dst: "torch.fx.Node") -> None:
 
 
 def _repoint_direct_references(
-    operations: list[Operation], old_buf: Buffer, new_buf: Buffer
+    operations: list[Operation] | OpsView, old_buf: Buffer, new_buf: Buffer
 ) -> None:
     """Repoint any direct object reference to ``old_buf`` still held elsewhere.
 
@@ -4041,7 +4282,7 @@ def _repoint_direct_references(
 def replace_computed_buffer_body(
     op: ComputedBuffer,
     new_data: Loops,
-    operations: list[Operation],
+    operations: list[Operation] | OpsView,
     *,
     pass_name: str,
     reason: str | None = None,
@@ -4162,7 +4403,7 @@ class NameSwapHandler(WrapperHandler):
 def redirect_computed_buffer_reads(
     op: ComputedBuffer,
     name_map: dict[str, str],
-    operations: list[Operation],
+    operations: list[Operation] | OpsView,
     *,
     pass_name: str,
     reason: str | None = None,
@@ -4191,7 +4432,7 @@ def redirect_computed_buffer_reads(
         with V.set_ops_handler(NameSwapHandler(V.ops, _map, index_shift)):
             return _orig_inner(*args)
 
-    object.__setattr__(op.data, "inner_fn", new_inner_fn)
+    set_inner_fn(op.data, new_inner_fn)
     if isinstance(op.data, Scatter):
         orig_indexer = op.data.output_indexer
 
@@ -4262,6 +4503,7 @@ def lower_pad_sequence(
     orig_stl: SpyreTensorLayout | None = None,
     fill_value: float = 0.0,
     arg_buf: Optional[Buffer | ReinterpretView] = None,
+    row_major: bool = False,
 ) -> tuple[Buffer, list[Operation]]:
     """Lower an IR-level pad sequence that extends a buffer along one dimension.
 
@@ -4303,7 +4545,12 @@ def lower_pad_sequence(
     ``arg_buf`` may also be a ``ReinterpretView`` of a buffer, to pad that view
     rather than the whole buffer; the padded buffer then has the view's shape.
     ``insert_bmm_padding`` passes the part of y a matmul reads when y's buffer does
-    not hold K as one whole dim.
+    not hold K as one whole dim, or when K is its innermost host dim.
+
+    The padded buffer's host strides keep the source's stride order, unless
+    ``row_major`` is set: the padded buffer is then row-major, so its last dim
+    is the stick whatever the source's order.  ``insert_bmm_padding`` uses it
+    to keep K off the stick.
 
     Deduplication of identical constants across multiple pad calls happens later
     at the IR level via dedup_and_promote_constants.
@@ -4411,7 +4658,13 @@ def lower_pad_sequence(
         for i in range(len(padded_core))
         if not (original_stride_core[i] == 0 and padded_core[i] > 1)
     ]
-    order_fastest_first = sorted(real_dims, key=lambda i: original_stride_core[i])
+    # ``row_major`` lays the padded buffer out row-major instead, so its
+    # stick is the last dim whatever the source's stride order.
+    order_fastest_first = (
+        real_dims[::-1]
+        if row_major
+        else sorted(real_dims, key=lambda i: original_stride_core[i])
+    )
     core_stride = [0] * len(padded_core)
     running = 1
     for i in order_fastest_first:
@@ -4646,13 +4899,25 @@ def _is_matmul_op(op: Operation) -> bool:
     )
 
 
+def is_k_fast_reduction(reduction_type: str) -> bool:
+    """Whether a split reduction of this type gets the K-fast core order.
+
+    The planner (``_is_k_fast_op``) and codegen (``_finalize_core_mapping``) must
+    both decide through this, or their core maps disagree, so add new op types
+    here. Kernel provenance (``_is_canonical_core_mapping``) stays matmul-only, to
+    keep the bundle identities older codegen produced.
+    """
+    return (
+        reduction_type in MATMUL_REDUCTION_OPS
+        or (config.k_fast_plain_reductions and reduction_type in K_FAST_REDUCTION_OPS)
+        or (config.k_fast_conv2d and reduction_type == CONV2D_FWD_OP)
+    )
+
+
 def _is_k_fast_op(op: Operation) -> bool:
     if not isinstance(op, ComputedBuffer) or not isinstance(op.data, Reduction):
         return False
-    reduction = op.data.reduction_type
-    return reduction in MATMUL_REDUCTION_OPS or (
-        config.k_fast_plain_reductions and reduction in K_FAST_REDUCTION_OPS
-    )
+    return is_k_fast_reduction(op.data.reduction_type)
 
 
 def _k_fast_dim(
@@ -4675,6 +4940,148 @@ def is_topk(op: Operation) -> bool:
         and isinstance(op.data, Reduction)
         and op.data.reduction_type in TOPK_OPS
     )
+
+
+def is_scan(op: Operation) -> bool:
+    """Return True iff ``op`` is a ``ComputedBuffer`` computing an ``ir.Scan``."""
+    return isinstance(op, ComputedBuffer) and isinstance(op.data, Scan)
+
+
+def scan_inner_fns(data: Scan, inner_fn: Any) -> tuple[Any, ...]:
+    """The ``inner_fns`` of ``data`` once its ``inner_fn`` is replaced by ``inner_fn``.
+
+    ``Scan.store_reduction`` loads through ``inner_fns``, not ``inner_fn``, so a
+    pass that wraps ``inner_fn`` must re-point ``inner_fns`` too. ``Scan.create``
+    makes the two the same loader for a single-output scan, which is all Spyre
+    lowers; a scan with one loader per output is rejected.
+    """
+    if len(data.inner_fns) != 1:
+        raise Unsupported(f"scan with {len(data.inner_fns)} inputs")
+    return (inner_fn,)
+
+
+def inner_fn_fields(data: Any, inner_fn: Any) -> dict[str, Any]:
+    """The loader fields of ``data`` once its ``inner_fn`` becomes ``inner_fn``.
+
+    ``{"inner_fn": inner_fn}`` for a Pointwise or Reduction. A ``Scan`` also
+    loads through ``inner_fns``, so it gets that too. Raises ``Unsupported``
+    before anything is changed if the scan cannot be rewritten. Use this to
+    build a replacement node; ``set_inner_fn`` rewrites a node in place.
+    """
+    fields: dict[str, Any] = {"inner_fn": inner_fn}
+    if isinstance(data, Scan):
+        fields["inner_fns"] = scan_inner_fns(data, inner_fn)
+    return fields
+
+
+def set_inner_fn(data: Any, inner_fn: Any) -> None:
+    """Replace ``data.inner_fn`` in place, keeping a ``Scan``'s ``inner_fns`` in step.
+
+    Every pass that wraps a loader must go through this (or ``inner_fn_fields``)
+    rather than assigning ``inner_fn`` directly: a ``Scan`` that keeps a stale
+    ``inner_fns`` still loads the old buffers and silently computes the wrong thing.
+    All fields are validated before the first is assigned.
+    """
+    for name, value in inner_fn_fields(data, inner_fn).items():
+        object.__setattr__(data, name, value)
+
+
+def scan_axis(op: ComputedBuffer) -> int:
+    """Output dim a ``Scan`` runs along, from the node's own ``reindex``.
+
+    ``ir.Scan`` keeps no axis field: ``Scan.create`` folds it into ``reindex``,
+    the map from the (pointwise, scan) loop groups to the output-ordered index
+    given to ``inner_fn``. Running it on sentinel objects shows where the scan
+    entry lands, by identity. No symbol, name or numbering convention is used.
+    """
+    data = op.data
+    if not isinstance(data, Scan):
+        raise Unsupported(f"{op.get_name()} is not a scan")
+    if len(data.scan_ranges) != 1:
+        raise Unsupported(
+            f"{op.get_name()}: scan with {len(data.scan_ranges)} scan dims"
+        )
+    scan = object()
+    full = list(data.reindex([object() for _ in data.ranges], [scan]))
+    hits = [i for i, entry in enumerate(full) if entry is scan]
+    if len(hits) != 1:
+        raise Unsupported(
+            f"{op.get_name()}: scan reindex does not place the scan index exactly once"
+        )
+    return hits[0]
+
+
+def _scan_write_coordinates(
+    op: ComputedBuffer,
+    rw: "ReadWrites | None",
+    layout: "FixedLayout | None" = None,
+) -> tuple[MemoryDep, list[sympy.Expr]]:
+    """The write dep of ``op`` and its host-space coordinate per output dim."""
+    write = next(iter((rw if rw is not None else op_read_writes(op)).writes))
+    return write, host_coordinates(layout or op.get_layout(), write, None)
+
+
+def _loop_axes(
+    op: ComputedBuffer, write: MemoryDep, coords: list[sympy.Expr]
+) -> dict[sympy.Symbol, int]:
+    """Output dim of each write loop; a loop in two dims (merged/split) raises."""
+    axes: dict[sympy.Symbol, int] = {}
+    for dim, coord in enumerate(coords):
+        for sym in coord.free_symbols:
+            if sym not in write.ranges:
+                continue
+            if sym in axes:
+                raise Unsupported(
+                    f"{op.get_name()}: write loop {sym} is in host dims "
+                    f"{axes[sym]} and {dim} (coordinates {coords})"
+                )
+            axes[sym] = dim
+    return axes
+
+
+def scan_var_from_coordinates(
+    op: ComputedBuffer,
+    write: MemoryDep,
+    coords: list[sympy.Expr],
+    axis: int | None = None,
+) -> sympy.Symbol:
+    """The write loop of the dim ``op`` scans, from the host coordinates of ``write``.
+
+    Read off ``host_coordinates``, which layout propagation, padding and
+    restickify already use to answer "which loop makes up each host dim". No loop
+    order, symbol name or numbering is involved. For a caller that already holds
+    the output layout and write dep it is working with (layout propagation does,
+    and for a mutated output they are not ``op``'s own), so the symbol is in the
+    namespace of that dep. ``scan_axis`` gives the output dim and ``coords`` gives
+    that dim's loop. The scan dim is never tiled or split, so its coordinate must
+    be exactly one loop symbol, used by no other dim. ``axis`` is
+    ``scan_axis(op)`` when the caller has it.
+    """
+    if axis is None:
+        axis = scan_axis(op)
+    sym = coords[axis]
+    if sym not in write.ranges:
+        raise Unsupported(
+            f"{op.get_name()}: host coordinate {sym} of scan dim {axis} is not a "
+            f"single write loop (coordinates {coords})"
+        )
+    _loop_axes(op, write, coords)  # rejects a loop shared by two dims
+    return sym
+
+
+def find_scan_var(
+    op: ComputedBuffer,
+    rw: "ReadWrites | None" = None,
+    layout: "FixedLayout | None" = None,
+) -> sympy.Symbol:
+    """Iteration symbol of the dim a ``Scan`` scans, in the namespace of ``rw``.
+
+    The analogue of ``find_reduction_var`` for a scan, on ``op``'s own layout
+    unless ``layout`` is given.
+    """
+    axis = scan_axis(op)  # validates ``op`` is a single-dim scan first
+    write, coords = _scan_write_coordinates(op, rw, layout)
+    return scan_var_from_coordinates(op, write, coords, axis)
 
 
 def is_index_masking_op(op: Operation) -> bool:
@@ -4863,6 +5270,30 @@ def _per_core_view_from_prep(
     return result
 
 
+def _default_core_to_slot(
+    prep: _ViewPrep, splits: Mapping[sympy.Symbol, int], num_cores: int
+) -> dict[sympy.Symbol, Expr]:
+    """The owner slot of every loop symbol on every core, for candidate splits.
+
+    A K-fast op puts the cores of one reduction group on adjacent core IDs (see
+    ``_k_fast_dim``). This is the mapping a committed division gets, so a
+    candidate and its commitment agree on which core owns what.
+    """
+    iter_symbols = tuple(prep.iter_space)
+    dim_splits = tuple(int(splits[sym]) for sym in iter_symbols)
+    reduced = (
+        split_reduction_dim(
+            dict(zip(iter_symbols, dim_splits)), prep.write_index.free_symbols
+        )
+        if prep.k_fast
+        else None
+    )
+    contiguous_dim = None if reduced is None else iter_symbols.index(reduced)
+    return core_to_slice_mapping(
+        iter_symbols, dim_splits, num_cores, contiguous_dim=contiguous_dim
+    )
+
+
 def _per_core_view_from_prep_uncached(
     prep: Optional[_ViewPrep],
     splits: dict[sympy.Symbol, int],
@@ -4930,16 +5361,6 @@ def _per_core_view_from_prep_uncached(
         if core_to_slot is not None:
             return core_to_slot
         iter_symbols = tuple(iter_space)
-        dim_splits = tuple(int(per_sym[sym]) for sym in iter_symbols)
-        # _k_fast_dim's rule, read off the prep.
-        reduced = (
-            split_reduction_dim(
-                dict(zip(iter_symbols, dim_splits)), prep.write_index.free_symbols
-            )
-            if prep.k_fast
-            else None
-        )
-        contiguous_dim = None if reduced is None else iter_symbols.index(reduced)
         if ownership is not None:
             if set(ownership.work_slices) != set(iter_symbols) or set(
                 ownership.core_id_to_work_slice
@@ -4947,12 +5368,7 @@ def _per_core_view_from_prep_uncached(
                 return None
             core_to_slot = dict(ownership.core_id_to_work_slice)
         else:
-            core_to_slot = core_to_slice_mapping(
-                iter_symbols,
-                dim_splits,
-                num_cores,
-                contiguous_dim=contiguous_dim,
-            )
+            core_to_slot = _default_core_to_slot(prep, per_sym, num_cores)
         return core_to_slot
 
     # Step 3: place each split on a device dim via stride lookup.
@@ -5554,32 +5970,20 @@ def _per_core_view_on_buf(
     return result
 
 
-def completed_reduction_split_on_buf(
-    op: Operation,
-    dep: MemoryDep,
-    buf_name: str,
-) -> int | None:
-    """Return the committed reduction split for a matmul result.
+def _completed_reduction_symbol(
+    prep: _ViewPrep, work_slices: Mapping[sympy.Symbol, int]
+) -> tuple[sympy.Symbol, int] | None:
+    """The one split reduction symbol of a matmul and its split, or ``None``.
 
-    The completed value is on the last reduction slice regardless of OUT.
     Retain the output-axis ambiguity check when certifying this geometry.
-    Other reductions need their own native-combine and finished-writer rules;
-    a partial output alone does not establish this matmul contract.
     """
-
-    if not _is_matmul_op(op):
-        return None
-    prep = _prepare_per_core_view(op, dep, buf_name)
-    ownership = getattr(op, "iteration_space_ownership", None)
-    if prep is None or ownership is None:
-        return None
     write_index_syms = prep.write_index.free_symbols
-    reduction_splits = [
-        int(ownership.work_slices.get(sym, 1))
+    reductions = [
+        (sym, int(work_slices.get(sym, 1)))
         for sym in prep.iter_space
-        if sym not in write_index_syms and int(ownership.work_slices.get(sym, 1)) > 1
+        if sym not in write_index_syms and int(work_slices.get(sym, 1)) > 1
     ]
-    if len(reduction_splits) != 1 or prep.stick_host_stride is None:
+    if len(reductions) != 1 or prep.stick_host_stride is None:
         return None
 
     # Matmul OUT is the output tensor's stick dimension; size-one OUT can
@@ -5591,7 +5995,89 @@ def completed_reduction_split_on_buf(
     ]
     if len(output_symbols) > 1:
         return None
-    return reduction_splits[0]
+    return reductions[0]
+
+
+def _reduction_positions(
+    symbol: sympy.Symbol, split: int, formula: Expr | None, num_cores: int
+) -> CompletedReduction | None:
+    """Each core's position in the reduction, from the symbol's owner formula."""
+    if formula is None:
+        return None
+    try:
+        rows = owner_slots({symbol: formula}, {symbol: split}, num_cores)
+    except ValueError:
+        return None
+    return CompletedReduction(split, tuple(row[symbol] for row in rows))
+
+
+# Reductions, besides a matmul, whose finished value is held by the core at the
+# last reduction position. Each was run on the device with the reduction split
+# across cores. A reduction not listed keeps its result in HBM.
+_COMPLETED_REDUCTION_TYPES = frozenset({"sum", "max", "min", "prod", "mean", ABSMAX_OP})
+
+
+def completed_reduction_op_supported(op: Operation) -> bool:
+    """Whether a split reduction of ``op`` leaves its finished value on one core."""
+    data = getattr(op, "data", None)
+    return _is_matmul_op(op) or (
+        isinstance(data, Reduction)
+        and data.reduction_type in _COMPLETED_REDUCTION_TYPES
+    )
+
+
+def completed_reduction_on_buf(
+    op: Operation,
+    dep: MemoryDep,
+    buf_name: str,
+) -> CompletedReduction | None:
+    """Return the committed split reduction of ``op``'s result, if certified.
+
+    The result carries each core's position in the reduction. The core at the
+    last position holds the finished value regardless of OUT. Only the
+    reductions of :func:`completed_reduction_op_supported` qualify; a partial
+    output alone does not establish this contract.
+    """
+
+    if (
+        not config.lx_completed_reduction_relayout
+        or not completed_reduction_op_supported(op)
+    ):
+        return None
+    prep = _prepare_per_core_view(op, dep, buf_name)
+    ownership = getattr(op, "iteration_space_ownership", None)
+    if prep is None or ownership is None:
+        return None
+    found = _completed_reduction_symbol(prep, ownership.work_slices)
+    if found is None:
+        return None
+    symbol, split = found
+    return _reduction_positions(
+        symbol,
+        split,
+        ownership.core_id_to_work_slice.get(symbol),
+        ownership.physical_core_count,
+    )
+
+
+def completed_reduction_for_splits(
+    prep: _ViewPrep | None, splits: Mapping[sympy.Symbol, int], num_cores: int
+) -> CompletedReduction | None:
+    """The split reduction of a candidate division, or ``None``.
+
+    The caller has checked :func:`completed_reduction_op_supported`. Gives the
+    same answer as :func:`completed_reduction_on_buf` once the division is
+    committed: both read the reduction's owner formula from the same mapping.
+    """
+    if prep is None:
+        return None
+    found = _completed_reduction_symbol(prep, splits)
+    if found is None:
+        return None
+    symbol, split = found
+    per_sym = {sym: int(splits.get(sym, 1)) for sym in prep.iter_space}
+    slots = _default_core_to_slot(prep, per_sym, num_cores)
+    return _reduction_positions(symbol, split, slots.get(symbol), num_cores)
 
 
 # torch._inductor.ir.IRNode.common_repr() appends one "stack_traces = { ... }"

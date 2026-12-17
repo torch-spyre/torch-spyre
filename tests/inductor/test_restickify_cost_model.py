@@ -332,13 +332,12 @@ def test_arithmetic_transport_replaces_the_general_read_burst_charge(cores):
     assert cm._transport_dma_excess_ns([op], p) == pytest.approx(expected)
     assert cm._read_burst_excess_ns([op], p) == 0
 
-    # Without transport geometry, the general burst path retains its calibrated
-    # counts only. The arithmetic extension at 22 cores is an explicit assumption.
+    # Without transport geometry, the general burst path prices the same read
+    # by the same law: 22 cores take the 16-core rate there too (an
+    # uncalibrated count priced at zero was the cheapest short-burst read).
     general = replace(op, transport_read_run_bytes=None, transport_tile_elems=None)
     assert cm._transport_dma_excess_ns([general], p) == 0
-    assert cm._read_burst_excess_ns([general], p) == pytest.approx(
-        expected if cores == 16 else 0
-    )
+    assert cm._read_burst_excess_ns([general], p) == pytest.approx(expected)
 
 
 def test_a_mixed_bundle_prices_only_the_arithmetic_read_at_an_uncalibrated_count():
@@ -434,7 +433,10 @@ def test_serialization_defaults_and_roundtrip():
 @pytest.mark.parametrize("n,trips", [(1024, 1), (1024, 128), (16384, 1)])
 def test_symbolic_cpsat_picks_measured_fast_division(n, trips):
     cp_model = pytest.importorskip("ortools.sat.python.cp_model")
-    from torch_spyre._inductor.scratchpad.cpsat_expr_printer import _SympyExprToCpSat
+    from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
+        COST_SCALE,
+        lower_cost_with_tables,
+    )
 
     sb, sx = sympy.symbols("split_b split_x", integer=True, positive=True)
     expr = sympy.sympify(cm.predict_ops([restickify(sb, sx, n=n, trips=trips)]))
@@ -450,8 +452,8 @@ def test_symbolic_cpsat_picks_measured_fast_division(n, trips):
         )
         model.add_element(division, values, variable)
         variables[symbol.name] = variable
-        tables[symbol.name] = (None, values)
-    model.minimize(_SympyExprToCpSat(model, variables, tables).convert(expr))
+        tables[symbol.name] = (SimpleNamespace(division=division), values)
+    model.minimize(lower_cost_with_tables(model, variables, tables, expr, cap=8192))
     solver = cp_model.CpSolver()
     assert solver.solve(model) == cp_model.OPTIMAL
     assert choices[solver.value(division)] == (2, 1)
@@ -461,7 +463,7 @@ def test_symbolic_cpsat_picks_measured_fast_division(n, trips):
         fixed = model.clone()
         fixed.add(division == i)
         assert solver.solve(fixed) == cp_model.OPTIMAL
-        assert solver.objective_value == pytest.approx(expected, abs=0.1)
+        assert solver.objective_value / COST_SCALE == pytest.approx(expected, abs=0.1)
 
 
 def test_real_layout_extraction_uses_device_order_and_invocation_extent(monkeypatch):
@@ -897,7 +899,7 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
         allocator = am.CoOptimizingAllocator(CpSatLayoutSolver, size=2**20)
         if failure in ("source_clone", "relayout"):
             from torch_spyre._inductor.scratchpad.plan_solver import (
-                CoreDivision,
+                CoreDivisionAndTiling,
                 CoreDivisionBuffer,
                 RelayoutCopyBuffer,
             )
@@ -910,14 +912,14 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
                 # the proof. Preparation must use the same context as pricing.
                 if failure == "source_clone":
                     extra = CoreDivisionBuffer(
-                        "input", 128, [0, 1], core_divisions=[CoreDivision()]
+                        "input", 128, [0, 1], core_divisions=[CoreDivisionAndTiling()]
                     )
                 else:
                     extra = RelayoutCopyBuffer(
                         "shuffle",
                         128,
                         [0, 1],
-                        core_divisions=[CoreDivision()],
+                        core_divisions=[CoreDivisionAndTiling()],
                         relayout_parent=stage.name,
                     )
                 return [*buffers, extra]

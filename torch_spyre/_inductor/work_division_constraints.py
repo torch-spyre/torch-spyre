@@ -58,7 +58,7 @@ from .constants import (
     TOPK_MAX_K_PER_CORE,
     TOPK_OPS,
 )
-from .core_mapping import aligned_split_keeps_blocks
+from .core_mapping import aligned_split_keeps_blocks, aligned_split_segment_count
 from .errors import Unsupported
 from .ir import FixedTiledLayout
 from .loop_facts import enclosing_loops, is_looped
@@ -69,7 +69,10 @@ from .pass_utils import (
     device_coordinates,
     indirect_forbidden_split_syms,
     is_restickify_coords,
+    is_scan,
     op_read_writes,
+    stick_dims,
+    find_scan_var,
 )
 from .logging_utils import get_inductor_logger
 from .propagate_hints import get_op_hints
@@ -164,6 +167,7 @@ def collect_work_division_constraints(
         qfp8wt_split_domains,
         qfp8wt_matmul_k_split_domains,
         topk_split_domains,
+        scan_split_domains,
         keep_by_index_k_split_constraint,
         keep_by_index_pinned_search_space_vars,
         keep_by_index_search_adjacent_blocked_vars,
@@ -295,7 +299,13 @@ def direct_read_source_stick_split_domains(
     if not coordinates or eps <= 0:
         return ConstraintResult()
 
-    stick_coord = sympy.expand(coordinates[-1])
+    # Only a single-dim stick has the canonical Mod(v, eps) coordinate; a multi-dim
+    # stick (such as ``[.., 64, 2]``) splits across several coordinates and is left
+    # to adjust_it_space_for_sticks, which keeps each stick variable whole.
+    sticks = stick_dims(source_layout.device_layout)
+    if len(sticks) != 1:
+        return ConstraintResult()
+    stick_coord = sympy.expand(coordinates[sticks[0]])
     allowed_splits: dict[Symbol, frozenset[int]] = {}
     for symbol, extent_expr in ctx.it_space.items():
         if sympy.simplify(stick_coord - sympy.Mod(symbol, eps)) != 0:
@@ -330,6 +340,14 @@ def aligned_ownership_split_domains(
     core 0 output rows {0, 2, 4}, so an LX-resident consumer on the same
     division reads the wrong rows (1 and 4). Admit only the factors
     ``aligned_split_keeps_blocks`` accepts.
+
+    A reduced dimension has a second limit. The backend splits at most one
+    reduction dimension of a kernel across cores, and it counts the segments,
+    which are the kernel's dimensions, not the loop they were cut from.
+    ``x.reshape(-1).sum(0)`` with ``x`` of shape (2, 4) reduces over one loop
+    ``d0 < 8`` that reads ``x`` at ``Mod(d0, 4)`` and ``d0 // 4``: an 8-way
+    split divides both segments, and the backend rejects the kernel. For a
+    reduced dimension admit only the factors that divide one segment.
     """
     tensor_deps = [*ctx.input_tds, ctx.output_td]
     accesses = [
@@ -347,6 +365,10 @@ def aligned_ownership_split_domains(
         # own alignment failures; this rule only narrows splits it can prove bad.
         return ConstraintResult()
 
+    # ``reduction_vars`` also lists the output's stick dim, which is no
+    # reduction dim of the kernel: keep the loops the write does not index.
+    write_vars = ctx.output_td.dep.index.free_symbols
+    reduced = {v for v in ctx.reduction_vars if v not in write_vars}
     allowed_splits: dict[Symbol, frozenset[int]] = {}
     for symbol, parts in segments.items():
         if len(parts) < 2 or symbol not in ctx.it_space_adjusted:
@@ -362,6 +384,9 @@ def aligned_ownership_split_domains(
             factor
             for factor in divisors(extent)
             if aligned_split_keeps_blocks(factor, bases)
+            and (
+                symbol not in reduced or aligned_split_segment_count(factor, bases) <= 1
+            )
         )
 
     return ConstraintResult(allowed_splits=allowed_splits)
@@ -833,6 +858,25 @@ def topk_split_domains(ctx: WorkDivConstraintContext) -> ConstraintResult:
     return ConstraintResult(allowed_splits=allowed_splits)
 
 
+def scan_split_domains(ctx: WorkDivConstraintContext) -> ConstraintResult:
+    """Keep the scanned dim of an ``ir.Scan`` whole on one core.
+
+    A prefix scan carries state along its dim, and the backend does not combine
+    partial scans across cores. The scan var is present in the output index, so
+    it is not in ``ctx.reduction_vars`` (the set ``topk_split_domains`` pins);
+    ``find_scan_var`` names it directly.
+    """
+    if not is_scan(ctx.op):
+        return ConstraintResult()
+    sym = find_scan_var(ctx.op)
+    if sym not in ctx.it_space:
+        raise Unsupported(
+            f"{ctx.op.get_name()} (scan): scan symbol {sym} is not in the "
+            f"iteration space {list(ctx.it_space)}"
+        )
+    return ConstraintResult(allowed_splits={sym: frozenset({1})})
+
+
 def _keep_by_index_axes(ctx: WorkDivConstraintContext) -> set[Symbol] | None:
     """Return the index-only K axes of a keep_by_index / mask_by_index op."""
     if not (
@@ -1007,9 +1051,13 @@ def plain_reduction_k_split_domains(
     """Apply backend constraints on plain reduction K-splits.
 
     Multi-axis plain reductions: pin all reduction vars to split=1. The
-    backend supports at most one split reduction dimension per op, but
+    backend supports at most one split reduction dimension per op, and
     combining partial results across cores for arbitrary plain reduction
-    types is not validated, so the frontend blocks all of them.
+    types is not validated on the ordinary (non-sharded) path, so the
+    frontend blocks them there. The shard-ring path is the validated
+    exception (#6984): a cross-shard ring reduction combines partials
+    across cores with every other reduction axis reduced shard-locally
+    first (see the shard_ring_reduction branch below).
 
     Single-axis plain reductions: unconstrained — all types may K-split.
 

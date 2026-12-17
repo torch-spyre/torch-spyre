@@ -25,6 +25,7 @@ from torch._inductor.ir import (
     MutationLayoutSHOULDREMOVE,
     Pointwise,
     Reduction,
+    Scan,
 )
 from torch._inductor.graph import GraphLowering
 from torch.fx.traceback import NodeSource, NodeSourceAction
@@ -34,13 +35,14 @@ from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.symbol import SymT, symbol_is_type
 from .logging_utils import get_inductor_logger
 from .read_copy_elision import ReadCopyElisionRecord
-from .loop_node import move_before
+from .loop_node import flat_view, move_before
 from .errors import Unsupported
 from .pass_utils import (
     replace_computed_buffer_body,
     origin_in_graph,
     patch_env,
     find_fx_node,
+    inner_fn_fields,
 )
 from .provenance import decompose_provenance
 from torch_spyre.constants import DEVICE_NAME
@@ -57,8 +59,11 @@ _DTYPE_OPS = frozenset({"to_dtype", "convert_element_type"})
 # via op_info["constants"] (not as 1-d tensor buffers) in SDSC codegen.
 # When the final op is one of these, intermediate constant ops must NOT be materialized
 # as SpyreConstantFallback buffers — they must remain as V.ops.constant() scalars so
-# SpyreOpFuncs.clamp / layernormscale / softplus can read them out of the RValue tree.
-_OPS_WITH_CONSTANT_ARGS = frozenset({"clamp", "layernormscale", "softplus"})
+# SpyreOpFuncs.clamp / layernormscale / softplus / rotlxori16 can read them out of
+# the RValue tree.
+_OPS_WITH_CONSTANT_ARGS = frozenset(
+    {"clamp", "layernormscale", "softplus", "rotlxori16"}
+)
 
 # Mapping of operation names to their FX graph targets when there is no 1-1 mapping.
 _OP_TARGET_TABLE = {
@@ -280,7 +285,7 @@ class _TracingHandler:
 def _is_invalid_compute_op(op, allow_flexible=False) -> bool:
     if not isinstance(op, ComputedBuffer):
         return True
-    if not isinstance(op.data, (Pointwise, Reduction)):
+    if not isinstance(op.data, (Pointwise, Scan, Reduction)):
         return True
     # An intermediate this pass lowered has not had its layout frozen yet.
     layouts: tuple[type, ...] = (FixedLayout, MutationLayoutSHOULDREMOVE)
@@ -433,6 +438,13 @@ def _trace_inner_fn(op):
                 r_syms = tuple(sympy.Symbol(f"_r{k}") for k in range(len(r_ranges)))
                 # Reduction inner_fn expects (index, rindex)
                 op.data.inner_fn(syms, r_syms)
+            elif isinstance(op.data, Scan):
+                # A Scan's inner_fn takes one full index; its reindex splices the
+                # scan symbol in among the pointwise ones.
+                s_syms = [
+                    sympy.Symbol(f"_s{k}") for k in range(len(op.data.scan_ranges))
+                ]
+                op.data.inner_fn(op.data.reindex(syms, s_syms))
             else:
                 op.data.inner_fn(syms)
     except Exception:
@@ -548,7 +560,7 @@ def _lower_fx_node(node, gl, ops, before):
     # host fallback it is the MultiOutput, registered after its FallbackKernel.
     # new_ops below holds all of them, so the whole group moves together.
     buf = tb.data.data
-    new_ops = [gl.operations[i] for i in range(start, len(gl.operations))]
+    new_ops = gl.operations[start:]
     for new_op in new_ops:
         move_before(ops, before, new_op)
     gl.name_to_buffer[buf.get_name()] = buf
@@ -776,7 +788,7 @@ def _patch_original_buf(
             with V.set_ops_handler(_IntermediateOpHandler(inner, fresh_queues, _lr)):
                 return _orig(*args)
 
-    new_data = dataclasses.replace(op.data, inner_fn=new_inner_fn)
+    new_data = dataclasses.replace(op.data, **inner_fn_fields(op.data, new_inner_fn))
     # Preserve origins from the original data object (dataclasses.replace creates
     # a fresh object with empty origins; we must restore it).
     object.__setattr__(new_data, "origins", op.data.origins)
@@ -912,7 +924,7 @@ def split_multi_ops(graph: GraphLowering):
 
     patch_env(gl)
 
-    operations = graph.operations
+    operations = flat_view(graph.operations)
     pending = collections.deque(operations)
     # Track operations by name, not id(). A split replaces the op it splits with
     # a new object of the same name, which must not be queued again, and the id

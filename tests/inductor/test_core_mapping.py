@@ -13,9 +13,11 @@
 # limitations under the License.
 
 import dataclasses
+from fractions import Fraction
 from functools import partial
 import logging
 import math
+import random
 from types import SimpleNamespace
 from unittest import mock
 
@@ -28,15 +30,17 @@ import torch_spyre._inductor.pass_utils as pass_utils_module
 import torch_spyre._inductor.spyre_kernel as spyre_kernel_module
 from torch_spyre._C import DataFormats, ElementArrangement
 from torch_spyre._inductor.codegen.opspec_utils import per_core_extent
-from torch_spyre._inductor.codegen.superdsc import parse_op_spec
+from torch_spyre._inductor.codegen.superdsc import compile_op_spec, parse_op_spec
 from torch_spyre._inductor.constants import (
     ABSMAX_OP,
     BATCH_MATMUL_FP8_OP,
     BATCH_MATMUL_OP,
+    CONV2D_FWD_OP,
     K_FAST_REDUCTION_OPS,
 )
 from torch_spyre._inductor.core_mapping import (
     aligned_split_keeps_blocks,
+    aligned_split_segment_count,
     core_mappings_equal,
     core_to_slice_mapping,
     derive_core_mapping,
@@ -45,6 +49,7 @@ from torch_spyre._inductor.core_mapping import (
     finalize_tensor_work_divisions,
     matmul_reduction_dim,
     select_unique_partition_division,
+    transfer_edges,
 )
 from torch_spyre._inductor.op_spec import (
     OpSpec,
@@ -157,6 +162,63 @@ def test_owner_slots_must_be_concrete_integers(slot):
 
     with pytest.raises(ValueError, match="non-integral"):
         _core_slices(view, 2)
+
+
+def _pairwise_transfer_edges(source_splits, destination_splits, source, destination):
+    """One core pair at a time: slot ``a`` of ``n`` covers ``[a/n, (a+1)/n)``."""
+
+    def interval(slice_, splits, dim):
+        slot, split = slice_.get(dim, 0), splits.get(dim, 1)
+        return Fraction(slot, split), Fraction(slot + 1, split)
+
+    dims = source_splits.keys() | destination_splits.keys()
+    edges = set()
+    for s_core, s_slice in source.items():
+        for d_core, d_slice in destination.items():
+            if all(
+                max(lo_s, lo_d) < min(hi_s, hi_d)
+                for dim in dims
+                for (lo_s, hi_s), (lo_d, hi_d) in [
+                    (
+                        interval(s_slice, source_splits, dim),
+                        interval(d_slice, destination_splits, dim),
+                    )
+                ]
+            ):
+                edges.add((s_core, d_core))
+    return edges
+
+
+def _random_owner_map(rng, splits, all_dims, num_cores):
+    owners = {}
+    for core in range(num_cores):
+        # A row may omit any dimension (slot 0), split or not.
+        row = {dim: rng.randrange(splits.get(dim, 1)) for dim in all_dims}
+        owners[core] = {dim: v for dim, v in row.items() if rng.random() < 0.8}
+    return owners
+
+
+def test_transfer_edges_matches_pairwise_reference():
+    rng = random.Random(6632)
+    names = ("a", "b", "c")
+    for _ in range(2000):
+        all_dims = names[: rng.randint(0, 3)]
+        # Either side may leave a dimension out of its splits.
+        source_splits = {d: rng.randint(1, 6) for d in all_dims if rng.random() < 0.8}
+        destination_splits = {
+            d: rng.randint(1, 6) for d in all_dims if rng.random() < 0.8
+        }
+        source = _random_owner_map(rng, source_splits, all_dims, rng.randint(0, 9))
+        destination = _random_owner_map(
+            rng, destination_splits, all_dims, rng.randint(0, 9)
+        )
+        # Completed-reduction copies read from only some source cores.
+        source = {c: row for c, row in source.items() if rng.random() < 0.7}
+        assert transfer_edges(
+            source_splits, destination_splits, source, destination
+        ) == _pairwise_transfer_edges(
+            source_splits, destination_splits, source, destination
+        ), (source_splits, destination_splits, source, destination)
 
 
 def test_owner_evaluation_reuse_keeps_domain_and_range_checks():
@@ -306,6 +368,24 @@ def test_late_partition_mapping_repeats_contiguous_owners():
 )
 def test_aligned_split_keeps_blocks(split, bases, keeps_blocks):
     assert aligned_split_keeps_blocks(split, bases) is keeps_blocks
+
+
+@pytest.mark.parametrize(
+    ("split", "bases", "segments"),
+    [
+        (1, (4, 2), 0),
+        # The outermost segment takes the split first.
+        (2, (4, 2), 1),
+        # What it cannot take passes inward, onto a second segment.
+        (4, (4, 2), 2),
+        (8, (4, 2), 2),
+        (4, (4, 4), 1),
+        (16, (4, 4), 2),
+        (8, (8,), 1),
+    ],
+)
+def test_aligned_split_segment_count(split, bases, segments):
+    assert aligned_split_segment_count(split, bases) == segments
 
 
 @pytest.mark.parametrize(
@@ -567,7 +647,13 @@ def test_alignment_preview_is_repeatable_and_does_not_consume_repeat_info():
     original = {symbol: dict(info) for symbol, info in repeat_info.items()}
     args = (
         {dim: (sympy.Integer(4), 2)},
-        [{"size": [2, 64], "coordinates": [sympy.floor(dim / 2), dim]}],
+        [
+            {
+                "elems_per_stick": 64,
+                "size": [2, 64],
+                "coordinates": [sympy.floor(dim / 2), dim],
+            }
+        ],
     )
 
     preview = align_tensors(*args, repeat_info=repeat_info)
@@ -642,6 +728,81 @@ def test_relayouts_are_finished_on_the_operation_split_space():
         finish(division(3, sympy.Mod(_CORE_ID, 3), 3), wide)
     with pytest.raises(ValueError, match="split exceeds its aligned extent"):
         finish(source, division(4, sympy.Mod(_CORE_ID, 4), 32))
+
+
+@pytest.mark.parametrize(
+    "destination_slices,destination_cores,completed",
+    [
+        (4, 8, True),
+        (2, 2, True),
+        (4, 16, True),
+        (1, 8, True),
+        (2, 4, True),
+        (2, 4, False),
+    ],
+    ids=[
+        "equal-replicated",
+        "contraction",
+        "expansion",
+        "whole-result",
+        "contraction-replicated",
+        "ordinary-contraction-replicated",
+    ],
+)
+def test_relayout_schedule_keeps_the_physical_destination_domain(
+    destination_slices, destination_cores, completed
+):
+    """Source-only scheduling cores repeat the destination domain, not its owners.
+
+    A destination with two cores per slice must retain slices on the higher cores.
+    """
+    dim = sympy.Symbol("dim")
+    tensor = {
+        "size": [4, 64],
+        "coordinates": [sympy.floor(dim / 64), sympy.Mod(dim, 64)],
+    }
+    source = TensorWorkDivision({dim: 4}, {dim: sympy.floor(_CORE_ID / 2)}, num_cores=8)
+    destination_slot = sympy.floor(_CORE_ID / (destination_cores // destination_slices))
+    destination = TensorWorkDivision(
+        {dim: destination_slices},
+        {dim: destination_slot},
+        num_cores=destination_cores,
+    )
+    op_spec = _lx_op_spec(
+        "identity",
+        {dim: (sympy.Integer(256), destination_slices)},
+        [tensor, tensor],
+        (source, destination),
+        certified=True,
+    )
+    op_spec.args[-1].allocation = {"lx": 128}
+    if completed:
+        op_spec.completed_producer_cores = (1, 3, 5, 7)
+        op_spec.completed_reduction_positions = (0, 1) * 4
+    simplify_op_spec(op_spec)
+    sdsc, _ = parse_op_spec(op_spec)
+    (label,) = sdsc.work_slices
+    execution_cores = max(8, destination_cores)
+    assert [
+        int(sdsc.core_id_to_work_slice[label].xreplace({_CORE_ID: core}))
+        for core in range(execution_cores)
+    ] == [
+        core % destination_cores // (destination_cores // destination_slices)
+        for core in range(execution_cores)
+    ]
+    emitted, *_ = compile_op_spec(0, op_spec, [])
+    (root,) = emitted.values()
+    (body,) = root["dscs_"][0].values()
+    if completed:
+        assert body["coreIdsUsed_"] == [1, 3, 5, 7]
+    (output,) = [
+        node
+        for node in body["scheduleTree_"]
+        if node.get("nodeType_") == "allocate" and node["ldsIdx_"] == 1
+    ]
+    assert set(output["coordinates_"]["coreIdToWkSlice_"]) == {
+        str(core) for core in range(destination_cores)
+    }
 
 
 def _bmm_op_spec(op: str) -> OpSpec:
@@ -905,6 +1066,56 @@ def test_two_loop_reduction_gets_one_core_order_in_planner_and_codegen(
     split_loop = dims.index(outer if split_outer else inner)
     count = splits[dims[split_loop]]
     assert [coords[split_loop] for coords in codegen[:count]] == list(range(count))
+
+
+@pytest.mark.parametrize("k_fast", [False, True])
+def test_split_conv_in_channel_gets_one_core_order_in_planner_and_codegen(
+    monkeypatch, k_fast
+):
+    """A direct 3x3 conv2d of (1, 8, 8, 256), split 2 ways on rows and 4 on C_in.
+
+    The output does not index the window loops either, but they never split, so
+    K-fast puts the 4 in-channel slices of each output slice on adjacent cores.
+    """
+
+    class FakeReduction:
+        reduction_type = CONV2D_FWD_OP
+
+    class FakeComputedBuffer:
+        data = FakeReduction()
+
+    out, i, j, channel, ki, kj = sympy.symbols("out i j in ki kj")
+    sizes = {out: 64, i: 6, j: 6, channel: 256, ki: 3, kj: 3}
+    splits = {out: 1, i: 2, j: 1, channel: 4, ki: 1, kj: 1}
+    out_tile, out_lane = sympy.floor(out / 64), sympy.Mod(out, 64)
+    x_coordinates = [i, ki, j, kj, sympy.floor(channel / 64), sympy.Mod(channel, 64)]
+    w_coordinates = [out_tile, 0, ki, kj, channel, out_lane]
+    out_coordinates = [out_tile, 0, 0, i, j, out_lane]
+    fp16 = DataFormats.SEN169_FP16
+    args = [
+        TensorArg(True, 0, fp16, [8, 1, 8, 1, 4, 64], x_coordinates, {}),
+        TensorArg(True, 1, fp16, [1, 1, 3, 3, 256, 64], w_coordinates, {}),
+        TensorArg(False, 2, fp16, [1, 1, 1, 6, 6, 64], out_coordinates, {}),
+    ]
+    space = {dim: (size, splits[dim]) for dim, size in sizes.items()}
+    op_spec = OpSpec(CONV2D_FWD_OP, True, space, args, {})
+    monkeypatch.setattr(pass_utils_module, "Reduction", FakeReduction)
+    monkeypatch.setattr(pass_utils_module, "ComputedBuffer", FakeComputedBuffer)
+    monkeypatch.setattr(pass_utils_module, "iteration_space_from_op", lambda _: sizes)
+    writes = SimpleNamespace(writes=[SimpleNamespace(index=out + 64 * j + 384 * i)])
+    monkeypatch.setattr(pass_utils_module, "op_read_writes", lambda _: writes)
+    with pass_utils_module.config.patch(k_fast_conv2d=k_fast):
+        spyre_kernel_module._finalize_core_mapping(op_spec)
+        ownership = pass_utils_module.make_iteration_space_ownership(
+            FakeComputedBuffer(), splits
+        )
+    codegen = _mapping_coordinates(op_spec.core_id_to_work_slice, (i, channel), 8)
+    planned = _mapping_coordinates(ownership.core_id_to_work_slice, (i, channel), 8)
+    assert planned == codegen
+    if k_fast:
+        assert codegen == [(c // 4, c % 4) for c in range(8)]
+    else:
+        assert codegen == [(c % 2, c // 2) for c in range(8)]
 
 
 def test_matmul_reduction_dim_is_found_by_identity():

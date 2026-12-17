@@ -1154,6 +1154,46 @@ def mixed_ea_add_tiled_reference(A: torch.Tensor, B: torch.Tensor) -> torch.Tens
     return (A.float() + B).half()
 
 
+def upcast_add_chain_tiled_fn(A: torch.Tensor, tile_size: int) -> torch.Tensor:
+    """``upcast_add_tiled_fn`` with ``downcast_in_body`` false, plus fp32
+    pointwise ops between the loop's stacked fp32 output and the final
+    ``.half()``.
+
+    The ``* 2 + 3`` readers sit two ops away from the stacked output, so they
+    check that the output's staggered element arrangement reaches ops beyond
+    the first reader after the loop (issue #6462).
+    """
+
+    def body(_, ops):
+        (a_tile,) = ops
+        return None, a_tile.float() + 1.0
+
+    _, out = for_each_tile(body, (A,), dims=(0,), tile_size=tile_size, out_dim=0)
+    return (out * 2.0 + 3.0).half()
+
+
+def upcast_add_chain_tiled_reference(A: torch.Tensor) -> torch.Tensor:
+    return ((A.float() + 1.0) * 2.0 + 3.0).half()
+
+
+def upcast_add_fp32_out_tiled_fn(A: torch.Tensor, tile_size: int) -> torch.Tensor:
+    """``upcast_add_tiled_fn`` with ``downcast_in_body`` false, keeping the
+    fp32 output: the loop's staggered stacked output is read back to the host
+    directly, one fp32 pointwise op after the loop (issue #6462).
+    """
+
+    def body(_, ops):
+        (a_tile,) = ops
+        return None, a_tile.float() + 1.0
+
+    _, out = for_each_tile(body, (A,), dims=(0,), tile_size=tile_size, out_dim=0)
+    return out * 2.0
+
+
+def upcast_add_fp32_out_tiled_reference(A: torch.Tensor) -> torch.Tensor:
+    return (A.float() + 1.0) * 2.0
+
+
 def abs_add_mul_tiled_fn(
     A: torch.Tensor, B: torch.Tensor, C: torch.Tensor, tile_size: int
 ) -> torch.Tensor:
@@ -1219,6 +1259,39 @@ def softmax_row_tiled_fn(X: torch.Tensor, tile_size: int) -> torch.Tensor:
 
 def softmax_row_tiled_reference(X: torch.Tensor) -> torch.Tensor:
     return torch.softmax(X, dim=-1)
+
+
+def layer_norm_row_tiled_fn(
+    X: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, tile_size: int
+) -> torch.Tensor:
+    """Map mode: row-tile dim 0, layer_norm the (whole, untiled) last dim per
+    tile, with weight/bias carried into the body as untiled operands.
+
+    Regression fixture for #6612: ``spyre_layer_norm`` decomposes into
+    ``exx2`` -> ``layernormscale`` -> ``layernormnorm``, and ``layernormnorm``
+    legitimately mixes an ``EXX2``-arranged mean/norm_mean operand with the
+    ``STANDARD`` weight/bias -- a pattern ``validate_ops`` only recognizes as
+    legitimate when it can correctly name the producing op from the buffer's
+    FX origins. Inside a spliced for_each_tile/while_loop body that lookup
+    used to pick the enclosing ``while_loop`` HOP node instead, so this case
+    used to fail to compile even though the plain (non-tiled) layer_norm
+    always worked.
+    """
+
+    def body(_, ops):
+        x_tile, w, b = ops
+        return None, F.layer_norm(x_tile, (x_tile.shape[-1],), w, b, eps=1e-12)
+
+    _, out = for_each_tile(
+        body, (X, weight, bias), dims=(0, None, None), tile_size=tile_size, out_dim=0
+    )
+    return out
+
+
+def layer_norm_row_tiled_reference(
+    X: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor
+) -> torch.Tensor:
+    return F.layer_norm(X, (X.shape[-1],), weight, bias, eps=1e-12)
 
 
 def reshape_sum_tiled_fn(
@@ -1694,6 +1767,94 @@ def scatter_carry_old_value_fn(values, indices, output):
     return for_each_tile(
         body, (values, indices), dims=(0, 0), tile_size=1, init=output, out_dim=0
     )
+
+
+def kv_cache_write_tiled_fn(
+    key_cache, value_cache, key, value, positions, *, tile_size
+):
+    """A KV-cache write (``index_copy`` keyed by a data-dependent row) tiled
+    by ``for_each_tile`` -- issue #6483.
+
+    Unlike ``scatter_carry_fn``/``scatter_carry_old_value_fn`` above, the
+    carry here is written by ``index_copy`` ALONE: no accumulate, no
+    reduction op shares the loop body with it. That is what makes this
+    Scatter op's write index carry nothing but the data-dependent row
+    symbol (e.g. ``d1 + 128*tmp0``) -- the WhileLoop-splice loop var never
+    appears in it, even though ``for_each_tile`` still stamps that var's
+    ``dim_hints`` onto the op simply for being part of the spliced body.
+    ``pass_utils.op_out_coords`` used to fold that irrelevant loop var into
+    ``indirect_sizes`` unconditionally, turning the Scatter op's
+    deliberate "size unknown, skip" ``None`` into a dict missing the real
+    row symbol, and crashing with "indirect symbol tmp0 not found in
+    indirect_sizes {u0: N}".
+    """
+    from torch_spyre._inductor.wsr import for_each_tile
+
+    def body(carry, tiles):
+        key_tile, value_tile, position_tile = tiles
+        next_key = carry[0].index_copy(0, position_tile, key_tile)
+        next_value = carry[1].index_copy(0, position_tile, value_tile)
+        return (next_key, next_value), None
+
+    (result_key, result_value), _ = for_each_tile(
+        body,
+        (key, value, positions),
+        dims=(0, 0, 0),
+        tile_size=tile_size,
+        init=(key_cache, value_cache),
+    )
+    return result_key, result_value
+
+
+def index_copy_into_cloned_tile_fn(cache, value, slot, *, tile_size):
+    """``blk = tile.clone(); blk.index_copy_(...); return blk`` under
+    ``out_dim`` map-mode stacking -- issue #6412.
+
+    Unlike ``kv_cache_write_tiled_fn`` above (a carry written by
+    ``index_copy``), this body has NO user carry at all (``init=None``):
+    `for_each_tile` threads a synthetic step counter instead, and the
+    body's own tile output (``blk``) is stacked into the final result via
+    plain ``scan`` ``ys`` semantics. Upstream ``scan``'s own
+    ``while_loop`` lowering implements that stacking internally as a
+    SEPARATE carry mutated through a view (``select`` then ``copy_``) --
+    positionally indistinguishable from a real accumulator carry at the
+    ``ir.WhileLoop`` level, which `for_each_tile_lowering.py`'s
+    ``_stacking_carry_indices`` correctly classifies as ``stacking``, not
+    ``accumulator``.
+
+    The actual bug lived one level deeper: `blk`'s own tile is cache's
+    ``tile_dim_marker`` (a per-trip, local view of ``cache``), and
+    ``index_copy_`` mutates THAT marker buffer in place -- its destination
+    row (``slot``) is a loaded, data-dependent value, not an affine
+    function of the loop var, so the actual write is a genuine ``Scatter``
+    targeting the marker's own buffer via ``MutationLayoutSHOULDREMOVE``.
+    `_consume_tile_dim_markers` erases a marker by inlining its (read-only)
+    body into each consumer that reads it -- correct for an ordinary,
+    never-mutated marker, but this marker is ALSO the Scatter's mutation
+    target: inlining it into the consumer that stacks `blk` into the final
+    result substituted the marker's RAW, pre-mutation input for that read,
+    silently discarding the entire scatter with no error at all. Every
+    position outside the scattered row stayed correct (the marker's own
+    read-only transform is exact there); only the scattered row was wrong
+    -- stale at the old cache value for roughly half of it, and corrupted
+    by a mismatched row's value for the rest.
+    """
+    from torch_spyre._inductor.wsr import for_each_tile
+
+    def body(_carry, tiles):
+        tile, value_tile, slot_tile = tiles
+        blk = tile.clone()
+        blk.index_copy_(1, slot_tile, value_tile.unsqueeze(1))
+        return None, blk
+
+    _, result = for_each_tile(
+        body,
+        (cache, value, slot),
+        dims=(0, 0, None),
+        tile_size=tile_size,
+        out_dim=0,
+    )
+    return result
 
 
 def cast_to_int32_tiled_fn(x, *, tile_size):
