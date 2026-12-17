@@ -8882,10 +8882,10 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             )
 
         from torch_spyre._inductor.optimizer.ortools_family import (
-            CpSatLayoutSolver,
+            OrToolsFamily,
         )
 
-        allocator = CoOptimizingAllocator(CpSatLayoutSolver, size=4096)
+        allocator = CoOptimizingAllocator(OrToolsFamily, size=4096)
         drain_plans = {"carry": SimpleNamespace(storage_name="carry", collective=None)}
         allocator._validated_drain_plans = drain_plans
         divisions = {op.name: [CoreDivisionAndTiling(splits={})] for op in ops}
@@ -8971,14 +8971,14 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         )
         from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
         from torch_spyre._inductor.optimizer.ortools_family import (
-            CpSatLayoutSolver,
+            OrToolsFamily,
         )
 
         ops = [_LoopOp("a"), _LoopOp("b")]
         graph = SimpleNamespace(operations=ops, graph_input_names=[])
         program = LoopProgram(graph.operations, input_names=())
         ops[0], ops[1] = ops[1], ops[0]
-        allocator = CoOptimizingAllocator(CpSatLayoutSolver, size=4096)
+        allocator = CoOptimizingAllocator(OrToolsFamily, size=4096)
         with (
             patch.dict(os.environ, {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
             self.assertRaisesRegex(RuntimeError, "_build_cd_bound_buffers.*stale"),

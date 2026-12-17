@@ -57,7 +57,7 @@ def _record(graph_name: str = "../../outside") -> dict:
     ]
     return {
         "schema": "spyre-lx-allocation-graph-trace-v2",
-        "solver": "CpSatLayoutSolver",
+        "solver": "OrToolsFamily",
         "aot_graph_name": graph_name,
         "allocation_time_unit": "solver_slot",
         "operation_count": 1,
@@ -94,7 +94,7 @@ import inspect
 from pathlib import Path
 import torch
 from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-from torch_spyre._inductor.optimizer.ortools_family import CpSatLayoutSolver
+from torch_spyre._inductor.optimizer.ortools_family import OrToolsFamily
 import sitecustomize
 import _spyre_allocation_capture as hook
 assert Path(sitecustomize.__file__).parent == Path(hook.__file__).parent
@@ -108,7 +108,7 @@ assert tuple(inspect.signature(hook._ORIGINAL_POST_SOLVE).parameters) == tuple(
     inspect.signature(CoOptimizingAllocator._post_solve).parameters
 )
 assert tuple(inspect.signature(hook._ORIGINAL_EXTRACT).parameters) == tuple(
-    inspect.signature(CpSatLayoutSolver._extract).parameters
+    inspect.signature(OrToolsFamily._extract).parameters
 )
 """
     run = subprocess.run(
@@ -185,7 +185,10 @@ from types import SimpleNamespace
 
 import torch
 from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
-from torch_spyre._inductor.optimizer.ortools_family import CpSatLayoutSolver
+from dataclasses import replace
+from torch_spyre._inductor.optimizer.family_buffers import BufferedFamily
+from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
+from torch_spyre._inductor.optimizer.ortools_family import OrToolsFamily
 from torch_spyre._inductor.scratchpad.plan_solver import (
     BufferType, CoreDivisionAndTiling, CoreDivisionBuffer,
 )
@@ -197,8 +200,8 @@ buffer = CoreDivisionBuffer(
     core_divisions=[CoreDivisionAndTiling(tiling=TileSpec((TileAxis(0, 2),)))],
     op_position=0, boundary=BufferType.Output,
 )
-solver = CpSatLayoutSolver([buffer], 8192)
-allocation = solver.plan_layout_and_core_divisions()
+family = OrToolsFamily(replace(SPYRE_V1, lx_bytes=8192))
+allocation = BufferedFamily(family, [buffer]).plan()
 op = SimpleNamespace(
     name="cut_tile", origins=(), data=None,
     get_operation_name=lambda: "cut_tile",
@@ -209,8 +212,8 @@ graph = SimpleNamespace(
     try_get_buffer=lambda _: None,
 )
 allocator = SimpleNamespace(
-    _capture_slot_spans=solver._capture_slot_spans,
-    size=8192, layout_planning=CpSatLayoutSolver,
+    _capture_slot_spans=family._capture_slot_spans,
+    size=8192, layout_planning=OrToolsFamily,
 )
 hook._capture_pre_commit(allocator, graph, allocation, [])
 print(buffer.end_time)

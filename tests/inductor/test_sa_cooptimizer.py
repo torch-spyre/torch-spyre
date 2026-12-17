@@ -2866,7 +2866,7 @@ class TestCoarseTilingIsGatedOnTheFlag(TestCase):
         """Only a search that generates divisions can carry a ``TileSpec``:
         CP-SAT chooses tilings too, but off the menu."""
         from torch_spyre._inductor.optimizer.ortools_family import (
-            CpSatLayoutSolver,
+            OrToolsFamily,
         )
 
         for flag in (False, True):
@@ -2878,9 +2878,7 @@ class TestCoarseTilingIsGatedOnTheFlag(TestCase):
                     self._allocator(SaCoOptimizingSolver)._solver_chooses_tilings,
                     flag,
                 )
-                self.assertFalse(
-                    self._allocator(CpSatLayoutSolver)._solver_chooses_tilings
-                )
+                self.assertFalse(self._allocator(OrToolsFamily)._solver_chooses_tilings)
 
 
 def _run_buffer(name, position, space=None):

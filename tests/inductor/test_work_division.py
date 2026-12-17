@@ -96,7 +96,7 @@ from torch_spyre._inductor.scratchpad.allocator import (
     CoreDivisionAndTiling,
 )
 from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
-from torch_spyre._inductor.optimizer.ortools_family import CpSatLayoutSolver
+from torch_spyre._inductor.optimizer.ortools_family import OrToolsFamily
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionBuffer,
     CoreDivisionLayoutSolver,
@@ -147,6 +147,7 @@ from torch_spyre._inductor.optimizer import nodes as sog_nodes
 from torch_spyre._inductor.optimizer import rules as sog_rules
 from torch_spyre._inductor.optimizer.flags import PortFact, Restriction
 from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
+from torch_spyre._inductor.optimizer.family_buffers import BufferedFamily
 from torch_spyre._inductor.optimizer.nodes import (
     ComputeNode,
     GatherNode,
@@ -4280,7 +4281,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
 
         Returns ``(plans, built, solved, editor_cls)``, with buffers by name.
         """
-        allocator = CoOptimizingAllocator(CpSatLayoutSolver, size=4096)
+        allocator = CoOptimizingAllocator(OrToolsFamily, size=4096)
         with ExitStack() as stack:
             stack.enter_context(self._patches())
             for target, kwargs in (
@@ -4353,8 +4354,13 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                 division_inputs_module.DivisionMap(divisions, set()),
                 program=program,
             )
-            solver = allocator.layout_planning(built, allocator.size)
-            solved = {b.name: b for b in solver.plan_layout()}
+            solver = BufferedFamily(
+                allocator.layout_planning(
+                    dataclasses.replace(SPYRE_V1, lx_bytes=allocator.size)
+                ),
+                built,
+            )
+            solved = {b.name: b for b in solver.plan(joint=False)}
             # The division phase of apply_plan would record the ownership here.
             for op in graph.operations:
                 op.iteration_space_ownership = object()

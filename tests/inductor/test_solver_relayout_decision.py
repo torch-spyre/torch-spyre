@@ -22,7 +22,7 @@ drive the pieces directly - no graph, no compile:
 
 - the price term is solver-agnostic: evaluated by ``lambdify`` it charges the
   source's chosen division exactly when the copy is resident;
-- under ``CpSatLayoutSolver`` a relayout fires when its fitted cost beats the
+- under ``OrToolsFamily`` a relayout fires when its fitted cost beats the
   spill it avoids, and only then; the copy occupies real LX (capacity can
   veto); no relayout is decided under the fallback objective; the gate's old
   behavior (no match, no table -> spilled) survives;
@@ -45,6 +45,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import torch
 import sympy
 
 pytest.importorskip("ortools")
@@ -55,13 +56,12 @@ from torch_spyre._inductor.cost_model import CostParams
 from torch_spyre._inductor.optimizer import relayout_edges
 from torch_spyre._inductor.optimizer.relayout_edges import relayout_consumer_costs
 from torch_spyre._inductor.pass_utils import PerCoreView
-from torch_spyre._inductor.optimizer import ortools_family
 from torch_spyre._inductor.scratchpad import sa_cooptimizer, utils
 from torch_spyre._inductor.scratchpad.allocator import (
     CoOptimizingAllocator,
     _sibling_pinned_divisions,
 )
-from torch_spyre._inductor.optimizer.ortools_family import CpSatLayoutSolver
+from tests.inductor.ortools_family_solver import OrToolsFamilySolver
 from torch_spyre._inductor.optimizer.cost import relayout_charge
 from torch_spyre._inductor.scratchpad.sa_cooptimizer import SaCoOptimizingSolver
 from torch_spyre._inductor.scratchpad.sa_cooptimizer import logger as sa_logger
@@ -300,7 +300,7 @@ def _objective(buffers, spill_ns=None) -> sympy.Expr:
     return expr
 
 
-_ENGINES = {"cpsat": CpSatLayoutSolver, "annealer": SaCoOptimizingSolver}
+_ENGINES = {"cpsat": OrToolsFamilySolver, "annealer": SaCoOptimizingSolver}
 
 
 @pytest.fixture(params=sorted(_ENGINES))
@@ -364,7 +364,7 @@ def test_relayout_solve_uses_available_parallel_search_workers(
 
     with config.patch(num_cpus=num_cpus):
         monkeypatch.setattr(
-            ortools_family.torch,
+            torch,
             "are_deterministic_algorithms_enabled",
             lambda: deterministic,
         )

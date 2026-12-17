@@ -61,7 +61,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionBuffer,
     relayout_copy_name,
 )
-from torch_spyre._inductor.optimizer.ortools_family import CpSatLayoutSolver
+from torch_spyre._inductor.optimizer.ortools_family import OrToolsFamily
 
 ROW, COLUMN = sympy.symbols("ROW COLUMN")
 
@@ -502,7 +502,7 @@ def test_the_options_keep_the_order_of_the_divisions_the_solve_chooses_from():
 
 
 def relayout_allocator(graph: SpyreOptimizationGraph) -> CoOptimizingAllocator:
-    allocator = CoOptimizingAllocator(CpSatLayoutSolver, size=1 << 20)
+    allocator = CoOptimizingAllocator(OrToolsFamily, size=1 << 20)
     allocator._optimization_graph = graph
     return allocator
 

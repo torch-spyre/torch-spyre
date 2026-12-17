@@ -49,12 +49,12 @@ from torch._functorch._aot_autograd.logging_utils import (
 
 from torch_spyre._inductor.pass_utils import op_read_writes, op_short_name
 from torch_spyre._inductor.scratchpad import allocator as allocator_module
-from torch_spyre._inductor.optimizer.ortools_family import CpSatLayoutSolver
+from torch_spyre._inductor.optimizer.ortools_family import OrToolsFamily
 
 _FRAME_RE = regex.compile(r'File "([^"]+)", line (\d+)')
 _ORIGINAL_POST_SOLVE = allocator_module.CoOptimizingAllocator._post_solve
 _ORIGINAL_SOLVE = allocator_module.CoOptimizingAllocator._solve
-_ORIGINAL_EXTRACT = CpSatLayoutSolver._extract
+_ORIGINAL_EXTRACT = OrToolsFamily._extract
 
 
 def _capture_extract(self, solver, bufs):
@@ -76,15 +76,16 @@ def _capture_solve(self, solver, graph, *args, **kwargs):
     # Forward every other argument unchanged: the allocator's _solve signature
     # gains keyword-only inputs over time, and this wrapper must not pin it.
     allocation = _ORIGINAL_SOLVE(self, solver, graph, *args, **kwargs)
+    family = getattr(solver, "family", None)
     self._capture_slot_spans = (
-        getattr(solver, "_capture_slot_spans", {} if not allocation else None)
-        if isinstance(solver, CpSatLayoutSolver)
+        getattr(family, "_capture_slot_spans", {} if not allocation else None)
+        if isinstance(family, OrToolsFamily)
         else None
     )
     return allocation
 
 
-CpSatLayoutSolver._extract = _capture_extract
+OrToolsFamily._extract = _capture_extract
 allocator_module.CoOptimizingAllocator._solve = _capture_solve
 
 
