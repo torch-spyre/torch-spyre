@@ -19,8 +19,7 @@ import time
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
-from functools import cached_property
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Callable, cast, NamedTuple, Optional
 
 import sympy
@@ -84,27 +83,21 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     relayout_copy_name,
 )
 from torch_spyre._inductor.optimizer.buffer_reader import (
+    input_residency_reason,
+    residency_reason,
     handoff_child_start,
     handoff_parent_end,
     inplace_edge_ok,
     input_footprint,
-    is_index_or_indirectly_accessed,
     mutation_target_names,
     op_inputs_good_for_lx_inplace,
-    op_output_good_for_lx_reuse,
     planned_lx_buffer_names,
-    read_after_mutation,
-    read_count,
-    restickify_barrier,
     untiled_residency_bar,
 )
 from torch_spyre._inductor.optimizer.builder import Builder
 from torch_spyre._inductor.scratchpad.boundary_clones import (
     DrainPlan,
-    _collective_accesses_buffer,
     _drained_accesses,
-    _extern_kernel_in_live_range,
-    _multi_output_extern_kernel_in_live_range,
     validated_drain_plans,
 )
 from torch_spyre._inductor.optimizer.apply_plan import apply_plan
@@ -114,7 +107,6 @@ from torch_spyre._inductor.optimizer.read_back_allocation import (
     read_back_allocation,
 )
 from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
-from torch_spyre._inductor.scratchpad.residency_rules import buffer_residency_reason
 from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
     BestFitLayoutSolver,
     FirstFitLayoutSolver,
@@ -131,17 +123,11 @@ from torch_spyre._inductor.scratchpad.utils import (
     get_buffer_users,
     ops_in_offset_mutation_component,
     dep_has_constant_offset,
-    buffer_not_read_in_full,
-    is_empty_tiled_layout,
     get_ncores_for_buffers,
-    _is_tiled_advancing,
-    _is_read_advancing_anywhere,
     _get_buffer_user_deps,
-    _would_produce_lx_back_gap,
     buffer_lifetimes,
 )
 from torch_spyre._inductor.scratchpad.graph_editor import (
-    GraphEditor,
     input_clone_view_failure,
     preview_input_clone,
 )
@@ -171,7 +157,6 @@ from torch_spyre._inductor.loop_node import (
     LoopCarryRecord,
     all_ops,
     flat_view,
-    is_loop_carry_storage as _is_loop_carry_storage,
 )
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.read_copy_elision import ReadCopyElisionRecord
@@ -191,8 +176,6 @@ from torch_spyre._inductor.scratchpad.lx_relayout import (
     solver_relayout_edge_context,
     solver_relayout_pair_price,
     prefix_lx_contraction_axis,
-    prefix_lx_gather_source,
-    local_lx_subrange_source,
     local_lx_read_geometry,
     local_lx_subrange_geometry,
     local_lx_subrange_certificate,
@@ -459,174 +442,6 @@ class ScratchpadOptimizationPass(ABC):
             graph (GraphLowering): The graph to be optimized for scratchpad memory allocation
         """
         pass
-
-
-@dataclass
-class _BufferResidencyChecks:
-    """Facts for one synchronous residency check, before any graph edit.
-
-    Cached facts belong to this call only. Later solver passes create a new
-    adapter; they must not reuse it after changing graph or layout metadata.
-    """
-
-    allocator: "ScratchpadAllocator"
-    graph: GraphLowering
-    name: str
-    uses: list[int]
-    # The program's live interval: what the extern checks span.
-    span: tuple[int, int] | None
-    op: Optional[Operation]
-    mutated_buffers: set[str]
-    graph_output_names: set[str]
-    reinterpret_output_names: set[str]
-    ncores: dict[str, int]
-    ncores_reasons: dict[str, str]
-    division_is_fixed: bool
-    buf_user_deps: dict[str, list[tuple[Operation, MemoryDep]]]
-    planned_lx_buffers: frozenset[str]
-    lx_relayout_plans: Sequence[LXRelayoutPlan]
-    drain_plans: Collection[str]
-    tileable: bool
-    _loop_carry: bool = False
-
-    def op_allowed(self) -> Optional[str]:
-        if self.op is None or not op_output_good_for_lx_reuse(
-            self.op, self.planned_lx_buffers
-        ):
-            return "op not allowed"
-        return None
-
-    def sized(self) -> Optional[str]:
-        if not hasattr(getattr(self.op, "layout", None), "device_layout"):
-            return "unsized (no device layout)"
-        return None
-
-    def empty(self) -> Optional[str]:
-        if is_empty_tiled_layout(cast(ComputedBuffer, self.op).layout):
-            return "empty tensor"
-        return None
-
-    def mutation(self) -> Optional[str]:
-        self._loop_carry = not self.division_is_fixed and _is_loop_carry_storage(
-            self.op
-        )
-        return "mutation target" if self.name in self.mutated_buffers else None
-
-    def loop_carry(self) -> bool:
-        return self._loop_carry
-
-    def advancing(self) -> Optional[str]:
-        if _is_tiled_advancing(self.op) or _is_read_advancing_anywhere(
-            self.name, self.buf_user_deps
-        ):
-            return "tiled (advancing)"
-        return None
-
-    def restickify(self) -> Optional[str]:
-        if self.division_is_fixed:
-            return restickify_barrier(
-                self.graph,
-                self.name,
-                self.uses,
-                lx_relayout_plans=self.lx_relayout_plans,
-            )
-        return None
-
-    def extern(self) -> Optional[str]:
-        if not config.enable_lx_context_switching and _extern_kernel_in_live_range(
-            self.graph, self.span
-        ):
-            return "extern kernel user or live across extern kernel"
-        return None
-
-    def multi_output_extern(self) -> Optional[str]:
-        if (
-            config.enable_lx_context_switching
-            and _multi_output_extern_kernel_in_live_range(self.graph, self.span)
-        ):
-            return "live across multi-output extern kernel"
-        return None
-
-    def collective(self) -> Optional[str]:
-        if config.enable_lx_context_switching and _collective_accesses_buffer(
-            self.graph, self.uses
-        ):
-            return "read by a collective"
-        return None
-
-    def indirect(self) -> Optional[str]:
-        if is_index_or_indirectly_accessed(self.graph, self.name, self.uses, self.op):
-            return "index tensor or indirectly accessed"
-        return None
-
-    @cached_property
-    def _cloned_output(self) -> bool:
-        return self.name in self.graph_output_names and clone_at_graph_boundaries()
-
-    def reinterpret_output(self) -> Optional[str]:
-        if self._cloned_output and self.name in self.reinterpret_output_names:
-            return "graph output is a ReinterpretView"
-        return None
-
-    def mutated_output(self) -> Optional[str]:
-        if self._cloned_output and self.name in self.mutated_buffers:
-            return "graph output mutated after production"
-        return None
-
-    def drain(self) -> bool:
-        return self.name in self.drain_plans
-
-    @cached_property
-    def _prefix_gather(self) -> bool:
-        return (
-            config.lx_planner_relayout
-            and not config.ktir_emitter
-            and prefix_lx_gather_source(self.graph, self.name, self.uses)
-            and (
-                (
-                    not self.division_is_fixed
-                    and self.allocator._decides_lx_relayouts
-                    and config.lx_solver_relayout
-                )
-                or (
-                    self.division_is_fixed
-                    and any(
-                        plan.source_name == self.name for plan in self.lx_relayout_plans
-                    )
-                )
-            )
-        )
-
-    def partial_read(self) -> Optional[str]:
-        # Keep the original evaluation point, even when the read is complete.
-        _ = self._prefix_gather
-        return (
-            "partial/offset read"
-            if buffer_not_read_in_full(self.graph, self.name)
-            else None
-        )
-
-    def prefix_gather(self) -> bool:
-        return self._prefix_gather
-
-    def local_subrange(self) -> bool:
-        return local_lx_subrange_source(self.graph, self.name, self.uses)
-
-    def core_division(self) -> Optional[str]:
-        if self.division_is_fixed and self.ncores.get(self.name, -1) < 0:
-            reason = self.ncores_reasons.get(self.name, "core div mismatch")
-            return f"core div mismatch: {reason}"
-        return None
-
-    def untiled(self) -> Optional[str]:
-        if not self.tileable:
-            return untiled_residency_bar(self.name, self.uses, self.graph_output_names)
-        return None
-
-    def back_gap(self) -> Optional[str]:
-        if _would_produce_lx_back_gap(self.graph, self.name, self.uses):
-            return "lx back gap"
-        return None
 
 
 #: ``plan_allocation``'s template hooks, timed as one region each. The per-pass
@@ -983,142 +798,6 @@ class ScratchpadAllocator:
     def _get_op_name(self, op: Any) -> str:
         return op_short_name(op)
 
-    def _buffer_residency_reason(
-        self,
-        graph: GraphLowering,
-        name: str,
-        uses: list[int],
-        op: Optional[Operation],
-        *,
-        span: tuple[int, int] | None,
-        mutated_buffers: set[str],
-        graph_output_names: set[str],
-        reinterpret_output_names: set[str],
-        ncores: dict[str, int],
-        ncores_reasons: dict[str, str],
-        division_is_fixed: bool,
-        buf_user_deps: dict[str, list[tuple[Operation, MemoryDep]]],
-        planned_lx_buffers: frozenset[str] = frozenset(),
-        lx_relayout_plans: Sequence[LXRelayoutPlan] = (),
-        drain_plans: Collection[str] = (),
-        tileable: bool = False,
-    ) -> Optional[str]:
-        """The first check ``name`` fails, or ``None`` if it clears them all.
-
-        Order matters. The unsized and op-kind guards come first because
-        everything below assumes a placeable ``ComputedBuffer``; the back-gap
-        probe comes last because it touches ``device_layout`` and is the most
-        expensive. The graph-wide facts (``mutated_buffers``,
-        ``graph_output_names``, ``ncores`` ...) are computed once per solve by
-        :meth:`_residency_reasons` and passed in, so this stays O(1) in the graph.
-
-        Args:
-            graph: The lowered graph.
-            name: Buffer name (an op name -- graph inputs go through
-                :meth:`_input_residency_reason`).
-            uses: ``name``'s liveness (the op indices where it is accessed).
-            op: ``name``'s producing op, or ``None`` if it has none.
-            span: ``name``'s :meth:`LoopProgram.live_interval`, which the
-                extern-kernel checks span.
-            division_is_fixed: True on the placement path, where each op's core
-                division was committed upstream and a mismatch between a buffer's
-                users is fatal. False on the joint path, where the solver chooses
-                the division and its slicing gate decides instead.
-            buf_user_deps: every buffer's ``(op, dep)`` users, from
-                :func:`_get_buffer_user_deps`, for the read-side advancing check.
-            tileable: the solve may tile ``name``'s op, which skips the
-                :func:`untiled_residency_bar` checks; the solver applies them.
-        """
-        return buffer_residency_reason(
-            _BufferResidencyChecks(
-                self,
-                graph,
-                name,
-                uses,
-                span,
-                op,
-                mutated_buffers,
-                graph_output_names,
-                reinterpret_output_names,
-                ncores,
-                ncores_reasons,
-                division_is_fixed,
-                buf_user_deps,
-                planned_lx_buffers,
-                lx_relayout_plans,
-                drain_plans,
-                tileable,
-            )
-        )
-
-    def _input_residency_reason(
-        self,
-        graph: GraphLowering,
-        name: str,
-        uses: list[int],
-        *,
-        span: tuple[int, int] | None,
-        mutated_buffers: Collection[str],
-        ncores: Optional[dict[str, int]] = None,
-        ncores_reasons: Optional[dict[str, str]] = None,
-        division_is_fixed: bool,
-    ) -> Optional[str]:
-        """The residency verdict for a *graph input*, which is pinned by cloning
-        it into LX rather than by placing it directly.
-
-        An input has no producing op, so the op-kind checks do not apply; what
-        does apply is that the clone must be substitutable at every use, and that
-        residency has to beat the clone-in transfer it costs. An input read only
-        once is already in HBM and would need one transfer to clone, so pinning
-        it saves nothing -- which ``_read_count`` (first use excluded) states
-        directly.
-
-        An input the graph writes in place is refused: the write lands in HBM, so
-        the clone would be stale for every later read.
-
-        ``ncores``/``ncores_reasons`` are consulted only on the placement path
-        (``division_is_fixed``); the joint path defers the core division to the
-        solver and passes neither.  ``span`` is the input's
-        :meth:`LoopProgram.live_interval`, which the extern-kernel check spans.
-        """
-        if not clone_at_graph_boundaries():
-            return "graph input (no clone)"
-        if name in mutated_buffers:
-            return "mutation target"
-        if is_empty_tiled_layout(getattr(graph.try_get_buffer(name), "layout", None)):
-            return "empty tensor"
-        if read_count(uses) == 0:
-            return "no consumer reads it from LX"
-        if is_index_or_indirectly_accessed(graph, name, uses, None):
-            return "index tensor or indirectly accessed"
-        # See the matching comment in _buffer_residency_reason: kept behind
-        # config.enable_lx_context_switching rather than deleted, so the
-        # PR3683 guard and LxContextSwitchingPass's dump/restore can be
-        # compared during rollout.
-        if not config.enable_lx_context_switching and _extern_kernel_in_live_range(
-            graph, span
-        ):
-            return "extern kernel user or live across extern kernel"
-        if not GraphEditor.all_uses_are_rewritable(graph, uses):
-            return "use is not rewritable to the clone"
-        if buffer_not_read_in_full(graph, name):
-            return "partial/offset read"
-        if read_after_mutation(graph, name, uses):
-            return "read after in-place mutation"
-        if division_is_fixed:
-            # See the matching comment in _buffer_residency_reason: on the
-            # joint path this is redundant with (and less accurate than) the
-            # solver's own per-candidate residency gate.
-            restickify = restickify_barrier(graph, name, uses)
-            if restickify is not None:
-                return restickify
-        if division_is_fixed and (ncores or {}).get(name, -1) < 0:
-            reason = (ncores_reasons or {}).get(name, "core div mismatch")
-            return f"core div mismatch: {reason}"
-        if _would_produce_lx_back_gap(graph, name, uses):
-            return "lx back gap"
-        return None
-
     def _residency_reasons(
         self,
         graph: GraphLowering,
@@ -1134,14 +813,14 @@ class ScratchpadAllocator:
         drain_plans: Collection[str] = (),
         tileable: Collection[str] = (),
     ) -> dict[str, Optional[str]]:
-        """:meth:`_buffer_residency_reason` over ``names``, as ``name -> reason``.
+        """:func:`residency_reason` over ``names``, as ``name -> reason``.
 
         Computes the graph-wide facts the per-buffer check needs once, here, and
         passes them down -- there is no shared context object.
         ``uses_by_buffer`` is the caller's (both callers have it) and ``ncores``
         is accepted so a caller that already has it skips recomputing; ``ncores``
         is built only on the placement path, since the joint path's slicing gate
-        decides core division and ``_buffer_residency_reason`` skips that check
+        decides core division and ``residency_reason`` skips that check
         when ``division_is_fixed`` is False.  The flat uses (``uses_by_buffer``)
         feed the read-count, indirect-access and back-gap checks; each buffer's
         span for the extern-kernel checks is ``program.live_interval(name)``.
@@ -1161,7 +840,7 @@ class ScratchpadAllocator:
         ncores_reasons = ncores_reasons or {}
         buf_user_deps = _get_buffer_user_deps(graph)
         return {
-            name: self._buffer_residency_reason(
+            name: residency_reason(
                 graph,
                 name,
                 uses_by_buffer.get(name, []),
@@ -1178,6 +857,7 @@ class ScratchpadAllocator:
                 lx_relayout_plans=lx_relayout_plans,
                 drain_plans=drain_plans,
                 tileable=name in tileable,
+                decides_lx_relayouts=self._decides_lx_relayouts,
             )
             for name in names
         }
@@ -1206,7 +886,7 @@ class ScratchpadAllocator:
 
         Graph inputs are pinned by cloning them into LX rather than placed
         directly, so their verdict comes from
-        :meth:`_input_residency_reason` and their footprint is computed
+        :func:`input_residency_reason` and their footprint is computed
         here rather than read off ``mem_usage`` (which covers ops only).
 
         ``live_ranges`` (:func:`buffer_lifetimes`) gives each built buffer its
@@ -1251,7 +931,7 @@ class ScratchpadAllocator:
             uses = uses_by_buffer.get(input_name, [])
             if not uses:
                 continue
-            reason = self._input_residency_reason(
+            reason = input_residency_reason(
                 graph,
                 input_name,
                 uses,
@@ -3732,7 +3412,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
 
         Every buffer is handed to the solver so it participates in the slicing
         match, but participation is not residency. The predicate is the shared
-        one in :meth:`_buffer_residency_reason` -- the same list the placement
+        one in :func:`residency_reason` -- the same list the placement
         path uses -- with ``division_is_fixed=False``: this allocator *chooses*
         each op's core division, so pre-rejecting a buffer whose users disagree
         under the upstream-committed division would be premature. The solver's
@@ -4429,7 +4109,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         return [
             name
             for name in graph.graph_input_names
-            if self._input_residency_reason(
+            if input_residency_reason(
                 graph,
                 name,
                 uses_by_buffer.get(name, []),

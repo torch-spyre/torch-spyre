@@ -2019,7 +2019,7 @@ def _loop_reread_bytes(ops: list) -> float:
       ``K*N*2`` at every L (ratio 1.00), while ``matmul_a_bytes`` is exactly ``M*K*2/L``.
 
     B is NOT served from LX. The scratchpad allocator only pins a graph input by cloning
-    it, and ``_input_residency_reason``'s first gate rejects any input whose
+    it, and ``input_residency_reason``'s first gate rejects any input whose
     ``read_count`` (which excludes the unavoidable first read) is 0. The L iterations
     live INSIDE one op, so the allocator sees a single use and declines -- confirmed on
     every record we hold: coarse-matmul input args are 0 LX (several hundred

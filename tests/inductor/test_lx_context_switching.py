@@ -61,14 +61,14 @@ def _pr3683_guard_disabled():
     simultaneously turns LxContextSwitchingPass on (allocator.py's
     select_allocator()).
 
-    Imports scratchpad.allocator lazily so importing this test module (and
+    Imports optimizer.buffer_reader lazily so importing this test module (and
     collecting TestMarkLxSafe/TestIsCpuOnlyFallback, which need neither
     allocator nor a device) doesn't require it to succeed.
     """
-    from torch_spyre._inductor.scratchpad import allocator as ts_allocator
+    from torch_spyre._inductor.optimizer import buffer_reader
 
     return patch.object(
-        ts_allocator, "_extern_kernel_in_live_range", lambda graph, span, **_: False
+        buffer_reader, "_extern_kernel_in_live_range", lambda graph, span, **_: False
     )
 
 

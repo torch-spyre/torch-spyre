@@ -91,12 +91,8 @@ from torch_spyre._inductor.scratchpad import lx_relayout
 from torch_spyre._inductor.scratchpad.allocator import (
     CoOptimizingAllocator,
     CoreDivisionAndTiling,
-    ScratchpadAllocator,
 )
 from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
-from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-    FirstFitLayoutSolver,
-)
 from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionBuffer,
@@ -105,7 +101,11 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
 )
 from torch_spyre._inductor.optimizer import apply_plan as apply_plan_module
 from torch_spyre._inductor.optimizer import buffer_reader as reader_module
-from torch_spyre._inductor.optimizer.buffer_reader import op_output_good_for_lx_reuse
+from torch_spyre._inductor.optimizer.buffer_reader import (
+    input_residency_reason,
+    op_output_good_for_lx_reuse,
+    residency_reason,
+)
 from torch_spyre._inductor.optimizer.graph import OutPort, SpyreOptimizationGraph
 from torch_spyre._inductor.work_division import Axis, CoreDivision
 from torch_spyre._inductor.optimizer.nodes import OpaqueNode, PointwiseNode
@@ -298,16 +298,13 @@ def _residency_graph(producer, output_names=()):
 
 
 class TestLoopCarryLxEligibility(unittest.TestCase):
-    def setUp(self):
-        self.allocator = ScratchpadAllocator(FirstFitLayoutSolver, 2**20)
-
     def test_shared_residency_facts_are_lazy_and_local_to_one_check(self):
-        from torch_spyre._inductor.scratchpad.allocator import _BufferResidencyChecks
+        from torch_spyre._inductor.optimizer.buffer_reader import (
+            _BufferResidencyChecks,
+        )
 
         op = _computed_buffer((64, 64), name="buf")
-        self.allocator._decides_lx_relayouts = True
         checks = _BufferResidencyChecks(
-            allocator=self.allocator,
             graph=_residency_graph(op),
             name="buf",
             uses=[0, 1],
@@ -324,18 +321,17 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             lx_relayout_plans=(),
             drain_plans=(),
             tileable=False,
+            decides_lx_relayouts=True,
         )
         with (
-            allocator_module.config.patch(lx_planner_relayout=True, ktir_emitter=False),
+            reader_module.config.patch(lx_planner_relayout=True, ktir_emitter=False),
             patch.object(
-                allocator_module, "clone_at_graph_boundaries", return_value=True
+                reader_module, "clone_at_graph_boundaries", return_value=True
             ) as clone,
             patch.object(
-                allocator_module, "prefix_lx_gather_source", return_value=True
+                reader_module, "prefix_lx_gather_source", return_value=True
             ) as prefix,
-            patch.object(
-                allocator_module, "buffer_not_read_in_full", return_value=False
-            ),
+            patch.object(reader_module, "buffer_not_read_in_full", return_value=False),
         ):
             clone.assert_not_called()
             prefix.assert_not_called()
@@ -360,13 +356,13 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
         """``lx_solver_relayout=0`` keeps a solver from relayouting at all: a
         prefix-gather source whose division the solver chooses gets no gather
         either, so its consumers' differing views spill to HBM."""
-        from torch_spyre._inductor.scratchpad.allocator import _BufferResidencyChecks
+        from torch_spyre._inductor.optimizer.buffer_reader import (
+            _BufferResidencyChecks,
+        )
 
         op = _computed_buffer((64, 64), name="buf")
-        self.allocator._decides_lx_relayouts = True
         for enabled in (True, False):
             checks = _BufferResidencyChecks(
-                allocator=self.allocator,
                 graph=_residency_graph(op),
                 name="buf",
                 uses=[0, 1],
@@ -383,16 +379,17 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                 lx_relayout_plans=(),
                 drain_plans=(),
                 tileable=False,
+                decides_lx_relayouts=True,
             )
             with (
                 self.subTest(lx_solver_relayout=enabled),
-                allocator_module.config.patch(
+                reader_module.config.patch(
                     lx_planner_relayout=True,
                     lx_solver_relayout=enabled,
                     ktir_emitter=False,
                 ),
                 patch.object(
-                    allocator_module, "prefix_lx_gather_source", return_value=True
+                    reader_module, "prefix_lx_gather_source", return_value=True
                 ),
             ):
                 self.assertEqual(checks.prefix_gather(), enabled)
@@ -454,7 +451,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                     "buf_user_deps": {},
                 }
                 stack.enter_context(
-                    allocator_module.config.patch(
+                    reader_module.config.patch(
                         lx_planner_relayout=False,
                         enable_lx_context_switching=rule
                         in ("multi_output_extern", "collective"),
@@ -471,7 +468,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                     "_would_produce_lx_back_gap",
                 ):
                     stack.enter_context(
-                        patch.object(allocator_module, name, return_value=False)
+                        patch.object(reader_module, name, return_value=False)
                     )
                 for name, value in (
                     ("op_output_good_for_lx_reuse", True),
@@ -479,17 +476,17 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                     ("restickify_barrier", None),
                 ):
                     stack.enter_context(
-                        patch.object(allocator_module, name, return_value=value)
+                        patch.object(reader_module, name, return_value=value)
                     )
                 stack.enter_context(
                     patch.object(
-                        allocator_module, "clone_at_graph_boundaries", return_value=True
+                        reader_module, "clone_at_graph_boundaries", return_value=True
                     )
                 )
-                self.assertIsNone(self.allocator._buffer_residency_reason(**common))
+                self.assertIsNone(residency_reason(**common))
                 late = stack.enter_context(
                     patch.object(
-                        allocator_module,
+                        reader_module,
                         "_would_produce_lx_back_gap",
                         return_value=True,
                     )
@@ -497,7 +494,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                 if rule == "op_allowed":
                     stack.enter_context(
                         patch.object(
-                            allocator_module,
+                            reader_module,
                             "op_output_good_for_lx_reuse",
                             return_value=False,
                         )
@@ -526,11 +523,9 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                     common["reinterpret_output_names"].add("buf")
                 elif predicate != "_would_produce_lx_back_gap":
                     stack.enter_context(
-                        patch.object(allocator_module, predicate, return_value=True)
+                        patch.object(reader_module, predicate, return_value=True)
                     )
-                self.assertEqual(
-                    self.allocator._buffer_residency_reason(**common), expected
-                )
+                self.assertEqual(residency_reason(**common), expected)
                 if rule != "back_gap":
                     late.assert_not_called()
 
@@ -559,12 +554,12 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             with self.subTest(reader=cls.__name__):
                 graph.operations[1] = MagicMock(spec=cls)
                 self.assertTrue(
-                    allocator_module._collective_accesses_buffer(graph, [0, 1])
+                    reader_module._collective_accesses_buffer(graph, [0, 1])
                 )
         with ExitStack() as stack:
             stack.enter_context(
                 patch.object(
-                    allocator_module, "clone_at_graph_boundaries", return_value=True
+                    reader_module, "clone_at_graph_boundaries", return_value=True
                 )
             )
             for name in (
@@ -574,7 +569,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                 "_would_produce_lx_back_gap",
             ):
                 stack.enter_context(
-                    patch.object(allocator_module, name, return_value=False)
+                    patch.object(reader_module, name, return_value=False)
                 )
             for name, value in (
                 ("op_output_good_for_lx_reuse", True),
@@ -582,14 +577,14 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                 ("restickify_barrier", None),
             ):
                 stack.enter_context(
-                    patch.object(allocator_module, name, return_value=value)
+                    patch.object(reader_module, name, return_value=value)
                 )
-            reason = self.allocator._buffer_residency_reason
-            with allocator_module.config.patch(enable_lx_context_switching=True):
+            reason = residency_reason
+            with reader_module.config.patch(enable_lx_context_switching=True):
                 self.assertEqual(reason(**common), "read by a collective")
                 # A validated drain plan repoints the collective at an HBM copy.
                 self.assertIsNone(reason(**common, drain_plans={"buf"}))
-            with allocator_module.config.patch(enable_lx_context_switching=False):
+            with reader_module.config.patch(enable_lx_context_switching=False):
                 # The extern guard covers it when the flag is off.
                 self.assertEqual(
                     reason(**common),
@@ -633,39 +628,35 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             "buf_user_deps": {},
         }
         self.assertEqual(
-            self.allocator._buffer_residency_reason(op=ordinary, **common),
+            residency_reason(op=ordinary, **common),
             "mutation target",
         )
 
         carry = self._tagged_carry()
         common["graph"] = _residency_graph(carry)
         with (
-            patch.object(allocator_module, "_is_tiled_advancing", return_value=False),
+            patch.object(reader_module, "_is_tiled_advancing", return_value=False),
             patch.object(
-                allocator_module, "_is_read_advancing_anywhere", return_value=False
+                reader_module, "_is_read_advancing_anywhere", return_value=False
             ),
             patch.object(
-                allocator_module,
+                reader_module,
                 "_multi_output_extern_kernel_in_live_range",
                 return_value=False,
             ),
+            patch.object(reader_module, "buffer_not_read_in_full", return_value=False),
             patch.object(
-                allocator_module, "buffer_not_read_in_full", return_value=False
+                reader_module, "_would_produce_lx_back_gap", return_value=False
             ),
+            patch.object(reader_module, "restickify_barrier", return_value=None),
             patch.object(
-                allocator_module, "_would_produce_lx_back_gap", return_value=False
-            ),
-            patch.object(allocator_module, "restickify_barrier", return_value=None),
-            patch.object(
-                allocator_module, "is_index_or_indirectly_accessed", return_value=False
+                reader_module, "is_index_or_indirectly_accessed", return_value=False
             ),
         ):
-            self.assertIsNone(
-                self.allocator._buffer_residency_reason(op=carry, **common)
-            )
+            self.assertIsNone(residency_reason(op=carry, **common))
             common["division_is_fixed"] = True
             self.assertEqual(
-                self.allocator._buffer_residency_reason(op=carry, **common),
+                residency_reason(op=carry, **common),
                 "mutation target",
             )
 
@@ -694,44 +685,38 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             "buf_user_deps": {},
         }
         with (
-            patch.object(allocator_module, "_is_tiled_advancing", return_value=False),
+            patch.object(reader_module, "_is_tiled_advancing", return_value=False),
             patch.object(
-                allocator_module, "_is_read_advancing_anywhere", return_value=False
+                reader_module, "_is_read_advancing_anywhere", return_value=False
             ),
             patch.object(
-                allocator_module,
+                reader_module,
                 "_multi_output_extern_kernel_in_live_range",
                 return_value=False,
             ),
+            patch.object(reader_module, "buffer_not_read_in_full", return_value=False),
             patch.object(
-                allocator_module, "buffer_not_read_in_full", return_value=False
+                reader_module, "_would_produce_lx_back_gap", return_value=False
             ),
+            patch.object(reader_module, "restickify_barrier", return_value=None),
             patch.object(
-                allocator_module, "_would_produce_lx_back_gap", return_value=False
-            ),
-            patch.object(allocator_module, "restickify_barrier", return_value=None),
-            patch.object(
-                allocator_module, "is_index_or_indirectly_accessed", return_value=False
+                reader_module, "is_index_or_indirectly_accessed", return_value=False
             ),
         ):
             # No plan: today's refusal stands.
             self.assertEqual(
-                self.allocator._buffer_residency_reason(op=carry, **common),
+                residency_reason(op=carry, **common),
                 "graph output mutated after production",
             )
             # A validated plan clears exactly this branch.
             self.assertIsNone(
-                self.allocator._buffer_residency_reason(
-                    op=carry, drain_plans={"carry"}, **common
-                )
+                residency_reason(op=carry, drain_plans={"carry"}, **common)
             )
             # The placement path never receives plans, but even if one leaked,
             # the earlier mutation-target refusal still fires first.
             common["division_is_fixed"] = True
             self.assertEqual(
-                self.allocator._buffer_residency_reason(
-                    op=carry, drain_plans={"carry"}, **common
-                ),
+                residency_reason(op=carry, drain_plans={"carry"}, **common),
                 "mutation target",
             )
 
@@ -750,7 +735,6 @@ class TestRestickifyBarrierDeferredOnJointPath(unittest.TestCase):
     """
 
     def setUp(self):
-        self.allocator = CoOptimizingAllocator(_UNBUILT_SOLVER, 2**20)
         self.op = _computed_buffer((64, 64), name="buf")
         self.common = {
             "graph": _residency_graph(self.op),
@@ -769,44 +753,36 @@ class TestRestickifyBarrierDeferredOnJointPath(unittest.TestCase):
     def test_joint_path_does_not_consult_the_barrier(self):
         with (
             patch.object(
-                allocator_module, "op_output_good_for_lx_reuse", return_value=True
+                reader_module, "op_output_good_for_lx_reuse", return_value=True
             ),
-            patch.object(allocator_module, "is_empty_tiled_layout", return_value=False),
-            patch.object(allocator_module, "_is_tiled_advancing", return_value=False),
+            patch.object(reader_module, "is_empty_tiled_layout", return_value=False),
+            patch.object(reader_module, "_is_tiled_advancing", return_value=False),
             patch.object(
-                allocator_module, "_is_read_advancing_anywhere", return_value=False
+                reader_module, "_is_read_advancing_anywhere", return_value=False
             ),
             patch.object(
-                allocator_module,
+                reader_module,
                 "_multi_output_extern_kernel_in_live_range",
                 return_value=False,
             ),
             patch.object(
-                allocator_module, "is_index_or_indirectly_accessed", return_value=False
+                reader_module, "is_index_or_indirectly_accessed", return_value=False
+            ),
+            patch.object(reader_module, "buffer_not_read_in_full", return_value=False),
+            patch.object(
+                reader_module, "_would_produce_lx_back_gap", return_value=False
             ),
             patch.object(
-                allocator_module, "buffer_not_read_in_full", return_value=False
-            ),
-            patch.object(
-                allocator_module, "_would_produce_lx_back_gap", return_value=False
-            ),
-            patch.object(
-                allocator_module,
+                reader_module,
                 "restickify_barrier",
                 return_value="read by restickify (local-read proof failed)",
             ) as barrier,
         ):
-            self.assertIsNone(
-                self.allocator._buffer_residency_reason(
-                    division_is_fixed=False, **self.common
-                )
-            )
+            self.assertIsNone(residency_reason(division_is_fixed=False, **self.common))
             barrier.assert_not_called()
 
             self.assertEqual(
-                self.allocator._buffer_residency_reason(
-                    division_is_fixed=True, **self.common
-                ),
+                residency_reason(division_is_fixed=True, **self.common),
                 "read by restickify (local-read proof failed)",
             )
             barrier.assert_called_once()
@@ -843,11 +819,10 @@ class TestEmptyLxEligibility(unittest.TestCase):
         graph = SimpleNamespace(
             try_get_buffer=lambda _name: SimpleNamespace(layout=empty)
         )
-        allocator = ScratchpadAllocator(FirstFitLayoutSolver, 2**20)
         with patch.object(
-            allocator_module, "clone_at_graph_boundaries", return_value=True
+            reader_module, "clone_at_graph_boundaries", return_value=True
         ):
-            reason = allocator._input_residency_reason(
+            reason = input_residency_reason(
                 graph,
                 "value",
                 [0, 1],
@@ -857,9 +832,9 @@ class TestEmptyLxEligibility(unittest.TestCase):
             )
         self.assertEqual(reason, "empty tensor")
         with patch.object(
-            allocator_module, "op_output_good_for_lx_reuse", return_value=True
+            reader_module, "op_output_good_for_lx_reuse", return_value=True
         ):
-            reason = allocator._buffer_residency_reason(
+            reason = residency_reason(
                 graph,
                 "value",
                 [0, 1],
@@ -879,7 +854,6 @@ class TestEmptyLxEligibility(unittest.TestCase):
 class TestMutatedInputLxEligibility(unittest.TestCase):
     def test_input_written_in_place_is_not_cloned(self):
         """Both planners refuse to clone a graph input the graph writes in place."""
-        allocator = ScratchpadAllocator(FirstFitLayoutSolver, 2**20)
         nonempty = SimpleNamespace(
             try_get_buffer=lambda _name: SimpleNamespace(
                 layout=_fixed_tiled_layout((64, 64))
@@ -891,12 +865,12 @@ class TestMutatedInputLxEligibility(unittest.TestCase):
             )
         )
         with patch.object(
-            allocator_module, "clone_at_graph_boundaries", return_value=True
+            reader_module, "clone_at_graph_boundaries", return_value=True
         ):
             for division_is_fixed in (False, True):
                 with self.subTest(division_is_fixed=division_is_fixed):
                     self.assertEqual(
-                        allocator._input_residency_reason(
+                        input_residency_reason(
                             nonempty,
                             "value",
                             [0, 1],
@@ -908,7 +882,7 @@ class TestMutatedInputLxEligibility(unittest.TestCase):
                     )
             # Writing a different buffer does not refuse this input.
             self.assertEqual(
-                allocator._input_residency_reason(
+                input_residency_reason(
                     empty,
                     "value",
                     [0, 1],
@@ -4074,9 +4048,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                     allocator, "_cd_parent_relayouts", side_effect=lambda *a, **k: {}
                 )
             )
-            editor_cls = stack.enter_context(
-                patch.object(allocator_module, "GraphEditor")
-            )
+            editor_cls = stack.enter_context(patch.object(reader_module, "GraphEditor"))
             # The validator asks the real editor which accesses it rewrites.
             editor_cls.collective_operand_name.side_effect = (
                 GraphEditor.collective_operand_name

@@ -17,8 +17,10 @@
 buffer may reside in LX, may take a read's slot in place, or is read without a core
 slice."""
 
-from collections.abc import Mapping, Sequence
-from typing import Any, Optional
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
+from functools import cached_property
+from typing import Any, Optional, cast
 
 import sympy
 from torch._inductor.dependencies import MemoryDep
@@ -42,11 +44,27 @@ from torch_spyre._inductor.pass_utils import (
     op_read_writes,
     op_short_name,
 )
-from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
+from torch_spyre._inductor.scratchpad.boundary_clones import (
+    _collective_accesses_buffer,
+    _extern_kernel_in_live_range,
+    _multi_output_extern_kernel_in_live_range,
+)
+from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
+from torch_spyre._inductor.scratchpad.lx_relayout import (
+    LXRelayoutPlan,
+    local_lx_subrange_source,
+    prefix_lx_gather_source,
+)
+from torch_spyre._inductor.scratchpad.residency_rules import buffer_residency_reason
 from torch_spyre._inductor.scratchpad.utils import (
     OP_OUTPUT_NOT_GOOD_FOR_LX_REUSE,
+    _is_read_advancing_anywhere,
+    _is_tiled_advancing,
+    _would_produce_lx_back_gap,
+    buffer_not_read_in_full,
     clone_at_graph_boundaries,
     get_op_pointwise_inputs,
+    is_empty_tiled_layout,
 )
 
 _TOPK_LX_SCAN_LIMIT = 1024
@@ -377,3 +395,307 @@ def input_footprint(graph: GraphLowering, name: str, ncores: dict[str, int]) -> 
     if dev_layout is None or num_cores < 1:
         return 0
     return get_device_size_in_bytes(dev_layout) // num_cores
+
+
+@dataclass
+class _BufferResidencyChecks:
+    """Facts for one synchronous residency check, before any graph edit.
+
+    Cached facts belong to this call only. Later solver passes create a new
+    adapter; they must not reuse it after changing graph or layout metadata.
+    """
+
+    graph: GraphLowering
+    name: str
+    uses: list[int]
+    # The program's live interval: what the extern checks span.
+    span: tuple[int, int] | None
+    op: Optional[Operation]
+    mutated_buffers: set[str]
+    graph_output_names: set[str]
+    reinterpret_output_names: set[str]
+    ncores: dict[str, int]
+    ncores_reasons: dict[str, str]
+    division_is_fixed: bool
+    buf_user_deps: dict[str, list[tuple[Operation, MemoryDep]]]
+    planned_lx_buffers: frozenset[str]
+    lx_relayout_plans: Sequence[LXRelayoutPlan]
+    drain_plans: Collection[str]
+    tileable: bool
+    decides_lx_relayouts: bool
+    _loop_carry: bool = False
+
+    def op_allowed(self) -> Optional[str]:
+        if self.op is None or not op_output_good_for_lx_reuse(
+            self.op, self.planned_lx_buffers
+        ):
+            return "op not allowed"
+        return None
+
+    def sized(self) -> Optional[str]:
+        if not hasattr(getattr(self.op, "layout", None), "device_layout"):
+            return "unsized (no device layout)"
+        return None
+
+    def empty(self) -> Optional[str]:
+        if is_empty_tiled_layout(cast(ComputedBuffer, self.op).layout):
+            return "empty tensor"
+        return None
+
+    def mutation(self) -> Optional[str]:
+        self._loop_carry = not self.division_is_fixed and is_loop_carry_storage(self.op)
+        return "mutation target" if self.name in self.mutated_buffers else None
+
+    def loop_carry(self) -> bool:
+        return self._loop_carry
+
+    def advancing(self) -> Optional[str]:
+        if _is_tiled_advancing(self.op) or _is_read_advancing_anywhere(
+            self.name, self.buf_user_deps
+        ):
+            return "tiled (advancing)"
+        return None
+
+    def restickify(self) -> Optional[str]:
+        if self.division_is_fixed:
+            return restickify_barrier(
+                self.graph,
+                self.name,
+                self.uses,
+                lx_relayout_plans=self.lx_relayout_plans,
+            )
+        return None
+
+    def extern(self) -> Optional[str]:
+        if not config.enable_lx_context_switching and _extern_kernel_in_live_range(
+            self.graph, self.span
+        ):
+            return "extern kernel user or live across extern kernel"
+        return None
+
+    def multi_output_extern(self) -> Optional[str]:
+        if (
+            config.enable_lx_context_switching
+            and _multi_output_extern_kernel_in_live_range(self.graph, self.span)
+        ):
+            return "live across multi-output extern kernel"
+        return None
+
+    def collective(self) -> Optional[str]:
+        if config.enable_lx_context_switching and _collective_accesses_buffer(
+            self.graph, self.uses
+        ):
+            return "read by a collective"
+        return None
+
+    def indirect(self) -> Optional[str]:
+        if is_index_or_indirectly_accessed(self.graph, self.name, self.uses, self.op):
+            return "index tensor or indirectly accessed"
+        return None
+
+    @cached_property
+    def _cloned_output(self) -> bool:
+        return self.name in self.graph_output_names and clone_at_graph_boundaries()
+
+    def reinterpret_output(self) -> Optional[str]:
+        if self._cloned_output and self.name in self.reinterpret_output_names:
+            return "graph output is a ReinterpretView"
+        return None
+
+    def mutated_output(self) -> Optional[str]:
+        if self._cloned_output and self.name in self.mutated_buffers:
+            return "graph output mutated after production"
+        return None
+
+    def drain(self) -> bool:
+        return self.name in self.drain_plans
+
+    @cached_property
+    def _prefix_gather(self) -> bool:
+        return (
+            config.lx_planner_relayout
+            and not config.ktir_emitter
+            and prefix_lx_gather_source(self.graph, self.name, self.uses)
+            and (
+                (
+                    not self.division_is_fixed
+                    and self.decides_lx_relayouts
+                    and config.lx_solver_relayout
+                )
+                or (
+                    self.division_is_fixed
+                    and any(
+                        plan.source_name == self.name for plan in self.lx_relayout_plans
+                    )
+                )
+            )
+        )
+
+    def partial_read(self) -> Optional[str]:
+        # Keep the original evaluation point, even when the read is complete.
+        _ = self._prefix_gather
+        return (
+            "partial/offset read"
+            if buffer_not_read_in_full(self.graph, self.name)
+            else None
+        )
+
+    def prefix_gather(self) -> bool:
+        return self._prefix_gather
+
+    def local_subrange(self) -> bool:
+        return local_lx_subrange_source(self.graph, self.name, self.uses)
+
+    def core_division(self) -> Optional[str]:
+        if self.division_is_fixed and self.ncores.get(self.name, -1) < 0:
+            reason = self.ncores_reasons.get(self.name, "core div mismatch")
+            return f"core div mismatch: {reason}"
+        return None
+
+    def untiled(self) -> Optional[str]:
+        if not self.tileable:
+            return untiled_residency_bar(self.name, self.uses, self.graph_output_names)
+        return None
+
+    def back_gap(self) -> Optional[str]:
+        if _would_produce_lx_back_gap(self.graph, self.name, self.uses):
+            return "lx back gap"
+        return None
+
+
+def residency_reason(
+    graph: GraphLowering,
+    name: str,
+    uses: list[int],
+    op: Optional[Operation],
+    *,
+    span: tuple[int, int] | None,
+    mutated_buffers: set[str],
+    graph_output_names: set[str],
+    reinterpret_output_names: set[str],
+    ncores: dict[str, int],
+    ncores_reasons: dict[str, str],
+    division_is_fixed: bool,
+    buf_user_deps: dict[str, list[tuple[Operation, MemoryDep]]],
+    planned_lx_buffers: frozenset[str] = frozenset(),
+    lx_relayout_plans: Sequence[LXRelayoutPlan] = (),
+    drain_plans: Collection[str] = (),
+    tileable: bool = False,
+    decides_lx_relayouts: bool = False,
+) -> Optional[str]:
+    """The first check ``name`` fails, or ``None`` if it clears them all.
+
+    Order matters. The unsized and op-kind guards come first because
+    everything below assumes a placeable ``ComputedBuffer``; the back-gap
+    probe comes last because it touches ``device_layout`` and is the most
+    expensive. The graph-wide facts (``mutated_buffers``,
+    ``graph_output_names``, ``ncores`` ...) are computed once per solve by
+    :func:`residency_reasons` and passed in, so this stays O(1) in the graph.
+
+    Args:
+        graph: The lowered graph.
+        name: Buffer name (an op name -- graph inputs go through
+            :func:`input_residency_reason`).
+        uses: ``name``'s liveness (the op indices where it is accessed).
+        op: ``name``'s producing op, or ``None`` if it has none.
+        span: ``name``'s :meth:`LoopProgram.live_interval`, which the
+            extern-kernel checks span.
+        division_is_fixed: True on the placement path, where each op's core
+            division was committed upstream and a mismatch between a buffer's
+            users is fatal. False on the joint path, where the solver chooses
+            the division and its slicing gate decides instead.
+        buf_user_deps: every buffer's ``(op, dep)`` users, from
+            :func:`_get_buffer_user_deps`, for the read-side advancing check.
+        tileable: the solve may tile ``name``'s op, which skips the
+            :func:`untiled_residency_bar` checks; the solver applies them.
+        decides_lx_relayouts: the solve itself decides relayouts.
+    """
+    return buffer_residency_reason(
+        _BufferResidencyChecks(
+            graph,
+            name,
+            uses,
+            span,
+            op,
+            mutated_buffers,
+            graph_output_names,
+            reinterpret_output_names,
+            ncores,
+            ncores_reasons,
+            division_is_fixed,
+            buf_user_deps,
+            planned_lx_buffers,
+            lx_relayout_plans,
+            drain_plans,
+            tileable,
+            decides_lx_relayouts,
+        )
+    )
+
+
+def input_residency_reason(
+    graph: GraphLowering,
+    name: str,
+    uses: list[int],
+    *,
+    span: tuple[int, int] | None,
+    mutated_buffers: Collection[str],
+    ncores: Optional[dict[str, int]] = None,
+    ncores_reasons: Optional[dict[str, str]] = None,
+    division_is_fixed: bool,
+) -> Optional[str]:
+    """The residency verdict for a *graph input*, which is pinned by cloning
+    it into LX rather than by placing it directly.
+
+    An input has no producing op, so the op-kind checks do not apply; what
+    does apply is that the clone must be substitutable at every use, and that
+    residency has to beat the clone-in transfer it costs. An input read only
+    once is already in HBM and would need one transfer to clone, so pinning
+    it saves nothing -- which ``_read_count`` (first use excluded) states
+    directly.
+
+    An input the graph writes in place is refused: the write lands in HBM, so
+    the clone would be stale for every later read.
+
+    ``ncores``/``ncores_reasons`` are consulted only on the placement path
+    (``division_is_fixed``); the joint path defers the core division to the
+    solver and passes neither.  ``span`` is the input's
+    :meth:`LoopProgram.live_interval`, which the extern-kernel check spans.
+    """
+    if not clone_at_graph_boundaries():
+        return "graph input (no clone)"
+    if name in mutated_buffers:
+        return "mutation target"
+    if is_empty_tiled_layout(getattr(graph.try_get_buffer(name), "layout", None)):
+        return "empty tensor"
+    if read_count(uses) == 0:
+        return "no consumer reads it from LX"
+    if is_index_or_indirectly_accessed(graph, name, uses, None):
+        return "index tensor or indirectly accessed"
+    # See the matching comment in residency_reason: kept behind
+    # config.enable_lx_context_switching rather than deleted, so the
+    # PR3683 guard and LxContextSwitchingPass's dump/restore can be
+    # compared during rollout.
+    if not config.enable_lx_context_switching and _extern_kernel_in_live_range(
+        graph, span
+    ):
+        return "extern kernel user or live across extern kernel"
+    if not GraphEditor.all_uses_are_rewritable(graph, uses):
+        return "use is not rewritable to the clone"
+    if buffer_not_read_in_full(graph, name):
+        return "partial/offset read"
+    if read_after_mutation(graph, name, uses):
+        return "read after in-place mutation"
+    if division_is_fixed:
+        # See the matching comment in residency_reason: on the
+        # joint path this is redundant with (and less accurate than) the
+        # solver's own per-candidate residency gate.
+        restickify = restickify_barrier(graph, name, uses)
+        if restickify is not None:
+            return restickify
+    if division_is_fixed and (ncores or {}).get(name, -1) < 0:
+        reason = (ncores_reasons or {}).get(name, "core div mismatch")
+        return f"core div mismatch: {reason}"
+    if _would_produce_lx_back_gap(graph, name, uses):
+        return "lx back gap"
+    return None
