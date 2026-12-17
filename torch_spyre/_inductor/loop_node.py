@@ -392,6 +392,18 @@ def top_level(
     return tuple(operations)
 
 
+def storage_id(operations: "list[ir.Operation] | OpsView") -> int:
+    """The identity of the real top-level list, through any view or container.
+
+    For a registry keyed by the graph's list (``for_each_tile_lowering``'s
+    marker maps): a writer handed a pass's view and a reader handed
+    ``graph.operations`` get the same key.
+    """
+    if isinstance(operations, OpsView):
+        operations = operations.real
+    return id(operations)
+
+
 def owning_list(
     operations: "list[ir.Operation] | OpsView", op: ir.Operation
 ) -> tuple[list[ir.Operation], int] | None:

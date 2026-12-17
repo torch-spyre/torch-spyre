@@ -689,7 +689,7 @@ class CustomPreSchedulingPasses:
         reset_provenance_warnings()
         # Same "each compile starts from a clean slate" reason:
         # splice_while_loops (this pipeline's first pass, below) populates
-        # for_each_tile_lowering._MARKER_MAPS, keyed by id(graph.operations).
+        # for_each_tile_lowering._MARKER_MAPS, keyed by storage_id(graph.operations).
         # CPython can reuse a freed list's id across compiles, so a stale
         # entry left behind by an earlier compile risks colliding with (and
         # being silently mistaken for) this compile's own -- see
@@ -773,13 +773,14 @@ class CustomPreSchedulingPasses:
         """Run the pass list. Split out so it gets its own timed region."""
         pipeline = type(self).__name__
         # The container __call__ installed: each pass must leave it in place.
-        installed = graph.operations
+        # (It stays alive in __call__, so its id cannot be reused.)
+        installed = id(graph.operations)
         for pass_fn in self.passes:
             pass_name = _get_pass_name(pass_fn)
             self._run_one_pass(graph, pipeline, pass_fn, pass_name)
             # A pass that rebinds graph.operations to a new list would drop the
             # guard (and, on a graph with loops, the nodes), so that raises.
-            if graph.operations is not installed:
+            if id(graph.operations) != installed:
                 raise RuntimeError(
                     f"pre-scheduling pass {pass_name} rebound graph.operations; "
                     "edit it in place"

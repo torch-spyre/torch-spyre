@@ -38,7 +38,7 @@ from torch._inductor.graph import GraphLowering
 
 from .logging_utils import get_inductor_logger
 from .loop_node import LoopCarryRecord
-from .loop_node import OpsView, all_ops, has_loop_nodes
+from .loop_node import OpsView, all_ops, flat_view, has_loop_nodes
 from .pass_utils import invalidate_op_read_writes, redirect_computed_buffer_reads
 from .wsr.while_loop_bridge import (
     _repoint_refs_to_buffer,
@@ -222,11 +222,13 @@ def apply_loop_carries(graph: GraphLowering) -> None:
 
     name_map = {update.get_name(): r.storage_name for r, update, _ in pending}
     updates = {update.get_name() for _r, update, _ in pending}
-    operations = graph.operations
-    if not isinstance(operations, OpsView) and has_loop_nodes(operations):
-        # Called on the real nested list (not through the pipeline's flat
-        # view): edit through a view so a rebuilt op lands in its own body.
-        operations = OpsView(operations)
+    if isinstance(graph.operations, OpsView) or not has_loop_nodes(graph.operations):
+        operations = flat_view(graph.operations)
+    else:
+        # Called on the real nested list (not through the pipeline's
+        # container), which flat_view refuses: edit through a view so a
+        # rebuilt op lands in its own body.
+        operations = OpsView(graph.operations)
     for op in list(all_ops(operations)):
         if not isinstance(op, ir.ComputedBuffer):
             continue

@@ -175,15 +175,19 @@ def _callee(func):
 
 def _is_plain_read(node, parent):
     """Whether the load ``node`` (``<x>.operations``) reads the list without
-    naming how: Bfinal's guarded container refuses such a read. ``len``, ``in``,
-    ``append``, a slice from a ``len()`` mark, and handing the list to a
+    naming how: the guarded container refuses such a read. ``len``, ``in``,
+    ``is``, ``append``, a slice from a ``len()`` mark, and handing the list to a
     ``loop_node`` accessor or helper are allowed."""
     if isinstance(parent, ast.Attribute):
         return parent.attr not in ("append", "real")
     if isinstance(parent, ast.Call) and node in parent.args:
         return _callee(parent.func) not in _ALLOWED_CALLEES
-    if isinstance(parent, ast.Compare) and node in parent.comparators:
-        return not all(isinstance(o, (ast.In, ast.NotIn)) for o in parent.ops)
+    if isinstance(parent, ast.Compare):
+        # An identity check (the pipeline's rebinding check) reads no entry.
+        if all(isinstance(o, (ast.Is, ast.IsNot)) for o in parent.ops):
+            return False
+        if node in parent.comparators:
+            return not all(isinstance(o, (ast.In, ast.NotIn)) for o in parent.ops)
     if isinstance(parent, ast.Subscript) and parent.value is node:
         sl = parent.slice
         from_a_mark = (
@@ -247,6 +251,7 @@ def test_the_read_check_flags_each_plain_read():
         "names_the_module": "loop_node.all_ops(graph.operations)",
         "edits_through_a_helper": "remove_op(graph.operations, x)",
         "probes": "isinstance(graph.operations, list)",
+        "asks_identity": "graph.operations is not x",
     }
     source = "".join(
         f"def {name}():\n    {body}\n" for name, body in {**read, **allowed}.items()
@@ -258,42 +263,16 @@ def test_the_read_check_flags_each_plain_read():
 # check fails on a read that is not listed, and on an entry that no longer reads.
 # It compares counts per function, so a read swapped for another in the same
 # function, or moved within it, passes.
-_RUNNER = "Bfinal: the pass runner, or __call__ before the guard is installed"
-_PROBE = "Bfinal: a type probe or an identity key"
-_NESTING = (
-    "Bfinal: reads the real nesting on purpose (format_operations, dump_cost_model, "
-    "deadcode_elimination on the nested list), so it needs a walk"
-)
 _SUBGRAPH = "a body subgraph's own list, not graph.operations"
 
 _UNMIGRATED_READS: dict[str, tuple[str, ...]] = {
-    "deadcode_elimination.py::live_operations": (_NESTING,),
-    "deadcode_elimination.py::deadcode_elimination": (_NESTING,),
-    "loop_carries.py::apply_loop_carries": (_PROBE,),
-    "loop_queries.py::LoopProgram.__init__": (_PROBE,),
-    "passes.py::_log_after_pass": (_NESTING,),
-    "passes.py::_flat_operations": (
-        _RUNNER,
-        _RUNNER,
-    ),
-    "passes.py::CustomPreSchedulingPasses.__call__": (
-        _RUNNER,
-        _NESTING,
-        _NESTING,
-        _NESTING,
-    ),
     "wsr/for_each_tile_lowering.py::_index_buffers": (_SUBGRAPH,),
     "wsr/for_each_tile_lowering.py::_counter_indexed_writes": (_SUBGRAPH,),
     "wsr/for_each_tile_lowering.py::_write_at_loop_var": (_SUBGRAPH,),
     "wsr/for_each_tile_lowering.py::_stacking_carry_indices": (_SUBGRAPH,),
-    "wsr/for_each_tile_lowering.py::lookup_marker_dim": (_PROBE,),
     "wsr/for_each_tile_lowering.py::_recordable_op_names._walk": (_SUBGRAPH,),
     "wsr/for_each_tile_lowering.py::split_multi_ops_in_while_loop_bodies.visit": (
         _SUBGRAPH,
-    ),
-    "wsr/for_each_tile_lowering.py::splice_while_loops": (
-        _NESTING,
-        _NESTING,
     ),
     "wsr/while_loop_bridge.py::splice_while_loop": (_SUBGRAPH,),
 }
@@ -426,3 +405,18 @@ def test_a_pass_that_rebinds_operations_is_named(monkeypatch):
 
     with pytest.raises(Exception, match="probe rebound graph.operations"):
         _compile_with_probe(monkeypatch, _loop_free_add, probe)
+
+
+def test_the_marker_map_is_found_through_the_guard(monkeypatch):
+    """splice_while_loops records its marker map from a pass's view and
+    lookup_marker_dim reads it through graph.operations: one key for both."""
+    from torch_spyre._inductor.wsr import for_each_tile_lowering
+
+    found = []
+
+    def probe(graph):
+        key = loop_node.storage_id(graph.operations)
+        found.append(bool(for_each_tile_lowering._MARKER_MAPS.get(key)))
+
+    _compile_with_probe(monkeypatch, test_loop_advance.CORPUS["split_m"], probe)
+    assert found and all(found)

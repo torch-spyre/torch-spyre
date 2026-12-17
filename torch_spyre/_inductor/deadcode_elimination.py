@@ -13,7 +13,6 @@
 # limitations under the License.
 
 from collections.abc import Sequence
-from typing import Any
 
 from torch._inductor.ir import (
     ComputedBuffer,
@@ -30,7 +29,7 @@ from .loop_node import LoopNode, OpsView, all_ops, flat_view, remove_op, top_lev
 from .loop_node import _nodes_in as loop_nodes_in
 
 
-def _judged(operations: Any) -> Sequence[Operation]:
+def _judged(graph: GraphLowering) -> Sequence[Operation]:
     """The entries the pass judges, in program order.
 
     In the pipeline (``graph.operations`` is a ``GuardedOperations``, or a
@@ -38,9 +37,9 @@ def _judged(operations: Any) -> Sequence[Operation]:
     from that body. On a plain list (a direct call) its top-level entries: a
     ``LoopNode`` is judged by its body's summary, and a dead one goes whole.
     """
-    if isinstance(operations, OpsView):
-        return flat_view(operations)
-    return top_level(operations)
+    if isinstance(graph.operations, OpsView):
+        return flat_view(graph.operations)
+    return top_level(graph.operations)
 
 
 def live_operations(graph: GraphLowering) -> frozenset[str]:
@@ -51,7 +50,7 @@ def live_operations(graph: GraphLowering) -> frozenset[str]:
     and keeps that target live in turn.  Liveness propagates backwards over
     ``graph.operations``, which is in topological order.
     """
-    judged = _judged(graph.operations)
+    judged = _judged(graph)
     # A graph input or a constant counts as observable: an ``out=`` destination
     # or a frozen parameter is read again after the call while appearing in no
     # output list. ``mutated_buffers`` is deliberately not consulted -- it
@@ -206,7 +205,7 @@ def deadcode_elimination(graph: GraphLowering) -> None:
     live_ops = live_operations(graph)
 
     dead: list[Operation] = []
-    for op in _judged(graph.operations):
+    for op in _judged(graph):
         if op.get_operation_name() in live_ops:
             continue
         dead.append(op)

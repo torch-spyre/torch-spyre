@@ -79,6 +79,7 @@ from torch_spyre._inductor.loop_node import (
     replace_op,
     replace_with_ops,
     request_loop_nodes,
+    storage_id,
     top_level,
     top_level_entry,
     walk_ops,
@@ -667,6 +668,13 @@ class TestGuardedOperations(unittest.TestCase):
         plain = [self.a, self.node]
         self.assertEqual(top_level(plain), (self.a, self.node))
         self.assertEqual(top_level(OpsView(plain)), (self.a, self.node))
+
+    def test_storage_id_names_the_real_list_through_any_wrapper(self):
+        real = self.g.real
+        self.assertEqual(storage_id(self.g), id(real))
+        self.assertEqual(storage_id(flat_view(self.g)), id(real))
+        self.assertEqual(storage_id(OpsView(real)), id(real))
+        self.assertEqual(storage_id(real), id(real))
 
     def test_accessors_read_through_the_container(self):
         g, real = self.g, self.g.real
