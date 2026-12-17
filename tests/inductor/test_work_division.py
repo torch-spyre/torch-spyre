@@ -102,6 +102,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
 from torch_spyre._inductor.optimizer import apply_plan as apply_plan_module
 from torch_spyre._inductor.optimizer import buffer_reader as reader_module
 from torch_spyre._inductor.optimizer import division_menus as division_menus_module
+from torch_spyre._inductor.optimizer.division_menus import DivisionMenus
 from torch_spyre._inductor.optimizer.buffer_reader import (
     input_residency_reason,
     op_output_good_for_lx_reuse,
@@ -3629,7 +3630,7 @@ class TestSpanFloors(unittest.TestCase):
                 _work_distribution_op(op, max_cores=32)
             defer_work_division(graph)
             with self.assertRaises(Unsupported) as solve:
-                allocator._enumerate_core_divisions(op, 32, graph)
+                allocator._division_menus()._enumerate_core_divisions(op, 32, graph)
         self.assertEqual(str(solve.exception), str(no_solve.exception))
         # Raised by the fallback, not by the menu alone: dividing the deferred
         # op took it off the deferred set.
@@ -4080,7 +4081,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             built = allocator._build_cd_bound_buffers(
                 graph,
                 {},
-                allocator_module._DivisionMap(divisions, set()),
+                division_menus_module.DivisionMap(divisions, set()),
                 program=program,
             )
             solver = allocator.layout_planning(built, allocator.size)
@@ -4782,14 +4783,14 @@ class TestCoOptimizingAllocator(unittest.TestCase):
                 return_value=True,
             ),
             patch(
-                "torch_spyre._inductor.scratchpad.allocator._fixed_core_division",
+                "torch_spyre._inductor.optimizer.division_menus._fixed_core_division",
                 return_value=fixed,
             ),
             patch(
                 "torch_spyre._inductor.optimizer.division_menus._split_option_is_legal",
                 return_value=True,
             ),
-            patch.object(allocator, "_enumerate_core_divisions") as enumerate_divs,
+            patch.object(DivisionMenus, "_enumerate_core_divisions") as enumerate_divs,
         ):
             divisions = allocator._division_map(
                 graph, program=LoopProgram(graph)
@@ -5013,11 +5014,11 @@ class TestCoOptimizingAllocator(unittest.TestCase):
                 return_value=rw,
             ),
             patch(
-                "torch_spyre._inductor.scratchpad.allocator._fixed_core_division",
+                "torch_spyre._inductor.optimizer.division_menus._fixed_core_division",
                 return_value=fixed,
             ),
             patch(
-                "torch_spyre._inductor.scratchpad.allocator."
+                "torch_spyre._inductor.optimizer.division_menus."
                 "enumerate_work_division_candidates",
                 return_value=[],
             ),
@@ -5029,7 +5030,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
             # Not an enumeration, so a solver may not generate divisions for
             # this op: the committed one is all it is allowed.
             self.assertEqual(
-                allocator._enumerate_core_divisions(op, max_cores=32),
+                allocator._division_menus()._enumerate_core_divisions(op, max_cores=32),
                 ([fixed], False),
             )
 
@@ -5216,7 +5217,7 @@ class TestDeferredWorkDivision(unittest.TestCase):
             divided_by_pin: set[str] = set()
             splits: dict[str, dict[str, int]] = {}
             real_legal_fixed = allocator_module._legal_fixed_division
-            real_divide = allocator_module.divide_deferred_op
+            real_divide = division_menus_module.divide_deferred_op
             real_finalize = passes.finalize_work_division_for_scheduler
 
             def legal_fixed(op, fixed, reason):
@@ -5244,11 +5245,12 @@ class TestDeferredWorkDivision(unittest.TestCase):
                 stack.enter_context(
                     torch._inductor.config.patch(force_disable_caches=True)
                 )
+                for module in (allocator_module, division_menus_module):
+                    stack.enter_context(
+                        patch.object(module, "_legal_fixed_division", legal_fixed)
+                    )
                 stack.enter_context(
-                    patch.object(allocator_module, "_legal_fixed_division", legal_fixed)
-                )
-                stack.enter_context(
-                    patch.object(allocator_module, "divide_deferred_op", divide)
+                    patch.object(division_menus_module, "divide_deferred_op", divide)
                 )
                 stack.enter_context(
                     patch.object(
@@ -5554,7 +5556,7 @@ class TestFp8MatmulConsumerAlignment(unittest.TestCase):
         with (
             patch.object(allocator_module.config, "sencores", 32),
             patch.multiple(
-                allocator_module,
+                division_menus_module,
                 op_read_writes=lambda op: rw[op.name],
                 _fixed_core_division=lambda op: CoreDivisionAndTiling(fixed[op.name]),
                 _split_option_is_legal=lambda _, splits: splits != {n: 7},
@@ -5566,13 +5568,15 @@ class TestFp8MatmulConsumerAlignment(unittest.TestCase):
                 op_read_writes=lambda op: rw[op.name],
             ),
             patch.object(
-                self.allocator,
+                DivisionMenus,
                 "_enumerate_core_divisions",
                 return_value=([CoreDivisionAndTiling(s) for s in menu], True),
             ),
         ):
             consumer = _computed_buffer((4, 4096), "mul")
-            got = self.allocator._seed_aligned_division(consumer, mm, (), (), 32, {})
+            got = self.allocator._division_menus()._seed_aligned_division(
+                consumer, mm, (), (), 32, {}
+            )
         return None if got is None else got.splits
 
     def test_alignment_rule(self):
@@ -5612,6 +5616,7 @@ class TestFp8MatmulConsumerAlignment(unittest.TestCase):
                 division_menus_module,
                 ops_in_offset_mutation_component=lambda graph: set(),
                 _fused_layout_group_ops=lambda graph, seeds: group,
+                _fixed_core_division=lambda op: fixed,
                 _split_option_is_legal=lambda op, splits: True,
             ),
             patch.multiple(
@@ -5620,11 +5625,9 @@ class TestFp8MatmulConsumerAlignment(unittest.TestCase):
                 _fp8_matmul_consumer_seeds=lambda g: {
                     name: [ops["mm"]] for name in ("mul", "mul2", "kbi")
                 },
-                _fixed_core_division=lambda op: fixed,
-                _split_option_is_legal=lambda op, splits: True,
             ),
             patch.object(  # mul aligns; mul2 finds nothing and keeps its own
-                self.allocator,
+                DivisionMenus,
                 "_seed_aligned_division",
                 side_effect=lambda op, *_: aligned if op.name == "mul" else None,
             ) as align,

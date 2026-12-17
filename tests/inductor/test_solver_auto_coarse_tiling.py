@@ -56,10 +56,10 @@ from torch_spyre._inductor.loop_node import all_ops
 from torch_spyre._inductor.passes import CustomPreSchedulingPasses
 from torch_spyre._inductor.scratchpad import sa_cooptimizer as sa
 from torch_spyre._inductor.optimizer.division_menus import (
+    DivisionMenus,
     _spec_within_read_distance,
 )
 from torch_spyre._inductor.scratchpad.allocator import (
-    CoOptimizingAllocator,
     select_allocator,
 )
 from torch_spyre._inductor.scratchpad.coarse_tiling import (
@@ -827,7 +827,7 @@ class DiscoveryReadDistanceTests(unittest.TestCase):
         cfg = {**self._AUTO_CFG, **overrides}
         with ts_inductor_config.patch(cfg):
             alloc = select_allocator()
-            return alloc._tiling_candidates(op, cfg["sencores"])
+            return alloc._division_menus()._tiling_candidates(op, cfg["sencores"])
 
     def test_untiled_dropped_for_overspan_unhinted_op(self):
         op = _pointwise_op(_OVERFLOW_SHAPE)
@@ -876,7 +876,7 @@ class DiscoveryReadDistanceTests(unittest.TestCase):
 
         self.assertIn(unit_tile, self._candidates(op))
         with patch.object(
-            CoOptimizingAllocator,
+            DivisionMenus,
             "_readers_by_name",
             {op.get_name(): [reader]},
             create=True,
@@ -890,7 +890,7 @@ class DiscoveryReadDistanceTests(unittest.TestCase):
         op = _pointwise_op((1, 2, 16, 64))
         self.assertGreater(len(self._candidates(op)), 1)  # non-vacuity
         with patch.object(
-            CoOptimizingAllocator,
+            DivisionMenus,
             "_prescribed_ops",
             frozenset({op.get_operation_name()}),
             create=True,
@@ -972,7 +972,7 @@ def _hold_division_along_tiled_dim(cores: int):
     another footprint: two buffers the solve stacked then overlap, and one it
     merged in place do not, whichever of the two equal plans CP-SAT returned.
     """
-    enumerate_divisions = CoOptimizingAllocator._enumerate_core_divisions
+    enumerate_divisions = DivisionMenus._enumerate_core_divisions
 
     def held(alloc, op, max_cores, graph=None, tiling_menu=None):
         divisions, whole_space = enumerate_divisions(
@@ -986,7 +986,7 @@ def _hold_division_along_tiled_dim(cores: int):
         ]
         return (kept, False) if kept else (divisions, whole_space)
 
-    return patch.object(CoOptimizingAllocator, "_enumerate_core_divisions", held)
+    return patch.object(DivisionMenus, "_enumerate_core_divisions", held)
 
 
 @unittest.skipUnless(_HAS_ORTOOLS, "the cpsat solver needs ortools")
@@ -1025,7 +1025,7 @@ class TileOwnershipGroupingTests(unittest.TestCase):
                     return consumer_menu
 
                 stack.enter_context(
-                    patch.object(CoOptimizingAllocator, "_tiling_candidates", offered)
+                    patch.object(DivisionMenus, "_tiling_candidates", offered)
                 )
             stack.enter_context(torch.no_grad())
             stack.enter_context(t_inductor_config.patch(force_disable_caches=True))
@@ -1087,7 +1087,7 @@ class TileOwnershipGroupingTests(unittest.TestCase):
             return [TileSpec()]
 
         with (
-            patch.object(CoOptimizingAllocator, "_tiling_candidates", offered),
+            patch.object(DivisionMenus, "_tiling_candidates", offered),
             patch.object(read_back_allocation, "_read_buffer", tiled_d0),
         ):
             return self._compile(fn, args)
@@ -1227,7 +1227,7 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         def offered(alloc, op, max_cores):
             return [unit_tile] if _reads_graph_inputs_only(op) else [TileSpec()]
 
-        with patch.object(CoOptimizingAllocator, "_tiling_candidates", offered):
+        with patch.object(DivisionMenus, "_tiling_candidates", offered):
             cpu, device, tiling = self._compile(lambda x, y: (x + y) * 2, (x, y))
         self._assert_close(device, cpu)
         nests = list(_nests(tiling).values())
@@ -1316,7 +1316,7 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         def offered(alloc, op, max_cores):
             return [unit_tile]
 
-        with patch.object(CoOptimizingAllocator, "_tiling_candidates", offered):
+        with patch.object(DivisionMenus, "_tiling_candidates", offered):
             cpu, device, tiling = self._compile(lambda x, y: (x + y) * 2 + 1, (x, y))
         self._assert_close(device, cpu)
         (nest,) = _nests(tiling).values()
@@ -1340,7 +1340,7 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         def offered(alloc, op, max_cores):
             return [unit_rows] if _reads_graph_inputs_only(op) else [_D0_BY_4]
 
-        with patch.object(CoOptimizingAllocator, "_tiling_candidates", offered):
+        with patch.object(DivisionMenus, "_tiling_candidates", offered):
             cpu, device, tiling = self._compile(lambda x, y: (x + y) * 2, (x, y))
         self._assert_close(device, cpu)
         self.assertEqual(len(_nests(tiling)), 2, _describe(tiling))
@@ -1389,7 +1389,7 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         def offered(alloc, op, max_cores):
             return [halves] if _reads_graph_inputs_only(op) else [unit_rows]
 
-        with patch.object(CoOptimizingAllocator, "_tiling_candidates", offered):
+        with patch.object(DivisionMenus, "_tiling_candidates", offered):
             cpu, device, tiling = self._compile(
                 lambda x, y: (x + y)[:64].repeat(1, 2, 1) * 2, (x, y)
             )
@@ -1412,7 +1412,7 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         def offered(alloc, op, max_cores):
             return [reduced_halves] if _reads_graph_inputs_only(op) else [unit_rows]
 
-        with patch.object(CoOptimizingAllocator, "_tiling_candidates", offered):
+        with patch.object(DivisionMenus, "_tiling_candidates", offered):
             cpu, device, tiling = self._compile(
                 lambda x: x.sum(dim=1)[:64].repeat(1, 2, 1) * 2, (x,)
             )
@@ -1443,7 +1443,7 @@ class TileOwnershipGroupingTests(unittest.TestCase):
                 return [TileSpec()]
             return [_D0_BY_4]
 
-        with patch.object(CoOptimizingAllocator, "_tiling_candidates", offered):
+        with patch.object(DivisionMenus, "_tiling_candidates", offered):
             cpu, device, tiling = self._compile(fn, (x, y))
         self._assert_close(device, cpu)
         nests = [self._model_ops(nest) for nest in _nests(tiling).values()]
@@ -1754,9 +1754,7 @@ class PaddedBufferTilingTests(unittest.TestCase):
             {1: 12},
             spec,
             lambda t: t.sum(dim=1, keepdim=True) * 2,
-            tiling_patch=patch.object(
-                CoOptimizingAllocator, "_tiling_candidates", offered
-            ),
+            tiling_patch=patch.object(DivisionMenus, "_tiling_candidates", offered),
         )
         nests = list(_nests(tiling).values())
         self.assertEqual(len(nests), 1, _describe(tiling))
@@ -1766,7 +1764,7 @@ class PaddedBufferTilingTests(unittest.TestCase):
         # 10 rows padded to 12: 3 tiles of 4 and 4 of 3 both reach 12, so the
         # menu offers them beside the divisors; over the unpadded input it
         # offers the divisors alone.
-        real = CoOptimizingAllocator._tiling_candidates
+        real = DivisionMenus._tiling_candidates
         menus: dict[str, list] = {}
 
         def recording(alloc, op, max_cores):
@@ -1782,7 +1780,7 @@ class PaddedBufferTilingTests(unittest.TestCase):
                     (10, 64),
                     padded,
                     tiling_patch=patch.object(
-                        CoOptimizingAllocator, "_tiling_candidates", recording
+                        DivisionMenus, "_tiling_candidates", recording
                     ),
                 )
                 (menu,) = menus.values()

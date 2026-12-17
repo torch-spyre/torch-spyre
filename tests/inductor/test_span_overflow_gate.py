@@ -839,7 +839,7 @@ def test_plan_allocation_passes_the_menus_to_the_candidates_and_the_solve():
     """The menus reach ``_division_map``, which builds the candidates, and
     ``_solve``, which prices them."""
     allocator, calls, menus = _cpsat_allocator(), MagicMock(), {"buf0": (_D0,)}
-    calls.divide.return_value = allocator_module._DivisionMap({}, set())
+    calls.divide.return_value = division_menus_module.DivisionMap({}, set())
     calls.solve.side_effect = StopIteration
     with (
         mock.patch.multiple(
@@ -901,13 +901,12 @@ def test_an_op_with_a_menu_is_offered_its_menu(auto):
     from torch._inductor.ir import ComputedBuffer, Pointwise
 
     op = MagicMock(spec=ComputedBuffer, data=MagicMock(spec=Pointwise))
-    allocator_class = allocator_module.CoOptimizingAllocator
-    owner = MagicMock(spec=allocator_class)
+    owner = MagicMock(spec=division_menus_module.DivisionMenus)
     enumerate_splits = MagicMock(return_value=[{}])
     with (
         config.patch({"auto_coarse_tiling": auto}),
         mock.patch.multiple(
-            allocator_module,
+            division_menus_module,
             enumerate_work_division_candidates=enumerate_splits,
             _core_division=lambda op,
             splits,
@@ -920,7 +919,7 @@ def test_an_op_with_a_menu_is_offered_its_menu(auto):
             lambda op, spec: (["d"] * len(spec.axes), None),
         ),
     ):
-        divisions, _ = allocator_class._enumerate_core_divisions(
+        divisions, _ = division_menus_module.DivisionMenus._enumerate_core_divisions(
             owner, op, 4, tiling_menu=(_D0, _D1)
         )
     assert [d.tiling for d in divisions] == [_D0, _D1]
@@ -1024,8 +1023,9 @@ def test_the_allocator_asks_the_enumerator_for_one_level_only():
     """The SA co-optimizer raises rather than falls back when the apply refuses a
     tiling, so the search must not offer one the lowering will refuse (#6088).
 
-    Runs the allocator's two real entry points, ``_tiling_candidates`` (the menu)
-    and ``_division_space`` (the solver's tiling space), on a stand-in ``self``, with
+    Runs the two real entry points, ``DivisionMenus._tiling_candidates`` (the menu)
+    and the allocator's ``_division_space`` (the solver's tiling space), on a
+    stand-in ``self``, with
     the enumerator mocked. Each must reach it, and pass that bound. The enumerator's
     own behaviour at ``max_dims=1`` is tested in
     ``test_enumerate_tilings.test_max_dims_one_gives_no_nested_specs``."""
@@ -1042,6 +1042,7 @@ def test_the_allocator_asks_the_enumerator_for_one_level_only():
         _get_op_name=lambda o: "pointwise",
         _solver_chooses_tilings=True,
     )
+    menus = SimpleNamespace(_tilings_from_menu=True)
     calls = MagicMock()
     calls.options.return_value = [TileSpec()]
     calls.space.return_value = None
@@ -1052,10 +1053,12 @@ def test_the_allocator_asks_the_enumerator_for_one_level_only():
             enumerate_tile_options=calls.options,
             build_tiling_space=calls.space,
         ),
+        mock.patch.object(
+            division_menus_module, "op_short_name", lambda o: "pointwise"
+        ),
     ):
-        allocator_class = allocator_module.CoOptimizingAllocator
-        allocator_class._tiling_candidates(allocator, op, 4)
-        allocator_class._division_space(allocator, op)
+        division_menus_module.DivisionMenus._tiling_candidates(menus, op, 4)
+        allocator_module.CoOptimizingAllocator._division_space(allocator, op)
 
     assert MAX_SEARCH_TILE_DEPTH == 1
     assert calls.mock_calls == [
@@ -1066,7 +1069,7 @@ def test_the_allocator_asks_the_enumerator_for_one_level_only():
 
 def test_no_third_enumerator_call_in_the_allocator_escapes_the_bound():
     """The test above covers the two known call sites. This is the structural
-    backstop for a new one: every call to the enumerator in ``allocator.py`` must
+    backstop for a new one: every call to the enumerator in ``allocator.py`` and ``division_menus.py`` must
     pass ``max_dims=MAX_SEARCH_TILE_DEPTH``, and so must the two in
     ``coarse_tiling.py``: the one that builds the tiling space the span-overflow
     menus are checked against, and the one that generates their candidates.
@@ -1086,7 +1089,7 @@ def test_no_third_enumerator_call_in_the_allocator_escapes_the_bound():
             in ("enumerate_tile_options", "build_tiling_space")
         ]
 
-    calls = enumerator_calls(allocator)
+    calls = enumerator_calls(allocator) + enumerator_calls(division_menus_module)
     assert len(calls) == 2, [ast.unparse(c)[:60] for c in calls]
     menu_calls = enumerator_calls(coarse_tiling)
     assert len(menu_calls) == 2, [ast.unparse(c)[:60] for c in menu_calls]

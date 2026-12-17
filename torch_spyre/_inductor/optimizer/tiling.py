@@ -98,7 +98,7 @@ class TileSpec:
 
         A K tiling adds up partial results tile by tile, which is numerically
         fragile on some ops, such as softmax's max and sum. So auto coarse
-        tiling (``CoOptimizingAllocator._tiling_candidates``) offers only clean
+        tiling (``DivisionMenus._tiling_candidates``) offers only clean
         tilings. A span-overflow menu also offers K tilings, but only where
         ``_reduction_range_tiling_active`` holds. That is the gate the planner
         uses before it tiles an op's reduction range itself, so the solve gets

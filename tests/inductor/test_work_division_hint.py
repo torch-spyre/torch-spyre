@@ -83,6 +83,7 @@ from torch_spyre._inductor.op_spec import (
 from torch_spyre._inductor.pass_utils import PerCoreView
 import torch_spyre._inductor.optimizer.buffer_reader as reader_module
 import torch_spyre._inductor.scratchpad.allocator as allocator_module
+from torch_spyre._inductor.optimizer import division_menus as division_menus_module
 from torch_spyre._inductor.optimizer.buffer_reader import restickify_barrier
 from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
 from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
@@ -1000,7 +1001,7 @@ def test_joint_allocation_does_not_consume_fixed_plan_handoff():
     allocator = allocator_module.CoOptimizingAllocator(FirstFitLayoutSolver, 256)
     graph = _allocation_graph()
     program = LoopProgram(graph.operations, input_names=())
-    division_map = allocator_module._DivisionMap({}, set())
+    division_map = division_menus_module.DivisionMap({}, set())
     allocator._optimization_graph = SpyreOptimizationGraph(solve=SolveFacts())
     with (
         mock_patch.object(allocator, "_division_map", return_value=division_map),

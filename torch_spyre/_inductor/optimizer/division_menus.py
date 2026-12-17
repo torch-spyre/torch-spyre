@@ -18,8 +18,8 @@ committed division, and the candidate divisions of the rest."""
 
 from __future__ import annotations
 
-from collections.abc import Iterable
-from typing import Optional
+from collections.abc import Iterable, Sequence
+from typing import NamedTuple, Optional
 
 import sympy
 from torch._inductor.dependencies import MemoryDep
@@ -28,7 +28,9 @@ from torch._inductor.ir import (
     ComputedBuffer,
     MutationLayoutSHOULDREMOVE,
     Operation,
+    Pointwise,
     Reduction,
+    Scan,
 )
 
 from torch_spyre._inductor import config
@@ -41,7 +43,9 @@ from torch_spyre._inductor.constants import (
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.ir import FixedTiledLayout
 from torch_spyre._inductor.logging_utils import get_inductor_logger
+from torch_spyre._inductor.loop_facts import is_looped
 from torch_spyre._inductor.loop_node import all_ops
+from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.padding import is_restickify_op
 from torch_spyre._inductor.pass_utils import (
     concretize_expr,
@@ -49,10 +53,13 @@ from torch_spyre._inductor.pass_utils import (
     is_cpu_host_buffer,
     iteration_space_from_op,
     op_read_writes,
+    op_short_name,
     _is_matmul_op,
 )
 from torch_spyre._inductor.read_copy_elision import ReadCopyElisionRecord
 from torch_spyre._inductor.optimizer.tiling import TileSpec
+from torch_spyre._inductor.scratchpad.coarse_tiling import MAX_SEARCH_TILE_DEPTH
+from torch_spyre._inductor.scratchpad.lx_relayout import core_domain_rejection
 from torch_spyre._inductor.scratchpad.plan_solver import CoreDivisionAndTiling
 from torch_spyre._inductor.scratchpad.utils import (
     dep_has_constant_offset,
@@ -62,6 +69,9 @@ from torch_spyre._inductor.views import stick_dims_from_size
 from torch_spyre._inductor.wsr.loop_tiling_common import is_uneven_tiling
 from torch_spyre._inductor.work_division import (
     _core_division,
+    build_residency_edge,
+    divide_deferred_op,
+    enumerate_work_division_candidates,
     hard_domain_violation,
     has_resolved_work_div_hint,
     span_floors,
@@ -146,7 +156,7 @@ def _fused_layout_group_ops(
     can hand the group's members incompatible divisions and corrupt the shared
     per-core addressing/scheduling, so the caller pins the whole group to its
     fixed (work-division) division (except an fp8 consumer that
-    :meth:`CoOptimizingAllocator._seed_aligned_division` aligns to its matmul).
+    :meth:`DivisionMenus._seed_aligned_division` aligns to its matmul).
     Two op kinds need this identical treatment:
 
     * ``keepbyindex`` / ``maskbyindex`` reproduce a fragile multi-stick search
@@ -805,3 +815,314 @@ def _drop_read_distance_violations(
             "candidate tiling overflow it."
         )
     return surviving
+
+
+def _upstream_core_division(
+    graph: GraphLowering | None, op: Operation
+) -> CoreDivisionAndTiling:
+    """:func:`_fixed_core_division`, for a pin.
+
+    When work division was left to the joint solve (``defer_work_division``),
+    ``op`` has no split from it yet, so divide it first: a pinned op keeps the
+    split work division would have committed. Without ``graph``, nothing is
+    divided.
+    """
+    if graph is not None:
+        divide_deferred_op(graph, op)
+    return _fixed_core_division(op)
+
+
+class DivisionMap(NamedTuple):
+    """Every op's core-division candidates, and which of those lists are the
+    whole legal space.
+
+    A generated division has to be one the enumeration would have carried, so a
+    solver may only generate for an op in ``enumerated``. An op pinned to its
+    committed division (an offset-mutation component) or one whose candidates
+    came from the pruning heuristic is deliberately narrower than its legal
+    space, and is absent.
+    """
+
+    divisions: dict[str, list[CoreDivisionAndTiling]]
+    enumerated: set[str]
+
+
+class DivisionMenus:
+    """How the joint solve's core-division candidates are enumerated.
+
+    ``prune`` takes the heuristic candidates of the exhaustive search;
+    ``tilings_from_menu`` offers coarse tilings on the menu, as the solver asks.
+    """
+
+    def __init__(self, *, prune: bool, tilings_from_menu: bool) -> None:
+        self.prune = prune
+        self._tilings_from_menu = tilings_from_menu
+
+    def read_graph(
+        self,
+        graph: GraphLowering,
+        operations: Sequence[Operation],
+        program: LoopProgram,
+    ) -> None:
+        """Read the graph-level facts tilings are offered by: whether an op sits
+        inside a for_each_tile region, and who reads its output. ``program`` is
+        ``graph``'s; the regions are read from it."""
+        self._prescribed_ops: frozenset[str] = frozenset()
+        self._readers_by_name: dict[str, list[Operation]] = {}
+        if config.auto_coarse_tiling and self._tilings_from_menu:
+            from torch_spyre._inductor.scratchpad.coarse_tiling import (
+                prescribed_regions,
+            )
+
+            program.check_current(graph, where="DivisionMenus.read_graph")
+            self._prescribed_ops = frozenset(
+                name for region in prescribed_regions(program) for name in region.names
+            )
+            for reader in operations:
+                for name in {dep.name for dep in reader.get_read_writes().reads}:
+                    self._readers_by_name.setdefault(name, []).append(reader)
+
+    def _seed_aligned_division(
+        self,
+        op: Operation,
+        seeds: list[Operation],
+        profiles: tuple[dict[int, int], ...],
+        matmul_roles: tuple[dict[str, int], ...],
+        max_cores: int,
+        prep_cache: dict,
+        graph: GraphLowering | None = None,
+        tiling_menu: Sequence[TileSpec] | None = None,
+    ) -> Optional[CoreDivisionAndTiling]:
+        """A division for an fp8 matmul consumer that slices the matmul output
+        the way the matmul does, or ``None`` to keep the consumer's fixed one.
+
+        Work division sizes the matmul on its FP8 sticks and the consumer on its
+        fp16 sticks, so the two fixed divisions can differ (M=1, N=14336: 28 vs
+        32 cores). The fp8 layout group pins both, and when no relayout can
+        bridge the two core domains the matmul output can never be LX-resident.
+        In that case only, the consumer takes the most-cores candidate of its
+        ordinary menu whose view of the output matches the matmul's.
+
+        With ``graph``, both fixed divisions are the ones work division commits,
+        dividing either op first if its work division was deferred
+        (:func:`_upstream_core_division`). ``tiling_menu`` is the consumer's
+        span-overflow menu, if it has one.
+        """
+        if len(seeds) != 1:
+            return None
+        seed = seeds[0]
+        edge = build_residency_edge(
+            seed.name, seed, op, op_read_writes(op).reads, None, prep_cache
+        )
+        if edge is None:
+            return None
+        seed_div = _upstream_core_division(graph, seed)
+        fixed = _upstream_core_division(graph, op)
+        if edge.match_pairs([seed_div], [fixed]):
+            return None
+        src, dst = seed_div.cores_used, fixed.cores_used
+        if core_domain_rejection(src, dst) is None and dst % src == 0:
+            return None
+        if self.prune:
+            menu = [
+                _core_division(op, splits)
+                for splits in _legal_split_options(
+                    op, _enum_split_options(op, profiles, matmul_roles)
+                )
+            ]
+        else:
+            menu, _ = self._enumerate_core_divisions(op, max_cores, graph, tiling_menu)
+        menu = [
+            d
+            for d in menu
+            if d.cores_used <= max_cores and _split_option_is_legal(op, d.splits)
+        ]
+        pairs = edge.match_pairs([seed_div], menu)
+        matched = sorted({j for _, j in pairs})
+        if not matched:
+            return None
+        aligned = max((menu[j] for j in matched), key=lambda d: d.cores_used)
+        logger.debug(
+            "align %s to fp8 matmul %s: %s -> %s",
+            op.name,
+            seed.name,
+            fixed.label,
+            aligned.label,
+        )
+        return aligned
+
+    def _enumerate_core_divisions(
+        self,
+        op: Operation,
+        max_cores: int,
+        graph: GraphLowering | None = None,
+        tiling_menu: Sequence[TileSpec] | None = None,
+    ) -> tuple[list[CoreDivisionAndTiling], bool]:
+        """Enumerate and deduplicate symbol-keyed candidates for one operation,
+        with whether they are the *whole* legal cross product.
+
+        Operations without an enumerable concrete iteration space retain their
+        committed division, and say so (see :class:`DivisionMap`); with
+        ``graph``, one whose work division was deferred is divided first (see
+        :func:`_upstream_core_division`). Deduplication uses local symbol names
+        only within this operation; cross-operation compatibility is derived
+        from ``PerCoreView`` instead.
+
+        An op with a span-overflow menu (``tiling_menu``) is offered the menu's
+        tilings, whatever ``auto_coarse_tiling`` says. Every other op is offered
+        :meth:`_tiling_candidates`.
+        """
+
+        def fixed() -> list[CoreDivisionAndTiling]:
+            # Only a pin reads the committed division, so a deferred op is
+            # divided here, never for a menu the solve chooses from.
+            return [_upstream_core_division(graph, op)]
+
+        if not isinstance(op, ComputedBuffer) or not isinstance(
+            op.data, (Pointwise, Scan, Reduction)
+        ):
+            return fixed(), False
+        tilings: Sequence[TileSpec]
+        if tiling_menu is not None:
+            # A span-overflow menu holds no untiled option, so the op's untiled
+            # frame (whose span floors may be illegal) is never enumerated.
+            tilings = tiling_menu
+            candidates = []
+        else:
+            try:
+                candidates = enumerate_work_division_candidates(op, max_cores)
+            except Unsupported as exc:
+                return _legal_fixed_division(op, fixed(), str(exc)), False
+            tilings = self._tiling_candidates(op, max_cores)
+        cds: list[CoreDivisionAndTiling] = []
+        seen: set[tuple] = set()
+        # Each tiling option gets its own division enumeration: the legal split
+        # set is tiling-relative -- a tiled dim has fewer/other divisors and a
+        # smaller per-core span. The untiled option reuses the already-enumerated
+        # `candidates`; a non-empty option re-enumerates on the tiled frame.
+        # Divisions are symbol-keyed and a tiling rescales indices without
+        # renaming loop symbols, so both frames' keys are directly comparable.
+        for tiling in tilings:
+            tile_splits: tuple[tuple[sympy.Symbol, int], ...] = ()
+            if tiling.is_untiled:
+                tiled_candidates = candidates
+            else:
+                from torch_spyre._inductor.scratchpad.coarse_tiling import (
+                    try_resolve_tile_axis_loop_vars,
+                )
+
+                loop_vars, reason = try_resolve_tile_axis_loop_vars(op, tiling)
+                if loop_vars is None:
+                    logger.debug(
+                        "skip tiling %s for %s: %s", tiling.label, op.name, reason
+                    )
+                    continue
+                tile_splits = tuple(
+                    (sym, axis.count) for sym, axis in zip(loop_vars, tiling.axes)
+                )
+                try:
+                    tiled_candidates = enumerate_work_division_candidates(
+                        op, max_cores, tiling=tiling
+                    )
+                except Unsupported as exc:
+                    logger.debug(
+                        "skip tiled division for %s under %s: %s",
+                        op.name,
+                        tiling.label,
+                        exc,
+                    )
+                    continue
+            for candidate in tiled_candidates:
+                division = _core_division(op, candidate, tiling, tile_splits)
+                key = (
+                    tuple(
+                        sorted(
+                            division.splits.items(),
+                            key=lambda item: str(item[0]),
+                        )
+                    ),
+                    division.reduction_syms,
+                    tiling,
+                )
+                if key not in seen:
+                    seen.add(key)
+                    cds.append(division)
+        if cds:
+            return cds, True
+        return _legal_fixed_division(op, fixed(), "no enumerable candidate"), False
+
+    def _tiling_candidates(self, op: Operation, max_cores: int) -> list[TileSpec]:
+        """Coarse-tiling options to pair with ``op``'s divisions.
+
+        Unless ``auto_coarse_tiling`` is on and the solver takes its tilings off
+        this menu (``tilings_from_menu()``) the only option is the untiled
+        ``TileSpec``, so enumeration and every downstream plan stay
+        bit-identical to today. When it does, the op is offered the
+        output-axis tilings it could take, minus any whose per-core read span
+        would still exceed the read-distance limit (``MAX_SPAN_BYTES``); the
+        untiled option is dropped too when the op's own full-size read
+        overflows, and an op with no fitting tiling raises ``Unsupported`` (see
+        :func:`_drop_read_distance_violations`).
+
+        Filtered by op kind:
+
+        - **Restickify** offers nothing: no tiling form is correct
+          post-stickification.
+        - **Everything else** -- pointwise, reduction, *and matmul* -- offers only
+          output-axis tilings (``is_clean``). That single filter, plus the
+          enumerator's refusal to emit the stick (innermost) dim, already drops
+          the numerically fragile forms for every op kind, so matmul needs no
+          guard of its own: a matmul's K/reduction axis is not an output axis and
+          is excluded (reduction tiling routes through the accumulator/combine
+          path, ~2 orders off CPU -- see ``_mlp_case``), and its N/stick dim is
+          never emitted. What remains for a matmul is row/M-axis output tiling,
+          which is correct and backend-accepted (see
+          ``test_hint_matmul_row_tiling``), so a discovered tiling on that axis
+          is honored the same as for any other op.
+
+        (The ``_resize_device_layout`` gap #3218 that rejects a tile-sized read
+        copy is confined to the span-overflow path, where a matmul feeds a
+        differently-shaped consumer -- a separate mechanism, still xfailed, not
+        reached by the ordinary M-axis output tiling offered here.)
+
+        An op already tiled (``is_looped`` -- by the ``spyre_hint`` pass
+        pre-stickification, a ``for_each_tile`` loop, or a prior apply) is left
+        untouched, so the solve never re-tiles or un-tiles it, and so is every
+        other op inside a ``for_each_tile`` region (``_prescribed_ops``): the
+        user's loop covers it even where no level stamped it. The solve reads no
+        hints of its own.
+        """
+        untiled = [TileSpec()]
+        if not (config.auto_coarse_tiling and self._tilings_from_menu):
+            return untiled
+        if is_looped(op):
+            return untiled
+        if op.get_operation_name() in getattr(self, "_prescribed_ops", ()):
+            return untiled
+        if op_short_name(op) == "restickify":
+            return untiled
+        from torch_spyre._inductor.wsr.enumerate_tilings import enumerate_tile_options
+
+        try:
+            # enumerate_tile_options returns untiled first; the is_clean filter
+            # keeps it and the output-only specs, preserving that order.
+            readers = getattr(self, "_readers_by_name", {}).get(op.get_name(), ())
+            options = [
+                t
+                for t in enumerate_tile_options(
+                    op, max_dims=MAX_SEARCH_TILE_DEPTH, readers=readers
+                )
+                if t.is_clean
+            ]
+        except Unsupported:
+            options = list(untiled)
+
+        # Discovery offers the op tilings the solve is free to pick, but
+        # the CP-SAT cost model carries no span term, so a discovered TileSpec is
+        # never otherwise checked against the hardware read-distance limit
+        # (MAX_SPAN_BYTES) the span-overflow planner enforces. Drop any candidate
+        # whose per-core read span would still overflow that limit -- including
+        # the untiled option when the op's own full-size read overflows -- so the
+        # solve can never choose a tiling that reintroduces the very span
+        # violation coarse tiling exists to prevent, and abort when none fit.
+        return _drop_read_distance_violations(op, options, max_cores)
