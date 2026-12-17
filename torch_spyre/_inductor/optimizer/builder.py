@@ -41,6 +41,7 @@ from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.scratchpad.boundary_clones import validated_drain_plans
 from torch_spyre._inductor.optimizer.buffer_reader import read_solve_facts
 from torch_spyre._inductor.optimizer.division_menus import DivisionMenus
+from torch_spyre._inductor.optimizer.division_pairs import read_division_pairs
 from torch_spyre._inductor.optimizer.flags import PortFact, common, union
 from torch_spyre._inductor.optimizer.graph import (
     DataEdge,
@@ -284,13 +285,18 @@ class _Build:
             return
         assert self.solve is not None, "the division menus are read with the solve"
         entry_of: dict[str, OpNode | Restickify] = {**self.node_of, **self.step_of}
-        for name, menu in self.menus.build(
+        menus = self.menus.build(
             self.lowering,
             program=self.solve.program,
             allow_deferred_read_candidates=True,
             span_overflow_menus=self.span_overflow_menus,
-        ).items():
+        )
+        for name, menu in menus.items():
             entry_of[name].division_menu = menu
+        assert self.graph.solve is not None
+        self.graph.solve.pairs = read_division_pairs(
+            self.lowering, menus, self.graph.solve
+        )
 
     def _read_names(self) -> Iterable[str]:
         for op in self.leaf_ops:

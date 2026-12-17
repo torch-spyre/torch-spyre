@@ -265,7 +265,7 @@ def restickify_barrier(
     Only the placement path (``division_is_fixed=True``) calls this: it
     has one committed division per op and no other mechanism to catch a
     cross-core restickify read. The joint path skips it -- the solver's
-    own per-candidate residency gate (``_cd_parent_matches`` /
+    own per-candidate residency gate (``read_division_pairs`` /
     ``constrain_residency``) subsumes it there, correctly, over every
     division the solver could actually choose (see the call sites for
     why testing it here, against whatever division the op happens to

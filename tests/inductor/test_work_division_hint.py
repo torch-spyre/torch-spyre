@@ -1001,7 +1001,7 @@ def test_joint_allocation_does_not_consume_fixed_plan_handoff():
     allocator = allocator_module.CoOptimizingAllocator(FirstFitLayoutSolver, 256)
     graph = _allocation_graph()
     program = LoopProgram(graph.operations, input_names=())
-    division_map = division_inputs_module.DivisionMap({}, set())
+    division_map = division_inputs_module.DivisionMap({}, set(), {})
     allocator._optimization_graph = SpyreOptimizationGraph(solve=SolveFacts())
     with (
         mock_patch.object(

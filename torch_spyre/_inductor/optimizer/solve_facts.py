@@ -78,17 +78,35 @@ class BufferFacts:
     untiled_bar: str | None = None
 
 
+PairTable = tuple[tuple[int, int], ...]
+
+
+@dataclass(eq=False)
+class DivisionPairs:
+    """The division pairs the solve may use, indexed over every op's full menu (a
+    menu that may be pinned lists the pin last), so the solve keeps the pairs of the
+    entries it keeps.
+
+    ``producers`` is keyed by consumer, then by the producer it reads: the (producer,
+    consumer) menu entries that slice the producer's buffer alike. A producer with no
+    entry can host no residency for that consumer.
+    """
+
+    producers: dict[str, dict[str, PairTable]] = field(default_factory=dict)
+
+
 @dataclass(eq=False)
 class SolveFacts:
     """Every buffer's facts, the ops in program order and then the graph inputs.
 
     ``drain_plans`` holds the post-loop drains the solve validated, by storage name.
     Only a solve that chooses the work division plans any. ``output_names`` holds the
-    graph outputs."""
+    graph outputs. ``pairs`` is filled once the graph holds the division menus."""
 
     buffers: dict[str, BufferFacts] = field(default_factory=dict)
     drain_plans: dict[str, DrainPlan] = field(default_factory=dict)
     output_names: frozenset[str] = frozenset()
+    pairs: DivisionPairs = field(default_factory=DivisionPairs)
 
 
 @dataclass(frozen=True)

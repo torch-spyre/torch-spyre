@@ -40,7 +40,6 @@ from torch_spyre._inductor.work_division import (
     OpSplitSpace,
     ResidencyEdge,
     build_op_split_space,
-    build_residency_edge,
     divide_deferred_ops,
     _completed_reduction_for_div,
     _reduction_syms,
@@ -78,6 +77,7 @@ from torch_spyre._inductor.optimizer.solver_inputs import (
     lifetimes_by_name,
     op_buffer_names,
     placement_buffers,
+    producer_division_pairs,
     residency_by_buffer,
     solve_facts,
     uses_by_name,
@@ -87,6 +87,7 @@ from torch_spyre._inductor.scratchpad.boundary_clones import (
     _drained_accesses,
 )
 from torch_spyre._inductor.optimizer.apply_plan import apply_plan
+from torch_spyre._inductor.optimizer.division_pairs import parent_residency_edges
 from torch_spyre._inductor.optimizer.division_menus import (
     DivisionMenus,
 )
@@ -1135,6 +1136,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                     name,
                 )
                 divisions[name] = [fixed]
+                if division_map.menu_indices is not None:
+                    division_map.menu_indices[name] = [menu.pin_index]
                 division_map.enumerated.discard(name)
             # Menus affect input clones and relayouts. Rebuild their actual
             # allocation context and recheck the remaining expanded reads.
@@ -1727,6 +1730,11 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         (see :attr:`_solver_generates_divisions`) -- its op's split space.
         """
         divisions = division_map.divisions
+        indices = (
+            {name: list(range(len(divs))) for name, divs in divisions.items()}
+            if division_map.menu_indices is None
+            else division_map.menu_indices
+        )
         # Per-plan interning of relayout destination views, per parent (see
         # _cd_parent_relayouts): group ids are only meaningful within one plan.
         relayout_view_groups: dict[str, dict[object, int]] = {}
@@ -1876,11 +1884,26 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 for parent in info.read_names
                 if output_name not in drained_accesses.get(parent, ())
             ]
-            residency_edges = self._parent_residency_edges(
-                op, parent_proj, op_by_name, prep_cache, residency_by_buf, graph=graph
+            # Only the annealer reads the edges, and they hold IR, so they are
+            # built from the lowering here; the pairs come from the graph.
+            residency_edges = (
+                parent_residency_edges(
+                    op,
+                    parent_proj,
+                    op_by_name,
+                    prep_cache,
+                    residency_by_buf,
+                    graph=graph,
+                )
+                if self._solver_generates_divisions
+                else {}
             )
-            cd_parent_matches = self._cd_parent_matches(
-                residency_edges, buf_divisions, divisions
+            cd_parent_matches = producer_division_pairs(
+                self._optimization_graph,
+                output_name,
+                parent_proj,
+                indices,
+                residency_by_buf,
             )
 
             # A for_each_tile update writes through a MutationLayout whose
@@ -2479,69 +2502,6 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         return clone_divs, matches
 
     @staticmethod
-    def _parent_residency_edges(
-        consumer_op: Optional[Operation],
-        parent_names: list[str],
-        op_by_name: dict[str, Operation],
-        prep_cache: dict,
-        residency_by_buf: dict[str, Optional[str]],
-        *,
-        graph: GraphLowering | None = None,
-    ) -> dict[str, ResidencyEdge]:
-        """One :class:`ResidencyEdge` per divided producer this op reads, which
-        decides both which candidate pairs are compatible and which producers
-        are excluded from matching altogether. A producer with no entry can host
-        no residency for this consumer at all."""
-        if consumer_op is None:
-            return {}
-        consumer_reads = op_read_writes(consumer_op).reads
-        edges: dict[str, ResidencyEdge] = {}
-        for parent in parent_names:
-            if parent not in op_by_name:
-                continue
-            # A padded contraction is legal only through the separately
-            # certified physical-width copy, never a direct slicing match.
-            if prefix_lx_contraction_axis(op_by_name[parent], consumer_op) is not None:
-                continue
-            edge = build_residency_edge(
-                parent,
-                op_by_name[parent],
-                consumer_op,
-                consumer_reads,
-                residency_by_buf.get(parent, "not in graph"),
-                prep_cache,
-                local_read_geometry=local_lx_read_geometry(
-                    graph, op_by_name[parent], consumer_op
-                )
-                if graph is not None
-                else None,
-            )
-            if edge is not None:
-                edges[parent] = edge
-        return edges
-
-    def _cd_parent_matches(
-        self,
-        edges: dict[str, ResidencyEdge],
-        consumer_divs: list[CoreDivisionAndTiling],
-        divisions: dict[str, list[CoreDivisionAndTiling]],
-    ) -> dict[str, list[tuple[int, int]]]:
-        """Physical slicing-match pairs for each divided producer this op reads:
-        the pair-table materialization of :meth:`_parent_residency_edges`.
-
-        The pairing is the per-core-view comparison ``get_ncores_for_buffers``
-        uses -- correct across reductions/reshapes, where a coeff-keyed
-        signature would conflate axes.
-        """
-        return {
-            parent: edge.match_pairs(
-                divisions[parent],
-                consumer_divs,
-            )
-            for parent, edge in edges.items()
-        }
-
-    @staticmethod
     def _cap_relayout_groups(
         parent: str,
         consumer: str,
@@ -2573,7 +2533,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         certified at materialization.
 
         ``pinned_consumer_divisions`` (divisions another parent already
-        matches for free, per ``_cd_parent_matches``) are kept regardless of
+        matches for free, per ``producer_division_pairs``) are kept regardless of
         cost rank: cost alone can't see that reaching one of them lets every
         parent land on the same division, so the cap must not drop it.
         """
@@ -2699,7 +2659,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
     ) -> dict[str, list[RelayoutCandidate]]:
         """Priced relayout candidates for each divided producer this op reads.
 
-        Sibling of :meth:`_cd_parent_matches`: where that method records the
+        Sibling of :func:`producer_division_pairs`: where that records the
         division pairs whose per-core views are EQUAL (residency is free), this
         one records the pairs whose views DIFFER but are relayout-compatible -
         the producer could stay LX-resident by paying a shuffle - as
@@ -2716,7 +2676,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         on the solver's ``decides_lx_relayouts``, ``config.lx_planner_relayout``
         and ``config.lx_solver_relayout``.
 
-        ``cd_parent_matches`` (the caller's own ``_cd_parent_matches`` result)
+        ``cd_parent_matches`` (the caller's own ``producer_division_pairs`` result)
         gives a coarse-tiled parent's cap-and-rank step the other parents'
         already-free divisions, so it won't drop the one group that would let
         this parent join them.
@@ -2776,7 +2736,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 local_lx_subrange_geometry(graph, parent_op, consumer_op) is not None
             )
             parent_divs = divisions[parent]
-            # Same per-candidate view screens as _cd_parent_matches: the source
+            # Same per-candidate view screens as producer_division_pairs: the source
             # gets LX-pinned exactly like a matched producer, so the same
             # coherence bars apply (unrepresentable slicing). A partial-reduction
             # write is the exception: a matmul's finished value is offered only
