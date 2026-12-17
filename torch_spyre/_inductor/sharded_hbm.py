@@ -1669,7 +1669,7 @@ def _reject_writes_into_localized_replicas(
     ``w.copy_(y)``) would update one copy and leave the others stale. Writes
     that reach every copy are the eager ``copy_`` from the CPU and ``fill_``.
     """
-    for op in graph.operations:
+    for op in all_ops(graph.operations):
         for target in sorted(_mutated_buffer_names(op)):
             replica = replicas.get(target)
             if replica is not None and replica.localized:
