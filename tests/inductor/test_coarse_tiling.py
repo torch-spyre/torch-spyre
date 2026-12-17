@@ -56,6 +56,7 @@ from torch._inductor.utils import IndentedBuffer, sympy_index_symbol
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
 
+from torch_spyre._inductor.optimizer import cd_buffers as cd_buffers_module
 from torch_spyre._C import DataFormats
 from torch_spyre._inductor import loop_queries as loop_queries_module
 from torch_spyre._inductor.loop_queries import LoopProgram
@@ -8841,7 +8842,6 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         from torch_spyre._inductor.optimizer import (
             division_inputs as division_inputs_module,
         )
-        from torch_spyre._inductor.optimizer import cd_buffers as cd_buffers_module
         from torch_spyre._inductor.scratchpad import utils as utils_module
         from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
         from torch_spyre._inductor.scratchpad.plan_solver import (
@@ -8930,11 +8930,14 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             )
             in_place = in_place_candidates(allocator._optimization_graph)
             self.assertEqual(in_place["reader"], ["carry"])
-            built = allocator._build_cd_bound_buffers(
+            built, _ = cd_buffers_module.build_cd_bound_buffers(
+                allocator._optimization_graph,
                 graph,
                 in_place,
                 division_inputs_module.DivisionMap(divisions, set()),
                 program=LoopProgram(graph.operations, input_names=()),
+                size=allocator.size,
+                layout_planning=allocator.layout_planning,
             )
 
         # Before the fix this raises: carry.end_time=4 != reader.start_time+1=3.
@@ -8985,11 +8988,14 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             patch.dict(os.environ, {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
             self.assertRaisesRegex(RuntimeError, "_build_cd_bound_buffers.*stale"),
         ):
-            allocator._build_cd_bound_buffers(
+            cd_buffers_module.build_cd_bound_buffers(
+                SpyreOptimizationGraph(),
                 graph,
                 None,
                 division_inputs_module.DivisionMap({}, set()),
                 program=program,
+                size=allocator.size,
+                layout_planning=allocator.layout_planning,
             )
 
     def test_missing_drain_anchor_raises_instead_of_falling_back(self):

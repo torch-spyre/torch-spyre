@@ -852,7 +852,7 @@ def test_plan_allocation_passes_the_menus_to_the_candidates_and_the_solve():
                     ),
                 )
             ),
-            _build_cd_bound_buffers=MagicMock(),
+            _prepare_buffers=MagicMock(),
             _build_solver=MagicMock(),
             _solve=calls.solve,
         ),

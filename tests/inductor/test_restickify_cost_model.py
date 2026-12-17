@@ -26,6 +26,7 @@ from torch_spyre._C import DataFormats, SpyreTensorLayout
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor import cost_model as cm
 from torch_spyre._inductor import cost_features as dcm
+from torch_spyre._inductor.optimizer import cd_buffers as cd_buffers_module
 from torch_spyre._inductor.optimizer.cost_inputs import pricing_operations
 
 
@@ -913,10 +914,10 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
                 RelayoutCopyBuffer,
             )
 
-            build = allocator._build_cd_bound_buffers
+            build = cd_buffers_module.build_cd_bound_buffers
 
             def with_allocation_choice(*args, **kwargs):
-                buffers = build(*args, **kwargs)
+                buffers, carry = build(*args, **kwargs)
                 # Inject only the allocation-dependent choice, not divisions or
                 # the proof. Preparation must use the same context as pricing.
                 if failure == "source_clone":
@@ -931,10 +932,10 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
                         core_divisions=[CoreDivisionAndTiling()],
                         relayout_parent=stage.name,
                     )
-                return [*buffers, extra]
+                return [*buffers, extra], carry
 
             monkeypatch.setattr(
-                allocator, "_build_cd_bound_buffers", with_allocation_choice
+                cd_buffers_module, "build_cd_bound_buffers", with_allocation_choice
             )
         if failure == "core_budget":
             with pytest.raises(AssertionError, match="fixed direct-read division over"):

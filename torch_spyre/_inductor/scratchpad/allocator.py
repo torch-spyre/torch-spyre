@@ -19,9 +19,6 @@ from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Optional
 
-from torch._inductor.ir import (
-    Operation,
-)
 from torch._inductor.graph import GraphLowering
 
 from torch_spyre._inductor.pass_utils import (
@@ -30,7 +27,6 @@ from torch_spyre._inductor.pass_utils import (
 from torch_spyre._inductor.work_division import (
     has_work_div_hint,
 )
-from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.loop_facts import JOINT_TILING_AND_DIVISION_ATTR
 from torch_spyre._inductor.scratchpad.plan_solver import (
     cost_expr_record,
@@ -45,11 +41,9 @@ from torch_spyre._inductor.optimizer.solve_facts import (
     RelayoutPricing,
     SolveReadOptions,
 )
-from torch_spyre._inductor.optimizer.cd_buffers import build_cd_bound_buffers
-from torch_spyre._inductor.optimizer.division_inputs import DivisionMap
+from torch_spyre._inductor.optimizer.cd_buffers import prepare_buffers
 from torch_spyre._inductor.optimizer.solver_inputs import (
     CarryOwnership,
-    in_place_candidates,
     solve_facts,
 )
 from torch_spyre._inductor.scratchpad.boundary_clones import (
@@ -59,17 +53,9 @@ from torch_spyre._inductor.optimizer.apply_plan import apply_plan
 from torch_spyre._inductor.optimizer.division_menus import (
     DivisionMenus,
 )
-from torch_spyre._inductor.optimizer.division_inputs import (
-    core_division,
-    division_map as division_map_of,
-    menus_by_name,
-    pending_pin_menus,
-)
 from torch_spyre._inductor.optimizer.cost import core_tiebreak, tile_tiebreak
 from torch_spyre._inductor.optimizer.cost_inputs import (
     CostInputs,
-    pricing_operations,
-    stood_in_for,
 )
 from torch_spyre._inductor.optimizer.family import family_for
 from torch_spyre._inductor.optimizer.family_buffers import BufferedFamily
@@ -636,86 +622,18 @@ class CoOptimizingAllocator:
         program: LoopProgram,
         span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
     ) -> Sequence[Any]:
-        # Joint selection derives its own divisions; fixed-division plans do not apply.
         # The post-loop drain plans were validated exactly once, by the read of the
         # solve: the residency gate, the lifetime extension and the push must all
-        # consume this same object.  Re-deriving it after the solve could disagree
-        # with what residency actually admitted.
+        # consume this same object.
         assert self._optimization_graph is not None
         self._validated_drain_plans = solve_facts(self._optimization_graph).drain_plans
-        in_place = in_place_candidates(self._optimization_graph)
-        division_map = division_map_of(menus_by_name(self._optimization_graph))
-        divisions = division_map.divisions
-        graph_op_by_name = {op.get_name(): op for op in all_ops(graph.operations)}
-        pins = pending_pin_menus(self._optimization_graph)
-        pending = {name: graph_op_by_name[name] for name in pins}
-        while True:
-            buffers = self._build_cd_bound_buffers(
-                graph, in_place, division_map, program=program
-            )
-            if not pending:
-                return buffers
-            pricing = {op.get_name(): op for op in pricing_operations(graph, buffers)}
-            rejected = [
-                name
-                for name, op in pending.items()
-                if pricing.get(name) is None
-                or pricing.get(name) is op
-                # The priced op is the projection's stand-in for ``op``, which is
-                # the one the program holds.
-                or not self._direct_read_candidates_priced(
-                    pricing[name],
-                    divisions[name],
-                    buffers,
-                    program=program,
-                    stands_in_for=stood_in_for(pricing[name], graph_op_by_name),
-                )
-            ]
-            if not rejected:
-                return buffers
-            for name in rejected:
-                pending.pop(name)
-                menu = pins[name]
-                assert menu.pin_index is not None
-                fixed = core_division(menu.options[menu.pin_index])
-                assert fixed.cores_used <= config.sencores, (
-                    f"{name}: fixed direct-read division over the "
-                    f"{config.sencores}-core budget"
-                )
-                if menu.pin_violation is not None:
-                    raise Unsupported(menu.pin_violation)
-                logger.debug(
-                    "keep upstream division for %s: unproved or unpriced direct read",
-                    name,
-                )
-                divisions[name] = [fixed]
-                if division_map.menu_indices is not None:
-                    division_map.menu_indices[name] = [menu.pin_index]
-                division_map.enumerated.discard(name)
-            # Menus affect input clones and relayouts. Rebuild their actual
-            # allocation context and recheck the remaining expanded reads.
-            # Rejection is monotonic, so this terminates after at most one pin
-            # per deferred read, without changing the graph or the late proof.
-
-    def _build_cd_bound_buffers(
-        self,
-        graph: GraphLowering,
-        in_place: Optional[dict[str, list[str]]],
-        division_map: DivisionMap,
-        *,
-        program: LoopProgram,
-    ) -> list[CoreDivisionBuffer]:
-        """The buffers handed to the solver (:func:`build_cd_bound_buffers`); the
-        loop carries they were tied to are kept for the solve."""
-        assert self._optimization_graph is not None
-        buffers, self._carry_ownership = build_cd_bound_buffers(
+        buffers, self._carry_ownership = prepare_buffers(
             self._optimization_graph,
             graph,
-            in_place,
-            division_map,
             program=program,
             size=self.size,
             layout_planning=self.layout_planning,
+            cost_params=_COST_PARAMS,
         )
         return buffers
 
@@ -731,40 +649,6 @@ class CoOptimizingAllocator:
         """Takes span-overflow menus (``plan_allocation``'s
         ``span_overflow_menus``): it takes tilings off its menus."""
         return self._tilings_from_menu
-
-    @staticmethod
-    def _direct_read_candidates_priced(
-        op,
-        divisions,
-        buffers,
-        *,
-        program: LoopProgram,
-        stands_in_for: Operation | None,
-    ) -> bool:
-        """Whether every candidate division of ``op``, the projected direct read
-        standing in for ``stands_in_for`` (the graph's op), has a transport
-        price. The trip is asked of ``stands_in_for``: ``program`` does not hold
-        ``op``."""
-        from torch_spyre._inductor.cost_model import transport_dma_cost_available
-        from torch_spyre._inductor.cost_features import extract_op_features
-        from torch_spyre._inductor.optimizer.sa_family import _work_slices
-
-        if op is None or not any(buf.name == op.get_name() for buf in buffers):
-            return False
-        is_lx = {buf.name: buf.sym_is_lx for buf in buffers}
-        return all(
-            transport_dma_cost_available(
-                extract_op_features(
-                    op,
-                    _work_slices(op, division),
-                    program=program,
-                    stands_in_for=stands_in_for,
-                    is_lx=is_lx,
-                ),
-                _COST_PARAMS,
-            )
-            for division in divisions
-        )
 
     def _solve(
         self,
