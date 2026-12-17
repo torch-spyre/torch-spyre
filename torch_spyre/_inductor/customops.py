@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import math
 from typing import Optional, Sequence
 
 import torch
@@ -284,11 +283,12 @@ def non_zero_pos_to_idx_dtype(x_dtype: torch.dtype, padval: torch.types.Number):
     held by int32 without changing it, so the result keeps the input dtype. The
     fake, the CPU kernel and the lowering all use this, so they agree.
     """
+    # The magnitude test comes first: it is False for NaN and +-inf, and it keeps
+    # float() from seeing a Python int too large to convert (OverflowError).
     if (
         x_dtype == torch.float32
-        and math.isfinite(padval)
-        and float(padval).is_integer()
         and abs(padval) <= FLOAT32_EXACT_LIMIT
+        and float(padval).is_integer()
     ):
         return torch.int32
     return x_dtype

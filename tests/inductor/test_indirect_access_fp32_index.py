@@ -644,6 +644,14 @@ def test_non_zero_pos_to_idx_dtype(padval, dtype):
         assert (zeros == padval).all()
 
 
+@pytest.mark.parametrize("padval", [10**400, -(10**400), 2**63, -(2**63)])
+def test_non_zero_pos_to_idx_dtype_huge_int_padval(padval):
+    """A Python int too large for a float keeps the input dtype, with no error."""
+    from torch_spyre._inductor.customops import non_zero_pos_to_idx_dtype
+
+    assert non_zero_pos_to_idx_dtype(torch.float32, padval) == torch.float32
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("padval", [-1.0, 0.5, float("-inf")])
 def test_non_zero_pos_to_idx_dtype_not_fp32(dtype, padval):
