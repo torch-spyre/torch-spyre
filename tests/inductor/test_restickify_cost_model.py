@@ -847,6 +847,7 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
         commit_iteration_space_ownership,
         iteration_space_from_op,
     )
+    from torch_spyre._inductor.optimizer import division_menus as dm
     from torch_spyre._inductor.scratchpad import allocator as am
     from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
 
@@ -901,7 +902,7 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
             pass  # read_copy_elision=False, patched above
         elif failure == "hint":
             monkeypatch.setattr(
-                am, "has_resolved_work_div_hint", lambda op: op is consumer
+                dm, "has_resolved_work_div_hint", lambda op: op is consumer
             )
         allocator = am.CoOptimizingAllocator(CpSatLayoutSolver, size=2**20)
         if failure in ("source_clone", "relayout"):
