@@ -84,7 +84,7 @@ from torch_spyre._inductor.wsr.coarse_tile_span_overflow import (
     span_overflow_groups,
 )
 from torch_spyre._inductor.ir import FixedTiledLayout
-from torch_spyre._inductor.scratchpad.allocator import (
+from torch_spyre._inductor.optimizer.division_menus import (
     _drop_read_distance_violations,
     _op_read_span_is_evaluable,
     _spec_within_read_distance,
@@ -7667,7 +7667,7 @@ class TestSpanOverflowNumericValidation(InductorTestCase):
 class TestReadDistanceDrop(InductorTestCase):
     """Device-free tests for the discovery-path read-distance filter.
 
-    ``_drop_read_distance_violations`` (allocator.py) is what keeps the CP-SAT
+    ``_drop_read_distance_violations`` (division_menus.py) is what keeps the CP-SAT
     ``auto_coarse_tiling`` discovery from handing the solve a tiling whose
     per-core read span overflows ``MAX_SPAN_BYTES`` -- the limit the
     span-overflow planner enforces but the solver's cost model does not. These

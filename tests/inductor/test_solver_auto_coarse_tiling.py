@@ -55,9 +55,11 @@ from torch_spyre._inductor.loop_facts import read_advance
 from torch_spyre._inductor.loop_node import all_ops
 from torch_spyre._inductor.passes import CustomPreSchedulingPasses
 from torch_spyre._inductor.scratchpad import sa_cooptimizer as sa
+from torch_spyre._inductor.optimizer.division_menus import (
+    _spec_within_read_distance,
+)
 from torch_spyre._inductor.scratchpad.allocator import (
     CoOptimizingAllocator,
-    _spec_within_read_distance,
     select_allocator,
 )
 from torch_spyre._inductor.scratchpad.coarse_tiling import (

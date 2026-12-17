@@ -70,6 +70,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     SolveError,
 )
 from torch_spyre._inductor.optimizer import apply_plan as apply_plan_module
+from torch_spyre._inductor.optimizer import division_menus as division_menus_module
 from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
 from torch_spyre._inductor.optimizer.solve_facts import SolveFacts
 from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
@@ -627,9 +628,9 @@ def _candidates(
         mock.patch.object(
             enumerate_tilings, "enumerate_tile_options", enumerate_options
         ),
-        mock.patch.object(allocator_module, "_spec_within_read_distance", within),
+        mock.patch.object(division_menus_module, "_spec_within_read_distance", within),
         mock.patch.object(
-            allocator_module, "_op_read_span_is_evaluable", lambda op: evaluable
+            division_menus_module, "_op_read_span_is_evaluable", lambda op: evaluable
         ),
         mock.patch.object(
             span_overflow_hint_analysis,
