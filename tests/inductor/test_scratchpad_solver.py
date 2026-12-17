@@ -29,7 +29,14 @@ import sympy
 import torch
 from unittest import TestCase, mock
 
-from torch_spyre._inductor import config
+from torch_spyre._inductor import config, pass_counters
+from torch_spyre._inductor.pass_counters import (
+    CPSAT_CONSTRAINTS,
+    CPSAT_DIVISION_CANDIDATES,
+    CPSAT_SOLVES,
+    CPSAT_TABLE_ENTRIES,
+    CPSAT_VARIABLES,
+)
 from torch_spyre._inductor.scratchpad.allocator import (
     CoOptimizingAllocator,
     ScratchpadAllocator,
@@ -54,7 +61,10 @@ try:
     from ortools.sat.python import cp_model  # noqa: F401
 
     from torch_spyre._inductor.scratchpad.cpsat_table_lowering import TableLoweringError
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
+    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
+        CpSatLayoutSolver,
+        _table_entries,
+    )
 
     _HAS_ORTOOLS = True
 except ImportError:
@@ -2710,6 +2720,78 @@ class SolveStatsTest(TestCase):
             CpSatLayoutSolver(self._bufs(), 1 << 20).plan_layout_and_core_divisions()
         # These buffers have no cut or tile terms, so those stages do not run.
         self.assertEqual(stages, ["residency", "parallelism", "division shape"])
+
+
+@unittest.skipUnless(_HAS_ORTOOLS, "cpsat placement unit tests need ortools")
+class SolveSizeCountersTest(TestCase):
+    """The ``cpsat.*`` pass counters, which ``test_solver_size_bounds.py``
+    bounds on a real compile."""
+
+    @staticmethod
+    def _solver():
+        # Two candidate divisions for b0 and one for b1: a menu of three.
+        return CpSatLayoutSolver(
+            [
+                CoreDivisionBuffer("b0", 128, [0, 2], core_divisions=_divs()),
+                CoreDivisionBuffer("b1", 128, [1, 3], core_divisions=_whole()),
+            ],
+            1 << 20,
+        )
+
+    def test_a_cost_objective_solve_is_counted_once(self):
+        solver = self._solver()
+        with pass_counters.counted_region() as counts:
+            solver.plan_layout_and_core_divisions(
+                4000 * (1 - solver.buffers[0].sym_is_lx)
+            )
+        stats = solver.last_solve_stats
+        self.assertTrue(stats["objective_used"])
+        self.assertEqual(counts[CPSAT_SOLVES], 1)
+        self.assertEqual(counts[CPSAT_VARIABLES], stats["variables"])
+        self.assertEqual(counts[CPSAT_CONSTRAINTS], stats["constraints"])
+        # Element constraints tie b0's two divisions to its sizes.
+        self.assertGreater(counts[CPSAT_TABLE_ENTRIES], 0)
+        self.assertEqual(counts[CPSAT_DIVISION_CANDIDATES], 3)
+
+    def test_the_ladder_counts_each_stage(self):
+        """Without an objective, the ladder solves once per stage. Each solve
+        adds its own model's size, so the counts are sums over the stages; the
+        menu is counted once."""
+        sizes = []
+        record = CpSatLayoutSolver._solve_and_record
+
+        def spy(self, solver, model, **kwargs):
+            proto = model.proto
+            sizes.append(
+                (len(proto.variables), len(proto.constraints), _table_entries(model))
+            )
+            return record(self, solver, model, **kwargs)
+
+        with (
+            unittest.mock.patch.object(
+                CpSatLayoutSolver, "_solve_and_record", autospec=True, side_effect=spy
+            ),
+            pass_counters.counted_region() as counts,
+        ):
+            self._solver().plan_layout_and_core_divisions()
+        self.assertGreater(len(sizes), 1, "the ladder ran one stage only")
+        variables, constraints, entries = (sum(column) for column in zip(*sizes))
+        self.assertEqual(counts[CPSAT_SOLVES], len(sizes))
+        self.assertEqual(counts[CPSAT_VARIABLES], variables)
+        self.assertEqual(counts[CPSAT_CONSTRAINTS], constraints)
+        self.assertEqual(counts[CPSAT_TABLE_ENTRIES], entries)
+        self.assertEqual(counts[CPSAT_DIVISION_CANDIDATES], 3)
+
+    def test_table_entries_count_each_list_and_each_row(self):
+        """An element constraint adds its list, a table constraint its rows,
+        whatever its number of columns. Other constraints add nothing."""
+        model = cp_model.CpModel()
+        x, y, z = (model.new_int_var(0, 5, name) for name in "xyz")
+        model.add(x + y <= 7)
+        model.add_element(x, [5, 4, 3, 2, 1, 0], y)
+        model.add_allowed_assignments([x, y], [(0, 1), (1, 2), (2, 0)])
+        model.add_allowed_assignments([x, y, z], [(0, 1, 2), (1, 2, 0)])
+        self.assertEqual(_table_entries(model), 6 + 3 + 2)
 
 
 @unittest.skipUnless(_HAS_ORTOOLS, "cpsat placement unit tests need ortools")
