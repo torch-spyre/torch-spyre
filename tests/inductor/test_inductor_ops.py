@@ -1515,6 +1515,14 @@ def _nonzero_pattern(shape, density, seed, dtype=torch.float16):
     return torch.where(keep, vals, torch.zeros_like(vals))
 
 
+def _pool_ramp(shape):
+    """Positional ramp for pool tests: distinct neighbouring values (steps of
+    7/64), so a window read from the wrong position or image changes the
+    result.  Every value is k/64 with k < 1021, exact in fp16, so max pools
+    compare exactly."""
+    return ((torch.arange(math.prod(shape)) * 7 % 1021) / 64).reshape(shape).half()
+
+
 def _sort_ties(shape, mod, dtype):
     # Repeats a few small integers so every row has ties (exercising stability)
     # and fp16 holds every value exactly.
@@ -11422,27 +11430,30 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             },
         },
         ("test_dwise_conv2d", "test_dwise_conv2d_cpu"): {
-            # Non-zero padding is an intentional capability gap on the direct
-            # depthwise path, not a bug: lower_convolution raises Unsupported
-            # because padding needs runtime support for non-zero tensor
-            # allocation addresses.  Padding itself is still supported via the
-            # bmm-decomposed path (see the test_conv2d param sets, e.g.
-            # 1x3x64_ksize3_pad1).  8x64_ksize3_pad1 was a passing test_conv2d
-            # case before depthwise gained its own lowering, so it is kept here
-            # to record the capability change rather than letting it vanish from
-            # the suite.  It asserts the rejection and its reason, so if padding
-            # support lands this fails and has to be turned back into a positive
-            # case.  (As an xfail it would also have passed for the SIGABRT you get
-            # by removing just the guard.)
-            "expect_raise": {
-                "8x64_ksize3_pad1": "Depthwise conv2d currently only supports zero padding"
-            },
+            # Non-zero padding lowers on the direct depthwise path: the pad is
+            # not materialized (the input stays unpadded in HBM; the backend
+            # fills the LX pad lanes on chip via "padded_nozeropad").  8x64_
+            # ksize3_pad1 was a passing test_conv2d case before depthwise gained
+            # its own lowering, then an expect_raise while padding was
+            # unsupported there, and is a positive case again.
             "param_sets": {
                 "1x64_ksize3": (
                     cached_randn((1, 64, 32, 32)),
                     cached_randn((64, 1, 3, 3)),
                     None,
                     (0, 0),
+                    (1, 1),
+                    64,
+                    [[32, 32, 1, 1, 64], [3, 3, 1, 1, 64]],
+                    [[32, 1, 0, 65536, 1024], [1, 3, 0, 9, 9]],
+                ),
+                # Same shape/layouts as 1x64_ksize3, padding=(1, 1): the input
+                # stays unpadded in HBM, so its device layout is unchanged.
+                "1x64_ksize3_pad1": (
+                    cached_randn((1, 64, 32, 32)),
+                    cached_randn((64, 1, 3, 3)),
+                    None,
+                    (1, 1),
                     (1, 1),
                     64,
                     [[32, 32, 1, 1, 64], [3, 3, 1, 1, 64]],
@@ -11468,9 +11479,9 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     [[128, 128, 1, 8, 64], [3, 3, 1, 1, 64]],
                     [[128, 1, 0, 1048576, 16384], [1, 3, 0, 9, 9]],
                 ),
-                # Same shape/layouts as 8x64_ksize3, padding=(1, 1): xfail, see
-                # the expect_fail note above.  The layouts are inherited from the
-                # zero-padding case, which passes with them.
+                # Same shape/layouts as 8x64_ksize3, padding=(1, 1).  The layouts
+                # are inherited from the zero-padding case: the input stays
+                # unpadded in HBM, so its device layout is unchanged by the pad.
                 "8x64_ksize3_pad1": (
                     cached_randn((8, 64, 128, 128)),
                     cached_randn((64, 1, 3, 3)),
@@ -11681,12 +11692,10 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             },
         },
         ("test_dwise_conv1d", "test_dwise_conv1d_cpu"): {
-            # Non-zero padding is rejected on the direct depthwise path, as for
+            # Non-zero padding lowers on the direct depthwise path, as for
             # test_dwise_conv2d (a depthwise conv1d lowers through the same
-            # spyre.conv2d).
-            "expect_raise": {
-                "8x64_ksize3_pad1": "Depthwise conv2d currently only supports zero padding"
-            },
+            # spyre.conv2d): the input stays unpadded in HBM and the backend
+            # fills the LX pad lanes on chip.
             "param_sets": {
                 "1x64_ksize3": (
                     cached_randn((1, 64, 32)),
@@ -11708,9 +11717,9 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     [[128, 1, 8, 64], [3, 1, 1, 64]],
                     [[1, 0, 8192, 128], [1, 0, 3, 3]],
                 ),
-                # Same shape/layouts as 8x64_ksize3, padding=1: rejected, see
-                # the expect_raise note above.  The layouts are inherited from the
-                # zero-padding case, which passes with them.
+                # Same shape/layouts as 8x64_ksize3, padding=1.  The layouts are
+                # inherited from the zero-padding case: the input stays unpadded
+                # in HBM, so its device layout is unchanged by the pad.
                 "8x64_ksize3_pad1": (
                     cached_randn((8, 64, 128)),
                     cached_randn((64, 1, 3)),
@@ -11720,6 +11729,36 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     64,
                     [[128, 1, 8, 64], [3, 1, 1, 64]],
                     [[1, 0, 8192, 128], [1, 0, 3, 3]],
+                ),
+                # The Conformer convolution module's geometry (kernel 9, padding
+                # 4, groups = channels) at a one-stick channel count; the exact
+                # issue-#6924 shape [1, 1024, 128] is exercised by the issue's
+                # repro script with compiler-propagated layouts.
+                "1x64x128_ksize9_pad4": (
+                    cached_randn((1, 64, 128)),
+                    cached_randn((64, 1, 9)),
+                    None,
+                    4,
+                    1,
+                    64,
+                    [[128, 1, 1, 64], [9, 1, 1, 64]],
+                    [[1, 0, 8192, 128], [1, 0, 9, 9]],
+                ),
+                # Multi-stick channels under padding (C=128 = 2 channel
+                # sticks): the channel dim must stay unsplit while padded
+                # (padded_conv_spatial_blocked_vars) -- a channel-split padded
+                # conv reads its input slice from the wrong HBM address on
+                # every core past the first.  The weight arrives with the
+                # kernel in the stick ([128, 1, 1, 64]) and is restickified.
+                "1x128x128_ksize3_pad1": (
+                    cached_randn((1, 128, 128)),
+                    cached_randn((128, 1, 3)),
+                    None,
+                    1,
+                    1,
+                    128,
+                    [[128, 2, 1, 64], [128, 1, 1, 64]],
+                    [[1, 8192, 0, 128], [3, 3, 0, 1]],
                 ),
                 "1x3x64_ksize3": (
                     cached_randn((1, 3, 64)),
@@ -11792,7 +11831,8 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         # "2x3x32_ksize1" above (with NCHW input), so it is intentionally not
         # duplicated here (this test feeds channel-last input, which suits direct
         # lowering but not the decomposition's reshape path). Supported direct
-        # cases: fp16, groups==1, non-transposed, zero padding, dilation==1.
+        # cases: fp16, groups==1, non-transposed, dilation==1, and zero or
+        # non-zero padding (within _conv_padding_unsupported_reason's limits).
         # Params are standard NCHW (x, weight[C_out,C_in,kH,kW], bias, stride);
         # the test builds the channel-last device tensors and toggles the flag.
         ("test_conv2d_direct", "test_conv2d_direct_base"): {
@@ -11912,8 +11952,65 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     None,
                     (1, 2),
                 ),
-                # The declined corners -- ragged input width ((W_in-kW)%sW != 0)
-                # and kernel > 3 -- are covered by the pure-Python predicate test
+                # --- Non-zero padding: the input stays unpadded in HBM and the
+                # backend fills the LX pad lanes on chip.  Params gain a fifth
+                # entry, the padding.  The padded output spatial dims stay
+                # unsplit (padded_conv_spatial_blocked_vars).
+                "1x64x8x8_k3_pad1": (
+                    cached_randn((1, 64, 8, 8)),
+                    cached_randn((64, 64, 3, 3)),
+                    None,
+                    (1, 1),
+                    (1, 1),
+                ),
+                "2x64x16x16_k3_pad1_bias": (
+                    cached_randn((2, 64, 16, 16)),
+                    cached_randn((64, 64, 3, 3)),
+                    cached_randn((64,)),
+                    (1, 1),
+                    (1, 1),
+                ),
+                # C_out = 256: output channels split across cores under padding.
+                "1x64x8x8_k3_pad1_cout256": (
+                    cached_randn((1, 64, 8, 8)),
+                    cached_randn((256, 64, 3, 3)),
+                    None,
+                    (1, 1),
+                    (1, 1),
+                ),
+                # Non-square input; padding on one axis only, each way round.
+                "1x64x8x16_k3_pad0x1": (
+                    cached_randn((1, 64, 8, 16)),
+                    cached_randn((64, 64, 3, 3)),
+                    None,
+                    (1, 1),
+                    (0, 1),
+                ),
+                "1x64x8x16_k3_pad1x0": (
+                    cached_randn((1, 64, 8, 16)),
+                    cached_randn((64, 64, 3, 3)),
+                    None,
+                    (1, 1),
+                    (1, 0),
+                ),
+                # 1xN / Nx1 kernels padded on their window axis.
+                "1x64x8x8_k1x3_pad0x1": (
+                    cached_randn((1, 64, 8, 8)),
+                    cached_randn((64, 64, 1, 3)),
+                    None,
+                    (1, 1),
+                    (0, 1),
+                ),
+                "1x64x8x8_k3x1_pad1x0": (
+                    cached_randn((1, 64, 8, 8)),
+                    cached_randn((64, 64, 3, 1)),
+                    None,
+                    (1, 1),
+                    (1, 0),
+                ),
+                # The declined corners -- ragged input width ((W_in-kW)%sW != 0),
+                # kernel > 3, and padding outside _conv_padding_unsupported_reason's
+                # limits -- are covered by the pure-Python predicate test
                 # (test_conv2d_direct_support_predicate), not end-to-end here:
                 # once declined they route to the im2col+matmul decomposition,
                 # whose custom-op reshape does not handle this test's
@@ -11987,6 +12084,31 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     cached_randn((64, 64, 3)),
                     None,
                     2,
+                ),
+                # --- Non-zero padding: the input stays unpadded in HBM and the
+                # backend fills the LX pad lanes on chip.  Params gain a fifth
+                # entry, the padding.
+                "1x64x8_k3_pad1": (
+                    cached_randn((1, 64, 8)),
+                    cached_randn((64, 64, 3)),
+                    None,
+                    1,
+                    1,
+                ),
+                "2x64x32_k3_pad1_bias": (
+                    cached_randn((2, 64, 32)),
+                    cached_randn((64, 64, 3)),
+                    cached_randn((64,)),
+                    1,
+                    1,
+                ),
+                # C_out = 256: output channels split across cores under padding.
+                "1x64x32_k3_pad1_cout256": (
+                    cached_randn((1, 64, 32)),
+                    cached_randn((256, 64, 3)),
+                    None,
+                    1,
+                    1,
                 ),
             },
         },
@@ -12070,24 +12192,82 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             "ops_dict": {
                 "k2s2": lambda x: F.avg_pool2d(x, kernel_size=2, stride=2),
                 "k4s4": lambda x: F.avg_pool2d(x, kernel_size=4, stride=4),
+                # count_include_pad (the default): pad lanes are 0 and count
+                # toward the divisor.
+                "k2s2p1": lambda x: F.avg_pool2d(x, kernel_size=2, stride=2, padding=1),
+                "k4s4p1": lambda x: F.avg_pool2d(x, kernel_size=4, stride=4, padding=1),
+                # batch>1 with a size-1 spatial output: the old wrong-batch
+                # guard rejected this; the reinstated unit spatial dim now
+                # places the batch dim physically and the read is correct.
+                "k8s8": lambda x: F.avg_pool2d(x, kernel_size=8, stride=8),
+                # stride > kernel: the windowed read under-reports the W pitch
+                # (13*10 = 130 covers 128), exercising the residual clamp in
+                # views.py and the pitch scale in codegen/superdsc.py.
+                "k5s10": lambda x: F.avg_pool2d(x, kernel_size=5, stride=10),
+                # batch>1 with only ONE size-1 spatial output: the removed guard
+                # fired on H_out == 1 or W_out == 1, so cover each alone (with
+                # 2x64x8x8: k8x2s8x2 gives 1x4, k2x8s2x8 gives 4x1).
+                "k8x2s8x2": lambda x: F.avg_pool2d(
+                    x, kernel_size=(8, 2), stride=(8, 2)
+                ),
+                "k2x8s2x8": lambda x: F.avg_pool2d(
+                    x, kernel_size=(2, 8), stride=(2, 8)
+                ),
             },
             "param_sets": {
                 "1x3x8x8": (cached_randn((1, 3, 8, 8)),),
                 "1x3x24x24": (cached_randn((1, 3, 24, 24)),),
                 "2x3x8x8": (cached_randn((2, 3, 8, 8)),),
+                # batch>1 with H_out == W_out == 1 under k8s8 (see ops_dict).
+                "2x64x8x8": (cached_randn((2, 64, 8, 8)),),
+                # W=128 is not a multiple of the k5 s10 window: 13*10 covers
+                # 130 > 128, the over-covering pitch-scale branch.
+                "1x64x128x128": (cached_randn((1, 64, 128, 128)),),
+            },
+            # k2s2p1 always has out * stride > in on a padded axis, which the
+            # pool lowering rejects (see _lower_pool2d).  TODO: make these
+            # positive cases once views.py supports per-dim window coordinates.
+            "expect_raise": {
+                "k2s2p1_1x3x8x8": "padded H axis reads past the input",
+                "k2s2p1_1x3x24x24": "padded H axis reads past the input",
+                "k2s2p1_2x3x8x8": "padded H axis reads past the input",
+                "k2s2p1_2x64x8x8": "padded H axis reads past the input",
+                "k2s2p1_1x64x128x128": "padded H axis reads past the input",
             },
         },
         # max_pool2d lowers to a native maxpoolfwd SDSC (lower_max_pool2d_with_indices).
         # Coverage mirrors avg_pool2d because both share the one pool datapath.
-        # stride < kernel is unsupported as yet, so every case here keeps stride == kernel.
+        # These cases keep stride >= kernel (k5s10 covers stride > kernel via the
+        # pitch-scale path); overlapping windows (stride < kernel) and the other
+        # per-geometry padded cases are in test_pool2d_geometry below.
         # Non-square k/s is exercised since the H and W window dims are independent
-        # SDSC fields.  padding>0 is not covered as it is still unsupported.
+        # SDSC fields.  The padded cases check that the pad lanes are filled with
+        # the max identity (padval) on chip, not with 0 or adjacent HBM data.
         ("test_max_pool2d", "test_max_pool2d_base"): {
             "ops_dict": {
                 "k2s2": lambda x: F.max_pool2d(x, kernel_size=2, stride=2),
                 "k4s4": lambda x: F.max_pool2d(x, kernel_size=4, stride=4),
+                "k2s2p1": lambda x: F.max_pool2d(x, kernel_size=2, stride=2, padding=1),
+                "k4s4p1": lambda x: F.max_pool2d(x, kernel_size=4, stride=4, padding=1),
                 "k2x4s2x4": lambda x: F.max_pool2d(
                     x, kernel_size=(2, 4), stride=(2, 4)
+                ),
+                # batch>1 with a size-1 spatial output: the old wrong-batch
+                # guard rejected this; the reinstated unit spatial dim now
+                # places the batch dim physically and the read is correct.
+                "k8s8": lambda x: F.max_pool2d(x, kernel_size=8, stride=8),
+                # stride > kernel: the windowed read under-reports the W pitch
+                # (13*10 = 130 covers 128), exercising the residual clamp in
+                # views.py and the pitch scale in codegen/superdsc.py.
+                "k5s10": lambda x: F.max_pool2d(x, kernel_size=5, stride=10),
+                # batch>1 with only ONE size-1 spatial output: the removed guard
+                # fired on H_out == 1 or W_out == 1, so cover each alone (with
+                # 2x64x8x8: k8x2s8x2 gives 1x4, k2x8s2x8 gives 4x1).
+                "k8x2s8x2": lambda x: F.max_pool2d(
+                    x, kernel_size=(8, 2), stride=(8, 2)
+                ),
+                "k2x8s2x8": lambda x: F.max_pool2d(
+                    x, kernel_size=(2, 8), stride=(2, 8)
                 ),
             },
             "param_sets": {
@@ -12096,6 +12276,162 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 "2x3x8x8": (cached_randn((2, 3, 8, 8)),),
                 # C=64 == one full stick, the aligned-channel case.
                 "1x64x8x8": (cached_randn((1, 64, 8, 8)),),
+                # batch>1 with H_out == W_out == 1 under k8s8 (see ops_dict):
+                # 2 images of one full stick each, the exact geometry the old
+                # wrong-batch guard rejected.
+                "2x64x8x8": (cached_randn((2, 64, 8, 8)),),
+                # W=128 is not a multiple of the k5 s10 window: 13*10 covers
+                # 130 > 128, the over-covering pitch-scale branch.
+                "1x64x128x128": (cached_randn((1, 64, 128, 128)),),
+            },
+            # k2s2p1 always has out * stride > in on a padded axis, which the
+            # pool lowering rejects (see _lower_pool2d).  TODO: make these
+            # positive cases once views.py supports per-dim window coordinates.
+            "expect_raise": {
+                "k2s2p1_1x3x8x8": "padded H axis reads past the input",
+                "k2s2p1_1x3x24x24": "padded H axis reads past the input",
+                "k2s2p1_2x3x8x8": "padded H axis reads past the input",
+                "k2s2p1_1x64x8x8": "padded H axis reads past the input",
+                "k2s2p1_2x64x8x8": "padded H axis reads past the input",
+                "k2s2p1_1x64x128x128": "padded H axis reads past the input",
+            },
+        },
+        # One pool geometry per case (no ops_dict cross product), on a positional
+        # ramp input (_pool_ramp) so a read from the wrong position or the wrong
+        # image changes the result; random data can hide such a read.  Params:
+        # (kind, x, kernel, stride, padding).  max is compared exactly.
+        ("test_pool2d_geometry", "test_pool2d_geometry_base"): {
+            "param_sets": {
+                # --- Overlapping windows (stride < kernel).
+                # YOLO SPPF: k5 s1 p2 (hf-adapters#374), at the channel counts
+                # it runs with, batch > 1, and a size that splits across cores.
+                "max_k5s1p2_1x64x20x20": ("max", _pool_ramp((1, 64, 20, 20)), 5, 1, 2),
+                "max_k5s1p2_1x256x20x20": (
+                    "max",
+                    _pool_ramp((1, 256, 20, 20)),
+                    5,
+                    1,
+                    2,
+                ),
+                "max_k5s1p2_2x64x20x20": ("max", _pool_ramp((2, 64, 20, 20)), 5, 1, 2),
+                "max_k5s1p2_1x64x40x40": ("max", _pool_ramp((1, 64, 40, 40)), 5, 1, 2),
+                "avg_k5s1p2_1x64x20x20": ("avg", _pool_ramp((1, 64, 20, 20)), 5, 1, 2),
+                "max_k3s1p1_1x64x8x8": ("max", _pool_ramp((1, 64, 8, 8)), 3, 1, 1),
+                "avg_k3s1p1_1x64x8x8": ("avg", _pool_ramp((1, 64, 8, 8)), 3, 1, 1),
+                "max_k3s1_1x64x8x8": ("max", _pool_ramp((1, 64, 8, 8)), 3, 1, 0),
+                "max_k3s2_1x64x16x16": ("max", _pool_ramp((1, 64, 16, 16)), 3, 2, 0),
+                # ResNet stem max pool (k3 s2 p1, even input).
+                "max_k3s2p1_1x64x16x16": ("max", _pool_ramp((1, 64, 16, 16)), 3, 2, 1),
+                "max_k3s2p1_1x64x112x112": (
+                    "max",
+                    _pool_ramp((1, 64, 112, 112)),
+                    3,
+                    2,
+                    1,
+                ),
+                # Odd input: out 8 * stride 2 > in 15 on a padded axis (rejected).
+                "max_k3s2p1_1x64x15x15": ("max", _pool_ramp((1, 64, 15, 15)), 3, 2, 1),
+                # --- Padding beyond square k == s.
+                # Non-square kernel and padding, overlapping on both axes.
+                "max_k3x5s1p1x2_1x64x8x8": (
+                    "max",
+                    _pool_ramp((1, 64, 8, 8)),
+                    (3, 5),
+                    (1, 1),
+                    (1, 2),
+                ),
+                # Non-square input with a padded k == s window.
+                "max_k4s4p1_1x64x8x16": ("max", _pool_ramp((1, 64, 8, 16)), 4, 4, 1),
+                "avg_k4s4p1_1x64x8x16": ("avg", _pool_ramp((1, 64, 8, 16)), 4, 4, 1),
+                # Non-square stride (H k == s, W overlapping).
+                "max_k4s4x2p1_1x64x8x8": (
+                    "max",
+                    _pool_ramp((1, 64, 8, 8)),
+                    4,
+                    (4, 2),
+                    1,
+                ),
+                # Padding on one axis only, each way round.
+                "max_k4s4p1x0_1x64x8x8": (
+                    "max",
+                    _pool_ramp((1, 64, 8, 8)),
+                    4,
+                    4,
+                    (1, 0),
+                ),
+                "max_k4s4p0x1_1x64x8x8": (
+                    "max",
+                    _pool_ramp((1, 64, 8, 8)),
+                    4,
+                    4,
+                    (0, 1),
+                ),
+                "avg_k4s4p1x0_1x64x8x8": (
+                    "avg",
+                    _pool_ramp((1, 64, 8, 8)),
+                    4,
+                    4,
+                    (1, 0),
+                ),
+                # Multi-core padded: the padded spatial dims stay whole
+                # (padded_pool_spatial_blocked_vars), leaving the batch (4) and
+                # channels (128 = 2 sticks) for work division to split.
+                "max_k3s1p1_4x128x16x16": (
+                    "max",
+                    _pool_ramp((4, 128, 16, 16)),
+                    3,
+                    1,
+                    1,
+                ),
+                "avg_k4s4p1_4x128x16x16": (
+                    "avg",
+                    _pool_ramp((4, 128, 16, 16)),
+                    4,
+                    4,
+                    1,
+                ),
+                # --- Batch > 2 with a size-1 spatial output (the geometry the
+                # removed wrong-batch guard rejected): H_out == 1 with
+                # W_out > 1, the reverse, and both, at batch 3 and 4.
+                "max_k8x2s8x2_4x64x8x8": (
+                    "max",
+                    _pool_ramp((4, 64, 8, 8)),
+                    (8, 2),
+                    (8, 2),
+                    0,
+                ),
+                "max_k2x8s2x8_4x64x8x8": (
+                    "max",
+                    _pool_ramp((4, 64, 8, 8)),
+                    (2, 8),
+                    (2, 8),
+                    0,
+                ),
+                "max_k8s8_4x64x8x8": ("max", _pool_ramp((4, 64, 8, 8)), 8, 8, 0),
+                "max_k8x2s8x2_3x64x8x8": (
+                    "max",
+                    _pool_ramp((3, 64, 8, 8)),
+                    (8, 2),
+                    (8, 2),
+                    0,
+                ),
+                "avg_k8x2s8x2_4x64x8x8": (
+                    "avg",
+                    _pool_ramp((4, 64, 8, 8)),
+                    (8, 2),
+                    (8, 2),
+                    0,
+                ),
+                "avg_k2x8s2x8_3x64x8x8": (
+                    "avg",
+                    _pool_ramp((3, 64, 8, 8)),
+                    (2, 8),
+                    (2, 8),
+                    0,
+                ),
+            },
+            "expect_raise": {
+                "max_k3s2p1_1x64x15x15": "padded H axis reads past the input",
             },
         },
         ("test_repeat", "test_repeat_cpu"): {
@@ -18468,6 +18804,23 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         x_nhwc = x.permute(0, 2, 3, 1).contiguous()
         self.compare_with_cpu(fn, x_nhwc, atol=0.1, rtol=0.1, run_eager=False)
 
+    def test_pool2d_geometry_base(self, kind, x, kernel, stride, padding):
+        # Same NHWC-in / permute-inside-fn setup as test_max_pool2d_base.
+        op = F.max_pool2d if kind == "max" else F.avg_pool2d
+
+        def fn(t):
+            return op(
+                t.permute(0, 3, 1, 2),
+                kernel_size=kernel,
+                stride=stride,
+                padding=padding,
+            )
+
+        x_nhwc = x.permute(0, 2, 3, 1).contiguous()
+        # max selects an input value, so it is exact; avg accumulates in fp16.
+        tol = 0.0 if kind == "max" else 0.05
+        self.compare_with_cpu(fn, x_nhwc, atol=tol, rtol=tol, run_eager=False)
+
     def test_conv1d_cpu(self, x, weight, bias, padding, stride, groups):
         def fn(x, weight, bias, padding, stride, groups):
             return torch.conv1d(
@@ -18541,7 +18894,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             dlfloat16_reference=ref,
         )
 
-    def test_conv2d_direct_base(self, x, weight, bias, stride):
+    def test_conv2d_direct_base(self, x, weight, bias, stride, padding=0):
         # Exercises the native conv2d SDSC (lower_convolution), not the
         # im2col+matmul decomposition. Enabled via config.conv2d_direct_lowering
         # so aten.convolution survives decomposition and reaches the lowering.
@@ -18561,7 +18914,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         def fn(xc, wc, b):
             xn = xc.permute(0, 3, 1, 2)  # NHWC -> NCHW
             wn = wc.permute(3, 0, 1, 2)  # [C_in,kH,kW,C_out] -> [C_out,C_in,kH,kW]
-            out = torch.conv2d(xn, wn, b, stride=stride, padding=0, groups=1)
+            out = torch.conv2d(xn, wn, b, stride=stride, padding=padding, groups=1)
             return out.permute(0, 2, 3, 1)  # NCHW -> NHWC
 
         with mock.patch.object(inductor_config, "conv2d_direct_lowering", True):
@@ -18575,14 +18928,14 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 run_eager=False,
             )
 
-    def test_conv1d_direct_base(self, x, weight, bias, stride):
+    def test_conv1d_direct_base(self, x, weight, bias, stride, padding=0):
         x_nwc = x.permute(0, 2, 1).contiguous()  # [N, W, C_in]
         w_dev = weight.permute(1, 2, 0).contiguous()  # [C_in, kW, C_out]
 
         def fn(xc, wc, b):
             xn = xc.permute(0, 2, 1)  # NWC -> NCW
             wn = wc.permute(2, 0, 1)  # [C_in,kW,C_out] -> [C_out,C_in,kW]
-            out = torch.conv1d(xn, wn, b, stride=stride, padding=0, groups=1)
+            out = torch.conv1d(xn, wn, b, stride=stride, padding=padding, groups=1)
             return out.permute(0, 2, 1)  # NCW -> NWC
 
         with mock.patch.object(inductor_config, "conv2d_direct_lowering", True):
@@ -18810,7 +19163,8 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         #    LX scratchpad budget);
         #  - ragged input width under stride, (W_in - kW) % sW != 0 (the fp16
         #    opfunc tiles the output width and mis-accumulates the dangling
-        #    column; a ragged height is untiled and harmless).
+        #    column; a ragged height is untiled and harmless);
+        #  - padding beyond what the on-chip pad fill supports.
         from torch_spyre._inductor.decompositions import _is_direct_conv_supported
         from torch_spyre._C import get_elem_in_stick
 
@@ -18852,6 +19206,47 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         self.assertFalse(
             _supported(eps, k=3, hw=8, stride=[2, 2]),  # (8-3)%2==1, ragged
             "ragged strided width must fall back",
+        )
+
+        # Non-zero padding (_conv_padding_unsupported_reason): the pad is filled
+        # on chip, so pad <= k // 2 with out * stride <= in on every padded axis
+        # direct-lowers; anything else falls back to im2col+matmul.
+        self.assertTrue(
+            _supported(eps, k=3, padding=[1, 1]), "k3 s1 p1 should direct-lower"
+        )
+        self.assertTrue(
+            _supported(eps, k=3, padding=[0, 1]), "W-only padding should direct-lower"
+        )
+        self.assertFalse(
+            _supported(eps, k=2, padding=[1, 1]),  # out 9 * 1 > in 8
+            "k2 p1 reads past the input and must fall back",
+        )
+        self.assertFalse(
+            _supported(eps, k=3, padding=[2, 2]), "pad > k // 2 must fall back"
+        )
+        self.assertFalse(
+            _supported(eps, k=3, hw=9, stride=[2, 2], padding=[1, 1]),
+            "k3 s2 p1 on 9: out 5 * 2 > in 9 must fall back",
+        )
+        self.assertFalse(
+            _supported(eps, k=3, hw=8, stride=[2, 2], padding=[1, 1]),
+            "k3 s2 p1 on 8: ragged padded width (8+2-3)%2 must fall back",
+        )
+        # conv1d: rank-3 input and weight, one padding entry.
+        self.assertTrue(
+            _is_direct_conv_supported(
+                (1, eps, 32),
+                torch.float16,
+                (eps, eps, 3),
+                **{
+                    **common,
+                    "stride": [1],
+                    "output_padding": [0],
+                    "padding": [1],
+                    "dilation": [1],
+                },
+            ),
+            "conv1d k3 p1 should direct-lower",
         )
 
     def test_dwise_conv2d_cpu(
