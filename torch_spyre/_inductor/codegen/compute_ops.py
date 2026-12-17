@@ -21,6 +21,7 @@ from sympy import Symbol
 from torch_spyre._C import DataFormats, ElementArrangement, encode_constant
 from torch_spyre._inductor.constants import (
     CONV2D_DIM_LABELS,
+    CONV2D_FWD_OP,
     DEPTHWISE_CONV2D_OP,
     DLFLOAT16_MAX,
     FP8_2D_STICK_OPS,
@@ -1341,14 +1342,14 @@ def generate_sdsc(
     # padFront_/padBack_ are post-absorption residuals, so add the unneeded parts
     # back.  The HBM input stays unpadded; the backend fills the LX pad lanes
     # from the padval constant (default 0) only when the input's lx memOrg_
-    # says isZeroPadded.  Pools and the depthwise conv2d both set
-    # emit_memorg_padding; the depthwise conv's pad lanes are filled on chip
-    # too (the DSC resolves the shifted start address of a core slice that
-    # starts after the front pad), so both take isZeroPadded=1 on the windowed
-    # input.  The forward conv2d (CONV2D_FWD_OP) never carries padding (the
-    # decomposition routes pad>0 dense convs to im2col+matmul).
+    # says isZeroPadded.  The pools, the depthwise conv2d and the dense forward
+    # conv2d (CONV2D_FWD_OP) all set emit_memorg_padding and have their pad
+    # lanes filled on chip, so they take isZeroPadded=1 on the windowed input.
+    # Their padded spatial dims stay unsplit across cores
+    # (padded_pool_spatial_blocked_vars / padded_conv_spatial_blocked_vars).
     has_window_pad = (
-        sdsc_spec.opfunc in POOL_OPS or sdsc_spec.opfunc == DEPTHWISE_CONV2D_OP
+        sdsc_spec.opfunc in POOL_OPS
+        or sdsc_spec.opfunc in (DEPTHWISE_CONV2D_OP, CONV2D_FWD_OP)
     ) and any(
         int(ps.get("padFront_", 0)) + int(ps.get("unneededPadFront_", 0)) > 0
         or int(ps.get("padBack_", 0)) + int(ps.get("unneededPadBack_", 0)) > 0

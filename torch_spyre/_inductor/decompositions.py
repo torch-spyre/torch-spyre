@@ -32,6 +32,7 @@ import threading
 from typing import Any, Callable, Optional, Sequence, Union
 
 import numpy as np
+import sympy
 import torch
 import torch._decomp as decomp
 from torch._prims_common import (
@@ -4135,6 +4136,46 @@ def spyre_cumsum(
 _CONV_MAX_KERNEL = 3
 
 
+def _conv_padding_unsupported_reason(
+    spatial_in: Sequence[Any],
+    kernel: Sequence[Any],
+    stride: Sequence[Any],
+    padding: Sequence[Any],
+) -> Optional[str]:
+    """Why the direct conv lowering cannot take this padding, or None if it can.
+
+    Shared by _is_direct_conv_supported (routing) and lower_convolution (its
+    lock-step guard), one entry per spatial axis (H, W for conv2d; W for
+    conv1d).  The pad is not materialized: the input stays unpadded in HBM and
+    the backend fills the LX pad lanes on chip, as for a padded pool
+    (_lower_pool2d), so the same limits apply:
+
+    - pad > kernel // 2 is rejected (the windowed-padding absorption assumes
+      it, and aten's pooling has the same limit);
+    - on a padded axis, ``out * stride > in`` is rejected: the inner_fn index
+      ``out * s + k`` then runs past the input extent and views.py splits it
+      into a second coordinate (always when 2*pad >= kernel, e.g. k2 p1;
+      never when 2*pad + stride <= kernel, e.g. k3 s1 p1).  See #7305.
+    """
+    for axis, (size, k, s, p) in enumerate(zip(spatial_in, kernel, stride, padding)):
+        if p == 0:
+            continue
+        if p < 0:
+            return f"negative padding {p} on spatial axis {axis}"
+        if not all(isinstance(v, (int, sympy.Integer)) for v in (size, k, s, p)):
+            return f"symbolic extent on padded spatial axis {axis}"
+        size, k, s, p = int(size), int(k), int(s), int(p)
+        if p > k // 2:
+            return f"padding {p} > kernel {k} // 2 on spatial axis {axis}"
+        out = (size + 2 * p - k) // s + 1
+        if out * s > size:
+            return (
+                f"padded spatial axis {axis} reads past the input "
+                f"(out {out} * stride {s} > in {size})"
+            )
+    return None
+
+
 def _is_direct_conv_supported(
     input_shape: Sequence[int],
     input_dtype: torch.dtype,
@@ -4160,9 +4201,10 @@ def _is_direct_conv_supported(
       it exactly.  A 1xN / Nx1 kernel squeezes only one tap and keeps the other
       window dim, which the backend does accept (a 1-D conv) -- so those
       direct-lower and are covered by the test_conv2d_direct k1x3 / k3x1 cases;
-    - non-zero padding: the backend zero-fill for a padded conv input is not wired
-      for regular conv2d, so pad>0 stays on the im2col+matmul path (which pads
-      correctly);
+    - padding outside what the on-chip pad fill supports (see
+      _conv_padding_unsupported_reason): pad > kernel // 2, or a padded axis
+      where ``out * stride > in``.  Other non-zero padding direct-lowers: the
+      input stays unpadded in HBM and the backend fills the LX pad lanes;
     - dilated conv: the windowed-input SDSC fields reuse the avgpool builder,
       which assumes dilation==1, so d>1 stays on the im2col+matmul path;
     - C_in not stick-aligned: Spyre stores C as the innermost (stick) dim, and
@@ -4178,7 +4220,8 @@ def _is_direct_conv_supported(
       width tiling mis-accumulates the dangling partial column, so such convs
       stay on the im2col+matmul path. A ragged *height* is harmless (height is
       untiled) and stride==1 is never ragged, so this only excludes strided
-      convs whose width does not divide evenly (all HW-verified).
+      convs whose width does not divide evenly (all HW-verified).  With
+      padding the check uses the padded width, (W_in + 2*pW - kW) % sW.
 
     Why these gates run here (decomposition/routing time) rather than in layout
     propagation, where the device stick dim is actually assigned:
@@ -4231,7 +4274,6 @@ def _is_direct_conv_supported(
     supported = (
         not transposed
         and all(op == 0 for op in output_padding)
-        and all(p == 0 for p in padding)
         and all(d == 1 for d in dilation)
         and groups == 1
         # Expand acceptable dim count to include 3 to support conv1d
@@ -4252,13 +4294,23 @@ def _is_direct_conv_supported(
     )
     if not supported:
         return False
+    # Non-zero padding (see _conv_padding_unsupported_reason): accepted within
+    # the limits the on-chip pad fill supports, the rest stays on im2col.
+    spatial_in = list(input_shape[2:])
+    kernel = list(weight_shape[2:])
+    if (
+        _conv_padding_unsupported_reason(spatial_in, kernel, stride, padding)
+        is not None
+    ):
+        return False
     # Ragged input width (see docstring): the fp16 opfunc tiles the output width
     # and mis-accumulates the dangling column when (W_in - kW) % sW != 0. Only
     # decidable for a static width; a dynamic (SymInt) width stays on the direct
     # path rather than adding a symbolic-remainder shape guard.
     W_in = input_shape[-1]
     sW = stride[-1]
-    if isinstance(W_in, int) and (W_in - kW) % sW != 0:
+    pW = padding[-1]
+    if isinstance(W_in, int) and (W_in + 2 * pW - kW) % sW != 0:
         return False
     return True
 

@@ -541,9 +541,12 @@ def padded_pool_spatial_blocked_vars(
 def padded_conv_spatial_blocked_vars(
     ctx: WorkDivConstraintContext,
 ) -> ConstraintResult:
-    """Keep a padded depthwise conv's output channel and padded spatial dims unsplit.
+    """Keep a padded conv's padded spatial dims (and a depthwise conv's channel
+    dim) unsplit.
 
-    Same ground as ``padded_pool_spatial_blocked_vars`` for the spatial dims:
+    Covers both the depthwise conv (DEPTHWISE_CONV2D_OP) and the dense forward
+    conv (CONV2D_FWD_OP).  Same ground as ``padded_pool_spatial_blocked_vars``
+    for the spatial dims:
     the pad lanes are filled on chip by the backend, and a core slice that
     starts after the front pad gets its HBM start address shifted back by the
     pad; a pad axis split down to fewer outputs per core than the pad is wrong
@@ -557,19 +560,25 @@ def padded_conv_spatial_blocked_vars(
     datapath splits channels under padding fine, so the defect is specific to
     the depthwise conv's per-core input addressing in the backend.  Block the
     split here until that is fixed; an unpadded conv keeps its full split
-    domain.  Batch splits are unaffected.
+    domain.  A dense conv's channel dim is its OUTPUT channels: every core
+    reads all input channels (the contraction), so a C_out split does not
+    shift the input slice and stays allowed.  Batch splits are unaffected.
     """
     if not isinstance(ctx.op.data, Reduction):
         return ConstraintResult()
-    if ctx.op.data.reduction_type != DEPTHWISE_CONV2D_OP:
+    op = ctx.op.data.reduction_type
+    if op not in (DEPTHWISE_CONV2D_OP, CONV2D_FWD_OP):
         return ConstraintResult()
     op_info = getattr(ctx.op.data, "op_info", None)
     conv_params = op_info.get("conv_params") if isinstance(op_info, dict) else None
     if not isinstance(conv_params, dict):
         return ConstraintResult()
+    # Depthwise conv records the pads as pad_i/pad_j, the forward conv as
+    # pad_h/pad_w (a conv1d's width pad is pad_j / pad_w either way).
+    is_depthwise = op == DEPTHWISE_CONV2D_OP
     pads = (
-        int(conv_params.get("pad_i", 0)),
-        int(conv_params.get("pad_j", 0)),
+        int(conv_params.get("pad_i" if is_depthwise else "pad_h", 0)),
+        int(conv_params.get("pad_j" if is_depthwise else "pad_w", 0)),
     )
     if not any(pads):
         return ConstraintResult()
@@ -584,9 +593,8 @@ def padded_conv_spatial_blocked_vars(
     # op is rejected rather than left unconstrained.
     def _unidentified(reason: str) -> Unsupported:
         return Unsupported(
-            f"{ctx.op.get_name()}: padded {DEPTHWISE_CONV2D_OP} (pad={pads}): "
-            f"cannot identify its channel and padded spatial dims to keep them "
-            f"unsplit ({reason})"
+            f"{ctx.op.get_name()}: padded {op} (pad={pads}): cannot identify "
+            f"its padded output dims to keep them unsplit ({reason})"
         )
 
     writes = list(op_read_writes(ctx.op).writes)
@@ -607,8 +615,8 @@ def padded_conv_spatial_blocked_vars(
             f"dims of {out_sizes}"
         )
     pos_to_var = dict(zip(surviving, write_vars))
-    # The channel dim (position 1) is blocked under any pad, spatial dims only
-    # where that axis carries the pad.  A conv1d has no height axis: its only
+    # A depthwise conv's channel dim (position 1) is blocked under any pad,
+    # spatial dims only where that axis carries the pad.  A conv1d has no height axis: its only
     # spatial output is the width, pad_j, in the last position.
     if len(out_sizes) == 4:
         # (position, pad) per spatial axis: H at 2, W at 3.
@@ -617,7 +625,8 @@ def padded_conv_spatial_blocked_vars(
         # Rank-3 conv1d output [N, C, W_out]: the width, pad_j, is last.
         padded_axes = [(2, pads[1])]
     blocked: set[Symbol] = set()
-    for pos in [1] + [pos for pos, pad in padded_axes if pad > 0]:
+    channel_pos = [1] if is_depthwise else []
+    for pos in channel_pos + [pos for pos, pad in padded_axes if pad > 0]:
         # A size-1 dim has no var and nothing to split.
         if pos not in pos_to_var:
             continue
