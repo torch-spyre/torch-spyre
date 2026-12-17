@@ -153,6 +153,7 @@ from torch_spyre._inductor.work_division_constraints import (
     keep_by_index_pinned_search_space_vars,
     overlapping_coordinate_extents,
     overlapping_window_split_domains,
+    padded_conv_spatial_blocked_vars,
     padded_pool_spatial_blocked_vars,
     qfp8wt_matmul_k_split_domains,
     qfp8wt_split_domains,
@@ -2886,6 +2887,78 @@ class TestPaddedPoolSpatialBlockedVars(unittest.TestCase):
             self.assertRaisesRegex(Unsupported, "symbolic output size"),
         ):
             self._run((2, 64, 8, 8), (1, 1))
+
+
+class TestPaddedConvSpatialBlockedVars(unittest.TestCase):
+    """padded_conv_spatial_blocked_vars keeps a padded depthwise conv's channel
+    and padded spatial dims whole, and fails closed when it cannot tell which
+    write vars those are."""
+
+    _PATCH_TARGET = "torch_spyre._inductor.work_division_constraints.op_read_writes"
+    _PLACEHOLDER_TD = _tensor_dep("conv_placeholder", (128,), (_isym("_conv"),))
+    _NAMES = ("mb", "out", "i", "j")
+
+    def _run(self, shape, pads, write_vars=None, writes=None, op=DEPTHWISE_CONV2D_OP):
+        # A rank-3 (conv1d) output is [N, C, W_out]: its last var is the width.
+        names = self._NAMES if len(shape) == 4 else ("mb", "out", "j")
+        syms = {n: _isym(n) for n in names}
+        conv = _computed_buffer(
+            shape, name="dwconv", reduction_type=op, reduction_ranges=(3, 3)
+        )
+        conv.data.get_size.return_value = list(shape)
+        conv.data.op_info = {"conv_params": {"pad_i": pads[0], "pad_j": pads[1]}}
+        if writes is None:
+            write = MagicMock(spec=MemoryDep)
+            if write_vars is None:
+                write_vars = [n for n, size in zip(names, shape) if size > 1]
+            write.ranges = {syms[n]: dict(zip(names, shape))[n] for n in write_vars}
+            writes = [write]
+        rw = MagicMock()
+        rw.writes = writes
+        ctx = _make_context(conv, self._PLACEHOLDER_TD, it_space={})
+        with patch(self._PATCH_TARGET, return_value=rw):
+            return padded_conv_spatial_blocked_vars(ctx), syms
+
+    def test_conv2d_blocks_channel_and_padded_axes(self):
+        result, s = self._run((2, 128, 8, 8), (1, 1))
+        self.assertEqual(result.blocked, {s["out"], s["i"], s["j"]})
+        result, s = self._run((2, 128, 8, 8), (0, 1))
+        self.assertEqual(result.blocked, {s["out"], s["j"]})
+
+    def test_conv1d_blocks_channel_and_width(self):
+        result, s = self._run((1, 128, 128), (0, 1))
+        self.assertEqual(result.blocked, {s["out"], s["j"]})
+
+    def test_unpadded_conv_is_unconstrained(self):
+        result, _ = self._run((2, 128, 8, 8), (0, 0))
+        self.assertEqual(result.blocked, set())
+
+    def test_non_depthwise_op_is_unconstrained(self):
+        result, _ = self._run((2, 128, 8, 8), (1, 1), op=CONV2D_FWD_OP)
+        self.assertEqual(result.blocked, set())
+
+    def test_size_one_dims_have_nothing_to_block(self):
+        # One channel and H_out == 1 squeeze their vars out; only W is blocked.
+        result, s = self._run((2, 1, 1, 8), (1, 1))
+        self.assertEqual(result.blocked, {s["j"]})
+
+    def test_non_memorydep_write_fails_closed(self):
+        with self.assertRaisesRegex(Unsupported, "cannot identify"):
+            self._run((2, 128, 8, 8), (1, 1), writes=[MagicMock()])
+
+    def test_var_count_mismatch_fails_closed(self):
+        with self.assertRaisesRegex(Unsupported, "cannot identify"):
+            self._run((2, 128, 8, 8), (1, 1), write_vars=("mb", "out", "i"))
+
+    def test_symbolic_size_fails_closed(self):
+        with (
+            patch(
+                "torch_spyre._inductor.work_division_constraints.concretize_expr",
+                side_effect=TypeError("dynamic"),
+            ),
+            self.assertRaisesRegex(Unsupported, "symbolic output size"),
+        ):
+            self._run((2, 128, 8, 8), (1, 1))
 
 
 class TestFinalMappingConstraints(unittest.TestCase):
