@@ -21,6 +21,14 @@ test_suite_config:
             - TestCommon::test_errors_sparse # excludes not working
             - TestTags::test_tags # excludes not working 
           mode: xfail
+        - names: 
+            - TestCommon::test_python_ref_errors
+          mode: xfail
+          edits:
+            ops:
+              exclude: 
+                - name: _refs_amax
+                - name: _refs_amin
         # These tests exercise operations like `add`, `addmm`, `bmm`, and `clamp` with various dtypes including `bool`, `int64`, and `float16`.
         # They are classified as `mandatory_success` because the Spyre backend must support these operations for full compatibility.
         # The most relevant Spyre limitations are the lack of support for `requires_grad=True` with boolean and integral dtypes, and errors related to missing files or unsupported operators.
@@ -225,11 +233,20 @@ test_suite_config:
             - TestCommon::test_out_requires_grad_error
             - TestCommon::test_errors
             - TestCommon::test_compare_cpu
-            - TestCommon::test_python_ref_executor
           mode: xfail  # xfail: NotImplementedError, torch._inductor.exc.InductorError
         # These tests exercise a wide range of operations and dtypes, including complex and half-precision tensors.
         # They are classified as xfail due to unknown issues with the Spyre backend, likely related to unsupported or partially supported operations and dtypes.
         # Relevant Spyre limitations include incomplete support for complex dtypes, half-precision operations, and certain tensor behaviors.
+        - names:
+            - TestCommon::test_python_ref_executor
+          mode: xfail
+          edits:
+            ops:
+              exclude: 
+                - name: _refs_view_as_complex_executor_aten
+                  dtype:
+                    - name: float16
+                    - name: float32
         - names:
             - TestCommon::test_complex_half_reference_testing
             - TestCommon::test_python_ref_torch_fallback
