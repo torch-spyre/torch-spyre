@@ -81,3 +81,72 @@ def test_a_cost_expression_the_tables_lower_is_the_model_objective():
     assert enc.priced and enc.model.has_objective()
     solver.solve(enc)
     assert solver.last_solve_stats["objective_used"] is True
+
+
+@needs_ortools
+def test_encode_records_the_rule_each_constraint_came_from():
+    enc = _solver(_buffers()).encode(None)
+    model = enc.model
+    model.untag()
+    rules = {entry.rule for entry in model.provenance}
+    assert {"split_in_domain", "lx_fit", "lx_no_overlap"} <= rules
+    # The spans never overlap, and each lies inside the model's constraints.
+    ends = [entry.first + entry.count for entry in model.provenance]
+    firsts = [entry.first for entry in model.provenance]
+    assert all(a <= b for a, b in zip(ends, firsts[1:]))
+    assert ends[-1] <= len(model.proto.constraints)
+
+
+@needs_ortools
+def test_a_rule_that_cuts_a_table_records_what_it_left():
+    a, b = _buffers()
+    b.parents = ["a"]
+    b.cd_parent_matches = {"a": [(1, 0)]}
+    enc = _solver([a, b]).encode(None)
+    (cut,) = [p for p in enc.model.pruned if p.subject == "a->b"]
+    # a has two divisions and b one: one of the two pairs was kept.
+    assert (cut.rule, cut.table, cut.kept, cut.of) == (
+        "residency",
+        "division pairs",
+        1,
+        2,
+    )
+
+
+def test_the_rules_behind_a_model_are_counted_and_the_rest_is_unattributed():
+    from torch_spyre._inductor.optimizer.family import (
+        Provenance,
+        Pruned,
+        constraints_by_rule,
+        describe,
+    )
+
+    provenance = [Provenance("a", "residency", 0, 3), Provenance("b", "lx_fit", 3, 2)]
+    assert constraints_by_rule(provenance, 7) == {
+        "residency": 3,
+        "lx_fit": 2,
+        "unattributed": 2,
+    }
+    text = describe(provenance, [Pruned("a->b", "residency", "pairs", 1, 4)], 7)
+    assert "residency 3" in text and "residency 1 of 4" in text
+
+
+@needs_ortools
+def test_a_solve_without_a_plan_names_the_rules_behind_its_model():
+    from unittest import mock
+
+    from ortools.sat.python import cp_model
+
+    from torch_spyre._inductor.optimizer.ortools_family import CpSatLayoutSolver
+    from torch_spyre._inductor.scratchpad.plan_solver import SolveError
+
+    solver = _solver(_buffers())
+    with (
+        mock.patch.object(
+            CpSatLayoutSolver, "_solve_and_record", return_value=cp_model.INFEASIBLE
+        ),
+        mock.patch.object(cp_model.CpSolver, "WallTime", return_value=0.0),
+        mock.patch.object(cp_model.CpSolver, "StatusName", return_value="INFEASIBLE"),
+    ):
+        with pytest.raises(SolveError, match="constraints by rule: .*lx_no_overlap"):
+            solver.plan_layout_and_core_divisions(None)

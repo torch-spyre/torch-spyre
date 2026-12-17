@@ -113,7 +113,8 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import cache
 from typing import (
@@ -127,6 +128,13 @@ from typing import (
 )
 import sympy
 import torch
+
+from torch_spyre._inductor.optimizer.family import (
+    Provenance,
+    Pruned,
+    describe,
+)
+from torch_spyre._inductor.optimizer.flags import Rule
 
 
 if TYPE_CHECKING:
@@ -169,7 +177,7 @@ from torch_spyre._inductor.pass_counters import (
     CPSAT_VARIABLES,
 )
 
-__all__ = ["CpSatLayoutSolver"]
+__all__ = ["CpSatLayoutSolver", "OrToolsModel", "TaggedModel"]
 
 logger = logging.getLogger(__name__)
 
@@ -191,8 +199,68 @@ _CRASHING_SUBSOLVERS = (
 # LifetimeBoundBuffer; the joint subclass binds this to CoreDivisionBuffer.
 _BufT = TypeVar("_BufT", bound=LifetimeBoundBuffer)
 
+# The rules each constraint is posted under: the always-on checks and the
+# ``Rule`` flags of the card.
+_SPLIT_IN_DOMAIN = "split_in_domain"
+_RESIDENCY = "residency"
+_LX_FIT = "lx_fit"
+_LX_NO_OVERLAP = "lx_no_overlap"
+_IN_PLACE = "in_place"
+_STEPS_READ_THEIR_INPUT = "steps_read_their_input"
+_RESIDENT_TILE_UNREDUCED = Rule.RESIDENT_TILE_UNREDUCED.name
+_COPY_OUT_IN_HBM = Rule.COPY_OUT_IN_HBM.name
+
 # A lifetime bound: fixed by op order, or chosen by the solve.
 _Bound = Union[int, "cp_model.IntVar"]
+
+
+class TaggedModel(cp_model.CpModel if cp_model is not None else object):  # type: ignore[misc]
+    """A CP-SAT model that records which rule each constraint came from, and which
+    table entries a rule pruned.
+
+    ``tag`` opens a span of constraints about one node, edge or buffer under one
+    rule, and closes the span before it; ``untag`` closes it. A constraint posted
+    outside a span has no rule: it is counted as unattributed."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.provenance: list[Provenance] = []
+        self.pruned: list[Pruned] = []
+        self._open: Optional[tuple[str, str, int]] = None
+
+    def tag(self, subject: str, rule: str) -> None:
+        self.untag()
+        self._open = (subject, rule, len(self.proto.constraints))
+
+    @contextmanager
+    def rule(self, subject: str, rule: str) -> Iterator[None]:
+        """Tag the constraints posted inside, then go back to the tag held before."""
+        before = self._open
+        self.tag(subject, rule)
+        try:
+            yield
+        finally:
+            self.untag()
+            if before is not None:
+                self.tag(before[0], before[1])
+
+    def untag(self) -> None:
+        if self._open is None:
+            return
+        subject, rule, first = self._open
+        self._open = None
+        count = len(self.proto.constraints) - first
+        if count:
+            self.provenance.append(Provenance(subject, rule, first, count))
+
+    def prune(self, subject: str, rule: str, table: str, kept: int, of: int) -> None:
+        """Record that ``rule`` cut ``table`` down to ``kept`` of its ``of`` entries."""
+        self.pruned.append(Pruned(subject, rule, table, kept, of))
+
+    def rules(self) -> str:
+        """The rules the constraints so far came from, for an error message."""
+        self.untag()
+        return describe(self.provenance, self.pruned, len(self.proto.constraints))
 
 
 @dataclass
@@ -321,7 +389,7 @@ class _LifetimeBufferWithCpVars(Generic[_BufT]):
     constraints tying them together are added by the solver methods."""
 
     buffer: _BufT
-    model: "cp_model.CpModel"
+    model: TaggedModel
     capacity_units: int
 
     def __post_init__(self):
@@ -530,6 +598,7 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars[CoreDivisionBuffer
             true, false = m.new_constant(1), m.new_constant(0)
             self.division_is = lambda i: true if i == 0 else false
             return
+        m.tag(b.name, _SPLIT_IN_DOMAIN)
         self.division = m.new_int_var(0, len(b.core_divisions) - 1, f"div_{b.name}")
         self.eff_size = m.new_int_var(0, max(per_core), f"eff_size_{b.name}")
         self.core_cost = m.new_int_var(0, max(core_cost), f"core_cost_{b.name}")
@@ -593,14 +662,16 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars[CoreDivisionBuffer
         m.add_element(self.division, per_core, self.eff_size)
         m.add_element(self.division, cores_used, self.cores)
         m.add_element(self.division, core_cost, self.core_cost)
+        m.untag()
 
         self.division_is = cache(self._division_is)
 
     def _division_is(self, i: int) -> Any:
         """The literal ``division == i`` (both directions enforced)."""
         lit = self.model.new_bool_var(f"div_{self.name}_is_{i}")
-        self.model.add(self.division == i).only_enforce_if(lit)
-        self.model.add(self.division != i).only_enforce_if(lit.Not())
+        with self.model.rule(self.name, _SPLIT_IN_DOMAIN):
+            self.model.add(self.division == i).only_enforce_if(lit)
+            self.model.add(self.division != i).only_enforce_if(lit.Not())
         return lit
 
     @property
@@ -638,6 +709,14 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars[CoreDivisionBuffer
         "a resident copy serves someone" constraint."""
         for child, compatible in kids:
             child_w = bufs[child]
+            model.tag(f"{self.name}->{child}", _RESIDENCY)
+            model.prune(
+                f"{self.name}->{child}",
+                _RESIDENCY,
+                "division pairs",
+                len(compatible),
+                len(self.buffer.core_divisions) * len(child_w.buffer.core_divisions),
+            )
             served: list = []
             by_group: dict[tuple[str, int], list] = {}
             for candidate in child_w.buffer.cd_parent_relayouts.get(self.name, ()):
@@ -674,6 +753,7 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars[CoreDivisionBuffer
             if exempt is not None:
                 ways.append(exempt)
             model.add_bool_or(ways).only_enforce_if(self.in_buffer)
+        model.untag()
 
     def constrain_merge(self, model, parent, edge) -> None:
         """An active merge means the child reuses the parent's exact per-core
@@ -681,6 +761,13 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars[CoreDivisionBuffer
         and must induce the same per-core slicing of that storage (the
         ``cd_parent_matches`` pairs; no pairs => merge forbidden)."""
         model.add(self.eff_size == parent.eff_size).OnlyEnforceIf(edge)
+        model.prune(
+            f"{parent.name}->{self.name}",
+            _IN_PLACE,
+            "division pairs",
+            len(self.match_pairs(parent.name)),
+            len(parent.buffer.core_divisions) * len(self.buffer.core_divisions),
+        )
         _gate_divisions(
             model,
             self.match_pairs(parent.name),
@@ -709,7 +796,7 @@ class OrToolsModel:
     while encoding: the cuts' copy traffic, and whether the cost expression was
     lowered onto the model as its objective."""
 
-    model: "cp_model.CpModel"
+    model: TaggedModel
     tensors: dict[str, "_LifetimeBufferWithCpVars"]
     forced_reasons: dict[str, str]
     children_of: dict[str, list[tuple[str, list[tuple[int, int]]]]]
@@ -833,7 +920,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         )
 
     def _wrap(
-        self, model: "cp_model.CpModel", buffer: LifetimeBoundBuffer
+        self, model: TaggedModel, buffer: LifetimeBoundBuffer
     ) -> _LifetimeBufferWithCpVars:
         """Bundle a *copy* of ``buffer`` with its CP-SAT vars, scaled into the
         alignment units the solver works in.
@@ -899,7 +986,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
     # ------------------------------------------------------------------
     def _is_unique_solution(
         self,
-        model: "cp_model.CpModel",
+        model: TaggedModel,
         solver: "cp_model.CpSolver",
         tensors: dict[str, _LifetimeBufferWithCpVars],
     ) -> bool:
@@ -937,7 +1024,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
 
     def _lower_cost_expr(
         self,
-        model: "cp_model.CpModel",
+        model: TaggedModel,
         tensors: dict[str, _LifetimeBufferWithCpVars],
         cost_expr: sympy.Expr,
         extra_ns: Optional["cp_model.LinearExprT"] = None,
@@ -1033,7 +1120,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
 
     def _solve_priced(
         self,
-        model: "cp_model.CpModel",
+        model: TaggedModel,
         solver: "cp_model.CpSolver",
         tensors: dict[str, _LifetimeBufferWithCpVars],
     ) -> int:
@@ -1042,7 +1129,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
             raise SolveError(
                 f"CP-SAT returned {solver.StatusName(status)} without a plan "
-                f"after {solver.WallTime():.2f}s"
+                f"after {solver.WallTime():.2f}s; {model.rules()}"
             )
         if (
             config.enable_uniqueness_check
@@ -1057,7 +1144,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
 
     def _add_tiling(
         self,
-        model: "cp_model.CpModel",
+        model: TaggedModel,
         tensors: dict[str, _LifetimeBufferWithCpVars],
         children_of: dict[str, list[tuple[str, list[tuple[int, int]]]]],
     ) -> None:
@@ -1134,6 +1221,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         cuts: dict[str, cp_model.IntVar] = {}
         for name, is_tiled in tiled.items():
             sb = divided[name]
+            model.tag(name, _COPY_OUT_IN_HBM)
             sb.k_tiled = self._k_tiled_literal(model, sb)
             diffs: list["cp_model.IntVar"] = []
             # A graph output is copied out whatever its consumers do.
@@ -1182,13 +1270,14 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 ).only_enforce_if(cut.negated())
             sb.cut = cuts[name] = cut
             self._add_partial_reduction_cut_guard(model, sb)
+        model.untag()
 
         self._add_nest_ends(model, divided, groups, cuts)
         self._add_nest_starts(model, divided, groups)
 
     @staticmethod
     def _k_tiled_literal(
-        model: "cp_model.CpModel", sb: _LifetimeBufferWithCpVars
+        model: TaggedModel, sb: _LifetimeBufferWithCpVars
     ) -> Optional["cp_model.IntVar"]:
         """The literal "the chosen division tiles a reduction (K) axis", or
         ``None`` when no division on the menu does."""
@@ -1201,7 +1290,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
 
     @staticmethod
     def _add_partial_reduction_cut_guard(
-        model: "cp_model.CpModel", sb: _LifetimeBufferWithCpVars
+        model: TaggedModel, sb: _LifetimeBufferWithCpVars
     ) -> None:
         """A cut tile resides only under a division with no reduction split.
 
@@ -1214,6 +1303,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         if not any(cd.reduction_splits for cd in menu):
             return
         assert sb.cut is not None, "a tileable op has a cut literal"
+        model.tag(sb.name, _RESIDENT_TILE_UNREDUCED)
         copy_reads_it = model.new_bool_var(f"copy_reads_{sb.name}")
         model.add_element(
             sb.division,
@@ -1221,10 +1311,11 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             copy_reads_it,
         )
         model.add_bool_or([sb.cut.negated(), sb.in_buffer.negated(), copy_reads_it])
+        model.tag(sb.name, _COPY_OUT_IN_HBM)
 
     @staticmethod
     def _add_nest_ends(
-        model: "cp_model.CpModel",
+        model: TaggedModel,
         divided: dict[str, _LifetimeBufferWithCpVars],
         groups: _TilingGroups,
         cuts: dict[str, "cp_model.IntVar"],
@@ -1257,7 +1348,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
 
     @staticmethod
     def _add_nest_starts(
-        model: "cp_model.CpModel",
+        model: TaggedModel,
         divided: dict[str, _LifetimeBufferWithCpVars],
         groups: _TilingGroups,
     ) -> None:
@@ -1285,7 +1376,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
 
     @staticmethod
     def _add_tiling_groups(
-        model: "cp_model.CpModel",
+        model: TaggedModel,
         divided: dict[str, _LifetimeBufferWithCpVars],
         tiled: dict[str, "cp_model.IntVar"],
     ) -> _TilingGroups:
@@ -1346,7 +1437,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
 
     def _tile_count_terms(
         self,
-        model: "cp_model.CpModel",
+        model: TaggedModel,
         tensors: dict[str, _LifetimeBufferWithCpVars],
     ) -> list["cp_model.IntVar"]:
         """One int per buffer: the tile count of its chosen division's tiling.
@@ -1377,7 +1468,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
 
     @staticmethod
     def _add_lifetime_ends(
-        model: "cp_model.CpModel",
+        model: TaggedModel,
         tensors: dict[str, _LifetimeBufferWithCpVars],
         children_of: dict[str, list[tuple[str, list[tuple[int, int]]]]],
     ) -> None:
@@ -1447,7 +1538,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
 
     @staticmethod
     def _cut_traffic_terms(
-        model: "cp_model.CpModel",
+        model: TaggedModel,
         tensors: dict[str, _LifetimeBufferWithCpVars],
         children_of: dict[str, list[tuple[str, list[tuple[int, int]]]]],
     ) -> list[cp_model.LinearExprT]:
@@ -1547,7 +1638,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
 
     @staticmethod
     def _k_tile_traffic_terms(
-        model: "cp_model.CpModel", sb: _LifetimeBufferWithCpVars, unmodelled: int
+        model: TaggedModel, sb: _LifetimeBufferWithCpVars, unmodelled: int
     ) -> list[cp_model.LinearExprT]:
         """HBM traffic of a K tiling, for each division on the menu that has one.
 
@@ -1583,7 +1674,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
     def _solve_and_record(
         self,
         solver: "cp_model.CpSolver",
-        model: "cp_model.CpModel",
+        model: TaggedModel,
         *,
         objective: bool = False,
         stage: str = "cost objective",
@@ -1680,7 +1771,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         # chains) but pin them non-resident below, so we only need the reasons.
         forced_reasons = dict(self.record_exclusions())
 
-        model = cp_model.CpModel()
+        model = TaggedModel()
         # Solve on copies so we never mutate the caller's buffers.
         tensors = {b.name: self._wrap(model, b) for b in buffers}
 
@@ -1804,7 +1895,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             if result not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
                 raise SolveError(
                     f"CP-SAT returned {solver.StatusName(result)} without a plan "
-                    f"after {solver.WallTime():.2f}s ({stage})"
+                    f"after {solver.WallTime():.2f}s ({stage}); {model.rules()}"
                 )
             return result
 
@@ -1948,7 +2039,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
 
     @staticmethod
     def _constrain_relayout_copies(
-        model: "cp_model.CpModel",
+        model: TaggedModel,
         bufs: dict[str, _LifetimeBufferWithCpVars],
         copies: dict[tuple[str, int], _CoreDivisionBufferWithCpVars],
     ) -> None:
@@ -1961,6 +2052,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         resident -- lives in ``constrain_residency``. A copy whose source is not
         in this solve, or has no division to choose, can never fire."""
         for copy_w in copies.values():
+            model.tag(copy_w.name, _STEPS_READ_THEIR_INPUT)
             source = bufs.get(copy_w.buffer.relayout_parent)
             if source is None or not isinstance(source, _CoreDivisionBufferWithCpVars):
                 model.add(copy_w.in_buffer == 0)
@@ -1975,10 +2067,11 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 model.add_bool_or(copy_w.serves).only_enforce_if(copy_w.in_buffer)
             else:
                 model.add(copy_w.in_buffer == 0)
+        model.untag()
 
     def _add_inplace_relaxation(
         self,
-        model: "cp_model.CpModel",
+        model: TaggedModel,
         bufs: dict[str, _LifetimeBufferWithCpVars],
     ) -> None:
         """In-place reuse as a relaxation of the no-overlap constraint: each
@@ -2006,6 +2099,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         for dst, c in bufs.items():
             for src, edge in c.merge_vars.items():
                 src_v, dst_v = bufs[src], bufs[dst]
+                model.tag(f"{src}->{dst}", _IN_PLACE)
                 # active merge => shared base and both endpoints resident
                 model.add(src_v.offset == dst_v.offset).OnlyEnforceIf(edge)
                 model.add_implication(edge, src_v.in_buffer)
@@ -2024,19 +2118,22 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 outgoing.setdefault(src, []).append(edge)
                 incoming.setdefault(dst, []).append(edge)
 
+        model.tag("in-place chains", _IN_PLACE)
         for ms in (*incoming.values(), *outgoing.values()):
             if len(ms) > 1:
                 model.add_at_most_one(ms)
 
+        model.tag("lx capacity", _LX_FIT)
         for sb in bufs.values():
             # if a buffer is resident its top must be below the peak usage.
             model.add(sb.offset + sb.eff_size <= M).OnlyEnforceIf(sb.in_buffer)
+        model.untag()
 
         self._add_no_overlap_2d(model, bufs, incoming)
 
     def _add_no_overlap_2d(
         self,
-        model: "cp_model.CpModel",
+        model: TaggedModel,
         bufs: dict[str, _LifetimeBufferWithCpVars],
         incoming: dict[str, list],
     ) -> None:
@@ -2078,6 +2175,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         for sb in bufs.values():
             ins = incoming.get(sb.name, [])
             assert sb.start is None or not ins, "an input clone has no parent"
+            model.tag(sb.name, _IN_PLACE if ins else _LX_NO_OVERLAP)
             start_time = _Slots.write_slot(sb.start_time)
             end_time: _Bound = (
                 sb.end if sb.end is not None else _Slots.end_slot(sb.end_time)
@@ -2130,7 +2228,9 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                     f"y_{sb.name}",
                 )
             )
+        model.tag("lx placement", _LX_NO_OVERLAP)
         model.add_no_overlap_2d(x_intervals, y_intervals)
+        model.untag()
 
     def _get_children(
         self, bufs: dict[str, _LifetimeBufferWithCpVars]
@@ -2149,7 +2249,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
 
     def _add_core_division(
         self,
-        model: "cp_model.CpModel",
+        model: TaggedModel,
         bufs: dict[str, _LifetimeBufferWithCpVars],
         children_of: dict[str, list[tuple[str, list[tuple[int, int]]]]],
         forced: dict[str, str],
@@ -2164,15 +2264,18 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         A buffer with an ``untiled_bar`` resides only tiled; one the model
         cannot tile (no ``nest_end``) stays out."""
         for name in forced:
+            model.tag(name, _RESIDENCY)
             model.add(bufs[name].in_buffer == 0)
         for sb in bufs.values():
             if sb.buffer.untiled_bar is None:
                 continue
+            model.tag(sb.name, _RESIDENCY)
             if sb.nest_end is None:
                 model.add(sb.in_buffer == 0)
             else:
                 assert sb.tiled is not None, "a tileable op has a tiled literal"
                 model.add_implication(sb.in_buffer, sb.tiled)
+        model.untag()
         for sb in bufs.values():
             sb.constrain_residency(model, children_of.get(sb.name, []), bufs, copies)
 
