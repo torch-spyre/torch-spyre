@@ -2056,8 +2056,8 @@ class TestOffsetMutationCoOptimizing(BaseTestScratchpadUsage):
     @unittest.skipUnless(_HAS_ORTOOLS, "co-optimizing path needs ortools")
     def test_attention_before_padded_ffn_keeps_division_candidates(self):
         """The #4990 pad must not pin the upstream attention's divisions."""
+        from torch_spyre._inductor.optimizer.division_menus import DivisionMenus
         from torch_spyre._inductor.pass_utils import _is_matmul_op
-        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
         from torch_spyre._inductor.scratchpad.utils import _writes_at_constant_offset
 
         def fn(q, k, v, gate_up, down):
@@ -2074,11 +2074,10 @@ class TestOffsetMutationCoOptimizing(BaseTestScratchpadUsage):
         )
         expected = fn(*(t.cpu() for t in args))
         captured = []
-        original = CoOptimizingAllocator._division_map
+        original = DivisionMenus.build
 
-        def capture(allocator, graph, **kwargs):
-            division_map = original(allocator, graph, **kwargs)
-            divisions = division_map.divisions
+        def capture(menus, graph, **kwargs):
+            built = original(menus, graph, **kwargs)
             offset_writes = [
                 i
                 for i, op in enumerate(flat_view(graph.operations))
@@ -2089,15 +2088,15 @@ class TestOffsetMutationCoOptimizing(BaseTestScratchpadUsage):
                 # pin would leave every one of these upstream ops a singleton.
                 captured.append(
                     any(
-                        len(divisions[op.name]) > 1
+                        len(built[op.name].candidates) > 1
                         for op in flat_view(graph.operations)[: min(offset_writes)]
                         if _is_matmul_op(op)
                     )
                 )
-            return division_map
+            return built
 
         with (
-            patch.object(CoOptimizingAllocator, "_division_map", capture),
+            patch.object(DivisionMenus, "build", capture),
             ts_inductor_config.patch(
                 lx_planning=True,
                 co_optimizing_lx_planning=True,

@@ -836,22 +836,23 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
 
 @needs_ortools
 def test_plan_allocation_passes_the_menus_to_the_candidates_and_the_solve():
-    """The menus reach ``_division_map``, which builds the candidates, and
-    ``_solve``, which prices them."""
+    """The menus reach the build of the optimization graph, which reads the
+    candidates, and ``_solve``, which prices them."""
     allocator, calls, menus = _cpsat_allocator(), MagicMock(), {"buf0": (_D0,)}
-    calls.divide.return_value = division_menus_module.DivisionMap({}, set())
     calls.solve.side_effect = StopIteration
     with (
         mock.patch.multiple(
             allocator,
             _build_optimization_graph=MagicMock(
-                side_effect=lambda *a, **k: setattr(
-                    allocator,
-                    "_optimization_graph",
-                    SpyreOptimizationGraph(solve=SolveFacts()),
+                side_effect=lambda *a, **k: (
+                    calls.divide(*a, **k),
+                    setattr(
+                        allocator,
+                        "_optimization_graph",
+                        SpyreOptimizationGraph(solve=SolveFacts()),
+                    ),
                 )
             ),
-            _division_map=calls.divide,
             _build_cd_bound_buffers=MagicMock(),
             _build_solver=MagicMock(),
             _solve=calls.solve,
@@ -869,25 +870,29 @@ def test_plan_allocation_passes_the_menus_to_the_candidates_and_the_solve():
 
 @needs_ortools
 def test_a_candidate_off_the_menu_fails_the_solve_instead_of_the_compile():
-    """If ``_division_map`` gives an op with a menu a candidate off that menu
+    """If the menus give an op with a menu a candidate off that menu
     (here the op became pinned after the filter ran), it raises ``SolveError``.
     The fallback then tiles with the planner's tilings, so the compile goes on."""
     op = SimpleNamespace(name="buf0", get_name=lambda: "buf0")
     pins = MagicMock(**{"return_value.reason.return_value": "user work_div hint"})
     with (
         config.patch({"auto_coarse_tiling": False}),
+        mock.patch.object(
+            division_menus_module.DivisionMenus,
+            "_upstream_core_division",
+            lambda self, graph, op: CoreDivisionAndTiling({}),
+        ),
         mock.patch.multiple(
-            allocator_module,
+            division_menus_module,
             DivisionPins=pins,
             _find_distinct_matmul_splits=lambda ops: ((), ()),
             _fp8_matmul_consumer_seeds=lambda graph: {},
-            _upstream_core_division=lambda graph, op: CoreDivisionAndTiling({}),
             _legal_fixed_division=lambda op, divs, reason: divs,
         ),
         pytest.raises(SolveError, match="buf0: candidates off its span-overflow menu"),
     ):
         graph = SimpleNamespace(operations=[op])
-        _cpsat_allocator()._division_map(
+        _cpsat_allocator()._division_menus().build(
             graph,
             program=LoopProgram(graph),
             span_overflow_menus={"buf0": (_D0,)},

@@ -42,7 +42,6 @@ from torch_spyre._inductor.work_division import (
     build_op_split_space,
     build_residency_edge,
     divide_deferred_ops,
-    _core_division,
     _completed_reduction_for_div,
     _reduction_syms,
     _view_for_div,
@@ -89,16 +88,14 @@ from torch_spyre._inductor.scratchpad.boundary_clones import (
 )
 from torch_spyre._inductor.optimizer.apply_plan import apply_plan
 from torch_spyre._inductor.optimizer.division_menus import (
-    DivisionMap,
     DivisionMenus,
-    DivisionPins,
-    _upstream_core_division,
-    _enum_split_options,
-    _find_distinct_matmul_splits,
-    _fixed_core_division,
-    _fp8_matmul_consumer_seeds,
-    _legal_fixed_division,
-    _legal_split_options,
+)
+from torch_spyre._inductor.optimizer.division_inputs import (
+    DivisionMap,
+    core_division,
+    division_map as division_map_of,
+    menus_by_name,
+    pending_pin_menus,
 )
 from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
 from torch_spyre._inductor.optimizer.hardware import HARDWARE, Hardware
@@ -146,7 +143,6 @@ from torch_spyre._inductor.loop_node import (
     flat_view,
 )
 from torch_spyre._inductor.loop_queries import LoopProgram
-from torch_spyre._inductor.padding import is_restickify_op
 from torch_spyre._inductor.scratchpad.lx_relayout import (
     _unsupported_relayout_transition_reason,
     collect_lx_relayout_plans,
@@ -538,7 +534,12 @@ class ScratchpadAllocator:
         # An op the program does not hold raises ``KeyError``.
         program = LoopProgram(graph)
         lx_relayout_plans = self._relayout_plans_for_solve(graph, lx_relayout_plans)
-        self._build_optimization_graph(graph, lx_relayout_plans, program=program)
+        self._build_optimization_graph(
+            graph,
+            lx_relayout_plans,
+            program=program,
+            span_overflow_menus=span_overflow_menus,
+        )
         buffers = self._prepare_buffers(
             graph,
             program=program,
@@ -570,12 +571,13 @@ class ScratchpadAllocator:
         lx_relayout_plans: Sequence[LXRelayoutPlan],
         *,
         program: LoopProgram,
+        span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
     ) -> None:
         """Read the lowering into the optimization graph the solve is built from.
 
         ``program`` is ``graph``'s, built by ``plan_allocation``. What the solve
-        reads of each buffer is read with the graph, after the relayout plans are
-        known."""
+        reads of each buffer, and the divisions it chooses from, are read with the
+        graph, after the relayout plans are known."""
         self._hardware = replace(
             HARDWARE[config.hardware], cores=config.sencores, lx_bytes=self.size
         )
@@ -583,9 +585,18 @@ class ScratchpadAllocator:
         with timing_recorder.stage("stage:Scratchpad:build_graph"):
             builder = Builder(self._hardware)
             self._optimization_graph = builder.build(
-                graph, division_is_fixed=self._division_is_fixed, solve=solve
+                graph,
+                division_is_fixed=self._division_is_fixed,
+                solve=solve,
+                menus=self._division_menus(),
+                span_overflow_menus=span_overflow_menus,
             )
             report_unmatched_ops(builder.unmatched)
+
+    def _division_menus(self) -> DivisionMenus | None:
+        """How the divisions the solve chooses from are read, or ``None`` where the
+        solve chooses none. Base: the committed divisions stand."""
+        return None
 
     def _relayout_plans_for_solve(
         self,
@@ -1077,21 +1088,11 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         assert self._optimization_graph is not None
         self._validated_drain_plans = solve_facts(self._optimization_graph).drain_plans
         in_place = in_place_candidates(self._optimization_graph)
-        division_map = self._division_map(
-            graph,
-            program=program,
-            allow_deferred_read_candidates=True,
-            span_overflow_menus=span_overflow_menus,
-        )
+        division_map = division_map_of(menus_by_name(self._optimization_graph))
         divisions = division_map.divisions
-        pending = {
-            op.name: op
-            for op in all_ops(graph.operations)
-            if hasattr(op, "_read_copy_elision_record")
-            and is_restickify_op(op, graph)
-            and divisions[op.name] != [_upstream_core_division(graph, op)]
-        }
         graph_op_by_name = {op.get_name(): op for op in all_ops(graph.operations)}
+        pins = pending_pin_menus(self._optimization_graph)
+        pending = {name: graph_op_by_name[name] for name in pins}
         while True:
             buffers = self._build_cd_bound_buffers(
                 graph, in_place, division_map, program=program
@@ -1119,15 +1120,21 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             if not rejected:
                 return buffers
             for name in rejected:
-                op = pending.pop(name)
-                fixed = _upstream_core_division(graph, op)
+                pending.pop(name)
+                menu = pins[name]
+                assert menu.pin_index is not None
+                fixed = core_division(menu.options[menu.pin_index])
                 assert fixed.cores_used <= config.sencores, (
                     f"{name}: fixed direct-read division over the "
                     f"{config.sencores}-core budget"
                 )
-                divisions[name] = _legal_fixed_division(
-                    op, [fixed], "unproved or unpriced direct read"
+                if menu.pin_violation is not None:
+                    raise Unsupported(menu.pin_violation)
+                logger.debug(
+                    "keep upstream division for %s: unproved or unpriced direct read",
+                    name,
                 )
+                divisions[name] = [fixed]
                 division_map.enumerated.discard(name)
             # Menus affect input clones and relayouts. Rebuild their actual
             # allocation context and recheck the remaining expanded reads.
@@ -1135,8 +1142,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             # per deferred read, without changing the graph or the late proof.
 
     def _division_menus(self) -> DivisionMenus:
-        """The enumeration of the divisions the solve chooses from, as this solver
-        asks for them."""
+        """How the divisions the solve chooses from are read, as this solver asks
+        for them."""
         return DivisionMenus(
             prune=self.prune, tilings_from_menu=self._tilings_from_menu
         )
@@ -1696,126 +1703,6 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 if "lx" not in getattr(layout, "allocation", {}):
                     reasons.setdefault(op.name, "added by coarse tiling")
         return reasons
-
-    def _division_map(
-        self,
-        graph: GraphLowering,
-        *,
-        program: LoopProgram,
-        allow_deferred_read_candidates: bool = False,
-        span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
-    ) -> DivisionMap:
-        """Per-op core-division candidates for the joint-division solve.
-
-        Every op gets at least one ``CoreDivisionAndTiling`` so the slicing-match
-        gate can constrain it. Pointwise / Reduction ops get the enumerated candidates;
-        every other op falls back to its committed symbol-keyed division. No
-        op-kind pre-filter -- residency is
-        gated per buffer (``residency_by_buffer``) and by the solver, so ineligible
-        ops still participate as producers/consumers in the match.
-
-        Constant-offset writes, their storage aliases and their forward
-        dependency closure keep their committed division. This protects offset
-        address arithmetic even in HBM, where residency edges do not constrain
-        division choices. Upstream producers remain free to optimize. See
-        ``utils.ops_in_offset_mutation_component``. As with every fixed pin,
-        an illegal committed division raises ``Unsupported`` rather than
-        bypassing hard work-division constraints.
-
-        An op in ``span_overflow_menus`` gets divisions of its menu's tilings
-        only; any other candidate for it raises ``SolveError``.
-
-        ``program`` is ``graph``'s; the for_each_tile regions are read from it.
-
-        Whatever the path, every candidate returned is within the ``sencores`` budget
-        -- asserted here because nothing downstream re-checks it (issue #4387).
-        """
-        max_cores = config.sencores
-        menus = span_overflow_menus or {}
-        operations = flat_view(graph.operations)
-        profiles, matmul_roles = _find_distinct_matmul_splits(operations)
-        division_menus = self._division_menus()
-        division_menus.read_graph(graph, operations, program)
-
-        pins = DivisionPins(
-            graph, allow_deferred_read_candidates=allow_deferred_read_candidates
-        )
-        fp8_consumer_seeds = _fp8_matmul_consumer_seeds(graph)
-        prep_cache: dict = {}
-        result = {}
-        enumerated = set()
-        for op in operations:
-            reason = pins.reason(op)
-            menu = menus.get(op.name)
-
-            aligned: Optional[CoreDivisionAndTiling] = None
-            if reason == DivisionPins.FP8_GROUP and op.name in fp8_consumer_seeds:
-                aligned = division_menus._seed_aligned_division(
-                    op,
-                    fp8_consumer_seeds[op.name],
-                    profiles,
-                    matmul_roles,
-                    max_cores,
-                    prep_cache,
-                    graph,
-                    menu,
-                )
-            if aligned is not None:
-                divs = [aligned]
-            elif reason is not None:
-                divs = _legal_fixed_division(
-                    op, [_upstream_core_division(graph, op)], reason
-                )
-            elif self.prune and isinstance(op, ComputedBuffer):
-                divs = [
-                    _core_division(op, splits)
-                    for splits in _legal_split_options(
-                        op, _enum_split_options(op, profiles, matmul_roles)
-                    )
-                ]
-                if not divs:
-                    divs = _legal_fixed_division(
-                        op, [_fixed_core_division(op)], "empty pruned candidate set"
-                    )
-            else:
-                divs, is_enumeration = division_menus._enumerate_core_divisions(
-                    op, max_cores, graph, menu
-                )
-                if is_enumeration:
-                    enumerated.add(op.name)
-            if not divs:
-                raise Unsupported(f"{op.name}: no legal core-division candidates.")
-            if menu is not None and any(d.tiling not in menu for d in divs):
-                # The menu filter gives a pinned op no menu, so only a
-                # disagreement gets here: the graph changed after the filter ran
-                # (the groups the solve cannot take were tiled in between). Left
-                # untiled, the op would keep a span the hardware cannot address,
-                # so fail the solve. Its fallback tiles every group left to the
-                # solve with the planner's tilings.
-                logger.warning(
-                    "%s: core-division candidates off its span-overflow menu; "
-                    "falling back to the planner's tilings and first-fit "
-                    "placement",
-                    op.name,
-                )
-                raise SolveError(f"{op.name}: candidates off its span-overflow menu")
-            # The core budget is an invariant of the MENU, not of its consumers: both
-            # engines pin an op's split symbols to one enumerated candidate, so nothing
-            # downstream re-checks the product -- and `_matmul_split_cost`'s own budget
-            # guard no-ops on symbolic splits, scoring an over-budget division NEGATIVE.
-            # A minimizing solve then finds it maximally attractive rather than
-            # rejecting it (issue #4387). Only two of the three paths above take
-            # `max_cores` -- `_legal_split_options` asks nothing about a core budget --
-            # so check the menu itself, unconditionally: it is one product per candidate.
-            over = [d for d in divs if d.cores_used > max_cores]
-            assert not over, (
-                f"{op.name}: enumerated core divisions over the {max_cores}-core "
-                f"budget: "
-                + ", ".join(f"{d.label} ({d.cores_used} cores)" for d in over)
-            )
-            result[op.name] = divs
-
-        return DivisionMap(result, enumerated)
 
     def _build_cd_bound_buffers(
         self,
