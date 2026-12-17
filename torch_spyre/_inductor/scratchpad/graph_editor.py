@@ -51,6 +51,7 @@ from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.ir import AllReduceKernel, FixedTiledLayout, WaitKernel
 from torch_spyre._inductor.loop_node import (
     all_ops,
+    flat_view,
     move_after,
     move_before,
     top_level_entry,
@@ -68,7 +69,8 @@ def _first_user(graph: GraphLowering, users: Sequence[Operation]) -> Operation |
 
     This is program order, used as a decision order and not as execution
     (AGENTS.md, "Loop questions")."""
-    return min(users, key=graph.operations.index) if users else None
+    operations = flat_view(graph.operations)
+    return min(users, key=operations.index) if users else None
 
 
 def _unregistered_clone(
@@ -454,7 +456,7 @@ class GraphEditor:
         same push only insert before or after existing entries, so the identity
         survives and a stale index cannot.
         """
-        operations = self.lowering.operations
+        operations = flat_view(self.lowering.operations)
         if lower_anchor is None and not input:
             # An output clone copies the buffer's final value, so it runs right
             # after the last op that writes it: the producer, or a later
@@ -489,7 +491,7 @@ class GraphEditor:
         failing here: it is then a writer only under its own name.
         """
         last = None
-        for op in self.lowering.operations:
+        for op in all_ops(self.lowering.operations):
             get_mutation_names = getattr(op, "get_mutation_names", None)
             mutated = get_mutation_names() if get_mutation_names else ()
             if op.get_name() == buf_name or buf_name in mutated:
@@ -514,9 +516,8 @@ class GraphEditor:
 
     @staticmethod
     def all_uses_are_rewritable(graph: GraphLowering, uses: list[int]) -> bool:
-        return all(
-            GraphEditor.is_rewritable_consumer(graph.operations[use]) for use in uses
-        )
+        operations = flat_view(graph.operations)
+        return all(GraphEditor.is_rewritable_consumer(operations[use]) for use in uses)
 
     @staticmethod
     def is_rewritable_consumer(op: Operation):

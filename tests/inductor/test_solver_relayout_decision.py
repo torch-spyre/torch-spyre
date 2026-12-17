@@ -68,7 +68,7 @@ from torch_spyre._inductor.scratchpad.lx_relayout import (
     RelayoutCandidate,
 )
 from torch_spyre._inductor.scratchpad.plan_solver import (
-    CoreDivision,
+    CoreDivisionAndTiling,
     CoreDivisionBuffer,
     RelayoutCopyBuffer,
     relayout_copy_name,
@@ -91,7 +91,7 @@ def test_relayout_shortlist_prices_the_consumer(cap, costs, expected):
             _candidate("C", 0, 500, group=0, j=0),
             _candidate("C", 0, 1000, group=1, j=1),
         ]
-        divisions = [CoreDivision(splits={sympy.Symbol("d0"): 4})] * 2
+        divisions = [CoreDivisionAndTiling(splits={sympy.Symbol("d0"): 4})] * 2
         kept = CoOptimizingAllocator._cap_relayout_groups(
             "P", "C", candidates, divisions, costs
         )
@@ -185,7 +185,7 @@ def test_relayout_full_replica_preserves_sibling_pins(cap, pinned, expected):
                 destination_footprint_bytes=64,
             ),
         ]
-        divisions = [CoreDivision(splits={sympy.Symbol("d0"): 4})] * 3
+        divisions = [CoreDivisionAndTiling(splits={sympy.Symbol("d0"): 4})] * 3
         kept = CoOptimizingAllocator._cap_relayout_groups(
             "P",
             "C",
@@ -219,7 +219,7 @@ def test_sibling_pins_are_kept_only_for_a_coarse_tiled_parent(tiled):
         _candidate("C", 0, 100, group=0, j=0),
         _candidate("C", 0, 200, group=1, j=1),
     ]
-    divisions = [CoreDivision(splits={sympy.Symbol("d0"): 4})] * 2
+    divisions = [CoreDivisionAndTiling(splits={sympy.Symbol("d0"): 4})] * 2
     kept = CoOptimizingAllocator._cap_relayout_groups(
         "P", "C", candidates, divisions, pinned_consumer_divisions=pinned
     )
@@ -270,7 +270,9 @@ def _producer(uses, divisions=1) -> CoreDivisionBuffer:
         "P",
         64,
         uses,
-        core_divisions=[CoreDivision(splits={1 - d: 4}) for d in range(divisions)],
+        core_divisions=[
+            CoreDivisionAndTiling(splits={1 - d: 4}) for d in range(divisions)
+        ],
     )
 
 
@@ -279,7 +281,7 @@ def _consumer(name, start, end, candidates, *, matches=()) -> CoreDivisionBuffer
         name,
         64,
         [start, end],
-        core_divisions=[CoreDivision(splits={1: 4})],
+        core_divisions=[CoreDivisionAndTiling(splits={1: 4})],
         parents=["P"],
         cd_parent_matches={"P": list(matches)},
         cd_parent_relayouts={"P": list(candidates)} if candidates else {},
@@ -421,6 +423,7 @@ _KEPT_OUT_OF_THE_CACHE_KEY = {
     "sa_coopt_parallel_timeout_seconds": lambda value: value + 1,
     "timing": lambda value: not value,
     "timing_out": lambda value: value + ".other",
+    "timing_trace": lambda value: not value,
     "dump_cost_expr_file": lambda value: value + ".other",
     "kernel_cost_dir": lambda value: value + "/other",
     "spyre_kernel_cache": lambda value: not value,
@@ -455,7 +458,7 @@ def test_each_cache_key_ignore_prefix_matches_only_known_settings():
         "num_cpus": ["num_cpus"],
         "backend_compile_timeout_seconds": ["backend_compile_timeout_seconds"],
         "sa_coopt_parallel": ["sa_coopt_parallel", "sa_coopt_parallel_timeout_seconds"],
-        "timing": ["timing", "timing_out"],
+        "timing": ["timing", "timing_out", "timing_trace"],
         "dump_cost_expr_file": ["dump_cost_expr_file"],
         "kernel_cost_dir": ["kernel_cost_dir"],
         "spyre_kernel_cache": ["spyre_kernel_cache"],
@@ -897,7 +900,7 @@ def _distant(relayout_cost_ns, blocker_size):
             "B",
             blocker_size,
             [3, 7],
-            core_divisions=[CoreDivision(splits={1: 1})],
+            core_divisions=[CoreDivisionAndTiling(splits={1: 1})],
         ),
     )
 
@@ -984,7 +987,7 @@ def _chain(relayout_cost_ns):
         "M",
         64,
         [1, 2],
-        core_divisions=[CoreDivision(splits={1 - d: 4}) for d in range(2)],
+        core_divisions=[CoreDivisionAndTiling(splits={1 - d: 4}) for d in range(2)],
         parents=["P"],
         cd_parent_matches={"P": []},
         cd_parent_relayouts={"P": [_candidate("M", 0, relayout_cost_ns, j=1)]},
@@ -993,7 +996,7 @@ def _chain(relayout_cost_ns):
         "C",
         64,
         [2, 3],
-        core_divisions=[CoreDivision(splits={1: 4})],
+        core_divisions=[CoreDivisionAndTiling(splits={1: 4})],
         parents=["M"],
         cd_parent_matches={"M": []},
         cd_parent_relayouts={
@@ -1284,7 +1287,10 @@ def _sibling(relayout_cost_ns):
         "C1",
         64,
         [1, 2],
-        core_divisions=[CoreDivision(splits={1: 4}), CoreDivision(splits={1: 2})],
+        core_divisions=[
+            CoreDivisionAndTiling(splits={1: 4}),
+            CoreDivisionAndTiling(splits={1: 2}),
+        ],
         parents=["P"],
         cd_parent_matches={"P": [(0, 0), (0, 1)]},
     )
@@ -1313,7 +1319,10 @@ def _seam(relayout_cost_ns):
         "C",
         64,
         [1, 2],
-        core_divisions=[CoreDivision(splits={1: 4}), CoreDivision(splits={0: 4})],
+        core_divisions=[
+            CoreDivisionAndTiling(splits={1: 4}),
+            CoreDivisionAndTiling(splits={0: 4}),
+        ],
         parents=["P"],
         cd_parent_matches={"P": [(0, 0)]},
         cd_parent_relayouts={"P": [_candidate("C", 0, relayout_cost_ns, j=1)]},
@@ -1382,7 +1391,7 @@ def test_annealer_relayout_move_leaves_a_consumer_the_copy_cannot_serve():
         "D",
         64,
         [2, 3],
-        core_divisions=[CoreDivision(splits={1 - k: 4}) for k in range(2)],
+        core_divisions=[CoreDivisionAndTiling(splits={1 - k: 4}) for k in range(2)],
         cd_parent_relayouts={"P": [_candidate("D", 0, 5000.0, j=1)]},
     )
     s = _primed_annealer(_with_copies(_producer([0, 3]), c, d))
@@ -1399,7 +1408,7 @@ def _unread_copy():
         "C",
         64,
         [1, 2],
-        core_divisions=[CoreDivision(splits={1: 4})],
+        core_divisions=[CoreDivisionAndTiling(splits={1: 4})],
         cd_parent_relayouts={"P": [_candidate("C", 0, 5000.0)]},
     )
     return _with_copies(_producer([0, 1]), reader)
@@ -1555,7 +1564,7 @@ def _two_way(name, uses, parents=(), matches=None, relayouts=None):
         name,
         64,
         list(uses),
-        core_divisions=[CoreDivision(splits={1 - d: 4}) for d in range(2)],
+        core_divisions=[CoreDivisionAndTiling(splits={1 - d: 4}) for d in range(2)],
         parents=list(parents),
         cd_parent_matches=matches or {},
         cd_parent_relayouts=relayouts or {},
