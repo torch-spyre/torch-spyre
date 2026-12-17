@@ -6103,7 +6103,7 @@ def _strip_stack_traces(text: str) -> str:
     return _STACK_TRACES_BLOCK_RE.sub("", text)
 
 
-def format_operations(operations: list[Operation]) -> str:
+def format_operations(operations: Sequence[Operation]) -> str:
     """Format LLIR operations including torch-spyre custom metadata.
 
     A LoopNode prints as a header line followed by its body, each body line

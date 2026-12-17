@@ -35,6 +35,7 @@ from torch.spyre import SpyreTensorLayout
 
 import torch_spyre._inductor.optimize_restickify as _optimize_restickify
 from torch_spyre._inductor import config
+from torch_spyre._inductor.loop_node import flat_view
 from torch._inductor.exc import InductorError
 from utils_inductor import _compile_and_run, compare_with_cpu, expects_raise
 
@@ -1793,7 +1794,7 @@ def _restickify_readers_by_source(fn, *args):
 
     def capturing_insert_restickify(graph):
         insert_restickify(graph)
-        for op in graph.operations:
+        for op in flat_view(graph.operations):
             if not _is_restickify_op(op):
                 continue
             for read in op.get_read_writes().reads:
@@ -3665,7 +3666,7 @@ def _restickify_output_sizes(fn, *args):
         run_one_pass(self, graph, pipeline, pass_fn, pass_name)
         if pass_fn is not _padding.insert_restickify_padding:
             return
-        for op in graph.operations:
+        for op in flat_view(graph.operations):
             if _padding.is_restickify_op(op, graph):
                 sizes.append(list(op.get_layout().device_layout.device_size))
 

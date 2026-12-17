@@ -137,6 +137,7 @@ from torch_spyre._inductor.work_division import (
 )
 from torch_spyre._inductor.op_spec import IndirectAccess
 from torch_spyre._inductor.padding import _pad_iteration_space
+from torch_spyre._inductor.loop_node import flat_view
 from torch_spyre._inductor.work_division_constraints import (
     JOINT_TILING_AND_DIVISION_ATTR,
     ConstraintResult,
@@ -4984,7 +4985,7 @@ class TestDeferredWorkDivision(unittest.TestCase):
                 real_divide(graph, op)
 
             def finalize(graph):
-                for op in graph.operations:
+                for op in flat_view(graph.operations):
                     ownership = getattr(op, "iteration_space_ownership", None)
                     if ownership is not None:
                         splits[op.get_name()] = {
