@@ -222,7 +222,9 @@ Your command's contract is small:
 get registered and how they reach the store. Guide 8 covers what the command can see.
 
 `run.ingest` is the optional argv that hands the raw output to an ingest step for one case, with the same tokens plus
-`{run_key}`, `{component}` and `{profile}`. Leave it out to use the default for the case's identity profile.
+`{run_key}`, `{component}`, `{profile}`, `{dataset}` and `{machine_config}`. Leave it out to use the default for the
+case's identity profile; the default vLLM argv (`serve`/`vllm` and their sweeps) appends the case's dataset and
+environment name as `--bundle-prop` values, which the ingest records as unhashed props.
 
 ```yaml validated base=docs-benchmark as=ops/op-ingest.yaml
 apiVersion: bench/v1alpha1
