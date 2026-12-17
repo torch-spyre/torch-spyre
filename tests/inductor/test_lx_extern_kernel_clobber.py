@@ -136,7 +136,9 @@ def test_extern_check_uses_the_live_interval():
     allocator = ScratchpadAllocator(FirstFitLayoutSolver, 2**20)
     with (
         allocator_module.config.patch(enable_lx_context_switching=False),
-        patch.object(allocator, "_op_output_good_for_lx_reuse", return_value=True),
+        patch.object(
+            allocator_module, "op_output_good_for_lx_reuse", return_value=True
+        ),
         patch.object(allocator_module, "is_empty_tiled_layout", return_value=False),
         patch.object(allocator_module, "_is_loop_carry_storage", return_value=False),
         patch.object(allocator_module, "_is_tiled_advancing", return_value=False),
@@ -145,7 +147,9 @@ def test_extern_check_uses_the_live_interval():
         ),
         patch.object(allocator_module, "_get_buffer_user_deps", return_value={}),
         # The next rule after the extern ones stops a check that clears them.
-        patch.object(allocator, "_is_index_or_indirectly_accessed", return_value=True),
+        patch.object(
+            allocator_module, "is_index_or_indirectly_accessed", return_value=True
+        ),
     ):
 
         def reason(interval):
