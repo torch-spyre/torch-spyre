@@ -1355,11 +1355,11 @@ def _allocator_features(
 ):
     """The allocator's extraction with its legal ``menu``. ``chosen`` is a menu
     index, or a ``{dim: split symbol}`` map that keeps the splits symbolic."""
-    from torch_spyre._inductor.scratchpad import sa_cooptimizer
+    from torch_spyre._inductor.optimizer import sa_family
     from torch_spyre._inductor.optimizer.cost_inputs import extract_menu_op_features
     from torch_spyre._inductor.scratchpad.plan_solver import CoreDivisionAndTiling
 
-    monkeypatch.setattr(sa_cooptimizer, "iteration_space_from_op", lambda _: it_space)
+    monkeypatch.setattr(sa_family, "iteration_space_from_op", lambda _: it_space)
     monkeypatch.setattr(dcm, "iteration_space_from_op", lambda _: it_space)
     monkeypatch.setattr(dcm, "_indirect_write_elems", lambda *_: None)
     buffers = {

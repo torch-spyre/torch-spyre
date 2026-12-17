@@ -920,7 +920,7 @@ def test_the_graph_layer_imports_no_solver():
         "import torch_spyre._inductor.optimizer.graph\n"
         "import torch_spyre._inductor.optimizer.hardware\n"
         "import torch_spyre._inductor.optimizer.tiling\n"
-        "banned = ('ortools', 'torch_spyre._inductor.scratchpad.sa_cooptimizer',\n"
+        "banned = ('ortools', 'torch_spyre._inductor.optimizer.sa_family',\n"
         "          'torch_spyre._inductor.optimizer.ortools_family',\n"
         "          'torch_spyre._inductor.scratchpad.allocator')\n"
         "loaded = [m for m in sys.modules\n"

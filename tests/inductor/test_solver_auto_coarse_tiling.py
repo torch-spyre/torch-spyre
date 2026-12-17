@@ -54,7 +54,7 @@ from utils_inductor import assert_layout_equal, expects_raise, loop_member_view
 from torch_spyre._inductor.loop_facts import read_advance
 from torch_spyre._inductor.loop_node import all_ops
 from torch_spyre._inductor.passes import CustomPreSchedulingPasses
-from torch_spyre._inductor.scratchpad import sa_cooptimizer as sa
+from torch_spyre._inductor.optimizer import sa_family as sa
 from torch_spyre._inductor.optimizer.division_menus import (
     DivisionMenus,
     _spec_within_read_distance,

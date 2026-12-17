@@ -26,7 +26,7 @@ operation list (see [Bundles](#bundles-are-estimates)).
 
 The buffers, the capacity and the alignment are the engine's whole interface. Two search
 parameters are config knobs, `sa_coopt_restarts` and `sa_coopt_steps_per_buffer` (see
-[The search](#the-search)); the rest are module constants in `sa_cooptimizer.py`.
+[The search](#the-search)); the rest are module constants in `sa_family.py`.
 
 ## The search
 

@@ -108,7 +108,7 @@ def relayout_consumer_costs(
     """
     from torch_spyre._inductor.cost_model import predict_ops
     from torch_spyre._inductor.cost_features import extract_op_features
-    from torch_spyre._inductor.scratchpad.sa_cooptimizer import _work_slices
+    from torch_spyre._inductor.optimizer.sa_family import _work_slices
 
     is_lx = {dep.name: False for dep in op_read_writes(consumer_op).reads}
     is_lx[consumer_op.get_name()] = False

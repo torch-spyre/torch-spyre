@@ -115,7 +115,7 @@ from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
 from torch_spyre._inductor.scratchpad.simulated_annealing import (
     SimulatedAnnealingLayoutSolver,
 )
-from torch_spyre._inductor.scratchpad.sa_cooptimizer import SaCoOptimizingSolver
+from torch_spyre._inductor.optimizer.sa_family import SaCoOptimizingSolver
 from torch_spyre._inductor.scratchpad.utils import (
     round_up_to_alignment,
     clone_at_graph_boundaries,
@@ -1108,7 +1108,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         ``op``."""
         from torch_spyre._inductor.cost_model import transport_dma_cost_available
         from torch_spyre._inductor.cost_features import extract_op_features
-        from torch_spyre._inductor.scratchpad.sa_cooptimizer import _work_slices
+        from torch_spyre._inductor.optimizer.sa_family import _work_slices
 
         if op is None or not any(buf.name == op.get_name() for buf in buffers):
             return False

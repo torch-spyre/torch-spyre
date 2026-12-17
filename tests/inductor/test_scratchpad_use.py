@@ -1612,7 +1612,7 @@ class TestSelectAllocator(unittest.TestCase):
         # simulated_annealing + co-optimization routes to the joint allocator
         # driven by the SA co-optimizer. This is a *different class* from the
         # placement-only annealer below, not the same solver doing less work.
-        from torch_spyre._inductor.scratchpad.sa_cooptimizer import (
+        from torch_spyre._inductor.optimizer.sa_family import (
             SaCoOptimizingSolver,
         )
         from torch_spyre._inductor.scratchpad.simulated_annealing import (
@@ -1743,7 +1743,7 @@ class TestSolverCapabilities(unittest.TestCase):
         from torch_spyre._inductor.optimizer.ortools_family import (
             OrToolsFamily,
         )
-        from torch_spyre._inductor.scratchpad.sa_cooptimizer import (
+        from torch_spyre._inductor.optimizer.sa_family import (
             SaCoOptimizingSolver,
         )
         from torch_spyre._inductor.scratchpad.simulated_annealing import (

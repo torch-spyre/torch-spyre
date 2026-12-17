@@ -56,15 +56,16 @@ from torch_spyre._inductor.cost_model import CostParams
 from torch_spyre._inductor.optimizer import relayout_edges
 from torch_spyre._inductor.optimizer.relayout_edges import relayout_consumer_costs
 from torch_spyre._inductor.pass_utils import PerCoreView
-from torch_spyre._inductor.scratchpad import sa_cooptimizer, utils
+from torch_spyre._inductor.optimizer import sa_family
+from torch_spyre._inductor.scratchpad import utils
 from torch_spyre._inductor.scratchpad.allocator import (
     CoOptimizingAllocator,
     _sibling_pinned_divisions,
 )
 from tests.inductor.ortools_family_solver import OrToolsFamilySolver
 from torch_spyre._inductor.optimizer.cost import relayout_charge
-from torch_spyre._inductor.scratchpad.sa_cooptimizer import SaCoOptimizingSolver
-from torch_spyre._inductor.scratchpad.sa_cooptimizer import logger as sa_logger
+from torch_spyre._inductor.optimizer.sa_family import SaCoOptimizingSolver
+from torch_spyre._inductor.optimizer.sa_family import logger as sa_logger
 from torch_spyre._inductor.scratchpad.lx_relayout import (
     ChosenRelayout,
     FiredRelayoutGroup,
@@ -132,7 +133,7 @@ def test_relayout_consumer_costs_prices_the_lx_source_only(monkeypatch):
         return work_slices
 
     monkeypatch.setattr(
-        "torch_spyre._inductor.scratchpad.sa_cooptimizer._work_slices",
+        "torch_spyre._inductor.optimizer.sa_family._work_slices",
         fake_work_slices,
     )
     # relayout_consumer_costs imports extract_op_features from cost_features
@@ -1352,9 +1353,9 @@ def test_annealer_moves_a_sibling_of_a_spilled_source(
     back: with the relayout move off, nothing else could switch it off again,
     and the search would stop at the seed. LX holds everything, so the packer
     cannot make the call for it by leaving the copy out."""
-    monkeypatch.setattr(sa_cooptimizer, "_SEED", seed)
+    monkeypatch.setattr(sa_family, "_SEED", seed)
     if relayout_weight is not None:
-        monkeypatch.setitem(sa_cooptimizer._MOVE_WEIGHTS, "relayout", relayout_weight)
+        monkeypatch.setitem(sa_family._MOVE_WEIGHTS, "relayout", relayout_weight)
     bufs = _sibling(50000.0)
     c1 = next(b for b in bufs if b.name == "C1")
     expr = _objective(bufs) + 5000 * (1 - c1.sym_division)

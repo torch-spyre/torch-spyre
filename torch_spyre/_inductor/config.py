@@ -544,7 +544,7 @@ cpsat_table_lowering_fallback: bool = (
 
 # Independent SA co-optimizer anneals per solve (layout_solver
 # "simulated_annealing" with co_optimizing_lx_planning). Each starts from the
-# same seed state with seed sa_cooptimizer._SEED + k; the lowest-energy plan
+# same seed state with seed sa_family._SEED + k; the lowest-energy plan
 # wins, ties to the lowest seed, so the result is still reproducible. Must be
 # at least 1. (#4857) The plan does not depend on how many cores run the
 # restarts (see sa_coopt_parallel); only the solve time does.
@@ -555,7 +555,7 @@ cpsat_table_lowering_fallback: bool = (
 sa_coopt_restarts: int = int(os.environ.get("SPYRE_SA_COOPT_RESTARTS", "8"))
 
 # Anneal steps per buffer that carries a division decision, per restart; capped
-# by sa_cooptimizer._MAX_STEPS. Must be at least 1.
+# by sa_family._MAX_STEPS. Must be at least 1.
 sa_coopt_steps_per_buffer: int = int(
     os.environ.get("SPYRE_SA_COOPT_STEPS_PER_BUFFER", "100")
 )
@@ -568,7 +568,7 @@ sa_coopt_parallel: bool = os.environ.get("SPYRE_SA_COOPT_PARALLEL", "1") == "1"
 # Seconds a forked SA restart worker may run before it is killed and its
 # restarts run again in the compiling process; non-positive disables the limit.
 # A worker is also killed once it takes well over the time the first worker to
-# finish took for the same number of restarts (sa_cooptimizer._STRAGGLER_FACTOR).
+# finish took for the same number of restarts (sa_family._STRAGGLER_FACTOR).
 # Like sa_coopt_parallel, it changes only the wall time, never the plan.
 sa_coopt_parallel_timeout_seconds: float = _timeout_from_env(
     "SPYRE_SA_COOPT_PARALLEL_TIMEOUT_SECONDS", "600"
