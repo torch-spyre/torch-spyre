@@ -1345,6 +1345,9 @@ def test_d2h_expanded_view_of_padded_pair(src_dtype):
 # (base shape, view).
 _PADDED_PAIR_WHOLE_VIEWS = {
     "transpose": ((4, 16), lambda y: y.t()),
+    # A row count that does not divide the stick: a wrong pair stride overruns.
+    "transpose_3x32": ((3, 32), lambda y: y.t()),
+    "transpose_5x16": ((5, 16), lambda y: y.t()),
     "permute": ((2, 3, 16), lambda y: y.permute(1, 0, 2)),
     "flatten": ((4, 16), lambda y: y.view(-1)),
     "unsqueeze": ((4, 16), lambda y: y.unsqueeze(0)),
@@ -1363,7 +1366,7 @@ def test_d2h_whole_view_of_padded_pair(view, src_dtype):
 
 # Views of a whole padded-pair tensor that keep its stick dim on its own host dim.
 _PADDED_PAIR_WHOLE_H2D_VIEWS = {
-    k: _PADDED_PAIR_WHOLE_VIEWS[k] for k in ("transpose", "permute", "unsqueeze")
+    k: v for k, v in _PADDED_PAIR_WHOLE_VIEWS.items() if k != "flatten"
 }
 
 

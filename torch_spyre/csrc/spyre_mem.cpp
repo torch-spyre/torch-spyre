@@ -749,6 +749,12 @@ auto get_device_stride_infos(
             strides[i], " of host dimension ", i);
         host_strides[k] = host_strides[k] / strides[i] * staging[i];
       }
+      // The pair dim has stride_map 0, so the loop above skips it. It continues
+      // the stick dim one stick on, here in staging elements.
+      if (pair_dev_dim >= 0) {
+        host_strides[pair_dev_dim] =
+            stl.elems_per_stick() * staging[stick_host_dim];
+      }
     }
   }
 
