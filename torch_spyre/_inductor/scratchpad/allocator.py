@@ -36,6 +36,7 @@ from torch._inductor.ir import (
     Reduction,
     ReinterpretView,
     Scan,
+    Scatter,
     _CollectiveKernel,
 )
 from torch._inductor.dependencies import MemoryDep
@@ -624,6 +625,10 @@ def validated_drain_plans(
         (:func:`_post_loop_collective_accesses`);
     P3  the storage op carries a ``LoopCarryRecord`` whose ``storage_name`` is
         its own name and whose ``update_name`` resolves to exactly one op;
+    P3b that update is not a ``Scatter``: after
+        ``loop_carries.elide_loop_carry_self_copies`` the declared update can
+        be a scatter that writes only the selected rows, and an LX-resident
+        carry with an indirect partial-write update is untested;
     P4  that update is the only op mutating the storage, apart from P2b's
         post-loop accesses (an in-place collective and its waits mutate their
         operand through ``MutationOutput``s), which the push repoints;
@@ -640,8 +645,8 @@ def validated_drain_plans(
 
     Intentional false negatives (safe declines, not bugs): a carry whose
     initializer is a view (the mutation target names the view, not the backing
-    buffer), a carry with any second in-loop access, and a loop whose group is
-    nested in another.  Every one of them keeps today's HBM behavior.
+    buffer), a carry with any second in-loop access, a carry whose update is a
+    scatter, and a loop whose group is nested in another.  Every one of them keeps today's HBM behavior.
 
     The plan is data, not a decision: the existing solver still chooses
     residency and ownership, and an HBM selection emits no copy at all.
@@ -678,6 +683,10 @@ def validated_drain_plans(
             continue
         update_op = op_by_name.get(record.update_name)
         if update_op is None:
+            continue
+        if isinstance(update_op, ComputedBuffer) and isinstance(
+            update_op.data, Scatter
+        ):
             continue
         update_loops = program.loops_of(update_op)
         if len(update_loops) != 1:
