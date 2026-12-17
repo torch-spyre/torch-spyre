@@ -13,7 +13,7 @@
 # limitations under the License.
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, fields
 from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
 
@@ -32,6 +32,7 @@ from torch._inductor.ir import (
     Reduction,
     Scatter,
 )
+from torch._inductor.utils import sympy_index_symbol
 from torch._inductor.virtualized import V
 
 from torch_spyre._C import ElementArrangement
@@ -44,7 +45,13 @@ from torch_spyre._inductor.constants import (
 from torch_spyre._inductor.core_mapping import PerCoreView
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.ir import FixedTiledLayout
-from torch_spyre._inductor.loop_facts import enclosing_loops
+from torch_spyre._inductor.loop_facts import (
+    JOINT_TILING_AND_DIVISION_ATTR,
+    enclosing_loops,
+    is_looped,
+)
+from torch_spyre._inductor.propagate_hints import get_op_hints
+from torch_spyre._inductor.wsr.coarse_tile import _raw_to_squeezed_pos
 from torch_spyre._inductor.loop_node import LoopCarryRecord
 from torch_spyre._inductor.pass_utils import (
     _is_matmul_op,
@@ -67,7 +74,10 @@ from torch_spyre._inductor.pass_utils import (
     op_read_writes,
     stick_dims,
 )
-from torch_spyre._inductor.optimizer.division_frame import DivisionFrame
+from torch_spyre._inductor.optimizer.division_frame import (
+    CoarseTileLocal,
+    DivisionFrame,
+)
 from torch_spyre._inductor.optimizer.steps import Restickify
 from torch_spyre._inductor.optimizer.flags import PortFact, Restriction, common, union
 from torch_spyre._inductor.optimizer.graph import (
@@ -349,6 +359,7 @@ class ComputeNode(OpNode):
         Restriction.PADDED_REDUCTION_UNSPLIT
         | Restriction.ALIGNED_OWNERSHIP
         | Restriction.OVERLAPPING_WINDOW_UNSPLIT
+        | Restriction.COARSE_TILE_LOCAL_UNSPLIT
     )
     RESTRICTIONS: ClassVar[Restriction]
     axes: tuple[Axis, ...]
@@ -360,6 +371,9 @@ class ComputeNode(OpNode):
     # The frame the work-division rules judge the node in, ``None`` for an op the
     # work-division pass never divides.
     division_frame: DivisionFrame | None = None
+    # The coarse-tile dims the op's loops tile; ``None`` for an op in no loop, or one
+    # whose tiling and division were chosen together.
+    coarse_tile_local: CoarseTileLocal | None = None
     tiling: TileSpec | None = None
     deferred_write: OpNode | None = None
 
@@ -386,6 +400,7 @@ class ComputeNode(OpNode):
             out=out,
             **cls.operands_from_ir(op, by_symbol),
         )
+        node.coarse_tile_local = coarse_tile_local(op)
         # The facts of the layouts the op reads and writes: an in-place write has the
         # layout of the buffer it mutates. The builder refines them from each edge's
         # read layout.
@@ -396,6 +411,57 @@ class ComputeNode(OpNode):
             layout = written if port.source is None else _read_layout(op, port.source)
             port.facts = common(layout_facts(layout), factory.hardware.facts)
         return node
+
+
+def coarse_tile_local(op: ComputedBuffer) -> CoarseTileLocal | None:
+    """The dims the loops ``op`` sits in tile, with their extents.
+
+    Each loop level names a tiled dim by its raw position in ``op.data.ranges`` (a
+    reduction position is offset by their count); the raw-to-squeezed table gives
+    its ``d{i}`` iteration symbol, built with ``sympy_index_symbol`` as every key of
+    the iteration space is: a plain ``Symbol`` of the same name compares unequal and
+    would silently pin nothing. A position past the op's own rank, inherited
+    un-remapped by a node inserted after the loops were planned, has nothing of that
+    dim in the op's space and is skipped.
+
+    ``loop_tiled_dims`` is the source: an access's per-trip advance says nothing
+    about whether the op's own dim is tiled. ``None`` for an op in no loop and for
+    one whose tiling and division were chosen together.
+    """
+    if not is_looped(op) or getattr(op, JOINT_TILING_AND_DIVISION_ATTR, False):
+        return None
+    raw_to_squeezed = _raw_to_squeezed_pos(op)
+    output_ranges = op.data.ranges
+    # A reduction combine buffer inherits its reduction's tiled dims but has no
+    # reduction ranges of its own: nothing of such a dim is left to pin.
+    reduction_ranges = getattr(op.data, "reduction_ranges", None)
+    tiled: list[tuple[sympy.Symbol, sympy.Expr]] = []
+
+    def collect(raw_pos: int, ranges: Sequence[sympy.Expr], raw_base: int) -> None:
+        local_pos = raw_pos - raw_base
+        squeezed = raw_to_squeezed.get(raw_pos)
+        if local_pos < len(ranges) and squeezed is not None:
+            tiled.append((sympy_index_symbol(f"d{squeezed}"), ranges[local_pos]))
+
+    levels = enclosing_loops(op)
+    for level in levels:
+        for pos in level.tiled_dims:
+            collect(pos, output_ranges, 0)
+    if reduction_ranges is not None:
+        for level in levels:
+            for pos in level.tiled_reduction_dims:
+                collect(len(output_ranges) + pos, reduction_ranges, len(output_ranges))
+    hinted_dims: set[str] = set()
+    for _, hint_dict in sorted(get_op_hints(op).items()):
+        hinted_dims.update(hint_dict.get("work_div") or {})
+    loop_var_dims = getattr(op, "work_div_loop_info", {})
+    return CoarseTileLocal(
+        tiled=tuple(tiled),
+        hinted_dims=frozenset(hinted_dims),
+        loop_var_dims=tuple(
+            (sym, tuple(names)) for sym, names in loop_var_dims.items()
+        ),
+    )
 
 
 def _derived(

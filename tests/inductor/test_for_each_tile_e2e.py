@@ -2406,7 +2406,7 @@ class TestForEachTileGraphShapesE2E(_DynamoResetTestCase):
         hardware limit if the work-division planner is free to split its row
         dim across cores. Before the fix, place_copy_in_consumer_loops left the
         embedding consumer's own loop_tiled_dims on that copy's deep-copied
-        LoopMember, which coarse_tile_local_dim_split_domains misread as
+        LoopMember, which the COARSE_TILE_LOCAL_UNSPLIT rule misread as
         "the copy's row dim is loop-tiled" and pinned its core split to 1,
         making every split attempt fail with "per-core tensor span 384.500
         MB ... exceeds hardware limit of 256.00 MB" -- reproduced by

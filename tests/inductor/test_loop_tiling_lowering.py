@@ -350,10 +350,8 @@ def _allocator_post_call_state():
     from torch._inductor import config as t_inductor_config
 
     from torch_spyre._inductor.loop_node import all_ops
+    from torch_spyre._inductor.loop_facts import JOINT_TILING_AND_DIVISION_ATTR
     from torch_spyre._inductor.optimizer.division_menus import DivisionMenus
-    from torch_spyre._inductor.work_division_constraints import (
-        JOINT_TILING_AND_DIVISION_ATTR,
-    )
     from torch_spyre.constants import DEVICE_NAME
 
     seen: dict = {}
