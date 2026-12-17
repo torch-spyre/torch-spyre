@@ -8841,7 +8841,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         from torch_spyre._inductor.optimizer import (
             division_inputs as division_inputs_module,
         )
-        from torch_spyre._inductor.scratchpad import allocator as allocator_module
+        from torch_spyre._inductor.optimizer import cd_buffers as cd_buffers_module
         from torch_spyre._inductor.scratchpad import utils as utils_module
         from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
         from torch_spyre._inductor.scratchpad.plan_solver import (
@@ -8899,7 +8899,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
                 loop_queries_module, "op_read_writes", side_effect=read_writes
             ),
             patch.object(
-                allocator_module, "clone_at_graph_boundaries", return_value=False
+                cd_buffers_module, "clone_at_graph_boundaries", return_value=False
             ),
             patch.object(reader_module, "mem_usage_by_buf", return_value=mem_usage),
             patch.object(
@@ -8919,7 +8919,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
                 side_effect=lambda op: inputs[op.name],
             ),
             patch.object(
-                allocator_module, "cd_parent_relayout_candidates", return_value={}
+                cd_buffers_module, "cd_parent_relayout_candidates", return_value={}
             ),
         ):
             program = LoopProgram(graph.operations, input_names=())

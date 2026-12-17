@@ -64,7 +64,7 @@ from torch_spyre._inductor.padding import (
     _restickify_input_required_extent,
 )
 from torch_spyre._inductor.optimizer import buffer_reader as reader_module
-from torch_spyre._inductor.scratchpad import allocator
+from torch_spyre._inductor.optimizer import cd_buffers as cd_buffers_module
 from torch_spyre._inductor.scratchpad import lx_relayout
 from torch_spyre._inductor.scratchpad import utils as scratchpad_utils
 from utils_inductor import (
@@ -304,7 +304,7 @@ class TestInsertPaddingIR(unittest.TestCase):
         # via the same patchers list as everything else here.
         self.patchers.extend(
             patch.object(mod, "clone_at_graph_boundaries", lambda: False)
-            for mod in (allocator, scratchpad_utils, reader_module)
+            for mod in (cd_buffers_module, scratchpad_utils, reader_module)
         )
 
         CustomPreSchedulingPassesWithCapture.initialize(self)
@@ -2077,7 +2077,7 @@ class TestPaddedInputCoreDivision(unittest.TestCase):
         # aten.clone ComputedBuffer at a graph input or output, so turn them off.
         with (
             patch.object(passes, "CustomPreSchedulingPasses", _RecordLayouts),
-            patch.object(allocator, "clone_at_graph_boundaries", lambda: False),
+            patch.object(cd_buffers_module, "clone_at_graph_boundaries", lambda: False),
             patch.object(scratchpad_utils, "clone_at_graph_boundaries", lambda: False),
             patch.object(reader_module, "clone_at_graph_boundaries", lambda: False),
             ts_inductor_config.patch(sencores=sencores, lx_planning=True),
@@ -2123,7 +2123,7 @@ class TestPaddedInputCoreDivision(unittest.TestCase):
         _RecordLayouts.drain()
         with (
             patch.object(passes, "CustomPreSchedulingPasses", _RecordLayouts),
-            patch.object(allocator, "clone_at_graph_boundaries", lambda: False),
+            patch.object(cd_buffers_module, "clone_at_graph_boundaries", lambda: False),
             patch.object(scratchpad_utils, "clone_at_graph_boundaries", lambda: False),
             patch.object(reader_module, "clone_at_graph_boundaries", lambda: False),
             ts_inductor_config.patch(sencores=sencores, lx_planning=True),

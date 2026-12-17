@@ -2203,7 +2203,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         solver's eventual choice."""
         import inspect
 
-        import torch_spyre._inductor.scratchpad.allocator as allocator_module
+        import torch_spyre._inductor.optimizer.cd_buffers as cd_buffers_module
 
         x = self.rand_device((64, 1024))
 
@@ -2211,7 +2211,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
             return x * 2.0 + x * 3.0
 
         captured: list[set] = []
-        orig = allocator_module.cd_parent_relayout_candidates
+        orig = cd_buffers_module.cd_parent_relayout_candidates
 
         def spy(*a, **k):
             bound = inspect.signature(orig).bind(*a, **k)
@@ -2226,7 +2226,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         # parent and satisfy the ordering assertion without any clone being
         # visible.
         clone_names: set[str] = set()
-        orig_cdm = allocator_module.input_clone_divisions
+        orig_cdm = cd_buffers_module.input_clone_divisions
 
         def spy_cdm(graph, input_name, *a, **k):
             divs, matches = orig_cdm(graph, input_name, *a, **k)
@@ -2235,8 +2235,8 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
             return divs, matches
 
         with (
-            patch.object(allocator_module, "cd_parent_relayout_candidates", spy),
-            patch.object(allocator_module, "input_clone_divisions", spy_cdm),
+            patch.object(cd_buffers_module, "cd_parent_relayout_candidates", spy),
+            patch.object(cd_buffers_module, "input_clone_divisions", spy_cdm),
         ):
             with ts_inductor_config.patch(
                 lx_planning=True,

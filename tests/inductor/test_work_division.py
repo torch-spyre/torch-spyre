@@ -89,6 +89,7 @@ from torch_spyre._inductor.pass_utils import (
 )
 from torch_spyre._inductor.pass_utils import PerCoreView, SchedNodeArg, op_read_writes
 from torch_spyre._inductor.scratchpad import allocator as allocator_module
+from torch_spyre._inductor.optimizer import cd_buffers as cd_buffers_module
 from torch_spyre._inductor.scratchpad import boundary_clones as boundary_clones_module
 from torch_spyre._inductor.scratchpad import coarse_tiling as coarse_tiling_module
 from torch_spyre._inductor.scratchpad import lx_relayout
@@ -4462,13 +4463,20 @@ class TestResidencyEdgeMatching(unittest.TestCase):
         with ExitStack() as stack:
             stack.enter_context(self._patches())
             for target, kwargs in (
-                ("utils.op_read_writes", {"side_effect": lambda op: self.rw[op]}),
-                ("allocator.clone_at_graph_boundaries", {"return_value": True}),
-                ("boundary_clones.clone_at_graph_boundaries", {"return_value": True}),
+                (
+                    "scratchpad.utils.op_read_writes",
+                    {"side_effect": lambda op: self.rw[op]},
+                ),
+                (
+                    "optimizer.cd_buffers.clone_at_graph_boundaries",
+                    {"return_value": True},
+                ),
+                (
+                    "scratchpad.boundary_clones.clone_at_graph_boundaries",
+                    {"return_value": True},
+                ),
             ):
-                stack.enter_context(
-                    patch(f"torch_spyre._inductor.scratchpad.{target}", **kwargs)
-                )
+                stack.enter_context(patch(f"torch_spyre._inductor.{target}", **kwargs))
             # The program reads each op's accesses through its own import.
             stack.enter_context(
                 patch(
@@ -4491,7 +4499,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                 stack.enter_context(patch.object(reader_module, name, **kwargs))
             stack.enter_context(
                 patch.object(
-                    allocator_module,
+                    cd_buffers_module,
                     "cd_parent_relayout_candidates",
                     side_effect=lambda *a, **k: {},
                 )
@@ -4811,7 +4819,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             with (
                 self._patches(),
                 patch.object(
-                    allocator_module, "clone_at_graph_boundaries", return_value=True
+                    cd_buffers_module, "clone_at_graph_boundaries", return_value=True
                 ),
             ):
                 return boundary_clones_module.validated_drain_plans(
