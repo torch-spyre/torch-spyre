@@ -57,7 +57,7 @@ from collections.abc import (
     Sequence,
 )
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 import sympy
 from torch._inductor import dependencies, ir
@@ -316,9 +316,36 @@ def all_ops(operations: Iterable[ir.Operation]) -> Iterator[ir.Operation]:
             yield op
 
 
-def flat_view(
-    operations: "list[ir.Operation] | OpsView",
-) -> "list[ir.Operation] | OpsView":
+# flat_view hands back what it is given (the view, or a plain list), so a caller
+# keeps the type it passed in.
+_Ops = TypeVar("_Ops", bound="list[ir.Operation] | OpsView")
+
+
+# Real lists the pass runner found free of LoopNodes, by id, for the pass it is
+# running: flat_view returns them without scanning, so a helper that binds
+# flat_view once per buffer costs nothing extra. Only collapse and
+# build_pending_loop_nodes put LoopNodes into such a list, and both drop its mark.
+_LOOP_FREE: dict[int, list] = {}
+
+
+@contextlib.contextmanager
+def known_loop_free(operations: list) -> Iterator[None]:
+    """For the duration, treat ``operations`` (a real list that holds no
+    ``LoopNode``) as loop-free without scanning it in :func:`flat_view`."""
+    _LOOP_FREE[id(operations)] = operations
+    try:
+        yield
+    finally:
+        if _LOOP_FREE.get(id(operations)) is operations:
+            del _LOOP_FREE[id(operations)]
+
+
+def _drop_loop_free_mark(operations: object) -> None:
+    if _LOOP_FREE.get(id(operations)) is operations:
+        del _LOOP_FREE[id(operations)]
+
+
+def flat_view(operations: _Ops) -> _Ops:
     """Every leaf op, in program order, for a pass that does not care which
     loops an op runs in.
 
@@ -334,7 +361,9 @@ def flat_view(
     ``loop_queries.LoopProgram`` how often an op runs, which loops two ops
     share, or when a buffer is live.
     """
-    if not isinstance(operations, OpsView) and has_loop_nodes(operations):
+    if isinstance(operations, OpsView) or _LOOP_FREE.get(id(operations)) is operations:
+        return operations
+    if has_loop_nodes(operations):
         raise ValueError(
             "flat_view of a list that holds LoopNodes would yield the nodes, not "
             "their ops: iterate it with walk_ops or all_ops"
@@ -1210,6 +1239,7 @@ def build_pending_loop_nodes(graph: Any) -> None:
     operations = graph.operations
     assert not isinstance(operations, OpsView), "needs the real list"
     existing = sum(1 for _ in _nodes_in(operations))
+    _drop_loop_free_mark(operations)
     with building_loop():
         operations[:] = _wrap(
             list(operations), 0, (), pending, [existing], frozenset(pending)
@@ -1302,6 +1332,7 @@ def collapse(
     assert not isinstance(operations, OpsView), "collapse needs the real list"
     if not any(_group_path(op) for op in operations):
         return
+    _drop_loop_free_mark(operations)
     with building_loop():
         operations[:] = _wrap(list(operations), 0, (), inductions or {}, [0], None)
         _record_node_facts(operations)

@@ -35,7 +35,7 @@ from torch_spyre._inductor.loop_facts import (
     output_advances_anywhere,
     read_advances_anywhere,
 )
-from torch_spyre._inductor.loop_node import LoopCarryRecord
+from torch_spyre._inductor.loop_node import LoopCarryRecord, all_ops, flat_view
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.pass_utils import (
     PerCoreView,
@@ -158,7 +158,7 @@ def mem_usage_by_buf(
     num_cores_per_op, _, _ = get_ncores_for_buffers(graph, cache)
     mem_usage: dict = {}
 
-    for op in graph.operations:
+    for op in all_ops(graph.operations):
         buf_name = op.name
         buf = graph.get_buffer(buf_name)
         num_cores = num_cores_per_op.get(buf_name, -1)
@@ -231,7 +231,7 @@ def storage_has_single_writer(
     dependencies.
     """
     name = producer.get_name()
-    for op in graph.operations:
+    for op in all_ops(graph.operations):
         if any(op is moved for moved in transferred_mutations):
             continue
         try:
@@ -291,7 +291,7 @@ def buffer_not_read_in_full(graph: GraphLowering, buf_name: str) -> bool:
         full = math.prod(int(concretize_expr(s)) for s in size)
     except (TypeError, ValueError):
         return True
-    for op in graph.operations:
+    for op in all_ops(graph.operations):
         for dep in op_read_writes(op).reads:
             if dep.name != buf_name:
                 continue
@@ -420,13 +420,15 @@ def ops_in_offset_mutation_component(
     Symbolic coarse-tile offsets do not seed the walk; see
     :func:`_writes_at_constant_offset`.
     """
-    seeds = [op.name for op in graph.operations if _writes_at_constant_offset(op)]
+    seeds = [
+        op.name for op in all_ops(graph.operations) if _writes_at_constant_offset(op)
+    ]
     if not seeds:
         return set()
 
     successors: dict[str, set[str]] = {}
-    op_names = {op.name for op in graph.operations}
-    for op in graph.operations:
+    op_names = {op.name for op in all_ops(graph.operations)}
+    for op in all_ops(graph.operations):
         for dep in op_read_writes(op).reads:
             successors.setdefault(dep.name, set()).add(op.name)
         layout = getattr(op, "layout", None)
@@ -450,7 +452,7 @@ def ops_in_offset_mutation_component(
 
 def get_buffer_users(graph: GraphLowering) -> dict[str, list[Operation]]:
     buf_users_read_and_write: dict[str, list[Operation]] = {}
-    for op in graph.operations:
+    for op in all_ops(graph.operations):
         rw = op_read_writes(op)
         for dep in rw.reads | rw.writes:  # union of the OrderedSets
             buf = dep.name  # buffer name, i.e. a str
@@ -469,7 +471,7 @@ def _get_buffer_user_deps(
     that's a within-core data hazard, not just cross-op disagreement.
     """
     buf_user_deps: dict[str, list[tuple[Operation, MemoryDep]]] = {}
-    for op in graph.operations:
+    for op in all_ops(graph.operations):
         rw = op_read_writes(op)
         for dep in rw.reads | rw.writes:
             buf_user_deps.setdefault(dep.name, []).append((op, dep))
@@ -691,8 +693,9 @@ def _would_produce_lx_back_gap(
     stl = buf.layout.device_layout
     device_size = stl.device_size
 
+    operations = flat_view(graph.operations)
     for use_idx in uses:
-        op = graph.operations[use_idx]
+        op = operations[use_idx]
         padded = _padded_it_space(op)
         rw = op_read_writes(op)
         for dep in rw.reads | rw.writes:

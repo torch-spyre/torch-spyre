@@ -28,7 +28,6 @@ from torch_spyre._inductor.codegen.compute_ops import SymbolKind
 from torch_spyre._inductor.codegen.superdsc import compile_op_spec
 from torch_spyre._inductor.constants import MAX_POOL_SIZE_BYTES
 from torch_spyre._inductor.errors import Unsupported
-from torch_spyre._inductor.indirect_access import is_indirect_value_tensor
 from torch_spyre._inductor.logging_utils import get_inductor_logger
 from torch_spyre._inductor.op_spec import (
     CountSource,
@@ -284,14 +283,8 @@ def generate_bundle(
     sdsc_counter = [0]
     symbol_id_offset_counter = [0]
 
-    # Workaround for #7169: the backend can fault the device (ComputeHardwareError,
-    # a PCIe bus fence) when an SDSC executes more than once in a bundle that
-    # holds a scatter, so such bundles give every execute its own SDSC.
-    # TODO: drop this workaround and reuse SDSC files in every bundle once #7169
-    # is fixed.
-    reuse_sdsc = _spyre_config.sdsc_cache and not _has_scatter(specs_list)
     sdsc_cache_counts: list[int] | None = None
-    if reuse_sdsc:
+    if _spyre_config.sdsc_cache:
         sdsc_cache_counts = [0, 0]  # [hits, misses]
     _compile_specs(
         specs_list,
@@ -300,7 +293,7 @@ def generate_bundle(
         sdsc_counter,
         symbol_id_offset_counter,
         output_dir,
-        sdsc_cache={} if reuse_sdsc else None,
+        sdsc_cache={} if _spyre_config.sdsc_cache else None,
         _sdsc_cache_counts=sdsc_cache_counts,
     )
     if sdsc_cache_counts is not None:
@@ -727,23 +720,6 @@ def generate_bundle(
 # ---------------------------------------------------------------------------
 # Pass 1 helpers
 # ---------------------------------------------------------------------------
-
-
-def _has_scatter(specs) -> bool:
-    """Whether any op in a spec tree writes its output through a runtime index.
-
-    TODO: drop this helper with the SDSC-reuse workaround for #7169 in
-    generate_bundle once that issue is fixed; it has no other caller.
-    """
-    for spec in specs:
-        if isinstance(spec, LoopSpec):
-            if _has_scatter(spec.body):
-                return True
-        elif isinstance(spec, OpSpec) and any(
-            not arg.is_input and is_indirect_value_tensor(arg) for arg in spec.args
-        ):
-            return True
-    return False
 
 
 def _compile_specs(
