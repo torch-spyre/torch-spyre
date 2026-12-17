@@ -45,6 +45,7 @@ from torch_spyre._inductor.pass_utils import (
     concretize_expr,
     find_matmul_generated_var,
     find_reduction_var,
+    find_scan_var,
     host_coordinates,
     identify_matmul_inputs,
     indirect_info_from_op,
@@ -434,10 +435,25 @@ class ScanNode(PointwiseNode):
     runs along stays on one core (the op's split domain says which)."""
 
     RESTRICTIONS = PointwiseNode.RESTRICTIONS | Restriction.SCAN_AXIS_UNSPLIT
+    # The iteration symbol the scan runs along, or the ``Unsupported`` that finding
+    # it raised; ``None`` for an op the work-division pass does not divide.
+    scan_symbol: "sympy.Symbol | Unsupported | None" = None
 
     @classmethod
     def matches(cls, op: "Operation | Buffer") -> bool:
         return is_scan(op)
+
+    @classmethod
+    def operands_from_ir(
+        cls, op: ComputedBuffer, axes: dict[sympy.Symbol, Axis]
+    ) -> dict[str, Any]:
+        scan_symbol: sympy.Symbol | Unsupported | None = None
+        if _has_span_floors(op):
+            try:
+                scan_symbol = find_scan_var(op)
+            except Unsupported as error:
+                scan_symbol = error
+        return {**super().operands_from_ir(op, axes), "scan_symbol": scan_symbol}
 
 
 @dataclass(eq=False, kw_only=True)

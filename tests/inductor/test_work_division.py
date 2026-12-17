@@ -154,6 +154,7 @@ from torch_spyre._inductor.optimizer.nodes import (
     OpaqueNode,
     PointwiseNode,
     ReductionNode,
+    ScanNode,
     TopKNode,
     layout_facts,
 )
@@ -6081,6 +6082,43 @@ class TestTopKConstraints(unittest.TestCase):
         )
         self.assertEqual(splits[k], 8)
         self.assertEqual(splits[search], 1)
+
+
+class TestScanAxisUnsplit(unittest.TestCase):
+    """SCAN_AXIS_UNSPLIT keeps the dim a scan runs along on one core."""
+
+    def _split(self, scan_symbol, it_space):
+        node = _rule_node(ScanNode, inputs=(), scan_symbol=scan_symbol)
+        output_td = _tensor_dep("scan_out", (4, 8), tuple(it_space))
+        return splits_while_stuck(
+            node,
+            Restriction.SCAN_AXIS_UNSPLIT,
+            _make_context(
+                _computed_buffer((4, 8), name="scan_out"),
+                output_td,
+                it_space=it_space,
+                node=node,
+            ),
+        )
+
+    def test_the_scanned_dim_is_pinned_to_one(self):
+        rows, scanned = _isym("rows"), _isym("scanned")
+        result = self._split(scanned, {rows: 4, scanned: 8})
+        self.assertEqual(result.allowed_splits, {scanned: frozenset({1})})
+
+    def test_a_node_with_no_scan_symbol_pins_nothing(self):
+        rows = _isym("rows")
+        self.assertEqual(self._split(None, {rows: 4}).allowed_splits, {})
+
+    def test_a_scan_symbol_outside_the_iteration_space_is_unsupported(self):
+        rows = _isym("rows")
+        with self.assertRaisesRegex(Unsupported, "not in the iteration space"):
+            self._split(_isym("scanned"), {rows: 4})
+
+    def test_a_scan_that_could_not_name_its_dim_raises_when_the_rule_runs(self):
+        rows = _isym("rows")
+        with self.assertRaisesRegex(Unsupported, "scan with 2 scan dims"):
+            self._split(Unsupported("scan_out: scan with 2 scan dims"), {rows: 4})
 
 
 class TestIndirectAccessSplitDomains(unittest.TestCase):

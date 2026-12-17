@@ -68,10 +68,8 @@ from .pass_utils import (
     concretize_expr,
     device_coordinates,
     is_restickify_coords,
-    is_scan,
     op_read_writes,
     stick_dims,
-    find_scan_var,
 )
 from .logging_utils import get_inductor_logger
 from .propagate_hints import get_op_hints
@@ -154,7 +152,6 @@ def collect_work_division_constraints(
         direct_read_source_stick_split_domains,
         aligned_ownership_split_domains,
         restickify_padding_blocked_vars,
-        scan_split_domains,
         keep_by_index_k_split_constraint,
         keep_by_index_pinned_search_space_vars,
         keep_by_index_search_adjacent_blocked_vars,
@@ -671,25 +668,6 @@ def legal_topk_k_splits(k: int) -> frozenset[int]:
         for split in divisors(k)
         if split <= config.sencores and k // split <= TOPK_MAX_K_PER_CORE
     )
-
-
-def scan_split_domains(ctx: WorkDivConstraintContext) -> ConstraintResult:
-    """Keep the scanned dim of an ``ir.Scan`` whole on one core.
-
-    A prefix scan carries state along its dim, and the backend does not combine
-    partial scans across cores. The scan var is present in the output index, so
-    it is not in ``ctx.reduction_vars`` (the set ``topk_split_domains`` pins);
-    ``find_scan_var`` names it directly.
-    """
-    if not is_scan(ctx.op):
-        return ConstraintResult()
-    sym = find_scan_var(ctx.op)
-    if sym not in ctx.it_space:
-        raise Unsupported(
-            f"{ctx.op.get_name()} (scan): scan symbol {sym} is not in the "
-            f"iteration space {list(ctx.it_space)}"
-        )
-    return ConstraintResult(allowed_splits={sym: frozenset({1})})
 
 
 def _keep_by_index_axes(ctx: WorkDivConstraintContext) -> set[Symbol] | None:
