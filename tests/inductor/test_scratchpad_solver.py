@@ -53,6 +53,13 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     LifetimeBoundBuffer,
     solved_bindings,
 )
+from torch_spyre._inductor.cost_model import CostParams
+from torch_spyre._inductor.optimizer.cost import (
+    extra_tile_tiebreak,
+    idle_core_tiebreak,
+    tile_tiebreak,
+)
+from torch_spyre._inductor.optimizer.cost_inputs import CostInputs
 from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
 from utils_inductor import cached_randn, compare_with_cpu
 
@@ -1977,7 +1984,7 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
                 solver = self.solver_class([buf], size=1 << 20, alignment=alignment)
                 (result,) = solver.plan_layout_and_core_divisions(
                     sympy.Integer(1000) / buf.sym_cores
-                    + sign * CoOptimizingAllocator._extra_tile_tiebreak([buf])
+                    + sign * extra_tile_tiebreak([buf], CostParams())
                 )
 
                 self.assertEqual(result.chosen_division, chosen)
@@ -1999,7 +2006,7 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
         tiles = buf.sym_tile_counts[(0, False)]
         solver = self.solver_class([buf], size=1 << 20, alignment=1)
         (result,) = solver.plan_layout_and_core_divisions(
-            (4 - tiles) / 2 + CoOptimizingAllocator._extra_tile_tiebreak([buf])
+            (4 - tiles) / 2 + extra_tile_tiebreak([buf], CostParams())
         )
 
         self.assertEqual(result.chosen_division, 1)
@@ -2105,9 +2112,8 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
                 solver = self.solver_class([buf], size=1 << 20, alignment=alignment)
                 (result,) = solver.plan_layout_and_core_divisions(
                     sympy.Integer(1000)
-                    + CoOptimizingAllocator._extra_tile_tiebreak([buf])
-                    + CoOptimizingAllocator._planner_tiling_tiebreak(
-                        [buf], {"out": menu}
+                    + tile_tiebreak(
+                        CostInputs([buf], {}, [], CostParams(), {"out": menu})
                     )
                 )
 
@@ -3235,7 +3241,7 @@ class TestIdleCoreTiebreak(TestCase):
 
     @staticmethod
     def _plan(solver_class, buffers, priced):
-        cost_expr = priced + CoOptimizingAllocator._idle_core_tiebreak(buffers)
+        cost_expr = priced + idle_core_tiebreak(buffers, CostParams())
         return solver_class(
             buffers, size=LARGE_SIZE, alignment=1
         ).plan_layout_and_core_divisions(cost_expr)

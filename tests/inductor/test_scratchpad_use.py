@@ -43,6 +43,7 @@ from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor import passes
 from torch_spyre._inductor import config as ts_inductor_config
 from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
+from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
 from torch_spyre._inductor.optimizer.solve_facts import SolveFacts
 from torch_spyre._inductor.optimizer.buffer_reader import (
     handoff_child_start,
@@ -212,6 +213,7 @@ def test_cooptimizing_allocator_rejects_relayout_results_without_asserts():
         size=0,
     )
     graph = SimpleNamespace(operations=[], get_output_names=lambda: [])
+    allocator._hardware = SPYRE_V1
     allocator._optimization_graph = SpyreOptimizationGraph(solve=SolveFacts())
     with (
         patch(

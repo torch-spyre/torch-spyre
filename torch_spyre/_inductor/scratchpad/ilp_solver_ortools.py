@@ -84,7 +84,7 @@ solver's own answer; when it would not fit, the solver's offsets are kept.
 view, however many consumers read it), live from the group's first consumer to
 its last; the copy's residency IS the decision to shuffle, its rectangle sits in
 the same 2D no-overlap as every other buffer, and its price is an ordinary term
-of the shared objective (``RelayoutCopyBuffer.cost_term``: the fitted shuffle
+of the shared objective (``optimizer.cost.relayout_charge``: the fitted shuffle
 cost of the source's chosen division, charged while the copy is resident). What
 this module adds is only the coupling the data cannot carry
 (``_constrain_relayout_copies`` and the relaxed gate in
@@ -1901,7 +1901,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
     ) -> None:
         """The coupling a ``RelayoutCopyBuffer`` cannot carry as data: a resident
         copy needs its source resident under one of the divisions it was priced
-        for (its ``cost_term`` is a table over exactly those), and must serve at
+        for (its ``relayout_charge`` is a table over exactly those), and must serve at
         least one consumer (a copy nobody reads is a shuffle for nothing; the
         price already discourages it, this makes it infeasible). The consumer
         side -- reading the copy pins the division pair and requires the copy
