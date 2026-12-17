@@ -877,7 +877,7 @@ def test_a_candidate_off_the_menu_fails_the_solve_instead_of_the_compile():
         config.patch({"auto_coarse_tiling": False}),
         mock.patch.multiple(
             allocator_module,
-            _DivisionPins=pins,
+            DivisionPins=pins,
             _find_distinct_matmul_splits=lambda ops: ((), ()),
             _fp8_matmul_consumer_seeds=lambda graph: {},
             _upstream_core_division=lambda graph, op: CoreDivisionAndTiling({}),

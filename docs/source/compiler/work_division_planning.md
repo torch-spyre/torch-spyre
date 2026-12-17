@@ -195,7 +195,7 @@ wherever an op's split is chosen, from the op as it is at that point:
 - Pass 1 and Pass 2, which start from them;
 - user work-division hints, which are checked against them;
 - the LX planner's starting split for an op the solve has not divided
-  yet (`_seed_splits` in `scratchpad/allocator.py`).
+  yet (`_seed_splits` in `optimizer/division_menus.py`).
 
 So the floors always describe the op's current layouts, and a pass that
 rebuilds an op has no floors to carry over. A coarse tiling shrinks each
