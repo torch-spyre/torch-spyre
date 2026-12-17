@@ -691,7 +691,7 @@ class _ScatterScenarios:
         Llama 4 router densify (K=1). The destination is re-tiled so its stick
         sits on a size-1 dim, and the copy-back out of it is a restickify with
         an elided input, which needs a gap dim on the destination itself.
-        insert_restickify_padding cannot pad a buffer written in place (#6163),
+        insert_restickify_padding cannot pad a buffer written in place (#6730),
         so the compile stops there, before codegen. It stops at the same place
         without the input-layout override refresh, so this test does not cover
         #4404's codegen assert; TestRestickifyPaddingRefreshesOverride in
@@ -704,7 +704,7 @@ class _ScatterScenarios:
         src = (torch.arange(T, dtype=torch.float32) / 7.0).to(torch.float16)
         src = src.unsqueeze(1).to("spyre")
 
-        # TODO(#6163): once the copy-back restickifies into a fresh buffer, run
+        # TODO(#6730): once the copy-back restickifies into a fresh buffer, run
         # this end to end with _stage_and_e2e; the values still differ from CPU
         # until #4403 is fixed, so pin that with expect_close=False.
         result = self.check(

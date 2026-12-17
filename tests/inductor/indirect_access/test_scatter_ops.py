@@ -797,10 +797,10 @@ class TestScatter1DDestRestickify:
 
         Compiled: the re-tile (#4399) and the KeyError tmp0 (#4637) are fixed, and
         the copy-back restickify, written into a mutation target, is rejected by
-        insert_restickify_padding (#6163).
+        insert_restickify_padding (#6730).
         """
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/1002
-        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/6163
+        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/6730
         _xfail_existing(
             execution_mode,
             eager=rejection(
@@ -809,7 +809,7 @@ class TestScatter1DDestRestickify:
                 r"Could not run 'aten::scatter.src_out'",
             ),
             compiled=rejection(
-                6163,
+                6730,
                 "compile scatter_ on a 1-D fp16 dest [64]: insert_restickify_padding cannot pad the copy-back restickify written into a slice of another buffer.",
                 r"insert_restickify_padding: restickify written into a slice of another buffer",
             ),
@@ -988,15 +988,15 @@ class TestScatterReduceTwoColliding:
         Eager is aten::scatter_reduce.two_out (#4361). Compiled: the re-tile (#4399)
         and the KeyError tmp0 (#4637) are fixed, and the copy-back restickify,
         written into a mutation target, is rejected by insert_restickify_padding
-        (#6163).
+        (#6730).
         """
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4361
-        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/6163
+        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/6730
         _xfail_existing(
             execution_mode,
             eager=_SR_TWO,
             compiled=rejection(
-                6163,
+                6730,
                 "compile scatter_reduce sum dim=1 on an fp16 dest (4, 64): insert_restickify_padding cannot pad the copy-back restickify written into a slice of another buffer.",
                 r"insert_restickify_padding: restickify written into a slice of another buffer",
             ),
