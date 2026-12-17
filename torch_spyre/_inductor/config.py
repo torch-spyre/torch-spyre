@@ -110,7 +110,8 @@ def pool_allocated_by_frontend() -> bool:
 # Emit a native conv2d SDSC (opFuncName="conv2d" on the "pt" unit) instead of
 # the im2col+matmul decomposition (conv2d_via_bmm_decomp). Off by default: the
 # decomposition remains the default path and the fallback for cases the direct
-# lowering does not yet support (grouped/transposed/non-fp16).
+# lowering does not yet support (grouped/transposed/non-fp16). Despite the name,
+# it also lowers conv1d (3D input).
 conv2d_direct_lowering: bool = os.environ.get("SPYRE_CONV2D_DIRECT", "0") == "1"
 
 # Extend the phase-2 matmul perf reorder (NDO) to the matmul's own output
@@ -388,6 +389,19 @@ timing: bool = os.getenv("TORCH_SPYRE_TIMING", "0").lower() in (
 # timing_recorder.RECORDER directly wants.
 timing_out: str = os.environ.get("TORCH_SPYRE_TIMING_OUT", "")
 
+# Frontend timing regions as spans in a torch.profiler trace.  When on and a
+# profiler is recording, every timing_recorder.stage() region (pipelines, passes,
+# per-kernel stages) also opens a span of the same name on the compiling thread,
+# where upstream's "(dynamo_timed)" spans already are.  Independent of ``timing``:
+# this needs no JSON record, and the record needs no profiler.  Region metadata
+# reaches the span's args only under record_shapes=True, a profiler rule.  Kept
+# out of the cache key by the "timing" prefix below.
+timing_trace: bool = os.getenv("TORCH_SPYRE_TIMING_TRACE", "0").lower() in (
+    "1",
+    "true",
+    "yes",
+)
+
 # Measurement mode: run a compile through backend-input generation and stop
 # before the backend compiler.  The frontend runs in full; every per-kernel
 # backend invocation is skipped, so the compile produces no runnable
@@ -448,6 +462,10 @@ enable_reduction_tiling: bool = (
 k_fast_plain_reductions: bool = (
     os.environ.get("SPYRE_K_FAST_PLAIN_REDUCTIONS", "1") == "1"
 )
+
+# The same order for direct conv2d and conv1d (conv2d_direct_lowering) when they
+# split their in-channel loop.
+k_fast_conv2d: bool = os.environ.get("SPYRE_K_FAST_CONV2D", "1") == "1"
 
 # When True (default), HBM tensor addresses are emitted as runtime symbols
 # with !sdscbundle.input_arg<index> parameters and input_arg_extract ops
@@ -525,13 +543,18 @@ cpsat_table_lowering_fallback: bool = (
 # "simulated_annealing" with co_optimizing_lx_planning). Each starts from the
 # same seed state with seed sa_cooptimizer._SEED + k; the lowest-energy plan
 # wins, ties to the lowest seed, so the result is still reproducible. Must be
-# at least 1. (#4857)
-sa_coopt_restarts: int = int(os.environ.get("SPYRE_SA_COOPT_RESTARTS", "1"))
+# at least 1. (#4857) The plan does not depend on how many cores run the
+# restarts (see sa_coopt_parallel); only the solve time does.
+#
+# The default pair, 8 restarts at 100 steps per buffer, came out of the #5528
+# re-tune: against 1 restart at 200 steps it lowers the predicted cost by about
+# 1% on held-out models, in 0.6x the solve time on 8 cores and 4x on 1.
+sa_coopt_restarts: int = int(os.environ.get("SPYRE_SA_COOPT_RESTARTS", "8"))
 
 # Anneal steps per buffer that carries a division decision, per restart; capped
 # by sa_cooptimizer._MAX_STEPS. Must be at least 1.
 sa_coopt_steps_per_buffer: int = int(
-    os.environ.get("SPYRE_SA_COOPT_STEPS_PER_BUFFER", "200")
+    os.environ.get("SPYRE_SA_COOPT_STEPS_PER_BUFFER", "100")
 )
 
 # Run the SA co-optimizer's restarts in forked child processes, at most
@@ -730,9 +753,9 @@ _cache_config_ignore_prefix: list[str] = [
     # the compiled code (spyre_kernel_cache only picks between the kernel disk
     # cache and a fresh backend compile). Without them, a run that only writes
     # its timing log to a new file cannot reuse any cached graph and compiles
-    # everything again. These are prefixes: "timing" covers both timing and
-    # timing_out. A test in test_solver_relayout_decision.py pins what each
-    # prefix matches.
+    # everything again. These are prefixes: "timing" covers timing, timing_out
+    # and timing_trace. A test in test_solver_relayout_decision.py pins what
+    # each prefix matches.
     "timing",
     "dump_cost_expr_file",
     "kernel_cost_dir",

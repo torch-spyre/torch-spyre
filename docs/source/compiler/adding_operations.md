@@ -79,9 +79,9 @@ unsupported cases to a CPU fallback. The pattern is:
    [fallbacks.py](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/ops/fallbacks.py)
    using `@register_fallback`.
 
-Canonical examples are `spyre::max_dim_int64_fallback` and
-`spyre::min_dim_int64_fallback`, which fall back to CPU for int64 reductions
-while the fp16/fp32 cases run natively on Spyre via decomposition.
+The example is `spyre::histc_cpu`, which `spyre_histc` uses when it keeps the
+input off the device (a compare table over its size limit, or a symbolic
+length) while other inputs are binned natively on Spyre.
 
 ## Extending finalized kernel schemas
 
