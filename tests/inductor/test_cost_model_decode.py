@@ -1268,7 +1268,7 @@ def _allocator_features(
     index, or a ``{dim: split symbol}`` map that keeps the splits symbolic."""
     from torch_spyre._inductor.scratchpad import sa_cooptimizer
     from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-    from torch_spyre._inductor.scratchpad.plan_solver import CoreDivision
+    from torch_spyre._inductor.scratchpad.plan_solver import CoreDivisionAndTiling
 
     monkeypatch.setattr(sa_cooptimizer, "iteration_space_from_op", lambda _: it_space)
     monkeypatch.setattr(dcm, "iteration_space_from_op", lambda _: it_space)
@@ -1276,7 +1276,7 @@ def _allocator_features(
     buffers = {
         "buf1": SimpleNamespace(
             sym_core_divs=menu[chosen] if isinstance(chosen, int) else chosen,
-            core_divisions=[CoreDivision(splits=dict(s)) for s in menu],
+            core_divisions=[CoreDivisionAndTiling(splits=dict(s)) for s in menu],
         )
     }
     with V.set_graph_handler(graph or _StubGraph()):

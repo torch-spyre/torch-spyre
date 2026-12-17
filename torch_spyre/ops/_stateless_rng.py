@@ -18,8 +18,9 @@
 of each row into one int32 tensor; move it to the device with ``.to("spyre")``.
 ``stateless_uniform(keys, cols)`` runs inside a compiled graph and returns
 ``[len(seeds), cols]`` float32 uniforms in (0, 1). Element ``[r, j]`` depends only
-on ``seeds[r]``, ``offsets[r]`` and ``j``: not on the row's position, the batch
-size or the work division, so a request draws the same numbers in any batch.
+on ``seeds[r]``, ``offsets[r]`` and ``j``: not on ``cols``, the row's position,
+the batch size or the work division, so a request draws the same numbers in any
+batch.
 Distinct offsets give independent streams, so a sampler passes each request's
 step as its offset. "Stateless" as in TensorFlow's ``stateless_uniform``: the
 numbers are a pure function of what is passed, with no generator state.
@@ -51,19 +52,21 @@ __all__ = ["stateless_rng_keys", "stateless_uniform"]
 ROUNDS = 8
 UNIFORMS_PER_ELEMENT = 5
 ELEMENTS_PER_STICK = 32
-# A row's elements are padded to whole groups of this many sticks: a fixed unit, so
-# a row's layout depends on ``cols`` alone, and a multiple of 32, so the sticks
-# split evenly over 32 cores.
+# A row's elements are padded to whole groups of this many sticks, a multiple of
+# 32, so the sticks split evenly over 32 cores.
 STICKS_PER_ROW_UNIT = 32
 # The element index is held exactly in float32 to form swap16 without int32 shifts.
 MAX_ELEMENTS = 1 << 24
 MAX_COLS = UNIFORMS_PER_ELEMENT * MAX_ELEMENTS
 MAX_OFFSET = 1 << 31
-# The largest uniform: 1 - 2**-24 takes the weight of 1.0, which an exponential
-# or Gumbel transform of the uniform would turn into an infinite score.
+# The largest uniform; the cipher's 1.0 is clamped to it, so every uniform is in
+# (0, 1).
 UNIFORM_MAX = 1.0 - 2.0**-24
 
+# The low 16 bits of Threefry-4x32's key-schedule parity, 0x1BD11BDA.
 _SKEIN_PARITY_16 = 0x1BDA
+# Threefry-4x16 has no published rotation constants: these are Random123's
+# Threefry-4x32 ones (R_32x4) halved and rounded half to even.
 _ROT16 = (
     (5, 13),
     (6, 10),
@@ -127,13 +130,13 @@ def stateless_rng_keys(seeds: Sequence[int], offsets: Sequence[int]) -> torch.Te
     """
     if len(seeds) != len(offsets):
         raise ValueError(f"{len(seeds)} seeds but {len(offsets)} offsets")
-    if not seeds:
+    if len(seeds) == 0:
         raise ValueError("stateless_rng_keys needs at least one row")
     for offset in offsets:
         if not 0 <= offset < MAX_OFFSET:
             raise ValueError(f"offset {offset} is outside [0, 2**31)")
     rows = len(seeds)
-    inj = _injection_words(np.array([s & (2**64 - 1) for s in seeds], np.uint64))
+    inj = _injection_words(np.array([int(s) & (2**64 - 1) for s in seeds], np.uint64))
     x2, x3 = _round0_offset_words(np.array(offsets, np.uint32), inj[0])
     # In the order the cipher reads them: words 0, 1 of injection 0, words 2 and
     # 3 after round 0, then words 0..3 of each later injection. Counter words 2
@@ -164,10 +167,22 @@ def stateless_uniform(keys: torch.Tensor, cols: int) -> torch.Tensor:
     ``keys`` is ``stateless_rng_keys(...)`` moved to the device. Runs inside a compiled
     graph on Spyre; ``cols`` is static. The uniforms are 24-bit, ``k * 2**-24``
     for ``k`` in 1 .. 2**24 - 1, and the largest, ``1 - 2**-24``, has twice the
-    weight of the others: the cipher's 1.0 is clamped to it, because Gumbel-max
-    and the exponential race turn 1.0 into an infinite score. There is no option
+    weight of the others: the cipher's 1.0 is clamped to it. There is no option
     for the unclamped (0, 1]: it differs only by that 2**-24 of weight, which
-    matters to a threshold ``u <= p`` only for ``p`` above ``1 - 2**-24``.
+    matters to a threshold ``u <= p`` only for ``p`` above ``1 - 2**-24``. A
+    narrower draw is a prefix of a wider one with the same keys, so separate draws
+    in one step need separate offsets or seeds.
+
+    For an exponential variate, as in Gumbel-max or the exponential race, use
+    ``-torch.log1p(-u)``, not ``-torch.log(u)``. On the device, float32 ``log``
+    near 1 is off by about 2**-24, so ``-torch.log(u)`` is 0 at the largest
+    uniform and up to 2x off next to it, where its variate is smallest and wins.
+    ``-torch.log1p(-u)`` is accurate to 1.2e-6 relative over every uniform value,
+    and it puts the clamp's double weight on the largest variate (about 16.6),
+    which practically never wins, rather than on the smallest.
+
+    The values for given keys and columns may change between releases, for
+    example with a different generator.
     """
     if keys.dim() != 4 or keys.shape[0] != KEY_WORDS or keys.dtype != torch.int32:
         raise ValueError(
@@ -177,7 +192,7 @@ def stateless_uniform(keys: torch.Tensor, cols: int) -> torch.Tensor:
     if cols < 1:
         raise ValueError(f"cols must be positive, got {cols}")
     if cols > MAX_COLS:
-        # TODO: lift the limit with int32 shifts on device (swap16 without float32).
+        # TODO: lift the limit with an int32 element index exact past 2**24.
         raise Unsupported(f"stateless_uniform: at most {MAX_COLS} columns, got {cols}")
     elements = _row_elements(cols)
     rows = keys.shape[1]
@@ -190,7 +205,12 @@ def stateless_uniform(keys: torch.Tensor, cols: int) -> torch.Tensor:
     w = _threefry(*_counter_words(elements, keys.device), key)
     to24, top3 = torch.ops.spyre.i16_low24_to_fp32, torch.ops.spyre.i16_top3_to_fp32
     u = [to24(w[0]), to24(w[1]), to24(w[2]), to24(w[3]), top3(*w[:3])]
-    u = torch.cat([x.reshape(rows, elements) for x in u], dim=1)
+    # Interleaved by stick, so a column's value does not depend on ``cols``: row
+    # sticks ``5 * s`` to ``5 * s + 4`` hold the five uniforms of element stick
+    # ``s``. Whole sticks keep each core's reads and writes in contiguous runs.
+    sticks = elements // ELEMENTS_PER_STICK
+    u = torch.cat([x.reshape(rows, sticks, 1, ELEMENTS_PER_STICK) for x in u], dim=2)
+    u = u.reshape(rows, sticks * UNIFORMS_PER_ELEMENT * ELEMENTS_PER_STICK)
     return torch.clamp(u, max=UNIFORM_MAX)[:, :cols]
 
 

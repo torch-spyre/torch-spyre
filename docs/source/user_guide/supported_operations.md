@@ -26,7 +26,11 @@ used around and inside a compiled graph:
 one call on the host (move it with `.to("spyre")`), and
 `torch_spyre.ops.stateless_uniform(keys, cols)` returns `[len(seeds), cols]`
 float32 uniforms in (0, 1) inside the graph. Element `[r, j]` depends only on
-`seeds[r]`, `offsets[r]` and `j`, so a row draws the same numbers in any batch.
+`seeds[r]`, `offsets[r]` and `j`, so a row draws the same numbers in any batch,
+and a narrower draw is a prefix of a wider one, so separate draws in one step
+need separate offsets or seeds. For an exponential variate use
+`-torch.log1p(-u)`: on the device `-torch.log(u)` is 0 at the largest uniform.
+The values may change between releases, for example with a different generator.
 
 ## Operations Table
 
@@ -84,18 +88,19 @@ float32 uniforms in (0, 1) inside the graph. Element `[r, j]` depends only on
 | `torch.sin` | Y | Y | Spyre | Custom decomposition (Cody-Waite range reduction + degree-9 Taylor); max abs error ~5e-5 in fp32 |
 | `torch.cos` | Y | Y | Spyre | Custom decomposition (Cody-Waite range reduction + degree-9 Taylor); max abs error ~5e-5 in fp32 |
 | `torch.clamp` | Y | Y | Spyre | Custom op + lowering |
+| `torch.clamp_min` / `torch.clamp_max` | Y | Y | Spyre | Lowering to the clamp op; eager supports functional, `out=`, and in-place (`clamp_min_`/`clamp_max_`) with scalar bounds (fp16/fp32/int32) and floating-point tensor bounds (int32 tensor bounds lower to `maximum`/`minimum`, which are unsupported on IEEE_INT32) |
 | `torch.pow` | Y | Y | Spyre | `pow.Tensor_Scalar` custom decomposition (`exp(n·log(x))` with an integer fast path); an integer base raises |
 | `torch.nn.functional.mish` | Y | Y | Spyre | Eager via `aten.mish.out` |
 | **Pointwise Binary** | | | | |
 | `torch.add` | Y | Y | Spyre | Supports `alpha` parameter; int32/int64 run natively via `addi32toi32` |
-| `torch.sub` | Y | Y | Spyre | Supports `alpha` parameter |
+| `torch.sub` | Y | Y | Spyre | Supports `alpha` parameter; compiled: int32 is exact, int64 inputs are computed in float32, exact for values of magnitude up to 2**24 |
 | `torch.mul` | Y | Y | Spyre | int32/int64 run natively via `muli32toi32` |
 | `torch.div` / `torch.true_divide` | Y | Y | Spyre | `rounding_mode="floor"` supported with limits: quotient magnitude ≤1024 (fp16) or ≤2²⁴ (fp32); ~2.7% fp16 residual-blinding class (#5605); DL16 host input rounding applies. `rounding_mode="trunc"` supported with the same limits; computed as `sign(x)·sign(y)·floor(\|x\|/\|y\|)`; a zero quotient with operands of opposite sign gives `0.0`, not `-0.0` as on CPU. Zero and near-zero divisors are not tested for trunc and may differ from CPU. |
 | `torch.floor_divide` | Y | Y | Spyre | Alias for `torch.div(..., rounding_mode="floor")`; same limits apply. |
 | `torch.fmod` | Y | Y | Spyre | Custom decomposition `x - div(x, y, rounding_mode="trunc") * y`, so the trunc-division limits apply: quotient magnitude ≤1024 (fp16) or ≤2²⁴ (fp32) and the fp16 residual-blinding class (#5605), where a quotient off by one shifts the result by `\|y\|`. Exact for integer inputs and for integer-valued float inputs of magnitude ≤1024 (fp16) or ≤2²⁴ (fp32); otherwise about two ulps of `max\|x\|`. Zero and near-zero divisors are not tested and may differ from CPU. |
 | `torch.remainder` | Y | Y | Spyre | Custom decomposition `x - div(x, y, rounding_mode="floor") * y`; same limits and accuracy as `torch.fmod`. A Python scalar dividend (`5 % x`, `torch.remainder(5, x)`) is broadcast to the divisor's shape first. |
-| `torch.maximum` | Y | Y | Spyre | |
-| `torch.minimum` | Y | Y | Spyre | |
+| `torch.maximum` | Y | Y | Spyre | Compiled: integer inputs are computed in float32, exact for values of magnitude up to 2**24 |
+| `torch.minimum` | Y | Y | Spyre | Compiled: integer inputs are computed in float32, exact for values of magnitude up to 2**24 |
 | `torch.bitwise_and` | Y | Y | Spyre | Custom decomposition; boolean inputs run on Spyre (`logical_and`), integer inputs decompose through `bitwise_or`, which falls back to CPU |
 | `torch.where` | Y | Y | Spyre | `where.self` registered eagerly; `where.Scalar*` overloads via custom decomposition; `where.default` (condition-only form) falls back to CPU. A host bool mask with fp32 or int32 values is refused as mixed EA (#5495) |
 | `torch.masked_fill` | Y | Y | Spyre | Lowers to `where`, so the same limitation applies: a host bool mask with fp32 or int32 values is refused as mixed EA (#5495) |
@@ -109,11 +114,11 @@ float32 uniforms in (0, 1) inside the graph. Element `[r, j]` depends only on
 | **Reduction** | | | | |
 | `torch.sum` | Y | Y | Spyre | |
 | `torch.mean` | Y | Y | Spyre | |
-| `torch.amax` | Y | Y | Spyre | |
-| `torch.amin` | | Y | Spyre | Custom decomposition |
-| `torch.prod` | | Y | Spyre | Requires `dim` argument; custom decomposition + lowering |
-| `torch.max` | Y | Y | Spyre | `max.dim` via custom decomposition, its index as `torch.argmax`; int64 falls back to CPU |
-| `torch.min` | | Y | Spyre | `min.dim` via custom decomposition, its index as `torch.argmin`; eager `aten::min.dim_min` is not yet supported; int64 falls back to CPU |
+| `torch.amax` | Y | Y | Spyre | Compiled: integer inputs are reduced in float32, exact for values of magnitude up to 2**24 |
+| `torch.amin` | | Y | Spyre | Custom decomposition; integer inputs are reduced in float32, exact for values of magnitude up to 2**24 |
+| `torch.prod` | | Y | Spyre | Requires `dim` argument; custom decomposition + lowering; integer inputs are computed in float32, exact for values of magnitude up to 2**24 |
+| `torch.max` | Y | Y | Spyre | `max.dim` via custom decomposition, its index as `torch.argmax`; integer inputs are reduced in float32, exact for values of magnitude up to 2**24 |
+| `torch.min` | | Y | Spyre | `min.dim` via custom decomposition, its index as `torch.argmin`; `torch.min(x)` as `torch.amin`; eager `aten::min.dim_min` is not yet supported; integer inputs are reduced in float32, exact for values of magnitude up to 2**24 |
 | `torch.topk` | Y | Y | Spyre | Custom decomposition + custom ops (`spyre::topkvalue`, `spyre::topkindex`). `largest=False` runs `topk` on the negated input. Any rank, `dim` and `k`: a `k` over 128 is rounded up to a multiple of 128, peeled in chunks of 128 by one `for_each_tile` loop (so the graph does not grow with `k`), and narrowed back. A `k` of 128 or less that cannot split across cores is padded up to a size that can and narrowed back (`Unsupported` if no size up to 128 splits). A search dim shorter than the padded `k` is back-padded with `-inf`. The index is held in the input dtype, so a float16 search dim over 1024 (bfloat16 over 256), counted after padding, raises `Unsupported`. Limit: when more than one chunk is peeled (`k` or the search dim over 128) and the data holds `-inf` (`+inf` for `largest=False`), an already-taken element ties with a real `-inf`, so its index is emitted twice and the real one's is lost (#7012). The values are right. |
 | `torch.sort` | Y | Y | Spyre | Custom decomposition: a full-length `topk` (`k` = size of `dim`), so it takes the same sizes and search dimension limits. Always stable (`stable` changes nothing). float16, bfloat16, float32, int32 and int64 input; integers are sorted as float32 and cast back. Limits: integers are exact only within float32's 24-bit significand, the same design point as the integer compares and `div`, so past ±`2**24` neighbouring values round together and the sort returns the rounded values, in index order among the ties. #7012: A peeled sort (dim over 128) over `-inf` (descending) or `+inf` (ascending) gives right values but duplicated and lost indices, as for `topk`. NaN in an ascending peeled sort comes back as `+inf` with a duplicated index (#7012). |
 | `spyre::non_zero_pos_to_idx` | | Y | Spyre | Compiled only; custom op; needs at least 2 dims and a static scan dim of 2 to 1024 (fp16, DL16 counter) or 2 to 2²⁴ (fp32); a length-1 scan dim is rejected |
