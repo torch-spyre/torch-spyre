@@ -63,6 +63,7 @@ from torch_spyre._inductor.loop_node import (
     expand,
     flat_view,
     has_loop_nodes,
+    known_loop_free,
     hoist_to_front,
     in_building_loop,
     insert_after,
@@ -707,6 +708,62 @@ class TestGuardedOperations(unittest.TestCase):
         build_pending_loop_nodes(graph)
         self.assertTrue(any(isinstance(o, LoopNode) for o in guard.real))
         self.assertEqual(_names(flat_view(guard)), ["a", "b"])
+
+
+class TestTheLoopFreeFastPath(unittest.TestCase):
+    """While the pipeline's graph holds no ``LoopNode``, the container's flat
+    view reads the real list itself: no copy, and no rebuild after an edit."""
+
+    def test_a_loop_free_container_reads_the_real_list(self):
+        a, b = _Op("a"), _Op("b")
+        guard = GuardedOperations([a, b])
+        self.assertTrue(known_loop_free(guard))
+        self.assertIs(flat_view(guard)._flat(), guard.real)
+
+    def test_an_edit_on_a_loop_free_container_copies_nothing(self):
+        a, b, c = _Op("a"), _Op("b"), _Op("c")
+        guard = GuardedOperations([a, b])
+        seen = []
+        for op in flat_view(guard):
+            seen.append(op.get_name())
+            if op is a:
+                insert_after(guard, a, c)
+            self.assertIs(flat_view(guard)._flat(), guard.real)
+        self.assertEqual(seen, ["a", "c", "b"])
+        self.assertEqual(len(guard), 3)
+
+    def test_a_container_holding_a_loop_is_not_loop_free(self):
+        guard = GuardedOperations([_Op("a"), _node("n", [_Op("b")])])
+        self.assertFalse(known_loop_free(guard))
+        self.assertEqual(_names(flat_view(guard)), ["a", "b"])
+
+    def test_a_bare_view_or_a_plain_list_is_never_known_loop_free(self):
+        self.assertFalse(known_loop_free(OpsView([_Op("a")])))
+        self.assertFalse(known_loop_free([_Op("a")]))
+
+    def test_building_nodes_clears_the_mark(self):
+        graph = _graph([_Op("a", (0,), [4]), _Op("b", (0,), [4])])
+        graph.operations = guard = GuardedOperations(graph.operations)
+        request_loop_nodes(graph, {0: sympy.Symbol("u0")})
+        build_pending_loop_nodes(graph)
+        self.assertFalse(known_loop_free(guard))
+        self.assertEqual(_names(flat_view(guard)), ["a", "b"])
+
+    def test_collapse_clears_the_mark_and_expand_sets_it(self):
+        graph = _graph([_Op("a", (0,), [4]), _Op("b", (0,), [4])])
+        graph.operations = guard = GuardedOperations(graph.operations)
+        collapse(graph)
+        self.assertFalse(known_loop_free(guard))
+        self.assertEqual(_names(flat_view(guard)), ["a", "b"])
+        expand(graph)
+        self.assertTrue(known_loop_free(guard))
+        self.assertIs(flat_view(guard)._flat(), guard.real)
+
+    def test_collapse_with_no_loop_keeps_the_mark(self):
+        graph = _graph([_Op("a"), _Op("b")])
+        graph.operations = guard = GuardedOperations(graph.operations)
+        collapse(graph)
+        self.assertTrue(known_loop_free(guard))
 
 
 class TestAccessors(unittest.TestCase):

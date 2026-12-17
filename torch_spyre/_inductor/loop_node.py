@@ -392,6 +392,24 @@ def top_level(
     return tuple(operations)
 
 
+def known_loop_free(operations: "list[ir.Operation] | OpsView") -> bool:
+    """Whether ``operations`` is the pipeline's container marked loop-free.
+
+    The mark is set when the container is installed on a graph with no
+    ``LoopNode``, cleared by the builders and set again by :func:`expand`;
+    while it is set the container's flat view reads the real list itself. A
+    bare ``OpsView`` or a plain list is never marked. ``loop_checker`` checks
+    that a marked list holds no node.
+    """
+    return isinstance(operations, GuardedOperations) and operations._view._loop_free
+
+
+def _mark_loop_free(operations: Any, loop_free: bool) -> None:
+    if isinstance(operations, GuardedOperations):
+        operations._view._loop_free = loop_free
+        operations._view._changed()
+
+
 def storage_id(operations: "list[ir.Operation] | OpsView") -> int:
     """The identity of the real top-level list, through any view or container.
 
@@ -446,11 +464,18 @@ class OpsView(MutableSequence):
     def __init__(self, real: list[ir.Operation]) -> None:
         self.real = real
         self._cache: list[ir.Operation] | None = None
+        # Set only by the pipeline's GuardedOperations, while its list holds no
+        # LoopNode (see known_loop_free): the flat order is then the real list.
+        self._loop_free = False
 
     def _flat(self) -> list[ir.Operation]:
-        # Cached between edits: passes index the list in loops.  Every edit
-        # goes through the loop_node helpers or this view's own methods, and
-        # each drops the cache.
+        # A loop-free list is its own flat order: read it live, with no copy
+        # to rebuild after an edit.
+        if self._loop_free:
+            return self.real
+        # Otherwise cached between edits: passes index the list in loops. Every
+        # edit goes through the loop_node helpers or this view's own methods,
+        # and each drops the cache.
         if self._cache is None:
             self._cache = list(all_ops(self.real))
         return self._cache
@@ -580,13 +605,18 @@ class GuardedOperations(OpsView):
     leaf ops appended since ``mark = len(ops)``.
 
     It caches nothing itself: ``len``, ``in``, the mark slice and
-    :func:`flat_view` all use one ``OpsView`` it owns, whose cache every edit
-    through the helpers drops.
+    :func:`flat_view` all use one ``OpsView`` it owns. While the list holds no
+    ``LoopNode`` (nearly every graph), that view reads the real list itself, so
+    an edit costs what it costs on a list; once a node is built it caches the
+    flat order, and every edit through the helpers drops the cache. Only
+    :func:`build_pending_loop_nodes` and :func:`collapse` build nodes, and they
+    clear the mark; :func:`expand` sets it again (:func:`known_loop_free`).
     """
 
     def __init__(self, real: list[ir.Operation]) -> None:
         self.real = real
         self._view = OpsView(real)
+        self._view._loop_free = not has_loop_nodes(real)
 
     def _flat(self) -> list[ir.Operation]:
         return self._view._flat()
@@ -663,9 +693,9 @@ def in_building_loop() -> bool:
 # loop, and ``loop_checker`` rule 2 verifies that between passes.
 #
 # A pass hands these ``graph.operations`` (the guarded container) or a flat
-# :class:`OpsView`, and they accept either (and drop its cached order): that is how a pass says WHERE an op belongs without
-# going through ``view.insert``, which puts the op beside whatever op sits at a
-# flat position. The placement rule is the anchor's:
+# :class:`OpsView`, and they accept either (and drop its cached order): that is
+# how a pass says WHERE an op belongs without going through ``view.insert``,
+# which puts the op beside whatever op sits at a flat position. The placement rule is the anchor's:
 #
 #   * ``insert_before(view, node, op)`` / ``insert_after(view, node, op)``: the op
 #     is outside the loop, in the list that holds the node, and runs once;
@@ -1328,6 +1358,7 @@ def build_pending_loop_nodes(graph: Any) -> None:
             list(operations), 0, (), pending, [existing], frozenset(pending)
         )
         _record_node_facts(operations)
+    _mark_loop_free(graph.operations, False)
 
 
 def _nodes_in(operations: Iterable[ir.Operation]) -> Iterator["LoopNode"]:
@@ -1417,6 +1448,7 @@ def collapse(
     with building_loop():
         operations[:] = _wrap(list(operations), 0, (), inductions or {}, [0], None)
         _record_node_facts(operations)
+    _mark_loop_free(graph.operations, False)
 
 
 def expand(graph: Any) -> None:
@@ -1424,10 +1456,11 @@ def expand(graph: Any) -> None:
     in program order, in place.  The inverse of :func:`collapse`, except that an
     extern kernel :func:`collapse` moved before its loop stays there."""
     operations = _pipeline_list(graph.operations)
-    if not has_loop_nodes(operations):
-        return
-    with building_loop():
-        operations[:] = list(all_ops(operations))
-        # The ops keep their ``_loop_chain``: the nodes still exist (the scheduler
-        # patch calls this after it built its nodes, and each LoopNode keeps its
-        # body), so the chain and the node's tiling stay true for kernel codegen.
+    if has_loop_nodes(operations):
+        with building_loop():
+            operations[:] = list(all_ops(operations))
+            # The ops keep their ``_loop_chain``: the nodes still exist (the
+            # scheduler patch calls this after it built its nodes, and each
+            # LoopNode keeps its body), so the chain and the node's tiling stay
+            # true for kernel codegen.
+    _mark_loop_free(graph.operations, True)

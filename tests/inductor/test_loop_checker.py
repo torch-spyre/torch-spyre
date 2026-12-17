@@ -33,7 +33,9 @@ from torch_spyre._inductor.loop_checker import (
 )
 from torch_spyre._inductor.loop_node import LoopCarryRecord
 from torch_spyre._inductor.loop_node import (
+    GuardedOperations,
     LoopNode,
+    OpsView,
     all_ops,
     building_loop,
     flat_view,
@@ -410,6 +412,17 @@ class TestCheckLoops(unittest.TestCase):
         # "a" is in the u0 loop but indexes with u1, which the second loop owns.
         return _graph([_node("n0", [_Op("a", U1)], U0), _node("n1", [_Op("b")], U1)])
 
+    def test_a_loop_behind_the_loop_free_mark_is_a_violation(self):
+        # The container reads the real list as the flat view only while it is
+        # marked loop-free; a node placed without the builders would be read
+        # as a leaf op.
+        guard = GuardedOperations([_Op("x")])
+        guard.real[:] = [_node("n0", [_Op("a", U0)], U0)]
+        with self.assertRaisesRegex(
+            LoopStructureError, r"(?s)after my_pass: .*marked loop-free"
+        ):
+            check_loops(SimpleNamespace(operations=guard), where="my_pass")
+
     def test_it_raises_and_names_the_pass(self):
         with self.assertRaisesRegex(
             LoopStructureError, r"(?s)after my_pass: .*a indexes with \['u1'\]"
@@ -431,7 +444,7 @@ class TestCheckLoops(unittest.TestCase):
 
     def test_it_reads_the_real_list_behind_a_view(self):
         graph = self.bad_graph()
-        graph.operations = SimpleNamespace(real=graph.operations)
+        graph.operations = OpsView(graph.operations)
         with self.assertRaises(LoopStructureError):
             check_loops(graph, where="my_pass")
 
