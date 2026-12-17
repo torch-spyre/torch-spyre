@@ -7106,6 +7106,7 @@ class TestResidencyEdgeInversion(unittest.TestCase):
             consumer.division_space = self._tiled_consumer_space({0: [2]})
             consumer.residency_edges = {"p": self._edge()}
             solver = SaCoOptimizingSolver([parent, consumer], 1 << 30, 128)
+            solver._load(solver.encode(None))
             solver._precompute_topology()
             parent_source, consumer_source = solver._sources
             for parent_splits, consumer_splits, resident in cases:

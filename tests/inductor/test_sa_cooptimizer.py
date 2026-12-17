@@ -161,7 +161,8 @@ def _primed(buffers, capacity):
     machinery -- or read the seed score -- directly.
     """
     solver = SaCoOptimizingSolver(buffers, capacity, 128)
-    solver._prepare(None)
+    solver._load(solver.encode(None))
+    solver._prepare()
     solver._begin_restart(0)
     return solver
 
@@ -1378,6 +1379,7 @@ def _flood(buffers, anchor_name, index):
     """Run ``_flood_region`` on a hand-built graph from the anchor's menu entry
     ``index``; return name -> the flooded config's menu index."""
     solver = SaCoOptimizingSolver(buffers, 1 << 30, 128)
+    solver._load(solver.encode(None))
     solver._precompute_topology()
     anchor = solver._name_to_idx[anchor_name]
     result = solver._flood_region(anchor, solver._sources[anchor].configs[index])
@@ -2025,6 +2027,7 @@ class ForeignParentTest(TestCase):
             _cdbuf("B", ["A", "arg0_1"], {"A": [(1, 1)], "arg0_1": [(1, 1)]}),
         ]
         solver = SaCoOptimizingSolver(bufs, 1 << 30, 128)
+        solver._load(solver.encode(None))
         solver._precompute_topology()
         # The owned edge survives; the unowned one leaves no trace behind.
         self.assertEqual(solver._parents_idx[1], {0})
@@ -2368,6 +2371,7 @@ class ConfigStateTest(TestCase):
         buf = _cdbuf("A", [], {})
         buf.core_divisions = [_div(1), _div(2), _div(2)]
         solver = SaCoOptimizingSolver([buf], 1 << 30, 128)
+        solver._load(solver.encode(None))
         solver._precompute_topology()
         configs = solver._sources[0].configs
         self.assertEqual([config.menu_index for config in configs], [0, 1, 2])
@@ -3314,7 +3318,7 @@ class CompanionBufferPricingTest(TestCase):
         ):
             with self.subTest(resident=bool(resident)):
                 solver = _run_solver("ABC", parents={"B": ["A"], "C": ["A"]})
-                solver._bufs[0].padded_extents = {0: (10, 10)}
+                solver._nodes[0].padded_extents = {0: (10, 10)}
                 solver.chosen[0] = _tiled(solver, 0)
                 self.assertEqual(solver._companion_bytes(resident), expected)
 
@@ -3323,7 +3327,7 @@ class CompanionBufferPricingTest(TestCase):
         # charges whether or not the buffer is resident (#4271), so it replaces
         # a write already counted rather than adding one.
         solver = _run_solver("A")
-        solver._bufs[0].boundary = BufferType.Output
+        solver._nodes[0].boundary = BufferType.Output
         solver.chosen[0] = _tiled(solver, 0)
         self.assertEqual(solver._companion_bytes({0}), 0)
 
@@ -3332,7 +3336,7 @@ class CompanionBufferPricingTest(TestCase):
         # containing it is not known to be contiguous; charging is the safe
         # direction, matching what ``_trim_tilings_to_anchor_run`` refuses.
         solver = _run_solver("AB", parents={"B": ["A"]})
-        solver._bufs[1].op_position = None
+        solver._nodes[1].op_position = None
         solver._precompute_topology()
         solver.chosen = solver._seed_configs()
         solver.chosen[0] = _tiled(solver, 0)

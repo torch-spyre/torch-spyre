@@ -101,6 +101,8 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     RelayoutCharge,
     RelayoutCopyBuffer,
     ceil_div,
+    padded_bytes,
+    padded_extent_along,
 )
 from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.scratchpad.lx_relayout import ChosenRelayout
@@ -963,6 +965,117 @@ def _decode_child(
     return results
 
 
+@dataclass(frozen=True)
+class NodeSymbols:
+    """The symbols the cost expression names for one node: its residency, the
+    identity of its division, each split axis, each tiled dim and each padded
+    dim."""
+
+    is_lx: sympy.Symbol
+    division: sympy.Symbol
+    core_divs: dict[Any, sympy.Symbol]
+    tile_counts: dict[Any, sympy.Symbol]
+    paddings: dict[int, sympy.Symbol]
+
+
+@dataclass
+class AnnealNode:
+    """One buffer as the annealer reads it, in plain data.
+
+    ``divisions`` is the work-division menu, and ``space`` the same divisions as a
+    space to move in, where the op has one. The relation to each parent is the
+    menu pair table ``pairs`` or, where both ends have a space, the ``edges`` that
+    compare their views. ``tile_reads`` says per computed parent which pairs of
+    tilings read it tile by tile. A relayout copy names the buffer it copies and
+    carries its priced ``candidates``.
+    """
+
+    name: str
+    size: int
+    boundary: BufferType
+    parents: tuple[str, ...]
+    uses: tuple[int, ...]
+    first_use_is_read: bool
+    in_place_parents: tuple[str, ...]
+    residency_reason: Optional[str]
+    lifetime: Optional[tuple[int, int]]
+    divisions: tuple["CoreDivisionAndTiling", ...]
+    symbols: NodeSymbols
+    op_position: Optional[int]
+    tile_sizes: dict[TileSpec, int]
+    padded_extents: dict[int, tuple[int, int]]
+    space: Optional[OpSplitSpace] = None
+    edges: dict[str, ResidencyEdge] = field(default_factory=dict)
+    pairs: dict[str, tuple[tuple[int, int], ...]] = field(default_factory=dict)
+    tile_reads: dict[str, "TileReads"] = field(default_factory=dict)
+    relayout_parent: Optional[str] = None
+    candidates: tuple["RelayoutCandidate", ...] = ()
+
+    @property
+    def is_relayout_copy(self) -> bool:
+        return self.relayout_parent is not None
+
+    @property
+    def read_count(self) -> int:
+        """Reads of the buffer: its uses, less the producing write of a
+        computed one."""
+        return max(0, len(self.uses) - (0 if self.first_use_is_read else 1))
+
+    def padding(self, host_dim: int, tiling: TileSpec) -> int:
+        """How far ``tiling`` runs past the device extent along ``host_dim``."""
+        _, device = self.padded_extents[host_dim]
+        return padded_extent_along(self.padded_extents, host_dim, tiling) - device
+
+    def padded_size(self, tiling: TileSpec) -> int:
+        """Bytes of the buffer once ``tiling`` has run its op."""
+        return padded_bytes(self.size, self.padded_extents, tiling)
+
+
+@dataclass
+class AnnealModel:
+    """What the annealer moves through: one node per buffer, in the allocator's
+    order, which indexes the state, and the cost expression to minimize."""
+
+    nodes: list[AnnealNode]
+    cost_expr: Optional[sympy.Expr]
+
+
+def _node_of(buf: CoreDivisionBuffer) -> AnnealNode:
+    """``buf`` as plain data. The only place the annealer reads a buffer."""
+    copy = buf if isinstance(buf, RelayoutCopyBuffer) else None
+    return AnnealNode(
+        name=buf.name,
+        size=buf.size,
+        boundary=buf.boundary,
+        parents=tuple(buf.parents),
+        uses=tuple(buf.uses),
+        first_use_is_read=buf.first_use_is_read,
+        in_place_parents=tuple(buf.in_place_parents),
+        residency_reason=buf.residency_reason,
+        lifetime=buf.lifetime,
+        divisions=tuple(buf.core_divisions),
+        symbols=NodeSymbols(
+            is_lx=buf.sym_is_lx,
+            division=buf.sym_division,
+            core_divs=buf.sym_core_divs,
+            tile_counts=buf.sym_tile_counts,
+            paddings=buf.sym_paddings,
+        ),
+        op_position=buf.op_position,
+        tile_sizes=dict(buf.tile_sizes),
+        padded_extents=dict(buf.padded_extents),
+        space=buf.division_space,
+        edges=dict(buf.residency_edges),
+        pairs={
+            parent: tuple((int(a), int(b)) for a, b in pairs)
+            for parent, pairs in buf.cd_parent_matches.items()
+        },
+        tile_reads=dict(buf.tile_reads),
+        relayout_parent=None if copy is None else copy.relayout_parent,
+        candidates=() if copy is None else tuple(copy.candidates),
+    )
+
+
 class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
     """SA joint core-division + LX-placement engine.
 
@@ -1032,6 +1145,10 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         self._bufs: Sequence[CoreDivisionBuffer] = cast(
             "list[CoreDivisionBuffer]", list(buffers)
         )
+        # What the solve reads of them (set by :meth:`_load`): one node per
+        # buffer, in the same order. ``_bufs`` is only written back to.
+        self._nodes: list[AnnealNode]
+        self._cost_expr: Optional[sympy.Expr] = None
         # Built from ``cost_expr`` once ``plan_layout_and_core_divisions`` has it
         # (see :meth:`_build_score_fn`); ``None`` until then, which also means
         # "no usable cost expression" -- the memory-only objective's signal.
@@ -1093,7 +1210,8 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         if not self._bufs:
             return list(self._bufs)
 
-        self._prepare(cost_expr)
+        self._load(self.encode(cost_expr))
+        self._prepare()
         start = time.perf_counter()
         results = self._solve_restarts(range(_SEED, _SEED + restarts))
         wall_s = time.perf_counter() - start
@@ -1105,22 +1223,31 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         self._write_back()
         return list(self._bufs)
 
+    def encode(self, cost_expr: Optional[sympy.Expr]) -> AnnealModel:
+        """The model of this solver's buffers: a node per buffer, and ``cost_expr``."""
+        return AnnealModel([_node_of(buf) for buf in self._bufs], cost_expr)
+
+    def _load(self, model: AnnealModel) -> None:
+        """Make ``model`` what the solve reads."""
+        self._nodes = model.nodes
+        self._cost_expr = model.cost_expr
+
     def _n_decisions(self) -> int:
         """The buffers that carry a division decision, which the step budget
         is per. Per decision, not per slot: a relayout copy carries no division
         decision (which one an edge reads is the divisions' call), and a graph
         can carry thousands."""
-        return sum(not isinstance(b, RelayoutCopyBuffer) for b in self._bufs)
+        return sum(not node.is_relayout_copy for node in self._nodes)
 
     # -- restarts ------------------------------------------------------------
 
-    def _prepare(self, cost_expr: Optional[sympy.Expr]) -> None:
+    def _prepare(self) -> None:
         """Everything up to the anneal, shared by every restart: the step
         budget, the objective, the static topology, and the seed state (every
         op at its committed division, ``pi`` from FirstFit), kept as
         :attr:`_seed_state`."""
         self._steps = _step_budget(self._n_decisions())
-        self._score_fn = self._build_score_fn(cost_expr)
+        self._score_fn = self._build_score_fn(self._cost_expr)
         if self._score_fn is None:
             logger.info(
                 "no usable cost expression; falling back to the memory-only objective"
@@ -1474,8 +1601,9 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         if cost_expr is None:
             return None
         value_of: dict = {}  # sympy.Symbol -> (chosen, resident) -> number
-        for idx, buf in enumerate(self._bufs):
-            value_of[buf.sym_is_lx] = lambda chosen, resident, name=buf.name: (
+        for idx, node in enumerate(self._nodes):
+            symbols = node.symbols
+            value_of[symbols.is_lx] = lambda chosen, resident, name=node.name: (
                 1 if name in resident else 0
             )
             # The division's identity, for table terms over candidates (the
@@ -1483,22 +1611,22 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
             # position naming the choice, which a generated config finds by its
             # key. One the menu does not carry binds outside every table, which
             # reads as unpriced (RelayoutCharge).
-            value_of[buf.sym_division] = lambda chosen, resident, idx=idx: (
+            value_of[symbols.division] = lambda chosen, resident, idx=idx: (
                 _UNPRICED
                 if (position := self._known_menu_position(idx, chosen[idx])) is None
                 else position
             )
-            for key, sym in buf.sym_core_divs.items():
+            for key, sym in symbols.core_divs.items():
                 value_of[sym] = lambda chosen, resident, idx=idx, key=key: chosen[
                     idx
                 ].splits.get(key, 1)
-            for key, sym in buf.sym_tile_counts.items():
+            for key, sym in symbols.tile_counts.items():
                 value_of[sym] = lambda chosen, resident, idx=idx, key=key: chosen[
                     idx
                 ].tiling.count_for(key)
-            for dim, sym in buf.sym_paddings.items():
-                value_of[sym] = lambda chosen, resident, idx=idx, dim=dim, buf=buf: (
-                    buf.padding(dim, chosen[idx].tiling)
+            for dim, sym in symbols.paddings.items():
+                value_of[sym] = lambda chosen, resident, idx=idx, dim=dim, node=node: (
+                    node.padding(dim, chosen[idx].tiling)
                 )
         charges, cost_expr = self._split_relayout_charges(cost_expr)
         try:
@@ -1556,13 +1684,15 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         while the copy is resident, else nothing. A term this cannot place
         stays in the expression, which still prices it."""
         is_lx_of = {
-            buf.sym_is_lx: buf.name
-            for buf in self._bufs
-            if isinstance(buf, RelayoutCopyBuffer)
+            node.symbols.is_lx: node.name
+            for node in self._nodes
+            if node.is_relayout_copy
         }
         if not is_lx_of:
             return [], cost_expr
-        division_of = {buf.sym_division: idx for idx, buf in enumerate(self._bufs)}
+        division_of = {
+            node.symbols.division: idx for idx, node in enumerate(self._nodes)
+        }
         charges: list[tuple[str, int, tuple[float, ...]]] = []
         rest = []
         for term in sympy.Add.make_args(cost_expr):
@@ -1603,7 +1733,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         the pin gate rejects it first. Nothing in the search re-derives that, so
         assert it rather than depend on the three staying in lockstep.
         """
-        for b in self._bufs:
+        for b in self._nodes:
             assert b.size >= 0 or b.residency_reason is not None, (
                 f"buffer {b.name} is unsized (size={b.size}) but carries no "
                 "residency_reason, so nothing gates it out of LX residency; its "
@@ -1623,7 +1753,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         """
         self._assert_unsized_buffers_are_pinned()
         self._build_sources()
-        bufs = self._bufs
+        bufs = self._nodes
         self._name_to_idx = {b.name: i for i, b in enumerate(bufs)}
         n = len(bufs)
         self._parents_idx: list[set[int]] = [set() for _ in range(n)]
@@ -1668,8 +1798,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         self._anchor_candidates = [
             i
             for i in range(n)
-            if self._sources[i].can_split()
-            and not isinstance(bufs[i], RelayoutCopyBuffer)
+            if self._sources[i].can_split() and not bufs[i].is_relayout_copy
         ]
         self._build_operation_positions()
         # Whether any buffer can carry a tiling at all, so the companion term
@@ -1708,7 +1837,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         decide which copy serves, and the search decides only whether it is
         resident. A pair naming two copies is an enumeration error.
         """
-        n = len(self._bufs)
+        n = len(self._nodes)
         # copy idx -> source idx. A copy whose source is not in the solve is
         # absent and never eligible (the allocator builds none such).
         self._relayout_source: dict[int, int] = {}
@@ -1721,9 +1850,10 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         self._relayout_reads: dict[
             tuple[int, int], dict[tuple[int, int], tuple[int, RelayoutCandidate]]
         ] = {}
-        for idx, buf in enumerate(self._bufs):
-            if not isinstance(buf, RelayoutCopyBuffer):
+        for idx, buf in enumerate(self._nodes):
+            if not buf.is_relayout_copy:
                 continue
+            assert buf.relayout_parent is not None
             source = self._name_to_idx.get(buf.relayout_parent)
             if source is None:
                 continue
@@ -1743,14 +1873,14 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
                 assert known[0] == idx, (
                     f"{candidate.consumer} reads {buf.relayout_parent} under "
                     f"division pair {pair} through two copies: "
-                    f"{self._bufs[known[0]].name} and {buf.name}"
+                    f"{self._nodes[known[0]].name} and {buf.name}"
                 )
             self._relayout_consumers[idx] = sorted(consumers)
         # Whether each copy could hold its destination at all: no residency pin,
         # and a per-core span that fits. Constant, since a copy's one division
         # is never moved.
         self._relayout_fits = {
-            idx: self._bufs[idx].residency_reason is None
+            idx: self._nodes[idx].residency_reason is None
             and self._per_core_size(idx, self._sources[idx].seed()) <= self.limit
             for idx in self._relayout_source
         }
@@ -1763,7 +1893,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
             idx
             for idx, source in self._relayout_source.items()
             if self._relayout_fits[idx]
-            and self._bufs[source].residency_reason is None
+            and self._nodes[source].residency_reason is None
             and self._relayout_consumers[idx]
         )
         self._relayout_buyable = frozenset(self._relayout_copy_list)
@@ -1777,9 +1907,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         # The occupants the layout moves draw from (:meth:`_draw_layout_buffer`):
         # every buffer but the copies, which join while eligible.
         self._layout_buffers = [
-            idx
-            for idx, b in enumerate(self._bufs)
-            if not isinstance(b, RelayoutCopyBuffer)
+            idx for idx, b in enumerate(self._nodes) if not b.is_relayout_copy
         ]
         self._has_copies = len(self._layout_buffers) < n
         if self._relayout_source:
@@ -1799,13 +1927,13 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         """
         self._position_of: list[Optional[int]] = []
         self._buffer_at: dict[int, int] = {}
-        for idx, buf in enumerate(self._bufs):
+        for idx, buf in enumerate(self._nodes):
             position = buf.op_position
             if position is None:
                 self._position_of.append(None)
                 continue
             assert position not in self._buffer_at, (
-                f"buffers {self._bufs[self._buffer_at[position]].name!r} and "
+                f"buffers {self._nodes[self._buffer_at[position]].name!r} and "
                 f"{buf.name!r} both claim operation position {position}"
             )
             self._buffer_at[position] = idx
@@ -1816,7 +1944,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         # producer: where a run breaks (see :meth:`_breaks_at`).
         self._tile_reads: dict[int, list[tuple[int, TileReads]]] = {}
         self._tile_readers: dict[int, list[tuple[int, TileReads]]] = {}
-        for idx, buf in enumerate(self._bufs):
+        for idx, buf in enumerate(self._nodes):
             reader = self._position_of[idx]
             if reader is None:
                 continue
@@ -1908,13 +2036,13 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         """
         parent_source = self._sources[p_idx]
         child_source = self._sources[c_idx]
-        edge = self._bufs[c_idx].residency_edges.get(p_name)
+        edge = self._nodes[c_idx].edges.get(p_name)
         if (
             edge is not None
             and isinstance(parent_source, _GeneratedDivisions)
             and isinstance(child_source, _GeneratedDivisions)
         ):
-            reads = self._bufs[c_idx].tile_reads.get(p_name)
+            reads = self._nodes[c_idx].tile_reads.get(p_name)
             if reads is None:
                 return _ViewRelation(edge, parent_source, child_source)
 
@@ -1923,10 +2051,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
 
             return _ViewRelation(edge, parent_source, child_source, carries)
         return _table_relation(
-            (
-                (int(a), int(b))
-                for a, b in self._bufs[c_idx].cd_parent_matches.get(p_name, [])
-            ),
+            self._nodes[c_idx].pairs.get(p_name, ()),
             self._menus[p_idx],
             self._menus[c_idx],
         )
@@ -1938,11 +2063,11 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         allocator re-indexes."""
         self._menus: list[_MenuDivisions] = []
         self._sources: list[_DivisionSource] = []
-        for buf in self._bufs:
+        for buf in self._nodes:
             configs: list[DivisionConfig] = []
             by_key: dict = {}
             split_maps: set[tuple] = set()
-            for index, cd in enumerate(buf.core_divisions):
+            for index, cd in enumerate(buf.divisions):
                 canonical = _canonical_key(cd)
                 config = DivisionConfig(cd, index, canonical in split_maps)
                 split_maps.add(canonical)
@@ -1950,7 +2075,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
                 configs.append(config)
             menu = _MenuDivisions(configs, by_key)
             self._menus.append(menu)
-            space = buf.division_space
+            space = buf.space
             self._sources.append(
                 menu if space is None else _GeneratedDivisions(space, configs[0])
             )
@@ -1966,11 +2091,10 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         neither the spill costs nor the bandwidth constant can move."""
         # A relayout copy left out of LX moves nothing: the shuffle does not fire.
         self._spill_costs = [
-            0 if isinstance(b, RelayoutCopyBuffer) else self._spill_cost(b)
-            for b in self._bufs
+            0 if b.is_relayout_copy else self._spill_cost(b) for b in self._nodes
         ]
         self._total_spill_cost = sum(self._spill_costs)
-        self._names = [b.name for b in self._bufs]
+        self._names = [b.name for b in self._nodes]
         self._hbm_bytes_per_us = utils.hbm_bytes_per_us()
 
     # -- division-dependent derivations --------------------------------------
@@ -1999,7 +2123,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         ``mem_usage`` ``-1`` sentinel; what stops an unsized buffer from looking
         *placeable* at zero footprint is
         :meth:`_assert_unsized_buffers_are_pinned`."""
-        buf = self._bufs[idx]
+        buf = self._nodes[idx]
         tiling = config.division.tiling
         if tiling in buf.tile_sizes:
             # An uneven tile is ceil(extent / count) long (#741 stage 2).
@@ -2019,12 +2143,12 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         via the PSUM ring) but never on the parent side, since a reduction-split
         producer writes a partial sum no child may read from LX -- so such a
         producer is always gated out here."""
-        b = self._bufs[idx]
+        b = self._nodes[idx]
         # Not ``MemoryPlanSolver.excluded()``: that folds in a ``min_footprint >
         # limit`` test, which is division-dependent and is the next gate down.
         if b.residency_reason is not None:
             return False
-        if isinstance(b, RelayoutCopyBuffer):
+        if b.is_relayout_copy:
             return self._relayout_copy_eligible(idx)
         if self._per_core_size(idx, self.chosen[idx]) > self.limit:
             return False
@@ -2279,7 +2403,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         explicit ``eligible`` mask instead.
         """
         out = []
-        for i, b in enumerate(self._bufs):
+        for i, b in enumerate(self._nodes):
             out.append(
                 LifetimeBoundBuffer(
                     name=b.name,
@@ -2298,7 +2422,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
     def _build_seed_packer(self) -> NativePermutationLayoutSolver:
         """Build the packer for the seed state: the per-core sizes ``chosen``
         implies, a FirstFit-derived ``pi``, and the seed eligibility mask."""
-        n = len(self._bufs)
+        n = len(self._nodes)
         sizes = [self._per_core_size(i, self.chosen[i]) for i in range(n)]
         eligible = [self._eligible(i) for i in range(n)]
         self._n_eligible = sum(eligible)
@@ -2330,7 +2454,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         # here, it sorts after them, and the seed pi of the buffers is the one
         # the solve without relayouts starts from.
         for idx in range(n):
-            if isinstance(self._bufs[idx], RelayoutCopyBuffer):
+            if self._nodes[idx].is_relayout_copy:
                 ff_bufs[idx].residency_reason = "relayout copy (off in the seed)"
         # Deep-copied so FirstFit lays out its own objects, never the ones the
         # solver mutates; SolverToPermutation reads addresses back by name.
@@ -2349,7 +2473,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
     # -- scoring (lower is better) -------------------------------------------
 
     @staticmethod
-    def _spill_cost(buffer: CoreDivisionBuffer) -> int:
+    def _spill_cost(buffer: AnnealNode) -> int:
         """Differential HBM traffic a spill adds over residency, in bytes.
 
         Duplicates :meth:`_LifetimeBufferWithCpVars.spill_cost` in
@@ -2435,7 +2559,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         )
         for position, (lo, hi) in tiled:
             idx = self._buffer_at[position]
-            buf = self._bufs[idx]
+            buf = self._nodes[idx]
             # A buffer with no operation position is in no run, so it is not
             # here; ``_position_of`` being None on a *consumer* means the same
             # thing, and puts it outside every run.
@@ -2514,7 +2638,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
 
         Static, so the per-step draw is over a fixed list; whether the division
         the buffer currently holds has a *neighbour* is decided at move time."""
-        return [i for i in range(len(self._bufs)) if self._sources[i].can_move()]
+        return [i for i in range(len(self._nodes)) if self._sources[i].can_move()]
 
     def _atomic_flip(
         self, idx: int, config: DivisionConfig, *, buy_seams: bool = False
@@ -2817,7 +2941,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         Only the consumers the copy can serve (``_relayout_consumers``, built
         with the topology): a candidate whose edge the solve does not carry
         would move a consumer no copy reads for."""
-        copy = cast(RelayoutCopyBuffer, self._bufs[copy_idx])
+        copy = self._nodes[copy_idx]
         source = self._relayout_source[copy_idx]
         served = set(self._relayout_consumers[copy_idx])
         anchored = self._relayout_anchored(exclude=copy_idx)
@@ -2978,14 +3102,14 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         :meth:`_draw_layout_buffer`'s buffer, or, on a graph without copies,
         any position (the same draw, without the lookup)."""
         if not self._has_copies:
-            return self._rng.randrange(len(self._bufs))
+            return self._rng.randrange(len(self._nodes))
         return self.packer.position(self._draw_layout_buffer())
 
     def _layout_positions(self) -> list[int]:
         """The permutation positions :meth:`_draw_layout_buffer` can land on,
         in position order."""
         if not self._has_copies:
-            return list(range(len(self._bufs)))
+            return list(range(len(self._nodes)))
         movers = self._layout_buffers + sorted(self._eligible_copies)
         return sorted(self.packer.position(idx) for idx in movers)
 
@@ -2997,7 +3121,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         Rejected steps are reverted rather than snapshotted, since
         ``rotate(j, i)`` undoes ``rotate(i, j)``.
         """
-        if len(self._bufs) < 2:
+        if len(self._nodes) < 2:
             return
         # Per buffer, as the step budget is: a copy carries no decision.
         # The floor of 1 is there so a small graph still gets a burst.
@@ -3110,7 +3234,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
             if not isinstance(source, _GeneratedDivisions):
                 raise RuntimeError(
                     f"SA co-optimizer: a forked restart sent a generated division "
-                    f"for {self._bufs[idx].name}, which only has a menu"
+                    f"for {self._nodes[idx].name}, which only has a menu"
                 )
             chosen.append(source.config_for(value))
         sizes = [self._per_core_size(i, config) for i, config in enumerate(chosen)]
@@ -3155,7 +3279,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         win LX, so with all of them already in there is nothing left for it to
         win, and only a structural move can still pay."""
         moves = []
-        if len(self._bufs) >= 2 and not self._all_eligible_resident():
+        if len(self._nodes) >= 2 and not self._all_eligible_resident():
             moves.append("reorder")
         if self._flippable_ops:
             moves.append("flip")
@@ -3214,7 +3338,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         state; consumes RNG deterministically."""
         base = self._score()
         deltas: list[int] = []
-        for _ in range(min(64, 4 * len(self._bufs) + 8)):
+        for _ in range(min(64, 4 * len(self._nodes) + 8)):
             snap = self._snapshot()
             self._execute_move(self._choose_move())
             d = abs(self._score() - base)
@@ -3287,7 +3411,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         """
         packer = self.packer
         perm = packer.permutation
-        n = len(self._bufs)
+        n = len(self._nodes)
         allocated = [packer.is_fully_allocated(perm[k]) for k in range(n)]
         i = self._choose_reinsertion_source(allocated)
         upper = self._sweep_upper_bound(i, allocated)
@@ -3442,7 +3566,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
                 len(could_tile),
             )
         left_untiled = [
-            self._bufs[idx].name
+            self._nodes[idx].name
             for idx in could_tile
             if self.chosen[idx].tiling.is_untiled
         ]
@@ -3456,7 +3580,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
             logger.debug(
                 "SA co-optimizer tiled %s at %s; companion HBM traffic %d bytes",
                 ", ".join(
-                    self._bufs[self._buffer_at[position]].name
+                    self._nodes[self._buffer_at[position]].name
                     for position in range(lo, hi + 1)
                 ),
                 self._tiling_at(lo).label,
@@ -3481,7 +3605,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
                 "relayout coupling dropped %d placed buffer(s), %d B of LX: %s",
                 len(dropped),
                 sum(self._per_core_size(i, self.chosen[i]) for i in dropped),
-                ", ".join(self._bufs[i].name for i in dropped),
+                ", ".join(self._nodes[i].name for i in dropped),
             )
 
     def _write_back(self) -> None:
@@ -3519,8 +3643,8 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
                 read = self._relayout_read(source, consumer)
                 if read is None or addresses[read[0]] is None:
                     raise RuntimeError(
-                        f"SA co-optimizer: {self._bufs[source].name} is resident "
-                        f"but {self._bufs[consumer].name} has no resident copy to "
+                        f"SA co-optimizer: {self._nodes[source].name} is resident "
+                        f"but {self._nodes[consumer].name} has no resident copy to "
                         "read it through"
                     )
                 reads.append((source, consumer, *read))
@@ -3531,10 +3655,10 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
             # solve's reads are recorded below.
             b.chosen_relayouts = {}
             b.address = addr
-            spilled = b.residency_reason or _SOLVER_CHOSE_SPILL
+            spilled = self._nodes[i].residency_reason or _SOLVER_CHOSE_SPILL
             b.spill_reason = spilled if addr is None else None
         for source, consumer, copy_idx, candidate in reads:
-            self._bufs[consumer].chosen_relayouts[self._bufs[source].name] = (
+            self._bufs[consumer].chosen_relayouts[self._nodes[source].name] = (
                 ChosenRelayout(candidate, cast(int, addresses[copy_idx]))
             )
 
@@ -3551,7 +3675,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         is an error in the tracking, never repaired here. One O(n) pass, next
         to an anneal of thousands of moves.
         """
-        n = len(self._bufs)
+        n = len(self._nodes)
         recount = [self._eligible(i) for i in range(n)]
         wrong = {i for i in range(n) if bool(self._eligible_mask[i]) != recount[i]}
         wrong |= self._eligible_copies ^ {
@@ -3559,7 +3683,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         }
         if not wrong and self._n_eligible == sum(recount):
             return
-        names = sorted(self._bufs[i].name for i in wrong)
+        names = sorted(self._nodes[i].name for i in wrong)
         logger.error(
             "SA co-optimizer: tracked eligibility drifted from a recount "
             "(eligible count %d, recount %d; buffers that differ: %s)",
