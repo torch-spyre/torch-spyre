@@ -1378,6 +1378,28 @@ def spyre__copy_from(self, dst, non_blocking=False):
         ):
             cpu_tmp = self.to("cpu")
             copy_tensor(cpu_tmp, dst, non_blocking)
+        elif (
+            self.dtype == torch.int32
+            and dst.dtype == torch.int32
+            and self.device_tensor_layout().device_dtype == DataFormats.IEEE_FP32
+            and dst.device_tensor_layout().device_dtype != DataFormats.IEEE_FP32
+        ):
+            # An index held in fp32 on the device (host int32) copied into an
+            # ordinary int32 tensor: the d2d kernel moves the bits without
+            # converting, so they would be read back as int32 garbage. Convert on
+            # the host (the D2D read above casts fp32 -> int32), as for a view at
+            # an offset below. Remove with the host cast above: issue 5086.
+            cpu_tmp = self.to("cpu")
+            if (
+                dst.storage_offset() == 0
+                and dst.is_contiguous()
+                and dst.shape == self.shape
+            ):
+                copy_tensor(cpu_tmp, dst, non_blocking)
+            else:
+                torch.ops.spyre.copy_from_d2d(
+                    cpu_tmp.to(self.device), dst, 0, dst.storage_offset()
+                )
         elif not _d2d_offset_is_stick_aligned(self.storage_offset(), self.dtype):
             # The d2d kernel cannot read from an offset inside a stick (e.g.
             # ``x[1]`` of a 1-D tensor, issue #4329), but the D2H DMA honors

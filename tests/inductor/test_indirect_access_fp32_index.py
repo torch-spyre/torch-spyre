@@ -18,7 +18,8 @@ The backend's index conversion reads an fp32 tensor holding integers. The ops
 that make such an index return it as host int32 and device fp32, so it reaches
 the backend without a conversion and PyTorch accepts it as an index:
 
-* ``non_zero_pos_to_idx`` of an fp32 input with a finite ``padval``;
+* ``non_zero_pos_to_idx`` of an fp32 input with an integral ``padval`` of
+  magnitude at most 2**24;
 * ``topkvalue(..., host_int32=True)``.
 
 The SDSC labels such an index IEEE_FP32.
@@ -95,7 +96,9 @@ class _Fp32IndexScenarios:
         idx = idx.to("spyre")
         self.name_dims(out, {"M": self.M, "N": self.N})
         self.name_dims(src, {"P": self.P, "N": self.N})
-        self.name_dims(idx, {"P": self.P})
+        self.name_dims(
+            idx, {"P": self.P, "K": _KEY_WIDTH} if idx.dim() == 2 else {"P": self.P}
+        )
         return out, src, idx
 
     @staticmethod
@@ -306,20 +309,28 @@ class _Fp32IndexScenarios:
 
     # -- the scan result as an index, through a view -------------------------------------
     def _scan_view_scatter(self, read, rows=128):
-        """Scatter through ``read(scan)``; an all-ones mask makes each column 0..127."""
+        """Scatter through ``read(scan)``, where ``read`` takes column 0.
+
+        Column 0 of the mask is all ones, so its scan is 0..127. Every other column
+        has zeros at other rows, so its scan differs: a read of the wrong column
+        gives other indices and the scatter differs from the reference.
+        """
         E, S = 128, 32
         src = torch.arange(E, dtype=torch.int32).view(E, 1).expand(E, S).contiguous()
-        ones = torch.ones(E, S)
+        r = torch.arange(E).view(E, 1)
+        c = torch.arange(S).view(1, S)
+        mask = ((c == 0) | ((r + c) % 3 != 0)).float()
+        assert (mask[:, 0] == 1).all() and (mask[:, 1] != mask[:, 2]).any()
 
-        def kernel(src, ones):
-            run_pos = non_zero_pos_to_idx(ones, 0, -1.0)
+        def kernel(src, mask):
+            run_pos = non_zero_pos_to_idx(mask, 0, -1.0)
             d = torch.zeros((E, S), dtype=torch.int32, device=src.device)
             return d.index_put((read(run_pos),), src[:rows])
 
         ref = torch.zeros((E, S), dtype=torch.int32)
         ref[:rows] = src[:rows]
         torch._dynamo.reset()
-        out = torch.compile(kernel)(src.to("spyre"), ones.to("spyre")).cpu()
+        out = torch.compile(kernel)(src.to("spyre"), mask.to("spyre")).cpu()
         assert torch.equal(out, ref)
 
     def test_scan_view_column_slice(self):
@@ -569,11 +580,79 @@ class _Fp32IndexScenarios:
             True,
         ).reshape(128)
 
-    def test_index_times_one_is_still_an_index(self):
-        """``idx * 1`` is a pointwise op on the fp32-held index: it must stay correct."""
+    def test_index_through_where(self):
+        """A ``torch.where`` of two producers survives to lowering, unlike ``idx * 1``.
+
+        Inductor drops ``* 1`` and ``+ 0`` before lowering, so such a test would read
+        the producer's buffer directly. The arms differ (``scan`` is the row number,
+        ``topk`` is the row number + 128), so a wrong arm or a mislabelled format
+        gives a wrong row.
+        """
+        E, S = 128, 32
+        src = torch.arange(E, dtype=torch.int32).view(E, 1).expand(E, S).contiguous()
+        ones = torch.ones(E, S)
+        even = (torch.arange(E) % 2 == 0).float().view(E, 1).expand(E, S).contiguous()
+        keys = (torch.arange(E) + 128).float().view(E, 1).expand(E, S).contiguous()
+
+        def kernel(src, ones, even, keys):
+            scan = non_zero_pos_to_idx(ones, 0, -1.0)[:, 0]
+            topk = topkvalue(keys, 1, 1, True).reshape(E)
+            d = torch.full((2 * E, S), -1, dtype=torch.int32, device=src.device)
+            return d.index_put((torch.where(even[:, 0] > 0, scan, topk),), src)
+
+        rows = torch.where(
+            torch.arange(E) % 2 == 0, torch.arange(E), torch.arange(E) + 128
+        )
+        ref = torch.full((2 * E, S), -1, dtype=torch.int32)
+        ref[rows] = src
+        torch._dynamo.reset()
+        dev = [a.to("spyre") for a in (src, ones, even, keys)]
+        assert torch.equal(torch.compile(kernel)(*dev).cpu(), ref)
+
+    def test_index_flip_keeps_the_fp32_format(self):
+        """``idx.flip(0)`` gathers the index through a multi-arg pointwise op.
+
+        It labelled the fp32 bits int32, so the readback was int32 garbage. The scan
+        result is not covered: a column of a ``[128, 32]`` tensor flipped gives the
+        wrong values even for a plain fp32 tensor.
+        """
+        out, src = self._idx_through(self._topk_col, lambda i: i.flip(0))
+        assert torch.equal(out, src.flip(0))
+
+        torch._dynamo.reset()
+        keys = (
+            torch.arange(128, dtype=torch.float32).view(128, 1).expand(128, 32)
+        ).contiguous()
+        got = torch.compile(lambda k: topkvalue(k, 1, 1, True).reshape(128).flip(0))(
+            keys.to("spyre")
+        ).cpu()
+        assert got.dtype == torch.int32
+        assert torch.equal(got, torch.arange(127, -1, -1, dtype=torch.int32))
+
+    def test_index_spyre_copy_keeps_the_fp32_format(self):
+        """``spyre.copy`` is data movement that is not a clone: same format rule."""
         for make_idx in (self._scan_col, self._topk_col):
-            out, src = self._idx_through(make_idx, lambda i: i * 1)
+            out, src = self._idx_through(make_idx, lambda i: torch.ops.spyre.copy(i))
             assert torch.equal(out, src)
+
+    def test_index_eager_copy_into_int32_device_tensor(self):
+        """``dst.copy_(idx)`` and ``idx.clone()`` in eager mode convert on the host.
+
+        The d2d kernel moves the bits as they are, so an fp32-held index copied
+        into an ordinary int32 tensor read back as int32 garbage.
+        """
+        torch._dynamo.reset()
+        keys = (
+            torch.arange(127, -1, -1, dtype=torch.float32).view(128, 1).expand(128, 32)
+        ).contiguous()
+        idx = torch.compile(lambda k: topkvalue(k, 1, 1, True).reshape(128))(
+            keys.to("spyre")
+        )
+        want = torch.arange(127, -1, -1, dtype=torch.int32)
+        dst = torch.empty(128, dtype=torch.int32, device="spyre")
+        dst.copy_(idx)
+        assert torch.equal(dst.cpu(), want)
+        assert torch.equal(idx.clone().cpu(), want)
 
     def test_index_clone_keeps_the_fp32_format(self):
         """``idx.clone()`` kept the fp32 bits but labelled them int32: garbage rows."""

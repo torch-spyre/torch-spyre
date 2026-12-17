@@ -1094,6 +1094,23 @@ def _reduction_layout_from_stl(
     return layouts
 
 
+def _holds_fp32_index(
+    in_layout: FixedLayout, output: FixedLayout, in_device_dtype: DataFormats
+) -> bool:
+    """True when an int32 output is a copy of an index held in fp32 on the device.
+
+    The input is host int32 with the IEEE_FP32 format (the result of
+    ``spyre::non_zero_pos_to_idx`` or ``topkvalue(host_int32=True)``). Data
+    movement keeps that format, or the fp32 bits would be labelled int32. A real
+    fp32 -> int32 conversion has a float32 host input, so it is not matched.
+    """
+    return (
+        in_layout.dtype == torch.int32
+        and output.dtype == torch.int32
+        and in_device_dtype == DataFormats.IEEE_FP32
+    )
+
+
 def _default_pointwise_layout(
     stl: SpyreTensorLayout,
     dep: MemoryDep,
@@ -1112,9 +1129,12 @@ def _default_pointwise_layout(
     # For a bool output this op is dtype-preserving data movement or a
     # same-width reinterpret (reshape/transpose/etc); reuse the input STL's
     # physical format directly.
-    out_device_dtype, out_dtype_for_layout = resolve_output_formats(
-        output.dtype, stl.device_dtype
-    )
+    if _holds_fp32_index(in_layout, output, stl.device_dtype):
+        out_device_dtype, out_dtype_for_layout = DataFormats.IEEE_FP32, torch.float32
+    else:
+        out_device_dtype, out_dtype_for_layout = resolve_output_formats(
+            output.dtype, stl.device_dtype
+        )
     in_dtype_for_layout = (
         bool_layout_dtype(stl.device_dtype, "source")
         if in_layout.dtype == torch.bool
@@ -1396,7 +1416,7 @@ def _clone_layout(
     # get_device_dtype(torch.bool) can't express that.
     if output.dtype == torch.bool:
         dtype_for_layout = bool_layout_dtype(in_stl.device_dtype, "clone")
-    elif output.dtype == torch.int32 and in_stl.device_dtype == DataFormats.IEEE_FP32:
+    elif _holds_fp32_index(args[0].layout, output, in_stl.device_dtype):
         # An index held in fp32 on the device (host int32): the copy keeps the
         # fp32 format, or the fp32 bits would be labelled int32.
         dtype_for_layout = torch.float32
@@ -2520,9 +2540,18 @@ def _multi_arg_pointwise_layouts(
     bool_device_dtype = (
         infer_bool_device_dtype(args) if output.dtype == torch.bool else None
     )
-    out_device_dtype, out_dtype_for_layout = resolve_output_formats(
-        output.dtype, bool_device_dtype
-    )
+    value_args = [arg for arg in args if arg.dep.name not in ind_names]
+    if value_args and all(
+        _holds_fp32_index(arg.layout, output, next(iter(arg.layouts)).device_dtype)
+        for arg in value_args
+    ):
+        # A gather (flip, index_select) of an index held in fp32 on the device:
+        # the values keep that format, as in _default_pointwise_layout.
+        out_device_dtype, out_dtype_for_layout = DataFormats.IEEE_FP32, torch.float32
+    else:
+        out_device_dtype, out_dtype_for_layout = resolve_output_formats(
+            output.dtype, bool_device_dtype
+        )
 
     can_use_same_layout = True
 
