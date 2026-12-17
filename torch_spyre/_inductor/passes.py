@@ -479,12 +479,11 @@ def _log_after_pass(graph: GraphLowering, pass_name: str) -> None:
 def _restore_real_list(graph: GraphLowering, guard: GuardedOperations) -> None:
     """Put the list the guard holds back as ``graph.operations``.
 
-    Only if the guard is still installed: a pass that rebound
-    ``graph.operations`` is reported by :meth:`_run_pass_loop`, and its list
-    is left where the report can name it.
+    Unconditionally: a pass that rebound ``graph.operations`` is named by
+    :meth:`_run_pass_loop`'s error, and what it bound is dropped, so the error
+    handlers and the expand on the error path see the graph's own list.
     """
-    if graph.operations is guard:
-        graph.operations = guard.real
+    graph.operations = guard.real
 
 
 def _hand_off_loop_nodes(graph: GraphLowering) -> None:

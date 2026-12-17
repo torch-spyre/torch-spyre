@@ -179,7 +179,7 @@ def _is_plain_read(node, parent):
     ``is``, ``append``, a slice from a ``len()`` mark, and handing the list to a
     ``loop_node`` accessor or helper are allowed."""
     if isinstance(parent, ast.Attribute):
-        return parent.attr not in ("append", "real")
+        return parent.attr != "append"
     if isinstance(parent, ast.Call) and node in parent.args:
         return _callee(parent.func) not in _ALLOWED_CALLEES
     if isinstance(parent, ast.Compare):
@@ -420,3 +420,18 @@ def test_the_marker_map_is_found_through_the_guard(monkeypatch):
 
     _compile_with_probe(monkeypatch, test_loop_advance.CORPUS["split_m"], probe)
     assert found and all(found)
+
+
+def test_a_pass_that_rebinds_to_a_view_is_named_and_the_real_list_comes_back(
+    monkeypatch,
+):
+    seen = {}
+
+    def probe(graph):
+        seen["graph"] = graph
+        seen["real"] = graph.operations.real
+        graph.operations = loop_node.flat_view(graph.operations)
+
+    with pytest.raises(Exception, match="probe rebound graph.operations"):
+        _compile_with_probe(monkeypatch, _loop_free_add, probe)
+    assert seen["graph"].operations is seen["real"]

@@ -34,8 +34,11 @@ def _judged(graph: GraphLowering) -> Sequence[Operation]:
 
     In the pipeline (``graph.operations`` is a ``GuardedOperations``, or a
     pass's ``OpsView``) the leaf ops: a dead op inside a loop body is removed
-    from that body. On a plain list (a direct call) its top-level entries: a
-    ``LoopNode`` is judged by its body's summary, and a dead one goes whole.
+    from that body. Both production callers are there: the pipeline's pass
+    list and ``splice_while_loops`` (which runs before any node is built). On
+    a plain list, which only direct calls in tests hand it, its top-level
+    entries: a ``LoopNode`` is judged by its body's summary, and a dead one
+    goes whole.
     """
     if isinstance(graph.operations, OpsView):
         return flat_view(graph.operations)
