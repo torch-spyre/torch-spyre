@@ -104,6 +104,8 @@ from torch._inductor.ir import (
     Operation,
     Pointwise,
     Reduction,
+    Scan,
+    DeviceCopy,
     InputsKernel,
     MutableBox,
     MutationLayoutSHOULDREMOVE,
@@ -1798,6 +1800,13 @@ _INDIRECT_INDEX_SYM = sympy.Symbol("indirect_index")
 _NAN = sympy.Symbol("NaN", extended_real=False)
 
 
+def _value_set(value: Union[bool, float, int]) -> Set:
+    """The set holding one constant value, with NaN as _NAN, not S.NaN."""
+    if isinstance(value, float) and math.isnan(value):
+        return FiniteSet(_NAN)
+    return FiniteSet(value)
+
+
 def _without_nan(s: Any) -> tuple[Any, bool]:
     """s without _NAN, and whether s held it. Non-sets pass through."""
     if not isinstance(s, Set) or not s.has(_NAN):
@@ -1888,7 +1897,7 @@ class DomainRangeSolver(DefaultHandler):
         self.extended_positive_numbers = self.positive_numbers.union(FiniteSet(oo))
 
     def constant(self, value: Union[bool, float, int], dtype: torch.dtype) -> Set:
-        return FiniteSet(value)
+        return _value_set(value)
 
     def indirect_indexing(
         self,
@@ -1902,6 +1911,18 @@ class DomainRangeSolver(DefaultHandler):
         if not zero == x:
             raise InvalidDomain(zero, "indirect_indexing")
         return _INDIRECT_INDEX_SYM
+
+    def scan(
+        self,
+        dtypes: tuple[torch.dtype, ...],
+        combine_fn: Any,
+        values: tuple[Set, ...],
+    ) -> tuple[Set, ...]:
+        # The combine_fn is opaque here, so nothing is required of the inputs'
+        # padding and nothing is known about the outputs'. A padding lane
+        # holds the scan of the lanes before it along the scan dim, which
+        # may mix padding with valid values.
+        return tuple(_user_values() for _ in values)
 
     def reduction(
         self,
@@ -2338,7 +2359,7 @@ class DomainRangeTracer(DomainRangeSolver):
             self.buffer_range[op.name] = EmptySet
             return
         if isinstance(op, SpyreConstantFallback):
-            self.buffer_range[op.name] = FiniteSet(op.constant_args[0])
+            self.buffer_range[op.name] = _value_set(op.constant_args[0])
             return
 
         for _class, pad in _ASSUMED_PADDING.items():
@@ -2643,6 +2664,17 @@ class ArgNameToIndexTracer(DefaultHandler):
             assert isinstance(v, ArgName)
             self.name2inx[v.name] = [i]
 
+    def scan(
+        self,
+        dtypes: tuple[torch.dtype, ...],
+        combine_fn: Any,
+        values: tuple[ArgName, ...],
+    ) -> tuple[None, ...]:
+        for i, v in enumerate(values):
+            assert isinstance(v, ArgName)
+            self.name2inx.setdefault(v.name, []).append(i)
+        return tuple(None for _ in values)
+
     def constant(self, value: Union[bool, float, int], dtype: torch.dtype):
         name = f"__const_{self.constant_counter}"
         self.constant_counter += 1
@@ -2818,6 +2850,10 @@ def _call_innner(op):
         r_ranges = op.data.reduction_ranges
         r_syms = tuple(sympy.Symbol(f"_r{k}") for k in range(len(r_ranges)))
         store_fn(syms, r_syms)
+    elif isinstance(op.data, Scan):
+        scan_ranges = op.data.scan_ranges
+        scan_syms = tuple(sympy.Symbol(f"_r{k}") for k in range(len(scan_ranges)))
+        store_fn(syms, scan_syms)
     else:
         store_fn(syms)
 
@@ -2832,6 +2868,11 @@ def _drops_pointwise_mask(op: Operation, graph: GraphLowering) -> bool:
     tensors whose extent is not a whole number of sticks, and an input does
     not iterate it when the dim's symbol is missing from its index.
 
+    It also skips it for an op with a staggered arrangement (an operand in
+    STAGGERED_EAS, or a typecast between element widths): _adjust_for_staggered_ea
+    in spyre_kernel rounds its stick var up to whole write groups, so the
+    iteration space has no partial stick left for the mask to cover.
+
     This errs towards True (e.g. for a dynamic extent), which only gives up
     the mask.
     """
@@ -2839,10 +2880,16 @@ def _drops_pointwise_mask(op: Operation, graph: GraphLowering) -> bool:
         return False
     write = _write_dep(op)
     reads = [d for d in op_read_writes(op).reads if isinstance(d, MemoryDep)]
+    if len(reads) == 1 and (
+        graph.get_dtype(reads[0].name).itemsize != graph.get_dtype(write.name).itemsize
+    ):
+        return True
     padded_syms = set()
     for dep in (write, *reads):
         buf = graph.get_buffer(dep.name)
         stl = _get_stl(graph, buf) if buf is not None else None
+        if stl is not None and stl.element_arrangement in STAGGERED_EAS:
+            return True
         if stl is None or (sym := _stick_symbol(stl, dep)) is None:
             continue
         extent = dep.ranges.get(sym)
@@ -2947,6 +2994,9 @@ _ASSUMED_PADDING: dict[type, Set] = {
     SpyreArangeFallback: _user_values(),
     MultiOutput: _user_values(),
     FallbackKernel: _user_values(),
+    # A host-to-device copy writes the host elements; the padding lanes hold
+    # whatever the copy left there.
+    DeviceCopy: _user_values(),
 }
 
 
@@ -2978,7 +3028,7 @@ def track_padding_value(graph: GraphLowering) -> None:
     re-run the analysis, so a pass that breaks that assumption must update the
     padding it changes.
     """
-    operations = graph.operations
+    operations = flat_view(graph.operations)
     tracer = DomainRangeTracer(graph)
 
     with V.set_ops_handler(SetDtypeTracer(tracer)):
