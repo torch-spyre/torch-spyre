@@ -2558,10 +2558,11 @@ def lower_arange(length, dtype, device, column=False, owned=False):
     torch.ops.spyre.full_with_layout.default, type_promotion_kind=None
 )
 def lower_full_with_layout(size, fill_value, device, dtype, layout):
-    if dtype not in (torch.float16, torch.float32):
+    if dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.int32):
+        # Accepted by spyre::full_with_layout (the identity op's dtypes), but
+        # lower_full has no device kernel for it, so there is no buffer to stamp.
         raise Unsupported(
-            f"spyre::full_with_layout: unsupported dtype {dtype}; "
-            "device_layout= requires float16 or float32"
+            f"spyre::full_with_layout: no device constant fill for dtype {dtype}"
         )
     if any(isinstance(s, sympy.Expr) and s.free_symbols for s in size):
         # The layout is a fixed constant, so it cannot follow a dynamic size.
