@@ -119,7 +119,7 @@ them with `PARAMS`, and `pr-review` checks them.
 
 ### Local results can differ from CI
 
-- Backend-level outcomes (`dbo-opt` errors, masking, layout limits) can differ between
+- Backend-level outcomes (`dbo`/`dbo-opt` errors, masking, layout limits) can differ between
   deeptools builds, and so between a local machine and CI. Before adding or removing an
   xfail because of a local failure, check PR CI or the latest nightly JUnit, and say in
   the PR when the evidence is local only.
@@ -145,7 +145,7 @@ them with `PARAMS`, and `pr-review` checks them.
 | `TORCH_SPYRE_TIMING_OUT` | Where to write them (pid inserted: `rec.json` -> `rec.<pid>.json`) |
 | `TORCH_SPYRE_TIMING_TRACE=1` | Frontend timing regions as spans in a `torch.profiler` trace |
 | `TORCH_SPYRE_KERNEL_COST_DIR` | Per-kernel cost sidecar: `kernel_cost.<pid>.jsonl`; also runs the cost model quietly |
-| `SPYRE_BACKEND_COMPILE_TIMEOUT_SECONDS` | Seconds allowed for each `dbo-opt` invocation (default 60; non-positive disables) |
+| `SPYRE_BACKEND_COMPILE_TIMEOUT_SECONDS` | Seconds allowed for each `dbo`/`dbo-opt` invocation (default 60; non-positive disables) |
 | `TORCH_SPYRE_FRONTEND_ONLY=1` | Stop each compile before the backend compiler; no runnable kernel, measurement only |
 | `TORCH_SPYRE_FFT_DIRECT_MAX` | Largest FFT length run as one direct `(2n, 2n)` matmul (`torch_spyre.ops.fft`); longer lengths use the four-step factorization (default 32768) |
 | `TORCH_SPYRE_FFT_W_CACHE_BYTES` | Byte budget for the cached fp16 DFT matrices (`torch_spyre.ops.fft`); LRU-evicted when exceeded (default: forward+inverse at the direct ceiling) |

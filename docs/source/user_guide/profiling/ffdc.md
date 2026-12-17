@@ -115,7 +115,7 @@ triage notes follow in Field / support enumeration.
 | `failure.category` | Layer | When it fires | Hook location |
 |---|---|---|---|
 | `compile_frontend` | Frontend | `torch.compile()` / Spyre Inductor frontend fails (including decomposition and lowering paths that surface through `compile_fx`) | `torch_spyre/_inductor/__init__.py` (`compile_fx`) |
-| `compile_backend` | Backend | `dbo-opt` fails after artifact emit (`sdsc` SDSC bundle or `_compile_ktir_with_dbo`, including missing spyrecode) | `torch_spyre/execution/async_compile.py` |
+| `compile_backend` | Backend | `dbo` (SDSC bundle) or `dbo-opt` (KTIR) fails after artifact emit (`sdsc` SDSC bundle or `_compile_ktir_with_dbo`, including missing spyrecode) | `torch_spyre/execution/async_compile.py` |
 | `runtime_launch` | Runtime | `launch_jobplan` fails on device | `torch_spyre/execution/kernel_runner.py` (`SpyreSDSCKernelRunner.run`) |
 | `unimplemented` | Runtime | An op reaches the runtime without a Spyre lowering | `torch_spyre/execution/kernel_runner.py` (`SpyreUnimplementedRunner.run`) |
 | `unknown` | — | `collect()` / `try_collect()` omit `failure_category`, or empty / whitespace-only / non-`str` input | `torch_spyre/profiler/_ffdc.py` (no auto-hook) |
@@ -128,7 +128,7 @@ only). `get_diagnostic_report()` accepts any report whose
 `failure.category` is a string — it does not restrict to
 `KNOWN_FAILURE_CATEGORIES`.
 
-When a backend `dbo-opt` hook (`sdsc` or `_compile_ktir_with_dbo`)
+When a backend `dbo`/`dbo-opt` hook (`sdsc` or `_compile_ktir_with_dbo`)
 captures and re-raises, the outer `compile_fx` wrapper does **not**
 write a second `compile_frontend` report for that same exception, a
 wrapper raised `from` it (`__cause__`), or a wrapper whose `__context__`
@@ -162,9 +162,9 @@ that category.
 #### `compile_backend`
 
 - **Trigger path:** `try_collect(..., failure_category=CATEGORY_COMPILE_BACKEND)`
-  around `dbo-opt` for the SDSC bundle path (`SpyreAsyncCompile.sdsc` via
+  around `dbo` for the SDSC bundle path (`SpyreAsyncCompile.sdsc` via
   `_run_backend_compiler`) and for KTIR
-  (`SpyreAsyncCompile._compile_ktir_with_dbo`, including dbo-opt exit 0
+  (`SpyreAsyncCompile._compile_ktir_with_dbo`, which runs `dbo-opt`, including exit 0
   with missing spyrecode) in `torch_spyre/execution/async_compile.py`.
 - **Owning hook:** backend tool invoke; passes `runtime.kernel_name` and
   `runtime.code_dir`.
@@ -173,7 +173,7 @@ that category.
   `*.ktir`, `spyreCodeDir/` — FFDC artifact search does not walk
   `code_dir`); then any matching paths already under `artifacts.paths`
   and `environment.TORCH_COMPILE_DEBUG` / `environment.DUMP_SPYRE_CODE`.
-- **Interpretation:** the backend compiler tool (`dbo-opt`) was invoked.
+- **Interpretation:** the backend compiler tool (`dbo`, or `dbo-opt` on the KTIR path) was invoked.
   Prefer `runtime.code_dir` / tool artifacts over FX graphs. Failures in
   `generate_bundle` / `generate_ktir` **before** that tool runs are not
   this category (see Deferred category gaps).
@@ -227,10 +227,10 @@ missing vocabulary entries):
 - Finer per-pass frontend categories (decomposition / lowering still share
   `compile_frontend` when they surface through `compile_fx`)
 - `generate_bundle` / `generate_ktir` (and persisting `.ktir` to disk)
-  before `dbo-opt` — unhooked at the emit site today; if they surface
+  before the backend tool — unhooked at the emit site today; if they surface
   through `compile_fx`, they are labeled `compile_frontend`
 - Pre-tool checks such as `_check_ktir_device_prerequisites()` /
-  `_check_backend_compiler_on_path()` outside the `dbo-opt`
+  `_check_backend_compiler_on_path()` outside the backend
   `try_collect` — same bubble behavior as emit helpers
 - `SpyreSDSCKernelRunner.__init__` / `prepare_kernel` — after backend
   tools succeed, before `run()`; if they surface through `compile_fx`,
@@ -545,10 +545,10 @@ directory as an artifact.
 - Capture happens only at hooked call sites: `compile_fx`
   (`compile_frontend`); `async_compile.sdsc` /
   `_run_backend_compiler` and
-  `async_compile._compile_ktir_with_dbo` around `dbo-opt`
+  `async_compile._compile_ktir_with_dbo` around `dbo`/`dbo-opt`
   (`compile_backend`); `SpyreSDSCKernelRunner.run` / `launch_jobplan`
   (`runtime_launch`); and `SpyreUnimplementedRunner.run`
-  (`unimplemented`). `dbo-opt` is a backend-tool hook, not
+  (`unimplemented`). `dbo`/`dbo-opt` is a backend-tool hook, not
   `compile_frontend`.
 - Emit helpers (`generate_bundle` / `generate_ktir`), pre-tool checks,
   and `prepare_kernel` in `SpyreSDSCKernelRunner.__init__` are not

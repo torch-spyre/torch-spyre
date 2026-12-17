@@ -102,9 +102,9 @@ Spyre-specific but affects what reaches the Spyre backend.
 
 ---
 
-## dbo-opt Compilation Failure
+## dbo Compilation Failure
 
-**Error:** Non-zero exit code from `dbo-opt`, timeout, or exit 0 with no
+**Error:** Non-zero exit code from `dbo`, timeout, or exit 0 with no
 `spyreCodeDir/spyrecode.json` written
 
 **Cause:** The generated SuperDSC JSON is invalid or uses unsupported
@@ -113,7 +113,7 @@ features.
 **Fix:**
 
 - Use `TORCH_COMPILE_DEBUG=1` to find the JSON in `torch_compile_debug/`
-- Re-run `dbo-opt --export-dir=<dir> -kEmitSpyreCode <dir>/bundle.mlir`
+- Re-run `dbo --export-dir=<dir> <dir>/bundle.mlir`
   manually; add `DBO_DEBUG=1` for numbered per-pass dumps
 - Check `torch_spyre/_inductor/codegen/superdsc.py` for the generated
   descriptor

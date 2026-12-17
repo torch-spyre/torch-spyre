@@ -310,7 +310,6 @@ def _sdpa_plan_fits_compiler(
     kernel's build: on B1/H16/S3520/D128, 1210 iterations built in 63 s, while
     2420 and 3025 exceeded the 60 s per-kernel backend compile timeout. Each
     nested map adds about 65 Python frames of HOP tracing (issue #4885).
-    These conservative plan limits also apply when backend unrolling is disabled.
     """
     effective_group_tiles = _sdpa_effective_group_tiles(
         num_group_tiles, num_q_tiles, num_kv_blocks

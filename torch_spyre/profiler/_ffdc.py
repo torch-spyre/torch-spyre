@@ -58,7 +58,7 @@ _FutureTimeoutError = TimeoutError
 
 
 # Failure category constants. The category also encodes where the hook
-# fired: frontend compiler, backend tool (dbo-opt), or runtime.
+# fired: frontend compiler, backend tool (dbo or dbo-opt), or runtime.
 #
 # Bookkeeping (intentional for a small, stable vocabulary):
 # * Known (preferred) category: add/rename CATEGORY_* +
@@ -691,7 +691,7 @@ def try_collect(
     Collection errors are swallowed here so they cannot replace that
     original exception.
 
-    Nested hooks (backend ``sdsc``/``dbo-opt`` inside ``compile_fx``) must
+    Nested hooks (backend ``sdsc``/KTIR inside ``compile_fx``) must
     not rewrite an inner report as ``compile_frontend``. If this exception or
     its ``__cause__`` / ``__context__`` chain was already captured, skip.
     The inner hook is marked even when ``collect`` fails so a later outer

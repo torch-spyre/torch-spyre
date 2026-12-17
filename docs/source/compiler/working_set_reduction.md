@@ -189,7 +189,7 @@ a plan only if its resident floor fits in LX: the two co-live score tiles
 and per-block P@V for a multi-block scan. A spilled score costs far more than
 its HBM bytes, so such plans are rejected rather than priced. The selector also
 limits compilation to two nested maps and 1024 tile iterations, guarding against
-excessive default loop unrolling. If those limits leave no plan whose floor fits,
+excessive loop unrolling. If those limits leave no plan whose floor fits,
 it takes the buildable plan that spills the fewest score tiles; coarse tiling
 remains only for shapes with no buildable plan. Overflow above the floor is not
 charged: across the measured plans it

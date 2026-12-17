@@ -104,7 +104,7 @@ def _record(
                 "parent_ordinal": 0,
                 "inclusive_ns": int(backend_ms * ms),
                 "self_ns": int(backend_ms * ms),
-                "meta": {"tool": "dbo-opt"},
+                "meta": {"tool": "dbo"},
             }
         )
     for index, (pass_name, pass_ms) in enumerate((passes or {}).items()):

@@ -32,7 +32,7 @@ source, and the generated `bundle.mlir` — for the single-level loop
 
 This script mocks `subprocess.run` with `_fake_backend_compiler`, which
 writes an empty `spyrecode.json` directly instead of invoking the real
-`dbo-opt` binary — a local reimplementation of the test suite's
+`dbo` binary — a local reimplementation of the test suite's
 `mock_backend_compiler()` fixture (`tests/inductor/utils_inductor.py`), kept as a local copy here since
 `docs/tools/` cannot import from `tests/`. Since PR #4708 made the
 `spyreCodeDir/spyrecode.json` artifact check unconditional — a real backend
@@ -40,7 +40,7 @@ compiler can exit 0 without writing it, so `_run_backend_compiler` never
 trusted the exit code alone — a bare `mock_patch("subprocess.run")` with no
 side effect fails that check even though the mocked subprocess "succeeded."
 `_fake_backend_compiler` writes the artifact itself so the capture can reach
-`bundle.mlir` generation without needing a working `dbo-opt` binary at all.
+`bundle.mlir` generation without needing a working `dbo` binary at all.
 
 ### Options
 
