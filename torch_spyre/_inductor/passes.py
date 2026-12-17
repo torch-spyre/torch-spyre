@@ -115,6 +115,7 @@ from .loop_node import (
     build_pending_loop_nodes,
     expand,
     has_loop_nodes,
+    known_loop_free,
 )
 from . import loop_scheduler
 from .dedup_constants import dedup_and_promote_constants
@@ -225,8 +226,11 @@ class _SpyreGraphPassPipeline(CustomGraphPass):
         pipeline = type(self).__name__
         # len(graph.nodes) walks the node list, so only count when recording, and
         # count outside the region being described so the walk is not attributed
-        # to it.
-        counting = timing_recorder.is_enabled()
+        # to it. A profiler trace takes what a region starts with (pass names and
+        # input_nodes become span args); what it ends with is kept only by the
+        # JSON record, so the output counts are only taken for that.
+        recording = timing_recorder.is_enabled()
+        counting = recording or timing_recorder.is_trace_enabled()
         # FX-graph passes are already observed by upstream Inductor's
         # GraphTransformObserver (populates node.meta["from_node"]); no Spyre
         # observer is wrapped here.
@@ -247,10 +251,10 @@ class _SpyreGraphPassPipeline(CustomGraphPass):
                     input_nodes=len(graph.nodes) if counting else 0,
                 ) as event:
                     p(graph)
-                if counting:
+                if recording:
                     event.meta["output_nodes"] = len(graph.nodes)
                     event.meta.update(COUNTERS.since(pass_counts))
-        if counting:
+        if recording:
             pipeline_event.meta["output_nodes"] = len(graph.nodes)
             pipeline_event.meta.update(COUNTERS.since(pipeline_counts))
 
@@ -484,7 +488,9 @@ def _flat_operations(graph: GraphLowering, pass_name: str) -> Iterator[None]:
     """
     real = graph.operations
     if not has_loop_nodes(real):
-        yield
+        # No view to install; mark the list so flat_view need not rescan it.
+        with known_loop_free(real):
+            yield
         return
     view = OpsView(real)
     graph.operations = view

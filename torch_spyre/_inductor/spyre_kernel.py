@@ -49,7 +49,6 @@ from .constants import (
     CONV_OPS,
     DEPTHWISE_CONV_REDUCTION_OPS,
     IDENTITY_OP,
-    K_FAST_REDUCTION_OPS,
     MATMUL_REDUCTION_OPS,
     NON_ZERO_POS_TO_IDX_OP,
     POOL_OPS,
@@ -80,7 +79,7 @@ from .lx_read_contracts import (
 )
 from .ir import FixedTiledLayout, SpyreConstantFallback
 from .padding import stick_reduction_reads_padding, write_group_elems
-from .sharded_hbm import placement_of
+from .sharded_hbm import placement_of, shard_box_offset_bytes
 from .scratchpad.lx_relayout import (
     materialized_lx_relayout_for_destination,
 )
@@ -99,6 +98,7 @@ from .pass_utils import (
     indirect_access_subs_from_kernel,
     indirect_index_range,
     input_layout_for_operation,
+    is_k_fast_reduction,
     is_restickify_coords,
     restickify_sweep_dim,
     alignment_coordinates,
@@ -719,6 +719,23 @@ def _non_unified_shard_bytes(name: str, layout: FixedTiledLayout) -> int:
     return placement.shard_device_bytes
 
 
+def _non_unified_offset_bytes(
+    name: str, layout: FixedTiledLayout, index: sympy.Expr
+) -> int:
+    """Device bytes from each core's chunk start to its read of ``name``.
+
+    Non-zero only for a box read of sharded storage (an in-graph slice on
+    non-shard dims, admitted by the sharded planner); 0 for ordinary
+    storage and for whole-shard reads and writes.
+    """
+    placement = placement_of(name)
+    if placement is None:
+        return 0
+    return shard_box_offset_bytes(
+        name, [int(s) for s in layout.size], layout.dtype, placement, index
+    )
+
+
 # TODO(#7023): share one symbol finder with sharded_hbm._plain_pointwise_index
 # (and fold _reduced_input_dims in) when the matmul work shapes it.
 def _non_unified_shard_dim(
@@ -1196,6 +1213,9 @@ class SpyreKernel(Kernel[CSEVariable]):
             non_unified_shard_bytes=_non_unified_shard_bytes(name, tensor.layout),
             non_unified_shard_dim=_non_unified_shard_dim(
                 name, tensor.layout, it_space, tensor.index
+            ),
+            non_unified_offset_bytes=_non_unified_offset_bytes(
+                name, tensor.layout, tensor.index
             ),
             stride_map=list(stl.stride_map),
         )
@@ -2361,6 +2381,11 @@ def _codegen_op_spec_list(specs, buf: IndentedBuffer, sympy_str) -> None:
                                     "non_unified_shard_bytes="
                                     f"{arg.non_unified_shard_bytes},"
                                 )
+                            if arg.non_unified_offset_bytes:
+                                buf.writeline(
+                                    "non_unified_offset_bytes="
+                                    f"{arg.non_unified_offset_bytes},"
+                                )
                             if arg.non_unified_shard_dim is not None:
                                 buf.writeline(
                                     "non_unified_shard_dim="
@@ -2924,11 +2949,10 @@ def _finalize_core_mapping(
     """Assign physical cores from an OpSpec's final aligned dimensions."""
 
     contiguous_dim = None
-    plain = _spyre_config.k_fast_plain_reductions and op_spec.op in K_FAST_REDUCTION_OPS
     if op_spec.iteration_space:
         if op_spec.op in MATMUL_REDUCTION_OPS:
             contiguous_dim = next(reversed(op_spec.iteration_space))
-        elif plain:
+        elif is_k_fast_reduction(op_spec.op):
             # The planner's rule (pass_utils._k_fast_dim), so the two maps agree.
             output = next(arg for arg in op_spec.args if not arg.is_input)
             indexed = {
