@@ -39,6 +39,7 @@ from torch_spyre._inductor.optimizer.hardware import HARDWARE, OpFactory, Unsupp
 from torch_spyre._inductor.optimizer.nodes import (
     ComputeNode,
     GatherNode,
+    ScanNode,
     ScatterNode,
     TopKNode,
     restrictions,
@@ -192,12 +193,36 @@ def _topk_splits(node: ComputeNode, frame: DivisionFrame) -> ConstraintResult:
     return ConstraintResult(allowed_splits=allowed_splits)
 
 
+def _scan_axis_unsplit(node: ComputeNode, frame: DivisionFrame) -> ConstraintResult:
+    """The scanned dim of an ``ir.Scan`` stays whole on one core.
+
+    A prefix scan carries state along its dim, and the backend does not combine
+    partial scans across cores. The scan var is present in the output index, so it
+    is not in ``frame.reduction_vars`` (the set the top-k rule pins); the node holds
+    the symbol ``find_scan_var`` names. Raises ``Unsupported`` where that symbol is
+    not in the iteration space.
+    """
+    assert isinstance(node, ScanNode)
+    symbol = node.scan_symbol
+    if symbol is None:
+        return ConstraintResult()
+    if isinstance(symbol, Unsupported):
+        raise symbol
+    if symbol not in frame.it_space:
+        raise Unsupported(
+            f"{node.name} (scan): scan symbol {symbol} is not in the "
+            f"iteration space {list(frame.it_space)}"
+        )
+    return ConstraintResult(allowed_splits={symbol: frozenset({1})})
+
+
 # In evaluation order; an error names the first rule that finds a conflict.
 SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.PADDED_REDUCTION_UNSPLIT: _padded_reduction_unsplit,
     Restriction.ENCODED_K_UNSPLIT: _encoded_k_unsplit,
     Restriction.INDIRECT_ACCESS: _indirect_access_unsplit,
     Restriction.TOPK_SPLITS: _topk_splits,
+    Restriction.SCAN_AXIS_UNSPLIT: _scan_axis_unsplit,
 }
 
 
