@@ -56,7 +56,10 @@ class BufferFacts:
     A solve that chooses the work division reads the buffer before it knows the
     division: ``residency_reason`` is then the verdict for an op that stays untiled,
     ``tiled_residency_reason`` the verdict if its menu tiles it, and
-    ``in_place_parents`` keeps only the candidates every division allows.
+    ``in_place_parents`` keeps only the candidates every division allows. ``size`` is
+    the whole device footprint in bytes, which the solve divides by the division it
+    picks (``-1`` where the buffer has none), ``read_names`` the buffers the op reads
+    and ``untiled_bar`` what bars the buffer only while its op is untiled.
     """
 
     tick: int | None = None
@@ -67,6 +70,9 @@ class BufferFacts:
     residency_reason: str | None = None
     in_place_parents: tuple[str, ...] = ()
     tiled_residency_reason: str | None = None
+    size: int = -1
+    read_names: tuple[str, ...] = ()
+    untiled_bar: str | None = None
 
 
 @dataclass(eq=False)
@@ -74,7 +80,9 @@ class SolveFacts:
     """Every buffer's facts, the ops in program order and then the graph inputs.
 
     ``drain_plans`` holds the post-loop drains the solve validated, by storage name.
-    Only a solve that chooses the work division plans any."""
+    Only a solve that chooses the work division plans any. ``output_names`` holds the
+    graph outputs."""
 
     buffers: dict[str, BufferFacts] = field(default_factory=dict)
     drain_plans: dict[str, DrainPlan] = field(default_factory=dict)
+    output_names: frozenset[str] = frozenset()

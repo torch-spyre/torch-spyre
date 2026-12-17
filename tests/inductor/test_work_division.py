@@ -3843,7 +3843,6 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                 ("utils.op_read_writes", {"side_effect": lambda op: self.rw[op]}),
                 ("allocator.clone_at_graph_boundaries", {"return_value": True}),
                 ("boundary_clones.clone_at_graph_boundaries", {"return_value": True}),
-                ("allocator.mem_usage_by_buf", {"return_value": mem_usage}),
             ):
                 stack.enter_context(
                     patch(f"torch_spyre._inductor.scratchpad.{target}", **kwargs)

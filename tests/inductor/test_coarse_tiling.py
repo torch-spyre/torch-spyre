@@ -8789,48 +8789,48 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
     """
 
     def test_drain_lifetime_extension_reaches_graph_exit(self):
-        from torch_spyre._inductor.scratchpad.allocator import (
-            _extend_drained_lifetimes,
+        from torch_spyre._inductor.optimizer.buffer_reader import (
+            extend_drained_lifetimes,
         )
 
         plan = SimpleNamespace(storage_name="buf2", collective=None)
         live_ranges = {"buf2": (1, 3), "other": (2, 9)}
-        _extend_drained_lifetimes(live_ranges, {"buf2": plan}, 7)
+        extend_drained_lifetimes(live_ranges, {"buf2": plan}, 7)
         self.assertEqual(live_ranges, {"buf2": (1, 7), "other": (2, 9)})
 
     def test_drain_lifetime_extension_keeps_an_end_past_the_graph_exit(self):
         """max(): an end already past ``graph_end`` is kept, not shortened."""
-        from torch_spyre._inductor.scratchpad.allocator import (
-            _extend_drained_lifetimes,
+        from torch_spyre._inductor.optimizer.buffer_reader import (
+            extend_drained_lifetimes,
         )
 
         plan = SimpleNamespace(storage_name="buf2", collective=None)
         live_ranges = {"buf2": (1, 7)}
-        _extend_drained_lifetimes(live_ranges, {"buf2": plan}, 5)
+        extend_drained_lifetimes(live_ranges, {"buf2": plan}, 5)
         self.assertEqual(live_ranges, {"buf2": (1, 7)})
 
     def test_drain_lifetime_extension_skips_a_name_with_no_range(self):
         """A drained storage with no uses has no range and no buffer to extend."""
-        from torch_spyre._inductor.scratchpad.allocator import (
-            _extend_drained_lifetimes,
+        from torch_spyre._inductor.optimizer.buffer_reader import (
+            extend_drained_lifetimes,
         )
 
         plan = SimpleNamespace(storage_name="buf2", collective=None)
         live_ranges = {"other": (2, 4)}
-        _extend_drained_lifetimes(live_ranges, {"buf2": plan}, 7)
+        extend_drained_lifetimes(live_ranges, {"buf2": plan}, 7)
         self.assertEqual(live_ranges, {"other": (2, 4)})
 
     def test_collective_drain_keeps_the_storage_lifetime(self):
         """The collective reads the storage after the drain, so the storage's
         own lifetime already covers the drain; extending it to the graph exit
         would hold every layer's carry in LX until the last layer."""
-        from torch_spyre._inductor.scratchpad.allocator import (
-            _extend_drained_lifetimes,
+        from torch_spyre._inductor.optimizer.buffer_reader import (
+            extend_drained_lifetimes,
         )
 
         plan = SimpleNamespace(storage_name="buf2", collective=_SentinelOp("ar"))
         live_ranges = {"buf2": (1, 3)}
-        _extend_drained_lifetimes(live_ranges, {"buf2": plan}, 7)
+        extend_drained_lifetimes(live_ranges, {"buf2": plan}, 7)
         self.assertEqual(live_ranges, {"buf2": (1, 3)})
 
     def test_drain_lifetime_extension_rejects_stale_in_place_handoff(self):
@@ -8845,10 +8845,8 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             CoreDivisionAndTiling,
             _check_in_place_relationships,
         )
-        from torch_spyre._inductor.scratchpad.utils import (
-            buffer_lifetimes,
-            liveness,
-        )
+        from torch_spyre._inductor.optimizer.solve_facts import SolveReadOptions
+        from torch_spyre._inductor.optimizer.solver_inputs import in_place_candidates
 
         ops = [
             _LoopOp("carry"),
@@ -8885,10 +8883,8 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         )
 
         allocator = CoOptimizingAllocator(CpSatLayoutSolver, size=4096)
-        allocator._optimization_graph = SpyreOptimizationGraph()
-        allocator._validated_drain_plans = {
-            "carry": SimpleNamespace(storage_name="carry", collective=None)
-        }
+        drain_plans = {"carry": SimpleNamespace(storage_name="carry", collective=None)}
+        allocator._validated_drain_plans = drain_plans
         divisions = {op.name: [CoreDivisionAndTiling(splits={})] for op in ops}
         mem_usage = {
             name: {"size": 128, "op_inputs": reads} for name, reads in inputs.items()
@@ -8903,10 +8899,17 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             patch.object(
                 allocator_module, "clone_at_graph_boundaries", return_value=False
             ),
+            patch.object(reader_module, "mem_usage_by_buf", return_value=mem_usage),
             patch.object(
-                allocator_module,
-                "mem_usage_by_buf",
-                return_value=mem_usage,
+                reader_module, "validated_drain_plans", return_value=drain_plans
+            ),
+            patch.object(
+                reader_module,
+                "residency_reasons",
+                side_effect=lambda graph, names, **kwargs: dict.fromkeys(names),
+            ),
+            patch.object(
+                reader_module, "clone_at_graph_boundaries", return_value=False
             ),
             patch.object(
                 allocator_module,
@@ -8918,19 +8921,17 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
                 "op_inputs_good_for_lx_inplace",
                 side_effect=lambda op: inputs[op.name],
             ),
-            patch.object(
-                allocator_module,
-                "residency_by_buffer",
-                return_value=dict.fromkeys(by_name),
-            ),
             patch.object(allocator, "_parent_residency_edges", return_value={}),
             patch.object(allocator, "_cd_parent_matches", return_value={}),
             patch.object(allocator, "_cd_parent_relayouts", return_value={}),
         ):
             program = LoopProgram(graph.operations, input_names=())
-            in_place = reader_module.joint_in_place_candidates(
-                graph, mem_usage, liveness(program), buffer_lifetimes(program)
+            allocator._optimization_graph = SpyreOptimizationGraph(
+                solve=reader_module.read_solve_facts(
+                    graph, SolveReadOptions(program), division_is_fixed=False
+                )
             )
+            in_place = in_place_candidates(allocator._optimization_graph)
             self.assertEqual(in_place["reader"], ["carry"])
             built = allocator._build_cd_bound_buffers(
                 graph,

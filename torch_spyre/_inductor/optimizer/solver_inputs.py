@@ -39,6 +39,21 @@ def op_buffer_names(graph: SpyreOptimizationGraph) -> list[str]:
     ]
 
 
+def uses_by_name(graph: SpyreOptimizationGraph) -> dict[str, list[int]]:
+    """Each buffer's use ticks. The lists are the caller's to edit."""
+    return {name: list(b.uses) for name, b in solve_facts(graph).buffers.items()}
+
+
+def lifetimes_by_name(graph: SpyreOptimizationGraph) -> dict[str, tuple[int, int]]:
+    """Each buffer's ``(start, exclusive end)`` where it has one. A planned drain
+    has already held its storage to the graph exit."""
+    return {
+        name: b.lifetime
+        for name, b in solve_facts(graph).buffers.items()
+        if b.lifetime is not None
+    }
+
+
 def in_place_candidates(graph: SpyreOptimizationGraph) -> dict[str, list[str]]:
     """Each op's buffer to the reads whose slot it may take."""
     buffers = solve_facts(graph).buffers
