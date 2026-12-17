@@ -40,7 +40,9 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionLayoutSolver,
     MemoryPlanSolver,
 )
-from torch_spyre._inductor.optimizer.sa_family import SaCoOptimizingSolver
+from torch_spyre._inductor.optimizer.family import FAMILIES
+from torch_spyre._inductor.optimizer.sa_family import SAFamily
+from sa_family_solver import SAFamilySolver
 
 from cooptimization_capture_loader import (
     DEFAULT_CAPTURE_PATH,
@@ -258,9 +260,11 @@ class CaptureAssumptionsTest(TestCase):
 class EngineBindingTest(TestCase):
     """The engine is bound to the real substrate ABC and consumes real buffers."""
 
-    def test_engine_is_a_core_division_layout_solver(self):
-        self.assertTrue(issubclass(SaCoOptimizingSolver, CoreDivisionLayoutSolver))
-        self.assertTrue(issubclass(SaCoOptimizingSolver, MemoryPlanSolver))
+    def test_engine_is_the_simulated_annealing_solver_family(self):
+        self.assertIs(FAMILIES[SAFamily.SOLVER], SAFamily)
+        self.assertEqual(SAFamily.SOLVER, "simulated_annealing")
+        self.assertTrue(SAFamily.chooses_core_divisions())
+        self.assertFalse(issubclass(SAFamily, MemoryPlanSolver))
 
     def test_engine_accepts_real_core_division_buffers(self):
         """The check whose absence let the protocol drift from the real class.
@@ -271,7 +275,7 @@ class EngineBindingTest(TestCase):
         """
         _, graph = next(_all_captures())
         footprint = sum(max(0, b.size) for b in graph.buffers)
-        solver = SaCoOptimizingSolver(graph.buffers, max(1024, footprint // 2), 128)
+        solver = SAFamilySolver(graph.buffers, max(1024, footprint // 2), 128)
         out = solver.plan_layout_and_core_divisions()
         self.assertEqual(len(out), len(graph.buffers))
         for b in out:
@@ -280,12 +284,6 @@ class EngineBindingTest(TestCase):
             self.assertTrue(0 <= b.chosen_division < len(b.core_divisions))
             if b.address is None:
                 self.assertIsNotNone(b.spill_reason)
-
-    def test_placement_only_path_is_refused(self):
-        """Joint-only engine: ``plan_layout`` is a loud stub, not a silent no-op."""
-        solver = SaCoOptimizingSolver([], 1 << 20, 128)
-        with self.assertRaises(NotImplementedError):
-            solver.plan_layout()
 
     def test_pinned_buffers_are_never_resident(self):
         """The fixed pin gate, asserted on the returned layout.
@@ -298,7 +296,7 @@ class EngineBindingTest(TestCase):
             if not pinned:
                 continue
             footprint = sum(max(0, b.size) for b in g.buffers)
-            solver = SaCoOptimizingSolver(g.buffers, max(1024, footprint // 2), 128)
+            solver = SAFamilySolver(g.buffers, max(1024, footprint // 2), 128)
             out = solver.plan_layout_and_core_divisions()
             by_name = {b.name: b for b in out}
             for name in pinned:
@@ -345,12 +343,12 @@ class SpillCostTest(TestCase):
     def test_intermediate_pays_the_producer_write(self):
         b = self._buf(2048, [0, 1, 2, 3], BufferType.Intermediate)
         # read_count == 3, plus the producer write.
-        self.assertEqual(SaCoOptimizingSolver._spill_cost(b), 4 * 2048)
+        self.assertEqual(SAFamily._spill_cost(b), 4 * 2048)
 
     def test_boundary_buffers_do_not_pay_the_write(self):
         for boundary in (BufferType.Input, BufferType.Output):
             b = self._buf(2048, [0, 1, 2, 3], boundary)
-            self.assertEqual(SaCoOptimizingSolver._spill_cost(b), 3 * 2048)
+            self.assertEqual(SAFamily._spill_cost(b), 3 * 2048)
 
     def test_matches_the_cpsat_engine_formula(self):
         """Duplicated formula, so pin it against the original it copies."""
@@ -361,7 +359,7 @@ class SpillCostTest(TestCase):
         for boundary in BufferType:
             for uses in ([0, 1], [0, 1, 2, 3], [5]):
                 b = self._buf(2048, uses, boundary)
-                mine = SaCoOptimizingSolver._spill_cost(b)
+                mine = SAFamily._spill_cost(b)
                 theirs = _LifetimeBufferWithCpVars.spill_cost(
                     type("_S", (), {"buffer": b})()
                 )

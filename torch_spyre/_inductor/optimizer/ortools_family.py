@@ -1525,7 +1525,7 @@ class OrToolsFamily:
 
         The cost objective adds the same terms, in ns: ``cost_expr`` is built
         from the untiled graph and cannot see them. They match the annealer's
-        ``SaCoOptimizingSolver._companion_charges``.
+        ``SAFamily._companion_charges``.
         """
 
         def bytes_if(size: Any, lit: Any, name: str) -> Any:

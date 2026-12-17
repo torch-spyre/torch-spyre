@@ -91,7 +91,7 @@ from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
 from torch_spyre._inductor.scratchpad.simulated_annealing import (
     SimulatedAnnealingLayoutSolver,
 )
-from torch_spyre._inductor.optimizer.sa_family import SaCoOptimizingSolver
+from tests.inductor.sa_family_solver import SAFamilySolver
 
 LARGE_SIZE = 512
 SMALL_SIZE = 10
@@ -3243,7 +3243,7 @@ class TestIdleCoreTiebreak(TestCase):
     """Plans the cost model prices equally go to the one with more cores, in
     both co-optimizing engines (issues #6330 and #6753)."""
 
-    SOLVERS = (OrToolsFamilySolver, SaCoOptimizingSolver)
+    SOLVERS = (OrToolsFamilySolver, SAFamilySolver)
 
     @staticmethod
     def _plan(solver_class, buffers, priced):

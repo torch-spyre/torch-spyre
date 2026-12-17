@@ -71,7 +71,7 @@ def _no_matches(producer_division_pairs):
     """``producer_division_pairs`` with no division pair matching on any edge, for
     every engine: an empty pair table, which is what CP-SAT reads. Paired with
     :func:`_no_edges`, which is what the annealer reads instead where both ends
-    generate their divisions (``SaCoOptimizingSolver._edge_relation``): without
+    generate their divisions (``SAFamily._edge_relation``): without
     edges it falls back to the empty table."""
 
     def no_matches(*args, **kwargs):
@@ -1137,14 +1137,14 @@ def test_sa_cooptimizer_binds_the_relayout_terms_it_is_handed(monkeypatch):
 
     observed = _Observed(monkeypatch, force=False)
     score_fns: list = []
-    real_build = sa_mod.SaCoOptimizingSolver._build_score_fn
+    real_build = sa_mod.SAFamily._build_score_fn
 
     def spy_build(self, cost_expr):
         fn = real_build(self, cost_expr)
         score_fns.append((cost_expr, fn))
         return fn
 
-    monkeypatch.setattr(sa_mod.SaCoOptimizingSolver, "_build_score_fn", spy_build)
+    monkeypatch.setattr(sa_mod.SAFamily, "_build_score_fn", spy_build)
 
     def fn(t):
         with spyre_hint(work_div={"B": 4, "M": 2}):

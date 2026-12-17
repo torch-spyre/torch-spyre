@@ -648,41 +648,47 @@ class AutomatedCoarseTilingTests(
     def _compile_recording_sa_plans(self, case: "_TilingCase", parallel: bool):
         """Compile ``case`` with the SA's auto tiling at four restarts, in
         forked children or in sequence, and return the device result, the
-        tiling, and per solve what it wrote back."""
+        tiling, and per solve what it decided."""
         plans = []
-        real = sa.SaCoOptimizingSolver.plan_layout_and_core_divisions
+        real = sa.SAFamily.solve
 
-        def plan(solver, cost_expr=None):
-            out = real(solver, cost_expr)
-            stats = dict(solver.last_solve_stats)
+        def solve(family, model, settings=None):
+            solution = real(family, model, settings)
+            stats = dict(family.last_solve_stats)
+            view = []
+            for node in model.nodes:
+                decision = solution.decisions[node.name]
+                division = (
+                    node.divisions[decision.division]
+                    if decision.appended_division is None
+                    else decision.appended_division
+                )
+                view.append(
+                    (
+                        node.name,
+                        decision.division,
+                        str(division),
+                        decision.address,
+                        decision.spill_reason,
+                    )
+                )
             plans.append(
                 SimpleNamespace(
-                    view=[
-                        (
-                            b.name,
-                            b.chosen_division,
-                            str(b.core_divisions[b.chosen_division]),
-                            b.address,
-                            b.spill_reason,
-                        )
-                        for b in out
-                    ],
+                    view=view,
                     workers=(stats.pop("workers"), stats.pop("failed_workers")),
                     stats={k: v for k, v in stats.items() if k != "wall_s"},
                     # Buffers whose winning division is generated and tiled.
                     generated_tiled=[
-                        b.name
-                        for b, config in zip(out, solver.chosen)
+                        node.name
+                        for node, config in zip(model.nodes, family.chosen)
                         if config.menu_index is None and not config.tiling.is_untiled
                     ],
                 )
             )
-            return out
+            return solution
 
         with (
-            patch.object(
-                sa.SaCoOptimizingSolver, "plan_layout_and_core_divisions", plan
-            ),
+            patch.object(sa.SAFamily, "solve", solve),
             ts_inductor_config.patch(
                 sa_coopt_restarts=4, sa_coopt_parallel=parallel, num_cpus=2
             ),
@@ -2004,12 +2010,12 @@ def _hold_tilings(
     Every other buffer still anneals. The recolor flood assigns configs without
     asking a source, so it is filtered too. ``held`` collects the buffers held.
     """
-    build = sa.SaCoOptimizingSolver._build_sources
-    flood = sa.SaCoOptimizingSolver._flood_region
+    build = sa.SAFamily._build_sources
+    flood = sa.SAFamily._flood_region
 
-    def build_sources(solver: sa.SaCoOptimizingSolver) -> None:
+    def build_sources(solver: sa.SAFamily) -> None:
         build(solver)
-        for i, (buf, src) in enumerate(zip(solver._bufs, solver._sources)):
+        for i, (buf, src) in enumerate(zip(solver._nodes, solver._sources)):
             if not isinstance(src, sa._GeneratedDivisions):
                 continue
             source = _HeldDivisions(src.space, src.seed_config)
@@ -2025,7 +2031,7 @@ def _hold_tilings(
             solver._sources[i] = source
 
     def flood_region(
-        solver: sa.SaCoOptimizingSolver, anchor: int, config: sa.DivisionConfig
+        solver: sa.SAFamily, anchor: int, config: sa.DivisionConfig
     ) -> dict[int, sa.DivisionConfig]:
         return {
             k: v
@@ -2034,12 +2040,8 @@ def _hold_tilings(
         }
 
     stack = contextlib.ExitStack()
-    stack.enter_context(
-        patch.object(sa.SaCoOptimizingSolver, "_build_sources", build_sources)
-    )
-    stack.enter_context(
-        patch.object(sa.SaCoOptimizingSolver, "_flood_region", flood_region)
-    )
+    stack.enter_context(patch.object(sa.SAFamily, "_build_sources", build_sources))
+    stack.enter_context(patch.object(sa.SAFamily, "_flood_region", flood_region))
     return stack
 
 

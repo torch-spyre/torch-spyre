@@ -58,7 +58,7 @@ from torch_spyre._inductor.scratchpad import utils
 from torch_spyre._inductor.optimizer.sa_family import (
     _MAX_STEPS,
     DivisionConfig,
-    SaCoOptimizingSolver,
+    SAFamily,
     _canonical_key,
     _GeneratedDivisions,
     _MenuDivisions,
@@ -83,6 +83,7 @@ from torch_spyre._inductor.cost_model import CostParams
 from torch_spyre._inductor.optimizer.cost import idle_core_tiebreak
 from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.optimizer.family_buffers import write_decisions
+from sa_family_solver import SAFamilySolver
 from synthetic_cooptimization_graphs import synthetic_graphs
 from utils_inductor import (
     ir_computed_buffer,
@@ -161,8 +162,8 @@ def _primed(buffers, capacity):
     cannot drift from them, so a unit test can drive the move / snapshot
     machinery -- or read the seed score -- directly.
     """
-    solver = SaCoOptimizingSolver(buffers, capacity, 128)
-    solver._load(solver.encode(None))
+    solver = SAFamilySolver(buffers, capacity, 128)
+    solver._load(solver.encode_buffers(None))
     solver._prepare()
     solver._begin_restart(0)
     return solver
@@ -249,7 +250,7 @@ class OutputContractTest(TestCase):
         for case, gi, buffers in _all_cases_incl_synthetic():
             for cap in _capacities(buffers):
                 bufs = copy.deepcopy(buffers)
-                solver = SaCoOptimizingSolver(bufs, cap, 128)
+                solver = SAFamilySolver(bufs, cap, 128)
                 out = solver.plan_layout_and_core_divisions()
                 tag = f"{case}[{gi}] cap={cap}"
                 self.assertEqual(len(out), len(bufs), tag)
@@ -264,7 +265,7 @@ class OutputContractTest(TestCase):
                         self.assertIsNone(b.spill_reason, tag)
 
     def test_empty_graph(self):
-        solver = SaCoOptimizingSolver([], 1024, 128)
+        solver = SAFamilySolver([], 1024, 128)
         self.assertEqual(solver.plan_layout_and_core_divisions(), [])
 
 
@@ -301,7 +302,7 @@ class GeometricValidityTest(TestCase):
         for case, gi, buffers in _all_cases_incl_synthetic():
             for cap in _capacities(buffers):
                 bufs = copy.deepcopy(buffers)
-                solver = SaCoOptimizingSolver(bufs, cap, 128)
+                solver = SAFamilySolver(bufs, cap, 128)
                 out = solver.plan_layout_and_core_divisions()
                 self.assertEqual(
                     _geometry_violations(out, cap, 128), [], f"{case}[{gi}] cap={cap}"
@@ -340,7 +341,7 @@ class GeometricValidityTest(TestCase):
         a = self._placed("a", 512, (0, 1), None)
         a.lifetime = (0, 4)
         b = self._placed("b", 512, (2, 3), None)
-        out = SaCoOptimizingSolver([a, b], 1024, 128).plan_layout_and_core_divisions()
+        out = SAFamilySolver([a, b], 1024, 128).plan_layout_and_core_divisions()
         self.assertTrue(all(buf.address is not None for buf in out))
         self.assertEqual(_geometry_violations(out, 1024, 128), [])
 
@@ -362,7 +363,7 @@ class BaselineGuaranteeTest(TestCase):
     def test_never_worse_than_baseline(self):
         for case, gi, buffers in _all_cases_incl_synthetic():
             for cap in _capacities(buffers):
-                solver = SaCoOptimizingSolver(copy.deepcopy(buffers), cap, 128)
+                solver = SAFamilySolver(copy.deepcopy(buffers), cap, 128)
                 solver.plan_layout_and_core_divisions()
                 self.assertLessEqual(
                     solver.best_score,
@@ -377,7 +378,7 @@ class BaselineGuaranteeTest(TestCase):
         score for a layout it had since overwritten."""
         for case, gi, buffers in _all_cases_incl_synthetic():
             for cap in _capacities(buffers):
-                solver = SaCoOptimizingSolver(copy.deepcopy(buffers), cap, 128)
+                solver = SAFamilySolver(copy.deepcopy(buffers), cap, 128)
                 solver.plan_layout_and_core_divisions()
                 self.assertEqual(
                     solver._score(), solver.best_score, f"{case}[{gi}] cap={cap}"
@@ -390,7 +391,7 @@ class BaselineGuaranteeTest(TestCase):
         for case, gi, buffers in _all_cases_incl_synthetic():
             for cap in _capacities(buffers):
                 tag = f"{case}[{gi}] cap={cap}"
-                solver = SaCoOptimizingSolver(copy.deepcopy(buffers), cap, 128)
+                solver = SAFamilySolver(copy.deepcopy(buffers), cap, 128)
                 solver.plan_layout_and_core_divisions()
                 self.assertLessEqual(
                     solver.best_score, _baseline_score(buffers, cap), tag
@@ -500,12 +501,12 @@ class UnsizedBufferTest(TestCase):
         self.assertGreater(unsized, 0, "no unsized buffer in the corpus")
 
     def test_unsized_and_unpinned_is_rejected(self):
-        solver = SaCoOptimizingSolver(self._graph(None), 1024, 128)
+        solver = SAFamilySolver(self._graph(None), 1024, 128)
         with self.assertRaisesRegex(AssertionError, "unsized"):
             solver.plan_layout_and_core_divisions()
 
     def test_unsized_but_pinned_solves_and_spills(self):
-        solver = SaCoOptimizingSolver(self._graph("op not allowed"), 1024, 128)
+        solver = SAFamilySolver(self._graph("op not allowed"), 1024, 128)
         out = {b.name: b for b in solver.plan_layout_and_core_divisions()}
         # The pin is spilled under its own reason, and never occupies a slot the
         # sized buffer would then be stacked on top of.
@@ -518,7 +519,7 @@ class DeterminismTest(TestCase):
     """Two runs on identical input are bit-for-bit identical."""
 
     def _run(self, buffers, cap):
-        solver = SaCoOptimizingSolver(copy.deepcopy(buffers), cap, 128)
+        solver = SAFamilySolver(copy.deepcopy(buffers), cap, 128)
         out = solver.plan_layout_and_core_divisions()
         return (
             [b.chosen_division for b in out],
@@ -564,7 +565,7 @@ class GoldenSolveTest(TestCase):
         for (case, fraction), expected in self._GOLDEN.items():
             buffers = copy.deepcopy(graphs[case][0].buffers)
             cap = _seed_footprint(buffers) // fraction
-            solver = SaCoOptimizingSolver(buffers, cap, 128)
+            solver = SAFamilySolver(buffers, cap, 128)
             out = solver.plan_layout_and_core_divisions()
             self.assertEqual(
                 (
@@ -610,7 +611,7 @@ def _solved_view(solver, out):
 def _solve_cost(buffers, cap):
     """Solve a copy of ``buffers`` under :func:`_synth_cost_expr`; returns the
     solver and :func:`_solved_view`."""
-    solver = SaCoOptimizingSolver(copy.deepcopy(buffers), cap, 128)
+    solver = SAFamilySolver(copy.deepcopy(buffers), cap, 128)
     out = solver.plan_layout_and_core_divisions(_synth_cost_expr(solver._bufs))
     return solver, _solved_view(solver, out)
 
@@ -669,10 +670,10 @@ class MultiStartTieBreakTest(TestCase):
         for case, gi, buffers in _all_cases_incl_synthetic():
             # Unbounded capacity under the memory-only objective: every
             # eligible buffer is resident, so every restart scores the same.
-            single = SaCoOptimizingSolver(copy.deepcopy(buffers), 1 << 30, 128)
+            single = SAFamilySolver(copy.deepcopy(buffers), 1 << 30, 128)
             want = _solved_view(single, single.plan_layout_and_core_divisions())
 
-            solver = SaCoOptimizingSolver(copy.deepcopy(buffers), 1 << 30, 128)
+            solver = SAFamilySolver(copy.deepcopy(buffers), 1 << 30, 128)
             in_order = solver._solve_restarts
             with (
                 ts_config.patch(sa_coopt_restarts=3),
@@ -719,14 +720,12 @@ class MultiStartStatsTest(TestCase):
                 self.assertTrue(
                     all(0 <= r["steps"] <= budget for r in stats["restarts"]), tag
                 )
-                self.assertEqual(
-                    stats["workers"], SaCoOptimizingSolver._pool_size(3), tag
-                )
+                self.assertEqual(stats["workers"], SAFamily._pool_size(3), tag)
                 self.assertEqual(stats["failed_workers"], 0, tag)
                 self.assertGreaterEqual(stats["wall_s"], 0.0, tag)
 
     def test_an_empty_solve_records_nothing(self):
-        solver = SaCoOptimizingSolver([], 1024, 128)
+        solver = SAFamilySolver([], 1024, 128)
         self.assertEqual(solver.plan_layout_and_core_divisions(), [])
         self.assertEqual(solver.last_solve_stats, {})
 
@@ -744,7 +743,7 @@ class SearchConfigValidationTest(TestCase):
                     ts_config.patch({knob: value}),
                     self.assertRaisesRegex(ValueError, knob),
                 ):
-                    SaCoOptimizingSolver(
+                    SAFamilySolver(
                         copy.deepcopy(buffers), 1 << 30, 128
                     ).plan_layout_and_core_divisions()
 
@@ -863,10 +862,10 @@ class ParallelRestartsTest(TestCase):
         the one rebuilt from that seed's child."""
         for case in ("sdpa", "big_chain", "multi_region"):
             buffers = _named_graph(case)
-            single = SaCoOptimizingSolver(copy.deepcopy(buffers), 1 << 30, 128)
+            single = SAFamilySolver(copy.deepcopy(buffers), 1 << 30, 128)
             want = _solved_view(single, single.plan_layout_and_core_divisions())
 
-            solver = SaCoOptimizingSolver(copy.deepcopy(buffers), 1 << 30, 128)
+            solver = SAFamilySolver(copy.deepcopy(buffers), 1 << 30, 128)
             forked, install = solver._fork_restarts, solver._install
             installed = []
 
@@ -907,7 +906,7 @@ class ParallelRestartsTest(TestCase):
         buffers, cap, want = self._sdpa()
         read_ends = []
         real_pipe = os.pipe
-        real_main = SaCoOptimizingSolver._child_main
+        real_main = SAFamily._child_main
 
         def pipe():
             read_end, write_end = real_pipe()
@@ -924,7 +923,7 @@ class ParallelRestartsTest(TestCase):
 
         with (
             mock.patch.object(os, "pipe", pipe),
-            mock.patch.object(SaCoOptimizingSolver, "_child_main", child_main),
+            mock.patch.object(SAFamily, "_child_main", child_main),
             _forks_reaped(self) as pids,
         ):
             solver, got = _solve_pooled(
@@ -996,7 +995,7 @@ class ParallelRestartsTest(TestCase):
         complete, valid result and then call ``end`` instead of exiting 0;
         the other child runs as usual. Only the child's wait status can then
         tell the parent that it failed."""
-        real_main = SaCoOptimizingSolver._child_main
+        real_main = SAFamily._child_main
 
         def child_main(solver, seeds, fd, parent):
             if seeds[0] != sa_module._SEED:
@@ -1006,7 +1005,7 @@ class ParallelRestartsTest(TestCase):
             end()
             os._exit(0)  # not reached
 
-        return mock.patch.object(SaCoOptimizingSolver, "_child_main", child_main)
+        return mock.patch.object(SAFamily, "_child_main", child_main)
 
     def test_a_child_that_exits_non_zero_falls_back(self):
         """A non-zero exit fails the child even after a valid payload."""
@@ -1024,7 +1023,7 @@ class ParallelRestartsTest(TestCase):
     def _children_hang(which):
         """Patch the children whose first seed is in ``which`` to hang
         without writing anything; the others run as usual."""
-        real_main = SaCoOptimizingSolver._child_main
+        real_main = SAFamily._child_main
 
         def child_main(solver, seeds, fd, parent):
             if seeds[0] in which:
@@ -1032,7 +1031,7 @@ class ParallelRestartsTest(TestCase):
                     signal.pause()
             real_main(solver, seeds, fd, parent)
 
-        return mock.patch.object(SaCoOptimizingSolver, "_child_main", child_main)
+        return mock.patch.object(SAFamily, "_child_main", child_main)
 
     def test_a_straggler_is_killed_and_its_seeds_rerun(self):
         """Once one child finishes, a child still running well past the time
@@ -1091,7 +1090,7 @@ class ParallelRestartsTest(TestCase):
         fds_before = _open_fds()
         with (
             self._children_hang({sa_module._SEED, sa_module._SEED + 1}),
-            mock.patch.object(SaCoOptimizingSolver, "_collect", collect),
+            mock.patch.object(SAFamily, "_collect", collect),
             _forks_reaped(self) as pids,
             self.assertRaises(KeyboardInterrupt),
         ):
@@ -1190,14 +1189,14 @@ class ParallelRestartsTest(TestCase):
             mock.patch.dict(os.environ, {"LOCAL_WORLD_SIZE": "4"}),
             ts_config.patch(num_cpus=None, sa_coopt_parallel=True),
         ):
-            self.assertEqual(SaCoOptimizingSolver._pool_size(8), 2)
+            self.assertEqual(SAFamily._pool_size(8), 2)
 
     def test_an_error_in_a_restart_raises_in_the_parent(self):
         """The child that hits it fails; the parent runs its seeds again and
         raises the error itself, with its own type and traceback."""
         buffers = _named_graph("sdpa")
         cap = _capacities(buffers)[2]
-        real_run = SaCoOptimizingSolver._run_restart
+        real_run = SAFamily._run_restart
 
         def run_restart(solver, seed):
             if seed == sa_module._SEED + 1:
@@ -1206,7 +1205,7 @@ class ParallelRestartsTest(TestCase):
 
         with (
             _forks_reaped(self) as pids,
-            mock.patch.object(SaCoOptimizingSolver, "_run_restart", run_restart),
+            mock.patch.object(SAFamily, "_run_restart", run_restart),
             self.assertRaisesRegex(ValueError, "restart seed 1 is broken"),
         ):
             _solve_pooled(buffers, cap, sa_coopt_parallel=True)
@@ -1216,14 +1215,14 @@ class ParallelRestartsTest(TestCase):
         """Solve with every child result passed through ``perturb``."""
         buffers = _named_graph("sdpa")
         cap = _capacities(buffers)[2]
-        real = SaCoOptimizingSolver._child_result
+        real = SAFamily._child_result
 
         def child_result(solver, result):
             return perturb(real(solver, result))
 
         with (
             _forks_reaped(self),
-            mock.patch.object(SaCoOptimizingSolver, "_child_result", child_result),
+            mock.patch.object(SAFamily, "_child_result", child_result),
         ):
             _solve_pooled(buffers, cap, sa_coopt_parallel=True)
 
@@ -1348,7 +1347,7 @@ class ImprovementSmokeTest(TestCase):
         for case, gi, buffers in _all_cases():
             tot = _seed_footprint(buffers)
             for cap in (max(1, tot // 2), max(1, tot // 4)):
-                solver = SaCoOptimizingSolver(copy.deepcopy(buffers), cap, 128)
+                solver = SAFamilySolver(copy.deepcopy(buffers), cap, 128)
                 solver.plan_layout_and_core_divisions()
                 if solver.best_score < _baseline_score(buffers, cap):
                     improved = True
@@ -1384,8 +1383,8 @@ def _cdbuf(name, parents, matches, size=1024, uses=(0, 1), divisions=None):
 def _flood(buffers, anchor_name, index):
     """Run ``_flood_region`` on a hand-built graph from the anchor's menu entry
     ``index``; return name -> the flooded config's menu index."""
-    solver = SaCoOptimizingSolver(buffers, 1 << 30, 128)
-    solver._load(solver.encode(None))
+    solver = SAFamilySolver(buffers, 1 << 30, 128)
+    solver._load(solver.encode_buffers(None))
     solver._precompute_topology()
     anchor = solver._name_to_idx[anchor_name]
     result = solver._flood_region(anchor, solver._sources[anchor].configs[index])
@@ -1745,7 +1744,7 @@ class AllEligibleResidentTest(TestCase):
         self.assertEqual(solver._applicable_moves(), [])
         self.assertEqual(solver._choose_move(), "none")
 
-        solver = SaCoOptimizingSolver(copy.deepcopy(buffers), 1 << 30, 128)
+        solver = SAFamilySolver(copy.deepcopy(buffers), 1 << 30, 128)
         out = solver.plan_layout_and_core_divisions()
         self.assertEqual(solver.best_score, _baseline_score(buffers, 1 << 30))
         self.assertTrue(all(b.address is not None for b in out))
@@ -1778,13 +1777,13 @@ import copy, json, math, sys
 sys.path.insert(0, {helper_dir!r})
 from cooptimization_capture_loader import load_captures
 from synthetic_cooptimization_graphs import synthetic_graphs
-from torch_spyre._inductor.optimizer.sa_family import SaCoOptimizingSolver
+from sa_family_solver import SAFamilySolver
 case = {case!r}
 src = load_captures() if case in load_captures() else synthetic_graphs()
 g = src[case][0]
 cap = max(1, sum(math.ceil(b.size / b.core_divisions[0].output_partition)
                  for b in g.buffers) // 2)
-s = SaCoOptimizingSolver(copy.deepcopy(g.buffers), cap, 128)
+s = SAFamilySolver(copy.deepcopy(g.buffers), cap, 128)
 out = s.plan_layout_and_core_divisions()
 print("RESULT " + json.dumps({{
     "chosen": [b.chosen_division for b in out],
@@ -1887,7 +1886,7 @@ class LargeCaptureTest(TestCase):
             cap = max(1, _seed_footprint(buffers) // 2)
 
             def run():
-                s = SaCoOptimizingSolver(copy.deepcopy(buffers), cap, 128)
+                s = SAFamilySolver(copy.deepcopy(buffers), cap, 128)
                 out = s.plan_layout_and_core_divisions()
                 return (
                     [b.chosen_division for b in out],
@@ -1898,7 +1897,7 @@ class LargeCaptureTest(TestCase):
             tag = f"{case}[{gi}]"
             a, b = run(), run()
             self.assertEqual(a, b, f"{tag} nondeterministic")
-            s = SaCoOptimizingSolver(copy.deepcopy(buffers), cap, 128)
+            s = SAFamilySolver(copy.deepcopy(buffers), cap, 128)
             out = s.plan_layout_and_core_divisions()
             self.assertLessEqual(s.best_score, _baseline_score(buffers, cap), tag)
             self.assertEqual(_geometry_violations(out, cap, 128), [], tag)
@@ -2032,8 +2031,8 @@ class ForeignParentTest(TestCase):
             _cdbuf("A", [], {}),
             _cdbuf("B", ["A", "arg0_1"], {"A": [(1, 1)], "arg0_1": [(1, 1)]}),
         ]
-        solver = SaCoOptimizingSolver(bufs, 1 << 30, 128)
-        solver._load(solver.encode(None))
+        solver = SAFamilySolver(bufs, 1 << 30, 128)
+        solver._load(solver.encode_buffers(None))
         solver._precompute_topology()
         # The owned edge survives; the unowned one leaves no trace behind.
         self.assertEqual(solver._parents_idx[1], {0})
@@ -2045,7 +2044,7 @@ class ForeignParentTest(TestCase):
             _cdbuf("A", ["arg0_1"], {"arg0_1": [(1, 1)]}),
             _cdbuf("B", ["arg1_1"], {"arg1_1": [(2, 2)]}),
         ]
-        solver = SaCoOptimizingSolver(bufs, 1 << 30, 128)
+        solver = SAFamilySolver(bufs, 1 << 30, 128)
         out = solver.plan_layout_and_core_divisions()
         self.assertEqual(len(out), 2)
         self.assertTrue(all(b.chosen_division is not None for b in out))
@@ -2062,7 +2061,7 @@ class MemoryOnlyFallbackTest(TestCase):
 
     def test_no_cost_expr_means_no_score_fn(self):
         buffers = [_cdbuf("A", [], {}), _cdbuf("B", ["A"], {"A": [(1, 1)]})]
-        solver = SaCoOptimizingSolver(buffers, 1 << 30, 128)
+        solver = SAFamilySolver(buffers, 1 << 30, 128)
         solver.plan_layout_and_core_divisions()
         self.assertIsNone(solver._score_fn)
 
@@ -2072,7 +2071,7 @@ class MemoryOnlyFallbackTest(TestCase):
         # buffer that missed LX, converted by the HBM bandwidth.
         for case, gi, buffers in _all_cases():
             for cap in _capacities(buffers):
-                solver = SaCoOptimizingSolver(copy.deepcopy(buffers), cap, 128)
+                solver = SAFamilySolver(copy.deepcopy(buffers), cap, 128)
                 out = solver.plan_layout_and_core_divisions()
                 traffic = 0
                 for b in out:
@@ -2091,7 +2090,7 @@ class MemoryOnlyFallbackTest(TestCase):
 class CostExprScoringTest(TestCase):
     """``plan_layout_and_core_divisions(cost_expr)`` compiles the caller's
     symbolic cost expression into the per-step scorer (see
-    ``SaCoOptimizingSolver._build_score_fn``). ``cost_expr`` is built the same
+    ``SAFamily._build_score_fn``). ``cost_expr`` is built the same
     way ``CoOptimizingAllocator._solve`` builds it: a sympy expression over
     THESE buffers' own ``sym_is_lx``/``sym_core_divs`` -- so these tests build
     small ones by hand rather than needing a live Inductor graph.
@@ -2099,7 +2098,7 @@ class CostExprScoringTest(TestCase):
 
     def test_residency_symbol_drives_the_score(self):
         buffers = [_cdbuf("A", [], {}), _cdbuf("B", ["A"], {"A": [(0, 0)]})]
-        solver = SaCoOptimizingSolver(buffers, 1 << 30, 128)
+        solver = SAFamilySolver(buffers, 1 << 30, 128)
         cost_expr = 1000 * (1 - buffers[1].sym_is_lx)
         solver.plan_layout_and_core_divisions(cost_expr)
         self.assertIsNotNone(solver._score_fn)
@@ -2111,7 +2110,7 @@ class CostExprScoringTest(TestCase):
     def test_core_division_symbol_drives_the_score(self):
         # _div(1)/_div(2)/_div(4) (see _cdbuf) -> sym_cores 1/2/4 at menu index 0/1/2.
         buffers = [_cdbuf("A", [], {})]
-        solver = SaCoOptimizingSolver(buffers, 1 << 30, 128)
+        solver = SAFamilySolver(buffers, 1 << 30, 128)
         cost_expr = buffers[0].sym_cores * 10
         solver.plan_layout_and_core_divisions(cost_expr)
         configs = solver._sources[0].configs
@@ -2132,7 +2131,7 @@ class CostExprScoringTest(TestCase):
         buffers = [
             _cdbuf("A", [], {}, divisions=[CoreDivisionAndTiling(splits={0: 2}), tiled])
         ]
-        solver = SaCoOptimizingSolver(buffers, 1 << 30, 128)
+        solver = SAFamilySolver(buffers, 1 << 30, 128)
         (sym,) = buffers[0].sym_tile_counts.values()
         solver.plan_layout_and_core_divisions(sym * 10)
         configs = solver._sources[0].configs
@@ -2167,7 +2166,7 @@ class CostExprScoringTest(TestCase):
             cd_parent_matches={},
             boundary=BufferType.Intermediate,
         )
-        solver = SaCoOptimizingSolver([buf], 1 << 30, 128)
+        solver = SAFamilySolver([buf], 1 << 30, 128)
         syms = buf.sym_core_divs
         self.assertEqual(set(syms), {0, 1, 2})
         cost_expr = (
@@ -2190,7 +2189,7 @@ class CostExprScoringTest(TestCase):
         # axis no level cuts values at 1 rather than dropping out.
         buf = _cdbuf("A", [], {})
         buf.division_space = _two_axis_space(tiling=_tiling_space({0: [2, 4], 1: [2]}))
-        solver = SaCoOptimizingSolver([buf], 1 << 30, 128)
+        solver = SAFamilySolver([buf], 1 << 30, 128)
         syms = buf.sym_tile_counts
         # One per dim the space offers a level on, not one per axis: an axis
         # nothing can tile carries no decision to price.
@@ -2220,7 +2219,7 @@ class CostExprScoringTest(TestCase):
         buf.division_space = _two_axis_space(tiling=_tiling_space())
         prices = [1000 * (position + 1) for position in range(len(_TWO_AXIS_MENU))]
         cost_expr = RelayoutCharge(1, buf.sym_division, *prices)
-        solver = SaCoOptimizingSolver([buf], 1 << 30, 128)
+        solver = SAFamilySolver([buf], 1 << 30, 128)
         solver.plan_layout_and_core_divisions(cost_expr)
         self.assertIsNotNone(solver._score_fn)
         source = solver._sources[0]
@@ -2244,7 +2243,7 @@ class CostExprScoringTest(TestCase):
         buf = _cdbuf("A", [], {})
         buf.division_space = _two_axis_space(tiling=_tiling_space({0: [2, 3]}))
         buf.padded_extents = {0: (10, 10)}
-        solver = SaCoOptimizingSolver([buf], 1 << 30, 128)
+        solver = SAFamilySolver([buf], 1 << 30, 128)
         (sym,) = buf.sym_paddings.values()
         solver.plan_layout_and_core_divisions(sym * 10)
         self.assertIsNotNone(solver._score_fn)
@@ -2271,7 +2270,7 @@ class CostExprScoringTest(TestCase):
         # have left in) that isn't one of these buffers' own symbols must not
         # be silently ignored or crash -- it disqualifies the whole expression.
         buffers = [_cdbuf("A", [], {})]
-        solver = SaCoOptimizingSolver(buffers, 1 << 30, 128)
+        solver = SAFamilySolver(buffers, 1 << 30, 128)
         cost_expr = sympy.Symbol("mystery_shape_var")
         solver.plan_layout_and_core_divisions(cost_expr)
         self.assertIsNone(solver._score_fn)
@@ -2357,7 +2356,7 @@ class ConfigStateTest(TestCase):
         # (``allocator.py``), so the written index has to name the division the
         # engine actually settled on -- not merely be in range.
         for case, gi, buffers in _all_cases():
-            solver = SaCoOptimizingSolver(
+            solver = SAFamilySolver(
                 copy.deepcopy(buffers), max(1, _seed_footprint(buffers) // 2), 128
             )
             solved = solver.plan_layout_and_core_divisions()
@@ -2376,8 +2375,8 @@ class ConfigStateTest(TestCase):
         # differently can commit the same map. Both entries are choices.
         buf = _cdbuf("A", [], {})
         buf.core_divisions = [_div(1), _div(2), _div(2)]
-        solver = SaCoOptimizingSolver([buf], 1 << 30, 128)
-        solver._load(solver.encode(None))
+        solver = SAFamilySolver([buf], 1 << 30, 128)
+        solver._load(solver.encode_buffers(None))
         solver._precompute_topology()
         configs = solver._sources[0].configs
         self.assertEqual([config.menu_index for config in configs], [0, 1, 2])
@@ -2506,7 +2505,7 @@ def _tile(count):
 
 
 class TilingBoundaryResidencyTest(TestCase):
-    """``SaCoOptimizingSolver._read_across_a_tiling_boundary``."""
+    """``SAFamily._read_across_a_tiling_boundary``."""
 
     def _pair(self, parent_tiling=TileSpec(), child_tiling=TileSpec()):
         parent = _cdbuf("P", [], {}, divisions=_TWO_AXIS_MENU)
@@ -2920,7 +2919,7 @@ class TestCoarseTilingIsGatedOnTheFlag(TestCase):
                 mock.patch.object(ts_config, "auto_coarse_tiling", flag),
             ):
                 self.assertEqual(
-                    self._allocator(SaCoOptimizingSolver)._solver_chooses_tilings,
+                    self._allocator(SAFamily)._solver_chooses_tilings,
                     flag,
                 )
                 self.assertFalse(self._allocator(OrToolsFamily)._solver_chooses_tilings)
@@ -3256,7 +3255,7 @@ class CompanionBufferPricingTest(TestCase):
         bufs = [self._sized_run_buffer("A", 0), self._sized_run_buffer("B", 1)]
         bufs[1].parents = ["A"]
         bufs[1].residency_edges = {"A": self._identity_edge()}
-        solver = SaCoOptimizingSolver(bufs, 512, 128)
+        solver = SAFamilySolver(bufs, 512, 128)
         with self.assertLogs(sa_module.logger, level="DEBUG") as logs:
             solver.plan_layout_and_core_divisions()
         self.assertEqual([config.tiling for config in solver.chosen], [_TILE_4] * 2)
@@ -3360,7 +3359,7 @@ class CompanionBufferPricingTest(TestCase):
 
 class CostDumpScoreTest(TestCase):
     """The cost dump's ``score_ns`` is what the search minimized: ``cost_expr``
-    plus the terms :meth:`SaCoOptimizingSolver._score` adds outside it."""
+    plus the terms :meth:`SAFamily._score` adds outside it."""
 
     def _solved(self):
         # A tiled alone with two untiled readers, so its output escapes.
@@ -3369,7 +3368,7 @@ class CostDumpScoreTest(TestCase):
             bufs.append(_run_buffer(name, position, _two_axis_space()))
             bufs[-1].parents = ["A"]
         cost_expr = 1e6 / bufs[0].sym_tile_counts[0, False]
-        solver = SaCoOptimizingSolver(bufs, 1 << 30, 128)
+        solver = SAFamilySolver(bufs, 1 << 30, 128)
         result = solver.plan_layout_and_core_divisions(cost_expr)
         return solver, cost_expr, result
 
@@ -3430,20 +3429,16 @@ class TestQuench(TestCase):
         buffers, cost_expr = self._graph()
         patches = [
             mock.patch.object(ts_config, "sencores", 32),
-            mock.patch.object(
-                SaCoOptimizingSolver, "_step", lambda self, *_: self._score()
-            ),
+            mock.patch.object(SAFamily, "_step", lambda self, *_: self._score()),
         ]
         if not quench:
             patches.append(
-                mock.patch.object(
-                    SaCoOptimizingSolver, "_quench", lambda self, _: self._score()
-                )
+                mock.patch.object(SAFamily, "_quench", lambda self, _: self._score())
             )
         with contextlib.ExitStack() as stack:
             for patch in patches:
                 stack.enter_context(patch)
-            planned = SaCoOptimizingSolver(
+            planned = SAFamilySolver(
                 buffers, size=512, alignment=1
             ).plan_layout_and_core_divisions(cost_expr)
         return [b.core_divisions[b.chosen_division].cores_used for b in planned]
@@ -3457,11 +3452,11 @@ class TestQuench(TestCase):
     def test_it_stops_at_its_budget(self):
         buffers, cost_expr = self._graph()
         with mock.patch.object(ts_config, "sencores", 32):
-            solver = SaCoOptimizingSolver(buffers, size=512, alignment=1)
+            solver = SAFamilySolver(buffers, size=512, alignment=1)
             solver.plan_layout_and_core_divisions(cost_expr)
             flips = []
             with mock.patch.object(
-                SaCoOptimizingSolver,
+                SAFamily,
                 "_flip_to",
                 lambda self, idx, config: flips.append(idx),
             ):

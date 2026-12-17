@@ -46,6 +46,11 @@ class BufferedFamily:
         """What the last solve's objective added to the cost expression, in ns."""
         return dict(self.solution.off_expression_ns) if self.solution else {}
 
+    def score_ns(self) -> float | None:
+        """The total the last solve minimized, in ns, where that is not the cost
+        expression alone."""
+        return self.solution.score_ns if self.solution else None
+
     def plan(
         self,
         cost_expr: sympy.Expr | None = None,

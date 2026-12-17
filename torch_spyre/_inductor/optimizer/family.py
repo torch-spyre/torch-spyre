@@ -194,7 +194,8 @@ def register_family(solver: str, family: Callable[[Hardware], Family]) -> None:
 
 def family_for(solver: str, hardware: Hardware) -> Family:
     """The family for a ``config.layout_solver`` value, made for ``hardware``."""
-    importlib.import_module("torch_spyre._inductor.optimizer.ortools_family")
+    for module in ("ortools_family", "sa_family"):
+        importlib.import_module(f"torch_spyre._inductor.optimizer.{module}")
     if solver not in FAMILIES:
         raise ValueError(f"layout_solver '{solver}' has no solver family")
     return FAMILIES[solver](hardware)
