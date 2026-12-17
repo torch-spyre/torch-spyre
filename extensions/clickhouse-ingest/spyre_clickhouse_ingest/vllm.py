@@ -286,6 +286,7 @@ def extract_rows(
     pr_number: int,
     arch: str = "x86_64",
     model: str = "",
+    device: str = "spyre",
 ) -> list[dict[str, Any]]:
     """The flat (results_v3-shaped) rows of every benchmark JSON in `results_dir`.
 
@@ -293,6 +294,11 @@ def extract_rows(
     the HUD reads); the native file adds only the metrics it lacks, so no measurement is
     stored twice. `model` names a benchmark whose records name none (a native file with no
     `.pytorch.json` sibling). The host resource sampler writes `{test_name}.host_resources.json`.
+
+    `device` is the stack these numbers came from, and becomes the `backend` column
+    (bench_entries). It defaults to the new stack, so every existing caller is unchanged;
+    `sendnn` is what lets the old stack's vLLM run land on the same benchmark_id as the new
+    stack's, which is what v_benchmark_backend_compare joins on.
     """
     rows = []
     ts = int(time.time() * 1000)
@@ -315,7 +321,7 @@ def extract_rows(
         repeat: str = "",
     ) -> None:
         info = {
-            "device": "spyre",
+            "device": device,
             "arch": arch,
             "hardware_type": "IBM_Spyre",
             "model": model,

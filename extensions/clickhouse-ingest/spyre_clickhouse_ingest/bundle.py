@@ -257,6 +257,8 @@ def vllm_rows(root: Path, meta: dict) -> list:
             str(root / "results"), perf.get("head_branch", ""), perf.get("head_sha", ""),
             "", "0", meta.get("workflow") or "vLLM Benchmark", 0, arch=meta["arch"],
             model=perf.get("model", ""),
+            # `or`, not a default: an absent key and an empty one both mean the new stack.
+            device=perf.get("device") or "spyre",
         )  # fmt: skip
 
 

@@ -1731,7 +1731,8 @@ def add_offline_options(parser) -> None:
     )
     g.add_argument("--perf", action="append", type=_pair, default=[],
                    help="vllm run context k=v: model, tensor_parallel, input_len, output_len, cards, "
-                   "head_sha, head_branch, state")  # fmt: skip
+                   "head_sha, head_branch, state, device (the stack measured; default spyre, "
+                   "sendnn for the old stack)")  # fmt: skip
     g.add_argument(
         "--from-bundle",
         default="",
