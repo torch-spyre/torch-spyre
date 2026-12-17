@@ -376,7 +376,7 @@ hardware.
 `cost_expr` once, then score each candidate by substituting its guess and evaluating. The two
 solvers differ in what "substitute and evaluate" compiles down to:
 
-- **CP-SAT (tabulated once, then searched)**: `_minimize_cost_expr`
+- **CP-SAT (tabulated once, then searched)**: `_lower_cost_expr`
   (`optimizer/ortools_family.py`) maps each sympy symbol straight onto a native OR-Tools
   decision variable (`sym_map[t.buffer.sym_is_lx.name] = t.in_buffer`, and similarly for
   `sym_core_divs`), then hands the whole expression to the constraint model

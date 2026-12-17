@@ -719,7 +719,7 @@ Those two modes minimize two different objectives:
   objective is instead the symbolic `cost_expr` the allocator builds from
   the analytical cost model -- predicted runtime, not traffic alone, so
   the matmul roofline term can pay for a spill.
-  `_minimize_cost_expr` (`optimizer/ortools_family.py`) maps each
+  `_lower_cost_expr` (`optimizer/ortools_family.py`) maps each
   sympy symbol onto the matching CP-SAT decision variable and lowers the
   whole expression into the constraint model via `lower_cost_with_tables`
   (`scratchpad/cpsat_table_lowering.py`): every cost value is computed in

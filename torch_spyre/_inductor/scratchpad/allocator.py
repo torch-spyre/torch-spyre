@@ -1160,7 +1160,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         # the annealer to the memory-only objective. Nothing downstream reports that, so
         # log it here -- with the traceback, since the message alone ("cannot determine
         # truth value of Relational") names no op, bundle or term -- and honour
-        # `_cpsat_warn_on_cost_expr` as `ortools_family._minimize_cost_expr` does.
+        # `_cpsat_warn_on_cost_expr` as `ortools_family._lower_cost_expr` does.
         # Without that escape hatch a TypeError from ordinary drift, say a signature
         # change or a None in a term, is a silent objective loss no test can fail on.
         inputs: CostInputs | None = None
