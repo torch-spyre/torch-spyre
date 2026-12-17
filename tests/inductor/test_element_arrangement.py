@@ -2292,6 +2292,96 @@ class TestEAShuffle:
         result = _run(fn, weights.to(DEVICE_NAME), reset_dynamo=True)
         assert_val(fn, (weights,), result)
 
+    # A float16 topk index has the rows on its stick, and its integer conversion
+    # runs through float32, so the index is DL16_TO_FP32 with the rows staggered.
+    _TOPK_EXPERTS, _TOPK_K = 32, 4
+
+    @classmethod
+    def _routing_scores(cls, rows):
+        # Every row a permutation: the top k has one right set of ids.
+        g = torch.Generator().manual_seed(rows)
+        perm = [torch.randperm(cls._TOPK_EXPERTS, generator=g) for _ in range(rows)]
+        return torch.stack(perm).half() / 128
+
+    @pytest.mark.parametrize("rows", [2, 8])
+    def test_gather_by_staggered_topk_index(self, rows):
+        """A gather reads a staggered index in STANDARD order (#6849).
+
+        At 8 rows the stagger moves rows 4 to 7, so each read another row's ids.
+        """
+
+        def fn(scores, table):
+            _, ids = torch.topk(scores, self._TOPK_K, dim=-1)
+            return table[ids.long()]
+
+        scores = self._routing_scores(rows)
+        table = _small_int_fp16((self._TOPK_EXPERTS, 64), 251)
+        args = (scores.to(DEVICE_NAME), table.to(DEVICE_NAME))
+        result = _run(fn, *args, reset_dynamo=True).cpu()
+        torch.testing.assert_close(result, fn(scores, table), atol=0, rtol=0)
+
+    def test_widen_staggered_topk_index_onto_stick(self):
+        """A copy that moves the stick of a staggered index shuffles it first.
+
+        Widening the index onto a stick (an MoE decode builds its gather address
+        this way) makes the new dim the stick; the copy cannot un-stagger the
+        index along it. One routed row is padded to two, as for one token.
+        """
+
+        def fn(scores):
+            _, ids = torch.topk(scores.expand(2, -1).contiguous(), self._TOPK_K, dim=-1)
+            return ids.long()[:1][..., None].expand(1, self._TOPK_K, 64).contiguous()
+
+        scores = self._routing_scores(1)
+        result = _run(fn, scores.to(DEVICE_NAME), reset_dynamo=True).cpu()
+        assert torch.equal(result, fn(scores))
+
+    def test_index_copy_by_staggered_topk_index(self):
+        """A scatter by a topk index writes each source row to its expert's row.
+
+        One routed row is padded to two, as for one token. Its index is not
+        staggered across the row it keeps, so this guards the scatter path rather
+        than needing the shuffle.
+        """
+
+        def fn(scores, src):
+            _, ids = torch.topk(scores.expand(2, -1).contiguous(), self._TOPK_K, dim=-1)
+            dst = torch.zeros(
+                self._TOPK_EXPERTS, 64, dtype=src.dtype, device=src.device
+            )
+            return dst.index_copy(0, ids.long()[0], src)
+
+        scores = self._routing_scores(1)
+        src = _small_int_fp16((self._TOPK_K, 64), 97)
+        args = (scores.to(DEVICE_NAME), src.to(DEVICE_NAME))
+        result = _run(fn, *args, reset_dynamo=True).cpu()
+        assert torch.equal(result, fn(scores, src))
+
+    @expects_raise
+    def test_unshuffled_staggered_index_fails_validation(self):
+        """Validation rejects a gather that would read a staggered index.
+
+        With the index rule off, the gather keeps the staggered topk index, and
+        the compile must fail rather than read another row's ids. Caches are off:
+        a cached kernel for the same gather would skip the passes.
+        """
+
+        def fn(scores, table):
+            _, ids = torch.topk(scores, self._TOPK_K, dim=-1)
+            return table[ids.long()]
+
+        scores = self._routing_scores(8)
+        table = _small_int_fp16((self._TOPK_EXPERTS, 64), 251)
+        args = (scores.to(DEVICE_NAME), table.to(DEVICE_NAME))
+        with (
+            torch._inductor.config.patch(force_disable_caches=True),
+            mock.patch.object(
+                element_arrangement, "_staggered_index_targets", return_value={}
+            ),
+            pytest.raises(InductorError, match="reads a staggered index"),
+        ):
+            _run(fn, *args, reset_dynamo=True)
+
     # Consumers of the sliced staggered operand beyond the elementwise add
     # (#6875 review): the reductions read it down the rows and along the
     # stick, so the restickified fp32 input must be sized for the stick dim
