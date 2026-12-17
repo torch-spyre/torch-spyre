@@ -53,7 +53,6 @@ from torch_spyre._inductor.pass_utils import (
 )
 from torch_spyre._inductor.optimizer.builder import (
     committed_core_division,
-    layout_facts,
     stick_host_dim,
 )
 from torch_spyre._inductor.optimizer.division_frame import DivisionFrame
@@ -85,6 +84,7 @@ from torch_spyre._inductor.optimizer.nodes import (
     ReductionNode,
     ScanNode,
     ScatterNode,
+    layout_facts,
     restrictions,
 )
 from torch_spyre._inductor.optimizer.steps import (
