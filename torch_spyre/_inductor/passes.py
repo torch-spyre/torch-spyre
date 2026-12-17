@@ -115,7 +115,6 @@ from .loop_node import (
     build_pending_loop_nodes,
     expand,
     has_loop_nodes,
-    known_loop_free,
 )
 from . import loop_scheduler
 from .dedup_constants import dedup_and_promote_constants
@@ -488,9 +487,7 @@ def _flat_operations(graph: GraphLowering, pass_name: str) -> Iterator[None]:
     """
     real = graph.operations
     if not has_loop_nodes(real):
-        # No view to install; mark the list so flat_view need not rescan it.
-        with known_loop_free(real):
-            yield
+        yield
         return
     view = OpsView(real)
     graph.operations = view
