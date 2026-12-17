@@ -340,7 +340,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
     constexpr auto dtype = [](deeptools::DataFormats format) {
       return static_cast<uint8_t>(static_cast<int>(format) + 1);
     };
-    emitRuntime(AIUPTI_RUNTIME_TRACE_CBID_DATA_CONVERT, 51, 0);
+    emitRuntime(AIUPTI_RUNTIME_TRACE_CBID_DATA_CONVERT, 51, 2048);
     syntheticApi.runtime.back().direction = AIUPTI_ACTIVITY_MEMCPY_KIND_HTOD;
     syntheticApi.runtime.back().dtype_src =
         dtype(deeptools::DataFormats::IEEE_FP32);

@@ -634,8 +634,11 @@ inline void addCollEventMetadata(trace_activity_type& trace_activity,
 }
 
 // Collective a host span did work for (e.g. the artifact load an allreduce
-// triggered). Not a correlation ID, so it never links host and device records.
-// Newer than the other runtime fields, so detected rather than assumed.
+// triggered), as collective_id: the same key, and the same value, that the
+// collective's invocation span and device records carry, so one filter finds
+// all of them. Not a correlation ID, so it never links host and device
+// records. Newer than the other runtime fields, so detected rather than
+// assumed.
 template <class T, class = void>
 struct HasRuntimeCollIdField : std::false_type {};
 template <class T>
@@ -649,7 +652,7 @@ inline void addRuntimeCollIdMetadata(trace_activity_type& trace_activity,
                                      const aiupti_activity_type* activity) {
   if constexpr (HasRuntimeCollIdField<aiupti_activity_type>::value) {
     if (activity->has_coll_id != 0) {
-      trace_activity->addMetadata("coll_id", activity->coll_id);
+      trace_activity->addMetadata("collective_id", activity->coll_id);
     }
   }
 }
@@ -854,9 +857,11 @@ void AiuptiActivityProfilerSession::handleRuntimeActivity(
       runtime_activity->addMetadata("fence_size", activity->data);
       break;
 
+    // flex saturates data at UINT32_MAX for SUBMIT_DMA and P2P_RDMA_SEND.
     case AIUPTI_RUNTIME_TRACE_CBID_P2P_RDMA_SEND:
     case AIUPTI_RUNTIME_TRACE_CBID_SUBMIT_DMA:
     case AIUPTI_RUNTIME_TRACE_CBID_ARTIFACT_LOAD_TO_DEVICE:
+    case AIUPTI_RUNTIME_TRACE_CBID_DATA_CONVERT:  // The converted size.
       runtime_activity->addMetadata("bytes", activity->data);
       break;
 

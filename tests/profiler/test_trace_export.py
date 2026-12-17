@@ -163,7 +163,8 @@ def test_runtime_data_metadata(native_traces):
     assert unicast["args"]["bytes"] == 1024
     for correlation in (45, 46, 47):
         assert spans[correlation]["args"]["wsi_id"] == 7
-    # Only invocation spans carry collective_id, equal to their correlation.
+    # Of a collective's own spans, only invocation spans carry collective_id,
+    # equal to their correlation.
     assert spans[47]["args"]["collective_id"] == 47
     assert "collective_id" not in spans[45]["args"]
     assert "collective_id" not in spans[46]["args"]
@@ -171,17 +172,20 @@ def test_runtime_data_metadata(native_traces):
     assert reduce_scatter["name"] == "aiuCommsCollReduceScatter"
     assert reduce_scatter["args"]["wsi_id"] == 8
     assert reduce_scatter["args"]["collective_id"] == 50
+    # An artifact load carries the collective it worked for under the same key.
     tagged, untagged = spans[48], spans[49]
     assert tagged["name"] == "aiuCommsArtifactLoad"
-    assert tagged["args"]["coll_id"] == 0
+    assert tagged["args"]["collective_id"] == 0
     assert tagged["args"]["bytes"] == 4096
-    assert "coll_id" not in untagged["args"]
+    assert "collective_id" not in untagged["args"]
+    assert "coll_id" not in tagged["args"]
     # Conversions name each data format; 0 is "none", and an unknown value is
     # shown as the raw field. No direction or format means neither key.
     convert = spans[51]
     assert convert["name"] == "aiuDataConvert"
     assert convert["args"]["direction"] == "HtoD"
     assert convert["args"]["dtype"] == "IEEE_FP32->SEN169_FP16"
+    assert convert["args"]["bytes"] == 2048
     assert spans[52]["args"]["direction"] == "DtoH"
     assert spans[52]["args"]["dtype"] == "none->SEN169_FP16"
     assert spans[53]["args"]["dtype"] == "250->none"
