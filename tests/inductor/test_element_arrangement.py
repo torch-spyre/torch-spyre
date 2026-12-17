@@ -34,6 +34,7 @@ import torch
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.exc import InductorError
 from torch._inductor.ir import ComputedBuffer, Pointwise
+from torch._inductor.utils import fresh_cache
 from torch._inductor.virtualized import V
 from torch_spyre._C import (
     ElementArrangement,
@@ -42,6 +43,8 @@ from torch_spyre._C import (
 )
 from torch_spyre._inductor.constants import DEVICE_NAME
 from torch_spyre._inductor.dtype_ops import DtypeOpTable
+from torch_spyre._inductor import config as spyre_config
+from torch_spyre._inductor import element_arrangement
 from torch_spyre._inductor.element_arrangement import validate_ops
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.propagate_hints import spyre_hint
@@ -1096,6 +1099,105 @@ def test_fp32_reduction_cast_into_matmul(tokens, fp16):
     torch.testing.assert_close(result.cpu(), fn(y, w, m), rtol=0, atol=0)
 
 
+def _ternary(shape, seed):
+    # Values in {-1, 0, 1}: a matmul over K <= 128 sums to an integer of
+    # magnitude <= 128, exact in bf16 and DLFloat16.
+    g = torch.Generator().manual_seed(seed)
+    return torch.randint(-1, 2, shape, generator=g).float()
+
+
+def _one_hot_rows(rows, cols, seed):
+    # One 1 per row, so x @ y selects rows of y and keeps its values exact.
+    g = torch.Generator().manual_seed(seed)
+    picks = torch.randint(0, cols, (rows,), generator=g)
+    return torch.nn.functional.one_hot(picks, cols).float()
+
+
+# K and N on and off whole 64-element sticks. An N of whole sticks lets the output
+# keep a staggered y's order; otherwise y is shuffled first.
+_MATMUL_KN = [(128, 128), (100, 128), (128, 100), (128, 65)]
+
+
+@pytest.mark.parametrize("k, n", _MATMUL_KN, ids=lambda v: str(v))
+@pytest.mark.parametrize(
+    "x_staggered, y_staggered",
+    [(True, False), (False, True), (True, True)],
+    ids=["staggered_x", "staggered_y", "staggered_both"],
+)
+@pytest.mark.parametrize(
+    "fp16", DtypeOpTable.fp16_types(), ids=lambda dt: str(dt).replace("torch.", "")
+)
+def test_matmul_of_staggered_operands(x_staggered, y_staggered, k, n, fp16):
+    """A matmul reads an on-device fp32 -> fp16 cast as either operand.
+
+    A staggered x is shuffled, and a staggered y is read in place when N is whole
+    sticks, the output then keeping y's order.
+    """
+    torch._dynamo.reset()
+    x32, y32 = _ternary((64, k), 0), _ternary((k, n), 1)
+    x = x32 if x_staggered else x32.to(fp16)
+    y = y32 if y_staggered else y32.to(fp16)
+
+    def fn(x, y):
+        return x.to(fp16) @ y.to(fp16)
+
+    result = torch.compile(fn, dynamic=False)(x.to(DEVICE_NAME), y.to(DEVICE_NAME))
+    in_place = y_staggered and n % 64 == 0
+    assert_ea(
+        result,
+        ElementArrangement.FP32_TO_DL16 if in_place else ElementArrangement.STANDARD,
+    )
+    assert torch.equal(result.cpu(), (x32 @ y32).to(fp16))
+
+
+@pytest.mark.parametrize("k", [128, 100])
+def test_matmul_of_a_staggered_value_with_itself(k):
+    """s @ s on one staggered buffer: shuffling it for x shuffles y too."""
+    torch._dynamo.reset()
+    s32 = _ternary((k, k), 2)
+
+    def fn(s):
+        s16 = s.to(torch.float16)
+        return s16 @ s16
+
+    result = torch.compile(fn, dynamic=False)(s32.to(DEVICE_NAME))
+    assert_ea(result, ElementArrangement.STANDARD)
+    assert torch.equal(result.cpu(), (s32 @ s32).half())
+
+
+# Consumers of x @ y_staggered, an output in y's staggered order. x selects rows of
+# y, so every value stays exact.
+_STAGGERED_MATMUL_CONSUMERS = {
+    "add_broadcast": lambda out, x, p: out + x[:, :1],
+    "sum_along_stick": lambda out, x, p: out.sum(-1),
+    "upcast": lambda out, x, p: out.float() * 2,
+    "matmul_as_x": lambda out, x, p: out @ p,
+    "matmul_as_y": lambda out, x, p: p[: out.shape[0], : out.shape[0]] @ out,
+    "bmm_as_y": lambda out, x, p: torch.bmm(
+        torch.stack([x, x]), torch.stack([out, out])
+    ),
+}
+
+
+@pytest.mark.parametrize("program", list(_STAGGERED_MATMUL_CONSUMERS))
+def test_consumers_of_matmul_output_in_staggered_order(program):
+    """The op reading a matmul output that keeps y's staggered order."""
+    torch._dynamo.reset()
+    consume = _STAGGERED_MATMUL_CONSUMERS[program]
+    x = _one_hot_rows(64, 64, 3).half()
+    y32 = _ternary((64, 128), 4)
+    p = _one_hot_rows(128, 128, 5).half()
+
+    def fn(x, y, p):
+        return consume(x @ y.to(torch.float16), x, p)
+
+    result = torch.compile(fn, dynamic=False)(
+        x.to(DEVICE_NAME), y32.to(DEVICE_NAME), p.to(DEVICE_NAME)
+    )
+    expected = consume(x.float() @ y32, x.float(), p.float())
+    assert torch.equal(result.cpu().float(), expected.float())
+
+
 @pytest.mark.parametrize("n", [1, 8, 33, 100])
 def test_float_of_mask_from_upcast_keeps_its_arrangement(n):
     """A bool computed from a staggered value is stored in fp32 sticks, so
@@ -2106,6 +2208,36 @@ class TestEAShuffle:
             reset_dynamo=True,
             tol=self._STICK_REDUCTION_TOL.get(program),
         )
+
+    @expects_raise
+    @_FP16
+    @pytest.mark.parametrize(
+        "ea", [EA.DL16_TO_FP32, EA.FP32_TO_DL16], ids=["dl16_to_fp32", "fp32_to_dl16"]
+    )
+    @pytest.mark.parametrize("validate", [True, False], ids=["validate", "no_validate"])
+    def test_unshuffled_staggered_stick_reduction_is_refused(self, validate, ea, fp16):
+        """A stick reduction that reads padding lanes is refused, not miscompiled.
+
+        With the shuffle pass's stick-reduction rule disabled, the sum reaches
+        codegen over a staggered stick of 100 elements. It must be refused with
+        ``SPYRE_VALIDATE_OP_SPECS`` on or off. A fresh cache keeps a program compiled
+        with the rule from being reused, as the cache key does not see the patch.
+        """
+        with (
+            fresh_cache(),
+            mock.patch.object(
+                element_arrangement, "_staggered_stick_reductions", return_value=set()
+            ),
+            mock.patch.object(spyre_config, "validate_op_specs", validate),
+            pytest.raises(InductorError, match="reads padding lanes"),
+        ):
+            self._check(
+                self._cast_then(lambda x, y: x.sum(dim=-1)),
+                (4, 100),
+                fp16,
+                ea,
+                reset_dynamo=True,
+            )
 
     SCAN_PROGRAMS = {
         "scan": lambda x, y: torch.ops.spyre.non_zero_pos_to_idx(
