@@ -279,7 +279,7 @@ def _relayout_candidate_costs(place_parent_in_body):
     parent has no loop membership; it is placed in a 4-trip body or at top level.
     """
     from torch_spyre._inductor.loop_node import LoopNode
-    from torch_spyre._inductor.scratchpad import allocator as allocator_module
+    from torch_spyre._inductor.optimizer import relayout_edges
     from torch_spyre._inductor.scratchpad.lx_relayout import RelayoutPrice
 
     def op(name):
@@ -337,9 +337,9 @@ def _relayout_candidate_costs(place_parent_in_body):
                 "lx_solver_relayout_groups_per_edge": 0,
             }
         ),
-        mock.patch.multiple(allocator_module, **patches),
+        mock.patch.multiple(relayout_edges, **patches),
         mock.patch.object(
-            allocator_module,
+            relayout_edges,
             "views_for_divisions",
             side_effect=lambda *a, **k: next(views),
         ),

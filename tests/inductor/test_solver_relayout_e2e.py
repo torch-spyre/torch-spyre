@@ -40,6 +40,7 @@ import torch_spyre  # noqa: F401
 from torch_spyre._inductor import config
 from torch_spyre._inductor.scratchpad import allocator as alloc_mod
 from torch_spyre._inductor.optimizer import apply_plan as apply_plan_mod
+from torch_spyre._inductor.optimizer import relayout_edges as relayout_edges_mod
 from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
 
 
@@ -2365,7 +2366,7 @@ def test_shortlist_prices_a_consumer_with_dynamic_rows(monkeypatch, coopt):
     Symbol, which once failed to multiply (TypeError), so the allocator fell
     back to the copy cost alone on every such edge."""
     calls, errors = [], []
-    price = alloc_mod.relayout_consumer_costs
+    price = relayout_edges_mod.relayout_consumer_costs
 
     def spy(*args, **kwargs):
         try:
@@ -2376,7 +2377,7 @@ def test_shortlist_prices_a_consumer_with_dynamic_rows(monkeypatch, coopt):
         calls.append(result)
         return result
 
-    monkeypatch.setattr(alloc_mod, "relayout_consumer_costs", spy)
+    monkeypatch.setattr(relayout_edges_mod, "relayout_consumer_costs", spy)
 
     def fn(x, w):
         return torch.neg(x + torch.relu(w))
