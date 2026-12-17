@@ -729,6 +729,13 @@ def test_projection_declines_without_a_universal_proof(
         ]
 
 
+def _prepared(allocator, graph, program):
+    """The solve's buffers for ``graph``, built as ``plan_allocation`` builds them:
+    the optimization graph first, then the buffers read from it."""
+    allocator._build_optimization_graph(graph, [], program=program)
+    return allocator._prepare_buffers(graph, program=program)
+
+
 def test_real_allocator_keeps_proven_priced_direct_read_candidates(
     staged_transport_graph,
 ):
@@ -752,7 +759,7 @@ def test_real_allocator_keeps_proven_priced_direct_read_candidates(
     # No hand-built menu: go through the same candidate, clone and relayout
     # construction as the real joint solve.
     program = LoopProgram(graph.operations, input_names=())
-    buffers = allocator._prepare_buffers(graph, program=program)
+    buffers = _prepared(allocator, graph, program)
     actual = next(buf for buf in buffers if buf.name == consumer.name)
     assert actual.core_divisions == ordinary
     solver = CpSatLayoutSolver(buffers, allocator.size)
@@ -804,7 +811,7 @@ def test_a_projected_direct_read_is_priced_with_its_consumer_s_executions(
     monkeypatch.setattr(cost_features, "extract_op_features", spy)
     allocator = CoOptimizingAllocator(CpSatLayoutSolver, size=2**20)
     with config.patch({"_cpsat_warn_on_cost_expr": False}):
-        buffers = allocator._prepare_buffers(graph, program=program)
+        buffers = _prepared(allocator, graph, program)
         allocator._solve(
             CpSatLayoutSolver(buffers, allocator.size), graph, program=program
         )
@@ -929,12 +936,14 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
             )
         if failure == "core_budget":
             with pytest.raises(AssertionError, match="fixed direct-read division over"):
-                allocator._prepare_buffers(
-                    graph, program=LoopProgram(graph.operations, input_names=())
+                _prepared(
+                    allocator,
+                    graph,
+                    LoopProgram(graph.operations, input_names=()),
                 )
             return
-        buffers = allocator._prepare_buffers(
-            graph, program=LoopProgram(graph.operations, input_names=())
+        buffers = _prepared(
+            allocator, graph, LoopProgram(graph.operations, input_names=())
         )
         actual = next(buf for buf in buffers if buf.name == consumer.name)
         assert actual.core_divisions == [am._fixed_core_division(consumer)]

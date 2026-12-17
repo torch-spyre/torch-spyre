@@ -107,6 +107,7 @@ from torch_spyre._inductor.optimizer.buffer_reader import (
     residency_reason,
 )
 from torch_spyre._inductor.optimizer.graph import OutPort, SpyreOptimizationGraph
+from torch_spyre._inductor.optimizer.solve_facts import SolveReadOptions
 from torch_spyre._inductor.work_division import Axis, CoreDivision
 from torch_spyre._inductor.optimizer.nodes import OpaqueNode, PointwiseNode
 from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
@@ -3854,13 +3855,19 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                     side_effect=lambda op: self.rw[op],
                 )
             )
-            stack.enter_context(
-                patch.object(
-                    allocator,
-                    "_residency_by_buf",
-                    side_effect=lambda *a, **k: residency,
-                )
-            )
+            for name, kwargs in (
+                ("mem_usage_by_buf", {"return_value": mem_usage}),
+                (
+                    "residency_reasons",
+                    {"side_effect": lambda graph, names, **k: dict(residency)},
+                ),
+                (
+                    "joint_in_place_candidates",
+                    {"return_value": {name: [] for name in mem_usage}},
+                ),
+                ("clone_at_graph_boundaries", {"return_value": True}),
+            ):
+                stack.enter_context(patch.object(reader_module, name, **kwargs))
             stack.enter_context(
                 patch.object(
                     allocator, "_cd_parent_relayouts", side_effect=lambda *a, **k: {}
@@ -3876,10 +3883,18 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             )
 
             program = LoopProgram(graph)
-            plans = allocator_module.validated_drain_plans(
+            plans = boundary_clones_module.validated_drain_plans(
                 graph, division_is_fixed=False, program=program
             )
             allocator._validated_drain_plans = plans
+            with patch.object(
+                reader_module, "validated_drain_plans", return_value=plans
+            ):
+                allocator._optimization_graph = SpyreOptimizationGraph(
+                    solve=reader_module.read_solve_facts(
+                        graph, SolveReadOptions(program), division_is_fixed=False
+                    )
+                )
             built = allocator._build_cd_bound_buffers(
                 graph,
                 {},
@@ -3947,7 +3962,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             "consumer": {"size": 256, "op_inputs": ["update"]},
             "tail": {"size": 256, "op_inputs": []},
         }
-        # The verdicts _residency_by_buf gives these ops: the plan clears the
+        # The verdicts residency_by_buffer gives these ops: the plan clears the
         # storage's "graph output mutated after production" refusal
         # (TestLoopCarryLxEligibility covers that branch); the update is a
         # mutation alias, never an LX buffer itself.
@@ -4082,9 +4097,11 @@ class TestResidencyEdgeMatching(unittest.TestCase):
         self.divisions.update(tail=divisions["tail"], out=divisions["out"])
 
         def run(with_plan):
-            real_plans = allocator_module.validated_drain_plans
+            real_plans = boundary_clones_module.validated_drain_plans
             plans_fn = real_plans if with_plan else (lambda *a, **k: {})
-            with patch.object(allocator_module, "validated_drain_plans", plans_fn):
+            with patch.object(
+                boundary_clones_module, "validated_drain_plans", plans_fn
+            ):
                 return self._plan_solve_push(graph, divisions, mem_usage, residency)
 
         with self.subTest("the collective and its followers are drained"):
@@ -4156,7 +4173,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                     allocator_module, "clone_at_graph_boundaries", return_value=True
                 ),
             ):
-                return allocator_module.validated_drain_plans(
+                return boundary_clones_module.validated_drain_plans(
                     graph,
                     division_is_fixed=False,
                     program=LoopProgram(graph),

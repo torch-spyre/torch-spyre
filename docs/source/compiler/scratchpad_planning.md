@@ -92,7 +92,7 @@ measured result is fixed per-bundle overhead.
 The four stages map onto code under `torch_spyre/_inductor/scratchpad/`:
 LX-eligible op outputs (stage 2), in-place reuse (stage 3), and
 input-boundary cloning (stage 4), which `ScratchpadAllocator` performs
-inline via `_eligible_clone_inputs`, gated by `clone_at_graph_boundaries()`.
+inline via `eligible_clone_inputs`, gated by `clone_at_graph_boundaries()`.
 
 ## Assumptions
 
@@ -311,7 +311,7 @@ the graph input and graph output, for `3MN` bytes total, a 62% reduction.
 
 **Stage 4, clone the input to LX.** The graph input is read by several
 ops. Without a clone each reader would re-fetch from HBM.
-`ScratchpadAllocator._eligible_clone_inputs` detects multi-use inputs that
+`eligible_clone_inputs` (in `optimizer/solver_inputs.py`) detects multi-use inputs that
 fit in LX and inserts a `clone` op at the front of the graph, gated by
 `clone_at_graph_boundaries()`. The clone reads HBM once and
 writes LX; every subsequent op reads from LX. After stage 4 total HBM is
@@ -397,7 +397,7 @@ scratchpad_planning(graph, allocator=ScratchpadAllocator())
 `ScratchpadAllocator` runs the following pipeline:
 
 1. **Input-boundary cloning.** When `clone_at_graph_boundaries()` is set,
-   `_eligible_clone_inputs` walks graph inputs and inserts a `clone` for any
+   `eligible_clone_inputs` walks graph inputs and inserts a `clone` for any
    HBM input that is read more than once *and* fits on LX. The clone output
    becomes a fresh LX-eligible buffer. An input the graph writes in place is
    never cloned: the write lands in HBM, so the clone would go stale for every

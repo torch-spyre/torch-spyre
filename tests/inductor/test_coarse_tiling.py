@@ -59,6 +59,7 @@ from torch.utils._ordered_set import OrderedSet
 from torch_spyre._C import DataFormats
 from torch_spyre._inductor import loop_queries as loop_queries_module
 from torch_spyre._inductor.loop_queries import LoopProgram
+from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
 from torch_spyre._inductor import config
 from torch_spyre._inductor.codegen.bundle import generate_bundle
 from torch_spyre._inductor.codegen.compute_ops import SymbolKind
@@ -8836,12 +8837,17 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         """A post-loop reader cannot reuse a carry kept live for its drain."""
         from collections import namedtuple
 
+        from torch_spyre._inductor.optimizer import buffer_reader as reader_module
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
         from torch_spyre._inductor.scratchpad import utils as utils_module
         from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
         from torch_spyre._inductor.scratchpad.plan_solver import (
             CoreDivisionAndTiling,
             _check_in_place_relationships,
+        )
+        from torch_spyre._inductor.scratchpad.utils import (
+            buffer_lifetimes,
+            liveness,
         )
 
         ops = [
@@ -8879,10 +8885,14 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         )
 
         allocator = CoOptimizingAllocator(CpSatLayoutSolver, size=4096)
+        allocator._optimization_graph = SpyreOptimizationGraph()
         allocator._validated_drain_plans = {
             "carry": SimpleNamespace(storage_name="carry", collective=None)
         }
         divisions = {op.name: [CoreDivisionAndTiling(splits={})] for op in ops}
+        mem_usage = {
+            name: {"size": 128, "op_inputs": reads} for name, reads in inputs.items()
+        }
         with (
             patch.object(utils_module, "op_read_writes", side_effect=read_writes),
             patch.object(allocator_module, "op_read_writes", side_effect=read_writes),
@@ -8896,10 +8906,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             patch.object(
                 allocator_module,
                 "mem_usage_by_buf",
-                return_value={
-                    name: {"size": 128, "op_inputs": reads}
-                    for name, reads in inputs.items()
-                },
+                return_value=mem_usage,
             ),
             patch.object(
                 allocator_module,
@@ -8907,14 +8914,22 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
                 side_effect=lambda op: inputs[op.name],
             ),
             patch.object(
-                allocator, "_residency_by_buf", return_value=dict.fromkeys(by_name)
+                reader_module,
+                "op_inputs_good_for_lx_inplace",
+                side_effect=lambda op: inputs[op.name],
+            ),
+            patch.object(
+                allocator_module,
+                "residency_by_buffer",
+                return_value=dict.fromkeys(by_name),
             ),
             patch.object(allocator, "_parent_residency_edges", return_value={}),
             patch.object(allocator, "_cd_parent_matches", return_value={}),
             patch.object(allocator, "_cd_parent_relayouts", return_value={}),
         ):
-            in_place = allocator._determine_in_place_division_invariant(
-                graph, program=LoopProgram(graph.operations, input_names=())
+            program = LoopProgram(graph.operations, input_names=())
+            in_place = reader_module.joint_in_place_candidates(
+                graph, mem_usage, liveness(program), buffer_lifetimes(program)
             )
             self.assertEqual(in_place["reader"], ["carry"])
             built = allocator._build_cd_bound_buffers(
@@ -8931,46 +8946,26 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         self.assertEqual(buffers["reader"].in_place_parents, [])
         self.assertEqual(buffers["tail"].in_place_parents, ["reader"])
 
-    def test_in_place_division_invariant_rejects_a_stale_program(self):
-        """The site checks its program: an op inserted after the program was
-        built raises, naming the site, instead of pricing the old graph."""
-        from torch_spyre._inductor.scratchpad import allocator as allocator_module
-        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
-            CpSatLayoutSolver,
-        )
-
-        ops = [_LoopOp("a"), _LoopOp("b")]
-        graph = SimpleNamespace(operations=ops, graph_input_names=[])
-        program = LoopProgram(graph.operations, input_names=())
-        ops.insert(1, _LoopOp("x"))
-        allocator = CoOptimizingAllocator(CpSatLayoutSolver, size=4096)
-        with (
-            patch.dict(os.environ, {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
-            patch.object(allocator_module, "mem_usage_by_buf", return_value={}),
-            patch.object(
-                allocator_module, "op_inputs_good_for_lx_inplace", return_value=[]
-            ),
-            self.assertRaisesRegex(
-                RuntimeError, "_determine_in_place_division_invariant.*stale"
-            ),
-        ):
-            allocator._determine_in_place_division_invariant(graph, program=program)
-
     def test_read_solve_facts_rejects_a_stale_program(self):
-        """The placement path's read checks its program before reading uses."""
+        """The read checks its program before reading uses, on either path."""
         from torch_spyre._inductor.optimizer.buffer_reader import read_solve_facts
         from torch_spyre._inductor.optimizer.solve_facts import SolveReadOptions
 
-        ops = [_LoopOp("a"), _LoopOp("b")]
-        graph = SimpleNamespace(operations=ops, graph_input_names=[])
-        program = LoopProgram(graph.operations, input_names=())
-        ops.insert(1, _LoopOp("x"))
-        with (
-            patch.dict(os.environ, {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
-            self.assertRaisesRegex(RuntimeError, "read_solve_facts.*stale"),
-        ):
-            read_solve_facts(graph, SolveReadOptions(program))
+        for division_is_fixed in (True, False):
+            ops = [_LoopOp("a"), _LoopOp("b")]
+            graph = SimpleNamespace(operations=ops, graph_input_names=[])
+            program = LoopProgram(graph.operations, input_names=())
+            ops.insert(1, _LoopOp("x"))
+            with (
+                self.subTest(division_is_fixed=division_is_fixed),
+                patch.dict(os.environ, {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
+                self.assertRaisesRegex(RuntimeError, "read_solve_facts.*stale"),
+            ):
+                read_solve_facts(
+                    graph,
+                    SolveReadOptions(program),
+                    division_is_fixed=division_is_fixed,
+                )
 
     def test_build_cd_bound_buffers_rejects_a_stale_program(self):
         """The co-opt path's per-plan site checks its program before reading

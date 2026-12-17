@@ -392,7 +392,7 @@ class ReferencePermutationBasedLayoutSolver:
                     # exactly one tick, the child's first. Both in-place
                     # candidate generators upstream enforce it
                     # (``buffer_reader.placement_in_place_candidates`` and
-                    # ``_determine_in_place_division_invariant``), and
+                    # ``joint_in_place_candidates``), and
                     # ``_check_in_place_relationships`` re-checks it. The
                     # native packer relies on it and rejects a violation here,
                     # so the oracle must reject the same plans.
