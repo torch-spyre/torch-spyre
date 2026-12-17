@@ -82,6 +82,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
 from torch_spyre._inductor.cost_model import CostParams
 from torch_spyre._inductor.optimizer.cost import idle_core_tiebreak
 from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
+from torch_spyre._inductor.optimizer.family_buffers import write_decisions
 from synthetic_cooptimization_graphs import synthetic_graphs
 from utils_inductor import (
     ir_computed_buffer,
@@ -165,6 +166,11 @@ def _primed(buffers, capacity):
     solver._prepare()
     solver._begin_restart(0)
     return solver
+
+
+def _write_back(solver):
+    """Commit the state a primed solver holds to its buffers, as a solve does."""
+    write_decisions(solver._solution(), solver._bufs)
 
 
 def _baseline_score(buffers, capacity):
@@ -365,7 +371,7 @@ class BaselineGuaranteeTest(TestCase):
                 )
 
     def test_best_score_describes_the_state_written_back(self):
-        """``best_score`` is published beside the state ``_write_back`` walks, so
+        """``best_score`` is published beside the state ``_solution`` reads, so
         re-scoring the solver's own live state must reproduce it exactly. This is
         what an aliased best-seen snapshot would break: the engine would report a
         score for a layout it had since overwritten."""
@@ -2379,7 +2385,7 @@ class ConfigStateTest(TestCase):
         # The split map is still the identity of the position that owns it, so a
         # generated config, which is keyed by one, meets the entry it names.
         self.assertEqual(configs[1].key, _canonical_key(configs[1].division))
-        self.assertEqual(solver._menu_position(0, configs[2]), 2)
+        self.assertEqual(solver._known_menu_position(0, configs[2]), 2)
 
 
 def _axis_div(**factors):
@@ -2675,7 +2681,7 @@ class GeneratedWriteBackTest(TestCase):
         config = source.config_for(_axis_div(d0=4, d1=2))
         self.assertIsNone(config.menu_index)
         solver.chosen = [config]
-        solver._write_back()
+        _write_back(solver)
         self.assertEqual(len(buf.core_divisions), len(_TWO_AXIS_MENU))
         self.assertEqual(
             buf.core_divisions[buf.chosen_division].label,
@@ -2694,7 +2700,7 @@ class GeneratedWriteBackTest(TestCase):
         self.assertIn(twin.label, [d.label for d in _TWO_AXIS_MENU])
         tiled = CoreDivisionAndTiling(splits=dict(twin.splits), tiling=_TILE_4)
         solver.chosen = [solver._sources[0].config_for(tiled)]
-        solver._write_back()
+        _write_back(solver)
         self.assertEqual(len(buf.core_divisions), len(_TWO_AXIS_MENU) + 1)
         self.assertEqual(buf.chosen_division, len(_TWO_AXIS_MENU))
         chosen = buf.core_divisions[buf.chosen_division]
@@ -2708,7 +2714,7 @@ class GeneratedWriteBackTest(TestCase):
         solver = _primed([buf], 1 << 30)
         config = solver._sources[0].config_for(_axis_div(d0=4, d1=2))
         solver.chosen = [config]
-        solver._write_back()
+        _write_back(solver)
         self.assertEqual(buf.chosen_division, 2)
         self.assertEqual(buf.core_divisions[2].label, _axis_div(d0=4, d1=2).label)
 
