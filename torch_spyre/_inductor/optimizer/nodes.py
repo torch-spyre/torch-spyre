@@ -44,10 +44,12 @@ from torch_spyre._inductor.constants import (
 from torch_spyre._inductor.core_mapping import PerCoreView
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.ir import FixedTiledLayout
+from torch_spyre._inductor.loop_facts import enclosing_loops
 from torch_spyre._inductor.loop_node import LoopCarryRecord
 from torch_spyre._inductor.pass_utils import (
     _is_matmul_op,
     concretize_expr,
+    direct_read_source_dep,
     find_matmul_generated_var,
     find_reduction_var,
     find_scan_var,
@@ -416,6 +418,27 @@ def _single(deps: list[MemoryDep], what: str, op: ComputedBuffer) -> MemoryDep:
     return deps[0]
 
 
+# A source-compatible division can use fewer cores than the staged path.  The
+# saved copy executes once per enclosing loop trip, so only steer work division
+# toward its direct form once there are enough executions to amortize that
+# tradeoff.  The two-trip boundary is deliberately conservative: naturally
+# compatible direct reads remain eligible, while this rule intervenes only to
+# change an otherwise-selected division.
+MIN_DIRECT_READ_TRIPS = 3
+
+
+def _loop_trips(op: ComputedBuffer) -> int:
+    """How many times the op's enclosing loops run it; 1 when a trip count is not a
+    number."""
+    try:
+        trips = 1
+        for level in enclosing_loops(op):
+            trips *= concretize_expr(level.trip_count)
+        return int(trips)
+    except Exception:
+        return 1
+
+
 @dataclass(eq=False, kw_only=True)
 class PointwiseNode(ComputeNode):
     RESTRICTIONS = (
@@ -423,8 +446,13 @@ class PointwiseNode(ComputeNode):
         | Restriction.WHOLE_STICKS
         | Restriction.POINTWISE_STICKS
         | Restriction.RESTICKIFY_PADDING_UNSPLIT
+        | Restriction.DIRECT_READ_SOURCE_UNSPLIT
     )
     inputs: tuple[InPort, ...]
+    # The graph input a staged copy was elided from, with its dep and layout, and how
+    # many times the op runs; ``None`` and ``1`` when there is no such copy.
+    direct_read: tuple[MemoryDep, FixedTiledLayout] | None = None
+    loop_trips: int = 1
 
     @classmethod
     def matches(cls, op: "Operation | Buffer") -> bool:
@@ -435,10 +463,16 @@ class PointwiseNode(ComputeNode):
         cls, op: ComputedBuffer, axes: dict[sympy.Symbol, Axis]
     ) -> dict[str, Any]:
         reads = _memory_reads(op)
+        trips = _loop_trips(op)
         return {
             "inputs": tuple(
                 _in_port(f"in{i}", i, dep, op, axes) for i, dep in enumerate(reads)
-            )
+            ),
+            "loop_trips": trips,
+            # Recovered only where the rule would look, as the old function did.
+            "direct_read": (
+                direct_read_source_dep(op) if trips >= MIN_DIRECT_READ_TRIPS else None
+            ),
         }
 
 
@@ -447,9 +481,13 @@ class ScanNode(PointwiseNode):
     """A prefix scan: it reads and writes as a pointwise op does, and the dim it
     runs along stays on one core (the op's split domain says which)."""
 
-    # A scan is not an ``ir.Pointwise``, so the restickify rule never applied to it.
+    # A scan is not an ``ir.Pointwise``, so the rules that read one never applied to it.
     RESTRICTIONS = (
-        PointwiseNode.RESTRICTIONS & ~Restriction.RESTICKIFY_PADDING_UNSPLIT
+        PointwiseNode.RESTRICTIONS
+        & ~(
+            Restriction.RESTICKIFY_PADDING_UNSPLIT
+            | Restriction.DIRECT_READ_SOURCE_UNSPLIT
+        )
     ) | Restriction.SCAN_AXIS_UNSPLIT
     # The iteration symbol the scan runs along, or the ``Unsupported`` that finding
     # it raised; ``None`` for an op the work-division pass does not divide.

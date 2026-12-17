@@ -602,7 +602,8 @@ def test_a_card_that_swaps_the_matmul_class_changes_only_matmul_nodes(ir, monkey
             | Restriction.PADDED_REDUCTION_UNSPLIT
             | Restriction.ALIGNED_OWNERSHIP
             | Restriction.OVERLAPPING_WINDOW_UNSPLIT
-            | Restriction.RESTICKIFY_PADDING_UNSPLIT,
+            | Restriction.RESTICKIFY_PADDING_UNSPLIT
+            | Restriction.DIRECT_READ_SOURCE_UNSPLIT,
         ),
         (
             MatmulNode,
@@ -664,13 +665,17 @@ def test_each_compute_class_carries_the_planned_restrictions(
     assert restrictions(factory.make(OPS[node_class](ir))) == expected
 
 
-def test_a_scan_swaps_the_restickify_rule_for_its_own_in_the_pointwise_ones():
-    # A scan is not an ``ir.Pointwise``, so the restickify rule never judged it.
+def test_a_scan_swaps_the_pointwise_copy_rules_for_its_own_axis_rule():
+    # A scan is not an ``ir.Pointwise``, so the rules that read one never judged it.
     scan = restrictions(hand_node(ScanNode, name="scan", inputs=()))
     pointwise = restrictions(hand_node(PointwiseNode, name="add", inputs=()))
-    assert scan == (pointwise & ~Restriction.RESTICKIFY_PADDING_UNSPLIT) | (
-        Restriction.SCAN_AXIS_UNSPLIT
-    )
+    assert scan == (
+        pointwise
+        & ~(
+            Restriction.RESTICKIFY_PADDING_UNSPLIT
+            | Restriction.DIRECT_READ_SOURCE_UNSPLIT
+        )
+    ) | (Restriction.SCAN_AXIS_UNSPLIT)
 
 
 def test_input_node_is_not_a_compute_node():

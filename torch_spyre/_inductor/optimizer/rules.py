@@ -46,8 +46,10 @@ from torch_spyre._inductor.optimizer.graph import InPort, OutPort
 from torch_spyre._inductor.optimizer.hardware import HARDWARE, OpFactory, UnsupportedOp
 from torch_spyre._inductor.optimizer.steps import Restickify
 from torch_spyre._inductor.optimizer.nodes import (
+    MIN_DIRECT_READ_TRIPS,
     ComputeNode,
     GatherNode,
+    PointwiseNode,
     ReductionNode,
     ScanNode,
     ScatterNode,
@@ -63,8 +65,10 @@ from torch_spyre._inductor.pass_utils import (
     AlignmentAccess,
     build_operation_alignment_inputs,
     concretize_expr,
+    device_coordinates,
     is_restickify_coords,
     moves_coordinate,
+    stick_dims,
     ordered_affine_coordinate_terms,
     overlapping_coordinate_extents,
 )
@@ -649,6 +653,65 @@ def _overlapping_window_unsplit(
     return ConstraintResult(allowed_splits=allowed)
 
 
+def _direct_read_source_unsplit(
+    node: SplitHolder, frame: DivisionFrame
+) -> ConstraintResult:
+    """Keep a prospective direct HBM read on whole-stick core boundaries.
+
+    Coarse tiling deliberately retains a staged copy through layout and work-
+    division planning.  The staged layout can make an iteration dimension look
+    freely splittable even when that same dimension is the physical stick of
+    the original graph input.  Choosing such a split prevents the later,
+    correctness-checked direct-read rewrite: a core cannot own four elements
+    out of a 64-element stick.
+
+    For the canonical ``(floor(v / eps), Mod(v, eps))`` representation, limit
+    the saved direct-read candidate to factors that leave every core an
+    integral number of complete sticks.  The post-allocation proof still checks
+    full physical/logical ownership equivalence; this rule only keeps the work-
+    division search from choosing a candidate that is known to be impossible.
+    """
+    assert isinstance(node, PointwiseNode)
+    if node.loop_trips < MIN_DIRECT_READ_TRIPS:
+        return ConstraintResult()
+    if node.direct_read is None:
+        return ConstraintResult()
+    source_dep, source_layout = node.direct_read
+
+    try:
+        coordinates = device_coordinates(source_layout.device_layout, source_dep, None)
+        eps = int(source_layout.device_layout.elems_per_stick())
+    except Exception:
+        return ConstraintResult()
+    if not coordinates or eps <= 0:
+        return ConstraintResult()
+
+    # Only a single-dim stick has the canonical Mod(v, eps) coordinate; a multi-dim
+    # stick (such as ``[.., 64, 2]``) splits across several coordinates and is left
+    # to adjust_it_space_for_sticks, which keeps each stick variable whole.
+    sticks = stick_dims(source_layout.device_layout)
+    if len(sticks) != 1:
+        return ConstraintResult()
+    stick_coord = sympy.expand(coordinates[sticks[0]])
+    allowed_splits: dict[sympy.Symbol, frozenset[int]] = {}
+    for symbol, extent_expr in frame.it_space.items():
+        if sympy.simplify(stick_coord - sympy.Mod(symbol, eps)) != 0:
+            continue
+        try:
+            extent = concretize_expr(extent_expr)
+        except Exception:
+            continue
+        if extent < 1:
+            continue
+        allowed_splits[symbol] = frozenset(
+            factor
+            for factor in divisors(extent)
+            if factor == 1 or (extent // factor) % eps == 0
+        )
+
+    return ConstraintResult(allowed_splits=allowed_splits)
+
+
 # In evaluation order; an error names the first rule that finds a conflict.
 SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.PADDED_REDUCTION_UNSPLIT: _padded_reduction_unsplit,
@@ -657,6 +720,7 @@ SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.STRIDED_SPATIAL_UNSPLIT: _strided_spatial_unsplit,
     Restriction.WINDOW_UNSPLIT: _window_unsplit,
     Restriction.ALIGNED_OWNERSHIP: _aligned_ownership,
+    Restriction.DIRECT_READ_SOURCE_UNSPLIT: _direct_read_source_unsplit,
     Restriction.OVERLAPPING_WINDOW_UNSPLIT: _overlapping_window_unsplit,
     Restriction.MULTI_AXIS_REDUCTION_UNSPLIT: _multi_axis_reduction_unsplit,
     Restriction.RESTICKIFY_PADDING_UNSPLIT: _restickify_padding_unsplit,
