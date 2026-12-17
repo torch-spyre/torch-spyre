@@ -209,6 +209,26 @@ void AiuptiActivityApi::bufferCompleted(uint8_t* buffer, size_t size,
 }
 #endif
 
+#ifdef HAS_AIUPTI
+// Metadata is optional context attached to runtime events. Failing to enable
+// it (for example libaiupti newer than the flex it runs against) must not stop
+// the profile, so these do not use AIUPTI_CALL, which throws.
+void enableMetadataActivity() {
+  const auto result = aiuptiActivityEnable(AIUPTI_ACTIVITY_KIND_METADATA);
+  if (result != AIUPTI_SUCCESS) {
+    LOG(WARNING) << "Event metadata is unavailable (aiuptiActivityEnable "
+                    "returned "
+                 << result << "); profiling continues without it";
+  }
+}
+
+void disableMetadataActivity() {
+  // Nothing to do if enabling failed, so a refusal here is not worth reporting.
+  const auto result = aiuptiActivityDisable(AIUPTI_ACTIVITY_KIND_METADATA);
+  VLOG(1) << "aiuptiActivityDisable(METADATA) returned " << result;
+}
+#endif
+
 void AiuptiActivityApi::enableAiuptiActivities(
     const std::set<libkineto::ActivityType>& selected_activities) {
 #ifdef HAS_AIUPTI
@@ -235,6 +255,7 @@ void AiuptiActivityApi::enableAiuptiActivities(
     if (activity == libkineto::ActivityType::PRIVATEUSE1_RUNTIME) {
       AIUPTI_CALL(aiuptiActivityEnable(AIUPTI_ACTIVITY_KIND_THREAD));
       AIUPTI_CALL(aiuptiActivityEnable(AIUPTI_ACTIVITY_KIND_RUNTIME));
+      enableMetadataActivity();
       activityEnabled = true;
     }
     if (activity == libkineto::ActivityType::PRIVATEUSE1_DRIVER) {
@@ -257,6 +278,7 @@ void AiuptiActivityApi::enableAiuptiActivities(
       AIUPTI_CALL(aiuptiActivityEnable(AIUPTI_ACTIVITY_KIND_CMPT));
       AIUPTI_CALL(aiuptiActivityEnable(AIUPTI_ACTIVITY_KIND_THREAD));
       AIUPTI_CALL(aiuptiActivityEnable(AIUPTI_ACTIVITY_KIND_RUNTIME));
+      enableMetadataActivity();
       AIUPTI_CALL(aiuptiActivityEnable(AIUPTI_ACTIVITY_KIND_DRIVER));
     }
   }
@@ -288,6 +310,7 @@ void AiuptiActivityApi::disablePtiActivities(
       activityDisabled = true;
     }
     if (activity == libkineto::ActivityType::PRIVATEUSE1_RUNTIME) {
+      disableMetadataActivity();
       AIUPTI_CALL(aiuptiActivityDisable(AIUPTI_ACTIVITY_KIND_RUNTIME));
       AIUPTI_CALL(aiuptiActivityDisable(AIUPTI_ACTIVITY_KIND_THREAD));
       activityDisabled = true;
@@ -307,6 +330,7 @@ void AiuptiActivityApi::disablePtiActivities(
       AIUPTI_CALL(aiuptiActivityDisable(AIUPTI_ACTIVITY_KIND_MEMORY));
       AIUPTI_CALL(aiuptiActivityDisable(AIUPTI_ACTIVITY_KIND_MEMSET));
       AIUPTI_CALL(aiuptiActivityDisable(AIUPTI_ACTIVITY_KIND_CMPT));
+      disableMetadataActivity();
       AIUPTI_CALL(aiuptiActivityDisable(AIUPTI_ACTIVITY_KIND_RUNTIME));
       AIUPTI_CALL(aiuptiActivityDisable(AIUPTI_ACTIVITY_KIND_THREAD));
       AIUPTI_CALL(aiuptiActivityDisable(AIUPTI_ACTIVITY_KIND_DRIVER));

@@ -83,6 +83,7 @@ void AiuptiActivityProfilerSession::processTrace(
   deviceActivityIds_.clear();
   launchActivityIds_.clear();
   threadNames_.clear();
+  metadataRecords_.clear();
   resourceInfo_.clear();
   activeThreadMap_.clear();
   auto aiuBuffer = api_.activityBuffers();
@@ -94,6 +95,12 @@ void AiuptiActivityProfilerSession::processTrace(
         const auto* a = reinterpret_cast<const AIUpti_ActivityThread*>(record);
         threadNames_[{a->process_id, a->thread_id}] =
             std::string(a->name, strnlen(a->name, sizeof(a->name)));
+      } else if (record->kind == AIUPTI_ACTIVITY_KIND_METADATA) {
+        // libaiupti has already validated record_size against the buffer.
+        const auto* a =
+            reinterpret_cast<const AIUpti_ActivityMetadata*>(record);
+        const auto* bytes = reinterpret_cast<const uint8_t*>(record);
+        metadataRecords_[a->metadata_id].assign(bytes, bytes + a->record_size);
       } else if (record->kind == AIUPTI_ACTIVITY_KIND_RUNTIME) {
         const auto* a = reinterpret_cast<const AIUpti_ActivityAPI*>(record);
         if (a->calibration_id != 0) return;
