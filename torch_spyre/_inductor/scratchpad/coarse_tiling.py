@@ -990,7 +990,10 @@ def _span_overflow_candidates(
         return []
     from ..wsr.enumerate_tilings import enumerate_tile_options
     from ..wsr.span_overflow_hint_analysis import _reduction_range_tiling_active
-    from .allocator import _op_read_span_is_evaluable, _spec_within_read_distance
+    from torch_spyre._inductor.optimizer.division_menus import (
+        _op_read_span_is_evaluable,
+        _spec_within_read_distance,
+    )
 
     max_cores = config.sencores
     if not _op_read_span_is_evaluable(op) or _spec_within_read_distance(
