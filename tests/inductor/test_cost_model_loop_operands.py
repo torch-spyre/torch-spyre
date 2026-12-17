@@ -347,7 +347,7 @@ def test_cpsat_lowers_a_burst_price_over_the_op_divisions_exactly():
         _CoreDivisionBufferWithCpVars,
     )
     from torch_spyre._inductor.scratchpad.plan_solver import (
-        CoreDivision,
+        CoreDivisionAndTiling,
         CoreDivisionBuffer,
     )
 
@@ -357,7 +357,9 @@ def test_cpsat_lowers_a_burst_price_over_the_op_divisions_exactly():
         "buf1",
         ELEMS,
         [0, 1],
-        core_divisions=[CoreDivision(splits={d0: a, d1: b}) for a, b in shapes],
+        core_divisions=[
+            CoreDivisionAndTiling(splits={d0: a, d1: b}) for a, b in shapes
+        ],
     )
     model = cp_model.CpModel()
     wrapper = _CoreDivisionBufferWithCpVars(
@@ -743,7 +745,7 @@ def test_cpsat_composes_shared_stream_splits_and_residency(boundary, runs):
         _CoreDivisionBufferWithCpVars,
     )
     from torch_spyre._inductor.scratchpad.plan_solver import (
-        CoreDivision,
+        CoreDivisionAndTiling,
         CoreDivisionBuffer,
     )
 
@@ -760,7 +762,7 @@ def test_cpsat_composes_shared_stream_splits_and_residency(boundary, runs):
             f"reader{i}",
             ELEMS,
             [0, 1],
-            core_divisions=[CoreDivision(splits={d0: n}) for n in (8, 16)],
+            core_divisions=[CoreDivisionAndTiling(splits={d0: n}) for n in (8, 16)],
         )
         wrapper = _CoreDivisionBufferWithCpVars(
             buffer=buffer, model=model, capacity_units=ELEMS
@@ -844,7 +846,7 @@ def test_cpsat_lowers_the_reused_stream_price_over_the_op_divisions_exactly():
         _CoreDivisionBufferWithCpVars,
     )
     from torch_spyre._inductor.scratchpad.plan_solver import (
-        CoreDivision,
+        CoreDivisionAndTiling,
         CoreDivisionBuffer,
     )
 
@@ -854,7 +856,9 @@ def test_cpsat_lowers_the_reused_stream_price_over_the_op_divisions_exactly():
         "buf42",
         ELEMS,
         [0, 1],
-        core_divisions=[CoreDivision(splits={d0: a, d1: b}) for a, b in shapes],
+        core_divisions=[
+            CoreDivisionAndTiling(splits={d0: a, d1: b}) for a, b in shapes
+        ],
     )
     model = cp_model.CpModel()
     wrapper = _CoreDivisionBufferWithCpVars(

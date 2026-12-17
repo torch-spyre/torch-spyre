@@ -51,7 +51,7 @@ from ..errors import Unsupported
 from ..ir import FixedTiledLayout
 from ..logging_utils import get_inductor_logger
 from ..loop_facts import counted_loop_path, is_looped
-from ..loop_node import request_loop_nodes
+from ..loop_node import all_ops, flat_view, request_loop_nodes
 from ..loop_queries import LoopProgram
 from ..pass_utils import (
     _prepare_per_core_view,
@@ -548,7 +548,7 @@ def derive_tiling_groups(
     current_ops: list[Operation] = []
     current_nest: tuple[int, ...] = ()
     stretch: dict[str, Operation] = {}
-    for op in graph.operations:
+    for op in all_ops(graph.operations):
         spec = choices.get(op.get_operation_name())
         nest = spec.level_counts if spec is not None else ()
         if spec is not None and nest and nest == current_nest:
@@ -699,7 +699,11 @@ def _derive_hint_id_base(graph: GraphLowering) -> int:
     for_each_tile group already minted, this pass mints strictly above them, so
     ``validate_coarse_tile_groups`` can never see a hint id in two groups.
     """
-    ids = [h.hint_id for op in graph.operations for h in getattr(op, "dim_hints", [])]
+    ids = [
+        h.hint_id
+        for op in all_ops(graph.operations)
+        for h in getattr(op, "dim_hints", [])
+    ]
     return max(ids, default=-1) + 1
 
 
@@ -709,7 +713,7 @@ def _derive_group_idx_offset(graph: GraphLowering) -> int:
     collision with a for_each_tile group stamped pre-stickification."""
     used = [
         path[0]
-        for op in graph.operations
+        for op in all_ops(graph.operations)
         if (path := counted_loop_path(op, include_extern=True))
     ]
     return max(used, default=-1) + 1
@@ -804,7 +808,7 @@ def apply_tilings(choices: Mapping[str, TileSpec], graph: GraphLowering) -> None
     # every op already carries a committed FixedTiledLayout. Use the
     # post-stickify entry point, exactly as the sibling post-stickify
     # consumer (_maybe_coarse_tile_span_overflow) does.
-    before = {op.get_operation_name() for op in graph.operations}
+    before = {op.get_operation_name() for op in all_ops(graph.operations)}
     untiled_symbols = {
         op.get_name(): _symbols_by_dim(op)
         for group_ops, _levels in groups
@@ -814,7 +818,7 @@ def apply_tilings(choices: Mapping[str, TileSpec], graph: GraphLowering) -> None
         graph,
         tile_groups(graph, groups=groups, group_idx_offset=group_idx_offset),
     )
-    for op in graph.operations:
+    for op in all_ops(graph.operations):
         was = untiled_symbols.get(op.get_name())
         if was is None or not isinstance(op, ComputedBuffer):
             continue
@@ -829,7 +833,7 @@ def apply_tilings(choices: Mapping[str, TileSpec], graph: GraphLowering) -> None
     # every core. The same holds for a cut's copy op, which has to read the
     # tile as its producer slices it.
     tiled = {name for name, spec in choices.items() if not spec.is_untiled}
-    for op in graph.operations:
+    for op in all_ops(graph.operations):
         name = op.get_operation_name()
         added = name not in before and is_looped(op)
         if name in tiled or added:
@@ -842,7 +846,7 @@ def chosen_tilings(
     """The non-empty tiling the solve's plan carries for each op, keyed by
     operation name (the key :func:`apply_tilings` and
     :func:`derive_tiling_groups` consume)."""
-    op_by_name = {op.name: op for op in graph.operations}
+    op_by_name = {op.name: op for op in all_ops(graph.operations)}
     choices: dict[str, TileSpec] = {}
     for buf in planned:
         op = op_by_name.get(buf.name)
@@ -870,7 +874,7 @@ def apply_chosen_tilings(
     for name, spec in choices.items():
         logger.debug("chosen_tiling: %s -> %s", name, spec.label)
     op_count = len(graph.operations)
-    before = {op.get_name() for op in graph.operations}
+    before = {op.get_name() for op in all_ops(graph.operations)}
     try:
         apply_tilings(choices, graph)
     except Unsupported as exc:
@@ -886,7 +890,7 @@ def apply_chosen_tilings(
     # keeps, as in ``apply_planner_tilings``.
     deferred_work_division(graph).update(
         op.get_name()
-        for op in graph.operations
+        for op in all_ops(graph.operations)
         if op.get_name() not in before
         and not is_looped(op)
         and isinstance(op, ComputedBuffer)
@@ -936,7 +940,7 @@ def planned_splits(
         if buf.chosen_division is not None
     }
     planned_names = {buf.name for buf in planned}
-    ops = {op.get_name(): op for op in graph.operations}
+    ops = {op.get_name(): op for op in all_ops(graph.operations)}
     splits: dict[str, dict[sympy.Symbol, int]] = {}
     violations: list[str] = []
     for name, op in ops.items():
@@ -1011,7 +1015,7 @@ class _SolveTilingContext:
             for name in region.names
         )
         self.readers: dict[str, list[Operation]] = {}
-        for reader in graph.operations:
+        for reader in all_ops(graph.operations):
             for name in {dep.name for dep in reader.get_read_writes().reads}:
                 self.readers.setdefault(name, []).append(reader)
         self._spaces: dict[str, Any] = {}
@@ -1265,15 +1269,16 @@ def _tile_planner_groups(
     # the same graph (the groups the solve cannot take, before a failed solve's
     # fallback tiles the others).
     # E.g. if those used groups 0 and 1, span-overflow groups start at 2.
+    operations = flat_view(graph.operations)
     used_ids = [
         counted_loop_path(op, include_extern=True)[0]
-        for op in graph.operations
+        for op in operations
         if counted_loop_path(op, include_extern=True)
     ]
     group_idx_offset = max(used_ids, default=-1) + 1
     # Program order, used as a decision order and not as execution: it only sorts
     # the groups (AGENTS.md, "Loop questions").
-    op_order = {id(op): idx for idx, op in enumerate(graph.operations)}
+    op_order = {id(op): idx for idx, op in enumerate(operations)}
     groups.sort(key=lambda group: op_order.get(id(group[0][0]), len(op_order)))
     validate_coarse_tile_groups(groups)
     reject_nested_loops(groups, "span-overflow coarse tiling")
@@ -1305,11 +1310,11 @@ def apply_planner_tilings(
         return
     from ..work_division import deferred_work_division
 
-    before = {op.get_name() for op in graph.operations}
+    before = {op.get_name() for op in all_ops(graph.operations)}
     _tile_planner_groups(graph, groups, dim_hint_assignments)
     deferred_work_division(graph).update(
         op.get_name()
-        for op in graph.operations
+        for op in all_ops(graph.operations)
         if op.get_name() not in before
         and isinstance(op, ComputedBuffer)
         and isinstance(op.data, (Pointwise, Reduction))
