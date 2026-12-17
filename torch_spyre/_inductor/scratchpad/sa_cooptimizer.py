@@ -2353,7 +2353,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         """Differential HBM traffic a spill adds over residency, in bytes.
 
         Duplicates :meth:`_LifetimeBufferWithCpVars.spill_cost` in
-        ``ilp_solver_ortools.py`` so the two engines score the same quantity;
+        ``ortools_family.py`` so the two engines score the same quantity;
         lifting the formula into ``plan_solver.py`` is a follow-up.
 
         The reads residency would have served from LX, plus the producer's write,

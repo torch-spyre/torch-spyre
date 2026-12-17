@@ -376,7 +376,6 @@ The relevant code lives under `torch_spyre/_inductor/scratchpad/`:
 | `passes.py` | `ScratchpadOptimizationPass` ABC, `_NameSwapHandler` |
 | `plan_solver.py` | `MemoryPlanSolver` ABC (declarative exclusion via `partition`/`excluded`), `LifetimeBoundBuffer` |
 | `firstfit_bestfit_solver.py` | `FirstFitLayoutSolver`, `BestFitLayoutSolver` |
-| `ilp_solver_ortools.py` | `CpSatLayoutSolver` (OR-Tools CP-SAT) |
 | `cpsat_table_lowering.py` | `lower_cost_with_tables`, the sympy cost expression as the CP-SAT objective: exact element tables, linear sums and `lin_min`/`lin_max` |
 | `simulated_annealing.py` | `SimulatedAnnealingLayoutSolver` |
 | `cooling_schedules.py` | cooling schedules for the annealing search |
@@ -384,6 +383,7 @@ The relevant code lives under `torch_spyre/_inductor/scratchpad/`:
 | `graph_editor.py` | `GraphEditor`, the clone/rewrite helper used by input- and output-boundary cloning |
 | `allocator.py` | `ScratchpadAllocator`, `CoOptimizingAllocator`, and the buffer construction around them |
 | `optimizer/buffer_reader.py` | the single LX-eligibility predicate (`residency_reasons`, one reason per buffer), the per-buffer checks, the in-place gates and `read_solve_facts` |
+| `optimizer/ortools_family.py` | `CpSatLayoutSolver` (OR-Tools CP-SAT) |
 | `optimizer/solver_inputs.py` | `placement_buffers`, the placement solver's buffers built from the facts the graph holds |
 | `optimizer/buffer_reader.py` | the per-buffer residency checks (`residency_reason`, `input_residency_reason`) and the in-place gates |
 | `utils.py` | liveness, mem usage, op-name/eligibility helpers |
@@ -719,7 +719,7 @@ Those two modes minimize two different objectives:
   objective is instead the symbolic `cost_expr` the allocator builds from
   the analytical cost model -- predicted runtime, not traffic alone, so
   the matmul roofline term can pay for a spill.
-  `_minimize_cost_expr` (`scratchpad/ilp_solver_ortools.py`) maps each
+  `_minimize_cost_expr` (`optimizer/ortools_family.py`) maps each
   sympy symbol onto the matching CP-SAT decision variable and lowers the
   whole expression into the constraint model via `lower_cost_with_tables`
   (`scratchpad/cpsat_table_lowering.py`): every cost value is computed in

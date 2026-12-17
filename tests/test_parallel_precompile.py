@@ -421,7 +421,7 @@ def test_a_time_limited_solve_is_counted_not_failed(monkeypatch):
 def test_the_solver_hook_counts_feasible_plans_under_a_time_limit(monkeypatch):
     cp_model = pytest.importorskip("ortools.sat.python.cp_model")
     from torch_spyre._inductor.scratchpad import allocator
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
+    from torch_spyre._inductor.optimizer.ortools_family import CpSatLayoutSolver
 
     monkeypatch.setattr(
         CpSatLayoutSolver,

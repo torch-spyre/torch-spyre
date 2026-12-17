@@ -96,7 +96,7 @@ from torch_spyre._inductor.scratchpad.allocator import (
     CoreDivisionAndTiling,
 )
 from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
-from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
+from torch_spyre._inductor.optimizer.ortools_family import CpSatLayoutSolver
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionBuffer,
     CoreDivisionLayoutSolver,
@@ -5399,12 +5399,12 @@ class TestDeferredWorkDivision(unittest.TestCase):
         """The predicate holds exactly where ``select_allocator`` builds a
         ``CoOptimizingAllocator`` that chooses every split itself, and never
         when LX planning is off or the config is refused."""
-        from torch_spyre._inductor.scratchpad import ilp_solver_ortools
+        from torch_spyre._inductor.optimizer import ortools_family
 
         # Forcing ortools absent covers the cpsat fallback on every host; the
         # present case runs only where ortools is installed.
         ortools_states = (
-            (False, True) if ilp_solver_ortools.cp_model is not None else (False,)
+            (False, True) if ortools_family.cp_model is not None else (False,)
         )
         solvers = ("bestfit", "firstfit", "simulated_annealing", "cpsat")
         cases = itertools.product(
@@ -5431,9 +5431,7 @@ class TestDeferredWorkDivision(unittest.TestCase):
                 ExitStack() as stack,
             ):
                 if not ortools:
-                    stack.enter_context(
-                        patch.object(ilp_solver_ortools, "cp_model", None)
-                    )
+                    stack.enter_context(patch.object(ortools_family, "cp_model", None))
                 try:
                     allocator = allocator_module.select_allocator()
                 except ValueError:
