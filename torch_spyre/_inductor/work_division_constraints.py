@@ -28,7 +28,6 @@ every rule.
 
 import dataclasses
 import itertools
-import math
 import typing
 
 import sympy
@@ -53,13 +52,10 @@ from .constants import (
     POOL_OPS,
     TOPK_MAX_K_PER_CORE,
 )
-from .core_mapping import aligned_split_keeps_blocks, aligned_split_segment_count
 from .errors import Unsupported
 from .ir import FixedTiledLayout
 from .loop_facts import enclosing_loops, is_looped
 from .pass_utils import (
-    AlignmentAccess,
-    build_operation_alignment_inputs,
     concretize_expr,
     device_coordinates,
     op_read_writes,
@@ -67,7 +63,6 @@ from .pass_utils import (
 )
 from .logging_utils import get_inductor_logger
 from .propagate_hints import get_op_hints
-from .views import align_tensors_pure
 from .wsr.coarse_tile import _raw_to_squeezed_pos
 from .optimizer.division_frame import (
     ConstraintResult,
@@ -142,7 +137,6 @@ def collect_work_division_constraints(
     legacy = (
         coarse_tile_local_dim_split_domains,
         direct_read_source_stick_split_domains,
-        aligned_ownership_split_domains,
         overlapping_window_split_domains,
     )
     return merge_constraint_results(
@@ -261,73 +255,6 @@ def direct_read_source_stick_split_domains(
             factor
             for factor in divisors(extent)
             if factor == 1 or (extent // factor) % eps == 0
-        )
-
-    return ConstraintResult(allowed_splits=allowed_splits)
-
-
-def aligned_ownership_split_domains(
-    ctx: WorkDivConstraintContext,
-) -> ConstraintResult:
-    """Keep every core's share of a dimension one contiguous block in codegen.
-
-    Tensor alignment cuts a loop dimension at each boundary an operand's
-    coordinates put on it, and codegen distributes the dimension's split over
-    the resulting segments outermost first (``distribute_aligned_split``). A
-    split that does not line up with those segments lands on an inner one and
-    interleaves the owners, while the scratchpad planner still assumes
-    contiguous blocks. ``x.repeat(3, 2)`` with ``x`` of shape (2, 64) reads
-    ``x`` at ``Mod(d0, 2)`` over ``d0 < 6``; a 2-way split of ``d0`` gives
-    core 0 output rows {0, 2, 4}, so an LX-resident consumer on the same
-    division reads the wrong rows (1 and 4). Admit only the factors
-    ``aligned_split_keeps_blocks`` accepts.
-
-    A reduced dimension has a second limit. The backend splits at most one
-    reduction dimension of a kernel across cores, and it counts the segments,
-    which are the kernel's dimensions, not the loop they were cut from.
-    ``x.reshape(-1).sum(0)`` with ``x`` of shape (2, 4) reduces over one loop
-    ``d0 < 8`` that reads ``x`` at ``Mod(d0, 4)`` and ``d0 // 4``: an 8-way
-    split divides both segments, and the backend rejects the kernel. For a
-    reduced dimension admit only the factors that divide one segment.
-    """
-    tensor_deps = [*ctx.input_tds, ctx.output_td]
-    accesses = [
-        AlignmentAccess(td.layout.device_layout, td.dep.index) for td in tensor_deps
-    ]
-    try:
-        alignment_inputs = build_operation_alignment_inputs(
-            ctx.it_space,
-            accesses,
-            {symbol: (extent, 1) for symbol, extent in ctx.it_space.items()},
-        )
-        _, _, segments = align_tensors_pure(alignment_inputs)
-    except Exception:
-        # The alignment input is rebuilt ahead of codegen. Codegen reports its
-        # own alignment failures; this rule only narrows splits it can prove bad.
-        return ConstraintResult()
-
-    # ``reduction_vars`` also lists the output's stick dim, which is no
-    # reduction dim of the kernel: keep the loops the write does not index.
-    write_vars = ctx.output_td.dep.index.free_symbols
-    reduced = {v for v in ctx.reduction_vars if v not in write_vars}
-    allowed_splits: dict[Symbol, frozenset[int]] = {}
-    for symbol, parts in segments.items():
-        if len(parts) < 2 or symbol not in ctx.it_space_adjusted:
-            continue
-        try:
-            extent = concretize_expr(ctx.it_space_adjusted[symbol])
-        except Exception:
-            continue
-        bases = [int(basis) for _, basis in parts]
-        if math.prod(bases) != extent:
-            continue
-        allowed_splits[symbol] = frozenset(
-            factor
-            for factor in divisors(extent)
-            if aligned_split_keeps_blocks(factor, bases)
-            and (
-                symbol not in reduced or aligned_split_segment_count(factor, bases) <= 1
-            )
         )
 
     return ConstraintResult(allowed_splits=allowed_splits)
