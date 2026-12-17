@@ -4280,3 +4280,20 @@ def test_matmul_with_the_transpose_of_a_slice_on_the_right(stick_boundary_slice)
     x, _, row, col = stick_boundary_slice
     w = torch.randn((SLICE_WINDOW, SLICE_WINDOW), dtype=torch.float16) * 0.1
     _compare(lambda a, w: w @ _window(a, row, col).t(), x * 0.01, w)
+
+
+# ``x[0]`` of a 3-D input pins its leading dim to the constant 0, so the device
+# coordinates are [d0, 1, 0, d1]: a zero that is not the stick-count dim sits after
+# it. The restickify must still reuse the dim that counts the sticks (the constant
+# 1), not that zero.
+def test_add_of_a_slice_of_the_first_plane_and_the_transpose_of_another(
+    stick_boundary_slice,
+):
+    x, y, row, col = stick_boundary_slice
+    x3 = torch.stack([x, x + 1])
+    y3 = torch.stack([y, y + 1])
+    _strict(
+        lambda a, b: _window(a[0], row, col) + _window(b[0], row, col).t(),
+        x3,
+        y3,
+    )

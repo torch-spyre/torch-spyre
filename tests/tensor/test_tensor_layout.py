@@ -1565,42 +1565,56 @@ class TestSpyreTensorLayout(TestCase):
                 self.assertGreaterEqual(len(layouts), 1)
                 self.assertTrue(all(layout.stride_map[-1] != 0 for layout in layouts))
 
-    def test_zero_outer_dim_for_stick_finds_the_stick_count_dim(self):
+    def test_const_outer_dim_for_stick_finds_the_stick_count_dim(self):
         """The dim a restickify reuses for the old stick's count is the one no
         variable runs over: a zero coordinate, or for a slice that starts on a stick
         boundary the nonzero constant the offset leaves there (``x[:, 64:128]`` of an
         fp16 ``[128, 128]`` reads at ``[1, d0, d1]``). Of several constants it is the
-        one that steps a stick of the stick's host dim. Needs no device (#6239)."""
+        one in the stick's group that steps a stick of the stick's host dim, and a
+        zero outside that group (a leading ``x[0]`` dim) does not preempt it. Needs
+        no device (#6239)."""
         from torch_spyre._C import ElementArrangement
-        from torch_spyre._inductor.pass_utils import _zero_outer_dim_for_stick
+        from torch_spyre._inductor.pass_utils import _const_outer_dim_for_stick
 
         fp16 = get_device_dtype(torch.float16)
         d0, d1 = (sympy.Symbol(f"d{i}", integer=True, nonnegative=True) for i in (0, 1))
         one, zero, five = sympy.Integer(1), sympy.Integer(0), sympy.Integer(5)
 
-        def layout(device_size, stride_map):
+        def layout(device_size, stride_map, stick_group=(0, 2)):
+            rows = next(j for j in range(len(device_size) - 1) if j not in stick_group)
+            sticks = device_size[stick_group[0]] * device_size[stick_group[1]]
             return SpyreTensorLayout(
                 device_size,
                 stride_map,
                 fp16,
-                {(0, 2): 128, (1,): device_size[1]},
+                {stick_group: sticks, (rows,): device_size[rows]},
                 ElementArrangement.STANDARD,
             )
 
         # [sticks, rows, stick]: a zero, and a nonzero constant, in the count dim.
         rows_by_stick = layout([2, 128, 64], [64, 128, 1])
-        self.assertEqual(_zero_outer_dim_for_stick(rows_by_stick, [zero, d0, d1]), 0)
-        self.assertEqual(_zero_outer_dim_for_stick(rows_by_stick, [one, d0, d1]), 0)
+        self.assertEqual(_const_outer_dim_for_stick(rows_by_stick, [zero, d0, d1]), 0)
+        self.assertEqual(_const_outer_dim_for_stick(rows_by_stick, [one, d0, d1]), 0)
         # Two constants: the stick-count dim (stride 64) wins over the rows (128).
-        self.assertEqual(_zero_outer_dim_for_stick(rows_by_stick, [five, one, d1]), 0)
+        self.assertEqual(_const_outer_dim_for_stick(rows_by_stick, [five, one, d1]), 0)
         # The count dim is not first: the constant on the stride-64 dim is picked.
-        sticks_second = layout([128, 2, 64], [128, 64, 1])
-        self.assertEqual(_zero_outer_dim_for_stick(sticks_second, [five, one, d1]), 1)
+        sticks_second = layout([128, 2, 64], [128, 64, 1], stick_group=(1, 2))
+        self.assertEqual(_const_outer_dim_for_stick(sticks_second, [five, one, d1]), 1)
         # A constant on a dim that does not step a stick is not the count dim, and
         # with no other candidate there is none.
-        self.assertIsNone(_zero_outer_dim_for_stick(rows_by_stick, [d0, five, d1]))
+        self.assertIsNone(_const_outer_dim_for_stick(rows_by_stick, [d0, five, d1]))
         # Every outer coordinate carries a variable: nothing to reuse.
-        self.assertIsNone(_zero_outer_dim_for_stick(rows_by_stick, [d0, d1, d1]))
+        self.assertIsNone(_const_outer_dim_for_stick(rows_by_stick, [d0, d1, d1]))
+        # A zero outside the stick's group does not preempt the count dim, which
+        # reads the constant a stick-aligned slice leaves there.
+        self.assertEqual(_const_outer_dim_for_stick(rows_by_stick, [one, zero, d1]), 0)
+        # With no count dim to find, that zero is still the fallback.
+        self.assertEqual(_const_outer_dim_for_stick(rows_by_stick, [d0, zero, d1]), 1)
+        # Rows whose stride equals one stick (a 64-wide host) tie with the count dim
+        # on stride alone; only the one in the stick's group is the count dim.
+        narrow = layout([1, 128, 64], [64, 64, 1])
+        self.assertEqual(_const_outer_dim_for_stick(narrow, [five, d0, d1]), 0)
+        self.assertIsNone(_const_outer_dim_for_stick(narrow, [d0, five, d1]))
 
     def test_qfp8ch_layout_rescales_the_stick_count_dim_not_a_row_dim(self):
         """A sequence-rows dim with the stick stride, placed first, must not be
