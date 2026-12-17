@@ -921,7 +921,7 @@ def test_the_graph_layer_imports_no_solver():
         "import torch_spyre._inductor.optimizer.hardware\n"
         "import torch_spyre._inductor.optimizer.tiling\n"
         "banned = ('ortools', 'torch_spyre._inductor.scratchpad.sa_cooptimizer',\n"
-        "          'torch_spyre._inductor.scratchpad.ilp_solver_ortools',\n"
+        "          'torch_spyre._inductor.optimizer.ortools_family',\n"
         "          'torch_spyre._inductor.scratchpad.allocator')\n"
         "loaded = [m for m in sys.modules\n"
         "          if any(m == b or m.startswith(b + '.') for b in banned)]\n"

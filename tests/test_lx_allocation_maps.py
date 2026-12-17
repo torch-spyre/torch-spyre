@@ -94,7 +94,7 @@ import inspect
 from pathlib import Path
 import torch
 from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
+from torch_spyre._inductor.optimizer.ortools_family import CpSatLayoutSolver
 import sitecustomize
 import _spyre_allocation_capture as hook
 assert Path(sitecustomize.__file__).parent == Path(hook.__file__).parent
@@ -185,7 +185,7 @@ from types import SimpleNamespace
 
 import torch
 from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
-from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
+from torch_spyre._inductor.optimizer.ortools_family import CpSatLayoutSolver
 from torch_spyre._inductor.scratchpad.plan_solver import (
     BufferType, CoreDivisionAndTiling, CoreDivisionBuffer,
 )

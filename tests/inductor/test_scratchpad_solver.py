@@ -67,7 +67,7 @@ try:
     from ortools.sat.python import cp_model  # noqa: F401
 
     from torch_spyre._inductor.scratchpad.cpsat_table_lowering import TableLoweringError
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
+    from torch_spyre._inductor.optimizer.ortools_family import (
         CpSatLayoutSolver,
         _table_entries,
     )
@@ -2475,7 +2475,7 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
 @unittest.skipUnless(_HAS_ORTOOLS, "division gate tests need ortools")
 class TestCpSatDivisionGate(TestCase):
     def test_gate_preserves_exact_allowed_assignments(self):
-        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import _gate_divisions
+        from torch_spyre._inductor.optimizer.ortools_family import _gate_divisions
 
         class Solutions(cp_model.CpSolverSolutionCallback):
             def __init__(self, variables):
@@ -2704,7 +2704,7 @@ class SolveStatsTest(TestCase):
                         }
                     ),
                     self.assertLogs(
-                        "torch_spyre._inductor.scratchpad.ilp_solver_ortools",
+                        "torch_spyre._inductor.optimizer.ortools_family",
                         level="WARNING",
                     ) as logs,
                 ):
@@ -2735,7 +2735,7 @@ class SolveStatsTest(TestCase):
         solver = CpSatLayoutSolver(self._bufs(), 1 << 20)
         stub = self._stopped_solver(cp_model.FEASIBLE, 2.0)
         with self.assertLogs(
-            "torch_spyre._inductor.scratchpad.ilp_solver_ortools", "WARNING"
+            "torch_spyre._inductor.optimizer.ortools_family", "WARNING"
         ) as logs:
             solver._solve_and_record(stub, cp_model.CpModel(), stage="parallelism")
         (message,) = logs.output
@@ -2755,7 +2755,7 @@ class SolveStatsTest(TestCase):
         for status, limit_s in cases:
             with self.subTest(status=status, limit_s=limit_s):
                 with self.assertNoLogs(
-                    "torch_spyre._inductor.scratchpad.ilp_solver_ortools", "WARNING"
+                    "torch_spyre._inductor.optimizer.ortools_family", "WARNING"
                 ):
                     solver._solve_and_record(
                         self._stopped_solver(status, limit_s), cp_model.CpModel()
@@ -2859,7 +2859,7 @@ class UniquenessCheckTest(TestCase):
     cost is reported with a warning, and the probe never replaces the plan.
     """
 
-    _LOGGER = "torch_spyre._inductor.scratchpad.ilp_solver_ortools"
+    _LOGGER = "torch_spyre._inductor.optimizer.ortools_family"
 
     def setUp(self):
         # The probe is off by default (SPYRE_ENABLE_UNIQUENESS_CHECK).

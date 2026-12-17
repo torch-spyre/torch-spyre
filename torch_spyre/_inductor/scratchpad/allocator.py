@@ -1160,7 +1160,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         # the annealer to the memory-only objective. Nothing downstream reports that, so
         # log it here -- with the traceback, since the message alone ("cannot determine
         # truth value of Relational") names no op, bundle or term -- and honour
-        # `_cpsat_warn_on_cost_expr` as `ilp_solver_ortools._minimize_cost_expr` does.
+        # `_cpsat_warn_on_cost_expr` as `ortools_family._minimize_cost_expr` does.
         # Without that escape hatch a TypeError from ordinary drift, say a signature
         # change or a None in a term, is a silent objective loss no test can fail on.
         inputs: CostInputs | None = None
@@ -2016,19 +2016,19 @@ def _cpsat_solver_class() -> type[MemoryPlanSolver]:
 
     Resolved to a class once, when the allocator is selected, so the
     capabilities the allocator asks of it are the chosen solver's.
-    ``ilp_solver_ortools`` imports without ortools and leaves ``cp_model``
+    ``ortools_family`` imports without ortools and leaves ``cp_model``
     ``None``; it is imported lazily so every non-cpsat path skips it.
     """
-    from torch_spyre._inductor.scratchpad import ilp_solver_ortools
+    from torch_spyre._inductor.optimizer import ortools_family
 
-    if ilp_solver_ortools.cp_model is not None:
-        return ilp_solver_ortools.CpSatLayoutSolver
+    if ortools_family.cp_model is not None:
+        return ortools_family.CpSatLayoutSolver
     # Once per process: this runs for every compile.
     warn_once(
         logger,
         "cpsat_unavailable",
         "cpsat layout solver unavailable (%s); falling back to first-fit placement.",
-        ilp_solver_ortools._CP_MODEL_IMPORT_ERROR or "ortools is not installed",
+        ortools_family._CP_MODEL_IMPORT_ERROR or "ortools is not installed",
     )
     return FirstFitLayoutSolver
 

@@ -377,7 +377,7 @@ hardware.
 solvers differ in what "substitute and evaluate" compiles down to:
 
 - **CP-SAT (tabulated once, then searched)**: `_minimize_cost_expr`
-  (`scratchpad/ilp_solver_ortools.py`) maps each sympy symbol straight onto a native OR-Tools
+  (`optimizer/ortools_family.py`) maps each sympy symbol straight onto a native OR-Tools
   decision variable (`sym_map[t.buffer.sym_is_lx.name] = t.in_buffer`, and similarly for
   `sym_core_divs`), then hands the whole expression to the constraint model
   as the objective to minimize via `lower_cost_with_tables(...)`
@@ -607,7 +607,7 @@ Open items from drafting this page that are worth resolving before calling it do
   iteration-space shape and candidate menus, not the committed division), checked against a
   cache before `plan_layout_and_core_divisions` runs, with a defined policy for a
   near-but-not-exact shape match (reuse as a warm start vs. require an exact key). No such
-  layer, warm-start or otherwise, exists today in `allocator.py`, `ilp_solver_ortools.py`, or
+  layer, warm-start or otherwise, exists today in `allocator.py`, `ortools_family.py`, or
   `sa_cooptimizer.py`.
 
 ## Related documents

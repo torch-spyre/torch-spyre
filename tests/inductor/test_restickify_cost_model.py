@@ -746,7 +746,7 @@ def test_real_allocator_keeps_proven_priced_direct_read_candidates(
         iteration_space_from_op,
     )
     from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
+    from torch_spyre._inductor.optimizer.ortools_family import CpSatLayoutSolver
 
     graph, stage, consumer = staged_transport_graph
     b, x, n = iteration_space_from_op(consumer)
@@ -795,7 +795,7 @@ def test_a_projected_direct_read_is_priced_with_its_consumer_s_executions(
         iteration_space_from_op,
     )
     from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
+    from torch_spyre._inductor.optimizer.ortools_family import CpSatLayoutSolver
 
     graph, stage, consumer = staged_transport_graph
     b, x, n = iteration_space_from_op(consumer)
@@ -852,7 +852,7 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
     )
     from torch_spyre._inductor.optimizer import division_menus as dm
     from torch_spyre._inductor.scratchpad import allocator as am
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
+    from torch_spyre._inductor.optimizer.ortools_family import CpSatLayoutSolver
 
     graph, stage, consumer = staged_transport_graph
     b, x, n = iteration_space_from_op(consumer)

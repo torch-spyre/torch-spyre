@@ -69,7 +69,7 @@ def _cost(buffers: list[CoreDivisionBuffer]) -> sympy.Expr:
 def test_the_solve_lowers_its_objective_from_tables_at_its_optimum():
     """OPTIMAL with the objective used: 32 cores for the reduction and the second
     buffer resident, the plan of least exact cost."""
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
+    from torch_spyre._inductor.optimizer.ortools_family import CpSatLayoutSolver
 
     buffers = _buffers()
     cost = _cost(buffers)
@@ -104,7 +104,7 @@ def test_a_failure_in_the_lowering_leaves_the_solve(failure):
     off, and _cpsat_warn_on_cost_expr, which lets another failure of the cost solve
     fall back, does not apply to it."""
     from torch_spyre._inductor.scratchpad import cpsat_table_lowering
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
+    from torch_spyre._inductor.optimizer.ortools_family import CpSatLayoutSolver
 
     if "CPSAT_TABLE_LOWERING_FALLBACK" not in os.environ:
         assert config.cpsat_table_lowering_fallback is False  # off unless asked for
@@ -127,8 +127,8 @@ def test_with_the_fallback_configured_a_refused_cost_is_solved_by_the_ladder(fai
     """config.cpsat_table_lowering_fallback turns the refusal into a warning that
     names the reason and the variable, and the solve completes by the ladder: no
     objective used, and the plan of a solve handed no cost."""
-    from torch_spyre._inductor.scratchpad import ilp_solver_ortools
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
+    from torch_spyre._inductor.optimizer import ortools_family
+    from torch_spyre._inductor.optimizer.ortools_family import CpSatLayoutSolver
 
     def plan(planned):
         # Residency, not the address: two workers may place equal plans apart.
@@ -141,7 +141,7 @@ def test_with_the_fallback_configured_a_refused_cost_is_solved_by_the_ladder(fai
     solver = CpSatLayoutSolver(buffers, 1 << 20, alignment=1)
     with (
         config.patch({"cpsat_table_lowering_fallback": True}),
-        mock.patch.object(ilp_solver_ortools.logger, "warning") as warned,
+        mock.patch.object(ortools_family.logger, "warning") as warned,
         patch,
     ):
         planned = solver.plan_layout_and_core_divisions(cost)
@@ -161,7 +161,7 @@ def test_under_auto_coarse_tiling_the_solve_sets_its_cost_aside(auto_coarse_tili
     """With auto coarse tiling on, the solve ranks by its ladder and does not use the
     cost it is handed: a cost solve would skip the ladder, and the cost model ranks
     tilings unlike it. Off, the cost is the objective."""
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
+    from torch_spyre._inductor.optimizer.ortools_family import CpSatLayoutSolver
 
     buffers = _buffers()
     solver = CpSatLayoutSolver(buffers, 1 << 20, alignment=1)
@@ -221,16 +221,16 @@ def test_the_allocator_builds_no_cost_for_a_solver_that_ranks_auto_tilings_itsel
 
 def test_the_table_lowering_and_the_solver_import_without_ortools():
     """In a fresh interpreter that cannot import ortools, as on s390x and ppc64le, the
-    table module imports with cp_model None, and so does ilp_solver_ortools."""
+    table module imports with cp_model None, and so does ortools_family."""
     code = textwrap.dedent(
         """
         import sys
         sys.modules["ortools"] = None
         import torch
         from torch_spyre._inductor.scratchpad import cpsat_table_lowering
-        from torch_spyre._inductor.scratchpad import ilp_solver_ortools
+        from torch_spyre._inductor.optimizer import ortools_family
         assert cpsat_table_lowering.cp_model is None
-        assert ilp_solver_ortools.cp_model is None
+        assert ortools_family.cp_model is None
         """
     )
     done = subprocess.run(

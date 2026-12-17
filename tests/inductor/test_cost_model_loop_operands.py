@@ -337,7 +337,7 @@ def test_cpsat_lowers_a_burst_price_over_the_op_divisions_exactly():
         COST_SCALE,
         lower_cost_with_tables,
     )
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
+    from torch_spyre._inductor.optimizer.ortools_family import (
         _CoreDivisionBufferWithCpVars,
     )
     from torch_spyre._inductor.scratchpad.plan_solver import (
@@ -735,7 +735,7 @@ def test_cpsat_composes_shared_stream_splits_and_residency(boundary, runs):
         COST_SCALE,
         lower_cost_with_tables,
     )
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
+    from torch_spyre._inductor.optimizer.ortools_family import (
         _CoreDivisionBufferWithCpVars,
     )
     from torch_spyre._inductor.scratchpad.plan_solver import (
@@ -836,7 +836,7 @@ def test_cpsat_lowers_the_reused_stream_price_over_the_op_divisions_exactly():
         COST_SCALE,
         lower_cost_with_tables,
     )
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
+    from torch_spyre._inductor.optimizer.ortools_family import (
         _CoreDivisionBufferWithCpVars,
     )
     from torch_spyre._inductor.scratchpad.plan_solver import (

@@ -49,7 +49,7 @@ from torch._functorch._aot_autograd.logging_utils import (
 
 from torch_spyre._inductor.pass_utils import op_read_writes, op_short_name
 from torch_spyre._inductor.scratchpad import allocator as allocator_module
-from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
+from torch_spyre._inductor.optimizer.ortools_family import CpSatLayoutSolver
 
 _FRAME_RE = regex.compile(r'File "([^"]+)", line (\d+)')
 _ORIGINAL_POST_SOLVE = allocator_module.CoOptimizingAllocator._post_solve

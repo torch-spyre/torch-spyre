@@ -61,7 +61,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionBuffer,
     relayout_copy_name,
 )
-from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
+from torch_spyre._inductor.optimizer.ortools_family import CpSatLayoutSolver
 
 ROW, COLUMN = sympy.symbols("ROW COLUMN")
 

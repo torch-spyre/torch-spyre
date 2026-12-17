@@ -8881,7 +8881,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
                 writes={dep(op.name)},
             )
 
-        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
+        from torch_spyre._inductor.optimizer.ortools_family import (
             CpSatLayoutSolver,
         )
 
@@ -8970,7 +8970,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             division_inputs as division_inputs_module,
         )
         from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
+        from torch_spyre._inductor.optimizer.ortools_family import (
             CpSatLayoutSolver,
         )
 

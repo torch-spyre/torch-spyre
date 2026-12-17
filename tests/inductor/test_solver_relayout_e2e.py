@@ -43,7 +43,7 @@ from torch._inductor.virtualized import V
 from torch_spyre._inductor.scratchpad import allocator as alloc_mod
 from torch_spyre._inductor.optimizer import apply_plan as apply_plan_mod
 from torch_spyre._inductor.optimizer import relayout_edges as relayout_edges_mod
-from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
+from torch_spyre._inductor.optimizer.ortools_family import CpSatLayoutSolver
 
 
 _COOPT = {"co_optimizing_lx_planning": True, "layout_solver": "cpsat"}

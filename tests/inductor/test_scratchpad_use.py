@@ -1330,14 +1330,14 @@ class TestCpSatAllocatorFallback(
         """Force the missing-ortools condition: CpSatLayoutSolver.__init__ raises
         ImportError (so the allocator falls back) exactly when cp_model is None,
         which is how a real missing install presents."""
-        from torch_spyre._inductor.scratchpad import ilp_solver_ortools
+        from torch_spyre._inductor.optimizer import ortools_family
 
-        saved = ilp_solver_ortools.cp_model
-        ilp_solver_ortools.cp_model = None
+        saved = ortools_family.cp_model
+        ortools_family.cp_model = None
         try:
             yield
         finally:
-            ilp_solver_ortools.cp_model = saved
+            ortools_family.cp_model = saved
 
     def run_case(self, params: dict, factory: Callable) -> None:
         """Run ``factory``'s model for correctness under this combo, applying
@@ -1392,9 +1392,9 @@ class TestCpSatTimeoutFallback(BaseTestScratchpadUsage):
         ``UNKNOWN`` and ``CpSatLayoutSolver`` raises ``SolveError`` -- the timeout
         condition that must drive ``scratchpad_planning``'s first-fit fallback.
         """
-        from torch_spyre._inductor.scratchpad import ilp_solver_ortools
+        from torch_spyre._inductor.optimizer import ortools_family
 
-        cp_model = ilp_solver_ortools.cp_model
+        cp_model = ortools_family.cp_model
         original_solve = cp_model.CpSolver.Solve
 
         def zero_timeout_solve(solver_self, *args, **kwargs):
@@ -1548,7 +1548,7 @@ class TestSelectAllocator(unittest.TestCase):
             BestFitLayoutSolver,
             FirstFitLayoutSolver,
         )
-        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
+        from torch_spyre._inductor.optimizer.ortools_family import (
             CpSatLayoutSolver,
         )
 
@@ -1670,11 +1670,11 @@ class TestSelectAllocator(unittest.TestCase):
         on the host's actual ortools install) so this assertion runs the same way
         on every machine: ``cpsat`` degrades to a firstfit factory, which is not
         core-division-capable, so co-optimization must raise."""
-        from torch_spyre._inductor.scratchpad import ilp_solver_ortools
+        from torch_spyre._inductor.optimizer import ortools_family
         from torch_spyre._inductor.scratchpad.allocator import select_allocator
 
-        saved = ilp_solver_ortools.cp_model
-        ilp_solver_ortools.cp_model = None
+        saved = ortools_family.cp_model
+        ortools_family.cp_model = None
         try:
             with ts_inductor_config.patch(
                 layout_solver="cpsat",
@@ -1686,7 +1686,7 @@ class TestSelectAllocator(unittest.TestCase):
             self.assertIn("cpsat", str(ctx.exception))
             self.assertIn("co_optimizing_lx_planning", str(ctx.exception))
         finally:
-            ilp_solver_ortools.cp_model = saved
+            ortools_family.cp_model = saved
 
     def test_cpsat_without_ortools_is_firstfit_with_its_capabilities(self):
         """Without ortools, placement-only ``cpsat`` is resolved to the firstfit
@@ -1694,7 +1694,7 @@ class TestSelectAllocator(unittest.TestCase):
         capabilities."""
         from torch_spyre._inductor import logging_utils
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
-        from torch_spyre._inductor.scratchpad import ilp_solver_ortools
+        from torch_spyre._inductor.optimizer import ortools_family
         from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
             FirstFitLayoutSolver,
         )
@@ -1702,8 +1702,8 @@ class TestSelectAllocator(unittest.TestCase):
         logging_utils._warned_once.discard(
             (allocator_module.logger.name, "cpsat_unavailable")
         )
-        saved = ilp_solver_ortools.cp_model
-        ilp_solver_ortools.cp_model = None
+        saved = ortools_family.cp_model
+        ortools_family.cp_model = None
         try:
             with (
                 ts_inductor_config.patch(
@@ -1713,7 +1713,7 @@ class TestSelectAllocator(unittest.TestCase):
             ):
                 a = allocator_module.select_allocator()
         finally:
-            ilp_solver_ortools.cp_model = saved
+            ortools_family.cp_model = saved
         self.assertIs(a.layout_planning, FirstFitLayoutSolver)
         self.assertIn("falling back to first-fit placement", "\n".join(logs.output))
 
@@ -1740,7 +1740,7 @@ class TestSolverCapabilities(unittest.TestCase):
             BestFitLayoutSolver,
             FirstFitLayoutSolver,
         )
-        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
+        from torch_spyre._inductor.optimizer.ortools_family import (
             CpSatLayoutSolver,
         )
         from torch_spyre._inductor.scratchpad.sa_cooptimizer import (
@@ -1843,16 +1843,16 @@ class TestCpsatFallbackWarning(unittest.TestCase):
     def test_two_resolutions_without_ortools_warn_once(self):
         from torch_spyre._inductor import logging_utils
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
-        from torch_spyre._inductor.scratchpad import ilp_solver_ortools
+        from torch_spyre._inductor.optimizer import ortools_family
         from torch_spyre._inductor.scratchpad.allocator import FirstFitLayoutSolver
 
         logging_utils._warned_once.discard(
             (allocator_module.logger.name, "cpsat_unavailable")
         )
         with (
-            patch.object(ilp_solver_ortools, "cp_model", None),
+            patch.object(ortools_family, "cp_model", None),
             patch.object(
-                ilp_solver_ortools,
+                ortools_family,
                 "_CP_MODEL_IMPORT_ERROR",
                 "No module named 'pandas'",
             ),

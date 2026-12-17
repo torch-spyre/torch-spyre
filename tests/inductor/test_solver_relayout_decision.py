@@ -55,12 +55,13 @@ from torch_spyre._inductor.cost_model import CostParams
 from torch_spyre._inductor.optimizer import relayout_edges
 from torch_spyre._inductor.optimizer.relayout_edges import relayout_consumer_costs
 from torch_spyre._inductor.pass_utils import PerCoreView
-from torch_spyre._inductor.scratchpad import ilp_solver_ortools, sa_cooptimizer, utils
+from torch_spyre._inductor.optimizer import ortools_family
+from torch_spyre._inductor.scratchpad import sa_cooptimizer, utils
 from torch_spyre._inductor.scratchpad.allocator import (
     CoOptimizingAllocator,
     _sibling_pinned_divisions,
 )
-from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
+from torch_spyre._inductor.optimizer.ortools_family import CpSatLayoutSolver
 from torch_spyre._inductor.optimizer.cost import relayout_charge
 from torch_spyre._inductor.scratchpad.sa_cooptimizer import SaCoOptimizingSolver
 from torch_spyre._inductor.scratchpad.sa_cooptimizer import logger as sa_logger
@@ -363,7 +364,7 @@ def test_relayout_solve_uses_available_parallel_search_workers(
 
     with config.patch(num_cpus=num_cpus):
         monkeypatch.setattr(
-            ilp_solver_ortools.torch,
+            ortools_family.torch,
             "are_deterministic_algorithms_enabled",
             lambda: deterministic,
         )
