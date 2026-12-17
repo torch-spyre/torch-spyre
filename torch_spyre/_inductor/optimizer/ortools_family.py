@@ -127,11 +127,11 @@ from typing import (
     cast,
 )
 import sympy
-import torch
 
 from torch_spyre._inductor.optimizer.family import (
     Provenance,
     Pruned,
+    SolveSettings,
     describe,
 )
 from torch_spyre._inductor.optimizer.flags import Rule
@@ -954,7 +954,12 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         if not self.buffers:
             return []
         enc = self.encode(cost_expr)
-        solved = self.solve(enc)
+        solved = self.solve(
+            enc,
+            replace(
+                SolveSettings.from_config(), time_limit_seconds=self._time_limit_seconds
+            ),
+        )
         forced_reasons = enc.forced_reasons
         buffers = self.buffers
 
@@ -1828,8 +1833,11 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             )
         return enc
 
-    def solve(self, enc: OrToolsModel) -> dict[str, LifetimeBoundBuffer]:
-        """Solve ``enc`` and read the plan onto its buffers' copies, by name."""
+    def solve(
+        self, enc: OrToolsModel, settings: SolveSettings
+    ) -> dict[str, LifetimeBoundBuffer]:
+        """Solve ``enc`` under ``settings`` and read the plan onto its buffers'
+        copies, by name."""
         model, tensors, copies = enc.model, enc.tensors, enc.copies
         forced_reasons = enc.forced_reasons
         tile_terms = enc.tile_terms
@@ -1837,8 +1845,8 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         children_of = enc.children_of
 
         solver = cp_model.CpSolver()
-        if self._time_limit_seconds:
-            solver.parameters.max_time_in_seconds = float(self._time_limit_seconds)
+        if settings.time_limit_seconds:
+            solver.parameters.max_time_in_seconds = float(settings.time_limit_seconds)
         # Presolve runs on every model, priced or not: a lin_max operand behind a
         # variable of its own (ExtremeRealization in cpsat_table_lowering) removed the
         # subset-sum domain work that let it consume the budget, and without it
@@ -1860,11 +1868,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 free_copies,
                 max_copies,
             )
-        solver.parameters.num_search_workers = (
-            1
-            if torch.are_deterministic_algorithms_enabled()
-            else config.get_cpu_count()
-        )
+        solver.parameters.num_search_workers = settings.search_workers
         # Fixed seed so a given worker configuration is reproducible run-to-run.
         solver.parameters.random_seed = 0
         # OR-tools 9.15's variable-shaving workers can segfault on a model with

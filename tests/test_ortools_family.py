@@ -45,6 +45,12 @@ def _buffers() -> list[CoreDivisionBuffer]:
     ]
 
 
+def _settings():
+    from torch_spyre._inductor.optimizer.family import SolveSettings
+
+    return SolveSettings(workers=1)
+
+
 def _solver(buffers):
     from torch_spyre._inductor.optimizer.ortools_family import CpSatLayoutSolver
 
@@ -66,7 +72,7 @@ def test_encode_builds_the_model_without_solving():
 @needs_ortools
 def test_solve_reads_the_plan_off_the_model_encode_built():
     solver = _solver(_buffers())
-    solved = solver.solve(solver.encode(None))
+    solved = solver.solve(solver.encode(None), _settings())
     assert set(solved) == {"a", "b"}
     assert solver.last_solve_stats["status"] in ("OPTIMAL", "FEASIBLE")
     assert solver.last_solve_stats["objective_used"] is False
@@ -79,8 +85,40 @@ def test_a_cost_expression_the_tables_lower_is_the_model_objective():
     solver = _solver(buffers)
     enc = solver.encode(cost)
     assert enc.priced and enc.model.has_objective()
-    solver.solve(enc)
+    solver.solve(enc, _settings())
     assert solver.last_solve_stats["objective_used"] is True
+
+
+@needs_ortools
+def test_the_settings_reach_the_solver_parameters():
+    from unittest import mock
+
+    from ortools.sat.python import cp_model
+
+    from torch_spyre._inductor.optimizer.family import SolveSettings
+
+    seen = []
+    original = cp_model.CpSolver.solve
+
+    def spy(solver, model, *args, **kwargs):
+        seen.append(
+            (
+                solver.parameters.max_time_in_seconds,
+                solver.parameters.num_search_workers,
+            )
+        )
+        return original(solver, model, *args, **kwargs)
+
+    for settings, expected in (
+        (SolveSettings(time_limit_seconds=7, workers=3), (7.0, 3)),
+        (SolveSettings(time_limit_seconds=7, workers=3, deterministic=True), (7.0, 1)),
+    ):
+        seen.clear()
+        solver = _solver(_buffers())
+        enc = solver.encode(None)
+        with mock.patch.object(cp_model.CpSolver, "solve", spy):
+            solver.solve(enc, settings)
+        assert set(seen) == {expected}
 
 
 @needs_ortools
