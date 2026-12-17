@@ -77,6 +77,9 @@ from torch_spyre._inductor.scratchpad.coarse_tiling import (
 
 from for_each_tile_fixtures import (
     add_3d_tiled_fn,
+    EXPERT_TOKEN_TILE,
+    nested_expert_weight_tile_fn,
+    nested_expert_weight_tile_reference,
     B,
     COLS,
     ROWS,
@@ -1938,6 +1941,129 @@ def _record_loop_membership(result: dict):
             ]
 
     return _Record
+
+
+def _record_weight_readers(result: dict, weight_shape: list[int]):
+    """A pre-scheduling pipeline that records, once it is done, what reads the
+    graph input of ``weight_shape``: each reader's body type (``Reduction`` for a
+    matmul, ``Pointwise`` for a staging copy)."""
+
+    class _Record(CustomPreSchedulingPasses):
+        def __call__(self, graph) -> None:
+            super().__call__(graph)
+            (weight,) = [
+                name
+                for name in graph.graph_input_names
+                if [int(s) for s in graph.graph_inputs[name].get_size()] == weight_shape
+            ]
+            result["weight_readers"] = [
+                type(getattr(op, "data", op)).__name__
+                for op in all_ops(graph.operations)
+                if any(
+                    getattr(dep, "name", None) == weight
+                    for dep in op.get_read_writes().reads
+                )
+            ]
+
+    return _Record
+
+
+class TestNestedTileReadElisionE2E(_DynamoResetTestCase):
+    """A nested for_each_tile keeps the outer loop's per-trip tile of a graph
+    input as a copy the inner matmul reads every trip. When the post-layout proof
+    holds, read-copy elision removes the copy and the matmul reads the input
+    directly; ``SPYRE_READ_COPY_ELISION=0`` keeps it.
+
+    Two weight layouts, both expert-major as the sparse-MoE pools lay them out:
+    ``[E, N/64, K, 64]`` (the copy's own dim order) and ``[E, K, N/64, 64]``
+    (``dma_moe_expert_weight_to_spyre``), from which the copy is a relayout.
+
+    The carry is stored in fp16 between trips, so the reference rounds it after
+    every add (``dl16_round``) from dl16-rounded operands, as
+    TestForEachTileE2E does; xavier operands keep each product near unit scale.
+    """
+
+    E, T, K, N = 2, 512, 256, 256
+    ATOL = 1e-2
+    RTOL = 1e-2
+
+    def _inputs(self):
+        x = cached_xavier((self.T, self.K))
+        w = cached_xavier((self.E, self.K, self.N), differentiation=1)
+        acc = torch.zeros(EXPERT_TOKEN_TILE, self.N, dtype=torch.float16)
+        return x, w, acc
+
+    @staticmethod
+    def _dim_order_weight(w):
+        from torch_spyre._C import (
+            SpyreTensorLayout,
+            copy_tensor,
+            spyre_empty_with_layout,
+        )
+
+        layout = SpyreTensorLayout(list(w.shape), list(w.stride()), w.dtype, [1, 0, 2])
+        moved = spyre_empty_with_layout(
+            w.size(), w.stride(), w.dtype, layout, device=torch.device(DEVICE_NAME)
+        )
+        copy_tensor(w, moved, non_blocking=False)
+        return moved
+
+    @staticmethod
+    def _moe_dma_weight(w):
+        from torch_spyre.model_utils import dma_moe_expert_weight_to_spyre
+
+        return dma_moe_expert_weight_to_spyre(w, device=DEVICE_NAME)
+
+    def _run(self, place_weight, *, elide):
+        x, w, acc = self._inputs()
+        x_dev = x.to(DEVICE_NAME)  # starts the runtime before a layout allocation
+        args = (x_dev, place_weight(w), acc.to(DEVICE_NAME))
+        result: dict = {}
+        with (
+            config.patch(read_copy_elision=elide),
+            # A cache hit would skip the pipeline this test inspects.
+            torch._inductor.config.patch(force_disable_caches=True),
+            patch.object(
+                ts_passes,
+                "CustomPreSchedulingPasses",
+                _record_weight_readers(result, [self.E, self.K, self.N]),
+            ),
+        ):
+            got = torch.compile(
+                nested_expert_weight_tile_fn, fullgraph=True, dynamic=False
+            )(*args)
+        expected = nested_expert_weight_tile_reference(
+            dl16_round(x.float()),
+            dl16_round(w.float()),
+            acc.float(),
+            round_fn=dl16_round,
+        )
+        torch.testing.assert_close(
+            got.cpu().float(), expected, atol=self.ATOL, rtol=self.RTOL
+        )
+        self.assertIn("weight_readers", result, "the pipeline did not run")
+        return result["weight_readers"]
+
+    def test_tile_copy_is_elided(self):
+        self.assertEqual(
+            self._run(self._dim_order_weight, elide=True),
+            ["Reduction"],
+            "the inner matmul should read the expert weight directly",
+        )
+
+    def test_relayout_tile_copy_is_elided(self):
+        self.assertEqual(
+            self._run(self._moe_dma_weight, elide=True),
+            ["Reduction"],
+            "the inner matmul should read the expert weight directly",
+        )
+
+    def test_tile_copy_is_kept_without_read_copy_elision(self):
+        self.assertEqual(
+            self._run(self._dim_order_weight, elide=False),
+            ["Pointwise"],
+            "the per-trip tile copy should be the only reader of the weight",
+        )
 
 
 class _CollectRegions(CustomPreSchedulingPasses):

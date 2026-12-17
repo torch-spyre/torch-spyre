@@ -386,6 +386,53 @@ def nested_split_m_then_k_reference(X: torch.Tensor, Y: torch.Tensor) -> torch.T
     return torch.cat(rows, dim=0)
 
 
+EXPERT_TOKEN_TILE = 256
+
+
+def nested_expert_weight_tile_fn(
+    x: torch.Tensor, w: torch.Tensor, acc: torch.Tensor
+) -> torch.Tensor:
+    """Nested map over experts, carry over token tiles: ``acc += x_t @ w[e]``.
+
+    The outer loop hands each expert's ``[K, N]`` slice of the graph input ``w``
+    to the inner loop as an operand, so lowering keeps it as a per-trip tile
+    copy; the inner matmul reads that copy every token trip. This is the copy
+    read-copy elision may remove (the RFC48 sparse-MoE expert weights).
+    """
+
+    def expert_body(partial, tiles):
+        (w_e,) = tiles
+        w_e = w_e.squeeze(0)
+
+        def token_body(carry, token_tiles):
+            x_t, w_tile = token_tiles
+            return carry + x_t.squeeze(0) @ w_tile, None
+
+        out, _ = for_each_tile(
+            token_body,
+            (x.reshape(-1, EXPERT_TOKEN_TILE, x.shape[-1]), w_e),
+            dims=(0, None),
+            tile_size=1,
+            init=partial,
+        )
+        return out, None
+
+    out, _ = for_each_tile(expert_body, (w,), dims=(0,), tile_size=1, init=acc)
+    return out
+
+
+def nested_expert_weight_tile_reference(
+    x: torch.Tensor, w: torch.Tensor, acc: torch.Tensor, round_fn=lambda t: t
+) -> torch.Tensor:
+    """The same accumulation in eager Python; ``round_fn`` rounds the carry after
+    every add, as the device stores it between trips."""
+    out = acc.clone()
+    for e in range(w.shape[0]):
+        for t in range(0, x.shape[0], EXPERT_TOKEN_TILE):
+            out = round_fn(out + x[t : t + EXPERT_TOKEN_TILE] @ w[e])
+    return out
+
+
 B = 2
 
 
