@@ -872,21 +872,18 @@ def _allocation_graph(*operation_names):
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-def test_lx_anchor_pass_respects_planning_switch(enabled):
+def test_the_planning_pass_respects_the_planning_switch(enabled):
     from torch_spyre._inductor import passes
 
     graph = SimpleNamespace()
     with (
         config.patch({"lx_planning": enabled}),
-        mock_patch.object(passes, "anchor_lx_relayout_ownership") as anchor,
         mock_patch.object(passes, "scratchpad_planning") as allocate,
     ):
         passes._maybe_scratchpad_planning(graph)
     if enabled:
-        anchor.assert_called_once_with(graph)
-        allocate.assert_called_once_with(graph, lx_relayout_plans=anchor.return_value)
+        allocate.assert_called_once_with(graph)
     else:
-        anchor.assert_not_called()
         allocate.assert_not_called()
 
 
@@ -955,30 +952,6 @@ def test_plan_reuse_keeps_materialization_guard_and_retry_recollects():
     fallback.return_value.plan_allocation.assert_called_once_with(graph)
 
 
-@pytest.mark.parametrize("plans", [[], [_relayout_plan()]])
-@pytest.mark.parametrize(
-    "disabled",
-    [None, "lx_planner_relayout", "co_optimizing_lx_planning", "ktir_emitter"],
-)
-def test_anchor_returns_unchanged_plans(plans, disabled):
-    flags = {
-        "lx_planner_relayout": True,
-        "co_optimizing_lx_planning": False,
-        "ktir_emitter": False,
-    }
-    if disabled:
-        flags[disabled] = not flags[disabled]
-    with (
-        config.patch(flags),
-        mock_patch.object(
-            lx_relayout_module, "collect_lx_relayout_plans", return_value=plans
-        ) as collect,
-    ):
-        result = lx_relayout_module.anchor_lx_relayout_ownership(_allocation_graph())
-    assert result is (None if disabled else plans)
-    assert collect.call_count == int(disabled is None)
-
-
 @pytest.mark.parametrize("mode", ["unsupported_solver", "off", "ktir"])
 def test_fixed_plan_handoff_keeps_feature_gates(mode):
     solver = (
@@ -1015,108 +988,6 @@ def test_joint_allocation_does_not_consume_fixed_plan_handoff():
         )
     collect.assert_not_called()
     build.assert_called_once_with(graph, {}, division_map, program=program)
-
-
-@pytest.mark.parametrize(
-    "mode", ["copy", "direct", "split_reader", "unrepresentable_reader"]
-)
-def test_consumer_anchoring_commits_the_unique_accepted_owner_order(mode):
-    kv, batch = Symbol("kv"), Symbol("batch")
-    producer = SimpleNamespace(
-        iteration_space_ownership=TensorWorkDivision(
-            {kv: 8, batch: 4},
-            {kv: floor(_CORE_ID / 4), batch: Mod(_CORE_ID, 4)},
-            num_cores=32,
-        ),
-        get_name=lambda: "source",
-    )
-    original = producer.iteration_space_ownership
-    consumer = SimpleNamespace(get_name=lambda: "consumer")
-    dep = SimpleNamespace(name="source", is_indirect=lambda: False)
-    graph = SimpleNamespace(operations=[producer, consumer])
-    expected = _view({0: 8, 1: 4}, {0: Mod(_CORE_ID, 8), 1: floor(_CORE_ID / 8)}, 32)
-
-    def per_core_view(op, *args, **kwargs):
-        if op is consumer:
-            return expected, mode == "split_reader", mode != "unrepresentable_reader"
-        candidate = kwargs["ownership_override"]
-        return (
-            _view(
-                {0: 8, 1: 4},
-                {
-                    0: candidate.core_id_to_work_slice[kv],
-                    1: candidate.core_id_to_work_slice[batch],
-                },
-                32,
-            ),
-            False,
-            True,
-        )
-
-    def collect(_graph, **kwargs):
-        if overrides := kwargs.get("ownership_overrides"):
-            if mode != "copy":
-                return []
-            candidate = overrides["source"]
-            owners = [
-                int(candidate.core_id_to_work_slice[kv].xreplace({_CORE_ID: core}))
-                for core in range(32)
-            ]
-            return [object()] if owners == [core % 8 for core in range(32)] else []
-        kwargs["unprojectable_sources"].append("source")
-        return []
-
-    with (
-        config.patch(
-            {
-                "lx_planner_relayout": True,
-                "co_optimizing_lx_planning": False,
-                "ktir_emitter": False,
-            }
-        ),
-        mock_patch.object(lx_relayout_module, "ComputedBuffer", SimpleNamespace),
-        mock_patch.object(lx_relayout_module, "MemoryDep", SimpleNamespace),
-        mock_patch.object(lx_relayout_module, "_is_matmul_op", return_value=False),
-        mock_patch.object(
-            lx_relayout_module,
-            "iteration_space_from_op",
-            return_value={kv: 8, batch: 4},
-        ),
-        mock_patch.object(
-            lx_relayout_module,
-            "op_read_writes",
-            side_effect=lambda op: SimpleNamespace(
-                writes=[dep] if op is producer and mode != "copy" else [],
-                reads=[dep] if op is consumer and mode != "copy" else [],
-            ),
-        ),
-        mock_patch.object(
-            lx_relayout_module,
-            "_per_core_view_on_buf",
-            side_effect=per_core_view,
-        ),
-        mock_patch.object(
-            lx_relayout_module,
-            "commit_tensor_work_division",
-            side_effect=lambda op, division: setattr(
-                op, "iteration_space_ownership", division
-            ),
-        ),
-        mock_patch.object(
-            lx_relayout_module, "collect_lx_relayout_plans", side_effect=collect
-        ),
-    ):
-        result = lx_relayout_module.anchor_lx_relayout_ownership(graph)
-        assert result == ([] if mode == "unrepresentable_reader" else None)
-
-    committed = producer.iteration_space_ownership
-    if mode == "unrepresentable_reader":
-        assert committed is original
-        return
-    assert [
-        int(committed.core_id_to_work_slice[kv].xreplace({_CORE_ID: core}))
-        for core in range(32)
-    ] == [core % 8 for core in range(32)]
 
 
 def test_restickify_lx_read_requires_the_same_physical_owners():
