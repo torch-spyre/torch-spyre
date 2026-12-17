@@ -4484,14 +4484,27 @@ def spyre_cumsum(
     result = torch.ops.aten.clone.default(
         moved.to(dtype), memory_format=torch.contiguous_format
     )
-    # A shift of n already covers the whole scan, so stop there.
-    offset = 1
-    while offset < n:
-        sliced = torch.ops.aten.slice.Tensor(result, -2, 0, n - offset)
-        # pad takes two values per dim, innermost first; this left-pads dim -2.
-        shifted = torch.ops.aten.constant_pad_nd(sliced, [0, 0, offset, 0], 0)
+    # Doubling scan: each step adds the running sum moved down by offset rows,
+    # with zeros above, for offset = 1, 2, 4, ... Row i then holds the sum of
+    # the 2 * offset values ending at i, so ceil(log2(n)) steps cover the scan.
+    #
+    # The shift reads n rows of result left-padded by widest zero rows, widest
+    # being the last offset, starting widest - offset rows in, so its first
+    # offset rows are zeros. Padding by the same widest rows every step, not by
+    # offset, keeps two things fixed:
+    # - the pad fills widest rows and copies n, where slicing n - offset rows
+    #   first would copy n - offset, and a copy splits over cores and LX chunks
+    #   only by divisors of its row count, which n - offset may lack (#741);
+    # - every padded buffer has one shape, so the steps share pool space.
+    steps = (n - 1).bit_length()  # ceil(log2(n)); none when n == 1
+    widest = 2 ** max(steps - 1, 0)
+    for k in range(steps):
+        offset = 2**k
+        # pad takes two values per dim, innermost first: widest rows on dim -2.
+        padded = torch.ops.aten.constant_pad_nd(result, [0, 0, widest, 0], 0)
+        start = widest - offset
+        shifted = torch.ops.aten.slice.Tensor(padded, -2, start, start + n)
         result = result + shifted
-        offset *= 2
     return result.squeeze(-1) if rank1 else result.transpose(dim, -2)
 
 
