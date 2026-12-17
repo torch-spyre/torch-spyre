@@ -53,6 +53,7 @@ from ..core_mapping import (
 )
 from ..cost_model import CostParams, relayout_ns
 from ..cost_features import relayout_cost_features
+from ..loop_node import all_ops, flat_view
 from ..lx_read_contracts import (
     LocalReadGeometry,
     LocalReadEmission,
@@ -740,7 +741,7 @@ def _is_activation_source(
     # Require an earlier, ordinary in-graph mutation. This is eligibility,
     # not an ordering repair: we never rewrite the restickification's load.
     updated = False
-    for previous in graph.operations:
+    for previous in all_ops(graph.operations):
         if previous is op:
             return updated
         if (
@@ -895,7 +896,7 @@ def _persistent_scatter_storage_safe(graph, producer, consumer, source_name):
         or "lx" in getattr(target.get_layout(), "allocation", {})
     ):
         return False
-    operations = graph.operations
+    operations = flat_view(graph.operations)
     if producer not in operations or consumer not in operations:
         return False
     # Program order, used as a decision order and not as execution: the producer
@@ -1260,7 +1261,8 @@ def prefix_lx_gather_source(graph: GraphLowering, name: str, uses: list[int]) ->
     if name in graph.get_output_names():
         return False
     producer = graph.get_buffer(name)
-    readers = [graph.operations[i] for i in uses if graph.operations[i] is not producer]
+    operations = flat_view(graph.operations)
+    readers = [operations[i] for i in uses if operations[i] is not producer]
     return (
         len(readers) == 1
         and prefix_lx_contraction_axis(producer, readers[0]) is not None
@@ -1478,7 +1480,7 @@ def local_lx_subrange_geometry(graph, producer, consumer):
         or not storage_has_single_writer(graph, producer)
         or not storage_has_single_writer(graph, consumer)
         or not _is_activation_source(
-            graph, {op.get_name(): op for op in graph.operations}, producer
+            graph, {op.get_name(): op for op in all_ops(graph.operations)}, producer
         )
     ):
         return None
@@ -1569,8 +1571,9 @@ def local_lx_subrange_source(graph, name: str, uses: list[int]) -> bool:
         return False
     producer = graph.get_buffer(name)
     found = False
+    operations = flat_view(graph.operations)
     for index in uses:
-        consumer = graph.operations[index]
+        consumer = operations[index]
         for dep in op_read_writes(consumer).reads:
             if dep.name != name:
                 continue
@@ -1775,9 +1778,9 @@ def collect_lx_relayout_plans(
         raise RuntimeError("LX relayout planning requires an unmaterialized graph")
 
     cache: dict = {}
-    operations = {op.get_name(): op for op in graph.operations}
+    operations = {op.get_name(): op for op in all_ops(graph.operations)}
     reads: dict[str, list[tuple[Operation, MemoryDep]]] = {}
-    for consumer in graph.operations:
+    for consumer in all_ops(graph.operations):
         deps = [d for d in op_read_writes(consumer).reads if isinstance(d, MemoryDep)]
         for dep in deps:
             reads.setdefault(dep.name, []).append((consumer, dep))
@@ -2152,7 +2155,7 @@ def anchor_lx_relayout_ownership(graph: GraphLowering) -> list[LXRelayoutPlan] |
     plans: list[LXRelayoutPlan] | None = collect_lx_relayout_plans(
         graph, unprojectable_sources=unprojectable_sources
     )
-    operations = {op.get_name(): op for op in graph.operations}
+    operations = {op.get_name(): op for op in all_ops(graph.operations)}
 
     def direct_consumers_match(
         source_name: str,
@@ -2169,7 +2172,7 @@ def anchor_lx_relayout_ownership(graph: GraphLowering) -> list[LXRelayoutPlan] |
         write = _single_write(producer, source_name)
         readers = [
             (consumer, dep)
-            for consumer in graph.operations
+            for consumer in all_ops(graph.operations)
             for dep in op_read_writes(consumer).reads
             if isinstance(dep, MemoryDep) and dep.name == source_name
         ]
@@ -2285,7 +2288,7 @@ def check_completed_reduction_plans(
     views equal the priced views. This check adds the part those views do not
     carry: the reduction positions, which come from the committed ownership.
     """
-    operations = {op.get_name(): op for op in graph.operations}
+    operations = {op.get_name(): op for op in all_ops(graph.operations)}
     for plan in plans:
         if not plan.completed_producer_cores:
             continue

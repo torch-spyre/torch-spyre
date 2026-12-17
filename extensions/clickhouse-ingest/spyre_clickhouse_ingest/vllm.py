@@ -58,6 +58,16 @@ SWEEP_ID_KEYS = BENCH_ID_KEYS + (
     "max_model_len",
     "max_num_seqs",
 )
+# Case facts recorded as props on the benchmark and its runs, never among the hash inputs: the
+# dataset the prompts came from and the hardware configuration measured. disc_keys is positional,
+# so a key here re-keys nothing -- and the case name and tensor_parallel already keep the series apart.
+CASE_PROPS = ("dataset", "machine_config")
+
+
+def case_props(props) -> dict:
+    """The case facts among a bundle's props, or {}: recorded for reading, never hashed."""
+    return {k: str(props[k]) for k in CASE_PROPS if (props or {}).get(k)}
+
 
 # Scalar metrics per vLLM bench schema; list fields (latencies, itls, ttfts, ...) are the raw
 # samples behind these aggregates and are skipped.
@@ -538,8 +548,13 @@ def write_benchmarks(
     # call would collapse a benchmark's repeats into one row. The dimension dedups identities, so
     # the benchmark's identity row is still written once. Unrepeated rows take the single-group
     # path and are byte-identical to before.
+    # The case facts ride on the identity row too (a copy: bench_entries shares props and disc), and
+    # on the fact rows through row_props. They are labels, never hash inputs.
+    case = case_props(row_props)
     by_repeat: dict[str, list] = {}
     for entry in bench_entries(rows):
+        if case:
+            entry["props"] = {**entry["props"], **case}
         by_repeat.setdefault(entry.pop("repeat", ""), []).append(entry)
     by_repeat = by_repeat or {
         "": []

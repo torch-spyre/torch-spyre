@@ -817,6 +817,8 @@ COMPILED_OPS = [
     aten.where.self_out,
     aten.masked_fill,
     aten.clamp,
+    aten.clamp_min,
+    aten.clamp_max,
     aten.constant_pad_nd,
     aten._scaled_mm,
     aten.embedding.default,
@@ -1234,8 +1236,9 @@ def _row_index(self, indices):
             "int32/int64 index tensor on dim 0"
         )
     if self.dtype == torch.bool:
-        # TODO(#6043): the device copy of a bool tensor drops its values, so a
-        # gather or a broadcast would return wrong rows without an error.
+        # TODO(#7137): a gather cannot yet produce a bool result: its operands mix
+        # the bool source's format with the int index's ("torch.bool result from
+        # operands with device format(s)"). Only one-row broadcasts would work.
         raise NotImplementedError(
             "Spyre aten::index.Tensor does not support bool source tensors"
         )
@@ -1459,7 +1462,8 @@ def spyre__to_copy(
         # a graph op that Inductor lowers, not a nested compiled call. It needs no
         # ``isinstance(self, FunctionalTensor)`` check: this PrivateUse1 kernel
         # only sees real Spyre tensors, since a FunctionalTensor unwraps and fake
-        # mode handles the op first.
+        # mode handles the op first. For the same reason the FakeTensor and
+        # functional tensor checks below are only defensive.
         and not torch.compiler.is_compiling()
         and not isinstance(self, torch._subclasses.FakeTensor)
         and not torch._is_functional_tensor(self)
