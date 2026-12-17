@@ -1594,6 +1594,9 @@ class IndirectSide:
     side can be present without symbols: a gather whose index buffer the
     re-execution could not identify.
 
+    Test ``side.present`` for an indirect access or ``side.symbols`` for known
+    symbols. The side object itself is always truthy, including an empty side.
+
     The sizes are resolved only when ``sizes`` is read, so a caller that needs
     only names or markers never hits a size refusal.
     """
@@ -3797,6 +3800,9 @@ def _without_scatter_rows(
     lands on the destination's stick is not the planner's to judge: the
     re-tile moves it off the stick later. The planner compares the rest of the
     write's coordinates only, with each row at 0.
+
+    This preserves the planner's earlier behavior when scatter sizes were
+    None and coordinate computation skipped the row symbols implicitly.
     """
     zeros = {sym: sympy.S.Zero for sym in rows if sym in dep.index.free_symbols}
     if not zeros:

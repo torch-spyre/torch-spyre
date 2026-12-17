@@ -306,8 +306,38 @@ Both sides' `markers` map an indirect symbol to `IndirectAccess(name)`, which
 with no exact access is marked with a placeholder name, `scatter_idx_<i>`, which
 names no buffer.
 
-An `IndirectInfo` analyses one unchanged op under the current `V.graph`: build it
-where it is used and build a new one after the op is rewritten.
+Use `side.present` to ask whether a side has indirect access and `side.symbols`
+to ask whether any symbols were recovered. An `IndirectSide` object is always
+truthy, even when empty. `layout_side` selects the store for a scatter and the
+load otherwise, preserving the layout passes' choice of side; it does not
+combine the two sides.
+
+An `IndirectInfo` analyses one unchanged op under the current `V.graph`. Its
+sides and their sizes are cached on first access: create and read it inside
+that graph context, keep it local to the query, and build a new one after the op
+or its inputs are rewritten. It is not a snapshot that can be retained across
+passes. Pair its sizes with the op's own dependencies (`op_read_writes(op)`),
+because scheduler dependencies may rename the symbols.
+
+### Scatter sizing and layout behavior
+
+Scatter sizes now come from each `indirect_indexing()` call, replacing the old
+stride-based inference. Repeated loads of an index buffer retain their separate
+accesses and extents; a computed index retains its extent and all buffer names
+without claiming to be a single load. This improves analysis without changing
+the scatter's runtime indexing semantics.
+
+Requesting sizes raises `Unsupported` if scatter symbols cannot be paired with
+their calls, or if a symbolic extent has no declared maximum. Returning `None`
+would silently omit the row from coordinate analysis and could allow an invalid
+work division. Names and markers remain available without resolving sizes.
+
+Restickify planning explicitly removes scatter rows from the write coordinates.
+This preserves its previous behavior, when missing scatter sizes caused those
+rows to be skipped, and leaves stick-row placement to the later destination
+re-tile. Mutation-layout propagation uses the op's own dependencies so their
+symbols match the recovered sizes; this avoids a missing-symbol error from
+mixing scheduler dependencies with pre-scheduler sizes.
 
 ## Worked examples
 

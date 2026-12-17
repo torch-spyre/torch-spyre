@@ -715,7 +715,7 @@ def _try_scatter_ia_constraint(
     ):
         return None
     store = indirect_info_from_op(op).store
-    if not store:
+    if not store.present:
         return None
     try:
         access_subs, sizes = store.markers, store.sizes
