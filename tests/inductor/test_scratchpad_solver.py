@@ -88,9 +88,6 @@ from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
     _check_in_place_relationships,
     _topological_sort,
 )
-from torch_spyre._inductor.scratchpad.simulated_annealing import (
-    SimulatedAnnealingLayoutSolver,
-)
 from tests.inductor.sa_family_solver import SAFamilySolver
 
 LARGE_SIZE = 512
@@ -2993,18 +2990,21 @@ class TestCpSatUnallocatedReads(TestCase):
         self.assertNotIn("b0", pinned)
 
 
-class TestSimulatedAnnealingLayoutSolver(
-    ScoreOrderingTests, BaseLayoutSolverTests, TestCase
-):
-    solver_class = SimulatedAnnealingLayoutSolver
+class TestSAJointDivision(JointDivisionSolverTests, TestCase):
+    """The SA family through the shared ``JointDivisionSolverTests`` (legal
+    packing, residency under the slicing gate, in-place reuse): the checks the
+    layout-only annealer ran through ``BaseLayoutSolverTests``, on the solver
+    that replaced it."""
+
+    solver_class = SAFamilySolver
 
     def test_largest_buffer_evicted_when_full(self):
-        # unlike other solvers, simulated annealing finds the optimal solution
+        # unlike the gap heuristics, annealing finds the optimal solution
         self.verify_layout(
             [
-                LifetimeBoundBuffer("a", 10, [0, 3]),
-                LifetimeBoundBuffer("b", 20, [0, 3]),
-                LifetimeBoundBuffer("c", 30, [0, 3]),
+                self.make_buffer("a", 10, [0, 3]),
+                self.make_buffer("b", 20, [0, 3]),
+                self.make_buffer("c", 30, [0, 3]),
             ],
             [None, 0, 20],
             size=50,

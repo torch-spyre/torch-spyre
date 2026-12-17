@@ -93,7 +93,6 @@ from torch_spyre._inductor.work_division import (
 from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
     FirstFitLayoutSolver,
 )
-from torch_spyre._inductor.scratchpad.simulated_annealing import SolverToPermutation
 from torch_spyre._inductor.scratchpad.plan_solver import (
     BufferType,
     CoreDivisionBuffer,
@@ -145,6 +144,26 @@ def _positive_config(name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise ValueError(f"config.{name} must be an integer >= 1, got {value!r}")
     return value
+
+
+def _first_fit_permutation(
+    solver: FirstFitLayoutSolver, buffers: list[LifetimeBoundBuffer]
+) -> list[int]:
+    """Lay out ``solver``'s own buffers, then sort ``buffers`` by the resulting
+    addresses (looked up by name). Buffers it left unplaced sort after every
+    placed one. The result lists indices: the first is the i such that
+    ``buffers[i]`` was placed at address 0, and so on, so it is a permutation that
+    gives the layout, an equivalent one, or occasionally a better one.
+
+    ``buffers`` should not be the objects backing ``solver``, to protect them from
+    mutation: only their names have to match."""
+    placed = solver.plan_layout()
+    max_address = max((b.address for b in placed if b.address is not None), default=0)
+    address_of = {
+        b.name: (b.address if b.address is not None else max_address + 1)
+        for b in placed
+    }
+    return sorted(range(len(buffers)), key=lambda i: address_of[buffers[i].name])
 
 
 def _fixed_to_ns(score: int) -> float:
@@ -2435,7 +2454,7 @@ class SAFamily:
         self._note_eligibility(dict(enumerate(eligible)))
 
         # pi from a FirstFit pass over the per-core sizes. FirstFit leaves the
-        # fixed pins unplaced and ``SolverToPermutation`` sorts them after every
+        # fixed pins unplaced and ``_first_fit_permutation`` sorts them after every
         # placed buffer, so they stop displacing eligible buffers upward. They keep
         # a slot, so pi stays a permutation of all n indices and lines up
         # index-for-index with the packer's ``eligible`` mask. Transient,
@@ -2462,10 +2481,11 @@ class SAFamily:
             if self._nodes[idx].is_relayout_copy:
                 ff_bufs[idx].residency_reason = "relayout copy (off in the seed)"
         # Deep-copied so FirstFit lays out its own objects, never the ones the
-        # solver mutates; SolverToPermutation reads addresses back by name.
-        pi = SolverToPermutation(
-            FirstFitLayoutSolver(copy.deepcopy(ff_bufs), self.limit, self.alignment)
-        ).permutation(ff_bufs)
+        # solver mutates; _first_fit_permutation reads addresses back by name.
+        pi = _first_fit_permutation(
+            FirstFitLayoutSolver(copy.deepcopy(ff_bufs), self.limit, self.alignment),
+            ff_bufs,
+        )
 
         return NativePermutationLayoutSolver(
             self._lifetime_buffers(sizes),

@@ -1664,16 +1664,12 @@ class TestSolverCapabilities(unittest.TestCase):
         from torch_spyre._inductor.optimizer.sa_family import (
             SAFamily,
         )
-        from torch_spyre._inductor.scratchpad.simulated_annealing import (
-            SimulatedAnnealingLayoutSolver,
-        )
 
         none = dict.fromkeys(self._NAMES, False)
         joint = {**none, "chooses_core_divisions": True}
         expected = {
             FirstFitLayoutSolver: none,
             BestFitLayoutSolver: none,
-            SimulatedAnnealingLayoutSolver: none,
             SAFamily: {
                 **joint,
                 "decides_lx_relayouts": True,
