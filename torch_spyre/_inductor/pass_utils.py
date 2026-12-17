@@ -87,6 +87,7 @@ from .core_mapping import (
 )
 from .constants import (
     ABSMAX_OP,
+    CONV2D_FWD_OP,
     ELIDED_COPY_BACK_ATTR,
     INDEX_MASKING_OPS,
     INDIRECT_RELAYOUT_ATTR,
@@ -4914,13 +4915,25 @@ def _is_matmul_op(op: Operation) -> bool:
     )
 
 
+def is_k_fast_reduction(reduction_type: str) -> bool:
+    """Whether a split reduction of this type gets the K-fast core order.
+
+    The planner (``_is_k_fast_op``) and codegen (``_finalize_core_mapping``) must
+    both decide through this, or their core maps disagree, so add new op types
+    here. Kernel provenance (``_is_canonical_core_mapping``) stays matmul-only, to
+    keep the bundle identities older codegen produced.
+    """
+    return (
+        reduction_type in MATMUL_REDUCTION_OPS
+        or (config.k_fast_plain_reductions and reduction_type in K_FAST_REDUCTION_OPS)
+        or (config.k_fast_conv2d and reduction_type == CONV2D_FWD_OP)
+    )
+
+
 def _is_k_fast_op(op: Operation) -> bool:
     if not isinstance(op, ComputedBuffer) or not isinstance(op.data, Reduction):
         return False
-    reduction = op.data.reduction_type
-    return reduction in MATMUL_REDUCTION_OPS or (
-        config.k_fast_plain_reductions and reduction in K_FAST_REDUCTION_OPS
-    )
+    return is_k_fast_reduction(op.data.reduction_type)
 
 
 def _k_fast_dim(
