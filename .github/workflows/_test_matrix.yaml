@@ -561,6 +561,11 @@ jobs:
     timeout-minutes: 40
     outputs:
       wheel_name: ${{ steps.build.outputs.wheel_name }}
+      # RPM-stack fingerprint of THIS job's runner: the image the wheel was
+      # compiled against. The test jobs compare it against their own runner
+      # (install-prebuilt-torch-spyre's expected_rpm_fingerprint) so an image
+      # republish mid-run fails fast instead of segfaulting in prepare_kernel.
+      rpm_fingerprint: ${{ steps.runner_info.outputs.rpm_fingerprint }}
     steps:
       - name: Checkout composite actions
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -584,6 +589,7 @@ jobs:
       # wheel headers; the pytorch source tree (TORCH_ROOT) is only used by the
       # upstream *test* configs, which run in the matrix jobs, not here.
       - uses: ./.github/actions/gather-runner-info
+        id: runner_info
         with:
           verbose: 'true'
           # Echo the exact runner-label selectors this job's runs-on used.
@@ -699,6 +705,10 @@ jobs:
         uses: ./.github/actions/install-prebuilt-torch-spyre
         with:
           artifact_name: ${{ inputs.torch_spyre_wheel_artifact_name || 'torch-spyre-wheel' }}
+          # Empty when build_torch_spyre was skipped (RPM path, prebaked) or
+          # the wheel comes from another run (torch_spyre_wheel_artifact_name,
+          # whose build image this run cannot know): the guard self-disables.
+          expected_rpm_fingerprint: ${{ inputs.torch_spyre_wheel_artifact_name == '' && needs.build_torch_spyre.outputs.rpm_fingerprint || '' }}
 
       # pytorch/pytorch dispatch path only (build_test_pytorch_source.yaml):
       # override the pinned pytorch-cpu wheel install-prebuilt-torch-spyre's
@@ -895,6 +905,10 @@ jobs:
         uses: ./.github/actions/install-prebuilt-torch-spyre
         with:
           artifact_name: ${{ inputs.torch_spyre_wheel_artifact_name || 'torch-spyre-wheel' }}
+          # Empty when build_torch_spyre was skipped (RPM path, prebaked) or
+          # the wheel comes from another run (torch_spyre_wheel_artifact_name,
+          # whose build image this run cannot know): the guard self-disables.
+          expected_rpm_fingerprint: ${{ inputs.torch_spyre_wheel_artifact_name == '' && needs.build_torch_spyre.outputs.rpm_fingerprint || '' }}
 
       # pytorch/pytorch dispatch path only (build_test_pytorch_source.yaml):
       # override the pinned pytorch-cpu wheel install-prebuilt-torch-spyre's
@@ -1310,6 +1324,10 @@ jobs:
         uses: ./.github/actions/install-prebuilt-torch-spyre
         with:
           artifact_name: ${{ inputs.torch_spyre_wheel_artifact_name || 'torch-spyre-wheel' }}
+          # Empty when build_torch_spyre was skipped (RPM path, prebaked) or
+          # the wheel comes from another run (torch_spyre_wheel_artifact_name,
+          # whose build image this run cannot know): the guard self-disables.
+          expected_rpm_fingerprint: ${{ inputs.torch_spyre_wheel_artifact_name == '' && needs.build_torch_spyre.outputs.rpm_fingerprint || '' }}
 
       - name: Derive report paths
         run: |
@@ -1503,6 +1521,10 @@ jobs:
         uses: ./.github/actions/install-prebuilt-torch-spyre
         with:
           artifact_name: ${{ inputs.torch_spyre_wheel_artifact_name || 'torch-spyre-wheel' }}
+          # Empty when build_torch_spyre was skipped (RPM path, prebaked) or
+          # the wheel comes from another run (torch_spyre_wheel_artifact_name,
+          # whose build image this run cannot know): the guard self-disables.
+          expected_rpm_fingerprint: ${{ inputs.torch_spyre_wheel_artifact_name == '' && needs.build_torch_spyre.outputs.rpm_fingerprint || '' }}
 
       # pytorch/pytorch dispatch path only (build_test_pytorch_source.yaml):
       # override the pinned pytorch-cpu wheel install-prebuilt-torch-spyre's
@@ -1784,6 +1806,10 @@ jobs:
         uses: ./.github/actions/install-prebuilt-torch-spyre
         with:
           artifact_name: ${{ inputs.torch_spyre_wheel_artifact_name || 'torch-spyre-wheel' }}
+          # Empty when build_torch_spyre was skipped (RPM path, prebaked) or
+          # the wheel comes from another run (torch_spyre_wheel_artifact_name,
+          # whose build image this run cannot know): the guard self-disables.
+          expected_rpm_fingerprint: ${{ inputs.torch_spyre_wheel_artifact_name == '' && needs.build_torch_spyre.outputs.rpm_fingerprint || '' }}
 
       # pytorch/pytorch dispatch path only (build_test_pytorch_source.yaml):
       # override the pinned pytorch-cpu wheel install-prebuilt-torch-spyre's
@@ -1919,6 +1945,10 @@ jobs:
         uses: ./.github/actions/install-prebuilt-torch-spyre
         with:
           artifact_name: ${{ inputs.torch_spyre_wheel_artifact_name || 'torch-spyre-wheel' }}
+          # Empty when build_torch_spyre was skipped (RPM path, prebaked) or
+          # the wheel comes from another run (torch_spyre_wheel_artifact_name,
+          # whose build image this run cannot know): the guard self-disables.
+          expected_rpm_fingerprint: ${{ inputs.torch_spyre_wheel_artifact_name == '' && needs.build_torch_spyre.outputs.rpm_fingerprint || '' }}
 
       # See the early wave: pytorch/pytorch dispatch path only, no-op for every other caller.
       - name: Install prebuilt PyTorch
