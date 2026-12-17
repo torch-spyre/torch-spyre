@@ -1075,17 +1075,17 @@ class TestClonedOutputReinterpretViewExclusion(BaseTestScratchpadUsage):
     """
 
     def _compile_and_capture_reasons(self, fn, args):
-        from torch_spyre._inductor.scratchpad import allocator as allocator_module
+        from torch_spyre._inductor.optimizer import buffer_reader as reader_module
 
         captured: dict[str, "str | None"] = {}
-        orig = allocator_module.residency_reason
+        orig = reader_module.residency_reason
 
         def wrapper(graph, name, uses, op, **kwargs):
             reason = orig(graph, name, uses, op, **kwargs)
             captured[name] = reason
             return reason
 
-        with patch.object(allocator_module, "residency_reason", wrapper):
+        with patch.object(reader_module, "residency_reason", wrapper):
             compiled = torch.compile(fn, fullgraph=True)
             raw = compiled(*args)
         result = (
@@ -1139,7 +1139,7 @@ class TestIntermediatePartialReadNotPinned(BaseTestScratchpadUsage):
     """An *intermediate* buffer read partially (sliced) must not be LX-pinned.
 
     Companion to ``TestCloneAtGraphBoundaries``, which guards graph
-    input/output clones. ``ScratchpadAllocator._residency_reasons`` applies the
+    input/output clones. ``residency_reasons`` applies the
     same ``buffer_not_read_in_full`` guard to intermediate buffers: a buffer that is
     produced in full and then read over a sub-extent (an inner-dim slice that
     feeds a chained op) would be LX-pinned and mis-addressed by the single-base

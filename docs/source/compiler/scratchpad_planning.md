@@ -382,7 +382,8 @@ The relevant code lives under `torch_spyre/_inductor/scratchpad/`:
 | `cooling_schedules.py` | cooling schedules for the annealing search |
 | `torch_spyre/csrc/perm_layout_native.cpp` | `NativePermutationLayoutSolver`, the C++ permutation packer |
 | `graph_editor.py` | `GraphEditor`, the clone/rewrite helper used by input- and output-boundary cloning |
-| `allocator.py` | `ScratchpadAllocator`, `CoOptimizingAllocator`, and the single LX-eligibility predicate (`_residency_reasons`, one reason per buffer) |
+| `allocator.py` | `ScratchpadAllocator`, `CoOptimizingAllocator`, and the buffer construction around them |
+| `optimizer/buffer_reader.py` | the single LX-eligibility predicate (`residency_reasons`, one reason per buffer), the per-buffer checks and the in-place gates |
 | `optimizer/buffer_reader.py` | the per-buffer residency checks (`residency_reason`, `input_residency_reason`) and the in-place gates |
 | `utils.py` | liveness, mem usage, op-name/eligibility helpers |
 
@@ -402,8 +403,8 @@ scratchpad_planning(graph, allocator=ScratchpadAllocator())
    later read.
 2. **Buffer analysis.** `_generate_buffers` produces one
    `LifetimeBoundBuffer` per buffer, *including* the ones that may not
-   reside. Nothing is filtered out; `ScratchpadAllocator._residency_reasons`
-   (in `allocator.py`) decides eligibility and the verdict rides along as
+   reside. Nothing is filtered out; `residency_reasons`
+   (in `optimizer/buffer_reader.py`) decides eligibility and the verdict rides along as
    `residency_reason` (see
    [Declarative exclusion](#declarative-exclusion) below).
 3. **Layout planning.** The solver partitions off every barred buffer
@@ -454,8 +455,8 @@ checks this boundary.
 
 ### Declarative exclusion
 
-The ordinary pre-solve verdict is computed in `ScratchpadAllocator._residency_reasons`
-in `allocator.py`, and carried
+The ordinary pre-solve verdict is computed in `residency_reasons`
+in `optimizer/buffer_reader.py`, and carried
 to the solver as a single field, `LifetimeBoundBuffer.residency_reason`:
 `None` means the buffer may be pinned, any string is the reason it may not.
 
@@ -468,7 +469,7 @@ the verdict is therefore each solver's responsibility, via
 simulated annealing, CP-SAT) routes its exclusions through it.
 
 **Where a check belongs.** Precomputable from the graph ⇒ it lives in
-`_residency_reasons` as a reason string. Depends on the solver's free variables ⇒
+`residency_reasons` as a reason string. Depends on the solver's free variables ⇒
 it stays a constraint in the solver: today that is only CP-SAT's per-edge
 slicing match over the division variables and its in-place merge gate.
 Capacity is the exception that belongs to neither allocator: it is solver

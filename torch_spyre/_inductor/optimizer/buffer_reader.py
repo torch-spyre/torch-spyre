@@ -29,12 +29,14 @@ from torch._inductor.ir import (
     ComputedBuffer,
     MutationLayoutSHOULDREMOVE,
     Operation,
+    ReinterpretView,
 )
 
 from torch_spyre._C import get_device_size_in_bytes
 from torch_spyre._inductor import config
 from torch_spyre._inductor.ir import FixedTiledLayout
 from torch_spyre._inductor.loop_node import all_ops, flat_view, is_loop_carry_storage
+from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.padding import is_restickify_op
 from torch_spyre._inductor.pass_utils import (
     _per_core_view_on_buf,
@@ -60,9 +62,11 @@ from torch_spyre._inductor.scratchpad.utils import (
     OP_OUTPUT_NOT_GOOD_FOR_LX_REUSE,
     _is_read_advancing_anywhere,
     _is_tiled_advancing,
+    _get_buffer_user_deps,
     _would_produce_lx_back_gap,
     buffer_not_read_in_full,
     clone_at_graph_boundaries,
+    get_ncores_for_buffers,
     get_op_pointwise_inputs,
     is_empty_tiled_layout,
 )
@@ -699,3 +703,68 @@ def input_residency_reason(
     if _would_produce_lx_back_gap(graph, name, uses):
         return "lx back gap"
     return None
+
+
+def residency_reasons(
+    graph: GraphLowering,
+    names: "list[str] | set[str]",
+    *,
+    division_is_fixed: bool,
+    uses_by_buffer: dict[str, list[int]],
+    program: LoopProgram,
+    ncores: Optional[dict[str, int]] = None,
+    ncores_reasons: Optional[dict[str, str]] = None,
+    planned_lx_buffers: frozenset[str] = frozenset(),
+    lx_relayout_plans: Sequence[LXRelayoutPlan] = (),
+    drain_plans: Collection[str] = (),
+    tileable: Collection[str] = (),
+    decides_lx_relayouts: bool = False,
+) -> dict[str, Optional[str]]:
+    """:func:`residency_reason` over ``names``, as ``name -> reason``.
+
+    Computes the graph-wide facts the per-buffer check needs once, here, and
+    passes them down -- there is no shared context object.
+    ``uses_by_buffer`` is the caller's (both callers have it) and ``ncores``
+    is accepted so a caller that already has it skips recomputing; ``ncores``
+    is built only on the placement path, since the joint path's slicing gate
+    decides core division and ``residency_reason`` skips that check
+    when ``division_is_fixed`` is False.  The flat uses (``uses_by_buffer``)
+    feed the read-count, indirect-access and back-gap checks; each buffer's
+    span for the extern-kernel checks is ``program.live_interval(name)``.
+    """
+    op_by_name = {op.name: op for op in all_ops(graph.operations)}
+    mutated_buffers = mutation_target_names(graph)
+    graph_output_names = set(graph.get_output_names())
+    reinterpret_output_names = {
+        go.get_name()
+        for go in graph.graph_outputs
+        if isinstance(go, ReinterpretView)
+        or isinstance(getattr(go, "data", None), ReinterpretView)
+    }
+    if division_is_fixed and ncores is None:
+        ncores, ncores_reasons, _ = get_ncores_for_buffers(graph)
+    ncores = ncores or {}
+    ncores_reasons = ncores_reasons or {}
+    buf_user_deps = _get_buffer_user_deps(graph)
+    return {
+        name: residency_reason(
+            graph,
+            name,
+            uses_by_buffer.get(name, []),
+            op_by_name.get(name),
+            span=program.live_interval(name),
+            mutated_buffers=mutated_buffers,
+            graph_output_names=graph_output_names,
+            reinterpret_output_names=reinterpret_output_names,
+            ncores=ncores,
+            ncores_reasons=ncores_reasons,
+            division_is_fixed=division_is_fixed,
+            buf_user_deps=buf_user_deps,
+            planned_lx_buffers=planned_lx_buffers,
+            lx_relayout_plans=lx_relayout_plans,
+            drain_plans=drain_plans,
+            tileable=name in tileable,
+            decides_lx_relayouts=decides_lx_relayouts,
+        )
+        for name in names
+    }

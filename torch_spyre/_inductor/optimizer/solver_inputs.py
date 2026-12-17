@@ -1,0 +1,165 @@
+# Copyright 2026 The Torch-Spyre Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+
+"""The placement solver's buffers, built from what the optimization graph holds."""
+
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
+from typing import Optional
+
+from torch_spyre._inductor.constants import SPYRE_LX_ALLOCATION_GRANULARITY_BYTES
+from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
+from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
+from torch_spyre._inductor.scratchpad.utils import round_up_to_alignment
+
+
+def clear_lx_relayout_groups(
+    allocation: Sequence[LifetimeBoundBuffer],
+    sources: set[str],
+) -> None:
+    by_name = {buffer.name: buffer for buffer in allocation}
+    names = set(sources)
+    for source_name in sources:
+        source = by_name[source_name]
+        names.update(plan.destination_name for plan in source.lx_relayout_plans)
+        source.lx_relayout_plans = []
+    for buffer in allocation:
+        if buffer.name in names:
+            buffer.address = None
+
+
+def append_lx_relayout_destinations(
+    ticks: Mapping[str, int], buffers: list[LifetimeBoundBuffer]
+) -> None:
+    """Add each planned relayout's private destination next to its source, and move
+    every tick to the odd half-ticks so a transfer fits between two ops. ``ticks``
+    maps each op's name to its index in the program."""
+    entries = []
+    invalid = set()
+    for source in buffers:
+        for plan in source.lx_relayout_plans:
+            consumer_ticks = [ticks[name] for name in plan.consumer_names]
+            assert all(tick in source.uses for tick in consumer_ticks)
+            if source.residency_reason is not None:
+                invalid.add(plan.source_name)
+            else:
+                entries.append((source, plan, consumer_ticks))
+    if invalid:
+        entries = [entry for entry in entries if entry[0].name not in invalid]
+        clear_lx_relayout_groups(buffers, invalid)
+    planned_sources = {source.name for source, _, _ in entries}
+    for buffer in buffers:
+        buffer.in_place_parents = [
+            parent
+            for parent in buffer.in_place_parents
+            if parent not in planned_sources
+        ]
+    if not entries:
+        return
+    # A use ``u`` becomes ``2u + 1`` and a widened bound ``b`` becomes ``2b``;
+    # an unwidened bound follows the doubled uses, so take the widening
+    # before doubling and rebuild the lifetime from the doubled uses.
+    widenings: dict[str, tuple[Optional[int], Optional[int]]] = {}
+    for buffer in buffers:
+        start, end = widening(buffer)
+        start = None if start is None else 2 * start
+        end = None if end is None else 2 * end
+        widenings[buffer.name] = (start, end)
+        buffer.uses = [2 * use + 1 for use in buffer.uses]
+        buffer.lifetime = with_widening(buffer.uses, start, end)
+
+    # Adjacent half-ticks rely on DSCs within a bundle executing serially;
+    # otherwise the allocator's lifetime reuse is unsound beyond relayout too.
+    entries_by_source: dict[
+        str, list[tuple[LifetimeBoundBuffer, LXRelayoutPlan, list[int]]]
+    ] = defaultdict(list)
+    for entry in entries:
+        entries_by_source[entry[0].name].append(entry)
+
+    for source_entries in entries_by_source.values():
+        source = source_entries[0][0]
+        original_start, original_end = widenings[source.name]
+        transfer_ticks = []
+        for _, plan, original_ticks in source_entries:
+            consumer_ticks = [2 * tick + 1 for tick in original_ticks]
+            transfer_tick = consumer_ticks[0] - 1
+            transfer_ticks.append(transfer_tick)
+            source.uses = sorted(
+                {use for use in source.uses if use not in consumer_ticks}
+                | {transfer_tick}
+            )
+            nominal_destination_end = consumer_ticks[-1] + 1
+            destination_end = (
+                original_end
+                if original_end is not None and original_end > nominal_destination_end
+                else None
+            )
+            destination = LifetimeBoundBuffer(
+                plan.destination_name,
+                round_up_to_alignment(
+                    plan.destination_footprint_bytes or source.size,
+                    SPYRE_LX_ALLOCATION_GRANULARITY_BYTES,
+                ),
+                [transfer_tick, *consumer_ticks],
+                lifetime=with_widening(
+                    [transfer_tick, *consumer_ticks],
+                    original_start,
+                    destination_end,
+                ),
+                lx_view=plan.destination_view,
+            )
+            buffers.insert(buffers.index(source), destination)
+            source.paired_with.append(destination)
+
+        # Once relayout owns every later read, the extended lifetime moves
+        # from the source to its destinations. A same-view reader after the
+        # last transfer still needs the original source through the loop.
+        remaining_reads = source.uses[0 if source.first_use_is_read else 1 :]
+        if not any(use > max(transfer_ticks) for use in remaining_reads):
+            source.lifetime = None
+        else:
+            # The uses changed (consumer reads moved to the destinations, a
+            # transfer read added), so rebuild the lifetime from them.
+            source.lifetime = with_widening(source.uses, original_start, original_end)
+
+
+def with_widening(
+    uses: Sequence[int], start: Optional[int], end: Optional[int]
+) -> tuple[int, int]:
+    """The lifetime ``(start, exclusive end)`` of a buffer with ``uses``, widened
+    to ``start`` and ``end`` where they lie outside the uses' span; ``None`` is
+    no widening.  ``uses`` must be non-empty: a buffer without uses has no span
+    to widen.  The inverse of :func:`widening`."""
+    assert uses, "a lifetime needs at least one use"
+    lo, hi = uses[0], uses[-1] + 1
+    return (
+        lo if start is None else min(lo, start),
+        hi if end is None else max(hi, end),
+    )
+
+
+def widening(buffer: LifetimeBoundBuffer) -> tuple[Optional[int], Optional[int]]:
+    """How far ``buffer.lifetime`` reaches past its uses: the start when it is
+    below ``uses[0]`` and the end when it is above ``uses[-1] + 1``, each
+    ``None`` otherwise.  ``buffer.uses`` must be non-empty.  The inverse of
+    :func:`with_widening`."""
+    assert buffer.uses, f"buffer {buffer.name} has no uses to widen past"
+    if buffer.lifetime is None:
+        return None, None
+    start, end = buffer.lifetime
+    return (
+        start if start < buffer.uses[0] else None,
+        end if end > buffer.uses[-1] + 1 else None,
+    )

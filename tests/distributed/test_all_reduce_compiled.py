@@ -50,7 +50,7 @@ from utils import (
 
 import torch_spyre  # noqa: F401
 from torch_spyre._inductor import config as spyre_config
-from torch_spyre._inductor.scratchpad import allocator as allocator_module
+from torch_spyre._inductor.optimizer import buffer_reader as reader_module
 from torch_spyre._inductor.wsr import for_each_tile
 
 if "RANK" not in os.environ:
@@ -482,7 +482,7 @@ class TestAllReduceCompiled(TestCase):
         expected = (x.float() @ w.float()) * rank_sum * 2.0
 
         reasons = []
-        check = allocator_module.residency_reason
+        check = reader_module.residency_reason
 
         def record(graph, name, *args, **kwargs):
             reason = check(graph, name, *args, **kwargs)
@@ -501,7 +501,7 @@ class TestAllReduceCompiled(TestCase):
                     "enable_lx_context_switching": True,
                 }
             ),
-            patch.object(allocator_module, "residency_reason", record),
+            patch.object(reader_module, "residency_reason", record),
         ):
             result, sources = run_and_get_code(
                 compiled, (x * scale).to(DEVICE), w.to(DEVICE)
