@@ -399,6 +399,14 @@ def _shuffle_targets_with_reason(
 
     if not full:
         return {}, "all_broadcast"
+    if out_ea == EA.STANDARD and full_eas & STAGGERED_EAS and len(full) < len(stls):
+        # The output EA was resolved while a STANDARD operand still had full-stick
+        # candidates; a later restickify made it a broadcast (x.float() / t[:, None]
+        # with t 1-D), so the full operands alone no longer look mixed.
+        targets = {
+            n: out_ea for n, s in full.items() if s.element_arrangement != out_ea
+        }
+        return targets, "staggered_full_under_standard_output"
     if EA.STANDARD not in full_eas or not (full_eas & STAGGERED_EAS):
         return {}, "no_mixed_ea"
     if not ({out_ea, *full_eas} <= _ALL_EAS):

@@ -3372,6 +3372,19 @@ def test_broadcast_outer_ramp_mask():
     _compare(lambda k: (torch.arange(128, device=k.device) < k[:, None]).float(), k)
 
 
+@pytest.mark.parametrize("shape", [(8, 256), (64, 4096)])
+def test_broadcast_row_scale_of_upcast(shape):
+    """x.float() / t[:, None]: a 1-D per-row scale of a staggered fp16 -> fp32 upcast.
+
+    Distinct small-integer inputs, so an element read in staggered order lands
+    on a different value; t holds exact binary fractions.
+    """
+    rows, cols = shape
+    x = ((torch.arange(rows * cols) * 7 + 3) % 257 - 128).to(torch.float16)
+    t = 0.5 + 0.25 * torch.arange(rows, dtype=torch.float32)
+    _compare(lambda x, t: x.float() / t[:, None], x.reshape(rows, cols), t)
+
+
 def test_broadcast_outer_diff():
     """acs.unsqueeze(-1) - acs.unsqueeze(-2): outer-product subtraction over [BH, C].
 
