@@ -461,25 +461,47 @@ def padded_pool_spatial_blocked_vars(
 
     # The write's index vars follow the output dims [N, C, H_out, W_out] with
     # size-1 dims squeezed out, so pair the surviving dims with the vars in
-    # order to find H_out/W_out without guessing from sizes.  Anything but a
-    # single MemoryDep write is left unconstrained, as a vars/sizes mismatch
-    # below is (the same check _pool_batch_var makes).
+    # order to find H_out/W_out without guessing from sizes.
+    #
+    # Fail closed: an unblocked padded split gives wrong results or a backend
+    # error (see above), so when the padded vars cannot be identified the op is
+    # rejected rather than left unconstrained.
+    pads = (int(pool_params.get("pad_h", 0)), int(pool_params.get("pad_w", 0)))
+
+    def _unidentified(reason: str) -> Unsupported:
+        return Unsupported(
+            f"{ctx.op.get_name()}: padded {ctx.op.data.reduction_type} "
+            f"(pad={pads}): cannot identify its padded output spatial dims to "
+            f"keep them unsplit ({reason})"
+        )
+
     writes = list(op_read_writes(ctx.op).writes)
     if len(writes) != 1 or not isinstance(writes[0], MemoryDep):
-        return ConstraintResult()
+        raise _unidentified(f"expected one MemoryDep write, got {writes}")
     write = writes[0]
-    out_sizes = [concretize_expr(s) for s in ctx.op.data.get_size()]
+    try:
+        out_sizes = [int(concretize_expr(s)) for s in ctx.op.data.get_size()]
+    except (TypeError, ValueError) as e:
+        raise _unidentified(f"symbolic output size: {e}") from e
     surviving = [pos for pos, size in enumerate(out_sizes) if size > 1]
     write_vars = list(write.ranges)
     if len(surviving) != len(write_vars):
-        return ConstraintResult()
+        raise _unidentified(
+            f"{len(write_vars)} write vars for {len(surviving)} non-unit output "
+            f"dims of {out_sizes}"
+        )
     pos_to_var = dict(zip(surviving, write_vars))
-    pads = (int(pool_params.get("pad_h", 0)), int(pool_params.get("pad_w", 0)))
-    padded_vars = {
-        pos_to_var[pos]: (out_sizes[pos], pad)
-        for pos, pad in zip((2, 3), pads)
-        if pad > 0 and pos in pos_to_var and isinstance(pos_to_var[pos], Symbol)
-    }
+    padded_vars: dict[Symbol, tuple[int, int]] = {}
+    for pos, pad in zip((2, 3), pads):
+        # A size-1 padded output dim has no var and nothing to split.
+        if pad <= 0 or pos not in pos_to_var:
+            continue
+        var = pos_to_var[pos]
+        if not isinstance(var, Symbol):
+            raise _unidentified(
+                f"write var {var!r} of output dim {pos} is not a Symbol"
+            )
+        padded_vars[var] = (out_sizes[pos], pad)
     if not config.pool_padded_spatial_split:
         return ConstraintResult(blocked=set(padded_vars))
     # With backend support, a split is legal while every core keeps more

@@ -1452,6 +1452,14 @@ def _nonzero_pattern(shape, density, seed, dtype=torch.float16):
     return torch.where(keep, vals, torch.zeros_like(vals))
 
 
+def _pool_ramp(shape):
+    """Positional ramp for pool tests: distinct neighbouring values (steps of
+    7/64), so a window read from the wrong position or image changes the
+    result.  Every value is k/64 with k < 1021, exact in fp16, so max pools
+    compare exactly."""
+    return ((torch.arange(math.prod(shape)) * 7 % 1021) / 64).reshape(shape).half()
+
+
 def _sort_ties(shape, mod, dtype):
     # Repeats a few small integers so every row has ties (exercising stability)
     # and fp16 holds every value exactly.
@@ -11544,8 +11552,9 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         },
         # max_pool2d lowers to a native maxpoolfwd SDSC (lower_max_pool2d_with_indices).
         # Coverage mirrors avg_pool2d because both share the one pool datapath.
-        # stride < kernel is unsupported as yet, so every case keeps stride >= kernel
-        # (k5s10 covers stride > kernel via the pitch-scale path).
+        # These cases keep stride >= kernel (k5s10 covers stride > kernel via the
+        # pitch-scale path); overlapping windows (stride < kernel) and the other
+        # per-geometry padded cases are in test_pool2d_geometry below.
         # Non-square k/s is exercised since the H and W window dims are independent
         # SDSC fields.  The padded cases check that the pad lanes are filled with
         # the max identity (padval) on chip, not with 0 or adjacent HBM data.
@@ -11600,6 +11609,144 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 "k2s2p1_1x64x8x8": "padded H axis reads past the input",
                 "k2s2p1_2x64x8x8": "padded H axis reads past the input",
                 "k2s2p1_1x64x128x128": "padded H axis reads past the input",
+            },
+        },
+        # One pool geometry per case (no ops_dict cross product), on a positional
+        # ramp input (_pool_ramp) so a read from the wrong position or the wrong
+        # image changes the result; random data can hide such a read.  Params:
+        # (kind, x, kernel, stride, padding).  max is compared exactly.
+        ("test_pool2d_geometry", "test_pool2d_geometry_base"): {
+            "param_sets": {
+                # --- Overlapping windows (stride < kernel).
+                # YOLO SPPF: k5 s1 p2 (hf-adapters#374), at the channel counts
+                # it runs with, batch > 1, and a size that splits across cores.
+                "max_k5s1p2_1x64x20x20": ("max", _pool_ramp((1, 64, 20, 20)), 5, 1, 2),
+                "max_k5s1p2_1x256x20x20": (
+                    "max",
+                    _pool_ramp((1, 256, 20, 20)),
+                    5,
+                    1,
+                    2,
+                ),
+                "max_k5s1p2_2x64x20x20": ("max", _pool_ramp((2, 64, 20, 20)), 5, 1, 2),
+                "max_k5s1p2_1x64x40x40": ("max", _pool_ramp((1, 64, 40, 40)), 5, 1, 2),
+                "avg_k5s1p2_1x64x20x20": ("avg", _pool_ramp((1, 64, 20, 20)), 5, 1, 2),
+                "max_k3s1p1_1x64x8x8": ("max", _pool_ramp((1, 64, 8, 8)), 3, 1, 1),
+                "avg_k3s1p1_1x64x8x8": ("avg", _pool_ramp((1, 64, 8, 8)), 3, 1, 1),
+                "max_k3s1_1x64x8x8": ("max", _pool_ramp((1, 64, 8, 8)), 3, 1, 0),
+                "max_k3s2_1x64x16x16": ("max", _pool_ramp((1, 64, 16, 16)), 3, 2, 0),
+                # ResNet stem max pool (k3 s2 p1, even input).
+                "max_k3s2p1_1x64x16x16": ("max", _pool_ramp((1, 64, 16, 16)), 3, 2, 1),
+                "max_k3s2p1_1x64x112x112": (
+                    "max",
+                    _pool_ramp((1, 64, 112, 112)),
+                    3,
+                    2,
+                    1,
+                ),
+                # Odd input: out 8 * stride 2 > in 15 on a padded axis (rejected).
+                "max_k3s2p1_1x64x15x15": ("max", _pool_ramp((1, 64, 15, 15)), 3, 2, 1),
+                # --- Padding beyond square k == s.
+                # Non-square kernel and padding, overlapping on both axes.
+                "max_k3x5s1p1x2_1x64x8x8": (
+                    "max",
+                    _pool_ramp((1, 64, 8, 8)),
+                    (3, 5),
+                    (1, 1),
+                    (1, 2),
+                ),
+                # Non-square input with a padded k == s window.
+                "max_k4s4p1_1x64x8x16": ("max", _pool_ramp((1, 64, 8, 16)), 4, 4, 1),
+                "avg_k4s4p1_1x64x8x16": ("avg", _pool_ramp((1, 64, 8, 16)), 4, 4, 1),
+                # Non-square stride (H k == s, W overlapping).
+                "max_k4s4x2p1_1x64x8x8": (
+                    "max",
+                    _pool_ramp((1, 64, 8, 8)),
+                    4,
+                    (4, 2),
+                    1,
+                ),
+                # Padding on one axis only, each way round.
+                "max_k4s4p1x0_1x64x8x8": (
+                    "max",
+                    _pool_ramp((1, 64, 8, 8)),
+                    4,
+                    4,
+                    (1, 0),
+                ),
+                "max_k4s4p0x1_1x64x8x8": (
+                    "max",
+                    _pool_ramp((1, 64, 8, 8)),
+                    4,
+                    4,
+                    (0, 1),
+                ),
+                "avg_k4s4p1x0_1x64x8x8": (
+                    "avg",
+                    _pool_ramp((1, 64, 8, 8)),
+                    4,
+                    4,
+                    (1, 0),
+                ),
+                # Multi-core padded: the padded spatial dims stay whole
+                # (padded_pool_spatial_blocked_vars), leaving the batch (4) and
+                # channels (128 = 2 sticks) for work division to split.
+                "max_k3s1p1_4x128x16x16": (
+                    "max",
+                    _pool_ramp((4, 128, 16, 16)),
+                    3,
+                    1,
+                    1,
+                ),
+                "avg_k4s4p1_4x128x16x16": (
+                    "avg",
+                    _pool_ramp((4, 128, 16, 16)),
+                    4,
+                    4,
+                    1,
+                ),
+                # --- Batch > 2 with a size-1 spatial output (the geometry the
+                # removed wrong-batch guard rejected): H_out == 1 with
+                # W_out > 1, the reverse, and both, at batch 3 and 4.
+                "max_k8x2s8x2_4x64x8x8": (
+                    "max",
+                    _pool_ramp((4, 64, 8, 8)),
+                    (8, 2),
+                    (8, 2),
+                    0,
+                ),
+                "max_k2x8s2x8_4x64x8x8": (
+                    "max",
+                    _pool_ramp((4, 64, 8, 8)),
+                    (2, 8),
+                    (2, 8),
+                    0,
+                ),
+                "max_k8s8_4x64x8x8": ("max", _pool_ramp((4, 64, 8, 8)), 8, 8, 0),
+                "max_k8x2s8x2_3x64x8x8": (
+                    "max",
+                    _pool_ramp((3, 64, 8, 8)),
+                    (8, 2),
+                    (8, 2),
+                    0,
+                ),
+                "avg_k8x2s8x2_4x64x8x8": (
+                    "avg",
+                    _pool_ramp((4, 64, 8, 8)),
+                    (8, 2),
+                    (8, 2),
+                    0,
+                ),
+                "avg_k2x8s2x8_3x64x8x8": (
+                    "avg",
+                    _pool_ramp((3, 64, 8, 8)),
+                    (2, 8),
+                    (2, 8),
+                    0,
+                ),
+            },
+            "expect_raise": {
+                "max_k3s2p1_1x64x15x15": "padded H axis reads past the input",
             },
         },
         ("test_repeat", "test_repeat_cpu"): {
@@ -17802,6 +17949,23 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
 
         x_nhwc = x.permute(0, 2, 3, 1).contiguous()
         self.compare_with_cpu(fn, x_nhwc, atol=0.1, rtol=0.1, run_eager=False)
+
+    def test_pool2d_geometry_base(self, kind, x, kernel, stride, padding):
+        # Same NHWC-in / permute-inside-fn setup as test_max_pool2d_base.
+        op = F.max_pool2d if kind == "max" else F.avg_pool2d
+
+        def fn(t):
+            return op(
+                t.permute(0, 3, 1, 2),
+                kernel_size=kernel,
+                stride=stride,
+                padding=padding,
+            )
+
+        x_nhwc = x.permute(0, 2, 3, 1).contiguous()
+        # max selects an input value, so it is exact; avg accumulates in fp16.
+        tol = 0.0 if kind == "max" else 0.05
+        self.compare_with_cpu(fn, x_nhwc, atol=tol, rtol=tol, run_eager=False)
 
     def test_conv1d_cpu(self, x, weight, bias, padding, stride, groups):
         def fn(x, weight, bias, padding, stride, groups):

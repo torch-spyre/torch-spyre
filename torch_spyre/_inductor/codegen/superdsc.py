@@ -1107,7 +1107,10 @@ def _absorbed_window_padding(
     """
     unneeded = total - span
     if unneeded < 0:
-        raise ValueError(
+        # Unreachable from _lower_pool2d (out = (total - k)//s + 1 keeps
+        # span = (out-1)*s + k <= total), but reported as Unsupported, not a
+        # crash, should another caller reach it.
+        raise Unsupported(
             f"pool window span {span} exceeds the padded input extent {total}"
         )
     pad_front, pad_back = pad, pad
@@ -1194,11 +1197,18 @@ def _avgpool_sdsc_fields(
             # The lowering's in_h/in_w may be sympy Integers; the padded extent
             # cannot be recovered from the span, so require it.
             if in_declared is None:
-                raise ValueError(
+                raise Unsupported(
                     f"padded pool axis {spatial} needs the input extent "
                     "(pool_params in_h/in_w)"
                 )
-            in_size = int(in_declared)
+            try:
+                in_size = int(in_declared)
+            except TypeError as e:
+                # A symbolic (dynamic-shape) extent.
+                raise Unsupported(
+                    f"padded pool axis {spatial} needs a static input extent, "
+                    f"got {in_declared!r}"
+                ) from e
             padding_sizes[spatial] = _absorbed_window_padding(
                 in_size + 2 * p, span, p, s, window
             )

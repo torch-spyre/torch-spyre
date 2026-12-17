@@ -2282,6 +2282,14 @@ def _pool_batch_first_planner(
     batch that is already the first priority, or a batch-first split that would
     use fewer cores than the default. Modeled on _cost_model_matmul_planner:
     _default_split stays free of op-specific rules.
+
+    Blocked dims need no separate argument: ``output_dims`` and
+    ``reduction_dims`` are the lists _default_split returns, which it has
+    already filtered against ``blocked``, so the planner only reorders dims that
+    may be split.  A blocked batch is absent from ``output_dims``, and
+    _pool_batch_var then returns None (no reorder).  ``committed_splits`` and
+    ``allowed_splits`` are passed through unchanged, so span floors and split
+    domains (e.g. padded_pool_spatial_blocked_vars) still hold.
     """
     batch = _pool_batch_var(op, output_dims, it_space_adjusted)
     if batch is None or output_dims[0] is batch:

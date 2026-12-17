@@ -297,7 +297,13 @@ LAYOUT_LABELS = ["OUTPUT", "KERNEL", "INPUT", "KERNEL_IDX"]
 MATMUL_LAYOUT_LABELS = ["INPUT", "KERNEL", "OUTPUT", "KERNEL_IDX"]
 CONV2D_LAYOUT_LABELS = ["OUTPUT", "INPUT", "KERNEL", "KERNEL_IDX"]
 
-# Most extreme *finite* fp16 values.
+# Most extreme *finite* fp16 values, used as max/min reduction identities.
+#
+# Finite rather than +/-inf: inf encodes as NaN through these paths, and
+# max(x, NaN) == NaN would poison the whole reduction, not just the padded
+# lanes.  Used by codegen for reduction padding masks (_get_mask_value, see
+# codegen/superdsc.py) and by the max_pool2d lowering as the ``padval`` the
+# backend fills the LX pad lanes with (_MAX_POOL_PAD_VALUE in lowering.py).
 FP16_MAX = 65504.0
 FP16_MIN = -65504.0
 
