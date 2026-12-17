@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 from typing import Optional, Sequence
 
 import torch
@@ -778,6 +779,45 @@ def _narrow_broadcast_dims(src: torch.Tensor) -> torch.Tensor:
     return src
 
 
+def _row_shaped_view(src: torch.Tensor) -> torch.Tensor:
+    """
+    Undo a flatten of short rows, so the compiled copy can do the flatten.
+
+    A row shorter than a stick gets a stick of its own: ``[64, 8]`` int32 uses
+    8 of each 32-element stick. ``reshape(-1)`` keeps that storage, so the flat
+    ``[512]`` view has gaps, and the compiler cannot read it directly (#4531).
+    Given back as ``[64, 8]``, the copy reads whole rows and flattens them
+    itself (see ``lower_spyre_from_d2d``).
+
+    Returns ``src`` unchanged if it is not such a view.
+    """
+    stl = src.device_tensor_layout()
+    if stl is None or not src.is_contiguous():
+        return src
+    # Work out the shape the storage really holds - one dim per group of
+    # device dims, with that group's element count as its size.
+    dims = []
+    for group, count in stl.valid_elements.items():
+        strides = [stl.stride_map[d] for d in group if stl.stride_map[d] > 0]
+        if strides:
+            dims.append((min(strides), count))
+    dims.sort(reverse=True)
+    sizes = [count for _, count in dims]
+    strides = [stride for stride, _ in dims]
+    # Keep src unless the stored shape is plain row-major with a last dim
+    # shorter than a stick, differs from src's shape, and has the same elements.
+    if (
+        not sizes
+        or strides[-1] != 1
+        or sizes[-1] >= stl.elems_per_stick()
+        or list(src.size()) == sizes
+        or math.prod(sizes) != src.numel()
+        or tuple(strides) != torch.empty(sizes, device="meta").stride()
+    ):
+        return src
+    return src.as_strided(sizes, strides, src.storage_offset())
+
+
 @torch.library.custom_op(
     "spyre::copy_from_d2d", mutates_args=("dst",), device_types="spyre"
 )
@@ -818,8 +858,19 @@ def copy_from_d2d(
     # Note: one compiled binary per unique (input shape, offsets) tuple;
     # dynamo's cache_size_limit is bumped to 1024 in torch_spyre/__init__.py.
     src = _narrow_broadcast_dims(src)
+    rows = _row_shaped_view(src)
     with torch._dynamo.config.patch(specialize_int=True):
-        return compiled(src, dst, src_off, dst_off)
+        if rows is not src and src.numel() != dst.numel():
+            # src is a flat view that will also be repeated (broadcast), e.g.
+            # by repeat_interleave.
+            # We do it in two copies: flatten into a new
+            # buffer, then repeat from there.
+            # Call ``compiled`` directly;
+            # calling this op again from inside itself is not allowed.
+            flat = torch.empty(src.size(), dtype=src.dtype, device=src.device)
+            compiled(rows, flat, src_off, 0)
+            return compiled(flat, dst, 0, dst_off)
+        return compiled(rows, dst, src_off, dst_off)
 
 
 @copy_from_d2d.register_fake
