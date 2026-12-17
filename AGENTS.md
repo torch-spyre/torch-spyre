@@ -140,6 +140,8 @@ them with `PARAMS`, and `pr-review` checks them.
 | `TORCH_LOGS="+inductor"` | Verbose Inductor logging |
 | `TORCH_COMPILE_DEBUG=1` | Dump Inductor debug artifacts |
 | `TORCH_SPYRE_DOWNCAST_WARN=0` | Suppress int64→int32 downcast warnings |
+| `SPYRE_VALIDATE_GRAPH=0` | Disable the GraphLowering invariant validator (default on: structural checks after every pass, read-set checks once after the pipeline) |
+| `SPYRE_VALIDATE_EVERY_PASS=1` | Per-pass deep checks (operation order, replaced buffers, validator read sets) after every pass rather than once (default off: they re-extract every op's read set per pass) |
 | `SPYRE_DUMP_COST=1` | Predicted-runtime report after pre-scheduling |
 | `TORCH_SPYRE_TIMING=1` | Structured per-compile frontend timing records |
 | `TORCH_SPYRE_TIMING_OUT` | Where to write them (pid inserted: `rec.json` -> `rec.<pid>.json`) |
@@ -205,6 +207,7 @@ in `.claude/skills/`; other tools reach them through a symlink (such as
 - **write-spyre-op-test** — compiled-path op test framework and patterns
 - **pr-review** — PR review checklist
 - **debug-compilation** — troubleshooting compilation failures
+- **debug-graph-validation** — debugging GraphValidationError from the invariant validator
 - **find-numerical-divergence** — the first kernel where a right run and a wrong run part
 - **check-docs** — documentation consistency and staleness audit
 - **daily-status** — automated standup updates from git activity

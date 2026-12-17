@@ -670,7 +670,9 @@ validate_op_specs: bool = os.environ.get("SPYRE_VALIDATE_OP_SPECS", "1") == "1"
 # pre-scheduling pass, not only after the last one. The check after the last
 # pass always runs and catches any pass that breaks the order; this one names
 # the pass that did. Also checks that no op holds a buffer a pass replaced
-# without repointing it (spyre-inference#1942). Off by default because it
+# without repointing it (spyre-inference#1942), and runs the GraphLowering
+# invariant validator's read-set checks (INV-5/8) after every pass rather
+# than only once at the end of the pipeline. Off by default because it
 # re-extracts the read set of every operation after every pass. Set
 # SPYRE_VALIDATE_EVERY_PASS=1 to enable.
 validate_every_pass: bool = os.environ.get("SPYRE_VALIDATE_EVERY_PASS", "0") == "1"
@@ -688,6 +690,28 @@ validate_every_pass: bool = os.environ.get("SPYRE_VALIDATE_EVERY_PASS", "0") == 
 # search sees is only part of what ``predict_ops`` charges a real tiling, so it
 # is not yet a calibrated brake on the tiling axis.
 auto_coarse_tiling: bool = os.environ.get("AUTO_COARSE_TILING", "0") == "1"
+
+# GraphLowering invariant validation in CustomPreSchedulingPasses. Catches
+# consistency violations (stale name_to_buffer entries, duplicate buffer
+# names, reads from undefined buffers, etc.) early. The cheap structural
+# checks run after every pass; the read-set checks (INV-5/8, which
+# re-extract every operation's dependencies) run once at the end of the
+# pipeline, and after every pass only with SPYRE_VALIDATE_EVERY_PASS=1.
+# Set SPYRE_VALIDATE_GRAPH=0 to disable the validator entirely.
+validate_graph_invariants: bool = os.environ.get("SPYRE_VALIDATE_GRAPH", "1") == "1"
+
+# Use the C++ (native) permutation-layout packer accelerator, which both
+# simulated-annealing solvers drive (the layout-only one and the joint
+# co-optimizer). The native and Python packers are behaviourally identical
+# (verified bit-for-bit); the native one is faster. Set
+# False (or ``TORCH_SPYRE_NATIVE_PACKER=0``/``false``, which backs this default)
+# to force the pure-Python packer. A missing native class is a stale or
+# incomplete build, not a supported mode, and raises rather than falling back.
+native_layout_packer: bool = os.getenv("TORCH_SPYRE_NATIVE_PACKER", "1").lower() in (
+    "1",
+    "true",
+    "yes",
+)
 
 # When symbolic cost_expr fails, use the fallback cost instead of erroring out
 _cpsat_warn_on_cost_expr: bool = True

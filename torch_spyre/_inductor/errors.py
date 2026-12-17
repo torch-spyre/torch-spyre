@@ -16,3 +16,14 @@
 class Unsupported(RuntimeError):
     def __init__(self, thing) -> None:
         super().__init__(f"Spyre backend does not support: {thing}")
+
+
+class InvalidGraphError(AssertionError):
+    """A pre-scheduling pass left the GraphLowering ill formed.
+
+    Raised by the operation-order checks in ``passes.py`` and by the
+    invariant validator (``graph_validation.GraphValidationError``, a
+    subclass), so callers can catch every graph-validation failure as one
+    type. Lives here, not in ``passes.py``, so ``graph_validation`` can
+    subclass it without an import cycle.
+    """

@@ -110,9 +110,11 @@ def _register_synthetic_buffer(name: str, buf: ComputedBuffer) -> None:
     ``operations`` for buffers whose name the caller chooses
     (``coarse_tile_copy_*``, ``coarse_tile_combine_*``, etc.), mirroring the
     bookkeeping of ``register_operation_after_graph_edit``, which never sees
-    these buffers. The ``name_to_op`` entry is what #4265's graph invariant
-    validator will check for, and it lets ``_register_replacement`` repoint
-    the buffer when it is rebuilt.
+    these buffers. Without the ``name_to_op`` entry (and the issued-name
+    mark) the graph invariant validator flags the buffer as a live
+    operation missing from ``name_to_op``, a later registration could hand
+    its name out again, and ``_register_replacement`` could not repoint the
+    buffer when it is rebuilt.
     """
     V.graph.name_to_buffer[name] = buf
     V.graph.name_to_op[name] = buf

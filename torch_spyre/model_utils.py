@@ -73,10 +73,11 @@ Usage::
 
 import functools
 import os
+import sys
 import warnings
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Callable, NamedTuple
+from typing import Any, Callable, NamedTuple
 
 import torch
 from torch import nn
@@ -211,13 +212,19 @@ def _embedding_stick_size(weight: torch.Tensor, dev_dtype: torch.dtype) -> int |
     eps = SpyreTensorLayout(list(weight.shape), dev_dtype).elems_per_stick()
     if d % eps == 0:
         return eps
+    # skip_file_prefixes points the warning at the first caller outside
+    # torch_spyre (the walk is recursive, so a fixed stacklevel would land
+    # inside it), but the keyword is Python 3.12+: on 3.11 it would itself
+    # raise TypeError, so it is passed only where it exists. Unpacked as
+    # **kwargs because the 3.11 stubs do not know the keyword either.
+    warn_kwargs: dict[str, Any] = {}
+    if sys.version_info >= (3, 12):
+        warn_kwargs["skip_file_prefixes"] = (os.path.dirname(__file__) + os.sep,)
     warnings.warn(
         f"Embedding hidden dim {d} is not a multiple of the Spyre stick "
         f"size {eps} for dtype {dev_dtype}; falling back to the default "
         "layout (no gather optimization) for this embedding table.",
-        # Point at the first caller outside torch_spyre: the walk is recursive,
-        # so a fixed stacklevel would land inside it.
-        skip_file_prefixes=(os.path.dirname(__file__) + os.sep,),
+        **warn_kwargs,
     )
     return None
 

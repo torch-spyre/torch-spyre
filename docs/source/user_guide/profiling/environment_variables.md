@@ -66,6 +66,8 @@ The `torch_spyre.*` namespace is only for the `TORCH_LOGS` environment variable.
 |---|---|
 | `SENCORES=<1..32>` | Number of Spyre cores to target (default 32) |
 | `SPYRE_DEVICE_AGNOSTIC_CACHE=1` | Key a graph on the current card without the device index, and have its generated code allocate on the card of the process that loads it, so processes on different cards (TP ranks) share one FX graph cache entry. Assumes one card per process and `torch._inductor.config.wrap_inductor_compiled_regions` off. A graph that names another card keeps its device in the key, and code that still names a card is not cached. Off by default |
+| `SPYRE_VALIDATE_GRAPH=0` | Disable the GraphLowering invariant validator (default on: structural checks after every pass, read-set checks once after the pipeline). See [GraphLowering Invariants](../../compiler/graph_invariants.md) |
+| `SPYRE_VALIDATE_EVERY_PASS=1` | Run the per-pass deep checks after every pass rather than only once: the operation-order check, the replaced-buffer check, and the validator's read-set checks. Off by default: each re-extracts the read set of every operation after every pass |
 
 ## Declared-range checks
 
@@ -180,6 +182,8 @@ The `stage:` regions are:
 | `stage:compile_fx:spyre_compile` | One whole Spyre compile; every other region in this table nests inside it |
 | `stage:CustomPreSchedulingPasses:pass_loop` | The pre-scheduling pass list |
 | `stage:CustomPreSchedulingPasses:validate` | The operation-order check after the last pass |
+| `stage:CustomPreSchedulingPasses:validate_graph` | The GraphLowering invariant validator's final run (structural checks plus the read-set checks; its `validation.read_writes_skipped` counter counts operations whose read set could not be extracted) |
+| `validate_graph:CustomPreSchedulingPasses:<pass>` | The invariant validator's structural checks after one pass, always with `SPYRE_VALIDATE_GRAPH` on; the read-set checks join per pass only with `SPYRE_VALIDATE_EVERY_PASS=1` |
 | `stage:CustomPreSchedulingPasses:cost_model` / `:cost_dump` | Predicted-runtime report and its per-op dump |
 | `stage:CustomPreSchedulingPasses:finalize_work_division` | Work-division ownership handoff to the scheduler |
 | `stage:CustomPreSchedulingPasses:log_before` / `:log_after` | The IR dumps, only when INFO logging is on |
