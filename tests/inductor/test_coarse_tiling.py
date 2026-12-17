@@ -8957,23 +8957,20 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         ):
             allocator._determine_in_place_division_invariant(graph, program=program)
 
-    def test_generate_buffers_rejects_a_stale_program(self):
-        """The placement path's site checks its program before reading uses."""
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-            FirstFitLayoutSolver,
-        )
+    def test_read_solve_facts_rejects_a_stale_program(self):
+        """The placement path's read checks its program before reading uses."""
+        from torch_spyre._inductor.optimizer.buffer_reader import read_solve_facts
+        from torch_spyre._inductor.optimizer.solve_facts import SolveReadOptions
 
         ops = [_LoopOp("a"), _LoopOp("b")]
         graph = SimpleNamespace(operations=ops, graph_input_names=[])
         program = LoopProgram(graph.operations, input_names=())
         ops.insert(1, _LoopOp("x"))
-        allocator = ScratchpadAllocator(FirstFitLayoutSolver, size=4096)
         with (
             patch.dict(os.environ, {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
-            self.assertRaisesRegex(RuntimeError, "_generate_buffers.*stale"),
+            self.assertRaisesRegex(RuntimeError, "read_solve_facts.*stale"),
         ):
-            allocator._generate_buffers(graph, program=program)
+            read_solve_facts(graph, SolveReadOptions(program))
 
     def test_build_cd_bound_buffers_rejects_a_stale_program(self):
         """The co-opt path's per-plan site checks its program before reading

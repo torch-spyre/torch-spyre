@@ -37,6 +37,11 @@ from torch_spyre._inductor import config
 from torch_spyre._inductor.ir import FixedTiledLayout
 from torch_spyre._inductor.loop_node import all_ops, flat_view, is_loop_carry_storage
 from torch_spyre._inductor.loop_queries import LoopProgram
+from torch_spyre._inductor.optimizer.solve_facts import (
+    BufferFacts,
+    SolveFacts,
+    SolveReadOptions,
+)
 from torch_spyre._inductor.padding import is_restickify_op
 from torch_spyre._inductor.pass_utils import (
     _per_core_view_on_buf,
@@ -51,7 +56,11 @@ from torch_spyre._inductor.scratchpad.boundary_clones import (
     _extern_kernel_in_live_range,
     _multi_output_extern_kernel_in_live_range,
 )
-from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
+from torch_spyre._inductor.scratchpad.graph_editor import (
+    GraphEditor,
+    input_clone_view_failure,
+    preview_input_clone,
+)
 from torch_spyre._inductor.scratchpad.lx_relayout import (
     LXRelayoutPlan,
     local_lx_subrange_source,
@@ -64,11 +73,15 @@ from torch_spyre._inductor.scratchpad.utils import (
     _is_tiled_advancing,
     _get_buffer_user_deps,
     _would_produce_lx_back_gap,
+    buffer_lifetimes,
     buffer_not_read_in_full,
     clone_at_graph_boundaries,
+    get_buffer_users,
     get_ncores_for_buffers,
     get_op_pointwise_inputs,
     is_empty_tiled_layout,
+    liveness,
+    mem_usage_by_buf,
 )
 
 _TOPK_LX_SCAN_LIMIT = 1024
@@ -371,7 +384,7 @@ def inplace_edge_ok(
     preconditions are checked.
 
     This is the sole definition of a legal in-place edge, shared by
-    ``_determine_in_place`` / ``_build_bound_buffers`` (placement path) and
+    ``read_solve_facts`` (placement path) and
     ``_determine_in_place_division_invariant`` / ``_build_cd_bound_buffers``
     (co-optimizing path), so they cannot drift.
     """
@@ -768,3 +781,193 @@ def residency_reasons(
         )
         for name in names
     }
+
+
+def placement_in_place_candidates(
+    graph: GraphLowering,
+    mem_usage: dict,
+    uses_by_buffer: dict[str, list[int]],
+    reasons: dict[str, Optional[str]],
+    live_ranges: Mapping[str, tuple[int, int]],
+) -> dict[str, list[str]]:
+    """In-place reuse candidates: ``buf -> [inputs whose slot it may take]``.
+
+    Only buffers that may actually reside are considered on either side of
+    the pair. A barred buffer has no LX slot to hand over or inherit, so
+    pairing with one is meaningless -- and it would let two unsized (-1)
+    sentinels match each other on size.
+    """
+    allow_inplace: dict[str, list[str]] = {}
+    in_place_allowed = {
+        op.name: op_inputs_good_for_lx_inplace(op) for op in all_ops(graph.operations)
+    }
+    for buf_name, info in mem_usage.items():
+        allow_inplace[buf_name] = []
+        if not in_place_allowed.get(buf_name):
+            continue
+        if reasons.get(buf_name) is not None or not uses_by_buffer.get(buf_name):
+            continue
+        out_start = handoff_child_start(buf_name, live_ranges)
+        out_ten_layout = graph.get_buffer(buf_name).get_layout().device_layout
+        out_size = info["size_per_core"]
+        for input_buf in info["op_inputs"]:
+            if input_buf not in mem_usage or not uses_by_buffer[input_buf]:
+                continue
+            if reasons.get(input_buf) is not None:
+                continue
+            in_ten_layout = graph.get_buffer(input_buf).get_layout().device_layout
+            if inplace_edge_ok(
+                child_pointwise_inputs=in_place_allowed[buf_name],
+                parent_name=input_buf,
+                child_size_per_core=out_size,
+                parent_size_per_core=mem_usage[input_buf]["size_per_core"],
+                child_device_layout=out_ten_layout,
+                parent_device_layout=in_ten_layout,
+                child_start=out_start,
+                parent_end=handoff_parent_end(input_buf, live_ranges),
+                child_core_div_mismatch=info["core_div_mismatch"],
+            ):
+                allow_inplace[buf_name].append(input_buf)
+    return allow_inplace
+
+
+def read_solve_facts(graph: GraphLowering, options: SolveReadOptions) -> SolveFacts:
+    """Read what the placement solve needs of every buffer from the lowering, once.
+
+    The committed work divisions are read as they stand: this is the placement
+    path's read, where a mismatch between a buffer's users bars it.
+    """
+    program = options.program
+    plans = options.lx_relayout_plans
+    program.check_current(graph, where="read_solve_facts")
+    uses_by_buffer = liveness(program)
+    live_ranges = buffer_lifetimes(program)
+    ncores, ncores_reasons, lx_views = get_ncores_for_buffers(graph)
+    mem_usage = mem_usage_by_buf(graph)
+    for plan in plans:
+        name = plan.source_name
+        if name not in mem_usage:
+            continue
+        ncores[name] = plan.source_view.num_cores or plan.num_cores
+        ncores_reasons.pop(name, None)
+        lx_views[name] = plan.source_view
+        # Only sources exist in the graph here. Each private destination
+        # receives its own view and bound in append_lx_relayout_destinations.
+        # Shared sources keep the largest packed footprint; ordinary buffers
+        # keep mem_usage_by_buf's equal-share size unchanged.
+        mem_usage[name]["size_per_core"] = max(
+            mem_usage[name]["size_per_core"], plan.source_footprint_bytes
+        )
+        mem_usage[name]["core_div_mismatch"] = False
+
+    # Divisions are already committed on this path, so a core-division
+    # mismatch between a buffer's users is fatal and is checked here.
+    reasons = residency_reasons(
+        graph,
+        list(mem_usage),
+        division_is_fixed=True,
+        uses_by_buffer=uses_by_buffer,
+        program=program,
+        ncores=ncores,
+        ncores_reasons=ncores_reasons,
+        planned_lx_buffers=planned_lx_buffer_names(plans),
+        lx_relayout_plans=plans,
+        decides_lx_relayouts=options.decides_lx_relayouts,
+    )
+    in_place = placement_in_place_candidates(
+        graph, mem_usage, uses_by_buffer, reasons, live_ranges
+    )
+
+    operations = list(all_ops(graph.operations))
+    mutated_buffers = mutation_target_names(graph)
+    buffer_users: Optional[dict[str, list[Operation]]] = None
+    input_facts: dict[str, BufferFacts] = {}
+    for input_name in graph.graph_input_names:
+        uses = uses_by_buffer.get(input_name, [])
+        if not uses:
+            continue
+        reason = input_residency_reason(
+            graph,
+            input_name,
+            uses,
+            span=program.live_interval(input_name),
+            mutated_buffers=mutated_buffers,
+            ncores=ncores,
+            ncores_reasons=ncores_reasons,
+            division_is_fixed=True,
+        )
+        if reason is None:
+            # The readers accept the view; can the clone, over its own shape?
+            buffer_users = buffer_users or get_buffer_users(graph)
+            failure = input_clone_view_failure(
+                preview_input_clone(
+                    graph, graph.get_buffer(input_name), buffer_users[input_name]
+                ),
+                lx_views[input_name],
+            )
+            if failure is not None:
+                reason = f"clone ownership: {failure}"
+        clone_size = input_footprint(graph, input_name, ncores)
+        input_facts[input_name] = BufferFacts(
+            uses=tuple(uses),
+            lifetime=live_ranges[input_name],
+            size_per_core=clone_size,
+            lx_view=lx_views.get(input_name),
+            residency_reason=reason,
+        )
+
+        # Reverse-parent edge (issue #3212): let the input clone's last consumer
+        # reuse the clone's LX slot in place. The op at the clone's last-use tick
+        # both reads the clone and writes its own output, so the
+        # single-handoff-tick invariant holds for that consumer alone (enforced
+        # by ``inplace_edge_ok``'s ``parent_end == child_start`` check). Only
+        # when the clone can actually reside (``reason is None``) and the
+        # consumer is a built candidate with matching per-core size, device
+        # layout, a pointwise producer, and no core-division mismatch is there
+        # anything safe to merge.
+        if reason is not None:
+            continue
+        consumer_op = operations[uses[-1]]
+        consumer = consumer_op.name
+        if (
+            consumer not in mem_usage
+            or not uses_by_buffer.get(consumer)
+            or input_name in in_place[consumer]
+        ):
+            continue
+        # A multi-output op (e.g. max/aminmax) carries a MultiOutputLayout with no
+        # single ``device_layout``, so it cannot alias one input clone in place.
+        consumer_layout = graph.get_buffer(consumer).get_layout()
+        input_layout = graph.get_buffer(input_name).layout
+        if not hasattr(consumer_layout, "device_layout") or not hasattr(
+            input_layout, "device_layout"
+        ):
+            continue
+        if inplace_edge_ok(
+            child_pointwise_inputs=op_inputs_good_for_lx_inplace(consumer_op),
+            parent_name=input_name,
+            child_size_per_core=max(0, mem_usage[consumer]["size_per_core"]),
+            parent_size_per_core=clone_size,
+            child_device_layout=consumer_layout.device_layout,
+            parent_device_layout=input_layout.device_layout,
+            child_start=handoff_child_start(consumer, live_ranges),
+            parent_end=handoff_parent_end(input_name, live_ranges),
+            child_core_div_mismatch=mem_usage[consumer]["core_div_mismatch"],
+        ):
+            in_place[consumer].append(input_name)
+
+    facts = SolveFacts()
+    for tick, op in enumerate(operations):
+        name = op.name
+        info = mem_usage[name]
+        facts.buffers[name] = BufferFacts(
+            tick=tick,
+            uses=tuple(uses_by_buffer.get(name, ())),
+            lifetime=live_ranges.get(name),
+            size_per_core=info["size_per_core"],
+            lx_view=lx_views.get(name),
+            residency_reason=reasons.get(name),
+            in_place_parents=tuple(in_place.get(name, ())),
+        )
+    facts.buffers.update(input_facts)
+    return facts

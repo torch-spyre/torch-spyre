@@ -85,6 +85,8 @@ import torch_spyre._inductor.optimizer.buffer_reader as reader_module
 import torch_spyre._inductor.scratchpad.allocator as allocator_module
 from torch_spyre._inductor.optimizer.buffer_reader import restickify_barrier
 from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
+from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
+from torch_spyre._inductor.optimizer.solve_facts import SolveFacts
 from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
     FirstFitLayoutSolver,
 )
@@ -913,15 +915,18 @@ def test_allocator_reuses_only_unmodified_plans(plans, prepass):
         mock_patch.object(
             allocator_module, "collect_lx_relayout_plans", return_value=[]
         ) as collect,
-        mock_patch.object(allocator_module.Builder, "build"),
-        mock_patch.object(allocator, "_generate_buffers", return_value=[]) as generate,
-        mock_patch.object(allocator_module, "append_lx_relayout_destinations"),
+        mock_patch.object(
+            allocator_module.Builder,
+            "build",
+            return_value=SpyreOptimizationGraph(solve=SolveFacts()),
+        ) as build,
+        mock_patch.object(allocator_module, "placement_buffers", return_value=[]),
         mock_patch.object(allocator, "_build_solver", side_effect=StopIteration),
         pytest.raises(StopIteration),
     ):
         allocator.plan_allocation(graph, lx_relayout_plans=plans)
     assert collect.call_count == int(prepass)
-    assert generate.call_args.kwargs["lx_relayout_plans"] is (
+    assert build.call_args.kwargs["solve"].lx_relayout_plans is (
         collect.return_value if prepass else plans
     )
 
@@ -938,11 +943,7 @@ def test_plan_reuse_keeps_materialization_guard_and_retry_recollects():
         ),
         pytest.raises(RuntimeError, match="unmaterialized graph"),
     ):
-        allocator._prepare_buffers(
-            graph,
-            program=LoopProgram(graph.operations, input_names=()),
-            lx_relayout_plans=[],
-        )
+        allocator._relayout_plans_for_solve(graph, [])
     with (
         mock_patch.object(
             allocator, "plan_allocation", side_effect=allocator_module.SolveError
@@ -984,24 +985,15 @@ def test_fixed_plan_handoff_keeps_feature_gates(mode):
     )
     allocator = ScratchpadAllocator(solver, 256)
     graph = _allocation_graph()
-    program = LoopProgram(graph.operations, input_names=())
     with (
         config.patch(
             {"lx_planner_relayout": mode != "off", "ktir_emitter": mode == "ktir"}
         ),
         mock_patch.object(allocator_module, "collect_lx_relayout_plans") as collect,
-        mock_patch.object(allocator, "_generate_buffers", return_value=[]) as generate,
-        mock_patch.object(allocator_module, "append_lx_relayout_destinations"),
     ):
-        allocator._prepare_buffers(
-            graph, program=program, lx_relayout_plans=[_relayout_plan()]
-        )
+        plans = allocator._relayout_plans_for_solve(graph, [_relayout_plan()])
     collect.assert_not_called()
-    assert generate.call_args.kwargs == (
-        {"program": program}
-        if mode == "unsupported_solver"
-        else {"lx_relayout_plans": [], "program": program}
-    )
+    assert plans == []
 
 
 def test_joint_allocation_does_not_consume_fixed_plan_handoff():
@@ -1019,6 +1011,7 @@ def test_joint_allocation_does_not_consume_fixed_plan_handoff():
         ) as build,
         mock_patch.object(allocator_module, "collect_lx_relayout_plans") as collect,
     ):
+        assert allocator._relayout_plans_for_solve(graph, [_relayout_plan()]) == []
         allocator._prepare_buffers(
             graph, program=program, lx_relayout_plans=[_relayout_plan()]
         )

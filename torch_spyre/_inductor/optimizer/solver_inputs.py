@@ -20,9 +20,63 @@ from collections.abc import Mapping, Sequence
 from typing import Optional
 
 from torch_spyre._inductor.constants import SPYRE_LX_ALLOCATION_GRANULARITY_BYTES
+from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
+from torch_spyre._inductor.optimizer.solve_facts import SolveFacts
 from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
 from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
 from torch_spyre._inductor.scratchpad.utils import round_up_to_alignment
+
+
+def solve_facts(graph: SpyreOptimizationGraph) -> SolveFacts:
+    assert graph.solve is not None, "the graph was built without a read for the solve"
+    return graph.solve
+
+
+def placement_buffers(
+    graph: SpyreOptimizationGraph, lx_relayout_plans: Sequence[LXRelayoutPlan] = ()
+) -> list[LifetimeBoundBuffer]:
+    """One buffer per op output and graph input under the committed work divisions,
+    barred or not.
+
+    Nothing is dropped for eligibility: an ineligible buffer is handed over
+    carrying its ``residency_reason`` and the solver declines to place it (see
+    :meth:`MemoryPlanSolver.excluded`). Only buffers with no lifetime at all are
+    skipped -- an unused graph input has no ``uses[0]``, so there is no interval to
+    reason about. Each planned relayout's private destination sits next to its
+    source.
+    """
+    facts = solve_facts(graph)
+    buffers: list[LifetimeBoundBuffer] = []
+    for name, buffer in facts.buffers.items():
+        if not buffer.uses:
+            continue
+        assert buffer.lifetime is not None, f"{name} is used but has no lifetime"
+        buffers.append(
+            LifetimeBoundBuffer(
+                name,
+                # An unsized (-1) or core-div-mismatched (negative) entry is always
+                # barred, so its footprint is never used; clamp it so a nonsense
+                # size can never look placeable.
+                max(0, buffer.size_per_core),
+                list(buffer.uses),
+                first_use_is_read=buffer.tick is None,
+                in_place_parents=list(buffer.in_place_parents),
+                residency_reason=buffer.residency_reason,
+                lifetime=buffer.lifetime,
+                lx_view=buffer.lx_view,
+            )
+        )
+    if lx_relayout_plans:
+        by_name = {buffer.name: buffer for buffer in buffers}
+        for plan in lx_relayout_plans:
+            by_name[plan.source_name].lx_relayout_plans.append(plan)
+    ticks = {
+        name: buffer.tick
+        for name, buffer in facts.buffers.items()
+        if buffer.tick is not None
+    }
+    append_lx_relayout_destinations(ticks, buffers)
+    return buffers
 
 
 def clear_lx_relayout_groups(
