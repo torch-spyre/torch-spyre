@@ -16,6 +16,7 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 from unittest.mock import MagicMock
 
 import pytest
@@ -50,6 +51,7 @@ from torch_spyre._inductor.loop_facts import (
     node_levels,
     pending_levels,
 )
+from torch_spyre._inductor import loop_node
 from torch_spyre._inductor.loop_node import LoopMember
 from torch_spyre._inductor.loop_node import LoopCarryRecord
 from torch_spyre._inductor.loop_node import (
@@ -60,20 +62,26 @@ from torch_spyre._inductor.loop_node import (
     building_loop,
     collapse,
     expand,
+    flat_view,
+    hoist_to_front,
     in_building_loop,
     insert_after,
     insert_at_start,
     insert_before,
     insert_on_back_edge,
+    known_loop_free,
     move_after,
     move_before,
     owning_list,
     inherit_loop_membership,
     record_member,
     remove_op,
+    remove_ops,
     replace_op,
+    replace_with_ops,
     request_loop_nodes,
     top_level_entry,
+    walk_ops,
 )
 
 
@@ -583,6 +591,260 @@ class TestOpsView(unittest.TestCase):
                 flat.remove(op)
         self.assertEqual(seen_view, seen_list)
         self.assertEqual(list(view), flat)
+
+
+class TestAccessors(unittest.TestCase):
+    """``flat_view`` and ``walk_ops``: a pass names how it iterates the ops."""
+
+    def test_flat_view_of_a_view_is_that_view(self):
+        real = [_Op("a"), _node("n", [_Op("b")])]
+        view = OpsView(real)
+        self.assertIs(flat_view(view), view)
+
+    def test_flat_view_refuses_a_plain_list_that_holds_a_loop(self):
+        # Only the pass runner's OpsView flattens; a nested list would hand the
+        # caller LoopNodes instead of leaf ops.
+        with self.assertRaisesRegex(ValueError, "walk_ops"):
+            flat_view([_Op("a"), _node("n", [_Op("b")])])
+
+    def test_flat_view_of_a_plain_list_is_the_list(self):
+        ops = [_Op("a"), _Op("b")]
+        self.assertIs(flat_view(ops), ops)
+
+    def test_flat_view_skips_the_scan_of_a_list_marked_loop_free(self):
+        # The pass runner marks a loop-free list for one pass, so the per-buffer
+        # helpers that bind flat_view do not each rescan the whole list.
+        ops = [_Op("a"), _Op("b")]
+        with mock.patch.object(loop_node, "has_loop_nodes", side_effect=AssertionError):
+            with known_loop_free(ops):
+                self.assertIs(flat_view(ops), ops)
+            with self.assertRaises(AssertionError):
+                flat_view(ops)
+
+    def test_the_pass_runner_marks_a_loop_free_graph_for_one_pass(self):
+        from torch_spyre._inductor.passes import _flat_operations
+
+        graph = _graph([_Op("a"), _Op("b")])
+        with _flat_operations(graph, "a_pass"):
+            with mock.patch.object(
+                loop_node, "has_loop_nodes", side_effect=AssertionError
+            ):
+                self.assertIs(flat_view(graph.operations), graph.operations)
+        self.assertNotIn(id(graph.operations), loop_node._LOOP_FREE)
+
+    def test_the_mark_belongs_to_that_list_only(self):
+        marked, other = [_Op("a")], [_Op("b"), _node("n", [_Op("c")])]
+        with known_loop_free(marked):
+            with self.assertRaisesRegex(ValueError, "walk_ops"):
+                flat_view(other)
+
+    def test_collapse_clears_the_loop_free_mark(self):
+        # collapse is the one helper that wraps nodes into the list mid-pass
+        # (splice_while_loops); after it, flat_view must refuse the list again.
+        graph = _graph([_Op("a", (0,), [4]), _Op("b", (0,), [4])])
+        with known_loop_free(graph.operations):
+            collapse(graph)
+            with self.assertRaisesRegex(ValueError, "walk_ops"):
+                flat_view(graph.operations)
+
+    def test_build_pending_loop_nodes_clears_the_loop_free_mark(self):
+        graph = _graph([_Op("a", (0,), [4]), _Op("b", (0,), [4])])
+        request_loop_nodes(graph, {0: sympy.Symbol("u0")})
+        with known_loop_free(graph.operations):
+            build_pending_loop_nodes(graph)
+            self.assertTrue(any(isinstance(o, LoopNode) for o in graph.operations))
+            with self.assertRaisesRegex(ValueError, "walk_ops"):
+                flat_view(graph.operations)
+
+    def test_flat_view_sees_an_op_inserted_by_a_helper_while_iterating(self):
+        a, b, c = _Op("a"), _Op("b"), _Op("c")
+        view = OpsView([a, _node("n", [b])])
+        seen = []
+        for op in flat_view(view):
+            seen.append(op.get_name())
+            if op is b:
+                insert_after(view, b, c)
+        self.assertEqual(seen, ["a", "b", "c"])
+
+    def test_walk_ops_yields_each_leaf_with_its_loops_outermost_first(self):
+        a, b, c = _Op("a"), _Op("b"), _Op("c")
+        inner = _node("inner", [c])
+        outer = _node("outer", [b, inner])
+        got = [
+            (op.get_name(), [n.get_name() for n in loops])
+            for op, loops in walk_ops([a, outer])
+        ]
+        self.assertEqual(got, [("a", []), ("b", ["outer"]), ("c", ["outer", "inner"])])
+
+    def test_walk_ops_of_a_view_walks_the_real_list(self):
+        b = _Op("b")
+        outer = _node("outer", [b])
+        self.assertEqual(list(walk_ops(OpsView([outer]))), [(b, (outer,))])
+
+
+class TestManyOpEdits(unittest.TestCase):
+    """``replace_with_ops`` and ``remove_ops``: many ops in one helper call."""
+
+    def test_replace_with_ops_puts_the_ops_where_the_old_one_was(self):
+        a, w, z = _Op("a"), _Op("w"), _Op("z")
+        b1, b2 = _Op("b1"), _Op("b2")
+        ops = [a, w, z]
+        replace_with_ops(ops, w, [b1, b2])
+        self.assertEqual(_names(ops), ["a", "b1", "b2", "z"])
+
+    def test_replace_with_ops_in_a_body_keeps_the_new_ops_in_that_loop(self):
+        # A built node (through collapse), so each op has its loop chain and the
+        # node holds its tiling: the new ops must take both, as replace_op's does.
+        a, b = _Op("a", (0,), [4]), _Op("b", (0,), [4])
+        graph = _graph([_Op("pre"), a, b])
+        collapse(graph)
+        n = next(o for o in graph.operations if isinstance(o, LoopNode))
+        p, q = _Op("p", (0,), [4]), _Op("q", (0,), [4])
+        p.loop_member.loop_tiled_dims = [[0]]
+        q.loop_member.loop_tiled_reduction_dims = [[1]]
+        replace_with_ops(graph.operations, a, [p, q])
+        self.assertEqual(_names(n.body), ["p", "q", "b"])
+        self.assertEqual(p._loop_chain, (n,))
+        self.assertEqual(q._loop_chain, (n,))
+        self.assertEqual(n.tiling["p"], ((0,), ()))
+        self.assertEqual(n.tiling["q"], ((), (1,)))
+        self.assertFalse(hasattr(p, "loop_member"))
+        self.assertFalse(hasattr(q, "loop_member"))
+
+    def test_replace_with_ops_refuses_an_extern_in_a_body(self):
+        # As replace_op does: nothing is changed.
+        a = _Op("a")
+        node = _node("n0", [a])
+        with self.assertRaisesRegex(ValueError, "cannot run in a loop body"):
+            replace_with_ops([node], a, [_Op("p"), _Extern("ext")])
+        self.assertEqual(node.body, [a])
+
+    def _built(self):
+        a, b = _Op("a", (0,), [4]), _Op("b", (0,), [4])
+        graph = _graph([_Op("pre"), a, b])
+        collapse(graph)
+        n = next(o for o in graph.operations if isinstance(o, LoopNode))
+        return graph, n, a
+
+    def test_replace_with_ops_forgets_the_old_op_when_no_new_op_takes_its_name(self):
+        # As remove_op does: no stale tiling entry under a name no op holds.
+        graph, n, a = self._built()
+        self.assertIn("a", n.tiling)
+        replace_with_ops(graph.operations, a, [_Op("p", (0,), [4])])
+        self.assertNotIn("a", n.tiling)
+        self.assertEqual(a._loop_chain, ())
+
+    def test_replace_with_ops_keeps_the_entry_a_new_op_takes_by_name(self):
+        graph, n, a = self._built()
+        new = _Op("a", (0,), [4])
+        new.loop_member.loop_tiled_dims = [[1]]
+        replace_with_ops(graph.operations, a, [new, _Op("p", (0,), [4])])
+        self.assertEqual(n.tiling["a"], ((1,), ()))
+        self.assertEqual(new._loop_chain, (n,))
+
+    def _built_nested(self):
+        # outer[b, inner[c, d]], built through collapse: c tiles dim 1 at the
+        # outer level, and the lowering's record is spent (the nodes hold it).
+        b = _Op("b", (0,), [4])
+        c, d = _Op("c", (0, 0), [4, 2]), _Op("d", (0, 0), [4, 2])
+        c.loop_member.loop_tiled_dims = [[1], [2]]
+        graph = _graph([b, c, d])
+        collapse(graph)
+        (outer,) = graph.operations
+        inner = outer.body[1]
+        self.assertFalse(hasattr(c, "loop_member"))  # PRECONDITION
+        return graph, outer, inner, (b, c, d)
+
+    def test_replacing_a_nested_node_by_its_body_keeps_the_ops_in_the_outer_loop(
+        self,
+    ):
+        graph, outer, inner, (b, c, d) = self._built_nested()
+        replace_with_ops(graph.operations, inner, list(inner.body))
+        self.assertEqual(outer.body, [b, c, d])
+        self.assertEqual(c._loop_chain, (outer,))
+        self.assertEqual(d._loop_chain, (outer,))
+        # The record is gone, so the outer level's entry is the only source left.
+        self.assertEqual(outer.tiling["c"], ((1,), ()))
+
+    def test_replacing_a_nested_node_forgets_the_ops_it_drops(self):
+        graph, outer, inner, (b, c, d) = self._built_nested()
+        p = _Op("p")
+        replace_with_ops(graph.operations, inner, [p])
+        self.assertEqual(outer.body, [b, p])
+        self.assertEqual(p._loop_chain, (outer,))
+        self.assertEqual((c._loop_chain, d._loop_chain), ((), ()))
+        self.assertNotIn("c", outer.tiling)
+        self.assertNotIn("d", outer.tiling)
+
+    def test_replace_with_no_ops_removes_the_old_one(self):
+        a, w = _Op("a"), _Op("w")
+        ops = [a, w]
+        replace_with_ops(ops, w, [])
+        self.assertEqual(_names(ops), ["a"])
+
+    def test_replace_with_ops_of_an_absent_op_raises(self):
+        with self.assertRaises(ValueError):
+            replace_with_ops([_Op("a")], _Op("x"), [_Op("y")])
+
+    def test_remove_ops_takes_selected_ops_from_every_list_in_program_order(self):
+        a, b, c, d = _Op("a"), _Op("b"), _Op("c"), _Op("d")
+        n = _node("n", [b, c])
+        ops = [a, n, d]
+        removed = remove_ops(ops, lambda op: op.get_name() in {"c", "a", "d"})
+        self.assertEqual(_names(removed), ["a", "c", "d"])
+        self.assertEqual(ops, [n])
+        self.assertEqual(_names(n.body), ["b"])
+
+    def test_remove_ops_leaves_an_emptied_node_and_never_asks_about_a_node(self):
+        b = _Op("b")
+        n = _node("n", [b])
+        asked = []
+
+        def select(op):
+            asked.append(op)
+            return True
+
+        ops = [n]
+        remove_ops(ops, select)
+        self.assertEqual(ops, [n])
+        self.assertEqual(n.body, [])
+        self.assertEqual(asked, [b])
+
+    def test_remove_ops_through_a_view_drops_its_cache(self):
+        a, b = _Op("a"), _Op("b")
+        view = OpsView([a, b])
+        self.assertEqual(len(view), 2)
+        remove_ops(view, lambda op: op is b)
+        self.assertEqual(list(view), [a])
+
+    def test_hoist_to_front_on_a_plain_list_keeps_both_orders(self):
+        a, c1, b, c2 = _Op("a"), _Op("c1"), _Op("b"), _Op("c2")
+        ops = [a, c1, b, c2]
+        hoist_to_front(ops, [c1, c2])
+        self.assertEqual(_names(ops), ["c1", "c2", "a", "b"])
+
+    def test_hoist_to_front_takes_a_body_op_out_of_its_loop(self):
+        a, b, c = _Op("a"), _Op("b"), _Op("c")
+        n = _node("n", [b, c])
+        ops = [a, n]
+        hoist_to_front(ops, [c])
+        self.assertIs(ops[0], c)
+        self.assertEqual(_names(n.body), ["b"])
+
+    def test_hoist_to_front_through_a_view_matches_the_method(self):
+        a, b = _Op("a"), _Op("b")
+        view = OpsView([a, _node("n", [b])])
+        hoist_to_front(view, [b])
+        self.assertEqual([o.get_name() for o in view], ["b", "a"])
+
+    def test_hoist_to_front_of_a_missing_op_raises_and_moves_nothing(self):
+        a, b, c = _Op("a"), _Op("b"), _Op("c")
+        n = _node("n", [b])
+        ops = [a, n]
+        with self.assertRaises(ValueError):
+            hoist_to_front(ops, [b, c])
+        self.assertEqual(ops, [a, n])
+        self.assertEqual(_names(n.body), ["b"])
 
 
 class TestOpsViewCrossingNodes(unittest.TestCase):
