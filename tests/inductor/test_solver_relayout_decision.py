@@ -1026,6 +1026,7 @@ def _primed_annealer(buffers, size=64, expr="default"):
     if expr == "default":
         expr = _objective(buffers)
     solver = SaCoOptimizingSolver(buffers, size, alignment=1)
+    solver._load(solver.encode(expr))
     solver._score_fn = solver._build_score_fn(expr)
     solver._rng = random.Random(0)
     solver._precompute_topology()

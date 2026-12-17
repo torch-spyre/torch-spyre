@@ -254,6 +254,29 @@ class CoreDivisionAndTiling:
         return " ".join(p for p in (out, red) if p) or "whole"
 
 
+def padded_extent_along(
+    padded_extents: Mapping[int, tuple[int, int]], host_dim: int, tiling: TileSpec
+) -> int:
+    """How far ``tiling`` runs along the device dim that output range ``host_dim``
+    tiles, given each range's ``(extent, device extent)``: the device extent, or
+    the padded one when the tiling divides the range unevenly into more."""
+    extent, device = padded_extents[host_dim]
+    count = tiling.count_for((host_dim, False))
+    return max(device, count * ceil_div(extent, count))
+
+
+def padded_bytes(
+    size: int, padded_extents: Mapping[int, tuple[int, int]], tiling: TileSpec
+) -> int:
+    """Bytes of a ``size``-byte buffer once ``tiling`` has run its op, grown along
+    each dim the tiling pads."""
+    for dim, (_, device) in padded_extents.items():
+        padded = padded_extent_along(padded_extents, dim, tiling)
+        if padded != device:
+            size = ceil_div(size * padded, device)
+    return size
+
+
 @dataclass
 class CoreDivisionBuffer(LifetimeBoundBuffer):
     """A :class:`LifetimeBoundBuffer` carrying the joint core-division metadata
@@ -334,9 +357,7 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
         padded one when ``tiling`` divides the range unevenly into more. An
         untiled or evenly tiled range stays inside the device extent, which
         already holds the range."""
-        extent, device = self.padded_extents[host_dim]
-        count = tiling.count_for((host_dim, False))
-        return max(device, count * ceil_div(extent, count))
+        return padded_extent_along(self.padded_extents, host_dim, tiling)
 
     def padding(self, host_dim: int, tiling: TileSpec) -> int:
         """How far :meth:`padded_extent` runs past the device extent: 0 unless
@@ -358,12 +379,7 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
         (``padded_full_device_layout``), so the copy op that fills it from the
         tiles moves this many bytes; a consumer that reads it reads only its
         own extent, :attr:`size`."""
-        size = self.size
-        for dim, (_, device) in self.padded_extents.items():
-            padded = self.padded_extent(dim, tiling)
-            if padded != device:
-                size = ceil_div(size * padded, device)
-        return size
+        return padded_bytes(self.size, self.padded_extents, tiling)
 
     def per_core_size(self, division: int) -> int:
         """Bytes per core after output partitioning and output tiling.
