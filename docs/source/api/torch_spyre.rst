@@ -771,6 +771,9 @@ Environment Variables
      - Give split plain reductions (sum, mean, max, min, prod, exx2, absmax and
        quantscalepertokenfp8) the K-fast core order of split-K matmuls, so the
        cores that share one output slice get adjacent core IDs (default ``1``)
+   * - ``SPYRE_K_FAST_CONV2D``
+     - Give direct conv2d and conv1d (``SPYRE_CONV2D_DIRECT=1``) the same order
+       when they split their in-channel loop (default ``1``)
    * - ``BUNDLE_SYMBOLIC_ARGS``
      - Emit LPDDR5 tensor addresses as runtime symbols rather than baked
        integers (default ``1``)
@@ -834,7 +837,8 @@ Environment Variables
      - Emit a native conv2d SDSC (``opFuncName="conv2d"`` on the ``pt``
        unit) instead of the im2col + matmul decomposition. Off by default
        (``0``); the decomposition remains the default path and the fallback
-       for grouped, transposed, or non-fp16 cases
+       for grouped, transposed, or non-fp16 cases. Despite the name, it also
+       lowers conv1d (3D input)
    * - ``SPYRE_INDUCTOR_DISABLE_CONV2D_SPATIAL_SPLIT``
      - For a strided direct-lowered conv2d, forbid splitting the output
        spatial dims across cores so each core computes whole spatial rows
