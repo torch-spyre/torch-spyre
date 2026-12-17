@@ -12,12 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""What a solver family records about the model it built: which rule each constraint
-came from, and which table entries a rule pruned."""
+"""The settings a solve runs under, and what a solver family records about the model
+it built: which rule each constraint came from, and which table entries a rule
+pruned."""
 
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
+
+from torch_spyre._inductor import config
 
 # What a rule is called in a count when no rule can be named for the constraints.
 UNATTRIBUTED = "unattributed"
@@ -82,3 +85,28 @@ def describe(
     return (
         f"constraints by rule: {posted or 'none'}; table entries kept: {cut or 'none'}"
     )
+
+
+@dataclass(frozen=True)
+class SolveSettings:
+    """How hard a family tries: the time it may take, the workers it may use, and
+    whether the run must repeat."""
+
+    time_limit_seconds: float | None = None
+    workers: int = 1
+    deterministic: bool = False
+
+    @classmethod
+    def from_config(cls) -> "SolveSettings":
+        import torch
+
+        return cls(
+            time_limit_seconds=config.cpsat_time_limit_seconds,
+            workers=config.get_cpu_count(),
+            deterministic=torch.are_deterministic_algorithms_enabled(),
+        )
+
+    @property
+    def search_workers(self) -> int:
+        """One worker when the run must repeat: the portfolio's winner varies."""
+        return 1 if self.deterministic else self.workers
