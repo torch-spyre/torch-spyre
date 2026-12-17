@@ -77,7 +77,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     RelayoutCopyBuffer,
     relayout_copy_name,
 )
-from test_sa_cooptimizer import _live_state  # noqa: E402
+from test_sa_cooptimizer import _live_state, _write_back  # noqa: E402
 
 _SPILL_NS = 20000.0  # what spilling P charges in the crafted objective
 _CORE = sympy.Symbol("core_id")
@@ -1078,7 +1078,7 @@ def test_annealer_drops_a_placed_source_whose_copy_did_not_fit():
     assert placed[p] is not None and placed[copy] is None
     resident = solver._resident_addresses()
     assert resident[p] is None and resident[copy] is None
-    solver._write_back()
+    _write_back(solver)
     assert solver._bufs[p].address is None
     assert solver._bufs[_index(solver, "C")].chosen_relayouts == {}
 
@@ -1092,7 +1092,7 @@ def test_annealer_logs_what_the_coupling_dropped(caplog):
     solver._toggle_relayout(copy)
     solver.packer.rotate(list(solver.packer.permutation).index(p), 0)
     with caplog.at_level(logging.DEBUG, logger=sa_logger.name):
-        solver._write_back()
+        _write_back(solver)
     assert "relayout coupling dropped 1 placed buffer(s), 16 B of LX: P" in caplog.text
 
 
@@ -1740,7 +1740,7 @@ def test_annealer_write_back_raises_on_drifted_eligibility():
     s._eligible_mask[p] = not s._eligible_mask[p]
     before = [(b.chosen_division, b.address) for b in s._bufs]
     with pytest.raises(RuntimeError, match="drifted from a recount: \\['P'\\]"):
-        s._write_back()
+        _write_back(s)
     assert [(b.chosen_division, b.address) for b in s._bufs] == before
 
 

@@ -27,7 +27,10 @@ import sympy
 from torch_spyre._inductor import config
 from torch_spyre._inductor.optimizer.hardware import Hardware
 from torch_spyre._inductor.scratchpad.lx_relayout import ChosenRelayout
-from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
+from torch_spyre._inductor.scratchpad.plan_solver import (
+    CoreDivisionAndTiling,
+    LifetimeBoundBuffer,
+)
 
 # What a rule is called in a count when no rule can be named for the constraints.
 UNATTRIBUTED = "unattributed"
@@ -139,6 +142,9 @@ class NodeDecision:
     name: str
     address: int | None = None  # None: not resident
     division: int | None = None  # index into the buffer's menu
+    # A division the menu lacks (a generated or tiled one): written to the end of
+    # the buffer's menu, at the index ``division`` names.
+    appended_division: CoreDivisionAndTiling | None = None
     spill_reason: str | None = None
     relayouts: dict[str, ChosenRelayout] = field(default_factory=dict)
 
@@ -146,12 +152,14 @@ class NodeDecision:
 @dataclass(kw_only=True)
 class Solution:
     """What ``Family.solve`` returns: the decision for each buffer, what the solve
-    cost and returned, and the terms its objective added outside the cost
-    expression, in ns."""
+    cost and returned, the terms its objective added outside the cost
+    expression, in ns, and the total it minimized where that is not the cost
+    expression alone."""
 
     decisions: dict[str, NodeDecision] = field(default_factory=dict)
     stats: dict[str, Any] = field(default_factory=dict)
     off_expression_ns: dict[str, float] = field(default_factory=dict)
+    score_ns: float | None = None
 
 
 class Family(Protocol):

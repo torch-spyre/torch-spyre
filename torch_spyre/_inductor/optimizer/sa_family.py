@@ -104,6 +104,12 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     padded_bytes,
     padded_extent_along,
 )
+from torch_spyre._inductor.optimizer.family import (
+    NodeDecision,
+    Solution,
+    SolveSettings,
+)
+from torch_spyre._inductor.optimizer.family_buffers import write_decisions
 from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.scratchpad.lx_relayout import ChosenRelayout
 from torch_spyre._C import NativePermutationLayoutSolver
@@ -1149,6 +1155,8 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         # buffer, in the same order. ``_bufs`` is only written back to.
         self._nodes: list[AnnealNode]
         self._cost_expr: Optional[sympy.Expr] = None
+        # What the last solve decided; ``None`` until a solve.
+        self.solution: Optional[Solution] = None
         # Built from ``cost_expr`` once ``plan_layout_and_core_divisions`` has it
         # (see :meth:`_build_score_fn`); ``None`` until then, which also means
         # "no usable cost expression" -- the memory-only objective's signal.
@@ -1200,17 +1208,28 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
     def plan_layout_and_core_divisions(
         self, cost_expr: Optional[sympy.Expr] = None
     ) -> list[CoreDivisionBuffer]:
-        """Anneal the joint ``(pi, W)`` state ``config.sa_coopt_restarts``
-        times from the same seed state, keep the lowest ``(score, seed)``, and
-        write its ``chosen_division`` / ``address`` / ``spill_reason`` back to
-        each buffer. Returns the solver's own buffers. Single-use: construct a
-        fresh solver per set.
+        """Solve the joint ``(pi, W)`` state (:meth:`solve`) and write its
+        ``chosen_division`` / ``address`` / ``spill_reason`` back to each
+        buffer. Returns the solver's own buffers. Single-use: construct a fresh
+        solver per set.
         """
-        restarts = _positive_config("sa_coopt_restarts")
         if not self._bufs:
             return list(self._bufs)
+        self.solution = self.solve(self.encode(cost_expr))
+        write_decisions(self.solution, self._bufs)
+        return list(self._bufs)
 
-        self._load(self.encode(cost_expr))
+    def solve(self, model: AnnealModel, settings: Optional[SolveSettings] = None):
+        """Anneal the joint ``(pi, W)`` state ``config.sa_coopt_restarts`` times
+        from the same seed state, keep the lowest ``(score, seed)``, and return
+        what it decided for each buffer. ``settings`` is not read: the search is
+        set by the module constants and the ``sa_coopt_*`` config, so its result
+        is the same whoever asks.
+        """
+        restarts = _positive_config("sa_coopt_restarts")
+        self._load(model)
+        if not self._nodes:
+            return Solution()
         self._prepare()
         start = time.perf_counter()
         results = self._solve_restarts(range(_SEED, _SEED + restarts))
@@ -1220,8 +1239,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         self._record_restarts(results, wall_s)
 
         self._log_tilings()
-        self._write_back()
-        return list(self._bufs)
+        return self._solution()
 
     def encode(self, cost_expr: Optional[sympy.Expr]) -> AnnealModel:
         """The model of this solver's buffers: a node per buffer, and ``cost_expr``."""
@@ -2593,15 +2611,10 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         )
 
     def off_expression_ns(self) -> dict[str, float]:
-        if not self._bufs:
-            return {}
-        ns = 1000.0 / utils.US_FIXED_POINT_SCALE
-        return {"companions": self._companions(self._resident_indices()) * ns}
+        return dict(self.solution.off_expression_ns) if self.solution else {}
 
     def score_ns(self) -> Optional[float]:
-        if not self._bufs:
-            return None
-        return _fixed_to_ns(self._score())
+        return self.solution.score_ns if self.solution else None
 
     def _score(self) -> int:
         """The shared objective for the current state, in integer fixed-point
@@ -3608,16 +3621,18 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
                 ", ".join(self._nodes[i].name for i in dropped),
             )
 
-    def _write_back(self) -> None:
-        """Commit the best state to the buffers and record spill causes.
+    def _solution(self) -> Solution:
+        """What the best state decided, for ``write_decisions`` to put on the
+        buffers and the cost dump to report.
 
-        ``chosen_division`` is a position in ``core_divisions``, which is the
+        ``division`` is a position in the buffer's menu, which is the
         allocator's contract and the one place a generated division has to be
         given a position. A generated division is normally one the enumeration
         already carries, so the position is looked up by choice; one the menu
         does not carry (a tiled one, once the search chooses tilings) is
-        appended. Appending here rather than when the division is proposed keeps
-        the menu the search ran against unchanged.
+        appended, by ``write_decisions``, from ``appended_division``. Appending
+        there rather than when the division is proposed keeps the menu the
+        search ran against unchanged.
 
         A consumer reading a resident parent it does not match reads it through
         the relayout copy its division pair names, which is resident too
@@ -3625,7 +3640,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         with the copy's address, as ``OrToolsFamily`` records it, for the
         commit path to materialize.
 
-        Both checks run before any buffer is touched, and raise rather than
+        Both checks run before anything is decided, and raise rather than
         assert: a failure would otherwise commit a consumer reading LX in the
         wrong layout, and ``python -O`` strips an ``assert``.
         """
@@ -3648,19 +3663,32 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
                         "read it through"
                     )
                 reads.append((source, consumer, *read))
-        for i, b in enumerate(self._bufs):
+        decisions: dict[str, NodeDecision] = {}
+        for i, node in enumerate(self._nodes):
             addr = addresses[i]
-            b.chosen_division = self._menu_position(i, self.chosen[i])
-            # Replaced, not merged, as ``OrToolsFamily`` does: only this
-            # solve's reads are recorded below.
-            b.chosen_relayouts = {}
-            b.address = addr
-            spilled = self._nodes[i].residency_reason or _SOLVER_CHOSE_SPILL
-            b.spill_reason = spilled if addr is None else None
+            config = self.chosen[i]
+            division = self._known_menu_position(i, config)
+            decision = NodeDecision(name=node.name, address=addr)
+            if division is None:
+                division = len(node.divisions)
+                decision.appended_division = config.division
+            decision.division = division
+            spilled = node.residency_reason or _SOLVER_CHOSE_SPILL
+            decision.spill_reason = spilled if addr is None else None
+            decisions[node.name] = decision
         for source, consumer, copy_idx, candidate in reads:
-            self._bufs[consumer].chosen_relayouts[self._nodes[source].name] = (
-                ChosenRelayout(candidate, cast(int, addresses[copy_idx]))
-            )
+            decisions[self._nodes[consumer].name].relayouts[
+                self._nodes[source].name
+            ] = ChosenRelayout(candidate, cast(int, addresses[copy_idx]))
+        return Solution(
+            decisions=decisions,
+            stats=dict(self.last_solve_stats),
+            off_expression_ns={
+                "companions": self._companions(self._resident_indices())
+                * (1000.0 / utils.US_FIXED_POINT_SCALE)
+            },
+            score_ns=_fixed_to_ns(self._score()),
+        )
 
     def _check_tracked_eligibility(self) -> None:
         """Recount eligibility from scratch and raise if the tracked state
@@ -3704,13 +3732,3 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
             return config.menu_index
         known = self._menus[idx].by_key.get(config.key)
         return None if known is None else known.menu_index
-
-    def _menu_position(self, idx: int, config: DivisionConfig) -> int:
-        """The position in buffer ``idx``'s ``core_divisions`` that names
-        ``config``'s division, registering it if the menu has no such entry."""
-        known = self._known_menu_position(idx, config)
-        if known is not None:
-            return known
-        divisions = self._bufs[idx].core_divisions
-        divisions.append(config.division)
-        return len(divisions) - 1
