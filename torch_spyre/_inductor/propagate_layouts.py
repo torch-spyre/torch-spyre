@@ -40,6 +40,7 @@ from torch._inductor.ir import (
     Pointwise,
     Reduction,
     Scan,
+    Scatter,
     ScatterFallback,
     StorageBox,
     TensorBox,
@@ -95,7 +96,7 @@ from .ir import (
     SpyreEmptyFallback,
     SpyreArangeFallback,
 )
-from .loop_node import remove_op
+from .loop_node import OpsView, all_ops, flat_view, remove_op
 from .pass_utils import (
     collapse_valid_elements,
     compute_restickify_target_layout,
@@ -801,15 +802,16 @@ def _typecast_layouts(
     out_coords = host_coordinates(output, output_dep, None)
 
     sources = [stl]
-    # ReStickifyOpHBM supports only fp16 in the STANDARD arrangement, so the output
-    # of a conversion from fp16 cannot be restickified. Add candidates from the
-    # input's alternate layouts, so the optimizer restickifies the input just
-    # before the conversion instead. Not for a relocated input: the input edge is
-    # restickified to the relocation (compute_restickify_needed), so an output
-    # derived from any other stick dim could not be fed.
+    # ReStickifyOpHBM supports only fp16 and fp32 in the STANDARD arrangement
+    # (#5486 added fp32), so the output of a conversion from either cannot be
+    # restickified. Add candidates from the input's alternate layouts, so the
+    # optimizer restickifies the input just before the conversion instead. Not
+    # for a relocated input: the input edge is restickified to the relocation
+    # (compute_restickify_needed), so an output derived from any other stick dim
+    # could not be fed.
     if (
         relocated is None
-        and stl.device_dtype == DataFormats.SEN169_FP16
+        and stl.device_dtype in (DataFormats.SEN169_FP16, DataFormats.IEEE_FP32)
         and input_ea == ElementArrangement.STANDARD
     ):
         in_coords = host_coordinates(in_layout, dep, None)
@@ -3315,7 +3317,7 @@ def _align_single_source_producer(
 
 
 def _scan_mutation_layout_inputs(
-    operations: list[Operation],
+    operations: list[Operation] | OpsView,
 ) -> tuple[
     dict[str, SpyreTensorLayout], dict[str, int], dict[str, list[ComputedBuffer]]
 ]:
@@ -3339,13 +3341,9 @@ def _scan_mutation_layout_inputs(
                 consumer_counts[read.name] += 1
         if not isinstance(op.layout, MutationLayoutSHOULDREMOVE):
             continue
-        # A sliced mutate_to target collapses to a ReinterpretView.
-        target = op.layout.target
-        while isinstance(target, ReinterpretView):
-            target = target.data
         # An unnamed target has no buffer to key a group by; the main loop
         # skips it too.
-        name = target.get_name() if hasattr(target, "get_name") else ""
+        name = _mutation_target_name(op)
         if not name:
             continue
         groups.setdefault(name, []).append(op)
@@ -3412,12 +3410,18 @@ def _fresh_allocation_layout(
 ) -> SpyreTensorLayout:
     """Device layout of a no-op allocation, tagged with what its writers store.
 
-    An Inductor ``empty`` (the output of ``cat`` or ``constant_pad_nd``) has no
-    inputs, so its layout is fixed here, before any of its mutation writers is
-    visited, and each writer then adopts it. The sources of ``cat`` and
-    ``constant_pad_nd`` writers are lowered before the allocation, so they are
-    already laid out, and a staggered element arrangement among them is carried
-    onto the allocation rather than written into a buffer tagged STANDARD.
+    An Inductor ``empty`` (the output of ``cat`` or ``constant_pad_nd``, or the
+    stacked output of a ``for_each_tile`` loop) has no inputs, so its layout is
+    fixed before any of its mutation writers is visited, and each writer then
+    adopts it. A staggered element arrangement among the writers' sources is
+    carried onto the allocation rather than written into a buffer tagged
+    STANDARD. The sources must already be laid out; the walk defers such an
+    allocation to its first reader or writer when they are not (see
+    ``_has_unplaced_source``). A source still unplaced by then, a writer later
+    in the walk than the first touch, keeps its arrangement lost as before.
+    No graph reaches that today: a ``for_each_tile`` body writes each stacked
+    output with a single ``index_copy_``, and the ``cat`` and
+    ``constant_pad_nd`` sources are lowered before the allocation.
     """
     stl = generic_layout(op)
     name = op.get_name()
@@ -3428,25 +3432,107 @@ def _fresh_allocation_layout(
             for r in op_read_writes(writer).reads
             if r.name != name and _carries_element_arrangement(r, op.get_dtype())
         ]
-        # TODO: a source computed after the allocation, as in
-        # torch.empty(...).index_copy_(0, idx, x.float()), has no layout yet and
-        # is left out, so its arrangement is lost.
         for arg in _get_prop_args(reads, strict=False):
             source_eas.update(s.element_arrangement for s in arg.layouts)
     staggered_eas = source_eas & STAGGERED_EAS
     if not staggered_eas:
         return stl
-    if len(source_eas) > 1:
-        # TODO: support mixed arrangements; needs an arrangement-converting
-        # copy.
+    other_eas = source_eas - STAGGERED_EAS - {ElementArrangement.STANDARD}
+    if len(staggered_eas) > 1 or other_eas:
+        # Only one staggered arrangement mixed with STANDARD is handled below.
         raise Unsupported(
             f"writers of {name} store mixed element arrangements "
             f"{sorted(ea.name for ea in source_eas)}"
         )
+    generic_stl = stl
+    if ElementArrangement.STANDARD in source_eas:
+        # One allocation cannot be tagged with an arrangement only some writers
+        # store, so it stays STANDARD; the staggered source is shuffled to
+        # STANDARD before the write.
+        logger.info("%s stays STANDARD (writers mix staggered and STANDARD)", name)
+        return generic_stl
     stl = stl.with_element_arrangement(next(iter(staggered_eas)))
     for writer in writers:
-        _check_whole_stagger_units(writer, op.get_layout(), stl)
+        try:
+            _check_whole_stagger_units(writer, op.get_layout(), stl)
+        except Unsupported:
+            # A write that splits a stagger unit (such as the -inf back-pad of
+            # spyre_topk) cannot keep the staggered arrangement, so the
+            # allocation stays STANDARD instead; the staggered source is then
+            # shuffled to STANDARD before the write.
+            logger.info("%s stays STANDARD (a writer splits a stagger unit)", name)
+            return generic_stl
     return stl
+
+
+def _has_unplaced_source(op: Operation, writers: list[ComputedBuffer]) -> bool:
+    """Whether a writer of the allocation ``op`` stores a value not laid out yet.
+
+    Such a source is computed after the allocation, as a ``for_each_tile``
+    body's value copied into the loop's stacked output, or ``x.float()`` in
+    ``torch.empty(...).index_copy_(0, idx, x.float())``. Its element
+    arrangement cannot be read at the allocation's own position in the walk,
+    so the walk defers the allocation instead (see
+    ``propagate_spyre_tensor_layouts``).
+    """
+    name = op.get_name()
+    return any(
+        _is_unplaced_read(r)
+        for writer in writers
+        for r in op_read_writes(writer).reads
+        if r.name != name and _carries_element_arrangement(r, op.get_dtype())
+    )
+
+
+def _is_unplaced_read(read) -> bool:
+    """Whether ``read``'s buffer has no device layout the walk can read yet.
+
+    A buffer is placed when an op the walk has already visited gave it
+    ``.layouts``, or when it carries a ``FixedTiledLayout`` fixed at
+    construction (an arange coordinate); ``_get_prop_args`` reads either. A
+    0-d constant counts as placed once visited even though ``_get_prop_args``
+    never offers it: it holds one element and carries no element arrangement,
+    so the allocation's tag is the same whether laid out eagerly or deferred.
+    """
+    buf = V.graph.get_buffer(read.name)
+    return not hasattr(buf, "layouts") and not isinstance(
+        buf.get_layout(), FixedTiledLayout
+    )
+
+
+def _lay_out_fresh_allocation(op: Operation, writers: list[ComputedBuffer]) -> None:
+    op.layouts = [_fresh_allocation_layout(op, writers)]
+    op.restick_cost_fn = AnyInNode.from_args()
+
+
+def _unwrapped_mutation_target(op: ComputedBuffer):
+    """``op``'s mutation target, with sliced ReinterpretView layers removed."""
+    target = op.layout.target
+    while isinstance(target, ReinterpretView):
+        target = target.data
+    return target
+
+
+def _mutation_target_name(op: ComputedBuffer) -> str:
+    """Name of the buffer ``op`` mutates; ``""`` when the target is unnamed.
+
+    A sliced mutate_to target collapses to a ReinterpretView. An unnamed
+    target has no buffer to key a group by; the callers skip it too.
+    """
+    target = _unwrapped_mutation_target(op)
+    return target.get_name() if hasattr(target, "get_name") else ""
+
+
+def _touched_buffer_names(op: Operation) -> set[str]:
+    """Buffers ``op`` reads, plus its target when it is a mutation."""
+    names = {r.name for r in op_read_writes(op).reads if hasattr(r, "name")}
+    if isinstance(op, ComputedBuffer) and isinstance(
+        op.layout, MutationLayoutSHOULDREMOVE
+    ):
+        target_name = _mutation_target_name(op)
+        if target_name:
+            names.add(target_name)
+    return names
 
 
 def _carries_element_arrangement(read, dtype: torch.dtype) -> bool:
@@ -3613,7 +3699,9 @@ def _find_alt_target_stl(
     return candidates[0]
 
 
-def _resolve_copy_back_candidates(operations: list[Operation]) -> None:
+def _resolve_copy_back_candidates(
+    operations: list[Operation] | OpsView,
+) -> None:
     """Commit safe lowering-marked copy-back candidates.
 
     ``aten.copy_`` lowering marks structural candidates but leaves the explicit
@@ -3964,7 +4052,7 @@ def _handle_empty_fallback_mutation(
 def propagate_spyre_tensor_layouts(
     graph: GraphLowering,
 ) -> None:
-    operations = graph.operations
+    operations = flat_view(graph.operations)
     # Graph inputs that carry a tensor.to("spyre", dynamic=...) reservation,
     # intact or not. A relayout of one is refused below.
     reserved_inputs: set[str] = set()
@@ -3973,7 +4061,7 @@ def propagate_spyre_tensor_layouts(
         if getattr(graph, "parent", None) is not None:
             # SubgraphLowering: resolve input layouts from parent operands rather than V.get_real_inputs()
             parent_operands = None
-            for op in graph.parent.operations:
+            for op in all_ops(graph.parent.operations):
                 if hasattr(op, "get_subgraphs"):
                     subgraphs = op.get_subgraphs()
                     if any(getattr(sg, "graph", None) is graph for sg in subgraphs):
@@ -4015,7 +4103,7 @@ def propagate_spyre_tensor_layouts(
                         cur = next(
                             (
                                 o
-                                for o in graph.parent.operations
+                                for o in all_ops(graph.parent.operations)
                                 if o.get_name() == operand.get_name()
                             ),
                             None,
@@ -4114,21 +4202,43 @@ def propagate_spyre_tensor_layouts(
     # Operations are in topological order (guaranteed by GraphLowering).
     # Visit them and use the input SpyreTensorLayouts and the operation being
     # performed to compute the set of possible output SpyreTensorLayouts.
+    #
+    # An allocation whose writers store a value computed after it (a
+    # ``for_each_tile`` body's output, or the source of an ``index_copy_``)
+    # is laid out when the first op that reads or writes it is reached, by
+    # which point that value has its layout. Every reader of the allocation
+    # is then laid out against its final element arrangement, not a STANDARD
+    # tag retagged after the fact -- a retag leaves readers two or more ops
+    # away (e.g. ``(out * 2 + 3).half()`` after a loop) on the stale tag.
+    deferred_allocations: dict[str, Operation] = {}
     for op in operations:
         if op.is_no_op():
-            op.layouts = [
-                _fresh_allocation_layout(op, mutation_writers.get(op.get_name(), []))
-            ]
-            op.restick_cost_fn = AnyInNode.from_args()
-        elif isinstance(op, ComputedBuffer):
+            writers = mutation_writers.get(op.get_name(), [])
+            if _has_unplaced_source(op, writers):
+                deferred_allocations[op.get_name()] = op
+            else:
+                _lay_out_fresh_allocation(op, writers)
+            continue
+        if deferred_allocations:
+            # Place a deferred allocation at the first op that touches it,
+            # whatever kind of op that is. In topological order the first
+            # toucher is one of the allocation's mutation writers -- a reader
+            # ahead of every writer would read uninitialized memory -- and
+            # the up-front scan collects those as ComputedBuffers. The check
+            # does not lean on that: an unexpected earlier toucher of another
+            # kind (a collective reading the buffer, say) still meets a
+            # laid-out allocation rather than one with no .layouts.
+            for name in _touched_buffer_names(op) & deferred_allocations.keys():
+                _lay_out_fresh_allocation(
+                    deferred_allocations.pop(name), mutation_writers.get(name, [])
+                )
+        if isinstance(op, ComputedBuffer):
             layout = op.maybe_get_layout()
             if layout is None or layout.device.type != DEVICE_NAME:
                 continue
             if isinstance(op.layout, MutationLayoutSHOULDREMOVE):
-                target = op.layout.target
-                while isinstance(target, ReinterpretView):
-                    target = target.data
-                target_name = target.get_name() if hasattr(target, "get_name") else ""
+                target = _unwrapped_mutation_target(op)
+                target_name = _mutation_target_name(op)
                 # Look up the actual buffer node (unwraps TensorBox/StorageBox
                 # wrappers that coarse_tile.py places around SpyreEmptyFallback).
                 target_buf = V.graph.get_buffer(target_name) if target_name else None
@@ -4319,9 +4429,13 @@ def propagate_spyre_tensor_layouts(
                 if is_constant_fill:
                     # Constant-fill ops (zeros_like, full, ones_like, ...) have no real
                     # memory layout — they can materialize in any stick orientation.
-                    # For now, using a single generic layout candidate to reduce beam
-                    # state space explosion.  Optimizations to follow.
-                    op.layouts = [generic_layout(op)]
+                    # spyre::full_with_layout stamps a FixedTiledLayout on the buffer
+                    # during lowering to pin it to a specific layout; otherwise fall
+                    # back to the generic single candidate.
+                    if isinstance(output, FixedTiledLayout):
+                        op.layouts = [output.device_layout]
+                    else:
+                        op.layouts = [generic_layout(op)]
                 else:
                     logger.warning(
                         f"{op.get_name()} has no propagatable args but reads non-constant "
@@ -4418,6 +4532,19 @@ def propagate_spyre_tensor_layouts(
         else:
             logger.warning(f"unhandled operation type {type(op)}")
 
+    # A deferred allocation nothing touched (dead writers removed after the
+    # up-front scan, say) still needs a layout for the passes after this one.
+    # Warn rather than stay silent: if the no-toucher assumption ever breaks,
+    # an earlier reader the walk did not see was planned against a stale tag,
+    # and this is the only place that would show it.
+    for name, alloc in deferred_allocations.items():
+        logger.warning(
+            "laying out deferred allocation %s after the walk: no op touched "
+            "it (writers dead, removed after the up-front scan, say)",
+            name,
+        )
+        _lay_out_fresh_allocation(alloc, mutation_writers.get(name, []))
+
     _resolve_copy_back_candidates(operations)
 
 
@@ -4452,7 +4579,14 @@ def _real_layout_matches_op_size(
     strides, even when the offset is static, so it must use the clean logical
     layout built below.
     """
-    logical_size = list(node.data.get_size())
+    # A Scatter's size is its iteration space, not the region it writes: it
+    # stores into its target, so compare the target's rank instead. A scatter
+    # into a rank-changing view is still rejected (#6719).
+    logical_size = list(
+        node.get_layout().size
+        if isinstance(node.data, Scatter)
+        else node.data.get_size()
+    )
     if len(logical_size) != len(real.size):
         return False
     if list(node.get_layout().size) == list(real.size):

@@ -258,20 +258,12 @@ class TestItRefusesRatherThanGuesses(_BundleHarness):
         self.assertIn("no source", str(caught.exception))
 
     @expects_raise
-    def test_two_loops_disagreeing_about_one_dimension_refuse(self):
-        """One parameter cannot serve two different tile sizes.
-
-        Stricter than strictly necessary, and deliberately so until the
-        granularity chooser guarantees every tile size divides the declared one.
-        """
+    def test_two_loops_disagreeing_about_a_dimensions_maximum_refuse(self):
+        """One parameter has one maximum. Tile sizes may differ, maxima may not."""
         # Every LoopSpec needs a body: op_spec_validation refuses an empty one
         # before generate_bundle gets as far as merging the maps.
-        inner = self._symbolic_loop(
-            tile=128, bounds={SYM: (MAX, 128)}, body=[_op_spec()]
-        )
-        outer = self._symbolic_loop(
-            tile=64, bounds={SYM: (MAX, 64)}, body=[_op_spec(), inner]
-        )
+        inner = self._symbolic_loop(bounds={SYM: (2 * MAX, TILE)}, body=[_op_spec()])
+        outer = self._symbolic_loop(body=[_op_spec(), inner])
 
         with self.assertRaises(Unsupported) as caught:
             self._run([outer], [self._entry(TILE_STRIDE)] * 2)
@@ -356,6 +348,45 @@ class TestOneParameterServesEveryLoopOnThatDimension(_BundleHarness):
 
         self.assertEqual(bundle.count(f"%dim_{SYM}_base:"), 1)
         self.assertEqual(len([k for k in kinds if k.is_loop_dimension]), 1)
+
+    def test_two_tile_sizes_share_one_parameter_at_their_lcm(self):
+        """Tile sizes 64 and 128: one parameter, granularity 128, two steps."""
+        inner = self._symbolic_loop(
+            tile=2 * TILE, bounds={SYM: (MAX, 2 * TILE)}, body=[_op_spec()]
+        )
+        outer = self._symbolic_loop(body=[_op_spec(), inner])
+
+        bundle, kinds = self._run([outer], [self._entry(TILE_STRIDE)] * 2)
+
+        self.assertEqual(bundle.count(f"%dim_{SYM}_base:"), 1)
+        self.assertIn(
+            f"%dim_{SYM}_base: !sdscbundle.input_arg"
+            f"<index, granularity={2 * TILE}, max_value={MAX}>",
+            bundle,
+        )
+        (loop_dim,) = [k for k in kinds if k.is_loop_dimension]
+        self.assertEqual(loop_dim.granularity, 2 * TILE)
+        self.assertEqual(loop_dim.max_value, MAX)
+        # Each loop keeps its own step.
+        self.assertIn(f"%step_0 = arith.constant {TILE} : index", bundle)
+        self.assertIn(f"%step_1 = arith.constant {2 * TILE} : index", bundle)
+
+    def test_the_lcm_does_not_depend_on_the_loop_order(self):
+        """64 and 96 give 192 whichever loop the tree walk meets first."""
+        for first, second in ((TILE, 96), (96, TILE)):
+            inner = self._symbolic_loop(
+                tile=second, bounds={SYM: (3 * MAX, second)}, body=[_op_spec()]
+            )
+            outer = self._symbolic_loop(
+                tile=first, bounds={SYM: (3 * MAX, first)}, body=[_op_spec(), inner]
+            )
+
+            # No affine strides: TILE_STRIDE is a whole number of rows of 64,
+            # not of 96, and the emitter refuses a stride its step does not divide.
+            _bundle, kinds = self._run([outer], [self._entry()] * 2)
+
+            (loop_dim,) = [k for k in kinds if k.is_loop_dimension]
+            self.assertEqual(loop_dim.granularity, 192, (first, second))
 
 
 class _DeviceReadHarness(_BundleHarness):

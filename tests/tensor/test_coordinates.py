@@ -319,7 +319,7 @@ class TestCoordinates(TestCase):
 
             iteration_space, tensors, remap = align_tensors(
                 {lq: (64, 1), hd: (4096, 1)},
-                [{"size": [1, 32, 64, 128], "coordinates": cx}],
+                [{"elems_per_stick": 64, "size": [1, 32, 64, 128], "coordinates": cx}],
                 repeat_info=repeat_info,
             )
             self.assertEqual(iteration_space[hd][0], 128)
@@ -336,6 +336,7 @@ class TestCoordinates(TestCase):
         indirect = sympy.Symbol("indirect", integer=True, nonnegative=True)
         tensors = [
             {
+                "elems_per_stick": 32,
                 "size": [2, 32],
                 "coordinates": [
                     sympy.floor(entry / 32),
@@ -343,6 +344,7 @@ class TestCoordinates(TestCase):
                 ],
             },
             {
+                "elems_per_stick": 64,
                 "size": [128, 8, 4, 1, 64],
                 "coordinates": [
                     head + 8 * sympy.Mod(entry, 16),
@@ -353,6 +355,7 @@ class TestCoordinates(TestCase):
                 ],
             },
             {
+                "elems_per_stick": 64,
                 "size": [128, 8, 4, 1, 64],
                 "coordinates": [
                     indirect,
@@ -381,6 +384,7 @@ class TestCoordinates(TestCase):
         )
         tensors = [
             {
+                "elems_per_stick": 32,
                 "size": [3, 32],
                 "coordinates": [
                     sympy.floor(entry / 32),
@@ -388,6 +392,7 @@ class TestCoordinates(TestCase):
                 ],
             },
             {
+                "elems_per_stick": 64,
                 "size": [384, 2, 4, 1, 64],
                 "coordinates": [
                     head + 8 * sympy.Mod(entry, 48),
@@ -415,6 +420,7 @@ class TestCoordinates(TestCase):
             {entry: (4, 2)},
             [
                 {
+                    "elems_per_stick": 64,
                     "size": [2, 64],
                     "coordinates": [sympy.floor(entry / 2), entry],
                 }
@@ -423,6 +429,25 @@ class TestCoordinates(TestCase):
 
         self.assertTrue(all(size > 0 for tensor in aligned for size in tensor["size"]))
 
+    def test_align_tensors_rejects_stick_term_with_unsplit_mod(self):
+        """A stick-size den and mod on a non-stick dim must raise.
+
+        ``(x % 64) // 64`` has den and mod equal to the tensor's own stick size, so
+        neither is a split point.  Decomposing it would turn the term's dim into a
+        size-0 device dim, a wrong layout rather than a crash.
+        """
+        x = sympy.Symbol("x", integer=True, nonnegative=True)
+        tensors = [
+            {
+                "elems_per_stick": 64,
+                "size": [2, 64],
+                "coordinates": [sympy.floor(sympy.Mod(x, 64) / 64), sympy.Mod(x, 64)],
+            }
+        ]
+
+        with self.assertRaisesRegex(Unsupported, "not a split point"):
+            align_tensors({x: (64, 1)}, tensors)
+
     def test_align_tensors_accepts_stick_aligned_source(self):
         """A dense scatter source contributes no sub-stick index boundary."""
         entry, head, width = sympy.symbols(
@@ -430,6 +455,7 @@ class TestCoordinates(TestCase):
         )
         tensors = [
             {
+                "elems_per_stick": 32,
                 "size": [2, 32],
                 "coordinates": [
                     sympy.floor(entry / 32),
@@ -437,6 +463,7 @@ class TestCoordinates(TestCase):
                 ],
             },
             {
+                "elems_per_stick": 64,
                 "size": [64, 8, 4, 1, 64],
                 "coordinates": [
                     entry,
@@ -453,6 +480,69 @@ class TestCoordinates(TestCase):
         )
 
         self.assertTrue(all(size > 0 for tensor in aligned for size in tensor["size"]))
+        # The int32 tensor has one stick dim (eps 32), so its stick coordinate
+        # is the whole in-stick index.
+        self.assertEqual(aligned[0]["size"][-1], 32)
+        self.assertEqual(aligned[0]["coordinates"][-1].free_symbols, {entry})
+
+    def test_align_tensors_two_dim_stick_coordinates(self):
+        """A QFP8WT [.., 64, 2] stick keeps Mod(n, 64) and Mod(k, 2)."""
+        n, k = sympy.symbols("n k", integer=True, nonnegative=True)
+        _, aligned, _ = align_tensors(
+            {n: (256, 1), k: (16, 1)},
+            [
+                {
+                    "elems_per_stick": 128,
+                    "size": [4, 8, 64, 2],
+                    "coordinates": [
+                        sympy.floor(n / 64),
+                        sympy.floor(k / 2),
+                        sympy.Mod(n, 64),
+                        sympy.Mod(k, 2),
+                    ],
+                }
+            ],
+        )
+
+        self.assertEqual(aligned[0]["size"][-2:], [64, 2])
+        self.assertEqual(aligned[0]["coordinates"][-2:], [n % 64, k % 2])
+
+    def test_align_tensors_rejects_two_dim_stick_with_nonunit_den(self):
+        """A partial two-dim run [2, 32] at eps 64 has den 32; reject it."""
+        entry = sympy.Symbol("entry", integer=True, nonnegative=True)
+        with self.assertRaisesRegex(Unsupported, "den == 1"):
+            align_tensors(
+                {entry: (64, 1)},
+                [
+                    {
+                        "elems_per_stick": 64,
+                        "size": [2, 32],
+                        "coordinates": [
+                            sympy.floor(entry / 32),
+                            sympy.Mod(entry, 32),
+                        ],
+                    }
+                ],
+            )
+
+    def test_align_tensors_rejects_non_trailing_stick_run(self):
+        """[2, 1, 32] at eps 64 has stick dims [0, 2]; reject it."""
+        entry = sympy.Symbol("entry", integer=True, nonnegative=True)
+        with self.assertRaisesRegex(Unsupported, "trailing"):
+            align_tensors(
+                {entry: (64, 1)},
+                [
+                    {
+                        "elems_per_stick": 64,
+                        "size": [2, 1, 32],
+                        "coordinates": [
+                            sympy.floor(entry / 32),
+                            sympy.S.Zero,
+                            sympy.Mod(entry, 32),
+                        ],
+                    }
+                ],
+            )
 
     def test_align_tensors_accepts_partial_stick_endpoint(self):
         """A short final stick is legal because its endpoint is not a split."""
@@ -461,6 +551,7 @@ class TestCoordinates(TestCase):
             {entry: (7, 1)},
             [
                 {
+                    "elems_per_stick": 32,
                     "size": [1, 32],
                     "coordinates": [
                         sympy.floor(entry / 32),
@@ -468,6 +559,7 @@ class TestCoordinates(TestCase):
                     ],
                 },
                 {
+                    "elems_per_stick": 64,
                     "size": [7, 64],
                     "coordinates": [entry, sympy.S.Zero],
                 },
@@ -738,8 +830,16 @@ class TestAlignTensorsStridedTerm(TestCase):
         d0, d1, d2 = sympy.symbols("d0 d1 d2", integer=True, nonnegative=True)
         it_space = {d0: (sympy.Integer(8), 1), d1: (sympy.Integer(4), 1), d2: (64, 1)}
         zero = sympy.S.Zero
-        inp = {"size": [8, 8, 1, 64], "coordinates": [d0, stick_coord(d1), zero, d2]}
-        out = {"size": [4, 1, 1, 8, 64], "coordinates": [d1, zero, zero, d0, d2]}
+        inp = {
+            "elems_per_stick": 64,
+            "size": [8, 8, 1, 64],
+            "coordinates": [d0, stick_coord(d1), zero, d2],
+        }
+        out = {
+            "elems_per_stick": 64,
+            "size": [4, 1, 1, 8, 64],
+            "coordinates": [d1, zero, zero, d0, d2],
+        }
         return (d0, d1, d2), it_space, inp, out
 
     def test_stride_realized_as_gap_keeps_footprint(self):
@@ -800,10 +900,15 @@ class TestAlignTensorsStridedTerm(TestCase):
                     ):
                         count = len(range(start, rows, step))
                         inp = {
+                            "elems_per_stick": width,
                             "size": [rows, width],
                             "coordinates": [step * r + start, c],
                         }
-                        out = {"size": [count, width], "coordinates": [r, c]}
+                        out = {
+                            "elems_per_stick": width,
+                            "size": [count, width],
+                            "coordinates": [r, c],
+                        }
                         if leading_unit:
                             inp["size"].insert(0, 1)
                             inp["coordinates"].insert(0, sympy.S.Zero)
@@ -842,8 +947,16 @@ class TestAlignTensorsStridedTerm(TestCase):
                     align_tensors(
                         {r: (count, 1), c: (64, 1)},
                         [
-                            {"size": [97, 64], "coordinates": [3 * r + start, c]},
-                            {"size": [count, 64], "coordinates": [r, c]},
+                            {
+                                "elems_per_stick": 64,
+                                "size": [97, 64],
+                                "coordinates": [3 * r + start, c],
+                            },
+                            {
+                                "elems_per_stick": 64,
+                                "size": [count, 64],
+                                "coordinates": [r, c],
+                            },
                         ],
                     )
 
@@ -851,8 +964,16 @@ class TestAlignTensorsStridedTerm(TestCase):
         d0, d1, d2 = sympy.symbols("d0 d1 d2", integer=True, nonnegative=True)
         it_space = {d0: (8, 1), d1: (3, 1), d2: (64, 1)}
         zero = sympy.S.Zero
-        inp = {"size": [8, 7, 1, 64], "coordinates": [d0, 2 * d1, zero, d2]}
-        out = {"size": [3, 1, 1, 8, 64], "coordinates": [d1, zero, zero, d0, d2]}
+        inp = {
+            "elems_per_stick": 64,
+            "size": [8, 7, 1, 64],
+            "coordinates": [d0, 2 * d1, zero, d2],
+        }
+        out = {
+            "elems_per_stick": 64,
+            "size": [3, 1, 1, 8, 64],
+            "coordinates": [d1, zero, zero, d0, d2],
+        }
         with self.assertRaisesRegex(Unsupported, "does not divide"):
             align_tensors(it_space, [inp, out])
 
@@ -2519,10 +2640,14 @@ class TestSliceOfMergedDimAlignment(TestCase):
         size, coords, _ = self._coords(self.PADDED, start, length)
         it_space = {self.c0: (sympy.Integer(2), 1), self.c1: (sympy.Integer(length), 1)}
         out = {
+            "elems_per_stick": 64,
             "size": [length, 1, 2, 64],
             "coordinates": [self.c1, sympy.S.Zero, self.c0, sympy.S.Zero],
         }
-        return align_tensors(it_space, [{"size": size, "coordinates": coords}, out])
+        return align_tensors(
+            it_space,
+            [{"size": size, "coordinates": coords, "elems_per_stick": 64}, out],
+        )
 
     def test_fused_offset_counts_inner_elements(self):
         size, coords, ranges = self._coords(self.DENSE, 64, 256)
@@ -2556,8 +2681,13 @@ class TestSliceOfMergedDimAlignment(TestCase):
         # address 16*z + c1 + 24 and must not be rejected.
         c1, c2 = self.c1, sympy.Symbol("c2", integer=True, nonnegative=True)
         it_space = {c1: (sympy.Integer(256), 1), c2: (sympy.Integer(64), 1)}
-        dense = {"size": [320, 1, 64], "coordinates": [c1 + 24, sympy.S.Zero, c2]}
+        dense = {
+            "elems_per_stick": 64,
+            "size": [320, 1, 64],
+            "coordinates": [c1 + 24, sympy.S.Zero, c2],
+        }
         split = {
+            "elems_per_stick": 64,
             "size": [16, 16, 64],
             "coordinates": [sympy.Mod(c1, 16), sympy.floor(c1 / 16), c2],
         }
@@ -2573,10 +2703,12 @@ class TestSliceOfMergedDimAlignment(TestCase):
         v = sympy.Symbol("v", integer=True, nonnegative=True)
         it_space = {v: (sympy.Integer(100), 1)}
         stick = {
+            "elems_per_stick": 64,
             "size": [2, 64],
             "coordinates": [sympy.floor(v / 64), sympy.Mod(v, 64)],
         }
         split = {
+            "elems_per_stick": 64,
             "size": [16, 7, 64],
             "coordinates": [sympy.Mod(v, 16), sympy.floor(v / 16), sympy.S.Zero],
         }

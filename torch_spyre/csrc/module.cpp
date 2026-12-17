@@ -26,6 +26,7 @@
 #include <util/sendefs/sendefs.h>
 #include <util/utils.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>     // std::getenv
 #include <filesystem>  // NOLINT(build/c++17)
@@ -123,6 +124,12 @@ static void init_from_env() {
   }
 }
 
+static std::atomic<int> g_runtime_device{-1};
+
+int runtimeDevice() {
+  return g_runtime_device.load();
+}
+
 void _startRuntime() {
   SPYRE_RUNTIME_DEBUG() << "starting runtime";
   // Determine logical device index with priority:
@@ -130,8 +137,10 @@ void _startRuntime() {
   //   2. LOCAL_RANK env var — set by torchrun per process
   //   3. 0 — single-device / non-torchrun default
   //
-  // tls_idx is initialised to parse_local_rank() at thread-local init time
-  // in spyre_guard.cpp (covering cases 2 and 3 automatically). The if/else
+  // On this thread tls_idx is initialised to parse_local_rank() at
+  // thread-local init time in spyre_guard.cpp (covering cases 2 and 3
+  // automatically); threads first used after the runtime started are seeded
+  // from runtimeDevice() instead. The if/else
   // here only distinguishes "tls_idx is non-zero (either from TLS init or
   // from a set_device() call)" from "tls_idx is zero". There is no way at
   // this point to distinguish a set_device() call from a LOCAL_RANK-seeded
@@ -160,6 +169,7 @@ void _startRuntime() {
       flex::RuntimeContext::create(logical_device_id);
   init_from_env();
   GlobalRuntime::set(runtime);
+  g_runtime_device.store(logical_device_id);
   // SPYRE_HAZARD_TRACKER (read in init_from_env) is latched per stream at
   // creation via track_hazards; nothing to toggle on the runtime here.
   SPYRE_RUNTIME_DEBUG() << "runtime started with logical_device_id "
@@ -172,6 +182,7 @@ void startRuntime() {
 
 void freeRuntime() {
   GlobalRuntime::reset();
+  g_runtime_device.store(-1);
 }
 
 uint32_t encodeConstant(float torch_const, deeptools::DataFormats df) {
