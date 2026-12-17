@@ -43,6 +43,7 @@ from torch_spyre._inductor.optimizer.nodes import (
     ScanNode,
     ScatterNode,
     TopKNode,
+    WindowedReductionNode,
 )
 from torch_spyre._inductor.optimizer.steps import (
     CopyOut,
@@ -92,6 +93,7 @@ SHARED_NODE_CLASSES: tuple[type[OpNode], ...] = (
     MatmulNode,
     TopKNode,
     KeepByIndexNode,
+    WindowedReductionNode,
     ReductionNode,
     ScanNode,
     PointwiseNode,
