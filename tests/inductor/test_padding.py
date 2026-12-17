@@ -63,6 +63,7 @@ from torch_spyre._inductor.padding import (
     _is_nonoverlapping_aligned_stick_coordinate,
     _restickify_input_required_extent,
 )
+from torch_spyre._inductor.optimizer import buffer_reader as reader_module
 from torch_spyre._inductor.scratchpad import allocator
 from torch_spyre._inductor.scratchpad import lx_relayout
 from torch_spyre._inductor.scratchpad import utils as scratchpad_utils
@@ -303,7 +304,7 @@ class TestInsertPaddingIR(unittest.TestCase):
         # via the same patchers list as everything else here.
         self.patchers.extend(
             patch.object(mod, "clone_at_graph_boundaries", lambda: False)
-            for mod in (allocator, scratchpad_utils)
+            for mod in (allocator, scratchpad_utils, reader_module)
         )
 
         CustomPreSchedulingPassesWithCapture.initialize(self)
@@ -2078,6 +2079,7 @@ class TestPaddedInputCoreDivision(unittest.TestCase):
             patch.object(passes, "CustomPreSchedulingPasses", _RecordLayouts),
             patch.object(allocator, "clone_at_graph_boundaries", lambda: False),
             patch.object(scratchpad_utils, "clone_at_graph_boundaries", lambda: False),
+            patch.object(reader_module, "clone_at_graph_boundaries", lambda: False),
             ts_inductor_config.patch(sencores=sencores, lx_planning=True),
         ):
             x_cpu, x_spyre, ds = self._padded_rows_input(
@@ -2123,6 +2125,7 @@ class TestPaddedInputCoreDivision(unittest.TestCase):
             patch.object(passes, "CustomPreSchedulingPasses", _RecordLayouts),
             patch.object(allocator, "clone_at_graph_boundaries", lambda: False),
             patch.object(scratchpad_utils, "clone_at_graph_boundaries", lambda: False),
+            patch.object(reader_module, "clone_at_graph_boundaries", lambda: False),
             ts_inductor_config.patch(sencores=sencores, lx_planning=True),
         ):
             x_cpu, x_spyre, ds = self._padded_rows_input(

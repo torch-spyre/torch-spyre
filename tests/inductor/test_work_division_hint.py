@@ -81,7 +81,9 @@ from torch_spyre._inductor.op_spec import (
     is_lx_relayout_identity,
 )
 from torch_spyre._inductor.pass_utils import PerCoreView
+import torch_spyre._inductor.optimizer.buffer_reader as reader_module
 import torch_spyre._inductor.scratchpad.allocator as allocator_module
+from torch_spyre._inductor.optimizer.buffer_reader import restickify_barrier
 from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
 from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
     FirstFitLayoutSolver,
@@ -1127,7 +1129,6 @@ def test_consumer_anchoring_commits_the_unique_accepted_owner_order(mode):
 
 
 def test_restickify_lx_read_requires_the_same_physical_owners():
-    allocator = ScratchpadAllocator(FirstFitLayoutSolver, 256)
     expected = PerCoreView(((0, 8),), ((0, Mod(_CORE_ID, 8)),), num_cores=8)
     wrong = PerCoreView(((0, 8),), ((0, Mod(_CORE_ID + 1, 8)),), num_cores=8)
     producer = SimpleNamespace(name="source", get_name=lambda: "source")
@@ -1145,17 +1146,15 @@ def test_restickify_lx_read_requires_the_same_physical_owners():
         with (
             config.patch({"lx_planner_relayout": enabled}),
             mock_patch.object(
-                allocator_module,
+                reader_module,
                 "is_restickify_op",
                 return_value=structural_restickify,
             ),
-            mock_patch.object(allocator_module, "ComputedBuffer", SimpleNamespace),
-            mock_patch.object(allocator_module, "MemoryDep", SimpleNamespace),
+            mock_patch.object(reader_module, "ComputedBuffer", SimpleNamespace),
+            mock_patch.object(reader_module, "MemoryDep", SimpleNamespace),
+            mock_patch.object(reader_module, "op_read_writes", side_effect=read_writes),
             mock_patch.object(
-                allocator_module, "op_read_writes", side_effect=read_writes
-            ),
-            mock_patch.object(
-                allocator_module,
+                reader_module,
                 "_per_core_view_on_buf",
                 side_effect=lambda op, *_args: (
                     write_view if op is producer else expected,
@@ -1164,9 +1163,7 @@ def test_restickify_lx_read_requires_the_same_physical_owners():
                 ),
             ),
         ):
-            return allocator._restickify_barrier(
-                graph, "source", [1], lx_relayout_plans=plans
-            )
+            return restickify_barrier(graph, "source", [1], lx_relayout_plans=plans)
 
     assert prove(expected, enabled=False, structural_restickify=False) is None
     assert prove(expected, enabled=False) == "read by restickify (cross-frame barrier)"

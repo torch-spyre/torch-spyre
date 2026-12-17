@@ -8902,8 +8902,8 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
                 },
             ),
             patch.object(
-                allocator,
-                "_op_inputs_good_for_lx_inplace",
+                allocator_module,
+                "op_inputs_good_for_lx_inplace",
                 side_effect=lambda op: inputs[op.name],
             ),
             patch.object(
@@ -8948,7 +8948,9 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         with (
             patch.dict(os.environ, {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
             patch.object(allocator_module, "mem_usage_by_buf", return_value={}),
-            patch.object(allocator, "_op_inputs_good_for_lx_inplace", return_value=[]),
+            patch.object(
+                allocator_module, "op_inputs_good_for_lx_inplace", return_value=[]
+            ),
             self.assertRaisesRegex(
                 RuntimeError, "_determine_in_place_division_invariant.*stale"
             ),
@@ -10719,10 +10721,10 @@ class TestHoistedInputClone(unittest.TestCase):
         from torch_spyre._inductor import loop_queries as loop_queries_module
         from torch_spyre._inductor.loop_queries import LoopProgram
         from torch_spyre._inductor.scratchpad import utils as utils_module
-        from torch_spyre._inductor.scratchpad.allocator import (
-            ScratchpadAllocator,
-            _handoff_child_start,
-            _handoff_parent_end,
+        from torch_spyre._inductor.optimizer.buffer_reader import (
+            handoff_child_start,
+            handoff_parent_end,
+            inplace_edge_ok,
         )
         from torch_spyre._inductor.scratchpad.boundary_clones import (
             _hoisted_input_clone_entry,
@@ -10770,13 +10772,13 @@ class TestHoistedInputClone(unittest.TestCase):
                     uses = program.uses("x")
                     live_ranges = utils_module.buffer_lifetimes(program)
                 last_reader = ops[uses[-1]]
-                edge = ScratchpadAllocator._inplace_edge_ok(
+                edge = inplace_edge_ok(
                     child_pointwise_inputs=["x"],
                     parent_name="x",
                     child_device_layout=layout,
                     parent_device_layout=layout,
-                    child_start=_handoff_child_start(last_reader.name, live_ranges),
-                    parent_end=_handoff_parent_end("x", live_ranges),
+                    child_start=handoff_child_start(last_reader.name, live_ranges),
+                    parent_end=handoff_parent_end("x", live_ranges),
                     child_size_per_core=2048,
                     parent_size_per_core=2048,
                 )
@@ -10817,10 +10819,10 @@ class TestHoistedInputClone(unittest.TestCase):
         from torch_spyre._inductor import loop_queries as loop_queries_module
         from torch_spyre._inductor.loop_queries import LoopProgram
         from torch_spyre._inductor.scratchpad import utils as utils_module
-        from torch_spyre._inductor.scratchpad.allocator import (
-            ScratchpadAllocator,
-            _handoff_child_start,
-            _handoff_parent_end,
+        from torch_spyre._inductor.optimizer.buffer_reader import (
+            handoff_child_start,
+            handoff_parent_end,
+            inplace_edge_ok,
         )
 
         dep = namedtuple("dep", ["name"])
@@ -10867,11 +10869,11 @@ class TestHoistedInputClone(unittest.TestCase):
                     live_ranges = utils_module.buffer_lifetimes(program)
                 self.assertEqual(ops[uses[-1]].name, reader)
                 self.assertEqual(live_ranges["x"], (1, 4))
-                parent_end = _handoff_parent_end("x", live_ranges)
-                child_start = _handoff_child_start(reader, live_ranges)
+                parent_end = handoff_parent_end("x", live_ranges)
+                child_start = handoff_child_start(reader, live_ranges)
                 self.assertEqual(parent_end, 3)
                 self.assertEqual(child_start, uses[-1])
-                edge = ScratchpadAllocator._inplace_edge_ok(
+                edge = inplace_edge_ok(
                     child_pointwise_inputs=["x"],
                     parent_name="x",
                     child_device_layout=layout,

@@ -155,7 +155,9 @@ class SingleWriterTest(TestCase):
 
 class PointwiseInPlaceInputsTest(TestCase):
     def test_lowered_indices_determine_reuse(self):
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
+        from torch_spyre._inductor.optimizer.buffer_reader import (
+            op_inputs_good_for_lx_inplace,
+        )
 
         def same(i, j):
             return 64 * i + j
@@ -172,7 +174,6 @@ class PointwiseInPlaceInputsTest(TestCase):
             ("mixed reads", [("a", same), ("a", transpose)], []),
             ("mixed reads reversed", [("a", transpose), ("a", same)], []),
         ]
-        allocator = object.__new__(ScratchpadAllocator)
         for label, reads, expected in cases:
             with self.subTest(label=label):
 
@@ -205,7 +206,7 @@ class PointwiseInPlaceInputsTest(TestCase):
                             SimpleNamespace(sizevars=SizeVarAllocator())
                         ):
                             self.assertEqual(
-                                allocator._op_inputs_good_for_lx_inplace(op), expected
+                                op_inputs_good_for_lx_inplace(op), expected
                             )
 
 

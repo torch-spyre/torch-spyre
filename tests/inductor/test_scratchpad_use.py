@@ -42,6 +42,11 @@ from torch_spyre._inductor.loop_node import LoopNode
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor import passes
 from torch_spyre._inductor import config as ts_inductor_config
+from torch_spyre._inductor.optimizer.buffer_reader import (
+    handoff_child_start,
+    handoff_parent_end,
+    inplace_edge_ok,
+)
 from torch_spyre._inductor.pass_utils import op_read_writes
 from torch_spyre._inductor.patches import enable_spyre_context
 from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
@@ -1853,7 +1858,7 @@ class TestCpsatFallbackWarning(unittest.TestCase):
 
 
 class TestInplaceEdgeGate(unittest.TestCase):
-    """Unit tests for ``ScratchpadAllocator._inplace_edge_ok``, the sole predicate
+    """Unit tests for ``inplace_edge_ok``, the sole predicate
     defining a legal in-place edge (shared by the normal producer path and the
     graph-input clone reverse-parent path, issue #3212)."""
 
@@ -1872,13 +1877,9 @@ class TestInplaceEdgeGate(unittest.TestCase):
         )
 
     def test_all_conditions_met(self):
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-
-        self.assertTrue(ScratchpadAllocator._inplace_edge_ok(**self._base_kwargs()))
+        self.assertTrue(inplace_edge_ok(**self._base_kwargs()))
 
     def test_each_condition_blocks_edge(self):
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-
         # Each entry flips exactly one of the five conditions to failing.
         for label, overrides in {
             "parent not a pointwise input": {"child_pointwise_inputs": []},
@@ -1891,18 +1892,16 @@ class TestInplaceEdgeGate(unittest.TestCase):
                 kwargs = self._base_kwargs()
                 kwargs.update(overrides)
                 self.assertFalse(
-                    ScratchpadAllocator._inplace_edge_ok(**kwargs),
+                    inplace_edge_ok(**kwargs),
                     f"edge should be forbidden when: {label}",
                 )
 
     def test_division_invariant_defers_size_and_core_div(self):
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-
         # Under division_invariant (the co-optimizing path), the per-core size match
         # and core-division check are deferred to the solver, so a mismatch there is
         # ignored -- but the division-invariant preconditions still gate.
         self.assertTrue(
-            ScratchpadAllocator._inplace_edge_ok(
+            inplace_edge_ok(
                 **{
                     **self._base_kwargs(),
                     "parent_size_per_core": 999,
@@ -1918,7 +1917,7 @@ class TestInplaceEdgeGate(unittest.TestCase):
         ):
             with self.subTest(str(overrides)):
                 self.assertFalse(
-                    ScratchpadAllocator._inplace_edge_ok(
+                    inplace_edge_ok(
                         **{
                             **self._base_kwargs(),
                             **overrides,
@@ -1933,12 +1932,6 @@ class TestInplaceEdgeGate(unittest.TestCase):
         The parent's last use and the child's first use abut at tick 5, but a
         loop-widened parent end or child start moves one of them off that tick.
         """
-        from torch_spyre._inductor.scratchpad.allocator import (
-            ScratchpadAllocator,
-            _handoff_child_start,
-            _handoff_parent_end,
-        )
-
         # Parent uses [2, 5], child uses [5, 7]: (start, exclusive end) pairs.
         for label, live_ranges, expected in (
             ("not widened", {"p": (2, 6), "c": (5, 8)}, True),
@@ -1948,10 +1941,10 @@ class TestInplaceEdgeGate(unittest.TestCase):
             with self.subTest(label):
                 kwargs = {
                     **self._base_kwargs(),
-                    "child_start": _handoff_child_start("c", live_ranges),
-                    "parent_end": _handoff_parent_end("p", live_ranges),
+                    "child_start": handoff_child_start("c", live_ranges),
+                    "parent_end": handoff_parent_end("p", live_ranges),
                 }
-                self.assertIs(ScratchpadAllocator._inplace_edge_ok(**kwargs), expected)
+                self.assertIs(inplace_edge_ok(**kwargs), expected)
 
 
 class TestInPlaceMutationCoOptimizing(BaseTestScratchpadUsage):
@@ -2124,7 +2117,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
     @unittest.skipUnless(_HAS_ORTOOLS, "co-optimizing path needs ortools")
     def test_division_invariant_edges_respect_per_input_pointwise(self):
         """``_determine_in_place_division_invariant`` routes through
-        ``_inplace_edge_ok(division_invariant=True)``, so every in-place parent it
+        ``inplace_edge_ok(division_invariant=True)``, so every in-place parent it
         returns is a pointwise-eligible read of the child's op -- the per-input
         check the loop previously omitted (#3212 follow-up).
 
@@ -2132,6 +2125,9 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         must never be offered as an in-place parent pre-solver. The assertion locks
         the shared gate into this path; index-specific eligibility is covered by
         PointwiseInPlaceInputsTest."""
+        from torch_spyre._inductor.optimizer.buffer_reader import (
+            op_inputs_good_for_lx_inplace,
+        )
         from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
 
         x = self.rand_device((64, 1024))
@@ -2141,7 +2137,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
             b = a * 2.0
             return b + 3.0
 
-        # The check must run inside the spy: _op_inputs_good_for_lx_inplace needs
+        # The check must run inside the spy: op_inputs_good_for_lx_inplace needs
         # the virtualized (V) compile context, which is torn down once the
         # torch.compile block exits.
         violations: list[str] = []
@@ -2157,7 +2153,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
                 op = op_by_name.get(buf_name)
                 if op is None:
                     continue
-                eligible = self._op_inputs_good_for_lx_inplace(op)
+                eligible = op_inputs_good_for_lx_inplace(op)
                 for parent in parents:
                     edge_count[0] += 1
                     if parent not in eligible:

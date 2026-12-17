@@ -379,7 +379,7 @@ class TestInGraphCpuComputedBuffers(unittest.TestCase):
     inside the same graph, before converting back to Spyre. propagate_layouts
     SKIPS those CPU ComputedBuffers (device != spyre), leaving them a plain
     `FixedLayout` with no `device_layout`. The scratchpad planner's op gate
-    (`_op_output_good_for_lx_reuse`) filtered by op NAME only, so a CPU
+    (`op_output_good_for_lx_reuse`) filtered by op NAME only, so a CPU
     add/sub/mul passed the gate, entered graph_view, and reached
     `mem_usage_by_buf`, which read `layout.device_layout` and raised
     `'FixedLayout' object has no attribute 'device_layout'`. The gate now also
@@ -391,7 +391,7 @@ class TestInGraphCpuComputedBuffers(unittest.TestCase):
     is "CPU pointwise ComputedBuffer in a Spyre graph".
 
     Both scratchpad allocators are covered: the default allocator (which
-    filters ops through `_op_output_good_for_lx_reuse` -> the gate fix) and the
+    filters ops through `op_output_good_for_lx_reuse` -> the gate fix) and the
     co-optimizing allocator (`co_optimizing_lx_planning`), whose `_search`
     footprint accounting reads `.device_layout` over every buffer -> the
     `buf_total_bytes` guard.
@@ -425,7 +425,7 @@ class TestInGraphCpuComputedBuffers(unittest.TestCase):
         )
 
     def test_cpu_pointwise_chain_compiles_default(self):
-        """Default allocator: exercises the `_op_output_good_for_lx_reuse`
+        """Default allocator: exercises the `op_output_good_for_lx_reuse`
         gate (mem_usage_by_buf over the filtered graph_view)."""
         self._run_and_check(self)
 

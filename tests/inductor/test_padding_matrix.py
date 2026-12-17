@@ -77,6 +77,7 @@ from torch_spyre._C import SpyreTensorLayout
 from torch_spyre._inductor import config as ts_inductor_config
 from torch_spyre._inductor import passes as ts_passes
 from torch_spyre._inductor.propagate_hints import spyre_hint
+from torch_spyre._inductor.optimizer import buffer_reader as reader_module
 from torch_spyre._inductor.scratchpad import allocator
 from torch_spyre._inductor.scratchpad import utils as scratchpad_utils
 from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
@@ -554,6 +555,7 @@ class TestCD2ChainOverlay:
             patch.object(ts_passes, "CustomPreSchedulingPasses", _RecordLayouts),
             patch.object(allocator, "clone_at_graph_boundaries", lambda: False),
             patch.object(scratchpad_utils, "clone_at_graph_boundaries", lambda: False),
+            patch.object(reader_module, "clone_at_graph_boundaries", lambda: False),
         ):
             out, codes = _compile(
                 lambda t: 2 * t + 1,

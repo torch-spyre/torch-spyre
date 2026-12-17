@@ -104,6 +104,8 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     LifetimeBoundBuffer,
 )
 from torch_spyre._inductor.optimizer import apply_plan as apply_plan_module
+from torch_spyre._inductor.optimizer import buffer_reader as reader_module
+from torch_spyre._inductor.optimizer.buffer_reader import op_output_good_for_lx_reuse
 from torch_spyre._inductor.optimizer.graph import OutPort, SpyreOptimizationGraph
 from torch_spyre._inductor.work_division import Axis, CoreDivision
 from torch_spyre._inductor.optimizer.nodes import OpaqueNode, PointwiseNode
@@ -421,7 +423,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             ),
             (
                 "indirect",
-                "_is_index_or_indirectly_accessed",
+                "is_index_or_indirectly_accessed",
                 "index tensor or indirectly accessed",
             ),
             ("reinterpret_output", None, "graph output is a ReinterpretView"),
@@ -472,12 +474,12 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                         patch.object(allocator_module, name, return_value=False)
                     )
                 for name, value in (
-                    ("_op_output_good_for_lx_reuse", True),
-                    ("_is_index_or_indirectly_accessed", False),
-                    ("_restickify_barrier", None),
+                    ("op_output_good_for_lx_reuse", True),
+                    ("is_index_or_indirectly_accessed", False),
+                    ("restickify_barrier", None),
                 ):
                     stack.enter_context(
-                        patch.object(self.allocator, name, return_value=value)
+                        patch.object(allocator_module, name, return_value=value)
                     )
                 stack.enter_context(
                     patch.object(
@@ -495,8 +497,8 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                 if rule == "op_allowed":
                     stack.enter_context(
                         patch.object(
-                            self.allocator,
-                            "_op_output_good_for_lx_reuse",
+                            allocator_module,
+                            "op_output_good_for_lx_reuse",
                             return_value=False,
                         )
                     )
@@ -508,7 +510,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                         common["graph_output_names"].add("buf")
                         stack.enter_context(
                             patch.object(
-                                allocator_module,
+                                reader_module,
                                 "clone_at_graph_boundaries",
                                 return_value=False,
                             )
@@ -523,13 +525,8 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                     common["graph_output_names"].add("buf")
                     common["reinterpret_output_names"].add("buf")
                 elif predicate != "_would_produce_lx_back_gap":
-                    owner = (
-                        self.allocator
-                        if predicate == "_is_index_or_indirectly_accessed"
-                        else allocator_module
-                    )
                     stack.enter_context(
-                        patch.object(owner, predicate, return_value=True)
+                        patch.object(allocator_module, predicate, return_value=True)
                     )
                 self.assertEqual(
                     self.allocator._buffer_residency_reason(**common), expected
@@ -580,12 +577,12 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                     patch.object(allocator_module, name, return_value=False)
                 )
             for name, value in (
-                ("_op_output_good_for_lx_reuse", True),
-                ("_is_index_or_indirectly_accessed", False),
-                ("_restickify_barrier", None),
+                ("op_output_good_for_lx_reuse", True),
+                ("is_index_or_indirectly_accessed", False),
+                ("restickify_barrier", None),
             ):
                 stack.enter_context(
-                    patch.object(self.allocator, name, return_value=value)
+                    patch.object(allocator_module, name, return_value=value)
                 )
             reason = self.allocator._buffer_residency_reason
             with allocator_module.config.patch(enable_lx_context_switching=True):
@@ -610,14 +607,14 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
 
     def test_loop_carry_bypasses_output_profitability_denylist(self):
         op = self._tagged_carry()
-        with patch.object(self.allocator, "_get_op_name", return_value="convolution"):
-            self.assertTrue(self.allocator._op_output_good_for_lx_reuse(op))
+        with patch.object(reader_module, "op_short_name", return_value="convolution"):
+            self.assertTrue(op_output_good_for_lx_reuse(op))
 
             op._loop_carry_record = LoopCarryRecord(
                 storage_name="some_other_buffer",
                 update_name="carry_update",
             )
-            self.assertFalse(self.allocator._op_output_good_for_lx_reuse(op))
+            self.assertFalse(op_output_good_for_lx_reuse(op))
 
     def test_only_joint_solver_accepts_tagged_loop_carry_mutation_target(self):
         ordinary = _computed_buffer((64, 64), name="carry")
@@ -658,9 +655,9 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             patch.object(
                 allocator_module, "_would_produce_lx_back_gap", return_value=False
             ),
-            patch.object(self.allocator, "_restickify_barrier", return_value=None),
+            patch.object(allocator_module, "restickify_barrier", return_value=None),
             patch.object(
-                self.allocator, "_is_index_or_indirectly_accessed", return_value=False
+                allocator_module, "is_index_or_indirectly_accessed", return_value=False
             ),
         ):
             self.assertIsNone(
@@ -712,9 +709,9 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             patch.object(
                 allocator_module, "_would_produce_lx_back_gap", return_value=False
             ),
-            patch.object(self.allocator, "_restickify_barrier", return_value=None),
+            patch.object(allocator_module, "restickify_barrier", return_value=None),
             patch.object(
-                self.allocator, "_is_index_or_indirectly_accessed", return_value=False
+                allocator_module, "is_index_or_indirectly_accessed", return_value=False
             ),
         ):
             # No plan: today's refusal stands.
@@ -772,7 +769,7 @@ class TestRestickifyBarrierDeferredOnJointPath(unittest.TestCase):
     def test_joint_path_does_not_consult_the_barrier(self):
         with (
             patch.object(
-                self.allocator, "_op_output_good_for_lx_reuse", return_value=True
+                allocator_module, "op_output_good_for_lx_reuse", return_value=True
             ),
             patch.object(allocator_module, "is_empty_tiled_layout", return_value=False),
             patch.object(allocator_module, "_is_tiled_advancing", return_value=False),
@@ -785,7 +782,7 @@ class TestRestickifyBarrierDeferredOnJointPath(unittest.TestCase):
                 return_value=False,
             ),
             patch.object(
-                self.allocator, "_is_index_or_indirectly_accessed", return_value=False
+                allocator_module, "is_index_or_indirectly_accessed", return_value=False
             ),
             patch.object(
                 allocator_module, "buffer_not_read_in_full", return_value=False
@@ -794,8 +791,8 @@ class TestRestickifyBarrierDeferredOnJointPath(unittest.TestCase):
                 allocator_module, "_would_produce_lx_back_gap", return_value=False
             ),
             patch.object(
-                self.allocator,
-                "_restickify_barrier",
+                allocator_module,
+                "restickify_barrier",
                 return_value="read by restickify (local-read proof failed)",
             ) as barrier,
         ):
@@ -859,7 +856,9 @@ class TestEmptyLxEligibility(unittest.TestCase):
                 division_is_fixed=False,
             )
         self.assertEqual(reason, "empty tensor")
-        with patch.object(allocator, "_op_output_good_for_lx_reuse", return_value=True):
+        with patch.object(
+            allocator_module, "op_output_good_for_lx_reuse", return_value=True
+        ):
             reason = allocator._buffer_residency_reason(
                 graph,
                 "value",

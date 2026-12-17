@@ -2020,7 +2020,7 @@ def _loop_reread_bytes(ops: list) -> float:
 
     B is NOT served from LX. The scratchpad allocator only pins a graph input by cloning
     it, and ``_input_residency_reason``'s first gate rejects any input whose
-    ``_read_count`` (which excludes the unavoidable first read) is 0. The L iterations
+    ``read_count`` (which excludes the unavoidable first read) is 0. The L iterations
     live INSIDE one op, so the allocator sees a single use and declines -- confirmed on
     every record we hold: coarse-matmul input args are 0 LX (several hundred
     reads, all HBM; the exact count moves as the database grows), while

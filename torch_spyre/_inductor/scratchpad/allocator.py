@@ -43,9 +43,7 @@ from torch_spyre._inductor.pass_utils import (
     is_cpu_host_buffer,
     iteration_space_from_op,
     op_read_writes,
-    _per_core_view_on_buf,
     _is_matmul_op,
-    is_topk,
     op_short_name,
 )
 from torch_spyre._C import get_device_size_in_bytes
@@ -85,6 +83,21 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     build_relayout_copy,
     relayout_copy_name,
 )
+from torch_spyre._inductor.optimizer.buffer_reader import (
+    handoff_child_start,
+    handoff_parent_end,
+    inplace_edge_ok,
+    input_footprint,
+    is_index_or_indirectly_accessed,
+    mutation_target_names,
+    op_inputs_good_for_lx_inplace,
+    op_output_good_for_lx_reuse,
+    planned_lx_buffer_names,
+    read_after_mutation,
+    read_count,
+    restickify_barrier,
+    untiled_residency_bar,
+)
 from torch_spyre._inductor.optimizer.builder import Builder
 from torch_spyre._inductor.scratchpad.boundary_clones import (
     DrainPlan,
@@ -118,7 +131,6 @@ from torch_spyre._inductor.scratchpad.utils import (
     get_buffer_users,
     ops_in_offset_mutation_component,
     dep_has_constant_offset,
-    get_op_pointwise_inputs,
     buffer_not_read_in_full,
     is_empty_tiled_layout,
     get_ncores_for_buffers,
@@ -126,7 +138,6 @@ from torch_spyre._inductor.scratchpad.utils import (
     _is_read_advancing_anywhere,
     _get_buffer_user_deps,
     _would_produce_lx_back_gap,
-    OP_OUTPUT_NOT_GOOD_FOR_LX_REUSE,
     buffer_lifetimes,
 )
 from torch_spyre._inductor.scratchpad.graph_editor import (
@@ -275,19 +286,6 @@ def _widening(buffer: LifetimeBoundBuffer) -> tuple[Optional[int], Optional[int]
     )
 
 
-def _handoff_child_start(name: str, live_ranges: Mapping[str, tuple[int, int]]) -> int:
-    """The tick ``name`` is born at as an in-place child: the first tick of its
-    lifetime ``live_ranges[name]``, a loop's start when a loop widens it."""
-    return live_ranges[name][0]
-
-
-def _handoff_parent_end(name: str, live_ranges: Mapping[str, tuple[int, int]]) -> int:
-    """The tick ``name`` dies at as an in-place parent: the inclusive last tick of
-    its lifetime ``live_ranges[name]`` (whose end is exclusive), a loop's end when
-    a loop widens it."""
-    return live_ranges[name][1] - 1
-
-
 def _lx_span(buffer: Any) -> Optional[int]:
     """Bytes ``buffer`` holds at its LX address: its chosen division's per-core
     footprint for a :class:`CoreDivisionBuffer` (whose ``size`` is the total),
@@ -360,14 +358,6 @@ def _in_place_handoff_children(
                 )
             children[parent_name] = child.name
     return children
-
-
-def _mutation_target_names(graph: GraphLowering) -> set[str]:
-    return {
-        op.layout.target.get_name()
-        for op in all_ops(graph.operations)
-        if isinstance(op.layout, MutationLayoutSHOULDREMOVE)
-    }
 
 
 def _loop_carry_mutation_target(
@@ -452,24 +442,6 @@ def _extend_drained_lifetimes(
         live_ranges[planned_name] = (start, max(end, graph_end))
 
 
-def _read_after_mutation(graph: GraphLowering, name: str, uses: list[int]) -> bool:
-    """Whether an op reads graph input ``name`` after another op mutates it.
-
-    An input clone is made once, before the first consumer, and every consumer is
-    pointed at it. A read that follows an in-place write to the input would then
-    see the value from before that write.
-    """
-    mutators = []
-    operations = flat_view(graph.operations)
-    for i, op in enumerate(operations):
-        try:
-            if name in op.get_mutation_names():
-                mutators.append(i)
-        except (AttributeError, NotImplementedError):
-            continue
-    return bool(mutators) and any(u > mutators[0] and u not in mutators for u in uses)
-
-
 class ScratchpadOptimizationPass(ABC):
     """
     Abstract class for optimization passes which are implemented to improve
@@ -518,7 +490,7 @@ class _BufferResidencyChecks:
     _loop_carry: bool = False
 
     def op_allowed(self) -> Optional[str]:
-        if self.op is None or not self.allocator._op_output_good_for_lx_reuse(
+        if self.op is None or not op_output_good_for_lx_reuse(
             self.op, self.planned_lx_buffers
         ):
             return "op not allowed"
@@ -552,7 +524,7 @@ class _BufferResidencyChecks:
 
     def restickify(self) -> Optional[str]:
         if self.division_is_fixed:
-            return self.allocator._restickify_barrier(
+            return restickify_barrier(
                 self.graph,
                 self.name,
                 self.uses,
@@ -583,9 +555,7 @@ class _BufferResidencyChecks:
         return None
 
     def indirect(self) -> Optional[str]:
-        if self.allocator._is_index_or_indirectly_accessed(
-            self.graph, self.name, self.uses, self.op
-        ):
+        if is_index_or_indirectly_accessed(self.graph, self.name, self.uses, self.op):
             return "index tensor or indirectly accessed"
         return None
 
@@ -650,9 +620,7 @@ class _BufferResidencyChecks:
 
     def untiled(self) -> Optional[str]:
         if not self.tileable:
-            return self.allocator._untiled_residency_bar(
-                self.name, self.uses, self.graph_output_names
-            )
+            return untiled_residency_bar(self.name, self.uses, self.graph_output_names)
         return None
 
     def back_gap(self) -> Optional[str]:
@@ -721,17 +689,6 @@ def _time_hooks(cls: type) -> type:
     return cls
 
 
-_TOPK_LX_SCAN_LIMIT = 1024
-
-
-def _is_long_topk(op: Any) -> bool:
-    """True for a topk scanning at least ``_TOPK_LX_SCAN_LIMIT`` elements."""
-    if not is_topk(op):
-        return False
-    scanned = concretize_expr(sympy.Mul(*op.data.get_reduction_size()))
-    return scanned >= _TOPK_LX_SCAN_LIMIT
-
-
 @_time_hooks
 class ScratchpadAllocator:
     """
@@ -784,14 +741,6 @@ class ScratchpadAllocator:
         # The graph and card of the plan being made, set by plan_allocation.
         self._optimization_graph: SpyreOptimizationGraph | None = None
         self._hardware: Hardware | None = None
-
-    @staticmethod
-    def _planned_lx_buffer_names(
-        plans: Sequence[LXRelayoutPlan],
-    ) -> frozenset[str]:
-        return frozenset(
-            name for plan in plans for name in (plan.source_name, plan.destination_name)
-        )
 
     def _build_solver(self, buffers: Sequence[Any]) -> MemoryPlanSolver:
         """Build a fresh solver over ``buffers`` from :attr:`layout_planning`."""
@@ -1034,76 +983,6 @@ class ScratchpadAllocator:
     def _get_op_name(self, op: Any) -> str:
         return op_short_name(op)
 
-    def _op_output_good_for_lx_reuse(
-        self, op: Any, planned_lx_buffers: frozenset[str] = frozenset()
-    ) -> bool:
-        if not isinstance(op, ComputedBuffer):
-            return False
-        if isinstance(op.layout, MutationLayoutSHOULDREMOVE):
-            return False
-        # A CPU-resident ComputedBuffer has a plain FixedLayout
-        # with no device_layout and can never be LX-pinned.
-        if not isinstance(op.layout, FixedTiledLayout):
-            return False
-        if _is_long_topk(op):
-            # TODO(#6652): a topk output kept in LX can be wrong once the topk
-            # scans 1024 or more elements; drop this guard when that is fixed.
-            return False
-        # A planned source intentionally bypasses the profitability denylist:
-        # the relayout planner has already applied its stricter structural gates.
-        return (
-            _is_loop_carry_storage(op)
-            or config.allow_all_ops_in_lx_planning
-            or self._get_op_name(op) not in OP_OUTPUT_NOT_GOOD_FOR_LX_REUSE
-            or op.get_name() in planned_lx_buffers
-        )
-
-    @staticmethod
-    def _read_count(uses: list[int]) -> int:
-        """Reads residency would serve from LX. The first use is never one of
-        them: it is either the producer's write (an intermediate) or the clone-in
-        read a graph input cannot avoid.
-
-        Deliberately not ``LifetimeBoundBuffer.read_count``, which counts the
-        buffer's reads and so includes an input's clone-in; this is the savings,
-        which discounts it in both cases (as ``spill_cost`` does)."""
-        return max(0, len(uses) - 1)
-
-    @staticmethod
-    def _is_index_or_indirectly_accessed(
-        graph: GraphLowering,
-        name: str,
-        uses: list[int],
-        op: Optional[Operation],
-    ) -> bool:
-        """True if ``name`` is an index tensor, or is itself accessed
-        indirectly (a gather/scatter value tensor), on either side of its
-        lifetime: as ``op``'s own indirect write (a Scatter target), or as a
-        read/index operand of any consumer in ``uses``.
-
-        Both the index tensor and the tensor it indexes into must stay off
-        the scratchpad and resolve from HBM instead.
-        """
-        if isinstance(op, ComputedBuffer):
-            writes = op_read_writes(op).writes
-            if any(isinstance(dep, MemoryDep) and dep.is_indirect() for dep in writes):
-                return True
-        operations = flat_view(graph.operations)
-        for u in uses:
-            consumer = operations[u]
-            if not isinstance(consumer, ComputedBuffer):
-                continue
-            index_names = indirect_info_from_op(consumer).names
-            if name in index_names:
-                return True
-            reads = op_read_writes(consumer).reads
-            if any(
-                dep.name == name and isinstance(dep, MemoryDep) and dep.is_indirect()
-                for dep in reads
-            ):
-                return True
-        return False
-
     def _buffer_residency_reason(
         self,
         graph: GraphLowering,
@@ -1148,7 +1027,7 @@ class ScratchpadAllocator:
             buf_user_deps: every buffer's ``(op, dep)`` users, from
                 :func:`_get_buffer_user_deps`, for the read-side advancing check.
             tileable: the solve may tile ``name``'s op, which skips the
-                :meth:`_untiled_residency_bar` checks; the solver applies them.
+                :func:`untiled_residency_bar` checks; the solver applies them.
         """
         return buffer_residency_reason(
             _BufferResidencyChecks(
@@ -1171,21 +1050,6 @@ class ScratchpadAllocator:
                 tileable,
             )
         )
-
-    def _untiled_residency_bar(
-        self, name: str, uses: list[int], graph_output_names: set[str]
-    ) -> Optional[str]:
-        """Why ``name`` cannot reside while its op is untiled, among the reasons
-        a tiling removes: a tiled op is always read from LX (by a consumer in
-        its nest, or by the copy that drains each tile into the full buffer),
-        and a tiled graph output hands the boundary to that full buffer."""
-        if name in graph_output_names and not clone_at_graph_boundaries():
-            # The value must land back in HBM.
-            return "graph output (no clone)"
-        if self._read_count(uses) == 0:
-            # Only the producer's write touches it, so residency saves nothing.
-            return "no consumer reads it from LX"
-        return None
 
     def _input_residency_reason(
         self,
@@ -1223,9 +1087,9 @@ class ScratchpadAllocator:
             return "mutation target"
         if is_empty_tiled_layout(getattr(graph.try_get_buffer(name), "layout", None)):
             return "empty tensor"
-        if self._read_count(uses) == 0:
+        if read_count(uses) == 0:
             return "no consumer reads it from LX"
-        if self._is_index_or_indirectly_accessed(graph, name, uses, None):
+        if is_index_or_indirectly_accessed(graph, name, uses, None):
             return "index tensor or indirectly accessed"
         # See the matching comment in _buffer_residency_reason: kept behind
         # config.enable_lx_context_switching rather than deleted, so the
@@ -1239,13 +1103,13 @@ class ScratchpadAllocator:
             return "use is not rewritable to the clone"
         if buffer_not_read_in_full(graph, name):
             return "partial/offset read"
-        if _read_after_mutation(graph, name, uses):
+        if read_after_mutation(graph, name, uses):
             return "read after in-place mutation"
         if division_is_fixed:
             # See the matching comment in _buffer_residency_reason: on the
             # joint path this is redundant with (and less accurate than) the
             # solver's own per-candidate residency gate.
-            restickify = self._restickify_barrier(graph, name, uses)
+            restickify = restickify_barrier(graph, name, uses)
             if restickify is not None:
                 return restickify
         if division_is_fixed and (ncores or {}).get(name, -1) < 0:
@@ -1283,7 +1147,7 @@ class ScratchpadAllocator:
         span for the extern-kernel checks is ``program.live_interval(name)``.
         """
         op_by_name = {op.name: op for op in all_ops(graph.operations)}
-        mutated_buffers = _mutation_target_names(graph)
+        mutated_buffers = mutation_target_names(graph)
         graph_output_names = set(graph.get_output_names())
         reinterpret_output_names = {
             go.get_name()
@@ -1317,126 +1181,6 @@ class ScratchpadAllocator:
             )
             for name in names
         }
-
-    def _op_inputs_good_for_lx_inplace(self, op: Any) -> list[str]:
-        # An op with no FX origin target (one a pass built) is never reused in
-        # place. The index check below is what proves a reuse safe; this guard
-        # only keeps such ops out until their reuse is tested.
-        if getattr(getattr(op, "origin_node", None), "target", None) is None:
-            return []
-        # A pointwise ATen target can consume a transposed/broadcast view after
-        # lowering. Its tag does not prove element-for-element storage reuse.
-        return get_op_pointwise_inputs(op)
-
-    def _restickify_barrier(
-        self,
-        graph: GraphLowering,
-        name: str,
-        uses: Sequence[int],
-        *,
-        lx_relayout_plans: Sequence[LXRelayoutPlan] = (),
-    ) -> Optional[str]:
-        """The ``residency_reason`` for a buffer a restickify *reads*, else ``None``.
-
-        Restickify moves the stick dimension: its per-core read frame and write
-        frame are transposes, so a per-core (LX) slice of the OUTPUT can need
-        bytes from another core's slice of the INPUT. The hazard is one-sided --
-        it only bites when the input is core-sliced in LX -- so only a buffer a
-        restickify reads is barred. The restickify's own output (the use whose op
-        *is* this buffer's producer) is a normal core-local write and takes the
-        ordinary residency path. ``is_restickify_op`` shares the coordinate
-        predicate used by codegen, so residency never depends on an operation's
-        display name.
-
-        Only the placement path (``division_is_fixed=True``) calls this: it
-        has one committed division per op and no other mechanism to catch a
-        cross-core restickify read. The joint path skips it -- the solver's
-        own per-candidate residency gate (``_cd_parent_matches`` /
-        ``constrain_residency``) subsumes it there, correctly, over every
-        division the solver could actually choose (see the call sites for
-        why testing it here, against whatever division the op happens to
-        carry pre-solve, is not just redundant but wrong; issue #4655).
-        """
-        operations = flat_view(graph.operations)
-        readers = [
-            operations[u]
-            for u in uses
-            if operations[u].name != name and is_restickify_op(operations[u], graph)
-        ]
-        if not readers:
-            return None
-        if not config.lx_planner_relayout:
-            return "read by restickify (cross-frame barrier)"
-        if all(
-            self._restickify_read_is_core_local(
-                graph,
-                name,
-                reader,
-                lx_relayout_plans=lx_relayout_plans,
-            )
-            for reader in readers
-        ):
-            return None
-        return "read by restickify (local-read proof failed)"
-
-    def _restickify_read_is_core_local(
-        self,
-        graph: GraphLowering,
-        name: str,
-        reader: Operation,
-        *,
-        lx_relayout_plans: Sequence[LXRelayoutPlan] = (),
-    ) -> bool:
-        """Whether ``reader`` consumes exactly ``name``'s same-core slice.
-
-        The proof compares complete physical owner maps. A relayout destination
-        is synthetic until allocation commits, so in that case the plan's
-        certified destination view is the ownership the private copy provides.
-        """
-
-        reads = [
-            dep
-            for dep in op_read_writes(reader).reads
-            if isinstance(dep, MemoryDep) and dep.name == name
-        ]
-        if len(reads) != 1 or reads[0].is_indirect():
-            return False
-        read_view, partial, representable = _per_core_view_on_buf(
-            reader, reads[0], name
-        )
-        if partial or not representable:
-            return False
-
-        planned_views = [
-            plan.destination_view
-            for plan in lx_relayout_plans
-            if plan.source_name == name and reader.get_name() in plan.consumer_names
-        ]
-        if planned_views:
-            return all(
-                read_view.same_partition(planned_view) for planned_view in planned_views
-            )
-
-        producer = next(
-            (op for op in all_ops(graph.operations) if op.get_name() == name), None
-        )
-        if not isinstance(producer, ComputedBuffer):
-            return False
-        writes = [
-            dep
-            for dep in op_read_writes(producer).writes
-            if isinstance(dep, MemoryDep) and dep.name == name
-        ]
-        if len(writes) != 1 or writes[0].is_indirect():
-            return False
-        write_view, write_partial, write_representable = _per_core_view_on_buf(
-            producer, writes[0], name
-        )
-        return (
-            not write_partial
-            and write_representable
-            and write_view.same_partition(read_view)
-        )
 
     def _build_bound_buffers(
         self,
@@ -1500,7 +1244,7 @@ class ScratchpadAllocator:
         # parent of its own. The value is letting the consumer that performs that
         # last read reuse the clone's slot for its own output.
         built_by_name = {b.name: b for b in buffers}
-        mutated_buffers = _mutation_target_names(graph)
+        mutated_buffers = mutation_target_names(graph)
         buffer_users: Optional[dict[str, list[Operation]]] = None
         operations = flat_view(graph.operations)
         for input_name in graph.graph_input_names:
@@ -1530,7 +1274,7 @@ class ScratchpadAllocator:
                 )
                 if failure is not None:
                     reason = f"clone ownership: {failure}"
-            clone_size = self._input_footprint(graph, input_name, ncores)
+            clone_size = input_footprint(graph, input_name, ncores)
             buffers.append(
                 LifetimeBoundBuffer(
                     input_name,
@@ -1548,7 +1292,7 @@ class ScratchpadAllocator:
             # reuse the clone's LX slot in place. The op at the clone's last-use tick
             # both reads the clone and writes its own output, so the
             # single-handoff-tick invariant holds for that consumer alone (enforced
-            # by ``_inplace_edge_ok``'s ``parent_end == child_start`` check). Only
+            # by ``inplace_edge_ok``'s ``parent_end == child_start`` check). Only
             # when the clone can actually reside (``reason is None``) and the
             # consumer is a built candidate with matching per-core size, device
             # layout, a pointwise producer, and no core-division mismatch is there
@@ -1569,15 +1313,15 @@ class ScratchpadAllocator:
                 input_layout, "device_layout"
             ):
                 continue
-            if self._inplace_edge_ok(
-                child_pointwise_inputs=self._op_inputs_good_for_lx_inplace(consumer_op),
+            if inplace_edge_ok(
+                child_pointwise_inputs=op_inputs_good_for_lx_inplace(consumer_op),
                 parent_name=input_name,
                 child_size_per_core=consumer.size,
                 parent_size_per_core=clone_size,
                 child_device_layout=consumer_layout.device_layout,
                 parent_device_layout=input_layout.device_layout,
-                child_start=_handoff_child_start(consumer_op.name, live_ranges),
-                parent_end=_handoff_parent_end(input_name, live_ranges),
+                child_start=handoff_child_start(consumer_op.name, live_ranges),
+                parent_end=handoff_parent_end(input_name, live_ranges),
                 child_core_div_mismatch=mem_usage[consumer_op.name][
                     "core_div_mismatch"
                 ],
@@ -1585,74 +1329,6 @@ class ScratchpadAllocator:
                 consumer.in_place_parents.append(input_name)
 
         return buffers
-
-    @staticmethod
-    def _inplace_edge_ok(
-        *,
-        child_pointwise_inputs: list[str],
-        parent_name: str,
-        child_device_layout: Any,
-        parent_device_layout: Any,
-        child_start: int,
-        parent_end: int,
-        child_size_per_core: Optional[int] = None,
-        parent_size_per_core: Optional[int] = None,
-        child_core_div_mismatch: bool = False,
-        division_invariant: bool = False,
-    ) -> bool:
-        """Whether ``parent_name`` may be reused in place by the child buffer.
-
-        The child (which writes at ``child_start``) reuses the parent's storage,
-        so the parent must die exactly as the child is born. The conditions:
-
-        - the parent is a pointwise-eligible read input of the child;
-        - matching device layout (so the storage can alias);
-        - single handoff tick (``parent_end == child_start``: the same op that reads
-          the parent as its last use writes the child), the invariant the solvers'
-          in-place relaxation relies on (see ``_check_in_place_relationships``).
-          Callers pass the ticks of each buffer's lifetime, loops included
-          (``_handoff_child_start`` / ``_handoff_parent_end`` over
-          :func:`buffer_lifetimes`), so a buffer kept live across a loop never
-          qualifies;
-        - matching per-core footprint and no core-division mismatch on the child.
-
-        With ``division_invariant`` the last condition (per-core size + core-div) is
-        skipped: those depend on a core division the joint solver has not chosen
-        yet, so it enforces them itself (``eff_size`` equality + the
-        ``cd_parent_matches`` gate). Only the first three (division-invariant)
-        preconditions are checked.
-
-        This is the sole definition of a legal in-place edge, shared by
-        ``_determine_in_place`` / ``_build_bound_buffers`` (placement path) and
-        ``_determine_in_place_division_invariant`` / ``_build_cd_bound_buffers``
-        (co-optimizing path), so they cannot drift.
-        """
-        base_ok = (
-            parent_name in child_pointwise_inputs
-            and child_device_layout == parent_device_layout
-            and parent_end == child_start
-        )
-        if division_invariant:
-            return base_ok
-        return (
-            base_ok
-            and child_size_per_core == parent_size_per_core
-            and not child_core_div_mismatch
-        )
-
-    @staticmethod
-    def _input_footprint(
-        graph: GraphLowering, name: str, ncores: dict[str, int]
-    ) -> int:
-        """Per-core LX footprint of a cloned graph input, or 0 when it has no
-        computable one (in which case ``input_residency_reason`` has already
-        barred it, so the value is never used)."""
-        layout = getattr(graph.get_buffer(name), "layout", None)
-        dev_layout = getattr(layout, "device_layout", None)
-        num_cores = ncores.get(name, -1)
-        if dev_layout is None or num_cores < 1:
-            return 0
-        return get_device_size_in_bytes(dev_layout) // num_cores
 
     def _determine_in_place(
         self,
@@ -1671,7 +1347,7 @@ class ScratchpadAllocator:
         """
         allow_inplace: dict[str, list[str]] = {}
         in_place_allowed = {
-            op.name: self._op_inputs_good_for_lx_inplace(op)
+            op.name: op_inputs_good_for_lx_inplace(op)
             for op in all_ops(graph.operations)
         }
         for buf_name, info in mem_usage.items():
@@ -1680,7 +1356,7 @@ class ScratchpadAllocator:
                 continue
             if reasons.get(buf_name) is not None or not uses_by_buffer.get(buf_name):
                 continue
-            out_start = _handoff_child_start(buf_name, live_ranges)
+            out_start = handoff_child_start(buf_name, live_ranges)
             out_ten_layout = graph.get_buffer(buf_name).get_layout().device_layout
             out_size = info["size_per_core"]
             for input_buf in info["op_inputs"]:
@@ -1689,7 +1365,7 @@ class ScratchpadAllocator:
                 if reasons.get(input_buf) is not None:
                     continue
                 in_ten_layout = graph.get_buffer(input_buf).get_layout().device_layout
-                if self._inplace_edge_ok(
+                if inplace_edge_ok(
                     child_pointwise_inputs=in_place_allowed[buf_name],
                     parent_name=input_buf,
                     child_size_per_core=out_size,
@@ -1697,7 +1373,7 @@ class ScratchpadAllocator:
                     child_device_layout=out_ten_layout,
                     parent_device_layout=in_ten_layout,
                     child_start=out_start,
-                    parent_end=_handoff_parent_end(input_buf, live_ranges),
+                    parent_end=handoff_parent_end(input_buf, live_ranges),
                     child_core_div_mismatch=info["core_div_mismatch"],
                 ):
                     allow_inplace[buf_name].append(input_buf)
@@ -1745,7 +1421,7 @@ class ScratchpadAllocator:
 
         # Divisions are already committed on this path, so a core-division
         # mismatch between a buffer's users is fatal and is checked here.
-        planned_lx_buffers = self._planned_lx_buffer_names(lx_relayout_plans)
+        planned_lx_buffers = planned_lx_buffer_names(lx_relayout_plans)
         reasons = self._residency_reasons(
             graph,
             list(mem_usage),
@@ -3993,7 +3669,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         allow_inplace: dict[str, list[str]] = {}
         mem_usage = mem_usage_by_buf(graph)
         in_place_allowed = {
-            op.name: self._op_inputs_good_for_lx_inplace(op)
+            op.name: op_inputs_good_for_lx_inplace(op)
             for op in all_ops(graph.operations)
         }
         program.check_current(graph, where="_determine_in_place_division_invariant")
@@ -4009,7 +3685,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             out_layout = graph.get_buffer(buf_name).layout
             if not hasattr(out_layout, "device_layout"):
                 continue
-            out_start = _handoff_child_start(buf_name, live_ranges)
+            out_start = handoff_child_start(buf_name, live_ranges)
             out_ten_layout = out_layout.device_layout
             for input_buf in info["op_inputs"]:
                 # Graph inputs / constants now appear in ``op_inputs`` but are not
@@ -4029,13 +3705,13 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 # pointwise-tagged ops that is every read (a no-op), but for a
                 # non-tagged Pointwise op it drops an input read at a different index
                 # than the output write -- which must not be aliased over the output.
-                if self._inplace_edge_ok(
+                if inplace_edge_ok(
                     child_pointwise_inputs=in_place_allowed[buf_name],
                     parent_name=input_buf,
                     child_device_layout=out_ten_layout,
                     parent_device_layout=in_ten_layout,
                     child_start=out_start,
-                    parent_end=_handoff_parent_end(input_buf, live_ranges),
+                    parent_end=handoff_parent_end(input_buf, live_ranges),
                     division_invariant=True,
                 ):
                     allow_inplace[buf_name].append(input_buf)
@@ -4247,8 +3923,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             parents = [
                 parent
                 for parent in in_place.get(output_name, [])
-                if _handoff_parent_end(parent, live_ranges)
-                == _handoff_child_start(output_name, live_ranges)
+                if handoff_parent_end(parent, live_ranges)
+                == handoff_child_start(output_name, live_ranges)
             ]
             size = info["size"]  # total footprint; solver divides per chosen cd
             parent_proj = [
@@ -4404,13 +4080,13 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                     or not hasattr(clone_layout, "device_layout")
                 ):
                     continue
-                if self._inplace_edge_ok(
-                    child_pointwise_inputs=self._op_inputs_good_for_lx_inplace(op),
+                if inplace_edge_ok(
+                    child_pointwise_inputs=op_inputs_good_for_lx_inplace(op),
                     parent_name=clone_name,
                     child_device_layout=out_layout.device_layout,
                     parent_device_layout=clone_layout.device_layout,
-                    child_start=_handoff_child_start(output_name, live_ranges),
-                    parent_end=_handoff_parent_end(clone_name, live_ranges),
+                    child_start=handoff_child_start(output_name, live_ranges),
+                    parent_end=handoff_parent_end(clone_name, live_ranges),
                     division_invariant=True,
                 ):
                     parents.append(clone_name)
@@ -4430,9 +4106,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 cd_parent_relayouts=cd_parent_relayouts,
                 residency_edges=residency_edges,
                 residency_reason=residency_reason,
-                untiled_bar=self._untiled_residency_bar(
-                    output_name, uses, graph_output_names
-                )
+                untiled_bar=untiled_residency_bar(output_name, uses, graph_output_names)
                 if output_name in tileable
                 else None,
                 lifetime=live_ranges[output_name],
@@ -4751,7 +4425,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         satisfies all its children. That constraint is enforced by requiring
         each child to match the parent, not by pre-rejecting here.
         """
-        mutated_buffers = _mutation_target_names(graph)
+        mutated_buffers = mutation_target_names(graph)
         return [
             name
             for name in graph.graph_input_names
