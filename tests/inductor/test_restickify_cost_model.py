@@ -26,6 +26,7 @@ from torch_spyre._C import DataFormats, SpyreTensorLayout
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor import cost_model as cm
 from torch_spyre._inductor import cost_features as dcm
+from torch_spyre._inductor.optimizer.cost_inputs import pricing_operations
 
 
 B, X, N = sympy.symbols("b x n", integer=True, nonnegative=True)
@@ -768,7 +769,7 @@ def test_real_allocator_keeps_proven_priced_direct_read_candidates(
     result = allocator._solve(solver, graph, program=program)
     selected = next(buf for buf in result if buf.name == consumer.name)
     chosen = selected.core_divisions[selected.chosen_division]
-    direct = allocator._pricing_operations(graph, buffers)[0]
+    direct = pricing_operations(graph, buffers)[0]
     costs = [
         cm._transport_dma_excess_ns(
             [dcm.extract_op_features(direct, splits)], cm.CostParams()

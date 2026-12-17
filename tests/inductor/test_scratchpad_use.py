@@ -214,7 +214,10 @@ def test_cooptimizing_allocator_rejects_relayout_results_without_asserts():
     graph = SimpleNamespace(operations=[], get_output_names=lambda: [])
     allocator._optimization_graph = SpyreOptimizationGraph(solve=SolveFacts())
     with (
-        patch.object(allocator_module, "op_buffer_names", return_value=[]),
+        patch(
+            "torch_spyre._inductor.optimizer.solver_inputs.op_buffer_names",
+            return_value=[],
+        ),
         unittest.TestCase().assertRaisesRegex(
             AssertionError, "CoOptimizingAllocator does not support LX relayout"
         ),
