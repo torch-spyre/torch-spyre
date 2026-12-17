@@ -82,6 +82,7 @@ from torch_spyre._inductor.optimizer.tiling import (
 )
 from synthetic_cooptimization_graphs import synthetic_graphs
 from torch_spyre._inductor.optimizer.builder import set_residency, set_tile_reads
+from torch_spyre._inductor.optimizer.symbols import Sym
 from sog_boxes import box, edge, graph_of, in_place, wire
 from utils_inductor import (
     ir_computed_buffer,
@@ -580,8 +581,8 @@ def _synth_cost_expr(buffers):
     most graphs have one optimum that every seed reaches."""
     expr = 0
     for i, b in enumerate(buffers):
-        expr += (7 * i + 11) * 1000 * (1 - b.sym_is_lx)
-        for j, sym in enumerate(b.sym_core_divs.values()):
+        expr += (7 * i + 11) * 1000 * (1 - Sym.is_lx(b.name))
+        for j, sym in enumerate(Sym.core_divs(b).values()):
             expr += (3 * j + 5) * 100 * sym
     return expr
 
@@ -2051,7 +2052,7 @@ class CostExprScoringTest(TestCase):
     symbolic cost expression into the per-step scorer (see
     ``SaCoOptimizingSolver._build_score_fn``). ``cost_expr`` is built the same
     way ``CoOptimizingAllocator._solve`` builds it: a sympy expression over
-    THESE buffers' own ``sym_is_lx``/``sym_core_divs`` -- so these tests build
+    THESE buffers' own ``Sym.is_lx``/``Sym.core_divs`` -- so these tests build
     small ones by hand rather than needing a live Inductor graph.
     """
 
@@ -2059,7 +2060,7 @@ class CostExprScoringTest(TestCase):
         buffers = [_cdbuf("A"), _cdbuf("B")]
         wire(buffers, {"B": {"A": [(0, 0)]}})
         solver = SaCoOptimizingSolver(graph_of(buffers, 1 << 30))
-        cost_expr = 1000 * (1 - buffers[1].sym_is_lx)
+        cost_expr = 1000 * (1 - Sym.is_lx(buffers[1].name))
         solver.plan_layout_and_core_divisions(cost_expr)
         self.assertIsNotNone(solver._score_fn)
         self.assertEqual(
@@ -2068,10 +2069,10 @@ class CostExprScoringTest(TestCase):
         self.assertEqual(solver._score_fn(solver.chosen, frozenset({"B"})), 0)
 
     def test_core_division_symbol_drives_the_score(self):
-        # _div(1)/_div(2)/_div(4) (see _cdbuf) -> sym_cores 1/2/4 at menu index 0/1/2.
+        # _div(1)/_div(2)/_div(4) (see _cdbuf) -> Sym.cores 1/2/4 at menu index 0/1/2.
         buffers = [_cdbuf("A")]
         solver = SaCoOptimizingSolver(graph_of(buffers, 1 << 30))
-        cost_expr = buffers[0].sym_cores * 10
+        cost_expr = Sym.cores(buffers[0]) * 10
         solver.plan_layout_and_core_divisions(cost_expr)
         configs = solver._sources[0].configs
         self.assertEqual(
@@ -2090,7 +2091,7 @@ class CostExprScoringTest(TestCase):
         )
         buffers = [_cdbuf("A", divisions=[CoreDivisionAndTiling(splits={0: 2}), tiled])]
         solver = SaCoOptimizingSolver(graph_of(buffers, 1 << 30))
-        (sym,) = buffers[0].sym_tile_counts.values()
+        (sym,) = Sym.tile_counts(buffers[0]).values()
         solver.plan_layout_and_core_divisions(sym * 10)
         configs = solver._sources[0].configs
         self.assertEqual(
@@ -2101,7 +2102,7 @@ class CostExprScoringTest(TestCase):
         )
 
     def test_residency_and_multiple_core_division_symbols_combine(self):
-        # A single cost_expr mixing sym_is_lx with more than one sym_core_divs
+        # A single cost_expr mixing Sym.is_lx with more than one Sym.core_divs
         # entry (two output-split keys and one reduction-split key) at once --
         # the two tests above each isolate one symbol kind.
         buf = box(
@@ -2122,10 +2123,13 @@ class CostExprScoringTest(TestCase):
             boundary=BufferType.Intermediate,
         )
         solver = SaCoOptimizingSolver(graph_of([buf], 1 << 30))
-        syms = buf.sym_core_divs
+        syms = Sym.core_divs(buf)
         self.assertEqual(set(syms), {0, 1, 2})
         cost_expr = (
-            syms[0] * 10 + syms[1] * 100 + syms[2] * 1000 + 5000 * (1 - buf.sym_is_lx)
+            syms[0] * 10
+            + syms[1] * 100
+            + syms[2] * 1000
+            + 5000 * (1 - Sym.is_lx(buf.name))
         )
         solver.plan_layout_and_core_divisions(cost_expr)
         split_4x2 = [solver._sources[0].configs[2]]
@@ -2145,7 +2149,7 @@ class CostExprScoringTest(TestCase):
         buf = _cdbuf("A")
         buf.division_space = _two_axis_space(tiling=_tiling_space({0: [2, 4], 1: [2]}))
         solver = SaCoOptimizingSolver(graph_of([buf], 1 << 30))
-        syms = buf.sym_tile_counts
+        syms = Sym.tile_counts(buf)
         # One per dim the space offers a level on, not one per axis: an axis
         # nothing can tile carries no decision to price.
         self.assertEqual(set(syms), {(0, False), (1, False)})
@@ -2173,7 +2177,7 @@ class CostExprScoringTest(TestCase):
         buf = _cdbuf("A", divisions=_TWO_AXIS_MENU)
         buf.division_space = _two_axis_space(tiling=_tiling_space())
         prices = [1000 * (position + 1) for position in range(len(_TWO_AXIS_MENU))]
-        cost_expr = RelayoutCharge(1, buf.sym_division, *prices)
+        cost_expr = RelayoutCharge(1, Sym.division(buf.name), *prices)
         solver = SaCoOptimizingSolver(graph_of([buf], 1 << 30))
         solver.plan_layout_and_core_divisions(cost_expr)
         self.assertIsNotNone(solver._score_fn)
@@ -2199,7 +2203,7 @@ class CostExprScoringTest(TestCase):
         buf.division_space = _two_axis_space(tiling=_tiling_space({0: [2, 3]}))
         buf.padded_extents = {0: (10, 10)}
         solver = SaCoOptimizingSolver(graph_of([buf], 1 << 30))
-        (sym,) = buf.sym_paddings.values()
+        (sym,) = Sym.paddings(buf).values()
         solver.plan_layout_and_core_divisions(sym * 10)
         self.assertIsNotNone(solver._score_fn)
         expected = {TileSpec(): 0, _tile(2): 0, _tile(3): 2}
@@ -2216,9 +2220,9 @@ class CostExprScoringTest(TestCase):
     def test_a_space_without_tilings_declares_no_tile_symbol(self):
         # Every engine but this one, and this one with auto_coarse_tiling off.
         plain = _cdbuf("A")
-        self.assertEqual(plain.sym_tile_counts, {})
+        self.assertEqual(Sym.tile_counts(plain), {})
         plain.division_space = _two_axis_space()
-        self.assertEqual(plain.sym_tile_counts, {})
+        self.assertEqual(Sym.tile_counts(plain), {})
 
     def test_unrecognized_free_symbol_falls_back_to_memory_only(self):
         # A dynamic-shape symbol (or anything else the allocator's build could
@@ -3321,7 +3325,7 @@ class CostDumpScoreTest(TestCase):
         for position, name in ((1, "B"), (2, "C")):
             bufs.append(_run_buffer(name, position, _two_axis_space()))
             edge(bufs[0], bufs[-1])
-        cost_expr = 1e6 / bufs[0].sym_tile_counts[0, False]
+        cost_expr = 1e6 / Sym.tile_counts(bufs[0])[0, False]
         solver = SaCoOptimizingSolver(graph_of(bufs, 1 << 30))
         result = solver.plan_layout_and_core_divisions(cost_expr)
         return solver, cost_expr, result

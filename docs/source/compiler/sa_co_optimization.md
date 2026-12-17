@@ -159,7 +159,7 @@ tiling. What a tiling does is divide `_per_core_size` by `output_tile_count` as 
 HBM traffic residency then frees. A count that does not divide its axis (#741) has tiles of
 `ceil(extent / count)`, so its footprint is the tile the allocator predicts
 (`Box.tile_sizes`) over `output_partition`. The padding its last tile computes is
-priced through `sym_paddings`: output traffic always, compute for a pointwise op only. The companion
+priced through `Sym.paddings`: output traffic always, compute for a pointwise op only. The companion
 charge moves the padded full buffer (`Box.padded_size`), while an outside consumer
 reads only its own extent of it. Such a count is offered only where every read advancing along the
 axis already holds the padding, never to a matmul (whose MACs the padding does not yet scale), and
@@ -225,7 +225,7 @@ two revisions only once each.
 
 ### What the tiling costs, as an objective symbol
 
-`Box.sym_tile_counts` declares one symbol per tileable axis, keyed
+`Sym.tile_counts` declares one symbol per tileable axis, keyed
 `(host_dim, is_reduction)`. This engine's menu lists no tiling, so its keys are every output dim the
 buffer's division space may tile, and the annealer binds each through the chosen config's
 `TileSpec.count_for`, 1 for an axis it leaves untiled. `CoOptimizingAllocator._extract_op_features`
@@ -309,7 +309,7 @@ around.
 
 **`cost_expr`** is `CoOptimizingAllocator._solve`'s symbolic prediction for the whole graph —
 `sympy.sympify(predict_by_bundle(graph.operations, op_features, params=_COST_PARAMS))`, built from
-every buffer's own `sym_is_lx`/`sym_core_divs` (the same symbols the CP-SAT engine's cost
+every buffer's own `Sym.is_lx`/`Sym.core_divs` (the same symbols the CP-SAT engine's cost
 expression is built from). `plan_layout_and_core_divisions(cost_expr)` compiles it once, per
 solve, into a fast `(chosen, resident) -> fixed-point ns` callable (`_build_score_fn`): every free
 symbol in the expression maps back to a getter built off THESE buffers — an argument's residency

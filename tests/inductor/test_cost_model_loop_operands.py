@@ -47,6 +47,7 @@ from torch_spyre._inductor.cost_model import (
     explain,
     predict_ops,
 )
+from torch_spyre._inductor.optimizer.symbols import Sym
 
 ELEMS = 4096
 TRIPS = 8
@@ -363,7 +364,7 @@ def test_cpsat_lowers_a_burst_price_over_the_op_divisions_exactly():
     wrapper = _CoreDivisionBufferWithCpVars(
         buffer=buffer, model=model, capacity_units=ELEMS
     )
-    split = buffer.sym_core_divs
+    split = Sym.core_divs(buffer)
     resident = sympy.Symbol("is_lx_buf0", integer=True, nonnegative=True)
     p = CostParams()
     op = dataclasses.replace(
@@ -763,7 +764,7 @@ def test_cpsat_composes_shared_stream_splits_and_residency(boundary, runs):
         wrapper = _CoreDivisionBufferWithCpVars(
             buffer=buffer, model=model, capacity_units=ELEMS
         )
-        split = buffer.sym_core_divs[d0]
+        split = Sym.core_divs(buffer)[d0]
         sym_map[split.name] = wrapper.cp_core_divs[d0]
         buffer_map[split.name] = (wrapper, wrapper.cp_core_divs_raw[d0])
         wrappers.append(wrapper)
@@ -858,7 +859,7 @@ def test_cpsat_lowers_the_reused_stream_price_over_the_op_divisions_exactly():
     wrapper = _CoreDivisionBufferWithCpVars(
         buffer=buffer, model=model, capacity_units=ELEMS
     )
-    split = buffer.sym_core_divs
+    split = Sym.core_divs(buffer)
     resident = sympy.Symbol("is_lx_arg10_1", integer=True, nonnegative=True)
     p = CostParams()
     op = _decode_pv(split[d0] * split[d1], split[d0])

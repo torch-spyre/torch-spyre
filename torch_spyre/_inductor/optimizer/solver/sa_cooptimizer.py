@@ -113,6 +113,7 @@ from torch_spyre._inductor import config as spyre_config
 from torch_spyre._inductor.scratchpad import utils
 from torch_spyre._inductor.logging_utils import get_inductor_logger, warn_once
 from torch_spyre._inductor.pass_utils import iteration_space_from_op
+from torch_spyre._inductor.optimizer.symbols import Sym
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from torch_spyre._inductor.scratchpad.coarse_tiling import TileReads
@@ -193,7 +194,7 @@ _COOLING_SPAN = 10000.0
 # Cause recorded for a buffer the SA engine left out of LX.
 _SOLVER_CHOSE_SPILL = "spilled by solver (no residency benefit / no room)"
 
-# What ``sym_division`` binds to for a division its buffer's menu does not carry:
+# What ``Sym.division`` binds to for a division its buffer's menu does not carry:
 # outside every table indexed by menu position, which ``RelayoutCharge`` reads as
 # unpriced.
 _UNPRICED = -1
@@ -274,7 +275,7 @@ class DivisionConfig:
     ``menu_index`` is provenance: the position this config came from in its
     buffer's ``core_divisions``, or ``None`` for a *generated* config. Only the
     write-back (see :meth:`SaCoOptimizingSolver._write_back`) and the
-    objective's ``sym_division`` binding read it.
+    objective's ``Sym.division`` binding read it.
     """
 
     division: "CoreDivisionAndTiling"
@@ -1468,7 +1469,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
             return None
         value_of: dict = {}  # sympy.Symbol -> (chosen, resident) -> number
         for idx, buf in enumerate(self._bufs):
-            value_of[buf.sym_is_lx] = lambda chosen, resident, name=buf.name: (
+            value_of[Sym.is_lx(buf.name)] = lambda chosen, resident, name=buf.name: (
                 1 if name in resident else 0
             )
             # The division's identity, for table terms over candidates (the
@@ -1476,20 +1477,20 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
             # position naming the choice, which a generated config finds by its
             # key. One the menu does not carry binds outside every table, which
             # reads as unpriced (RelayoutCharge).
-            value_of[buf.sym_division] = lambda chosen, resident, idx=idx: (
+            value_of[Sym.division(buf.name)] = lambda chosen, resident, idx=idx: (
                 _UNPRICED
                 if (position := self._known_menu_position(idx, chosen[idx])) is None
                 else position
             )
-            for key, sym in buf.sym_core_divs.items():
+            for key, sym in Sym.core_divs(buf).items():
                 value_of[sym] = lambda chosen, resident, idx=idx, key=key: chosen[
                     idx
                 ].splits.get(key, 1)
-            for key, sym in buf.sym_tile_counts.items():
+            for key, sym in Sym.tile_counts(buf).items():
                 value_of[sym] = lambda chosen, resident, idx=idx, key=key: chosen[
                     idx
                 ].tiling.count_for(key)
-            for dim, sym in buf.sym_paddings.items():
+            for dim, sym in Sym.paddings(buf).items():
                 value_of[sym] = lambda chosen, resident, idx=idx, dim=dim, buf=buf: (
                     buf.padding(dim, chosen[idx].tiling)
                 )
@@ -1549,11 +1550,15 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         while the copy is resident, else nothing. A term this cannot place
         stays in the expression, which still prices it."""
         is_lx_of = {
-            buf.sym_is_lx: buf.name for buf in self._bufs if isinstance(buf, Relayout)
+            Sym.is_lx(buf.name): buf.name
+            for buf in self._bufs
+            if isinstance(buf, Relayout)
         }
         if not is_lx_of:
             return [], cost_expr
-        division_of = {buf.sym_division: idx for idx, buf in enumerate(self._bufs)}
+        division_of = {
+            Sym.division(buf.name): idx for idx, buf in enumerate(self._bufs)
+        }
         charges: list[tuple[str, int, tuple[float, ...]]] = []
         rest = []
         for term in sympy.Add.make_args(cost_expr):

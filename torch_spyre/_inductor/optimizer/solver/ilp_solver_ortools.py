@@ -172,6 +172,7 @@ from torch_spyre._inductor.pass_counters import (
     CPSAT_VARIABLES,
 )
 from torch_spyre._inductor.optimizer.tiling import TileSpec
+from torch_spyre._inductor.optimizer.symbols import Sym
 
 __all__ = ["CpSatLayoutSolver"]
 
@@ -575,17 +576,17 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars):
             self.cores = cores_used[0]
             only = b.core_divisions[0]
             self.cp_core_divs = {
-                key: only.splits.get(key, 1) for key in b.sym_core_divs
+                key: only.splits.get(key, 1) for key in Sym.core_divs(b)
             }
             self.cp_core_divs_raw = {key: [v] for key, v in self.cp_core_divs.items()}
             self.cp_tile_counts = {
-                key: only.tiling.count_for(key) for key in b.sym_tile_counts
+                key: only.tiling.count_for(key) for key in Sym.tile_counts(b)
             }
             self.cp_tile_counts_raw = {
                 key: [v] for key, v in self.cp_tile_counts.items()
             }
             self.cp_paddings = {
-                dim: b.padding(dim, only.tiling) for dim in b.sym_paddings
+                dim: b.padding(dim, only.tiling) for dim in Sym.paddings(b)
             }
             self.cp_paddings_raw = {dim: [v] for dim, v in self.cp_paddings.items()}
             self.copy_size = b.padded_size(only.tiling)
@@ -599,7 +600,7 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars):
 
         cp_core_divs: dict = {}
         cp_core_divs_raw: dict = {}
-        for key, symbol in b.sym_core_divs.items():
+        for key, symbol in Sym.core_divs(b).items():
             assert isinstance(symbol, sympy.Symbol)
             raw = [cd.splits.get(key, 1) for cd in b.core_divisions]
             cp_var = m.new_int_var(1, config.sencores, f"{symbol.name}")
@@ -614,7 +615,7 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars):
         # each candidate division carries its own tiling.
         cp_tile_counts: dict = {}
         cp_tile_counts_raw: dict = {}
-        for key, symbol in b.sym_tile_counts.items():
+        for key, symbol in Sym.tile_counts(b).items():
             raw = [cd.tiling.count_for(key) for cd in b.core_divisions]
             cp_var = m.new_int_var(min(raw), max(raw), symbol.name)
             m.add_element(self.division, raw, cp_var)
@@ -629,7 +630,7 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars):
         # it is what the cost model's term reads (``Box.padding``).
         cp_paddings: dict = {}
         cp_paddings_raw: dict = {}
-        for dim, symbol in b.sym_paddings.items():
+        for dim, symbol in Sym.paddings(b).items():
             raw = [b.padding(dim, cd.tiling) for cd in b.core_divisions]
             cp_var = m.new_int_var(min(raw), max(raw), symbol.name)
             m.add_element(self.division, raw, cp_var)
@@ -983,17 +984,17 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         sym_map = {}
         buffer_map = {}
         for t in tensors.values():
-            sym_map[t.buffer.sym_is_lx.name] = t.in_buffer
+            sym_map[Sym.is_lx(t.buffer.name).name] = t.in_buffer
             if not isinstance(t, _CoreDivisionBufferWithCpVars):
                 continue
             # The division index itself, and the wrapper behind it for the
             # KroneckerDelta lowering (a table over candidates, e.g. the
             # relayout price, selects by identity rather than by split shape).
-            sym_map[t.buffer.sym_division.name] = t.division
-            sym_map[f"_division_of_{t.buffer.sym_division.name}"] = t
+            sym_map[Sym.division(t.buffer.name).name] = t.division
+            sym_map[f"_division_of_{Sym.division(t.buffer.name).name}"] = t
 
             product = []
-            for key, symbol in t.buffer.sym_core_divs.items():
+            for key, symbol in Sym.core_divs(t.buffer).items():
                 assert isinstance(symbol, sympy.Symbol)
                 sym_map[symbol.name] = t.cp_core_divs[key]
                 buffer_map[symbol.name] = (t, t.cp_core_divs_raw[key])
@@ -1003,10 +1004,10 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             sym_map[symbol.name] = t.cores
             buffer_map[symbol.name] = (t, t.cores_used)
 
-            for key, symbol in t.buffer.sym_tile_counts.items():
+            for key, symbol in Sym.tile_counts(t.buffer).items():
                 sym_map[symbol.name] = t.cp_tile_counts[key]
                 buffer_map[symbol.name] = (t, t.cp_tile_counts_raw[key])
-            for dim, symbol in t.buffer.sym_paddings.items():
+            for dim, symbol in Sym.paddings(t.buffer).items():
                 sym_map[symbol.name] = t.cp_paddings[dim]
                 buffer_map[symbol.name] = (t, t.cp_paddings_raw[dim])
 

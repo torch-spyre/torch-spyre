@@ -1099,15 +1099,18 @@ def test_a_resident_symbolic_weight_pays_nothing():
     assert expr.xreplace({is_lx: 1}) == 0
 
 
+#: The split symbol of each axis ``_decode_buffer`` splits.
+_DECODE_SPLITS = {"d0": SPLIT_M, "d1": SPLIT_N, "d2": SPLIT_K}
+
+
 def _decode_buffer():
     """A co-optimizer buffer whose candidates are ``DECODE_MENU``; a candidate
     that does not split an axis reads 1 for it."""
-    keys = {"d0": SPLIT_M, "d1": SPLIT_N, "d2": SPLIT_K}
     return types.SimpleNamespace(
-        sym_division=sympy.Symbol("division_buf1", integer=True, nonnegative=True),
-        sym_core_divs=keys,
         core_divisions=[
-            types.SimpleNamespace(splits={d: v for d, v in zip(keys, mnk) if v != 1})
+            types.SimpleNamespace(
+                splits={d: v for d, v in zip(_DECODE_SPLITS, mnk) if v != 1}
+            )
             for mnk in DECODE_MENU
         ],
     )
@@ -1136,7 +1139,7 @@ def test_cp_sat_calls_the_functor_at_every_candidate(weight_lx):
         sym_map = {is_lx.name: resident}
         buffer_map = {
             sym.name: (wrapper, [cd.splits.get(key, 1) for cd in buffer.core_divisions])
-            for key, sym in buffer.sym_core_divs.items()
+            for key, sym in _DECODE_SPLITS.items()
         }
         model.minimize(
             lower_cost_with_tables(model, sym_map, buffer_map, expr, cap=8192)
@@ -1181,7 +1184,7 @@ def test_cp_sat_gates_the_price_on_residency_without_a_product():
     sym_map = {is_lx.name: model.new_bool_var("resident")}
     buffer_map = {
         sym.name: (wrapper, [cd.splits.get(key, 1) for cd in buffer.core_divisions])
-        for key, sym in buffer.sym_core_divs.items()
+        for key, sym in _DECODE_SPLITS.items()
     }
     lower_cost_with_tables(model, sym_map, buffer_map, expr, cap=8192)
     constraints = model.proto.constraints

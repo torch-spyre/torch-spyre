@@ -3685,7 +3685,7 @@ def charge_boundary_reads_once(bundles: list) -> list:
     residency, because the clone is what served it, and charged in full without
     residency, because every bundle re-reads an HBM input. Which bundle is first does not
     depend on residency, so the rewrite is static and the objective stays linear in the
-    solver's ``sym_is_lx``.
+    solver's ``Sym.is_lx``.
     """
     seen: set = set()
     out = []

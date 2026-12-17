@@ -44,6 +44,7 @@ from torch_spyre._inductor.cost_model import (
     _fused_hbm_bytes,
     charge_boundary_reads_once,
 )
+from torch_spyre._inductor.optimizer.symbols import Sym
 
 ELEMS, DTYPE = 1024, 2
 BYTES = ELEMS * DTYPE
@@ -513,7 +514,7 @@ def test_predict_by_bundle_applies_the_once_rule(monkeypatch):
 
 
 def test_a_boundary_reads_bytes_are_conserved_under_symbolic_residency():
-    """The solver objective must stay linear in ``sym_is_lx``: residency moves a
+    """The solver objective must stay linear in ``Sym.is_lx``: residency moves a
     boundary read's bytes between the reader and the clone without changing their sum,
     so the variable's weight comes from where they are priced, not from how many."""
     sym = sympy.Symbol("is_lx_arg0", integer=True)
@@ -757,7 +758,7 @@ def test_extractor_reads_residency_from_is_lx(monkeypatch):
     row, other, cores = sympy.symbols("row other cores", integer=True)
     output = box("buf1", 128, [0])
     source = box("buf0", 128, [0])
-    is_lx = {output.name: output.sym_is_lx, source.name: source.sym_is_lx}
+    is_lx = {output.name: Sym.is_lx(output.name), source.name: Sym.is_lx(source.name)}
     op = _extractable_op("buf1", ["buf0", "outside"])
     rw = op.get_read_writes()
     rw.writes.append(SimpleNamespace(index=row))
@@ -771,8 +772,8 @@ def test_extractor_reads_residency_from_is_lx(monkeypatch):
         feature = dcm.extract_op_features(op, {row: cores}, is_lx=is_lx)
     residency = {a.name: a.is_lx for a in feature.args}
     assert residency == {
-        "op_buf1": output.sym_is_lx,
-        "buf0": source.sym_is_lx,
+        "op_buf1": Sym.is_lx(output.name),
+        "buf0": Sym.is_lx(source.name),
         "outside": False,
     }
     assert feature.cores == cores

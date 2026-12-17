@@ -161,12 +161,12 @@ exactly that split, unperturbed.
 
 Both production solvers are driven by a *single* cost expression (`cost_expr`), built once, up
 front, by `predict_by_bundle(graph.operations, op_features, ...)`. It's a sympy expression over
-two kinds of symbol, one pair per buffer: `sym_is_lx` (1 if the buffer ends up LX-resident, 0 if
-it spills to HBM) and `sym_core_divs` (which division was chosen). Simulated annealing, choosing
-coarse tilings, adds a third, `sym_tile_counts`: one tile count per axis the buffer's op may
+two kinds of symbol, one pair per buffer: `Sym.is_lx` (1 if the buffer ends up LX-resident, 0 if
+it spills to HBM) and `Sym.core_divs` (which division was chosen). Simulated annealing, choosing
+coarse tilings, adds a third, `Sym.tile_counts`: one tile count per axis the buffer's op may
 tile (see [b) LX placement, work division, and coarse
 tiling](#b-lx-placement-work-division-and-coarse-tiling)). An output axis a candidate may tile with
-a count that does not divide it also carries `sym_paddings`: how far past the device extent the op
+a count that does not divide it also carries `Sym.paddings`: how far past the device extent the op
 then runs along that dim, `count * ceil(extent / count)` less the device extent, since its last tile
 runs into padding (#741). The symbol is the excess rather than the padded extent because it stays
 below the count, which keeps CP-SAT's products over it within the solver's integer bound. The cost
@@ -185,8 +185,8 @@ to the shape that matters for co-optimization:
 cost_expr = 0
 for op in ops:
     for buf in op.reads_and_writes:
-        cost_expr += (1 - sym_is_lx(buf)) * size(buf, sym_core_divs(buf)) / bandwidth
-    cost_expr += compute_cost(op, sym_core_divs) if op_is_matmul(op) else 0
+        cost_expr += (1 - Sym.is_lx(buf)) * size(buf, Sym.core_divs(buf)) / bandwidth
+    cost_expr += compute_cost(op, Sym.core_divs) if op_is_matmul(op) else 0
 
 # Search: each candidate binds every buffer's symbols at once, then
 # evaluates the SAME cost_expr under that one joint guess.
@@ -197,16 +197,16 @@ for candidate in candidates:  # CP-SAT's own solver vars, or SA's (chosen, place
         best_cost, winner = real_cost, candidate
 ```
 
-During the build phase, the inner sum is a buffer's own HBM term, linear in `sym_is_lx` and
+During the build phase, the inner sum is a buffer's own HBM term, linear in `Sym.is_lx` and
 zero once it's pinned. `compute_cost` is zero for every op except a matmul, which adds its
-roofline term keyed off the same `sym_core_divs`. The whole graph's `cost_expr` is just this
+roofline term keyed off the same `Sym.core_divs`. The whole graph's `cost_expr` is just this
 double sum, built once as pure symbols before any decision is made.
 
 The search phase never changes that expression; it instead scores each candidate by
 substituting its guess into `cost_expr` and evaluating — CP-SAT's own decision variables, or
 SA's `(chosen, placement)` state, are a *different* representation of the same decisions. Once
 a winner is picked, only its guess is ever written back onto the buffers (as `.address` and
-`.chosen_division`), which is what finally pins down what `sym_is_lx` and `sym_core_divs`
+`.chosen_division`), which is what finally pins down what `Sym.is_lx` and `Sym.core_divs`
 turned out to mean for that buffer.
 
 When no cost expression is usable (symbolic shapes, serialized captures, or a construction
@@ -381,8 +381,8 @@ solvers differ in what "substitute and evaluate" compiles down to:
 
 - **CP-SAT (tabulated once, then searched)**: `_minimize_cost_expr`
   (`optimizer/solver/ilp_solver_ortools.py`) maps each sympy symbol straight onto a native OR-Tools
-  decision variable (`sym_map[t.buffer.sym_is_lx.name] = t.in_buffer`, and similarly for
-  `sym_core_divs`), then hands the whole expression to the constraint model
+  decision variable (`sym_map[Sym.is_lx(t.buffer.name).name] = t.in_buffer`, and similarly for
+  `Sym.core_divs`), then hands the whole expression to the constraint model
   as the objective to minimize via `lower_cost_with_tables(...)`
   (`optimizer/solver/cpsat_table_lowering.py`), which computes the expression's values at the
   decisions' candidates before the solve and hands CP-SAT exact tables of them.

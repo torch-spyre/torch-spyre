@@ -1363,10 +1363,14 @@ def _allocator_features(
     monkeypatch.setattr(sa_cooptimizer, "iteration_space_from_op", lambda _: it_space)
     monkeypatch.setattr(dcm, "iteration_space_from_op", lambda _: it_space)
     monkeypatch.setattr(dcm, "_indirect_write_elems", lambda *_: None)
+    from torch_spyre._inductor.optimizer.symbols import Sym
+
+    # The splits stand in for the buffer's split symbols: concrete at a candidate.
+    splits = menu[chosen] if isinstance(chosen, int) else chosen
+    monkeypatch.setattr(Sym, "core_divs", staticmethod(lambda _box: splits))
     buffers = {
         "buf1": SimpleNamespace(
-            sym_core_divs=menu[chosen] if isinstance(chosen, int) else chosen,
-            core_divisions=[CoreDivisionAndTiling(splits=dict(s)) for s in menu],
+            core_divisions=[CoreDivisionAndTiling(splits=dict(s)) for s in menu]
         )
     }
     with V.set_graph_handler(graph or _StubGraph()):
