@@ -17,15 +17,19 @@
 
 from collections import defaultdict
 from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Optional
 
 from torch_spyre._inductor.constants import SPYRE_LX_ALLOCATION_GRANULARITY_BYTES
+from torch_spyre._inductor.logging_utils import get_inductor_logger
 from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
 from torch_spyre._inductor.optimizer.solve_facts import SolveFacts
 from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
 from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
 from torch_spyre._inductor.scratchpad.utils import round_up_to_alignment
 
+
+logger = get_inductor_logger("scratchpad.solver_inputs")
 
 Pairs = list[tuple[int, int]]
 
@@ -309,4 +313,91 @@ def producer_division_pairs(
         parent: _renumbered(table[parent], indices[parent], indices[consumer])
         for parent in parent_names
         if parent in table and residency_by_buf.get(parent, "not in graph") is None
+    }
+
+
+@dataclass
+class CarryOwnership:
+    """The loop-carry storages whose ownership the solve ties to their writers.
+
+    ``writer_pairs`` maps each writer of a kept storage to the storage and the pairs
+    of its divisions with the storage's. ``writers`` lists the writers of a storage
+    besides its update.
+    """
+
+    writer_pairs: dict[str, tuple[str, Pairs]] = field(default_factory=dict)
+    writers: dict[str, list[str]] = field(default_factory=dict)
+
+
+def carry_ownership(
+    graph: SpyreOptimizationGraph,
+    indices: Mapping[str, Sequence[int]],
+    residency_by_buf: dict[str, str | None],
+) -> CarryOwnership:
+    """Tie each resident-eligible loop-carry storage to its update and its other
+    writers, e.g. the copy-back of an all_reduce_ into the loop result.
+
+    A storage whose update or a writer has no ownership edge stays in HBM, which this
+    records in ``residency_by_buf``, and loses every edge on it.
+    """
+    carry = CarryOwnership()
+    writes = solve_facts(graph).pairs.carry_writes
+    for name, write in writes.items():
+        if not write.tagged_update:
+            continue
+        if write.pairs is None:
+            if residency_by_buf.get(write.storage_name) is None:
+                residency_by_buf[write.storage_name] = (
+                    "loop carry update ownership unavailable"
+                )
+        elif residency_by_buf.get(write.storage_name) is None:
+            carry.writer_pairs[name] = (
+                write.storage_name,
+                _renumbered(write.pairs, indices[write.storage_name], indices[name]),
+            )
+    for name, write in writes.items():
+        if (
+            not write.mutates_storage
+            or name in carry.writer_pairs
+            or residency_by_buf.get(write.storage_name) is not None
+        ):
+            continue
+        if write.pairs is not None:
+            carry.writer_pairs[name] = (
+                write.storage_name,
+                _renumbered(write.pairs, indices[write.storage_name], indices[name]),
+            )
+            carry.writers.setdefault(write.storage_name, []).append(name)
+            continue
+        logger.warning(
+            "loop carry %s stays in HBM: its writer %s has no ownership edge",
+            write.storage_name,
+            name,
+        )
+        # Warned here, so the spilled-carry warning must not warn again.
+        carry.writers.pop(write.storage_name, None)
+        residency_by_buf[write.storage_name] = "loop carry writer ownership unavailable"
+        carry.writer_pairs = {
+            writer: owned
+            for writer, owned in carry.writer_pairs.items()
+            if owned[0] != write.storage_name
+        }
+    return carry
+
+
+def carry_read_pairs(
+    graph: SpyreOptimizationGraph,
+    carry: CarryOwnership,
+    consumer: str,
+    indices: Mapping[str, Sequence[int]],
+) -> dict[str, Pairs]:
+    """The pairs of ``consumer`` with each kept carry storage it reads through a
+    writer, in the order of its reads."""
+    kept = {storage for storage, _ in carry.writer_pairs.values()}
+    return {
+        storage: _renumbered(pairs, indices[storage], indices[consumer])
+        for storage, pairs in solve_facts(graph)
+        .pairs.carry_reads.get(consumer, {})
+        .items()
+        if storage in kept
     }

@@ -22,12 +22,14 @@ its pin last, so the solve keeps the pairs of the entries it keeps
 from collections.abc import Mapping
 from typing import Optional
 
+from torch._inductor.dependencies import MemoryDep
 from torch._inductor.graph import GraphLowering
-from torch._inductor.ir import Operation
+from torch._inductor.ir import ComputedBuffer, MutationLayoutSHOULDREMOVE, Operation
 
-from torch_spyre._inductor.loop_node import all_ops
+from torch_spyre._inductor.loop_node import LoopCarryRecord, all_ops
 from torch_spyre._inductor.optimizer.division_inputs import core_division
 from torch_spyre._inductor.optimizer.solve_facts import (
+    CarryWrite,
     DivisionMenu,
     DivisionPairs,
     PairTable,
@@ -42,6 +44,25 @@ from torch_spyre._inductor.work_division import (
     ResidencyEdge,
     build_residency_edge,
 )
+
+
+def loop_carry_mutation_target(
+    op: Operation, op_by_name: Mapping[str, Operation]
+) -> Optional[str]:
+    """The loop-carry storage ``op`` writes in place, if any."""
+    layout = getattr(op, "layout", None)
+    if not isinstance(op, ComputedBuffer) or not isinstance(
+        layout, MutationLayoutSHOULDREMOVE
+    ):
+        return None
+    name = layout.get_buffer().get_name()
+    record = getattr(op_by_name.get(name), "_loop_carry_record", None)
+    if not isinstance(record, LoopCarryRecord) or name not in (
+        record.storage_name,
+        record.update_name,
+    ):
+        return None
+    return record.storage_name
 
 
 def parent_residency_edges(
@@ -86,11 +107,128 @@ def parent_residency_edges(
     return edges
 
 
+def loop_carry_update_edge(
+    update_op: Optional[Operation],
+    op_by_name: Mapping[str, Operation],
+    prep_cache: dict,
+    *,
+    graph: GraphLowering | None = None,
+) -> Optional[ResidencyEdge]:
+    """Return the physical-ownership edge for an aliased carry update.
+
+    Inductor names the mutation write after ``update_op`` rather than the
+    storage it aliases.  Renaming that dependency lets the ordinary
+    :class:`ResidencyEdge` machinery interpret its index against the carry
+    storage's device layout.
+    """
+    if update_op is None:
+        return None
+    record = getattr(update_op, "_loop_carry_record", None)
+    if not isinstance(record, LoopCarryRecord):
+        return None
+    if record.update_name != update_op.get_name():
+        return None
+    return carry_writer_edge(
+        update_op, record.storage_name, op_by_name, prep_cache, graph=graph
+    )
+
+
+def carry_writer_edge(
+    writer: Operation,
+    storage_name: str,
+    op_by_name: Mapping[str, Operation],
+    prep_cache: dict,
+    *,
+    graph: GraphLowering | None = None,
+) -> Optional[ResidencyEdge]:
+    """The ownership edge for ``writer``'s write through carry ``storage_name``."""
+    storage_op = op_by_name.get(storage_name)
+    if storage_op is None:
+        return None
+    storage_write = next(
+        (
+            dep
+            for dep in op_read_writes(storage_op).writes
+            if dep.name == storage_name and isinstance(dep, MemoryDep)
+        ),
+        None,
+    )
+    write = next(
+        (
+            dep
+            for dep in op_read_writes(writer).writes
+            if dep.name == writer.get_name() and isinstance(dep, MemoryDep)
+        ),
+        None,
+    )
+    if storage_write is None or write is None:
+        return None
+    return ResidencyEdge(
+        buf_name=storage_name,
+        parent_op=storage_op,
+        consumer_op=writer,
+        write_dep=storage_write,
+        read_deps=(write.rename({writer.get_name(): storage_name}),),
+        prep_cache=prep_cache,
+        local_read_geometry=local_lx_read_geometry(graph, storage_op, writer)
+        if graph is not None
+        else None,
+    )
+
+
+def loop_carry_read_edges(
+    consumer_op: Optional[Operation],
+    carry_update_edges: dict[str, ResidencyEdge],
+    prep_cache: dict,
+    *,
+    graph: GraphLowering | None = None,
+) -> dict[str, ResidencyEdge]:
+    """Storage-ownership edges for ``consumer_op``'s reads of carry updates.
+
+    A carry update writes through the carry's storage, so a later read of the
+    update's name reads the storage's bytes. The update itself is never an LX
+    buffer, so its ordinary producer -> consumer edge is excluded, and without
+    this edge nothing ties a resident storage's ownership to that reader. Each
+    returned edge, keyed by storage name, compares the storage's write with the
+    reader's accesses renamed onto the storage, as
+    :func:`loop_carry_update_edge` does for the update's own write. A
+    reader that reaches one storage through several reads gets one edge
+    holding them all.
+    """
+    if consumer_op is None:
+        return {}
+    edges: dict[str, ResidencyEdge] = {}
+    for dep in op_read_writes(consumer_op).reads:
+        carry_edge = carry_update_edges.get(dep.name)
+        if carry_edge is None or not isinstance(dep, MemoryDep):
+            continue
+        storage_name = carry_edge.buf_name
+        read = dep.rename({dep.name: storage_name})
+        edge = edges.get(storage_name)
+        if edge is not None:
+            edge.read_deps += (read,)
+            continue
+        edges[storage_name] = ResidencyEdge(
+            buf_name=storage_name,
+            parent_op=carry_edge.parent_op,
+            consumer_op=consumer_op,
+            write_dep=carry_edge.write_dep,
+            read_deps=(read,),
+            prep_cache=prep_cache,
+            local_read_geometry=local_lx_read_geometry(
+                graph, carry_edge.parent_op, consumer_op
+            )
+            if graph is not None
+            else None,
+        )
+    return edges
+
+
 def read_division_pairs(
     lowering: GraphLowering, menus: Mapping[str, DivisionMenu], facts: SolveFacts
 ) -> DivisionPairs:
-    """The pairs of every producer read, over the full ``menus``. A buffer the solve
-    can never keep in LX has no pairs computed."""
+    """The pairs of every producer read and loop-carry write and read, over the full
+    ``menus``. A buffer the solve can never keep in LX has no pairs computed."""
     return _PairReader(lowering, menus, facts).read()
 
 
@@ -125,7 +263,12 @@ class _PairReader:
         )
 
     def read(self) -> DivisionPairs:
-        return DivisionPairs(producers=self._producers())
+        writes, edges = self._carry_writes()
+        return DivisionPairs(
+            producers=self._producers(),
+            carry_writes=writes,
+            carry_reads=self._carry_reads(writes, edges),
+        )
 
     def _pairs(self, edge: ResidencyEdge, parent: str, consumer: str) -> PairTable:
         return tuple(edge.match_pairs(self.divisions[parent], self.divisions[consumer]))
@@ -149,3 +292,61 @@ class _PairReader:
                     for parent, edge in edges.items()
                 }
         return producers
+
+    def _carry_writes(
+        self,
+    ) -> tuple[dict[str, CarryWrite], dict[str, ResidencyEdge]]:
+        writes: dict[str, CarryWrite] = {}
+        edges: dict[str, ResidencyEdge] = {}
+        for name, op in self.op_by_name.items():
+            record = getattr(op, "_loop_carry_record", None)
+            update = (
+                record
+                if isinstance(record, LoopCarryRecord) and record.update_name == name
+                else None
+            )
+            target = loop_carry_mutation_target(op, self.op_by_name)
+            storage = target if update is None else update.storage_name
+            if storage is None or not self._may_reside(storage):
+                continue
+            edge = (
+                carry_writer_edge(
+                    op, storage, self.op_by_name, self.prep_cache, graph=self.lowering
+                )
+                if update is None
+                else loop_carry_update_edge(
+                    op, self.op_by_name, self.prep_cache, graph=self.lowering
+                )
+            )
+            if edge is not None:
+                edges[name] = edge
+            writes[name] = CarryWrite(
+                storage,
+                update is not None,
+                target is not None,
+                None if edge is None else self._pairs(edge, storage, name),
+            )
+        return writes, edges
+
+    def _carry_reads(
+        self, writes: dict[str, CarryWrite], edges: dict[str, ResidencyEdge]
+    ) -> dict[str, dict[str, PairTable]]:
+        """A storage is read through its writers only where every writer has an
+        edge: any other loses its edges."""
+        unowned = {
+            write.storage_name for write in writes.values() if write.pairs is None
+        }
+        usable = {
+            name: edge for name, edge in edges.items() if edge.buf_name not in unowned
+        }
+        reads = {}
+        for name, op in self.op_by_name.items():
+            read_edges = loop_carry_read_edges(
+                op, usable, self.prep_cache, graph=self.lowering
+            )
+            if read_edges:
+                reads[name] = {
+                    storage: self._pairs(edge, storage, name)
+                    for storage, edge in read_edges.items()
+                }
+        return reads
