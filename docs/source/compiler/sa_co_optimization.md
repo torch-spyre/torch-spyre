@@ -1,6 +1,6 @@
 # Joint core-division + LX placement (the SA co-optimizer)
 
-`SaCoOptimizingSolver` decides two things at once: how each buffer's work is divided across
+`SAFamily` decides two things at once: how each buffer's work is divided across
 cores, and where the resulting per-core buffers live in the LX scratchpad. The two are coupled —
 a finer division shrinks a buffer's per-core footprint, which changes what fits in LX, which
 changes whether the division was worth taking — so solving them separately leaves the
@@ -13,18 +13,25 @@ allocator and the other solvers, see [Scratchpad Planning](scratchpad_planning.m
 ## Where it sits
 
 `config.layout_solver = "simulated_annealing"` with `co_optimizing_lx_planning` routes to
-`CoOptimizingAllocator(layout_planning=SaCoOptimizingSolver)`. The allocator builds one
+`CoOptimizingAllocator(layout_planning=SAFamily)`. `SAFamily` is a solver family, as
+`OrToolsFamily` is (`family_for("simulated_annealing", hardware)`). The allocator builds one
 `CoreDivisionBuffer` per graph buffer — carrying the candidate division menu, the
 `cd_parent_matches` compatibility relation, and, where it could derive them, the per-candidate
-machinery that stands in for both (`division_space` and `residency_edges`) — and hands the list to
-the solver, which mutates it in place with a `chosen_division` and an `address`.
+machinery that stands in for both (`division_space` and `residency_edges`). `SAFamily.encode`
+turns the list into an `AnnealModel`, one `AnnealNode` of plain data per buffer, and `solve`
+anneals it and returns a `Solution` with one `NodeDecision` per buffer, the solve's stats, the
+companion term it adds outside the cost expression (`off_expression_ns`) and the score it
+minimized (`score_ns`). `write_decisions` writes each decision's `chosen_division`, `address` and
+`spill_reason` onto its buffer, and the allocator's read-back puts the plan on the optimization
+graph, as it does for the CP-SAT family.
 
 It runs as a **pre-scheduling pass**: `V.graph` is live but
 `V.graph.scheduler` is still `None`, so fusion has not happened yet. Anything the engine wants to
 know about the kernels its decisions will land in has to be *estimated* from the ordered
 operation list (see [Bundles](#bundles-are-estimates)).
 
-The buffers, the capacity and the alignment are the engine's whole interface. Two search
+The buffers, the hardware's LX capacity and alignment, and the seed are the engine's whole
+interface; `solve` ignores its `SolveSettings`. Two search
 parameters are config knobs, `sa_coopt_restarts` and `sa_coopt_steps_per_buffer` (see
 [The search](#the-search)); the rest are module constants in `sa_family.py`.
 
@@ -124,7 +131,7 @@ flood ask: computed per candidate off the buffer's geometry where both ends gene
 `cd_parent_matches` table projected onto choices otherwise (`_TableRelation`). Two things are still
 keyed by menu position: the `chosen_division` written back, and the relayout candidates and their
 prices (see [LX relayouts](#lx-relayouts)). A generated division finds its position by its key; one
-the menu does not carry is unpriced for a relayout, and is appended to the menu at write-back,
+the menu does not carry is unpriced for a relayout, and is appended to the menu by `write_decisions` (`NodeDecision.appended_division`),
 which is the path a tiled division always takes, since the enumeration carries no tilings.
 
 ### The coarse tiling rides on the same candidate
@@ -256,10 +263,10 @@ The half that depends on placement is the packer's outcome: under capacity press
 That is already a fixpoint, since dropping a source orphans only its own copies.
 A dropped buffer's range still pushed others out while the packer ran, which teaching the packer the coupling would avoid.
 It has not been needed: on the decode (ctx 512 and 2048) and prefill (128 and 512) attention graphs no final plan drops anything, and only the search's intermediate states do (21% of them on prefill 512), which the score prices.
-The write-back logs any drop at debug level (`_log_coupling_drops`), the signal to look for before changing the packer.
-The score, the dump and the write-back all read that resident set, and the write-back records each relayout read in `chosen_relayouts`, as CP-SAT does.
+The solution logs any drop at debug level (`_log_coupling_drops`), the signal to look for before changing the packer.
+The score, the dump and the solution all read that resident set, and the solution records each relayout read in `NodeDecision.relayouts`, which `write_decisions` puts in `chosen_relayouts`, as CP-SAT does.
 The eligibility that resident set rests on is kept incrementally: each move updates only the buffers it can change, and the cleanup reads only the eligible copies.
-So before committing anything, the write-back recounts eligibility from scratch and raises if the tracked state disagrees (`_check_tracked_eligibility`), and raises if a resident source has a mismatched consumer with no resident copy to read it through.
+So before deciding anything, the solution recounts eligibility from scratch and raises if the tracked state disagrees (`_check_tracked_eligibility`), and raises if a resident source has a mismatched consumer with no resident copy to read it through.
 Both are explicit raises, not asserts: either failure would commit a consumer reading LX in the wrong layout, and `python -O` strips an assert.
 A randomized test drives every move, keeping or restoring each at random, and checks the tracking after every step against a recount, the coupling read off the graph, and the objective evaluated directly.
 
@@ -309,7 +316,7 @@ around.
 **`cost_expr`** is `CoOptimizingAllocator._solve`'s symbolic prediction for the whole graph —
 `sympy.sympify(predict_by_bundle(graph.operations, op_features, params=_COST_PARAMS))`, built from
 every buffer's own `sym_is_lx`/`sym_core_divs` (the same symbols the CP-SAT engine's cost
-expression is built from). `plan_layout_and_core_divisions(cost_expr)` compiles it once, per
+expression is built from). `encode` carries it and `solve` compiles it once, per
 solve, into a fast `(chosen, resident) -> fixed-point ns` callable (`_build_score_fn`): every free
 symbol in the expression maps back to a getter built off THESE buffers — an argument's residency
 from whether its owning buffer's name is in `resident`, a split symbol's value from the config

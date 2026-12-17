@@ -6827,9 +6827,7 @@ class TestResidencyEdgeInversion(unittest.TestCase):
         the SA co-optimizer's residency gate prices a disagreement as a buffer
         kept out of LX, and is the only thing that does. Both ends carry the
         same tiling, so only the splits tell the pairs apart."""
-        from torch_spyre._inductor.optimizer.sa_family import (
-            SaCoOptimizingSolver,
-        )
+        from tests.inductor.sa_family_solver import SAFamilySolver
 
         tiled = TileSpec((TileAxis(host_dim=0, count=2),))
         parent_space = mock_op_split_space(
@@ -6861,8 +6859,8 @@ class TestResidencyEdgeInversion(unittest.TestCase):
             )
             consumer.division_space = self._tiled_consumer_space({0: [2]})
             consumer.residency_edges = {"p": self._edge()}
-            solver = SaCoOptimizingSolver([parent, consumer], 1 << 30, 128)
-            solver._load(solver.encode(None))
+            solver = SAFamilySolver([parent, consumer], 1 << 30, 128)
+            solver._load(solver.encode_buffers(None))
             solver._precompute_topology()
             parent_source, consumer_source = solver._sources
             for parent_splits, consumer_splits, resident in cases:

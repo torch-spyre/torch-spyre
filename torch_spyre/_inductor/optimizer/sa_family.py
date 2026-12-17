@@ -14,8 +14,9 @@
 
 """Joint work-division + LX-layout simulated-annealing engine.
 
-``SaCoOptimizingSolver`` is a third co-optimization engine alongside the
-substrate's CP-SAT and DFS solvers. It anneals the joint state ``(pi, W)``:
+``SAFamily`` is the second solver family beside ``OrToolsFamily``. It encodes the
+allocator's buffers into an :class:`AnnealModel` and anneals the joint state
+``(pi, W)`` over it:
 
 * ``pi`` -- the layout permutation, held in a *composed* (not subclassed)
   :class:`NativePermutationLayoutSolver` packer, because this loop mixes move
@@ -96,7 +97,6 @@ from torch_spyre._inductor.scratchpad.simulated_annealing import SolverToPermuta
 from torch_spyre._inductor.scratchpad.plan_solver import (
     BufferType,
     CoreDivisionBuffer,
-    CoreDivisionLayoutSolver,
     LifetimeBoundBuffer,
     RelayoutCharge,
     RelayoutCopyBuffer,
@@ -108,8 +108,9 @@ from torch_spyre._inductor.optimizer.family import (
     NodeDecision,
     Solution,
     SolveSettings,
+    register_family,
 )
-from torch_spyre._inductor.optimizer.family_buffers import write_decisions
+from torch_spyre._inductor.optimizer.hardware import Hardware
 from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.scratchpad.lx_relayout import ChosenRelayout
 from torch_spyre._C import NativePermutationLayoutSolver
@@ -147,7 +148,7 @@ def _positive_config(name: str) -> int:
 
 
 def _fixed_to_ns(score: int) -> float:
-    """A fixed-point score (see :meth:`SaCoOptimizingSolver._score`) in ns."""
+    """A fixed-point score (see :meth:`SAFamily._score`) in ns."""
     return score * 1000.0 / utils.US_FIXED_POINT_SCALE
 
 
@@ -241,7 +242,7 @@ def _split_key(key: tuple) -> tuple:
     is a *cost*, not a compatibility, and is not priced yet.)
 
     Only the tiling is dropped. A key carrying a fourth element is a menu
-    position disambiguated by :meth:`SaCoOptimizingSolver._build_sources`
+    position disambiguated by :meth:`SAFamily._build_sources`
     because it repeats an earlier entry's split map, and those two entries are
     physically distinct -- keeping them apart is exactly an edge's job, so the
     disambiguator survives the projection.
@@ -277,7 +278,7 @@ class DivisionConfig:
 
     ``menu_index`` is provenance: the position this config came from in its
     buffer's ``core_divisions``, or ``None`` for a *generated* config. Only the
-    write-back (see :meth:`SaCoOptimizingSolver._write_back`) and the
+    solution (see :meth:`SAFamily._solution`) and the
     objective's ``sym_division`` binding read it.
     """
 
@@ -583,7 +584,7 @@ class _GeneratedDivisions(_DivisionSource):
         so undividing a region would vanish exactly as the search gained room to
         over-divide it.
 
-        *Whether* to tile is priced: :meth:`SaCoOptimizingSolver._companion_bytes`
+        *Whether* to tile is priced: :meth:`SAFamily._companion_bytes`
         charges the full-extent companion an escaping op needs, so a tiling move
         is no longer accepted unconditionally. *How deep* to tile is priced
         only where the loop re-reads an operand whose index lacks the tiled
@@ -620,7 +621,7 @@ class _EdgeRelation:
     LX, and how a search propagates one across the edge.
 
     The engine asks this in two places: the residency gate
-    (:meth:`SaCoOptimizingSolver._eligible`), which needs the verdict for a
+    (:meth:`SAFamily._eligible`), which needs the verdict for a
     pair, and the recolor flood, which needs the division on the other end.
     """
 
@@ -774,7 +775,7 @@ class _ViewRelation(_EdgeRelation):
         return self._up[child.key]
 
 
-# The joint state ``(pi, W)`` as :meth:`SaCoOptimizingSolver._snapshot` takes it:
+# The joint state ``(pi, W)`` as :meth:`SAFamily._snapshot` takes it:
 # the packer, the division vector, the eligible count and mask, the relayout copies
 # switched on, and the ones eligible. Only ``_snapshot``, ``_copy_snapshot``,
 # ``_adopt`` and ``_adopt_child_result`` (which builds one by position) look inside.
@@ -793,7 +794,7 @@ class _RestartResult:
     """One anneal's outcome: its best-seen state and that state's score."""
 
     seed: int
-    score: int  # fixed point, as :meth:`SaCoOptimizingSolver._score` returns it
+    score: int  # fixed point, as :meth:`SAFamily._score` returns it
     steps: int  # steps run; below the budget when no move applied any more
     snapshot: _Snapshot
 
@@ -813,10 +814,10 @@ class _ChildResult:
     """
 
     seed: int
-    score: int  # fixed point, as :meth:`SaCoOptimizingSolver._score` returns it
+    score: int  # fixed point, as :meth:`SAFamily._score` returns it
     steps: int
     permutation: tuple[int, ...]
-    # :meth:`SaCoOptimizingSolver._resident_addresses` of the state.
+    # :meth:`SAFamily._resident_addresses` of the state.
     addresses: tuple[Optional[int], ...]
     # Per buffer, ``("menu", menu_index)`` for a config from its menu, else
     # ``("gen", division)`` for one its generated source made.
@@ -1040,10 +1041,15 @@ class AnnealNode:
 @dataclass
 class AnnealModel:
     """What the annealer moves through: one node per buffer, in the allocator's
-    order, which indexes the state, and the cost expression to minimize."""
+    order, which indexes the state, and the cost expression to minimize. It
+    posts no constraints, so it records no ``provenance`` or ``pruned`` table
+    entries; ``capacity`` is the LX the placement fits in, in bytes."""
 
     nodes: list[AnnealNode]
     cost_expr: Optional[sympy.Expr]
+    capacity: int
+    provenance: list = field(default_factory=list)
+    pruned: list = field(default_factory=list)
 
 
 def _node_of(buf: CoreDivisionBuffer) -> AnnealNode:
@@ -1082,37 +1088,41 @@ def _node_of(buf: CoreDivisionBuffer) -> AnnealNode:
     )
 
 
-class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
-    """SA joint core-division + LX-placement engine.
+class SAFamily:
+    """SA joint core-division + LX-placement engine, as a solver family
+    (``config.layout_solver == "simulated_annealing"`` with
+    ``co_optimizing_lx_planning``).
 
     Decides LX relayouts: the allocator hands it one ``RelayoutCopyBuffer`` per
     relayout group, the search switches each on or off, and a consumer reading
     a resident parent through a resident copy gets ``chosen_relayouts``.
 
-    The search is fully determined by the module constants above and by
-    ``config.sa_coopt_restarts`` and ``config.sa_coopt_steps_per_buffer``: the
-    result is the best of a fixed seed set, so it is bit-for-bit reproducible.
-    ``config.sa_coopt_parallel`` and the CPU count decide only where the
-    restarts run. There is nothing to configure per call.
+    One family serves a card: :meth:`encode` turns the allocator's buffers into
+    an :class:`AnnealModel` and :meth:`solve` anneals it, returning the
+    :class:`Solution` that ``write_decisions`` puts back on the buffers.
+
+    The search is fully determined by the module constants above, by the seed
+    and by ``config.sa_coopt_restarts`` and ``config.sa_coopt_steps_per_buffer``:
+    the result is the best of a fixed seed set, so it is bit-for-bit
+    reproducible. ``config.sa_coopt_parallel`` and the CPU count decide only
+    where the restarts run. :class:`SolveSettings` does not change it.
+
+    A family is single-use: ``encode`` and ``solve`` leave the state of one
+    solve on it, so make a fresh one per buffer set.
 
     Args:
-        buffers: the buffers to plan, in the allocator's order. Declared as
-            ``Sequence[LifetimeBoundBuffer]`` to match the base constructor the
-            allocator calls, but every buffer passed must be a
-            :class:`CoreDivisionBuffer` -- the engine reads each one's
-            ``core_divisions``, its residency relation to each parent
-            (``division_space`` and ``residency_edges`` where the allocator
-            built them, ``cd_parent_matches`` otherwise), and its cost symbols.
-
-            **Mutated in place, and their order is an index.** The returned list
-            is these same objects with ``chosen_division`` and ``address``
-            written back, so a caller needing the input preserved must copy
-            first. Position ``i`` is the index used by ``chosen``, by the packer's
-            permutation, and by the cost objective. Solvers are single-use:
-            construct a fresh one per buffer set.
-        size: scratchpad capacity in bytes.
-        alignment: placement alignment (128 = one Spyre stick).
+        hardware: the card; its LX capacity and alignment bound the placement.
+        seed: the first restart's seed, restart ``k`` running from ``seed + k``;
+            ``None`` takes the module's ``_SEED``.
     """
+
+    # The ``config.layout_solver`` value that selects this family.
+    SOLVER = "simulated_annealing"
+
+    # What the allocator asks of a solver before any solve.
+    @classmethod
+    def chooses_core_divisions(cls) -> bool:
+        return True
 
     @classmethod
     def supports_paired_buffers(cls) -> bool:
@@ -1138,26 +1148,16 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
     def ranks_auto_tilings_by_cost(cls) -> bool:
         return True
 
-    def __init__(
-        self,
-        buffers: Sequence[LifetimeBoundBuffer],
-        size: int,
-        alignment: int = 128,
-    ) -> None:
-        super().__init__(buffers, size, alignment)
-        # Narrowed from the contravariant parameter type (see the ``buffers``
-        # arg). Same objects as the base's ``self.buffers``, so write-back
-        # through either name is visible in both.
-        self._bufs: Sequence[CoreDivisionBuffer] = cast(
-            "list[CoreDivisionBuffer]", list(buffers)
-        )
-        # What the solve reads of them (set by :meth:`_load`): one node per
-        # buffer, in the same order. ``_bufs`` is only written back to.
+    def __init__(self, hardware: Hardware, seed: Optional[int] = None) -> None:
+        self.hardware = hardware
+        self.limit = hardware.lx_bytes
+        self.alignment = hardware.alignment
+        self._seed = seed
+        # What the solve reads (set by :meth:`_load`): one node per buffer, in
+        # the allocator's order, and the cost expression.
         self._nodes: list[AnnealNode]
         self._cost_expr: Optional[sympy.Expr] = None
-        # What the last solve decided; ``None`` until a solve.
-        self.solution: Optional[Solution] = None
-        # Built from ``cost_expr`` once ``plan_layout_and_core_divisions`` has it
+        # Built from ``cost_expr`` once the model is loaded
         # (see :meth:`_build_score_fn`); ``None`` until then, which also means
         # "no usable cost expression" -- the memory-only objective's signal.
         self._score_fn: Any = None
@@ -1174,7 +1174,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         self._best_score: int
         self._best_snap: _Snapshot
         # Per-restart (seed, score, steps), the winner's seed, and timing; the
-        # allocator copies it into the cost-expression dump.
+        # solution carries it to the cost-expression dump.
         self.last_solve_stats: dict = {}
         # The processes the restarts ran in, and the forked ones that failed
         # (set in _solve_restarts).
@@ -1194,30 +1194,20 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
 
     # -- public interface ----------------------------------------------------
 
-    def plan_layout(self, log_lx_usage: bool = False) -> list[LifetimeBoundBuffer]:
-        """Not supported: this engine is joint-only. :class:`MemoryPlanSolver`
-        declares it abstract, but placement-only annealing belongs to the
-        standalone layout-only annealer, and ``CoOptimizingAllocator`` only ever
-        calls :meth:`plan_layout_and_core_divisions`."""
-        raise NotImplementedError(
-            "SaCoOptimizingSolver is a joint core-division + placement engine; "
-            "use plan_layout_and_core_divisions, or "
-            "SimulatedAnnealingLayoutSolver for placement-only annealing."
+    def encode(
+        self, inputs: Sequence[LifetimeBoundBuffer], cost_expr: Optional[sympy.Expr]
+    ) -> AnnealModel:
+        """The model of ``inputs``, which must all be :class:`CoreDivisionBuffer`
+        in the allocator's order: a node per buffer, and ``cost_expr``. The
+        engine reads each one's ``core_divisions``, its residency relation to
+        each parent (``division_space`` and ``residency_edges`` where the
+        allocator built them, ``cd_parent_matches`` otherwise), and its cost
+        symbols."""
+        assert not any(b.paired_with for b in inputs), (
+            f"{type(self).__name__} does not support paired-buffer placement"
         )
-
-    def plan_layout_and_core_divisions(
-        self, cost_expr: Optional[sympy.Expr] = None
-    ) -> list[CoreDivisionBuffer]:
-        """Solve the joint ``(pi, W)`` state (:meth:`solve`) and write its
-        ``chosen_division`` / ``address`` / ``spill_reason`` back to each
-        buffer. Returns the solver's own buffers. Single-use: construct a fresh
-        solver per set.
-        """
-        if not self._bufs:
-            return list(self._bufs)
-        self.solution = self.solve(self.encode(cost_expr))
-        write_decisions(self.solution, self._bufs)
-        return list(self._bufs)
+        nodes = [_node_of(cast(CoreDivisionBuffer, buf)) for buf in inputs]
+        return AnnealModel(nodes, cost_expr, self.limit)
 
     def solve(self, model: AnnealModel, settings: Optional[SolveSettings] = None):
         """Anneal the joint ``(pi, W)`` state ``config.sa_coopt_restarts`` times
@@ -1231,8 +1221,9 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         if not self._nodes:
             return Solution()
         self._prepare()
+        first = _SEED if self._seed is None else self._seed
         start = time.perf_counter()
-        results = self._solve_restarts(range(_SEED, _SEED + restarts))
+        results = self._solve_restarts(range(first, first + restarts))
         wall_s = time.perf_counter() - start
         results.sort(key=lambda r: (r.score, r.seed))
         self._install(results[0])
@@ -1240,10 +1231,6 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
 
         self._log_tilings()
         return self._solution()
-
-    def encode(self, cost_expr: Optional[sympy.Expr]) -> AnnealModel:
-        """The model of this solver's buffers: a node per buffer, and ``cost_expr``."""
-        return AnnealModel([_node_of(buf) for buf in self._bufs], cost_expr)
 
     def _load(self, model: AnnealModel) -> None:
         """Make ``model`` what the solve reads."""
@@ -2610,12 +2597,6 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
             self._companion_bytes(resident) / self._hbm_bytes_per_us
         )
 
-    def off_expression_ns(self) -> dict[str, float]:
-        return dict(self.solution.off_expression_ns) if self.solution else {}
-
-    def score_ns(self) -> Optional[float]:
-        return self.solution.score_ns if self.solution else None
-
     def _score(self) -> int:
         """The shared objective for the current state, in integer fixed-point
         time units, over the buffers :meth:`_resident_indices` reports resident
@@ -3732,3 +3713,6 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
             return config.menu_index
         known = self._menus[idx].by_key.get(config.key)
         return None if known is None else known.menu_index
+
+
+register_family(SAFamily.SOLVER, SAFamily)

@@ -208,7 +208,7 @@ def test_cooptimizing_allocator_rejects_relayout_results_without_asserts():
     ]
     allocator = allocator_module.CoOptimizingAllocator(
         # Never built: the test hands _solve the mock directly.
-        layout_planning=allocator_module.SaCoOptimizingSolver,
+        layout_planning=allocator_module.SAFamily,
         size=0,
     )
     graph = SimpleNamespace(operations=[], get_output_names=lambda: [])
@@ -1612,7 +1612,7 @@ class TestSelectAllocator(unittest.TestCase):
         # driven by the SA co-optimizer. This is a *different class* from the
         # placement-only annealer below, not the same solver doing less work.
         from torch_spyre._inductor.optimizer.sa_family import (
-            SaCoOptimizingSolver,
+            SAFamily,
         )
         from torch_spyre._inductor.scratchpad.simulated_annealing import (
             SimulatedAnnealingLayoutSolver,
@@ -1623,7 +1623,7 @@ class TestSelectAllocator(unittest.TestCase):
         ):
             a = select_allocator()
             self.assertIsInstance(a, CoOptimizingAllocator)
-            self.assertEqual(a.layout_planning, SaCoOptimizingSolver)
+            self.assertEqual(a.layout_planning, SAFamily)
 
         # Without co-optimization the same config value selects the layout-only
         # annealer, placement-only.
@@ -1633,7 +1633,7 @@ class TestSelectAllocator(unittest.TestCase):
             a = select_allocator()
             self.assertIs(type(a), ScratchpadAllocator)
             self.assertEqual(a.layout_planning, SimulatedAnnealingLayoutSolver)
-            self.assertNotEqual(a.layout_planning, SaCoOptimizingSolver)
+            self.assertNotEqual(a.layout_planning, SAFamily)
 
         with ts_inductor_config.patch(
             layout_solver="bogus", co_optimizing_lx_planning=False
@@ -1743,7 +1743,7 @@ class TestSolverCapabilities(unittest.TestCase):
             OrToolsFamily,
         )
         from torch_spyre._inductor.optimizer.sa_family import (
-            SaCoOptimizingSolver,
+            SAFamily,
         )
         from torch_spyre._inductor.scratchpad.simulated_annealing import (
             SimulatedAnnealingLayoutSolver,
@@ -1755,7 +1755,7 @@ class TestSolverCapabilities(unittest.TestCase):
             FirstFitLayoutSolver: none,
             BestFitLayoutSolver: none,
             SimulatedAnnealingLayoutSolver: none,
-            SaCoOptimizingSolver: {
+            SAFamily: {
                 **joint,
                 "decides_lx_relayouts": True,
                 "generates_divisions": True,

@@ -64,7 +64,7 @@ from torch_spyre._inductor.scratchpad.allocator import (
 )
 from tests.inductor.ortools_family_solver import OrToolsFamilySolver
 from torch_spyre._inductor.optimizer.cost import relayout_charge
-from torch_spyre._inductor.optimizer.sa_family import SaCoOptimizingSolver
+from tests.inductor.sa_family_solver import SAFamilySolver
 from torch_spyre._inductor.optimizer.sa_family import logger as sa_logger
 from torch_spyre._inductor.scratchpad.lx_relayout import (
     ChosenRelayout,
@@ -301,7 +301,7 @@ def _objective(buffers, spill_ns=None) -> sympy.Expr:
     return expr
 
 
-_ENGINES = {"cpsat": OrToolsFamilySolver, "annealer": SaCoOptimizingSolver}
+_ENGINES = {"cpsat": OrToolsFamilySolver, "annealer": SAFamilySolver}
 
 
 @pytest.fixture(params=sorted(_ENGINES))
@@ -1025,8 +1025,8 @@ def _primed_annealer(buffers, size=64, expr="default"):
     test can drive the relayout machinery directly."""
     if expr == "default":
         expr = _objective(buffers)
-    solver = SaCoOptimizingSolver(buffers, size, alignment=1)
-    solver._load(solver.encode(expr))
+    solver = SAFamilySolver(buffers, size, alignment=1)
+    solver._load(solver.encode_buffers(expr))
     solver._score_fn = solver._build_score_fn(expr)
     solver._rng = random.Random(0)
     solver._precompute_topology()
@@ -1134,7 +1134,7 @@ def test_annealer_parallel_restarts_carry_the_copies_switched_on():
 
     def solve(parallel):
         buffers = _chain(1000.0)
-        solver = SaCoOptimizingSolver(buffers, 64, alignment=1)
+        solver = SAFamilySolver(buffers, 64, alignment=1)
         with config.patch(sa_coopt_restarts=4, sa_coopt_parallel=parallel, num_cpus=2):
             out = solver.plan_layout_and_core_divisions(
                 _objective(buffers, {"M": 20000.0})
@@ -1570,7 +1570,7 @@ def test_annealer_state_stays_consistent_through_a_full_anneal(bufs, spill):
     state adopted), the incremental eligible count and the tracked eligible
     copies must still equal a recount."""
     buffers = bufs()
-    solver = SaCoOptimizingSolver(buffers, 64, alignment=1)
+    solver = SAFamilySolver(buffers, 64, alignment=1)
     solver.plan_layout_and_core_divisions(_objective(buffers, spill))
     _assert_eligible_count(solver)
 
