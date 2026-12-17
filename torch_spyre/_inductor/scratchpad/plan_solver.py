@@ -221,7 +221,7 @@ class TileSpec:
     Ordered -- where the core-division splits are dicts and so order-free --
     because tile levels *nest*: swapping two levels is a different plan. Frozen
     and hashable. The empty spec is *untiled*, and is the inert default every
-    :class:`CoreDivision` carries unless a solver chose otherwise.
+    :class:`CoreDivisionAndTiling` carries unless a solver chose otherwise.
     """
 
     axes: tuple[TileAxis, ...] = ()
@@ -299,7 +299,7 @@ class TileSpec:
 
 
 @dataclass
-class CoreDivision:
+class CoreDivisionAndTiling:
     """One permissible core-division of a buffer's producing op.
 
     ``splits`` is keyed by the producer's iteration symbols -- one entry per
@@ -360,7 +360,7 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
     fields, so they stay on this subclass rather than the shared base.
     """
 
-    core_divisions: list[CoreDivision] = field(default_factory=list)
+    core_divisions: list[CoreDivisionAndTiling] = field(default_factory=list)
     # Producer buffer names; defines the producer->consumer edges for matching.
     parents: list[str] = field(default_factory=list[str])
     # parent_buf_name -> (parent_div_idx, this_div_idx) pairs that induce the
@@ -1004,7 +1004,7 @@ def build_relayout_copy(
         uses=sorted({consumer_ticks[c.consumer] for c in ordered}),
         # A copy has no reduction axis.
         core_divisions=[
-            CoreDivision(
+            CoreDivisionAndTiling(
                 splits={"relayout_copy": num_cores}, reduction_syms=frozenset()
             )
         ],

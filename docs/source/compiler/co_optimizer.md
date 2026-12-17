@@ -318,7 +318,7 @@ the residency the tiling makes possible. Either way there is one solve: once it 
 the graph is physically rewritten to apply it, the divisions the solve chose are committed onto
 the tiled graph's ops, and the placement stands.
 
-**Status: landed for both solvers, off by default.** `CoreDivision.tiling`
+**Status: landed for both solvers, off by default.** `CoreDivisionAndTiling.tiling`
 / `min_footprint` in `plan_solver.py` account for a tiling if one is present, and
 `scratchpad/coarse_tiling.py`'s `apply_tilings` — taking a `TileSpec` and lowering it to
 `DimHint`s — applies the chosen tilings, both shared by the two solvers:
@@ -587,8 +587,8 @@ Open items from drafting this page that are worth resolving before calling it do
   against it: `test_solver_auto_coarse_tiling.py`'s MLP stays untiled under simulated annealing
   (`sa_may_stay_untiled`). How closely the tile-count symbols track the device is not covered
   by the sweep plan (see the sweep-coverage item above).
-- The existing docs use "tiling" for two different things — `CoreDivision.tiling` (coarse
-  tiling proper, a `TileSpec`), and `scratchpad_planning.md`'s co-optimization section calling
+- The existing docs use "tiling" for two different things —
+  `CoreDivisionAndTiling.tiling` (coarse tiling proper, a `TileSpec`), and `scratchpad_planning.md`'s co-optimization section calling
   core-division splits for matmuls "the matmuls' tilings." The code no longer does:
   `sa_cooptimizer.py`'s `_flood_region`, whose division-menu index parameter was named `tiling`,
   now takes a `DivisionConfig`. Worth a terminology pass across the documents, so

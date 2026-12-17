@@ -41,6 +41,7 @@ from ..logging_utils import get_inductor_logger
 from ..propagate_hints import DimHint
 from ..pass_utils import op_out_coords, host_coordinates, indirect_sizes_from_op
 from ..ir import FixedTiledLayout
+from ..loop_node import all_ops
 from .coarse_tile import _loop_var_to_reduction_ranges_pos
 from .span_overflow_hint_analysis import (
     SpanOverflowTilePlan,
@@ -474,7 +475,7 @@ def span_overflow_groups(
     # entry, so both sets guard the same conflict checks below.
     loop_tiled_producers: set[str] = {
         op.get_name()
-        for op in graph.operations
+        for op in all_ops(graph.operations)
         if isinstance(op, ComputedBuffer) and getattr(op, "dim_hints", [])
     }
     _PwDims = tuple[tuple[int, int, bool], ...]
@@ -536,7 +537,7 @@ def span_overflow_groups(
         current_signature = None
         current_root_is_reduction = False
 
-    for op in graph.operations:
+    for op in all_ops(graph.operations):
         if not isinstance(op, ComputedBuffer):
             flush_current_group()
             continue
