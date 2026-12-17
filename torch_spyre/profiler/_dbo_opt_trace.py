@@ -51,6 +51,11 @@ _RUN_TID = 0  # the "dbo-opt run" row; real thread ids are never 0
 _installed = False
 _install_lock = threading.Lock()
 _told_nothing_added = False
+# How far a pass may fall outside its run's span before the two clocks are taken
+# to disagree: the span is measured around the dbo-opt process, so its passes are
+# inside it, give or take a wall-clock step.
+_PASS_CLOCK_SLACK_NS = 10**9
+_told_pass_clock = False
 
 
 def _is_num(value: Any) -> bool:
@@ -99,6 +104,40 @@ def _load_passes(path: str) -> list[dict]:
     return passes
 
 
+def _check_pass_clock(
+    record: str, passes: list[dict], start_ns: int, end_ns: int
+) -> None:
+    """Warn, once per process, when a run's passes fall outside its span.
+
+    The passes are placed on the assumption that dbo-opt writes ``ts`` in
+    microseconds since the epoch, the clock a profiler trace is on; nothing else
+    checks that. The span, measured around the same run by torch-spyre on the
+    wall clock, is a cross-check: passes outside it mean dbo-opt's clock is
+    another one, and its passes land elsewhere in the trace than they ran.
+    """
+    global _told_pass_clock
+    if _told_pass_clock:
+        return
+    first_ns = min(p["ts"] for p in passes) * 1e3
+    last_ns = max(p["ts"] + p["dur"] for p in passes) * 1e3
+    if (
+        first_ns >= start_ns - _PASS_CLOCK_SLACK_NS
+        and last_ns <= end_ns + _PASS_CLOCK_SLACK_NS
+    ):
+        return
+    _told_pass_clock = True
+    _log.warning(
+        "dbo-opt record %s: its passes (%.3f to %.3f s since the epoch) are not "
+        "inside its run (%.3f to %.3f s), so dbo-opt's pass trace is likely not "
+        "on the wall clock and its passes are misplaced in the trace",
+        record,
+        first_ns / 1e9,
+        last_ns / 1e9,
+        start_ns / 1e9,
+        end_ns / 1e9,
+    )
+
+
 def _collect_runs(
     root: str,
     rank: str,
@@ -141,6 +180,8 @@ def _collect_runs(
                 if not inside(start_ns, end_ns):
                     continue
                 passes = _load_passes(passes_path) if has_passes and with_passes else []
+                if passes:
+                    _check_pass_clock(record.path, passes, start_ns, end_ns)
             else:
                 passes = _load_passes(passes_path) if has_passes else []
                 if not passes:

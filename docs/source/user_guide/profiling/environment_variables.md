@@ -377,8 +377,9 @@ outside the Inductor and Spyre kernel caches, so cache entries are never
 changed, and wherever Inductor puts its cache for a compile (with
 `TORCHINDUCTOR_FORCE_DISABLE_CACHES`, a new directory each time). A trace gets
 only the runs of the process that exports it, however many processes share the
-machine (a forked child records apart from its parent); the records of earlier
-processes stay until you remove them.
+machine (a forked child records apart from its parent). Records are never
+removed: delete a `<pid>-<ns>` directory once its process has exited, or all of
+`<temp dir>/spyre-pass-timing-<uid>` when no process of yours is recording.
 
 A kernel found in the Spyre kernel cache (`SPYRE_KERNEL_CACHE=1`) runs no
 `dbo-opt` and records nothing; an Inductor FX graph cache hit still runs

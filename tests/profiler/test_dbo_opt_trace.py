@@ -35,6 +35,12 @@ BASE_NS = 1_700_000_000_000_000_000  # the synthetic trace's baseTimeNanoseconds
 S = 10**9
 
 
+@pytest.fixture(autouse=True)
+def _pass_clock_unwarned(monkeypatch):
+    """The pass-clock warning is once per process: each test starts unwarned."""
+    monkeypatch.setattr(_dbo_opt_trace, "_told_pass_clock", False)
+
+
 def _write(path: Path, obj) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(obj))
@@ -300,6 +306,27 @@ def test_a_failure_never_fails_the_export(tmp_path, fresh_hook, caplog):
         prof.export_chrome_trace(str(trace))
     assert any(e.get("name") == "aten::add" for e in _read(trace))
     assert "dbo-opt runs not added" in caplog.text
+
+
+def test_passes_off_the_wall_clock_are_warned_about_once(tmp_path, caplog):
+    """A pass trace whose ts is not epoch microseconds (here: seconds since some
+    other zero, as a steady clock gives) lies outside its run's span. Its runs are
+    still added, but once per process a warning says the passes are misplaced;
+    passes inside their span, given a second of slack, say nothing."""
+    root, trace = tmp_path / "records", tmp_path / "trace.json"
+    _trace(trace)
+    _span(root, "k_ok", "b0", "0", 1.0, 2.0)
+    _passes(root, "k_ok", "b0", "0", 2.5)  # within the slack
+    for i in (1, 2):
+        _span(root, f"k_{i}", f"b{i}", "0", 3.0 + i, 3.5 + i)
+        _passes(root, f"k_{i}", f"b{i}", "0", 3.1 + i, base_ns=0)
+    with caplog.at_level(logging.WARNING, logger=_dbo_opt_trace.__name__):
+        assert _dbo_opt_trace.add_backend_runs(str(trace), str(root), "0") == 3
+    told = [
+        r.getMessage() for r in caplog.records if "not inside its run" in r.getMessage()
+    ]
+    assert len(told) == 1
+    assert "k_1" in told[0] and "k_ok" not in told[0]
 
 
 def test_only_this_process_runs_are_added(tmp_path):
