@@ -66,6 +66,7 @@ from torch_spyre._inductor.pass_utils import (
     stick_dims,
 )
 from torch_spyre._inductor.optimizer.division_frame import DivisionFrame
+from torch_spyre._inductor.optimizer.steps import Restickify
 from torch_spyre._inductor.optimizer.flags import PortFact, Restriction, common, union
 from torch_spyre._inductor.optimizer.graph import (
     InPort,
@@ -416,6 +417,7 @@ class PointwiseNode(ComputeNode):
         ComputeNode.COMMON_RESTRICTIONS
         | Restriction.WHOLE_STICKS
         | Restriction.POINTWISE_STICKS
+        | Restriction.RESTICKIFY_PADDING_UNSPLIT
     )
     inputs: tuple[InPort, ...]
 
@@ -440,7 +442,10 @@ class ScanNode(PointwiseNode):
     """A prefix scan: it reads and writes as a pointwise op does, and the dim it
     runs along stays on one core (the op's split domain says which)."""
 
-    RESTRICTIONS = PointwiseNode.RESTRICTIONS | Restriction.SCAN_AXIS_UNSPLIT
+    # A scan is not an ``ir.Pointwise``, so the restickify rule never applied to it.
+    RESTRICTIONS = (
+        PointwiseNode.RESTRICTIONS & ~Restriction.RESTICKIFY_PADDING_UNSPLIT
+    ) | Restriction.SCAN_AXIS_UNSPLIT
     # The iteration symbol the scan runs along, or the ``Unsupported`` that finding
     # it raised; ``None`` for an op the work-division pass does not divide.
     scan_symbol: "sympy.Symbol | Unsupported | None" = None
@@ -652,6 +657,7 @@ class GatherNode(ComputeNode):
         ComputeNode.COMMON_RESTRICTIONS
         | Restriction.WHOLE_STICKS
         | Restriction.INDIRECT_ACCESS
+        | Restriction.RESTICKIFY_PADDING_UNSPLIT
     )
     table: InPort
     index: InPort
@@ -749,5 +755,5 @@ class ScatterNode(ComputeNode):
 # The card's op classes decide the restrictions here. For more than one card each
 # node should instead hold a card-side OpCard, chosen by the op factory, carrying
 # the restrictions and the behaviour that varies by card. See #7321.
-def restrictions(node: ComputeNode) -> Restriction:
+def restrictions(node: ComputeNode | Restickify) -> Restriction:
     return type(node).RESTRICTIONS

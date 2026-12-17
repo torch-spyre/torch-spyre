@@ -599,7 +599,8 @@ def test_a_card_that_swaps_the_matmul_class_changes_only_matmul_nodes(ir, monkey
             PointwiseNode,
             Restriction.WHOLE_STICKS
             | Restriction.POINTWISE_STICKS
-            | Restriction.PADDED_REDUCTION_UNSPLIT,
+            | Restriction.PADDED_REDUCTION_UNSPLIT
+            | Restriction.RESTICKIFY_PADDING_UNSPLIT,
         ),
         (
             MatmulNode,
@@ -624,7 +625,8 @@ def test_a_card_that_swaps_the_matmul_class_changes_only_matmul_nodes(ir, monkey
             GatherNode,
             Restriction.WHOLE_STICKS
             | Restriction.INDIRECT_ACCESS
-            | Restriction.PADDED_REDUCTION_UNSPLIT,
+            | Restriction.PADDED_REDUCTION_UNSPLIT
+            | Restriction.RESTICKIFY_PADDING_UNSPLIT,
         ),
         (
             ScatterNode,
@@ -641,9 +643,11 @@ def test_each_compute_class_carries_the_planned_restrictions(
     assert restrictions(factory.make(OPS[node_class](ir))) == expected
 
 
-def test_a_scan_adds_one_restriction_to_the_pointwise_ones():
+def test_a_scan_swaps_the_restickify_rule_for_its_own_in_the_pointwise_ones():
+    # A scan is not an ``ir.Pointwise``, so the restickify rule never judged it.
     scan = restrictions(hand_node(ScanNode, name="scan", inputs=()))
-    assert scan == restrictions(hand_node(PointwiseNode, name="add", inputs=())) | (
+    pointwise = restrictions(hand_node(PointwiseNode, name="add", inputs=()))
+    assert scan == (pointwise & ~Restriction.RESTICKIFY_PADDING_UNSPLIT) | (
         Restriction.SCAN_AXIS_UNSPLIT
     )
 

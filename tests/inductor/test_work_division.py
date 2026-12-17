@@ -212,7 +212,6 @@ from torch_spyre._inductor.work_division_constraints import (
     direct_read_source_stick_split_domains,
     overlapping_coordinate_extents,
     overlapping_window_split_domains,
-    restickify_padding_blocked_vars,
 )
 from torch_spyre._inductor.wsr.enumerate_tilings import (
     TilingSpace,
@@ -3149,6 +3148,50 @@ class TestRestrictionsHold(unittest.TestCase):
         self.assertEqual(_restrictions_hold(graph, SPYRE_V1), [])
 
 
+class TestRestrictionsHoldOnAPinnedRestickify(unittest.TestCase):
+    """A restickify the builder made a step is judged by the same padding rule."""
+
+    def _graph_with(self, factor):
+        from torch_spyre._inductor.optimizer.steps import Restickify
+
+        old_stick, new_stick = _isym("old_stick"), _isym("new_stick")
+        input_td = _tensor_dep("src", (128, 96), (new_stick, old_stick))
+        output_td = _tensor_dep("dst", (96, 128), (old_stick, new_stick))
+        axes = (
+            Axis(old_stick, sympy.Integer(96)),
+            Axis(new_stick, sympy.Integer(128)),
+        )
+        step = Restickify(
+            name="restickify",
+            axes=axes,
+            core_division=CoreDivision(((axes[0], factor),)),
+            division_frame=DivisionFrame(
+                it_space={old_stick: 96, new_stick: 128},
+                it_space_adjusted={old_stick: 96, new_stick: 128},
+                output_td=output_td,
+                input_tds=[input_td],
+                stick_vars={old_stick: 64, new_stick: 64},
+                reduction_vars=[],
+            ),
+            pinned=True,
+            position=0,
+        )
+        graph = SpyreOptimizationGraph()
+        graph.add_pinned_step(step)
+        return graph
+
+    def test_a_split_unaligned_stick_dim_is_reported(self):
+        graph = self._graph_with(2)
+        with patch.object(sog_rules, "is_restickify_coords", return_value=True):
+            found = _restrictions_hold(graph, SPYRE_V1)
+        self.assertEqual([v.rule for v in found], ["RESTICKIFY_PADDING_UNSPLIT"])
+
+    def test_an_unsplit_one_is_not(self):
+        graph = self._graph_with(1)
+        with patch.object(sog_rules, "is_restickify_coords", return_value=True):
+            self.assertEqual(_restrictions_hold(graph, SPYRE_V1), [])
+
+
 class TestConvSpatialBlockedVars(unittest.TestCase):
     _PLACEHOLDER_TD = _tensor_dep("conv_placeholder", (128,), (_isym("_conv"),))
 
@@ -3337,17 +3380,32 @@ class TestFinalMappingConstraints(unittest.TestCase):
             sympy.floor(new_stick / 64),
             sympy.Mod(new_stick, 64),
         ]
-        result = restickify_padding_blocked_vars(
+        node = _rule_node(PointwiseNode, inputs=())
+        result = splits_while_stuck(
+            node,
+            Restriction.RESTICKIFY_PADDING_UNSPLIT,
             _make_context(
                 op,
                 output_td,
                 input_tds=[input_td],
                 it_space={old_stick: 96, new_stick: 128},
                 stick_vars={old_stick: 64, new_stick: 64},
-            )
+                node=node,
+            ),
         )
 
         self.assertEqual(result.blocked, {old_stick})
+
+    def test_a_pinned_restickify_step_carries_the_same_rule(self):
+        from torch_spyre._inductor.optimizer.steps import Restickify
+
+        self.assertIn(
+            Restriction.RESTICKIFY_PADDING_UNSPLIT, sog_nodes.restrictions(Restickify())
+        )
+        for node_class in (PointwiseNode, GatherNode):
+            self.assertIn(
+                Restriction.RESTICKIFY_PADDING_UNSPLIT, node_class.RESTRICTIONS
+            )
 
 
 class TestDepthwiseConvWindowBlocked(unittest.TestCase):
