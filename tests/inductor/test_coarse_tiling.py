@@ -8838,6 +8838,9 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         from collections import namedtuple
 
         from torch_spyre._inductor.optimizer import buffer_reader as reader_module
+        from torch_spyre._inductor.optimizer import (
+            division_menus as division_menus_module,
+        )
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
         from torch_spyre._inductor.scratchpad import utils as utils_module
         from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
@@ -8936,7 +8939,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             built = allocator._build_cd_bound_buffers(
                 graph,
                 in_place,
-                allocator_module._DivisionMap(divisions, set()),
+                division_menus_module.DivisionMap(divisions, set()),
                 program=LoopProgram(graph.operations, input_names=()),
             )
 

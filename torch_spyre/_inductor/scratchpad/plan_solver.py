@@ -290,7 +290,7 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
     residency_edges: dict[str, "ResidencyEdge"] = field(default_factory=dict)
     # This buffer's producing op's legal divisions as a space to move in --
     # ``core_divisions`` without materializing it. ``None`` where the allocator
-    # built none (see ``allocator._DivisionMap``).
+    # built none (see ``DivisionMap``).
     division_space: Optional["OpSplitSpace"] = None
     # Index of this buffer's producing operation in ``graph.operations``, which
     # is what a coarse-tiling *run* is measured over: a group has to occupy one
