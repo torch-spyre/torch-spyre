@@ -348,11 +348,10 @@ def _per_iteration(f) -> dict:
     the op's own figure, as the per-op effective-bandwidth path charges it; the bundle
     path charges a graph input shared by several ops once, so there the ops' figures can
     add up to more. That function's scope is deliberately narrow -- an input of a matmul
-    whose
-    loop tiles an OUTPUT dim -- because under REDUCTION tiling ``loop_factor > 1`` means
-    the opposite thing: each iteration consumes a fresh K-slice, so those inputs advance
-    and it is only the accumulator that is re-touched. Reporting those as re-fetched
-    would be wrong, not merely uncharged.
+    whose loop tiles an OUTPUT dim -- because under REDUCTION tiling ``loop_factor > 1``
+    means the opposite thing: each iteration consumes a fresh K-slice, so those inputs
+    advance and it is only the accumulator that is re-touched. Reporting those as
+    re-fetched would be wrong, not merely uncharged.
     """
     trip = max(1, int(getattr(f, "loop_trip", 1) or 1))
     return {

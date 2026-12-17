@@ -2104,7 +2104,11 @@ def _larger_use(kept, new):
 
 
 def _arg_loop_repeat_bytes(o, a):
-    """One read's repeats: an HBM, non-replica input of an output-tiled matmul."""
+    """One read's repeats: an HBM, non-replica input of an output-tiled matmul.
+
+    ``loop_factor`` comes from ``cost_features._loop_factor_for_index``, whose
+    ``Expr.coeff`` test can miss an advance; #6675 tracks moving it onto
+    ``loop_facts``."""
     if not getattr(o, "is_matmul", False):
         return 0
     lf = getattr(a, "loop_factor", 1) or 1
@@ -2139,6 +2143,11 @@ def _loop_reread_base_bytes(ops: list, p: "CostParams"):
     ``R`` scales each arg by its ``loop_factor``, so it holds every pass. With
     ``loop_reread_scale`` set, the repeats leave ``R`` here and are charged once by
     the fitted term; at 0 (the scratchpad allocator) ``R`` keeps them.
+
+    Non-matmul repeats (``_loop_repeated_read_excess_ns``) stay in ``R`` and add
+    only an excess over peak. Matmul repeats leave ``R`` because
+    ``loop_reread_scale`` was fitted as a full per-byte price, with the repeats
+    kept out of ``R`` (the form before #3810).
     """
     if not p.loop_reread_scale:
         return 0
