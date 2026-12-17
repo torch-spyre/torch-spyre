@@ -234,11 +234,11 @@ void SpyreTensorLayout::set_constant_padding(double value) {
   // element encoding changes it. Ops that change the arrangement (dl16->fp32)
   // forward the padding as it is.
   switch (this->device_dtype) {
-    case DataFormats::SEN169_FP16:
+    case deeptools::DataFormats::SEN169_FP16:
       value = deeptools::Fp16BinToFloat(
           deeptools::FloatToFp16Bin(static_cast<float>(value)));
       break;
-    case DataFormats::IEEE_FP32:
+    case deeptools::DataFormats::IEEE_FP32:
       value = static_cast<float>(value);
       break;
     default:

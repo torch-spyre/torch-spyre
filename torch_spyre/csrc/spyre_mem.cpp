@@ -2939,8 +2939,8 @@ void record_padding_after_write(const at::Tensor& tensor,
   if (device_elems <= tensor.numel()) return;
   const bool supported =
       stl.element_arrangement == ElementArrangement::STANDARD &&
-      (stl.device_dtype == DataFormats::SEN169_FP16 ||
-       stl.device_dtype == DataFormats::IEEE_FP32);
+      (stl.device_dtype == deeptools::DataFormats::SEN169_FP16 ||
+       stl.device_dtype == deeptools::DataFormats::IEEE_FP32);
   if (value.has_value() && supported && covers_whole_allocation(tensor, impl)) {
     stl.set_constant_padding(*value);
   } else {

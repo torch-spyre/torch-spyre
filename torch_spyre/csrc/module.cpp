@@ -625,24 +625,24 @@ PYBIND11_MODULE(_C, m) {
            py::arg("host_size"), py::arg("host_strides"), py::arg("dtype"),
            py::arg("dim_order"),
            py::arg("element_arrangement") = spyre::ElementArrangement::STANDARD)
-      .def(
-          py::init([](std::vector<int64_t> device_size,
-                      std::vector<int64_t> stride_map, DataFormats device_dtype,
-                      std::map<std::vector<int64_t>, int64_t> valid_elements,
-                      spyre::ElementArrangement element_arrangement,
-                      std::optional<double> padding_value) {
-            spyre::SpyreTensorLayout stl(
-                std::move(device_size), std::move(stride_map), device_dtype,
-                std::move(valid_elements), element_arrangement);
-            if (padding_value.has_value()) {
-              stl.set_constant_padding(*padding_value);
-            }
-            return stl;
-          }),
-          py::arg("device_size"), py::arg("stride_map"),
-          py::arg("device_dtype"), py::arg("valid_elements"),
-          py::arg("element_arrangement") = spyre::ElementArrangement::STANDARD,
-          py::arg("padding_value") = py::none())
+      .def(py::init([](std::vector<int64_t> device_size,
+                       std::vector<int64_t> stride_map,
+                       deeptools::DataFormats device_dtype,
+                       std::map<std::vector<int64_t>, int64_t> valid_elements,
+                       spyre::ElementArrangement element_arrangement,
+                       std::optional<double> padding_value) {
+             spyre::SpyreTensorLayout stl(
+                 std::move(device_size), std::move(stride_map), device_dtype,
+                 std::move(valid_elements), element_arrangement);
+             if (padding_value.has_value()) {
+               stl.set_constant_padding(*padding_value);
+             }
+             return stl;
+           }),
+           py::arg("device_size"), py::arg("stride_map"),
+           py::arg("device_dtype"), py::arg("valid_elements"),
+           py::arg("element_arrangement") = spyre::ElementArrangement::STANDARD,
+           py::arg("padding_value") = py::none())
       .def(py::init<std::vector<int64_t>, std::vector<int64_t>,
                     deeptools::DataFormats,
                     std::map<std::vector<int64_t>, int64_t>,
@@ -724,7 +724,8 @@ PYBIND11_MODULE(_C, m) {
               }
               auto stl = spyre::SpyreTensorLayout(
                   t[1].cast<std::vector<int64_t>>(),
-                  t[2].cast<std::vector<int64_t>>(), t[3].cast<DataFormats>(),
+                  t[2].cast<std::vector<int64_t>>(),
+                  t[3].cast<deeptools::DataFormats>(),
                   t[5].cast<std::map<std::vector<int64_t>, int64_t>>(),
                   t[4].cast<spyre::ElementArrangement>());
               stl.padding = t[6].cast<spyre::PADDING>();
