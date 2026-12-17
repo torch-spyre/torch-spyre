@@ -27,7 +27,7 @@ from .errors import Unsupported
 from .ir import FixedTiledLayout, SpyreEmptyFallback
 from .loop_facts import enclosing_loops, is_looped
 from .read_copy_elision import ReadCopyElisionRecord
-from .loop_node import move_after, move_before
+from .loop_node import OpsView, all_ops, flat_view, move_after, move_before
 from .optimize_restickify import AnyInNode, EdgeCostMap
 from .logging_utils import get_inductor_logger
 from .pass_utils import (
@@ -382,7 +382,7 @@ def make_per_edge_inner_fn(orig_fn, swaps, name_map, canonical_args, moved_terms
 def insert_restickify_on_node_inputs(
     op: ComputedBuffer,
     resticks_needed: list[RestickifyArgInfo],
-    operations: list[Operation],
+    operations: list[Operation] | OpsView,
 ) -> None:
     """Insert restickify nodes before op for each incompatible input, and patch
     op's inner_fn in place to read the new buffer names. op stays the same
@@ -506,7 +506,7 @@ def insert_restickify(graph: GraphLowering) -> None:
     if not hasattr(graph, "restickify_plan"):
         return
     restickify_plan: dict[str, list[RestickifyArgInfo]] = graph.restickify_plan
-    operations = graph.operations
+    operations = flat_view(graph.operations)
 
     for op in list(
         operations
@@ -528,7 +528,7 @@ def finalize_layouts(graph: GraphLowering) -> None:
     - Schedule restickifies: for each input edge where the committed input STL is
       incompatible with what the op requires, record a restickify in the plan.
     """
-    operations = graph.operations
+    operations = flat_view(graph.operations)
     for name in graph.graph_input_names:
         tensor_box = graph.graph_inputs[name]
         if (
@@ -843,7 +843,7 @@ def insert_post_mutation_restickify(graph: GraphLowering) -> None:
 
     arg0_1 is returned unchanged so DCI still reads from the same memory address.
     """
-    operations = graph.operations
+    operations = flat_view(graph.operations)
     tagged_ops = [op for op in operations if hasattr(op, "_restickify_plan")]
     if not tagged_ops:
         return
@@ -952,7 +952,7 @@ def validate_no_restickify_on_mutation_targets(graph: GraphLowering) -> None:
         "validate_no_restickify_on_mutation_targets must run after insert_restickify"
     )
     restickify_plan: dict[str, list[RestickifyArgInfo]] = graph.restickify_plan
-    for op in graph.operations:
+    for op in all_ops(graph.operations):
         if not isinstance(op, ComputedBuffer):
             continue
         layout = op.get_layout()
