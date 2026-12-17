@@ -23,6 +23,7 @@ from torch_spyre._inductor.optimizer.graph import (
     SpyreOptimizationGraph,
 )
 from torch_spyre._inductor.optimizer.steps import Relayout
+from torch_spyre._inductor.optimizer.symbols import Sym
 
 logger = get_inductor_logger("scratchpad.plan_solver")
 
@@ -41,19 +42,19 @@ def solved_bindings(buffers: Sequence[Box]) -> dict:
     same reading the annealer applies to a candidate plan."""
     bindings: dict = {}
     for buf in buffers:
-        bindings[buf.sym_is_lx] = 1 if buf.address is not None else 0
+        bindings[Sym.is_lx(buf.name)] = 1 if buf.address is not None else 0
         chosen = buf.chosen_division
         divisions = buf.core_divisions
         if chosen is None or not divisions or not 0 <= chosen < len(divisions):
             continue
-        bindings[buf.sym_division] = chosen
+        bindings[Sym.division(buf.name)] = chosen
         splits = divisions[chosen].splits
-        for key, sym in buf.sym_core_divs.items():
+        for key, sym in Sym.core_divs(buf).items():
             bindings[sym] = splits.get(key, 1)
         tiling = divisions[chosen].tiling
-        for key, sym in buf.sym_tile_counts.items():
+        for key, sym in Sym.tile_counts(buf).items():
             bindings[sym] = tiling.count_for(key)
-        for dim, sym in buf.sym_paddings.items():
+        for dim, sym in Sym.paddings(buf).items():
             bindings[sym] = buf.padding(dim, tiling)
     return bindings
 

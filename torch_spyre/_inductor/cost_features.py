@@ -382,7 +382,7 @@ def _candidate_loop_factor(index, levels) -> int:
 def _tiled_flag(counts):
     """Whether any of ``counts`` actually tiles its axis (is > 1): a bool when
     the counts are concrete, else a sympy condition over the solver's
-    tile-count symbols (``Box.sym_tile_counts``)."""
+    tile-count symbols (``Sym.tile_counts``)."""
     flag = sympy.Or(*(sympy.Gt(count, 1) for count in counts))
     if flag in (sympy.true, sympy.false):
         return bool(flag)
@@ -1362,7 +1362,7 @@ def extract_op_features(
     ``sym_padding`` goes with it: output loop variable -> how much further
     than the device extent the candidate tiling runs the op along the dim it
     tiles, a ratio of at least 1, concrete or ``1 + padding / device extent``
-    over the solver's padding symbols (``Box.sym_paddings``),
+    over the solver's padding symbols (``Sym.paddings``),
     which stay small enough for CP-SAT's products. A count that does not
     divide its range makes every tile ``ceil(extent / count)`` long, so the
     last runs into padding (#741 stage 2): the op computes and writes that much

@@ -75,6 +75,7 @@ from torch_spyre._inductor.optimizer.builder import (
 )
 from torch_spyre._inductor.optimizer.steps import Relayout
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
+from torch_spyre._inductor.optimizer.symbols import Sym
 from test_sa_cooptimizer import _live_state  # noqa: E402
 from sog_boxes import box, chosen_relayouts, edge, graph_of
 
@@ -307,7 +308,7 @@ def _objective(buffers, spill_ns=None) -> sympy.Expr:
         if isinstance(b, Relayout):
             expr = expr + b.cost_term()
         elif b.name in spill_ns:
-            expr = expr + (1 - b.sym_is_lx) * spill_ns[b.name]
+            expr = expr + (1 - Sym.is_lx(b.name)) * spill_ns[b.name]
     return expr
 
 
@@ -741,8 +742,10 @@ def test_price_term_charges_the_chosen_source_division_while_resident():
     )
     (copy,) = add_relayout_copies([p, c])
     term = copy.cost_term()
-    assert term.free_symbols == {copy.sym_is_lx, p.sym_division}
-    f = sympy.lambdify([copy.sym_is_lx, p.sym_division], term, modules="math")
+    assert term.free_symbols == {Sym.is_lx(copy.name), Sym.division(p.name)}
+    f = sympy.lambdify(
+        [Sym.is_lx(copy.name), Sym.division(p.name)], term, modules="math"
+    )
     assert (f(1, 0), f(1, 1)) == (5000.0, 3000.0)
     assert f(0, 0) == f(0, 1) == 0.0, "no charge while the copy is not resident"
 
@@ -1386,7 +1389,7 @@ def test_annealer_moves_a_sibling_of_a_spilled_source(
         monkeypatch.setitem(sa_cooptimizer._MOVE_WEIGHTS, "relayout", relayout_weight)
     bufs = _sibling(50000.0)
     c1 = next(b for b in bufs if b.name == "C1")
-    expr = _objective(bufs) + 5000 * (1 - c1.sym_division)
+    expr = _objective(bufs) + 5000 * (1 - Sym.division(c1.name))
     r = _solve("annealer", bufs, size=1024, expr=expr)
     assert r["C1"].chosen_division == 1
     assert r["P"].address is None and _copy(r).address is None
@@ -1668,16 +1671,16 @@ def _score_oracle(s, expr, resident: set[int]) -> int:
     live state: the division index looked up in the buffer's own menu."""
     bindings = {}
     for i, b in enumerate(s._bufs):
-        bindings[b.sym_is_lx] = int(i in resident)
+        bindings[Sym.is_lx(b.name)] = int(i in resident)
         division = s.chosen[i].division
-        bindings[b.sym_division] = (
+        bindings[Sym.division(b.name)] = (
             b.core_divisions.index(division) if division in b.core_divisions else -1
         )
-        for key, sym in b.sym_core_divs.items():
+        for key, sym in Sym.core_divs(b).items():
             bindings[sym] = division.splits.get(key, 1)
-        for key, sym in b.sym_tile_counts.items():
+        for key, sym in Sym.tile_counts(b).items():
             bindings[sym] = division.tiling.count_for(key)
-        for dim, sym in b.sym_paddings.items():
+        for dim, sym in Sym.paddings(b).items():
             bindings[sym] = b.padding(dim, division.tiling)
     return utils.to_fixed_us(max(0.0, float(expr.xreplace(bindings))) / 1000.0)
 
@@ -1783,12 +1786,12 @@ def test_annealer_scores_relayout_charges_as_the_expression_does():
         chosen[m] = solver._menus[m].configs[division]
         for flags in itertools.product((0, 1), repeat=len(bufs)):
             resident = frozenset(n for n, flag in zip(names, flags) if flag)
-            bindings = {b.sym_is_lx: int(b.name in resident) for b in bufs}
+            bindings = {Sym.is_lx(b.name): int(b.name in resident) for b in bufs}
             bindings.update(
-                {b.sym_division: chosen[i].menu_index for i, b in enumerate(bufs)}
+                {Sym.division(b.name): chosen[i].menu_index for i, b in enumerate(bufs)}
             )
             for i, b in enumerate(bufs):
-                for key, sym in b.sym_core_divs.items():
+                for key, sym in Sym.core_divs(b).items():
                     bindings[sym] = chosen[i].splits.get(key, 1)
             direct = float(expr.xreplace(bindings))
             assert solver._score_fn(chosen, resident) == utils.to_fixed_us(

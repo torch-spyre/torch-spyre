@@ -40,6 +40,7 @@ from torch_spyre._inductor.optimizer.tiling import (
 )
 from torch_spyre._inductor.work_division import OpSplitSpace
 from torch_spyre._inductor.wsr.enumerate_tilings import TilingSpace
+from torch_spyre._inductor.optimizer.symbols import Sym
 
 from sog_boxes import box, edge
 
@@ -92,10 +93,10 @@ def test_solved_bindings_read_the_plan_like_the_annealer():
     p.address, p.chosen_division = 0, 1
     c.address, c.chosen_division = None, 0
     b = solved_bindings([p, c])
-    assert b[p.sym_is_lx] == 1 and b[c.sym_is_lx] == 0
-    assert b[p.sym_division] == 1 and b[c.sym_division] == 0
+    assert b[Sym.is_lx(p.name)] == 1 and b[Sym.is_lx(c.name)] == 0
+    assert b[Sym.division(p.name)] == 1 and b[Sym.division(c.name)] == 0
     # division 1 of P splits axis 0 four ways and leaves axis 1 whole.
-    splits = {str(k): b[sym] for k, sym in p.sym_core_divs.items()}
+    splits = {str(k): b[sym] for k, sym in Sym.core_divs(p).items()}
     assert set(splits.values()) == {4, 1}
 
 
@@ -117,7 +118,7 @@ def test_solved_bindings_bind_the_chosen_tiling_per_axis():
         division_space=space,
     )
     t.address, t.chosen_division = 0, 0
-    tiles = t.sym_tile_counts
+    tiles = Sym.tile_counts(t)
     b = solved_bindings([t])
     assert b[tiles[0, False]] == 4 and b[tiles[1, False]] == 1, "d1 is split, not tiled"
     rec = cost_expr_record(10 * tiles[0, False] + tiles[1, False], [], [t])
@@ -140,7 +141,7 @@ def test_solved_bindings_bind_the_padding_of_the_chosen_tiling():
     )
     t.padded_extents = {0: (10, 10)}
     t.tile_sizes = {tiling: 256}
-    (padding,) = t.sym_paddings.values()
+    (padding,) = Sym.paddings(t).values()
     t.address = 0
     for division, excess, per_core in ((0, 0, 640), (1, 2, 128)):
         t.chosen_division = division
@@ -154,10 +155,10 @@ def test_record_evaluates_every_term_under_the_solved_plan():
     p.address, p.chosen_division = 0, 1
     c.address, c.chosen_division = 16, 0
     copy.address = 32
-    spill = 4000 * (1 - p.sym_is_lx) + 2000 * (1 - c.sym_is_lx)
+    spill = 4000 * (1 - Sym.is_lx(p.name)) + 2000 * (1 - Sym.is_lx(c.name))
     bundle_terms = [
-        (["P"], 4000 * (1 - p.sym_is_lx)),
-        (["C"], 2000 * (1 - c.sym_is_lx)),
+        (["P"], 4000 * (1 - Sym.is_lx(p.name))),
+        (["C"], 2000 * (1 - Sym.is_lx(c.name))),
     ]
     cost_expr = spill + copy.cost_term()
     rec = cost_expr_record(cost_expr, bundle_terms, [p, c, copy], CostParams())
@@ -170,7 +171,7 @@ def test_record_evaluates_every_term_under_the_solved_plan():
     assert rec["params"]["bw_peak_gbps"] == CostParams().bw_peak_gbps
     # srepr round-trips, including the RelayoutCharge node.
     back = sympy.parse_expr(rt["expr"], local_dict={"RelayoutCharge": RelayoutCharge})
-    assert back.free_symbols == {copy.sym_is_lx, p.sym_division}
+    assert back.free_symbols == {Sym.is_lx(copy.name), Sym.division(p.name)}
 
 
 def test_relayout_charge_prints_only_the_priced_divisions():
@@ -393,8 +394,8 @@ def test_the_tiebreak_charges_each_idle_core(monkeypatch):
     # Both ops run on 4 of the 32 cores.
     assert rec["core_tiebreak"]["value_ns"] == pytest.approx(2 * 28 * per_core)
     assert rec["objective_ns"] == rec["core_tiebreak"]["value_ns"]
-    assert term.free_symbols == set(p.sym_core_divs.values()) | set(
-        c.sym_core_divs.values()
+    assert term.free_symbols == set(Sym.core_divs(p).values()) | set(
+        Sym.core_divs(c).values()
     )
 
 
@@ -442,7 +443,7 @@ def test_the_tile_tiebreak_charges_each_extra_trip():
     buffer = _tiled_buffer()
     per_trip = CostParams().extra_tile_tiebreak_ns
     term = CoOptimizingAllocator._extra_tile_tiebreak([buffer])
-    (count,) = buffer.sym_tile_counts.values()
+    (count,) = Sym.tile_counts(buffer).values()
     assert term.free_symbols == {count}
     assert float(term.xreplace({count: 8})) == pytest.approx(7 * per_trip)
     # Under a nanosecond per op at the most trips a tiling level offers (64),

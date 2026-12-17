@@ -187,6 +187,7 @@ from torch_spyre._inductor.op_spec import TensorWorkDivision
 from torch_spyre._inductor.wsr.coarse_tile import _uneven_output_dim
 from torch_spyre._inductor.wsr.loop_tiling_common import is_uneven_tiling
 from torch_spyre._inductor.wsr.tile_prediction import predict_frame
+from torch_spyre._inductor.optimizer.symbols import Sym
 
 _COST_PARAMS = CostParams(
     # we need a expression of both compute, mem_t
@@ -2461,7 +2462,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
 
         if op is None or not any(buf.name == op.get_name() for buf in buffers):
             return False
-        is_lx = {buf.name: buf.sym_is_lx for buf in buffers}
+        is_lx = {buf.name: Sym.is_lx(buf.name) for buf in buffers}
         return all(
             transport_dma_cost_available(
                 extract_op_features(
@@ -2520,7 +2521,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         # Built once here, not per op inside the loop below: every op's residency
         # lookup is against this same whole-graph map, and rebuilding it per op
         # turns an O(buffers) cost into O(ops * buffers) on the full graph.
-        default_is_lx = {name: buf.sym_is_lx for name, buf in bufmap.items()}
+        default_is_lx = {name: Sym.is_lx(buf.name) for name, buf in bufmap.items()}
         pricing_ops = self._pricing_operations(graph, solver.buffers)
         pricing_by_name = {op.get_name(): op for op in pricing_ops}
         # The pricing view swaps a projected direct read in for its consumer
@@ -2715,7 +2716,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             return sympy.Integer(0)
         return sympy.sympify(
             sum(
-                per_core * (config.sencores - buf.sym_cores)
+                per_core * (config.sencores - Sym.cores(buf))
                 for buf in buffers
                 if buf.core_divisions
             )
@@ -2742,7 +2743,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             sum(
                 per_trip * (count - 1)
                 for buf in buffers
-                for count in buf.sym_tile_counts.values()
+                for count in Sym.tile_counts(buf).values()
             )
         )
 
@@ -2768,7 +2769,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 * (
                     1
                     - sum(
-                        sympy.KroneckerDelta(buf.sym_division, i)
+                        sympy.KroneckerDelta(Sym.division(buf.name), i)
                         for i, division in enumerate(buf.core_divisions)
                         if division.tiling == menus[buf.name][0]
                     )
@@ -2793,7 +2794,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         """Build symbolic OpFeatures for one ComputedBuffer op (best-effort).
 
         Same extraction as dump_cost_model.extract_op_features, but keyed off
-        each buffer's *symbolic* core-division vars (sym_core_divs) instead of
+        each buffer's *symbolic* core-division vars (``Sym.core_divs``) instead of
         concrete values, so the resulting OpFeatures can be fed to
         predict_ops() to build a cost expression over the solver's own
         decision variables. The extractor reads each arg's symbolic residency
@@ -2801,7 +2802,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         per op); ``buffers`` itself supplies this op's own candidate divisions.
 
         Candidate coarse tilings enter the same way: each tiled axis's
-        symbolic count (``sym_tile_counts``) is keyed on the op's own loop
+        symbolic count (``Sym.tile_counts``) is keyed on the op's own loop
         variable for that axis. With no tiled candidate there are none, and the
         extractor reads the op's committed tiling (its enclosing loops) as before.
         An op with a span-overflow ``menu`` is priced tiled whatever
@@ -2810,7 +2811,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         the same symbolic counts when it holds several. An output axis a
         candidate may tile unevenly also carries its padded extent over the
         device extent, ``1 + padding / device`` over the padding symbol
-        (``sym_paddings``): the extra output the last tile computes and
+        (``Sym.paddings``): the extra output the last tile computes and
         writes (#741 stage 2).
 
         ``program`` is the graph's; ``stands_in_for`` is the graph's op when
@@ -2824,9 +2825,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
 
         op = graph.get_buffer(output_name) if op is None else op
         buffer = buffers[output_name]
+        splits = Sym.core_divs(buffer)
         division = CoreDivisionAndTiling(
-            splits=buffer.sym_core_divs,
-            reduction_syms=_reduction_syms(op, buffer.sym_core_divs),
+            splits=splits, reduction_syms=_reduction_syms(op, splits)
         )
         ws = _work_slices(op, division)
         sym_tiling: dict = {}
@@ -2843,14 +2844,14 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                     padded = buffer.padded_extent(axis.host_dim, only)
                     sym_padding[var] = sympy.Rational(padded, device)
         elif menu is not None or config.auto_coarse_tiling:
-            for (host_dim, is_reduction), symbol in buffer.sym_tile_counts.items():
+            for (host_dim, is_reduction), symbol in Sym.tile_counts(buffer).items():
                 spec = TileSpec((TileAxis(host_dim, 1, is_reduction),))
                 loop_vars, reason = try_resolve_tile_axis_loop_vars(op, spec)
                 if loop_vars is None:
                     raise Unsupported(reason)
                 (var,) = loop_vars
                 sym_tiling[var] = sym_tiling.get(var, 1) * symbol
-                padding = buffer.sym_paddings.get(host_dim)
+                padding = Sym.paddings(buffer).get(host_dim)
                 if not is_reduction and padding is not None:
                     _, device = buffer.padded_extents[host_dim]
                     sym_padding[var] = 1 + padding / device

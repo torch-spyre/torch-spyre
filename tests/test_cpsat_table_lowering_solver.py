@@ -30,6 +30,7 @@ from torch_spyre._inductor import config
 from torch_spyre._inductor.scratchpad.plan_solver import solved_bindings
 from torch_spyre._inductor.optimizer.graph import Box
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
+from torch_spyre._inductor.optimizer.symbols import Sym
 from inductor.sog_boxes import box, graph_of
 
 needs_ortools = pytest.mark.skipif(
@@ -58,7 +59,7 @@ def _buffers() -> list[Box]:
 
 def _cost(buffers: list[Box]) -> sympy.Expr:
     first, second = buffers
-    return 32_000 / first.sym_cores + 4000 * (1 - second.sym_is_lx)
+    return 32_000 / Sym.cores(first) + 4000 * (1 - Sym.is_lx(second.name))
 
 
 @needs_ortools
@@ -86,7 +87,7 @@ def _failing(
 
     cost = _cost(buffers)
     if failure == "refusal":
-        cost = cost + sympy.Function("NoSuchNode")(buffers[1].sym_is_lx)
+        cost = cost + sympy.Function("NoSuchNode")(Sym.is_lx(buffers[1].name))
         return cost, contextlib.nullcontext()
     return cost, mock.patch.object(
         cpsat_table_lowering.TableLowering, "print", side_effect=ValueError("boom")

@@ -20,11 +20,8 @@ Plain data types. This module imports no solver.
 import copy
 from dataclasses import dataclass, field
 from enum import Enum
-import itertools
-import math
 from typing import Any, Optional, TYPE_CHECKING
 
-import sympy
 
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling, TileSpec
 
@@ -52,14 +49,6 @@ def ceil_div(a: int, b: int) -> int:
     """Integer ceiling division. Used wherever a footprint is divided down by a
     core count, so every such site rounds identically (no float intermediate)."""
     return -(-a // b)
-
-
-def division_symbol(buffer_name: str) -> sympy.Symbol:
-    """The objective symbol for ``buffer_name``'s chosen division index (see
-    :attr:`Box.sym_division`). One constructor so a term built
-    from a buffer's *name* (a relayout copy pricing its source) and the
-    engine's binding built from the buffer agree on name and assumptions."""
-    return sympy.Symbol(f"division_{buffer_name}", integer=True, nonnegative=True)
 
 
 @dataclass(eq=False)
@@ -394,10 +383,6 @@ class Box:
         """Returns true iff self and other overlap in time."""
         return self.start_time < other.end_time and other.start_time < self.end_time
 
-    @property
-    def sym_is_lx(self) -> sympy.Symbol:
-        return sympy.Symbol(f"is_lx_{self.name}", integer=True, nonnegative=True)
-
     def padded_extent(self, host_dim: int, tiling: TileSpec) -> int:
         """How far ``tiling`` makes this buffer's op run along the device dim
         that output range ``host_dim`` tiles: the device extent, or the
@@ -413,7 +398,7 @@ class Box:
         ``tiling`` divides output range ``host_dim`` unevenly, and then less
         than the tile count, since ``count * ceil(extent / count) < extent +
         count`` and the device extent holds the range. The cost model's symbol
-        (:attr:`sym_paddings`) is this rather than the padded extent. That was
+        (``Sym.paddings``) is this rather than the padded extent. That was
         chosen for the bound, when CP-SAT multiplied solver variables and a
         product over the padded extent of a long dim passed its integer bound;
         the table lowering computes the term in floating point before the
@@ -454,86 +439,6 @@ class Box:
         if not self.core_divisions:
             return self.size
         return min(self.per_core_size(i) for i in range(len(self.core_divisions)))
-
-    @property
-    def sym_cores(self) -> sympy.Symbol:
-        return math.prod(self.sym_core_divs.values())
-
-    @property
-    def sym_division(self) -> sympy.Symbol:
-        """The chosen index into ``core_divisions`` as an objective unknown.
-
-        The per-axis split symbols (:attr:`sym_core_divs`) carry the division's
-        *shape* into the cost model; this carries its *identity*, for terms that
-        are tables over candidates rather than functions of the splits - the
-        relayout price (:meth:`Relayout.cost_term`) is one. Engines
-        bind it to their division variable (CP-SAT) or to the chosen index (the
-        annealer's ``chosen``)."""
-        return division_symbol(self.name)
-
-    @property
-    def sym_core_divs(self) -> dict[sympy.Symbol, sympy.Symbol]:
-        """Symbolic stand-in for a chosen ``op_it_space_splits``: one symbol per
-        stride coefficient seen across this buffer's candidate divisions, so the
-        cost model can carry an undecided split as an unknown rather than a
-        concrete value."""
-        core_divs = self.core_divisions
-
-        def unique(args):
-            d = dict.fromkeys(args)
-            return list(d)
-
-        keys = unique(itertools.chain.from_iterable(cd.splits for cd in core_divs))
-
-        return {
-            key: sympy.Symbol(f"split_{self.name}_{key}", integer=True, positive=True)
-            for key in keys
-        }
-
-    @property
-    def sym_tile_counts(self) -> dict[tuple[int, bool], sympy.Symbol]:
-        """Symbolic stand-in for a chosen ``tiling``, the coarse-tiling sibling
-        of :attr:`sym_core_divs`: one symbol per tiled axis (a
-        ``(host_dim, is_reduction)`` pair) seen across this buffer's candidate
-        divisions, bound to that candidate's count on the axis, 1 where it
-        leaves the axis untiled. Keyed on the axis rather than the nesting level, so the
-        symbols do not depend on how a candidate orders its levels -- the cost
-        of a nest (a product of per-level trip counts) does not either. Empty
-        while no candidate is tiled.
-
-        The SA co-optimizer generates its tilings from :attr:`division_space`
-        instead of listing them as candidates, so every output dim that space
-        may tile is declared too."""
-        keys = dict.fromkeys(
-            (axis.host_dim, axis.is_reduction)
-            for cd in self.core_divisions
-            for axis in cd.tiling.axes
-        )
-        space = self.division_space
-        if space is not None and space.tiling is not None:
-            keys.update(dict.fromkeys((dim, False) for dim in space.tiling.output_dims))
-        return {
-            (dim, is_red): sympy.Symbol(
-                f"tile_{self.name}_{'r' if is_red else 'o'}{dim}",
-                integer=True,
-                positive=True,
-            )
-            # keys is an ordered set of (dim, is_red) tuples (dict.fromkeys).
-            for (dim, is_red) in keys  # NOSONAR
-        }
-
-    @property
-    def sym_paddings(self) -> dict[int, sympy.Symbol]:
-        """Symbolic stand-in for :meth:`padding` under the chosen division: one
-        symbol per output range in :attr:`padded_extents`, bound like the tile
-        counts (:attr:`sym_tile_counts`) are. The cost model scales the op's
-        output work by ``1 + padding / device extent``."""
-        return {
-            dim: sympy.Symbol(
-                f"padding_{self.name}_o{dim}", integer=True, nonnegative=True
-            )
-            for dim in self.padded_extents
-        }
 
 
 @dataclass

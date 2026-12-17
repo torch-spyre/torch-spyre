@@ -20,7 +20,8 @@ from typing import TYPE_CHECKING, Any, ClassVar
 import sympy
 
 from torch_spyre._inductor.optimizer.flags import Restriction
-from torch_spyre._inductor.optimizer.graph import Box, division_symbol
+from torch_spyre._inductor.optimizer.graph import Box
+from torch_spyre._inductor.optimizer.symbols import Sym
 
 if TYPE_CHECKING:
     from torch._inductor.dependencies import MemoryDep
@@ -147,7 +148,7 @@ class Relayout(Step):
     consumers read it. Modelling its destination as an ordinary buffer is what
     keeps the relayout decision solver-agnostic:
 
-    * **The decision is residency.** ``sym_is_lx`` of this buffer means "the
+    * **The decision is residency.** ``Sym.is_lx`` of this buffer means "the
       shuffle fires", so any engine that decides residency can decide relayouts.
     * **Placement comes free.** The copy occupies real LX from the group's first
       consumer to its last inside whatever no-overlap or packing the engine
@@ -230,8 +231,8 @@ class Relayout(Step):
         ``RelayoutCharge(is_lx_copy, division_source, price_0, ..., price_n)``,
         the table of prices in nanoseconds (rounded to the objective's integer
         unit) indexed by the source's division, 0 where a division is unpriced.
-        Every argument is a symbol an engine already binds (:attr:`sym_is_lx`,
-        :attr:`sym_division`) or a constant, so it lowers wherever the rest of
+        Every argument is a symbol an engine already binds (``Sym.is_lx``,
+        ``Sym.division``) or a constant, so it lowers wherever the rest of
         the objective does; see :class:`RelayoutCharge` for why it is one node
         rather than a sum of deltas.
         """
@@ -241,5 +242,5 @@ class Relayout(Step):
             for i in range(max(prices, default=-1) + 1)
         ]
         return RelayoutCharge(
-            self.sym_is_lx, division_symbol(self.relayout_parent), *table
+            Sym.is_lx(self.name), Sym.division(self.relayout_parent), *table
         )

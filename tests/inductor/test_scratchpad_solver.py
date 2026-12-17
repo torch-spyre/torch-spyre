@@ -87,6 +87,7 @@ from torch_spyre._inductor.scratchpad.simulated_annealing import (
     SimulatedAnnealingLayoutSolver,
 )
 from torch_spyre._inductor.scratchpad.sa_cooptimizer import SaCoOptimizingSolver
+from torch_spyre._inductor.optimizer.symbols import Sym
 
 LARGE_SIZE = 512
 SMALL_SIZE = 10
@@ -1505,7 +1506,7 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             ],
             residency_reason="no consumer reads it from LX",
         )
-        cost = sympy.Integer(32_000) / buf.sym_cores
+        cost = sympy.Integer(32_000) / Sym.cores(buf)
         (result,) = self.solver_class(
             graph_of([buf], 1 << 20, 1)
         ).plan_layout_and_core_divisions(cost)
@@ -1905,7 +1906,7 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
                 )
                 solver = self.solver_class(graph_of([buf], 1 << 20, alignment))
                 (result,) = solver.plan_layout_and_core_divisions(
-                    sympy.Integer(1000) / buf.sym_cores
+                    sympy.Integer(1000) / Sym.cores(buf)
                     + sign * CoOptimizingAllocator._extra_tile_tiebreak([buf])
                 )
 
@@ -1925,7 +1926,7 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             ],
             residency_reason=self._BARRED,
         )
-        tiles = buf.sym_tile_counts[(0, False)]
+        tiles = Sym.tile_counts(buf)[(0, False)]
         solver = self.solver_class(graph_of([buf], 1 << 20, 1))
         (result,) = solver.plan_layout_and_core_divisions(
             (4 - tiles) / 2 + CoOptimizingAllocator._extra_tile_tiebreak([buf])
@@ -1960,7 +1961,7 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
         solver = self.solver_class(graph_of([a, c], 1 << 20, 1))
         # A spilled cut tile is written to HBM and read back by its copy.
         copy_ns = 2 * 128 * solver._ns_per_unit()
-        cost = 10 + sympy.Float(copy_ns / 4) * c.sym_tile_counts[(0, False)]
+        cost = 10 + sympy.Float(copy_ns / 4) * Sym.tile_counts(c)[(0, False)]
         result = {buf.name: buf for buf in solver.plan_layout_and_core_divisions(cost)}
 
         self.assertEqual(result["c"].chosen_division, 1)
@@ -1991,7 +1992,7 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
                 )
                 solver = self.solver_class(graph_of([buf], 1 << 20, 1))
                 (result,) = solver.plan_layout_and_core_divisions(
-                    sympy.Integer(1000) / buf.sym_cores
+                    sympy.Integer(1000) / Sym.cores(buf)
                 )
 
                 self.assertEqual(result.chosen_division, 0)
@@ -2357,7 +2358,7 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
         # candidates that split differently across 3 vs 2 axes: {b=4, m=8} (2
         # symbols) and {b=4, m=4, k=2} (3 symbols, reduction-split). The union
         # of split keys across candidates is what puts 3 symbols on the
-        # buffer's ``sym_cores`` product, matching the reported repro.
+        # buffer's ``Sym.cores`` product, matching the reported repro.
         buf = box(
             "mm_out",
             128,
@@ -2372,7 +2373,7 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
         self.assertEqual(buf.core_divisions[0].cores_used, 32)
         self.assertEqual(buf.core_divisions[1].cores_used, 32)
 
-        cost_expr = 1 / buf.sym_cores
+        cost_expr = 1 / Sym.cores(buf)
         result = {
             b.name: b
             for b in self.solver_class(
@@ -2549,7 +2550,9 @@ class SolveStatsTest(TestCase):
 
     def test_an_objective_solve_is_recorded_as_one(self):
         solver = CpSatLayoutSolver(graph_of(self._bufs(), 1 << 20))
-        solver.plan_layout_and_core_divisions(4000 * (1 - solver.buffers[0].sym_is_lx))
+        solver.plan_layout_and_core_divisions(
+            4000 * (1 - Sym.is_lx(solver.buffers[0].name))
+        )
         stats = solver.last_solve_stats
         self.assertEqual(stats["status"], "OPTIMAL")
         self.assertTrue(stats["objective_used"])
@@ -2574,7 +2577,9 @@ class SolveStatsTest(TestCase):
         for warn in (True, False):
             with self.subTest(_cpsat_warn_on_cost_expr=warn):
                 solver = CpSatLayoutSolver(graph_of(self._bufs(), 1 << 20))
-                unlowerable = sympy.Function("NoSuchNode")(solver.buffers[0].sym_is_lx)
+                unlowerable = sympy.Function("NoSuchNode")(
+                    Sym.is_lx(solver.buffers[0].name)
+                )
                 settings = {
                     "cpsat_table_lowering_fallback": False,
                     "_cpsat_warn_on_cost_expr": warn,
@@ -2605,7 +2610,9 @@ class SolveStatsTest(TestCase):
         for warn in (True, False):
             with self.subTest(_cpsat_warn_on_cost_expr=warn):
                 solver = CpSatLayoutSolver(graph_of(self._bufs(), 1 << 20))
-                unlowerable = sympy.Function("NoSuchNode")(solver.buffers[0].sym_is_lx)
+                unlowerable = sympy.Function("NoSuchNode")(
+                    Sym.is_lx(solver.buffers[0].name)
+                )
                 with (
                     config.patch(
                         {
@@ -2715,7 +2722,7 @@ class SolveSizeCountersTest(TestCase):
         solver = self._solver()
         with pass_counters.counted_region() as counts:
             solver.plan_layout_and_core_divisions(
-                4000 * (1 - solver.buffers[0].sym_is_lx)
+                4000 * (1 - Sym.is_lx(solver.buffers[0].name))
             )
         stats = solver.last_solve_stats
         self.assertTrue(stats["objective_used"])
@@ -2793,7 +2800,7 @@ class UniquenessCheckTest(TestCase):
 
     @staticmethod
     def _spill_cost(buffers):
-        return sum(4000 * (1 - b.sym_is_lx) for b in buffers)
+        return sum(4000 * (1 - Sym.is_lx(b.name)) for b in buffers)
 
     def test_an_unpriced_residency_is_reported_as_a_tie(self):
         """Only ``b0`` is priced, so ``b1`` resident or spilled costs the same."""
@@ -3158,7 +3165,7 @@ class TestIdleCoreTiebreak(TestCase):
             with self.subTest(solver=solver_class.__name__):
                 buffer = _core_ladder("tied", 0)
                 planned = self._plan(
-                    solver_class, [buffer], 5000 * (1 - buffer.sym_is_lx)
+                    solver_class, [buffer], 5000 * (1 - Sym.is_lx(buffer.name))
                 )
                 self.assertEqual(_cores_used(planned), [32])
 
@@ -3167,7 +3174,7 @@ class TestIdleCoreTiebreak(TestCase):
         for solver_class in self.SOLVERS:
             with self.subTest(solver=solver_class.__name__):
                 buffer = _core_ladder("priced", 0)
-                planned = self._plan(solver_class, [buffer], 5 * buffer.sym_cores)
+                planned = self._plan(solver_class, [buffer], 5 * Sym.cores(buffer))
                 self.assertEqual(_cores_used(planned), [1])
 
     def test_ties_are_broken_beside_terms_orders_of_magnitude_larger(self):
@@ -3181,7 +3188,7 @@ class TestIdleCoreTiebreak(TestCase):
                 planned = self._plan(
                     solver_class,
                     [*priced, *tied],
-                    sum(50_000 * b.sym_cores for b in priced),
+                    sum(50_000 * Sym.cores(b) for b in priced),
                 )
                 self.assertEqual(_cores_used(planned, "priced"), [1] * 6)
                 self.assertEqual(_cores_used(planned, "tied"), [32] * 5)
@@ -3231,7 +3238,7 @@ class TestPaddingSymbol(TestCase):
         3 wins under a weight below 50 and loses to 2 above it, which holds
         only if the solve binds its padding to 2 (and 2's to 0)."""
         buffer = _uneven_menu("u")
-        (padding,) = buffer.sym_paddings.values()
+        (padding,) = Sym.paddings(buffer).values()
         self.assertEqual(padding.name, "padding_u_o0")
         self.assertEqual(
             [buffer.padding(0, cd.tiling) for cd in buffer.core_divisions], [0, 0, 2]
@@ -3239,8 +3246,8 @@ class TestPaddingSymbol(TestCase):
         for weight, expected in ((45, 3), (55, 2)):
             with self.subTest(weight=weight):
                 buffer = _uneven_menu("u")
-                (padding,) = buffer.sym_paddings.values()
-                (count,) = buffer.sym_tile_counts.values()
+                (padding,) = Sym.paddings(buffer).values()
+                (count,) = Sym.tile_counts(buffer).values()
                 (chosen,) = self._plan([buffer], weight * padding - 100 * count)
                 self.assertEqual(_chosen_count(chosen), expected)
 
@@ -3256,8 +3263,8 @@ class TestPaddingSymbol(TestCase):
             with self.subTest(name):
                 fixed = _uneven_menu("fixed", counts=(3,))
                 free = _uneven_menu("free", counts=(1, 2))
-                (padding,) = fixed.sym_paddings.values()
-                (count,) = free.sym_tile_counts.values()
+                (padding,) = Sym.paddings(fixed).values()
+                (count,) = Sym.tile_counts(free).values()
                 planned = self._plan([fixed, free], count * price(padding))
                 chosen = {b.name: _chosen_count(b) for b in planned}
                 self.assertEqual(chosen, {"fixed": 3, "free": 1})
@@ -3268,8 +3275,8 @@ class TestPaddingSymbol(TestCase):
         for priced, expected in ((False, 3), (True, 2)):
             with self.subTest(priced=priced):
                 buffer = _uneven_menu("u")
-                (padding,) = buffer.sym_paddings.values()
-                (count,) = buffer.sym_tile_counts.values()
+                (padding,) = Sym.paddings(buffer).values()
+                (count,) = Sym.tile_counts(buffer).values()
                 work = 1000 + 100 * padding if priced else 1000
                 (chosen,) = self._plan([buffer], work + 1000 / count)
                 self.assertEqual(_chosen_count(chosen), expected)
@@ -3306,10 +3313,10 @@ class TestPaddingSymbol(TestCase):
             residency_reason="no consumer reads it from LX",
         )
         buffer.padded_extents = {0: (extent, extent)}
-        (padding,) = buffer.sym_paddings.values()
-        (count,) = buffer.sym_tile_counts.values()
-        (split,) = buffer.sym_core_divs.values()
-        lx = buffer.sym_is_lx
+        (padding,) = Sym.paddings(buffer).values()
+        (count,) = Sym.tile_counts(buffer).values()
+        (split,) = Sym.core_divs(buffer).values()
+        lx = Sym.is_lx(buffer.name)
         out_pad = 1 + padding / extent
         elems = extent * cols
         op = OpFeatures(

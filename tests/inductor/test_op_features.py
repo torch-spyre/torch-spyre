@@ -49,6 +49,7 @@ from torch_spyre._inductor.cost_model import (
 )
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 from torch_spyre._inductor.scratchpad.sa_cooptimizer import _work_slices
+from torch_spyre._inductor.optimizer.symbols import Sym
 
 FIXTURE = os.path.join(os.path.dirname(__file__), "cooptimization_op_features.json")
 
@@ -83,16 +84,14 @@ class CandidateDivisionTest(TestCase):
     def test_symbolic_and_concrete_prices_receive_the_whole_legal_menu(self):
         from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
 
-        m, n, k, split = sympy.symbols("m n k split", integer=True, positive=True)
+        m, n, k = sympy.symbols("m n k", integer=True, positive=True)
         op = SimpleNamespace(get_name=lambda: "out")
         divisions = [
             CoreDivisionAndTiling(splits={m: 16}),
             CoreDivisionAndTiling(splits={m: 8, n: 2}),
         ]
         expected = [{m: 16, n: 1, k: 1}, {m: 8, n: 2, k: 1}]
-        buffers = {
-            "out": SimpleNamespace(sym_core_divs={m: split}, core_divisions=divisions)
-        }
+        buffers = {"out": SimpleNamespace(name="out", core_divisions=divisions)}
         with (
             patch(
                 "torch_spyre._inductor.scratchpad.sa_cooptimizer.iteration_space_from_op",
@@ -119,7 +118,10 @@ class CandidateDivisionTest(TestCase):
                 extract.call_args.kwargs["candidate_work_slices"], expected
             )
             self.assertIs(extract.call_args.kwargs["program"], program)
-            self.assertEqual(extract.call_args.args[1], {m: split, n: 1, k: 1})
+            self.assertEqual(
+                extract.call_args.args[1],
+                {m: Sym.split("out", m), n: Sym.split("out", n), k: 1},
+            )
             extract.reset_mock()
 
             # Shortlisting prices only candidate 0, but applicability must still
@@ -159,7 +161,7 @@ class CandidateDivisionTest(TestCase):
             ],
         )
         buffer.padded_extents = {0: (10, 10)}
-        (padding,) = buffer.sym_paddings.values()
+        (padding,) = Sym.paddings(buffer).values()
         op = SimpleNamespace(get_name=lambda: "out")
         for menu, expected in (
             ([uneven], {row: sympy.Rational(6, 5)}),
@@ -354,7 +356,7 @@ class SymbolicTiledFeatureTest(TestCase):
             **{f: getattr(_COST_PARAMS, f) for f in cls._DERATE_FIELDS},
         )
 
-    #: One residency symbol PER BUFFER NAME, matching ``Box.sym_is_lx``
+    #: One residency symbol PER BUFFER NAME, matching ``Sym.is_lx``
     #: (optimizer/graph.py) and how ``cost_features.extract_op_features`` looks each arg's
     #: own buffer name up in the co-optimizer's buffer map --
     #: two different buffers get two DIFFERENT symbols, not one shared symbol.
@@ -362,7 +364,7 @@ class SymbolicTiledFeatureTest(TestCase):
     def _sym_is_lx(name: str) -> sympy.Symbol:
         return sympy.Symbol(f"is_lx_{name}", integer=True, nonnegative=True)
 
-    #: What the allocator's split symbols look like (see ``plan_solver.sym_core_divs``):
+    #: What the allocator's split symbols look like (see ``Sym.core_divs``):
     #: positive integer, one per stride coefficient. A single stand-in is enough here --
     #: only its SHAPE (must not survive) is under test, not its identity.
     SPLIT = sympy.Symbol("output_split_buf0_d0", integer=True, positive=True)
@@ -613,7 +615,7 @@ class SymbolicMatmulSplitCostTest(TestCase):
     """A matmul whose CORE SPLITS -- not just ``is_lx`` -- are undecided symbols.
 
     ``CoOptimizingAllocator._extract_op_features`` builds the work slices from
-    ``plan_solver.sym_core_divs``, so ``cost_features._matmul_features`` sees one
+    ``Sym.core_divs``, so ``cost_features._matmul_features`` sees one
     ``sympy.Symbol`` per split and a matmul reaches ``predict_ops`` with symbolic
     ``m``/``n``/``k``, symbolic ``cores`` and a symbolic ``matmul_rows_per_core``.
     That is a DIFFERENT shape from ``SymbolicTiledFeatureTest``, which symbolises
@@ -625,7 +627,7 @@ class SymbolicMatmulSplitCostTest(TestCase):
     lowering.
     """
 
-    #: One symbol per split, exactly as ``plan_solver.sym_core_divs`` declares them.
+    #: One symbol per split, exactly as ``Sym.core_divs`` declares them.
     #: ``integer`` + ``positive`` lets sympy collapse ``Max(1, split)`` to ``split``
     #: and lets ``expand_log`` split ``log(a/split)``.
     M_SPLIT = sympy.Symbol("split_buf5_i0", integer=True, positive=True)
