@@ -112,7 +112,10 @@ from torch_spyre._inductor.optimizer.division_pairs import (
     parent_residency_edges,
     read_division_pairs,
 )
-from torch_spyre._inductor.optimizer.solver_inputs import carry_ownership
+from torch_spyre._inductor.optimizer.solver_inputs import (
+    carry_ownership,
+    input_clone_divisions,
+)
 from torch_spyre._inductor.optimizer.division_inputs import (
     division_map as division_map_of,
 )
@@ -4708,7 +4711,7 @@ class TestCloneDivisionMatching(unittest.TestCase):
 
     The sibling of :class:`TestResidencyEdgeMatching` for the one edge with no
     producer: a clone's view *is* its consumer's, so nothing compares two views
-    here and the broadcast check in ``_clone_divisions_and_matches`` is the
+    here and the broadcast check in ``read_division_pairs`` is the
     only thing standing between a broadcast read and a plan ``_post_solve`` can
     only reject.
     """
@@ -4739,26 +4742,33 @@ class TestCloneDivisionMatching(unittest.TestCase):
         index = [cd.splits for cd in self.consumer_divs].index(division.splits)
         return (self.views[index], False, True)
 
-    def _menu(self, **menu_kwargs):
-        allocator = CoOptimizingAllocator(_UNBUILT_SOLVER, size=1)
+    def _menu(self, clone_view_failure=lambda view: None):
+        lowering = MagicMock(operations=[self.consumer], graph_input_names=["inp"])
+        menus = {
+            "consumer": DivisionMenu(
+                tuple(division_option(cd) for cd in self.consumer_divs)
+            )
+        }
+        facts = SolveFacts(buffers={"inp": BufferFacts()})
         with ExitStack() as stack:
             for target, kwargs in [
                 ("_view_for_div", {"side_effect": self._view_for_div}),
                 ("op_read_writes", {"return_value": self.rw}),
+                ("clone_at_graph_boundaries", {"return_value": True}),
+                ("get_buffer_users", {"return_value": {"inp": [self.consumer]}}),
+                ("preview_input_clone", {"return_value": None}),
+                (
+                    "input_clone_view_failure",
+                    {"side_effect": lambda clone, view: clone_view_failure(view)},
+                ),
             ]:
                 stack.enter_context(
-                    patch(
-                        f"torch_spyre._inductor.scratchpad.allocator.{target}",
-                        **kwargs,
-                    )
+                    patch.object(division_pairs_module, target, **kwargs)
                 )
-            return allocator._clone_divisions_and_matches(
-                "inp",
-                [self.consumer],
-                {"consumer": self.consumer_divs},
-                {},
-                **menu_kwargs,
-            )
+            facts.pairs = read_division_pairs(lowering, menus, facts)
+        return input_clone_divisions(
+            SpyreOptimizationGraph(solve=facts), "inp", {"consumer": [0, 1, 2]}
+        )
 
     def test_broadcast_read_reaches_neither_the_menu_nor_the_table(self):
         divs, matches = self._menu()

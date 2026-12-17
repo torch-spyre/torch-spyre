@@ -405,6 +405,26 @@ def inplace_edge_ok(
     )
 
 
+def input_clone_in_place_inputs(graph: GraphLowering) -> dict[str, tuple[str, ...]]:
+    """Each op's graph inputs it reads pointwise, in the device layout it writes: the
+    division-invariant part of taking the slot of an input's clone in place. Multi-
+    output ops carry no single device layout and take no slot."""
+    graph_inputs = set(graph.graph_input_names)
+    inputs: dict[str, tuple[str, ...]] = {}
+    for op in all_ops(graph.operations):
+        out_layout = graph.get_buffer(op.get_name()).layout
+        if not hasattr(out_layout, "device_layout"):
+            continue
+        inputs[op.get_name()] = tuple(
+            name
+            for name in op_inputs_good_for_lx_inplace(op)
+            if name in graph_inputs
+            and hasattr(graph.get_buffer(name).layout, "device_layout")
+            and graph.get_buffer(name).layout.device_layout == out_layout.device_layout
+        )
+    return inputs
+
+
 def input_footprint(graph: GraphLowering, name: str, ncores: dict[str, int]) -> int:
     """Per-core LX footprint of a cloned graph input, or 0 when it has no
     computable one (in which case ``input_residency_reason`` has already
@@ -1132,6 +1152,9 @@ def _read_joint_facts(graph: GraphLowering, options: SolveReadOptions) -> SolveF
         extend_drained_lifetimes(live_ranges, drain_plans, len(graph.operations))
     output_names = frozenset(graph.get_output_names())
     facts = SolveFacts(drain_plans=drain_plans, output_names=output_names)
+    clone_inputs = (
+        input_clone_in_place_inputs(graph) if clone_at_graph_boundaries() else {}
+    )
     for tick, op in enumerate(all_ops(graph.operations)):
         name = op.name
         uses = uses_by_buffer[name]
@@ -1145,6 +1168,7 @@ def _read_joint_facts(graph: GraphLowering, options: SolveReadOptions) -> SolveF
             tiled_residency_reason=verdicts[True][name],
             in_place_parents=tuple(in_place[name]),
             untiled_bar=untiled_residency_bar(name, uses, set(output_names)),
+            in_place_input_clones=clone_inputs.get(name, ()),
         )
     if clone_at_graph_boundaries():
         mutated_buffers = mutation_target_names(graph)

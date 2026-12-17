@@ -25,7 +25,10 @@ from torch_spyre._inductor.logging_utils import get_inductor_logger
 from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
 from torch_spyre._inductor.optimizer.solve_facts import SolveFacts
 from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
-from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
+from torch_spyre._inductor.scratchpad.plan_solver import (
+    CoreDivisionAndTiling,
+    LifetimeBoundBuffer,
+)
 from torch_spyre._inductor.scratchpad.utils import round_up_to_alignment
 
 
@@ -401,3 +404,31 @@ def carry_read_pairs(
         .items()
         if storage in kept
     }
+
+
+def input_clone_divisions(
+    graph: SpyreOptimizationGraph, input_name: str, indices: Mapping[str, Sequence[int]]
+) -> tuple[list[CoreDivisionAndTiling], dict[str, Pairs]]:
+    """The divisions of a graph input's clone, one per distinct slicing its
+    consumers read it by, and each consumer's pairs with them. Empty where no
+    consumer division can read a clone."""
+    divisions: list[CoreDivisionAndTiling] = []
+    clone_of_partition: dict[int, int] = {}
+    matches: dict[str, Pairs] = {}
+    for read in solve_facts(graph).pairs.clone_reads.get(input_name, ()):
+        pairs: Pairs = []
+        for position, entry_index in enumerate(indices[read.consumer]):
+            entry = read.entries[entry_index] if read.entries else None
+            if entry is None:
+                continue
+            if entry.partition not in clone_of_partition:
+                clone_of_partition[entry.partition] = len(divisions)
+                # A clone op cannot have a reduction split.
+                divisions.append(
+                    CoreDivisionAndTiling(
+                        splits=dict(entry.splits), reduction_syms=frozenset()
+                    )
+                )
+            pairs.append((clone_of_partition[entry.partition], position))
+        matches[read.consumer] = pairs
+    return divisions, matches

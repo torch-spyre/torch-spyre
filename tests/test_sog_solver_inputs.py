@@ -15,16 +15,21 @@
 
 """The placement solver's buffers built from the facts the optimization graph holds."""
 
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
+import sympy
 
 from torch_spyre._inductor.core_mapping import PerCoreView
+from torch_spyre._inductor.optimizer import buffer_reader as reader_module
 from torch_spyre._inductor.optimizer import solver_inputs as solver_inputs_module
 from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
 from torch_spyre._inductor.optimizer.solve_facts import (
     BufferFacts,
     CarryWrite,
+    CloneConsumerRead,
+    CloneReadEntry,
     DivisionPairs,
     SolveFacts,
 )
@@ -33,12 +38,15 @@ from torch_spyre._inductor.optimizer.solver_inputs import (
     carry_read_pairs,
     eligible_clone_inputs,
     in_place_candidates,
+    input_clone_divisions,
     op_buffer_names,
     placement_buffers,
     producer_division_pairs,
     residency_by_buffer,
 )
 from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
+
+ROW, COLUMN = sympy.symbols("ROW COLUMN")
 
 
 def graph_of(*buffers: tuple[str, BufferFacts]) -> SpyreOptimizationGraph:
@@ -300,3 +308,95 @@ def test_a_carry_read_comes_in_the_order_of_its_reads_for_kept_storages_only():
     pairs = carry_read_pairs(graph, carry, "c", indices)
     assert pairs == {"s": [(1, 0), (0, 1)]}
     assert carry_read_pairs(graph, carry, "other", indices) == {}
+
+
+def graph_with_clone_reads(reads) -> SpyreOptimizationGraph:
+    return SpyreOptimizationGraph(
+        solve=SolveFacts(pairs=DivisionPairs(clone_reads={"x": reads}))
+    )
+
+
+def test_an_input_clone_has_one_division_per_slicing_in_the_order_it_is_first_read():
+    graph = graph_with_clone_reads(
+        (
+            CloneConsumerRead(
+                "a",
+                (
+                    CloneReadEntry(0, ((ROW, 4),)),
+                    None,
+                    CloneReadEntry(1, ((ROW, 2),)),
+                ),
+            ),
+            CloneConsumerRead(
+                "b", (CloneReadEntry(1, ((ROW, 2),)), CloneReadEntry(0, ((ROW, 4),)))
+            ),
+        )
+    )
+    indices = {"a": [0, 1, 2], "b": [0, 1]}
+    divisions, matches = input_clone_divisions(graph, "x", indices)
+    assert [cd.splits for cd in divisions] == [{ROW: 4}, {ROW: 2}]
+    assert all(not cd.reduction_syms for cd in divisions)
+    # A division no clone serves has no pair; both consumers pair with the clone
+    # division of the slicing they read.
+    assert matches == {"a": [(0, 0), (1, 2)], "b": [(1, 0), (0, 1)]}
+
+
+def test_the_clone_divisions_follow_the_consumer_divisions_the_solve_keeps():
+    # The pin, last in the menu, is the only division kept once it is taken, so
+    # the clone opens only the slicing it reads.
+    graph = graph_with_clone_reads(
+        (
+            CloneConsumerRead(
+                "a",
+                (
+                    CloneReadEntry(0, ((ROW, 4),)),
+                    CloneReadEntry(1, ((COLUMN, 2),)),
+                ),
+            ),
+        )
+    )
+    divisions, matches = input_clone_divisions(graph, "x", {"a": [1]})
+    assert [cd.splits for cd in divisions] == [{COLUMN: 2}]
+    assert matches == {"a": [(0, 0)]}
+
+
+def test_a_consumer_with_no_plain_read_has_no_pairs_and_an_unread_input_no_clone():
+    graph = graph_with_clone_reads((CloneConsumerRead("a", ()),))
+    assert input_clone_divisions(graph, "x", {"a": [0]}) == ([], {"a": []})
+    assert input_clone_divisions(graph, "y", {"a": [0]}) == ([], {})
+
+
+def test_an_op_takes_an_input_clones_slot_only_for_a_pointwise_read_in_its_layout(
+    monkeypatch,
+):
+    def buffer(layout):
+        return SimpleNamespace(layout=SimpleNamespace(device_layout=layout))
+
+    buffers = {
+        "x": buffer("tiled"),
+        "w": buffer("tiled"),
+        "other": buffer("strided"),
+        "a": buffer("tiled"),
+        "multi": SimpleNamespace(layout=object()),
+        "b": buffer("tiled"),
+    }
+    reads = {
+        "a": ["x", "w", "other", "not_an_input"],
+        "multi": ["x"],
+        "b": ["w"],
+    }
+    ops = [
+        SimpleNamespace(name=name, get_name=lambda name=name: name) for name in reads
+    ]
+    graph = SimpleNamespace(
+        graph_input_names=["x", "w", "other"],
+        operations=ops,
+        get_buffer=buffers.__getitem__,
+    )
+    monkeypatch.setattr(
+        reader_module, "op_inputs_good_for_lx_inplace", lambda op: reads[op.name]
+    )
+    assert reader_module.input_clone_in_place_inputs(graph) == {
+        "a": ("x", "w"),
+        "b": ("w",),
+    }

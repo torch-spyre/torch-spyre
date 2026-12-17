@@ -18,14 +18,13 @@ import math
 from abc import ABC, abstractmethod
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, Callable, cast, Optional
+from typing import TYPE_CHECKING, Any, cast, Optional
 
 import sympy
 from torch._inductor.ir import (
     ComputedBuffer,
     Operation,
 )
-from torch._inductor.dependencies import MemoryDep
 from torch._inductor.graph import GraphLowering
 
 from torch_spyre._inductor.pass_utils import (
@@ -41,7 +40,6 @@ from torch_spyre._inductor.work_division import (
     divide_deferred_ops,
     _completed_reduction_for_div,
     _reduction_syms,
-    _view_for_div,
 )
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.work_division_constraints import (
@@ -63,8 +61,6 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
 from torch_spyre._inductor.optimizer.buffer_reader import (
     handoff_child_start,
     handoff_parent_end,
-    inplace_edge_ok,
-    op_inputs_good_for_lx_inplace,
 )
 from torch_spyre._inductor.optimizer.builder import Builder
 from torch_spyre._inductor.optimizer.solve_facts import SolveReadOptions
@@ -75,6 +71,7 @@ from torch_spyre._inductor.optimizer.solver_inputs import (
     clear_lx_relayout_groups,
     eligible_clone_inputs,
     in_place_candidates,
+    input_clone_divisions,
     lifetimes_by_name,
     op_buffer_names,
     placement_buffers,
@@ -88,7 +85,10 @@ from torch_spyre._inductor.scratchpad.boundary_clones import (
     _drained_accesses,
 )
 from torch_spyre._inductor.optimizer.apply_plan import apply_plan
-from torch_spyre._inductor.optimizer.division_pairs import parent_residency_edges
+from torch_spyre._inductor.optimizer.division_pairs import (
+    parent_residency_edges,
+    views_for_divisions,
+)
 from torch_spyre._inductor.optimizer.division_menus import (
     DivisionMenus,
 )
@@ -116,11 +116,6 @@ from torch_spyre._inductor.scratchpad.sa_cooptimizer import SaCoOptimizingSolver
 from torch_spyre._inductor.scratchpad.utils import (
     round_up_to_alignment,
     clone_at_graph_boundaries,
-    get_buffer_users,
-)
-from torch_spyre._inductor.scratchpad.graph_editor import (
-    input_clone_view_failure,
-    preview_input_clone,
 )
 from torch_spyre._inductor.scratchpad.coarse_tiling import (
     MAX_SEARCH_TILE_DEPTH,
@@ -1754,26 +1749,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         # loop a no-op otherwise.
         last_consumer_clones: dict[str, list[str]] = {}
         if clone_at_graph_boundaries():
-            buffer_users = get_buffer_users(graph)
             for input_name in eligible_clone_inputs(self._optimization_graph):
-                consumers = [op for op in buffer_users.get(input_name, [])]
-                # The preview takes its loop metadata from the first consumer,
-                # as the push will after the solve. ``apply_chosen_tilings``
-                # runs in between and restamps the ops it tiles, but
-                # ``_views_for_divs`` reports a tiled division unrepresentable,
-                # so an input with a tiled consumer is never placed and the
-                # push sees the consumer this preview saw.
-                clone = preview_input_clone(
-                    graph, graph.get_buffer(input_name), consumers
-                )
-                divs, matches = self._clone_divisions_and_matches(
-                    input_name,
-                    consumers,
-                    divisions,
-                    prep_cache,
-                    clone_view_failure=functools.partial(
-                        input_clone_view_failure, clone
-                    ),
+                divs, matches = input_clone_divisions(
+                    self._optimization_graph, input_name, indices
                 )
                 # No division matched any consumer, or the clone can own none of
                 # the views they accept -> the clone has no valid core
@@ -1975,26 +1953,12 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             # cd_parent_matches entry set just above. Multi-output ops carry a
             # MultiOutputLayout with no single device_layout and cannot alias one
             # clone, so they are skipped.
-            out_layout = graph.get_buffer(output_name).layout
             for clone_name in last_consumer_clones.get(output_name, []):
                 if clone_name in parents:
                     continue
-                clone_layout = graph.get_buffer(clone_name).layout
-                if (
-                    op is None
-                    or not hasattr(out_layout, "device_layout")
-                    or not hasattr(clone_layout, "device_layout")
-                ):
-                    continue
-                if inplace_edge_ok(
-                    child_pointwise_inputs=op_inputs_good_for_lx_inplace(op),
-                    parent_name=clone_name,
-                    child_device_layout=out_layout.device_layout,
-                    parent_device_layout=clone_layout.device_layout,
-                    child_start=handoff_child_start(output_name, live_ranges),
-                    parent_end=handoff_parent_end(clone_name, live_ranges),
-                    division_invariant=True,
-                ):
+                if clone_name in info.in_place_input_clones and handoff_parent_end(
+                    clone_name, live_ranges
+                ) == handoff_child_start(output_name, live_ranges):
                     parents.append(clone_name)
 
             buffer = CoreDivisionBuffer(
@@ -2149,132 +2113,6 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             else None
         )
         return build_op_split_space(op, config.sencores, tiling=tiling)
-
-    def _clone_divisions_and_matches(
-        self,
-        input_name: str,
-        consumers: list[Operation],
-        divisions: dict[str, list[CoreDivisionAndTiling]],
-        prep_cache: dict,
-        *,
-        clone_view_failure: Callable[[PerCoreView], Optional[str]] | None = None,
-    ) -> tuple[list[CoreDivisionAndTiling], dict[str, list[tuple[int, int]]]]:
-        """Determine the core divisions which are applicable to the clone
-        node based on the read per core views of the clone's consumers.
-
-        A consumer's view is how that consumer slices the input through its own
-        loop. The clone writes the same slices through a loop over the input's
-        own shape, and ``clone_view_failure`` says why it cannot for a given
-        view (``None`` when it can). A view the clone cannot own is offered to
-        no consumer: the push would otherwise fail on it after the solve, when
-        the LX address is already assigned (issue #7013).
-
-        A consumer that *broadcast-reads* the input -- its view covers fewer
-        cores than its division runs, because it splits an axis the input does
-        not have -- is skipped. There is no single-base LX broadcast, so the
-        cores without a local copy would read stale scratchpad; the same
-        predicate rejects the buffer in ``get_ncores_for_buffers``, and by then
-        the division is committed and ``apply_plan`` can only raise. This is
-        the whole broadcast defense on this edge: unlike a producer-consumer
-        edge, a clone has no write-view of its own for
-        ``ResidencyEdge.match_pairs`` to compare against, since the clone's
-        view *is* the consumer's.
-
-        The applicable core divisions are found and returned as a list of
-        ``CoreDivisionAndTiling`` objects. The mapping such that the clone output
-        per core view matches a given op's read per core view is returned
-        where the mapping exists for each consumer. When solved the parent
-        output per core view must match that of all consumers to be placed.
-        This forces correctness at solve time rather than pre-pruning by
-        finding the intersection of core divisions.
-        """
-        clone_divs: list[CoreDivisionAndTiling] = []
-        clone_views: list[PerCoreView] = []
-        unowned_views: list[PerCoreView] = []
-        matches: dict[str, list[tuple[int, int]]] = {}
-        for consumer in consumers:
-            cname = consumer.get_name()
-            consumer_divs = divisions[cname]
-            rw = op_read_writes(consumer)
-            read_dep = next(
-                (
-                    r
-                    for r in rw.reads
-                    if r.name == input_name and isinstance(r, MemoryDep)
-                ),
-                None,
-            )
-            write = next((w for w in rw.writes if isinstance(w, MemoryDep)), None)
-            if read_dep is None or write is None:
-                matches[cname] = []
-                continue
-            views = self._views_for_divs(
-                consumer, read_dep, input_name, consumer_divs, prep_cache
-            )
-            pairs: list[tuple[int, int]] = []
-            for j, (view, _, repr_ok) in enumerate(views):
-                if not repr_ok:
-                    continue
-                # ``num_cores`` is the division's core count; the split product
-                # is what the view covers. They differ exactly on a broadcast
-                # read (see the docstring).
-                if math.prod(f for _, f in view.work_slice_dims) != view.num_cores:
-                    continue
-                k = next(
-                    (
-                        idx
-                        for idx, candidate in enumerate(clone_views)
-                        if candidate.same_partition(view)
-                    ),
-                    None,
-                )
-                if k is None:
-                    if any(v.same_partition(view) for v in unowned_views):
-                        continue
-                    failure = clone_view_failure(view) if clone_view_failure else None
-                    if failure is not None:
-                        logger.debug(
-                            "[lx input clone] %s: clone cannot own view %s read "
-                            "by %s: %s",
-                            input_name,
-                            dict(view.work_slice_dims),
-                            cname,
-                            failure,
-                        )
-                        unowned_views.append(view)
-                        continue
-                    cd = consumer_divs[j]
-                    per_sym = cd.splits
-                    # Project onto the input: a consumer split on an axis the
-                    # input lacks (e.g. a matmul's free dim) does not slice the
-                    # input, so it must not count toward the clone's cores.
-                    # Otherwise the cores_used check below cannot reject a
-                    # broadcast read.
-                    read_syms = read_dep.index.free_symbols
-                    k = len(clone_divs)
-                    clone_divs.append(
-                        CoreDivisionAndTiling(
-                            splits={
-                                sym: split
-                                for sym, split in per_sym.items()
-                                if split > 1 and sym in read_syms
-                            },
-                            # A clone op cannot have a reduction split.
-                            reduction_syms=frozenset(),
-                        )
-                    )
-                    clone_views.append(view)
-                # No core-count check here: ``same_partition`` already demands
-                # equal core counts, and the guard above ties each view's count
-                # to its division's.
-                pairs.append((k, j))
-            matches[cname] = pairs
-        # An empty ``clone_divs`` means no consumer matched the clone under any
-        # division, so it has no valid core division. Return it empty rather than
-        # fabricating a whole-buffer fallback that no consumer matches: the caller
-        # drops such a clone (it can never reside), keeping it out of the solver's
-        # >=1-division invariant.
-        return clone_divs, matches
 
     @staticmethod
     def _cap_relayout_groups(
@@ -2521,7 +2359,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             prod_reductions: list[Optional[CompletedReduction]] = []
             for cd, (view, partial, repr_ok) in zip(
                 parent_divs,
-                self._views_for_divs(
+                views_for_divisions(
                     parent_op, write_dep, parent, parent_divs, prep_cache
                 ),
             ):
@@ -2542,7 +2380,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 prod_reductions.append(reduction)
             cons_views: list[Optional[PerCoreView]] = [
                 view if repr_ok else None
-                for view, _partial, repr_ok in self._views_for_divs(
+                for view, _partial, repr_ok in views_for_divisions(
                     consumer_op, read_dep, parent, consumer_divs, prep_cache
                 )
             ]
@@ -2800,25 +2638,6 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                     min(c.cost_ns for c in candidates),
                 )
         return relayouts
-
-    @staticmethod
-    def _views_for_divs(
-        op, dep, buf_name, divs: list[CoreDivisionAndTiling], prep_cache: dict
-    ):
-        """Per-core views of ``buf_name`` for each candidate division of ``op``.
-
-        The candidate-invariant prep is computed once and shared through
-        ``prep_cache``, so cost scales with the op rather than its candidate
-        count. A tiled division is reported unrepresentable: these views pair
-        clones and relayout copies on core ownership alone, and a tiled
-        candidate would also have to agree tile by tile.
-        """
-        return [
-            _view_for_div(op, dep, buf_name, cd, prep_cache)
-            if not cd.tile_splits
-            else (PerCoreView((), (), num_cores=cd.cores_used), False, False)
-            for cd in divs
-        ]
 
 
 def _cpsat_solver_class() -> type[MemoryPlanSolver]:
