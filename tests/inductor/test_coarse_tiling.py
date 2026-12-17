@@ -8915,11 +8915,6 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
                 reader_module, "clone_at_graph_boundaries", return_value=False
             ),
             patch.object(
-                allocator_module,
-                "op_inputs_good_for_lx_inplace",
-                side_effect=lambda op: inputs[op.name],
-            ),
-            patch.object(
                 reader_module,
                 "op_inputs_good_for_lx_inplace",
                 side_effect=lambda op: inputs[op.name],

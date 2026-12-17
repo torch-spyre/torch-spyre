@@ -19,6 +19,7 @@ its pin last, so the solve keeps the pairs of the entries it keeps
 (``solver_inputs``).
 """
 
+import math
 from collections.abc import Mapping
 from typing import Optional
 
@@ -26,10 +27,13 @@ from torch._inductor.dependencies import MemoryDep
 from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import ComputedBuffer, MutationLayoutSHOULDREMOVE, Operation
 
+from torch_spyre._inductor.core_mapping import PerCoreView
 from torch_spyre._inductor.loop_node import LoopCarryRecord, all_ops
 from torch_spyre._inductor.optimizer.division_inputs import core_division
 from torch_spyre._inductor.optimizer.solve_facts import (
     CarryWrite,
+    CloneConsumerRead,
+    CloneReadEntry,
     DivisionMenu,
     DivisionPairs,
     PairTable,
@@ -40,8 +44,14 @@ from torch_spyre._inductor.scratchpad.lx_relayout import (
     local_lx_read_geometry,
     prefix_lx_contraction_axis,
 )
+from torch_spyre._inductor.scratchpad.plan_solver import CoreDivisionAndTiling
+from torch_spyre._inductor.scratchpad.utils import (
+    clone_at_graph_boundaries,
+    get_buffer_users,
+)
 from torch_spyre._inductor.work_division import (
     ResidencyEdge,
+    _view_for_div,
     build_residency_edge,
 )
 
@@ -63,6 +73,29 @@ def loop_carry_mutation_target(
     ):
         return None
     return record.storage_name
+
+
+def views_for_divisions(
+    op: Operation,
+    dep: MemoryDep,
+    buf_name: str,
+    divs: list[CoreDivisionAndTiling],
+    prep_cache: dict,
+):
+    """Per-core views of ``buf_name`` for each candidate division of ``op``.
+
+    The candidate-invariant prep is computed once and shared through
+    ``prep_cache``, so cost scales with the op rather than its candidate
+    count. A tiled division is reported unrepresentable: these views pair
+    clones and relayout copies on core ownership alone, and a tiled
+    candidate would also have to agree tile by tile.
+    """
+    return [
+        _view_for_div(op, dep, buf_name, cd, prep_cache)
+        if not cd.tile_splits
+        else (PerCoreView((), (), num_cores=cd.cores_used), False, False)
+        for cd in divs
+    ]
 
 
 def parent_residency_edges(
@@ -227,8 +260,9 @@ def loop_carry_read_edges(
 def read_division_pairs(
     lowering: GraphLowering, menus: Mapping[str, DivisionMenu], facts: SolveFacts
 ) -> DivisionPairs:
-    """The pairs of every producer read and loop-carry write and read, over the full
-    ``menus``. A buffer the solve can never keep in LX has no pairs computed."""
+    """The pairs of every producer read, loop-carry write and read, and input clone,
+    over the full ``menus``. A buffer the solve can never keep in LX has no pairs
+    computed."""
     return _PairReader(lowering, menus, facts).read()
 
 
@@ -268,6 +302,7 @@ class _PairReader:
             producers=self._producers(),
             carry_writes=writes,
             carry_reads=self._carry_reads(writes, edges),
+            clone_reads=self._clone_reads(),
         )
 
     def _pairs(self, edge: ResidencyEdge, parent: str, consumer: str) -> PairTable:
@@ -350,3 +385,82 @@ class _PairReader:
                     for storage, edge in read_edges.items()
                 }
         return reads
+
+    def _clone_reads(self) -> dict[str, tuple[CloneConsumerRead, ...]]:
+        if not clone_at_graph_boundaries():
+            return {}
+        eligible = [
+            name
+            for name in self.lowering.graph_input_names
+            if (buffer := self.facts.buffers.get(name)) is not None
+            and buffer.residency_reason is None
+        ]
+        if not eligible:
+            return {}
+        users = get_buffer_users(self.lowering)
+        reads = {}
+        for input_name in eligible:
+            consumers = {op.get_name(): op for op in users.get(input_name, ())}
+            if consumers:
+                partitions: dict[tuple, int] = {}
+                reads[input_name] = tuple(
+                    CloneConsumerRead(
+                        name, self._clone_entries(input_name, op, partitions)
+                    )
+                    for name, op in consumers.items()
+                )
+        return reads
+
+    def _clone_entries(
+        self, input_name: str, consumer: Operation, partitions: dict[tuple, int]
+    ) -> tuple[CloneReadEntry | None, ...]:
+        """A consumer division is served by the clone unless it broadcast-reads the
+        input: its view then covers fewer cores than its division runs, and the cores
+        without a local copy would read stale scratchpad. There is no single-base LX
+        broadcast, so this is the whole broadcast defense on this edge: unlike a
+        producer-consumer edge, a clone has no write-view of its own to compare against,
+        since the clone's view *is* the consumer's."""
+        name = consumer.get_name()
+        rw = op_read_writes(consumer)
+        read_dep = next(
+            (r for r in rw.reads if r.name == input_name and isinstance(r, MemoryDep)),
+            None,
+        )
+        write = next((w for w in rw.writes if isinstance(w, MemoryDep)), None)
+        if read_dep is None or write is None:
+            return ()
+        divisions = self.divisions[name]
+        views = views_for_divisions(
+            consumer, read_dep, input_name, divisions, self.prep_cache
+        )
+        entries: list[CloneReadEntry | None] = []
+        for (view, _, repr_ok), division in zip(views, divisions):
+            # ``num_cores`` is the division's core count; the split product is what
+            # the view covers. They differ exactly on a broadcast read.
+            if (
+                not repr_ok
+                or math.prod(factor for _, factor in view.work_slice_dims)
+                != view.num_cores
+            ):
+                entries.append(None)
+                continue
+            # A view with no partition key equals no other, itself included.
+            key = view.partition_key
+            if key is None:
+                key = ("unkeyed", len(partitions))
+            partition = partitions.setdefault(key, len(partitions))
+            # Project onto the input: a consumer split on an axis the input lacks
+            # does not slice it, so it must not count toward the clone's cores.
+            # Otherwise a broadcast read could not be told from a sliced one.
+            read_symbols = read_dep.index.free_symbols
+            entries.append(
+                CloneReadEntry(
+                    partition,
+                    tuple(
+                        (symbol, split)
+                        for symbol, split in division.splits.items()
+                        if split > 1 and symbol in read_symbols
+                    ),
+                )
+            )
+        return tuple(entries)

@@ -63,6 +63,8 @@ class BufferFacts:
     the whole device footprint in bytes, which the solve divides by the division it
     picks (``-1`` where the buffer has none), ``read_names`` the buffers the op reads
     and ``untiled_bar`` what bars the buffer only while its op is untiled.
+    ``in_place_input_clones`` are the graph inputs the op reads pointwise, in the
+    layout it writes, so it may take the slot of an input's clone.
     """
 
     tick: int | None = None
@@ -76,9 +78,29 @@ class BufferFacts:
     size: int = -1
     read_names: tuple[str, ...] = ()
     untiled_bar: str | None = None
+    in_place_input_clones: tuple[str, ...] = ()
 
 
 PairTable = tuple[tuple[int, int], ...]
+
+
+@dataclass(frozen=True)
+class CloneReadEntry:
+    """One consumer division read through an input's clone: ``partition`` names the
+    per-core slicing it reads the input by, ``splits`` is the clone division it opens."""
+
+    partition: int
+    splits: tuple[tuple[sympy.Symbol, int], ...]
+
+
+@dataclass(frozen=True)
+class CloneConsumerRead:
+    """What one consumer's menu reads of a graph input: an entry per menu option,
+    ``None`` for an option no clone serves; no entries where the consumer has no
+    plain read of the input and write of its own."""
+
+    consumer: str
+    entries: tuple[CloneReadEntry | None, ...]
 
 
 @dataclass(frozen=True)
@@ -106,12 +128,14 @@ class DivisionPairs:
     consumer) menu entries that slice the producer's buffer alike. A producer with no
     entry can host no residency for that consumer. ``carry_writes`` is keyed by
     writer, in program order. ``carry_reads`` is keyed by consumer, then by the carry
-    storage it reads through the writers.
+    storage it reads through the writers. ``clone_reads`` is keyed by graph input, one
+    entry per consumer in program order.
     """
 
     producers: dict[str, dict[str, PairTable]] = field(default_factory=dict)
     carry_writes: dict[str, CarryWrite] = field(default_factory=dict)
     carry_reads: dict[str, dict[str, PairTable]] = field(default_factory=dict)
+    clone_reads: dict[str, tuple[CloneConsumerRead, ...]] = field(default_factory=dict)
 
 
 @dataclass(eq=False)
