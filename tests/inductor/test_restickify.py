@@ -1159,6 +1159,15 @@ def _xt_layout(dtype=torch.float16):
             0,
         ),
         (
+            (S, S),
+            0.5,
+            {"dtype": torch.bfloat16},
+            _xt_layout(torch.bfloat16),
+            (S, S),
+            "t",
+            0,
+        ),
+        (
             (2, S, S),
             0.5,
             {"dtype": torch.float16},
@@ -1180,7 +1189,7 @@ def _xt_layout(dtype=torch.float16):
         # The pinned constant is the graph output: _compare checks its host strides.
         ((S, S), 0.5, {"dtype": torch.float16}, _xt_layout(), (S, S), "none", None),
     ],
-    ids=["fp16", "int_fill", "fp32", "rank3", "padded", "graph_output"],
+    ids=["fp16", "int_fill", "fp32", "bf16", "rank3", "padded", "graph_output"],
 )
 def test_full_with_layout_compiled(size, fill, kwargs, layout, x_shape, consumer, cost):
     """torch.full(device_layout=) pins the constant to the consumer's layout, so the
@@ -1203,11 +1212,12 @@ def test_full_with_layout_compiled(size, fill, kwargs, layout, x_shape, consumer
     [
         ((S, S), torch.float16, "spyre"),
         ((S, S), torch.float32, "spyre"),
+        ((S, S), torch.bfloat16, "spyre"),
         ((S, 100), torch.float16, "spyre"),
         # On the CPU the layout is ignored, so a CPU reference run still works.
         ((S, S), torch.float16, "cpu"),
     ],
-    ids=["fp16", "fp32", "fp16_padded", "cpu_ignores_layout"],
+    ids=["fp16", "fp32", "bf16", "fp16_padded", "cpu_ignores_layout"],
 )
 def test_full_with_layout_eager(shape, dtype, device):
     """Eager torch.full(device_layout=) fills every element. The device is a str, so
@@ -1269,22 +1279,20 @@ def test_full_with_layout_recompiles_per_layout():
 @pytest.mark.parametrize(
     "fill, kwargs, layout, match",
     [
-        (1, {"dtype": torch.int32}, _xt_layout(), "only supports float16 and float32"),
+        (1, {"dtype": torch.float64}, _xt_layout(), "only supports"),
         (0.5, {}, ([2, S, 64], [S * S // 2, 1, S]), "must be a SpyreTensorLayout"),
         # empty_with_layout does not compare the two, so the values would be wrong.
         (0.5, {"dtype": torch.float32}, _xt_layout(), "does not match dtype"),
         (torch.tensor(0.5), {}, _xt_layout(), "needs a Python bool, int or float"),
-        (0.5, {"dtype": torch.bfloat16}, _xt_layout(), "only supports float16 and"),
         (0.5, {"names": ("a", "b")}, _xt_layout(), "does not support"),
         (0.5, {"requires_grad": True}, _xt_layout(), "does not support"),
         (0.5, {"pin_memory": True}, _xt_layout(), "does not support"),
     ],
     ids=[
-        "int32",
+        "float64",
         "not_a_layout",
         "dtype_mismatch",
         "tensor_fill",
-        "bfloat16",
         "names",
         "requires_grad",
         "pin_memory",
@@ -1321,23 +1329,54 @@ def test_full_torch_jit_script():
     torch.testing.assert_close(scripted(torch.zeros(4)), torch.ones(4))
 
 
+def test_empty_torch_jit_script():
+    """Likewise for torch.empty (spyre_empty is registered as the aten::empty
+    builtin)."""
+
+    def fn(x):
+        return torch.empty([4]).fill_(1.0) + x
+
+    scripted = torch.jit.script(fn)
+    torch.testing.assert_close(scripted(torch.zeros(4)), torch.ones(4))
+
+
 @expects_raise
 @pytest.mark.parametrize(
-    "dtype, layout, error, match",
+    "dtype, layout, size, error, match",
     [
-        # An int32 layout passes the dtype match check, so the lowering's own dtype
-        # guard is the one that rejects.
-        (torch.int32, _xt_layout(torch.int32), InductorError, "unsupported dtype"),
+        # int64 is an identity dtype and its layout passes the dtype match check, so
+        # the lowering's own guard (no device constant fill) is the one that rejects.
+        (
+            torch.int64,
+            _xt_layout(torch.int64),
+            [S, S],
+            InductorError,
+            "no device constant fill",
+        ),
         # The fake kernel raises the mismatch; Dynamo reports it as TorchRuntimeError.
-        (torch.float32, _xt_layout(), TorchRuntimeError, "does not match dtype"),
+        (
+            torch.float32,
+            _xt_layout(),
+            [S, S],
+            TorchRuntimeError,
+            "does not match dtype",
+        ),
+        # The fake kernel also checks the layout against the size.
+        (
+            torch.float16,
+            _xt_layout(),
+            [S, 2 * S],
+            TorchRuntimeError,
+            "was built for host extents",
+        ),
     ],
-    ids=["lowering_dtype", "fake_kernel_mismatch"],
+    ids=["lowering_dtype", "fake_kernel_mismatch", "fake_kernel_size_mismatch"],
 )
-def test_full_with_layout_rejects_compiled(dtype, layout, error, match):
+def test_full_with_layout_rejects_compiled(dtype, layout, size, error, match):
     """Calling spyre::full_with_layout directly, past spyre_full's checks."""
 
     def fn(x):
-        return torch.ops.spyre.full_with_layout([S, S], 0.5, x.device, dtype, layout)
+        return torch.ops.spyre.full_with_layout(size, 0.5, x.device, dtype, layout)
 
     x = torch.randn((S, S), dtype=torch.float16)
     torch._dynamo.reset()

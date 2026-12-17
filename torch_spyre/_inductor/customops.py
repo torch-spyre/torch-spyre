@@ -32,6 +32,7 @@ from torch_spyre.ops.eager import compile_once
 from torch_spyre.ops.fallbacks import warn_fallback
 
 from .constants import FP8_E4M3FN_MAX
+from .dtype_ops import DtypeOpTable
 from .errors import Unsupported
 from .linear_attention import (
     DEFAULT_CHUNK_SIZE,
@@ -710,6 +711,20 @@ def _register_stl_as_constant() -> None:
 _register_stl_as_constant()
 
 
+# The dtypes torch.full(device_layout=) takes: every dtype the identity op handles.
+FULL_LAYOUT_DTYPES = DtypeOpTable.identity_dtypes()
+
+
+def check_full_dtype(dtype: torch.dtype) -> None:
+    """Reject a dtype that torch.full(device_layout=) does not take."""
+    if dtype not in FULL_LAYOUT_DTYPES:
+        names = ", ".join(sorted(str(d).split(".")[-1] for d in FULL_LAYOUT_DTYPES))
+        raise TypeError(
+            f"spyre::full_with_layout: device_layout= only supports {names}, "
+            f"got {dtype}"
+        )
+
+
 def check_layout_dtype(layout: SpyreTensorLayout, dtype: torch.dtype) -> None:
     """Reject a layout whose device data format is not the one ``dtype`` uses.
 
@@ -729,8 +744,10 @@ def check_layout_size(layout: SpyreTensorLayout, size: Sequence[int]) -> None:
 
     ``empty_with_layout`` does not compare them, so a mismatch would only show as a
     confusing compile failure or wrong values.  ``valid_elements`` holds the host
-    extent of each host dim (1 for a sparse stick), so its non-unit values must be
-    the non-unit extents of ``size``.
+    extent of each host dim (1 for a sparse stick), so the check compares the
+    non-unit values of it with the non-unit extents of ``size``.  Size-1 extents are
+    dropped, so a layout for ``[1, 64]`` passes for ``[64]``, and neither the order of
+    the extents nor the strides is compared.
     """
     if not all(type(s) is int for s in size):
         # A symbolic size: int() would specialize it to a constant and hide the
@@ -755,6 +772,7 @@ def spyre_full_with_layout(
     dtype: torch.dtype,
     layout: SpyreTensorLayout,
 ) -> torch.Tensor:
+    check_full_dtype(dtype)
     check_layout_dtype(layout, dtype)
     check_layout_size(layout, size)
     if device.type != "spyre":
@@ -776,6 +794,7 @@ def _(
     dtype: torch.dtype,
     layout: SpyreTensorLayout,
 ) -> torch.Tensor:
+    check_full_dtype(dtype)
     check_layout_dtype(layout, dtype)
     check_layout_size(layout, size)
     # TODO: empty_with_layout follows the layout's stride_map, so for a non-row-major
