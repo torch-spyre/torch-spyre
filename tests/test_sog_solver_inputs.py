@@ -19,12 +19,17 @@ import pytest
 
 from torch_spyre._inductor.core_mapping import PerCoreView
 from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
-from torch_spyre._inductor.optimizer.solve_facts import BufferFacts, SolveFacts
+from torch_spyre._inductor.optimizer.solve_facts import (
+    BufferFacts,
+    DivisionPairs,
+    SolveFacts,
+)
 from torch_spyre._inductor.optimizer.solver_inputs import (
     eligible_clone_inputs,
     in_place_candidates,
     op_buffer_names,
     placement_buffers,
+    producer_division_pairs,
     residency_by_buffer,
 )
 from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
@@ -174,3 +179,45 @@ def test_candidates_and_clone_inputs_are_read_by_kind():
     assert op_buffer_names(graph) == ["b", "a"]
     assert in_place_candidates(graph) == {"b": [], "a": ["b"]}
     assert eligible_clone_inputs(graph) == ["x"]
+
+
+def graph_with_producers(producers) -> SpyreOptimizationGraph:
+    return SpyreOptimizationGraph(
+        solve=SolveFacts(pairs=DivisionPairs(producers=producers))
+    )
+
+
+def test_producer_pairs_come_in_the_order_of_the_reads_and_the_pairs_keep_theirs():
+    graph = graph_with_producers({"c": {"a": ((1, 0), (0, 1), (0, 0)), "b": ((0, 0),)}})
+    indices = {"a": [0, 1], "b": [0], "c": [0, 1]}
+    # A producer read twice is one entry, at its first read.
+    pairs = producer_division_pairs(
+        graph, "c", ["b", "a", "b"], indices, {"a": None, "b": None}
+    )
+    assert list(pairs) == ["b", "a"]
+    assert pairs["a"] == [(1, 0), (0, 1), (0, 0)]
+
+
+def test_a_producer_that_may_not_reside_or_has_no_table_gets_no_pairs():
+    graph = graph_with_producers({"c": {"a": ((0, 0),), "b": ((0, 0),)}})
+    indices = {"a": [0], "b": [0], "c": [0], "d": [0]}
+    barred = {"a": "spilled", "b": None, "d": None}
+    pairs = producer_division_pairs(graph, "c", ["a", "b", "d", "x"], indices, barred)
+    assert pairs == {"b": [(0, 0)]}
+
+
+def test_pairs_over_a_union_menu_are_filtered_and_renumbered_to_what_the_solve_keeps():
+    # The menu of "a" lists a pin last: entries 0 and 1 are chosen from and entry 2
+    # is the pin. While the pin is pending the solve keeps 0 and 1; once it is
+    # taken the solve keeps the pin alone, which is then its entry 0.
+    table = ((0, 0), (1, 1), (2, 0), (2, 1))
+    graph = graph_with_producers({"c": {"a": table}})
+    pending = {"a": [0, 1], "c": [0, 1]}
+    taken = {"a": [2], "c": [0, 1]}
+    reside = {"a": None}
+    assert producer_division_pairs(graph, "c", ["a"], pending, reside) == {
+        "a": [(0, 0), (1, 1)]
+    }
+    assert producer_division_pairs(graph, "c", ["a"], taken, reside) == {
+        "a": [(0, 0), (0, 1)]
+    }

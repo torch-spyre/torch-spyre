@@ -8924,8 +8924,6 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
                 "op_inputs_good_for_lx_inplace",
                 side_effect=lambda op: inputs[op.name],
             ),
-            patch.object(allocator, "_parent_residency_edges", return_value={}),
-            patch.object(allocator, "_cd_parent_matches", return_value={}),
             patch.object(allocator, "_cd_parent_relayouts", return_value={}),
         ):
             program = LoopProgram(graph.operations, input_names=())
@@ -8974,6 +8972,9 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
     def test_build_cd_bound_buffers_rejects_a_stale_program(self):
         """The co-opt path's per-plan site checks its program before reading
         uses."""
+        from torch_spyre._inductor.optimizer import (
+            division_inputs as division_inputs_module,
+        )
         from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
         from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
             CpSatLayoutSolver,
@@ -8991,7 +8992,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             allocator._build_cd_bound_buffers(
                 graph,
                 None,
-                SimpleNamespace(divisions={}),
+                division_inputs_module.DivisionMap({}, set()),
                 program=program,
             )
 

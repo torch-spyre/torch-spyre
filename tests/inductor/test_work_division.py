@@ -103,6 +103,12 @@ from torch_spyre._inductor.optimizer import apply_plan as apply_plan_module
 from torch_spyre._inductor.optimizer import buffer_reader as reader_module
 from torch_spyre._inductor.optimizer import division_inputs as division_inputs_module
 from torch_spyre._inductor.optimizer import division_menus as division_menus_module
+from torch_spyre._inductor.optimizer import division_pairs as division_pairs_module
+from torch_spyre._inductor.optimizer.division_menus import division_option
+from torch_spyre._inductor.optimizer.division_pairs import (
+    parent_residency_edges,
+    read_division_pairs,
+)
 from torch_spyre._inductor.optimizer.division_inputs import (
     division_map as division_map_of,
 )
@@ -113,7 +119,7 @@ from torch_spyre._inductor.optimizer.buffer_reader import (
     residency_reason,
 )
 from torch_spyre._inductor.optimizer.graph import OutPort, SpyreOptimizationGraph
-from torch_spyre._inductor.optimizer.solve_facts import SolveReadOptions
+from torch_spyre._inductor.optimizer.solve_facts import DivisionMenu, SolveReadOptions
 from torch_spyre._inductor.work_division import Axis, CoreDivision
 from torch_spyre._inductor.optimizer.nodes import OpaqueNode, PointwiseNode
 from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
@@ -3631,22 +3637,25 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             for module in (
                 allocator_module,
                 boundary_clones_module,
+                division_pairs_module,
                 work_division_module,
             ):
                 if hasattr(module, target):
                     stack.enter_context(patch.object(module, target, **kwargs))
         return stack
 
-    def _table(self, allocator):
-        edges = allocator._parent_residency_edges(
+    def _table(self):
+        edges = parent_residency_edges(
             self.consumer_op, self.parent_names, self.op_by_name, {}, self.residency
         )
-        return allocator._cd_parent_matches(edges, self.consumer_divs, self.divisions)
+        return {
+            parent: edge.match_pairs(self.divisions[parent], self.consumer_divs)
+            for parent, edge in edges.items()
+        }
 
     def test_match_table_is_the_expected_pairs(self):
-        allocator = CoOptimizingAllocator(_UNBUILT_SOLVER, size=1)
         with self._patches():
-            actual = self._table(allocator)
+            actual = self._table()
         # A rejected producer ("spilled") gets no entry. The wide matmul
         # matches only the same two-axis consumer. Consumer
         # index 2 slices the buffer like index 0 but on 8 cores, so the
@@ -3663,7 +3672,6 @@ class TestResidencyEdgeMatching(unittest.TestCase):
         )
 
     def test_multi_axis_matmul_requires_a_representable_finished_write(self):
-        allocator = CoOptimizingAllocator(_UNBUILT_SOLVER, size=1)
         for partial, representable in ((True, True), (False, False)):
             with self.subTest(partial=partial, representable=representable):
                 self.parents["matmul"] = (
@@ -3673,7 +3681,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                     True,
                 )
                 with self._patches():
-                    self.assertEqual(self._table(allocator)["matmul"], [(1, 1)])
+                    self.assertEqual(self._table()["matmul"], [(1, 1)])
 
     def test_a_producer_read_twice_pairs_only_where_both_reads_match(self):
         # The consumer reads "plain" a second time through another index, and
@@ -3693,14 +3701,13 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                 return (second_views[index], False, True)
             return self._view_for_div(op, dep, buf_name, division, prep_cache)
 
-        allocator = CoOptimizingAllocator(_UNBUILT_SOLVER, size=1)
         with (
             self._patches(),
             patch.object(
                 work_division_module, "_view_for_div", side_effect=view_for_div
             ),
         ):
-            pairs = self._table(allocator).get("plain", [])
+            pairs = self._table().get("plain", [])
         self.assertLessEqual(
             set(pairs), {(1, 1)}, "a pair must hold for every read of the producer"
         )
@@ -3900,6 +3907,15 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                         graph, SolveReadOptions(program), division_is_fixed=False
                     )
                 )
+            facts = allocator._optimization_graph.solve
+            facts.pairs = read_division_pairs(
+                graph,
+                {
+                    name: DivisionMenu(tuple(division_option(cd) for cd in divs))
+                    for name, divs in divisions.items()
+                },
+                facts,
+            )
             built = allocator._build_cd_bound_buffers(
                 graph,
                 {},
@@ -4210,9 +4226,8 @@ class TestResidencyEdgeMatching(unittest.TestCase):
         return consumer_view is not None and parent_view.same_partition(consumer_view)
 
     def test_compatible_agrees_with_the_table(self):
-        allocator = CoOptimizingAllocator(_UNBUILT_SOLVER, size=1)
         with self._patches():
-            table = self._table(allocator)
+            table = self._table()
             for parent, pairs in table.items():
                 edge = work_division_module.build_residency_edge(
                     parent,
@@ -4236,7 +4251,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
         self.divisions["clone"] = [self.consumer_divs[2]]
         read = self.rw[clone].reads[0].rename({"src": "plain"})
         with self._patches():
-            edge = allocator_module.build_residency_edge(
+            edge = work_division_module.build_residency_edge(
                 "plain", producer, clone, [read], None, {}
             )
             self.assertIsNotNone(edge)
@@ -4274,7 +4289,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                             self._patches(),
                             patch.object(self.rw[producer], "writes", writes),
                         ):
-                            edge = allocator_module.build_residency_edge(
+                            edge = work_division_module.build_residency_edge(
                                 "plain", producer, self.consumer_op, reads, None, {}
                             )
                         if memory in reads and memory in writes:
@@ -4284,10 +4299,10 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                             self.assertIsNone(edge)
 
     def test_no_consumer_op_matches_nothing(self):
-        allocator = CoOptimizingAllocator(_UNBUILT_SOLVER, size=1)
         with self._patches():
-            edges = allocator._parent_residency_edges(None, [], {}, {}, self.residency)
-            self.assertEqual(allocator._cd_parent_matches(edges, [], {}), {})
+            self.assertEqual(
+                parent_residency_edges(None, [], {}, {}, self.residency), {}
+            )
 
 
 class TestCarryWriterEdges(unittest.TestCase):

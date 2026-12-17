@@ -33,11 +33,13 @@ class DivisionMap(NamedTuple):
     solver may only generate for an op in ``enumerated``. An op pinned to its
     committed division (an offset-mutation component) or one whose candidates
     came from the pruning heuristic is deliberately narrower than its legal
-    space, and is absent.
+    space, and is absent. ``menu_indices`` gives the entry of each op's full menu
+    that each of its divisions came from, ``None`` where the lists are the menus.
     """
 
     divisions: dict[str, list[CoreDivisionAndTiling]]
     enumerated: set[str]
+    menu_indices: dict[str, list[int]] | None = None
 
 
 def core_division(option: DivisionOption) -> CoreDivisionAndTiling:
@@ -73,6 +75,7 @@ def division_map(menus: Mapping[str, DivisionMenu]) -> DivisionMap:
             for name, menu in menus.items()
         },
         {name for name, menu in menus.items() if menu.is_complete},
+        {name: list(range(len(menu.candidates))) for name, menu in menus.items()},
     )
 
 

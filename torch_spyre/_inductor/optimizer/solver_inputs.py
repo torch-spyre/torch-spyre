@@ -27,6 +27,9 @@ from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
 from torch_spyre._inductor.scratchpad.utils import round_up_to_alignment
 
 
+Pairs = list[tuple[int, int]]
+
+
 def solve_facts(graph: SpyreOptimizationGraph) -> SolveFacts:
     assert graph.solve is not None, "the graph was built without a read for the solve"
     return graph.solve
@@ -273,3 +276,37 @@ def widening(buffer: LifetimeBoundBuffer) -> tuple[Optional[int], Optional[int]]
         start if start < buffer.uses[0] else None,
         end if end > buffer.uses[-1] + 1 else None,
     )
+
+
+def _renumbered(
+    pairs: Collection[tuple[int, int]],
+    parent_indices: Sequence[int],
+    consumer_indices: Sequence[int],
+) -> Pairs:
+    """``pairs`` over the full menus, kept where both divisions are among the ones
+    the solve chooses from, renumbered to their positions there."""
+    parents = {entry: position for position, entry in enumerate(parent_indices)}
+    consumers = {entry: position for position, entry in enumerate(consumer_indices)}
+    return [
+        (parents[parent], consumers[consumer])
+        for parent, consumer in pairs
+        if parent in parents and consumer in consumers
+    ]
+
+
+def producer_division_pairs(
+    graph: SpyreOptimizationGraph,
+    consumer: str,
+    parent_names: Sequence[str],
+    indices: Mapping[str, Sequence[int]],
+    residency_by_buf: Mapping[str, str | None],
+) -> dict[str, Pairs]:
+    """The division pairs of ``consumer`` with each producer it reads that may reside
+    in LX, in the order of ``parent_names``. ``indices`` gives, for each op, the entry
+    of its full menu that each division the solve chooses from came from."""
+    table = solve_facts(graph).pairs.producers.get(consumer, {})
+    return {
+        parent: _renumbered(table[parent], indices[parent], indices[consumer])
+        for parent in parent_names
+        if parent in table and residency_by_buf.get(parent, "not in graph") is None
+    }

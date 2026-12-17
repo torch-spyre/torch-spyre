@@ -235,7 +235,8 @@ def test_the_solver_divisions_are_the_menu_without_its_pin():
         )
     graph.add_pinned_step(Restickify(name="bare", pinned=True, position=0))
 
-    divisions, enumerated = division_map(menus_by_name(graph))
+    mapped = division_map(menus_by_name(graph))
+    divisions, enumerated = mapped.divisions, mapped.enumerated
 
     assert list(divisions) == ["restickify0", "buf1"]
     assert divisions["restickify0"] == [
