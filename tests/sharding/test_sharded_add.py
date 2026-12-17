@@ -2335,7 +2335,8 @@ def test_non_blocking_scatter(case):
     it lands the overwritten values every run. shard1-fp16: every shard is
     repacked on the calling thread. expanded: the source is materialized
     into a temporary freed on return (to_sharded rejects it, so it goes
-    through copy_). The gather runs with no synchronize, so it also checks
+    through copy_). The stream is still busy at return unless the scatter
+    waited for it. The gather runs with no synchronize, so it also checks
     stream order.
     """
     n = num_shards()
@@ -2349,8 +2350,10 @@ def test_non_blocking_scatter(case):
         x.copy_(src, non_blocking=True)
     else:
         x = torch.spyre.to_sharded(src, Shard(dim), num_shards=n, non_blocking=True)
+    pending = not torch.spyre.current_stream().query()
     backing.fill_(-1)
 
+    assert pending, "the scatter waited for the queued compute"
     assert torch.equal(x.cpu(), expected)
 
 
@@ -2371,21 +2374,29 @@ def test_gather_into_host_view_leaves_the_rest():
 
 
 @requires_emulation
-def test_non_blocking_gather():
-    """A non-blocking Shard(0) gather returns before its DMAs complete and
-    lands the shards by the next synchronize.
+@pytest.mark.parametrize("case", ["shard0-contiguous", "shard1-transposed"])
+def test_non_blocking_gather(case):
+    """A non-blocking gather into dense host slices returns before its DMAs
+    complete and lands the shards by the next synchronize.
 
     Compute queued first delays the gather's DMAs, so the stream is still
-    busy at return unless the gather waited for it.
+    busy at return unless the gather waited for it. shard1-transposed: the
+    host is permuted, and each Shard(1) slice of it is dense.
     """
     n = num_shards()
-    expected = _exact_source((128 * n, 256), torch.float16)
-    x = torch.spyre.to_sharded(expected, Shard(0), num_shards=n)
+    dim = 0 if case == "shard0-contiguous" else 1
+    shape = (128 * n, 256) if dim == 0 else (256, 128 * n)
+    expected = _exact_source(shape, torch.float16)
+    x = torch.spyre.to_sharded(expected, Shard(dim), num_shards=n)
     busy = torch.zeros(4096, 4096, dtype=torch.float16).to("spyre")
     for _ in range(20):
         busy = busy + 1
 
-    out = x.to("cpu", non_blocking=True)
+    if dim == 0:
+        out = x.to("cpu", non_blocking=True)
+    else:
+        out = torch.empty(128 * n, 256, dtype=torch.float16).t()
+        out.copy_(x, non_blocking=True)
     pending = not torch.spyre.current_stream().query()
     torch.spyre.synchronize()
 

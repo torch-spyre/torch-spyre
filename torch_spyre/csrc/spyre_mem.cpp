@@ -484,7 +484,9 @@ auto get_device_stride_infos(
   //
   // Slices of a staggered tensor: host storage offset must be aligned to whole
   // stick pairs (or sticks for FP32_TO_DL16 and QFP8CH); mid-pair offsets
-  // misalign the sticks and are rejected. See issue #5556. Slices of the
+  // misalign the sticks and are rejected. See issue #5556. A dense D2H
+  // destination arrives here at offset 0 (copyAsync aliases it), so this
+  // applies to H2D sources and D2H views with gaps. Slices of the
   // device tensor: spyre_copy_from copies D2H slices whole, and generate_dci
   // rejects H2D copies into a slice.
   const bool shuffle_ea = is_ea_staggered(stl.element_arrangement);
@@ -2736,12 +2738,13 @@ void copy_sharded(const at::Tensor& self, const at::Tensor& dst,
     //     shard i's in-flight DMA. Exception: the identity raw-DMA case
     //     below, where the scheduler thread reads the source pages after
     //     return — covered by the trailing synchronize, or for
-    //     non_blocking by stage_pageable_h2d (a pinned copy made before
-    //     return). That flex-owned repack staging is held
+    //     non_blocking by stage_pageable_h2d (a pinned copy of a pageable
+    //     source made before return; a pinned source is read in place).
+    //     That flex-owned repack staging is held
     //     per shard until its DMA completes, so peak H2D staging is
     //     bounded only by DMA progress — up to the whole tensor for a
     //     to_sharded of weights — unlike the two-buffer D2H window below.
-    //   - D2H into dense host slices (Shard(0) of a contiguous host tensor),
+    //   - D2H into dense host slices (e.g. Shard(0) of a contiguous host),
     //     each slice is the DMA destination itself, like H2D: copyAsync
     //     starts the conversion at the slice, the write-back runs as the
     //     op's post-DMA callback, and copyAsync holds the host storage
@@ -2880,8 +2883,7 @@ void copy_sharded(const at::Tensor& self, const at::Tensor& dst,
             shard.as_strided(part_sizes, shard.strides(), part_offset);
         at::Tensor staging = at::empty(part_sizes, host.options());
         stream.copyAsync(part, staging);
-        // staging and the shard view must outlive the DMA; synchronize per
-        // shard.
+        // staging must outlive the DMA; synchronize per shard.
         stream.synchronize();
         host_slice.copy_(staging);
       }

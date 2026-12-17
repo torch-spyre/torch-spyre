@@ -307,14 +307,17 @@ def to_sharded(
 
     ``.to("cpu")`` / ``.cpu()`` gathers every shard back. Operations that do
     not support sharded storage raise instead of reading part of the tensor.
-    Fails closed: no tensor is returned if allocation or any shard copy
-    fails, and nothing falls back to unified storage.
+    Fails closed when blocking: no tensor is returned if allocation or any
+    shard copy fails, and nothing falls back to unified storage.
 
     ``non_blocking=True`` returns once every shard's DMA is enqueued, like
-    ``tensor.to("spyre", non_blocking=True)``: ``tensor`` may be reused at
-    once, and a DMA error surfaces at ``torch.spyre.synchronize()``.
-    ``.cpu()`` is always blocking; ``.to("cpu", non_blocking=True)`` of a
-    ``Shard(0)`` tensor also returns once every shard's DMA is enqueued.
+    ``tensor.to("spyre", non_blocking=True)``. A pageable ``tensor`` may be
+    reused at once; a pinned one only after ``torch.spyre.synchronize()``.
+    A DMA error surfaces at the synchronize, after the tensor was returned.
+    ``.cpu()`` is always blocking. ``.to("cpu", non_blocking=True)`` of the
+    whole tensor into dense host slices (such as ``Shard(0)`` into a
+    contiguous host) also returns once every shard's DMA is enqueued; the
+    host data is unspecified until the synchronize.
     """
 
     from torch.distributed.tensor import Replicate, Shard

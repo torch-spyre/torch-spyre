@@ -258,11 +258,14 @@ Copies a CPU tensor into a sharded Spyre tensor. Arguments:
   count; since the default `SENCORES` is 32, a default environment must set
   `SENCORES` to 8 or 16 first.
 * **`non_blocking`** — keyword-only. When `True`, returns once every shard's
-  DMA is enqueued, like `tensor.to("spyre", non_blocking=True)`: `tensor`
-  may be reused at once, and a DMA error surfaces at
-  `torch.spyre.synchronize()`. `.cpu()` is always blocking;
-  `.to("cpu", non_blocking=True)` of a `Shard(0)` tensor also returns once
-  every shard's DMA is enqueued.
+  DMA is enqueued, like `tensor.to("spyre", non_blocking=True)`. A
+  pageable `tensor` may be reused at once; a pinned one only after
+  `torch.spyre.synchronize()`. A DMA error surfaces at the synchronize,
+  after the tensor was returned. `.cpu()` is always blocking.
+  `.to("cpu", non_blocking=True)` of the whole tensor into dense host
+  slices (such as `Shard(0)` into a contiguous host) also returns once
+  every shard's DMA is enqueued; box views still block. Until
+  `torch.spyre.synchronize()`, the host data is unspecified.
 
 Returns a plain `torch.Tensor` on the `spyre` device carrying the global
 shape; its storage holds `num_shards` placement slots with shard *i*
@@ -412,8 +415,9 @@ implements:
   `spyre_shard_view`, a single-chunk view of one shard's allocation that
   keeps the parent storage alive. Copies are blocking, except, with
   `non_blocking=True`, a whole-tensor host-to-device copy or a
-  device-to-host copy into dense host slices (`Shard(0)` into a
-  contiguous host tensor). A
+  whole-tensor device-to-host copy into dense host slices (such as
+  `Shard(0)` into a contiguous host tensor, or `Shard(1)` into a
+  transposed one). A
   whole-tensor copy avoids waiting on each shard in turn:
   host-to-device, every shard's DMA is enqueued before one synchronize;
   for each shard whose host slice needs repacking, the strided gather
@@ -421,8 +425,9 @@ implements:
   repack overlaps shard *i*'s in-flight DMA. The exception is the first
   shard of a contiguous `Shard(0)` host tensor: it is dense at storage
   offset 0, so its DMA reads the user's pages directly — safe only
-  because of the trailing synchronize; a non-blocking copy stages it in
-  a pinned buffer first. Each shard's repacked source is
+  because of the trailing synchronize; a non-blocking copy stages a
+  pageable one in a pinned buffer first, and a pinned one is read in
+  place, so it must not change before the synchronize. Each shard's repacked source is
   held until its DMA completes, so peak H2D staging is bounded only by
   DMA progress, up to the whole tensor — unlike the two shard-sized D2H
   buffers described below. A non-dense host source — an expanded
