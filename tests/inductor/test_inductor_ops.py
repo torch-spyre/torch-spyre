@@ -11679,6 +11679,37 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 ),
             },
         },
+        # Depthwise conv whose activation and/or weight is a VIEW.  The lowering
+        # resolves operands to buffers, and a view used to resolve to the buffer
+        # under it (lower_depthwise_conv2d), so a channel slice read as the full
+        # buffer ("channels ... should all be equal: 128, 64, 64") and an
+        # unsqueezed conv1d-as-conv2d input as its rank-3 base (issue #6924 form
+        # 4; the YOLO26 attn.pe conv of issue #7009 hits the same check).
+        # Params: (case, activation base, weight base); the view is applied
+        # inside fn, so the compiled graph carries it.
+        ("test_dwise_conv2d_view_input", "test_dwise_conv2d_view_input_base"): {
+            "param_sets": {
+                # x[:, 64:128] of a 128-channel buffer, 3x3 depthwise.
+                "channel_slice": (
+                    "channel_slice",
+                    cached_randn((1, 128, 16, 16)),
+                    cached_randn((64, 1, 3, 3)),
+                ),
+                # A conv1d written as conv2d on unsqueezed [B, C, 1, T] / [C, 1, 1, K]
+                # views (the Conformer geometry, kernel 9).
+                "unsqueeze_k9": (
+                    "unsqueeze",
+                    cached_randn((1, 64, 40)),
+                    cached_randn((64, 1, 9)),
+                ),
+                # Rank-3 depthwise conv1d on a channel slice.
+                "conv1d_channel_slice": (
+                    "conv1d_channel_slice",
+                    cached_randn((1, 128, 32)),
+                    cached_randn((64, 1, 3)),
+                ),
+            },
+        },
         ("test_dwise_conv1d", "test_dwise_conv1d_cpu"): {
             # Non-zero padding is rejected on the direct depthwise path, as for
             # test_dwise_conv2d (a depthwise conv1d lowers through the same
@@ -18910,6 +18941,56 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             atol=0.5,
             rtol=0.1,
             msg=lambda msg: f"eager mode spyre <-> cpu mismatch\n\n{msg}\n",
+        )
+
+    def test_dwise_conv2d_view_input_base(self, case, x, weight):
+        # The view is taken inside fn, on device tensors whose channels sit on
+        # the stick (the layout the depthwise lowering expects; the last entry
+        # of dim_order is the stick dim).
+        from torch_spyre._C import SpyreTensorLayout
+
+        torch._dynamo.reset()
+
+        def channel_last(t, dim_order):
+            layout = SpyreTensorLayout(
+                list(t.shape), list(t.stride()), t.dtype, dim_order
+            )
+            return t.to(device_layout=layout)
+
+        if case == "channel_slice":
+            c = weight.shape[0]
+
+            def fn(x, w):
+                return torch.conv2d(x[:, c : 2 * c], w, groups=c)
+
+            x_order, w_order = [0, 2, 3, 1], [1, 2, 3, 0]
+        elif case == "unsqueeze":
+            c = weight.shape[0]
+
+            def fn(x, w):
+                return torch.conv2d(x.unsqueeze(2), w.unsqueeze(2), groups=c).squeeze(2)
+
+            x_order, w_order = [0, 2, 1], [1, 2, 0]
+        else:  # conv1d_channel_slice
+            c = weight.shape[0]
+
+            def fn(x, w):
+                return torch.conv1d(x[:, :c], w, groups=c)
+
+            x_order, w_order = [0, 2, 1], [1, 2, 0]
+
+        x, weight = x.half(), weight.half()
+        cpu_result = fn(x.float(), weight.float())
+        spyre_compiled = torch.compile(fn, dynamic=False)(
+            channel_last(x, x_order), channel_last(weight, w_order)
+        ).cpu()
+        torch.testing.assert_close(
+            spyre_compiled.float(),
+            cpu_result,
+            equal_nan=True,
+            atol=0.5,
+            rtol=0.1,
+            msg=lambda msg: f"compiled spyre <-> cpu mismatch\n\n{msg}\n",
         )
 
     def test_dwise_conv1d_cpu(
