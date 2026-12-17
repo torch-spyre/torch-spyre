@@ -261,7 +261,9 @@ class _Build:
         self._set_deferred_writes()
         self._set_lifetimes()
         if self.solve is not None:
-            self.graph.solve = read_solve_facts(self.lowering, self.solve)
+            self.graph.solve = read_solve_facts(
+                self.lowering, self.solve, division_is_fixed=self.division_is_fixed
+            )
         return self.graph
 
     def _read_names(self) -> Iterable[str]:

@@ -1001,10 +1001,8 @@ def test_joint_allocation_does_not_consume_fixed_plan_handoff():
     graph = _allocation_graph()
     program = LoopProgram(graph.operations, input_names=())
     division_map = allocator_module._DivisionMap({}, set())
+    allocator._optimization_graph = SpyreOptimizationGraph(solve=SolveFacts())
     with (
-        mock_patch.object(
-            allocator, "_determine_in_place_division_invariant", return_value={}
-        ),
         mock_patch.object(allocator, "_division_map", return_value=division_map),
         mock_patch.object(
             allocator, "_build_cd_bound_buffers", return_value=[]

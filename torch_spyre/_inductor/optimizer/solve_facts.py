@@ -27,6 +27,7 @@ from torch_spyre._inductor.core_mapping import PerCoreView
 
 if TYPE_CHECKING:
     from torch_spyre._inductor.loop_queries import LoopProgram
+    from torch_spyre._inductor.scratchpad.boundary_clones import DrainPlan
     from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
 
 
@@ -51,6 +52,11 @@ class BufferFacts:
     bytes per core under the committed work division (``-1`` where it has none) and
     ``lx_view`` its per-core view there. ``residency_reason`` is why the buffer may
     not reside in LX, and ``in_place_parents`` the reads whose slot it may take.
+
+    A solve that chooses the work division reads the buffer before it knows the
+    division: ``residency_reason`` is then the verdict for an op that stays untiled,
+    ``tiled_residency_reason`` the verdict if its menu tiles it, and
+    ``in_place_parents`` keeps only the candidates every division allows.
     """
 
     tick: int | None = None
@@ -60,10 +66,15 @@ class BufferFacts:
     lx_view: PerCoreView | None = None
     residency_reason: str | None = None
     in_place_parents: tuple[str, ...] = ()
+    tiled_residency_reason: str | None = None
 
 
 @dataclass(eq=False)
 class SolveFacts:
-    """Every buffer's facts, the ops in program order and then the graph inputs."""
+    """Every buffer's facts, the ops in program order and then the graph inputs.
+
+    ``drain_plans`` holds the post-loop drains the solve validated, by storage name.
+    Only a solve that chooses the work division plans any."""
 
     buffers: dict[str, BufferFacts] = field(default_factory=dict)
+    drain_plans: dict[str, DrainPlan] = field(default_factory=dict)

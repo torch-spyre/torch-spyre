@@ -2116,7 +2116,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
 
     @unittest.skipUnless(_HAS_ORTOOLS, "co-optimizing path needs ortools")
     def test_division_invariant_edges_respect_per_input_pointwise(self):
-        """``_determine_in_place_division_invariant`` routes through
+        """``joint_in_place_candidates`` routes through
         ``inplace_edge_ok(division_invariant=True)``, so every in-place parent it
         returns is a pointwise-eligible read of the child's op -- the per-input
         check the loop previously omitted (#3212 follow-up).
@@ -2125,10 +2125,10 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         must never be offered as an in-place parent pre-solver. The assertion locks
         the shared gate into this path; index-specific eligibility is covered by
         PointwiseInPlaceInputsTest."""
+        from torch_spyre._inductor.optimizer import buffer_reader as reader_module
         from torch_spyre._inductor.optimizer.buffer_reader import (
             op_inputs_good_for_lx_inplace,
         )
-        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
 
         x = self.rand_device((64, 1024))
 
@@ -2143,10 +2143,10 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         violations: list[str] = []
         edge_count = [0]
         called = [False]
-        orig = CoOptimizingAllocator._determine_in_place_division_invariant
+        orig = reader_module.joint_in_place_candidates
 
-        def spy(self, graph, **kwargs):
-            result = orig(self, graph, **kwargs)
+        def spy(graph, *args, **kwargs):
+            result = orig(graph, *args, **kwargs)
             called[0] = True
             op_by_name = {op.name: op for op in flat_view(graph.operations)}
             for buf_name, parents in result.items():
@@ -2160,11 +2160,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
                         violations.append(f"{buf_name} -> {parent}")
             return result
 
-        with patch.object(
-            CoOptimizingAllocator,
-            "_determine_in_place_division_invariant",
-            spy,
-        ):
+        with patch.object(reader_module, "joint_in_place_candidates", spy):
             with ts_inductor_config.patch(
                 lx_planning=True,
                 layout_solver="cpsat",
@@ -2173,9 +2169,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
             ):
                 torch.compile(fn, fullgraph=True)(x)
 
-        self.assertTrue(
-            called[0], "_determine_in_place_division_invariant was not called"
-        )
+        self.assertTrue(called[0], "joint_in_place_candidates was not called")
         self.assertFalse(
             violations,
             f"in-place parents that are not pointwise-eligible reads: {violations}",

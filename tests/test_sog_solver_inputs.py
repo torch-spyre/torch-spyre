@@ -20,7 +20,13 @@ import pytest
 from torch_spyre._inductor.core_mapping import PerCoreView
 from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
 from torch_spyre._inductor.optimizer.solve_facts import BufferFacts, SolveFacts
-from torch_spyre._inductor.optimizer.solver_inputs import placement_buffers
+from torch_spyre._inductor.optimizer.solver_inputs import (
+    eligible_clone_inputs,
+    in_place_candidates,
+    op_buffer_names,
+    placement_buffers,
+    residency_by_buffer,
+)
 from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
 
 
@@ -137,3 +143,34 @@ def test_a_relayout_of_a_barred_source_is_dropped():
     buffers = placement_buffers(graph, [relayout_plan("s", ("consumer",))])
     assert [b.name for b in buffers] == ["consumer", "s"]
     assert buffers[1].lx_relayout_plans == []
+
+
+def test_a_tileable_op_takes_the_verdict_that_lifts_the_untiled_bar():
+    graph = graph_of(
+        (
+            "a",
+            op(
+                0,
+                residency_reason="no consumer reads it from LX",
+                tiled_residency_reason=None,
+            ),
+        ),
+        ("x", BufferFacts(uses=(0, 1), residency_reason="mutation target")),
+    )
+    assert residency_by_buffer(graph) == {"a": "no consumer reads it from LX"}
+    assert residency_by_buffer(graph, {"a"}) == {"a": None}
+    # The caller edits the verdicts it is given.
+    residency_by_buffer(graph)["a"] = None
+    assert residency_by_buffer(graph) == {"a": "no consumer reads it from LX"}
+
+
+def test_candidates_and_clone_inputs_are_read_by_kind():
+    graph = graph_of(
+        ("b", op(0)),
+        ("a", op(1, in_place_parents=("b",))),
+        ("x", BufferFacts(uses=(0, 1))),
+        ("y", BufferFacts(uses=(0, 1), residency_reason="mutation target")),
+    )
+    assert op_buffer_names(graph) == ["b", "a"]
+    assert in_place_candidates(graph) == {"b": [], "a": ["b"]}
+    assert eligible_clone_inputs(graph) == ["x"]

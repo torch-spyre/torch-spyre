@@ -70,6 +70,8 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     SolveError,
 )
 from torch_spyre._inductor.optimizer import apply_plan as apply_plan_module
+from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
+from torch_spyre._inductor.optimizer.solve_facts import SolveFacts
 from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.wsr import span_overflow_hint_analysis
 from torch_spyre._inductor.wsr.coarse_tile import reject_nested_loops
@@ -839,10 +841,15 @@ def test_plan_allocation_passes_the_menus_to_the_candidates_and_the_solve():
     calls.divide.return_value = allocator_module._DivisionMap({}, set())
     calls.solve.side_effect = StopIteration
     with (
-        mock.patch.object(allocator_module, "validated_drain_plans"),
         mock.patch.multiple(
             allocator,
-            _determine_in_place_division_invariant=MagicMock(),
+            _build_optimization_graph=MagicMock(
+                side_effect=lambda *a, **k: setattr(
+                    allocator,
+                    "_optimization_graph",
+                    SpyreOptimizationGraph(solve=SolveFacts()),
+                )
+            ),
             _division_map=calls.divide,
             _build_cd_bound_buffers=MagicMock(),
             _build_solver=MagicMock(),

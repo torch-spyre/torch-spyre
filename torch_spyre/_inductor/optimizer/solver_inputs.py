@@ -16,7 +16,7 @@
 """The placement solver's buffers, built from what the optimization graph holds."""
 
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import Optional
 
 from torch_spyre._inductor.constants import SPYRE_LX_ALLOCATION_GRANULARITY_BYTES
@@ -30,6 +30,47 @@ from torch_spyre._inductor.scratchpad.utils import round_up_to_alignment
 def solve_facts(graph: SpyreOptimizationGraph) -> SolveFacts:
     assert graph.solve is not None, "the graph was built without a read for the solve"
     return graph.solve
+
+
+def op_buffer_names(graph: SpyreOptimizationGraph) -> list[str]:
+    """The ops' buffers, in program order."""
+    return [
+        name for name, b in solve_facts(graph).buffers.items() if b.tick is not None
+    ]
+
+
+def in_place_candidates(graph: SpyreOptimizationGraph) -> dict[str, list[str]]:
+    """Each op's buffer to the reads whose slot it may take."""
+    buffers = solve_facts(graph).buffers
+    return {
+        name: list(buffers[name].in_place_parents) for name in op_buffer_names(graph)
+    }
+
+
+def residency_by_buffer(
+    graph: SpyreOptimizationGraph, tileable: Collection[str] = ()
+) -> dict[str, str | None]:
+    """Each op's buffer to why it may not reside in LX (``None``: it may).
+
+    An op in ``tileable`` has a menu that tiles it, so it takes the verdict that lifts
+    the bars an untiled op has. The dict is the caller's to edit.
+    """
+    buffers = solve_facts(graph).buffers
+    return {
+        name: buffers[name].tiled_residency_reason
+        if name in tileable
+        else buffers[name].residency_reason
+        for name in op_buffer_names(graph)
+    }
+
+
+def eligible_clone_inputs(graph: SpyreOptimizationGraph) -> list[str]:
+    """The graph inputs that may be cloned into LX, in graph-input order."""
+    return [
+        name
+        for name, b in solve_facts(graph).buffers.items()
+        if b.tick is None and b.residency_reason is None
+    ]
 
 
 def placement_buffers(

@@ -80,12 +80,9 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     relayout_copy_name,
 )
 from torch_spyre._inductor.optimizer.buffer_reader import (
-    input_residency_reason,
-    residency_reasons,
     handoff_child_start,
     handoff_parent_end,
     inplace_edge_ok,
-    mutation_target_names,
     op_inputs_good_for_lx_inplace,
     untiled_residency_bar,
 )
@@ -93,12 +90,15 @@ from torch_spyre._inductor.optimizer.builder import Builder
 from torch_spyre._inductor.optimizer.solve_facts import SolveReadOptions
 from torch_spyre._inductor.optimizer.solver_inputs import (
     clear_lx_relayout_groups,
+    eligible_clone_inputs,
+    in_place_candidates,
     placement_buffers,
+    residency_by_buffer,
+    solve_facts,
 )
 from torch_spyre._inductor.scratchpad.boundary_clones import (
     DrainPlan,
     _drained_accesses,
-    validated_drain_plans,
 )
 from torch_spyre._inductor.optimizer.apply_plan import apply_plan
 from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
@@ -613,17 +613,13 @@ class ScratchpadAllocator:
     ) -> None:
         """Read the lowering into the optimization graph the solve is built from.
 
-        ``program`` is ``graph``'s, built by ``plan_allocation``. A solve that
-        keeps the committed work divisions has what it reads of each buffer read
-        with the graph, so that read is made after the relayout plans are known."""
+        ``program`` is ``graph``'s, built by ``plan_allocation``. What the solve
+        reads of each buffer is read with the graph, after the relayout plans are
+        known."""
         self._hardware = replace(
             HARDWARE[config.hardware], cores=config.sencores, lx_bytes=self.size
         )
-        solve = (
-            SolveReadOptions(program, lx_relayout_plans, self._decides_lx_relayouts)
-            if self._division_is_fixed
-            else None
-        )
+        solve = SolveReadOptions(program, lx_relayout_plans, self._decides_lx_relayouts)
         with timing_recorder.stage("stage:Scratchpad:build_graph"):
             builder = Builder(self._hardware)
             self._optimization_graph = builder.build(
@@ -1878,14 +1874,13 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
     ) -> Sequence[Any]:
         # Joint selection derives its own divisions; fixed-division plans do not apply.
-        # Validate the post-loop drain plans exactly once, here, before the
-        # solver runs: the residency gate, the lifetime extension and the push
-        # must all consume this same object.  Re-deriving it after the solve
-        # could disagree with what residency actually admitted.
-        self._validated_drain_plans = validated_drain_plans(
-            graph, division_is_fixed=False, program=program
-        )
-        in_place = self._determine_in_place_division_invariant(graph, program=program)
+        # The post-loop drain plans were validated exactly once, by the read of the
+        # solve: the residency gate, the lifetime extension and the push must all
+        # consume this same object.  Re-deriving it after the solve could disagree
+        # with what residency actually admitted.
+        assert self._optimization_graph is not None
+        self._validated_drain_plans = solve_facts(self._optimization_graph).drain_plans
+        in_place = in_place_candidates(self._optimization_graph)
         division_map = self._division_map(
             graph,
             program=program,
@@ -2513,7 +2508,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         gate can constrain it. Pointwise / Reduction ops get the enumerated candidates;
         every other op falls back to its committed symbol-keyed division. No
         op-kind pre-filter -- residency is
-        gated per buffer (``_residency_by_buf``) and by the solver, so ineligible
+        gated per buffer (``residency_by_buffer``) and by the solver, so ineligible
         ops still participate as producers/consumers in the match.
 
         Constant-offset writes, their storage aliases and their forward
@@ -2879,104 +2874,6 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         # violation coarse tiling exists to prevent, and abort when none fit.
         return _drop_read_distance_violations(op, options, max_cores)
 
-    def _determine_in_place_division_invariant(
-        self, graph: GraphLowering, *, program: LoopProgram
-    ) -> dict[str, list[str]]:
-        """Co-opt in-place candidates: keep only the *division-invariant*
-        preconditions here and defer the division-dependent ones to the solver.
-
-        The per-core size match and core-division compatibility depend on the
-        division the ILP has not yet chosen, so they are enforced in the solver
-        (``eff_size`` equality + the ``cd_parent_matches`` gate). What stays as a
-        pre-filter is division-invariant: lifetime adjacency
-        (``in_end == out_start``, the single-tick-handoff invariant the solver's
-        no-overlap relaxation relies on but cannot re-derive) and identical device
-        layouts (required for the storage to alias).
-        """
-        allow_inplace: dict[str, list[str]] = {}
-        mem_usage = mem_usage_by_buf(graph)
-        in_place_allowed = {
-            op.name: op_inputs_good_for_lx_inplace(op)
-            for op in all_ops(graph.operations)
-        }
-        program.check_current(graph, where="_determine_in_place_division_invariant")
-        uses_by_buffer = liveness(program)
-        live_ranges = buffer_lifetimes(program)
-        for buf_name, info in mem_usage.items():
-            allow_inplace[buf_name] = []
-            if not in_place_allowed[buf_name]:
-                continue
-            # Unplaceable producers (e.g. a ``MultiOutputLayout`` tuple op like
-            # max-with-indices) carry no ``device_layout``: their storage cannot
-            # alias an input, so skip rather than raise ``AttributeError``.
-            out_layout = graph.get_buffer(buf_name).layout
-            if not hasattr(out_layout, "device_layout"):
-                continue
-            out_start = handoff_child_start(buf_name, live_ranges)
-            out_ten_layout = out_layout.device_layout
-            for input_buf in info["op_inputs"]:
-                # Graph inputs / constants now appear in ``op_inputs`` but are not
-                # solver buffers, so they can't be in-place aliasing parents (the
-                # solver's ``_check_in_place_relationships`` would fail to resolve
-                # them). Skip them, matching the base allocator's guard.
-                if input_buf not in mem_usage or not uses_by_buffer[input_buf]:
-                    continue
-                in_layout = graph.get_buffer(input_buf).layout
-                if not hasattr(in_layout, "device_layout"):
-                    continue
-                in_ten_layout = in_layout.device_layout
-                # The division-invariant edge gate (layout match + single handoff
-                # tick; per-core size and core-division deferred to the solver). The
-                # ``division_invariant`` mode also applies the per-input
-                # pointwise-eligibility test (``input_buf in in_place_allowed``): for
-                # pointwise-tagged ops that is every read (a no-op), but for a
-                # non-tagged Pointwise op it drops an input read at a different index
-                # than the output write -- which must not be aliased over the output.
-                if inplace_edge_ok(
-                    child_pointwise_inputs=in_place_allowed[buf_name],
-                    parent_name=input_buf,
-                    child_device_layout=out_ten_layout,
-                    parent_device_layout=in_ten_layout,
-                    child_start=out_start,
-                    parent_end=handoff_parent_end(input_buf, live_ranges),
-                    division_invariant=True,
-                ):
-                    allow_inplace[buf_name].append(input_buf)
-        return allow_inplace
-
-    def _residency_by_buf(
-        self,
-        graph: GraphLowering,
-        mem_usage: dict,
-        uses_by_buffer: dict[str, list[int]],
-        drain_plans: Collection[str] = (),
-        tileable: Collection[str] = (),
-        *,
-        program: LoopProgram,
-    ) -> dict[str, Optional[str]]:
-        """Per-buffer residency verdict: ``None`` if the buffer may be pinned in
-        LX, else the reason it may not.
-
-        Every buffer is handed to the solver so it participates in the slicing
-        match, but participation is not residency. The predicate is the shared
-        one in :func:`residency_reason` -- the same list the placement
-        path uses -- with ``division_is_fixed=False``: this allocator *chooses*
-        each op's core division, so pre-rejecting a buffer whose users disagree
-        under the upstream-committed division would be premature. The solver's
-        ``cd_parent_matches`` slicing gate decides that instead. ``ncores`` is
-        therefore not needed here.
-        """
-        return residency_reasons(
-            graph,
-            list(mem_usage),
-            division_is_fixed=False,
-            uses_by_buffer=uses_by_buffer,
-            program=program,
-            drain_plans=drain_plans,
-            tileable=tileable,
-            decides_lx_relayouts=self._decides_lx_relayouts,
-        )
-
     def _build_cd_bound_buffers(
         self,
         graph: GraphLowering,
@@ -3043,9 +2940,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             for name, divs in divisions.items()
             if any(not cd.tiling.is_untiled for cd in divs)
         }
-        residency_by_buf = self._residency_by_buf(
-            graph, mem_usage, uses_by_buffer, drain_plans, tileable, program=program
-        )
+        assert self._optimization_graph is not None
+        residency_by_buf = residency_by_buffer(self._optimization_graph, tileable)
 
         # Resolve every compiler-tagged carry before constructing any buffer.
         # If its aliased update cannot be represented as a physical-ownership
@@ -3082,9 +2978,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         last_consumer_clones: dict[str, list[str]] = {}
         if clone_at_graph_boundaries():
             buffer_users = get_buffer_users(graph)
-            for input_name in self._eligible_clone_inputs(
-                graph, uses_by_buffer, program=program
-            ):
+            for input_name in eligible_clone_inputs(self._optimization_graph):
                 consumers = [op for op in buffer_users.get(input_name, [])]
                 # The preview takes its loop metadata from the first consumer,
                 # as the push will after the solve. ``apply_chosen_tilings``
@@ -3637,36 +3531,6 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             else None
         )
         return build_op_split_space(op, config.sencores, tiling=tiling)
-
-    def _eligible_clone_inputs(
-        self,
-        graph: GraphLowering,
-        uses_by_buffer: dict[str, list[int]],
-        *,
-        program: LoopProgram,
-    ) -> list[str]:
-        """Graph inputs eligible to be cloned into LX.
-
-        The same shared predicate the placement path's input loop uses, with
-        ``division_is_fixed=False``: the core division is deferred to the solver,
-        since a clone can take any division for which some valid choice
-        satisfies all its children. That constraint is enforced by requiring
-        each child to match the parent, not by pre-rejecting here.
-        """
-        mutated_buffers = mutation_target_names(graph)
-        return [
-            name
-            for name in graph.graph_input_names
-            if input_residency_reason(
-                graph,
-                name,
-                uses_by_buffer.get(name, []),
-                span=program.live_interval(name),
-                mutated_buffers=mutated_buffers,
-                division_is_fixed=False,
-            )
-            is None
-        ]
 
     def _clone_divisions_and_matches(
         self,

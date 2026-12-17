@@ -52,10 +52,12 @@ from torch_spyre._inductor.pass_utils import (
     op_short_name,
 )
 from torch_spyre._inductor.scratchpad.boundary_clones import (
+    validated_drain_plans,
     _collective_accesses_buffer,
     _extern_kernel_in_live_range,
     _multi_output_extern_kernel_in_live_range,
 )
+from torch_spyre._inductor.scratchpad.coarse_tiling import _symbolic_extent_reason
 from torch_spyre._inductor.scratchpad.graph_editor import (
     GraphEditor,
     input_clone_view_failure,
@@ -385,7 +387,7 @@ def inplace_edge_ok(
 
     This is the sole definition of a legal in-place edge, shared by
     ``read_solve_facts`` (placement path) and
-    ``_determine_in_place_division_invariant`` / ``_build_cd_bound_buffers``
+    ``joint_in_place_candidates`` / ``_build_cd_bound_buffers``
     (co-optimizing path), so they cannot drift.
     """
     base_ok = (
@@ -831,12 +833,23 @@ def placement_in_place_candidates(
     return allow_inplace
 
 
-def read_solve_facts(graph: GraphLowering, options: SolveReadOptions) -> SolveFacts:
-    """Read what the placement solve needs of every buffer from the lowering, once.
+def read_solve_facts(
+    graph: GraphLowering, options: SolveReadOptions, *, division_is_fixed: bool
+) -> SolveFacts:
+    """Read what the solve needs of every buffer from the lowering, once.
 
-    The committed work divisions are read as they stand: this is the placement
-    path's read, where a mismatch between a buffer's users bars it.
+    With ``division_is_fixed`` the committed work divisions are read as they stand: a
+    mismatch between a buffer's users bars it. Otherwise the solve chooses each
+    division, so only what holds under every division is read.
     """
+    if division_is_fixed:
+        return _read_placement_facts(graph, options)
+    return _read_joint_facts(graph, options)
+
+
+def _read_placement_facts(
+    graph: GraphLowering, options: SolveReadOptions
+) -> SolveFacts:
     program = options.program
     plans = options.lx_relayout_plans
     program.check_current(graph, where="read_solve_facts")
@@ -970,4 +983,138 @@ def read_solve_facts(graph: GraphLowering, options: SolveReadOptions) -> SolveFa
             in_place_parents=tuple(in_place.get(name, ())),
         )
     facts.buffers.update(input_facts)
+    return facts
+
+
+def joint_in_place_candidates(
+    graph: GraphLowering,
+    mem_usage: dict,
+    uses_by_buffer: dict[str, list[int]],
+    live_ranges: Mapping[str, tuple[int, int]],
+) -> dict[str, list[str]]:
+    """In-place candidates for a solve that chooses the division: keep only the
+    *division-invariant* preconditions here and defer the division-dependent ones to
+    the solver.
+
+    The per-core size match and core-division compatibility depend on the
+    division the ILP has not yet chosen, so they are enforced in the solver
+    (``eff_size`` equality + the ``cd_parent_matches`` gate). What stays as a
+    pre-filter is division-invariant: lifetime adjacency
+    (``in_end == out_start``, the single-tick-handoff invariant the solver's
+    no-overlap relaxation relies on but cannot re-derive) and identical device
+    layouts (required for the storage to alias).
+    """
+    allow_inplace: dict[str, list[str]] = {}
+    in_place_allowed = {
+        op.name: op_inputs_good_for_lx_inplace(op) for op in all_ops(graph.operations)
+    }
+    for buf_name, info in mem_usage.items():
+        allow_inplace[buf_name] = []
+        if not in_place_allowed[buf_name]:
+            continue
+        # Unplaceable producers (e.g. a ``MultiOutputLayout`` tuple op like
+        # max-with-indices) carry no ``device_layout``: their storage cannot
+        # alias an input, so skip rather than raise ``AttributeError``.
+        out_layout = graph.get_buffer(buf_name).layout
+        if not hasattr(out_layout, "device_layout"):
+            continue
+        out_start = handoff_child_start(buf_name, live_ranges)
+        out_ten_layout = out_layout.device_layout
+        for input_buf in info["op_inputs"]:
+            # Graph inputs / constants appear in ``op_inputs`` but are not solver
+            # buffers, so they can't be in-place aliasing parents (the solver's
+            # ``_check_in_place_relationships`` would fail to resolve them).
+            if input_buf not in mem_usage or not uses_by_buffer[input_buf]:
+                continue
+            in_layout = graph.get_buffer(input_buf).layout
+            if not hasattr(in_layout, "device_layout"):
+                continue
+            in_ten_layout = in_layout.device_layout
+            # The division-invariant edge gate (layout match + single handoff
+            # tick; per-core size and core-division deferred to the solver). The
+            # ``division_invariant`` mode also applies the per-input
+            # pointwise-eligibility test (``input_buf in in_place_allowed``): for
+            # pointwise-tagged ops that is every read (a no-op), but for a
+            # non-tagged Pointwise op it drops an input read at a different index
+            # than the output write -- which must not be aliased over the output.
+            if inplace_edge_ok(
+                child_pointwise_inputs=in_place_allowed[buf_name],
+                parent_name=input_buf,
+                child_device_layout=out_ten_layout,
+                parent_device_layout=in_ten_layout,
+                child_start=out_start,
+                parent_end=handoff_parent_end(input_buf, live_ranges),
+                division_invariant=True,
+            ):
+                allow_inplace[buf_name].append(input_buf)
+    return allow_inplace
+
+
+def _read_joint_facts(graph: GraphLowering, options: SolveReadOptions) -> SolveFacts:
+    program = options.program
+    program.check_current(graph, where="read_solve_facts")
+    uses_by_buffer = liveness(program)
+    live_ranges = buffer_lifetimes(program)
+    mem_usage = mem_usage_by_buf(graph)
+    # Validated once, here: the residency gate and the lifetime extension must
+    # consume the same plans, and re-deriving them after the solve could disagree
+    # with what residency admitted.
+    drain_plans = validated_drain_plans(graph, division_is_fixed=False, program=program)
+    names = list(mem_usage)
+    # The only ops a menu may tile: enumeration refuses an op with a symbolic extent.
+    # The tiled verdict of any other op is never asked for, and its back-gap check
+    # would need the extents as ints.
+    tileable = {
+        op.name
+        for op in all_ops(graph.operations)
+        if isinstance(op, ComputedBuffer) and _symbolic_extent_reason(op) is None
+    }
+
+    # Every buffer is handed to the solver so it participates in the slicing match,
+    # but participation is not residency. This allocator *chooses* each op's core
+    # division, so pre-rejecting a buffer whose users disagree under the
+    # upstream-committed division would be premature: the solver's
+    # ``cd_parent_matches`` slicing gate decides that instead.
+    def reasons(names: list[str], tileable: Collection[str]) -> dict[str, str | None]:
+        return residency_reasons(
+            graph,
+            names,
+            division_is_fixed=False,
+            uses_by_buffer=uses_by_buffer,
+            program=program,
+            drain_plans=drain_plans,
+            tileable=tileable,
+            decides_lx_relayouts=options.decides_lx_relayouts,
+        )
+
+    # A tiled op only skips the untiled-residency bar, so its verdict differs from
+    # the untiled one only where that one refuses: ask again for those alone. The
+    # back-gap check under each verdict builds the op's iteration space.
+    untiled = reasons(names, ())
+    again = [name for name in names if untiled[name] is not None and name in tileable]
+    verdicts = {False: untiled, True: {**untiled, **reasons(again, tileable)}}
+    in_place = joint_in_place_candidates(graph, mem_usage, uses_by_buffer, live_ranges)
+
+    facts = SolveFacts(drain_plans=drain_plans)
+    for tick, op in enumerate(all_ops(graph.operations)):
+        name = op.name
+        facts.buffers[name] = BufferFacts(
+            tick=tick,
+            residency_reason=verdicts[False][name],
+            tiled_residency_reason=verdicts[True][name],
+            in_place_parents=tuple(in_place[name]),
+        )
+    if clone_at_graph_boundaries():
+        mutated_buffers = mutation_target_names(graph)
+        for name in graph.graph_input_names:
+            facts.buffers[name] = BufferFacts(
+                residency_reason=input_residency_reason(
+                    graph,
+                    name,
+                    uses_by_buffer.get(name, []),
+                    span=program.live_interval(name),
+                    mutated_buffers=mutated_buffers,
+                    division_is_fixed=False,
+                )
+            )
     return facts
