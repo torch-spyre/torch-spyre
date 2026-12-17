@@ -62,6 +62,7 @@ import torch
 from torch._inductor.exc import InductorError
 
 from utils_inductor import compare_with_cpu, _compile_and_run, DEVICE, expects_raise
+from torch_spyre._inductor import config
 
 PAGE_SIZE = 16
 KV_HEADS = 8
@@ -953,6 +954,7 @@ def test_gemma_interleaved_global_local_caches(mode):
 
 @pytest.mark.parametrize("mode", MODES)
 @expects_raise
+@config.patch({"sencores": 1})
 def test_duplicate_slots_non_deterministic_write(mode):
     """
     Validates index_put_ with duplicate slots and accumulate=False.
