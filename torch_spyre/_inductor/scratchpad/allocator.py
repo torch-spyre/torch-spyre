@@ -393,6 +393,243 @@ def log_solver_decisions(graph: GraphLowering, allocation: Sequence[Any]) -> Non
         )
 
 
+def solve_allocation(
+    solver: BufferedFamily,
+    graph: GraphLowering,
+    optimization_graph: SpyreOptimizationGraph | None,
+    hardware: Hardware | None,
+    *,
+    program: LoopProgram,
+    size: int,
+    layout_planning: Any,
+    span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
+) -> Sequence[Any]:
+    """Build the cost expression the solve minimizes, and run it. ``layout_planning``
+    and ``size`` only label the cost-expression dump."""
+    if (
+        config.auto_coarse_tiling
+        and solver.chooses_tilings()
+        and not solver.ranks_auto_tilings_by_cost()
+    ):
+        # The solver ranks the tilings of this search by an objective of its
+        # own and would set a cost expression aside (CP-SAT, by its ladder),
+        # so none is built. Building it extracts features and prices bundles
+        # over every tiled candidate, and a candidate that raises would log
+        # "cost objective unavailable" for an objective nothing uses.
+        logger.debug(
+            "cost objective not built: under auto_coarse_tiling %s ranks "
+            "tilings by its own objective",
+            type(solver).__name__,
+        )
+        return solver.plan(None)
+    assert hardware is not None and optimization_graph is not None
+    # Feature extraction and the bundle prices are built in one try: a candidate
+    # tiling can raise Unsupported (an axis with no resolvable loop variable) or
+    # ValueError (candidates on an already coarse-tiled op), and either costs the
+    # objective, not the compile.
+    # TypeError is in the set because a cost-model branch over an undecided
+    # `is_lx`/`output_split` raises "cannot determine truth value of Relational"
+    # rather than anything the model raises itself (issue #4233); every tiling
+    # surface that did so now skips a symbolic tile height in `cost_model`, so this
+    # only has to keep a FUTURE symbolic-hostile branch from killing a compile.
+    # Losing the expression costs the objective, not correctness -- but it costs it
+    # in BOTH engines now that #4164 has the annealer consume cost_expr: CP-SAT falls
+    # back to its lexicographic solve and `_build_score_fn` returns None, dropping
+    # the annealer to the memory-only objective. Nothing downstream reports that, so
+    # log it here -- with the traceback, since the message alone ("cannot determine
+    # truth value of Relational") names no op, bundle or term -- and honour
+    # `_cpsat_warn_on_cost_expr` as `ortools_family._lower_cost_expr` does.
+    # Without that escape hatch a TypeError from ordinary drift, say a signature
+    # change or a None in a term, is a silent objective loss no test can fail on.
+    inputs: CostInputs | None = None
+    try:
+        inputs = CostInputs.from_lowering(
+            graph,
+            optimization_graph,
+            solver.buffers,
+            _COST_PARAMS,
+            program=program,
+            span_overflow_menus=span_overflow_menus,
+        )
+    except (ValueError, RuntimeError, TypeError) as e:
+        logger.warning(
+            "cost objective unavailable (%s: %s); the solver falls back to its "
+            "own objective",
+            type(e).__name__,
+            e,
+            exc_info=True,
+        )
+        if not config._cpsat_warn_on_cost_expr:
+            raise
+    # The relayout charges and the tie-breaks are skipped when the pricing
+    # failed: the solver then runs its fallback objective, under which every
+    # copy is pinned out.
+    cost_expr = (
+        None if inputs is None else hardware.cost_model(optimization_graph, inputs)
+    )
+    result = solver.plan(cost_expr)
+    if config.dump_cost_expr_file and cost_expr is not None:
+        assert inputs is not None
+        operations = flat_view(graph.operations)
+        # The objective as solved: its terms, the chosen symbol values and
+        # the evaluated prices, for the summarize-sdsc skill.
+        from torch_spyre._inductor.dump_common import (
+            emit_json_line,
+            origin_op_name,
+        )
+
+        # No graph identity: the kernel name and directory hash are
+        # assigned at codegen, and `get_output_names()` is empty here. A
+        # reader pairs records to kernels by position -- they are appended
+        # in solve order -- so a counter would add only process-global state.
+        #
+        # Ops are named twice because the numeric cost dump names them
+        # twice: `op_names` matches its block heading and is what a human
+        # reads, `op_ids` matches its `output opN` line and is unique, so it
+        # is the key that joins the two dumps.
+        op_names, op_ids = {}, {}
+        for op in operations or ():
+            # All three names or none: a half-written pair would leave the
+            # two maps disagreeing about which ops exist.
+            try:
+                named = (op.get_name(), origin_op_name(op), op.get_operation_name())
+            except Exception:  # pragma: no cover - naming is best-effort
+                continue
+            op_names[named[0]], op_ids[named[0]] = named[1], named[2]
+        context = {
+            "op_names": op_names,
+            "op_ids": op_ids,
+            "env": {
+                # Per SOLVE, not per run: the head-major attention path
+                # caps it for its own compile and leaves the rest at 32.
+                "sencores": config.sencores,
+                "lx_capacity": size,
+                "solver": layout_planning.__name__,
+                "allocator": "CoOptimizingAllocator",
+            },
+            "solve": dict(solver.solution.stats) if solver.solution else {},
+        }
+        emit_json_line(
+            config.dump_cost_expr_file,
+            cost_expr_record(
+                cost_expr,
+                inputs.bundle_terms,
+                result,
+                _COST_PARAMS,
+                solver.off_expression_ns(),
+                solver.score_ns(),
+                context=context,
+                core_tiebreak=core_tiebreak(inputs),
+                tile_tiebreak=tile_tiebreak(inputs),
+            ),
+        )
+    return result
+
+
+def finalize_lx_relayouts(
+    allocation: Sequence[LifetimeBoundBuffer],
+) -> list[LXRelayoutPlan]:
+    """Turn the solver's fired relayouts into materializable plans.
+
+    The solver already guaranteed everything the placement path checks
+    after the fact: the copy's residency IS the decision, the served
+    consumers' division pairs are pinned by the literals that require
+    the copy resident, and the 2D no-overlap kept source and copy
+    disjoint. The fired ``ChosenRelayout`` records carry the views the
+    enumeration
+    priced, so nothing is re-derived here: the fired edges regroup by
+    (source, destination view), the committed divisions and the copy's
+    address are checked against them, and ``materialize_lx_relayouts``
+    gets one plan per fired group.
+    """
+    by_name = {b.name: b for b in allocation}
+    fired = FiredRelayoutGroup.from_chosen(
+        chosen
+        for consumer in allocation
+        for chosen in getattr(consumer, "chosen_relayouts", {}).values()
+    )
+    plans: list[LXRelayoutPlan] = []
+    for group in fired:
+        source = by_name[group.parent]
+        copy = by_name[relayout_copy_name(group.parent, group.group)]
+        assert source.chosen_division == group.source_division, (
+            f"relayout group {group.parent}/g{group.group} chose source "
+            f"division {group.source_division} but {source.chosen_division} "
+            "was committed"
+        )
+        assert source.address is not None, (
+            f"relayout source {group.parent} has no LX address"
+        )
+        assert copy.address == group.destination_address, (
+            f"relayout group {group.parent}/g{group.group}: consumers read the "
+            f"copy at {group.destination_address} but it was placed at "
+            f"{copy.address}"
+        )
+        for member in group.members:
+            consumer = by_name[member.candidate.consumer]
+            assert consumer.chosen_division == member.candidate.consumer_division, (
+                f"relayout pair ({group.source_division}, "
+                f"{member.candidate.consumer_division}) disagrees with committed "
+                f"division {consumer.chosen_division} on {group.parent} -> "
+                f"{consumer.name}"
+            )
+        plans.append(group.plan(source.address))
+    return plans
+
+
+def check_drain_division_pairs(
+    allocation: Sequence[Any],
+    drain_plans: Mapping[str, DrainPlan],
+    carry: CarryOwnership,
+) -> None:
+    """Check each drain the solve committed to LX against the carry's
+    division pairs, before anything is written."""
+    by_name = {b.name: b for b in allocation}
+    for name, plan in drain_plans.items():
+        storage = by_name.get(name)
+        if storage is not None and storage.address is not None:
+            _assert_drain_division_pairs(carry, storage, by_name, plan)
+
+
+def warn_spilled_carries(allocation: Sequence[Any], carry: CarryOwnership) -> None:
+    """Warn for each carry whose extra writers all had an ownership edge
+    but which the solve still left in HBM."""
+    for buffer in allocation:
+        writers = carry.writers.get(buffer.name)
+        if writers and buffer.address is None:
+            logger.warning(
+                "loop carry %s with writers %s spilled to HBM: %s",
+                buffer.name,
+                ", ".join(writers),
+                buffer.spill_reason or "not chosen by the solve",
+            )
+
+
+def spill_reasons(
+    graph: GraphLowering, allocation: Sequence[LifetimeBoundBuffer]
+) -> dict:
+    # Surface the solver's per-buffer spill causes so the LX-pinning debug
+    # log reports why each buffer landed in HBM, on par with the other
+    # allocators.
+    reasons = {b.name: b.spill_reason for b in allocation if b.spill_reason is not None}
+    if any(
+        getattr(op, JOINT_TILING_AND_DIVISION_ATTR, False)
+        for op in all_ops(graph.operations)
+    ):
+        # The ops a tiling added to the graph were never in the solve, and
+        # the log reads an op with no reason as resident.
+        planned = {buffer.name for buffer in allocation}
+        for op in all_ops(graph.operations):
+            if op.name in planned or not getattr(
+                op, JOINT_TILING_AND_DIVISION_ATTR, False
+            ):
+                continue
+            layout = getattr(op, "layout", None)
+            if "lx" not in getattr(layout, "allocation", {}):
+                reasons.setdefault(op.name, "added by coarse tiling")
+    return reasons
+
+
 @_time_hooks
 class CoOptimizingAllocator:
     """Plans LX scratchpad residency and the work division jointly (the divisions
@@ -658,187 +895,24 @@ class CoOptimizingAllocator:
         program: LoopProgram,
         span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
     ) -> Sequence[Any]:
-        if (
-            config.auto_coarse_tiling
-            and solver.chooses_tilings()
-            and not solver.ranks_auto_tilings_by_cost()
-        ):
-            # The solver ranks the tilings of this search by an objective of its
-            # own and would set a cost expression aside (CP-SAT, by its ladder),
-            # so none is built. Building it extracts features and prices bundles
-            # over every tiled candidate, and a candidate that raises would log
-            # "cost objective unavailable" for an objective nothing uses.
-            logger.debug(
-                "cost objective not built: under auto_coarse_tiling %s ranks "
-                "tilings by its own objective",
-                type(solver).__name__,
-            )
-            return self._plan_jointly(solver, None)
-        assert self._hardware is not None and self._optimization_graph is not None
-        # Feature extraction and the bundle prices are built in one try: a candidate
-        # tiling can raise Unsupported (an axis with no resolvable loop variable) or
-        # ValueError (candidates on an already coarse-tiled op), and either costs the
-        # objective, not the compile.
-        # TypeError is in the set because a cost-model branch over an undecided
-        # `is_lx`/`output_split` raises "cannot determine truth value of Relational"
-        # rather than anything the model raises itself (issue #4233); every tiling
-        # surface that did so now skips a symbolic tile height in `cost_model`, so this
-        # only has to keep a FUTURE symbolic-hostile branch from killing a compile.
-        # Losing the expression costs the objective, not correctness -- but it costs it
-        # in BOTH engines now that #4164 has the annealer consume cost_expr: CP-SAT falls
-        # back to its lexicographic solve and `_build_score_fn` returns None, dropping
-        # the annealer to the memory-only objective. Nothing downstream reports that, so
-        # log it here -- with the traceback, since the message alone ("cannot determine
-        # truth value of Relational") names no op, bundle or term -- and honour
-        # `_cpsat_warn_on_cost_expr` as `ortools_family._lower_cost_expr` does.
-        # Without that escape hatch a TypeError from ordinary drift, say a signature
-        # change or a None in a term, is a silent objective loss no test can fail on.
-        inputs: CostInputs | None = None
-        try:
-            inputs = CostInputs.from_lowering(
-                graph,
-                self._optimization_graph,
-                solver.buffers,
-                _COST_PARAMS,
-                program=program,
-                span_overflow_menus=span_overflow_menus,
-            )
-        except (ValueError, RuntimeError, TypeError) as e:
-            logger.warning(
-                "cost objective unavailable (%s: %s); the solver falls back to its "
-                "own objective",
-                type(e).__name__,
-                e,
-                exc_info=True,
-            )
-            if not config._cpsat_warn_on_cost_expr:
-                raise
-        # The relayout charges and the tie-breaks are skipped when the pricing
-        # failed: the solver then runs its fallback objective, under which every
-        # copy is pinned out.
-        cost_expr = (
-            None
-            if inputs is None
-            else self._hardware.cost_model(self._optimization_graph, inputs)
+        return solve_allocation(
+            solver,
+            graph,
+            self._optimization_graph,
+            self._hardware,
+            program=program,
+            size=self.size,
+            layout_planning=self.layout_planning,
+            span_overflow_menus=span_overflow_menus,
         )
-        result = self._plan_jointly(solver, cost_expr)
-        if config.dump_cost_expr_file and cost_expr is not None:
-            assert inputs is not None
-            operations = flat_view(graph.operations)
-            # The objective as solved: its terms, the chosen symbol values and
-            # the evaluated prices, for the summarize-sdsc skill.
-            from torch_spyre._inductor.dump_common import (
-                emit_json_line,
-                origin_op_name,
-            )
-
-            # No graph identity: the kernel name and directory hash are
-            # assigned at codegen, and `get_output_names()` is empty here. A
-            # reader pairs records to kernels by position -- they are appended
-            # in solve order -- so a counter would add only process-global state.
-            #
-            # Ops are named twice because the numeric cost dump names them
-            # twice: `op_names` matches its block heading and is what a human
-            # reads, `op_ids` matches its `output opN` line and is unique, so it
-            # is the key that joins the two dumps.
-            op_names, op_ids = {}, {}
-            for op in operations or ():
-                # All three names or none: a half-written pair would leave the
-                # two maps disagreeing about which ops exist.
-                try:
-                    named = (op.get_name(), origin_op_name(op), op.get_operation_name())
-                except Exception:  # pragma: no cover - naming is best-effort
-                    continue
-                op_names[named[0]], op_ids[named[0]] = named[1], named[2]
-            context = {
-                "op_names": op_names,
-                "op_ids": op_ids,
-                "env": {
-                    # Per SOLVE, not per run: the head-major attention path
-                    # caps it for its own compile and leaves the rest at 32.
-                    "sencores": config.sencores,
-                    "lx_capacity": self.size,
-                    "solver": self.layout_planning.__name__,
-                    "allocator": type(self).__name__,
-                },
-                "solve": self._solve_stats(solver),
-            }
-            emit_json_line(
-                config.dump_cost_expr_file,
-                cost_expr_record(
-                    cost_expr,
-                    inputs.bundle_terms,
-                    result,
-                    _COST_PARAMS,
-                    solver.off_expression_ns(),
-                    solver.score_ns(),
-                    context=context,
-                    core_tiebreak=core_tiebreak(inputs),
-                    tile_tiebreak=tile_tiebreak(inputs),
-                ),
-            )
-        return result
-
-    def _plan_jointly(self, solver: BufferedFamily, cost_expr: Any) -> Sequence[Any]:
-        """Choose each buffer's division and LX placement together."""
-        return solver.plan(cost_expr)
-
-    @staticmethod
-    def _solve_stats(solver: BufferedFamily) -> dict:
-        """What the solve cost and returned, for the cost-expression dump."""
-        return dict(solver.solution.stats) if solver.solution else {}
 
     def _finalize_lx_relayout_allocation(
         self,
         allocation: Sequence[LifetimeBoundBuffer],
         graph: GraphLowering,
     ) -> list[LXRelayoutPlan]:
-        """Turn the solver's fired relayouts into materializable plans.
-
-        The solver already guaranteed everything the placement path checks
-        after the fact: the copy's residency IS the decision, the served
-        consumers' division pairs are pinned by the literals that require
-        the copy resident, and the 2D no-overlap kept source and copy
-        disjoint. The fired ``ChosenRelayout`` records carry the views the
-        enumeration
-        priced, so nothing is re-derived here: the fired edges regroup by
-        (source, destination view), the committed divisions and the copy's
-        address are checked against them, and ``materialize_lx_relayouts``
-        gets one plan per fired group.
-        """
-        by_name = {b.name: b for b in allocation}
-        fired = FiredRelayoutGroup.from_chosen(
-            chosen
-            for consumer in allocation
-            for chosen in getattr(consumer, "chosen_relayouts", {}).values()
-        )
-        plans: list[LXRelayoutPlan] = []
-        for group in fired:
-            source = by_name[group.parent]
-            copy = by_name[relayout_copy_name(group.parent, group.group)]
-            assert source.chosen_division == group.source_division, (
-                f"relayout group {group.parent}/g{group.group} chose source "
-                f"division {group.source_division} but {source.chosen_division} "
-                "was committed"
-            )
-            assert source.address is not None, (
-                f"relayout source {group.parent} has no LX address"
-            )
-            assert copy.address == group.destination_address, (
-                f"relayout group {group.parent}/g{group.group}: consumers read the "
-                f"copy at {group.destination_address} but it was placed at "
-                f"{copy.address}"
-            )
-            for member in group.members:
-                consumer = by_name[member.candidate.consumer]
-                assert consumer.chosen_division == member.candidate.consumer_division, (
-                    f"relayout pair ({group.source_division}, "
-                    f"{member.candidate.consumer_division}) disagrees with committed "
-                    f"division {consumer.chosen_division} on {group.parent} -> "
-                    f"{consumer.name}"
-                )
-            plans.append(group.plan(source.address))
-        return plans
+        """Turn the solver's fired relayouts into materializable plans."""
+        return finalize_lx_relayouts(allocation)
 
     def _post_solve(
         self,
@@ -848,13 +922,9 @@ class CoOptimizingAllocator:
     ) -> None:
         """Check each drain the solve committed to LX against the carry's
         division pairs, before anything is written."""
-        by_name = {b.name: b for b in allocation}
-        for name, plan in self._validated_drain_plans.items():
-            storage = by_name.get(name)
-            if storage is not None and storage.address is not None:
-                _assert_drain_division_pairs(
-                    self._carry_ownership, storage, by_name, plan
-                )
+        check_drain_division_pairs(
+            allocation, self._validated_drain_plans, self._carry_ownership
+        )
 
     def _log_plan(
         self, graph: GraphLowering, allocation: Sequence[LifetimeBoundBuffer]
@@ -863,45 +933,14 @@ class CoOptimizingAllocator:
         self._warn_spilled_carries(allocation)
 
     def _warn_spilled_carries(self, allocation: Sequence[Any]) -> None:
-        """Warn for each carry whose extra writers all had an ownership edge
-        but which the solve still left in HBM."""
-        for buffer in allocation:
-            writers = self._carry_ownership.writers.get(buffer.name)
-            if writers and buffer.address is None:
-                logger.warning(
-                    "loop carry %s with writers %s spilled to HBM: %s",
-                    buffer.name,
-                    ", ".join(writers),
-                    buffer.spill_reason or "not chosen by the solve",
-                )
+        warn_spilled_carries(allocation, self._carry_ownership)
 
     def _get_spill_reasons(
         self,
         graph: GraphLowering,
         allocation: Sequence[LifetimeBoundBuffer],
     ) -> dict:
-        # Surface the solver's per-buffer spill causes so the LX-pinning debug
-        # log reports why each buffer landed in HBM, on par with the other
-        # allocators.
-        reasons = {
-            b.name: b.spill_reason for b in allocation if b.spill_reason is not None
-        }
-        if any(
-            getattr(op, JOINT_TILING_AND_DIVISION_ATTR, False)
-            for op in all_ops(graph.operations)
-        ):
-            # The ops a tiling added to the graph were never in the solve, and
-            # the log reads an op with no reason as resident.
-            planned = {buffer.name for buffer in allocation}
-            for op in all_ops(graph.operations):
-                if op.name in planned or not getattr(
-                    op, JOINT_TILING_AND_DIVISION_ATTR, False
-                ):
-                    continue
-                layout = getattr(op, "layout", None)
-                if "lx" not in getattr(layout, "allocation", {}):
-                    reasons.setdefault(op.name, "added by coarse tiling")
-        return reasons
+        return spill_reasons(graph, allocation)
 
 
 _LAYOUT_SOLVERS = ("cpsat", "simulated_annealing")
