@@ -472,7 +472,9 @@ jobs:
 
       # From the report, not the database, so it survives the ingest being off.
       - name: Summarise
-        if: ${{ always() && steps.run.outputs.report != '' }}
+        # Also when a shard measured nothing: `missing` names what the old stack never had, and
+        # that has to be readable as an expected N/A rather than as a silent success.
+        if: ${{ always() && (steps.run.outputs.report != '' || steps.run.outputs.missing != '') }}
         env:
           REPORT: ${{ steps.run.outputs.report }}
           SECTIONS: ${{ steps.run.outputs.sections }}
@@ -483,7 +485,9 @@ jobs:
           HAVE_ARTIFACT: ${{ (inputs.artifact_id || steps.subject.outputs.artifact-id) != '' }}
         run: |
           # Say why nothing was recorded; otherwise it reads like a failed run.
-          if [ -n "${INGEST_OUTCOME}" ]; then
+          if [ -z "${REPORT}" ]; then
+            ingested='skipped — nothing measured on the old stack'
+          elif [ -n "${INGEST_OUTCOME}" ]; then
             ingested="${INGEST_OUTCOME} (${{ inputs.clickhouse_env }})"
           elif [ "${{ inputs.ingest }}" != "true" ]; then
             ingested='not requested'
@@ -514,18 +518,22 @@ jobs:
               echo "Selected but **not measured on the old stack**: \`${MISSING//,/\`, \`}\`"
             fi
             echo
-            echo "Rows land at \`backend='sendnn'\` on torch-spyre's own benchmark ids."
-            echo "The comparison is \`v_benchmark_backend_compare\` where \`pairing = 'cross_run'\`;"
-            echo "it pairs a torch-spyre run with the newest sendnn run **within 7 days**, so this"
-            echo "leg has to run at least weekly or the comparison rows quietly disappear."
-            echo
-            echo "<details><summary>Version info the suite recorded</summary>"
-            echo
-            echo '```'
-            sed -n '/Version Info/,/^=\{10,\}$/p' "${REPORT}" | head -25
-            echo '```'
-            echo
-            echo "</details>"
+            if [ -z "${REPORT}" ]; then
+              echo "Nothing recorded for this shard: the old stack has no counterpart for its cases."
+            else
+              echo "Rows land at \`backend='sendnn'\` on torch-spyre's own benchmark ids."
+              echo "The comparison is \`v_benchmark_backend_compare\` where \`pairing = 'cross_run'\`;"
+              echo "it pairs a torch-spyre run with the newest sendnn run **within 7 days**, so this"
+              echo "leg has to run at least weekly or the comparison rows quietly disappear."
+              echo
+              echo "<details><summary>Version info the suite recorded</summary>"
+              echo
+              echo '```'
+              sed -n '/Version Info/,/^=\{10,\}$/p' "${REPORT}" | head -25
+              echo '```'
+              echo
+              echo "</details>"
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the report
@@ -538,3 +546,88 @@ jobs:
           path: ${{ env.OUT }}
           if-no-files-found: warn
           retention-days: 14
+
+  # The run widens the pool to one replica per shard -- one card each -- and nothing gave the
+  # surplus back: a three-model selection left three replicas holding three cards until the next
+  # run or someone's `down`. This puts the pool back at the manifest's floor after the LAST shard,
+  # which is why it is a job rather than a step: a shard cannot know it is the last one.
+  #
+  # `shrink` itself stands down while any replica is still claimed, so a concurrent leg measuring
+  # on the shared pool keeps its card.
+  #
+  # Deliberately a no-op for the legacy route: it never sized the pool, so it has nothing to give
+  # back, and shrinking a pool it did not widen could take a card from whoever did.
+  shrink:
+    name: Shrink the pool back
+    needs: [resolve, sendnn]
+    if: ${{ always() && needs.resolve.result == 'success' && needs.resolve.outputs.legacy != 'true' }}
+    runs-on:
+      - x86_64
+      - linux
+      - ${{ inputs.runner_label }}
+    timeout-minutes: 15
+    env:
+      BENCH: extensions/spyre-bench/scripts/sendnn_bench.py
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v5.0.0
+        with:
+          repository: torch-spyre/torch-spyre
+          ref: ${{ inputs.engine_ref }}
+          persist-credentials: false
+          sparse-checkout: |
+            extensions/spyre-bench
+          sparse-checkout-cone-mode: false
+
+      # Same two setup steps as the shard above: this job runs on the cardless ingest pool,
+      # which carries no cluster client. Kept in step with that copy rather than factored out,
+      # so a change here cannot alter the measurement path.
+      - name: Find or fetch a cluster client
+        id: client
+        env:
+          OC_VERSION: ${{ inputs.oc_version }}
+        run: |
+          set -euo pipefail
+          for bin in oc kubectl; do
+            if command -v "$bin" > /dev/null 2>&1; then
+              echo "bin=$bin" >> "$GITHUB_OUTPUT"
+              echo "using the image's $bin ($("$bin" version --client 2>&1 | head -1))"
+              exit 0
+            fi
+          done
+          CURL_RETRY=(--retry 5 --retry-delay 5 --retry-all-errors)
+          url="https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/${OC_VERSION}/openshift-client-linux.tar.gz"
+          echo "no client in the image; fetching oc ${OC_VERSION}"
+          curl -fsSL "${CURL_RETRY[@]}" "$url" -o "${RUNNER_TEMP}/oc.tar.gz"
+          mkdir -p "${RUNNER_TEMP}/oc"
+          tar -xzf "${RUNNER_TEMP}/oc.tar.gz" -C "${RUNNER_TEMP}/oc" oc
+          echo "${RUNNER_TEMP}/oc" >> "${GITHUB_PATH}"
+          echo "bin=oc" >> "$GITHUB_OUTPUT"
+          "${RUNNER_TEMP}/oc/oc" version --client | head -1
+
+      - name: Log in to the cluster
+        env:
+          OC_TOKEN: ${{ secrets.OC_SENDNN_TOKEN }}
+          OC_SERVER: ${{ secrets.OC_SERVER }}
+          CLIENT: ${{ steps.client.outputs.bin }}
+        run: |
+          set -euo pipefail
+          OC_TOKEN="$(printf '%s' "${OC_TOKEN}" | tr -d '[:space:]')"
+          OC_SERVER="$(printf '%s' "${OC_SERVER}" | tr -d '[:space:]')"
+          if [ -z "${OC_TOKEN}" ] || [ -z "${OC_SERVER}" ]; then
+            echo "::error::OC_SENDNN_TOKEN and OC_SERVER are not set. Mint one with: oc create token sendnn-bench -n torch-spyre-cicd (see extensions/spyre-bench/deploy/sendnn/rbac.yaml)."
+            exit 1
+          fi
+          case "${OC_SERVER}" in
+            https://*) ;;
+            *) echo "::error::OC_SERVER must be an https:// URL; got something else (value masked). Expected https://api.torch-cicd.spyre.res.ibm.com:6443"; exit 1 ;;
+          esac
+          "${CLIENT}" login --token="${OC_TOKEN}" --server="${OC_SERVER}" > /dev/null
+          echo "logged in as $("${CLIENT}" whoami)"
+
+      - name: Scale back to the manifest's floor
+        env:
+          OC_BIN: ${{ steps.client.outputs.bin }}
+        # Advisory: the measurement is over, so a refusal here wastes cards but must not turn a
+        # green leg red -- the next run's `scale` sizes the pool again either way.
+        continue-on-error: true
+        run: python3 "${BENCH}" shrink

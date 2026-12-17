@@ -114,7 +114,7 @@ from torch_spyre._inductor.pass_utils import iteration_space_from_op
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from torch_spyre._inductor.scratchpad.coarse_tiling import TileReads
     from torch_spyre._inductor.scratchpad.lx_relayout import RelayoutCandidate
-    from torch_spyre._inductor.scratchpad.plan_solver import CoreDivision
+    from torch_spyre._inductor.scratchpad.plan_solver import CoreDivisionAndTiling
 
 logger = get_inductor_logger("scratchpad.sa_cooptimizer")
 
@@ -165,20 +165,27 @@ def _step_budget(n: int) -> int:
 # Fixed proposal weights over the move types. Reorder's weight is effectively 0
 # while every eligible buffer is resident, and relayout's on a graph with no
 # relayout copy (see :meth:`_applicable_moves`).
-_MOVE_WEIGHTS = {"reorder": 0.5, "flip": 0.3, "recolor": 0.2, "relayout": 0.2}
+#
+# These and the three knobs below are a point on the #5528 sweep's energy /
+# solve-time front (a fractional factorial over all six, with best-of-N
+# restarts), chosen for speed. Against the earlier setting (reorder 0.5,
+# recolor 0.2, relayout 0.2, burst 0.1, anchor 0.5, cooling span 1000) at the
+# same budget, they take about 10% less solve time on tuning and held-out
+# models alike; their energy cannot be told apart from it on held-out models.
+_MOVE_WEIGHTS = {"reorder": 1.0, "flip": 0.3, "recolor": 0.1, "relayout": 0.1}
 
 # Layout-burst length as a fraction of the buffer count. The burst warms ``pi`` to
 # the new footprints before a compound structural move is judged.
-_BURST_FRACTION = 0.1
+_BURST_FRACTION = 0.2
 
 # How often a recolor anchor is drawn untiled outright (see
 # ``_GeneratedDivisions._draw_tiling``). Flat, and deliberately not a per-dim
 # opt-out: the probability of proposing an untiled region must not decay with the
 # number of tileable dims.
-_UNTILED_ANCHOR_PROB = 0.5
+_UNTILED_ANCHOR_PROB = 0.75
 
 # The geometric cool spans t0 down to t0 / _COOLING_SPAN.
-_COOLING_SPAN = 1000.0
+_COOLING_SPAN = 10000.0
 
 # Cause recorded for a buffer the SA engine left out of LX.
 _SOLVER_CHOSE_SPILL = "spilled by solver (no residency benefit / no room)"
@@ -189,14 +196,14 @@ _SOLVER_CHOSE_SPILL = "spilled by solver (no residency benefit / no room)"
 _UNPRICED = -1
 
 
-def _work_slices(op, division: "CoreDivision") -> dict:
+def _work_slices(op, division: "CoreDivisionAndTiling") -> dict:
     """Restore a complete symbol-keyed split map from a sparse candidate."""
     return {
         symbol: division.splits.get(symbol, 1) for symbol in iteration_space_from_op(op)
     }
 
 
-def _canonical_key(division: "CoreDivision") -> tuple:
+def _canonical_key(division: "CoreDivisionAndTiling") -> tuple:
     """A hashable identity for ``division`` within its op's symbol namespace.
 
     Split keys are the producer's own iteration symbols, so this compares only
@@ -267,7 +274,7 @@ class DivisionConfig:
     objective's ``sym_division`` binding read it.
     """
 
-    division: "CoreDivision"
+    division: "CoreDivisionAndTiling"
     menu_index: Optional[int]
     position_disambiguates: bool = False
     key: tuple = field(init=False)
@@ -303,7 +310,9 @@ class DivisionConfig:
         return self.division.tiling.output_tile_count
 
 
-def _one_axis_apart(left: "CoreDivision", right: "CoreDivision") -> bool:
+def _one_axis_apart(
+    left: "CoreDivisionAndTiling", right: "CoreDivisionAndTiling"
+) -> bool:
     """Whether two divisions differ in exactly one axis's factor.
 
     Compared over the union of both split maps, since a factor of 1 is dropped
@@ -460,7 +469,7 @@ class _GeneratedDivisions(_DivisionSource):
     def seed(self) -> DivisionConfig:
         return self.seed_config
 
-    def config_for(self, division: "CoreDivision") -> DivisionConfig:
+    def config_for(self, division: "CoreDivisionAndTiling") -> DivisionConfig:
         """``division`` as a config of this buffer's."""
         key = _canonical_key(division)
         if key not in self._config_cache:
@@ -732,7 +741,7 @@ class _ViewRelation(_EdgeRelation):
             )
         return self._compatible[pair]
 
-    def _carried(self, division: "CoreDivision") -> "CoreDivision":
+    def _carried(self, division: "CoreDivisionAndTiling") -> "CoreDivisionAndTiling":
         if self.carries(division.tiling):
             return division
         return replace(division, tiling=_UNTILED)
@@ -788,7 +797,7 @@ class _ChildResult:
     state in a picklable form, which the parent rebuilds.
 
     No config, packer or source crosses the process boundary: only plain
-    values and, for a generated division, the ``CoreDivision`` itself. The
+    values and, for a generated division, the ``CoreDivisionAndTiling`` itself. The
     permutation, with the sizes, eligibility and lifetimes, determines the
     placement, so the parent can rebuild the packer from it; it then checks
     the addresses and score it gets against ``addresses`` and ``score``. The

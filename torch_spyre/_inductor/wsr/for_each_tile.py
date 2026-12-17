@@ -666,6 +666,12 @@ def _step_counter(like: torch.Tensor) -> torch.Tensor:
     return torch.zeros((), dtype=torch.int64, device=like.device)
 
 
+# The most axes a fold copy may have. Spyre's identity op, which the copy lowers
+# to, takes at most six dimensions; a seventh fails with "Not enough dimensions"
+# (#6726).
+_MAX_FOLD_COPY_RANK = 6
+
+
 def _stacked_to_full(ys: torch.Tensor, dim: int) -> torch.Tensor:
     """Fold scan's leading step axis into the tiled output axis.
 
@@ -706,7 +712,57 @@ def _stacked_to_full(ys: torch.Tensor, dim: int) -> torch.Tensor:
                 tuple(ys.shape),
                 tuple(ys.stride()),
             )
-    return _movedim(ys, 0, dim).flatten(dim, dim + 1)
+    # The merge needs ys contiguous: only then are its reshapes views. scan's
+    # stacked output always is; anything else keeps the plain spelling, since a
+    # reshape would copy it at full rank before the merge could help.
+    if ys.ndim <= _MAX_FOLD_COPY_RANK or not _provably_contiguous(ys):
+        return _movedim(ys, 0, dim).flatten(dim, dim + 1)
+    return _fold_copy_low_rank(ys, dim)
+
+
+def _provably_contiguous(t: torch.Tensor) -> bool:
+    """Whether ``t``'s strides are provably row-major, installing no guard.
+
+    An axis of extent one never advances, so its stride is not checked.
+    """
+    expected = utils.make_contiguous_strides_for(t.shape)
+    return all(
+        statically_known_true(size == 1) or statically_known_true(st == ex)
+        for size, st, ex in zip(t.shape, t.stride(), expected)
+    )
+
+
+def _fold_copy_low_rank(ys: torch.Tensor, dim: int) -> torch.Tensor:
+    """``_stacked_to_full`` for a fold copy that would have too many axes.
+
+    The fold moves only the step axis: the tile axes before ``dim`` keep their
+    order and stay adjacent, and so do the ones after it. Each group is merged
+    into one axis, the step axis moved next to ``dim`` and folded into it, and the
+    groups split again, so the copy is written over at most five axes and the
+    result is the same tensor. Codegen can split a merged group again where the
+    stacked buffer's device layout keeps its axes apart (the #6726 copy comes out
+    with six), which still fits. ``ys`` is contiguous (``_stacked_to_full``
+    checks), so the merges and the split are views and the copy is the only
+    kernel, as in the unmerged fold. The last axis (the stick axis) is never
+    merged, so the copy needs no restickify.
+    """
+    steps, tile = ys.shape[0], ys.shape[1:]
+    before, extent, after = tile[:dim], tile[dim], tile[dim + 1 :]
+    inner = after[:-1]
+    merged = [steps, _numel(before), extent]
+    if after:
+        if inner:
+            merged.append(_numel(inner))
+        merged.append(after[-1])
+    folded = ys.reshape(merged).movedim(0, 1).flatten(1, 2)
+    return folded.reshape(*before, steps * extent, *after)
+
+
+def _numel(sizes) -> "int | torch.SymInt":
+    total = 1
+    for s in sizes:
+        total = total * s
+    return total
 
 
 def _zero_tile_walk(init, out_dim, out):

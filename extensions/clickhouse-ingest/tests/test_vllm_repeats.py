@@ -180,3 +180,53 @@ def test_write_benchmarks_unrepeated_stamps_no_repeat_prop(tmp_path, monkeypatch
     vllm.write_benchmarks(None, "db", _rows(tmp_path), "rid")
     assert len(calls) == 1
     assert vllm.REPEAT_PROP not in calls[0]
+
+
+# ── the case's dataset and machine_config: props, never hash inputs ──
+
+
+def test_case_props_keeps_only_the_case_facts():
+    assert vllm.case_props(
+        {"dataset": "d", "machine_config": "m", "upload_id": "u", "channel": "c"}
+    ) == {
+        "dataset": "d",
+        "machine_config": "m",
+    }
+    assert vllm.case_props({}) == {} and vllm.case_props(None) == {}
+
+
+def test_case_props_land_on_the_identity_row_but_not_the_hash(tmp_path, monkeypatch):
+    _native(tmp_path / f"{TEST}.json")
+
+    calls = []
+    monkeypatch.setattr(vllm, "tables_present", lambda *a, **k: True)
+    monkeypatch.setattr(vllm, "benchmarks_already_ingested", lambda *a, **k: False)
+    monkeypatch.setattr(
+        vllm,
+        "insert_benchmarks",
+        lambda c, db, comp, rid, entries, **kw: (
+            calls.append((entries, kw.get("row_props") or {})),
+            len(entries),
+        )[1],
+    )
+    vllm.write_benchmarks(
+        None,
+        "db",
+        _rows(tmp_path),
+        "rid",
+        row_props={"dataset": "trace-cics", "machine_config": "spyre-4card"},
+    )
+    (entries, row_props) = calls[0]
+    assert entries  # one entry per metric, merged by the writer into one row
+    assert all(e["props"]["dataset"] == "trace-cics" for e in entries)
+    assert all(e["props"]["machine_config"] == "spyre-4card" for e in entries)
+    # A copy, not bench_entries' shared dict: the hash inputs and their order are untouched.
+    assert all(
+        "dataset" not in e["disc"] and "machine_config" not in e["disc"]
+        for e in entries
+    )
+    assert {tuple(e["disc_keys"]) for e in entries} == {vllm.BENCH_ID_KEYS}
+    assert (row_props["dataset"], row_props["machine_config"]) == (
+        "trace-cics",
+        "spyre-4card",
+    )

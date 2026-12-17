@@ -22,6 +22,7 @@ torch-spyre's own benchmark_id, and v_benchmark_backend_compare pairs the two.
     sendnn_bench.py status
     sendnn_bench.py provision --suite ~/spyre-perf-suite
     sendnn_bench.py run --ops-only --out sendnn-results
+    sendnn_bench.py shrink                # back to the manifest's floor, surplus cards released
     sendnn_bench.py down                  # scale to 0, give the cards back
 
 `--cases-file` is what makes this the *same* benchmark as the new stack's: it
@@ -328,6 +329,29 @@ def cmd_down(a):
     return 0
 
 
+def cmd_shrink(a):
+    """Scale back to the manifest's floor once the run that widened the pool is over.
+
+    `scale` sizes the pool to the selection's shards (one replica per card), and nothing
+    took the surplus back afterwards, so every run left one card per shard checked out
+    until the next run or a manual `down`. The floor is the manifest's own replicas, kept
+    for failover.
+
+    Skipped while any replica is still claimed: the pool is shared with other legs, and a
+    claim is the only thing that says someone is measuring on it right now.
+    """
+    rows = pods(detail=True)
+    claimed = [name for name, _, _, claim, _ in rows if claim]
+    if claimed:
+        log(f"{len(claimed)} replica(s) still claimed ({', '.join(claimed)}); leaving the pool as it is")
+        print(f"replicas={len(rows)}")
+        return 0
+    oc("scale", DEPLOYMENT, f"--replicas={MIN_REPLICAS}", capture=False)
+    log(f"scaled back to {MIN_REPLICAS}; the surplus cards are released")
+    print(f"replicas={MIN_REPLICAS}")
+    return 0
+
+
 def cmd_status(a):
     rows = pods()
     log(f"{sum(1 for _, r, _ in rows if r)}/{len(rows)} replica(s) Ready")
@@ -532,8 +556,14 @@ def cmd_run(a):
     scope = " ".join(suite_scope_args(asked))
     extra = " ".join(a.suite_arg or [])
     # --no-experimental matches the new stack's `make tests TEST_TYPE=perf`.
+    # HOME is "/" in the pod (the image's non-root uid has no writable home) and the
+    # root filesystem is read-only, so anything that caches under ~/. fails before it
+    # measures: the granite launcher's dependency checkout first of all, with
+    #   mkdir: cannot create directory '//.cache': Permission denied
+    # and then "sendnn setup failed". The emptyDir scratch is writable; point HOME there.
     suite_cmd = (
         f"source {PROFILE} >/dev/null 2>&1 || true; "
+        f"export HOME={WORK}; "
         f"rm -rf {OUT_DIR} && mkdir -p {OUT_DIR} && "
         f"{entry} --mode {SUITE_MODE} --no-experimental --stacks sendnn {scope} {extra} "
         f"--report {OUT_DIR}/{REPORT} 2>&1 | tee {OUT_DIR}/{SUITE_LOG}; "
@@ -571,6 +601,20 @@ def cmd_run(a):
             # looks for a sendnn counterpart only for granite), so a short report is expected for
             # some selections and has to be readable as that rather than as a broken run.
             log("not measured on the old stack: " + ", ".join(missing))
+    # A shard whose every selected case is absent from the old stack has nothing to record.
+    # That is an expected N/A, not a broken run: name the gap, record nothing (an empty report
+    # must not reach the ingest), and let the shard finish green with its `missing` output.
+    if cases and not matched:
+        stamp = started.isoformat().replace("+00:00", "Z")
+        log(f"none of this shard's {len(cases)} case(s) are measured on the old stack; nothing to record")
+        print("report=")
+        print(f"triggered-at={stamp}")
+        print("image=")
+        _github_output({
+            "report": "", "triggered-at": stamp, "sections": "0", "image": "",
+            "matched": "0", "missing": ",".join(missing),
+        })  # fmt: skip
+        return 0
     # After the filter, so a selection whose sections all got dropped fails here rather than
     # recording an empty report as a successful comparison.
     n = check_report(report)
@@ -789,6 +833,10 @@ def parser():
 
     down = sub.add_parser("down", help="scale to 0 and release the cards")
     down.set_defaults(fn=cmd_down)
+
+    shr = sub.add_parser("shrink", help="scale back to the manifest's floor after a run")
+    # No arguments: the floor is the manifest's own replica count (SENDNN_MIN_REPLICAS).
+    shr.set_defaults(fn=cmd_shrink)
 
     st = sub.add_parser("status", help="which replicas are Ready")
     st.set_defaults(fn=cmd_status)

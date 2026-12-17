@@ -101,7 +101,15 @@ from .errors import Unsupported
 from .ir import FixedTiledLayout
 from .logging_utils import get_inductor_logger
 from .loop_facts import enclosing_loops, is_looped, read_advances_anywhere
-from .loop_node import LoopNode, move_before, record_member, top_level_entry
+from .loop_node import (
+    LoopNode,
+    OpsView,
+    all_ops,
+    flat_view,
+    move_before,
+    record_member,
+    top_level_entry,
+)
 from .op_spec import IndirectAccess
 from .pass_utils import (
     concretize_expr,
@@ -285,7 +293,7 @@ def pad_iteration_space(
 
 
 def _move_ops_before(
-    operations: list[Operation], new_ops: list[Operation], anchor: Operation
+    operations: list[Operation] | OpsView, new_ops: list[Operation], anchor: Operation
 ) -> None:
     """Relocate *new_ops* to sit immediately before *anchor* in *operations*.
 
@@ -413,7 +421,7 @@ def _rebuild_matmul(
     op: ComputedBuffer,
     y_buf: Buffer | ReinterpretView,
     y_padded_buf: Buffer,
-    operations: list[Operation],
+    operations: list[Operation] | OpsView,
 ) -> ComputedBuffer:
     """Rebuild the matmul ComputedBuffer so y's loader reads from the padded buffer.
 
@@ -607,7 +615,7 @@ def insert_bmm_padding(graph: GraphLowering) -> None:
     Deduplication of identical constants across multiple pad calls happens later
     at the IR level via dedup_and_promote_constants.
     """
-    operations = graph.operations
+    operations = flat_view(graph.operations)
     for op in list(operations):
         if not isinstance(op, ComputedBuffer):
             continue
@@ -1452,7 +1460,10 @@ def _clone_input_for_padding(
         if in_dep.name in loop_writes:
             anchor = op
             hoisting = False
-    _move_ops_before(graph.operations, new_ops, anchor)
+    # The same moves _move_ops_before makes, named as loop_node edits: the read
+    # check counts graph.operations handed to a non-loop_node helper.
+    for new_op in new_ops:
+        move_before(graph.operations, anchor, new_op)
     if not hoisting:
         # No-op if op is in no loop; else registers the fallback above.
         join_consumer_loops(clone_buf, op, tiled=False)
@@ -1471,7 +1482,7 @@ def _clone_input_for_padding(
     redirect_computed_buffer_reads(
         op,
         {in_dep.name: clone_buf.get_name()},
-        graph.operations,
+        flat_view(graph.operations),
         pass_name=pass_name,
         reason="redirect consumer to padded input",
         index_shift=index_shift,
@@ -1618,7 +1629,7 @@ def insert_restickify_padding(graph: GraphLowering) -> None:
     The restore asserts the prepended gap dim is present before binding the
     symbol, so swapping the pass order fails loudly rather than silently.
     """
-    for op in list(graph.operations):
+    for op in list(all_ops(graph.operations)):
         _raise_if_sliced_restickify(op, graph)
         if is_restickify_op(op, graph):
             _pad_restickify_output(op, graph)
@@ -1907,7 +1918,7 @@ def insert_staggered_ea_padding(graph: GraphLowering) -> None:
     instead has ``stride_map`` 0, and codegen binds the stick index to it.
     """
     fp16_eps = DataFormats.SEN169_FP16.elems_per_stick()
-    for op in list(graph.operations):
+    for op in list(all_ops(graph.operations)):
         if not isinstance(op, ComputedBuffer):
             continue
         out_layout = op.get_layout()
