@@ -54,7 +54,6 @@ from .constants import (
     DEPTHWISE_CONV2D_OP,
     INDEX_MASKING_OPS,
     POOL_OPS,
-    STAGGERED_EAS,
     _MAX_K_PER_CORE,
     TOPK_MAX_K_PER_CORE,
     TOPK_OPS,
@@ -157,7 +156,6 @@ def collect_work_division_constraints(
         aligned_ownership_split_domains,
         restickify_padding_blocked_vars,
         qfp8wt_split_domains,
-        qfp8wt_matmul_k_split_domains,
         topk_split_domains,
         scan_split_domains,
         keep_by_index_k_split_constraint,
@@ -602,8 +600,7 @@ def coarse_tile_local_dim_split_domains(
         # loop" (see TensorWorkDivision.work_slices' docstring). Pinning to
         # {1} is what forces work_division to leave this coarse-tile-local
         # dim whole rather than fragmenting it across cores -- every sibling
-        # constraint in this file (qfp8wt_split_domains,
-        # qfp8wt_matmul_k_split_domains, topk_split_domains,
+        # constraint in this file (qfp8wt_split_domains, topk_split_domains,
         # indirect_access_split_domains) uses the same frozenset({1}) idiom.
         # Pinning to the extent itself (the old code here) asks
         # work_division for a split count equal to the dim's size, which
@@ -668,11 +665,6 @@ def has_qfp8wt_tensor(tds: "list[TensorDep]") -> bool:
     return _has_ea_tensor(tds, frozenset({ElementArrangement.QFP8WT}))
 
 
-def has_staggered_ea_tensor(tds: "list[TensorDep]") -> bool:
-    """True if any tensor carries a staggered EA (``FP32_TO_DL16`` / ``DL16_TO_FP32``)."""
-    return _has_ea_tensor(tds, STAGGERED_EAS)
-
-
 def _qfp8wt_unsplittable_coords(td: "TensorDep") -> list[Expr]:
     """The batch dims are returned too. Splitting one gives wrong results on
     device: with a [2, 12, 128, 128] weight written by qfp8wt in 12 head slices
@@ -719,32 +711,6 @@ def qfp8wt_split_domains(ctx: WorkDivConstraintContext) -> ConstraintResult:
                     allowed_splits[var] = frozenset({1})
 
     return ConstraintResult(allowed_splits=allowed_splits)
-
-
-def qfp8wt_matmul_k_split_domains(ctx: WorkDivConstraintContext) -> ConstraintResult:
-    """Restrict reduction K to split=1 for QFP8WT / staggered-EA batchmatmul.
-
-    Splitting K would require partial-sum accumulation across cores, which the
-    QFP8WT matmul kernel does not support.
-
-    The same restriction applies when an operand carries a staggered EA
-    (``FP32_TO_DL16`` / ``DL16_TO_FP32``): those layouts reorder elements
-    *within a stick* along the contraction (K) axis, so a K-split hands each
-    core a strided slice of the staggered operand that the matmul's K-fast
-    cohort accumulation mis-addresses -- silent wrong results.
-    """
-    if not isinstance(ctx.op.data, Reduction):
-        return ConstraintResult()
-    if ctx.op.data.reduction_type not in (BATCH_MATMUL_OP, BATCH_MATMUL_FP8_OP):
-        return ConstraintResult()
-
-    all_tds = ctx.input_tds + [ctx.output_td]
-    if not (has_qfp8wt_tensor(all_tds) or has_staggered_ea_tensor(all_tds)):
-        return ConstraintResult()
-
-    return ConstraintResult(
-        allowed_splits={v: frozenset({1}) for v in ctx.reduction_vars}
-    )
 
 
 def legal_topk_k_splits(k: int) -> frozenset[int]:

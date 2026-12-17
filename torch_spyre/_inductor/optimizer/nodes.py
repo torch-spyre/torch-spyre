@@ -34,6 +34,8 @@ from torch._inductor.ir import (
 )
 from torch._inductor.virtualized import V
 
+from torch_spyre._C import ElementArrangement
+from torch_spyre._inductor.constants import STAGGERED_EAS
 from torch_spyre._inductor.core_mapping import PerCoreView
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.ir import FixedTiledLayout
@@ -46,6 +48,7 @@ from torch_spyre._inductor.pass_utils import (
     host_coordinates,
     identify_matmul_inputs,
     indirect_info_from_op,
+    input_layout_for_operation,
     is_cpu_host_buffer,
     indirect_store_entry_syms,
     is_scan,
@@ -53,7 +56,7 @@ from torch_spyre._inductor.pass_utils import (
     stick_dims,
 )
 from torch_spyre._inductor.optimizer.division_frame import DivisionFrame
-from torch_spyre._inductor.optimizer.flags import Restriction
+from torch_spyre._inductor.optimizer.flags import PortFact, Restriction, common, union
 from torch_spyre._inductor.optimizer.graph import (
     InPort,
     OutPort,
@@ -138,6 +141,20 @@ def stick_host_dim(layout: FixedTiledLayout) -> int | None:
     matching = [dim for dim, stride in enumerate(strides) if stride == stick_stride]
     # A size-1 dim shares its stride with the dim that holds the stick.
     return next((dim for dim in matching if sizes[dim] > 1), next(iter(matching), None))
+
+
+def layout_facts(layout: FixedTiledLayout | None) -> PortFact | None:
+    """The port facts a tensor's element arrangement gives; None when it gives
+    none."""
+    if layout is None:
+        return None
+    arrangement = layout.device_layout.element_arrangement
+    facts: PortFact | None = None
+    if arrangement == ElementArrangement.QFP8WT:
+        facts = PortFact.QFP8WT
+    if arrangement in STAGGERED_EAS:
+        facts = union(facts, PortFact.STAGGERED_EA)
+    return facts
 
 
 def _tiled_layout_or_none(op: "Operation | Buffer") -> FixedTiledLayout | None:
@@ -230,6 +247,14 @@ def _host_layout(buffer: "Operation | Buffer") -> Layout:
     if isinstance(layout, MutationLayoutSHOULDREMOVE):
         return layout.real_layout()
     return layout
+
+
+def _read_layout(op: ComputedBuffer, name: str) -> FixedTiledLayout | None:
+    """The layout ``op`` reads buffer ``name`` in, after its input overrides."""
+    layout = input_layout_for_operation(
+        op, name, _host_layout(V.graph.get_buffer(name))
+    )
+    return layout if isinstance(layout, FixedTiledLayout) else None
 
 
 def _axis_map(
@@ -331,13 +356,23 @@ class ComputeNode(OpNode):
             axis_map=_axis_map(_host_layout(op), _write(op), op, by_symbol),
             index=_write(op).index,
         )
-        return cls(
+        node = cls(
             name=op.get_name(),
             layout=_tiled_layout_or_none(op),
             axes=axes,
             out=out,
             **cls.operands_from_ir(op, by_symbol),
         )
+        # The facts of the layouts the op reads and writes: an in-place write has the
+        # layout of the buffer it mutates. The builder refines them from each edge's
+        # read layout.
+        written = _host_layout(op)
+        written = written if isinstance(written, FixedTiledLayout) else None
+        node.out.facts = common(layout_facts(written), factory.hardware.facts)
+        for port in node.in_ports():
+            layout = written if port.source is None else _read_layout(op, port.source)
+            port.facts = common(layout_facts(layout), factory.hardware.facts)
+        return node
 
 
 def _single(deps: list[MemoryDep], what: str, op: ComputedBuffer) -> MemoryDep:
