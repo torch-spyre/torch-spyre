@@ -71,6 +71,7 @@ _EXPECTED_OP_SPEC_SCHEMA = {
     "tiled_symbol_trip_counts": "dict[Symbol, int]",
     "node_output_ranges": "tuple[Expr, ...] | None",
     "completed_producer_cores": "tuple[int, ...]",
+    "completed_reduction_positions": "tuple[int, ...]",
     "debug_handle": "DebugHandle | None",
 }
 _EXPECTED_TENSOR_ARG_SCHEMA = {
@@ -88,6 +89,7 @@ _EXPECTED_TENSOR_ARG_SCHEMA = {
     "replicated_scalar": "bool",
     "non_unified_shard_bytes": "int",
     "non_unified_shard_dim": "Symbol | None",
+    "non_unified_offset_bytes": "int",
     "stride_map": "list[int] | None",
 }
 _EXPECTED_TENSOR_WORK_DIVISION_SCHEMA = {
@@ -292,6 +294,10 @@ def _canonical_spec(spec: object) -> object:
             result["completed_producer_cores"] = _canonical_value(
                 spec.completed_producer_cores
             )
+        if spec.completed_reduction_positions:
+            result["completed_reduction_positions"] = _canonical_value(
+                spec.completed_reduction_positions
+            )
         return result
     if isinstance(spec, LoopSpec):
         result = {
@@ -372,6 +378,11 @@ def _canonical_tensor_arg(arg: TensorArg) -> object:
     # identity; ordinary tensors keep their exact pre-field key.
     if arg.non_unified_shard_dim is not None:
         result["non_unified_shard_dim"] = _canonical_value(arg.non_unified_shard_dim)
+    # Same rule again: a box read of sharded storage only.  The offset is
+    # baked into the bundle's start addresses, so two boxes of one tensor at
+    # different offsets are different kernels.
+    if arg.non_unified_offset_bytes:
+        result["non_unified_offset_bytes"] = arg.non_unified_offset_bytes
     # stride_map is left out: it only guides binding the coordinates, so its
     # effect is already in device_coordinates.
     return result

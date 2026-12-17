@@ -37,7 +37,8 @@ Device Management
 
 .. function:: torch.spyre.current_device() -> int
 
-   Returns the index of the currently selected Spyre device.
+   Returns the index of the Spyre device selected on this thread. A thread
+   first used after the runtime started is on the runtime's card.
 
    .. code-block:: python
 
@@ -46,7 +47,7 @@ Device Management
 
 .. function:: torch.spyre.set_device(idx)
 
-   Sets the current Spyre device.
+   Sets the current Spyre device of this thread.
 
    :param int idx: Device index to set as current.
 
@@ -729,8 +730,14 @@ Environment Variables
      - Use the co-optimizing LX allocator strategy (default ``1``)
    * - ``CPSAT_TIME_LIMIT_SECONDS``
      - Wall-clock budget for one CP-SAT solve (default ``60``; ``0``
-       disables the limit). Applies separately to each optimization phase.
-       A timeout may return a feasible plan without proving optimality.
+       disables the limit). Applies to the cost-objective solve, or to each
+       stage of the lexicographic ladder separately (the ladder runs without
+       a cost objective, or in its place under
+       ``CPSAT_TABLE_LOWERING_FALLBACK``). A solve that stops at the limit
+       with an incumbent returns a feasible plan not proven optimal and logs a
+       warning naming the solve: ``cost objective``, or the ladder stage
+       (``residency``, ``cut tiebreak``, ``parallelism``, ``division shape``,
+       ``tile count``).
    * - ``CPSAT_TABLE_CAP``
      - The largest table, in entries, that the table lowering of the CP-SAT
        cost objective (``scratchpad/cpsat_table_lowering.py``) makes
@@ -764,6 +771,9 @@ Environment Variables
      - Give split plain reductions (sum, mean, max, min, prod, exx2, absmax and
        quantscalepertokenfp8) the K-fast core order of split-K matmuls, so the
        cores that share one output slice get adjacent core IDs (default ``1``)
+   * - ``SPYRE_K_FAST_CONV2D``
+     - Give direct conv2d and conv1d (``SPYRE_CONV2D_DIRECT=1``) the same order
+       when they split their in-channel loop (default ``1``)
    * - ``BUNDLE_SYMBOLIC_ARGS``
      - Emit LPDDR5 tensor addresses as runtime symbols rather than baked
        integers (default ``1``)
@@ -786,6 +796,11 @@ Environment Variables
      - Destination for the ``TORCH_SPYRE_TIMING`` record. The pid is
        inserted before the suffix, so ``rec.json`` is written as
        ``rec.<pid>.json``. Empty writes nothing (default empty)
+   * - ``TORCH_SPYRE_TIMING_TRACE``
+     - Also open each ``TORCH_SPYRE_TIMING`` region (pipelines, passes,
+       per-kernel stages) as a span of the same name in a recording
+       ``torch.profiler`` trace. Works without ``TORCH_SPYRE_TIMING``
+       (default ``0``)
    * - ``TORCH_SPYRE_FRONTEND_ONLY``
      - Measurement mode: run a compile through backend-input generation and
        stop before the backend compiler. Produces no runnable kernel --
@@ -822,7 +837,8 @@ Environment Variables
      - Emit a native conv2d SDSC (``opFuncName="conv2d"`` on the ``pt``
        unit) instead of the im2col + matmul decomposition. Off by default
        (``0``); the decomposition remains the default path and the fallback
-       for grouped, transposed, or non-fp16 cases
+       for grouped, transposed, or non-fp16 cases. Despite the name, it also
+       lowers conv1d (3D input)
    * - ``SPYRE_INDUCTOR_DISABLE_CONV2D_SPATIAL_SPLIT``
      - For a strided direct-lowered conv2d, forbid splitting the output
        spatial dims across cores so each core computes whole spatial rows
@@ -849,6 +865,11 @@ Environment Variables
        else about the plan changes. Unlike ``SPYRE_LX_PLANNER_RELAYOUT=0``,
        restickify residency and fused-axis views stay on. Used by the
        cost-model sweep to measure the spill side of an edge
+   * - ``SPYRE_LX_COMPLETED_REDUCTION_RELAYOUT``
+     - Let a split reduction's finished value stay in LX as the source of a
+       relayout copy that reads only the finishing cores (default ``1``). Set
+       ``0`` to keep those results in HBM while ordinary relayouts stay on,
+       rolling back only this feature
    * - ``SPYRE_LX_SOLVER_RELAYOUT_GROUPS_PER_EDGE``
      - Number of destination views the CP-SAT relayout enumeration keeps per
        (source, consumer) edge, cheapest first (default ``4``; ``0`` keeps
@@ -943,8 +964,10 @@ Environment Variables
        ``MOCK``)
    * - ``LOCAL_RANK``
      - Per-process rank set by torchrun. Seeds the logical Spyre device
-       index when ``set_device()`` has not been called (0 when unset;
-       invalid or out-of-range values raise)
+       index of a thread first used before the runtime starts, when
+       ``set_device()`` has not been called (0 when unset; invalid or
+       out-of-range values raise). A thread first used after it starts
+       gets the runtime's card
 
 **Internal:**
 

@@ -6,7 +6,9 @@
 #   oc get pods -n torch-spyre-cicd -l app=sendnn-bench   # want READY 1/1
 #
 # A Deployment, not a Job per run: the image is large and a wedged pod should
-# cost a retry. It holds two cards, so `sendnn_bench.py down` ends a campaign.
+# cost a retry. Each replica holds a card for as long as it is up, so
+# `sendnn_bench.py shrink` gives the surplus back after a run and `down` ends a
+# campaign and gives them all back.
 #
 # Cards come from DRA, through the shared spyre-x1 claim and the `dev` Kueue
 # queue that spyre-frameworks publishes into this namespace. This repo owns the
@@ -14,7 +16,8 @@
 # split its own docs draw for every non-CI card user.
 #
 # Holding cards outside Kueue over-admits CI quota, so the queue-name label
-# below is not optional. Ask the frameworks owners before raising replicas.
+# below is not optional. Ask the frameworks owners before raising the ceiling
+# (SENDNN_MAX_REPLICAS) that `scale` is allowed to grow the pool to.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -38,8 +41,17 @@ metadata:
   labels:
     app: sendnn-bench
 spec:
-  # Failover, not parallelism: the workflow serialises, and a second card
-  # measuring at the same time would perturb the first.
+  # The floor, not the working size. Two so a wedged pod costs a retry rather
+  # than the leg; `sendnn_bench.py scale` raises it to one replica per shard of
+  # the selection being measured (a model each for hf-adapters, a configuration
+  # each for spyre-inference) up to SENDNN_MAX_REPLICAS, and `down` gives the
+  # cards back. Parallel shards never share a replica -- each claims one, by
+  # label, since a second measurement on the same card perturbs the first.
+  #
+  # The ceiling is a guard, not a quota grant: cards come from the shared
+  # spyre-x1 claim and the `dev` Kueue queue spyre-frameworks publishes here, so
+  # replicas above what that queue admits sit Pending. Raising it is a quota
+  # conversation with the frameworks owners.
   replicas: 2
   selector:
     matchLabels:
