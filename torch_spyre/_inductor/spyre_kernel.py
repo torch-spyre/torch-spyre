@@ -31,7 +31,7 @@ from torch._inductor.codegen.common import (
 )
 from torch_spyre._inductor.dtype_ops import DtypeOpTable
 from torch._inductor.ir import ComputedBuffer, Pointwise, Operation
-from torch._inductor.dependencies import MemoryDep, ReadWrites
+from torch._inductor.dependencies import MemoryDep, ReadWrites, is_indirect
 from torch._inductor.ops_handler import DefaultHandler, StoreMode
 from torch._inductor.utils import IndentedBuffer, sympy_index_symbol, sympy_subs
 from torch.utils._ordered_set import OrderedSet
@@ -2591,6 +2591,27 @@ def _has_staggered_ea(op_spec: OpSpec) -> bool:
     )
 
 
+def _check_read_starts_at_pair_boundary(
+    arg: TensorArg, stick_var: sympy.Symbol
+) -> None:
+    """Raise if ``arg`` reads a DL16_TO_FP32 tensor from inside a stick pair.
+
+    The constant part of a stick index, e.g. ``floor(c1 / 32) + 1``, is the stick the
+    read starts at. ``insert_ea_shuffle`` un-staggers such operands; this catches one
+    it did not recognise.
+    """
+    if arg.element_arrangement != ElementArrangement.DL16_TO_FP32:
+        return
+    for c in arg.device_coordinates[:-1]:
+        if stick_var not in c.free_symbols:
+            continue
+        start = sympy.expand(c.subs(stick_var, 0))
+        if any(step % 2 != 0 for step in start.as_coefficients_dict().values()):
+            raise Unsupported(
+                f"staggered read starting at stick {start}, inside a stick pair: {arg}"
+            )
+
+
 def _check_staggered_reduction_reads_live_elements(op_spec: OpSpec) -> None:
     """Refuse a reduction over a staggered stick dim whose live lanes masking misses.
 
@@ -2615,6 +2636,8 @@ def _check_staggered_reduction_reads_live_elements(op_spec: OpSpec) -> None:
         if len(stick_vars) != 1:
             continue
         (stick_var,) = stick_vars
+        # ``_adjust_for_staggered_ea`` does not see the input of a reduction.
+        _check_read_starts_at_pair_boundary(arg, stick_var)
         if stick_var in output_vars or stick_var not in op_spec.iteration_space:
             continue
         extent = sympy.sympify(op_spec.iteration_space[stick_var][0])
@@ -2630,6 +2653,26 @@ def _check_staggered_reduction_reads_live_elements(op_spec: OpSpec) -> None:
                 f"{arg.element_arrangement.name} input, which holds them in "
                 f"groups of {group_elems}"
             )
+
+
+def _check_indexed_dim_is_outermost(op_spec: OpSpec) -> None:
+    """Raise if a gap dim sits outside the indexed dim of an indirect access.
+
+    ``_pad_num_sticks`` prepends one to a tensor at most one stick wide, but the
+    indexed dim has to be outermost.
+    """
+    for arg in op_spec.args:
+        for d, coord in enumerate(arg.device_coordinates[:-1]):
+            if not any(is_indirect(s.name) for s in coord.free_symbols):
+                continue
+            if arg.stride_map is not None and any(
+                arg.stride_map[o] == 0 and arg.device_size[o] > 1 for o in range(d)
+            ):
+                # TODO: place the gap dim inside the indexed dim.
+                raise Unsupported(
+                    f"indexing a tensor at most one stick wide that is padded to a "
+                    f"stick pair: {arg}"
+                )
 
 
 def _arg_eps(arg: TensorArg) -> int:
@@ -2712,11 +2755,20 @@ def _adjust_for_staggered_ea(op_spec: OpSpec) -> None:
     )
     _add_size1_stick_var(op_spec, max_eps)
 
+    # The index operand of a gather or scatter takes no part in the write groups.
+    group_stick_vars = set()
+    for arg in op_spec.args:
+        if (
+            arg.element_arrangement != ElementArrangement.STANDARD
+            or len(op_spec.args) <= 2
+        ):
+            group_stick_vars |= arg.device_coordinates[-1].free_symbols
+
     rounded_stick_vars = set()
     for arg in op_spec.args:
         coords = list(arg.device_coordinates)
         stick_coord = coords[-1]
-        if not stick_coord.free_symbols:
+        if not stick_coord.free_symbols & group_stick_vars:
             # A broadcast or size-1 stick dim has no stick var.
             continue
         # The stick-expression check upstream admits only one stick var.
@@ -2738,7 +2790,8 @@ def _adjust_for_staggered_ea(op_spec: OpSpec) -> None:
             continue
         if any(stick_var in c.free_symbols for c in coords[:-1]):
             # Indexing already puts the stick index on an outer dim, as for a read
-            # of whole pairs.
+            # of whole pairs, unless it starts inside one.
+            _check_read_starts_at_pair_boundary(arg, stick_var)
             continue
         # Every supported typecast halves or doubles the elements per stick.
         assert max_eps == 2 * eps, (max_eps, arg)
@@ -2839,6 +2892,7 @@ def simplify_op_spec(
         # symbol on both operands, so align_tensors matches them by that symbol.
         _restickify_restore_elided_dim(op_spec)
 
+    _check_indexed_dim_is_outermost(op_spec)
     _check_staggered_reduction_reads_live_elements(op_spec)
     if _has_staggered_ea(op_spec):
         # Iterate whole sticks before align_tensors re-intersects the planned split

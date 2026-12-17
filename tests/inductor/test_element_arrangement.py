@@ -31,6 +31,7 @@ from unittest import mock
 import pytest
 import sympy
 import torch
+import torch.nn.functional as F
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.exc import InductorError
 from torch._inductor.ir import ComputedBuffer, Pointwise
@@ -46,6 +47,7 @@ from torch_spyre._inductor.element_arrangement import validate_ops
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.propagate_hints import spyre_hint
 from torch_spyre._inductor.wsr import propagate_named_dims as pnd
+from torch_spyre._inductor.wsr.for_each_tile import for_each_tile
 from utils_inductor import (
     cached_randn,
     capture_backend_output_dirs,
@@ -687,6 +689,416 @@ def test_downcast_of_slice_starting_inside_a_stick_pair_is_unsupported():
     b = torch.randn(4, 2, 64, dtype=torch.float16)
     with pytest.raises(Exception, match="starting at stick 1, inside a stick pair"):
         torch.compile(fn, dynamic=False)(a.to(DEVICE_NAME), b.to(DEVICE_NAME))
+
+
+def _distinct_fp16(*shape):
+    """Integers that DLFloat16 holds exactly, shuffled so that a misplaced element shows.
+
+    They repeat every 1021 elements, a prime, so no shift by whole sticks or rows maps
+    the data onto itself.
+    """
+    values = torch.randperm(1021, generator=torch.Generator().manual_seed(0)) + 1
+    return values[torch.arange(math.prod(shape)) % 1021].reshape(*shape).half()
+
+
+def _negate_32_columns_per_trip(x):
+    _, out = for_each_tile(
+        lambda carry, tiles: (carry, -tiles[0]),
+        (x.float(),),
+        dims=1,
+        tile_size=32,
+        out_dim=1,
+    )
+    return out
+
+
+def _rotate_half(x):
+    x = x.float()
+    h = x.shape[-1] // 2
+    return torch.cat([-x[..., h:], x[..., :h]], dim=-1)
+
+
+@pytest.mark.parametrize(
+    "shape, fn",
+    [
+        ((4, 128), lambda x: -x.float()[:, 32:96]),
+        ((4, 128), lambda x: -x.float()[1:3, 32:96]),
+        ((4, 8, 128), lambda x: -x.float()[:, :, 32:96]),
+        ((3, 12, 64, 128), lambda x: -x.float()[:, 3:9, :, 32:96]),
+        ((4, 128), lambda x: -x.float()[:, 32:64]),
+        ((4, 128), lambda x: -x.float()[:, 32:]),
+        ((4, 128), lambda x: -x.float()[:, 96:]),
+        ((4, 192), lambda x: -x.float()[:, 32:160]),
+        ((4, 128), lambda x: x.float()[:, 32:96].clone()),
+        ((4, 128), lambda x: x.float()[:, 32:96] + x.float()[:, 32:96]),
+        ((4, 128), lambda x: x.float()[:, 64:] + x.float()[:, 32:96]),
+        ((4, 128), lambda x: x.float()[:, 96:] + x.float()[:, :32]),
+        ((4, 128), lambda x: x.float()[:, 32:96].half()),
+        ((4, 128), lambda x: (-x.float()[:, 32:96]).half()),
+        ((4, 128), lambda x: (-x.float()[:, 32:96]).half() + x[:, :64]),
+        ((4, 128), lambda x: x.float()[:, 32:96].sum(0)),
+        ((4, 128), lambda x: x.float()[:, 32:96].amax(0)),
+        ((4, 128), lambda x: x.float()[:, 32:96].sum(-1)),
+        ((4, 128), lambda x: (-x.float()[:, 32:96]).sum(-1)),
+        (
+            (4, 128),
+            lambda x: torch.cat([-x.float()[:, 32:96], -x.float()[:, 32:96]], -1),
+        ),
+        (
+            (4, 128),
+            lambda x: torch.cat([x.float()[:, 32:96], x.float()[:, 32:96]], -1),
+        ),
+        # From 64 rows on, the input can also have its stick on the rows.
+        ((64, 128), lambda x: -x.float()[:, 32:96]),
+        ((64, 128), lambda x: -x.float()[:, 32:96].t()),
+        ((64, 128), lambda x: x.float()[:, 32:96].t().contiguous()),
+        ((128, 128), lambda x: -x.float()[32:96, 32:96]),
+        ((128, 128), lambda x: -x.float()[32:96, 40:104]),
+        ((4, 128), lambda x: -x.float()[:, 32:33]),
+        ((4, 128), lambda x: x.float()[:, 96:97] + x.float()),
+        ((4, 128), lambda x: -x.float().view(4, 4, 32)),
+        ((4, 128), _negate_32_columns_per_trip),
+        ((4, 128), lambda x: x.float()[:, 32:96].flip(0)),
+        # Flattened rows that are not whole pairs wrap inside one.
+        ((4, 32), lambda x: x.float().view(-1) + 1),
+        ((4, 96), lambda x: x.float().flatten() * 2),
+        # Merged rows with an unused padding stick.
+        ((12, 5, 96), lambda x: x.float().view(12, -1) + 1),
+        ((2, 12, 160), lambda x: x.float().view(2, -1) + 1),
+        ((64, 128), lambda x: x.float()[:, 32:96] + x.float()[:, :64].t()),
+    ],
+    ids=[
+        "2d_32_96",
+        "rows_32_96",
+        "3d_32_96",
+        "4d_32_96",
+        "one_stick_32_64",
+        "2d_32_end",
+        "2d_96_end",
+        "w192_32_160",
+        "clone_32_96",
+        "add_same_slice",
+        "add_pair_aligned_slice",
+        "add_96_end_and_head",
+        "half_32_96",
+        "neg_half_32_96",
+        "neg_half_add_fp16",
+        "sum_rows_32_96",
+        "amax_rows_32_96",
+        "sum_stick_32_96",
+        "neg_sum_stick_32_96",
+        "cat_two_32_96",
+        "cat_two_plain_32_96",
+        "rows64_32_96",
+        "rows64_transposed",
+        "rows64_transposed_clone",
+        "rows_and_columns_32_96",
+        "rows_32_96_columns_40_104",
+        "one_column_32",
+        "one_column_96_broadcast",
+        "view_stepping_one_stick",
+        "loop_stepping_one_stick",
+        "flip_rows_of_slice",
+        "flatten_width_32",
+        "flatten_width_96",
+        "merge_rows_of_width_96",
+        "merge_rows_of_width_160",
+        "slice_32_96_plus_transposed",
+    ],
+)
+def test_staggered_read_inside_a_stick_pair_is_exact(shape, fn):
+    """A read that splits a stick pair is un-staggered first (#5580)."""
+    torch._dynamo.reset()
+    x = _distinct_fp16(*shape)
+    result = torch.compile(fn, dynamic=False, fullgraph=True)(x.to(DEVICE_NAME))
+
+    torch.testing.assert_close(result.cpu(), fn(x), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "shape, fn",
+    [
+        ((64, 128), lambda x: -x.float()[:, 40:104]),
+        ((64, 128), lambda x: -x.float()[:, 33:97]),
+        ((64, 128), lambda x: -x.float()[:, 104:]),
+        ((4, 128), lambda x: -x.float()[:, 40:104]),
+        ((64, 128), lambda x: x.float()[:, 40:104].half()),
+        ((64, 96), lambda x: x.float()[:, 48:] * -2 + x.float()[:, :48]),
+        ((64, 80), lambda x: x.float()[:, 40:] * -2 + x.float()[:, :40]),
+        ((64, 128), lambda x: x.float()[:, 40:104].clone()),
+        ((64, 128), lambda x: x.float()[:, 40:104].sum(-1)),
+        ((64, 128), lambda x: x.float()[:, 40:104].amax(-1)),
+    ],
+    ids=[
+        "40_104",
+        "33_97",
+        "104_end",
+        "few_rows_40_104",
+        "half_40_104",
+        "halves_of_96",
+        "halves_of_80",
+        "clone_40_104",
+        "sum_stick_40_104",
+        "amax_stick_40_104",
+    ],
+)
+def test_staggered_slice_starting_inside_a_stick_is_exact(shape, fn):
+    """A slice starting inside a stick is read with the stick on the rows (#5580)."""
+    torch._dynamo.reset()
+    x = _distinct_fp16(*shape)
+    result = torch.compile(fn, dynamic=False)(x.to(DEVICE_NAME))
+
+    torch.testing.assert_close(result.cpu(), fn(x), rtol=0, atol=0)
+
+
+def test_two_slices_needing_different_layouts_are_exact():
+    """The slice inside a stick forces the layout the other slice is read from."""
+    torch._dynamo.reset()
+    x = _distinct_fp16(64, 128)
+
+    def fn(x):
+        y = x.float()
+        return -y[:, 32:96], -y[:, 40:104]
+
+    result = torch.compile(fn, dynamic=False)(x.to(DEVICE_NAME))
+
+    for actual, expected in zip(result, fn(x)):
+        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "fn",
+    [
+        lambda y: -y[:, 32:96],
+        lambda y: -y[:, 32:33],
+        lambda y: y[:, 32:96].half(),
+    ],
+    ids=["neg_32_96", "one_column_32", "half_32_96"],
+)
+def test_read_inside_a_stick_pair_of_a_staggered_graph_input_is_exact(fn):
+    """The staggered tensor may come from an earlier compiled call."""
+    torch._dynamo.reset()
+    x = _distinct_fp16(4, 128)
+    y = torch.compile(lambda x: x.float(), dynamic=False)(x.to(DEVICE_NAME))
+    assert_ea(y, ElementArrangement.DL16_TO_FP32)
+    torch._dynamo.reset()
+    result = torch.compile(fn, dynamic=False)(y)
+
+    torch.testing.assert_close(result.cpu(), fn(x.float()), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "shape, fn",
+    [
+        ((4, 128), lambda x: -x.float()[:, 64:]),
+        ((4, 128), lambda x: -x.float()[:, :64]),
+        ((4, 128), lambda x: -x.float()[1:3]),
+        # The row stride of a width of 32 is one fp32 stick.
+        ((4, 32), lambda x: -x.float()[1:3]),
+        ((128, 128), lambda x: -x.float()[32:96]),
+        ((128, 128), lambda x: x.float()[32:96] + x.float()[:64]),
+        ((4, 128), _rotate_half),
+        ((3, 12, 64, 128), _rotate_half),
+    ],
+    ids=[
+        "tail_64",
+        "head_64",
+        "rows",
+        "rows_of_width_32",
+        "rows_32_96",
+        "add_rows_32_96",
+        "rotate_half_2d",
+        "rotate_half_4d",
+    ],
+)
+def test_staggered_slice_starting_at_a_stick_pair_is_exact(shape, fn):
+    """Slices starting on a pair boundary read back exactly, still staggered."""
+    torch._dynamo.reset()
+    x = _distinct_fp16(*shape)
+    result = torch.compile(fn, dynamic=False)(x.to(DEVICE_NAME))
+
+    assert_ea(result, ElementArrangement.DL16_TO_FP32)
+    torch.testing.assert_close(result.cpu(), fn(x), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "shape, fn",
+    [
+        ((64, 128), lambda y: y[:, 40:104] + y[:, 32:96]),
+        ((64, 128), lambda y: y[:, 40:104] * 0.5 + y[:, 32:96]),
+        ((128, 128), lambda y: y[:32] * 0.5 + y[32:64] - y[96:]),
+    ],
+    ids=["columns", "columns_of_computed", "rows_of_computed"],
+)
+def test_slices_sharing_an_op_keep_the_stagger(shape, fn):
+    """No shuffle is inserted when the operands share a stick that splits no pair."""
+    torch._dynamo.reset()
+    x = _distinct_fp16(*shape)
+    result = torch.compile(lambda x: fn(x.float()), dynamic=False)(x.to(DEVICE_NAME))
+
+    assert_ea(result, ElementArrangement.DL16_TO_FP32)
+    torch.testing.assert_close(result.cpu(), fn(x.float()), rtol=0, atol=0)
+
+
+def _write_rows(value, idx):
+    out = torch.empty(value.shape, dtype=value.dtype, device=value.device)
+    out[idx] = value
+    return out
+
+
+def _write_rows_of_standard(value, idx):
+    out = torch.zeros(value.shape, dtype=value.dtype, device=value.device)
+    out[idx] = value
+    return out
+
+
+_ROWS, _COLUMNS = [2, 0, 3, 1], [5, 33, 64, 100]
+
+
+@pytest.mark.parametrize(
+    "idx, fn",
+    [
+        (_ROWS, lambda x, idx: x.float().index_select(0, idx)),
+        (_ROWS, lambda x, idx: x.float()[:, 64:][idx]),
+        (_ROWS, lambda x, idx: x.float()[:, 32:96].index_select(0, idx)),
+        (_ROWS, lambda x, idx: F.embedding(idx, x.float()[:, 32:96])),
+        (_COLUMNS, lambda x, idx: x.float()[:, idx]),
+        (_ROWS, lambda x, idx: _write_rows(x.float() * 2, idx)),
+        (_ROWS, lambda x, idx: _write_rows(-x.float()[:, 32:96], idx)),
+        (_ROWS, lambda x, idx: _write_rows_of_standard(x.float(), idx)),
+    ],
+    ids=[
+        "rows",
+        "rows_of_tail_64",
+        "rows_of_slice_32_96",
+        "embedding_of_slice_32_96",
+        "columns",
+        "write_rows",
+        "write_rows_of_slice_32_96",
+        "write_rows_of_standard",
+    ],
+)
+def test_indexing_a_staggered_tensor_is_exact(idx, fn):
+    """An index tensor picks rows or columns of a staggered tensor (#5580)."""
+    torch._dynamo.reset()
+    x, idx = _distinct_fp16(4, 128), torch.tensor(idx)
+    result = torch.compile(fn, dynamic=False)(x.to(DEVICE_NAME), idx.to(DEVICE_NAME))
+
+    torch.testing.assert_close(result.cpu(), fn(x, idx), rtol=0, atol=0)
+
+
+def test_index_write_into_a_standard_graph_input_is_exact():
+    """A staggered value is un-staggered before it is written into a STANDARD tensor."""
+    torch._dynamo.reset()
+    x, idx = _distinct_fp16(4, 128), torch.tensor(_ROWS)
+    out = torch.zeros(4, 128)
+
+    def fn(out, x, idx):
+        out[idx] = x.float()
+        return out + 0
+
+    result = torch.compile(fn, dynamic=False)(
+        out.to(DEVICE_NAME), x.to(DEVICE_NAME), idx.to(DEVICE_NAME)
+    )
+
+    torch.testing.assert_close(result.cpu(), fn(out, x, idx), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "shape, fn",
+    [
+        ((64, 128), lambda x, idx: x.float().t()[:, idx]),
+        ((64, 128), lambda x, idx: x.float().t().flip(1)),
+        ((64, 128), lambda x, idx: x.float()[:, 32:96].t()[:, idx]),
+        ((2, 64, 128), lambda x, idx: x.float().transpose(1, 2)[:, :, idx]),
+    ],
+    ids=["gather", "flip", "gather_of_slice_32_96", "gather_3d"],
+)
+def test_indexing_a_transposed_staggered_tensor_is_exact(shape, fn):
+    """The index runs along the output's stick, so the input is un-staggered.
+
+    The stagger moves runs of four, so the index has to reach past the first four rows.
+    """
+    torch._dynamo.reset()
+    x, idx = _distinct_fp16(*shape), torch.tensor([60, 3, 33, 17, 8, 45, 0, 31, 5])
+    result = torch.compile(fn, dynamic=False)(x.to(DEVICE_NAME), idx.to(DEVICE_NAME))
+
+    torch.testing.assert_close(result.cpu(), fn(x, idx), rtol=0, atol=0)
+
+
+@expects_raise
+def test_indexing_a_staggered_tensor_one_stick_wide_raises():
+    """Padding rows of 32 to a stick pair would displace the index."""
+    # TODO: support it, by placing the padding inside the indexed dim.
+    torch._dynamo.reset()
+    x = _distinct_fp16(4, 32)
+
+    with pytest.raises(InductorError, match="at most one stick wide"):
+        torch.compile(lambda x: x.float().flip(0), dynamic=False)(x.to(DEVICE_NAME))
+
+
+def test_cat_of_converted_rows_of_width_32_is_exact():
+    """A row slice of a width of 32 is not a read inside a stick pair."""
+    torch._dynamo.reset()
+    x = _distinct_fp16(4, 32)
+
+    def fn(x):
+        return torch.cat([x.float()[1:3].half(), x[:2]], 0)
+
+    result = torch.compile(fn, dynamic=False)(x.to(DEVICE_NAME))
+
+    torch.testing.assert_close(result.cpu(), fn(x), rtol=0, atol=0)
+
+
+@expects_raise
+def test_row_broadcast_conflicting_with_a_slice_inside_a_stick_raises():
+    """Two reads that no one layout of their input serves are rejected."""
+    # TODO: support it, by giving each read its own copy of the input.
+    torch._dynamo.reset()
+    x = _distinct_fp16(128, 128)
+
+    def fn(x):
+        y = x.float()
+        return y[32:33] + y, -y[:, 40:104]
+
+    with pytest.raises(InductorError, match="from inside a stick pair"):
+        torch.compile(fn, dynamic=False)(x.to(DEVICE_NAME))
+
+
+@expects_raise
+def test_loop_stepping_inside_a_stick_raises():
+    """The slice puts the stick on the rows, which the loop reads four at a time."""
+    # TODO: support it, by restickifying the un-staggered copy.
+    torch._dynamo.reset()
+    x = _distinct_fp16(12, 128)
+
+    def fn(x):
+        _, out = for_each_tile(
+            lambda carry, tiles: (carry, tiles[0][:, 40:104] * 0.5),
+            (x.float(),),
+            dims=0,
+            tile_size=4,
+            out_dim=0,
+        )
+        return out
+
+    with pytest.raises(InductorError, match="not a whole number of sticks"):
+        torch.compile(fn, dynamic=False, fullgraph=True)(x.to(DEVICE_NAME))
+
+
+@expects_raise
+def test_rotate_half_splitting_a_stick_pair_raises():
+    """fp32 ``rotate_half`` at head dim 64 halves one stick pair.
+
+    The output is STANDARD, and the half that is only copied is still staggered
+    when it is written to the second stick of a pair.
+    """
+    # TODO: support it, by un-staggering the copied half before the write.
+    torch._dynamo.reset()
+    x = _distinct_fp16(4, 64)
+
+    with pytest.raises(InductorError, match="inside a stick pair"):
+        torch.compile(_rotate_half, dynamic=False)(x.to(DEVICE_NAME))
 
 
 def test_downcast_of_view_stepping_one_stick_is_unsupported():

@@ -576,11 +576,11 @@ def _check_values_on_host(fn, shape, dtype):
 @pytest.mark.filterwarnings("ignore::UserWarning")  # forced cache disabling
 class TestFp32StickSplitValues(unittest.TestCase):
     """#6657: an fp32 value whose stick dim a reshape splits (25600 into 160 x 160:
-    5 fp32 sticks, 2.5 fp16 sticks) reads back wrong once a cast or pointwise op
-    consumes the reshape; the reshape alone is correct. Found while validating
-    #6557, whose fix does not reach these reads. One test per spelling, as each
-    may take a different kernel and a fix may cover only some of them. Kept out
-    of TestStickRelocation so they run after its peak-memory checks.
+    5 fp32 sticks, 2.5 fp16 sticks) reads back wrong once a cast to fp16 consumes
+    the reshape; the reshape alone, or with a pointwise op, is correct. Found while
+    validating #6557, whose fix does not reach these reads. One test per spelling,
+    as each may take a different kernel and a fix may cover only some of them. Kept
+    out of TestStickRelocation so they run after its peak-memory checks.
     """
 
     @pytest.mark.xfail(
@@ -606,11 +606,6 @@ class TestFp32StickSplitValues(unittest.TestCase):
             torch.float16,
         )
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=AssertionError,
-        reason="in-graph .float() split by a reshape, then * 2: wrong values, #6657",
-    )
     def test_fp32_stick_split_then_multiply(self):
         _check_values_on_host(
             lambda x: x.float().reshape(1, 64, 160, 160) * 2,

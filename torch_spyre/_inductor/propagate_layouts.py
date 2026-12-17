@@ -108,6 +108,7 @@ from .pass_utils import (
     get_matmul_m_size,
     get_matmul_n_size,
     identify_matmul_inputs,
+    reads_inside_stick_pair,
     host_coordinates,
     device_coordinates,
     try_device_coordinates,
@@ -1091,6 +1092,12 @@ def _reduction_layout_from_stl(
                 layouts.append(out_stl)
         if layouts:
             break
+    if stl.element_arrangement in STAGGERED_EAS:
+        # Only another staggered candidate of the input can feed these.
+        layouts = [
+            _with_input_ea(out_stl, output_dep, stl.element_arrangement)
+            for out_stl in layouts
+        ]
     return layouts
 
 
@@ -1214,8 +1221,7 @@ def _default_pointwise_layout(
     # input's staggered arrangement even when the access is not an identity (e.g.
     # a narrow). Left STANDARD, insert_ea_shuffle sees nothing to reorder and a
     # consumer mixes this staggered data with operands it has restored. Note that
-    # readback is still wrong for a narrow of the stick dim at an offset that
-    # isn't pair-aligned, or for an access whose output stick dim differs from
+    # readback is still wrong for an access whose output stick dim differs from
     # the input's (#5556)
     if stl.element_arrangement in STAGGERED_EAS and same_device_size(
         in_dtype_for_layout, out_dtype_for_layout
@@ -2264,6 +2270,94 @@ def _broadcast_split(
     return broadcast, non_broadcast
 
 
+def _splits_stick_pair(arg: PropArg, stl: SpyreTensorLayout) -> bool:
+    return reads_inside_stick_pair(stl, arg.layout, arg.dep)
+
+
+def _starts_on_a_stick(arg: PropArg, stl: SpyreTensorLayout) -> bool:
+    coords = try_device_coordinates(stl, arg.dep, None)
+    if not coords:
+        return False
+    return is_stick_expr_offset_free(coords[-1], stl.elems_per_stick())
+
+
+def _preferred_layout_splits(args: list[PropArg]) -> bool:
+    """Whether the stick the operands most readily share splits a stick pair.
+
+    Each operand lists its layouts in order of preference. The first stick that all
+    can be read with decides: ``x32[:, 40:104] + x32[:, 32:96]`` share only the rows,
+    where neither splits a pair. If two sticks rank alike, one that splits an
+    operand's first layout wins, since un-staggering always works.
+    """
+    options = []
+    for arg in args:
+        servable = [
+            (
+                device_coordinates(stl, arg.dep, None)[-1].free_symbols,
+                _splits_stick_pair(arg, stl),
+            )
+            for stl in arg.layouts
+            if _starts_on_a_stick(arg, stl)
+        ]
+        staggered = any(s.element_arrangement in STAGGERED_EAS for s in arg.layouts)
+        if servable and staggered:
+            options.append(servable)
+    if len(options) > 1:
+        for rank in range(max(map(len, options))):
+            shared = []
+            for stick, _ in (o[rank] for o in options if rank < len(o)):
+                if not stick:
+                    continue
+                # An operand with no stick var broadcasts along any stick.
+                choices: list = [
+                    next((c for c in o if c[0] == stick), None)
+                    or next((c for c in o if not c[0]), None)
+                    for o in options
+                ]
+                if all(choices):
+                    if any(c is o[0] and c[1] for c, o in zip(choices, options)):
+                        return True
+                    shared.append(any(splits for _, splits in choices))
+            if shared:
+                return all(shared)
+    return any(o[0][1] for o in options)
+
+
+def _reads_standard_order(op: Operation, args: list[PropArg]) -> bool:
+    """Whether ``op`` takes its staggered operands un-staggered; marks it if so.
+
+    The answer covers every candidate, since the consumers of ``op`` rely on its
+    candidates sharing one arrangement.
+    """
+    if not getattr(op, "reads_standard_order", False) and _preferred_layout_splits(
+        args
+    ):
+        op.reads_standard_order = True  # type: ignore[attr-defined]
+    return getattr(op, "reads_standard_order", False)
+
+
+def _layouts_as_read(op: Operation, arg: PropArg) -> list[SpyreTensorLayout]:
+    """The candidates of ``arg`` in the arrangement ``op`` reads them in.
+
+    If ``op`` keeps the stagger, candidates it cannot read in place are left out,
+    since a staggered operand cannot be restickified.
+    """
+    if not _reads_standard_order(op, [arg]):
+        whole = [stl for stl in arg.layouts if not _splits_stick_pair(arg, stl)]
+        return [
+            stl
+            for stl in whole
+            if stl.element_arrangement not in STAGGERED_EAS
+            or _starts_on_a_stick(arg, stl)
+        ] or whole
+    return [
+        stl.with_element_arrangement(ElementArrangement.STANDARD)
+        if stl.element_arrangement in STAGGERED_EAS
+        else stl
+        for stl in arg.layouts
+    ]
+
+
 def _operand_ea(arg: PropArg) -> ElementArrangement:
     """The arrangement an operand's candidates hold their elements in.
 
@@ -2492,7 +2586,11 @@ def _multi_arg_pointwise_layouts(
     # Phase 2 — EA resolution.
     # Determine output ElementArrangement from inputs; prunes arg.layouts in
     # place for EA compatibility so the cost solver sees only valid candidates.
-    output_ea = _resolve_pointwise_ea(ea_args)
+    output_ea = (
+        ElementArrangement.STANDARD
+        if _reads_standard_order(op, ea_args)
+        else _resolve_pointwise_ea(ea_args)
+    )
 
     # Phase 3 — candidate generation.
     # Collect candidate stick expressions from inputs, validate each via
@@ -2502,15 +2600,23 @@ def _multi_arg_pointwise_layouts(
     # input stick expression (e.g. an outer broadcast dim); deduplicate against
     # the input-stick results.
     out_coords = host_coordinates(output, output_dep, ind_sizes, op=op)
-    stick_exprs = {
-        stick
-        for arg in args
-        for stl in arg.layouts
-        if arg.dep.name not in ind_names
-        for dc in [try_device_coordinates(stl, arg.dep, ind_sizes, op=op)]
-        if dc is not None
-        for stick in _compatible_output_stick_exprs(dc[-1], out_coords, arg.dep)
-    }
+    stick_exprs = set()
+    split_vars = set()
+    for arg in args:
+        if arg.dep.name in ind_names:
+            continue
+        for in_stl in arg.layouts:
+            dc = try_device_coordinates(in_stl, arg.dep, ind_sizes, op=op)
+            if dc is None:
+                continue
+            if output_ea in STAGGERED_EAS and _splits_stick_pair(arg, in_stl):
+                split_vars |= dc[-1].free_symbols
+                continue
+            stick_exprs.update(
+                _compatible_output_stick_exprs(dc[-1], out_coords, arg.dep)
+            )
+    # A staggered output cannot have its stick where an operand splits a pair.
+    stick_exprs = {e for e in stick_exprs if not e.free_symbols & split_vars}
 
     # Bool physical format resolution: see resolve_output_formats's docstring.
     bool_device_dtype = (
@@ -2609,6 +2715,21 @@ def _multi_arg_pointwise_layouts(
                     seen_keys.add(key)
         if results:
             break
+
+    if output_ea in STAGGERED_EAS and ind_names:
+        # x32.t()[:, idx] would index along the stick, so read it un-staggered.
+        natural = [
+            coords[-1].free_symbols
+            for arg in ea_args
+            for coords in [try_device_coordinates(arg.layouts[0], arg.dep, None)]
+            if coords and arg.layouts[0].element_arrangement in STAGGERED_EAS
+        ]
+        if not any(
+            device_coordinates(stl, output_dep, None)[-1].free_symbols in natural
+            for stl in results
+        ):
+            op.reads_standard_order = True  # type: ignore[attr-defined]
+            return _multi_arg_pointwise_layouts(op, output, output_dep, args)
 
     # Phase 4 — LX in-place promotion.
     # Promote a same-frame input's layout to FIRST so the beam commits it on a
@@ -2718,7 +2839,7 @@ def _reduction_layouts(
     """
     arg = args[0]
     layouts = []
-    for stl in arg.layouts:
+    for stl in _layouts_as_read(op, arg):
         layouts.extend(
             _reduction_layout_from_stl(op, output, output_dep, arg.dep, arg.layout, stl)
         )
@@ -3059,7 +3180,7 @@ def compute_layouts(
 
     # All other single arg ops
     layouts = []
-    for stl in args[0].layouts:
+    for stl in _layouts_as_read(op, args[0]):
         result = _single_arg_op_layout(
             op, output, output_dep, args[0].dep, args[0].layout, stl
         )
@@ -3432,7 +3553,9 @@ def _fresh_allocation_layout(
             if r.name != name and _carries_element_arrangement(r, op.get_dtype())
         ]
         for arg in _get_prop_args(reads, strict=False):
-            source_eas.update(s.element_arrangement for s in arg.layouts)
+            source_eas.update(
+                s.element_arrangement for s in _layouts_as_read(writer, arg)
+            )
     staggered_eas = source_eas & STAGGERED_EAS
     if not staggered_eas:
         return stl

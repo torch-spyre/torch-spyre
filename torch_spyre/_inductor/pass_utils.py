@@ -176,6 +176,8 @@ _SPYRE_LAYOUT_STATE_ATTRS = (
     "layouts",
     "restick_cost_fn",
     "committed_stl",
+    # Set on an op whose staggered operands insert_ea_shuffle must un-stagger.
+    "reads_standard_order",
 )
 
 
@@ -2420,6 +2422,93 @@ def try_device_coordinates(
         return device_coordinates(stl, dep, indirect_sizes, op=op)
     except Unsupported:
         return None
+
+
+def stick_host_dim(layout: FixedLayout, stl: SpyreTensorLayout) -> int | None:
+    """The host dim of ``layout`` that fills the stick of ``stl``, if any.
+
+    Size-1 dims are skipped, as they can share the stick's stride.
+    """
+    stride = stl.stride_map[-1]
+    if stride <= 0:
+        return None
+    dims = reversed(list(zip(range(len(layout.size)), layout.size, layout.stride)))
+    return next(
+        (
+            d
+            for d, size, step in dims
+            if concretize_expr(size) > 1 and concretize_expr(step) == stride
+        ),
+        None,
+    )
+
+
+def reads_inside_stick_pair(
+    stl: SpyreTensorLayout, layout: FixedLayout, dep: MemoryDep
+) -> bool:
+    """Whether ``dep`` reads a ``DL16_TO_FP32`` tensor from inside a stick pair.
+
+    The two sticks of a pair are interleaved, so only a read of whole pairs sees its
+    elements in order. ``x32[:, 32:96]``, ``x32[:, 32:33]`` and ``x32.view(-1, 2, 32)``
+    do not read whole pairs. False for a read that starts inside a stick, such as
+    ``x32[:, 40:104]``, which needs the stick on another dim.
+    """
+    read = _pair_read(stl, layout, dep)
+    if read is None:
+        return False
+    coord, stick_vars = read
+    pair_elems = 2 * stl.elems_per_stick()
+    # Flattened rows that are not whole pairs wrap inside one.
+    if any(
+        wrap.has(*stick_vars) and wrap.args[1] % pair_elems != 0
+        for wrap in coord.atoms(sympy.Mod)
+    ):
+        return True
+    return any(step % pair_elems != 0 for step in _steps(coord, stick_vars).values())
+
+
+def loop_steps_inside_stick(
+    stl: SpyreTensorLayout, layout: FixedLayout, dep: MemoryDep
+) -> bool:
+    """Whether an enclosing loop advances ``dep`` along the stick of a
+    ``DL16_TO_FP32`` tensor by a step that is not a whole number of sticks.
+    """
+    read = _pair_read(stl, layout, dep)
+    if read is None:
+        return False
+    return any(
+        step % stl.elems_per_stick() != 0
+        for term, step in _steps(*read).items()
+        if term.free_symbols and not any(is_indirect(s.name) for s in term.free_symbols)
+    )
+
+
+def _steps(coord: Expr, stick_vars: set) -> dict:
+    """What ``coord`` adds to the stick's iteration vars, as ``{term: coefficient}``."""
+    start = coord.xreplace({s: sympy.S.Zero for s in stick_vars})
+    return sympy.expand(start).as_coefficients_dict()
+
+
+def _pair_read(
+    stl: SpyreTensorLayout, layout: FixedLayout, dep: MemoryDep
+) -> tuple[Expr, set] | None:
+    """The host coordinate of ``dep`` along the stick of a ``DL16_TO_FP32`` tensor
+    and the stick's iteration vars, or None if the read starts inside a stick.
+    """
+    if stl.element_arrangement != ElementArrangement.DL16_TO_FP32:
+        return None
+    coords = try_device_coordinates(stl, dep, None)
+    if not coords or not is_stick_expr_offset_free(coords[-1], stl.elems_per_stick()):
+        return None
+    stick_dim = stick_host_dim(layout, stl)
+    if stick_dim is None:
+        return None
+    # Trip counters and index values are not in ``dep.ranges``. Only their step
+    # matters here, so any range above 1 will do.
+    index = concretize_index(dep.index, set(dep.ranges))
+    outer = {symbol: 2 for symbol in index.free_symbols - set(dep.ranges)}
+    coord = host_coordinates(layout, dep, outer or None)[stick_dim]
+    return coord, coords[-1].free_symbols
 
 
 def _shared_indirect_coords(op: "ComputedBuffer") -> list[list[Expr]]:
