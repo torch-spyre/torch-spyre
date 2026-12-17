@@ -82,8 +82,7 @@ except ImportError:
     _HAS_ORTOOLS = False
     OrToolsFamilySolver = None  # type: ignore[assignment,misc]
 
-from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-    BestFitLayoutSolver,
+from torch_spyre._inductor.scratchpad.firstfit_solver import (
     FirstFitLayoutSolver,
     _check_in_place_relationships,
     _topological_sort,
@@ -530,7 +529,7 @@ def _two_gap_buffers():
     b_left(40,70) and b_right(70,100), x sees two gaps:
       (0,40)   waste = 30
       (100,120) waste = 10
-    FirstFit picks (0,40) → addr=0; BestFit picks (100,120) → addr=100.
+    FirstFit picks (0,40) → addr=0; a best-fit rule would pick (100,120).
     """
     return [
         LifetimeBoundBuffer("b_mid", 40, [2, 3]),
@@ -1180,7 +1179,7 @@ def _run_determinism_snippets(solver_class_name, solver_module):
 
 
 class ScoreOrderingTests:
-    """Tests for the priority-score ordering in FirstFit/BestFit, plus a
+    """Tests for the priority-score ordering in FirstFit, plus a
     cross-process determinism check for in-place parent selection.
 
     Buffers are placed in ascending order of ``(span - discount) / len(uses)``
@@ -1266,15 +1265,6 @@ class TestFirstFitLayoutSolver(ScoreOrderingTests, BaseLayoutSolverTests, TestCa
         result = self.solver_class(_two_gap_buffers(), 120, 1).plan_layout()
         x_addr = next(b.address for b in result if b.name == "x")
         self.assertEqual(x_addr, 0)
-
-
-class TestBestFitLayoutSolver(ScoreOrderingTests, BaseLayoutSolverTests, TestCase):
-    solver_class = BestFitLayoutSolver
-
-    def test_picks_tightest_gap(self):
-        result = self.solver_class(_two_gap_buffers(), 120, 1).plan_layout()
-        x_addr = next(b.address for b in result if b.name == "x")
-        self.assertEqual(x_addr, 100)
 
 
 def _assert_legal_packing(test, result, expected_addresses, size, alignment):

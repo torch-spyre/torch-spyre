@@ -27,8 +27,7 @@ from torch_spyre._inductor.scratchpad.allocator import (
     LifetimeBoundBuffer,
     _lx_planning_size,
 )
-from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-    BestFitLayoutSolver,
+from torch_spyre._inductor.scratchpad.firstfit_solver import (
     FirstFitLayoutSolver,
 )
 from torch_spyre._inductor.scratchpad.plan_solver import (
@@ -1061,13 +1060,6 @@ class PatternTests:
 
 class TestVerifyPatterns(PatternTests, TestCase, role="verify"):
     pass
-
-
-class TestBestFitPatterns(PatternTests, TestCase, role="solver"):
-    solver_type = BestFitLayoutSolver
-    expected_failures: ClassVar[frozenset[str]] = frozenset(
-        {"eviction_reallocation", "simple_eviction"}
-    )
 
 
 class TestFirstFitPatterns(PatternTests, TestCase, role="solver"):

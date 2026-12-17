@@ -53,7 +53,7 @@ from torch_spyre._inductor.scratchpad.coarse_tiling import (
     apply_tilings,
     splits_on_tile,
 )
-from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
+from torch_spyre._inductor.scratchpad.firstfit_solver import (
     FirstFitLayoutSolver,
 )
 from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor

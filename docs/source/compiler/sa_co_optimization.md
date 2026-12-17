@@ -378,8 +378,8 @@ The SA co-optimizer places buffers with `NativePermutationLayoutSolver`
 allocation order; the packer places each buffer on top of the earlier-placed buffers it overlaps in
 time (with in-place reuse) and re-places under `swap`/`rotate`/`resize`/`set_eligible`. Its
 from-scratch counterpart, `ReferencePermutationBasedLayoutSolver`, lives in
-`tests/inductor/reference_perm_layout.py` and is a test oracle only. First fit and best fit
-(`firstfit_bestfit_solver.py`) lay out the seed permutation that primes the search.
+`tests/inductor/reference_perm_layout.py` and is a test oracle only. First fit
+(`firstfit_solver.py`) lays out the seed permutation that primes the search.
 
 **Native packer.** The packer is C++ only. A Python implementation was the original one and
 served as the canonical spec until the C++ port took over as the default; it was measured at

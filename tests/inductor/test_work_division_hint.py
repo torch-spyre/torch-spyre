@@ -88,7 +88,7 @@ from torch_spyre._inductor.optimizer.buffer_reader import restickify_barrier
 from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
 from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
 from torch_spyre._inductor.optimizer.solve_facts import SolveFacts
-from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
+from torch_spyre._inductor.scratchpad.firstfit_solver import (
     FirstFitLayoutSolver,
 )
 from torch_spyre._inductor.spyre_kernel import SpyreKernel, _iter_op_specs

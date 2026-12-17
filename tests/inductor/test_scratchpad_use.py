@@ -1654,8 +1654,7 @@ class TestSolverCapabilities(unittest.TestCase):
         return {name: getattr(cls, name)() for name in self._NAMES}
 
     def test_production_solvers(self):
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-            BestFitLayoutSolver,
+        from torch_spyre._inductor.scratchpad.firstfit_solver import (
             FirstFitLayoutSolver,
         )
         from torch_spyre._inductor.optimizer.ortools_family import (
@@ -1669,7 +1668,6 @@ class TestSolverCapabilities(unittest.TestCase):
         joint = {**none, "chooses_core_divisions": True}
         expected = {
             FirstFitLayoutSolver: none,
-            BestFitLayoutSolver: none,
             SAFamily: {
                 **joint,
                 "decides_lx_relayouts": True,

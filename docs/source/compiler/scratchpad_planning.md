@@ -377,7 +377,7 @@ The relevant code lives under `torch_spyre/_inductor/scratchpad/`:
 |---|---|
 | `passes.py` | `ScratchpadOptimizationPass` ABC, `_NameSwapHandler` |
 | `plan_solver.py` | `MemoryPlanSolver` ABC (declarative exclusion via `partition`/`excluded`), `LifetimeBoundBuffer` |
-| `firstfit_bestfit_solver.py` | `FirstFitLayoutSolver`, `BestFitLayoutSolver` |
+| `firstfit_solver.py` | `FirstFitLayoutSolver`, the packer that seeds the SA family |
 | `cpsat_table_lowering.py` | `lower_cost_with_tables`, the sympy cost expression as the CP-SAT objective: exact element tables, linear sums and `lin_min`/`lin_max` |
 | `torch_spyre/csrc/perm_layout_native.cpp` | `NativePermutationLayoutSolver`, the C++ permutation packer |
 | `graph_editor.py` | `GraphEditor`, the clone/rewrite helper used by input- and output-boundary cloning |
@@ -468,7 +468,7 @@ solver so it keeps participating in slicing matching and in-place chains: a
 forced-out consumer keeps its producers' residency viable instead of
 orphaning them, and an in-place parent reference always resolves. Honouring
 the verdict is therefore each solver's responsibility, via
-`MemoryPlanSolver.excluded`, and every solver (first-fit, best-fit,
+`MemoryPlanSolver.excluded`, and every solver (first-fit,
 simulated annealing, CP-SAT) routes its exclusions through it.
 
 **Where a check belongs.** Precomputable from the graph ⇒ it lives in
@@ -660,11 +660,11 @@ Once `layout.allocation["lx"]` is set:
 picks the solver; it defaults from the `LAYOUT_SOLVER` environment
 variable (falling back to `"cpsat"`).
 
-### FirstFitLayoutSolver and BestFitLayoutSolver
+### FirstFitLayoutSolver
 
-These packers are no longer values of `layout_solver`; the SA family uses
-first-fit to seed its search. Both see *all* buffers up front, sort them topologically with
-ties broken by ascending lifetime, and place them shortest-life-first
+First fit is not a value of `layout_solver`: the SA family uses it to seed its
+search. It sees *all* buffers up front, sorts them topologically with
+ties broken by ascending lifetime, and places them shortest-life-first
 into the free address space.
 
 For each buffer, free gaps during its lifetime are computed by
@@ -672,14 +672,8 @@ subtracting the address intervals of every overlapping placed buffer.
 In-place parent addresses are kept as candidate gaps so the child can
 land on top of them.
 
-The two solvers differ only in the gap-selection policy:
-
-- `FirstFitLayoutSolver` picks the first gap large enough.
-- `BestFitLayoutSolver` picks the gap that leaves the smallest remainder
-  after placement.
-
-Both naturally avoid the "buffer at address 0 blocks everything else"
-failure mode of a single-pass, no-lookahead allocator.
+It picks the first gap large enough, so it avoids the "buffer at address 0
+blocks everything else" failure mode of a single-pass, no-lookahead allocator.
 
 ### OrToolsFamily
 
