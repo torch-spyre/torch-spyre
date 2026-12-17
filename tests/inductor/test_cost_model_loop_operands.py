@@ -338,6 +338,7 @@ def test_cpsat_lowers_a_burst_price_over_the_op_divisions_exactly():
         lower_cost_with_tables,
     )
     from torch_spyre._inductor.optimizer.ortools_family import (
+        TaggedModel,
         _CoreDivisionBufferWithCpVars,
     )
     from torch_spyre._inductor.scratchpad.plan_solver import (
@@ -355,7 +356,7 @@ def test_cpsat_lowers_a_burst_price_over_the_op_divisions_exactly():
             CoreDivisionAndTiling(splits={d0: a, d1: b}) for a, b in shapes
         ],
     )
-    model = cp_model.CpModel()
+    model = TaggedModel()
     wrapper = _CoreDivisionBufferWithCpVars(
         buffer=buffer, model=model, capacity_units=ELEMS
     )
@@ -736,6 +737,7 @@ def test_cpsat_composes_shared_stream_splits_and_residency(boundary, runs):
         lower_cost_with_tables,
     )
     from torch_spyre._inductor.optimizer.ortools_family import (
+        TaggedModel,
         _CoreDivisionBufferWithCpVars,
     )
     from torch_spyre._inductor.scratchpad.plan_solver import (
@@ -744,7 +746,7 @@ def test_cpsat_composes_shared_stream_splits_and_residency(boundary, runs):
     )
 
     p = CostParams()
-    model = cp_model.CpModel()
+    model = TaggedModel()
     d0 = sympy.Symbol("d0")
     residents = sympy.symbols(
         "is_lx_reader0 is_lx_reader1", integer=True, nonnegative=True
@@ -837,6 +839,7 @@ def test_cpsat_lowers_the_reused_stream_price_over_the_op_divisions_exactly():
         lower_cost_with_tables,
     )
     from torch_spyre._inductor.optimizer.ortools_family import (
+        TaggedModel,
         _CoreDivisionBufferWithCpVars,
     )
     from torch_spyre._inductor.scratchpad.plan_solver import (
@@ -854,7 +857,7 @@ def test_cpsat_lowers_the_reused_stream_price_over_the_op_divisions_exactly():
             CoreDivisionAndTiling(splits={d0: a, d1: b}) for a, b in shapes
         ],
     )
-    model = cp_model.CpModel()
+    model = TaggedModel()
     wrapper = _CoreDivisionBufferWithCpVars(
         buffer=buffer, model=model, capacity_units=ELEMS
     )
