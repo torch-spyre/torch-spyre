@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import functools
 import logging
 from abc import ABC, abstractmethod
 from collections.abc import Collection, Iterable, Mapping, Sequence
@@ -233,66 +232,6 @@ class ScratchpadOptimizationPass(ABC):
             graph (GraphLowering): The graph to be optimized for scratchpad memory allocation
         """
         pass
-
-
-#: ``plan_allocation``'s template hooks, timed as one region each. The per-pass
-#: timer sees the whole pass as a single region, and that region is a significant
-#: fraction of frontend compile -- with nothing to say which part. These are the
-#: finest attribution available without guessing at internals. The measured share
-#: belongs in the pull request, not here, where it would go stale.
-#:
-#: Named rather than wrapped at the call sites, for two reasons: an override is a
-#: different function object and gets timed without touching its call site, and
-#: main reshapes ``plan_allocation``'s skeleton often enough that a block of
-#: ``with`` statements would conflict where this table does not.
-#:
-#: Hook name -> region suffix. The suffix is spelled out rather than derived from
-#: the method name so a rename upstream can keep the metric the sweeps already
-#: hold. ``tests/test_scratchpad_substage_timers.py`` fails if an entry here times
-#: nothing, so a rename is caught by the change that makes it.
-_TIMED_HOOKS = {
-    "_run_passes": "run_passes",
-    "_prepare_buffers": "prepare_buffers",
-    "_build_solver": "build_solver",
-    "_solve": "solve",
-    "_finalize_lx_relayout_allocation": "finalize_relayout",
-    "_post_solve": "post_solve",
-    "_get_spill_reasons": "spill_reasons",
-    "_apply_allocation": "push_allocation",
-    "_log_lx_pinning": "log_pinning",
-}
-
-
-def _time_hooks(cls: type) -> type:
-    """Wrap each of ``_TIMED_HOOKS`` the class defines in a timing region.
-
-    Applied to the subclass as well as the base: an override is a different
-    function object, and timing the base's method would miss it entirely.
-    ``timing_recorder.stage`` is inert unless ``TORCH_SPYRE_TIMING=1``, or
-    ``TORCH_SPYRE_TIMING_TRACE=1`` with a profiler recording, so this costs one
-    Python frame per hook on a production compile.
-    """
-    for name, suffix in _TIMED_HOOKS.items():
-        attr = cls.__dict__.get(name)
-        if attr is None:
-            continue
-        # A hook may be a staticmethod -- _run_passes is -- and wrapping the
-        # function it holds without putting it back in the same descriptor adds
-        # a self argument the original does not take.
-        kind = type(attr) if isinstance(attr, (staticmethod, classmethod)) else None
-        function = attr.__func__ if kind else attr
-        if getattr(function, "_ts_timed", False):
-            continue
-        region = f"stage:Scratchpad:{suffix}"
-
-        @functools.wraps(function)
-        def timed(*args, _f=function, _r=region, **kwargs):
-            with timing_recorder.stage(_r):
-                return _f(*args, **kwargs)
-
-        timed._ts_timed = True  # type: ignore[attr-defined]
-        setattr(cls, name, kind(timed) if kind else timed)
-    return cls
 
 
 def report_unmatched_ops(unmatched: Sequence[tuple[str, str]]) -> None:
@@ -630,7 +569,6 @@ def spill_reasons(
     return reasons
 
 
-@_time_hooks
 class CoOptimizingAllocator:
     """Plans LX scratchpad residency and the work division jointly (the divisions
     pinned, with ``pin_divisions``)."""
@@ -703,7 +641,7 @@ class CoOptimizingAllocator:
         generate buffers -> solve -> apply -> record reasons ->
         log -> post-passes) is fixed, while subclasses override the
         ``_prepare_buffers`` / ``_solve`` / ``_post_solve`` /
-        ``_get_spill_reasons`` hooks to swap in their buffer type, solver
+        hooks to swap in their buffer type, solver
         call, and post-solve checks. The base hooks implement the
         fixed-division, placement-only flow. ``_apply_allocation`` is shared:
         it is the only step that writes the plan into ``graph``.
@@ -720,7 +658,8 @@ class CoOptimizingAllocator:
                 allocator that takes them is given any
                 (:func:`allocator_plans_span_overflow`).
         """
-        self._run_passes(self.pre_optimization_passes, graph)
+        with timing_recorder.stage("stage:Scratchpad:run_passes"):
+            self._run_passes(self.pre_optimization_passes, graph)
         # The state the solve prices: built once, after the pre-passes, and passed
         # down as an argument (never kept on ``self``). Nothing edits the graph
         # between here and the solve (measured over 419 plan_allocation runs for
@@ -737,22 +676,32 @@ class CoOptimizingAllocator:
             program=program,
             span_overflow_menus=span_overflow_menus,
         )
-        buffers = self._prepare_buffers(
-            graph,
-            program=program,
-            span_overflow_menus=span_overflow_menus,
-        )
-        solver = self._build_solver(buffers)
-        allocation = self._solve(
-            solver, graph, program=program, span_overflow_menus=span_overflow_menus
-        )
-        accepted_lx_relayouts = self._finalize_lx_relayout_allocation(allocation, graph)
-        self._post_solve(graph, allocation, accepted_lx_relayouts)
-        self._apply_allocation(graph, allocation, accepted_lx_relayouts)
-        reasons = self._get_spill_reasons(graph, allocation)
-        self._log_plan(graph, allocation)
-        self._log_lx_pinning(graph, reasons)
-        self._run_passes(self.post_optimization_passes, graph)
+        with timing_recorder.stage("stage:Scratchpad:prepare_buffers"):
+            buffers = self._prepare_buffers(
+                graph,
+                program=program,
+                span_overflow_menus=span_overflow_menus,
+            )
+        with timing_recorder.stage("stage:Scratchpad:build_solver"):
+            solver = self._build_solver(buffers)
+        with timing_recorder.stage("stage:Scratchpad:solve"):
+            allocation = self._solve(
+                solver, graph, program=program, span_overflow_menus=span_overflow_menus
+            )
+        with timing_recorder.stage("stage:Scratchpad:finalize_relayout"):
+            accepted_lx_relayouts = finalize_lx_relayouts(allocation)
+        with timing_recorder.stage("stage:Scratchpad:post_solve"):
+            self._post_solve(graph, allocation, accepted_lx_relayouts)
+        with timing_recorder.stage("stage:Scratchpad:push_allocation"):
+            self._apply_allocation(graph, allocation, accepted_lx_relayouts)
+        with timing_recorder.stage("stage:Scratchpad:spill_reasons"):
+            reasons = spill_reasons(graph, allocation)
+        log_solver_decisions(graph, allocation)
+        warn_spilled_carries(allocation, self._carry_ownership)
+        with timing_recorder.stage("stage:Scratchpad:log_pinning"):
+            self._log_lx_pinning(graph, reasons)
+        with timing_recorder.stage("stage:Scratchpad:run_passes"):
+            self._run_passes(self.post_optimization_passes, graph)
 
     @staticmethod
     def _run_passes(
@@ -906,14 +855,6 @@ class CoOptimizingAllocator:
             span_overflow_menus=span_overflow_menus,
         )
 
-    def _finalize_lx_relayout_allocation(
-        self,
-        allocation: Sequence[LifetimeBoundBuffer],
-        graph: GraphLowering,
-    ) -> list[LXRelayoutPlan]:
-        """Turn the solver's fired relayouts into materializable plans."""
-        return finalize_lx_relayouts(allocation)
-
     def _post_solve(
         self,
         graph: GraphLowering,
@@ -925,22 +866,6 @@ class CoOptimizingAllocator:
         check_drain_division_pairs(
             allocation, self._validated_drain_plans, self._carry_ownership
         )
-
-    def _log_plan(
-        self, graph: GraphLowering, allocation: Sequence[LifetimeBoundBuffer]
-    ) -> None:
-        log_solver_decisions(graph, allocation)
-        self._warn_spilled_carries(allocation)
-
-    def _warn_spilled_carries(self, allocation: Sequence[Any]) -> None:
-        warn_spilled_carries(allocation, self._carry_ownership)
-
-    def _get_spill_reasons(
-        self,
-        graph: GraphLowering,
-        allocation: Sequence[LifetimeBoundBuffer],
-    ) -> dict:
-        return spill_reasons(graph, allocation)
 
 
 _LAYOUT_SOLVERS = ("cpsat", "simulated_annealing")

@@ -39,10 +39,9 @@ from torch_spyre._inductor.pass_counters import (
     CPSAT_VARIABLES,
 )
 from torch_spyre._inductor.scratchpad.allocator import (
-    CoOptimizingAllocator,
+    spill_reasons,
     _lx_planning_size,
 )
-from torch_spyre._inductor.optimizer.sa_family import SAFamily
 from torch_spyre._inductor.loop_node import LoopMember
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.scratchpad.plan_solver import (
@@ -135,9 +134,7 @@ class TestAllocatorSpillReasons(TestCase):
     def test_joint_allocator_reports_only_what_the_solver_said(self):
         allocation = self._solve(LifetimeBoundBuffer("late", 128, [0, 2]))
         graph = types.SimpleNamespace(operations=[])
-        reasons = CoOptimizingAllocator(SAFamily, 128)._get_spill_reasons(
-            graph, allocation
-        )
+        reasons = spill_reasons(graph, allocation)
         self.assertEqual(reasons, {"barred": "op not allowed"})
 
 

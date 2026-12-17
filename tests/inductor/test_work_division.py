@@ -5072,12 +5072,16 @@ class TestCarryWriterEdges(unittest.TestCase):
         )
         storage = LifetimeBoundBuffer("storage", 2048, [0, 1])
         with self.assertLogs(allocator_module.logger, "WARNING") as logs:
-            self.allocator._warn_spilled_carries([storage])
+            allocator_module.warn_spilled_carries(
+                [storage], self.allocator._carry_ownership
+            )
         self.assertEqual(len(logs.output), 1)
         self.assertIn("copy_back, copy_back_2", logs.output[0])
         storage.address = 0
         with self.assertNoLogs(allocator_module.logger, "WARNING"):
-            self.allocator._warn_spilled_carries([storage])
+            allocator_module.warn_spilled_carries(
+                [storage], self.allocator._carry_ownership
+            )
 
     def test_writer_without_an_edge_keeps_the_storage_in_hbm_and_warns_once(self):
         """A ``Loops`` body records no write, so the second copy-back has no
@@ -5094,8 +5098,9 @@ class TestCarryWriterEdges(unittest.TestCase):
             self.residency["storage"], "loop carry writer ownership unavailable"
         )
         with self.assertNoLogs(allocator_module.logger, "WARNING"):
-            self.allocator._warn_spilled_carries(
-                [LifetimeBoundBuffer("storage", 2048, [0, 1])]
+            allocator_module.warn_spilled_carries(
+                [LifetimeBoundBuffer("storage", 2048, [0, 1])],
+                self.allocator._carry_ownership,
             )
 
     def _relayout_sources_offered(self):
