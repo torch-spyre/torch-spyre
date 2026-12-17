@@ -2237,7 +2237,7 @@ def _validate_reoffset_supported(layout, offset) -> None:
         )
 
 
-@register_spyre_lowering(torch.ops.spyre.copy_from_d2d)
+@register_spyre_lowering(torch.ops.spyre.copy_from_d2d, type_promotion_kind=None)
 def lower_spyre_from_d2d(src, dst, src_off, dst_off):
     # A sliced src/dst reaches us as a graph input whose storage_offset was
     # dropped (offset==0 on its layout). Re-introduce the offsets in-graph so
@@ -2246,6 +2246,27 @@ def lower_spyre_from_d2d(src, dst, src_off, dst_off):
     # silently returns the first call's data. See _reoffset above.
     src = _reoffset(src, src_off)
     dst = _reoffset(dst, dst_off)
+    # Registered with type_promotion_kind=None: the default promotes over every
+    # argument, the int offsets included, so two bool tensors became int64 copies
+    # and mutate_to wrote a converted copy of dst instead of dst. No kernel was
+    # emitted and the copy was silently dropped (#6043). The cast to dst's dtype
+    # that the promotion used to provide is made here instead, through this
+    # module's to_dtype so copy_ converts like .to(): float -> int truncates
+    # (#5126) and fp16 -> int32 goes through fp32. The guard stays because
+    # to_dtype returns a clone for the same dtype.
+    src_dtype, dst_dtype = src.get_dtype(), dst.get_dtype()
+    if src_dtype != dst_dtype:
+        src = to_dtype(src, dst_dtype)
+        if get_elem_in_stick(src_dtype) != get_elem_in_stick(dst_dtype):
+            # These casts stagger their output on the device (fp16 -> int32 goes
+            # through a DL16_TO_FP32 fp32, int32 -> fp16 through FP32_TO_DL16).
+            # Fused into the mutation of dst, the staggered values land in dst's
+            # STANDARD layout unshuffled. Realized into a buffer of its own, the
+            # cast keeps the staggered tag and the copy into dst restores the
+            # order. TODO(#7288): drop the extra buffer and kernel once a staggered
+            # cast into a fixed STANDARD layout is shuffled. fp16 -> fp32 at some
+            # shapes, e.g. [4, 64], is wrong even when realized (#7288).
+            src.realize()
     if list(src.get_size()) != list(dst.get_size()):
         # Broadcast src (narrowed in copy_from_d2d, or an unexpanded copy_ source).
         if src_off != 0:
@@ -2643,6 +2664,27 @@ def _mark_copy_back_candidate(first_new_op: int, dst) -> None:
             continue
         if layout.get_buffer().get_name() == dst_name:
             setattr(op, COPY_BACK_CANDIDATE_ATTR, True)
+
+
+@register_spyre_lowering(torch.ops.aten.copy.default, type_promotion_kind=None)
+def spyre_copy(dst, src, non_blocking=False):
+    """Lower the functional ``copy``, converting ``src`` as ``.to()`` does.
+
+    Functionalization turns ``dst.copy_(src)`` on a graph input into
+    ``copy(dst, src)`` and a same-dtype ``copy_`` write-back, so the dtype
+    conversion of a compiled ``copy_`` happens here. Upstream's lowering
+    converts with its own ``to_dtype``, which emits one conversion op: for a
+    pair the device has no op for (float16, bfloat16 or bool to int32, int32 to
+    float16 or bfloat16) codegen raises ``Unsupported``, and float32 -> int32
+    floors instead of truncating (#5126). This module's ``to_dtype`` goes through
+    float32 and truncates. Upstream then only clones.
+    """
+    if isinstance(src, ir.IRNode):
+        if src.get_device() != dst.get_device():
+            src = lowering.to_device(src, dst.get_device())
+        if src.get_dtype() != dst.get_dtype():
+            src = to_dtype(src, dst.get_dtype())
+    return lowering.copy(dst, src, non_blocking)
 
 
 @register_spyre_lowering(torch.ops.aten.copy_.default, type_promotion_kind=None)
