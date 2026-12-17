@@ -124,17 +124,20 @@ from typing import (
     Optional,
     TypeVar,
     Union,
-    cast,
 )
 import sympy
 
 from torch_spyre._inductor.optimizer.family import (
+    NodeDecision,
     Provenance,
     Pruned,
+    Solution,
     SolveSettings,
     describe,
+    register_family,
 )
 from torch_spyre._inductor.optimizer.flags import Rule
+from torch_spyre._inductor.optimizer.hardware import Hardware
 
 
 if TYPE_CHECKING:
@@ -160,7 +163,6 @@ from torch_spyre._inductor.scratchpad.lx_relayout import ChosenRelayout
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionBuffer,
     ceil_div,
-    CoreDivisionLayoutSolver,
     LifetimeBoundBuffer,
     RelayoutCopyBuffer,
     SolveError,
@@ -177,7 +179,7 @@ from torch_spyre._inductor.pass_counters import (
     CPSAT_VARIABLES,
 )
 
-__all__ = ["CpSatLayoutSolver", "OrToolsModel", "TaggedModel"]
+__all__ = ["OrToolsFamily", "OrToolsModel", "TaggedModel"]
 
 logger = logging.getLogger(__name__)
 
@@ -212,6 +214,28 @@ _COPY_OUT_IN_HBM = Rule.COPY_OUT_IN_HBM.name
 
 # A lifetime bound: fixed by op order, or chosen by the solve.
 _Bound = Union[int, "cp_model.IntVar"]
+
+
+def _exclusions(buffers: Sequence[LifetimeBoundBuffer], capacity_bytes: int) -> dict:
+    """Why each buffer the allocator or the capacity bars may not reside in LX,
+    by name; each reason is also written to its buffer's ``spill_reason``.
+
+    A buffer with an ``untiled_bar`` is not barred here: the solve may choose a
+    tiling that lifts it."""
+    reasons: dict[str, str] = {}
+    for buffer in buffers:
+        if buffer.residency_reason is not None:
+            buffer.spill_reason = buffer.residency_reason
+        elif buffer.min_footprint > capacity_bytes:
+            buffer.spill_reason = (
+                f"min footprint {buffer.min_footprint} B > LX capacity "
+                f"{capacity_bytes} B"
+            )
+        else:
+            buffer.spill_reason = None
+        if buffer.spill_reason is not None:
+            reasons[buffer.name] = buffer.spill_reason
+    return reasons
 
 
 class TaggedModel(cp_model.CpModel if cp_model is not None else object):  # type: ignore[misc]
@@ -788,7 +812,7 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars[CoreDivisionBuffer
 
 @dataclass
 class OrToolsModel:
-    """The CP-SAT model of one set of buffers, as ``CpSatLayoutSolver.encode`` built
+    """The CP-SAT model of one set of buffers, as ``OrToolsFamily.encode`` built
     it and ``solve`` reads it.
 
     ``tensors`` are the buffer wrappers holding the model's variables, keyed by
@@ -812,15 +836,38 @@ class OrToolsModel:
     # The cost expression's own value is not the objective: the cuts' copy
     # traffic in ns that was added to it.
     cut_ns: Optional[Any] = None
+    # LX capacity, in alignment units.
+    capacity: int = 0
+
+    @property
+    def provenance(self) -> list[Provenance]:
+        return self.model.provenance
+
+    @property
+    def pruned(self) -> list[Pruned]:
+        return self.model.pruned
 
 
-class CpSatLayoutSolver(CoreDivisionLayoutSolver):
+class OrToolsFamily:
     """Joint core-division + LX placement via an OR-Tools CP-SAT search
     (``config.layout_solver == "cpsat"``). See the module docstring for the
     model (joint division, slicing-match residency gate, 2D no-overlap with
     in-place lifetime shortening) and the lexicographic objective
     (residency, then parallelism, then division balance).
+
+    One family serves a card: ``encode`` builds the model of a set of buffers and
+    ``solve`` searches it. The same model also places buffers whose division is
+    fixed (the placement-only allocator): they carry no candidate divisions, so
+    the division pieces drop out.
     """
+
+    # The ``config.layout_solver`` value that selects this family.
+    SOLVER = "cpsat"
+
+    # What the allocator asks of a solver before any solve.
+    @classmethod
+    def chooses_core_divisions(cls) -> bool:
+        return True
 
     @classmethod
     def supports_paired_buffers(cls) -> bool:
@@ -846,14 +893,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
     def ranks_auto_tilings_by_cost(cls) -> bool:
         return False
 
-    def __init__(
-        self,
-        buffers: Sequence[LifetimeBoundBuffer],
-        size: int,
-        alignment: int = 128,
-        time_limit_seconds: Optional[float] = None,
-        bottom_justify: bool = True,
-    ) -> None:
+    def __init__(self, hardware: Hardware, bottom_justify: bool = True) -> None:
         if cp_model is None:
             raise ImportError(
                 "The 'cpsat' layout solver requires the 'ortools' package, which "
@@ -861,63 +901,20 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 "Install it with 'pip install ortools' "
                 "or select a different layout_solver (e.g. 'firstfit')."
             )
-        super().__init__(buffers, size, alignment)
+        self.hardware = hardware
+        self.alignment = hardware.alignment
         # What the last solve cost and returned, for the cost-expression dump.
-        # Here rather than on the base class: this is the only solver that
-        # reports it, and the allocator reads it with a default, so the base
-        # contract does not change. Empty until a solve, so a reader can tell
-        # "not recorded" from "no solve".
+        # Empty until a solve, so a reader can tell "not recorded" from "no
+        # solve".
         self.last_solve_stats: dict = {}
-        # What the last cost solve added to ``cost_expr``, in ns (see
-        # ``off_expression_ns``).
+        # What the last cost solve added to ``cost_expr``, in ns.
         self._off_expression: dict[str, float] = {}
+        # How many buffers the model being solved was made from.
+        self._buffer_count = 0
         # The solver works in alignment-sized units so every offset it picks is
-        # automatically aligned; plan_layout scales sizes/offsets in and out.
-        self._capacity_units = self.limit // self.alignment
-        self._time_limit_seconds = (
-            config.cpsat_time_limit_seconds
-            if time_limit_seconds is None
-            else time_limit_seconds
-        )
+        # automatically aligned; the solution scales sizes and offsets out.
+        self._capacity_units = hardware.lx_bytes // self.alignment
         self._bottom_justify = bottom_justify
-
-    def off_expression_ns(self) -> dict[str, float]:
-        """The cut copies' HBM traffic, in ns, that the last cost solve added to
-        ``cost_expr`` for the plan it chose. Empty when it added none."""
-        return dict(self._off_expression)
-
-    def plan_layout(self, log_lx_usage: bool = False) -> list[LifetimeBoundBuffer]:
-        """Place buffers on their already-fixed core divisions (placement-only).
-
-        Same model as :meth:`plan_layout_and_core_divisions` minus the joint
-        division choice: each buffer's footprint is its ``size``, so there is no
-        slicing gate on residency and no parallelism step -- the solve reduces
-        to minimising HBM traffic under the 2D no-overlap with in-place reuse.
-        Dispatch is per buffer and keys on whether it carries candidate
-        divisions, not on its class, so a :class:`CoreDivisionBuffer` with an
-        empty candidate list is placed here rather than divided."""
-        return cast("list[LifetimeBoundBuffer]", list(self._plan_layout_generic()))
-
-    def plan_layout_and_core_divisions(
-        self, cost_expr: sympy.Expr | None = None
-    ) -> list[CoreDivisionBuffer]:
-        """Jointly choose each buffer's core division and its LX placement.
-
-        The full model described in the module docstring. Every buffer must
-        carry enumerated candidate divisions; the chosen index is written back
-        to ``chosen_division`` for the allocator to commit."""
-        buffers = cast("Sequence[CoreDivisionBuffer]", self.buffers)
-        assert all(len(b.core_divisions) != 0 for b in buffers), (
-            "All buffers must have at least 1 valid core division"
-        )
-        if COUNTERS.enabled:
-            COUNTERS.bump(
-                CPSAT_DIVISION_CANDIDATES, sum(len(b.core_divisions) for b in buffers)
-            )
-        return cast(
-            "list[CoreDivisionBuffer]",
-            list(self._plan_layout_generic(cost_expr=cost_expr)),
-        )
 
     def _wrap(
         self, model: TaggedModel, buffer: LifetimeBoundBuffer
@@ -945,46 +942,6 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             capacity_units=self._capacity_units,
             model=model,
         )
-
-    def _plan_layout_generic(
-        self,
-        log_lx_usage: bool = False,
-        cost_expr: sympy.Expr | None = None,
-    ) -> list[LifetimeBoundBuffer | CoreDivisionBuffer]:
-        if not self.buffers:
-            return []
-        enc = self.encode(cost_expr)
-        solved = self.solve(
-            enc,
-            replace(
-                SolveSettings.from_config(), time_limit_seconds=self._time_limit_seconds
-            ),
-        )
-        forced_reasons = enc.forced_reasons
-        buffers = self.buffers
-
-        # Copy the solved results back onto the caller's buffers. Offsets come
-        # back in alignment units (the solver works in aligned units), so scale
-        # the address to bytes on the way out.
-        for b in buffers:
-            sb = solved[b.name]
-            b.address = None if sb.address is None else sb.address * self.alignment
-            # Surface a drop cause for every spilled buffer: the pre-solve forced
-            # reason when we have one, the untiled bar when the op stayed
-            # untiled, otherwise the solver chose to spill it.
-            reason = forced_reasons.get(b.name)
-            if reason is None and not _chose_a_tiling(sb):
-                reason = b.untiled_bar
-            b.spill_reason = (
-                (reason or _SOLVER_CHOSE_SPILL) if sb.address is None else None
-            )
-            if isinstance(b, CoreDivisionBuffer) and isinstance(sb, CoreDivisionBuffer):
-                b.chosen_division = sb.chosen_division
-                b.chosen_relayouts = {
-                    parent: chosen.scaled(self.alignment)
-                    for parent, chosen in sb.chosen_relayouts.items()
-                }
-        return list(buffers)
 
     # ------------------------------------------------------------------
     # Model build + solve
@@ -1597,7 +1554,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             if sb.k_tiled is not None:
                 # The copy-out terms below are for a cut whose tile a copy op
                 # drains. A K-tiled cut has a combine op instead, priced here.
-                terms += CpSatLayoutSolver._k_tile_traffic_terms(model, sb, unmodelled)
+                terms += OrToolsFamily._k_tile_traffic_terms(model, sb, unmodelled)
                 cut = model.new_bool_var(f"copy_cut_{name}")
                 model.add(cut == sb.cut - sb.k_tiled)  # k_tiled implies cut
             resident_cut = model.new_bool_var(f"resident_cut_{name}")
@@ -1713,7 +1670,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             # more variables per buffer read the same, and the fallback ladder
             # sums both over the same solves, so variables/buffers holds however
             # many stages ran.
-            buffers=len(self.buffers),
+            buffers=self._buffer_count,
             variables=len(model.proto.variables),
             constraints=len(model.proto.constraints),
             objective=objective,
@@ -1757,14 +1714,31 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             COUNTERS.bump(CPSAT_TABLE_ENTRIES, _table_entries(model))
         return status
 
-    def encode(self, cost_expr: sympy.Expr | None = None) -> OrToolsModel:
-        """The CP-SAT model of the buffers: their variables, the tiling, lifetime,
-        in-place, division and relayout constraints, and ``cost_expr`` as the
-        objective when it can be lowered onto the model."""
-        buffers = self.buffers
+    def encode(
+        self,
+        inputs: Sequence[LifetimeBoundBuffer],
+        cost_expr: sympy.Expr | None = None,
+    ) -> OrToolsModel:
+        """The CP-SAT model of ``inputs``, the allocator's buffers: their
+        variables, the tiling, lifetime, in-place, division and relayout
+        constraints, and ``cost_expr`` as the objective when it can be lowered
+        onto the model."""
+        buffers = list(inputs)
         assert all(b.address is None for b in buffers), (
             "Buffers cannot be previously or partially planned"
         )
+        assert not any(b.paired_with for b in buffers), (
+            f"{type(self).__name__} does not support paired-buffer placement"
+        )
+        self._buffer_count = len(buffers)
+        self.last_solve_stats = {}
+        if COUNTERS.enabled:
+            # The candidates the joint solve chooses among; a buffer placed on a
+            # fixed division carries none.
+            COUNTERS.bump(
+                CPSAT_DIVISION_CANDIDATES,
+                sum(len(getattr(b, "core_divisions", ())) for b in buffers),
+            )
 
         _check_in_place_relationships(buffers)
 
@@ -1774,7 +1748,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         # ``partition`` these out -- we still hand the barred buffers to the
         # model (they must stay available for slicing matching and in-place
         # chains) but pin them non-resident below, so we only need the reasons.
-        forced_reasons = dict(self.record_exclusions())
+        forced_reasons = _exclusions(buffers, self.hardware.lx_bytes)
 
         model = TaggedModel()
         # Solve on copies so we never mutate the caller's buffers.
@@ -1796,6 +1770,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             forced_reasons=forced_reasons,
             children_of=children_of,
             copies=copies,
+            capacity=self._capacity_units,
             # Tile counts, so the last stage can prefer the coarsest tiling. Empty
             # unless the joint solve is choosing tilings.
             tile_terms=self._tile_count_terms(model, tensors),
@@ -1833,11 +1808,8 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             )
         return enc
 
-    def solve(
-        self, enc: OrToolsModel, settings: SolveSettings
-    ) -> dict[str, LifetimeBoundBuffer]:
-        """Solve ``enc`` under ``settings`` and read the plan onto its buffers'
-        copies, by name."""
+    def solve(self, enc: OrToolsModel, settings: SolveSettings) -> Solution:
+        """Search ``enc`` and return what the solve decided for each buffer."""
         model, tensors, copies = enc.model, enc.tensors, enc.copies
         forced_reasons = enc.forced_reasons
         tile_terms = enc.tile_terms
@@ -2025,7 +1997,40 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                     forced_reasons.get(name, _SOLVER_CHOSE_SPILL),
                 )
 
-        return final_tensors
+        return self._solution(enc, final_tensors)
+
+    def _solution(
+        self, enc: OrToolsModel, solved: dict[str, LifetimeBoundBuffer]
+    ) -> Solution:
+        """What the solve decided, in bytes, for each buffer the model was made of.
+        Offsets come back from the model in alignment units."""
+        decisions = {}
+        for name, sb in solved.items():
+            # Surface a drop cause for every spilled buffer: the pre-solve forced
+            # reason when we have one, the untiled bar when the op stayed
+            # untiled, otherwise the solver chose to spill it.
+            reason = enc.forced_reasons.get(name)
+            if reason is None and not _chose_a_tiling(sb):
+                reason = sb.untiled_bar
+            decision = NodeDecision(
+                name=name,
+                address=None if sb.address is None else sb.address * self.alignment,
+                spill_reason=(
+                    (reason or _SOLVER_CHOSE_SPILL) if sb.address is None else None
+                ),
+            )
+            if isinstance(sb, CoreDivisionBuffer):
+                decision.division = sb.chosen_division
+                decision.relayouts = {
+                    parent: chosen.scaled(self.alignment)
+                    for parent, chosen in sb.chosen_relayouts.items()
+                }
+            decisions[name] = decision
+        return Solution(
+            decisions=decisions,
+            stats=dict(self.last_solve_stats),
+            off_expression_ns=dict(self._off_expression),
+        )
 
     @staticmethod
     def _relayout_copies(
@@ -2443,3 +2448,6 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             for n in u.members:
                 offsets[n] = base
         return offsets
+
+
+register_family(OrToolsFamily.SOLVER, OrToolsFamily)

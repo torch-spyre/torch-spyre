@@ -16,9 +16,11 @@
 plans two hand-made buffers."""
 
 import importlib.util
+from dataclasses import replace
 
 import pytest
 
+from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionAndTiling,
     CoreDivisionBuffer,
@@ -45,48 +47,49 @@ def _buffers() -> list[CoreDivisionBuffer]:
     ]
 
 
+def _family():
+    from torch_spyre._inductor.optimizer.ortools_family import OrToolsFamily
+
+    return OrToolsFamily(replace(SPYRE_V1, lx_bytes=1 << 20, alignment=1))
+
+
 def _settings():
     from torch_spyre._inductor.optimizer.family import SolveSettings
 
     return SolveSettings(workers=1)
 
 
-def _solver(buffers):
-    from torch_spyre._inductor.optimizer.ortools_family import CpSatLayoutSolver
-
-    return CpSatLayoutSolver(buffers, 1 << 20, alignment=1)
-
-
 @needs_ortools
 def test_encode_builds_the_model_without_solving():
     buffers = _buffers()
-    solver = _solver(buffers)
-    enc = solver.encode(None)
+    family = _family()
+    enc = family.encode(buffers, None)
     assert list(enc.tensors) == ["a", "b"]
     assert not enc.priced and enc.cut_traffic is None
     assert enc.model.proto.constraints  # the placement and division posts
-    assert solver.last_solve_stats == {}  # nothing was solved
+    assert family.last_solve_stats == {}  # nothing was solved
     assert all(b.address is None for b in buffers)  # nothing was written back
 
 
 @needs_ortools
-def test_solve_reads_the_plan_off_the_model_encode_built():
-    solver = _solver(_buffers())
-    solved = solver.solve(solver.encode(None), _settings())
-    assert set(solved) == {"a", "b"}
-    assert solver.last_solve_stats["status"] in ("OPTIMAL", "FEASIBLE")
-    assert solver.last_solve_stats["objective_used"] is False
+def test_solve_decides_each_buffer_the_model_encode_built_holds():
+    family = _family()
+    solution = family.solve(family.encode(_buffers(), None), _settings())
+    assert set(solution.decisions) == {"a", "b"}
+    assert all(d.division is not None for d in solution.decisions.values())
+    assert solution.stats["status"] in ("OPTIMAL", "FEASIBLE")
+    assert solution.stats["objective_used"] is False
 
 
 @needs_ortools
 def test_a_cost_expression_the_tables_lower_is_the_model_objective():
     buffers = _buffers()
     cost = 32_000 / buffers[0].sym_cores + 4000 * (1 - buffers[1].sym_is_lx)
-    solver = _solver(buffers)
-    enc = solver.encode(cost)
+    family = _family()
+    enc = family.encode(buffers, cost)
     assert enc.priced and enc.model.has_objective()
-    solver.solve(enc, _settings())
-    assert solver.last_solve_stats["objective_used"] is True
+    solution = family.solve(enc, _settings())
+    assert solution.stats["objective_used"] is True
 
 
 @needs_ortools
@@ -114,16 +117,16 @@ def test_the_settings_reach_the_solver_parameters():
         (SolveSettings(time_limit_seconds=7, workers=3, deterministic=True), (7.0, 1)),
     ):
         seen.clear()
-        solver = _solver(_buffers())
-        enc = solver.encode(None)
+        family = _family()
+        enc = family.encode(_buffers(), None)
         with mock.patch.object(cp_model.CpSolver, "solve", spy):
-            solver.solve(enc, settings)
+            family.solve(enc, settings)
         assert set(seen) == {expected}
 
 
 @needs_ortools
 def test_encode_records_the_rule_each_constraint_came_from():
-    enc = _solver(_buffers()).encode(None)
+    enc = _family().encode(_buffers(), None)
     model = enc.model
     model.untag()
     rules = {entry.rule for entry in model.provenance}
@@ -140,7 +143,7 @@ def test_a_rule_that_cuts_a_table_records_what_it_left():
     a, b = _buffers()
     b.parents = ["a"]
     b.cd_parent_matches = {"a": [(1, 0)]}
-    enc = _solver([a, b]).encode(None)
+    enc = _family().encode([a, b], None)
     (cut,) = [p for p in enc.model.pruned if p.subject == "a->b"]
     # a has two divisions and b one: one of the two pairs was kept.
     assert (cut.rule, cut.table, cut.kept, cut.of) == (
@@ -175,16 +178,48 @@ def test_a_solve_without_a_plan_names_the_rules_behind_its_model():
 
     from ortools.sat.python import cp_model
 
-    from torch_spyre._inductor.optimizer.ortools_family import CpSatLayoutSolver
+    from torch_spyre._inductor.optimizer.ortools_family import OrToolsFamily
     from torch_spyre._inductor.scratchpad.plan_solver import SolveError
 
-    solver = _solver(_buffers())
+    family = _family()
+    enc = family.encode(_buffers(), None)
     with (
         mock.patch.object(
-            CpSatLayoutSolver, "_solve_and_record", return_value=cp_model.INFEASIBLE
+            OrToolsFamily, "_solve_and_record", return_value=cp_model.INFEASIBLE
         ),
         mock.patch.object(cp_model.CpSolver, "WallTime", return_value=0.0),
         mock.patch.object(cp_model.CpSolver, "StatusName", return_value="INFEASIBLE"),
     ):
         with pytest.raises(SolveError, match="constraints by rule: .*lx_no_overlap"):
-            solver.plan_layout_and_core_divisions(None)
+            family.solve(enc, _settings())
+
+
+@needs_ortools
+def test_family_for_makes_the_family_a_solver_name_selects():
+    from torch_spyre._inductor.optimizer.family import family_for
+    from torch_spyre._inductor.optimizer.ortools_family import OrToolsFamily
+
+    family = family_for("cpsat", SPYRE_V1)
+    assert isinstance(family, OrToolsFamily) and family.hardware is SPYRE_V1
+    with pytest.raises(ValueError, match="no solver family"):
+        family_for("firstfit", SPYRE_V1)
+
+
+@needs_ortools
+def test_the_allocator_plans_its_buffers_through_the_family_for_its_solver():
+    from torch_spyre._inductor.optimizer.family_buffers import BufferedFamily
+    from torch_spyre._inductor.optimizer.ortools_family import OrToolsFamily
+    from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+
+    allocator = CoOptimizingAllocator(OrToolsFamily, size=1 << 20)
+    allocator._hardware = replace(SPYRE_V1, lx_bytes=1 << 20)
+    planned = allocator._build_solver(_buffers())
+    assert isinstance(planned, BufferedFamily)
+    assert isinstance(planned.family, OrToolsFamily)
+    result = planned.plan()
+    assert [b.name for b in result] == ["a", "b"]
+    assert planned.solution is not None and set(planned.solution.decisions) == {
+        "a",
+        "b",
+    }
+    assert all(b.chosen_division is not None for b in result)

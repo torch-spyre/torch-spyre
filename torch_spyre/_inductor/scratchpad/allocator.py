@@ -17,7 +17,7 @@ import logging
 from abc import ABC, abstractmethod
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, cast, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from torch._inductor.ir import (
     ComputedBuffer,
@@ -99,6 +99,8 @@ from torch_spyre._inductor.optimizer.cost_inputs import (
     pricing_operations,
     stood_in_for,
 )
+from torch_spyre._inductor.optimizer.family import family_for
+from torch_spyre._inductor.optimizer.family_buffers import BufferedFamily
 from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
 from torch_spyre._inductor.optimizer.relayout_edges import intern_view_group
 from torch_spyre._inductor.optimizer.hardware import HARDWARE, Hardware
@@ -385,7 +387,7 @@ class ScratchpadAllocator:
 
     def __init__(
         self,
-        layout_planning: type[MemoryPlanSolver],
+        layout_planning: Any,
         size: int,
         pre_optimization_passes: list[ScratchpadOptimizationPass] | None = None,
         post_optimization_passes: list[ScratchpadOptimizationPass] | None = None,
@@ -395,7 +397,8 @@ class ScratchpadAllocator:
         Args:
             layout_planning: Class of the solver that assigns LX addresses to
                 lifetime-bound buffers, asked for its capabilities before any
-                solve. A solver is single-use -- buffers are required at its
+                solve: a :class:`MemoryPlanSolver`, or a solver family
+                (``OrToolsFamily``). A solver is single-use -- buffers are required at its
                 construction -- so the allocator builds a fresh one per solve
                 (see :meth:`_build_solver`) rather than holding a live instance.
             size: LX size
@@ -415,7 +418,7 @@ class ScratchpadAllocator:
         # (for the solver decision). Reset at the start of each plan_allocation.
         self.pre_optimization_passes = pre_optimization_passes
         self.post_optimization_passes = post_optimization_passes
-        self.layout_planning: Optional[type[MemoryPlanSolver]] = layout_planning
+        self.layout_planning: Any = layout_planning
         self.size = size
         # Validated post-loop materialization plans, computed once per solve by
         # the joint allocator's _prepare_buffers and retained through the
@@ -426,9 +429,17 @@ class ScratchpadAllocator:
         self._optimization_graph: SpyreOptimizationGraph | None = None
         self._hardware: Hardware | None = None
 
-    def _build_solver(self, buffers: Sequence[Any]) -> MemoryPlanSolver:
-        """Build a fresh solver over ``buffers`` from :attr:`layout_planning`."""
+    def _build_solver(
+        self, buffers: Sequence[Any]
+    ) -> MemoryPlanSolver | BufferedFamily:
+        """Build a fresh solver over ``buffers`` from :attr:`layout_planning`: the
+        family bound to the buffers when it is a solver family."""
         assert self.layout_planning is not None
+        if not issubclass(self.layout_planning, MemoryPlanSolver):
+            assert self._hardware is not None
+            return BufferedFamily(
+                family_for(self.layout_planning.SOLVER, self._hardware), list(buffers)
+            )
         return self.layout_planning(buffers, self.size)
 
     def plan_allocation(
@@ -607,14 +618,16 @@ class ScratchpadAllocator:
 
     def _solve(
         self,
-        solver: MemoryPlanSolver,
+        solver: MemoryPlanSolver | BufferedFamily,
         graph: GraphLowering,
         *,
         program: LoopProgram,
         span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
     ) -> Sequence[Any]:
-        """Assign LX addresses. Base: placement-only ``plan_layout``; ``program``
-        (``graph``'s) is unused."""
+        """Assign LX addresses. Base: placement-only ``plan_layout``, or the
+        family's plan of the buffers; ``program`` (``graph``'s) is unused."""
+        if isinstance(solver, BufferedFamily):
+            return solver.plan(joint=False)
         return solver.plan_layout(log_lx_usage=True)
 
     def _finalize_lx_relayout_allocation(
@@ -948,7 +961,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
 
     def __init__(
         self,
-        layout_planning: type[CoreDivisionLayoutSolver],
+        layout_planning: Any,
         size: int,
         pre_optimization_passes: list[ScratchpadOptimizationPass] | None = None,
         post_optimization_passes: list[ScratchpadOptimizationPass] | None = None,
@@ -958,7 +971,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
 
         Args:
             layout_planning: Class of a core-division-aware solver -- the
-                OR-Tools ``CpSatLayoutSolver`` (ILP) or
+                OR-Tools ``OrToolsFamily`` (ILP) or
                 ``SaCoOptimizingSolver``. This allocator drives the *joint*
                 entry point, so it needs the ``CoreDivisionLayoutSolver``
                 interface rather than a plain ``MemoryPlanSolver``. The
@@ -977,7 +990,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         )
         # Narrow the base's ``type[MemoryPlanSolver]`` annotation: the joint
         # entry point requires the core-division interface.
-        self.layout_planning: Optional[type[CoreDivisionLayoutSolver]] = layout_planning
+        self.layout_planning = layout_planning
         self.prune = prune
         # The loop carries the last buffer build tied to their writers.
         self._carry_ownership = CarryOwnership()
@@ -1116,13 +1129,13 @@ class CoOptimizingAllocator(ScratchpadAllocator):
 
     def _solve(
         self,
-        solver: MemoryPlanSolver,
+        solver: MemoryPlanSolver | BufferedFamily,
         graph: GraphLowering,
         *,
         program: LoopProgram,
         span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
     ) -> Sequence[Any]:
-        assert isinstance(solver, CoreDivisionLayoutSolver)
+        assert isinstance(solver, (CoreDivisionLayoutSolver, BufferedFamily))
         if (
             config.auto_coarse_tiling
             and solver.chooses_tilings()
@@ -1138,7 +1151,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 "tilings by its own objective",
                 type(solver).__name__,
             )
-            result = solver.plan_layout_and_core_divisions(None)
+            result = self._plan_jointly(solver, None)
             if any(buffer.lx_relayout_plans for buffer in result):
                 raise AssertionError(
                     "CoOptimizingAllocator does not support LX relayout"
@@ -1191,7 +1204,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             if inputs is None
             else self._hardware.cost_model(self._optimization_graph, inputs)
         )
-        result = solver.plan_layout_and_core_divisions(cost_expr)
+        result = self._plan_jointly(solver, cost_expr)
         if any(buffer.lx_relayout_plans for buffer in result):
             raise AssertionError("CoOptimizingAllocator does not support LX relayout")
         if config.dump_cost_expr_file and cost_expr is not None:
@@ -1230,10 +1243,10 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                     # caps it for its own compile and leaves the rest at 32.
                     "sencores": config.sencores,
                     "lx_capacity": self.size,
-                    "solver": type(solver).__name__,
+                    "solver": self.layout_planning.__name__,
                     "allocator": type(self).__name__,
                 },
-                "solve": dict(getattr(solver, "last_solve_stats", {}) or {}),
+                "solve": self._solve_stats(solver),
             }
             emit_json_line(
                 config.dump_cost_expr_file,
@@ -1243,13 +1256,29 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                     result,
                     _COST_PARAMS,
                     solver.off_expression_ns(),
-                    solver.score_ns(),
+                    None if isinstance(solver, BufferedFamily) else solver.score_ns(),
                     context=context,
                     core_tiebreak=core_tiebreak(inputs),
                     tile_tiebreak=tile_tiebreak(inputs),
                 ),
             )
         return result
+
+    def _plan_jointly(
+        self, solver: MemoryPlanSolver | BufferedFamily, cost_expr: Any
+    ) -> Sequence[Any]:
+        """Choose each buffer's division and LX placement together."""
+        if isinstance(solver, BufferedFamily):
+            return solver.plan(cost_expr)
+        assert isinstance(solver, CoreDivisionLayoutSolver)
+        return solver.plan_layout_and_core_divisions(cost_expr)
+
+    @staticmethod
+    def _solve_stats(solver: MemoryPlanSolver | BufferedFamily) -> dict:
+        """What the solve cost and returned, for the cost-expression dump."""
+        if isinstance(solver, BufferedFamily):
+            return dict(solver.solution.stats) if solver.solution else {}
+        return dict(getattr(solver, "last_solve_stats", {}) or {})
 
     def _finalize_lx_relayout_allocation(
         self,
@@ -2010,8 +2039,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         return relayouts
 
 
-def _cpsat_solver_class() -> type[MemoryPlanSolver]:
-    """``CpSatLayoutSolver``, or ``FirstFitLayoutSolver`` when ortools is
+def _cpsat_solver_class() -> Any:
+    """``OrToolsFamily``, or ``FirstFitLayoutSolver`` when ortools is
     unavailable.
 
     Resolved to a class once, when the allocator is selected, so the
@@ -2022,7 +2051,7 @@ def _cpsat_solver_class() -> type[MemoryPlanSolver]:
     from torch_spyre._inductor.optimizer import ortools_family
 
     if ortools_family.cp_model is not None:
-        return ortools_family.CpSatLayoutSolver
+        return ortools_family.OrToolsFamily
     # Once per process: this runs for every compile.
     warn_once(
         logger,
@@ -2106,9 +2135,10 @@ def select_allocator() -> ScratchpadAllocator:
                 "CO_OPTIMIZING_LX_PLANNING=0) to use placement-only solving."
             )
         # chooses_core_divisions() holds exactly for CoreDivisionLayoutSolver
-        # subclasses (MemoryPlanSolver.__init_subclass__ checks it).
+        # subclasses (MemoryPlanSolver.__init_subclass__ checks it) and for a
+        # solver family.
         return CoOptimizingAllocator(
-            layout_planning=cast(type[CoreDivisionLayoutSolver], solver_cls),
+            layout_planning=solver_cls,
             size=size,
             post_optimization_passes=post_optimization_passes,
         )

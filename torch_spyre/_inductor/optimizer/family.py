@@ -12,15 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The settings a solve runs under, and what a solver family records about the model
-it built: which rule each constraint came from, and which table entries a rule
-pruned."""
+"""The protocols a solver family implements, the settings and solution it shares, and
+the lookup that makes a family for a card. A family also records which rule each
+constraint of its model came from, and which table entries a rule pruned."""
 
+import importlib
 from collections import Counter
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+
+import sympy
 
 from torch_spyre._inductor import config
+from torch_spyre._inductor.optimizer.hardware import Hardware
+from torch_spyre._inductor.scratchpad.lx_relayout import ChosenRelayout
+from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
 
 # What a rule is called in a count when no rule can be named for the constraints.
 UNATTRIBUTED = "unattributed"
@@ -87,6 +94,19 @@ def describe(
     )
 
 
+class Encoding(Protocol):
+    """What every model records about itself."""
+
+    @property
+    def provenance(self) -> list[Provenance]: ...
+
+    @property
+    def pruned(self) -> list[Pruned]: ...
+
+    @property
+    def capacity(self) -> int: ...
+
+
 @dataclass(frozen=True)
 class SolveSettings:
     """How hard a family tries: the time it may take, the workers it may use, and
@@ -110,3 +130,63 @@ class SolveSettings:
     def search_workers(self) -> int:
         """One worker when the run must repeat: the portfolio's winner varies."""
         return 1 if self.deterministic else self.workers
+
+
+@dataclass(kw_only=True)
+class NodeDecision:
+    """What the solve decided for one buffer. Addresses are in bytes."""
+
+    name: str
+    address: int | None = None  # None: not resident
+    division: int | None = None  # index into the buffer's menu
+    spill_reason: str | None = None
+    relayouts: dict[str, ChosenRelayout] = field(default_factory=dict)
+
+
+@dataclass(kw_only=True)
+class Solution:
+    """What ``Family.solve`` returns: the decision for each buffer, what the solve
+    cost and returned, and the terms its objective added outside the cost
+    expression, in ns."""
+
+    decisions: dict[str, NodeDecision] = field(default_factory=dict)
+    stats: dict[str, Any] = field(default_factory=dict)
+    off_expression_ns: dict[str, float] = field(default_factory=dict)
+
+
+class Family(Protocol):
+    """One solver family for one card: it encodes the allocator's buffers into a
+    model and solves it."""
+
+    SOLVER: str
+    hardware: Hardware
+
+    # What the allocator asks of a family before and while it plans.
+    @classmethod
+    def chooses_tilings(cls) -> bool: ...
+
+    @classmethod
+    def ranks_auto_tilings_by_cost(cls) -> bool: ...
+
+    def encode(
+        self, inputs: Sequence[LifetimeBoundBuffer], cost_expr: sympy.Expr | None
+    ) -> Encoding: ...
+
+    def solve(self, encoding: Any, settings: SolveSettings) -> Solution: ...
+
+
+FAMILIES: dict[str, Callable[[Hardware], Family]] = {}
+
+
+def register_family(solver: str, family: Callable[[Hardware], Family]) -> None:
+    """Make ``family`` the one ``family_for`` gives for ``config.layout_solver``
+    value ``solver``."""
+    FAMILIES[solver] = family
+
+
+def family_for(solver: str, hardware: Hardware) -> Family:
+    """The family for a ``config.layout_solver`` value, made for ``hardware``."""
+    importlib.import_module("torch_spyre._inductor.optimizer.ortools_family")
+    if solver not in FAMILIES:
+        raise ValueError(f"layout_solver '{solver}' has no solver family")
+    return FAMILIES[solver](hardware)

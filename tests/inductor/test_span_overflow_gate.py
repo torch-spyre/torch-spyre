@@ -63,7 +63,7 @@ from torch_spyre._inductor import nonstick_dim_order, work_division
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.scratchpad import allocator as allocator_module
-from torch_spyre._inductor.optimizer import ortools_family
+from torch_spyre._inductor.optimizer import family_buffers, ortools_family
 from torch_spyre._inductor.scratchpad import coarse_tiling
 from torch_spyre._inductor.scratchpad.coarse_tiling import MAX_SEARCH_TILE_DEPTH
 from torch_spyre._inductor.scratchpad.plan_solver import (
@@ -450,7 +450,7 @@ def test_a_failed_solve_applies_the_groups_left_to_it():
     them."""
     offered = []
 
-    def fail(solver, cost_expr):
+    def fail(solver, cost_expr, joint=True):
         offered.append(
             sorted(
                 buf.name
@@ -465,11 +465,7 @@ def test_a_failed_solve_applies_the_groups_left_to_it():
 
     with (
         config.patch(_CPSAT),
-        mock.patch.object(
-            ortools_family.CpSatLayoutSolver,
-            "plan_layout_and_core_divisions",
-            fail,
-        ),
+        mock.patch.object(family_buffers.BufferedFamily, "plan", fail),
     ):
         compiled = _compile_and_check("pointwise_chain_3d")
 

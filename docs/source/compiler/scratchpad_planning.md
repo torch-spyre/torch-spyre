@@ -252,7 +252,7 @@ loop would read a partial result. The lowering adds an accumulator the size of
 the output, a fill op that writes the reduction's identity into it once before
 the loop, and a combine op in the loop that adds each trip's partial result to
 it. The solver prices that traffic per trip
-(`CpSatLayoutSolver._k_tile_traffic_terms`). After the solve, the combine takes
+(`OrToolsFamily._k_tile_traffic_terms`). After the solve, the combine takes
 the split of the op it drains, as a copy op does (`apply_plan`), and the
 fill is left to work division.
 
@@ -383,7 +383,7 @@ The relevant code lives under `torch_spyre/_inductor/scratchpad/`:
 | `graph_editor.py` | `GraphEditor`, the clone/rewrite helper used by input- and output-boundary cloning |
 | `allocator.py` | `ScratchpadAllocator`, `CoOptimizingAllocator`, and the buffer construction around them |
 | `optimizer/buffer_reader.py` | the single LX-eligibility predicate (`residency_reasons`, one reason per buffer), the per-buffer checks, the in-place gates and `read_solve_facts` |
-| `optimizer/ortools_family.py` | `CpSatLayoutSolver` (OR-Tools CP-SAT) |
+| `optimizer/ortools_family.py` | `OrToolsFamily` (OR-Tools CP-SAT) |
 | `optimizer/solver_inputs.py` | `placement_buffers`, the placement solver's buffers built from the facts the graph holds |
 | `optimizer/buffer_reader.py` | the per-buffer residency checks (`residency_reason`, `input_residency_reason`) and the in-place gates |
 | `utils.py` | liveness, mem usage, op-name/eligibility helpers |
@@ -680,13 +680,20 @@ The two solvers differ only in the gap-selection policy:
 Both naturally avoid the "buffer at address 0 blocks everything else"
 failure mode of a single-pass, no-lookahead allocator.
 
-### CpSatLayoutSolver
+### OrToolsFamily
 
 `config.layout_solver = "cpsat"` selects an OR-Tools CP-SAT solver that
 models placement as a global 2D no-overlap (each resident buffer is an
 optional `[lifetime] × [address, address + size)` rectangle). In-place
 reuse is encoded by shortening a parent's lifetime by the single handoff
 tick, letting the in-place child legally share its slot.
+
+The solver is a family (`family_for("cpsat", hardware)`): `encode` builds the
+CP-SAT model of the allocator's buffers, recording which rule each constraint
+came from and which table entries a rule cut down, and `solve` searches it under
+a `SolveSettings` (time limit, workers, determinism) and returns the decision
+for each buffer, which the allocator writes back onto them. A solve that ends
+with no plan names those rules in its error.
 
 It requires the optional `ortools` package
 (`pip install torch-spyre[cpsat]`); when it is missing, the allocator logs

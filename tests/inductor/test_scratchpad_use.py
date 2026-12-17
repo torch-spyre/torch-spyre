@@ -63,7 +63,7 @@ try:
     _HAS_ORTOOLS = True
 except ImportError:
     _HAS_ORTOOLS = False
-    CpSatLayoutSolver = None  # type: ignore[assignment,misc]
+    OrToolsFamily = None  # type: ignore[assignment,misc]
 
 
 Ts = TypeVarTuple("Ts")
@@ -1327,7 +1327,7 @@ class TestCpSatAllocatorFallback(
 
     @contextmanager
     def _ortools_absent(self):
-        """Force the missing-ortools condition: CpSatLayoutSolver.__init__ raises
+        """Force the missing-ortools condition: OrToolsFamily.__init__ raises
         ImportError (so the allocator falls back) exactly when cp_model is None,
         which is how a real missing install presents."""
         from torch_spyre._inductor.optimizer import ortools_family
@@ -1389,7 +1389,7 @@ class TestCpSatTimeoutFallback(BaseTestScratchpadUsage):
     @contextmanager
     def _zero_solver_timeout(self):
         """Force every CP-SAT solve to run with a 0-second budget so it returns
-        ``UNKNOWN`` and ``CpSatLayoutSolver`` raises ``SolveError`` -- the timeout
+        ``UNKNOWN`` and ``OrToolsFamily`` raises ``SolveError`` -- the timeout
         condition that must drive ``scratchpad_planning``'s first-fit fallback.
         """
         from torch_spyre._inductor.optimizer import ortools_family
@@ -1549,7 +1549,7 @@ class TestSelectAllocator(unittest.TestCase):
             FirstFitLayoutSolver,
         )
         from torch_spyre._inductor.optimizer.ortools_family import (
-            CpSatLayoutSolver,
+            OrToolsFamily,
         )
 
         with ts_inductor_config.patch(
@@ -1580,7 +1580,7 @@ class TestSelectAllocator(unittest.TestCase):
                         select_allocator()
 
         # cpsat + co-optimization routes to the joint allocator when ortools
-        # is present (CpSatLayoutSolver is core-division-capable and is used
+        # is present (OrToolsFamily is core-division-capable and is used
         # directly); without ortools cpsat resolves to its firstfit fallback,
         # which is not core-division-capable, so the combination is refused.
         with ts_inductor_config.patch(
@@ -1591,13 +1591,13 @@ class TestSelectAllocator(unittest.TestCase):
             if _HAS_ORTOOLS:
                 a = select_allocator()
                 self.assertIsInstance(a, CoOptimizingAllocator)
-                self.assertIs(a.layout_planning, CpSatLayoutSolver)
+                self.assertIs(a.layout_planning, OrToolsFamily)
             else:
                 with self.assertRaises(ValueError):
                     select_allocator()
 
         # cpsat without co-optimization is placement-only: a ScratchpadAllocator
-        # driven by CpSatLayoutSolver (FirstFitLayoutSolver when ortools is
+        # driven by OrToolsFamily (FirstFitLayoutSolver when ortools is
         # absent) on the pre-determined core divisions.
         with ts_inductor_config.patch(
             layout_solver="cpsat", co_optimizing_lx_planning=False
@@ -1606,7 +1606,7 @@ class TestSelectAllocator(unittest.TestCase):
             self.assertIs(type(a), ScratchpadAllocator)
             self.assertIs(
                 a.layout_planning,
-                CpSatLayoutSolver if _HAS_ORTOOLS else FirstFitLayoutSolver,
+                OrToolsFamily if _HAS_ORTOOLS else FirstFitLayoutSolver,
             )
 
         # simulated_annealing + co-optimization routes to the joint allocator
@@ -1741,7 +1741,7 @@ class TestSolverCapabilities(unittest.TestCase):
             FirstFitLayoutSolver,
         )
         from torch_spyre._inductor.optimizer.ortools_family import (
-            CpSatLayoutSolver,
+            OrToolsFamily,
         )
         from torch_spyre._inductor.scratchpad.sa_cooptimizer import (
             SaCoOptimizingSolver,
@@ -1763,7 +1763,7 @@ class TestSolverCapabilities(unittest.TestCase):
                 "chooses_tilings": True,
                 "ranks_auto_tilings_by_cost": True,
             },
-            CpSatLayoutSolver: {
+            OrToolsFamily: {
                 **joint,
                 "decides_lx_relayouts": True,
                 "chooses_tilings": True,
