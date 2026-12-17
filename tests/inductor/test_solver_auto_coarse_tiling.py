@@ -66,7 +66,7 @@ from torch_spyre._inductor.scratchpad.coarse_tiling import (
 )
 from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
 from torch_spyre._inductor.scratchpad.plan_solver import (
-    CoreDivision,
+    CoreDivisionAndTiling,
     CoreDivisionBuffer,
     RelayoutCopyBuffer,
     TileAxis,
@@ -690,7 +690,7 @@ class AutomatedCoarseTilingTests(
 
     def test_sa_parallel_restarts_send_back_a_generated_tiled_division(self):
         """A forked restart sends its divisions back pickled, and a generated
-        tiled ``CoreDivision`` carries Inductor index symbols; the card-free
+        tiled ``CoreDivisionAndTiling`` carries Inductor index symbols; the card-free
         corpus has no generated divisions at all. Parallel and sequential
         restarts must give the same plan, tiling and kernel results."""
         case = self._mlp_case()
@@ -1910,7 +1910,7 @@ class CommitLxViewsTests(unittest.TestCase):
     @staticmethod
     def _buf(name, address=None):
         return CoreDivisionBuffer(
-            name, 128, [0, 1], core_divisions=[CoreDivision()], address=address
+            name, 128, [0, 1], core_divisions=[CoreDivisionAndTiling()], address=address
         )
 
     def test_a_resident_buffer_takes_the_view_the_judge_accepted(self):
@@ -1936,7 +1936,7 @@ class CommitLxViewsTests(unittest.TestCase):
             relayout_copy_name("a", 0),
             128,
             [1, 2],
-            core_divisions=[CoreDivision()],
+            core_divisions=[CoreDivisionAndTiling()],
             address=256,
             relayout_parent="a",
             group=0,

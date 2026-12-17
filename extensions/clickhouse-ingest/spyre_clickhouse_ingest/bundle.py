@@ -644,7 +644,7 @@ def write_vllm(client, db, root, meta, aid, rid, props) -> int:
             db,
             rows,
             rid,
-            row_props=upload_row_props(props),
+            row_props={**upload_row_props(props), **vllm.case_props(props)},
             append=is_append(props),
         )
         record_verdict(client, db, meta, aid, rid, props, perf.get("state", "passed"),

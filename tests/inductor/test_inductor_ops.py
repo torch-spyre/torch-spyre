@@ -109,6 +109,37 @@ _FIRST_INT32_BEYOND_FP32 = 2**24 + 1
 # 2**31 - 1 = 2_147_483_647 — INT32_MAX.
 _INT32_MAX = 2**31 - 1
 
+
+def _distinct_ints_up_to_fp32_limit(rows, cols, dtype):
+    """Distinct integers of magnitude up to 2**24, the largest float32 still holds
+    exactly, negative in odd rows.
+
+    Each row takes its own range of magnitudes, so the values are distinct along
+    both dims and an index compare has no ties.
+    """
+    gen = torch.Generator().manual_seed(rows * cols)
+    rows_list = [
+        (torch.randperm(cols, generator=gen) + 2**24 - (r + 1) * cols + 1) * (-1) ** r
+        for r in range(rows)
+    ]
+    return torch.stack(rows_list).to(dtype)
+
+
+def _distinct_ints_with_int32_limits(dtype):
+    """Distinct small integers with INT32_MAX and INT32_MIN at a few positions.
+
+    INT32_MAX rounds to 2**31 in float32, which int32 cannot hold; the device
+    converts it back to INT32_MAX. Each limit appears once along both dims, so
+    the index stays unambiguous.
+    """
+    x = torch.arange(4 * 256).reshape(4, 256) - 512
+    x[0, 5] = _INT32_MAX
+    x[1, 77] = -_INT32_MAX - 1
+    x[2, 200] = _INT32_MAX
+    x[3, 3] = -_INT32_MAX - 1
+    return x.to(dtype)
+
+
 CORE_REDUCTION_OPS_DICT = {
     "sum": torch.sum,
     "mean": torch.mean,
@@ -222,6 +253,32 @@ CORE_REDUCTION_EDGE_MULTIDIM_KEEPDIM_PARAM_SETS = {
     "large_3d_dim_12": ((1, 2), cached_randn((32, 64, 512), scale=0.01)),
 }
 
+
+# Integer reductions run in float32. Values are distinct along the reduced dim
+# (no ties, so an index compare is unambiguous) and stay exact up to 2**24, the
+# largest magnitude float32 holds exactly; INT32_MAX and INT32_MIN convert back.
+INT_REDUCTION_KEEPDIM_PARAM_SETS = {
+    f"{name}_{str(dtype).removeprefix('torch.')}": (
+        dim,
+        unique_randn_along_dim(
+            shape, dim=dim, min_val=-1000, max_val=1000, dtype=dtype
+        ),
+    )
+    for name, dim, shape in [
+        ("2d_dim_0", 0, (67, 256)),
+        ("2d_dim_1", 1, (67, 256)),
+        ("3d_dim_1", 1, (3, 71, 256)),
+    ]
+    for dtype in [torch.int32, torch.int64]
+} | {
+    f"2d_dim_{dim}_{case}_{str(dtype).removeprefix('torch.')}": (dim, make(dtype))
+    for case, make in [
+        ("up_to_2pow24", lambda dtype: _distinct_ints_up_to_fp32_limit(4, 256, dtype)),
+        ("int32_limits", _distinct_ints_with_int32_limits),
+    ]
+    for dim in [0, 1]
+    for dtype in [torch.int32, torch.int64]
+}
 
 INDEX_REDUCTION_KEEPDIM_PARAM_SETS = {
     name: (
@@ -563,6 +620,11 @@ SHARED_INPUT_TWO_REDUCTION_PAIRS = {
         torch.sum(x, dim=dim),
     ),
 }
+
+
+def _exact_for_integers(x):
+    """Tolerance kwargs that compare the results of a non-float input exactly."""
+    return {} if x.dtype.is_floating_point else {"atol": 0, "rtol": 0}
 
 
 def _compare_op_with_cpu(fn, op, *args, **kwargs):
@@ -2290,6 +2352,28 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 ]
             ),
         },
+        # The second operand has no zeros: a device division by zero gives NaN
+        # for int32 and int64 alike, where torch gives +-inf.
+        (
+            "test_pointwise_binary_op_int32",
+            "test_binary_op",
+        ): {
+            "ops_dict": POINTWISE_BINARY_OPS_DICT,
+            "param_sets": {
+                "1d": (
+                    torch.randint(-100, 100, (256,), dtype=torch.int32),
+                    torch.randint(1, 100, (256,), dtype=torch.int32),
+                ),
+                "2d_stick_bcast": (
+                    torch.randint(-100, 100, (67, 1), dtype=torch.int32),
+                    torch.randint(1, 100, (67, 256), dtype=torch.int32),
+                ),
+                "3d": (
+                    torch.randint(-100, 100, (67, 71, 256), dtype=torch.int32),
+                    -torch.randint(1, 100, (67, 71, 256), dtype=torch.int32),
+                ),
+            },
+        },
         (
             "test_pointwise_binary_op_int64",
             "test_binary_op",
@@ -2902,8 +2986,23 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 "1d_int64": (unique_randn_along_dim((64,), dtype=torch.int64),),
                 "2d_int64": (unique_randn_along_dim((67, 256), dtype=torch.int64),),
                 "3d_int64": (unique_randn_along_dim((4, 8, 16), dtype=torch.int64),),
+                "1d_int32": (unique_randn_along_dim((64,), dtype=torch.int32),),
+                "2d_int32": (unique_randn_along_dim((67, 256), dtype=torch.int32),),
                 "1d_float32": (unique_randn_along_dim((64,), dtype=torch.float32),),
                 "2d_float32": (unique_randn_along_dim((8, 64), dtype=torch.float32),),
+            },
+        },
+        ("test_min_default", "test_reduce_cpu"): {
+            "ops_dict": {
+                "min": torch.min,
+            },
+            "param_sets": {
+                "2d_float16": (unique_randn_along_dim((8, 64), dtype=torch.float16),),
+                "2d_float32": (unique_randn_along_dim((8, 64), dtype=torch.float32),),
+                "1d_int32": (unique_randn_along_dim((64,), dtype=torch.int32),),
+                "2d_int32": (unique_randn_along_dim((67, 256), dtype=torch.int32),),
+                "1d_int64": (unique_randn_along_dim((64,), dtype=torch.int64),),
+                "3d_int64": (unique_randn_along_dim((4, 8, 16), dtype=torch.int64),),
             },
         },
         # Compare with cpu for now to avoid hitting eager mode coverage issue
@@ -4185,6 +4284,35 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     ),
                 ),
             },
+        },
+        ("test_int_reduce_keepdim0", "test_reduce_keepdim0_cpu"): {
+            "ops_dict": {
+                "amax": torch.amax,
+                "amin": torch.amin,
+            },
+            "param_sets": INT_REDUCTION_KEEPDIM_PARAM_SETS,
+        },
+        ("test_int_reduce_keepdim1", "test_reduce_keepdim1_cpu"): {
+            "ops_dict": {
+                "amax": torch.amax,
+                "amin": torch.amin,
+            },
+            "param_sets": INT_REDUCTION_KEEPDIM_PARAM_SETS,
+        },
+        # The (values, indices) tuple, so the argmax/argmin half compiles too.
+        ("test_int_max_min_keepdim0", "test_tuple_reduce_keepdim0_cpu"): {
+            "ops_dict": {
+                "max": torch.max,
+                "min": torch.min,
+            },
+            "param_sets": INT_REDUCTION_KEEPDIM_PARAM_SETS,
+        },
+        ("test_int_max_min_keepdim1", "test_tuple_reduce_keepdim1_cpu"): {
+            "ops_dict": {
+                "max": torch.max,
+                "min": torch.min,
+            },
+            "param_sets": INT_REDUCTION_KEEPDIM_PARAM_SETS,
         },
         ("test_min_keepdim0", "test_reduce_keepdim0_cpu"): {
             "ops_dict": {
@@ -5743,6 +5871,35 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     0.1,
                     0.9,
                 ),
+            },
+        },
+        # -----------------------------------------------------------------------
+        # clamp_min / clamp_max eager dispatch (#6340): the ``.out`` variants and
+        # the functional ones go through the standalone-compiled kernel.
+        # -----------------------------------------------------------------------
+        ("test_clamp_eager", "test_clamp_eager"): {
+            "ops_dict": {
+                "clamp_min": torch.clamp_min,
+                "clamp_max": torch.clamp_max,
+            },
+            "param_sets": {
+                "fp16": (torch.tensor([0.0, 1.0, -1.0], dtype=torch.float16), 0.5),
+                "fp32": (torch.tensor([0.0, 1.0, -1.0], dtype=torch.float32), 0.5),
+                "int32": (torch.tensor([0, 1, -1], dtype=torch.int32), 0),
+                # Unaligned inner dims: fp16 sticks hold 64 elements, fp32 32.
+                "fp16_1d_100": (cached_randn((100,), dtype=torch.float16), 0.1),
+                "fp16_2d_7x44": (cached_randn((7, 44), dtype=torch.float16), 0.1),
+                "fp16_3d_2x3x70": (cached_randn((2, 3, 70), dtype=torch.float16), 0.1),
+                "fp32_1d_44": (cached_randn((44,), dtype=torch.float32), 0.1),
+                "fp32_2d_7x44": (cached_randn((7, 44), dtype=torch.float32), 0.1),
+                "fp32_3d_2x3x70": (cached_randn((2, 3, 70), dtype=torch.float32), 0.1),
+                "int32_2d_7x44": (torch.randint(-5, 5, (7, 44), dtype=torch.int32), 0),
+            },
+        },
+        # F.normalize calls clamp_min on the norm (#6340 case 4).
+        ("test_normalize_eager", "test_normalize_eager"): {
+            "param_sets": {
+                "fp32": (cached_randn((32, 128), dtype=torch.float32),),
             },
         },
         # -----------------------------------------------------------------------
@@ -10320,7 +10477,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 ),
             },
         },
-        # with_int64_fallback computes int64 operands in fp32 and converts the
+        # with_int_as_float32 computes int64 operands in fp32 and converts the
         # output to the promoted dtype: fp32 when the other operand is fp32, not
         # int64. compare_with_cpu checks the result dtype as well as the values.
         (
@@ -10362,6 +10519,52 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                         101,
                         (67, 256),
                         generator=torch.Generator().manual_seed(0x51A6),
+                    ),
+                ),
+            },
+        },
+        # The same promotion for int32, which with_int_as_float32 converts too.
+        (
+            "test_pointwise_int32_fp32_promotion",
+            "test_exact_op_cpu",
+        ): {
+            "ops_dict": {
+                "sub": torch.sub,
+                "sub_alpha_3": lambda a, b: torch.sub(a, b, alpha=3),
+                "maximum": torch.maximum,
+                "minimum": torch.minimum,
+            },
+            "param_sets": {
+                "int32_fp32_67x256": (
+                    torch.randint(
+                        -100,
+                        101,
+                        (67, 256),
+                        dtype=torch.int32,
+                        generator=torch.Generator().manual_seed(0x51A7),
+                    ),
+                    torch.randint(
+                        -400,
+                        401,
+                        (67, 256),
+                        generator=torch.Generator().manual_seed(0x51A8),
+                    ).to(torch.float32)
+                    / 4,
+                ),
+                "fp32_int32_67x256": (
+                    torch.randint(
+                        -400,
+                        401,
+                        (67, 256),
+                        generator=torch.Generator().manual_seed(0x51A9),
+                    ).to(torch.float32)
+                    / 4,
+                    torch.randint(
+                        -100,
+                        101,
+                        (67, 256),
+                        dtype=torch.int32,
+                        generator=torch.Generator().manual_seed(0x51AA),
                     ),
                 ),
             },
@@ -11945,6 +12148,9 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 "fp16_64_dim0": ((64,), torch.float16, 0, False),
                 "fp16_64_dim0_keepdim": ((64,), torch.float16, 0, True),
                 "int64_2_dim0": ((2,), torch.int64, 0, False),
+                "int32_dim1_2x2": ((2, 2), torch.int32, -1, False),
+                "int32_dim0_2": ((64, 32), torch.int32, 0, False),
+                "int32_dim1_2_keepdim": ((64, 32), torch.int32, -1, True),
                 "fp16_dim0": ((128, 64), torch.float16, 0, False),
                 "fp16_dim0_keepdim": ((128, 64), torch.float16, 0, True),
                 "fp16_dim1": ((128, 64), torch.float16, -1, False),
@@ -13989,7 +14195,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
     @pytest.mark.filterwarnings("ignore::torch_spyre.ops.fallbacks.FallbackWarning")
     @pytest.mark.filterwarnings("ignore:Backend Spyre does not support int64")
     def test_reduce_cpu(self, op, x):
-        self.compare_with_cpu(lambda x: op(x), x)
+        self.compare_with_cpu(lambda x: op(x), x, **_exact_for_integers(x))
 
     def test_reduce_exact_cpu(self, op, x):
         """Like test_reduce_cpu but with exact (atol=0, rtol=0) comparison.
@@ -14002,6 +14208,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
     @pytest.mark.filterwarnings("ignore::torch_spyre.ops.fallbacks.FallbackWarning")
     @pytest.mark.filterwarnings("ignore:Backend Spyre does not support int64")
     def test_reduce_keepdim0_cpu(self, op, dim: int, x):
+        tol = _exact_for_integers(x)
         # torch.max returns a tuple (values, indices); keep just the values tensor.
         if op == torch.max:
             self.compare_with_cpu(
@@ -14009,15 +14216,19 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 x,
                 run_eager=False,
                 cpu_compile=True,
+                **tol,
             )
         elif op == torch.min:
-            _compare_op_with_cpu(lambda x: op(x, dim=dim, keepdim=False)[0], op, x)
+            _compare_op_with_cpu(
+                lambda x: op(x, dim=dim, keepdim=False)[0], op, x, **tol
+            )
         else:
-            _compare_op_with_cpu(lambda x: op(x, dim=dim, keepdim=False), op, x)
+            _compare_op_with_cpu(lambda x: op(x, dim=dim, keepdim=False), op, x, **tol)
 
     @pytest.mark.filterwarnings("ignore::torch_spyre.ops.fallbacks.FallbackWarning")
     @pytest.mark.filterwarnings("ignore:Backend Spyre does not support int64")
     def test_reduce_keepdim1_cpu(self, op, dim: int, x):
+        tol = _exact_for_integers(x)
         # torch.max returns a tuple (values, indices); keep just the values tensor.
         if op == torch.max:
             self.compare_with_cpu(
@@ -14025,11 +14236,14 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 x,
                 run_eager=False,
                 cpu_compile=True,
+                **tol,
             )
         elif op == torch.min:
-            _compare_op_with_cpu(lambda x: op(x, dim=dim, keepdim=True)[0], op, x)
+            _compare_op_with_cpu(
+                lambda x: op(x, dim=dim, keepdim=True)[0], op, x, **tol
+            )
         else:
-            _compare_op_with_cpu(lambda x: op(x, dim=dim, keepdim=True), op, x)
+            _compare_op_with_cpu(lambda x: op(x, dim=dim, keepdim=True), op, x, **tol)
 
     def test_reduce_multidim_keepdim0_cpu(self, op, dims: tuple[int, ...], x):
         _compare_op_with_cpu(lambda x: op(x, dim=dims, keepdim=False), op, x)
@@ -14038,10 +14252,14 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         _compare_op_with_cpu(lambda x: op(x, dim=dims, keepdim=True), op, x)
 
     def test_tuple_reduce_keepdim0_cpu(self, op, dim, x):
-        _compare_op_with_cpu(lambda x: op(x, dim=dim, keepdim=False), op, x)
+        _compare_op_with_cpu(
+            lambda x: op(x, dim=dim, keepdim=False), op, x, **_exact_for_integers(x)
+        )
 
     def test_tuple_reduce_keepdim1_cpu(self, op, dim, x):
-        _compare_op_with_cpu(lambda x: op(x, dim=dim, keepdim=True), op, x)
+        _compare_op_with_cpu(
+            lambda x: op(x, dim=dim, keepdim=True), op, x, **_exact_for_integers(x)
+        )
 
     def test_shared_input_two_reductions_base(self, op, dim, x):
         """Two or more reductions over one shared input, reducing a non-trailing dim.
@@ -15689,17 +15907,12 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             self.compare_with_cpu(
                 lambda a: op(a, min=min_val, max=max_val),
                 x,
-                run_eager=False,
                 **kwargs,
             )
         elif op is torch.clamp_min:
-            self.compare_with_cpu(
-                lambda a: op(a, min=min_val), x, run_eager=False, **kwargs
-            )
+            self.compare_with_cpu(lambda a: op(a, min=min_val), x, **kwargs)
         elif op is torch.clamp_max:
-            self.compare_with_cpu(
-                lambda a: op(a, max=max_val), x, run_eager=False, **kwargs
-            )
+            self.compare_with_cpu(lambda a: op(a, max=max_val), x, **kwargs)
 
     @pytest.mark.filterwarnings(
         "ignore:Backend Spyre does not support int64:UserWarning"
@@ -15740,6 +15953,73 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         the device really does collapse 2e9+1 → 2e9 after the cast.
         """
         self._run_clamp_cpu(op, x, min_val, max_val, atol=0, rtol=0)
+
+    def test_clamp_eager(self, op, x, bound):
+        """Eager clamp_min/clamp_max: scalar & float tensor bounds, ``out=``, and in-place (#6340)."""
+        atol, rtol = _clamp_tol(x.dtype)
+        inplace_op = (
+            torch.Tensor.clamp_min_
+            if op is torch.clamp_min
+            else torch.Tensor.clamp_max_
+        )
+        # Scalar bound: functional, out=, and in-place (fp16/fp32/int32)
+        self.compare_with_cpu(
+            lambda a: op(a, bound), x, run_compile=False, atol=atol, rtol=rtol
+        )
+        self.compare_with_cpu(
+            lambda a: op(a, bound, out=torch.empty_like(a)),
+            x,
+            run_compile=False,
+            atol=atol,
+            rtol=rtol,
+        )
+        self.compare_with_cpu(
+            lambda a: inplace_op(a, bound),
+            x,
+            run_compile=False,
+            atol=atol,
+            rtol=rtol,
+            clone_inputs=True,
+        )
+        # Tensor bound lowers to maximum/minimum, which Spyre supports on
+        # floating-point dtypes (not IEEE_INT32).
+        if x.is_floating_point():
+            bound_t = torch.full_like(x, bound)
+            self.compare_with_cpu(
+                lambda a, b: op(a, b),
+                x,
+                bound_t,
+                run_compile=False,
+                atol=atol,
+                rtol=rtol,
+            )
+            self.compare_with_cpu(
+                lambda a, b: op(a, b, out=torch.empty_like(a)),
+                x,
+                bound_t,
+                run_compile=False,
+                atol=atol,
+                rtol=rtol,
+            )
+            self.compare_with_cpu(
+                lambda a, b: inplace_op(a, b),
+                x,
+                bound_t,
+                run_compile=False,
+                atol=atol,
+                rtol=rtol,
+                clone_inputs=True,
+            )
+
+    def test_normalize_eager(self, x):
+        """Eager F.normalize, which calls clamp_min on the norm (#6340)."""
+        self.compare_with_cpu(
+            lambda a: torch.nn.functional.normalize(a, dim=-1),
+            x,
+            run_compile=False,
+            atol=1e-3,
+            rtol=1e-3,
+        )
 
     def test_clamp_inplace_cpu(self, op, x, min_val, max_val):
         """in-place clamp_ variants mutating a graph input (fixes #4069).
