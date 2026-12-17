@@ -84,7 +84,6 @@ from torch_spyre._inductor.optimizer.buffer_reader import (
     handoff_parent_end,
     inplace_edge_ok,
     op_inputs_good_for_lx_inplace,
-    untiled_residency_bar,
 )
 from torch_spyre._inductor.optimizer.builder import Builder
 from torch_spyre._inductor.optimizer.solve_facts import SolveReadOptions
@@ -92,9 +91,12 @@ from torch_spyre._inductor.optimizer.solver_inputs import (
     clear_lx_relayout_groups,
     eligible_clone_inputs,
     in_place_candidates,
+    lifetimes_by_name,
+    op_buffer_names,
     placement_buffers,
     residency_by_buffer,
     solve_facts,
+    uses_by_name,
 )
 from torch_spyre._inductor.scratchpad.boundary_clones import (
     DrainPlan,
@@ -118,12 +120,9 @@ from torch_spyre._inductor.scratchpad.sa_cooptimizer import SaCoOptimizingSolver
 from torch_spyre._inductor.scratchpad.utils import (
     round_up_to_alignment,
     clone_at_graph_boundaries,
-    mem_usage_by_buf,
-    liveness,
     get_buffer_users,
     ops_in_offset_mutation_component,
     dep_has_constant_offset,
-    buffer_lifetimes,
 )
 from torch_spyre._inductor.scratchpad.graph_editor import (
     input_clone_view_failure,
@@ -363,34 +362,6 @@ def _stood_in_for(op: Any, graph_op_by_name: Mapping[str, Any]) -> Any:
     the program holds only the graph's op."""
     original = graph_op_by_name.get(op.get_name())
     return None if original is None or original is op else original
-
-
-def _extend_drained_lifetimes(
-    live_ranges: dict[str, tuple[int, int]],
-    drain_plans: Mapping[str, DrainPlan],
-    graph_end: int,
-) -> None:
-    """Extend each graph-output drain storage's lifetime to the graph exit, in place.
-
-    All solver intervals are pre-insertion indices and ``graph_end =
-    len(graph.operations)`` is the exclusive end every pre-insertion op lies
-    before.  Extending a storage's end to ``graph_end`` means no solver buffer
-    can share its address after its birth (a sharer would have to be dead
-    strictly before the fill), which is what makes the post-solve drain read
-    safe regardless of where the scheduler eventually places it.  This only
-    removes reuse; it adds no unpriced occupancy and no cost term.
-
-    A collective drain is not extended: the collective reads the storage, so
-    the storage already lives until the collective, which must run after the
-    drain it reads.  Extending it would hold every layer's carry in LX to the
-    graph exit.
-    """
-
-    for planned_name, plan in drain_plans.items():
-        if plan.collective is not None or planned_name not in live_ranges:
-            continue
-        start, end = live_ranges[planned_name]
-        live_ranges[planned_name] = (start, max(end, graph_end))
 
 
 class ScratchpadOptimizationPass(ABC):
@@ -2040,14 +2011,14 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         graph_op_by_name = {op.get_name(): op for op in operations}
 
         # Keyed by buffer name, which is what ``predict_by_bundle`` needs to match
-        # features to the ops in each estimated bundle. ``mem_usage_by_buf`` keys
+        # features to the ops in each estimated bundle. The graph's op facts key
         # on ``op.name`` over ``graph.operations``, so every feature here belongs
         # to an op the grouping will see -- a feature whose buffer is absent from
         # ``graph.operations`` would silently drop out of the objective.
-        mem_usage = mem_usage_by_buf(graph)
+        assert self._optimization_graph is not None
         feature_names = [
             output_name
-            for output_name in mem_usage
+            for output_name in op_buffer_names(self._optimization_graph)
             if isinstance(graph.get_buffer(output_name), ComputedBuffer)
             and output_name in bufmap
             and output_name in pricing_by_name
@@ -2904,26 +2875,20 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         # (see _cd_parent_relayouts).
         relayout_pair_costs: dict[tuple, Optional[RelayoutPrice]] = {}
         program.check_current(graph, where="_build_cd_bound_buffers")
-        uses_by_buffer = liveness(program)
-        live_ranges = buffer_lifetimes(program)
-        # A planned drain is a new post-solve op that reads the carry storage
-        # after the loop, so a graph-output storage must stay live to the graph
-        # exit.  This is inside the solve, so the extension only removes reuse
-        # and stays priced -- it adds no cost term and no capacity.
+        assert self._optimization_graph is not None
+        facts = solve_facts(self._optimization_graph).buffers
+        uses_by_buffer = uses_by_name(self._optimization_graph)
+        live_ranges = lifetimes_by_name(self._optimization_graph)
         drain_plans = self._validated_drain_plans
-        if drain_plans:
-            _extend_drained_lifetimes(live_ranges, drain_plans, len(graph.operations))
         # A collective has no division pair with any resident buffer, so its
         # edge to a carry would force the carry into HBM.  A planned drain is
         # what that collective (and every later access) reads instead, so those
         # edges do not exist.
         drained_accesses = _drained_accesses(drain_plans)
-        mem_usage = mem_usage_by_buf(graph)
         in_place = {} if in_place is None else in_place
         operations = flat_view(graph.operations)
         op_by_name = {op.name: op for op in operations}
-        position_by_name = {op.name: index for index, op in enumerate(operations)}
-        graph_output_names = set(graph.get_output_names())
+        graph_output_names = solve_facts(self._optimization_graph).output_names
         readers_by_name: dict[str, list[ComputedBuffer]] = {}
         if self._solver_chooses_tilings:
             for reader in operations:
@@ -2940,7 +2905,6 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             for name, divs in divisions.items()
             if any(not cd.tiling.is_untiled for cd in divs)
         }
-        assert self._optimization_graph is not None
         residency_by_buf = residency_by_buffer(self._optimization_graph, tileable)
 
         # Resolve every compiler-tagged carry before constructing any buffer.
@@ -3014,12 +2978,10 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 last_consumer_clones.setdefault(operations[last_use].name, []).append(
                     input_name
                 )
-                dev_layout = graph.get_buffer(input_name).layout.device_layout
-                size = get_device_size_in_bytes(dev_layout)
                 buffers.append(
                     CoreDivisionBuffer(
                         input_name,
-                        size,
+                        facts[input_name].size,
                         uses_by_buffer[input_name],
                         first_use_is_read=True,
                         in_place_parents=[],
@@ -3032,7 +2994,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                     )
                 )
 
-        for output_name, info in mem_usage.items():
+        for output_name in op_buffer_names(self._optimization_graph):
+            info = facts[output_name]
             uses = uses_by_buffer[output_name]
 
             op = op_by_name.get(output_name)
@@ -3048,10 +3011,10 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 if handoff_parent_end(parent, live_ranges)
                 == handoff_child_start(output_name, live_ranges)
             ]
-            size = info["size"]  # total footprint; solver divides per chosen cd
+            size = info.size  # total footprint; solver divides per chosen cd
             parent_proj = [
                 parent
-                for parent in info["op_inputs"]
+                for parent in info.read_names
                 if output_name not in drained_accesses.get(parent, ())
             ]
             residency_edges = self._parent_residency_edges(
@@ -3228,11 +3191,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 cd_parent_relayouts=cd_parent_relayouts,
                 residency_edges=residency_edges,
                 residency_reason=residency_reason,
-                untiled_bar=untiled_residency_bar(output_name, uses, graph_output_names)
-                if output_name in tileable
-                else None,
+                untiled_bar=info.untiled_bar if output_name in tileable else None,
                 lifetime=live_ranges[output_name],
-                op_position=position_by_name.get(output_name),
+                op_position=info.tick,
                 boundary=BufferType.Output
                 if output_name in graph_output_names
                 else BufferType.Intermediate,

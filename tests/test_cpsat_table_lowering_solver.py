@@ -27,6 +27,8 @@ import pytest
 import sympy
 
 from torch_spyre._inductor import config
+from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
+from torch_spyre._inductor.optimizer.solve_facts import SolveFacts
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionAndTiling,
     CoreDivisionBuffer,
@@ -202,10 +204,11 @@ def test_the_allocator_builds_no_cost_for_a_solver_that_ranks_auto_tilings_itsel
         size=0,
     )
     graph = SimpleNamespace(operations=[], get_output_names=lambda: [])
+    allocator._optimization_graph = SpyreOptimizationGraph(solve=SolveFacts())
     with (
         config.patch({"auto_coarse_tiling": auto_coarse_tiling}),
         mock.patch.object(
-            allocator_module, "mem_usage_by_buf", return_value={}
+            allocator_module, "op_buffer_names", return_value=[]
         ) as mem_usage,
     ):
         allocator._solve(solver, graph, program=LoopProgram([], input_names=()))

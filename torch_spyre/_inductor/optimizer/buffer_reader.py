@@ -52,6 +52,7 @@ from torch_spyre._inductor.pass_utils import (
     op_short_name,
 )
 from torch_spyre._inductor.scratchpad.boundary_clones import (
+    DrainPlan,
     validated_drain_plans,
     _collective_accesses_buffer,
     _extern_kernel_in_live_range,
@@ -1050,6 +1051,34 @@ def joint_in_place_candidates(
     return allow_inplace
 
 
+def extend_drained_lifetimes(
+    live_ranges: dict[str, tuple[int, int]],
+    drain_plans: Mapping[str, DrainPlan],
+    graph_end: int,
+) -> None:
+    """Extend each graph-output drain storage's lifetime to the graph exit, in place.
+
+    All solver intervals are pre-insertion indices and ``graph_end =
+    len(graph.operations)`` is the exclusive end every pre-insertion op lies
+    before.  Extending a storage's end to ``graph_end`` means no solver buffer
+    can share its address after its birth (a sharer would have to be dead
+    strictly before the fill), which is what makes the post-solve drain read
+    safe regardless of where the scheduler eventually places it.  This only
+    removes reuse; it adds no unpriced occupancy and no cost term.
+
+    A collective drain is not extended: the collective reads the storage, so
+    the storage already lives until the collective, which must run after the
+    drain it reads.  Extending it would hold every layer's carry in LX to the
+    graph exit.
+    """
+
+    for planned_name, plan in drain_plans.items():
+        if plan.collective is not None or planned_name not in live_ranges:
+            continue
+        start, end = live_ranges[planned_name]
+        live_ranges[planned_name] = (start, max(end, graph_end))
+
+
 def _read_joint_facts(graph: GraphLowering, options: SolveReadOptions) -> SolveFacts:
     program = options.program
     program.check_current(graph, where="read_solve_facts")
@@ -1095,26 +1124,48 @@ def _read_joint_facts(graph: GraphLowering, options: SolveReadOptions) -> SolveF
     verdicts = {False: untiled, True: {**untiled, **reasons(again, tileable)}}
     in_place = joint_in_place_candidates(graph, mem_usage, uses_by_buffer, live_ranges)
 
-    facts = SolveFacts(drain_plans=drain_plans)
+    # A planned drain is a new post-solve op that reads the carry storage after the
+    # loop, so a graph-output storage must stay live to the graph exit. This is
+    # inside the solve, so the extension only removes reuse and stays priced: it
+    # adds no cost term and no capacity.
+    if drain_plans:
+        extend_drained_lifetimes(live_ranges, drain_plans, len(graph.operations))
+    output_names = frozenset(graph.get_output_names())
+    facts = SolveFacts(drain_plans=drain_plans, output_names=output_names)
     for tick, op in enumerate(all_ops(graph.operations)):
         name = op.name
+        uses = uses_by_buffer[name]
         facts.buffers[name] = BufferFacts(
             tick=tick,
+            uses=tuple(uses),
+            lifetime=live_ranges[name],
+            size=mem_usage[name]["size"],
+            read_names=tuple(mem_usage[name]["op_inputs"]),
             residency_reason=verdicts[False][name],
             tiled_residency_reason=verdicts[True][name],
             in_place_parents=tuple(in_place[name]),
+            untiled_bar=untiled_residency_bar(name, uses, set(output_names)),
         )
     if clone_at_graph_boundaries():
         mutated_buffers = mutation_target_names(graph)
         for name in graph.graph_input_names:
+            uses = uses_by_buffer.get(name, [])
+            reason = input_residency_reason(
+                graph,
+                name,
+                uses,
+                span=program.live_interval(name),
+                mutated_buffers=mutated_buffers,
+                division_is_fixed=False,
+            )
             facts.buffers[name] = BufferFacts(
-                residency_reason=input_residency_reason(
-                    graph,
-                    name,
-                    uses_by_buffer.get(name, []),
-                    span=program.live_interval(name),
-                    mutated_buffers=mutated_buffers,
-                    division_is_fixed=False,
-                )
+                uses=tuple(uses),
+                lifetime=live_ranges.get(name),
+                size=-1
+                if reason is not None
+                else get_device_size_in_bytes(
+                    graph.get_buffer(name).layout.device_layout
+                ),
+                residency_reason=reason,
             )
     return facts
