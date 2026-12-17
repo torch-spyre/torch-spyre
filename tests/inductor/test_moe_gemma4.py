@@ -821,8 +821,6 @@ def _f32(tensors):
     ("execution_mode", "T"),
     _cases(
         eager=TOPK_STICK_INCOMPATIBLE_EAGER,
-        compiled=TOPK_FLOAT_IDS,
-        decode_compiled=TOPK_FLOAT_IDS,
     ),
 )
 def test_G4_RT_001_batch_routing(execution_mode, T):
@@ -868,9 +866,6 @@ def test_G4_RT_001_batch_routing(execution_mode, T):
     ("execution_mode", "T"),
     _cases(
         eager=TOPK_STICK_INCOMPATIBLE_EAGER,
-        compiled=TOPK_FLOAT_IDS,
-        decode_eager=TOPK_FLOAT_IDS,
-        decode_compiled=TOPK_FLOAT_IDS,
         sentinel="eager-decode1",
     ),
 )
@@ -972,8 +967,6 @@ def test_G4_RT_003_per_expert_scale(execution_mode, T):
     ("execution_mode", "T"),
     _cases(
         eager=TOPK_STICK_INCOMPATIBLE_EAGER,
-        compiled=FLOAT_IDS_AS_INDEX,
-        decode_eager=FLOAT_IDS_AS_INDEX_EAGER,
         sentinel="eager-decode1",
     ),
 )

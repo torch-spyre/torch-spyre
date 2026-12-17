@@ -14600,8 +14600,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         # Values and indices both. The inputs are unique along dim, so there is
         # a single correct index (tie-breaking can differ between backends).
         def fn(x):
-            values, indices = torch.topk(x, k, dim=dim, largest=largest)
-            return values, indices.to(torch.int64)
+            return torch.topk(x, k, dim=dim, largest=largest)
 
         self.compare_values_and_indices(fn, x)
 
@@ -14818,7 +14817,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             run_eager=False,
         )
         self.compare_with_cpu(
-            lambda t: t.view(8, 256).topk(8, dim=-1)[1].to(torch.int64),
+            lambda t: t.view(8, 256).topk(8, dim=-1)[1],
             x32,
             run_eager=False,
         )
@@ -14834,7 +14833,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 lambda t: t.view(8, 768).topk(8, dim=-1)[0], x, run_eager=False
             )
             self.compare_with_cpu(
-                lambda t: t.view(8, 768).topk(8, dim=-1)[1].to(torch.int64),
+                lambda t: t.view(8, 768).topk(8, dim=-1)[1],
                 x,
                 run_eager=False,
             )
@@ -15047,8 +15046,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         x, want = x.to(dtype), want.to(dtype)
 
         def fn(x):
-            values, indices = torch.topk(x, k, dim=-1)
-            return values, indices.to(torch.int64)
+            return torch.topk(x, k, dim=-1)
 
         values, indices = torch.compile(fn, dynamic=False)(x.to("spyre"))
         assert indices.dtype == torch.int64
@@ -15063,8 +15061,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         x = ((torch.arange(n) * 7 % 1000) - 500).half().reshape(shape)
 
         def fn(x):
-            values, indices = torch.topk(x.float(), 4, dim=-1)
-            return values, indices.to(torch.int64)
+            return torch.topk(x.float(), 4, dim=-1)
 
         values, indices = torch.compile(fn, dynamic=False)(x.to("spyre"))
         values, indices = values.cpu(), indices.cpu()
@@ -15086,8 +15083,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         x = x.half()
 
         def fn(x):
-            values, indices = torch.topk(x, 2, dim=-1)
-            return values, indices.to(torch.int64)
+            return torch.topk(x, 2, dim=-1)
 
         values, indices = torch.compile(fn, dynamic=False)(x.to("spyre"))
         values, indices = values.cpu(), indices.cpu()
@@ -15504,6 +15500,46 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             with pytest.raises(BackendCompilerFailed, match=message):
                 torch.compile(
                     lambda t: torch.ops.spyre.argmax(t, -1, False, index_dtype),
+                    dynamic=False,
+                )(x.to("spyre"))
+
+    def test_spyre_topk_dtype(self):
+        cases = (
+            (4, 32, torch.float32, torch.int64),
+            (4, 32, torch.float32, torch.int32),
+            (4, 32, torch.float32, torch.float32),
+            (4, 32, torch.float16, torch.int64),
+            (4, 32, torch.float16, torch.float16),
+            (4, 32, torch.bfloat16, torch.int64),
+            (4, 32, torch.bfloat16, torch.bfloat16),
+        )
+        for rows, v, dtype, index_dtype in cases:
+            x = torch.randn(rows, v, generator=torch.Generator().manual_seed(rows * v))
+            xd = x.to(dtype).to("spyre").cpu()
+
+            def fn(t):
+                return torch.ops.spyre.topk(t, 4, -1, True, True, index_dtype)
+
+            torch._dynamo.reset()
+            got_v, got_i = torch.compile(fn, dynamic=False)(xd.to("spyre"))
+            want_v, want_i = torch.topk(xd, 4, -1)
+            assert got_i.dtype == index_dtype
+            assert torch.equal(got_v.cpu(), want_v)
+            assert torch.equal(got_i.cpu(), want_i.to(index_dtype))
+
+    @expects_raise
+    def test_spyre_topk_inexact_dtype_rejected(self):
+        cases = (
+            (2048, torch.float16, torch.float16, r"exact only up to 1024"),
+            (512, torch.bfloat16, torch.bfloat16, r"exact only up to 256"),
+            (512, torch.float32, torch.bool, r"returning torch.bool"),
+        )
+        for v, dtype, index_dtype, message in cases:
+            x = torch.zeros(64, v, dtype=dtype)
+            torch._dynamo.reset()
+            with pytest.raises(BackendCompilerFailed, match=message):
+                torch.compile(
+                    lambda t: torch.ops.spyre.topk(t, 4, -1, True, True, index_dtype),
                     dynamic=False,
                 )(x.to("spyre"))
 
