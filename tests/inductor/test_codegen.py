@@ -949,11 +949,12 @@ class TestMatmulReuseDims(InductorTestCase):
 
 
 class TestMatmulCoordinateMask(InductorTestCase):
-    """A matmul masks the pure-padding lanes of one padded dim with 0.
+    """A matmul masks the pure-padding lanes of its padded dims with 0.
 
-    The masked dim is K (iterated by both inputs but not the output) or,
-    failing that, N (iterated by the output and the kernel but not the
-    activation). The mask covers the lanes past the dim's logical extent.
+    Two dims can be masked, and both are when both are padded: K (iterated by
+    both inputs but not the output) and N (iterated by the output and the
+    kernel but not the activation). The mask covers the lanes past the dim's
+    logical extent.
     """
 
     def _compiled_matmul_specs(self, fn, *inputs) -> list:
@@ -991,13 +992,16 @@ class TestMatmulCoordinateMask(InductorTestCase):
         for spec in self._compiled_matmul_specs(lambda a, b: a @ b, x, w):
             self._assert_masks(spec, "out", 100, 128)
 
-    def test_batched_unaligned_n_and_k_masks_only_k(self):
-        # The backend masks one dim at a time; K wins over N, since K padding
-        # reaches valid outputs and N padding only the output's padding.
+    def test_batched_unaligned_n_and_k_masks_both(self):
+        # N masks the kernel's and output's padding columns, K the
+        # activation's padding lanes, which against the kernel's zero-padded
+        # K rows would give NaN when they hold inf.
         x = torch.randn(3, 64, 100, dtype=torch.float16)
         w = torch.randn(3, 100, 90, dtype=torch.float16)
         for spec in self._compiled_matmul_specs(lambda a, b: a @ b, x, w):
-            self._assert_masks(spec, "in", 100, 128)
+            masks = {str(dim): m for dim, m in spec.coordinate_masking.items()}
+            self.assertEqual(masks, {"out": [[90, 38]], "in": [[100, 28]]})
+            self.assertEqual(spec.constants["samv-maskvalue"], 0.0)
 
     def test_unaligned_k_is_masked(self):
         # The activation's K padding lanes hold whatever its producer left

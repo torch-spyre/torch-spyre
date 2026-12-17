@@ -2465,6 +2465,15 @@ def _compile_with_lx_copies(fn, args, *, cores, **config_overrides):
         (32, 64, 128, 32, 512, {"K": 2, "M": 4}, "mm2", {"P": 8}),
         # More consumer cores than the producer has.
         (32, 64, 128, 64, 64, {"K": 2, "M": 4}, "add", {"M": 16}),
+        # Every consumer core reads all finished pieces: fan-in is the number
+        # of finishing cores, 9 to 12. The completed-reduction route has no
+        # fan-in cap. These rows keep it from inheriting the ordinary
+        # relayout cap of 8. The #7055 failure needs a second split
+        # destination axis, so at least 40 producer cores: not planned here.
+        (18, 144, 128, 32, 1152, {"K": 2, "M": 9}, "mm2", {"P": 18}),
+        (20, 160, 128, 32, 1280, {"K": 2, "M": 10}, "mm2", {"P": 20}),
+        (22, 176, 128, 32, 1408, {"K": 2, "M": 11}, "mm2", {"P": 22}),
+        (24, 192, 128, 32, 1536, {"K": 2, "M": 12}, "mm2", {"P": 24}),
     ],
     # A consumer that gathers every finished piece onto one core is no longer
     # listed: the co-optimizing solver prices that copy above the single HBM
@@ -2485,6 +2494,10 @@ def _compile_with_lx_copies(fn, args, *, cores, **config_overrides):
         "producer-on-8-of-32-fewer-cores",
         "producer-on-8-of-32-replicated",
         "producer-on-8-of-32-more-cores",
+        "fan-in-9-of-18",
+        "fan-in-10-of-20",
+        "fan-in-11-of-22",
+        "fan-in-12-of-24",
     ],
 )
 def test_split_k_result_reaches_a_consumer_on_other_cores(
