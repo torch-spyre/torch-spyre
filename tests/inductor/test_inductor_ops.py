@@ -11615,6 +11615,67 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             # matmul over the groups); when it lands this becomes a positive case.
             "expect_raise": {"k2s2_groups2": "groups != 1 is not supported"},
         },
+        # conv_transpose2d_via_matmul_col2im's banding, forced on small shapes
+        # by lowering _CONV_IM2COL_BAND_BYTES (real shapes need > 64 MiB). For
+        # 2x64x8x8 -> k4 s2 p1 each (image, output channel) needs 2048 bytes
+        # (the cols matmul output, 8*8*4*4 fp16), so 2 images x 1 stick is
+        # 262144 bytes and 1 image x 1 stick is 131072. Params as in
+        # test_conv_transpose, plus the band limit.
+        ("test_conv_transpose_banded", "test_conv_transpose_banded_base"): {
+            "param_sets": {
+                # Two 64-channel bands, all images in each, concatenated on C.
+                "channel_bands": (
+                    cached_randn((2, 64, 8, 8)),
+                    cached_randn((64, 128, 4, 4), scale=0.1),
+                    None,
+                    (2, 2),
+                    (1, 1),
+                    (0, 0),
+                    (1, 1),
+                    1,
+                    262144,
+                ),
+                # One image x one stick per band (2 x 2 bands); C_out = 96 is
+                # padded to two sticks and cropped after the concat.
+                "image_and_channel_bands_cout96_bias": (
+                    cached_randn((2, 64, 8, 8)),
+                    cached_randn((64, 96, 4, 4), scale=0.1),
+                    cached_randn((96,)),
+                    (2, 2),
+                    (1, 1),
+                    (0, 0),
+                    (1, 1),
+                    1,
+                    131072,
+                ),
+                # k == s (one slab per band): 1x64x16x16 also needs 2048 bytes
+                # per (image, channel), so 131072 gives two channel bands.
+                "channel_bands_k2s2": (
+                    cached_randn((1, 64, 16, 16)),
+                    cached_randn((64, 128, 2, 2), scale=0.1),
+                    None,
+                    (2, 2),
+                    (0, 0),
+                    (0, 0),
+                    (1, 1),
+                    1,
+                    131072,
+                ),
+                # Even one image x one stick exceeds the limit: rejected.
+                "too_large": (
+                    cached_randn((1, 64, 8, 8)),
+                    cached_randn((64, 64, 4, 4), scale=0.1),
+                    None,
+                    (2, 2),
+                    (1, 1),
+                    (0, 0),
+                    (1, 1),
+                    1,
+                    1024,
+                ),
+            },
+            "expect_raise": {"too_large": "over the 1024-byte band limit"},
+        },
         ("test_dwise_conv2d", "test_dwise_conv2d_cpu"): {
             # Non-zero padding is an intentional capability gap on the direct
             # depthwise path, not a bug: lower_convolution raises Unsupported
@@ -18771,6 +18832,16 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
     def test_conv_transpose_base(
         self, x, weight, bias, stride, padding, output_padding, dilation, groups
     ):
+        self._run_conv_transpose(
+            x, weight, bias, stride, padding, output_padding, dilation, groups
+        )
+
+    def _run_conv_transpose(
+        self, x, weight, bias, stride, padding, output_padding, dilation, groups
+    ):
+        # Shared by test_conv_transpose_base and test_conv_transpose_banded_base
+        # (the *_base methods are consumed by ParameterizedTestMeta, so one
+        # cannot call the other).
         conv = F.conv_transpose1d if x.dim() == 3 else F.conv_transpose2d
 
         def fn(x, weight, bias):
@@ -18790,6 +18861,25 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         # more coarsely than the device.
         ref = fn(x.float(), weight.float(), bias.float() if bias is not None else None)
         self.compare_with_cpu(fn, x, weight, bias, dlfloat16_reference=ref)
+
+    def test_conv_transpose_banded_base(
+        self,
+        x,
+        weight,
+        bias,
+        stride,
+        padding,
+        output_padding,
+        dilation,
+        groups,
+        band_bytes,
+    ):
+        from torch_spyre._inductor import decompositions
+
+        with mock.patch.object(decompositions, "_CONV_IM2COL_BAND_BYTES", band_bytes):
+            self._run_conv_transpose(
+                x, weight, bias, stride, padding, output_padding, dilation, groups
+            )
 
     def test_conv2d_direct_base(self, x, weight, bias, stride):
         # Exercises the native conv2d SDSC (lower_convolution), not the

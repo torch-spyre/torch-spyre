@@ -4311,6 +4311,7 @@ def conv_transpose2d_via_matmul_col2im(
     dilation: Sequence[int],
     output_padding: Sequence[int],
     groups: int,
+    op_name: str = "conv_transpose2d",
 ) -> torch.Tensor:
     """Transposed 2D convolution as one matmul plus an on-device col2im.
 
@@ -4339,10 +4340,23 @@ def conv_transpose2d_via_matmul_col2im(
 
     A dilated kernel is expanded to a dense one with zero taps, so it costs
     d times the MACs per axis but needs no other handling.
+
+    Large shapes are banded, as in _conv2d_im2col_matmul: when the cols matmul
+    output or a slab would exceed _CONV_IM2COL_BAND_BYTES (well inside the
+    256 MiB per-core span limit), the col2im runs per band of whole-stick
+    output channels, and per band of images if one stick of channels is still
+    too large. Each (image, output channel) of the result depends only on that
+    image and that channel's weight columns, so the bands are independent and
+    are concatenated (channels on the stick in whole-stick chunks, images on
+    the outer dim). A shape whose single image x single stick still exceeds the
+    limit is rejected.
+
+    ``op_name`` names the user-facing op in errors (conv_transpose1d reaches
+    here through a unit-height fold).
     """
     if groups != 1:
         raise Unsupported(
-            f"conv_transpose2d: groups != 1 is not supported (got groups={groups})"
+            f"{op_name}: groups != 1 is not supported (got groups={groups})"
         )
     N, C_in, H, W = input.shape
     _, C_out, K_h, K_w = weight.shape
@@ -4386,8 +4400,6 @@ def conv_transpose2d_via_matmul_col2im(
         w_cl = w_cl.reshape(C_in_p, K_h * d_h, K_w * d_w, C_out_p)
         K_h, K_w = d_h * (K_h - 1) + 1, d_w * (K_w - 1) + 1
         w_cl = w_cl[:, :K_h, :K_w, :]
-    w_2d = w_cl.reshape(C_in_p, K_h * K_w * C_out_p)
-
     # Shift slabs per axis, and the phase-image extent: tall enough for the
     # last slab and for the cropped output window [p, p + out).
     Q_h, Q_w = -(-K_h // s_h), -(-K_w // s_w)
@@ -4395,62 +4407,108 @@ def conv_transpose2d_via_matmul_col2im(
     W_q = max(W + Q_w - 1, -(-(p_w + W_out) // s_w))
 
     x_cl = torch.permute(input, (0, 2, 3, 1))
-    cols = torch.matmul(x_cl, w_2d).view(N, H, W, K_h, K_w, C_out_p)
 
-    # Each slab is merged and cropped before the sum, so the sum writes a fresh
-    # buffer of exactly the output size. A crop left as the result would be a
-    # view whose merged rows span two dims of the 6D slab buffer, and reading
-    # such a view back to the host is wrong for an even crop start.
-    out: Optional[torch.Tensor] = None
-    for q_h in range(Q_h):
-        taps_h = min(s_h, K_h - q_h * s_h)
-        for q_w in range(Q_w):
-            taps_w = min(s_w, K_w - q_w * s_w)
-            slab = cols[
-                :,
-                :,
-                :,
-                q_h * s_h : q_h * s_h + taps_h,
-                q_w * s_w : q_w * s_w + taps_w,
-                :,
-            ]
-            # (N, H, W, r_h, r_w, C) -> (N, H, r_h, W, r_w, C)
-            slab = torch.permute(slab, (0, 1, 3, 2, 4, 5))
-            # Missing phases (taps < s) are zero; shift by (q_h, q_w) slabs.
-            pad = [
-                0,
-                0,
-                0,
-                s_w - taps_w,
-                q_w,
-                W_q - W - q_w,
-                0,
-                s_h - taps_h,
-                q_h,
-                H_q - H - q_h,
-            ]
-            if any(pad):
-                slab = torch.constant_pad_nd(slab, pad)
-            slab = slab.reshape(N, H_q * s_h, W_q * s_w, C_out_p)
-            if Q_h * Q_w == 1:
-                # A lone slab has no sum to materialize the crop. A negative
-                # constant_pad_nd crops into a fresh buffer instead (the Spyre
-                # lowering clones the slice); a trailing clone() or a zero
-                # bias add would be removed as a no-op before lowering.
-                crop = [
-                    0,
-                    C_out - C_out_p,
-                    -p_w,
-                    p_w + W_out - W_q * s_w,
-                    -p_h,
-                    p_h + H_out - H_q * s_h,
+    def col2im(x_b: torch.Tensor, w_b: torch.Tensor, C_keep: int) -> torch.Tensor:
+        """col2im of one band: ``x_b`` (N_b, H, W, C_in_p) and ``w_b``
+        (C_in_p, kH, kW, C_b) give (N_b, H_out, W_out, C_keep), C_keep <= C_b."""
+        N_b, C_b = x_b.shape[0], w_b.shape[-1]
+        w_2d = w_b.reshape(C_in_p, K_h * K_w * C_b)
+        cols = torch.matmul(x_b, w_2d).view(N_b, H, W, K_h, K_w, C_b)
+
+        # Each slab is merged and cropped before the sum, so the sum writes a
+        # fresh buffer of exactly the output size. A crop left as the result
+        # would be a view whose merged rows span two dims of the 6D slab
+        # buffer, and reading such a view back to the host is wrong for an even
+        # crop start.
+        out: Optional[torch.Tensor] = None
+        for q_h in range(Q_h):
+            taps_h = min(s_h, K_h - q_h * s_h)
+            for q_w in range(Q_w):
+                taps_w = min(s_w, K_w - q_w * s_w)
+                slab = cols[
+                    :,
+                    :,
+                    :,
+                    q_h * s_h : q_h * s_h + taps_h,
+                    q_w * s_w : q_w * s_w + taps_w,
+                    :,
                 ]
-                if any(crop):
-                    slab = torch.constant_pad_nd(slab, crop)
-            else:
-                slab = slab[:, p_h : p_h + H_out, p_w : p_w + W_out, :C_out]
-            out = slab if out is None else out + slab
-    assert out is not None
+                # (N, H, W, r_h, r_w, C) -> (N, H, r_h, W, r_w, C)
+                slab = torch.permute(slab, (0, 1, 3, 2, 4, 5))
+                # Missing phases (taps < s) are zero; shift by (q_h, q_w) slabs.
+                pad = [
+                    0,
+                    0,
+                    0,
+                    s_w - taps_w,
+                    q_w,
+                    W_q - W - q_w,
+                    0,
+                    s_h - taps_h,
+                    q_h,
+                    H_q - H - q_h,
+                ]
+                if any(pad):
+                    slab = torch.constant_pad_nd(slab, pad)
+                slab = slab.reshape(N_b, H_q * s_h, W_q * s_w, C_b)
+                if Q_h * Q_w == 1:
+                    # A lone slab has no sum to materialize the crop. A negative
+                    # constant_pad_nd crops into a fresh buffer instead (the
+                    # Spyre lowering clones the slice); a trailing clone() or a
+                    # zero bias add would be removed as a no-op before lowering.
+                    crop = [
+                        0,
+                        C_keep - C_b,
+                        -p_w,
+                        p_w + W_out - W_q * s_w,
+                        -p_h,
+                        p_h + H_out - H_q * s_h,
+                    ]
+                    if any(crop):
+                        slab = torch.constant_pad_nd(slab, crop)
+                else:
+                    slab = slab[:, p_h : p_h + H_out, p_w : p_w + W_out, :C_keep]
+                out = slab if out is None else out + slab
+        assert out is not None
+        return out
+
+    # Bytes per (image, output channel) of the largest per-band buffer: the cols
+    # matmul output (H*W*kH*kW) or a padded slab (H_q*s_h * W_q*s_w).
+    per_image_channel = max(H * W * K_h * K_w, H_q * s_h * W_q * s_w)
+    per_image_channel *= input.element_size()
+    if N * C_out_p * per_image_channel <= _CONV_IM2COL_BAND_BYTES:
+        out = col2im(x_cl, w_cl, C_out)
+    else:
+        # Whole-stick channel bands (the stick is C_out); if one stick of all N
+        # images is still too large, band the images too.
+        sticks_per_band = _CONV_IM2COL_BAND_BYTES // (N * eps * per_image_channel)
+        if sticks_per_band >= 1:
+            N_band, C_band = N, min(C_out_p, sticks_per_band * eps)
+        else:
+            N_band = _CONV_IM2COL_BAND_BYTES // (eps * per_image_channel)
+            C_band = eps
+            if N_band < 1:
+                raise Unsupported(
+                    f"{op_name}: one image x one {eps}-channel band needs "
+                    f"{eps * per_image_channel} bytes, over the "
+                    f"{_CONV_IM2COL_BAND_BYTES}-byte band limit (input "
+                    f"{H}x{W}, kernel {K_h}x{K_w}, stride {s_h}x{s_w})"
+                )
+        image_bands = []
+        for n0 in range(0, N, N_band):
+            x_b = x_cl[n0 : n0 + N_band]
+            channel_bands = [
+                col2im(x_b, w_cl[..., c0 : c0 + C_band], min(C_band, C_out_p - c0))
+                for c0 in range(0, C_out_p, C_band)
+            ]
+            image_bands.append(
+                torch.cat(channel_bands, dim=-1)
+                if len(channel_bands) > 1
+                else channel_bands[0]
+            )
+        out = torch.cat(image_bands, dim=0) if len(image_bands) > 1 else image_bands[0]
+        if C_out_p != C_out:
+            out = torch.constant_pad_nd(out, (0, C_out - C_out_p))
 
     if bias is not None:
         out = out + bias
@@ -4668,6 +4726,7 @@ def conv2d_via_bmm_decomp(
                 [1, dilation[0]],
                 [0, output_padding[0]],
                 groups,
+                op_name="conv_transpose1d",
             ).squeeze(2)
         if input.dim() != 4:
             raise Unsupported(
