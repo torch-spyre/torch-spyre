@@ -1073,7 +1073,7 @@ def _has_untileable_reduction_span(op: ComputedBuffer, max_cores: int) -> bool:
       restricts *tiling* ``max``/``min`` to floating point (their identity is
       +/-inf, which cast wrong into an integer accumulator), but an integer
       max/min's reduction-only overflow is exactly as unfixable as a float
-      one's -- ``plain_reduction_k_split_domains`` pins multi-axis plain
+      one's -- the MULTI_AXIS_REDUCTION_UNSPLIT rule pins multi-axis plain
       reduction vars to split=1 regardless of dtype -- so this check must
       still fire for it, or that overflow is silently dropped instead.
       Everything outside the family -- matmul (incl. fp8), conv, top-k,

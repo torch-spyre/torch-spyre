@@ -725,7 +725,7 @@ def _plan_cross_shard_reduction(
 
     Other reduced dims are fine as long as they stay local: the backend
     combines partials across cores for at most one split reduced dim, and
-    ``plain_reduction_k_split_domains`` pins every reduction var except the
+    the ``MULTI_AXIS_REDUCTION_UNSPLIT`` rule pins every reduction var except the
     pinned shard dim to split 1, so each core reduces them inside its own
     shard before the ring combine. That covers multi-dim reductions that
     include the shard dim (``x.sum((0, 1))`` on ``Shard(1)``) and full
@@ -820,8 +820,8 @@ def _plan_row_parallel_matmul(
         )
     (contraction_sym,) = contraction_syms
     # No shard_ring_reduction flag here, unlike _plan_cross_shard_reduction:
-    # it is only read by plain_reduction_k_split_domains, which returns
-    # early for structured (matmul) reductions, so it would be inert.
+    # it is only read by the MULTI_AXIS_REDUCTION_UNSPLIT rule, which a
+    # structured (matmul) reduction does not carry, so it would be inert.
     op.shard_pinned_splits = {contraction_sym: n}
     return True
 
