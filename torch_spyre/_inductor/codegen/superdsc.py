@@ -1920,7 +1920,7 @@ def _create_sdsc_tensors(
                     <= dev_dim_size
                 ):
                     # Keep the per-core extent guard above in sync with
-                    # work_division_constraints.overlapping_window_split_domains.
+                    # the OVERLAPPING_WINDOW_UNSPLIT rule in optimizer/rules.py.
                     # An overlapping read (``x.unfold(d, 4, 2)``: device row
                     # ``2*w + k``) gives the window variable a device dimension
                     # smaller than its range; it spills into the next outer
@@ -1929,7 +1929,7 @@ def _create_sdsc_tensors(
                     # a negative backGap, or every outer stride is scaled by
                     # it/dev. Only when the work division leaves at most
                     # ``dev_dim_size`` values per core (see
-                    # overlapping_window_split_domains): the backend also caps
+                    # OVERLAPPING_WINDOW_UNSPLIT): the backend also caps
                     # in-core iteration at the layout extent, so no core
                     # iterates into the gap (issue #5347). Otherwise the
                     # division pins the overlapping outer variable to one value

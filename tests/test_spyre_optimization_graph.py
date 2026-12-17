@@ -601,6 +601,7 @@ def test_a_card_that_swaps_the_matmul_class_changes_only_matmul_nodes(ir, monkey
             | Restriction.POINTWISE_STICKS
             | Restriction.PADDED_REDUCTION_UNSPLIT
             | Restriction.ALIGNED_OWNERSHIP
+            | Restriction.OVERLAPPING_WINDOW_UNSPLIT
             | Restriction.RESTICKIFY_PADDING_UNSPLIT,
         ),
         (
@@ -609,6 +610,7 @@ def test_a_card_that_swaps_the_matmul_class_changes_only_matmul_nodes(ir, monkey
             | Restriction.MATMUL_STICKS
             | Restriction.PADDED_REDUCTION_UNSPLIT
             | Restriction.ALIGNED_OWNERSHIP
+            | Restriction.OVERLAPPING_WINDOW_UNSPLIT
             | Restriction.ENCODED_K_UNSPLIT,
         ),
         (
@@ -616,6 +618,7 @@ def test_a_card_that_swaps_the_matmul_class_changes_only_matmul_nodes(ir, monkey
             Restriction.WHOLE_STICKS
             | Restriction.PADDED_REDUCTION_UNSPLIT
             | Restriction.ALIGNED_OWNERSHIP
+            | Restriction.OVERLAPPING_WINDOW_UNSPLIT
             | Restriction.MULTI_AXIS_REDUCTION_UNSPLIT,
         ),
         (
@@ -623,7 +626,17 @@ def test_a_card_that_swaps_the_matmul_class_changes_only_matmul_nodes(ir, monkey
             Restriction.WHOLE_STICKS
             | Restriction.PADDED_REDUCTION_UNSPLIT
             | Restriction.ALIGNED_OWNERSHIP
+            | Restriction.OVERLAPPING_WINDOW_UNSPLIT
             | Restriction.TOPK_SPLITS,
+        ),
+        (
+            # Their windows are realized through dedicated SDSC fields.
+            WindowedReductionNode,
+            Restriction.WHOLE_STICKS
+            | Restriction.PADDED_REDUCTION_UNSPLIT
+            | Restriction.ALIGNED_OWNERSHIP
+            | Restriction.WINDOW_UNSPLIT
+            | Restriction.STRIDED_SPATIAL_UNSPLIT,
         ),
         (
             GatherNode,
@@ -631,6 +644,7 @@ def test_a_card_that_swaps_the_matmul_class_changes_only_matmul_nodes(ir, monkey
             | Restriction.INDIRECT_ACCESS
             | Restriction.PADDED_REDUCTION_UNSPLIT
             | Restriction.ALIGNED_OWNERSHIP
+            | Restriction.OVERLAPPING_WINDOW_UNSPLIT
             | Restriction.RESTICKIFY_PADDING_UNSPLIT,
         ),
         (
@@ -638,7 +652,8 @@ def test_a_card_that_swaps_the_matmul_class_changes_only_matmul_nodes(ir, monkey
             Restriction.WHOLE_STICKS
             | Restriction.INDIRECT_ACCESS
             | Restriction.PADDED_REDUCTION_UNSPLIT
-            | Restriction.ALIGNED_OWNERSHIP,
+            | Restriction.ALIGNED_OWNERSHIP
+            | Restriction.OVERLAPPING_WINDOW_UNSPLIT,
         ),
     ],
     ids=lambda value: getattr(value, "__name__", None),
