@@ -175,11 +175,19 @@ def _placeholder(meta: torch.Tensor, spec: Optional[tuple], args: list) -> torch
             spec
         )
         base = _fresh(base_size, base_stride, dtype, torch.device(device), layout_repr)
-        if layout_repr is not None:
+        if list(base.stride()) != [int(s) for s in base_stride]:
+            # _fresh fell back to a dense stand-in; the view's geometry no longer fits it.
+            return torch.zeros(tuple(size), dtype=dtype, device=torch.device(device))
+        layout = (
+            base.device_tensor_layout()
+            if hasattr(base, "device_tensor_layout")
+            else None
+        )
+        if layout is not None:
             from torch_spyre._C import as_strided_with_layout
 
             return as_strided_with_layout(
-                base, tuple(size), tuple(stride), offset, base.device_tensor_layout()
+                base, tuple(size), tuple(stride), offset, layout
             )
         return torch.as_strided(base, size, stride, offset)
     if spec is not None and spec[0] == "new":
@@ -216,6 +224,16 @@ def _fresh(
         return torch.zeros(tuple(size), dtype=dtype, device=device)
 
 
+VIEW_BASE_LAYOUT_ENV = "TORCH_SPYRE_PRECOMPILE_VIEW_BASE_LAYOUT"
+
+
+def _view_base_layout() -> bool:
+    """``TORCH_SPYRE_PRECOMPILE_VIEW_BASE_LAYOUT=1``: a view of a fresh buffer gets the
+    buffer's device layout even when the view has its own, because the tensor the graph
+    returns keeps its base's layout. Off by default; read at each use."""
+    return os.environ.get(VIEW_BASE_LAYOUT_ENV, "0") == "1"
+
+
 def _output_specs(graph: Any) -> list:
     """The specs of a lowered graph's outputs (see ``_placeholder``), after codegen."""
     from torch._inductor import ir
@@ -247,15 +265,37 @@ def _output_specs(graph: Any) -> list:
             specs.append(("alias", index, size, stride, offset))
             continue
         device_layout = getattr(layout, "device_layout", None)
-        if base is not None and device_layout is None:
+        if base is not None and (device_layout is None or _view_base_layout()):
             # A view of a fresh buffer: the device layout lives on the buffer.
+            base_known = False
             try:
                 base_layout = base.get_layout()
                 base_device_layout = getattr(base_layout, "device_layout", None)
                 base_size = [int(s) for s in base_layout.size]
                 base_stride = [int(s) for s in base_layout.stride]
+                base_known = True
             except Exception:  # noqa: BLE001 - symbolic or layout-less base: a plain buffer
                 base_device_layout = None
+            if base_device_layout is None and device_layout is None and base_known:
+                if _view_base_layout():
+                    # The buffer has no layout yet: at run time it gets the default
+                    # layout of its own shape, which the view keeps (a [P, P] buffer
+                    # viewed as [1, 1, P, P] stays 3-D), so the placeholder allocates
+                    # the buffer at its shape and views it.
+                    specs.append(
+                        (
+                            "view",
+                            base_size,
+                            base_stride,
+                            size,
+                            stride,
+                            offset,
+                            layout.dtype,
+                            str(layout.device),
+                            None,
+                        )
+                    )
+                    continue
             if base_device_layout is not None:
                 specs.append(
                     (
