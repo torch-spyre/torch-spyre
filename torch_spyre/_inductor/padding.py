@@ -133,7 +133,7 @@ from .pass_utils import (
     invalidate_op_read_writes,
     is_restickify_coords,
     join_consumer_loops,
-    loop_induction_symbols,
+    non_iteration_unbacked_symbols,
     lower_pad_sequence,
     op_read_writes,
     patch_env,
@@ -523,12 +523,15 @@ class _PaddedLoadHandler(WrapperHandler):
         index = concretize_index(sympy.sympify(index), set(self._var_ranges))
         # A view's coordinates start at its layout's offset (0 for a buffer).
         index = index - self._orig_offset
-        # A loop induction variable is not an iteration variable of this op, so
-        # ``compute_coordinates`` cannot place it and would drop the term; the
-        # padded read would then read tile 0 on every trip. Take the term out,
+        # A symbol that is not an iteration variable of this op (a loop
+        # variable, or a data-dependent offset) cannot be placed by
+        # ``compute_coordinates``, which would drop its term: a loop's padded
+        # read would then read tile 0 on every trip. Take each such term out,
         # decompose the rest, and add it back at the padded buffer's stride.
+        # This is an addressing rule, not a question of which terms advance,
+        # so it is not ``loop_facts``' (#7329).
         loop_term = sympy.S.Zero
-        for symbol in loop_induction_symbols(index, self._var_ranges):
+        for symbol in non_iteration_unbacked_symbols(index, self._var_ranges):
             step = index.coeff(symbol)
             if step != 0:
                 loop_term += symbol * restride_loop_step(

@@ -2439,5 +2439,38 @@ class TestYReadView(unittest.TestCase):
             self._view(1024 * u5 + 64 * self.d0 + self.d1)
 
 
+class TestPaddedLoadHandler(unittest.TestCase):
+    """The padded-load handler re-addresses a load of ``y`` in the padded
+    buffer. A term in a symbol that is not one of the op's iteration variables
+    (a loop variable, or a data-dependent offset) cannot be placed by
+    ``compute_coordinates``, so the handler carries it re-strided (#7329)."""
+
+    def test_padded_load_carries_a_data_dependent_offset(self):
+        from torch_spyre._inductor.padding import _PaddedLoadHandler
+
+        d0, d1 = sympy.symbols("d0 d1", integer=True, nonnegative=True)
+        u5 = sympy.Symbol("u5", integer=True, nonnegative=True)
+        loads = []
+
+        class _Record:
+            def load(self, name, index):
+                loads.append((name, index))
+
+        # y is four [16, 64] blocks; u5 picks one. The padded buffer pads K
+        # (16) to 64 rows, so a block is 4096 elements there.
+        handler = _PaddedLoadHandler(
+            _Record(),
+            "y",
+            [4, 16, 64],
+            [1024, 64, 1],
+            "y_padded",
+            lambda c: 4096 * c[0] + 64 * c[1] + c[2],
+            {d0: 16, d1: 64},
+            [4096, 64, 1],
+        )
+        handler.load("y", 1024 * u5 + 64 * d0 + d1)
+        self.assertEqual(loads, [("y_padded", 4096 * u5 + 64 * d0 + d1)])
+
+
 if __name__ == "__main__":
     unittest.main()

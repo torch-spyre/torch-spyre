@@ -1099,15 +1099,20 @@ def undeclared_maximum_message(subject: str, expr) -> str:
     )
 
 
-def loop_induction_symbols(
+def non_iteration_unbacked_symbols(
     index: sympy.Expr, iteration_vars: "set | dict"
 ) -> list[sympy.Symbol]:
-    """The loop induction variables an index uses, in name order.
+    """The unbacked symbols an index uses that are not iteration variables, nor
+    indirect, in name order.
 
-    A loop variable is an unbacked symbol (``u0``: ``splice_while_loops`` defines it
-    with a ``DynamicScalar`` op) that is not one of the op's own iteration
-    variables. This is the definition :func:`concretize_index` relies on to keep
-    the variable symbolic, so the two cannot disagree.
+    These are the symbols :func:`concretize_index` keeps symbolic and
+    ``compute_coordinates`` cannot place: a loop variable (``u0``, defined by
+    ``splice_while_loops`` with a ``DynamicScalar`` op) and a data-dependent
+    offset (an unbacked symbol from ``.item()``) alike. This is an addressing
+    rule, for a pass that must carry such a term through a re-indexing. Which
+    terms move with an op's loops, and by how much, is ``loop_facts``'
+    question (:func:`~torch_spyre._inductor.loop_facts.loop_variables`,
+    :func:`~torch_spyre._inductor.loop_facts.loop_term`), not this one.
     """
     if not isinstance(index, sympy.Basic):
         return []
