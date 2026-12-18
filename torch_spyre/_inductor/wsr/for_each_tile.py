@@ -645,6 +645,19 @@ def _xs_leaf(operand: torch.Tensor, spec: TileSpec) -> torch.Tensor:
     return torch.unflatten(trimmed, 0, (tiles, spec.extent))
 
 
+def _same_xs_leaf(o: torch.Tensor, s: TileSpec, o2: torch.Tensor, s2: TileSpec) -> bool:
+    """Whether two operands step through the same xs leaf.
+
+    Gather operands step through their index table, whatever pool each reads.
+    Sliced operands share a leaf when they are the same tensor, tiled along the
+    same dim with the same extent. Two views of one tensor do not count: they are
+    different leaves, even on one buffer.
+    """
+    if s.kind is Kind.GATHER or s2.kind is Kind.GATHER:
+        return s.kind is s2.kind and s.index is s2.index
+    return o is o2 and s.dim == s2.dim and s.extent == s2.extent
+
+
 def _is_out_index_leaf(out_index: torch.Tensor, o: torch.Tensor, s: TileSpec) -> bool:
     """Whether an operand's xs leaf steps through `out_index`, one row per step."""
     if s.kind is Kind.GATHER:
@@ -1037,17 +1050,29 @@ def for_each_tile(
         scan_init = (_step_counter(init_leaves[0]), init)
 
     leaf_ops = [(o, s) for o, s in zip(operands, specs) if s.kind is not Kind.INVARIANT]
-    xs = tuple(_xs_leaf(o, s) for o, s in leaf_ops)
-    # If an operand already steps through the out index one row per step, reuse its
-    # slices instead of passing the index to the loop again. The same tensor passed
-    # twice gives the loop two inputs on one buffer, and torch then copies one of
-    # them in full before the loop: wasted work, and on Spyre an error when the trip
-    # count is declared with dynamic=.
+    # The same tensor passed twice gives the loop two inputs on one buffer, and
+    # torch then copies one of them in full before the loop: wasted work, and on
+    # Spyre an error when the trip count is declared with dynamic=. So each xs leaf
+    # goes to the loop once, and `xs_of[j]` is where leaf operand j finds its slices.
+    unique_ops: list[tuple[torch.Tensor, TileSpec]] = []
+    xs_of: list[int] = []
+    for o, s in leaf_ops:
+        seen = next(
+            (k for k, (o2, s2) in enumerate(unique_ops) if _same_xs_leaf(o, s, o2, s2)),
+            None,
+        )
+        if seen is None:
+            seen = len(unique_ops)
+            unique_ops.append((o, s))
+        xs_of.append(seen)
+    xs = tuple(_xs_leaf(o, s) for o, s in unique_ops)
+    # For the same reason, if an operand already steps through the out index one
+    # row per step, reuse its slices instead of passing the index to the loop again.
     out_index_leaf = None
     if out_index is not None:
         out_index_leaf = next(
             (
-                j
+                xs_of[j]
                 for j, (o, s) in enumerate(leaf_ops)
                 if _is_out_index_leaf(out_index, o, s)
             ),
@@ -1072,13 +1097,24 @@ def for_each_tile(
                 carry, pad = carry
             step, carry = carry, None
         whole = dict(zip(lifted_idx, lifted[: len(lifted_idx)]))
-        it = iter(sliced)
-        tiles = tuple(
-            whole[i]
-            if s.kind is Kind.INVARIANT
-            else _tile(whole.get(i, o), s, next(it))
-            for i, (o, s) in enumerate(zip(operands, specs))
-        )
+        # A sliced operand passed again gets the tile already made for its leaf, so
+        # the body sees one tensor at both positions. A gathered one reads its own
+        # pool, so it gets its own tile from the shared index row.
+        made: dict[int, torch.Tensor] = {}
+        leaf = iter(xs_of)
+        tiles_list = []
+        for i, (o, s) in enumerate(zip(operands, specs)):
+            if s.kind is Kind.INVARIANT:
+                tiles_list.append(whole[i])
+                continue
+            k = next(leaf)
+            if s.kind is Kind.GATHER:
+                tiles_list.append(_tile(whole[i], s, sliced[k]))
+                continue
+            if k not in made:
+                made[k] = _tile(o, s, sliced[k])
+            tiles_list.append(made[k])
+        tiles = tuple(tiles_list)
         if active_count is not None:
             # The count is lifted last; the marker ties it to this loop.
             torch.ops.spyre.active_count_marker(lifted[-1], num_tiles)
