@@ -685,6 +685,37 @@ class _ScatterScenarios:
 
         self._assert_compiled_matches_cpu(kernel, y, src_y, idx_y, z, src_z, idx_z)
 
+    def test_scatter_dim1_router(self):
+        """dst.scatter(1, idx, src) on a [192, 128] fp16 router map -- #4404.
+
+        Llama 4 router densify (K=1). The destination is re-tiled so its stick
+        sits on a size-1 dim, and the copy-back out of it is a restickify with
+        an elided input, which needs a gap dim on the destination itself.
+        insert_restickify_padding cannot pad a buffer written in place (#6730),
+        so the compile stops there, before codegen. It stops at the same place
+        without the input-layout override refresh, so this test does not cover
+        #4404's codegen assert; TestRestickifyPaddingRefreshesOverride in
+        test_padding.py does.
+        """
+        T, E = 192, 128
+        dst = torch.full((T, E), float("-inf"), dtype=torch.float16).to("spyre")
+        # One column per row, so no two writes share a destination.
+        idx = torch.stack([torch.randperm(E)[:1] for _ in range(T)]).to("spyre")
+        src = (torch.arange(T, dtype=torch.float32) / 7.0).to(torch.float16)
+        src = src.unsqueeze(1).to("spyre")
+
+        # TODO(#6730): once the copy-back restickifies into a fresh buffer, run
+        # this end to end with _stage_and_e2e; the values still differ from CPU
+        # until #4403 is fixed, so pin that with expect_close=False.
+        result = self.check(
+            lambda d, i, s: d.scatter(1, i, s), dst, idx, src, expect=CRASHED
+        )
+        self.assertRegex(
+            str(result.exc),
+            r"insert_restickify_padding: restickify written into a slice of "
+            r"another buffer",
+        )
+
     def test_index_copy_twice_into_one_destination_e2e(self):
         """Two in-place index_copy_ calls into one graph input: the second
         scatter must start from the destination the first one wrote."""

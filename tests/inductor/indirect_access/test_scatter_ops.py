@@ -795,13 +795,12 @@ class TestScatter1DDestRestickify:
     def test_scatter_1d_dest_length_64(self, execution_mode, patch_sencores):
         """scatter_ dest [64] fp16.
 
-        Compiled: the re-tile (#4399) now succeeds and the compile fails later with
-        KeyError tmp0 (#4637), the same error as scatter_reduce sum dim=1 fp16.
+        Compiled: the re-tile (#4399) and the KeyError tmp0 (#4637) are fixed, and
+        the copy-back restickify, written into a mutation target, is rejected by
+        insert_restickify_padding (#6730).
         """
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/1002
-        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4637
-        # A KeyError is a bug, not a deliberate rejection, so this is a strict
-        # xfail (a plain spec), not a rejection(...) assertion.
+        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/6730
         _xfail_existing(
             execution_mode,
             eager=rejection(
@@ -809,10 +808,10 @@ class TestScatter1DDestRestickify:
                 "aten::scatter.src_out is not registered on Spyre.",
                 r"Could not run 'aten::scatter.src_out'",
             ),
-            compiled=(
-                4637,
-                "compile scatter_ on a 1-D fp16 dest [64]: InductorError KeyError tmp0.",
-                r"KeyError: tmp0",
+            compiled=rejection(
+                6730,
+                "compile scatter_ on a 1-D fp16 dest [64]: insert_restickify_padding cannot pad the copy-back restickify written into a slice of another buffer.",
+                r"insert_restickify_padding: restickify written into a slice of another buffer",
             ),
         )
         x = torch.zeros(64, dtype=torch.float16)
@@ -986,21 +985,20 @@ class TestScatterReduceTwoColliding:
     def test_scatter_reduce_sum_dim1_fp16(self, execution_mode):
         """scatter_reduce sum dim=1 fp16 dest (4, 64) src (4, 32).
 
-        Eager is aten::scatter_reduce.two_out (#4361). Compiled is KeyError tmp0 (#4637),
-        not #4346 (indirect_sizes {}) and not #4354 (ranges_from_index_vars). The
-        re-tile rejection (#4399) no longer applies to this case.
+        Eager is aten::scatter_reduce.two_out (#4361). Compiled: the re-tile (#4399)
+        and the KeyError tmp0 (#4637) are fixed, and the copy-back restickify,
+        written into a mutation target, is rejected by insert_restickify_padding
+        (#6730).
         """
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4361
-        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4637
-        # A KeyError is a bug, not a deliberate rejection, so this is a strict
-        # xfail (a plain spec), not a rejection(...) assertion.
+        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/6730
         _xfail_existing(
             execution_mode,
             eager=_SR_TWO,
-            compiled=(
-                4637,
-                "compile scatter_reduce sum dim=1 on an fp16 dest (4, 64): InductorError KeyError tmp0.",
-                r"KeyError: tmp0",
+            compiled=rejection(
+                6730,
+                "compile scatter_reduce sum dim=1 on an fp16 dest (4, 64): insert_restickify_padding cannot pad the copy-back restickify written into a slice of another buffer.",
+                r"insert_restickify_padding: restickify written into a slice of another buffer",
             ),
         )
         dst = (
