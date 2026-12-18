@@ -3204,6 +3204,13 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                         (torch.bfloat16, "bf16"),
                     )
                 },
+                # float32 rows that fill a stick when the dim is split into
+                # chunks stacked as rows; k is rounded up to whole sticks there.
+                "n131072_k128_one_row": (131072, 128, torch.float32, 1),
+                "n131072_k20_one_row": (131072, 20, torch.float32, 1),
+                "n131072_k128_rows2": (131072, 128, torch.float32, 2),
+                "n128256_k50_rows8": (128256, 50, torch.float32, 8),
+                "n131072_k64_rows16": (131072, 64, torch.float32, 16),
                 # One row, as for a batch-1 sampler.
                 **{
                     f"n262144_k{k}_{suffix}_one_row": (262144, k, dtype, 1)
@@ -3213,6 +3220,12 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                         (torch.bfloat16, "bf16"),
                     )
                 },
+            },
+        },
+        ("test_topk_split", "test_topk_split_ties_lowest_index_first"): {
+            "param_sets": {
+                "one_row_k50": (1, 50),
+                "rows8_k128": (8, 128),
             },
         },
         ("test_topk_one_row_upcast", "test_topk_of_upcast_one_row"): {
@@ -15429,6 +15442,24 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         assert indices.dtype == torch.int64
         assert torch.equal(values.cpu(), want)
         assert torch.equal(indices.cpu(), positions)
+
+    def test_topk_split_ties_lowest_index_first(self, rows: int, k: int):
+        # A float32 dim of 131,072 over a few rows is ranked in chunks stacked as
+        # rows, then over the candidates. 64 distinct small integers make ties
+        # everywhere; among equal values the lowest index must still come first,
+        # as a stable descending sort gives.
+        n = 131072
+        g = torch.Generator().manual_seed(rows * k)
+        x = torch.randint(0, 64, (rows, n), generator=g).float()
+
+        def fn(x):
+            values, indices = torch.topk(x, k, dim=-1)
+            return values, indices.to(torch.int64)
+
+        values, indices = torch.compile(fn, dynamic=False)(x.to("spyre"))
+        want = torch.sort(x, dim=-1, descending=True, stable=True)
+        assert torch.equal(values.cpu(), want.values[:, :k])
+        assert torch.equal(indices.cpu(), want.indices[:, :k])
 
     def test_topk_of_upcast_one_row(self, shape):
         # With one row the topk's reduced stick can move only onto the size-1 dim,
