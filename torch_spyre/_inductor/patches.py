@@ -333,6 +333,52 @@ def _clear_scan_scalar_output_error():
         _post_grad.decompose_scan_to_while_loop = original
 
 
+def _bmm_fx_targets() -> tuple:
+    return (torch.ops.aten.bmm.default, torch.ops.spyre.batched_matmul.default)
+
+
+def _is_single_index_gather(node) -> bool:
+    """True if the FX ``node`` is ``aten.index`` with exactly one tensor index.
+
+    Decided from the FX node, not by re-running the ``inner_fn``: during
+    lowering the source buffer still has a ``FlexibleLayout``, which cannot
+    make a loader. One index tensor also rules out chained indirect indexing,
+    which ``_IndirectIndexFinder`` does not support.
+    """
+    if node is None or node.target is not torch.ops.aten.index.Tensor:
+        return False
+    indices = [i for i in node.args[1] if i is not None]
+    if len(indices) != 1:
+        return False
+    return True
+
+
+def _feeds_only_bmm(node) -> bool:
+    """True if the FX ``node`` has one user and it is a bmm."""
+    users = list(node.users)
+    return len(users) == 1 and users[0].target in _bmm_fx_targets()
+
+
+def spyre_has_large_inner_fn(loops, threshold=None) -> bool:
+    """Replacement for ``Loops.has_large_inner_fn`` during a Spyre compile.
+
+    Every node is realized so each op becomes its own kernel, except an
+    indirect load (a gather) whose only consumer is a bmm: it stays inlined
+    so the bmm's ``inner_fn`` carries the indirect access and layout
+    propagation constrains both together (RFC 5979, MoE expert weights).
+    """
+    from torch._inductor.ir import Pointwise
+
+    node = getattr(V.graph, "current_node", None)
+    if (
+        isinstance(loops, Pointwise)
+        and _is_single_index_gather(node)
+        and _feeds_only_bmm(node)
+    ):
+        return False
+    return True
+
+
 def _contiguous_stride_first(sizes, strides, false_if_dde=False):
     """torch's check_contiguous_sizes_strides, but compares the stride before
     asking size == 1, so a correct stride installs no Ne(size, 1) guard (#6018).
@@ -556,7 +602,8 @@ def enable_spyre_context(
 
     # Force all operations to be realized when LoopLevel IR is initially constructed
     old_loop = Loops.has_large_inner_fn
-    Loops.has_large_inner_fn = lambda self, threshold=None: True
+    # Exception: a gather feeding only a bmm stays inlined (spyre_has_large_inner_fn).
+    Loops.has_large_inner_fn = spyre_has_large_inner_fn  # type: ignore[method-assign]
 
     from torch._inductor.fx_passes import joint_graph
 
