@@ -1011,6 +1011,14 @@ def test_flat_served_reads_count_every_use_but_the_first():
     }
 
 
+def test_a_carry_updated_in_place_every_trip_is_served_every_trip():
+    # c is produced before the loop, then read and rewritten in place by k on
+    # each of the loop's 4 trips (an accumulator). Its first use is the
+    # producing write; k reads the same addresses every trip, all from LX.
+    ops = [_Op("c"), _stamped("k", reads=["c"], writes=["c"])]
+    assert _served(ops)["c"] == 4
+
+
 def test_estimated_access_transfers_estimates_each_level():
     # The one statement of the estimate that cost_features and the LX planner
     # share: each level's count estimated on its own, then multiplied. The exact

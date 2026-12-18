@@ -510,26 +510,30 @@ class OffsetMutationPinTest(TestCase):
 
 @unittest.skipUnless(HAS_ORTOOLS, "default cpsat layout_solver needs ortools")
 class TestPartialLxReadOfAnInput(TestCase):
-    """``has_partial_lx_read`` applies the post-solve ownership judge's rule
-    (``is_partial_lx_read``) to a buffer's reads, so the residency gate refuses
-    what the judge would refuse after the solve (issue #6905)."""
+    """``partial_lx_read_names`` applies the post-solve ownership judge's rule
+    (``is_partial_lx_read``) to every read in one pass, so the residency gate can
+    refuse what the judge would refuse after the solve (issue #6905)."""
 
     d0, d1 = sympy.symbols("d0 d1", integer=True, nonnegative=True)
     s15 = sympy.Symbol("s15", integer=True, positive=True)
 
-    def _graph(self, size, reads):
+    def _graph(self, sizes, reads, traced=None):
         from torch._inductor.dependencies import ReadWrites
         from torch.utils._ordered_set import OrderedSet
 
-        op = SimpleNamespace(
-            get_read_writes=lambda: ReadWrites(
-                OrderedSet(reads), OrderedSet(), OrderedSet()
-            )
-        )
-        layout = SimpleNamespace(size=size)
+        def op(op_reads):
+            def get_read_writes():
+                if traced is not None:
+                    traced.append(1)
+                return ReadWrites(OrderedSet(op_reads), OrderedSet(), OrderedSet())
+
+            return SimpleNamespace(get_read_writes=get_read_writes)
+
         return SimpleNamespace(
-            operations=[op],
-            try_get_buffer=lambda _name: SimpleNamespace(layout=layout),
+            operations=[op([r]) for r in reads],
+            try_get_buffer=lambda name: SimpleNamespace(
+                layout=SimpleNamespace(size=sizes[name])
+            ),
         )
 
     def _read(self, name="w"):
@@ -537,24 +541,33 @@ class TestPartialLxReadOfAnInput(TestCase):
         return MemoryDep(name, index, (self.d0, self.d1), (512, 128))
 
     def test_a_whole_read_of_a_declared_dim_at_its_maximum_is_partial(self):
-        from torch_spyre._inductor.scratchpad.utils import has_partial_lx_read
+        from torch_spyre._inductor.scratchpad.utils import partial_lx_read_names
 
         # The read covers 512 rows; the buffer has s15 (declared, max 512): the
         # judge cannot prove the two equal, so it calls the read partial.
-        graph = self._graph([self.s15, 128], [self._read()])
-        self.assertTrue(has_partial_lx_read(graph, "w"))
+        graph = self._graph({"w": [self.s15, 128]}, [self._read()])
+        self.assertEqual(partial_lx_read_names(graph), {"w"})
 
     def test_a_whole_read_of_a_static_buffer_is_not_partial(self):
-        from torch_spyre._inductor.scratchpad.utils import has_partial_lx_read
+        from torch_spyre._inductor.scratchpad.utils import partial_lx_read_names
 
-        graph = self._graph([512, 128], [self._read()])
-        self.assertFalse(has_partial_lx_read(graph, "w"))
+        graph = self._graph({"w": [512, 128]}, [self._read()])
+        self.assertEqual(partial_lx_read_names(graph), set())
 
-    def test_reads_of_other_buffers_are_not_considered(self):
-        from torch_spyre._inductor.scratchpad.utils import has_partial_lx_read
+    def test_each_buffer_is_judged_by_its_own_reads_in_one_pass(self):
+        from torch_spyre._inductor import pass_utils
+        from torch_spyre._inductor.scratchpad.utils import partial_lx_read_names
 
-        graph = self._graph([self.s15, 128], [self._read("other")])
-        self.assertFalse(has_partial_lx_read(graph, "w"))
+        traced: list[int] = []
+        sizes = {"w": [self.s15, 128], "x": [512, 128], "y": [512, 128]}
+        graph = self._graph(
+            sizes, [self._read("w"), self._read("x"), self._read("y")], traced
+        )
+        for op in graph.operations:
+            pass_utils.invalidate_op_read_writes(op)
+        self.assertEqual(partial_lx_read_names(graph), {"w"})
+        # One trace per op, however many buffers are judged.
+        self.assertEqual(len(traced), 3)
 
 
 class TestBackGapProducingBufferExclusion(TestCase):

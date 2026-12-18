@@ -833,6 +833,7 @@ class TestEmptyLxEligibility(unittest.TestCase):
                 "value",
                 [0, 1],
                 served_reads=1,
+                partial_lx_reads=frozenset(),
                 span=(0, 1),
                 mutated_buffers=set(),
                 division_is_fixed=False,
@@ -882,6 +883,7 @@ class TestMutatedInputLxEligibility(unittest.TestCase):
                             "value",
                             [0, 1],
                             served_reads=1,
+                            partial_lx_reads=frozenset(),
                             span=(0, 1),
                             mutated_buffers={"value"},
                             division_is_fixed=division_is_fixed,
@@ -895,6 +897,7 @@ class TestMutatedInputLxEligibility(unittest.TestCase):
                     "value",
                     [0, 1],
                     served_reads=1,
+                    partial_lx_reads=frozenset(),
                     span=(0, 1),
                     mutated_buffers={"other"},
                     division_is_fixed=False,
@@ -923,6 +926,7 @@ class TestServedReadsGate(unittest.TestCase):
                 "value",
                 [0],  # one flat use: the reader inside the loop
                 served_reads=served_reads,
+                partial_lx_reads=frozenset(),
                 span=(0, 1),
                 mutated_buffers=set(),
                 division_is_fixed=False,
@@ -939,6 +943,57 @@ class TestServedReadsGate(unittest.TestCase):
         ):
             self.assertEqual(reason(3), "index tensor or indirectly accessed")
             self.assertEqual(reason(0), self._GATE)
+
+    def test_a_partial_lx_read_refuses_only_what_the_served_count_admits(self):
+        """``partial_lx_reads`` (the judge's rule, until #7370) refuses an input
+        only when the served count admits it and the flat count would not, so
+        every input the flat count already admitted is judged as on main."""
+        allocator = ScratchpadAllocator(FirstFitLayoutSolver, 2**20)
+        graph = SimpleNamespace(
+            try_get_buffer=lambda _name: SimpleNamespace(
+                layout=_fixed_tiled_layout((64, 64))
+            )
+        )
+
+        def reason(uses, served_reads):
+            return allocator._input_residency_reason(
+                graph,
+                "value",
+                uses,
+                served_reads=served_reads,
+                partial_lx_reads={"value"},
+                span=(0, 1),
+                mutated_buffers=set(),
+                division_is_fixed=False,
+            )
+
+        # The check after the partial-read check answers, so it passed.
+        after = "read after in-place mutation"
+        with (
+            patch.object(
+                allocator_module, "clone_at_graph_boundaries", return_value=True
+            ),
+            patch.object(
+                allocator, "_is_index_or_indirectly_accessed", return_value=False
+            ),
+            patch.object(
+                allocator_module, "_extern_kernel_in_live_range", return_value=False
+            ),
+            patch.object(
+                allocator_module.GraphEditor,
+                "all_uses_are_rewritable",
+                return_value=True,
+            ),
+            patch.object(
+                allocator_module, "buffer_not_read_in_full", return_value=False
+            ),
+            patch.object(allocator_module, "_read_after_mutation", return_value=True),
+        ):
+            # One flat use, read on 4 trips: admitted by the served count only.
+            self.assertEqual(reason([0], 3), "partial/offset read")
+            # Two flat uses: the flat count already admits it.
+            self.assertEqual(reason([0, 1], 1), after)
+            self.assertEqual(reason([0, 1], 5), after)
 
     def test_an_intermediate_read_every_trip_passes_the_untiled_bar(self):
         allocator = ScratchpadAllocator(FirstFitLayoutSolver, 2**20)

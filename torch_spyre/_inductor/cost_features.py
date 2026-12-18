@@ -50,10 +50,10 @@ from .pass_counters import (
 from .pass_utils import (
     apply_splits_from_index_coeff,
     device_coordinates,
+    estimated_transfers,
     indirect_info_from_op,
     iteration_space_from_op,
     loop_var_ranges_from_dim_hints,
-    estimated_transfers,
     op_read_writes,
 )
 
@@ -310,8 +310,9 @@ def _committed_access(op, dep) -> tuple[int, bool]:
     The factor is :func:`pass_utils.estimated_transfers` of the levels at which
     the access does not advance (:func:`loop_facts.repeating_levels`): the rule of
     :func:`loop_facts.access_transfers`, each level's trip count estimated on its
-    own, the same count the LX planner's served reads use. The flag says whether some level's loop
-    variable moves the access, which is what loop delivery needs.
+    own, the same count the LX planner's served reads use. The flag says whether
+    some level's loop variable moves the access, which is what loop delivery
+    needs.
 
     In a committed loop the loop variable is what moves an address: only
     ``for_each_tile_lowering`` and ``loop_tiling_lowering`` stamp a loop, the

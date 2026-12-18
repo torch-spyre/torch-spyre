@@ -941,6 +941,8 @@ class TestForEachTileE2E(_DynamoResetTestCase):
         keeps the flat count, so ``pool``'s one use serves no read and stays in
         HBM. When issue #7373 is fixed, this becomes the placement path's
         test."""
+        # TODO(#7373): once the co-optimizer prices lost cores, it uses the
+        # served count, and this asserts what the placement test does.
         reasons, served, placed = self._plan_a_loop_invariant_gather(co_optimizing=True)
         self.assertIn("no consumer reads it from LX", reasons)
         # A refused input gets no clone, so the planner builds no buffer for it.

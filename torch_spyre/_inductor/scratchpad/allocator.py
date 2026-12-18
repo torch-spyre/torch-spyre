@@ -18,7 +18,7 @@ import math
 import time
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass, replace
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, Callable, cast, NamedTuple, Optional
@@ -118,7 +118,7 @@ from torch_spyre._inductor.scratchpad.utils import (
     get_op_pointwise_inputs,
     buffer_not_read_in_full,
     flat_served_reads,
-    has_partial_lx_read,
+    partial_lx_read_names,
     is_empty_tiled_layout,
     get_ncores_for_buffers,
     _is_tiled_advancing,
@@ -1709,6 +1709,7 @@ class ScratchpadAllocator:
         uses: list[int],
         *,
         served_reads: int,
+        partial_lx_reads: AbstractSet[str],
         span: tuple[int, int] | None,
         mutated_buffers: Collection[str],
         ncores: Optional[dict[str, int]] = None,
@@ -1754,7 +1755,16 @@ class ScratchpadAllocator:
             return "extern kernel user or live across extern kernel"
         if not GraphEditor.all_uses_are_rewritable(graph, uses):
             return "use is not rewritable to the clone"
-        if buffer_not_read_in_full(graph, name) or has_partial_lx_read(graph, name):
+        if buffer_not_read_in_full(graph, name):
+            return "partial/offset read"
+        # TODO(#7370): one full-read rule for the gate and the post-solve judge.
+        # Until then the judge's rule (``partial_lx_reads``) also refuses an
+        # input that only the served count admits; an input the flat count
+        # admits is judged as before, so the co-optimizing path, which counts
+        # flat (#7373), is unchanged.
+        # The flat count serves no read (one use) here, so only the served
+        # count, which passed above, admits this input.
+        if name in partial_lx_reads and len(uses) <= 1:
             return "partial/offset read"
         if _read_after_mutation(graph, name, uses):
             return "read after in-place mutation"
@@ -2024,6 +2034,7 @@ class ScratchpadAllocator:
         # last read reuse the clone's slot for its own output.
         built_by_name = {b.name: b for b in buffers}
         mutated_buffers = _mutation_target_names(graph)
+        partial_lx_reads = partial_lx_read_names(graph)
         buffer_users: Optional[dict[str, list[Operation]]] = None
         operations = flat_view(graph.operations)
         for input_name in graph.graph_input_names:
@@ -2035,6 +2046,7 @@ class ScratchpadAllocator:
                 input_name,
                 uses,
                 served_reads=served_reads.get(input_name, 0),
+                partial_lx_reads=partial_lx_reads,
                 span=program.live_interval(input_name),
                 mutated_buffers=mutated_buffers,
                 ncores=ncores,
@@ -2365,6 +2377,9 @@ class ScratchpadAllocator:
                 consumer_ticks = [2 * tick + 1 for tick in original_ticks]
                 transfer_tick = consumer_ticks[0] - 1
                 transfer_ticks.append(transfer_tick)
+                # TODO(#7152): the source keeps its served_reads after its
+                # consumer reads move to the destinations, and the destination
+                # prices them flat. This path is unreachable until #7152.
                 source.uses = sorted(
                     {use for use in source.uses if use not in consumer_ticks}
                     | {transfer_tick}
@@ -5764,6 +5779,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         each child to match the parent, not by pre-rejecting here.
         """
         mutated_buffers = _mutation_target_names(graph)
+        partial_lx_reads = partial_lx_read_names(graph)
         return [
             name
             for name in graph.graph_input_names
@@ -5772,6 +5788,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 name,
                 uses_by_buffer.get(name, []),
                 served_reads=served_reads.get(name, 0),
+                partial_lx_reads=partial_lx_reads,
                 span=program.live_interval(name),
                 mutated_buffers=mutated_buffers,
                 division_is_fixed=False,
