@@ -1711,6 +1711,60 @@ class TestForEachTilePointwiseE2E(_DynamoResetTestCase):
         )
 
 
+def _attention_core(q, k, v):
+    scores = torch.matmul(q, k.transpose(-2, -1)) * 0.125
+    return torch.matmul(torch.softmax(scores, dim=-1), v)
+
+
+def _tiled_attention(q, k, v):
+    def body(_, tiles):
+        return None, _attention_core(*tiles)
+
+    _, out = for_each_tile(body, (q, k, v), dims=(0, 0, 0), tile_size=2, out_dim=0)
+    return out
+
+
+def _nested_tiled_attention(q, k, v):
+    def outer(_, batch_tiles):
+        def inner(_, head_tiles):
+            return None, _attention_core(*head_tiles)
+
+        _, out = for_each_tile(
+            inner, batch_tiles, dims=(1, 1, 1), tile_size=2, out_dim=1
+        )
+        return None, out
+
+    _, out = for_each_tile(outer, (q, k, v), dims=(0, 0, 0), tile_size=2, out_dim=0)
+    return out
+
+
+class TestForEachTileAttentionFusionE2E(_DynamoResetTestCase):
+    """Upstream's attention fusion is off in Spyre compiles (#7185): the fused op is
+    an extern kernel, which cannot run in a counted loop and is slower outside one."""
+
+    def _run(self, fn):
+        from torch._dynamo.utils import counters
+
+        args = [cached_randn((4, 4, 128, 64), differentiation=i) for i in range(3)]
+        ref = _attention_core(*(a.float() for a in args))
+        counters.clear()
+        # Caches off: a cache hit skips the joint graph passes under test.
+        with torch._inductor.config.patch(force_disable_caches=True):
+            compiled = torch.compile(fn, backend="inductor", fullgraph=True)
+            out = compiled(*(a.to(DEVICE_NAME) for a in args))
+        self.assertEqual(counters["inductor"]["fuse_attention"], 0)
+        torch.testing.assert_close(out.cpu().float(), ref, atol=2e-2, rtol=2e-2)
+
+    def test_attention_in_loop_body(self):
+        self._run(_tiled_attention)
+
+    def test_attention_in_nested_loop_body(self):
+        self._run(_nested_tiled_attention)
+
+    def test_attention_outside_loop(self):
+        self._run(_attention_core)
+
+
 class TestForEachTileNestedMapE2E(_DynamoResetTestCase):
     """Two-level nested for_each_tile, both levels pure map mode (no carry).
 
