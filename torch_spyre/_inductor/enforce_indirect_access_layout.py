@@ -38,6 +38,7 @@ from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import (
     ComputedBuffer,
     MutationLayoutSHOULDREMOVE,
+    Reduction,
     ReinterpretView,
     Scatter,
 )
@@ -521,7 +522,9 @@ def enforce_indirect_access_layout(graph: GraphLowering) -> None:
         dep_names = requirement.names
 
         op = original_op
-        if not is_scatter:
+        # A gather fused into a reduction keeps its packed index: the backend
+        # fails on a spread one (dbo-opt aborts) at every SENCORES above 1.
+        if not is_scatter and not isinstance(original_op.data, Reduction):
             op = _spread_small_gather_index(graph, op)
         if is_scatter:
             op = _materialize_unaligned_scatter_source(graph, op, dep_names)
