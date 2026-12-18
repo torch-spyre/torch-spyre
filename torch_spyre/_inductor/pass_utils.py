@@ -93,6 +93,7 @@ from .constants import (
     INDEX_MASKING_OPS,
     INDIRECT_RELAYOUT_ATTR,
     K_FAST_REDUCTION_OPS,
+    K_FAST_TOPK_OPS,
     MATMUL_REDUCTION_OPS,
     REDUCTIONS_NON_STICK_DIM_ONLY,
     RESTICKIFY_SUPPORTED_DEVICE_DTYPES,
@@ -5054,6 +5055,7 @@ def is_k_fast_reduction(reduction_type: str) -> bool:
         reduction_type in MATMUL_REDUCTION_OPS
         or (config.k_fast_plain_reductions and reduction_type in K_FAST_REDUCTION_OPS)
         or (config.k_fast_conv2d and reduction_type == CONV2D_FWD_OP)
+        or (config.k_fast_topk and reduction_type in K_FAST_TOPK_OPS)
     )
 
 
@@ -5063,17 +5065,29 @@ def _is_k_fast_op(op: Operation) -> bool:
     return is_k_fast_reduction(op.data.reduction_type)
 
 
-def _k_fast_dim(
-    op: Operation, splits: dict[sympy.Symbol, int]
-) -> Optional[sympy.Symbol]:
-    """The loop whose slices K-fast puts on adjacent cores, if ``op`` has one.
+def _k_fast_indexed(op: Operation) -> Optional[frozenset[sympy.Symbol]]:
+    """Loops that ``split_reduction_dim`` skips to find ``op``'s K-fast loop.
 
-    Codegen (``spyre_kernel._finalize_core_mapping``) uses the same rule.
+    topk splits k, which no input indexes, so these are the loops its inputs
+    index. For the other ops they are the loops the output indexes. None if
+    ``op`` gets no K-fast order. Codegen (``spyre_kernel._finalize_core_mapping``)
+    uses the same rule.
     """
     if not _is_k_fast_op(op):
         return None
-    write = next(iter(op_read_writes(op).writes))
-    return split_reduction_dim(splits, write.index.free_symbols)
+    read_writes = op_read_writes(op)
+    if op.data.reduction_type in TOPK_OPS:
+        reads = [read for read in read_writes.reads if isinstance(read, MemoryDep)]
+        return frozenset().union(*(read.index.free_symbols for read in reads))
+    return frozenset(next(iter(read_writes.writes)).index.free_symbols)
+
+
+def _k_fast_dim(
+    op: Operation, splits: dict[sympy.Symbol, int]
+) -> Optional[sympy.Symbol]:
+    """The loop whose slices K-fast puts on adjacent cores, if ``op`` has one."""
+    indexed = _k_fast_indexed(op)
+    return None if indexed is None else split_reduction_dim(splits, indexed)
 
 
 def is_topk(op: Operation) -> bool:
@@ -5291,7 +5305,8 @@ class _ViewPrep:
     num_stick_dim: Optional[int]
     num_stick: int
     num_stick_stride: int
-    k_fast: bool
+    # _k_fast_indexed(op): None unless the op gets the K-fast order.
+    k_fast_indexed: Optional[frozenset[sympy.Symbol]]
     # Finished views of this ``(op, dep, buf_name)``, keyed by candidate (see
     # ``_per_core_view_from_prep``). Every prep gets its own dict.
     view_cache: dict = field(default_factory=dict, compare=False, repr=False)
@@ -5377,7 +5392,7 @@ def _prepare_per_core_view(
         num_stick_dim=num_stick_dim,
         num_stick=num_stick,
         num_stick_stride=num_stick_stride,
-        k_fast=_is_k_fast_op(op),
+        k_fast_indexed=_k_fast_indexed(op),
     )
 
 
@@ -5424,13 +5439,8 @@ def _default_core_to_slot(
     """
     iter_symbols = tuple(prep.iter_space)
     dim_splits = tuple(int(splits[sym]) for sym in iter_symbols)
-    reduced = (
-        split_reduction_dim(
-            dict(zip(iter_symbols, dim_splits)), prep.write_index.free_symbols
-        )
-        if prep.k_fast
-        else None
-    )
+    indexed, by_dim = prep.k_fast_indexed, dict(zip(iter_symbols, dim_splits))
+    reduced = None if indexed is None else split_reduction_dim(by_dim, indexed)
     contiguous_dim = None if reduced is None else iter_symbols.index(reduced)
     return core_to_slice_mapping(
         iter_symbols, dim_splits, num_cores, contiguous_dim=contiguous_dim

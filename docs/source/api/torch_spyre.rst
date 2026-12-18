@@ -774,6 +774,9 @@ Environment Variables
    * - ``SPYRE_K_FAST_CONV2D``
      - Give direct conv2d and conv1d (``SPYRE_CONV2D_DIRECT=1``) the same order
        when they split their in-channel loop (default ``1``)
+   * - ``SPYRE_K_FAST_TOPK``
+     - Give topk and the index-masking ops (keep_by_index, mask_by_index) the
+       same order when they split k (default ``1``)
    * - ``BUNDLE_SYMBOLIC_ARGS``
      - Emit LPDDR5 tensor addresses as runtime symbols rather than baked
        integers (default ``1``)
