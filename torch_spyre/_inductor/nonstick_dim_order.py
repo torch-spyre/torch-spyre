@@ -124,7 +124,6 @@ from .enforce_indirect_access_layout import (
     _insert_relayout_copy,
     _real_layout,
     _resolve_mutation_target,
-    _scatter_access_subs_and_sizes,
 )
 
 logger = get_inductor_logger("nonstick_dim_order")
@@ -571,9 +570,7 @@ def _retile_entry_per_stick(
     the indexed coordinate becomes an outer device dim. This is the layout a
     host ``[N, 1]`` input already receives.
     """
-    retiled_stl = compute_size1_restickify_target(
-        value_stl, host_layout, dep, op, indirect_sizes=sizes
-    )
+    retiled_stl = compute_size1_restickify_target(value_stl, host_layout, dep, op)
     if retiled_stl is None:
         raise Unsupported(
             f"cannot re-tile {dep.name}: no size-1 stick target for {value_stl}"
@@ -700,10 +697,10 @@ def _try_scatter_ia_constraint(
 
     buf is the scatter destination buffer (ComputedBuffer or InputBuffer); op is
     the scatter op. Uses buf.get_layout() (not _real_layout) because at phase 1
-    time buf may still have FlexibleLayout or FixedLayout — both have concrete
-    .size and .stride sufficient to extract scatter symbol sizes via
-    _scatter_access_subs_and_sizes. Returns (new_stl, pinned_positions) if a
-    shift is needed, None if already compliant or not applicable.
+    time buf may still have FlexibleLayout or FixedLayout — both have the
+    concrete .size and .stride the re-tile needs. Returns (new_stl,
+    pinned_positions) if a shift is needed, None if already compliant or not
+    applicable.
     """
     stl = _buf_stl(buf)
     if stl is None:
@@ -714,18 +711,19 @@ def _try_scatter_ia_constraint(
     write_dep = write_deps[0]
     # Use get_layout() rather than _real_layout() because at phase 1 time
     # (before finalize_layouts) dest_buf has FlexibleLayout, not FixedTiledLayout.
-    # FlexibleLayout has concrete .size and .stride, which is all we need to
-    # extract scatter symbol sizes from write_dep.index coefficients.
+    # FlexibleLayout has concrete .size and .stride, which is all the re-tile in
+    # _ia_required_stl needs.
     buf_layout = buf.get_layout()
     if buf_layout is None or not (
         getattr(buf_layout, "size", None) and getattr(buf_layout, "stride", None)
     ):
         return None
-    try:
-        access_subs, sizes = _scatter_access_subs_and_sizes(op, buf_layout, write_dep)
-    except Unsupported:
+    store = indirect_info_from_op(op).store
+    if not store.present:
         return None
-    if not access_subs:
+    try:
+        access_subs, sizes = store.markers, store.sizes
+    except Unsupported:
         return None
     try:
         write_coords = device_coordinates(stl, write_dep, sizes)
@@ -1041,11 +1039,18 @@ def _apply_correctness_constraints(
         if not hasattr(op, "data"):
             continue
 
-        indirect_dep_names, access_subs, sizes = indirect_info_from_op(op)
-        if indirect_dep_names and not isinstance(op.data, Scatter):
-            _apply_gather_ia_constraints(
-                op, indirect_dep_names, access_subs, sizes, seen, pinned_dims, log
-            )
+        if not isinstance(op.data, Scatter):
+            load = indirect_info_from_op(op).load
+            if load.names:
+                _apply_gather_ia_constraints(
+                    op,
+                    set(load.names),
+                    load.markers,
+                    load.sizes,
+                    seen,
+                    pinned_dims,
+                    log,
+                )
         if isinstance(op.data, Scatter) and isinstance(
             op.layout, MutationLayoutSHOULDREMOVE
         ):

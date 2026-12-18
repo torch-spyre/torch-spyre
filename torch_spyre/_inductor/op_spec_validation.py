@@ -53,6 +53,7 @@ from .op_spec import (
     UnimplementedOp,
     is_lx_relayout_identity,
 )
+from .padding import stick_reduction_reads_padding, write_group_elems
 
 logger = get_inductor_logger("op_spec_validation")
 
@@ -217,6 +218,49 @@ def validate_op_specs(
                 item,
                 "unexpected type in spec list",
                 f"Got {type(item).__name__}, expected OpSpec/LoopSpec/UnimplementedOp",
+                stage,
+            )
+
+
+def check_staggered_stick_reduction(op_spec: OpSpec, stage: str) -> None:
+    """A reduction over a staggered stick dim must read only its live lanes.
+
+    A staggered arrangement interleaves runs of 4 elements within each write group
+    of 64, and the backend masks one tail interval, so only an extent within 4 of a
+    multiple of 64 leaves the padding at the end (``stick_reduction_reads_padding``).
+    ``insert_ea_shuffle`` shuffles each operand that would read padding to STANDARD
+    first, so this holds for every reduction it recognizes.
+
+    ``simplify_op_spec`` calls this on every op, whatever ``SPYRE_VALIDATE_OP_SPECS``
+    says, as a wrong result would be silent. ``validate_op_specs`` would be too late:
+    by then ``_adjust_for_staggered_ea`` may have rounded a stick extent up to whole
+    write groups, hiding a partial last group.
+    """
+    if not op_spec.is_reduction:
+        return
+    output_vars = set().union(
+        *(coord.free_symbols for coord in op_spec.args[-1].device_coordinates)
+    )
+    for arg in op_spec.args[:-1]:
+        stick_vars = arg.device_coordinates[-1].free_symbols
+        if len(stick_vars) != 1:
+            continue
+        (stick_var,) = stick_vars
+        if stick_var in output_vars or stick_var not in op_spec.iteration_space:
+            continue
+        extent = sympy.sympify(op_spec.iteration_space[stick_var][0])
+        if extent.is_Integer and stick_reduction_reads_padding(
+            arg.element_arrangement, arg.device_size[-1], int(extent)
+        ):
+            group_elems = write_group_elems(
+                {arg.element_arrangement}, [arg.device_size[-1]]
+            )
+            raise OpSpecValidationError(
+                op_spec,
+                "a reduction over a staggered stick dim reads padding lanes",
+                f"{op_spec.op} over a stick dim of {extent} elements of a "
+                f"{arg.element_arrangement.name} input, which holds them in "
+                f"groups of {group_elems}",
                 stage,
             )
 
