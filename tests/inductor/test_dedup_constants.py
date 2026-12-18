@@ -115,14 +115,14 @@ class _StopBeforeDedupPasses(CustomPreSchedulingPasses):
     @override
     def __call__(self, graph: GraphLowering) -> None:
         # Import here so we don't shadow module-level names.
-        from torch_spyre._inductor.loop_node import build_pending_loop_nodes
-        from torch_spyre._inductor.passes import (
-            _flat_operations,
-            _get_pass_name,
-            _operations_have_spyre_device,
+        from torch_spyre._inductor.loop_node import (
+            GuardedOperations,
+            build_pending_loop_nodes,
+            flat_view,
         )
+        from torch_spyre._inductor.passes import _operations_have_spyre_device
 
-        if not _operations_have_spyre_device(graph.operations):
+        if not _operations_have_spyre_device(flat_view(graph.operations)):
             return
 
         assert self.test_callback is not None, "test_callback not installed"
@@ -139,13 +139,19 @@ class _StopBeforeDedupPasses(CustomPreSchedulingPasses):
         except StopIteration:
             raise AssertionError("dedup_and_promote_constants missing from pipeline")
 
-        # Run everything before dedup as the pipeline does: each pass under
-        # the flat view (a pass never sees the raw nested list), then the
-        # loop nodes it left pending are built. No extra observers.
-        for pass_fn in pass_list[:dedup_idx]:
-            with _flat_operations(graph, _get_pass_name(pass_fn)):
+        # Run everything before dedup as the pipeline does: under the guarded
+        # container (a pass names its read), each pass followed by building
+        # the loop nodes it left pending. No extra observers. The callback
+        # gets the real list back.
+        guard = GuardedOperations(graph.operations)
+        graph.operations = guard
+        try:
+            for pass_fn in pass_list[:dedup_idx]:
                 pass_fn(graph)
-            build_pending_loop_nodes(graph)
+                assert graph.operations is guard, "a pass rebound graph.operations"
+                build_pending_loop_nodes(graph)
+        finally:
+            graph.operations = guard.real
 
         # Hand off to the test. Access via type() so Python does not
         # bind self as the first positional arg to a function stored
@@ -1339,7 +1345,7 @@ class TestBuildReverseConsumerIndex(unittest.TestCase):
 
 class TestDedupConstantsWithLoopNodes(_PassLevelBase):
     """The pass on a graph that holds ``LoopNode``s, reached the way production
-    reaches it: ``_flat_operations`` puts an ``OpsView`` over the nested list.
+    reaches it: under the ``GuardedOperations`` the pipeline installs.
 
     The pass used to run on the expanded list because the view could not express
     its whole-graph hoist (it would move a constant to the head of its own body).
@@ -1366,11 +1372,11 @@ class TestDedupConstantsWithLoopNodes(_PassLevelBase):
         return found
 
     def _run_pass_on_view(self, graph: GraphLowering):
-        """Run the pass under the same view ``_flat_operations`` installs."""
-        from torch_spyre._inductor.loop_node import OpsView
+        """Run the pass under the container the pipeline installs."""
+        from torch_spyre._inductor.loop_node import GuardedOperations
 
         real = graph.operations
-        graph.operations = OpsView(real)
+        graph.operations = GuardedOperations(real)
         try:
             dedup_and_promote_constants(graph)
         finally:

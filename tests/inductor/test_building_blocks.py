@@ -701,6 +701,57 @@ class TestBuildingBlocks(unittest.TestCase):
         )
 
     @mock.patch(
+        "torch_spyre._inductor.decompositions._sdpa_kv_block_sizes",
+        new=lambda _: [64],
+    )
+    # patch the cpsat time to bypass the CI job stall timeout
+    @config.patch(
+        {
+            "cpsat_time_limit_seconds": 30,
+        }
+    )
+    def test_noncontiguous_kv_prefix_direct_read_respects_span_limit(self):
+        """A direct read held past the per-core span limit keeps its staging copy.
+
+        Work division checks the limit against the copy; the direct read addresses
+        the source, which can sweep further per core. A 1-byte limit forces the
+        proof's span check to decline, and the result is still correct.
+        """
+        from torch_spyre._inductor import read_copy_elision
+
+        torch._dynamo.reset_code_caches()
+        torch._inductor.codecache.FxGraphCache.clear()
+        prove = read_copy_elision._prove_matmul_direct_read
+        details = []
+
+        def record_detail(consumer, copy_op, record):
+            direct_op, detail = prove(consumer, copy_op, record)
+            details.append(detail)
+            return direct_op, detail
+
+        with (
+            mock.patch.object(
+                read_copy_elision, "_direct_read_span_limit", return_value=1
+            ),
+            mock.patch.object(
+                read_copy_elision,
+                "_prove_matmul_direct_read",
+                side_effect=record_detail,
+            ),
+        ):
+            self._run_granite_gqa_with_finite_broadcast_mask(
+                LQ=128,
+                LK=128,
+                kv_padding=64,
+            )
+
+        self.assertTrue(details, "expected a direct-read proof attempt")
+        self.assertTrue(
+            any("per-core span" in detail for detail in details),
+            f"the span check did not decline the direct read: {details}",
+        )
+
+    @mock.patch(
         "torch_spyre._inductor.decompositions._sdpa_query_tile_sizes",
         new=lambda _: [64],
     )

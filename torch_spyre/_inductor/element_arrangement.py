@@ -22,10 +22,11 @@ raises Unsupported when not compatible. It runs after
 after ``insert_restickify``. It finds the ops that mix STANDARD and
 staggered operands and not broadcast (layout propagation case 3.3), the copies
 from a DL16_TO_FP32 operand into a mutation target short of whole stick pairs,
-and the reductions along the stick of a staggered operand whose live elements
-coordinate masking cannot select. It inserts a shuffle op for each EA mismatched
-operand. The committed output EA is retained, so layouts are not re-propagated.
-It first marks all such ops, then inserts the shuffles.
+the reductions along the stick of a staggered operand whose live elements
+coordinate masking cannot select, and the matmuls whose staggered operands cannot
+be read in place. It inserts a shuffle op for each EA mismatched operand. The
+committed output EA is retained, so layouts are not re-propagated. It first marks
+all such ops, then inserts the shuffles.
 """
 
 import sympy
@@ -55,6 +56,7 @@ from .loop_node import all_ops, flat_view, move_before
 from .pass_utils import (
     concretize_expr,
     drop_loop_terms,
+    identify_matmul_inputs,
     indirect_info_from_op,
     is_scan,
     is_topk,
@@ -480,6 +482,41 @@ def _copies_into_partial_stick_pair(
     return write_group_shortfall(op, out_layout, group_elems) is not None
 
 
+def _matmul_shuffle_targets(
+    op, stls: dict[str, SpyreTensorLayout], out_ea: ElementArrangement
+) -> dict[str, ElementArrangement]:
+    """Operands of a matmul to shuffle to STANDARD.
+
+    A staggered x is shuffled: its K order would pair its elements with the wrong
+    rows of y. A y staggered along N is read in place when the output carries its
+    arrangement (``_matmul_output_arrangement`` in layout propagation), since each
+    output column comes from one column of y; otherwise it is shuffled too.
+    """
+    (out_dep,) = op.get_read_writes().writes
+    x_dep, y_dep = identify_matmul_inputs(_memory_reads(op), out_dep)
+    targets = {}
+    for dep in (x_dep, y_dep):
+        stl = stls.get(dep.name)
+        if stl is None or stl.element_arrangement == EA.STANDARD or _is_broadcast(stl):
+            continue
+        keeps_order = (
+            dep is y_dep
+            and dep.name != x_dep.name
+            and stl.element_arrangement == out_ea
+        )
+        if not keeps_order:
+            targets[dep.name] = EA.STANDARD
+    # Layout propagation gives the output y's arrangement only when y is read in
+    # place (``_matmul_output_arrangement``), so the two must agree here.
+    y_stl = stls.get(y_dep.name)
+    assert out_ea == EA.STANDARD or (
+        y_dep.name not in targets
+        and y_stl is not None
+        and y_stl.element_arrangement == out_ea
+    ), f"{op.get_name()}: a {out_ea.name} matmul output needs y in {out_ea.name}"
+    return targets
+
+
 def _without_constants(
     graph: GraphLowering, stls: dict[str, SpyreTensorLayout]
 ) -> dict[str, SpyreTensorLayout]:
@@ -507,7 +544,7 @@ def _mark_mismatched_ea(
         ):
             continue
         out_stl = _committed_stl(graph, op.get_name())
-        indirect_names, _, _ = indirect_info_from_op(op)
+        indirect_names = indirect_info_from_op(op).layout_side.names
         stls = _operand_stls(graph, op, indirect_names)
         if out_stl is None:
             continue
@@ -587,6 +624,17 @@ def _mark_mismatched_ea(
                 "output_holds_partial_stick_pair",
             )
             marked.append((op, targets))
+            continue
+        if isinstance(op.data, Reduction) and op.data.reduction_type == BATCH_MATMUL_OP:
+            targets = _matmul_shuffle_targets(
+                op, stls_no_const, out_stl.element_arrangement
+            )
+            reason = "matmul_needs_STANDARD" if targets else "matmul_no_shuffle"
+            _log_ea_decision(
+                op_name, op_type, out_shape, out_ea, in_str, targets, reason
+            )
+            if targets:
+                marked.append((op, targets))
             continue
         if len(stls) < 2:
             continue
