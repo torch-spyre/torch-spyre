@@ -49,8 +49,8 @@ EOF
   'run_mode', 'tensor_parallel', 'x-aiops.trace_window')`, while `arch`, `machine` and
   `machine_notes` stayed out of the hash as run context.
 - Real `vllm bench serve` output carries **no version field** (checked against an actual
-  `bench_allseq_c5.json` and against `vllm/benchmarks/serve.py`), which is why
-  `producer.harness_version` is authored rather than extracted — and why the SGLang adapter's
-  `$.sglang_version` is marked as an unverified placeholder.
+  `bench_allseq_c5.json` and against `vllm/benchmarks/serve.py`), which is why the format has no
+  harness-version field: nothing produces it, so it could only be hand-fed. A team that wants it
+  writes `run_props: {"harness_version": "…"}`, which needs no schema change.
 
 No converter or dashboard code is included: this is the format only.

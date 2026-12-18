@@ -52,8 +52,7 @@
       "aliases": ["host", "hostname", "node"],
       "description": "the host that measured it; two hosts of one configuration stay one series" },
     { "name": "machine_notes", "type": "string", "role": "context" },
-    { "name": "harness_version", "type": "string", "role": "context",
-      "description": "UNDER REVIEW: a harness upgrade that changes scheduling arguably changes what is measured. See the proposal's open question." },
-    { "name": "image", "type": "string", "role": "context" }
+    { "name": "image", "type": "string", "role": "context",
+      "description": "the build measured; the upload already names an artifact or image, so this is rarely authored" }
   ]
 }

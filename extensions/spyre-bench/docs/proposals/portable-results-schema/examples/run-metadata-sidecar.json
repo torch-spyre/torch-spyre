@@ -3,7 +3,6 @@
   "kind": "RunMetadata",
   "producer": {
     "harness": "vllm",
-    "harness_version": "0.11.0",
     "command": "vllm serve unsloth/gpt-oss-20b-BF16 --tensor-parallel-size 4 --max-model-len 32768 --max-num-seqs 32"
   },
   "defaults": {
