@@ -20,7 +20,6 @@
           "minLength": 1,
           "maxLength": 64
         },
-        "harness_version": { "type": "string", "maxLength": 64 },
         "adapter": {
           "description": "The ResultsAdapter that produced this file, when it was not written directly.",
           "type": "string",
@@ -144,7 +143,7 @@
     {
       "apiVersion": "bench/v1alpha1",
       "kind": "BenchmarkResults",
-      "producer": { "harness": "vllm", "harness_version": "0.11.0" },
+      "producer": { "harness": "vllm" },
       "defaults": {
         "backend": "spyre",
         "props": { "model": "unsloth/gpt-oss-20b-BF16", "run_mode": "serving", "tensor_parallel": 4 },

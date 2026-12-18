@@ -3,7 +3,6 @@
   "kind": "BenchmarkResults",
   "producer": {
     "harness": "vllm",
-    "harness_version": "0.11.0",
     "command": "vllm bench serve --model unsloth/gpt-oss-20b-BF16 --dataset-name custom --max-concurrency $C"
   },
   "defaults": {

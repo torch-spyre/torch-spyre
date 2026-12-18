@@ -133,7 +133,6 @@ Schema and validation from the machinery that already exists (`spyre-bench gen-s
   "kind": "BenchmarkResults",
   "producer": {
     "harness": "vllm",
-    "harness_version": "0.11.0",
     "command": "vllm bench serve --model ... --max-concurrency 5"
   },
   "defaults": {
@@ -320,7 +319,7 @@ Applied:
 | `concurrency`, `num_prompts`, `input_len`, `output_len` | `props` | change the workload |
 | `dataset`, `machine_config` | `props` | one model on two datasets is two trend lines |
 | `arch`, `machine`, `machine_notes` | `run_props` | two hosts of one configuration are one series |
-| `harness_version`, `image`, `run.repeat_count` | `run_props` | describe the run, not the measurement |
+| `run.repeat_count`, `image` | `run_props` | describe the run, not the measurement |
 
 The failure mode in each direction is worth stating plainly, because neither is loud:
 
@@ -329,10 +328,11 @@ The failure mode in each direction is worth stating plainly, because neither is 
 - **A dimension wrongly in `run_props`** merges measurements that are not comparable into one
   series, which reads as variance.
 
-**Open question for review:** `harness_version` is in `run_props` above, but a vLLM upgrade that
-changes scheduling genuinely changes what is measured. The engine's own answer is that a profiled
-run "is not the same measurement as an unprofiled one even though it shares the benchmark id", kept
-as a run property. Do we follow that, or is `harness_version` identity?
+Note that the harness version is deliberately **not** a field here. Nothing produces it — real
+`vllm bench serve` output has no version field at all — so it could only be hand-fed, which is the
+problem this proposal exists to remove, and the upload already names the artifact or image that
+pins the build. A team that wants it anyway writes `run_props: {"harness_version": "0.11.0"}`,
+which needs no schema change: that is what open dicts are for.
 
 ## A vocabulary, not a restriction
 
@@ -418,12 +418,12 @@ Worth being explicit, because "the harness reports it" is often false:
 | launch params (`tensor_parallel`, `max_model_len`, `max_num_seqs`, …) | the team's post-process, from what its launch script knows | **no** — the bench client never sees how the server was started |
 | `dataset`, `machine_config` | the team's post-process | **no** |
 | team-specific dimensions (`kv_cache_dtype`, `x-<team>.*`, …) | the team's post-process | **no** — and this is why they post-process at all |
-| `producer.harness_version` | the team's post-process, from `vllm.__version__` / `sglang.__version__` | **no** — verified: real `vllm bench serve` output has no version field at all |
 | `arch`, `machine`, `machine_notes` | the team's post-process, or the dashboard form | **no** |
 | `name`, `run.repeat_count`, `source_file`, `upload_id` | spyre-bench and the ingest | derived, never authored |
 
-`harness_version` is authored **once**, in `producer.harness_version`; the converter copies it into
-`run_props`. A producer never writes it in both places.
+Everything a team must author is something its launch script already knows. Nothing in the format
+has to be looked up, and no field exists that only a human could fill in — a field like that would
+reintroduce the manual entry this proposal removes, which is why the harness version is not one.
 
 ## Review questions
 
@@ -435,8 +435,7 @@ Worth being explicit, because "the harness reports it" is often false:
    breaking change to `--out` consumers; or **(b)** it keeps emitting ingest rows and the envelope
    gets its own reader alongside, which is non-breaking but means two paths into the store.
    Recommendation: (a), with the old shape kept behind a flag for one release.
-1. Is the `props` / `run_props` rule above the right line, and is `harness_version` on the right
-   side of it?
+1. Is the `props` / `run_props` rule above the right line?
 2. Should an unknown prop name warn (proposed) or fail? Warning keeps teams unblocked; failing
    keeps the vocabulary clean.
 3. Is `x-<team>.` the right escape hatch for private dimensions, or should everything be registered?

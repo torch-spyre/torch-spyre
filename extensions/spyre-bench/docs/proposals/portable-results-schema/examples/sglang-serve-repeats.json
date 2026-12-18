@@ -3,7 +3,6 @@
   "kind": "BenchmarkResults",
   "producer": {
     "harness": "sglang",
-    "harness_version": "0.4.6",
     "command": "python -m sglang.bench_serving --backend sglang --num-prompts 200 --max-concurrency 8"
   },
   "defaults": {
