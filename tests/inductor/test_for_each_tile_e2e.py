@@ -80,6 +80,8 @@ from for_each_tile_fixtures import (
     EXPERT_TOKEN_TILE,
     nested_expert_weight_tile_fn,
     nested_expert_weight_tile_reference,
+    routed_expert_scale_fn,
+    routed_expert_scale_reference,
     B,
     COLS,
     ROWS,
@@ -2064,6 +2066,36 @@ class TestNestedTileReadElisionE2E(_DynamoResetTestCase):
             ["Pointwise"],
             "the per-trip tile copy should be the only reader of the weight",
         )
+
+
+class TestSubStickAdvanceReadElisionE2E(_DynamoResetTestCase):
+    """A loop's direct read must not advance inside a stick.
+
+    ``routed_expert_scale_fn`` reads expert ``e``'s column of a ``[T, E]`` route
+    each trip. The route's stick holds all ``E`` experts, so a direct read would
+    advance one element per trip, which codegen cannot apply: every trip would
+    read expert 0 (the Qwen4 dense MoE prefill, hf-adapters#875). The expert-major
+    copy must stay, and the result must weight each expert by its own column.
+
+    Expert ``e``'s weight is ``(e + 1) / E``, so reading column 0 every trip
+    gives ``x`` instead of ``2.5 * x``.
+    """
+
+    T, H, E = 128, 128, 4
+
+    def test_sub_stick_advance_keeps_the_copy(self):
+        x = cached_xavier((self.T, self.H))
+        route = (
+            ((torch.arange(self.E) + 1) / self.E).expand(self.T, -1).to(torch.float16)
+        )
+        with torch._inductor.config.patch(force_disable_caches=True):
+            got = torch.compile(routed_expert_scale_fn, fullgraph=True, dynamic=False)(
+                x.to(DEVICE_NAME), route.to(DEVICE_NAME)
+            )
+        expected = routed_expert_scale_reference(
+            dl16_round(x.float()), route.float(), round_fn=dl16_round
+        )
+        torch.testing.assert_close(got.cpu().float(), expected, atol=1e-2, rtol=1e-2)
 
 
 class _CollectRegions(CustomPreSchedulingPasses):

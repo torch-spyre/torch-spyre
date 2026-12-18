@@ -5028,6 +5028,65 @@ class TestReadCopyElisionProof(unittest.TestCase):
 
         self.assertEqual(_loop_advance_bound(op, dep), (0, 8192))
 
+    # Device layouts of the reads the post-layout proof sees, as recorded on Spyre.
+    # A [T=128, E=4] fp16 route: one stick per token holds every expert.
+    _ROUTE_2D = ([1, 128, 64], [4, 4, 1], {(0, 2): 4, (1,): 128})
+    # The same route uploaded as [T, E, 1]: each weight starts its own stick.
+    _ROUTE_3D = ([4, 1, 128, 64], [1, 0, 4, 0], {(0,): 4, (1, 3): 1, (2,): 128})
+    # A [E=4, K=128, N=128] expert pool from dma_moe_expert_weight_to_spyre.
+    _EXPERT_POOL = (
+        [4, 128, 2, 64],
+        [16384, 128, 64, 1],
+        {(0,): 4, (1,): 128, (2, 3): 128},
+    )
+
+    @staticmethod
+    def _layout(device_size, stride_map, valid):
+        from torch_spyre._C import SpyreTensorLayout
+
+        return SpyreTensorLayout(
+            device_size, stride_map, DataFormats.SEN169_FP16, valid
+        )
+
+    def test_sub_stick_loop_advance_is_rejected(self):
+        # Each expert trip reads the next column of the route, one element along
+        # its stick. Codegen applies a loop advance in whole sticks only (a stick
+        # dim is never coarse-tiled), so every trip would read expert 0 (#7339).
+        from torch_spyre._inductor.read_copy_elision import _sub_stick_loop_advance
+
+        d0 = sympy.Symbol("d0", integer=True)
+        op, dep, _ = self._looped_read(
+            lambda u: 4 * d0 + u, Integer(4), var_names=(d0,), size=(Integer(128),)
+        )
+
+        self.assertIsNotNone(
+            _sub_stick_loop_advance(op, dep, self._layout(*self._ROUTE_2D))
+        )
+
+    def test_whole_stick_loop_advances_are_accepted(self):
+        # The same host index advances whole sticks when each weight has its own
+        # stick, and an expert-pool slice advances whole experts: both stay
+        # elidable (the RFC48 sparse-MoE expert weights).
+        from torch_spyre._inductor.read_copy_elision import _sub_stick_loop_advance
+
+        d0, d1 = sympy.symbols("d0 d1", integer=True)
+        op, dep, _ = self._looped_read(
+            lambda u: 4 * d0 + u, Integer(4), var_names=(d0,), size=(Integer(128),)
+        )
+        self.assertIsNone(
+            _sub_stick_loop_advance(op, dep, self._layout(*self._ROUTE_3D))
+        )
+
+        op, dep, _ = self._looped_read(
+            lambda u: 16384 * u + 128 * d0 + d1,
+            Integer(4),
+            var_names=(d0, d1),
+            size=(Integer(128), Integer(128)),
+        )
+        self.assertIsNone(
+            _sub_stick_loop_advance(op, dep, self._layout(*self._EXPERT_POOL))
+        )
+
     @staticmethod
     def _looped_read(index, trips, *, var_names=(), size=()):
         """A stub op in a one-level loop (variable ``u0``) and its read of ``weight``

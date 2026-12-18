@@ -433,6 +433,37 @@ def nested_expert_weight_tile_reference(
     return out
 
 
+def routed_expert_scale_fn(x: torch.Tensor, route: torch.Tensor) -> torch.Tensor:
+    """Map over experts: ``acc += x * route[:, e]``, from a 2-D ``[T, E]`` route.
+
+    The expert-major copy of ``route`` (the dense MoE prefill's relayout) puts
+    each token's weight at the start of its own stick; a direct read of ``route``
+    instead advances one element along its stick dim per expert, which the
+    codegen cannot apply (#7339).
+    """
+    per_expert = route[..., None].permute(1, 0, 2).contiguous()
+
+    def expert_body(acc, tiles):
+        (weight,) = tiles
+        return acc + x * weight.squeeze(0), None
+
+    out, _ = for_each_tile(
+        expert_body, (per_expert,), dims=(0,), tile_size=1, init=torch.zeros_like(x)
+    )
+    return out
+
+
+def routed_expert_scale_reference(
+    x: torch.Tensor, route: torch.Tensor, round_fn=lambda t: t
+) -> torch.Tensor:
+    """The same accumulation in eager Python; ``round_fn`` rounds the carry after
+    every add, as the device stores it between trips."""
+    out = torch.zeros_like(x)
+    for e in range(route.shape[1]):
+        out = round_fn(out + round_fn(x * route[:, e, None]))
+    return out
+
+
 B = 2
 
 

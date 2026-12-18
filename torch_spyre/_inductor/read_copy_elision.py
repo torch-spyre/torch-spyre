@@ -47,6 +47,7 @@ from .loop_facts import (
 )
 from .pass_utils import copy_op_metadata
 from .loop_node import all_ops, flat_view, inherit_loop_membership, remove_op
+from .views import tiling_expr_to_device_expr
 from .pass_utils import (
     _per_core_view_on_buf,
     commit_iteration_space_ownership,
@@ -196,6 +197,42 @@ def _loop_advance_bound(op: ComputedBuffer, dep: MemoryDep) -> tuple[int, int] |
         lo += min(0, delta)
         hi += max(0, delta)
     return lo, hi
+
+
+def _sub_stick_loop_advance(
+    op: ComputedBuffer, dep: MemoryDep, device_layout
+) -> str | None:
+    """Why the per-trip advance of read ``dep`` cannot be applied, or ``None``.
+
+    Codegen moves a looped read by whole sticks: the base coordinates pin the loop
+    variables to trip 0 (``per_trip_index``) and each level's advance is projected
+    to device elements, which nothing steps along the stick dim
+    (``ktir._advance``). An advance that lands inside a stick is dropped, so every
+    trip would read trip 0's elements. A staged copy can place each trip's slice
+    at the start of a stick; a direct read of a source whose stick packs several
+    trips' elements (a ``[T, E]`` route read one expert per trip) cannot.
+    """
+    try:
+        steps = read_advance(op, dep)
+    except Unsupported:
+        return "the loop advance has no single step"
+    per_stick = int(device_layout.elems_per_stick())
+    device_size = [int(s) for s in device_layout.device_size]
+    stride_map = [int(s) for s in device_layout.stride_map]
+    for level, step in enumerate(steps):
+        if step == 0:
+            continue
+        trip = sympy.Symbol(f"_trip{level}", integer=True)
+        device_step = tiling_expr_to_device_expr(
+            device_size, stride_map, sympy.sympify(step) * trip
+        ).coeff(trip)
+        device_step = _static_int(device_step)
+        if device_step is None or device_step % per_stick:
+            return (
+                f"level {level} advances {step} source elements, {device_step} "
+                f"device elements: not a whole number of {per_stick}-element sticks"
+            )
+    return None
 
 
 def _direct_read_span_limit() -> int:
@@ -439,6 +476,12 @@ def _prove_matmul_direct_read(
             f"direct-source per-core span {span} bytes exceeds the "
             f"{_direct_read_span_limit()}-byte limit the staged copy respected"
         )
+
+    sub_stick = _sub_stick_loop_advance(
+        direct_op, source_dep, source_layout.device_layout
+    )
+    if sub_stick is not None:
+        return None, f"direct source advance moves within a stick: {sub_stick}"
 
     local_bounds = _affine_bounds(source_dep, loop_vars)
     advance_bounds = _loop_advance_bound(direct_op, source_dep)
