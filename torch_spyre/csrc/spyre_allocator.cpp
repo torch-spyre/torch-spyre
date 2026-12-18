@@ -300,7 +300,7 @@ c10::DataPtr SpyreAllocator::allocateShardedStorage(
     int64_t shard_dim, uint32_t logical_chunks, uint64_t shard_device_bytes) {
   TORCH_CHECK(shard_device_bytes != 0,
               "sharded storage requires nonzero shard bytes");
-  TORCH_CHECK(logical_chunks == 8 || logical_chunks == 16,
+  TORCH_CHECK(is_supported_shard_count(logical_chunks),
               "sharded storage supports 8 or 16 shards, got ", logical_chunks);
   TORCH_CHECK(shard_device_bytes % 128 == 0,
               "sharded storage requires device-aligned shard bytes, got ",
@@ -338,7 +338,7 @@ c10::DataPtr SpyreAllocator::allocateReplicatedStorage(
     ReplicaLocality locality, uint32_t num_cores, uint64_t copy_device_bytes) {
   TORCH_CHECK(locality != ReplicaLocality::kUnified,
               "unified replicas are ordinary unified storage");
-  TORCH_CHECK(num_cores == 8 || num_cores == 16,
+  TORCH_CHECK(is_supported_shard_count(num_cores),
               "localized replicas are read by 8 or 16 cores, got ", num_cores);
   TORCH_CHECK(copy_device_bytes != 0 && copy_device_bytes % 128 == 0,
               "replica copies need nonzero device-aligned bytes, got ",

@@ -29,6 +29,12 @@
 
 namespace spyre {
 
+// The core counts sharded and localized-replica storage is allocated for.
+// Mirrors SUPPORTED_SHARD_COUNTS in torch_spyre/sharding.py: change both.
+inline bool is_supported_shard_count(int64_t count) {
+  return count == 8 || count == 16;
+}
+
 // Defined in spyre_mem.cpp: a single-shard view whose DataPtr context is the
 // SharedOwnerCtx below. Forward-declared so the ctx can point back at it.
 struct ShardViewCtx;
@@ -60,7 +66,10 @@ struct ShardViewCtx;
 //   strides (an omitted stride means contiguous), and the recorded dtype.
 //   Anything else fails closed, as does
 //   setting non-sharded storage onto a sharded tensor (a silent
-//   conversion to unified storage).
+//   conversion to unified storage). Localized replicated storage follows
+//   the same rule against ReplicatedStorageInfo (offset 0, global_shape,
+//   contiguous strides, dtype); a replicated tensor set onto other storage,
+//   or a sharded tensor set onto replicated storage, fails closed too.
 //
 // The shard table, not chunk position in some composite, defines shard
 // identity: shard i backs core i. Nothing may treat sharded storage as
