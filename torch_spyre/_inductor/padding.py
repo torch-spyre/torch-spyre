@@ -2417,7 +2417,7 @@ class DomainRangeTracer(DomainRangeSolver):
             )
 
             # If the output is padded and there is slicing on the input it means
-            # that the if there is slicing along the stiock dim, valid values
+            # that the if there is slicing along the stick dim, valid values
             # from the input can end up in the output padding
             # TODO: refine analysis to exclude non-stick slicing cases
             # An input with no padding cannot supply the output's padding lanes
@@ -2444,7 +2444,7 @@ class DomainRangeTracer(DomainRangeSolver):
         # first try and 1 retry for each argument
         for i in range(1 + len(input_buffers)):
             try:
-                _call_innner(op)
+                _call_inner(op)
                 break
             except InvalidDomain as inv_domain:
                 name = index2arg[inv_domain.arg_index]
@@ -2684,7 +2684,7 @@ class ArgNameToIndexTracer(DefaultHandler):
 def inx2arg(op: ComputedBuffer):
     arg_pos_tracer = ArgNameToIndexTracer()
     with V.set_ops_handler(arg_pos_tracer):
-        _call_innner(op)
+        _call_inner(op)
     return arg_pos_tracer.get_inx2arg()
 
 
@@ -2842,7 +2842,7 @@ def _is_allocation(op: Operation) -> bool:
     )
 
 
-def _call_innner(op):
+def _call_inner(op):
     ranges = op.data.ranges
     syms = _index_syms(len(ranges))
     store_fn = op.get_store_function()
