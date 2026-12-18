@@ -560,6 +560,20 @@ class TestTheResolver(unittest.TestCase):
         with self.assertRaisesRegex(Unsupported, "not affine"):
             self._resolve(4 * sympy.floor(U0 / 2) + 64, enclosing=[U0])
 
+    def test_a_read_affine_only_on_the_first_trips_is_refused(self):
+        """``floor(u0/3)`` and ``Mod(u0, 3)`` look affine at ``u0`` = 0, 1, 2 (step 0
+        and step 4); the read must equal its base plus its strides exactly."""
+        for index in (4 * sympy.floor(U0 / 3) + 64, 32 * sympy.Mod(U0, 3) + 64):
+            with self.subTest(index=index):
+                with self.assertRaisesRegex(Unsupported, "not affine"):
+                    self._resolve(index, enclosing=[U0])
+
+    def test_an_integer_floor_of_the_loop_variable_is_affine(self):
+        self.assertEqual(
+            self._resolve(sympy.floor(32 * U0), enclosing=[U0]),
+            CountSource(pool_offset=4096, max_value=4, outer_strides=(128,)),
+        )
+
     def test_a_maximum_other_than_the_trip_count_is_refused(self):
         with self.assertRaisesRegex(Unsupported, "!= the loop's 4 trips"):
             self._resolve(0, max_value=8)
