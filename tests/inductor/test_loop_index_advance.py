@@ -493,9 +493,11 @@ def test_a_looped_gather_keeps_its_index_split_in_sticks(case):
     seen = []
 
     def spy(op_spec, indirect_sizes=None, *args, **kwargs):
-        before = sorted(v[1] for v in op_spec.iteration_space.values())
+        # Only real splits: alignment may decompose a dim, which adds unsplit
+        # (split 1) entries without changing what work division planned.
+        before = sorted(v[1] for v in op_spec.iteration_space.values() if v[1] > 1)
         result = original(op_spec, indirect_sizes, *args, **kwargs)
-        after = sorted(v[1] for v in op_spec.iteration_space.values())
+        after = sorted(v[1] for v in op_spec.iteration_space.values() if v[1] > 1)
         if indirect_sizes:
             seen.append((op_spec.op, kwargs["entry_vars"], before, after))
         return result

@@ -2635,8 +2635,14 @@ def indirect_forbidden_split_syms(op: "ComputedBuffer") -> set[Symbol]:
     return syms
 
 
-def indirect_index_entry_stick_sizes(op: "ComputedBuffer") -> dict[Symbol, int]:
+def indirect_index_entry_stick_sizes(
+    op: "ComputedBuffer", rw: "ReadWrites | None" = None
+) -> dict[Symbol, int]:
     """Elements per index stick for each variable of ``indirect_index_entry_syms``.
+
+    The variables are those of ``rw``, the op's own dependencies by default. The
+    scheduler renames an op's loop variables (``d0`` becomes ``c0``), so a caller
+    working on a scheduler node passes ``node.read_writes`` to get the node's.
 
     Empty for an op in a counted loop: a per-trip index advance must stay
     stick-aligned (``SpyreKernel._check_indirect_index_step``).
@@ -2648,7 +2654,8 @@ def indirect_index_entry_stick_sizes(op: "ComputedBuffer") -> dict[Symbol, int]:
     if not index_names:
         return {}
     sizes: dict[Symbol, int] = {}
-    for d in op_read_writes(op).reads:
+    rw = op_read_writes(op) if rw is None else rw
+    for d in rw.reads:
         if not (isinstance(d, MemoryDep) and d.name in index_names):
             continue
         layout = _fixed_read_layout(V.graph.get_buffer(d.name))
@@ -2660,7 +2667,6 @@ def indirect_index_entry_stick_sizes(op: "ComputedBuffer") -> dict[Symbol, int]:
     syms = set(sizes)
     # A variable that is also the stick of a non-index operand stays in sticks:
     # that operand cannot split inside a stick.
-    rw = op_read_writes(op)
     scatter = info.store.present
     for d in (*rw.reads, *rw.writes):
         if not isinstance(d, MemoryDep) or d.name in index_names:
@@ -2684,14 +2690,16 @@ def indirect_index_entry_stick_sizes(op: "ComputedBuffer") -> dict[Symbol, int]:
     return {sym: sizes[sym] for sym in syms}
 
 
-def indirect_index_entry_syms(op: "ComputedBuffer") -> frozenset[Symbol]:
+def indirect_index_entry_syms(
+    op: "ComputedBuffer", rw: "ReadWrites | None" = None
+) -> frozenset[Symbol]:
     """Stick variables of an op's indirect index operands, split by entry.
 
     Work division counts such a variable in entries instead of sticks, so a core
     may own fewer than one stick of an index and a partial last stick needs no
     padding lanes. Empty for an op in a counted loop.
     """
-    return frozenset(indirect_index_entry_stick_sizes(op))
+    return frozenset(indirect_index_entry_stick_sizes(op, rw))
 
 
 def indirect_store_entry_syms(

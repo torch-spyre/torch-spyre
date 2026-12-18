@@ -1604,8 +1604,10 @@ class SpyreKernel(Kernel[CSEVariable]):
             # The same answer work division used (``indirect_index_entry_syms``),
             # so alignment cannot count an index dim in entries where the plan
             # split it in sticks, as in a counted loop.
+            # Named by the scheduler node's variables, which key the spec's
+            # iteration space (work division names them by the op's own).
             entry_vars=(
-                indirect_index_entry_syms(ir_node)
+                indirect_index_entry_syms(ir_node, self.current_node.read_writes)
                 if self.indirect_vars
                 else frozenset()
             ),
