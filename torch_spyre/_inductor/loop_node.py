@@ -1072,6 +1072,112 @@ def remove_ops(
     return chosen
 
 
+# The two tables, by attribute name, so a caller can narrow a rewrite to one.
+_DEP_TABLES = ("additional_buffer_deps", "additional_star_deps")
+
+
+def retarget_buffer_deps(
+    graph: Any,
+    removed_name: str,
+    replacement_name: str | None = None,
+    *,
+    removed_operation_name: str | None = None,
+) -> None:
+    """Point the graph's ordering deps at what replaces a buffer a pass removed.
+
+    ``graph.additional_buffer_deps`` and ``graph.additional_star_deps`` name
+    buffers an op must run after without reading anything from them, so neither
+    table keeps a buffer alive. A name a pass removes therefore stays in them,
+    and the scheduler fails looking it up in ``name_to_buf`` (issues #6418,
+    #6967). Call this wherever a pre-scheduling pass adds to
+    ``graph.removed_buffers``, with the buffer that now carries the value: an
+    elided copy's source, a merged constant's canonical, an elided copy-back's
+    producer. ``replacement_name=None`` drops the dep instead, for a buffer
+    that is simply gone.
+
+    Both tables are ``dict[operation name, OrderedSet[buffer name]]``: a key is
+    the op that must run after the buffers in its value. So ``removed_name``
+    arrives in the value role and ``removed_operation_name`` (defaulting to it,
+    for the graphs whose buffers and operations share a name) in the key role.
+    Each value equal to ``removed_name`` is replaced where it stands, so the
+    entry's order does not move; one that would name its own key is dropped (an
+    op cannot run after itself), and so is an entry nothing is left of. The
+    entry keyed by ``removed_operation_name`` goes with its op: no scheduler
+    node carries that name any more, so nothing reads it.
+    """
+    if replacement_name == removed_name:
+        return
+    rewrite_deps(
+        graph,
+        {removed_name: replacement_name},
+        {removed_operation_name or removed_name},
+    )
+
+
+def rewrite_deps(
+    graph: Any,
+    mapping: Mapping[str, str | None],
+    removed_operations: Iterable[str] = (),
+    *,
+    tables: Sequence[str] = _DEP_TABLES,
+) -> None:
+    """:func:`retarget_buffer_deps` for many names, in one pass over the tables.
+
+    A pass that removes a set of buffers at once (dead-code elimination) would
+    otherwise walk the tables once per name. Each name of ``mapping`` is
+    replaced by its value, or dropped when that is ``None``; a pass that drops
+    names outright leaves them out of ``mapping`` instead, so only what it
+    reports as gone changes, as it did before this helper existed.
+
+    ``removed_operations`` names the ops this pass took out, whose entries go
+    with them. Leaving it empty keeps every entry. ``tables`` narrows the
+    rewrite to some of them.
+
+    A graph without a table has no ordering deps to retarget, so a missing one
+    is skipped rather than read: ``GraphLowering`` always builds both, but a
+    pass's test stub need not.
+    """
+    removed_operations = set(removed_operations)
+    for name in tables:
+        table = getattr(graph, name, None)
+        if table is None:
+            continue
+        for key in list(table):
+            if key in removed_operations or not _rewrite_dep_entry(
+                table[key], key, mapping
+            ):
+                # Filed under an op this pass removed, or emptied by the
+                # rewrite: no scheduler node reads either.
+                del table[key]
+
+
+def _rewrite_dep_entry(
+    deps: OrderedSet[str], key: str, mapping: Mapping[str, str | None]
+) -> bool:
+    """Retarget ``deps`` in place, each name standing where it stood.
+
+    An entry no name of ``mapping`` appears in is left untouched, so a table
+    keeps its shape: only what a pass actually removed changes. Returns whether
+    anything is left of the entry.
+    """
+    names: list[str] = []
+    changed = False
+    for name in deps:
+        if name not in mapping:
+            names.append(name)
+            continue
+        changed = True
+        replacement = mapping[name]
+        # An op cannot run after itself, so a name that now stands for the
+        # entry's own op adds nothing.
+        if replacement is not None and replacement != key:
+            names.append(replacement)
+    if changed:
+        deps.clear()
+        deps.update(names)
+    return bool(deps)
+
+
 def hoist_to_front(
     operations: "list[ir.Operation] | OpsView", ops: Iterable[ir.Operation]
 ) -> None:
