@@ -2335,6 +2335,93 @@ class TestForEachTileSubStickAdvanceE2E(_DynamoResetTestCase):
             compiled(pool, ids, init)
 
 
+# --- torch.gather along the stick dim inside a for_each_tile body (#7204) ----
+
+LASTDIM_GATHER_SHAPE = (640, 3, 4)
+
+
+def lastdim_gather_tiled_fn(x, idx, tile_size):
+    """``torch.gather(x_tile, -1, idx_tile)`` for every row tile of ``x``."""
+
+    def body(carry, tiles):
+        x_tile, idx_tile = tiles
+        return carry, torch.gather(x_tile, -1, idx_tile)
+
+    _, out = for_each_tile(body, (x, idx), dims=(0, 0), tile_size=tile_size, out_dim=0)
+    return out
+
+
+def _lastdim_gather_inputs():
+    x = cached_randn(LASTDIM_GATHER_SHAPE, dtype=torch.float16)
+    gen = torch.Generator().manual_seed(7204)
+    idx = torch.randint(
+        0, LASTDIM_GATHER_SHAPE[-1], LASTDIM_GATHER_SHAPE, generator=gen
+    )
+    return x, idx
+
+
+class TestForEachTileLastDimGatherE2E(_DynamoResetTestCase):
+    """#7204: ``torch.gather`` along the stick dim inside a ``for_each_tile`` body.
+
+    The gathered dim is the stick, so the gather constraint in
+    ``reorder_nonstick_dims`` re-tiles the value table to move it off the stick.
+    The re-tile read the table's device coordinates without ``op``, so the splice
+    trip counter ``u0`` was never pinned to trip zero ("indirect symbol u0 not
+    found in indirect_sizes").
+
+    The compile test stops once op specs are generated, so it checks that bug and
+    nothing past it. The end-to-end test records what still fails: the gather
+    returns wrong values (#4327).
+    """
+
+    def _compiles(self, tile_size):
+        from torch._inductor.utils import fresh_cache
+
+        x, idx = _lastdim_gather_inputs()
+        compiled = torch.compile(
+            functools.partial(lastdim_gather_tiled_fn, tile_size=tile_size),
+            backend="inductor",
+            fullgraph=True,
+        )
+        # frontend_only stops the compile after layout planning and op-spec
+        # generation, where the bug failed; calling the result raises this.
+        with fresh_cache(), config.patch(frontend_only=True):
+            with pytest.raises(RuntimeError, match="TORCH_SPYRE_FRONTEND_ONLY=1"):
+                compiled(x.to(DEVICE_NAME), idx.to(DEVICE_NAME))
+
+    def test_compiles_tile_64(self):
+        """Pins the splice trip counter when re-tiling the value table."""
+        self._compiles(64)
+
+    def _run_e2e(self, tile_size):
+        x, idx = _lastdim_gather_inputs()
+        compiled = torch.compile(
+            functools.partial(lastdim_gather_tiled_fn, tile_size=tile_size),
+            backend="inductor",
+            fullgraph=True,
+        )
+        out = compiled(x.to(DEVICE_NAME), idx.to(DEVICE_NAME))
+        # A gather only copies values, but they reach the host through dl16
+        # (see dl16_round), whose relative step is about 2**-9: 1e-2 covers that.
+        torch.testing.assert_close(
+            out.cpu().float(),
+            torch.gather(x, -1, idx).float(),
+            atol=1e-2,
+            rtol=1e-2,
+        )
+
+    @pytest.mark.xfail(
+        strict=True,
+        raises=AssertionError,
+        reason=(
+            "#4327: a compiled gather along the last dim returns wrong values, "
+            "with or without for_each_tile"
+        ),
+    )
+    def test_e2e_tile_64(self):
+        self._run_e2e(64)
+
+
 # --- Slice(dim, extent) as the for_each_tile#5763 remedy --------------------
 
 SCALE_TRIPS, SCALE_WIDTH = 4, 256

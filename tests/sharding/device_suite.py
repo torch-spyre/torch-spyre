@@ -204,6 +204,12 @@ def make_device_suite_test(source_file):
                     (t for t in ("failure", "error", "skipped") if t in children),
                     "passed",
                 )
+                if outcome == "skipped":
+                    # pytest writes an expected failure as <skipped
+                    # type="pytest.xfail">; keep it apart from real skips.
+                    skipped_type = case.find("skipped").get("type") or ""
+                    if skipped_type.startswith("pytest.xfail"):
+                        outcome = "xfailed"
                 outcomes[case.get("name")] = outcome
                 for tag in ("failure", "error"):
                     node = case.find(tag)
@@ -229,7 +235,8 @@ def make_device_suite_test(source_file):
         }
         assert {k for k, v in outcomes.items() if v == "skipped"} == wrappers, outcomes
         ran = {k for k, v in outcomes.items() if v == "passed"}
-        assert ran and ran | wrappers == set(outcomes), outcomes
+        xfailed = {k for k, v in outcomes.items() if v == "xfailed"}
+        assert ran and ran | wrappers | xfailed == set(outcomes), outcomes
 
     return test_device_suite_in_emulation_shape
 

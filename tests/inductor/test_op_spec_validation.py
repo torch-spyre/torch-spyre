@@ -26,10 +26,11 @@ import pytest
 import sympy
 from sympy import Integer, Symbol
 
-from torch_spyre._C import DataFormats
+from torch_spyre._C import DataFormats, ElementArrangement
 from torch_spyre._inductor import config
 from torch_spyre._inductor.op_spec import (
     LX_RELAYOUT_INFO_KEY,
+    IndirectAccess,
     LoopSpec,
     OpSpec,
     TensorArg,
@@ -814,6 +815,41 @@ def _make_norm_op_spec(op: str, stick_is_reduction_dim: bool) -> OpSpec:
         op_info={},
         tiled_symbols=[],
     )
+
+
+def _make_gather_op_spec(index_ea: ElementArrangement) -> OpSpec:
+    """A gather of rows of ``table`` by the index tensor ``idx``."""
+    table = _make_tensor_arg(is_input=True, arg_index=0)
+    table.device_coordinates = [
+        _C_COL // 64,
+        IndirectAccess(Symbol("idx")),
+        sympy.Mod(_C_COL, 64),
+    ]
+    index = dataclasses.replace(
+        _make_tensor_arg(is_input=True, arg_index=1),
+        name="idx",
+        element_arrangement=index_ea,
+    )
+    spec = _make_valid_op_spec(op="identity")
+    spec.args = [table, index, _make_tensor_arg(is_input=False, arg_index=2)]
+    return spec
+
+
+class TestIndexArrangement(unittest.TestCase):
+    """The index tensor of an indirect access is read in STANDARD order."""
+
+    def test_standard_index_passes(self):
+        validate_op_specs(
+            [_make_gather_op_spec(ElementArrangement.STANDARD)], stage=STICK_STAGE
+        )
+
+    def test_staggered_index_raises(self):
+        for ea in (ElementArrangement.DL16_TO_FP32, ElementArrangement.FP32_TO_DL16):
+            with self.subTest(ea=ea.name):
+                with self.assertRaisesRegex(
+                    OpSpecValidationError, f"index idx is {ea.name}"
+                ):
+                    validate_op_specs([_make_gather_op_spec(ea)], stage=STICK_STAGE)
 
 
 class TestNormStick(unittest.TestCase):

@@ -23,6 +23,7 @@ Invariants checked:
 - Consistency: device_coordinates symbols <= iteration_space keys
 - Array: len(device_coordinates) == len(device_size) per TensorArg
 - Op-specific: matmul arg counts, reduction flag consistency
+- Indirect: an index tensor is read in STANDARD order
 - Tiling: tiled_symbols entries <= iteration_space keys
 - LoopSpec: non-empty body, positive count
 """
@@ -302,6 +303,7 @@ def _validate_op_spec(op_spec: OpSpec, stage: str, loop_depth: int) -> None:
     _check_symbol_consistency(op_spec, stage)
     _check_tiled_symbols(op_spec, stage, loop_depth)
     _check_stick_constraints(op_spec, stage)
+    _check_index_arrangement(op_spec, stage)
     _check_completed_reduction_route(op_spec, stage)
     _check_op_specific_constraints(op_spec, stage)
     _check_scan_constraints(op_spec, stage)
@@ -774,6 +776,30 @@ def _indirect_index_tensor_names(op_spec: OpSpec) -> set[str]:
                     if isinstance(node, IndirectAccess):
                         names.add(str(node.args[0]))
     return names
+
+
+def _check_index_arrangement(op_spec: OpSpec, stage: str) -> None:
+    """The index tensor of an indirect access must be in STANDARD order.
+
+    A gather or scatter reads its index element by element as an address, so a
+    staggered index gives each position another position's index.
+    ``insert_ea_shuffle`` shuffles a staggered index to STANDARD first, so this
+    holds for every index it sees.
+    """
+    if stage != STICK_STAGE:
+        return
+    index_tensor_names = _indirect_index_tensor_names(op_spec)
+    for arg in op_spec.args:
+        if (
+            arg.name in index_tensor_names
+            and arg.element_arrangement in constants.STAGGERED_EAS
+        ):
+            raise OpSpecValidationError(
+                op_spec,
+                "an indirect access reads a staggered index",
+                f"index {arg.name} is {arg.element_arrangement.name}",
+                stage,
+            )
 
 
 def _check_stick_constraints(op_spec: OpSpec, stage: str) -> None:
