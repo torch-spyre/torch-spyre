@@ -193,6 +193,15 @@ rule: `{run_mode}_{model}[_ds-…][_mc-…][_tp…][_c…][_n…][_len…][_seqs
 benchmark measured twice; the file does not need a repeat field. `fold: mean | samples | separate`
 on the envelope says what to do with them, defaulting to the `--repeats` behaviour already shipped.
 
+**`fold: mean` is approximate for dispersion metrics, and the spec should say so.** A serving run
+reports `std_*`, `p99_*` and `p100_*` alongside the means, and the mean of three runs' `std_ttft_ms`
+is **not** the standard deviation of the pooled 600 requests — nor is the mean of three p99s the p99
+of the pooled set. The arithmetic is applied uniformly because the raw per-request samples are not
+in the file to do better. This is what `convert-vllm --repeats` already does today, so it is not a
+new behaviour, but a reader comparing `std_*` across a folded and an unfolded row should know they
+are not the same statistic. Where the spread across repeats is the thing of interest, `fold:
+samples` keeps every repeat's value and lets the store compute over them.
+
 #### What a team's post-process actually has to do
 
 Deliberately small, because this is the step every producing team owns. From a native
