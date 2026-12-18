@@ -1615,6 +1615,16 @@ def _clone_input_for_padding(
     return clone_buf
 
 
+def _whole_layout_dep(name: str, layout: FixedTiledLayout) -> MemoryDep:
+    """A dep that writes every element of ``layout``, one variable per host dim."""
+    sizes = [concretize_expr(s) for s in layout.size]
+    syms = [Symbol(f"c{i}", integer=True, nonnegative=True) for i in range(len(sizes))]
+    index = layout.offset + sum(
+        (concretize_expr(st) * v for st, v in zip(layout.stride, syms)), sympy.S.Zero
+    )
+    return MemoryDep(name=name, index=index, var_names=tuple(syms), size=tuple(sizes))
+
+
 def _pad_restickify_input(op: Operation, graph: GraphLowering) -> None:
     """Pad a restickify input's non-stick dim to cover codegen's stick-boundary
     read window.
@@ -1699,6 +1709,11 @@ def _pad_restickify_input(op: Operation, graph: GraphLowering) -> None:
         layout = in_buf.get_layout()
         write_dep = _write_dep(in_buf)
         host_coords = host_coordinates(layout, write_dep, None)
+        if not host_coords[new_stick_dim].free_symbols:
+            # A cat output is written by its operands, so its own write has no
+            # index ranges; the dim to pad is found from its layout instead.
+            write_dep = _whole_layout_dep(in_buf.get_name(), layout)
+            host_coords = host_coordinates(layout, write_dep, None)
         syms = host_coords[new_stick_dim].free_symbols
         assert len(syms) == 1
         device_dim = _device_dim_carrying_sym(
