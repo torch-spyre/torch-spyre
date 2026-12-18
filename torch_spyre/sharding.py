@@ -210,8 +210,10 @@ def expected_core_to_replica(
 
     ``CORE`` is the identity. ``HBM_GROUP`` reads copy ``c % num_domains``:
     shard ``c`` is allocated in domain ``c % num_domains``, so core ``c``
-    reads the copy in the same domain as its own shard. A non-identity
-    binding policy (#5829) would be a different map here.
+    reads the copy in the same domain as its own shard. That is the shard
+    numbering convention, not Flex's ``core_affinity``, which this does not
+    consult. A non-identity binding policy (#5829) would be a different map
+    here.
     """
 
     if locality is ReplicaLocality.UNIFIED:

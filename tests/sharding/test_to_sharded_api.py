@@ -713,7 +713,8 @@ def test_device_localized_replica_writes_every_copy(active_cores, locality, num_
 @pytest.mark.parametrize("locality", ["hbm_group", "core"])
 def test_device_replica_copies_bind_their_domains(active_cores, locality):
     """Copy k is bound to domain k % N, the domain of shard k, so core c reads
-    a copy in the domain of its own shard."""
+    a copy in the domain of its own shard (the shard numbering convention, not
+    Flex's core_affinity)."""
     from torch_spyre import _C
 
     n = 8
