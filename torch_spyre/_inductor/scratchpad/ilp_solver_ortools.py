@@ -417,11 +417,9 @@ class _LifetimeBufferWithCpVars(Generic[_BufT]):
         plain :class:`LifetimeBoundBuffer`, whose boundary is not tracked,
         ``first_use_is_read`` marks the same distinction for inputs.
 
-        An input's first read is the clone-in that pinning cannot avoid, so it is
-        not one of the reads residency serves and is discounted from
-        ``read_count`` (which counts the buffer's reads, not the savings). For a
-        computed buffer the first use is the write and ``read_count`` already
-        excludes it, hence the discount is keyed on ``first_use_is_read``."""
+        The reads residency serves are ``residency_reads``: each read once per
+        time it is transferred over its loop nest, without an input's clone-in,
+        which pinning cannot avoid."""
         b = self.buffer
         boundary = getattr(b, "boundary", None)
         is_intermediate = (
@@ -429,7 +427,7 @@ class _LifetimeBufferWithCpVars(Generic[_BufT]):
             if boundary is not None
             else not b.first_use_is_read
         )
-        reads_served = b.read_count - (1 if b.first_use_is_read else 0)
+        reads_served = b.residency_reads
         # TODO(#7242): a spilled K-tiled partial result is written once per
         # trip, ``T`` times, but this prices one write. So under the ladder a K
         # tiling looks ``T - 1`` writes cheaper than it is.
