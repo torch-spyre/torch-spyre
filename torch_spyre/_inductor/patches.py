@@ -661,8 +661,61 @@ def enable_spyre_context(
 OBSERVER_HOOKS_KEY = "__spyre_hooks_meta"
 
 
+def _attention_fusion_disabled() -> bool:
+    from torch_spyre._inductor import in_spyre_compile
+
+    return in_spyre_compile()
+
+
+def _gate_attention_fusion() -> None:
+    """Make every registered attention fusion refuse its match in a Spyre compile."""
+    from torch._inductor.fx_passes import joint_graph
+
+    for entries in joint_graph.patterns.patterns.values():
+        for entry in entries:
+            name = getattr(entry, "pattern_name", None) or ""
+            check = entry.extra_check
+            if not name.startswith("_sfdp_pattern_") or hasattr(check, "_spyre_gated"):
+                continue
+
+            def gated(match, check=check):
+                return not _attention_fusion_disabled() and check(match)
+
+            gated._spyre_gated = True  # type: ignore[attr-defined]
+            entry.extra_check = gated
+
+
+def _patch_attention_fusion() -> None:
+    """Turn upstream's attention fusion off in Spyre compiles (#7185).
+
+    ``fuse_attention`` rewrites matmul/softmax/matmul into
+    ``_scaled_dot_product_fused_attention_overrideable`` after the decomposition
+    table has been applied, so the op lowers to a ``FallbackKernel``: a host-driven
+    eager call, which is slower than the ops it replaces and cannot run in a
+    counted loop. Unfused, the ops stay in the compiled graph.
+
+    The entries are gated as they are registered, not once: upstream registers them
+    lazily, and again for each new input device (``lazy_init`` is cached per
+    argument). Compiles for other devices keep the fusion.
+    """
+    from torch._inductor.fx_passes import fuse_attention
+
+    original = fuse_attention._sfdp_init
+
+    @wraps(original)
+    def _sfdp_init(input_device=None):
+        original(input_device)
+        _gate_attention_fusion()
+
+    fuse_attention._sfdp_init = _sfdp_init
+    # A compile before this patch may already have registered them.
+    _gate_attention_fusion()
+
+
 def patch_inductor_fusions():
     import torch._inductor.fx_passes.post_grad
+
+    _patch_attention_fusion()
 
     # disable addmm fusion. The fusion will be undone by the decomposition that is
     # registered in torch-spyre, but the hints are lost in the process

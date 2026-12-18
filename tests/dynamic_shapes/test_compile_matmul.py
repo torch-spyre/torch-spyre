@@ -118,11 +118,6 @@ _EXTERN_READS_LOOP_OUTPUT = r"reads .* which the loop writes, so it cannot be pl
 # fixed, this becomes a positive test.
 BADDBMM_IN_LOOP = Refusal(InductorError, _EXTERN_READS_LOOP_OUTPUT)
 
-# TODO(#7185): the fused attention fallback kernel reads a buffer the loop writes,
-# and extern kernels run once outside every loop. When the loop can place it, this
-# becomes a positive test.
-ATTENTION_IN_LOOP = Refusal(InductorError, _EXTERN_READS_LOOP_OUTPUT)
-
 # TODO(#7304): an identity copy of a declared operand has an iteration space set by
 # the declared size and sits outside the loop. When it is supported, this becomes a
 # positive test.
@@ -635,15 +630,13 @@ def attention_core(q, k, v):
     return torch.matmul(probs, v)
 
 
-@expects_raise
 def test_19_attention_core_two_matmuls_fp16():
     """Q x K^T -> mul -> softmax -> x V with BERT shapes (B,12,128,64), all five
     ops in one loop body. A fixed batch of 1 is not a dynamic case, so a (1,12,32,64)
     shape is not used."""
     dt = torch.float16
     args = tuple(_t(_hi(19), 12, 128, 64, dtype=dt) for _ in range(3))
-    with _raises(ATTENTION_IN_LOOP):
-        _check(19, attention_core, args, dt, dyn=(0, 1, 2), scale=2)
+    _check(19, attention_core, args, dt, dyn=(0, 1, 2), scale=2)
 
 
 # ---------------------------------------------------------------------------
