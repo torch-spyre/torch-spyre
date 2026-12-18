@@ -182,8 +182,16 @@ causing silent wrong-code bugs (see issue #2797). Canonical examples of the
 correct pattern: `NameSwapHandler` in `insert_restickify.py`,
 `_SplitOpsHandler`/`_IntermediateOpHandler` in `split_multi_ops.py`.
 
+**Reading `graph.operations`: name the read.**
+During the pre-scheduling pipeline `graph.operations` cannot be iterated or
+indexed. Name the read with a `loop_node` accessor: `flat_view` (leaf ops in
+program order, live), `walk_ops` (each op with its enclosing loops), `all_ops` (a
+generator over the leaves) or `top_level` (the real top-level entries, for code
+that reads the nesting). Edit through the `loop_node` helpers. `len`, `in`,
+`append` and a slice from a `len()` mark still work, for Inductor.
+
 **Loop questions: ask the program model, not positions.**
-The flat order (`graph.operations` in a pass, `all_ops`) is program order, which is
+The flat order (`flat_view`, `all_ops`) is program order, which is
 fine for "does A come before B". It is not execution count or time: do not derive
 how often an op runs, which loops two ops share, or when a buffer is live from
 positions in it. Ask `LoopProgram` in `torch_spyre/_inductor/loop_queries.py`

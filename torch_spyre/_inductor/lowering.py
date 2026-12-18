@@ -899,7 +899,7 @@ def lower_layernormscale(x, eps):
     return pw
 
 
-def _topk_reduction_kwargs(x, k, dim):
+def _topk_reduction_kwargs(x, k, dim, dst_dtype=None):
     """Build Reduction.create kwargs for topk along an arbitrary dim/rank.
 
     Unlike a normal reduction, topk keeps `k` elements along the reduced
@@ -922,7 +922,7 @@ def _topk_reduction_kwargs(x, k, dim):
 
     return dict(
         device=x.get_device(),
-        dst_dtype=x.get_dtype(),
+        dst_dtype=dst_dtype or x.get_dtype(),
         src_dtype=x.get_dtype(),
         inner_fn=inner_fn,
         ranges=ranges,
@@ -988,6 +988,14 @@ def lower_non_zero_pos_to_idx(x, dim, padval):
             f"{max_len}, the largest exact counter in {x.get_dtype()}"
         )
     kwargs = lowering._make_scan_inner(x, axis=axis, dtype=None)
+    out_dtype = torch_spyre._inductor.customops.non_zero_pos_to_idx_dtype(
+        x.get_dtype(), padval
+    )
+    if out_dtype != x.get_dtype():
+        # Host int32, device fp32 (layout propagation keeps x's format): the
+        # result indexes directly. The loader still reads x as it is, so there
+        # is no conversion.
+        kwargs["dtypes"] = (out_dtype,)
     with _scan_feature_enabled():
         (result,) = ir.Scan.create(
             **kwargs, combine_fn=combine_fn, can_fallback_to_aten=False
@@ -1008,11 +1016,13 @@ def lower_non_zero_pos_to_idx(x, dim, padval):
 
 
 @register_spyre_lowering(torch.ops.spyre.topkvalue)
-def lower_topkvalue(x, k, dim):
+def lower_topkvalue(x, k, dim, host_int32=False):
+    if host_int32 and x.get_dtype() != torch.float32:
+        raise Unsupported(f"topkvalue host_int32 needs float32, got {x.get_dtype()}")
     result = Reduction.create(
         reduction_type="topkvalue",
         input_node=x,
-        **_topk_reduction_kwargs(x, k, dim),
+        **_topk_reduction_kwargs(x, k, dim, torch.int32 if host_int32 else None),
     )
     result.realize()
     return result
@@ -2533,10 +2543,11 @@ def lower_arange(length, dtype, device, column=False, owned=False):
     torch.ops.spyre.full_with_layout.default, type_promotion_kind=None
 )
 def lower_full_with_layout(size, fill_value, device, dtype, layout):
-    if dtype not in (torch.float16, torch.float32):
+    if dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.int32):
+        # Accepted by spyre::full_with_layout (the identity op's dtypes), but
+        # lower_full has no device kernel for it, so there is no buffer to stamp.
         raise Unsupported(
-            f"spyre::full_with_layout: unsupported dtype {dtype}; "
-            "device_layout= requires float16 or float32"
+            f"spyre::full_with_layout: no device constant fill for dtype {dtype}"
         )
     if any(isinstance(s, sympy.Expr) and s.free_symbols for s in size):
         # The layout is a fixed constant, so it cannot follow a dynamic size.

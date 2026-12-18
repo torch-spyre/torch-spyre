@@ -48,6 +48,8 @@ from .constants import (
     SPYRE_INT32_OPS,
     CONV_OPS,
     DEPTHWISE_CONV_REDUCTION_OPS,
+    FLOAT32_EXACT_LIMIT,
+    is_fp32_held_index,
     IDENTITY_OP,
     MATMUL_REDUCTION_OPS,
     NON_ZERO_POS_TO_IDX_OP,
@@ -78,7 +80,7 @@ from .lx_read_contracts import (
     normalize_local_read as normalize_local_lx_subrange,
 )
 from .ir import FixedTiledLayout, SpyreConstantFallback
-from .padding import stick_reduction_reads_padding, write_group_elems
+from .padding import write_group_elems
 from .sharded_hbm import placement_of, shard_box_offset_bytes
 from .scratchpad.lx_relayout import (
     materialized_lx_relayout_for_destination,
@@ -126,7 +128,7 @@ from .op_spec import (
     is_lx_relayout_identity,
     walk_loop_specs,
 )
-from .op_spec_validation import validate_op_specs
+from .op_spec_validation import check_staggered_stick_reduction, validate_op_specs
 from .provenance import build_debug_handle
 from .padding import pad_iteration_space
 import logging
@@ -481,7 +483,22 @@ class SpyreOpFuncs:
                 x.layout.device_layout.device_dtype, dtype
             )
         else:
-            op = DtypeOpTable.get_operator(src_dtype, dtype)
+            if isinstance(x, TensorAccess) and is_fp32_held_index(
+                src_dtype, x.layout.device_layout.device_dtype
+            ):
+                # An index held in fp32 on the device (host int32, the result of
+                # spyre::non_zero_pos_to_idx or topkvalue(host_int32=True))
+                # already is the float32 value. Only that conversion is exact:
+                # a wider integer would be labelled int64 over fp32 bits, which
+                # reads back as the bit pattern or faults the device.
+                if dtype != torch.float32:
+                    raise Unsupported(
+                        f"conversion of an fp32-held int32 index to {dtype}: "
+                        f"use it as given, or add to it as float32"
+                    )
+                op = IDENTITY_OP
+            else:
+                op = DtypeOpTable.get_operator(src_dtype, dtype)
 
         if op is None:
             raise Unsupported(f"type conversion from {src_dtype} to {dtype}")
@@ -567,13 +584,24 @@ class SpyreKernelOpsHandler(DefaultHandler):
         wrap_neg: bool = True,
     ) -> sympy.Symbol:
         if isinstance(index_var, TensorAccess):
+            extent = indirect_index_range(size)
+            # An index is int32 on the host, so its device format alone tells an
+            # fp32-held one apart (see is_fp32_held_index).
+            if (
+                is_fp32_held_index(None, index_var.layout.device_layout.device_dtype)
+                and extent > FLOAT32_EXACT_LIMIT
+            ):
+                raise Unsupported(
+                    f"float32 index into a dim of {extent} elements: at most "
+                    f"{FLOAT32_EXACT_LIMIT} have an exact float32 index"
+                )
             sym = sympy_index_symbol(f"indirect{self.kernel._indirect_var_count}")
             self.kernel._indirect_var_count += 1
             self.kernel.indirect_vars[sym] = index_var
             # A symbolic source extent (a gathered pool reserved with
             # dynamic=) resolves to its declared maximum: a table length
             # bounds the index values, it is never a trip count.
-            self.kernel.indirect_sizes[sym] = indirect_index_range(size)
+            self.kernel.indirect_sizes[sym] = extent
             return sym
         return sympy_index_symbol(str(index_var))
 
@@ -2591,47 +2619,6 @@ def _has_staggered_ea(op_spec: OpSpec) -> bool:
     )
 
 
-def _check_staggered_reduction_reads_live_elements(op_spec: OpSpec) -> None:
-    """Refuse a reduction over a staggered stick dim whose live lanes masking misses.
-
-    A staggered arrangement interleaves runs of 4 elements within each write group
-    of 64, and the backend masks one tail interval, so only an extent within 4 of a
-    multiple of 64 leaves the padding at the end (``stick_reduction_reads_padding``).
-    ``insert_ea_shuffle`` shuffles any other operand to STANDARD first, so this
-    catches only a reduction it does not recognize.
-    """
-    if not op_spec.is_reduction:
-        return
-    output_vars = set().union(
-        *(coord.free_symbols for coord in op_spec.args[-1].device_coordinates)
-    )
-    for arg in op_spec.args[:-1]:
-        if arg.element_arrangement not in (
-            ElementArrangement.DL16_TO_FP32,
-            ElementArrangement.FP32_TO_DL16,
-        ):
-            continue
-        stick_vars = arg.device_coordinates[-1].free_symbols
-        if len(stick_vars) != 1:
-            continue
-        (stick_var,) = stick_vars
-        if stick_var in output_vars or stick_var not in op_spec.iteration_space:
-            continue
-        extent = sympy.sympify(op_spec.iteration_space[stick_var][0])
-        if extent.is_Integer and stick_reduction_reads_padding(
-            arg.element_arrangement, arg.device_size[-1], int(extent)
-        ):
-            group_elems = write_group_elems(
-                {arg.element_arrangement}, [arg.device_size[-1]]
-            )
-            # TODO(#4014): mask the live lanes of each stick of a staggered group.
-            raise Unsupported(
-                f"{op_spec.op} over a stick dim of {extent} elements of a "
-                f"{arg.element_arrangement.name} input, which holds them in "
-                f"groups of {group_elems}"
-            )
-
-
 def _arg_eps(arg: TensorArg) -> int:
     """Elements per stick of ``arg``'s layout.
 
@@ -2839,7 +2826,7 @@ def simplify_op_spec(
         # symbol on both operands, so align_tensors matches them by that symbol.
         _restickify_restore_elided_dim(op_spec)
 
-    _check_staggered_reduction_reads_live_elements(op_spec)
+    check_staggered_stick_reduction(op_spec, stage="before_simplification")
     if _has_staggered_ea(op_spec):
         # Iterate whole sticks before align_tensors re-intersects the planned split
         # with the first operand's stick count, so the split and LX placement survive.

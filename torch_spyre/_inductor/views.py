@@ -245,6 +245,24 @@ def _decompose_constant_offset(
     expected for a valid host position), so the caller can fall back to
     ``add_term``.
     """
+    digits = _constant_offset_digits(offset, size, stride)
+    if digits is None:
+        return False
+    for d, digit in digits:
+        coordinates[d] += digit
+    return True
+
+
+def _constant_offset_digits(
+    offset: sympy.Expr,
+    size: Sequence[sympy.Expr],
+    stride: Sequence[sympy.Expr],
+) -> "list[tuple[int, sympy.Expr]] | None":
+    """Peel ``offset`` into ``(dim, digit)`` pairs, largest stride first.
+
+    Returns None if the offset cannot be fully peeled.  See
+    ``_decompose_constant_offset``.
+    """
     n = len(size)
     dims = sorted(
         (d for d in range(n) if size[d] > 1 and stride[d] > 0),
@@ -260,10 +278,8 @@ def _decompose_constant_offset(
         digits.append((d, digit))
         remaining -= digit * stride[d]
     if remaining != 0:
-        return False
-    for d, digit in digits:
-        coordinates[d] += digit
-    return True
+        return None
+    return digits
 
 
 def _has_misaligned_step(index, vars, var_ranges, size, stride) -> bool:
@@ -530,15 +546,99 @@ def _compute_coordinates_uncached(
 
     free_vars = index.free_symbols
     offset = index.xreplace(dict.fromkeys(free_vars, 0))
+    offset_digits: list[tuple[int, sympy.Expr]] = []
+
     if offset > 0:
         index = index - offset
         # A concrete offset is decomposed positionally so a padded layout does
         # not leak a modular residual onto the stick coordinate (see
         # _decompose_constant_offset).  Symbolic offsets, or an offset that
         # cannot be fully peeled, fall back to add_term's original behavior.
-        handled = _decompose_constant_offset(offset, size, stride, coordinates)
-        if not handled:
+        digits = _constant_offset_digits(offset, size, stride)
+        if digits is None:
             add_term(var=offset, step=sympy.S.One, limit=sympy.oo)
+        else:
+            offset_digits = digits
+            for d, digit in digits:
+                coordinates[d] += digit
+    widen_for_offset = False
+    gate_exact = True
+    if offset_digits:
+        last = index.xreplace(
+            {
+                v: int(var_ranges[v]) - 1
+                for v in free_vars
+                if v in var_ranges and isinstance(var_ranges[v], (int, sympy.Integer))
+            }
+        )
+        extent = max(
+            (int(sz) * int(st) for sz, st in zip(size, stride) if st > 0), default=0
+        )
+        widen_for_offset = (
+            isinstance(last, (int, sympy.Integer)) and last + offset < extent
+        )
+        # ``last`` puts every var at its largest value at once, which is the
+        # index's maximum only when every term is linear in its var (so
+        # monotone). A repeat var such as Mod(v, m) with m < range peaks below
+        # its last value, so the gate can pass while the true maximum runs
+        # past the extent into a stick's tail. Then an in-bounds carry cannot
+        # be told apart from a read of the tail, and nothing is widened.
+        var_terms = [
+            (v, index.xreplace(dict.fromkeys(free_vars - {v}, 0))) for v in free_vars
+        ]
+        gate_exact = all(t == v * t.xreplace({v: 1}) for v, t in var_terms)
+
+    def offset_needs_carry(step, max_pos) -> bool:
+        """Whether the offset pushes a term past the dims it walks.
+
+        The term's positions run up to ``max_pos`` (multiples of ``step``) and
+        walk the dims whose stride lies in [step, max_pos], which together
+        cover positions below the largest ``stride * size`` among them. The
+        offset digits on those dims add ``digit * stride``. A carry is needed
+        only if the term fits that coverage on its own but not with the offset:
+        - an offset that stays inside the coverage needs none, including a
+          padded stick's tail (e.g. a 100-wide row in 2 sticks covers 128);
+        - a term that already runs past the coverage without the offset reads
+          past its dims (a padded layout's gap) independently of the offset,
+          and keeps the pre-widening behaviour.
+        """
+        c_step, c_max = _concretize_for_cmp(step), _concretize_for_cmp(max_pos)
+        walked_dims = [
+            d for d in range(n) if size[d] > 1 and c_step <= stride[d] <= c_max
+        ]
+        if not walked_dims:
+            return False
+        coverage = max(stride[d] * size[d] for d in walked_dims)
+        walked = sum(
+            (digit * stride[d] for d, digit in offset_digits if d in walked_dims),
+            sympy.S.Zero,
+        )
+        return c_max < coverage <= c_max + walked
+
+    def other_spans(var: sympy.Symbol) -> list[tuple[int, float]]:
+        """``(step, last position)`` of each other loop var's own term.
+
+        A var walks a dim when its positions reach that dim, so a carry into
+        the dim must not happen if any of these spans overlaps it.  A term that
+        is not linear in its var (a Mod, a floor, a product of vars) has no
+        single step to bound, so it is treated as walking every dim.
+        """
+        spans: list[tuple[int, float]] = []
+        for other in free_vars - {var}:
+            rng = var_ranges.get(other)
+            if not isinstance(rng, (int, sympy.Integer)) or int(rng) <= 1:
+                continue
+            other_term = index.xreplace(dict.fromkeys(free_vars - {other}, 0))
+            other_step = other_term.xreplace({other: 1})
+            if (
+                isinstance(other_step, (int, sympy.Integer))
+                and other_step > 0
+                and other_term == other * other_step
+            ):
+                spans.append((int(other_step), int(other_step) * (int(rng) - 1)))
+            else:
+                spans.append((1, float("inf")))
+        return spans
 
     if not repeat_info and _has_misaligned_step(
         index, free_vars, var_ranges, size, stride
@@ -601,17 +701,21 @@ def _compute_coordinates_uncached(
         if var in repeat_info:
             info = repeat_info[var]
             if info["kind"] == "mod":
-                add_term(var=info["node"], step=sympy.S.One, limit=info["modulus"])
+                repeat_terms = [(info["node"], sympy.S.One, info["modulus"])]
             elif info["kind"] == "mul_mod":
                 coeff = info["coeff"]
-                add_term(var=info["node"], step=coeff, limit=coeff * info["modulus"])
+                repeat_terms = [(info["node"], coeff, coeff * info["modulus"])]
             elif info["kind"] == "mixed_radix":
-                for digit in info["digits"]:
-                    add_term(
-                        var=digit["node"],
-                        step=digit["coeff"],
-                        limit=digit["coeff"] * digit["modulus"],
-                    )
+                repeat_terms = [
+                    (digit["node"], digit["coeff"], digit["coeff"] * digit["modulus"])
+                    for digit in info["digits"]
+                ]
+            else:
+                repeat_terms = []
+            # Repeat terms are not widened for the offset (pre-widening
+            # behaviour).
+            for node, rstep, rlimit in repeat_terms:
+                add_term(var=node, step=rstep, limit=rlimit)
             continue
 
         # isolate current var
@@ -634,6 +738,68 @@ def _compute_coordinates_uncached(
             # produces the required modulo and carry. Other expressions keep
             # the existing bound; their last value need not be their maximum.
             limit = step * (range_val - 1) + 1
+            # The offset's digits on the dims this var walks shift its range:
+            # a slice of rows [1, 3) over a merged (A, 2) dim fits in the inner
+            # dim on its own but carries into the outer one once the offset is
+            # added. Widen the limit by that part of the offset so add_term
+            # emits the carry terms, which normalize_coordinates then fuses
+            # back into one ``var + offset`` coordinate. A carry only means
+            # something for an in-bounds access, and only into dims no other
+            # var walks: a padded layout reads a row's tail past its end, and
+            # carrying that into the next row's dim would mix two vars.
+            # Widen only when the offset actually pushes this var past the
+            # dims it walks (see offset_needs_carry), and only when the
+            # in-bounds gate is exact; otherwise keep the un-widened
+            # coordinates (the pre-widening behaviour).
+            concrete_step = _concretize_for_cmp(step)
+            widen = (
+                widen_for_offset
+                and gate_exact
+                and offset_needs_carry(step, step * (range_val - 1))
+            )
+            spans = other_spans(var) if widen else []
+            unwidened_limit = limit
+            # Fixed point on ``limit``: widening by the digits on the walked
+            # dims can bring a further dim (and its digit) into range, so
+            # repeat until the widened limit stops changing.
+            while widen:
+                concrete_limit = _concretize_for_cmp(limit)
+                walked_offset = sum(
+                    (
+                        digit * stride[d]
+                        for d, digit in offset_digits
+                        if concrete_step <= stride[d] < concrete_limit
+                    ),
+                    sympy.S.Zero,
+                )
+                widened = step * (range_val - 1) + 1 + walked_offset
+                if widened == limit:
+                    break
+                concrete_widened = _concretize_for_cmp(widened)
+                newly_walked = [
+                    d
+                    for d in range(n)
+                    if size[d] > 1 and concrete_limit <= stride[d] < concrete_widened
+                ]
+                # The carry cannot be expressed safely when the wrap onto a new
+                # dim is not a coordinate (floor(step * var / stride) with a
+                # stride that is not a whole number of steps, as on a padded
+                # layout), or when it would land on a dim another var walks
+                # (its positions [step, last] overlap the dim's range
+                # [stride, stride * size), including the dim its own step lands
+                # in). Then keep the un-widened limit, the pre-widening
+                # behaviour, rather than raise: compute_coordinates also runs on
+                # candidate layouts over iteration ranges padded to a stick, where
+                # an apparent carry can come from the padded tail iterations
+                # alone, and rejecting there would fail compiles that work.
+                if any(stride[d] % concrete_step for d in newly_walked) or any(
+                    lo < stride[d] * size[d] and last_pos >= stride[d]
+                    for d in newly_walked
+                    for lo, last_pos in spans
+                ):
+                    limit = unwidened_limit
+                    break
+                limit = widened
 
         add_term(var=var, step=step, limit=limit)
 
