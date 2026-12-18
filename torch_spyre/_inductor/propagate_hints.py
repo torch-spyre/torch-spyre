@@ -165,22 +165,23 @@ def spyre_hint(**kwargs: Any):
 def get_op_hints(op: Operation) -> dict[int, dict[str, Any]]:
     """
     Return all hints for an Operation keyed by hint id.
-    """
-    custom = None
-    for fx_node in getattr(op, "origins", ()):
-        c = (fx_node.meta or {}).get("custom") or {}
-        if c:
-            custom = c
-            break
-    if not custom:
-        return {}
 
-    hints: dict[int, dict[str, Any]] = {}
-    for k, v in custom.items():
-        m = _HINT_RE.match(k)
-        if m:
-            hints[int(m.group(1))] = v
-    return hints
+    Taken from the first origin whose ``meta["custom"]`` holds a hint. Not just
+    the first with any ``custom`` at all: an op inside a ``for_each_tile`` body
+    also has the loop's ``while_loop`` node among its origins, and that node's
+    ``custom`` carries ``_SCAN_SNAPSHOT_SEQ_KEY`` and nothing else. Whenever
+    that origin came first, the op read as unhinted (#5080).
+    """
+    for fx_node in getattr(op, "origins", ()):
+        custom = (fx_node.meta or {}).get("custom") or {}
+        hints: dict[int, dict[str, Any]] = {}
+        for k, v in custom.items():
+            m = _HINT_RE.match(k)
+            if m:
+                hints[int(m.group(1))] = v
+        if hints:
+            return hints
+    return {}
 
 
 def log_new_nodes(node: torch.fx.Node):

@@ -400,5 +400,114 @@ class ShrinkTest(unittest.TestCase):
         self.assertEqual(self.calls_for([("pod-a", True, "Running", "1700000000-r1-a1-ops", "1")]), [])
 
 
+def vllm_case(name, run_mode="serve", tp=None):
+    """A spyre-inference case as `list --cases` emits one: no config_name, no input_shapes."""
+    disc = {"operation_name": name, "record_type": "model", "run_mode": run_mode}
+    if tp is not None:
+        disc["tensor_parallel"] = str(tp)
+    return (name, disc)
+
+
+SERVE_TP1 = vllm_case("serve_granite33-8b_tp1_cics")
+SERVE_TP4 = vllm_case("serve_granite33-8b_tp4_cics")
+LATENCY_TP1 = vllm_case("latency_granite8b_tp1_in64_out64", run_mode="latency")
+
+
+class ProducerTest(unittest.TestCase):
+    """Which producer measures a case is read off its run mode, never off a flag or a catalog."""
+
+    def test_vllm_run_modes_are_vllm_and_the_suite_s_are_not(self):
+        for mode in ("latency", "throughput", "serve", "serving"):
+            self.assertTrue(sb.is_vllm({"run_mode": mode}), mode)
+        for mode in ("op_benchmark", "prefill_only", "decode_only", "generate", ""):
+            self.assertFalse(sb.is_vllm({"run_mode": mode}), mode)
+
+    def test_the_existing_cases_still_route_to_the_suite(self):
+        # The regression that matters: ops and granite must not start going to vLLM.
+        self.assertEqual(sb.producer_of([MATMUL, SOFTMAX]), "suite")
+        self.assertEqual(sb.producer_of([PREFILL, GENERATE]), "suite")
+
+    def test_spyre_inference_cases_route_to_vllm(self):
+        self.assertEqual(sb.producer_of([SERVE_TP1, LATENCY_TP1]), "vllm")
+
+    def test_a_mixed_shard_is_refused_by_name(self):
+        # Each producer wants different software in the pod, so there is no one command.
+        with self.assertRaises(sb.Fail) as caught:
+            sb.producer_of([MATMUL, SERVE_TP1])
+        said = str(caught.exception)
+        self.assertIn("serve_granite33-8b_tp1_cics", said)
+        self.assertIn(MATMUL[0], said)
+
+    def test_an_empty_shard_is_the_suite_so_legacy_callers_are_unchanged(self):
+        self.assertEqual(sb.producer_of([]), "suite")
+
+    def test_the_bench_type_follows_the_run_mode(self):
+        self.assertEqual(sb.bench_type_of([SERVE_TP1]), "serve")
+        self.assertEqual(sb.bench_type_of([LATENCY_TP1]), "latency")
+        # `serving` and `serve` are one run under two labels, and reach one bench type.
+        self.assertEqual(sb.bench_type_of([vllm_case("x", run_mode="serving")]), "serve")
+        self.assertEqual(sb.bench_type_of([SERVE_TP1, LATENCY_TP1]), "latency,serve")
+
+
+class CardBudgetTest(unittest.TestCase):
+    """A replica holds one card, so a wider server cannot start on it and must say so."""
+
+    def test_tp_comes_from_the_discriminator_when_there_is_one(self):
+        self.assertEqual(sb.tp_of({"tensor_parallel": "4", "operation_name": "serve_m_tp1_x"}), 4)
+
+    def test_tp_falls_back_to_the_name_the_ingest_reads_it_from(self):
+        self.assertEqual(sb.tp_of(SERVE_TP4[1]), 4)
+        self.assertEqual(sb.tp_of(SERVE_TP1[1]), 1)
+
+    def test_a_case_naming_no_tp_is_a_one_card_case(self):
+        self.assertEqual(sb.tp_of({"operation_name": "serve_model_cics"}), 1)
+        self.assertEqual(sb.tp_of({}), 1)
+
+    def test_only_the_cases_over_budget_are_named_widest_first(self):
+        rows = [SERVE_TP1, SERVE_TP4, vllm_case("serve_m_tp8_x")]
+        self.assertEqual(sb.over_card_budget(rows, cards=1), [("serve_m_tp8_x", 8), (SERVE_TP4[0], 4)])
+
+    def test_a_wider_replica_admits_more(self):
+        self.assertEqual(sb.over_card_budget([SERVE_TP1, SERVE_TP4], cards=4), [])
+
+
+class MeasuredTest(unittest.TestCase):
+    """What a vLLM run measured is which result files came back -- there is no report to filter."""
+
+    def written(self, names):
+        import tempfile
+
+        out = Path(tempfile.mkdtemp())
+        for n in names:
+            (out / f"{n}.json").write_text("{}")
+        return out
+
+    def test_a_case_is_measured_when_its_result_file_is_there(self):
+        out = self.written([SERVE_TP1[0]])
+        self.assertEqual(sb.measured([SERVE_TP1], out), ([SERVE_TP1[0]], []))
+
+    def test_a_case_with_no_result_file_is_missing(self):
+        out = self.written([SERVE_TP1[0]])
+        matched, missing = sb.measured([SERVE_TP1, SERVE_TP4], out)
+        self.assertEqual((matched, missing), ([SERVE_TP1[0]], [SERVE_TP4[0]]))
+
+    def test_the_file_is_found_by_the_stored_test_name_not_the_case_name(self):
+        # The catalog's case name and the ingest's test name may differ; the runner writes the latter.
+        case = ("decoder/serve-granite33-8b-tp1-cics", dict(SERVE_TP1[1]))
+        self.assertEqual(sb.measured([case], self.written([SERVE_TP1[0]])), ([case[0]], []))
+
+    def test_a_repeated_case_counts_from_its_repeat_dir(self):
+        out = self.written([])
+        (out / "repeat-001").mkdir()
+        (out / "repeat-001" / f"{SERVE_TP1[0]}.json").write_text("{}")
+        self.assertEqual(sb.measured([SERVE_TP1], out), ([SERVE_TP1[0]], []))
+
+    def test_the_runner_s_sidecar_files_do_not_count_as_a_measurement(self):
+        # <name>_startup.json and <name>.pytorch.json sit beside the result; neither is one.
+        out = self.written([f"{SERVE_TP1[0]}_startup"])
+        (out / f"{SERVE_TP1[0]}.pytorch.json").write_text("{}")
+        self.assertEqual(sb.measured([SERVE_TP1], out), ([], [SERVE_TP1[0]]))
+
+
 if __name__ == "__main__":
     unittest.main()

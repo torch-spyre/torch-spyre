@@ -39,7 +39,7 @@ from torch._inductor.ir import (
 from ..errors import Unsupported
 from ..logging_utils import get_inductor_logger
 from ..propagate_hints import DimHint
-from ..pass_utils import op_out_coords, host_coordinates, indirect_sizes_from_op
+from ..pass_utils import op_out_coords, host_coordinates, indirect_info_from_op
 from ..ir import FixedTiledLayout
 from ..loop_node import all_ops
 from .coarse_tile import _loop_var_to_reduction_ranges_pos
@@ -159,12 +159,12 @@ def _consumer_shares_group_tiled_dim(
         for dep in op.get_read_writes().reads:
             if isinstance(dep, MemoryDep):
                 reads.setdefault(dep.name, []).append(dep)
-        indirect = indirect_sizes_from_op(op)
+        indirect = indirect_info_from_op(op).layout_side.sizes
     except (AttributeError, TypeError, ValueError, RuntimeError, KeyError, IndexError):
         # op_out_coords internally calls host_coordinates, which can raise the
         # same ValueError/RuntimeError/IndexError as the direct call below, so
         # this list must cover that set too (plus AttributeError for the
-        # get_read_writes()/indirect_sizes_from_op attribute access).
+        # get_read_writes()/indirect_info_from_op attribute access).
         return False
 
     # Collect the tiling symbols *per level*, not unioned across levels.  Levels
