@@ -136,8 +136,8 @@ def test_loop_variables_are_the_hints_with_a_range_outermost_first():
         )
 
     op = SimpleNamespace(dim_hints=[hint(u0, 4), hint(d0, None), hint(u1, 8)])
-    assert loop_variables(op) == (u0, u1)
-    assert loop_variables(SimpleNamespace()) == ()
+    assert loop_variables(op) == [u0, u1]
+    assert loop_variables(SimpleNamespace()) == []
 
 
 def test_default_tiled_reduction_dims_is_still_a_loop():

@@ -109,6 +109,10 @@ CPSAT_DIVISION_CANDIDATES = "cpsat.division_candidates"
 # (cost_features._committed_access): each is priced as re-transferred at every
 # level. Expected to stay 0; a nonzero count means some loop prices at its maximum.
 ACCESS_ADVANCE_REFUSALS = "cost_features.access_advance_refusals"
+# Tile loops refused because an operand's per-trip advance cannot be addressed
+# (spyre_kernel._check_tile_advance_is_expressible), so that a model that starts
+# failing there can be traced to the check.
+TILE_ADVANCE_REFUSALS = "tile_advance.refusals"
 
 
 class PassCounters:
@@ -251,6 +255,7 @@ __all__ = [
     "READ_WRITES_EXTRACT_NS",
     "READ_WRITES_MISSES",
     "READ_WRITES_REQUESTS",
+    "TILE_ADVANCE_REFUSALS",
     "counted_region",
     "counting",
     "paused",

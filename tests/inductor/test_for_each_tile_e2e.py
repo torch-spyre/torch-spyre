@@ -840,6 +840,60 @@ class TestForEachTileE2E(_DynamoResetTestCase):
             rtol=0,
         )
 
+    def test_cat_in_body_read_through_restickify(self):
+        """A cat inside the body whose output a later pass reads in another
+        layout (here transposed, for the matmul) must read the slices the cat
+        writes, not the empty buffer it fills."""
+
+        def tiled_matmul_with_cat(x, w):
+            def body(_, tiles):
+                tile, weight = tiles
+                halves = torch.cat([weight[:64], weight[64:] + 1], 0)
+                return None, tile @ halves.t()
+
+            _, out = for_each_tile(body, (x, w), dims=(0, None), tile_size=2, out_dim=0)
+            return out
+
+        # Exact in fp16: every product sum stays within +-384.
+        x = (torch.arange(4 * 128 * 128) % 3 - 1).half().reshape(4, 128, 128)
+        w = (torch.arange(128 * 128) % 4 - 1).half().reshape(128, 128)
+        expected = x.float() @ torch.cat([w[:64], w[64:] + 1], 0).float().t()
+        compiled = torch.compile(tiled_matmul_with_cat, fullgraph=True, dynamic=False)
+        actual = compiled(x.to(DEVICE_NAME), w.to(DEVICE_NAME)).cpu()
+        torch.testing.assert_close(actual.float(), expected, atol=0, rtol=0)
+
+    def test_restickified_input_tiled_within_a_stick(self):
+        """A loop input restickified with the tiled dim in the stick, tiled at
+        half a stick: each trip must read its own rows, not the first tile's.
+        (fp16 cumsum over dim 1 restickifies its input to put the rows in the
+        stick.) The cost model must be able to price every access of the
+        per-trip copy this builds, which needs its loop variables paired with
+        its levels."""
+        from torch_spyre._inductor import pass_counters
+
+        def tiled_cumsum(x):
+            _, out = for_each_tile(
+                lambda _, tiles: (None, torch.cumsum(tiles[0], 1)),
+                (x,),
+                dims=(0,),
+                tile_size=32,
+                out_dim=0,
+            )
+            return out
+
+        # Exact in fp16: every partial sum stays within +-18.
+        x = ((torch.arange(128 * 6) % 7) - 3).half().reshape(128, 6)
+        compiled = torch.compile(tiled_cumsum, fullgraph=True, dynamic=False)
+        with pass_counters.counted_region() as counts:
+            actual = compiled(x.to(DEVICE_NAME)).cpu()
+        torch.testing.assert_close(
+            actual.float(), torch.cumsum(x.float(), 1), atol=0, rtol=0
+        )
+        # The cost-feature extractor ran (it asks its coordinate memo) and
+        # refused no access.
+        assert counts.get(pass_counters.DEVICE_COORDINATES_REQUESTS, 0) > 0
+        assert counts.get(pass_counters.ACCESS_ADVANCE_REFUSALS, 0) == 0
+
     def test_computed_where_condition_in_broadcast_tile(self):
         from torch_spyre.ops.fallbacks import FallbackWarning
 

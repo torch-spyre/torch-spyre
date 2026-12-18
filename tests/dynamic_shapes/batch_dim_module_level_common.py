@@ -153,11 +153,6 @@ _SIGLIP_ENCODER_REJECT = (
     "#6556",
     r"batchmatmul: cannot restickify any input layout",
 )
-# The fp32 YOLO conv modules lower to an fp32 batchmatmul, which Spyre rejects (#5779).
-_YOLO_CONV_REJECT = (
-    "#5779",
-    r"batchmatmul on DataFormats\.IEEE_FP32",
-)
 _YOLO_BN_FAIL = (
     "LoopStructureError after insert_restickify_padding: the loop structure is inconsistent, #6487",
     InductorError,
@@ -2125,7 +2120,6 @@ CASES: tuple[Case, ...] = (
         ),
         op="conv",
         dtype=torch.float32,
-        reject=_YOLO_CONV_REJECT,
     ),
     Case(
         "yolo26_Conv2d",
@@ -2140,7 +2134,6 @@ CASES: tuple[Case, ...] = (
         ),
         op="conv",
         dtype=torch.float32,
-        reject=_YOLO_CONV_REJECT,
     ),
     Case(
         "yolo26_BatchNorm2d",
@@ -2181,7 +2174,6 @@ CASES: tuple[Case, ...] = (
         ),
         op="conv",
         dtype=torch.float32,
-        reject=_YOLO_CONV_REJECT,
     ),
     Case(
         "yolo26_Bottleneck",
@@ -2196,7 +2188,6 @@ CASES: tuple[Case, ...] = (
         ),
         op="conv",
         dtype=torch.float32,
-        reject=_YOLO_CONV_REJECT,
     ),
     Case(
         "yolo26_C3k",

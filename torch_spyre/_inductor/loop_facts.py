@@ -290,23 +290,20 @@ def _loop_coefficient(index: sympy.Expr, variable: sympy.Symbol) -> sympy.Expr:
     return step
 
 
-def loop_variables(op: Operation) -> tuple[sympy.Symbol, ...]:
-    """The loop variables ``op`` lists, outermost first: its ``dim_hints`` entries
-    that carry a ``loop_var_range``. An ordinary iteration-symbol hint is not one.
-
-    These are the symbols whose coefficients in an index are the access's advance
-    per trip (:func:`read_advance`); with each set to 0 the index addresses trip 0
-    of every level. ``()`` for an op that lists none."""
-    return tuple(
-        h.loop_var
-        for h in getattr(op, "dim_hints", None) or ()
-        if h.loop_var is not None and h.loop_var_range is not None
-    )
-
-
 class LoopVariablePairingError(RuntimeError):
     """An op's loop variables cannot be paired with the levels of its loop nest, so
     its advances cannot be read from an index."""
+
+
+def loop_variables(op) -> list[sympy.Symbol]:
+    """``op``'s loop variables, outermost first: the ``dim_hints`` entries that carry
+    a ``loop_var_range``. An ordinary iteration-symbol hint is not one.
+    """
+    return [
+        h.loop_var
+        for h in getattr(op, "dim_hints", None) or ()
+        if h.loop_var is not None and h.loop_var_range is not None
+    ]
 
 
 def _index_advance(op, dep: MemoryDep) -> tuple[sympy.Expr, ...]:
@@ -363,6 +360,24 @@ def read_advance(op: Operation, dep: MemoryDep) -> tuple[sympy.Expr, ...]:
     if dep not in _memory_reads(op):
         return ()
     return _index_advance(op, dep)
+
+
+def loop_term(op: Operation, dep: MemoryDep) -> sympy.Expr:
+    """The part of ``dep``'s index that moves with ``op``'s loops.
+
+    ``sum(step_l * var_l)`` over the levels, with the steps :func:`read_advance`
+    reads and ``var_l`` from :func:`loop_variables`; zero when ``op`` is in no loop
+    or ``dep`` does not advance. ``dep`` is an access of ``op``'s index space, but
+    need not be among its current reads: a pass that has already redirected the
+    load asks with the read it replaced. Raises as :func:`read_advance` does for an
+    advance that cannot be read.
+    """
+    if not is_looped(op):
+        return sympy.S.Zero
+    steps = _index_advance(op, dep)
+    return sum(
+        (step * var for step, var in zip(steps, loop_variables(op))), sympy.S.Zero
+    )
 
 
 def output_advance(op: Operation) -> tuple[sympy.Expr, ...]:
