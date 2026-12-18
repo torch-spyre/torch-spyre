@@ -22,8 +22,12 @@ instead of reporting a failure.
 import unittest
 
 import torch
+from torch.fx.experimental.proxy_tensor import make_fx
 
 from torch_spyre._inductor import config
+from torch_spyre._inductor.normalize_indirect_access_indices import (
+    normalize_indirect_access_indices,
+)
 from utils_inductor import compare_with_cpu
 
 INDEX_DTYPES = (torch.int64, torch.int32)
@@ -123,6 +127,27 @@ class TestNegativeIndexing(unittest.TestCase):
         idx = torch.tensor([-1, -2, 0, 5], dtype=torch.int64)
         for _ in range(2):
             compare(gather, x, idx)
+
+    def test_gather_out_of_range_index_stays_out_of_range(self):
+        """An out-of-range index must not be turned into a valid row.
+
+        Checked on CPU, which still raises: on device an indirect read of an
+        out-of-range index faults the card, so it cannot be run there.
+        """
+        size = 8
+        x = torch.zeros(size, 64, dtype=torch.float16)
+        gm = make_fx(gather)(x, torch.tensor([0]))
+
+        # An unwrapped index raises on CPU too, so check the pass ran at all.
+        before = len(gm.graph.nodes)
+        normalize_indirect_access_indices(gm.graph)
+        self.assertGreater(len(gm.graph.nodes), before, "the index was not wrapped")
+        gm.recompile()
+
+        for bad in (size, size + 1, 99999, -2 * size - 1, -99999):
+            with self.subTest(index=bad):
+                with self.assertRaisesRegex(IndexError, "out of bounds"):
+                    gm(x, torch.tensor([bad]))
 
     # Scatter indices are distinct: index_put without accumulate is
     # order-dependent for duplicates, which would make the comparison unstable.

@@ -23,10 +23,10 @@ device as 4294967295, faulting the compute block.
 Codegen is too late to repair: indirect access reads the index out of memory
 and needs a named buffer, so the wrap has to produce a real tensor.
 
-Each index becomes ``idx - size * floor(idx / size)`` in fp32, since the device
-has no integer compare or divide and fp32 is exact below 2**24.  An index
-outside ``[-size, size)`` then reads a defined but wrong row rather than raising
-``IndexError``; nothing checks bounds on device.
+Each index becomes ``where(idx < 0, idx + size, idx)``, which wraps ``[-size, 0)``
+and leaves anything else alone, as PyTorch does.  An index outside
+``[-size, size)`` therefore stays outside ``[0, size)`` for a bounds check to
+reject; nothing checks bounds on device yet, so it still faults the card.
 """
 
 import torch
@@ -80,21 +80,17 @@ def _convert(graph: Graph, src: Node, dtype, shape) -> Node:
 
 
 def _wrap(graph: Graph, before: Node, idx: Node, size: int) -> Node:
-    """Insert ``idx % size`` before ``before`` and return the node holding it."""
+    """Insert the negative-index wrap before ``before`` and return its node."""
     shape = tuple(idx.meta["val"].shape)
+    dtype = idx.meta["val"].dtype
 
     with graph.inserting_before(before):
-        as_f32 = _convert(graph, idx, torch.float32, shape)
-
-        # Floor-modulo, not a select: every value lands in [0, size).
-        quot = _emit(
-            graph, aten.div.Scalar, (as_f32, float(size)), torch.float32, shape
-        )
-        whole = _emit(graph, aten.floor.default, (quot,), torch.float32, shape)
-        scaled = _emit(
-            graph, aten.mul.Scalar, (whole, float(size)), torch.float32, shape
-        )
-        wrapped = _emit(graph, aten.sub.Tensor, (as_f32, scaled), torch.float32, shape)
+        # A select, not a modulo: only [-size, 0) moves, so a value outside
+        # [-size, size) stays out of range instead of becoming a valid row.
+        # The compare runs in fp32, which the comparison lowering handles.
+        negative = _emit(graph, aten.lt.Scalar, (idx, 0), torch.bool, shape)
+        shifted = _emit(graph, aten.add.Scalar, (idx, size), dtype, shape)
+        wrapped = _emit(graph, aten.where.self, (negative, shifted, idx), dtype, shape)
 
         # Stop at int32: index ops accept it, and int64 is IEEE_INT32 anyway.
         cur = _convert(graph, wrapped, torch.int32, shape)
