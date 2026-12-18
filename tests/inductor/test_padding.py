@@ -2399,5 +2399,45 @@ class TestPaddedInputCoreDivision(unittest.TestCase):
             self.assertEqual(stl.valid_elements, {(0, 2): 64, (1,): rows})
 
 
+class TestYReadView(unittest.TestCase):
+    """``_y_read_view`` reads the matmul's view of ``y`` from its read index. The
+    padding pass reaches it only for a read that no loop moves (issue #7329)."""
+
+    d0, d1 = sympy.symbols("d0 d1", integer=True, nonnegative=True)
+
+    def _view(self, index):
+        from torch._inductor.dependencies import MemoryDep
+        from torch._inductor.ir import FixedLayout, InputBuffer
+
+        from torch_spyre._inductor.padding import _y_read_view
+
+        y_buf = InputBuffer(
+            name="y",
+            layout=FixedLayout(
+                torch.device("cpu"), torch.float16, [sympy.Integer(65536)], [1]
+            ),
+        )
+        y_dep = MemoryDep("y", index, (self.d0, self.d1), (16, 64))
+        op = type("Op", (), {"get_name": lambda self: "mm"})()
+        return _y_read_view(op, y_buf, y_dep, self.d0, 16)
+
+    def test_y_read_view_keeps_a_static_read(self):
+        view, k_dim = self._view(2048 + 64 * self.d0 + self.d1)
+        self.assertEqual(list(view.layout.size), [16, 64])
+        self.assertEqual(list(view.layout.stride), [64, 1])
+        self.assertEqual(view.layout.offset, 2048)
+        self.assertEqual(k_dim, 0)
+
+    def test_y_read_view_refuses_a_data_dependent_offset(self):
+        # u5 is a data-dependent offset (an unbacked symbol from .item()), not a
+        # loop variable: this op is in no loop. A view taken at u5 = 0 would
+        # pad the wrong rows whenever u5 != 0, so the read is not a view.
+        from torch_spyre._inductor.errors import Unsupported
+
+        u5 = sympy.Symbol("u5", integer=True, nonnegative=True)
+        with self.assertRaisesRegex(Unsupported, "not offset"):
+            self._view(1024 * u5 + 64 * self.d0 + self.d1)
+
+
 if __name__ == "__main__":
     unittest.main()
