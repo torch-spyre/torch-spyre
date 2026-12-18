@@ -40,6 +40,8 @@ from .bench_tables import (
 from .identity import BenchmarkId, DerivedId
 from .offline import (
     CHANNEL_TRUST,
+    PLACEMENT_PROP_PREFIXES,
+    RESERVED_RUN_KEYS,
     BundleError,
     bench_result,
     content_digest,
@@ -167,6 +169,7 @@ def build(root: Path, trust: str) -> dict:
                 for d in pl.get("devices") or []
             })  # fmt: skip
             links = sorted({str(x) for x in pl.get("links") or []})
+            pprops = _s(pl.get("props"))
             repeats.append({
                 "bid": bid, "component": component, "backend": backend, "file": path.name, "repeat": n,
                 "env_id": env_id, "status": str(r.get("status", "ok")), "samples": samples,
@@ -175,17 +178,21 @@ def build(root: Path, trust: str) -> dict:
                 "sha": repeat_hash({
                     "bid": bid, "repeat": n, "env": env_id, "status": r.get("status", "ok"), "samples": samples,
                     "iterations": r.get("iterations", 0), "run_props": run_props, "props": r.get("props"),
-                    "placement": [nodes, devices, links], "clean": clean,
+                    "placement": [nodes, devices, links, *([pprops] if pprops else [])], "clean": clean,
                 }),
             })  # fmt: skip
             slot = places.setdefault(n, {"nodes": set(), "devices": set(), "links": set(), "env": env_id,
-                                         "cleans": [], "started": None, "merged": False})  # fmt: skip
+                                         "cleans": [], "started": None, "merged": False,
+                                         "props": {}, "clashes": set()})  # fmt: skip
             slot["merged"] |= bool(slot["cleans"]) and (
                 set(nodes) != slot["nodes"] or env_id != slot["env"]
             )
             slot["nodes"] |= set(nodes)
             slot["devices"] |= set(devices)
             slot["links"] |= set(links)
+            slot["clashes"] |= {
+                k for k, v in pprops.items() if slot["props"].setdefault(k, v) != v
+            }
             slot["cleans"].append(stored_clean)
             if r.get("started_at") and (
                 slot["started"] is None or _utc(r["started_at"]) < slot["started"]
@@ -324,7 +331,9 @@ def ingest(client, db, root, meta, aid, rid, props, report, dry_run) -> dict:
             "placement_id": placement_id(nodes, devs, p["links"]), "nodes": nodes, "devices": devs,
             "links": sorted(p["links"]),
             "clean": p["cleans"][0] if all(c == p["cleans"][0] for c in p["cleans"]) else {"exclusive": "unknown"},
-            "props": {**base, "placement.source": "probe" if trust == "ci" else "self_reported",
+            "props": {**{k: v for k, v in p["props"].items() if k not in p["clashes"]},
+                      **({"placement.props_clash": ",".join(sorted(p["clashes"]))} if p["clashes"] else {}),
+                      **base, "placement.source": "probe" if trust == "ci" else "self_reported",
                       **({"placement.merged": "1"} if p["merged"] else {})},
         })  # fmt: skip
     RunPlacements.insert(client, rows, db=db)
@@ -526,6 +535,14 @@ def placement_updates(client, db, root, sha, dry_run) -> dict:
         ).result_rows
         if not have:
             raise BundleError(f"run {rid} has no placement rows to update")
+        # The effective view carries no props: the newest row's placement props are read from the table itself.
+        held = dict(
+            client.query(
+                "SELECT repeat, argMax(props, (ts, audit_timestamp, audit_uuid)) "
+                f"FROM {db}.run_placements WHERE run_id = {{r:UUID}} GROUP BY repeat",
+                parameters={"r": rid},
+            ).result_rows
+        )
         wanted = set(u["repeats"]) if u.get("repeats") is not None else None
         missing = sorted(wanted - {r[0] for r in have}) if wanted is not None else []
         if missing:
@@ -533,11 +550,17 @@ def placement_updates(client, db, root, sha, dry_run) -> dict:
         for repeat, env_id, nodes, devices, links, clean, started in have:
             if wanted is not None and repeat not in wanted:
                 continue
+            kept = {
+                k: v
+                for k, v in (held.get(repeat) or {}).items()
+                if k.startswith(PLACEMENT_PROP_PREFIXES) and k not in RESERVED_RUN_KEYS
+            }
             old = (
                 sorted(nodes),
                 sorted(tuple(d) for d in devices),
                 sorted(links),
                 dict(clean),
+                kept,
             )
             new_devices = sorted(
                 {
@@ -555,6 +578,7 @@ def placement_updates(client, db, root, sha, dry_run) -> dict:
                 new_devices,
                 sorted(set(u["links"])) if "links" in u else old[2],
                 {**old[3], **_s(u.get("clean"))},
+                {**old[4], **_s(u.get("props"))},
             )
             if new == old:
                 continue
@@ -563,7 +587,7 @@ def placement_updates(client, db, root, sha, dry_run) -> dict:
                     "run_id": rid, "repeat": repeat, "started_at": started, "env_id": env_id,
                     "placement_id": placement_id(new[0], new[1], new[2]), "nodes": new[0], "devices": new[1],
                     "links": new[2], "clean": new[3],
-                    "props": {"run.trust": "ci", "placement.source": "ci_update", "bundle_sha256": sha},
+                    "props": {**new[4], "run.trust": "ci", "placement.source": "ci_update", "bundle_sha256": sha},
                 }
             )  # fmt: skip
     if not dry_run:

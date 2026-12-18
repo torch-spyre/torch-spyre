@@ -44,7 +44,7 @@ Records for the other kinds are sealed with `--kind bench-definitions|bench-qual
 bench-definitions     {"source": {"repo","ref","git_sha"}, "records": [{"kind": "Environment|NodeClass", "name", "spec_digest", "spec": {...}}]}
 bench-qualification   {"records": [{"node","env_id","probe","outcome": "pass|fail","limit_pct","evidence_run_id","qualified_at","expires_at","checks": {...},"metric"?,"cv_pct"? (a claim)}]}
 bench-invalidation    {"events": [{"invalidation_id","scope_kind","scope": {...},"window_from"?,"window_to"?,"state","reason_code","reason","evidence_url"?}]}
-bench-placement       {"updates": [{"run_id","repeats"? (absent: every repeat),"clean"?: {...},"nodes"?,"devices"?: [{node,serial,pci,firmware,link}],"links"?}]}
+bench-placement       {"updates": [{"run_id","repeats"? (absent: every repeat),"clean"?: {...},"nodes"?,"devices"?: [{node,serial,pci,firmware,link}],"links"?,"props"?: {...}}]}
 ```
 
 ## What a Result must hold
@@ -56,7 +56,7 @@ bench-placement       {"updates": [{"run_id","repeats"? (absent: every repeat),"
 | `case` | `component`, `name`, `tags`, `disc` (discriminators), `props`; the stored `benchmark_id` is recomputed here with the ingest rule, never trusted. A Result whose `case.id_mode` is `ingest` and whose `benchmark_id` differs is rejected; another engine id is kept as the identity prop `engine_id` |
 | `subject.artifact_id` | the tested artifact; must equal the bundle's |
 | `environment` | `env_id` (UUID), `fingerprint_version`, `fingerprint`, `labels` |
-| `repeats[]` | `run.repeat` (a count, unique within the Result), `status`, `samples` (metric to finite numbers; required when `status` is `ok`), `placement` (`nodes`, `devices[]` of `node`, `serial`, `pci`, `firmware`, `link`; `links`), `clean`, `props`, optional `started_at` |
+| `repeats[]` | `run.repeat` (a count, unique within the Result), `status`, `samples` (metric to finite numbers; required when `status` is `ok`), `placement` (`nodes`, `devices[]` of `node`, `serial`, `pci`, `firmware`, `link`; `links`; `props`, host facts stored in `run_placements.props` under keys starting `node.`, `dev.`, `cpu.` or `run.`), `clean`, `props`, optional `started_at` |
 | `run_props` | string-valued; run-level claims such as `run.purpose` and `run.validity` |
 
 Two Results for the same case are refused. The same case cannot appear twice in a run.
@@ -118,7 +118,7 @@ a higher trust is a `duplicate` and changes nothing. The action accepts `channel
   cannot create a pass.
 - **Placement update.** The clean decision a placer reaches after a run, or the devices a probe finds, is written as new
   `run_placements` rows over the run's newest ones (the effective view reads the newest per run and repeat), merging
-  the `clean` keys and marking the source `ci_update`. Sending the same update again writes nothing; a run with no
+  the `clean` keys and the placement `props` and marking the source `ci_update`. Sending the same update again writes nothing; a run with no
   placement rows, or a repeat it lacks, is refused.
 - **Invalidation.** An event is a scope (`run`, `run_benchmark`, `node`, `device`, `placement`, with an optional time
   window: `window_from` / `window_to` are event fields, not scope fields), a state (`suspect`, `invalidated`, `restored`), a reason code and a reason. It is ingested by
@@ -150,5 +150,5 @@ whole ingest package on the sealing host (`offline.py` reads `bundle.schema.json
 - **Failed repeats** (`status` other than `ok`, no samples) have no `benchmark_runs` row, so they are not compared on a
   re-send; the run's verdict records that a case had no ok repeat.
 - **Placements are one row per repeat number.** Cases of one run that share a repeat number are merged
-  (`placement.merged`), and a later bundle adding a case at an existing repeat does not change the stored placement; use
+  (`placement.merged`; a placement prop the cases disagree on is dropped and named in `placement.props_clash`), and a later bundle adding a case at an existing repeat does not change the stored placement; use
   a `bench-placement` update for that.
