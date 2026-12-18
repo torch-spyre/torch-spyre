@@ -197,6 +197,7 @@ def _resolve_count_source(loop, source, enclosing: tuple) -> None:
             "not only on enclosing loop variables"
         )
     strides = []
+    coeffs: list[sympy.Expr] = []
     for var in enclosing:
         # loop_facts' step: Expr.coeff reads floor(u0 / 2) as no u0 term at all.
         try:
@@ -207,10 +208,18 @@ def _resolve_count_source(loop, source, enclosing: tuple) -> None:
             ) from exc
         if not coeff.is_Integer:
             raise Unsupported(f"active_count read {name}[{index}] is not affine")
+        coeffs.append(coeff)
         strides.append(int(coeff) * itemsize)
     const = index.subs({var: 0 for var in loop_vars})
     if not const.is_Integer:
         raise Unsupported(f"active_count read {name}[{index}] has no constant base")
+    # _loop_coefficient samples three trips, where floor(u0/3) and Mod(u0, 3) look
+    # affine. The index holds only loop variables, so check it exactly.
+    affine = const + sum(
+        (c * v for c, v in zip(coeffs, enclosing) if v is not None), sympy.S.Zero
+    )
+    if sympy.simplify(index - affine) != 0:
+        raise Unsupported(f"active_count read {name}[{index}] is not affine")
     element = int(const)
     if element % per_stick or any(s % (per_stick * itemsize) for s in strides):
         raise Unsupported(
