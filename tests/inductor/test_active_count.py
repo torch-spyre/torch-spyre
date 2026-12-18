@@ -554,6 +554,12 @@ class TestTheResolver(unittest.TestCase):
         with self.assertRaisesRegex(Unsupported, "not only on enclosing loop"):
             self._resolve(32 * U1, enclosing=[U0])
 
+    def test_a_non_affine_active_count_read_is_refused(self):
+        """``Expr.coeff`` sees no ``u0`` term in ``4*floor(u0/2)``, which read as a
+        fixed address; ``loop_facts`` refuses the floor instead (#7329)."""
+        with self.assertRaisesRegex(Unsupported, "not affine"):
+            self._resolve(4 * sympy.floor(U0 / 2) + 64, enclosing=[U0])
+
     def test_a_maximum_other_than_the_trip_count_is_refused(self):
         with self.assertRaisesRegex(Unsupported, "!= the loop's 4 trips"):
             self._resolve(0, max_value=8)

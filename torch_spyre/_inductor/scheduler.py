@@ -39,6 +39,7 @@ from .spyre_kernel import SpyreKernel
 from .ir import FixedTiledLayout
 from .pass_utils import iteration_space, find_scan_var
 from .logging_utils import get_inductor_logger
+from .loop_facts import _loop_coefficient
 from .scratchpad.lx_relayout import (
     demote_lx_relayout_group,
     local_lx_emission_contract,
@@ -197,7 +198,13 @@ def _resolve_count_source(loop, source, enclosing: tuple) -> None:
         )
     strides = []
     for var in enclosing:
-        coeff = sympy.Integer(0) if var is None else index.coeff(var)
+        # loop_facts' step: Expr.coeff reads floor(u0 / 2) as no u0 term at all.
+        try:
+            coeff = sympy.Integer(0) if var is None else _loop_coefficient(index, var)
+        except Unsupported as exc:
+            raise Unsupported(
+                f"active_count read {name}[{index}] is not affine"
+            ) from exc
         if not coeff.is_Integer:
             raise Unsupported(f"active_count read {name}[{index}] is not affine")
         strides.append(int(coeff) * itemsize)
