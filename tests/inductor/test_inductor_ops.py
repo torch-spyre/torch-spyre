@@ -3554,6 +3554,25 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 for dst in (torch.int32, torch.int64)
             },
         },
+        ("test_spyre_topk", "test_spyre_topk_dtype"): {
+            "param_sets": {
+                f"{rows}x{v}_{_dtype_name(dtype)}_{_dtype_name(index_dtype)}": (
+                    rows,
+                    v,
+                    dtype,
+                    index_dtype,
+                )
+                for rows, v, dtype, index_dtype in (
+                    (4, 32, torch.float32, torch.int64),
+                    (4, 32, torch.float32, torch.int32),
+                    (4, 32, torch.float32, torch.float32),
+                    (4, 32, torch.float16, torch.int64),
+                    (4, 32, torch.float16, torch.float16),
+                    (4, 32, torch.bfloat16, torch.int64),
+                    (4, 32, torch.bfloat16, torch.bfloat16),
+                )
+            },
+        },
         ("test_arg_reduce", "test_arg_reduce_base"): {
             "ops_dict": {"argmax": torch.argmax, "argmin": torch.argmin},
             # (shape, dtype, view, ((dim, keepdim), ...)): the base builds the
@@ -15535,29 +15554,19 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     dynamic=False,
                 )(x.to("spyre"))
 
-    def test_spyre_topk_dtype(self):
-        cases = (
-            (4, 32, torch.float32, torch.int64),
-            (4, 32, torch.float32, torch.int32),
-            (4, 32, torch.float32, torch.float32),
-            (4, 32, torch.float16, torch.int64),
-            (4, 32, torch.float16, torch.float16),
-            (4, 32, torch.bfloat16, torch.int64),
-            (4, 32, torch.bfloat16, torch.bfloat16),
-        )
-        for rows, v, dtype, index_dtype in cases:
-            x = torch.randn(rows, v, generator=torch.Generator().manual_seed(rows * v))
-            xd = x.to(dtype).to("spyre").cpu()
+    def test_spyre_topk_dtype(self, rows: int, v: int, dtype: torch.dtype, index_dtype: torch.dtype):
+        x = torch.randn(rows, v, generator=torch.Generator().manual_seed(rows * v))
+        xd = x.to(dtype).to("spyre").cpu()
 
-            def fn(t):
-                return torch.ops.spyre.topk(t, 4, -1, True, True, index_dtype)
+        def fn(t):
+            return torch.ops.spyre.topk(t, 4, -1, True, True, index_dtype)
 
-            torch._dynamo.reset()
-            got_v, got_i = torch.compile(fn, dynamic=False)(xd.to("spyre"))
-            want_v, want_i = torch.topk(xd, 4, -1)
-            assert got_i.dtype == index_dtype
-            assert torch.equal(got_v.cpu(), want_v)
-            assert torch.equal(got_i.cpu(), want_i.to(index_dtype))
+        torch._dynamo.reset()
+        got_v, got_i = torch.compile(fn, dynamic=False)(xd.to("spyre"))
+        want_v, want_i = torch.topk(xd, 4, -1)
+        assert got_i.dtype == index_dtype
+        assert torch.equal(got_v.cpu(), want_v)
+        assert torch.equal(got_i.cpu(), want_i.to(index_dtype))
 
     @expects_raise
     def test_spyre_topk_inexact_dtype_rejected(self):

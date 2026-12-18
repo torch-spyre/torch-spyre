@@ -232,11 +232,6 @@ BINCOUNT = _xfail(
     "#5857: aten::bincount has no Spyre kernel",
     r"aten::bincount",
 )
-TOPK_FLOAT_IDS = _xfail(
-    AssertionError,
-    "#5847: topk returns float32 indices",
-    r"'dtype' do not match: torch\.float32 != torch\.int64",
-)
 # Eager: the topk reduction of the FP32 softmax of a BF16 [12, 128] input cannot
 # resolve the stick incompatibility of its DL16_TO_FP32 operand.
 TOPK_STICK_INCOMPATIBLE_EAGER = _xfail(
@@ -259,7 +254,7 @@ INDEX_ADD_DUPLICATES = _xfail(
 SORT_AT_DECODE = dict(decode_eager=BINCOUNT, decode_compiled=BINCOUNT)
 INDIRECT_RESTICKIFY_ARGS = _xfail(
     InductorError,
-    "restickify of an indirect store keeps its index arg in op_spec",
+    "#4327: restickify of an indirect store keeps its index arg in op_spec",
     "restickify op_spec has 3 args",
 )
 SCATTER_IA_RETILE = _xfail(
@@ -268,16 +263,10 @@ SCATTER_IA_RETILE = _xfail(
     "of another buffer (scatter-IA index buffer re-tiling)",
     "insert_restickify_padding: restickify written into a slice of another buffer",
 )
-FLOAT_IDS_AS_INDEX = _xfail(
-    RuntimeError,
-    "#5847: float32 topk ids cannot index per_expert_scale",
-    "tensors used as indices must be long, int, byte or bool",
-)
-# Eager raises the same refusal as IndexError (compiled raises RuntimeError).
-FLOAT_IDS_AS_INDEX_EAGER = _xfail(
-    IndexError,
-    "#5847: eager float32 topk ids cannot index per_expert_scale",
-    "tensors used as indices must be long, int, byte or bool",
+ROUTER_NEAR_TIE_RANKING = _xfail(
+    AssertionError,
+    "#6849: near-tie expert routing weights differ from CPU in tie order",
+    "Tensor-likes are not close",
 )
 # At T=1 the eager topk now passes. The test then stops at the index_put of the
 # grouped path.
@@ -866,6 +855,7 @@ def test_G4_RT_001_batch_routing(execution_mode, T):
     ("execution_mode", "T"),
     _cases(
         eager=TOPK_STICK_INCOMPATIBLE_EAGER,
+        decode_eager=NO_XFAIL,
         sentinel="eager-decode1",
     ),
 )
@@ -967,6 +957,8 @@ def test_G4_RT_003_per_expert_scale(execution_mode, T):
     ("execution_mode", "T"),
     _cases(
         eager=TOPK_STICK_INCOMPATIBLE_EAGER,
+        compiled=ROUTER_NEAR_TIE_RANKING,
+        decode_eager=INDEX_2D,
         sentinel="eager-decode1",
     ),
 )
@@ -1133,7 +1125,7 @@ def test_G4_GM_004_inverse_permute_fp32_combine(execution_mode, T):
 
 @pytest.mark.parametrize(
     ("execution_mode", "T"),
-    _cases(eager=TOPK_STICK_INCOMPATIBLE_EAGER, compiled=FLOAT_IDS_AS_INDEX),
+    _cases(eager=TOPK_STICK_INCOMPATIBLE_EAGER, compiled=INDIRECT_RESTICKIFY_ARGS),
 )
 def test_G4_GM_005_router_and_grouped_mm_moe(execution_mode, T):
     """Gemma4TextRouter followed by grouped_mm_experts_forward."""
@@ -1252,7 +1244,7 @@ def test_G4_EC_002_empty_expert_segments(execution_mode, T):
     ("execution_mode", "T"),
     _cases(
         eager=TOPK_STICK_INCOMPATIBLE_EAGER,
-        compiled=TOPK_FLOAT_IDS,
+        compiled=INDIRECT_RESTICKIFY_ARGS,
         decode_eager=INDEX_PUT_EAGER,
         decode_compiled=SCATTER_IA_RETILE,
         sentinel="eager-decode1",
@@ -1502,8 +1494,8 @@ def _decoder_case(kind, execution_mode, T):
     ("execution_mode", "T"),
     _cases(
         eager=TOPK_STICK_INCOMPATIBLE_EAGER,
-        compiled=FLOAT_IDS_AS_INDEX,
-        decode_eager=FLOAT_IDS_AS_INDEX_EAGER,
+        compiled=INDIRECT_RESTICKIFY_ARGS,
+        decode_eager=INDEX_2D,
         sentinel="eager-decode1",
     ),
 )
@@ -1516,8 +1508,8 @@ def test_G4_E2E_002_decoder_layer_sliding(execution_mode, T):
     ("execution_mode", "T"),
     _cases(
         eager=TOPK_STICK_INCOMPATIBLE_EAGER,
-        compiled=FLOAT_IDS_AS_INDEX,
-        decode_eager=FLOAT_IDS_AS_INDEX_EAGER,
+        compiled=INDIRECT_RESTICKIFY_ARGS,
+        decode_eager=INDEX_2D,
         sentinel="eager-decode1",
     ),
 )

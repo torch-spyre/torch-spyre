@@ -1992,20 +1992,17 @@ def _spyre_topk(
         return -values, indices
 
     n = input.size(dim)
-    if not isinstance(n, int):
-        raise Unsupported(f"topk along a dim of symbolic size {n}")
-
-    if n > _FLOAT32_EXACT_LIMIT:
+    limit = _ARG_REDUCE_EXACT_INDEX_LIMIT.get(dtype)
+    if limit is not None:
+        if not isinstance(n, int) or n > limit:
+            raise Unsupported(
+                f"topk along a dim of {n} elements returning "
+                f"{dtype}: its index is exact only up to {limit}"
+            )
+    elif isinstance(n, int) and n > _FLOAT32_EXACT_LIMIT:
         raise Unsupported(
             f"topk over a dim of {n} elements: at most "
             f"{_FLOAT32_EXACT_LIMIT} have an exact float32 index"
-        )
-
-    limit = _ARG_REDUCE_EXACT_INDEX_LIMIT.get(dtype)
-    if limit is not None and n > limit:
-        raise Unsupported(
-            f"topk along a dim of {n} elements returning "
-            f"{dtype}: its index is exact only up to {limit}"
         )
 
     # topk splits k across cores, so a k that cannot be split is bumped to the next
@@ -2209,7 +2206,7 @@ def spyre_sort(
     values, indices = spyre_topk(input, n, dim=dim, largest=descending, sorted=True)
     if not orig_dtype.is_floating_point:
         values = values.to(orig_dtype)
-    return values, indices.to(torch.int64)
+    return values, indices
 
 
 def _histc_bin_index(x, lo, hi, width_den, bins, repair_division=False):
