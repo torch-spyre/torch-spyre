@@ -333,6 +333,26 @@ def _reads_a_size_symbol(expr) -> bool:
     return any(symbol_is_type(s, SymT.SIZE) for s in free)
 
 
+def lone_cast_target(op):
+    """``convert_element_type`` if ``op``'s body computes one cast and nothing else.
+
+    split_multi_ops stamps each cast it splits out of a multi-op body with
+    ``convert_element_type`` (``_OP_TARGET_TABLE``), but leaves a single-op body
+    alone (``_skip_splitting``), so a lone cast keeps its lowering's origin. This
+    names the op for that case, so that layout propagation can treat the buffer
+    as the conversion it is whatever lowering built it. None otherwise.
+    """
+    if not isinstance(op.data, Pointwise):
+        return None
+    trace = _trace_inner_fn(op)
+    if not trace:
+        return None
+    compute_ops = _get_compute_ops(trace)
+    if len(compute_ops) != 1 or compute_ops[0][0] not in _DTYPE_OPS:
+        return None
+    return _OP_TARGET_TABLE[compute_ops[0][0]]
+
+
 def _resolve_fx_target(op_name):
     if op_name in _OP_TARGET_TABLE:
         return _OP_TARGET_TABLE[op_name]

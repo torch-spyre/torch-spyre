@@ -51,6 +51,7 @@ from torch._inductor.graph import GraphLowering
 from torch._inductor.scheduler import FusedSchedulerNode, SchedulerNode
 from torch._inductor.utils import ceildiv
 from torch._inductor.virtualized import V
+from torch._ops import OpOverload
 
 from . import config
 from torch_spyre._C import (
@@ -127,6 +128,7 @@ from .pass_utils import (
     sparse_target_for_unservable_read,
 )
 from .optimize_restickify import AllSameNode, AnyInNode, FixedInOutNode
+from .split_multi_ops import lone_cast_target
 from .views import compute_coordinates, matching_dim
 
 # ---------------------------------------------------------------------------
@@ -1261,29 +1263,32 @@ def _single_arg_op_layout(
     dep: MemoryDep,
     in_layout: FixedLayout,
     stl: SpyreTensorLayout,
+    cast_target: OpOverload | None = None,
 ) -> list[SpyreTensorLayout]:
     """Compute output STL(s) for one candidate input STL of a single-arg pointwise op.
 
     Called once per candidate input STL to produce corresponding output STL(s).
     An empty result means this candidate cannot produce a supported output layout;
     callers continue trying the other input STLs and fail only if none are usable.
+    ``cast_target`` is ``lone_cast_target(op)``, computed once by the caller.
     """
     data = op.data
 
     # Reductions are laid out by _reduction_layouts.
     assert isinstance(data, Pointwise)
     aten_op = _origin_target(data)
-    match aten_op:
-        # A cast that changes the elements per stick. copy_from_d2d's lowering
-        # casts src to dst's dtype in a buffer of its own, which takes the
-        # lowering's origin. Laid out as a plain pointwise op, that buffer was
-        # tagged STANDARD over its staggered values, and dst read back permuted
-        # (#7288).
+    # A body whose one compute op is a cast is a conversion whatever lowering
+    # built it. split_multi_ops stamps the casts it splits out of multi-op bodies
+    # but leaves a single-op body with its lowering's origin, so name its op
+    # here. Laid out as a plain pointwise op, such a buffer was tagged STANDARD
+    # over its staggered values (copy_from_d2d's realized cast, #7288).
+    layout_op = cast_target or aten_op
+    match layout_op:
+        # A cast that changes the elements per stick.
         case (
             prims.convert_element_type.default
             | aten.copy.default
             | torch.ops.spyre.to_dtype_d2d.default
-            | torch.ops.spyre.copy_from_d2d.default
             | spyreop.qfp8ch.default
         ) if output.dtype != torch.bool and stl.elems_per_stick() != get_elem_in_stick(
             output.dtype
@@ -3067,9 +3072,10 @@ def compute_layouts(
 
     # All other single arg ops
     layouts = []
+    cast_target = lone_cast_target(op)
     for stl in args[0].layouts:
         result = _single_arg_op_layout(
-            op, output, output_dep, args[0].dep, args[0].layout, stl
+            op, output, output_dep, args[0].dep, args[0].layout, stl, cast_target
         )
         layouts.extend(result)
     if any(stride == 0 for stride in output.stride):
