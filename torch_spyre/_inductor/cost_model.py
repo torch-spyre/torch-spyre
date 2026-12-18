@@ -2002,15 +2002,15 @@ def _reused_operand_stream_terms(ops, p, gbps, unicast, multicast, burst):
 
 
 def _loop_reread_bytes(ops: list) -> "int | sympy.Expr":
-    """HBM bytes re-read because an operand is LOOP-INVARIANT under coarse tiling.
+    """HBM bytes re-read because an operand is LOOP-INVARIANT in a loop.
 
-    A coarse-tiled kernel is one op containing an L-iteration loop. An operand whose
-    index expression does not involve the tiled loop symbol is re-entered at the SAME
-    address every iteration -- so it is transferred L times, not once. The extractor
-    marks this per arg as ``loop_factor > 1``; this returns only the EXCESS over the
-    first pass, i.e. ``elems * (loop_factor - 1) * dtype``.
+    An L-iteration loop re-enters an operand it does not advance at the SAME address
+    every iteration -- so it is transferred L times, not once. The extractor marks
+    this per arg as ``loop_factor > 1``; this returns only the EXCESS over the first
+    pass, i.e. ``elems * (loop_factor - 1) * dtype``.
 
-    Established for ``matmul_row_tiling`` (tiles M) two independent ways:
+    Established for ``matmul_row_tiling`` (tiles M), in its coarse-tiling form, two
+    independent ways:
 
     * IR: ``inner_fn`` loads A at ``r0_0 + 2048*i0`` (contains the tiled symbol ``i0``)
       and B at ``i1 + 2048*r0_0`` (does not), with ``loop_tiled_dims=[[0]]`` and
@@ -2028,19 +2028,17 @@ def _loop_reread_bytes(ops: list) -> "int | sympy.Expr":
     not apply here.
 
     SCOPE -- deliberately narrow. Counts only an **input** of a **matmul** whose loop
-    tiles an **output** dim. That is exactly the case established above, and the gate
-    matters: ``loop_factor > 1`` ALREADY occurs today on the REDUCTION-tiled ops
+    tiles an **output** dim, the case established above. On the REDUCTION-tiled ops
     (``matmul_k_tiling``, ``bmm_k_tiling``, ``bmm_3d2d_k_tiling``, ``ctsum``/``ctamax``/
-    ``ctamin``), where it is set on the output accumulator AND the inputs alike. Those
-    factors mean something different -- under K-tiling each iteration consumes a fresh
-    K-slice, so the inputs ADVANCE and only the accumulator is re-touched -- and they are
-    part of the known per-iteration-vs-per-loop inconsistency in the extractor, not a
-    verified quantity. Charging them here made ``matmul_k`` 7.9 -> 32.4 % and
-    ``bmm_3d2d`` 18.0 -> 38.8 %, so they are excluded until that inconsistency is fixed.
+    ``ctamin``) ``loop_factor > 1`` sits on the output accumulator and the accumulate
+    op's reads; a matmul input that walks K has factor 1. Charging those factors made
+    ``matmul_k`` 7.9 -> 32.4 % and ``bmm_3d2d`` 18.0 -> 38.8 %.
 
     LIVE: the extractor gives an output-tiled matmul's B ``loop_factor = L``
-    (``_loop_factor_for_index``), so ``R`` already holds all ``L`` passes;
-    ``predict_ops`` moves this excess out of ``R`` into the fitted term.
+    (``cost_features._committed_access``, from ``loop_facts.access_transfers``, in a
+    committed loop; ``_candidate_loop_factor`` under a candidate tiling), so ``R``
+    already holds all ``L`` passes; ``predict_ops`` moves this excess out of ``R``
+    into the fitted term.
 
     It never exceeds what ``R`` holds for the arg:
 
@@ -2106,9 +2104,9 @@ def _larger_use(kept, new):
 def _arg_loop_repeat_bytes(o, a):
     """One read's repeats: an HBM, non-replica input of an output-tiled matmul.
 
-    ``loop_factor`` comes from ``cost_features._loop_factor_for_index``, whose
-    ``Expr.coeff`` test can miss an advance; #6675 tracks moving it onto
-    ``loop_facts``."""
+    ``loop_factor`` is ``cost_features._committed_access`` (from
+    ``loop_facts.access_transfers``) in a committed loop and
+    ``cost_features._candidate_loop_factor`` under a candidate tiling."""
     if not getattr(o, "is_matmul", False):
         return 0
     lf = getattr(a, "loop_factor", 1) or 1
