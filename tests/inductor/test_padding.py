@@ -365,6 +365,25 @@ class TestDomainRangeSolver(unittest.TestCase):
         # Not both finite sets: any boolean.
         self.assertSetEqual(self.s.lt(FiniteSet(0), S.Reals), FiniteSet(0, 1))
 
+    def test_comparisons_compare_by_value(self) -> None:
+        # Computed values are sympy Floats and constants are Integers, which
+        # sympy does not compare equal.
+        zero = self.s.mul(FiniteSet(0), FiniteSet(2))
+        self.assertEqual(zero, FiniteSet(sympy.Float(0.0)))
+        self.assertSetEqual(self.s.eq(zero, FiniteSet(0)), FiniteSet(1))
+        self.assertSetEqual(self.s.ne(zero, FiniteSet(0)), FiniteSet(0))
+        self.assertSetEqual(self.s.eq(FiniteSet(1), FiniteSet(1.0)), FiniteSet(1))
+        self.assertSetEqual(self.s.ne(FiniteSet(oo), FiniteSet(oo)), FiniteSet(0))
+
+    def test_bool_constant_is_zero_or_one(self) -> None:
+        true, false = (
+            self.s.constant(True, torch.bool),
+            self.s.constant(False, torch.bool),
+        )
+        self.assertEqual((true, false), (FiniteSet(1), FiniteSet(0)))
+        self.assertSetEqual(self.s.eq(true, FiniteSet(1)), FiniteSet(1))
+        self.assertSetEqual(self.s.add(true, FiniteSet(1)), FiniteSet(2))
+
     # -- anything else: the signs of the result, within the op's range --------
 
     @parametrize(
@@ -557,6 +576,15 @@ class TestDomainRangeSolver(unittest.TestCase):
             4,
             func="indirect_indexing",
             domain=FiniteSet(0),
+        )
+
+    def test_indirect_indexing_admits_a_computed_zero(self) -> None:
+        # A zero computed by _evaluate is a sympy Float, not Integer(0).
+        zero = self.s.mul(FiniteSet(0), FiniteSet(2))
+        self.assertEqual(self.s.indirect_indexing(zero, 4), padding._INDIRECT_INDEX_SYM)
+        self.assertEqual(
+            self.s.indirect_indexing(zero.union(FiniteSet(0)), 4),
+            padding._INDIRECT_INDEX_SYM,
         )
 
     # -- reductions -------------------------------------------------------------

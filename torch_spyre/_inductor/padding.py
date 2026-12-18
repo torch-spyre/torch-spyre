@@ -1801,7 +1801,10 @@ _NAN = sympy.Symbol("NaN", extended_real=False)
 
 
 def _value_set(value: Union[bool, float, int]) -> Set:
-    """The set holding one constant value, with NaN as _NAN, not S.NaN."""
+    """The set holding one constant value, with NaN as _NAN, not S.NaN, and a
+    bool as 0 or 1, like the booleans comparisons give, not S.true or S.false."""
+    if isinstance(value, bool):
+        return FiniteSet(int(value))
     if isinstance(value, float) and math.isnan(value):
         return FiniteSet(_NAN)
     return FiniteSet(value)
@@ -1907,8 +1910,10 @@ class DomainRangeSolver(DefaultHandler):
         wrap_neg: bool = True,
     ) -> sympy.Symbol:
         zero = FiniteSet(0)
-        # Due to the risk of invalid memory access we only admit 0 as padding
-        if not zero == x:
+        # Due to the risk of invalid memory access we only admit 0 as padding.
+        # is_subset compares by value: a computed zero is Float(0.0), which
+        # sympy does not compare equal to Integer(0).
+        if not x.is_subset(zero):
             raise InvalidDomain(zero, "indirect_indexing")
         return _INDIRECT_INDEX_SYM
 
@@ -1973,7 +1978,10 @@ class DomainRangeSolver(DefaultHandler):
 
     def _compare(self, op, x0, x1) -> Set:
         if isinstance(x0, FiniteSet) and isinstance(x1, FiniteSet):
-            return FiniteSet(*(int(bool(op(a, b))) for a in x0 for b in x1))
+            # Compare as floats: sympy's == is structural, so Float(1.0) != 1.
+            return FiniteSet(
+                *(int(bool(op(float(a), float(b)))) for a in x0 for b in x1)
+            )
         return self.booleans
 
     @_propagates_nan
