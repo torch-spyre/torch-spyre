@@ -91,7 +91,9 @@ repos:
         entry: python tools/enforce_regex_import.py
         language: python
         types: [python]
-        pass_filenames: false
+        # The hook checks the files pre-commit passes it, so --all-files (as in
+        # the CI linters job) checks every Python file, not only staged ones.
+        pass_filenames: true
         additional_dependencies: [regex]
       - id: check-agent-context
         name: Validate agent context structure
