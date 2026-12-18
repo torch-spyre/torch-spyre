@@ -477,3 +477,41 @@ def test_drop_loop_terms_takes_the_term_from_the_named_loads_only():
     with V.set_ops_handler(_Recorder()):
         data.inner_fn()
     assert seen == [("shuffled", d0), ("other", d0 + 64 * u)]
+
+
+@pytest.mark.parametrize("case", ["paged_gather", "paged_gather_kv"])
+def test_a_looped_gather_keeps_its_index_split_in_sticks(case):
+    """Work division and alignment answer "split this index dim by entries?" with
+    one predicate (``indirect_index_entry_syms``), and a gather in a counted loop
+    is never split by entries: the per-trip index advance must stay
+    stick-aligned. ``simplify_op_spec`` must get the same empty answer, and
+    alignment must leave the planned split of every dim as work division chose it.
+    """
+    from torch_spyre._inductor import spyre_kernel
+
+    original = spyre_kernel.simplify_op_spec
+    seen = []
+
+    def spy(op_spec, indirect_sizes=None, *args, **kwargs):
+        before = sorted(v[1] for v in op_spec.iteration_space.values())
+        result = original(op_spec, indirect_sizes, *args, **kwargs)
+        after = sorted(v[1] for v in op_spec.iteration_space.values())
+        if indirect_sizes:
+            seen.append((op_spec.op, kwargs["entry_vars"], before, after))
+        return result
+
+    fn, args, ctx = CORPUS[case]()
+    torch._dynamo.reset()
+    with (
+        mock.patch.object(spyre_kernel, "simplify_op_spec", spy),
+        torch._inductor.config.patch(force_disable_caches=True),
+        ctx if ctx is not None else contextlib.nullcontext(),
+    ):
+        compiled = torch.compile(fn, backend="inductor", fullgraph=True)
+        compiled(*(a.to(DEVICE_NAME) for a in args))
+
+    assert seen, f"{case}: no indirect op reached simplify_op_spec"
+    for op, entry_vars, before, after in seen:
+        assert entry_vars == frozenset(), (op, entry_vars)
+        # Alignment keeps the split work division planned.
+        assert after == before, (op, before, after)

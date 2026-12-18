@@ -2669,13 +2669,16 @@ def indirect_index_entry_stick_sizes(op: "ComputedBuffer") -> dict[Symbol, int]:
         # coordinates need the indirect sizes this check does not build.
         if d.is_indirect() or (scatter and d in rw.writes):
             continue
+        layout = V.graph.get_buffer(d.name).get_layout()
+        if isinstance(layout, MutationLayoutSHOULDREMOVE):
+            layout = layout.real_layout()
+        if not isinstance(layout, FixedTiledLayout):
+            # No device layout to read a stick from: keep every dim in sticks.
+            return {}
         try:
-            buf = V.graph.get_buffer(d.name)
-            layout = buf.get_layout()
-            if isinstance(layout, MutationLayoutSHOULDREMOVE):
-                layout = layout.real_layout()
             last = device_coordinates(layout.device_layout, d, None)[-1]
-        except Exception:
+        except Unsupported:
+            # An access the stick check rejects: keep every dim in sticks.
             return {}
         syms -= last.free_symbols
     return {sym: sizes[sym] for sym in syms}

@@ -547,7 +547,7 @@ def make_op_iteration_space(
     it_space_adjusted, stick_vars = adjust_it_space_for_sticks(
         it_space,
         input_tds + [output_td],
-        **({"entry_vars": entry_vars} if entry_vars else {}),
+        entry_vars=entry_vars,
     )
 
     return OpIterationSpace(
@@ -3251,7 +3251,7 @@ def _cost_model_divide_op(op: ComputedBuffer, max_cores: int) -> bool:
 
     entry_vars = indirect_index_entry_syms(op)
     it_space_adjusted, stick_vars = adjust_it_space_for_sticks(
-        it_space, all_tds, **({"entry_vars": entry_vars} if entry_vars else {})
+        it_space, all_tds, entry_vars=entry_vars
     )
 
     # The floors come from the op's own context: unlike the tensor deps above,

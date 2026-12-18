@@ -1106,11 +1106,7 @@ def indirect_access_split_domains(ctx: WorkDivConstraintContext) -> ConstraintRe
     for sym, eps in indirect_index_entry_stick_sizes(ctx.op).items():
         if sym in allowed or sym not in ctx.it_space:
             continue
-        try:
-            entries = concretize_expr(ctx.it_space[sym])
-        except Exception:
-            allowed[sym] = frozenset({1})
-            continue
+        entries = concretize_expr(ctx.it_space[sym])
         allowed[sym] = frozenset(
             factor
             for factor in divisors(entries)

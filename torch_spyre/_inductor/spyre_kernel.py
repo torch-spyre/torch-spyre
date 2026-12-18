@@ -98,6 +98,7 @@ from .pass_utils import (
     iteration_space,
     iteration_space_with_splits,
     indirect_access_subs_from_kernel,
+    indirect_index_entry_syms,
     indirect_index_range,
     input_layout_for_operation,
     is_k_fast_reduction,
@@ -1600,6 +1601,14 @@ class SpyreKernel(Kernel[CSEVariable]):
             if self.indirect_vars
             else None,
             repeat_info=self._alignment_repeat_info,
+            # The same answer work division used (``indirect_index_entry_syms``),
+            # so alignment cannot count an index dim in entries where the plan
+            # split it in sticks, as in a counted loop.
+            entry_vars=(
+                indirect_index_entry_syms(ir_node)
+                if self.indirect_vars
+                else frozenset()
+            ),
         )
         return op_spec
 
@@ -2817,6 +2826,7 @@ def simplify_op_spec(
     indirect_access_subs=None,
     *,
     repeat_info=None,
+    entry_vars: "frozenset[sympy.Symbol]" = frozenset(),
 ):
     # Both parameters must be provided together for gather kernels — indirect_sizes
     # decomposes symbols in align_tensors; indirect_access_subs replaces them with IndirectAccess.
@@ -2832,18 +2842,10 @@ def simplify_op_spec(
         # with the first operand's stick count, so the split and LX placement survive.
         _adjust_for_staggered_ea(op_spec)
 
-    # The entry dim of an indirect index divides by entries, not sticks (a core
-    # may own fewer than one stick of it), so alignment must not round it up.
-    index_names = {
-        e.args[0].name for e in (indirect_access_subs or {}).values() if e.args
-    }
-    substick_vars = frozenset(
-        next(iter(arg.device_coordinates[-1].free_symbols))
-        for arg in op_spec.args
-        if arg.name in index_names
-        and arg.device_coordinates
-        and len(arg.device_coordinates[-1].free_symbols) == 1
-    )
+    # ``entry_vars`` (``indirect_index_entry_syms``) divide by entries, not sticks
+    # (a core may own fewer than one stick of one), so alignment must not round
+    # them up. They come from work division's own predicate, never rebuilt here.
+    substick_vars = entry_vars
 
     new_op_space_splits, new_tensors, work_division_remap = align_tensors(
         op_spec.iteration_space,
