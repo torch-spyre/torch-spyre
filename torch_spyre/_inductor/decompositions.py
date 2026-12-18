@@ -2359,6 +2359,148 @@ def spyre_pow_tensor_scalar(
     return torch.exp(e * torch.log(input))
 
 
+def _fp32_matmul_product_budget_bytes() -> int:
+    """Largest fp32 product one step of the fp32 matmul decomposition writes.
+
+    The frontend share of LX on every core (as for SDPA,
+    :func:`_sdpa_lx_budget_bytes`), so that the product of a step, divided
+    over the cores, can stay in LX. A step whose product spills to HBM runs
+    several times slower than smaller, more numerous steps that fit.
+
+    The budget assumes that work division spreads the product evenly over every
+    core. A step that work division splits over fewer cores puts more than the
+    LX share on each, and spills.
+    """
+    return _sdpa_lx_budget_bytes() * config.sencores
+
+
+def _fp32_matmul_tile_rows(x: torch.Tensor, y: torch.Tensor) -> int:
+    """Rows of M per step, so that one step's fp32 product fits LX.
+
+    The largest divisor of M whose ``[..., tm, N, K]`` product fits
+    :func:`_fp32_matmul_product_budget_bytes`; M itself when the whole product
+    fits, and one row, which spills, when not even one row fits.
+    ``for_each_tile`` needs equal tiles, so an M with no large divisor (a prime
+    M) runs many small steps.
+    """
+    *batch, m, k = x.shape
+    n = y.shape[-1]
+    row_bytes = math.prod(batch) * n * k * torch.float32.itemsize
+    max_rows = max(1, _fp32_matmul_product_budget_bytes() // row_bytes)
+    return next(t for t in range(min(max_rows, m), 0, -1) if m % t == 0)
+
+
+def _check_fp32_matmul_static(x: torch.Tensor, y: torch.Tensor) -> None:
+    """Refuse an fp32 matmul with a dim declared ``.to("spyre", dynamic=...)``.
+
+    The M tile is a divisor of M picked at compile time, so a symbolic M would
+    be specialized to the size seen at compile, against its declared range;
+    the tile size computed from K and N would specialize those dims the same
+    way.
+    """
+    if all(isinstance(d, int) for d in (*x.shape, *y.shape)):
+        return
+    # TODO: support a declared dynamic M, as a for_each_tile loop over M with
+    # the declared granularity as its tile size.
+    raise Unsupported(
+        f"fp32 matmul {list(x.shape)} @ {list(y.shape)}: a dynamic dim is not supported"
+    )
+
+
+def _fp32_mul_sum_matmul(x: torch.Tensor, yt: torch.Tensor, tile_rows: int):
+    """``x @ yt.mT`` for fp32 ``x`` ``[..., M, K]`` and ``yt`` ``[..., N, K]``.
+
+    Multiplies ``[..., M, 1, K] * [..., 1, N, K]`` and sums over K, which keeps
+    K the innermost dim of both operands. Runs ``tile_rows`` rows of M per step.
+    """
+
+    def mul_sum(x_rows, yt):
+        return (x_rows.unsqueeze(-2) * yt.unsqueeze(-3)).sum(-1)
+
+    m_dim = x.dim() - 2
+    if tile_rows == x.shape[m_dim]:
+        return mul_sum(x, yt)
+    # The loop tiles M, which may be a reshape merging dims that the device lays
+    # out apart (the batch of an im2col's (N * H * W, K)); a tile advance cannot
+    # carry across them. A copy gives M a device dim of its own.
+    # TODO(#7275): drop the copy once a tile loop can advance over a merged dim.
+    x = torch.ops.spyre.copy(x)
+    _, out = for_each_tile(
+        lambda _, tiles: (None, mul_sum(*tiles)),
+        (x, yt),
+        dims=(m_dim, None),
+        tile_size=tile_rows,
+        out_dim=m_dim,
+    )
+    return out
+
+
+@register_spyre_decompositions([torch.ops.aten.mm.default, torch.ops.aten.bmm.default])
+def spyre_fp32_matmul(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """fp32 ``mm``/``bmm``: fp32 accumulation and result on the vector unit.
+
+    The device matmul takes fp16 operands only. An fp32 matmul instead
+    multiplies elementwise and sums over K (:func:`_fp32_mul_sum_matmul`),
+    materializing an fp32 ``[..., M, N, K]`` product; M is tiled with
+    ``for_each_tile`` so that each step's product fits LX
+    (:func:`_fp32_matmul_tile_rows`). Other dtypes, and K = 1 (which the
+    lowerings already turn into a ``mul``), keep the matmul. Every dim must be
+    static (:func:`_check_fp32_matmul_static`).
+    """
+    if x.dtype != torch.float32 or y.dtype != torch.float32 or x.shape[-1] == 1:
+        return NotImplemented
+    _check_fp32_matmul_static(x, y)
+    return _fp32_mul_sum_matmul(x, y.transpose(-1, -2), _fp32_matmul_tile_rows(x, y))
+
+
+@register_spyre_decompositions([torch.ops.aten.addmm.default])
+def spyre_fp32_addmm(
+    input: torch.Tensor,
+    mat1: torch.Tensor,
+    mat2: torch.Tensor,
+    *,
+    beta: float = 1,
+    alpha: float = 1,
+) -> torch.Tensor:
+    """fp32 ``addmm``: ``beta * input + alpha * (mat1 @ mat2)``.
+
+    The product is :func:`spyre_fp32_matmul`'s. Other dtypes, and K = 1, keep
+    the existing path (a post-grad pass splits ``addmm`` into ``mm`` and
+    ``add``). With ``beta=0``, ``input`` is ignored, NaN and inf included.
+    """
+    if input.dtype != torch.float32:
+        return NotImplemented
+    product = spyre_fp32_matmul(mat1, mat2)
+    if product is NotImplemented:
+        return NotImplemented
+    if alpha != 1:
+        product = product * alpha
+    if beta == 0:
+        return product
+    return product + (input if beta == 1 else input * beta)
+
+
+@register_spyre_decompositions([torch.ops.aten.mm.dtype, torch.ops.aten.bmm.dtype])
+def spyre_fp16_matmul_fp32_out(
+    x: torch.Tensor, y: torch.Tensor, out_dtype: torch.dtype
+) -> torch.Tensor:
+    """fp16 ``mm``/``bmm`` with ``out_dtype=torch.float32``.
+
+    Upcasts both operands and computes as :func:`spyre_fp32_matmul` does. The
+    upcasts run before any M loop, so the loop body reads fp32 tiles and holds
+    no conversion. Other dtype pairs are not
+    decomposed and fail as upstream does.
+    """
+    if out_dtype != torch.float32 or x.dtype != torch.float16 or y.dtype != x.dtype:
+        return NotImplemented
+    if x.shape[-1] == 1:
+        return x.float() * y.float()
+    _check_fp32_matmul_static(x, y)
+    return _fp32_mul_sum_matmul(
+        x.float(), y.transpose(-1, -2).float(), _fp32_matmul_tile_rows(x, y)
+    )
+
+
 @register_spyre_decompositions([torch.ops.aten.linear.default])
 def spyre_linear(
     input: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
