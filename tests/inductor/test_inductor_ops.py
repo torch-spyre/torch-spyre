@@ -15212,6 +15212,114 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 run_eager=False,
             )
 
+    def test_topk_indices_of_merged_view(self):
+        # #6880: a topk over a dim of a view that merges dims, taken in the graph.
+        # The device holds [a, b, c] with b outside a and the kernel numbers the
+        # merged rows by counting in that order, so row a * B + b came back as
+        # b * A + a. Every column holds distinct values, so it has one index:
+        # two and three merged dims, a dim that is not merged next to them, k
+        # of 1 and more.
+        for shape, merged, dtype, k in (
+            ((2, 4, 256), 2, torch.float16, 1),
+            ((2, 4, 256), 2, torch.float32, 1),
+            ((4, 2, 256), 2, torch.float16, 3),
+            ((2, 3, 4, 128), 3, torch.float16, 2),
+            ((2, 4, 3, 64), 2, torch.float16, 1),
+        ):
+            rows = math.prod(shape[:merged])
+            view = (rows, *shape[merged:])
+            columns = math.prod(shape[merged:])
+            x = _distinct_rows(columns, rows, dtype).T.reshape(shape)
+
+            def fn(t, view=view, k=k):
+                values, indices = torch.topk(t.view(view), k, dim=0)
+                return values, indices.to(torch.int64)
+
+            self.compare_values_and_indices(fn, x)
+
+    def test_topk_indices_of_merged_view_input(self):
+        # #6880 as reported: the view taken on the device before the call, so the
+        # input keeps the device layout of [a, b, c].
+        for shape, dtype in (
+            ((2, 4, 256), torch.float16),
+            ((2, 4, 256), torch.float32),
+        ):
+            rows = shape[0] * shape[1]
+            x = _distinct_rows(shape[2], rows, dtype).T.reshape(shape)
+            view = x.to(utils_inductor.DEVICE).view(rows, shape[2])
+            want = torch.topk(x.view(rows, shape[2]), 1, dim=0).indices
+            torch._dynamo.reset()
+            compiled = torch.compile(
+                lambda t: torch.topk(t, 1, dim=0).indices.to(torch.int64),
+                dynamic=False,
+            )
+            assert torch.equal(compiled(view).cpu(), want), (shape, dtype)
+
+    def test_topk_merged_view_copied_only_out_of_host_order(self):
+        # #6880: the input is copied into host order only where the device holds
+        # the merged dims in another order. Counts the restickify copies after
+        # the pass that adds them: none for a plain tensor, none for a view whose
+        # merged dims the device already holds in host order, one otherwise.
+        import torch_spyre._inductor.passes as _passes
+        from torch._inductor.ir import ComputedBuffer
+        from torch_spyre._inductor.loop_node import all_ops
+
+        def copies(fn, shape):
+            counts = []
+            reorder = _passes.reorder_nonstick_dims_mutation
+
+            def capturing(graph):
+                reorder(graph)
+                counts.append(
+                    sum(
+                        isinstance(op, ComputedBuffer)
+                        and any(
+                            getattr(node, "target", None)
+                            is torch.ops.spyre.restickify.default
+                            for node in op.origins
+                        )
+                        for op in all_ops(graph.operations)
+                    )
+                )
+
+            x = _distinct_rows(shape[-1], math.prod(shape[:-1]), torch.float16)
+            torch._dynamo.reset()
+            with mock.patch.object(
+                _passes, "reorder_nonstick_dims_mutation", capturing
+            ):
+                torch.compile(fn, dynamic=False, fullgraph=True)(
+                    x.T.reshape(shape).to(utils_inductor.DEVICE)
+                )
+            return counts[-1]
+
+        def index(t, dim):
+            return torch.topk(t, 1, dim=dim).indices
+
+        self.assertEqual(copies(lambda t: index(t, 0), (8, 256)), 0)
+        self.assertEqual(copies(lambda t: index(t, 1), (2, 4, 256)), 0)
+        self.assertEqual(
+            copies(lambda t: index(t.view(2, 12, 64), 1), (2, 3, 4, 64)), 0
+        )
+        self.assertEqual(copies(lambda t: index(t.view(8, 256), 0), (2, 4, 256)), 1)
+
+    def test_keep_by_index_and_mask_of_merged_view(self):
+        # #6880: keep_by_index and mask_by_index compare the given indices with a
+        # count along the searched dim, so over a view that merges dims they kept
+        # and masked the wrong rows, as the topk returned the wrong ones.
+        g = torch.Generator().manual_seed(6880)
+        values = torch.randint(1, 50, (2, 4, 256), generator=g).to(torch.float16)
+        indices = torch.randint(0, 8, (2, 256), generator=g).to(torch.float16)
+        for op in (torch.ops.spyre.keep_by_index, torch.ops.spyre.mask_by_index):
+            want = op(values.view(8, 256), indices, 0, 0.0)
+            torch._dynamo.reset()
+            compiled = torch.compile(
+                lambda v, i, op=op: op(v.view(8, 256), i, 0, 0.0), dynamic=False
+            )
+            got = compiled(
+                values.to(utils_inductor.DEVICE), indices.to(utils_inductor.DEVICE)
+            )
+            assert torch.equal(got.cpu(), want), op
+
     def test_topk_view_not_materialized(self):
         # #5850 / #6584: a view must not cost an extra full-tensor copy. Counts the
         # Pointwise buffers after restickify insertion; a view input must add none
@@ -15718,6 +15826,34 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 atol=0,
                 rtol=0,
             )
+
+    def test_arg_reduce_of_merged_view_dim_none(self):
+        # dim=None of a view that merges dims, taken in the graph and on the
+        # device before the call: its rows are ranked by a topk over dim 0, which
+        # reads the view in place, so the compiler puts them in host order
+        # (#6880). One topk, and a chunked dim with a tail.
+        for shape, dtype in (
+            ((2, 4, 256), torch.float16),
+            ((2, 4, 256), torch.float32),
+            ((2, 1100, 64), torch.float32),
+        ):
+            rows = shape[0] * shape[1]
+            x = torch.randn(shape, generator=torch.Generator().manual_seed(rows))
+            x[1, shape[1] - 2, 5] = 50.0  # the max in a late merged row
+            x[0, 1, 7] = -50.0
+            xd = x.to(dtype).to(utils_inductor.DEVICE)
+            host = xd.cpu().view(rows, shape[2])
+            for op in (torch.argmax, torch.argmin):
+                want = op(host)
+                torch._dynamo.reset()
+                in_graph = torch.compile(
+                    lambda t, op=op: op(t.view(rows, shape[2])), dynamic=False
+                )
+                assert torch.equal(in_graph(xd).cpu(), want), (shape, dtype, op)
+                torch._dynamo.reset()
+                on_input = torch.compile(lambda t, op=op: op(t), dynamic=False)
+                view = xd.view(rows, shape[2])
+                assert torch.equal(on_input(view).cpu(), want), (shape, dtype, op)
 
     def test_arg_reduce_of_merged_view_input(self):
         # The view merging dims taken on the device before the call, eager and

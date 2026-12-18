@@ -28,7 +28,7 @@ The following passes implement the layout assignment pipeline, in order:
 | `reorder_nonstick_dims` | `nonstick_dim_order.py` | Reorder non-stick device dimensions; records deferred work for mutation targets and graph inputs |
 | `finalize_layouts` | `insert_restickify.py` | Convert committed STLs to `FixedTiledLayout` and build the restickify insertion plan |
 | `insert_restickify` | `insert_restickify.py` | Insert restickify ops into the graph |
-| `reorder_nonstick_dims_mutation` | `nonstick_dim_order.py` | Execute deferred dim-order reorders recorded by `reorder_nonstick_dims` |
+| `reorder_nonstick_dims_mutation` | `nonstick_dim_order.py` | Execute deferred dim-order reorders recorded by `reorder_nonstick_dims`; copy the input of a kernel that counts along a dim (`topkindex`, `keep_by_index`, `mask_by_index`) into host order |
 | `insert_post_mutation_restickify` | `insert_restickify.py` | Insert pre/post ops for offset-mutation edge cases |
 
 ---
@@ -275,6 +275,16 @@ object to invalidate any cached size/body derived from the old inputs.
 
 Analogous to `insert_post_mutation_restickify`: mutation op targets must retain their `FixedLayout` during scheduling, so their dim-order reorders cannot be applied before that point. This pass runs after `insert_restickify` once all layouts are frozen as `FixedTiledLayout`, and executes the deferred entries recorded by `reorder_nonstick_dims` — inserting copy nodes or rewriting producer layouts in place.
 
+It then enforces one more constraint, checked here because it depends on the layout an op reads after any restickify:
+
+- **Index scan order**: the `topkindex` kernel numbers the elements of the reduced dim by counting as it scans the device dims of its input, outermost first.
+  A read through a view that merges host dims puts the reduced loop variable on several device dims.
+  Where the device holds them in another order than the host (float16 `[2, 4, 256]` is laid out with host dim 1 outside host dim 0), the count is a permutation of the host index.
+  The input is then copied to a layout that holds those dims in host order (`_enforce_index_scan_order`).
+  An input whose reduced dim is one device dim, or already in host order, is read in place.
+  `keep_by_index` and `mask_by_index` count along their searched dim in the same way and get the same copy.
+  The copy is of the whole input buffer, and an input the graph computes is copied too, not relabelled where it is written.
+
 ---
 
 ## Pass 6 — Post-mutation Restickify (`insert_post_mutation_restickify`)
@@ -308,6 +318,8 @@ insert_restickify(graph)
 
 reorder_nonstick_dims_mutation(graph)
     → executes graph.nonstick_deferred entries (copy nodes or producer rewrites)
+    → copies the input of a topkindex, keep_by_index or mask_by_index
+      whose counted dim is out of host order
 
 insert_post_mutation_restickify(graph)
     → inserts pre/post ops for offset-mutation edge cases

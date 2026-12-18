@@ -90,12 +90,19 @@ from torch_spyre._C import (
     get_device_size_in_bytes,
 )
 
-from .constants import BATCH_MATMUL_FP8_OP, MATMUL_REDUCTION_OPS
+from .constants import (
+    BATCH_MATMUL_FP8_OP,
+    INDEX_MASKING_OPS,
+    MATMUL_REDUCTION_OPS,
+    RESTICKIFY_SUPPORTED_DEVICE_DTYPES,
+    TOPK_INDEX_OP,
+)
 from .errors import Unsupported
 from .loop_node import flat_view, move_after, move_before
 from .insert_restickify import (
     _create_restickify_node,
     _fixed_tiled,
+    insert_restickify_on_node_inputs,
     RestickifyArgInfo,
 )
 from .ir import FixedTiledLayout
@@ -109,9 +116,12 @@ from .pass_utils import (
     find_reduction_var,
     get_matmul_m_size,
     get_matmul_n_size,
+    index_masking_search_axis,
     indirect_info_from_op,
     join_consumer_loops,
+    reduced_loop_vars,
     reorder_valid_elements,
+    stick_dims,
     try_device_coordinates,
 )
 from .propagate_layouts import PropArg
@@ -1340,12 +1350,187 @@ def _insert_mutation_relayout_copy(
     )
 
 
+def _index_scan_order_stl(
+    stl: SpyreTensorLayout,
+    coords: list[sympy.Expr],
+    scan_syms: set[sympy.Symbol],
+) -> SpyreTensorLayout | None:
+    """Layout that puts the device dims carrying each scan symbol in host order.
+
+    ``coords`` are the device coordinates of the read. A read through a view
+    that merges host dims spreads the one loop variable over several device
+    dims, each holding the digits of one merged host dim, and the host stride
+    of a device dim (``stride_map``) says how significant its digits are. The
+    dims are in host order when the more significant one is the outer one.
+    The dims of one symbol trade places among themselves only, so every other
+    device dim, the stick included, stays where it is. Returns None when they
+    are in host order already.
+    """
+    order = list(range(len(stl.device_size)))
+    # A stick can span several device dims (#6845).
+    sticks = set(stick_dims(stl)) or {len(order) - 1}
+    for scan_sym in sorted(scan_syms, key=str):
+        positions = [
+            i
+            for i in range(len(order))
+            if i not in sticks and scan_sym in coords[i].free_symbols
+        ]
+        by_significance = sorted(positions, key=lambda i: -stl.stride_map[i])
+        for slot, source in zip(positions, by_significance):
+            order[slot] = source
+    if order == list(range(len(order))):
+        return None
+    return _permute_stl(stl, order)
+
+
+def _device_layout(buf) -> SpyreTensorLayout | None:
+    """The device layout ``buf`` is committed to, or None before it has one."""
+    layout = buf.get_layout()
+    if isinstance(layout, MutationLayoutSHOULDREMOVE):
+        layout = layout.real_layout()
+    return layout.device_layout if isinstance(layout, FixedTiledLayout) else None
+
+
+def _index_scan_syms(
+    op: ComputedBuffer, reads: list[MemoryDep], out_dep: MemoryDep
+) -> set[sympy.Symbol]:
+    """The loops whose elements the kernel of ``op`` numbers by counting.
+
+    - topkindex returns the count of the element it picks along the reduced dim.
+    - keep_by_index and mask_by_index compare the count along the searched dim
+      with the indices they are given (``index_masking_search_axis``, as work
+      division finds it). The indices operand is the read that carries the
+      reduced K.
+
+    Empty for every other op. A scan is not one of them: it runs along one
+    device dim, so host order does not help a scanned dim held on several.
+    """
+    if not isinstance(op.data, Reduction):
+        return set()
+    if op.data.reduction_type == TOPK_INDEX_OP:
+        return {find_reduction_var(reads, out_dep)}
+    if op.data.reduction_type in INDEX_MASKING_OPS:
+        reduced = reduced_loop_vars(reads, out_dep)
+        indices = [dep for dep in reads if dep.index.free_symbols & reduced]
+        out_stl = _device_layout(op)
+        if len(indices) != 1 or out_stl is None:
+            raise Unsupported(
+                f"{op.get_name()} ({op.data.reduction_type}): cannot tell the "
+                f"searched dim from reads {[dep.name for dep in reads]}"
+            )
+        index_stl = _device_layout(V.graph.get_buffer(indices[0].name))
+        if index_stl is None:
+            raise Unsupported(
+                f"{op.get_name()} ({op.data.reduction_type}): indices operand "
+                f"{indices[0].name} has no device layout"
+            )
+        search_axis = index_masking_search_axis(
+            device_coordinates(out_stl, out_dep, None, op=op),
+            device_coordinates(index_stl, indices[0], None, op=op),
+            out_dep.ranges,
+        )
+        return set() if search_axis is None else {search_axis}
+    return set()
+
+
+def _enforce_index_scan_order(graph: GraphLowering) -> None:
+    """Give every kernel that counts along a dim an input it scans in host order.
+
+    The topkindex kernel numbers the elements of the reduced dim by counting as
+    it scans them, and it scans the device dims of its input outermost first.
+    For a reduced dim that is one device dim the count is the host index. A
+    view that merges host dims puts it on several, and where the device layout
+    holds them in another order than the host does (float16 ``[2, 4, 256]`` is
+    laid out with host dim 1 outside host dim 0) the count is a permutation of
+    the host index: ``view(8, 256)`` over dim 0 returns ``b * 2 + a`` for row
+    ``a * 4 + b`` (#6880). Describing the same memory to the kernel in another
+    dim order does not change its scan, so the input is copied to a layout
+    that holds those dims in host order. The same holds for the other kernels
+    that count along a dim (``_index_scan_syms``).
+
+    Checked here, after insert_restickify, on the layout the op reads in the
+    end: a restickify of the input may already have changed it.
+
+    The input is always copied, and the copy is of its whole buffer:
+    - An input this graph computes, with no other reader that needs its order,
+      could be given the host order where it is written, at no cost, as a
+      gather's value tensor is in ``reorder_nonstick_dims``. Not done yet.
+    - A view of part of a larger buffer pays for the whole of it.
+    The layout search does not see the copy, as it is added after it.
+    """
+    operations = flat_view(graph.operations)
+    # A copy, as insert_restickify_on_node_inputs edits operations.
+    for op in list(operations):
+        if not isinstance(op, ComputedBuffer):
+            continue
+        read_writes = op.get_read_writes()
+        out_dep = next(iter(read_writes.writes), None)
+        reads = [d for d in read_writes.reads if isinstance(d, MemoryDep)]
+        if out_dep is None or not reads:
+            continue
+        scan_syms = _index_scan_syms(op, reads, out_dep)
+        if not scan_syms:
+            continue
+        required: dict[str, FixedTiledLayout] = {}
+        for dep in reads:
+            if not dep.index.free_symbols & scan_syms:
+                continue
+            layout = graph.get_buffer(dep.name).get_layout()
+            if isinstance(layout, MutationLayoutSHOULDREMOVE):
+                layout = layout.real_layout()
+            if not isinstance(layout, FixedTiledLayout):
+                raise Unsupported(
+                    f"{op.get_name()} counts along a dim of {dep.name}, which has "
+                    f"no device layout to check the order of that dim in"
+                )
+            stl = layout.device_layout
+            required_stl = _index_scan_order_stl(
+                stl, device_coordinates(stl, dep, None, op=op), scan_syms
+            )
+            if required_stl is None:
+                continue
+            if stl.device_dtype not in RESTICKIFY_SUPPORTED_DEVICE_DTYPES:
+                raise Unsupported(
+                    f"{op.get_name()} counts along a dim of {dep.name} that a view "
+                    f"merging dims holds out of host order on the device, and a "
+                    f"{stl.device_dtype} tensor cannot be copied into host order"
+                )
+            previous = required.setdefault(dep.name, _fixed_tiled(layout, required_stl))
+            if previous.device_layout != required_stl:
+                raise Unsupported(
+                    f"{op.get_name()} counts along a dim of {dep.name} through "
+                    f"two views that need it in different orders on the device"
+                )
+            logger.info(
+                "nonstick_dim_order: copying %s into host order for %s: %s -> %s",
+                dep.name,
+                op.get_name(),
+                list(stl.stride_map),
+                list(required_stl.stride_map),
+            )
+        if required:
+            insert_restickify_on_node_inputs(
+                op,
+                [
+                    RestickifyArgInfo(
+                        arg_name=name,
+                        dep_index=None,
+                        occurrence=0,
+                        target_layout=target_layout,
+                    )
+                    for name, target_layout in required.items()
+                ],
+                operations,
+            )
+
+
 def reorder_nonstick_dims_mutation(graph: GraphLowering) -> None:
     """Execute deferred dim-order reorders recorded by reorder_nonstick_dims.
 
     Runs after insert_restickify when every buffer has a committed FixedTiledLayout.
     Iterates V.graph.nonstick_deferred and inserts copy nodes or rewrites producer
-    layouts as decided by phase 1.
+    layouts as decided by phase 1. Then gives each kernel that counts along a dim
+    an input it scans in host order (``_enforce_index_scan_order``).
     """
     for entry in getattr(V.graph, "nonstick_deferred", []):
         buf = graph.try_get_buffer(entry.buf_name)
@@ -1396,3 +1581,4 @@ def reorder_nonstick_dims_mutation(graph: GraphLowering) -> None:
                 if isinstance(layout, FixedTiledLayout):
                     required_layout = _fixed_tiled(layout, entry.required_stl)
                     _insert_relayout_copy(graph, entry.op, buf, required_layout)
+    _enforce_index_scan_order(graph)
