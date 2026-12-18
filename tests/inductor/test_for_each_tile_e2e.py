@@ -497,19 +497,24 @@ class TestForEachTileE2E(_DynamoResetTestCase):
         self.assertEqual(self_copies["in_loop"], [])
         torch.testing.assert_close(actual.cpu().float(), expected, atol=0, rtol=0)
 
-    def _check_bool_carry(self, combine, init_value, x, reduce=torch.all):
+    def _check_bool_carry(self, combine, init, x, *init_args, reduce=torch.all):
         """Reduce ``x`` by tiles into a bool accumulator; return the casts and
-        shuffles the compiled loop body holds."""
+        shuffles the compiled loop body holds.
 
-        def fn(x):
-            init = torch.full(
-                (x.shape[1],), init_value, dtype=torch.bool, device=x.device
-            )
+        The accumulator starts filled with ``init``, or as ``init(*init_args)``."""
+
+        def fn(x, *init_args):
+            if callable(init):
+                start = init(*init_args)
+            else:
+                start = torch.full(
+                    (x.shape[1],), init, dtype=torch.bool, device=x.device
+                )
 
             def body(acc, tiles):
                 return combine(acc, reduce(tiles[0], dim=0)), None
 
-            return for_each_tile(body, (x,), dims=(0,), tile_size=144, init=init)[0]
+            return for_each_tile(body, (x,), dims=(0,), tile_size=144, init=start)[0]
 
         in_loop: dict = {}
 
@@ -534,8 +539,9 @@ class TestForEachTileE2E(_DynamoResetTestCase):
             torch._inductor.config.patch(force_disable_caches=True),
             patch.object(ts_passes, "CustomPreSchedulingPasses", _Record),
         ):
-            actual = torch.compile(fn, fullgraph=True)(x.to(DEVICE_NAME)).cpu()
-        torch.testing.assert_close(actual, fn(x))
+            args = [arg.to(DEVICE_NAME) for arg in (x, *init_args)]
+            actual = torch.compile(fn, fullgraph=True)(*args).cpu()
+        torch.testing.assert_close(actual, fn(x, *init_args))
         self.assertIn("conversions", in_loop, "the pipeline did not run")
         return in_loop["conversions"]
 
@@ -579,6 +585,39 @@ class TestForEachTileE2E(_DynamoResetTestCase):
         x[0, 5] = 0
         conversions = self._check_bool_carry(lambda acc, tile: tile, True, x)
         self.assertEqual(conversions, [])
+
+    def test_bool_carry_computed_initial_value(self):
+        """An initial value computed from fp16-backed bools ends up in the
+        accumulator's own storage op. Its operands are widened and put back in
+        order, or the result would be read in the wrong element order."""
+        a = torch.arange(130) % 5 != 1
+        b = torch.arange(130) % 7 != 2
+        for name, init, args in (
+            ("and", torch.logical_and, (a, b)),
+            ("or", torch.logical_or, (a, b)),
+            ("not", torch.logical_not, (a,)),
+        ):
+            with self.subTest(init=name):
+                conversions = self._check_bool_carry(
+                    torch.logical_and, init, self._bool_carry_input(1.0), *args
+                )
+                self.assertEqual(conversions, [])
+
+    def test_bool_carry_staggered_initial_value(self):
+        """An initial value that is already fp32-backed, in staggered order, is not
+        ours to reorder: labelling it as standard gave a wrong answer."""
+        # TODO: a missing feature. When a staggered bool can be shuffled into a
+        # carry this stops raising, and the test has to become a positive one.
+        from torch._inductor.exc import InductorError
+
+        start = (torch.arange(130) % 9 != 0).to(torch.float16)
+        with pytest.raises(InductorError, match="Unsupported: .*shuffle iterates"):
+            self._check_bool_carry(
+                torch.logical_and,
+                lambda h: h.to(torch.float32) > 0,
+                self._bool_carry_input(1.0),
+                start,
+            )
 
     def test_scatter_carry_preserves_old_value_read_after_update(self):
         from torch_spyre._C import SpyreTensorLayout, get_device_dtype

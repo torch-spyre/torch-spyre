@@ -19,19 +19,24 @@ fp16 (64 elements per stick) or fp32 (32 elements per stick). An op on two bools
 such as ``logical_and``, needs both in one format, but its operands share the
 logical dtype ``torch.bool``, so type promotion inserts no conversion.
 
-:func:`unify_bool_formats` inserts it. The common format is always fp32: widening a
-bool keeps every nonzero value nonzero, while narrowing could flush a small one to
-zero. The accumulator of a ``for_each_tile`` loop is widened where its storage is
-initialized, once before the loop, so the loop body needs no conversion.
+:func:`unify_bool_formats` inserts it. The common format is always fp32. The
+accumulator of a ``for_each_tile`` loop is then widened where its storage is
+initialized, once before the loop, and the loop body needs no conversion; narrowing
+the result of each tile instead would run on every trip.
 
-Runs just before layout propagation, once loop carries write in place. A bool whose
-format is not known here is left alone; propagation rejects any mix that remains.
+Runs once loop carries write in place, and before layout propagation rather than as
+part of it. Propagation visits each op once, in order, so it has laid out a carry's
+storage and everything that reads it before it reaches the update that decides the
+storage's format; that takes the fixed point in :func:`_resolve_formats`. A widening
+copy also changes the stick size, so it has to be in the graph when propagation
+chooses layouts. The formats found here are a prediction: a bool whose format is not
+known is left alone, and propagation rejects any mix that remains.
 """
 
 from __future__ import annotations
 
 import torch
-from torch._inductor import ir
+from torch._inductor import ir, lowering
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.graph import GraphLowering
 from torch._inductor.virtualized import V
@@ -45,6 +50,7 @@ from .loop_node import all_ops, flat_view, is_loop_carry_storage, move_before
 from .loop_node import top_level_entry
 from .pass_utils import (
     drop_loop_terms,
+    identity_load,
     indirect_info_from_op,
     op_read_writes,
     place_copy_in_consumer_loops,
@@ -221,6 +227,18 @@ def _widen(graph: GraphLowering, name: str, anchor: ir.Operation) -> str | None:
     return copy.get_name()
 
 
+def _restore_order(graph: GraphLowering, name: str, anchor: ir.Operation) -> str:
+    """Insert a copy of widened buffer ``name`` before ``anchor`` that layout
+    propagation puts back in standard element order; return its name."""
+    box = ir.TensorBox(ir.StorageBox(graph.get_buffer(name)))
+    result = lowering.clone(box)
+    result.realize()
+    copy = result.data.data
+    copy._bool_carry_widened = True
+    move_before(graph.operations, anchor, copy)
+    return copy.get_name()
+
+
 def unify_bool_formats(graph: GraphLowering) -> None:
     """Widen the fp16 operands of each op that mixes fp16 and fp32 bools."""
     if not any(_is_bool_pointwise(graph, op) for op in all_ops(graph.operations)):
@@ -239,6 +257,18 @@ def unify_bool_formats(graph: GraphLowering) -> None:
         if target is None and op.get_name() in written_to_fp16:
             continue
         reads = {dep.name: dep for dep in _value_reads(graph, op)}
+        # A carry's storage must be in standard order, or the loop body would shuffle
+        # it on every trip. A storage that only copies the initial value restores the
+        # order itself. One that computes it cannot: its operands are restored first.
+        is_storage = is_loop_carry_storage(op)
+        computed_storage = is_storage and identity_load(op) is None
+        if computed_storage and any(
+            name in mutated or is_looped(graph.try_get_buffer(name))
+            for name in reads
+            if formats.get(name) == _FP16
+        ):
+            # Left fp16, so propagation rejects the update that mixes with it.
+            continue
         name_map: dict[str, str] = {}
         terms = {}
         for name, dep in reads.items():
@@ -266,6 +296,14 @@ def unify_bool_formats(graph: GraphLowering) -> None:
         if not name_map:
             continue
         drop_loop_terms(op, terms)
+        if computed_storage:
+            anchor = top_level_entry(graph.operations, op)
+            name_map = {
+                name: _restore_order(graph, copy_name, anchor)
+                for name, copy_name in name_map.items()
+            }
+        elif is_storage:
+            op._bool_carry_widened = True  # type: ignore[attr-defined]
         redirect_computed_buffer_reads(
             op,
             name_map,

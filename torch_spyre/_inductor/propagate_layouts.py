@@ -100,7 +100,6 @@ from .loop_node import (
     OpsView,
     all_ops,
     flat_view,
-    is_loop_carry_storage,
     remove_op,
 )
 from .padding import carry_input_padding
@@ -4547,9 +4546,10 @@ def propagate_spyre_tensor_layouts(
                 op.restick_cost_fn = AnyInNode.from_args()
             elif isinstance(op.data, (Pointwise, Reduction, Scan)):
                 op.layouts = compute_layouts(op, output, output_dep, args)
-                if output.dtype == torch.bool and is_loop_carry_storage(op):
-                    # A widened initial value is staggered. Restore its order in
-                    # this copy, which runs once, not in the loop on every trip.
+                if getattr(op, "_bool_carry_widened", False):
+                    # unify_bool_formats widened the bool this copies for a loop
+                    # carry, which staggers it. Restore its order here, where it runs
+                    # once, not in the loop on every trip.
                     op.layouts = [
                         stl.with_element_arrangement(ElementArrangement.STANDARD)
                         for stl in op.layouts

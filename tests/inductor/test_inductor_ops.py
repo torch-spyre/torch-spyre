@@ -13621,6 +13621,8 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
     def test_bool_mixed_formats_into_fp16_slice(self):
         # The result goes into part of an fp16 bool, which cannot be widened. This
         # must be a clear error, not a backend compiler crash.
+        # TODO: a missing feature. When a mixed result can be written into an fp16
+        # slice this stops raising, and the test has to become a positive one.
         a = torch.arange(260).view(2, 130) % 5 != 1
         b = (torch.arange(260).view(2, 130) % 3).to(torch.float32)
 
@@ -13638,7 +13640,8 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         for fn in (direct, through_another_op):
             with self.subTest(fn=fn.__name__):
                 with pytest.raises(
-                    Exception, match="torch.bool result from operands with device"
+                    InductorError,
+                    match="Unsupported: .*torch.bool result from operands with device",
                 ):
                     torch.compile(fn, dynamic=False)(a.to("spyre"), b.to("spyre"))
 
@@ -18510,6 +18513,28 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 self._assert_conversion_on_device(
                     "notequal", lambda x: x.to(torch.bool), x.to(src)
                 )
+
+    def test_float_to_bool_cpu(self):
+        # A bool made from a float holds 0 or 1, not the float. logical_and multiplies
+        # its operands, so 1e-5 kept as it is would underflow to False, and logical_or
+        # takes their maximum, so a negative value would lose to 0.
+        values = [1e-5, 0.0, -2.0, float("nan"), float("inf"), -0.0, 1.0] * 10
+        fns = {
+            "to_float": lambda x, y: x.bool().float(),
+            "bool_and": lambda x, y: x.bool() & y.bool(),
+            "logical_and": torch.logical_and,
+            "logical_or": lambda x, y: torch.logical_or(x, torch.zeros_like(x)),
+            "any": lambda x, y: torch.logical_and(x.any(dim=0), y.any(dim=0)),
+            "any_full": lambda x, y: torch.logical_and(x[:, :2].any(), y[:, :2].any()),
+            "all": lambda x, y: torch.logical_and(x.all(dim=0), y.all(dim=0)),
+        }
+        for dtype in (torch.float16, torch.float32):
+            x = torch.tensor([values, values], dtype=dtype)
+            for name, fn in fns.items():
+                with self.subTest(dtype=dtype, fn=name):
+                    self.compare_with_cpu(
+                        fn, x, x.clone(), atol=0.0, rtol=0.0, run_eager=False
+                    )
 
     def test_bool_staggered_ea_src_to_fp16_cpu(self):
         # Both operands upcast in-graph, so the bool carries a DL16_TO_FP32 EA

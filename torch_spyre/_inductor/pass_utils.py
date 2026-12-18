@@ -162,6 +162,9 @@ _SPYRE_METADATA_ATTRS = (
     # passes find them by this tag, and must still see it after any
     # rebuild of the buffer (e.g. when its input is redirected).
     "ea_shuffle",
+    # Marks a copy of a bool that unify_bool_formats widened to fp32 for a loop carry;
+    # propagate_spyre_tensor_layouts restores its element order.
+    "_bool_carry_widened",
     # Marks the relayout copy that feeds a gather; span-overflow planning finds
     # the copy by this tag, so a rebuild of it must keep the tag.
     INDIRECT_RELAYOUT_ATTR,
