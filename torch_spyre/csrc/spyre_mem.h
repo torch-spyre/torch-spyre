@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "module.h"
+#include "spyre_allocator.h"
 #include "spyre_tensor_impl.h"
 
 namespace spyre {
@@ -144,15 +145,39 @@ std::optional<ShardedBox> sharded_box(const at::Tensor& sharded,
                                       c10::IntArrayRef strides,
                                       int64_t storage_offset);
 
-// Replicate() placement. A replicated tensor is ordinary unified storage with
-// a placement tag: one copy that every core reads. The tag marks the storage,
-// not the tensor, so tagging fails closed unless `tensor` is a contiguous
-// whole base (zero storage offset) of plain unified storage (not sharded, not
-// a shard view).
+// Replicate() placement. A unified replica is ordinary unified storage with a
+// placement record: one copy that every core reads. The record marks the
+// storage, not the tensor, so marking fails closed unless `tensor` is a
+// contiguous whole base (zero storage offset) of plain unified storage (not
+// sharded, not a shard view).
 void spyre_mark_replicated(const at::Tensor& tensor);
 
-// Whether `tensor`'s storage carries the Replicate() tag.
+// Whether `tensor`'s storage carries a Replicate() placement.
 bool spyre_is_replicated(const at::Tensor& tensor);
+
+// The Replicate() placement record of `tensor`'s storage, or nullptr when it
+// has none. Address-free; the placement receipt is built from it.
+const ReplicatedStorageInfo* replication_of(const at::Tensor& tensor);
+
+// Whether `tensor`'s storage is a per-core or per-HBM-group replica: one
+// whole-tensor copy per core or memory domain.
+bool spyre_is_localized_replica(const at::Tensor& tensor);
+
+// A per-core or per-HBM-group replica of `size`: one whole-tensor copy per
+// core (kCore) or memory domain (kHbmGroup), each in the default layout of
+// `size`. Reads see copy 0; writes must reach every copy (copy_ from the CPU
+// and fill_ do, other writes fail closed).
+at::Tensor spyre_empty_replicated(c10::IntArrayRef size, c10::ScalarType dtype,
+                                  ReplicaLocality locality, int64_t num_cores,
+                                  std::optional<c10::Device> device_opt);
+
+// A single-chunk, non-owning view of copy `replica_index` of a localized
+// replica, with the replica's global shape and layout. It keeps the parent
+// storage alive. Used to write every copy and to read one back. It carries no
+// replication record, so it must stay internal to C++: a write through it
+// reaches one copy alone (_spyre_replica_to_cpu is the Python readback).
+at::Tensor spyre_replica_view(const at::Tensor& replicated,
+                              int64_t replica_index);
 
 // Device address of shard `shard_index` of a sharded tensor: the start of
 // that shard's own allocation. Resolved per launch for
@@ -161,6 +186,16 @@ bool spyre_is_replicated(const at::Tensor& tensor);
 uint64_t shard_device_address(const at::Tensor& sharded, int64_t shard_index,
                               int64_t expected_num_shards,
                               int64_t expected_shard_bytes);
+
+// Device address of copy `replica_index` of a per-core or per-HBM-group
+// replica: the start of that copy's own allocation. Resolved per launch for
+// non-unified kernels; never baked into compiled artifacts. Fails unless the
+// tensor is the whole replica, with the copy count and per-copy bytes the
+// kernel was compiled for.
+uint64_t replica_device_address(const at::Tensor& replicated,
+                                int64_t replica_index,
+                                int64_t expected_num_copies,
+                                int64_t expected_copy_bytes);
 
 auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
                   SpyreTensorLayout stl, bool host2device)
