@@ -1,0 +1,46 @@
+{
+  "apiVersion": "bench/v1alpha1",
+  "kind": "BenchmarkResults",
+  "producer": {
+    "harness": "sglang",
+    "harness_version": "0.4.6",
+    "command": "python -m sglang.bench_serving --backend sglang --num-prompts 200 --max-concurrency 8"
+  },
+  "defaults": {
+    "backend": "spyre",
+    "props": {
+      "model": "meta-llama/Llama-3.1-8B-Instruct",
+      "run_mode": "serving",
+      "tensor_parallel": 2,
+      "max_model_len": 8192,
+      "dataset": "sharegpt",
+      "machine_config": "spyre-2card",
+      "speculative_tokens": 3,
+      "prefill_chunk_size": 2048,
+      "x-serving.scheduler": "longest-prefix"
+    },
+    "run_props": {
+      "arch": "s390x",
+      "machine": "spyre-node3",
+      "harness_version": "0.4.6"
+    }
+  },
+  "fold": "samples",
+  "cases": [
+    {
+      "props": { "concurrency": 8, "num_prompts": 200 },
+      "measurements": { "request_throughput": [1.21], "output_throughput": [88.4], "mean_ttft_ms": [402.1] },
+      "iterations": 200
+    },
+    {
+      "props": { "concurrency": 8, "num_prompts": 200 },
+      "measurements": { "request_throughput": [1.18], "output_throughput": [86.9], "mean_ttft_ms": [417.8] },
+      "iterations": 200
+    },
+    {
+      "props": { "concurrency": 8, "num_prompts": 200 },
+      "measurements": { "request_throughput": [1.24], "output_throughput": [90.2], "mean_ttft_ms": [395.0] },
+      "iterations": 200
+    }
+  ]
+}
