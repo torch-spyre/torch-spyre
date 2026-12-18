@@ -20,7 +20,7 @@ import itertools
 import sympy
 import logging
 import math
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Optional, TYPE_CHECKING
 
 from sympy import Expr, Integer, Symbol, divisors
@@ -974,8 +974,73 @@ def _mark_restickify_sweep_dim(
     )
 
 
-def apply_splits(op: ComputedBuffer, splits: dict) -> None:
-    """Commit symbol-keyed work division; scheduler transport is finalized later.
+@dataclasses.dataclass(frozen=True)
+class Axis:
+    """One iteration variable of an op. ``extent`` is the op's logical (unpadded)
+    extent; padding is derived from it, the core division and the tiling."""
+
+    symbol: Symbol
+    extent: Expr
+    reduction: bool = False
+
+
+@dataclasses.dataclass(frozen=True)
+class CoreDivision:
+    """How an op's work divides across cores (parallelism only): a factor above 1
+    per split axis, in the op's axis order (:func:`op_axes`). Tiling is a separate
+    choice; the solver's candidate pairs the two as ``CoreDivisionAndTiling``."""
+
+    factors: tuple[tuple[Axis, int], ...] = ()
+
+    @classmethod
+    def over(
+        cls, axes: Iterable[Axis], factors: Mapping[Symbol, int]
+    ) -> "CoreDivision":
+        """The split that ``factors``, keyed by iteration symbol, makes of ``axes``.
+        A symbol with no factor, or a factor of 1, stays whole. Raises
+        ``ValueError`` if a symbol that is not one of ``axes`` has a factor above
+        1, since that split would otherwise be lost."""
+        axes = tuple(axes)
+        symbols = {axis.symbol for axis in axes}
+        unknown = [s for s, f in factors.items() if f > 1 and s not in symbols]
+        if unknown:
+            raise ValueError(
+                f"core division over unknown axes: {sorted(map(str, unknown))}"
+            )
+        return cls(
+            tuple(
+                (axis, int(factors[axis.symbol]))
+                for axis in axes
+                if int(factors.get(axis.symbol, 1)) > 1
+            )
+        )
+
+    def by_symbol(self) -> dict[Symbol, int]:
+        """The factor of each split axis, keyed by its iteration symbol: the form
+        the work-division transport and the ownership commit read."""
+        return {axis.symbol: factor for axis, factor in self.factors}
+
+
+def op_axes(op: ComputedBuffer) -> tuple[Axis, ...]:
+    """``op``'s iteration variables as axes, in iteration-space order.
+
+    The reduction axes are those :func:`_reduction_syms` names, as in the solver's
+    :class:`CoreDivisionAndTiling`.
+    """
+    space = iteration_space_from_op(op)
+    reductions = _reduction_syms(op, space)
+    return tuple(
+        Axis(sym, extent, reduction=sym in reductions) for sym, extent in space.items()
+    )
+
+
+def op_core_division(op: ComputedBuffer, splits: dict[Symbol, int]) -> CoreDivision:
+    """The :class:`CoreDivision` that symbol-keyed ``splits`` makes of ``op``."""
+    return CoreDivision.over(op_axes(op), splits)
+
+
+def apply_splits(op: ComputedBuffer, split: CoreDivision) -> None:
+    """Commit ``op``'s work division; scheduler transport is finalized later.
 
     The gate the default greedy distributor, the cost-model matmul
     re-pricer, and user hints all commit a split through -- so none of
@@ -992,6 +1057,7 @@ def apply_splits(op: ComputedBuffer, splits: dict) -> None:
     ``WorkDivisionContext.is_legal`` -- the same representability check --
     before the solver ever sees them.
     """
+    splits = split.by_symbol()
     work_division_transport_indexes(
         op, op_read_writes(op), iteration_space_from_op(op), splits
     )
@@ -1252,7 +1318,7 @@ def enumerate_work_division_candidates(
     max_cores: int,
     tiling: "TileSpec | None" = None,
 ) -> list[dict[Symbol, int]]:
-    """Every split (``dict[Symbol, int]``, as :func:`apply_splits` takes) that
+    """Every split (``dict[Symbol, int]``, as :func:`op_core_division` takes) that
     :meth:`WorkDivisionContext.is_legal` admits under ``max_cores``, drawn from
     each axis's :meth:`~WorkDivisionContext.factor_domain`. A factor of ``1``
     leaves its dim unsplit. Both halves are the context's, leaving only
@@ -1309,15 +1375,24 @@ UNTILED = TileSpec()
 
 
 def _reduction_syms(
-    op: Operation, splits: dict[sympy.Symbol, int]
+    op: Operation, syms: Iterable[sympy.Symbol]
 ) -> frozenset[sympy.Symbol]:
-    """Get reduction symbols for an operation."""
+    """Those of ``syms`` that are reduction axes of ``op``: the ones absent from its
+    write index, so that a split on them does not slice the output.
+
+    This is the one rule for a reduction axis. :func:`op_axes`,
+    :func:`_core_division` and :class:`OpSplitSpace` all ask it, and
+    ``splits_by_index_coeff`` divides the scheduler transport the same way. It
+    reads the index, not the op type or the write's ranges: a scatter's entry dim,
+    hidden by its indirect store, is a reduction axis here, and so is an output
+    symbol the write ranges over but whose stride is 0. An op with no indexed write
+    has none.
+    """
     rw = op_read_writes(op)
     write = next((d for d in rw.writes if isinstance(d, MemoryDep)), None)
     if write is None:
         return frozenset()
-    index_syms = write.index.free_symbols
-    return frozenset(set(splits) - index_syms)
+    return frozenset(set(syms) - write.index.free_symbols)
 
 
 def _core_division(
@@ -1616,9 +1691,8 @@ def build_op_split_space(
         context = work_division_context_for_op(op, max_cores)
     except Unsupported:
         return None
-    rw = op_read_writes(op)
-    write = next((d for d in rw.writes if isinstance(d, MemoryDep)), None)
-    if write is None or context is None:
+    has_indexed_write = any(isinstance(d, MemoryDep) for d in op_read_writes(op).writes)
+    if not has_indexed_write or context is None:
         return None
     axes = context.axes
     if tiling is not None:
@@ -1633,7 +1707,7 @@ def build_op_split_space(
     return OpSplitSpace(
         op=op,
         context=context,
-        output_axes=frozenset(a for a in axes if a in write.index.free_symbols),
+        output_axes=frozenset(axes) - _reduction_syms(op, axes),
         factor_domains={axis: context.factor_domain(axis) for axis in axes},
         tiling=tiling,
     )
@@ -2171,7 +2245,7 @@ def _apply_user_hint(
 
 
 def _commit_user_splits(op: ComputedBuffer, splits: dict[Symbol, int]) -> None:
-    apply_splits(op, splits)
+    apply_splits(op, op_core_division(op, splits))
 
 
 def _compute_span_floors(
@@ -2360,7 +2434,7 @@ def work_distribution_pass(
         allowed_splits,
     )
 
-    apply_splits(op, splits)
+    apply_splits(op, op_core_division(op, splits))
 
     if logger.isEnabledFor(logging.DEBUG) and math.prod(splits.values()) > 1:
         logger.debug(
@@ -3209,7 +3283,7 @@ def _cost_model_divide_op(op: ComputedBuffer, max_cores: int) -> bool:
     if splits == default_splits:
         return False
 
-    apply_splits(op, splits)
+    apply_splits(op, op_core_division(op, splits))
     raise_if_per_core_overflow(all_tds, it_space, splits, op.get_name())
 
     if logger.isEnabledFor(logging.DEBUG):
