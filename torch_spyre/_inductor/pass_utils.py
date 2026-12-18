@@ -2661,8 +2661,10 @@ def indirect_index_entry_stick_sizes(
         layout = _fixed_read_layout(V.graph.get_buffer(d.name))
         stick_expr = device_coordinates(layout.device_layout, d, None)[-1]
         if len(stick_expr.free_symbols) == 1:
-            sizes[next(iter(stick_expr.free_symbols))] = int(
-                layout.device_layout.elems_per_stick()
+            # The largest stick wins, as in ``adjust_it_space_for_sticks``.
+            sym = next(iter(stick_expr.free_symbols))
+            sizes[sym] = max(
+                sizes.get(sym, 0), int(layout.device_layout.elems_per_stick())
             )
     syms = set(sizes)
     # A variable that is also the stick of a non-index operand stays in sticks:

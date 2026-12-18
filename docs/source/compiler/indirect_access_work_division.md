@@ -204,7 +204,7 @@ padding lane and a core may own less than one stick.
 `indirect_index_entry_syms`
 ([pass_utils.py](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/_inductor/pass_utils.py))
 returns these dims. `adjust_it_space_for_sticks` keeps their element count, and
-`simplify_op_spec` passes the same set to `align_tensors` (`substick_vars`) so
+`simplify_op_spec` passes the same set to `align_tensors` (`entry_vars`) so
 alignment does not round the split back up to a stick.
 
 **Backend rule.** A per-core entry count must divide the index stick size or be

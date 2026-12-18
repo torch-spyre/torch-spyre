@@ -1186,7 +1186,7 @@ class _GatherMulticoreScenarios:
     # absent. An index of fewer sticks than cores is laid out one entry per stick
     # first, so c0 splits per entry; a longer one splits in whole sticks, and a
     # partial last stick stays unsplit, since the last core would read the index's
-    # padding lanes as rows (expected_gather_entry_split). c1 always stays unsplit.
+    # padding lanes as rows (expected_entry_split). c1 always stays unsplit.
     #
     # After the work-division check each scenario runs through the shared
     # _stage_and_e2e path (fresh inputs, since run_and_get_code has already

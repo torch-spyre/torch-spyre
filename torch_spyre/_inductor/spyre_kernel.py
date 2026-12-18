@@ -2847,7 +2847,6 @@ def simplify_op_spec(
     # ``entry_vars`` (``indirect_index_entry_syms``) divide by entries, not sticks
     # (a core may own fewer than one stick of one), so alignment must not round
     # them up. They come from work division's own predicate, never rebuilt here.
-    substick_vars = entry_vars
 
     new_op_space_splits, new_tensors, work_division_remap = align_tensors(
         op_spec.iteration_space,
@@ -2861,7 +2860,7 @@ def simplify_op_spec(
         ],
         indirect_sizes,
         repeat_info=repeat_info,
-        substick_vars=substick_vars,
+        entry_vars=entry_vars,
     )
     op_spec.iteration_space = new_op_space_splits
 

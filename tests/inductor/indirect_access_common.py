@@ -626,10 +626,6 @@ class IndirectAccessTestCase(InductorTestCase):
 
         return max(f for f in range(1, n + 1) if index_size % f == 0 and accepted(f))
 
-    def expected_gather_entry_split(self, index_size):
-        """The entry dim's core split for a gather through a 1-D int32 index."""
-        return self.expected_entry_split(index_size)
-
     def assert_gather_entry_split(self, code, index_size, data_size):
         """Assert a gather's split map at the current SENCORES: the entry dim (c0)
         splits by ``expected_entry_split`` and the table data dim (c1) not at

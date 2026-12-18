@@ -1274,7 +1274,7 @@ class AlignmentInputs:
     restored_ranges: dict[sympy.Symbol, sympy.Expr | int | float]
     # Stick variables of an indirect index operand whose work division counts
     # entries, not sticks: each core may own fewer entries than one stick.
-    substick_vars: frozenset[sympy.Symbol] = frozenset()
+    entry_vars: frozenset[sympy.Symbol] = frozenset()
 
 
 class UnalignedStickSplit(Unsupported):
@@ -1311,7 +1311,7 @@ def build_alignment_inputs(
     tensors: list[Dict[str, Any]],
     indirect_sizes: "dict[sympy.Symbol, int] | None" = None,
     repeat_info: "dict[sympy.Symbol, dict] | None" = None,
-    substick_vars: "frozenset[sympy.Symbol] | None" = None,
+    entry_vars: "frozenset[sympy.Symbol] | None" = None,
 ) -> AlignmentInputs:
     """Snapshot explicit inputs for a repeatable, side-effect-free alignment."""
 
@@ -1347,7 +1347,7 @@ def build_alignment_inputs(
         },
         concrete_ranges=concrete_ranges,
         restored_ranges=restored_ranges,
-        substick_vars=frozenset(substick_vars or ()),
+        entry_vars=frozenset(entry_vars or ()),
     )
 
 
@@ -1690,7 +1690,7 @@ def align_tensors_pure(
             for v in reversed(remap[var]):
                 # Re-intersect the committed split against the basis work
                 # division used for this var.
-                if v == var and v in inputs.substick_vars:
+                if v == var and v in inputs.entry_vars:
                     # An indirect index's entry dim divides by entries: a core
                     # may own fewer than one stick of them.
                     basis = new_var_ranges[v]
@@ -1872,7 +1872,7 @@ def align_tensors(
     tensors: list[Dict[str, Any]],
     indirect_sizes: "dict[sympy.Symbol, int] | None" = None,
     repeat_info: "dict[sympy.Symbol, dict] | None" = None,
-    substick_vars: "frozenset[sympy.Symbol] | None" = None,
+    entry_vars: "frozenset[sympy.Symbol] | None" = None,
 ) -> tuple[
     dict[sympy.Symbol, tuple[sympy.Expr, int]],
     list[dict[str, list]],
@@ -1882,7 +1882,7 @@ def align_tensors(
 
     return align_tensors_pure(
         build_alignment_inputs(
-            iteration_space, tensors, indirect_sizes, repeat_info, substick_vars
+            iteration_space, tensors, indirect_sizes, repeat_info, entry_vars
         )
     )
 
