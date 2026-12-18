@@ -2375,7 +2375,15 @@ class DomainRangeTracer(DomainRangeSolver):
                 self.buffer_range[op.name] = assumed()
                 break
         else:
-            raise ValueError(f"Couldn't find entry for {op} in _ASSUMED_PADDING")
+            # Nothing is known about what an unlisted kernel leaves in the
+            # padding, so assume anything a user value can be.
+            logger.warning(
+                "%s (%s) has no entry in _ASSUMED_PADDING; assuming its padding "
+                "can hold any value.",
+                op.get_name(),
+                type(op).__name__,
+            )
+            self.buffer_range[op.name] = _user_values()
 
     def handle_operands(
         self, op: Operation, padded: bool

@@ -39,6 +39,7 @@ from torch._inductor.ir import (
     ComputedBuffer,
     FixedLayout,
     InputBuffer,
+    InputsKernel,
     MutationLayoutSHOULDREMOVE,
     Operation,
     Reduction,
@@ -675,6 +676,21 @@ class TestDomainRangeSolverNaN(unittest.TestCase):
             values = padding._user_values()
         self.assertTrue(values.has(_NAN))
         self.assertTrue(values.is_superset(S.Reals))
+
+    def test_unlisted_input_kernel_holds_any_value(self) -> None:
+        # An extern kernel with no _ASSUMED_PADDING entry must not crash the
+        # compile; its padding is unknown.
+        class UnlistedKernel(InputsKernel):
+            pass
+
+        op = UnlistedKernel.__new__(UnlistedKernel)
+        op.name = "buf0"
+        tracer = padding.DomainRangeTracer(None)  # type: ignore[arg-type]
+        for strict in (False, True):
+            with patch("torch_spyre._inductor.config.padding_strict_mode", strict):
+                with self.assertLogs(padding.logger, "WARNING"):
+                    tracer.handle_graph_input(op, padded=True)
+                self.assertSetEqual(tracer.buffer_range["buf0"], padding._user_values())
 
     def test_strict_mode_applies_to_assumed_padding(self) -> None:
         # The assumed padding of a fallback output follows the flag at trace
