@@ -46,9 +46,12 @@ UPSTREAM_SOURCE_SHA256 = (
 )
 
 
-def _lowering(carried: int, unchanged: set[int]):
-    """A stand-in GraphLowering sitting on a while_loop whose body returns the
-    carries in `unchanged` as they came in and replaces the rest."""
+def _lowering(
+    carried: int, unchanged: set[int], target=torch.ops.higher_order.while_loop
+):
+    """A stand-in GraphLowering sitting on a `target` node whose second argument
+    is a body that returns the carries in `unchanged` as they came in and
+    replaces the rest."""
     graph = torch.fx.Graph()
     placeholders = [graph.placeholder(f"carry{i}") for i in range(carried)]
     graph.output(
@@ -59,7 +62,8 @@ def _lowering(carried: int, unchanged: set[int]):
     )
     body = torch.fx.GraphModule(torch.nn.Module(), graph)
     node = types.SimpleNamespace(
-        args=(None, types.SimpleNamespace(target="body_graph_0"), (), ())
+        target=target,
+        args=(None, types.SimpleNamespace(target="body_graph_0"), (), ()),
     )
     return types.SimpleNamespace(
         current_node=node, module=types.SimpleNamespace(body_graph_0=body)
@@ -83,10 +87,10 @@ def _view_of(buffer, offset):
     return view
 
 
-def _clone(carried_inputs, unchanged):
+def _clone(carried_inputs, unchanged, target=torch.ops.higher_order.while_loop):
     """What the wrapped upstream function returns, with a copy shown as a tuple."""
     with (
-        V.set_graph_handler(_lowering(len(carried_inputs), unchanged)),
+        V.set_graph_handler(_lowering(len(carried_inputs), unchanged, target)),
         mock.patch.object(
             ir.ExternKernel, "copy_input", side_effect=lambda x: ("copy", x)
         ),
@@ -100,6 +104,25 @@ class TestReadOnlyLoopInputsAreNotCopied(unittest.TestCase):
         with V.set_graph_handler(_lowering(4, {1, 3})):
             self.assertEqual(_read_only_carries(4), {1, 3})
             self.assertEqual(_read_only_carries(2), {1})
+
+    def test_a_loop_that_stacks_its_outputs_is_read_the_same_way(self):
+        stacking = torch.ops.higher_order.while_loop_stack_output
+        with V.set_graph_handler(_lowering(4, {1, 3}, stacking)):
+            self.assertEqual(_read_only_carries(4), {1, 3})
+
+    def test_a_node_that_is_not_a_while_loop_has_no_read_only_carry(self):
+        """Its second argument is not a loop body, whatever it looks like."""
+        with V.set_graph_handler(_lowering(4, {1, 3}, torch.ops.higher_order.cond)):
+            self.assertEqual(_read_only_carries(4), set())
+
+    def test_a_node_that_is_not_a_while_loop_keeps_upstreams_copies(self):
+        buffer = _buffer()
+        carried = [_view_of(buffer, 0), _view_of(buffer, 64)]
+
+        result = _clone(carried, unchanged={0, 1}, target=torch.ops.higher_order.cond)
+
+        self.assertIs(result[0], carried[0])
+        self.assertEqual(result[1], ("copy", carried[1]))
 
     def test_different_views_of_one_buffer_are_not_copied(self):
         """Two halves, or the q, k and v chunks, of one tensor."""

@@ -382,11 +382,20 @@ def _read_only_carries(num_carried: int) -> set[int]:
     """The carried inputs the ``while_loop`` being lowered returns unchanged.
 
     Read from the body's FX graph: carry ``i`` is read-only when output ``i`` is
-    placeholder ``i``. ``scan`` carries its ``xs`` this way.
+    placeholder ``i``. ``scan`` carries its ``xs`` this way. Empty, which keeps
+    upstream's copies, when the node being lowered is not a ``while_loop``: only
+    that node has the body as its second argument.
     """
     from torch.utils._pytree import tree_leaves
 
-    body_fn = V.graph.current_node.args[1]
+    node = V.graph.current_node
+    higher_order = torch.ops.higher_order
+    if getattr(node, "target", None) not in (
+        higher_order.while_loop,
+        higher_order.while_loop_stack_output,
+    ):
+        return set()
+    body_fn = node.args[1]
     body = getattr(V.graph.module, str(body_fn.target), None)
     graph = getattr(body, "graph", None)
     if graph is None:
@@ -417,6 +426,13 @@ def _share_read_only_loop_inputs():
     (two halves of one tensor, the q, k and v chunks of one projection) cost a
     copy nothing needs. Under a trip count declared with ``dynamic=`` that copy
     runs over the declared size outside any loop.
+
+    Sharing the buffer is safe because a carry the body returns unchanged is
+    never written back. ``splice_while_loop`` (``wsr/while_loop_bridge.py``)
+    finds such a carry the same way (``_body_fx_carry_is_passthrough``), reads it
+    straight from the loop input and declares an in-place write only for a carry
+    the body replaces. Upstream's host loop rebinds a name to the body's output
+    and writes no buffer. So two read-only carries on one buffer are two reads.
 
     Upstream's copies are kept in two cases. A buffer that also holds a carry
     the body replaces keeps all of them. And a read-only input that is the same
