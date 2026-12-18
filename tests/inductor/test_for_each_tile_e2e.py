@@ -835,6 +835,70 @@ class TestForEachTileE2E(_DynamoResetTestCase):
             rtol=0,
         )
 
+    def test_an_input_read_every_trip_can_reside_in_lx(self):
+        """``pool`` is read at the same addresses on each of the loop's trips, so
+        cloning it into LX serves a read every trip after the first. The count
+        gate counts those reads (``served_reads_by_buffer``), not the one flat
+        use, so it no longer refuses ``pool`` as "no consumer reads it from LX",
+        and the buffer the planner builds for it carries them (issue #6905)."""
+        from torch_spyre._inductor.scratchpad.allocator import (
+            CoOptimizingAllocator,
+            ScratchpadAllocator,
+        )
+
+        tokens, k, experts = 4, 8, 16
+        idx = torch.randint(
+            0, experts, (k,), generator=torch.Generator().manual_seed(0)
+        ).int()
+        pool = (torch.arange(experts * STICK_COLS) % 257 / 64).to(torch.float16)
+        pool = pool.reshape(experts, STICK_COLS)
+        x = (torch.arange(tokens * k * STICK_COLS) % 101 / 64).to(torch.float16)
+        x = x.reshape(tokens, k, STICK_COLS)
+
+        reasons: dict[str, set] = {}
+        built: dict[str, int | None] = {}
+        orig_reason = ScratchpadAllocator._input_residency_reason
+        orig_build = CoOptimizingAllocator._build_cd_bound_buffers
+
+        def record_reason(self, graph, name, uses, **kwargs):
+            reason = orig_reason(self, graph, name, uses, **kwargs)
+            reasons.setdefault(name, set()).add(reason)
+            return reason
+
+        def record_build(self, *args, **kwargs):
+            buffers = orig_build(self, *args, **kwargs)
+            built.update({b.name: getattr(b, "served_reads", None) for b in buffers})
+            return buffers
+
+        torch._dynamo.reset()
+        with (
+            config.patch(lx_planning=True),
+            patch.object(ScratchpadAllocator, "_input_residency_reason", record_reason),
+            patch.object(
+                CoOptimizingAllocator, "_build_cd_bound_buffers", record_build
+            ),
+        ):
+            compiled = torch.compile(
+                gather_by_loop_invariant_index_tiled_fn,
+                backend="inductor",
+                fullgraph=True,
+                dynamic=False,
+            )
+            out = compiled(x.to(DEVICE_NAME), pool.to(DEVICE_NAME), idx.to(DEVICE_NAME))
+
+        torch.testing.assert_close(
+            out.cpu(),
+            gather_by_loop_invariant_index_tiled_reference(x, pool, idx),
+            atol=0,
+            rtol=0,
+        )
+        # arg1_1 is pool (inputs in call order).
+        self.assertIn("arg1_1", reasons, "the planner never judged pool")
+        self.assertNotIn("no consumer reads it from LX", reasons["arg1_1"])
+        # The joint planner built pool's buffer: one flat use, read on each of
+        # the loop's 4 trips, less the clone-in.
+        self.assertEqual(built.get("arg1_1"), 3)
+
     def test_cat_in_body_read_through_restickify(self):
         """A cat inside the body whose output a later pass reads in another
         layout (here transposed, for the matmul) must read the slices the cat

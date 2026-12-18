@@ -289,7 +289,9 @@ BUFFER_RESIDENCY_RULES = (
         ("untiled reuse or boundary clone",),
         (
             "Without a boundary clone, a graph output must land in HBM. Residency "
-            "also saves no reads when the producer has no LX consumer."
+            "also saves no reads when no read would be served from LX: a read "
+            "counts once per loop trip that re-reads the same data, and once if "
+            "it walks the buffer (served_reads_by_buffer)."
         ),
         (
             "TestLoopCarryLxEligibility",
