@@ -738,10 +738,12 @@ class TestDomainRangeSolverNaN(unittest.TestCase):
 
     @parametrize("op", ["add", "sub", "mul", "truediv", "maximum", "minimum"])
     def test_binary_propagates_nan(self, op) -> None:
-        # NaN from either argument; the real values still combine.
+        # NaN from either argument; the real values still combine. A NaN
+        # divisor is outside truediv's domain (test_nan_is_in_no_domain).
         fn = getattr(self.s, op)
         self.assertSetEqual(fn(_NAN_SET, FiniteSet(1)), _NAN_SET)
-        self.assertSetEqual(fn(FiniteSet(1), _NAN_SET), _NAN_SET)
+        if op != "truediv":
+            self.assertSetEqual(fn(FiniteSet(1), _NAN_SET), _NAN_SET)
         result = fn(FiniteSet(2, _NAN), FiniteSet(1))
         self.assertSetEqual(result, fn(FiniteSet(2), FiniteSet(1)).union(_NAN_SET))
 
@@ -776,15 +778,54 @@ class TestDomainRangeSolverNaN(unittest.TestCase):
         self.assertSetEqual(fn(_NAN_SET, FiniteSet(1)), FiniteSet(0, 1))
         self.assertSetEqual(fn(FiniteSet(1), FiniteSet(0, _NAN)), FiniteSet(0, 1))
 
-    def test_nan_is_in_no_domain(self) -> None:
-        # Real values outside the domain still raise, NaN alongside them or not.
-        for op in ("log", "rsqrt", "reciprocal"):
-            with self.assertRaises(InvalidDomain):
-                getattr(self.s, op)(FiniteSet(0, _NAN))
-        with self.assertRaises(InvalidDomain):
-            self.s.truediv(FiniteSet(1), FiniteSet(0, _NAN))
-        # A NaN-only operand has no real value to check: log(NaN) is NaN.
-        self.assertSetEqual(self.s.log(_NAN_SET), _NAN_SET)
+    @parametrize("op", ["log", "rsqrt", "reciprocal", "sqrt"])
+    def test_nan_is_in_no_domain(self, op) -> None:
+        # The domain check sees NaN, not just the real values beside it: a
+        # padding the op is masked for when negative must be masked for NaN.
+        fn = getattr(self.s, op)
+        for x in (_NAN_SET, FiniteSet(1, _NAN), FiniteSet(0, _NAN)):
+            with self.assertRaises(InvalidDomain, msg=f"{op}({x})"):
+                fn(x)
+        self.assertFalse(fn(FiniteSet(1)).has(_NAN))
+
+    def test_nan_divisor_is_in_no_domain(self) -> None:
+        for divisor in (_NAN_SET, FiniteSet(1, _NAN)):
+            with self.assertRaises(InvalidDomain) as ctx:
+                self.s.truediv(FiniteSet(1), divisor)
+            self.assertEqual(ctx.exception.arg_index, 1)
+            self.assertEqual(ctx.exception.func, "realdiv")
+        # A NaN dividend is fine: the result is NaN.
+        self.assertTrue(self.s.truediv(_NAN_SET, FiniteSet(2)).has(_NAN))
+
+    def test_norm_and_quant_ops_propagate_nan(self) -> None:
+        reals = FiniteSet(1)
+        cases = {
+            "exx2": lambda x: self.s.exx2(x, 1.0, False),
+            "layernormnorm": lambda x: self.s.layernormnorm(
+                x, reals, reals, reals, reals
+            ),
+            "layernormnorm(mean)": lambda x: self.s.layernormnorm(
+                reals, x, reals, reals, reals
+            ),
+            "layernormscale": lambda x: self.s.layernormscale(x, 1e-5),
+            "quantscalepertokenfp8": lambda x: self.s.quantscalepertokenfp8(x, 1.0),
+        }
+        for name, fn in cases.items():
+            self.assertTrue(fn(FiniteSet(1, _NAN)).has(_NAN), name)
+            self.assertFalse(fn(FiniteSet(1)).has(_NAN), name)
+
+    def test_layernormscale_of_a_negative_variance_is_nan(self) -> None:
+        # 1 / sqrt(x + eps) of a padding that can be negative.
+        self.assertTrue(self.s.layernormscale(S.Reals, 1e-5).has(_NAN))
+
+    def test_strict_mode_reduction_output_padding_holds_nan(self) -> None:
+        # A non-matmul reduction leaves unknown values in its output padding.
+        for strict in (False, True):
+            with patch("torch_spyre._inductor.config.padding_strict_mode", strict):
+                result = self.s.reduction(
+                    torch.float16, torch.float16, "sum", FiniteSet(0)
+                )
+                self.assertSetEqual(result, padding._user_values())
 
     def test_nan_reaching_valid_data_raises(self) -> None:
         # Reductions, matmul and gathers would mix NaN into valid lanes.

@@ -1791,7 +1791,9 @@ _INDIRECT_INDEX_SYM = sympy.Symbol("indirect_index")
 
 # NaN as a set element. sympy's S.NaN cannot be in a set with numbers: sets
 # sort their elements, and NaN is not comparable. A non-extended-real symbol
-# can, and it is in no domain, so every domain check rejects it. It must be
+# can, and it is in no domain, so every domain check rejects it: _requires
+# checks the raw argument, before _propagates_nan strips NaN for the image
+# computation. Ops with no domain pass NaN through to their result. It must be
 # non-extended-real, not just non-real: +-oo are extended reals, so with
 # real=False sympy cannot decide Eq(NaN, oo) and a Union that merges into an
 # interval ending at +-oo raises "did not evaluate to a bool".
@@ -1845,6 +1847,24 @@ def _propagates_nan(op):
         return result.union(FiniteSet(_NAN)) if had_nan else result
 
     return wrapper
+
+
+def _requires(domain: str, func: str, arg_index: int = 0):
+    """Raise InvalidDomain unless argument arg_index lies in the solver's
+    attribute domain. Apply it outside _propagates_nan, so the check sees
+    NaN, which is in no domain, rather than the real values alone."""
+
+    def decorator(op):
+        @functools.wraps(op)
+        def wrapper(self, *args, **kwargs):
+            required = getattr(self, domain)
+            if not args[arg_index].is_subset(required):
+                raise InvalidDomain(required, func, arg_index=arg_index)
+            return op(self, *args, **kwargs)
+
+        return wrapper
+
+    return decorator
 
 
 def _nan_gives_any_boolean(op):
@@ -1960,8 +1980,9 @@ class DomainRangeSolver(DefaultHandler):
             for arg_index, v in enumerate(value):
                 if not v.is_subset(required_padding):
                     raise InvalidDomain(required_padding, reduction_type, arg_index)
-            # other reductions can leave some garbage in padding
-            return S.Reals
+            # Other reductions can leave anything in the output padding, NaN
+            # included in strict mode.
+            return _user_values()
 
     def _unary_op(self, op, x0, image) -> Set:
         if isinstance(x0, FiniteSet):
@@ -2006,6 +2027,7 @@ class DomainRangeSolver(DefaultHandler):
     def exp(self, x0):
         return self._unary_op(math.exp, x0, self.extended_positive_numbers)
 
+    @_propagates_nan
     def exx2(self, x, scale, useZeroMean):
         return self.positive_numbers
 
@@ -2042,16 +2064,21 @@ class DomainRangeSolver(DefaultHandler):
     def keep_by_index(self, x, indices):
         return x
 
+    @_propagates_nan
     def layernormnorm(self, x, mean, norm_mean, weight, bias):
         return S.Reals
 
+    @_propagates_nan
     def layernormscale(self, x, eps):
-        return self.positive_numbers
+        # 1 / sqrt(x + eps) is NaN for a negative variance, which a padding
+        # that holds any real value can be.
+        if x.is_subset(self.positive_numbers):
+            return self.positive_numbers
+        return self.positive_numbers.union(FiniteSet(_NAN))
 
+    @_requires("extended_strictly_positive_numbers", "log")
     @_propagates_nan
     def log(self, x0):
-        if not x0.is_subset(self.extended_strictly_positive_numbers):
-            raise InvalidDomain(self.extended_strictly_positive_numbers, "log")
         return self._unary_op(_log, x0, S.Reals)
 
     @_nan_gives_any_boolean
@@ -2123,10 +2150,9 @@ class DomainRangeSolver(DefaultHandler):
     def neg(self, x0: Set):
         return self._unary_op(operator.neg, x0, S.Reals)
 
+    @_requires("extended_non_zero_reals", "reciprocal")
     @_propagates_nan
     def reciprocal(self, x0):
-        if not x0.is_subset(self.extended_non_zero_reals):
-            raise InvalidDomain(self.extended_non_zero_reals, "reciprocal")
         return self._unary_op(_reciprocal, x0, self.extended_non_zero_reals)
 
     def qfp8ch(self, x):
@@ -2135,6 +2161,7 @@ class DomainRangeSolver(DefaultHandler):
     def qfp8wt(self, x):
         return x
 
+    @_propagates_nan
     def quantscalepertokenfp8(self, x, scale_ub):
         return self.positive_numbers
 
@@ -2144,10 +2171,9 @@ class DomainRangeSolver(DefaultHandler):
         # when x0 is open below it; maximum gets that right.
         return self.maximum(x0, FiniteSet(0))
 
+    @_requires("extended_strictly_positive_numbers", "rsqrt")
     @_propagates_nan
     def rsqrt(self, x0):
-        if not x0.is_subset(self.extended_strictly_positive_numbers):
-            raise InvalidDomain(self.extended_strictly_positive_numbers, "rsqrt")
         return self._unary_op(
             lambda x: _reciprocal(math.sqrt(x)),
             x0,
@@ -2166,10 +2192,9 @@ class DomainRangeSolver(DefaultHandler):
 
         return self._unary_op(sp, x, self.positive_numbers)
 
+    @_requires("positive_numbers", "sqrt")
     @_propagates_nan
     def sqrt(self, x0):
-        if not x0.is_subset(self.positive_numbers):
-            raise InvalidDomain(self.positive_numbers, "sqrt")
         return self._unary_op(math.sqrt, x0, self.positive_numbers)
 
     @_propagates_nan
@@ -2188,11 +2213,10 @@ class DomainRangeSolver(DefaultHandler):
     def to_dtype(self, x, dtype, src_dtype=None, use_compute_types=False):
         return x
 
+    # realdiv is the correct key in _PADDING_MASK_VALUES
+    @_requires("extended_non_zero_reals", "realdiv", arg_index=1)
     @_propagates_nan
     def truediv(self, x0, x1):
-        if not x1.is_subset(self.extended_non_zero_reals):
-            # realdiv is the correct key in _PADDING_MASK_VALUES
-            raise InvalidDomain(self.extended_non_zero_reals, "realdiv", arg_index=1)
         return self._binary_op(operator.truediv, x0, x1)
 
     @_propagates_nan
