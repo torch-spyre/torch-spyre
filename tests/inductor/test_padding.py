@@ -58,7 +58,11 @@ from torch_spyre._inductor import passes
 from torch_spyre._inductor.codegen import superdsc
 from torch_spyre._inductor.wsr.for_each_tile import for_each_tile
 from torch_spyre._inductor.constants import BATCH_MATMUL_OP
-from torch_spyre._inductor.ir import FixedTiledLayout, SpyreConstantFallback
+from torch_spyre._inductor.ir import (
+    FixedTiledLayout,
+    SpyreConstantFallback,
+    SpyreEmptyFallback,
+)
 from torch_spyre._inductor.passes import CustomPreSchedulingPasses
 from torch_spyre._inductor import padding
 from torch_spyre._inductor.padding import (
@@ -642,6 +646,19 @@ class TestDomainRangeSolverNaN(unittest.TestCase):
             values = padding._user_values()
         self.assertTrue(values.has(_NAN))
         self.assertTrue(values.is_superset(S.Reals))
+
+    def test_strict_mode_applies_to_assumed_padding(self) -> None:
+        # The assumed padding of a fallback output follows the flag at trace
+        # time, not at import time.
+        op = SpyreEmptyFallback.__new__(SpyreEmptyFallback)
+        op.name = "buf0"
+        tracer = padding.DomainRangeTracer(None)  # type: ignore[arg-type]
+        with patch("torch_spyre._inductor.config.padding_strict_mode", True):
+            tracer.handle_graph_input(op, padded=True)
+        self.assertTrue(tracer.buffer_range["buf0"].has(_NAN))
+        with patch("torch_spyre._inductor.config.padding_strict_mode", False):
+            tracer.handle_graph_input(op, padded=True)
+        self.assertSetEqual(tracer.buffer_range["buf0"], S.Reals)
 
     def test_nan_mixes_with_numbers(self) -> None:
         # S.NaN cannot share a set with numbers; the marker can.

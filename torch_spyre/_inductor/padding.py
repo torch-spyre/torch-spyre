@@ -75,7 +75,7 @@ present in the output but absent from x (N).  This handles M==K==N and
 M=1 (decode phase) correctly.
 """
 
-from typing import Any, Union
+from typing import Any, Callable, Union
 import dataclasses
 import functools
 import itertools
@@ -2362,9 +2362,9 @@ class DomainRangeTracer(DomainRangeSolver):
             self.buffer_range[op.name] = _value_set(op.constant_args[0])
             return
 
-        for _class, pad in _ASSUMED_PADDING.items():
+        for _class, assumed in _ASSUMED_PADDING.items():
             if isinstance(op, _class):
-                self.buffer_range[op.name] = pad
+                self.buffer_range[op.name] = assumed()
                 break
         else:
             raise ValueError(f"Couldn't find entry for {op} in _ASSUMED_PADDING")
@@ -2979,24 +2979,27 @@ def _input_padding_range(layout: SpyreTensorLayout) -> Set:
 _TRUST_RECORDED_PADDING = False
 
 
-_ASSUMED_PADDING: dict[type, Set] = {
+# The padding each kind of graph-input producer leaves, as a function so the
+# set is built per lookup: it depends on config.padding_strict_mode, which can
+# change after import.
+_ASSUMED_PADDING: dict[type, Callable[[], Set]] = {
     # Graph inputs (InputBuffer) are handled by _input_padding_range.
     # Each collective behaves a bit differently wrt. to padding,
     # but the fact is that we don't know what is being read from
     # other processes, so for now it's better to be conservative.
-    SpyreCollectiveKernel: _user_values(),
-    WaitKernel: _user_values(),
-    SpyreEmptyFallback: _user_values(),
+    SpyreCollectiveKernel: _user_values,
+    WaitKernel: _user_values,
+    SpyreEmptyFallback: _user_values,
     # spyre_arange_tensor returns a slice of a longer cached buffer, so a ramp
     # whose length is not a whole number of sticks carries the ramp's next
     # values in its padding, and the column's padding is whatever the H2D copy
     # left there. Neither is a contract of that function.
-    SpyreArangeFallback: _user_values(),
-    MultiOutput: _user_values(),
-    FallbackKernel: _user_values(),
+    SpyreArangeFallback: _user_values,
+    MultiOutput: _user_values,
+    FallbackKernel: _user_values,
     # A host-to-device copy writes the host elements; the padding lanes hold
     # whatever the copy left there.
-    DeviceCopy: _user_values(),
+    DeviceCopy: _user_values,
 }
 
 
