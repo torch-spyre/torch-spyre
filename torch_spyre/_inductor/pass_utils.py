@@ -3991,9 +3991,18 @@ def compute_restickify_needed(
     else:
         load = indirect_info_from_op(op).load
         ind_names, ind_sizes = load.names, load.sizes
-    if in_dep.name in ind_names:
-        return False, None
     idc = try_device_coordinates(in_stl, in_dep, ind_sizes, op=op)
+    if in_dep.name in ind_names:
+        if idc is not None:
+            return False, None
+        # An index the read cannot be served from (a flatten of a 2-D index whose
+        # stick is on its outer dim): its entries go on a layout that can, as for
+        # a value operand below. The target needs no pairing with the output, as
+        # an index never joins the output's stick.
+        sparse = sparse_target_for_unservable_read(
+            in_stl, in_host, in_dep, ind_sizes, op=op
+        )
+        return True, sparse
     if idc is None:
         # A read the input cannot serve (flattening [8, 65] into [520] splits a
         # stick) may be served by the input's host shape in a sparse layout.

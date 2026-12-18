@@ -2000,6 +2000,9 @@ def _spyre_topk(
                 f"{dtype}: its index is exact only up to {limit}"
             )
     elif isinstance(n, int) and n > _FLOAT32_EXACT_LIMIT:
+        # topkindex produces float32 indices exact up to 2**24. Symbolic dims (SymInt)
+        # bypass this static check under the assumption that practical dynamic sizes
+        # (e.g. sequence lengths) remain well below 2**24.
         raise Unsupported(
             f"topk over a dim of {n} elements: at most "
             f"{_FLOAT32_EXACT_LIMIT} have an exact float32 index"
