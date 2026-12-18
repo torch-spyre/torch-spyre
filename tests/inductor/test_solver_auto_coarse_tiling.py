@@ -75,6 +75,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
 )
 from torch_spyre._inductor.scratchpad.utils import get_ncores_for_buffers
 from torch_spyre._inductor.wsr import for_each_tile
+from torch_spyre._inductor.loop_node import flat_view, top_level
 
 sys.path.insert(0, os.path.dirname(__file__))
 from test_scratchpad_use import _ParameterizedScratchpadMeta  # noqa: E402
@@ -1073,7 +1074,7 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         def chosen(graph, allocation):
             return {
                 op.get_operation_name(): _D0_BY_4
-                for op in graph.operations
+                for op in flat_view(graph.operations)
                 if isinstance(op, ComputedBuffer)
             }
 
@@ -1115,7 +1116,9 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         original = ts_passes._hand_off_loop_nodes
 
         def spy(graph):
-            nodes = [op for op in graph.operations if isinstance(op, LoopNode)]
+            nodes = [
+                op for op in top_level(graph.operations) if isinstance(op, LoopNode)
+            ]
             seen["nodes"] = [
                 (
                     n.get_name(),
@@ -1124,7 +1127,7 @@ class TileOwnershipGroupingTests(unittest.TestCase):
                 )
                 for n in nodes
             ]
-            seen["violations"] = find_violations(list(graph.operations))
+            seen["violations"] = find_violations(list(top_level(graph.operations)))
             return original(graph)
 
         with patch.object(ts_passes, "_hand_off_loop_nodes", spy):
@@ -1151,7 +1154,7 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         def chosen(graph, allocation):
             return {
                 op.get_operation_name(): _D1_BY_4
-                for op in graph.operations
+                for op in flat_view(graph.operations)
                 if isinstance(op, ComputedBuffer) and not _reads_graph_inputs_only(op)
             }
 
@@ -1179,7 +1182,7 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         def chosen(graph, allocation):
             return {
                 op.get_operation_name(): nested
-                for op in graph.operations
+                for op in flat_view(graph.operations)
                 if isinstance(op, ComputedBuffer)
             }
 
@@ -1642,7 +1645,7 @@ class PaddedBufferTilingTests(unittest.TestCase):
         def chosen(graph, allocation):
             return {
                 op.get_operation_name(): spec
-                for op in graph.operations
+                for op in flat_view(graph.operations)
                 if isinstance(op, ComputedBuffer)
             }
 

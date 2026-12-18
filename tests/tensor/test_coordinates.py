@@ -199,6 +199,68 @@ class TestCoordinates(TestCase):
         # offset 1855 = 3*600 + 1*30 + 25*1
         self.assertEqual(cx, [p0 + 3, p1 + 1, p2 + 25])
 
+        # rows [1:3] of an (A=2, s=2) pair merged into 4 rows: the var fits
+        # in the inner dim, but with the offset it carries into the outer one.
+        cx = compute_coordinates(
+            [2, 2, 9, 64],
+            [1152, 576, 64, 1],
+            {p0: 2, p1: 576},
+            576 * p0 + p1 + 576,
+        )
+        self.assertEqual(cx, [p0 // 2, p0 % 2 + 1, p1 // 64, p1 % 64])
+        # rows [2:4], aligned to the outer dim: no carry.
+        cx = compute_coordinates(
+            [2, 2, 9, 64],
+            [1152, 576, 64, 1],
+            {p0: 2, p1: 576},
+            576 * p0 + p1 + 1152,
+        )
+        self.assertEqual(cx, [1, p0, p1 // 64, p1 % 64])
+        # A carry must not land on a dim another var walks, including one whose
+        # step is a multiple of that dim's stride: p2 (step 2304) walks
+        # d0 = [1152, 4608), so carrying p0's rows into d0 would put p0 and p2
+        # on one coordinate.  p0 keeps its un-widened term on d1.
+        cx = compute_coordinates(
+            [4, 2, 9, 64],
+            [1152, 576, 64, 1],
+            {p0: 2, p1: 576, p2: 2},
+            2304 * p2 + 576 * p0 + p1 + 576,
+        )
+        self.assertEqual(cx[0], 2 * p2)
+        self.assertEqual(cx[1], p0 + 1)
+        # A padded layout (strides [2048, 100, 1]): the var already runs past
+        # the dims it walks without the offset (the padding gap), so the offset
+        # needs no carry and nothing is widened (no 25*p0/512 wrap, which
+        # asserted in Term.from_coordinate).  Same as before the widening.
+        for rows in (20, 21):
+            cx = compute_coordinates(
+                [6, 2, 100],
+                [2048, 100, 1],
+                {p0: rows, p1: 100},
+                100 * p0 + p1 + 100,
+            )
+            self.assertEqual(cx, [0, p0 + 1, p1])
+        # A row padded to a stick, read with a stick-padded iteration range
+        # (d1 over 100 for 99 real columns): the offset reaches the row's tail,
+        # not the next row, so there is no carry into the dim d0 walks.  A
+        # candidate layout of test_storage_offset_placeholder_stick_dim_padded.
+        cx = compute_coordinates(
+            [1, 100, 64],
+            [6400, 1, 100],
+            {p0: 5, p1: 100},
+            100 * p0 + p1 + 1,
+        )
+        self.assertEqual(cx, [0, p1 + 1, p0])
+        # A non-linear term (Mod(p2, 4) over 6 positions) makes the in-bounds
+        # check inexact, so nothing is widened.
+        cx = compute_coordinates(
+            [2, 2, 9, 64],
+            [1152, 576, 64, 1],
+            {p0: 2, p1: 64, p2: 6},
+            576 * p0 + 64 * sympy.Mod(p2, 4) + p1 + 576,
+        )
+        self.assertEqual(cx[0], 0)
+
     def test_stepped_nonstick_coordinate_bounds(self):
         # A valid ::step slice reaches at most rows - 1, including when
         # rows is not divisible by step. Test both common stick widths.
