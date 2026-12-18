@@ -51,7 +51,7 @@ import torch
 from torch._inductor.exc import InductorError
 
 sys.path.insert(0, os.path.dirname(__file__))
-from utils_inductor import compare_with_cpu
+from utils_inductor import DEVICE, compare_with_cpu
 
 
 # ---------------------------------------------------------------------------
@@ -262,11 +262,6 @@ SCATTER_IA_RETILE = _xfail(
     "#6163: insert_restickify_padding cannot pad a restickify written into a slice "
     "of another buffer (scatter-IA index buffer re-tiling)",
     "insert_restickify_padding: restickify written into a slice of another buffer",
-)
-ROUTER_NEAR_TIE_RANKING = _xfail(
-    AssertionError,
-    "#6849: near-tie expert routing weights differ from CPU in tie order",
-    "Tensor-likes are not close",
 )
 # At T=1 the eager topk now passes. The test then stops at the index_put of the
 # grouped path.
@@ -505,6 +500,13 @@ def _gemma4_router(hidden, scale, proj, per_expert_scale, ids=None):
         weights = torch.softmax(logits, dim=-1, dtype=torch.float32).gather(-1, ids)
         weights = weights / weights.sum(dim=-1, keepdim=True)
     return weights * per_expert_scale[ids], ids
+
+
+def _weight_per_expert(weights, ids):
+    """[T, EXPERTS] weight of each expert, 0 where it was not chosen."""
+    return torch.zeros(ids.shape[0], EXPERTS, dtype=weights.dtype).scatter(
+        1, ids.long(), weights
+    )
 
 
 def _hf_dispatch(hidden, weights, ids):
@@ -957,7 +959,6 @@ def test_G4_RT_003_per_expert_scale(execution_mode, T):
     ("execution_mode", "T"),
     _cases(
         eager=TOPK_STICK_INCOMPATIBLE_EAGER,
-        compiled=ROUTER_NEAR_TIE_RANKING,
         decode_eager=INDEX_2D,
         sentinel="eager-decode1",
     ),
@@ -971,7 +972,23 @@ def test_G4_RT_004_router_from_hidden_states(execution_mode, T):
     def fn(x, scale, proj, per_expert_scale):
         return _gemma4_router(x, scale, proj, per_expert_scale)
 
-    _compare_mode(execution_mode, fn, hidden, *params, atol=BF16_ATOL, rtol=BF16_RTOL)
+    if execution_mode == "compiled":
+        # Experts with equal bf16 logits tie, and the order topk returns them in is
+        # undefined, so the [T, 8] weights and ids may differ in order between
+        # devices. Compare what each expert gets (the chosen set and its weights),
+        # on the host: scattering into a device buffer inside the graph hits #6163.
+        got_w, got_ids = torch.compile(fn)(*(a.to(DEVICE) for a in (hidden, *params)))
+        ref_w, ref_ids = fn(hidden, *params)
+        torch.testing.assert_close(
+            _weight_per_expert(got_w.cpu(), got_ids.cpu()),
+            _weight_per_expert(ref_w, ref_ids),
+            atol=BF16_ATOL,
+            rtol=BF16_RTOL,
+        )
+    else:
+        _compare_mode(
+            execution_mode, fn, hidden, *params, atol=BF16_ATOL, rtol=BF16_RTOL
+        )
 
     weights, ids = fn(hidden, *params)
     assert weights.shape == ids.shape == (T, K8)
