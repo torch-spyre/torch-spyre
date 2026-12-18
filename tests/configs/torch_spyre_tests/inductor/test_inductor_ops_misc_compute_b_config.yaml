@@ -75,6 +75,7 @@ test_suite_config:
             # pooling
             - TestOps::test_avg_pool2d.*
             - TestOps::test_max_pool2d.*
+            - TestOps::test_pool2d_geometry.*
             # invalid-dim error-path tests
             - TestOps::test_core_reduction_invalid_dims_api.*
             - TestOps::test_core_reduction_invalid_dims_spyre.*
