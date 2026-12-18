@@ -117,6 +117,7 @@ from torch_spyre._inductor.scratchpad.utils import (
     dep_has_constant_offset,
     get_op_pointwise_inputs,
     buffer_not_read_in_full,
+    flat_served_reads,
     has_partial_lx_read,
     is_empty_tiled_layout,
     get_ncores_for_buffers,
@@ -5100,7 +5101,10 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         relayout_pair_costs: dict[tuple, Optional[RelayoutPrice]] = {}
         program.check_current(graph, where="_build_cd_bound_buffers")
         uses_by_buffer = liveness(program)
-        served_reads = served_reads_by_buffer(program)
+        # The flat count, not served_reads_by_buffer: this planner trades core
+        # divisions for residency, and prices that trade wrong for a read
+        # repeated across a loop's trips (#7373).
+        served_reads = flat_served_reads(uses_by_buffer)
         live_ranges = buffer_lifetimes(program)
         # A planned drain is a new post-solve op that reads the carry storage
         # after the loop, so a graph-output storage must stay live to the graph

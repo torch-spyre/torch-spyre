@@ -135,6 +135,21 @@ def served_reads_by_buffer(program: LoopProgram) -> dict[str, int]:
     return served
 
 
+def flat_served_reads(uses_by_buffer: Mapping[str, Sequence[int]]) -> dict[str, int]:
+    """One read served per use after the first, for each buffer of
+    ``uses_by_buffer`` (:func:`liveness`): the count the planner used before
+    :func:`served_reads_by_buffer`, a read inside a loop once however many trips
+    it runs.
+
+    The co-optimizing planner still counts this way. It chooses each op's core
+    division together with residency, and its cost model under-prices the
+    cores residency can cost: on the device, a loop-invariant matmul weight
+    admitted by the loop-aware count took the matmul from 32 cores to 8 and ran
+    82% slower (#7373). Where the division is fixed first (the placement path),
+    the loop-aware count applies."""
+    return {name: max(0, len(uses) - 1) for name, uses in uses_by_buffer.items()}
+
+
 def _reads_served_by(op, name: str) -> int:
     """How many reads of ``name`` residency would serve to ``op``: the largest
     transfer count among ``op``'s reads of it, at least 1."""

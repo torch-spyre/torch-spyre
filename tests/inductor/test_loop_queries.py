@@ -999,6 +999,18 @@ def test_each_level_estimates_its_own_trip_count():
     assert _served(ops, ["in0"])["in0"] == 3
 
 
+def test_flat_served_reads_count_every_use_but_the_first():
+    # The co-optimizing planner's count until #7373: one read per use after the
+    # first (the producing write, or an input's clone-in), however many trips.
+    from torch_spyre._inductor.scratchpad.utils import flat_served_reads
+
+    assert flat_served_reads({"a": [0, 3, 5], "b": [2], "c": []}) == {
+        "a": 2,
+        "b": 0,
+        "c": 0,
+    }
+
+
 def test_estimated_access_transfers_estimates_each_level():
     # The one statement of the estimate that cost_features and the LX planner
     # share: each level's count estimated on its own, then multiplied. The exact
