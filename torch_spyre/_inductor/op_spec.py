@@ -339,7 +339,7 @@ class TensorArg:
             storage read as a box (an in-graph slice on non-shard dims; see
             ``sharded_hbm.shard_box_offset_bytes``); 0 otherwise. The same on
             every core: each chunk holds its shard in one layout.
-        mask_value: value to be used to for coordinate masking, if not None
+        mask_value: value to be used for coordinate masking, if not None
     """
 
     is_input: bool

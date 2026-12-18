@@ -408,21 +408,29 @@ void set_spyre_tensor_layout(const at::Tensor& tensor,
       ->spyre_layout = stl;
 }
 
+void clear_view_base_padding(const at::Tensor& tensor) {
+  if (!tensor.is_view()) return;
+  // Not every PrivateUse1 tensor has a SpyreTensorImpl: a view made by a
+  // generic aten kernel (not one in spyre_views.cpp) gets a plain TensorImpl,
+  // and so may its base. Such a tensor carries no layout, so there is no
+  // padding state to clear.
+  const at::TensorBase& base = tensor._base();
+  if (!base.defined() || !base.is_privateuseone()) return;
+  if (auto* base_impl =
+          dynamic_cast<SpyreTensorImpl*>(base.unsafeGetTensorImpl())) {
+    base_impl->spyre_layout.clear_padding();
+  }
+}
+
 void set_tensor_padding_value(const at::Tensor& tensor,
                               std::optional<double> value) {
-  TORCH_CHECK(tensor.is_privateuseone());
+  TORCH_CHECK(tensor.is_privateuseone(),
+              "set_tensor_padding_value: expected a Spyre tensor, got one on ",
+              tensor.device());
   auto* impl = dynamic_cast<SpyreTensorImpl*>(tensor.unsafeGetTensorImpl());
   TORCH_CHECK(impl != nullptr,
               "set_tensor_padding_value: device tensor has no SpyreTensorImpl");
-  if (tensor.is_view()) {
-    const at::TensorBase& base = tensor._base();
-    if (base.defined() && base.is_privateuseone()) {
-      if (auto* base_impl =
-              dynamic_cast<SpyreTensorImpl*>(base.unsafeGetTensorImpl())) {
-        base_impl->spyre_layout.clear_padding();
-      }
-    }
-  }
+  clear_view_base_padding(tensor);
   if (value.has_value()) {
     impl->spyre_layout.set_constant_padding(*value);
   } else {

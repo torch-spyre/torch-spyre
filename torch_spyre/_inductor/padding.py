@@ -75,49 +75,54 @@ present in the output but absent from x (N).  This handles M==K==N and
 M=1 (decode phase) correctly.
 """
 
-from typing import Any, Callable, Union
 import dataclasses
 import functools
 import itertools
-import struct
-import sys
 import math
 import operator
+import struct
+import sys
 from collections.abc import Collection, Iterable, Mapping, Sequence
+from typing import Any, Callable, Union
 
 import sympy
-from sympy import FiniteSet, Interval, S, Set, oo, EmptySet
-
+from sympy import EmptySet, Expr, FiniteSet, Interval, S, Set, Symbol, oo
 import torch
-from sympy import Expr, Symbol
-from torch._inductor.dtype_propagation import DtypePropagationOpsHandler
 from torch._inductor.dependencies import MemoryDep
+from torch._inductor.dtype_propagation import DtypePropagationOpsHandler
 from torch._inductor.graph import GraphLowering
-from torch._inductor.utils import ceildiv
 from torch._inductor.ir import (
-    IRNode,
-    Layout,
     Buffer,
     ComputedBuffer,
-    InputBuffer,
+    DeviceCopy,
+    FallbackKernel,
     FixedLayout,
+    IRNode,
+    InputBuffer,
+    InputsKernel,
+    Layout,
+    MultiOutput,
+    MutableBox,
+    MutationLayoutSHOULDREMOVE,
     Operation,
     Pointwise,
     Reduction,
-    Scan,
-    DeviceCopy,
-    InputsKernel,
-    MutableBox,
-    MutationLayoutSHOULDREMOVE,
-    MultiOutput,
-    FallbackKernel,
-    TorchBindObject,
     ReinterpretView,
+    Scan,
+    TorchBindObject,
 )
 from torch._inductor.ops_handler import DefaultHandler, WrapperHandler
-from torch._inductor.utils import sympy_product
+from torch._inductor.utils import ceildiv, sympy_product
 from torch._inductor.virtualized import V
 
+from torch_spyre._C import (
+    DataFormats,
+    ElementArrangement,
+    SpyreTensorLayout,
+    get_elem_in_stick,
+)
+
+from . import config
 from .constants import (
     BATCH_MATMUL_FP8_OP,
     BATCH_MATMUL_OP,
@@ -130,9 +135,9 @@ from .errors import Unsupported
 from .ir import (
     FixedTiledLayout,
     SpyreArangeFallback,
+    SpyreCollectiveKernel,
     SpyreConstantFallback,
     SpyreEmptyFallback,
-    SpyreCollectiveKernel,
     WaitKernel,
 )
 from .logging_utils import get_inductor_logger
@@ -169,13 +174,6 @@ from .pass_utils import (
     try_device_coordinates,
 )
 from .views import compute_coordinates, matching_dim
-from torch_spyre._C import (
-    DataFormats,
-    ElementArrangement,
-    SpyreTensorLayout,
-    get_elem_in_stick,
-)
-import torch_spyre._inductor.config as config
 
 
 logger = get_inductor_logger("padding")

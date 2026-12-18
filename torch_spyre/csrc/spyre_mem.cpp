@@ -2915,21 +2915,10 @@ bool covers_whole_allocation(const at::Tensor& tensor,
  */
 void record_padding_after_write(const at::Tensor& tensor,
                                 std::optional<double> value) {
-  // A write through a view changes the base's storage too; its recorded
-  // padding is no longer known.
-  //
+  clear_view_base_padding(tensor);
   // Not every PrivateUse1 tensor has a SpyreTensorImpl: a view made by a
   // generic aten kernel (not one in spyre_views.cpp) gets a plain TensorImpl.
   // Such a tensor carries no layout, so there is no padding state to record.
-  if (tensor.is_view()) {
-    const at::TensorBase& base = tensor._base();
-    if (base.defined() && base.is_privateuseone()) {
-      if (auto* base_impl =
-              dynamic_cast<SpyreTensorImpl*>(base.unsafeGetTensorImpl())) {
-        base_impl->spyre_layout.clear_padding();
-      }
-    }
-  }
   auto* impl = dynamic_cast<SpyreTensorImpl*>(tensor.unsafeGetTensorImpl());
   if (impl == nullptr) return;
   auto& stl = impl->spyre_layout;

@@ -275,7 +275,7 @@ class TestSpyreTensorLayout(TestCase):
     def test_stl_repr_round_trips_padding(self):
         # Generated wrapper code embeds repr(stl), so it must eval back to an
         # equal layout, including the padding value.
-        from torch_spyre._C import DataFormats  # noqa: F401
+        from torch_spyre._C import DataFormats
 
         for value in [0.0, 1.0019378662109375, -3.4028234663852886e38, float("inf")]:
             stl = SpyreTensorLayout(

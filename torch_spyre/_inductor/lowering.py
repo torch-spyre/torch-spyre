@@ -1405,10 +1405,11 @@ def lower_max_pool2d_with_indices(
         # value -- for a max reduction any such lane that exceeds the real window
         # would win.  There is no -inf pad-fill PadType, so the halo has to be
         # materialized with the max identity and the pool itself run unpadded.
-        # (The fill is _FP16_MIN, not float("-inf"), for the same reason codegen
-        # uses it for _get_mask_value("max"): -inf encodes as NaN through this
-        # path, and max(x, NaN) == NaN would poison the whole reduction rather
-        # than just the padded lanes.)
+        # (The fill is _FP16_MIN, not float("-inf"), for the same reason padding
+        # analysis masks a max reduction's padding with it (get_pad_value in
+        # padding.py): -inf encodes as NaN through this path, and
+        # max(x, NaN) == NaN would poison the whole reduction rather than just
+        # the padded lanes.)
         #
         # It is gated off because materializing that halo is not yet expressible.
         # The one line to restore when that is fixed:

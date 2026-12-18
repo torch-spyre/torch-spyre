@@ -496,6 +496,13 @@ void set_spyre_tensor_layout(const at::Tensor& tensor,
  */
 void set_tensor_padding_value(const at::Tensor& tensor,
                               std::optional<double> value);
+/**
+ * When tensor is a view, reset the padding of its base to UNINITIALIZED: a
+ * write through the view changes the base's storage too, so the base's
+ * recorded padding is no longer known. A no-op for a tensor that is not a
+ * view, or whose base has no SpyreTensorImpl.
+ */
+void clear_view_base_padding(const at::Tensor& tensor);
 std::vector<int64_t> get_spyre_tensor_sizes(const at::Tensor& tensor);
 std::vector<int64_t> get_spyre_tensor_strides(const at::Tensor& tensor);
 
