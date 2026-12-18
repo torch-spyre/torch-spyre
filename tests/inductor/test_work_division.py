@@ -119,6 +119,7 @@ from torch_spyre._inductor.work_division import (
     _matmul_hbm_us,
     _matmul_multicast_penalty,
     _matmul_split_cost,
+    _pool_batch_first_planner,
     _work_distribution_op,
     adjust_it_space_for_padding,
     adjust_it_space_for_sticks,
@@ -156,6 +157,7 @@ from torch_spyre._inductor.work_division_constraints import (
     keep_by_index_pinned_search_space_vars,
     overlapping_coordinate_extents,
     overlapping_window_split_domains,
+    padded_pool_spatial_blocked_vars,
     qfp8wt_matmul_k_split_domains,
     qfp8wt_split_domains,
     reduction_window_blocked_vars,
@@ -2932,6 +2934,140 @@ class TestConvSpatialBlockedVars(unittest.TestCase):
         self.assertNotIn(j, output_dims)
         self.assertEqual(splits[i], 1)
         self.assertEqual(splits[j], 1)
+
+
+class TestPoolBatchFirstPlanner(unittest.TestCase):
+    """_pool_batch_first_planner post-mutates the default split of a pool."""
+
+    _PATCH_TARGET = "torch_spyre._inductor.work_division.op_read_writes"
+
+    def _plan(self, shape, splits, output_dims, reduction_type=AVGPOOL2D_OP):
+        mb, out, i, j = (_isym(name) for name in ("mb", "out", "i", "j"))
+        dims = {"mb": mb, "out": out, "i": i, "j": j}
+        op = _computed_buffer(
+            shape, name="pool", reduction_type=reduction_type, reduction_ranges=(8, 8)
+        )
+        write = MagicMock(spec=MemoryDep)
+        write.ranges = {mb: shape[0], out: shape[1], i: shape[2], j: shape[3]}
+        rw = MagicMock()
+        rw.writes = [write]
+        it_space = {mb: shape[0], out: shape[1], i: shape[2], j: shape[3]}
+        splits = {dims[k]: v for k, v in splits.items()}
+        output_dims = [dims[k] for k in output_dims]
+        with patch(self._PATCH_TARGET, return_value=rw):
+            got_splits, got_dims = _pool_batch_first_planner(
+                op, splits, output_dims, [], it_space, {}, 32, {}
+            )
+        return got_splits, got_dims, dims
+
+    def test_batch_moves_first_when_it_uses_as_many_cores(self):
+        # 8x64x128x128 k8s8: output 16x16. The default spent the cores on rows
+        # (i 16 x mb 2); batch-first keeps one image per core.
+        splits, dims, d = self._plan(
+            (8, 64, 16, 16), {"i": 16, "mb": 2}, ["i", "j", "mb"]
+        )
+        self.assertIs(dims[0], d["mb"])
+        self.assertEqual(splits[d["mb"]], 8)
+        self.assertEqual(math.prod(splits.values()), 32)
+
+    def test_batch_already_first_is_unchanged(self):
+        default = {"mb": 8, "i": 4}
+        splits, dims, d = self._plan((8, 64, 16, 16), default, ["mb", "i", "j"])
+        self.assertEqual(dims, [d["mb"], d["i"], d["j"]])
+        self.assertEqual(splits, {d["mb"]: 8, d["i"]: 4})
+
+    def test_batch_of_one_is_unchanged(self):
+        splits, dims, d = self._plan(
+            (1, 64, 16, 16), {"i": 16, "j": 2}, ["i", "j", "mb"]
+        )
+        self.assertEqual(dims, [d["i"], d["j"], d["mb"]])
+        self.assertEqual(splits, {d["i"]: 16, d["j"]: 2})
+
+    def test_unconcretizable_batch_is_unchanged(self):
+        with patch(
+            "torch_spyre._inductor.work_division.concretize_expr",
+            side_effect=TypeError("dynamic"),
+        ):
+            splits, dims, d = self._plan(
+                (8, 64, 16, 16), {"i": 16, "mb": 2}, ["i", "j", "mb"]
+            )
+        self.assertEqual(dims, [d["i"], d["j"], d["mb"]])
+        self.assertEqual(splits, {d["i"]: 16, d["mb"]: 2})
+
+    def test_non_pool_is_unchanged(self):
+        splits, dims, d = self._plan(
+            (8, 64, 16, 16),
+            {"i": 16, "mb": 2},
+            ["i", "j", "mb"],
+            reduction_type=BATCH_MATMUL_OP,
+        )
+        self.assertEqual(dims, [d["i"], d["j"], d["mb"]])
+        self.assertEqual(splits, {d["i"]: 16, d["mb"]: 2})
+
+
+class TestPaddedPoolSpatialBlockedVars(unittest.TestCase):
+    """padded_pool_spatial_blocked_vars keeps padded output spatial dims whole,
+    and fails closed when it cannot tell which write vars those are."""
+
+    _PATCH_TARGET = "torch_spyre._inductor.work_division_constraints.op_read_writes"
+    _PLACEHOLDER_TD = _tensor_dep("pool_placeholder", (128,), (_isym("_pool"),))
+
+    def _run(self, shape, pads, write_vars=None, writes=None):
+        mb, out, i, j = (_isym(name) for name in ("mb", "out", "i", "j"))
+        op = _computed_buffer(
+            shape, name="pool", reduction_type=AVGPOOL2D_OP, reduction_ranges=(4, 4)
+        )
+        op.data.get_size.return_value = list(shape)
+        op.data.op_info = {"pool_params": {"pad_h": pads[0], "pad_w": pads[1]}}
+        if writes is None:
+            write = MagicMock(spec=MemoryDep)
+            names = dict(zip(("mb", "out", "i", "j"), (mb, out, i, j)))
+            write.ranges = {
+                names[n]: size
+                for n, size in zip(("mb", "out", "i", "j"), shape)
+                if write_vars is None and size > 1 or write_vars and n in write_vars
+            }
+            writes = [write]
+        rw = MagicMock()
+        rw.writes = writes
+        ctx = _make_context(
+            op, self._PLACEHOLDER_TD, it_space={mb: shape[0], out: shape[1]}
+        )
+        with patch(self._PATCH_TARGET, return_value=rw):
+            return padded_pool_spatial_blocked_vars(ctx), i, j
+
+    def test_blocks_only_padded_axes(self):
+        result, i, j = self._run((2, 64, 8, 8), (1, 0))
+        self.assertEqual(result.blocked, {i})
+        result, i, j = self._run((2, 64, 8, 8), (1, 1))
+        self.assertEqual(result.blocked, {i, j})
+
+    def test_unpadded_pool_is_unconstrained(self):
+        result, _, _ = self._run((2, 64, 8, 8), (0, 0))
+        self.assertEqual(result.blocked, set())
+
+    def test_size_one_padded_axis_has_nothing_to_block(self):
+        # H_out == 1 squeezes its var out; only W is blocked.
+        result, i, j = self._run((2, 64, 1, 8), (1, 1))
+        self.assertEqual(result.blocked, {j})
+
+    def test_non_memorydep_write_fails_closed(self):
+        with self.assertRaisesRegex(Unsupported, "cannot identify"):
+            self._run((2, 64, 8, 8), (1, 1), writes=[MagicMock()])
+
+    def test_var_count_mismatch_fails_closed(self):
+        with self.assertRaisesRegex(Unsupported, "cannot identify"):
+            self._run((2, 64, 8, 8), (1, 1), write_vars=("mb", "out", "i"))
+
+    def test_symbolic_size_fails_closed(self):
+        with (
+            patch(
+                "torch_spyre._inductor.work_division_constraints.concretize_expr",
+                side_effect=TypeError("dynamic"),
+            ),
+            self.assertRaisesRegex(Unsupported, "symbolic output size"),
+        ):
+            self._run((2, 64, 8, 8), (1, 1))
 
 
 class TestFinalMappingConstraints(unittest.TestCase):
