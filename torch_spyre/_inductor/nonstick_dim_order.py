@@ -90,11 +90,7 @@ from torch_spyre._C import (
     get_device_size_in_bytes,
 )
 
-from .constants import (
-    BATCH_MATMUL_FP8_OP,
-    GATHER_EDGE_STL_ATTR,
-    MATMUL_REDUCTION_OPS,
-)
+from .constants import BATCH_MATMUL_FP8_OP, MATMUL_REDUCTION_OPS
 from .errors import Unsupported
 from .loop_node import flat_view, move_after, move_before
 from .insert_restickify import (
@@ -832,58 +828,6 @@ def _apply_qfp8wt_k_constraint(
             )
 
 
-def _edge_read_stl(
-    op: ComputedBuffer,
-    dep: MemoryDep,
-    stl: SpyreTensorLayout,
-    sizes: Any,
-    access_subs: dict[Any, Any],
-) -> SpyreTensorLayout:
-    """The layout op reads dep in: the planned restickify target, else stl.
-
-    Valid between optimize_restickify_locations and insert_restickify, while the
-    op still carries restick_cost_fn and committed_stl.
-
-    A planned target in which the indirect index reaches more than one device
-    dim is not used: a gather addresses its value along one device dim only, so
-    it would read the wrong entries without any error. That happens when the
-    index walks a flattened view of a multi-dim tensor (torch.take).
-    """
-    cost_fn = getattr(op, "restick_cost_fn", None)
-    committed = getattr(op, "committed_stl", None)
-    if cost_fn is None or committed is None:
-        return stl
-    for edge, target_stl in cost_fn.required_input_stls(committed):
-        if edge.dep.name != dep.name or edge.dep.index != dep.index:
-            continue
-        restick_stl = edge.layout(stl, target_stl)
-        if not isinstance(restick_stl, SpyreTensorLayout):
-            continue
-        if _indirect_device_dims(restick_stl, dep, op, sizes, access_subs) != 1:
-            return stl
-        return restick_stl
-    return stl
-
-
-def _indirect_device_dims(
-    stl: SpyreTensorLayout,
-    dep: MemoryDep,
-    op: ComputedBuffer,
-    sizes: Any,
-    access_subs: dict[Any, Any],
-) -> int:
-    """How many device coordinates of dep in stl hold an indirect index."""
-    try:
-        coords = device_coordinates(stl, dep, sizes, op=op)
-    except Unsupported:
-        return 0
-    return sum(
-        1
-        for c in coords
-        if hasattr(c, "has") and c.xreplace(access_subs).has(IndirectAccess)
-    )
-
-
 def _compute_gather_ia_constraint(
     buf: Any,
     dep: MemoryDep,
@@ -893,23 +837,13 @@ def _compute_gather_ia_constraint(
 ) -> tuple[SpyreTensorLayout, set[int]] | None:
     """Compute the STL and pinned device positions required by the gather-IA constraint.
 
-    Returns (new_stl, {0}) if the layout the gather reads places the
-    indirectly-indexed dimension anywhere other than device position 0, None if
-    the constraint does not apply or the layout is already compliant.
-
-    The layout the gather reads is buf's own, unless optimize_restickify_locations
-    planned a restickify on this edge: then it is that restickify's target. A
-    compliant planned target is returned too, as (target, set()), so that
-    _apply_gather_ia_constraints routes it to the gather.
+    Returns (new_stl, {0}) if buf's current layout places the indirectly-indexed
+    dimension anywhere other than device position 0, None if the constraint does
+    not apply or the layout is already compliant.
     """
-    own_stl = _buf_stl(buf)
-    if own_stl is None:
+    stl = _buf_stl(buf)
+    if stl is None:
         return None
-    # Constraining buf's own layout when a restickify is planned would re-tile
-    # the source behind the plan, and leave the gather reading one stick layout
-    # and writing another.
-    stl = _edge_read_stl(op, dep, own_stl, sizes, access_subs)
-    planned = stl is not own_stl
     try:
         coords = device_coordinates(stl, dep, sizes, op=op)
     except Unsupported:
@@ -922,7 +856,7 @@ def _compute_gather_ia_constraint(
         return None
     indirect_device_pos = len(stl.stride_map) - 1 - stride_idx
     if _dim_order_is_compliant(stl, stride_idx):
-        return (stl, set()) if planned else None
+        return None
     new_stl = _ia_required_stl(
         stl, stride_idx, buf.get_layout(), dep, op, access_subs, sizes
     )
@@ -1015,22 +949,6 @@ def _apply_gather_ia_constraints(
         if result is None:
             continue
         new_stl, pinned = result
-        own_stl = _buf_stl(buf)
-        if (
-            own_stl is not None
-            and _edge_read_stl(op, dep, own_stl, sizes, access_subs) is not own_stl
-        ):
-            # A restickify is already planned on this edge, and new_stl is its
-            # target or was worked out from it: have that restickify write
-            # new_stl and feed the gather. finalize_layouts would otherwise match
-            # it to the gather's read by index, which an indirect load never
-            # matches, and a relayout copy of buf would copy it a second time.
-            edge_stls = getattr(op, GATHER_EDGE_STL_ATTR, None)
-            if edge_stls is None:
-                edge_stls = {}
-                setattr(op, GATHER_EDGE_STL_ATTR, edge_stls)
-            edge_stls[(dep.name, dep.index)] = new_stl
-            continue
         if not isinstance(buf, ComputedBuffer):
             # Graph input: cannot update committed_stl in place —
             # record for execution by reorder_nonstick_dims_mutation.

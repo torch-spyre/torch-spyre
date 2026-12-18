@@ -22,11 +22,7 @@ import sympy
 
 import torch
 
-from .constants import (
-    ELIDED_COPY_BACK_ATTR,
-    GATHER_EDGE_STL_ATTR,
-    INDIRECT_RELAYOUT_ATTR,
-)
+from .constants import ELIDED_COPY_BACK_ATTR
 from .errors import Unsupported
 from .ir import FixedTiledLayout, SpyreEmptyFallback
 from .loop_facts import enclosing_loops, is_looped
@@ -73,7 +69,6 @@ logger = get_inductor_logger("insert_restickify")
 #   op.committed_stl          set by optimize_restickify; consumed+deleted by finalize_layouts
 #   op.layouts                set by propagate_layouts / stickify; consumed+deleted by finalize_layouts
 #   op.restick_cost_fn        set by propagate_layouts; consumed+deleted by finalize_layouts
-#   op.<GATHER_EDGE_STL_ATTR> set by reorder_nonstick_dims; consumed+deleted by finalize_layouts
 #   (loop facts)              owned by the LoopNodes once built; insert_restickify_on_node_inputs
 #                             places the copy in the consumer's loops (pass_utils)
 #   op._restickify_plan       set by propagate_layouts; consumed+deleted by insert_post_mutation_restickify
@@ -90,9 +85,6 @@ class RestickifyArgInfo:
     dep_index: sympy.Expr | None
     occurrence: int
     target_layout: FixedTiledLayout
-    # The restickify feeds a gather in the layout the gather constraint needs:
-    # tag it like enforce_indirect_access_layout's relayout copy.
-    indirect_relayout: bool = False
 
 
 def _restickify_dep_index(
@@ -225,8 +217,6 @@ def _record_restickify(
     occurrence: int,
     target_layout: FixedTiledLayout,
     restickify_plan: dict[str, list[RestickifyArgInfo]],
-    *,
-    indirect_relayout: bool = False,
 ) -> None:
     """Record that op's input dep_name must be restickified to target_layout.
 
@@ -244,7 +234,6 @@ def _record_restickify(
             dep_index=dep_index,
             occurrence=occurrence,
             target_layout=target_layout,
-            indirect_relayout=indirect_relayout,
         )
     )
 
@@ -405,8 +394,6 @@ def insert_restickify_on_node_inputs(
     moved_terms: dict[str, sympy.Expr] = {}
     for restick_arg_info in resticks_needed:
         old_name, restick_buff = _create_restickify_node(restick_arg_info, op)
-        if restick_arg_info.indirect_relayout:
-            setattr(restick_buff, INDIRECT_RELAYOUT_ATTR, True)
         old_name_buf = V.graph.try_get_buffer(old_name)
         source_record = getattr(old_name_buf, "_read_copy_elision_record", None)
         new_name = restick_buff.get_name()
@@ -564,13 +551,7 @@ def finalize_layouts(graph: GraphLowering) -> None:
         cost_fn = getattr(op, "restick_cost_fn", None)
         op_layouts = getattr(op, "layouts", None)
         committed = getattr(op, "committed_stl", None)
-        gather_edge_stls = getattr(op, GATHER_EDGE_STL_ATTR, None) or {}
-        for attr in (
-            "layouts",
-            "restick_cost_fn",
-            "committed_stl",
-            GATHER_EDGE_STL_ATTR,
-        ):
+        for attr in ("layouts", "restick_cost_fn", "committed_stl"):
             if hasattr(op, attr):
                 delattr(op, attr)
 
@@ -653,7 +634,6 @@ def finalize_layouts(graph: GraphLowering) -> None:
                 if isinstance(accum_layout, FixedTiledLayout):
                     committed = accum_layout.device_layout
         edge_occurrences: dict[tuple, int] = {}
-        used_gather_edges: set[tuple] = set()
         for edge, target_stl in cost_fn.required_input_stls(committed):
             name = edge.dep.name
             key = (name, edge.dep.index)
@@ -689,12 +669,6 @@ def finalize_layouts(graph: GraphLowering) -> None:
                 in_layout = in_layout.real_layout()
             in_stl = in_layout.device_layout
             restick_stl = edge.layout(in_stl, target_stl)
-            gather_stl = gather_edge_stls.get(key)
-            if gather_stl is not None:
-                # reorder_nonstick_dims worked out the layout this gather must
-                # read the edge in: restickify to it, whatever was planned.
-                used_gather_edges.add(key)
-                restick_stl = None if gather_stl == in_stl else gather_stl
             if restick_stl is None:
                 # No restickify needed for this edge, but still advance the occurrence
                 # counter so a later edge for the same dep (self-alias) gets the right
@@ -717,29 +691,8 @@ def finalize_layouts(graph: GraphLowering) -> None:
                 f"{list(in_stl.stride_map)} -> {list(target_stl.stride_map)}"
             )
             _record_restickify(
-                op,
-                edge.dep.name,
-                # A gather loads its value through the indirect index, which the
-                # (name, index) edge match does not see: match by name, as
-                # enforce_indirect_access_layout's relayout copy does.
-                None if gather_stl is not None else edge.dep.index,
-                occurrence,
-                restick_target,
-                plan,
-                indirect_relayout=gather_stl is not None,
+                op, edge.dep.name, edge.dep.index, occurrence, restick_target, plan
             )
-            if gather_stl is not None:
-                logger.info(
-                    f"  gather {op.get_name()} reads {edge.dep.name} in "
-                    f"{list(restick_stl.stride_map)}"
-                )
-        # A gather layout that matched no edge would leave the gather reading a
-        # layout it cannot address, with no error until codegen.
-        unused_gather_edges = set(gather_edge_stls) - used_gather_edges
-        assert not unused_gather_edges, (
-            f"finalize_layouts: gather layouts for {op.get_name()!r} matched no "
-            f"input edge: {sorted(map(str, unused_gather_edges))}"
-        )
 
     V.graph.restickify_plan = plan
     if logger.isEnabledFor(logging.DEBUG):

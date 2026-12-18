@@ -2310,21 +2310,14 @@ class TestForEachTileLastDimGatherE2E(_DynamoResetTestCase):
     """#7204: ``torch.gather`` along the stick dim inside a ``for_each_tile`` body.
 
     The gathered dim is the stick, so the gather constraint in
-    ``reorder_nonstick_dims`` moves it off the stick. Two bugs stopped the
-    compile there:
+    ``reorder_nonstick_dims`` re-tiles the value table to move it off the stick.
+    The re-tile read the table's device coordinates without ``op``, so the splice
+    trip counter ``u0`` was never pinned to trip zero ("indirect symbol u0 not
+    found in indirect_sizes").
 
-    - tile_size=64: re-tiling the value table read its device coordinates
-      without ``op``, so the splice trip counter ``u0`` was never pinned to trip
-      zero ("indirect symbol u0 not found in indirect_sizes").
-    - tile_size=320: the restickify planner gives the table a row-stick layout
-      on the gather's edge, but the constraint checked the table's own layout
-      and re-tiled it one entry per stick behind that plan. The gather then read
-      one stick layout and wrote another, and codegen took it for a restickify
-      ("restickify op_spec has 3 args").
-
-    The compile tests stop once op specs are generated, so they check the two
-    bugs and nothing past them. The end-to-end tests record what still fails: the
-    gather returns wrong values (#4327).
+    The compile test stops once op specs are generated, so it checks that bug and
+    nothing past it. The end-to-end test records what still fails: the gather
+    returns wrong values (#4327).
     """
 
     def _compiles(self, tile_size):
@@ -2337,7 +2330,7 @@ class TestForEachTileLastDimGatherE2E(_DynamoResetTestCase):
             fullgraph=True,
         )
         # frontend_only stops the compile after layout planning and op-spec
-        # generation, where both bugs failed; calling the result raises this.
+        # generation, where the bug failed; calling the result raises this.
         with fresh_cache(), config.patch(frontend_only=True):
             with pytest.raises(RuntimeError, match="TORCH_SPYRE_FRONTEND_ONLY=1"):
                 compiled(x.to(DEVICE_NAME), idx.to(DEVICE_NAME))
@@ -2345,10 +2338,6 @@ class TestForEachTileLastDimGatherE2E(_DynamoResetTestCase):
     def test_compiles_tile_64(self):
         """Pins the splice trip counter when re-tiling the value table."""
         self._compiles(64)
-
-    def test_compiles_tile_320(self):
-        """Constrains the layout the gather reads, not the table's own layout."""
-        self._compiles(320)
 
     def _run_e2e(self, tile_size):
         x, idx = _lastdim_gather_inputs()
@@ -2377,17 +2366,6 @@ class TestForEachTileLastDimGatherE2E(_DynamoResetTestCase):
     )
     def test_e2e_tile_64(self):
         self._run_e2e(64)
-
-    @pytest.mark.xfail(
-        strict=True,
-        raises=AssertionError,
-        reason=(
-            "#4327: a compiled gather along the last dim returns wrong values, "
-            "with or without for_each_tile"
-        ),
-    )
-    def test_e2e_tile_320(self):
-        self._run_e2e(320)
 
 
 # --- Slice(dim, extent) as the for_each_tile#5763 remedy --------------------

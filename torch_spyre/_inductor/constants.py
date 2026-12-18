@@ -141,13 +141,6 @@ ELIDED_COPY_BACK_ATTR = "_spyre_writes_copy_back_target"
 # the copy, not the gather, whose per-core span overflows.
 INDIRECT_RELAYOUT_ATTR = "_spyre_indirect_access_relayout"
 
-# Set by reorder_nonstick_dims on a gather whose value input already has a
-# restickify planned on its edge: {(dep name, dep index): layout the gather
-# needs}. finalize_layouts restickifies to that layout instead of the planned
-# one, so the gather reads one copy of the value tensor rather than a planned
-# restickify followed by a relayout copy.
-GATHER_EDGE_STL_ATTR = "_spyre_gather_ia_edge_stl"
-
 SEGMENT_OFFSETS = [
     0x0,
     0x400000000,
