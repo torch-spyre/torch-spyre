@@ -600,7 +600,7 @@ def _retile_entry_per_stick(
             f"cannot re-tile {dep.name}: no size-1 stick target for {value_stl}"
         )
     stride_idx = _indirect_stride_idx(
-        device_coordinates(retiled_stl, dep, sizes), access_subs
+        device_coordinates(retiled_stl, dep, sizes, op=op), access_subs
     )
     if stride_idx is None or stride_idx == 0:
         raise Unsupported(
