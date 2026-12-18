@@ -160,6 +160,7 @@ def collect_work_division_constraints(
         coordinate_mask_blocked_vars,
         conv_spatial_blocked_vars,
         padded_pool_spatial_blocked_vars,
+        padded_conv_spatial_blocked_vars,
         reduction_window_blocked_vars,
         coarse_tile_local_dim_split_domains,
         direct_read_source_stick_split_domains,
@@ -535,6 +536,98 @@ def padded_pool_spatial_blocked_vars(
             for var, (size, pad) in padded_vars.items()
         }
     )
+
+
+def padded_conv_spatial_blocked_vars(
+    ctx: WorkDivConstraintContext,
+) -> ConstraintResult:
+    """Keep a padded depthwise conv's output channel and padded spatial dims unsplit.
+
+    Same ground as ``padded_pool_spatial_blocked_vars`` for the spatial dims:
+    the pad lanes are filled on chip by the backend, and a core slice that
+    starts after the front pad gets its HBM start address shifted back by the
+    pad; a pad axis split down to fewer outputs per core than the pad is wrong
+    (the backend's own work division forbids it).
+
+    The CHANNEL dim is blocked too, but only for a different reason: a
+    channel-split padded depthwise conv reads its input slice from the wrong
+    HBM address on every core past the first (channels after the first
+    per-core block are garbage; verified down to a 2-way split of C=128,
+    K=3, pad=1 -- correct at pad=0 and correct unsplit at any C).  The pool
+    datapath splits channels under padding fine, so the defect is specific to
+    the depthwise conv's per-core input addressing in the backend.  Block the
+    split here until that is fixed; an unpadded conv keeps its full split
+    domain.  Batch splits are unaffected.
+    """
+    if not isinstance(ctx.op.data, Reduction):
+        return ConstraintResult()
+    if ctx.op.data.reduction_type != DEPTHWISE_CONV2D_OP:
+        return ConstraintResult()
+    op_info = getattr(ctx.op.data, "op_info", None)
+    conv_params = op_info.get("conv_params") if isinstance(op_info, dict) else None
+    if not isinstance(conv_params, dict):
+        return ConstraintResult()
+    pads = (
+        int(conv_params.get("pad_i", 0)),
+        int(conv_params.get("pad_j", 0)),
+    )
+    if not any(pads):
+        return ConstraintResult()
+
+    # The write's index vars follow the output dims with size-1 dims squeezed
+    # out -- [N, C, H_out, W_out] for a conv2d, [N, C, W_out] for a conv1d --
+    # so pair the surviving dims with the vars in order to find the channel
+    # and spatial dims without guessing from sizes.
+    #
+    # Fail closed, as padded_pool_spatial_blocked_vars does: an unblocked split
+    # of these dims gives wrong results, so when they cannot be identified the
+    # op is rejected rather than left unconstrained.
+    def _unidentified(reason: str) -> Unsupported:
+        return Unsupported(
+            f"{ctx.op.get_name()}: padded {DEPTHWISE_CONV2D_OP} (pad={pads}): "
+            f"cannot identify its channel and padded spatial dims to keep them "
+            f"unsplit ({reason})"
+        )
+
+    writes = list(op_read_writes(ctx.op).writes)
+    if len(writes) != 1 or not isinstance(writes[0], MemoryDep):
+        raise _unidentified(f"expected one MemoryDep write, got {writes}")
+    write = writes[0]
+    try:
+        out_sizes = [int(concretize_expr(s)) for s in ctx.op.data.get_size()]
+    except (TypeError, ValueError) as e:
+        raise _unidentified(f"symbolic output size: {e}") from e
+    if len(out_sizes) not in (3, 4):
+        raise _unidentified(f"expected a rank-3 or rank-4 output, got {out_sizes}")
+    surviving = [pos for pos, size in enumerate(out_sizes) if size > 1]
+    write_vars = list(write.ranges)
+    if len(surviving) != len(write_vars):
+        raise _unidentified(
+            f"{len(write_vars)} write vars for {len(surviving)} non-unit output "
+            f"dims of {out_sizes}"
+        )
+    pos_to_var = dict(zip(surviving, write_vars))
+    # The channel dim (position 1) is blocked under any pad, spatial dims only
+    # where that axis carries the pad.  A conv1d has no height axis: its only
+    # spatial output is the width, pad_j, in the last position.
+    if len(out_sizes) == 4:
+        # (position, pad) per spatial axis: H at 2, W at 3.
+        padded_axes: list[tuple[int, int]] = [(2, pads[0]), (3, pads[1])]
+    else:
+        # Rank-3 conv1d output [N, C, W_out]: the width, pad_j, is last.
+        padded_axes = [(2, pads[1])]
+    blocked: set[Symbol] = set()
+    for pos in [1] + [pos for pos, pad in padded_axes if pad > 0]:
+        # A size-1 dim has no var and nothing to split.
+        if pos not in pos_to_var:
+            continue
+        var = pos_to_var[pos]
+        if not isinstance(var, Symbol):
+            raise _unidentified(
+                f"write var {var!r} of output dim {pos} is not a Symbol"
+            )
+        blocked.add(var)
+    return ConstraintResult(blocked=blocked)
 
 
 def reduction_window_blocked_vars(ctx: WorkDivConstraintContext) -> ConstraintResult:

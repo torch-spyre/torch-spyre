@@ -11918,27 +11918,30 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             "expect_raise": {"too_large": "over the 1024-byte band limit"},
         },
         ("test_dwise_conv2d", "test_dwise_conv2d_cpu"): {
-            # Non-zero padding is an intentional capability gap on the direct
-            # depthwise path, not a bug: lower_convolution raises Unsupported
-            # because padding needs runtime support for non-zero tensor
-            # allocation addresses.  Padding itself is still supported via the
-            # bmm-decomposed path (see the test_conv2d param sets, e.g.
-            # 1x3x64_ksize3_pad1).  8x64_ksize3_pad1 was a passing test_conv2d
-            # case before depthwise gained its own lowering, so it is kept here
-            # to record the capability change rather than letting it vanish from
-            # the suite.  It asserts the rejection and its reason, so if padding
-            # support lands this fails and has to be turned back into a positive
-            # case.  (As an xfail it would also have passed for the SIGABRT you get
-            # by removing just the guard.)
-            "expect_raise": {
-                "8x64_ksize3_pad1": "Depthwise conv2d currently only supports zero padding"
-            },
+            # Non-zero padding lowers on the direct depthwise path: the pad is
+            # not materialized (the input stays unpadded in HBM; the backend
+            # fills the LX pad lanes on chip via "padded_nozeropad").  8x64_
+            # ksize3_pad1 was a passing test_conv2d case before depthwise gained
+            # its own lowering, then an expect_raise while padding was
+            # unsupported there, and is a positive case again.
             "param_sets": {
                 "1x64_ksize3": (
                     cached_randn((1, 64, 32, 32)),
                     cached_randn((64, 1, 3, 3)),
                     None,
                     (0, 0),
+                    (1, 1),
+                    64,
+                    [[32, 32, 1, 1, 64], [3, 3, 1, 1, 64]],
+                    [[32, 1, 0, 65536, 1024], [1, 3, 0, 9, 9]],
+                ),
+                # Same shape/layouts as 1x64_ksize3, padding=(1, 1): the input
+                # stays unpadded in HBM, so its device layout is unchanged.
+                "1x64_ksize3_pad1": (
+                    cached_randn((1, 64, 32, 32)),
+                    cached_randn((64, 1, 3, 3)),
+                    None,
+                    (1, 1),
                     (1, 1),
                     64,
                     [[32, 32, 1, 1, 64], [3, 3, 1, 1, 64]],
@@ -11964,9 +11967,9 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     [[128, 128, 1, 8, 64], [3, 3, 1, 1, 64]],
                     [[128, 1, 0, 1048576, 16384], [1, 3, 0, 9, 9]],
                 ),
-                # Same shape/layouts as 8x64_ksize3, padding=(1, 1): xfail, see
-                # the expect_fail note above.  The layouts are inherited from the
-                # zero-padding case, which passes with them.
+                # Same shape/layouts as 8x64_ksize3, padding=(1, 1).  The layouts
+                # are inherited from the zero-padding case: the input stays
+                # unpadded in HBM, so its device layout is unchanged by the pad.
                 "8x64_ksize3_pad1": (
                     cached_randn((8, 64, 128, 128)),
                     cached_randn((64, 1, 3, 3)),
@@ -12177,12 +12180,10 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             },
         },
         ("test_dwise_conv1d", "test_dwise_conv1d_cpu"): {
-            # Non-zero padding is rejected on the direct depthwise path, as for
+            # Non-zero padding lowers on the direct depthwise path, as for
             # test_dwise_conv2d (a depthwise conv1d lowers through the same
-            # spyre.conv2d).
-            "expect_raise": {
-                "8x64_ksize3_pad1": "Depthwise conv2d currently only supports zero padding"
-            },
+            # spyre.conv2d): the input stays unpadded in HBM and the backend
+            # fills the LX pad lanes on chip.
             "param_sets": {
                 "1x64_ksize3": (
                     cached_randn((1, 64, 32)),
@@ -12204,9 +12205,9 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     [[128, 1, 8, 64], [3, 1, 1, 64]],
                     [[1, 0, 8192, 128], [1, 0, 3, 3]],
                 ),
-                # Same shape/layouts as 8x64_ksize3, padding=1: rejected, see
-                # the expect_raise note above.  The layouts are inherited from the
-                # zero-padding case, which passes with them.
+                # Same shape/layouts as 8x64_ksize3, padding=1.  The layouts are
+                # inherited from the zero-padding case: the input stays unpadded
+                # in HBM, so its device layout is unchanged by the pad.
                 "8x64_ksize3_pad1": (
                     cached_randn((8, 64, 128)),
                     cached_randn((64, 1, 3)),
@@ -12216,6 +12217,36 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     64,
                     [[128, 1, 8, 64], [3, 1, 1, 64]],
                     [[1, 0, 8192, 128], [1, 0, 3, 3]],
+                ),
+                # The Conformer convolution module's geometry (kernel 9, padding
+                # 4, groups = channels) at a one-stick channel count; the exact
+                # issue-#6924 shape [1, 1024, 128] is exercised by the issue's
+                # repro script with compiler-propagated layouts.
+                "1x64x128_ksize9_pad4": (
+                    cached_randn((1, 64, 128)),
+                    cached_randn((64, 1, 9)),
+                    None,
+                    4,
+                    1,
+                    64,
+                    [[128, 1, 1, 64], [9, 1, 1, 64]],
+                    [[1, 0, 8192, 128], [1, 0, 9, 9]],
+                ),
+                # Multi-stick channels under padding (C=128 = 2 channel
+                # sticks): the channel dim must stay unsplit while padded
+                # (padded_conv_spatial_blocked_vars) -- a channel-split padded
+                # conv reads its input slice from the wrong HBM address on
+                # every core past the first.  The weight arrives with the
+                # kernel in the stick ([128, 1, 1, 64]) and is restickified.
+                "1x128x128_ksize3_pad1": (
+                    cached_randn((1, 128, 128)),
+                    cached_randn((128, 1, 3)),
+                    None,
+                    1,
+                    1,
+                    128,
+                    [[128, 2, 1, 64], [128, 1, 1, 64]],
+                    [[1, 8192, 0, 128], [3, 3, 0, 1]],
                 ),
                 "1x3x64_ksize3": (
                     cached_randn((1, 3, 64)),
