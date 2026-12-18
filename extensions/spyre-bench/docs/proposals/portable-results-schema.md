@@ -68,6 +68,17 @@ and is the only extensible identity model we have. **This proposal standardises 
 
 One portable envelope, with open prop dictionaries and no per-dimension code anywhere.
 
+### Agreed before review
+
+**Producing teams emit the spyre-bench format.** That is the expectation, not a preference: a team
+that post-processes native harness output writes `BenchmarkResults`, and spyre-bench does not grow a
+reader per team shape.
+
+**The converter is the fallback, and it produces the same format.** At most, `convert-vllm` converts
+a raw harness file into `BenchmarkResults` for a team that cannot or will not do it themselves. It
+is a convenience, not the route teams are expected to depend on, and it has no separate output shape
+of its own.
+
 ### The workflow this is designed for
 
 Nothing changes about how a team runs a benchmark. They run **native** `vllm bench` (or
@@ -79,12 +90,16 @@ and then asking us to add fields for it, they write to one declared schema, and 
 anything that complies:
 
 ```text
-native vllm bench JSON ──(a team's own post-process)──> BenchmarkResults ──> spyre-bench ──> store
-                       └─(or a ResultsAdapter, if they hand us the raw file)─┘
+                        ┌─ a team's own post-process ────────┐
+native vllm bench JSON ─┤                                    ├─> BenchmarkResults ─> spyre-bench ─> store
+(or sglang, or any)     └─ convert-vllm + ResultsAdapter ────┘      (one format)
+                           (fallback, same output format)
 ```
 
 No change to vLLM, to SGLang, or to how either is invoked. The schema is the interface; the
-conversion step is where it already happens.
+conversion step is where it already happens. Both routes end at **one** format, so there is a single
+shape to validate, a single resolver into ingest rows, and nothing downstream that has to know which
+route a file took.
 
 ### Who performs the conversion is a deployment choice, not a schema one
 
@@ -92,17 +107,20 @@ The same file is the target in all three cases, so this can be decided per team 
 
 | Who converts | When it fits |
 |---|---|
-| **The team**, in their post-processing script | they already post-process; this is the default and the cheapest for us |
-| **`spyre-bench convert-vllm`** | the team wants to hand us something closer to raw, and a `ResultsAdapter` can read it |
+| **The team**, in their post-processing script | **the expectation.** They already post-process; this is the default |
+| **`spyre-bench convert-vllm`** | fallback, for a team that cannot — emits the same `BenchmarkResults` |
 | **The upload path** (dashboard or CLI) | a one-off upload with no tooling on the producing side |
 
-Three pieces, each independently useful:
+Three pieces:
 
-| Piece | Who writes it | Solves |
+| Piece | Who writes it | Status |
 |---|---|---|
-| **A. `BenchmarkResults` envelope** | the team's post-process step (or their harness wrapper) | **the main answer** — one declared shape every team writes to, vLLM and SGLang alike |
-| **B. `RunMetadata` sidecar** | the launch script, beside raw harness output | teams who would rather not post-process at all and hand us raw files |
-| **C. `ResultsAdapter` profile** | spyre-bench maintainers, once per harness | reading a shape we have never seen, with no Python change |
+| **A. `BenchmarkResults` envelope** | the team's post-process step | **the contract.** One declared shape, vLLM and SGLang alike |
+| **B. `RunMetadata` sidecar** | the launch script, beside raw output | **optional.** Only for teams handing us raw files; drop it if nobody asks |
+| **C. `ResultsAdapter` profile** | spyre-bench maintainers, once per harness | how the fallback converter reads a shape we have not seen |
+
+Only (A) has to be agreed now. (B) and (C) exist to serve the fallback route and can be settled
+later, or dropped if every team produces the format.
 
 ### A. The `BenchmarkResults` envelope
 
@@ -372,14 +390,16 @@ being the only way in, which is what makes the next request a file rather than a
 1. **Nothing breaks.** The envelope converts to exactly the rows `convert-vllm` emits today; the
    store sees no new shape, so existing identities and trend lines are untouched.
 2. **First:** publish the schema and a reference post-processor, and teach `spyre-bench` to read a
-   `BenchmarkResults` file. A team's custom JSON becomes compliant by changing their post-process
-   step, which is the only thing that has to move for the first team to be unblocked.
-3. `convert-vllm` gains `--run-metadata <file>` (read a sidecar) and `--props k=v` /
-   `--run-props k=v` (open key-values), which together make the nine flags a shorthand rather than
-   the vocabulary.
-4. SGLang lands as a `ResultsAdapter` file plus an example, with no converter change.
-5. The nine dashboard fields stay; the free-form editor and the envelope attachment are added.
-6. Opportunistically, `convert-vllm` lifts `--metadata` keys from raw files for teams that used them.
+   `BenchmarkResults` file into ingest rows. A team's custom JSON becomes compliant by changing
+   their post-process step — the only thing that has to move for the first team to be unblocked.
+3. `convert-vllm`'s output becomes `BenchmarkResults` (see review question 0), so the fallback route
+   and the team route share one format and one resolver.
+4. `convert-vllm` gains `--props k=v` / `--run-props k=v`, making the nine flags a shorthand rather
+   than the vocabulary.
+5. SGLang lands as a `ResultsAdapter` file plus an example, with no converter change.
+6. The nine dashboard fields stay; the free-form editor and the envelope attachment are added.
+7. Optional, only if asked for: the `RunMetadata` sidecar, and lifting `--metadata` keys from raw
+   files for teams that already used them.
 
 ## Deliberately not in this proposal
 
@@ -407,8 +427,14 @@ Worth being explicit, because "the harness reports it" is often false:
 
 ## Review questions
 
-0. Do we agree the contract is the **post-processed** file, with each team owning the conversion
-   from native harness output, rather than spyre-bench growing a reader per team shape?
+0. **Does `convert-vllm`'s own output become `BenchmarkResults`?** Agreeing that the converter
+   "converts to our schema format" implies yes — but it emits ingest-ready
+   `{"benchmarks": [...]}` today, so this changes a shipped command's output. Either:
+   **(a)** the converter emits `BenchmarkResults` and one shared resolver turns that into ingest
+   rows, giving a single internal representation and one validation point — cleaner, but a
+   breaking change to `--out` consumers; or **(b)** it keeps emitting ingest rows and the envelope
+   gets its own reader alongside, which is non-breaking but means two paths into the store.
+   Recommendation: (a), with the old shape kept behind a flag for one release.
 1. Is the `props` / `run_props` rule above the right line, and is `harness_version` on the right
    side of it?
 2. Should an unknown prop name warn (proposed) or fail? Warning keeps teams unblocked; failing
