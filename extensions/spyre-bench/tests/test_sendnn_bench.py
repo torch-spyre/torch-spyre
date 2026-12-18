@@ -168,6 +168,42 @@ class ReplicasTest(unittest.TestCase):
             sb.replicas_for(["ops"], 8, 6)
 
 
+class GrantTest(unittest.TestCase):
+    """A missing grant is asked about, not inferred from an error, and named when it bites."""
+
+    def _answer(self, text, rc=0):
+        from types import SimpleNamespace
+
+        return lambda *a, **kw: SimpleNamespace(returncode=rc, stdout=text, stderr="")
+
+    def test_a_refusal_is_read_from_what_the_client_said(self):
+        """Not from a SelfSubjectAccessReview: this account may not create one, and `oc auth
+        can-i` then answers `no` for things it can in fact do -- verified on the cluster, where
+        it said `no` to `patch pods` while the label succeeded. Gating on that would refuse
+        every claim on a correctly granted cluster."""
+        forbidden = (
+            self._answer(
+                'Error from server (Forbidden): pods "x" is forbidden: User "system:serviceaccount:'
+                'torch-spyre-cicd:sendnn-bench" cannot patch resource "pods"',
+                rc=1,
+            )(),
+        )
+        self.assertTrue(sb._refused(forbidden[0]))
+        # A lost compare-and-set is not a refusal: that one is worth waiting out.
+        conflict = self._answer("Error from server (Conflict): the object has been modified", rc=1)()
+        self.assertFalse(sb._refused(conflict))
+        self.assertFalse(sb._refused(self._answer("pod/x labeled")()))
+
+    def test_the_hint_names_the_grant_and_how_to_apply_it(self):
+        hint = sb._grant_hint("patch", "deployments.apps", "scale")
+        self.assertIn("cannot patch deployments.apps --subresource=scale", hint)
+        self.assertIn("oc apply -f extensions/spyre-bench/deploy/sendnn/rbac.yaml", hint)
+        self.assertIn("auth can-i", hint)
+        self.assertIn(sb.NAMESPACE, hint)
+        # The pods form carries no --subresource, so the command it prints is runnable as written.
+        self.assertNotIn("--subresource", sb._grant_hint("patch", "pods"))
+
+
 class CasesFileTest(unittest.TestCase):
     def test_it_reads_a_list_cases_document(self):
         import tempfile
@@ -259,6 +295,218 @@ class ClaimTest(unittest.TestCase):
 
     def test_an_empty_owner_still_makes_a_valid_label(self):
         self.assertTrue(sb._claim_value("").endswith("anon"))
+
+
+class RunCommandTest(unittest.TestCase):
+    """The command a shard sends the suite: what it asks for, and the HOME it runs under."""
+
+    def command(self, ops_only=False, hf_only=False, cases_file=None):
+        import tempfile
+        from types import SimpleNamespace
+
+        seen = {}
+
+        def fake_exec(pod, script, timeout=7200, capture=True):
+            seen["script"] = script
+            return SimpleNamespace(returncode=0)
+
+        def fake_oc(*args, check=True, capture=True, timeout=600):
+            if args and args[0] == "cp":
+                dest = Path(args[2])
+                dest.write_text(REPORT if dest.name == sb.REPORT else "suite log\n")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        originals = sb.oc, sb.exec_in, sb.suite_entry, sb.image_digest
+        sb.oc, sb.exec_in = fake_oc, fake_exec
+        sb.suite_entry, sb.image_digest = (lambda pod: "spyre-perf-suite"), (lambda pod: "")
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                a = SimpleNamespace(
+                    cases_file=str(cases_file) if cases_file else None,
+                    shard=None,
+                    pod="pod",
+                    ops_only=ops_only,
+                    hf_only=hf_only,
+                    suite_arg=[],
+                    timeout=10,
+                    out=tmp,
+                )
+                self.assertEqual(sb.cmd_run(a), 0)
+        finally:
+            sb.oc, sb.exec_in, sb.suite_entry, sb.image_digest = originals
+        return seen["script"]
+
+    def test_ops_only_still_measures_only_the_operators_on_sendnn(self):
+        script = self.command(ops_only=True)
+        self.assertIn(f"--mode {sb.SUITE_MODE}", script)
+        self.assertIn("--stacks sendnn", script)
+        self.assertIn("--no-granite", script)
+
+    def test_the_suite_runs_under_a_writable_home(self):
+        """The pod's HOME is "/" on a read-only root, and the granite launcher's dependency
+        cache is the first thing that dies of it (`//.cache: Permission denied`)."""
+        script = self.command(hf_only=True)
+        self.assertIn(f"export HOME={sb.WORK}", script)
+        # Models alone still measure the operators: fms has no models-only run.
+        self.assertNotIn("--no-granite", script)
+
+    def test_a_shard_with_no_counterpart_is_green_and_names_what_was_missing(self):
+        """The old stack has a sendnn counterpart only for granite, so a gemma or ministral
+        shard measures nothing. That is an expected N/A: it must not fail, and must not hand
+        an empty report to the ingest."""
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cases = cases_file(tmp, [("gpt2/config=full-model/mode=generate", model("gpt2", "full_model", "generate"))])
+            outputs = Path(tmp) / "github_output"
+            previous = os.environ.get("GITHUB_OUTPUT")
+            os.environ["GITHUB_OUTPUT"] = str(outputs)
+            try:
+                self.command(cases_file=cases)
+            finally:
+                if previous is None:
+                    os.environ.pop("GITHUB_OUTPUT", None)
+                else:
+                    os.environ["GITHUB_OUTPUT"] = previous
+            values = dict(line.split("=", 1) for line in outputs.read_text().splitlines() if "=" in line)
+        self.assertEqual(values["report"], "")
+        self.assertEqual(values["matched"], "0")
+        self.assertEqual(values["missing"], "gpt2/config=full-model/mode=generate")
+
+
+class ShrinkTest(unittest.TestCase):
+    """After the run, the pool goes back to the manifest's floor -- unless someone is on it."""
+
+    def calls_for(self, rows):
+        from types import SimpleNamespace
+
+        calls = []
+        originals = sb.oc, sb.pods
+        sb.pods = lambda detail=False: rows
+        sb.oc = lambda *a, **kw: (calls.append(a), SimpleNamespace(returncode=0, stdout="", stderr=""))[1]
+        try:
+            self.assertEqual(sb.cmd_shrink(SimpleNamespace()), 0)
+        finally:
+            sb.oc, sb.pods = originals
+        return calls
+
+    def test_it_scales_back_to_the_manifest_floor_when_nothing_is_claimed(self):
+        calls = self.calls_for([("pod-a", True, "Running", "", "1"), ("pod-b", True, "Running", "", "2")])
+        self.assertEqual(calls, [("scale", sb.DEPLOYMENT, f"--replicas={sb.MIN_REPLICAS}")])
+
+    def test_a_claimed_replica_keeps_the_pool_where_it_is(self):
+        # A concurrent leg is measuring on the shared pool; shrinking would take its card.
+        self.assertEqual(self.calls_for([("pod-a", True, "Running", "1700000000-r1-a1-ops", "1")]), [])
+
+
+def vllm_case(name, run_mode="serve", tp=None):
+    """A spyre-inference case as `list --cases` emits one: no config_name, no input_shapes."""
+    disc = {"operation_name": name, "record_type": "model", "run_mode": run_mode}
+    if tp is not None:
+        disc["tensor_parallel"] = str(tp)
+    return (name, disc)
+
+
+SERVE_TP1 = vllm_case("serve_granite33-8b_tp1_cics")
+SERVE_TP4 = vllm_case("serve_granite33-8b_tp4_cics")
+LATENCY_TP1 = vllm_case("latency_granite8b_tp1_in64_out64", run_mode="latency")
+
+
+class ProducerTest(unittest.TestCase):
+    """Which producer measures a case is read off its run mode, never off a flag or a catalog."""
+
+    def test_vllm_run_modes_are_vllm_and_the_suite_s_are_not(self):
+        for mode in ("latency", "throughput", "serve", "serving"):
+            self.assertTrue(sb.is_vllm({"run_mode": mode}), mode)
+        for mode in ("op_benchmark", "prefill_only", "decode_only", "generate", ""):
+            self.assertFalse(sb.is_vllm({"run_mode": mode}), mode)
+
+    def test_the_existing_cases_still_route_to_the_suite(self):
+        # The regression that matters: ops and granite must not start going to vLLM.
+        self.assertEqual(sb.producer_of([MATMUL, SOFTMAX]), "suite")
+        self.assertEqual(sb.producer_of([PREFILL, GENERATE]), "suite")
+
+    def test_spyre_inference_cases_route_to_vllm(self):
+        self.assertEqual(sb.producer_of([SERVE_TP1, LATENCY_TP1]), "vllm")
+
+    def test_a_mixed_shard_is_refused_by_name(self):
+        # Each producer wants different software in the pod, so there is no one command.
+        with self.assertRaises(sb.Fail) as caught:
+            sb.producer_of([MATMUL, SERVE_TP1])
+        said = str(caught.exception)
+        self.assertIn("serve_granite33-8b_tp1_cics", said)
+        self.assertIn(MATMUL[0], said)
+
+    def test_an_empty_shard_is_the_suite_so_legacy_callers_are_unchanged(self):
+        self.assertEqual(sb.producer_of([]), "suite")
+
+    def test_the_bench_type_follows_the_run_mode(self):
+        self.assertEqual(sb.bench_type_of([SERVE_TP1]), "serve")
+        self.assertEqual(sb.bench_type_of([LATENCY_TP1]), "latency")
+        # `serving` and `serve` are one run under two labels, and reach one bench type.
+        self.assertEqual(sb.bench_type_of([vllm_case("x", run_mode="serving")]), "serve")
+        self.assertEqual(sb.bench_type_of([SERVE_TP1, LATENCY_TP1]), "latency,serve")
+
+
+class CardBudgetTest(unittest.TestCase):
+    """A replica holds one card, so a wider server cannot start on it and must say so."""
+
+    def test_tp_comes_from_the_discriminator_when_there_is_one(self):
+        self.assertEqual(sb.tp_of({"tensor_parallel": "4", "operation_name": "serve_m_tp1_x"}), 4)
+
+    def test_tp_falls_back_to_the_name_the_ingest_reads_it_from(self):
+        self.assertEqual(sb.tp_of(SERVE_TP4[1]), 4)
+        self.assertEqual(sb.tp_of(SERVE_TP1[1]), 1)
+
+    def test_a_case_naming_no_tp_is_a_one_card_case(self):
+        self.assertEqual(sb.tp_of({"operation_name": "serve_model_cics"}), 1)
+        self.assertEqual(sb.tp_of({}), 1)
+
+    def test_only_the_cases_over_budget_are_named_widest_first(self):
+        rows = [SERVE_TP1, SERVE_TP4, vllm_case("serve_m_tp8_x")]
+        self.assertEqual(sb.over_card_budget(rows, cards=1), [("serve_m_tp8_x", 8), (SERVE_TP4[0], 4)])
+
+    def test_a_wider_replica_admits_more(self):
+        self.assertEqual(sb.over_card_budget([SERVE_TP1, SERVE_TP4], cards=4), [])
+
+
+class MeasuredTest(unittest.TestCase):
+    """What a vLLM run measured is which result files came back -- there is no report to filter."""
+
+    def written(self, names):
+        import tempfile
+
+        out = Path(tempfile.mkdtemp())
+        for n in names:
+            (out / f"{n}.json").write_text("{}")
+        return out
+
+    def test_a_case_is_measured_when_its_result_file_is_there(self):
+        out = self.written([SERVE_TP1[0]])
+        self.assertEqual(sb.measured([SERVE_TP1], out), ([SERVE_TP1[0]], []))
+
+    def test_a_case_with_no_result_file_is_missing(self):
+        out = self.written([SERVE_TP1[0]])
+        matched, missing = sb.measured([SERVE_TP1, SERVE_TP4], out)
+        self.assertEqual((matched, missing), ([SERVE_TP1[0]], [SERVE_TP4[0]]))
+
+    def test_the_file_is_found_by_the_stored_test_name_not_the_case_name(self):
+        # The catalog's case name and the ingest's test name may differ; the runner writes the latter.
+        case = ("decoder/serve-granite33-8b-tp1-cics", dict(SERVE_TP1[1]))
+        self.assertEqual(sb.measured([case], self.written([SERVE_TP1[0]])), ([case[0]], []))
+
+    def test_a_repeated_case_counts_from_its_repeat_dir(self):
+        out = self.written([])
+        (out / "repeat-001").mkdir()
+        (out / "repeat-001" / f"{SERVE_TP1[0]}.json").write_text("{}")
+        self.assertEqual(sb.measured([SERVE_TP1], out), ([SERVE_TP1[0]], []))
+
+    def test_the_runner_s_sidecar_files_do_not_count_as_a_measurement(self):
+        # <name>_startup.json and <name>.pytorch.json sit beside the result; neither is one.
+        out = self.written([f"{SERVE_TP1[0]}_startup"])
+        (out / f"{SERVE_TP1[0]}.pytorch.json").write_text("{}")
+        self.assertEqual(sb.measured([SERVE_TP1], out), ([], [SERVE_TP1[0]]))
 
 
 if __name__ == "__main__":

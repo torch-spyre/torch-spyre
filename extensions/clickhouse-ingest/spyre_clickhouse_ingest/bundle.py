@@ -257,6 +257,8 @@ def vllm_rows(root: Path, meta: dict) -> list:
             str(root / "results"), perf.get("head_branch", ""), perf.get("head_sha", ""),
             "", "0", meta.get("workflow") or "vLLM Benchmark", 0, arch=meta["arch"],
             model=perf.get("model", ""),
+            # `or`, not a default: an absent key and an empty one both mean the new stack.
+            device=perf.get("device") or "spyre",
         )  # fmt: skip
 
 
@@ -644,7 +646,7 @@ def write_vllm(client, db, root, meta, aid, rid, props) -> int:
             db,
             rows,
             rid,
-            row_props=upload_row_props(props),
+            row_props={**upload_row_props(props), **vllm.case_props(props)},
             append=is_append(props),
         )
         record_verdict(client, db, meta, aid, rid, props, perf.get("state", "passed"),

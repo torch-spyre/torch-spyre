@@ -426,9 +426,9 @@ def _uses_lx(code_dir: str) -> bool:
     "fn, lx_takes_it",
     [
         (lambda x: (x + x).sum(0), True),
-        # LX planning keeps the ring's result in the HBM pool, so both cases
-        # of this one test the pool path.
-        (lambda x: x.sum(0) * 2, False),
+        # A split reduction's finished value stays in LX (#6958), and the
+        # cross-shard ring is one; lx_planning=False still covers the pool.
+        (lambda x: x.sum(0) * 2, True),
     ],
     ids=["sharded_intermediate_in", "result_used_in_graph"],
 )

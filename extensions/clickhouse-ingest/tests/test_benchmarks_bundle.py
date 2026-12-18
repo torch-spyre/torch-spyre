@@ -54,10 +54,22 @@ def test_a_quality_benchmarks_bundle_validates(tmp_path):
     assert (meta["kind"], meta["test_type"]) == ("benchmarks", "quality")
 
 
+@pytest.mark.parametrize("tier", offline.BENCHMARK_TEST_TYPES)
+def test_every_benchmark_tier_validates(tmp_path, tier):
+    """spyre-bench's own legs included: the DDL's chk_test_type and bundle.schema.json admit
+    bench and bench-quality, so the bundle check is the only thing that ever refused them."""
+    meta = offline.check(_bundle(tmp_path, test_type=tier))
+    assert meta["test_type"] == tier
+
+
 @pytest.mark.parametrize(
     "meta,data,problem",
     [
-        ({"test_type": "unit"}, EVAL, "test_type perf or quality"),
+        (
+            {"test_type": "unit"},
+            EVAL,
+            "test_type perf, quality, bench or bench-quality",
+        ),
         ({"component": None}, EVAL, "names its component"),
         ({}, {"benchmarks": []}, "non-empty"),
         (

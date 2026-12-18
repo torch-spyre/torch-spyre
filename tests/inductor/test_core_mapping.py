@@ -30,15 +30,17 @@ import torch_spyre._inductor.pass_utils as pass_utils_module
 import torch_spyre._inductor.spyre_kernel as spyre_kernel_module
 from torch_spyre._C import DataFormats, ElementArrangement
 from torch_spyre._inductor.codegen.opspec_utils import per_core_extent
-from torch_spyre._inductor.codegen.superdsc import parse_op_spec
+from torch_spyre._inductor.codegen.superdsc import compile_op_spec, parse_op_spec
 from torch_spyre._inductor.constants import (
     ABSMAX_OP,
     BATCH_MATMUL_FP8_OP,
     BATCH_MATMUL_OP,
+    CONV2D_FWD_OP,
     K_FAST_REDUCTION_OPS,
 )
 from torch_spyre._inductor.core_mapping import (
     aligned_split_keeps_blocks,
+    aligned_split_segment_count,
     core_mappings_equal,
     core_to_slice_mapping,
     derive_core_mapping,
@@ -369,6 +371,24 @@ def test_aligned_split_keeps_blocks(split, bases, keeps_blocks):
 
 
 @pytest.mark.parametrize(
+    ("split", "bases", "segments"),
+    [
+        (1, (4, 2), 0),
+        # The outermost segment takes the split first.
+        (2, (4, 2), 1),
+        # What it cannot take passes inward, onto a second segment.
+        (4, (4, 2), 2),
+        (8, (4, 2), 2),
+        (4, (4, 4), 1),
+        (16, (4, 4), 2),
+        (8, (8,), 1),
+    ],
+)
+def test_aligned_split_segment_count(split, bases, segments):
+    assert aligned_split_segment_count(split, bases) == segments
+
+
+@pytest.mark.parametrize(
     ("extent", "split", "device_size", "accepted", "owner"),
     [
         # A 98-wide axis must not lose f = 98 to floating-point rounding.
@@ -627,7 +647,13 @@ def test_alignment_preview_is_repeatable_and_does_not_consume_repeat_info():
     original = {symbol: dict(info) for symbol, info in repeat_info.items()}
     args = (
         {dim: (sympy.Integer(4), 2)},
-        [{"size": [2, 64], "coordinates": [sympy.floor(dim / 2), dim]}],
+        [
+            {
+                "elems_per_stick": 64,
+                "size": [2, 64],
+                "coordinates": [sympy.floor(dim / 2), dim],
+            }
+        ],
     )
 
     preview = align_tensors(*args, repeat_info=repeat_info)
@@ -702,6 +728,81 @@ def test_relayouts_are_finished_on_the_operation_split_space():
         finish(division(3, sympy.Mod(_CORE_ID, 3), 3), wide)
     with pytest.raises(ValueError, match="split exceeds its aligned extent"):
         finish(source, division(4, sympy.Mod(_CORE_ID, 4), 32))
+
+
+@pytest.mark.parametrize(
+    "destination_slices,destination_cores,completed",
+    [
+        (4, 8, True),
+        (2, 2, True),
+        (4, 16, True),
+        (1, 8, True),
+        (2, 4, True),
+        (2, 4, False),
+    ],
+    ids=[
+        "equal-replicated",
+        "contraction",
+        "expansion",
+        "whole-result",
+        "contraction-replicated",
+        "ordinary-contraction-replicated",
+    ],
+)
+def test_relayout_schedule_keeps_the_physical_destination_domain(
+    destination_slices, destination_cores, completed
+):
+    """Source-only scheduling cores repeat the destination domain, not its owners.
+
+    A destination with two cores per slice must retain slices on the higher cores.
+    """
+    dim = sympy.Symbol("dim")
+    tensor = {
+        "size": [4, 64],
+        "coordinates": [sympy.floor(dim / 64), sympy.Mod(dim, 64)],
+    }
+    source = TensorWorkDivision({dim: 4}, {dim: sympy.floor(_CORE_ID / 2)}, num_cores=8)
+    destination_slot = sympy.floor(_CORE_ID / (destination_cores // destination_slices))
+    destination = TensorWorkDivision(
+        {dim: destination_slices},
+        {dim: destination_slot},
+        num_cores=destination_cores,
+    )
+    op_spec = _lx_op_spec(
+        "identity",
+        {dim: (sympy.Integer(256), destination_slices)},
+        [tensor, tensor],
+        (source, destination),
+        certified=True,
+    )
+    op_spec.args[-1].allocation = {"lx": 128}
+    if completed:
+        op_spec.completed_producer_cores = (1, 3, 5, 7)
+        op_spec.completed_reduction_positions = (0, 1) * 4
+    simplify_op_spec(op_spec)
+    sdsc, _ = parse_op_spec(op_spec)
+    (label,) = sdsc.work_slices
+    execution_cores = max(8, destination_cores)
+    assert [
+        int(sdsc.core_id_to_work_slice[label].xreplace({_CORE_ID: core}))
+        for core in range(execution_cores)
+    ] == [
+        core % destination_cores // (destination_cores // destination_slices)
+        for core in range(execution_cores)
+    ]
+    emitted, *_ = compile_op_spec(0, op_spec, [])
+    (root,) = emitted.values()
+    (body,) = root["dscs_"][0].values()
+    if completed:
+        assert body["coreIdsUsed_"] == [1, 3, 5, 7]
+    (output,) = [
+        node
+        for node in body["scheduleTree_"]
+        if node.get("nodeType_") == "allocate" and node["ldsIdx_"] == 1
+    ]
+    assert set(output["coordinates_"]["coreIdToWkSlice_"]) == {
+        str(core) for core in range(destination_cores)
+    }
 
 
 def _bmm_op_spec(op: str) -> OpSpec:
@@ -965,6 +1066,56 @@ def test_two_loop_reduction_gets_one_core_order_in_planner_and_codegen(
     split_loop = dims.index(outer if split_outer else inner)
     count = splits[dims[split_loop]]
     assert [coords[split_loop] for coords in codegen[:count]] == list(range(count))
+
+
+@pytest.mark.parametrize("k_fast", [False, True])
+def test_split_conv_in_channel_gets_one_core_order_in_planner_and_codegen(
+    monkeypatch, k_fast
+):
+    """A direct 3x3 conv2d of (1, 8, 8, 256), split 2 ways on rows and 4 on C_in.
+
+    The output does not index the window loops either, but they never split, so
+    K-fast puts the 4 in-channel slices of each output slice on adjacent cores.
+    """
+
+    class FakeReduction:
+        reduction_type = CONV2D_FWD_OP
+
+    class FakeComputedBuffer:
+        data = FakeReduction()
+
+    out, i, j, channel, ki, kj = sympy.symbols("out i j in ki kj")
+    sizes = {out: 64, i: 6, j: 6, channel: 256, ki: 3, kj: 3}
+    splits = {out: 1, i: 2, j: 1, channel: 4, ki: 1, kj: 1}
+    out_tile, out_lane = sympy.floor(out / 64), sympy.Mod(out, 64)
+    x_coordinates = [i, ki, j, kj, sympy.floor(channel / 64), sympy.Mod(channel, 64)]
+    w_coordinates = [out_tile, 0, ki, kj, channel, out_lane]
+    out_coordinates = [out_tile, 0, 0, i, j, out_lane]
+    fp16 = DataFormats.SEN169_FP16
+    args = [
+        TensorArg(True, 0, fp16, [8, 1, 8, 1, 4, 64], x_coordinates, {}),
+        TensorArg(True, 1, fp16, [1, 1, 3, 3, 256, 64], w_coordinates, {}),
+        TensorArg(False, 2, fp16, [1, 1, 1, 6, 6, 64], out_coordinates, {}),
+    ]
+    space = {dim: (size, splits[dim]) for dim, size in sizes.items()}
+    op_spec = OpSpec(CONV2D_FWD_OP, True, space, args, {})
+    monkeypatch.setattr(pass_utils_module, "Reduction", FakeReduction)
+    monkeypatch.setattr(pass_utils_module, "ComputedBuffer", FakeComputedBuffer)
+    monkeypatch.setattr(pass_utils_module, "iteration_space_from_op", lambda _: sizes)
+    writes = SimpleNamespace(writes=[SimpleNamespace(index=out + 64 * j + 384 * i)])
+    monkeypatch.setattr(pass_utils_module, "op_read_writes", lambda _: writes)
+    with pass_utils_module.config.patch(k_fast_conv2d=k_fast):
+        spyre_kernel_module._finalize_core_mapping(op_spec)
+        ownership = pass_utils_module.make_iteration_space_ownership(
+            FakeComputedBuffer(), splits
+        )
+    codegen = _mapping_coordinates(op_spec.core_id_to_work_slice, (i, channel), 8)
+    planned = _mapping_coordinates(ownership.core_id_to_work_slice, (i, channel), 8)
+    assert planned == codegen
+    if k_fast:
+        assert codegen == [(c // 4, c % 4) for c in range(8)]
+    else:
+        assert codegen == [(c % 2, c // 2) for c in range(8)]
 
 
 def test_matmul_reduction_dim_is_found_by_identity():
@@ -1432,8 +1583,19 @@ def test_tile_ownership_view_refuses_an_uneven_tiling_of_the_stick_dim():
 def test_direct_axis_proof_budget_boundary():
     prove = core_mapping_module.direct_axis_ownership_failure
     point = core_mapping_module._LOOP_POINT
-    assert prove(65536, 1, point, 65536, 1) is None
-    assert prove(65537, 1, point, 65537, 1).startswith("proof limit:")
+    # The budget bounds the proof that evaluates every loop value, which a
+    # coordinate the index parser cannot read as quotient/remainder terms needs.
+    permuted = sympy.Mod(point + 4 * sympy.Mod(point, 4), 65536)
+    assert prove(65536, 1, permuted, 65536, 1) is None
+    permuted = sympy.Mod(point + 4 * sympy.Mod(point, 4), 65544)
+    assert prove(65544, 1, permuted, 65544, 1).startswith("proof limit:")
+    # A parsed coordinate is bounded from partition endpoints at any extent:
+    # the [8, 262144] fp32 input of issue #7013, 8192 sticks split 32 ways.
+    assert prove(65537, 1, point, 65537, 1) is None
+    assert prove(262144, 32, sympy.floor(point / 32), 8192, 32) is None
+    assert prove(262144, 32, sympy.floor(point / 32), 8192, 16).startswith(
+        "ownership mismatch:"
+    )
     assert prove(8, 2, sympy.Mod(point, 4), 8, 2).startswith("ownership mismatch:")
 
 

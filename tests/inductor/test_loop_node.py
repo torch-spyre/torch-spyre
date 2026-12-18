@@ -53,6 +53,7 @@ from torch_spyre._inductor.loop_facts import (
 from torch_spyre._inductor.loop_node import LoopMember
 from torch_spyre._inductor.loop_node import LoopCarryRecord
 from torch_spyre._inductor.loop_node import (
+    GuardedOperations,
     LoopNode,
     OpsView,
     all_ops,
@@ -61,6 +62,9 @@ from torch_spyre._inductor.loop_node import (
     collapse,
     expand,
     flat_view,
+    has_loop_nodes,
+    known_loop_free,
+    hoist_to_front,
     in_building_loop,
     insert_after,
     insert_at_start,
@@ -76,6 +80,8 @@ from torch_spyre._inductor.loop_node import (
     replace_op,
     replace_with_ops,
     request_loop_nodes,
+    storage_id,
+    top_level,
     top_level_entry,
     walk_ops,
 )
@@ -589,6 +595,177 @@ class TestOpsView(unittest.TestCase):
         self.assertEqual(list(view), flat)
 
 
+class TestGuardedOperations(unittest.TestCase):
+    """``graph.operations`` during the pipeline: it cannot be iterated or indexed
+    without naming how, refuses raw edits, and keeps what Inductor relies on."""
+
+    def setUp(self):
+        self.a, self.b, self.c, self.d, self.e = (_Op(n) for n in "abcde")
+        self.node = _node("n", [self.c, self.d])
+        self.g = GuardedOperations([self.a, self.b, self.node, self.e])
+
+    def test_plain_iteration_raises_and_names_the_accessors(self):
+        g = self.g
+        for read in (
+            lambda: [op for op in g],
+            lambda: list(g),
+            lambda: list(enumerate(g)),
+            lambda: list(reversed(g)),
+            lambda: g[0],
+            lambda: g[1:3],
+            lambda: g.index(self.a),
+        ):
+            with self.assertRaises(TypeError) as caught:
+                read()
+            for name in ("flat_view", "walk_ops", "all_ops", "top_level"):
+                self.assertIn(name, str(caught.exception))
+
+    def test_raw_edits_are_refused(self):
+        g, x = self.g, _Op("x")
+        for edit in (
+            lambda: g.insert(0, x),
+            lambda: g.remove(self.a),
+            lambda: g.__setitem__(0, x),
+            lambda: g.__delitem__(0),
+        ):
+            with self.assertRaises(TypeError):
+                edit()
+
+    def test_len_counts_leaves_so_a_new_name_is_fresh(self):
+        self.assertEqual(len(self.g), 5)
+        self.assertNotIn(f"op{len(self.g)}", _names(all_ops(self.g)))
+
+    def test_a_mark_slice_returns_the_ops_appended_since(self):
+        mark = len(self.g)
+        x, y = _Op("x"), _Op("y")
+        self.g.append(x)
+        self.g.append(y)
+        since = self.g[mark:]
+        self.assertIsInstance(since, list)
+        self.assertEqual(since, [x, y])
+        self.assertEqual(self.g.real[-2:], [x, y])
+
+    def test_in_asks_leaf_membership(self):
+        self.assertIn(self.c, self.g)
+        self.assertNotIn(_Op("z"), self.g)
+
+    def test_flat_view_of_the_container_is_one_live_view(self):
+        view = flat_view(self.g)
+        self.assertIs(view, flat_view(self.g))
+        self.assertEqual(_names(view), ["a", "b", "c", "d", "e"])
+
+    def test_an_insert_through_the_container_is_seen_by_a_running_flat_view(self):
+        new, seen = _Op("new"), []
+        for op in flat_view(self.g):
+            seen.append(op.get_name())
+            if op is self.a:
+                insert_after(self.g, self.a, new)
+        self.assertEqual(seen, ["a", "new", "b", "c", "d", "e"])
+        self.assertEqual(len(self.g), 6)
+
+    def test_top_level_is_the_real_entries_as_a_tuple(self):
+        self.assertEqual(top_level(self.g), tuple(self.g.real))
+        self.assertIsInstance(top_level(self.g), tuple)
+        plain = [self.a, self.node]
+        self.assertEqual(top_level(plain), (self.a, self.node))
+        self.assertEqual(top_level(OpsView(plain)), (self.a, self.node))
+
+    def test_storage_id_names_the_real_list_through_any_wrapper(self):
+        real = self.g.real
+        self.assertEqual(storage_id(self.g), id(real))
+        self.assertEqual(storage_id(flat_view(self.g)), id(real))
+        self.assertEqual(storage_id(OpsView(real)), id(real))
+        self.assertEqual(storage_id(real), id(real))
+
+    def test_accessors_read_through_the_container(self):
+        g, real = self.g, self.g.real
+        self.assertEqual(list(all_ops(g)), list(all_ops(real)))
+        self.assertTrue(has_loop_nodes(g))
+        self.assertEqual(owning_list(g, self.c), owning_list(real, self.c))
+        self.assertEqual(
+            [op for op, _ in walk_ops(g)], [op for op, _ in walk_ops(real)]
+        )
+
+    def test_collapse_and_expand_keep_the_container(self):
+        graph = _graph([_Op("a", (0,), [4]), _Op("b", (0,), [4])])
+        guard = GuardedOperations(graph.operations)
+        real = guard.real
+        graph.operations = guard
+        collapse(graph)
+        self.assertIs(graph.operations, guard)
+        self.assertIs(guard.real, real)
+        self.assertTrue(any(isinstance(o, LoopNode) for o in real))
+        self.assertEqual(len(guard), 2)
+        expand(graph)
+        self.assertIs(graph.operations, guard)
+        self.assertEqual(_names(real), ["a", "b"])
+
+    def test_build_pending_loop_nodes_accepts_the_container(self):
+        graph = _graph([_Op("a", (0,), [4]), _Op("b", (0,), [4])])
+        guard = GuardedOperations(graph.operations)
+        graph.operations = guard
+        request_loop_nodes(graph, {0: sympy.Symbol("u0")})
+        build_pending_loop_nodes(graph)
+        self.assertTrue(any(isinstance(o, LoopNode) for o in guard.real))
+        self.assertEqual(_names(flat_view(guard)), ["a", "b"])
+
+
+class TestTheLoopFreeFastPath(unittest.TestCase):
+    """While the pipeline's graph holds no ``LoopNode``, the container's flat
+    view reads the real list itself: no copy, and no rebuild after an edit."""
+
+    def test_a_loop_free_container_reads_the_real_list(self):
+        a, b = _Op("a"), _Op("b")
+        guard = GuardedOperations([a, b])
+        self.assertTrue(known_loop_free(guard))
+        self.assertIs(flat_view(guard)._flat(), guard.real)
+
+    def test_an_edit_on_a_loop_free_container_copies_nothing(self):
+        a, b, c = _Op("a"), _Op("b"), _Op("c")
+        guard = GuardedOperations([a, b])
+        seen = []
+        for op in flat_view(guard):
+            seen.append(op.get_name())
+            if op is a:
+                insert_after(guard, a, c)
+            self.assertIs(flat_view(guard)._flat(), guard.real)
+        self.assertEqual(seen, ["a", "c", "b"])
+        self.assertEqual(len(guard), 3)
+
+    def test_a_container_holding_a_loop_is_not_loop_free(self):
+        guard = GuardedOperations([_Op("a"), _node("n", [_Op("b")])])
+        self.assertFalse(known_loop_free(guard))
+        self.assertEqual(_names(flat_view(guard)), ["a", "b"])
+
+    def test_a_bare_view_or_a_plain_list_is_never_known_loop_free(self):
+        self.assertFalse(known_loop_free(OpsView([_Op("a")])))
+        self.assertFalse(known_loop_free([_Op("a")]))
+
+    def test_building_nodes_clears_the_mark(self):
+        graph = _graph([_Op("a", (0,), [4]), _Op("b", (0,), [4])])
+        graph.operations = guard = GuardedOperations(graph.operations)
+        request_loop_nodes(graph, {0: sympy.Symbol("u0")})
+        build_pending_loop_nodes(graph)
+        self.assertFalse(known_loop_free(guard))
+        self.assertEqual(_names(flat_view(guard)), ["a", "b"])
+
+    def test_collapse_clears_the_mark_and_expand_sets_it(self):
+        graph = _graph([_Op("a", (0,), [4]), _Op("b", (0,), [4])])
+        graph.operations = guard = GuardedOperations(graph.operations)
+        collapse(graph)
+        self.assertFalse(known_loop_free(guard))
+        self.assertEqual(_names(flat_view(guard)), ["a", "b"])
+        expand(graph)
+        self.assertTrue(known_loop_free(guard))
+        self.assertIs(flat_view(guard)._flat(), guard.real)
+
+    def test_collapse_with_no_loop_keeps_the_mark(self):
+        graph = _graph([_Op("a"), _Op("b")])
+        graph.operations = guard = GuardedOperations(graph.operations)
+        collapse(graph)
+        self.assertTrue(known_loop_free(guard))
+
+
 class TestAccessors(unittest.TestCase):
     """``flat_view`` and ``walk_ops``: a pass names how it iterates the ops."""
 
@@ -767,6 +944,35 @@ class TestManyOpEdits(unittest.TestCase):
         self.assertEqual(len(view), 2)
         remove_ops(view, lambda op: op is b)
         self.assertEqual(list(view), [a])
+
+    def test_hoist_to_front_on_a_plain_list_keeps_both_orders(self):
+        a, c1, b, c2 = _Op("a"), _Op("c1"), _Op("b"), _Op("c2")
+        ops = [a, c1, b, c2]
+        hoist_to_front(ops, [c1, c2])
+        self.assertEqual(_names(ops), ["c1", "c2", "a", "b"])
+
+    def test_hoist_to_front_takes_a_body_op_out_of_its_loop(self):
+        a, b, c = _Op("a"), _Op("b"), _Op("c")
+        n = _node("n", [b, c])
+        ops = [a, n]
+        hoist_to_front(ops, [c])
+        self.assertIs(ops[0], c)
+        self.assertEqual(_names(n.body), ["b"])
+
+    def test_hoist_to_front_through_a_view_matches_the_method(self):
+        a, b = _Op("a"), _Op("b")
+        view = OpsView([a, _node("n", [b])])
+        hoist_to_front(view, [b])
+        self.assertEqual([o.get_name() for o in view], ["b", "a"])
+
+    def test_hoist_to_front_of_a_missing_op_raises_and_moves_nothing(self):
+        a, b, c = _Op("a"), _Op("b"), _Op("c")
+        n = _node("n", [b])
+        ops = [a, n]
+        with self.assertRaises(ValueError):
+            hoist_to_front(ops, [b, c])
+        self.assertEqual(ops, [a, n])
+        self.assertEqual(_names(n.body), ["b"])
 
 
 class TestOpsViewCrossingNodes(unittest.TestCase):

@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import functools
 import json
 import os
 import sys
@@ -37,14 +38,13 @@ from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from typing import Any
 
-COMPILE_EVENT = "stage:compile_fx:spyre_compile"
-#: Matched exactly, never by trailing segment. Upstream has a dynamo_timed phase of
-#: its own called backend_compile -- the call into Inductor, recorded as
-#: stage:torch:backend_compile -- which *encloses* the Spyre compile region, so a
-#: suffix match totals the whole Inductor compile as backend time and drives the
-#: frontend subtraction negative. Mirrors timing_recorder.BACKEND_COMPILE_EVENT.
-BACKEND_EVENT = "stage:SpyreAsyncCompile:backend_compile"
-GRAPH_PIPELINE = "pipeline:CustomPreSchedulingPasses"
+from torch_spyre._inductor.timing_recorder import (
+    COMPILE_EVENT,
+    GRAPH_PIPELINE,
+    counter_metric_key,
+    metric_key,
+    summarize_events,
+)
 
 #: Event-name prefix for one pass of the graph pipeline, which a caller completes
 #: with the pass's own name. Built from its parts rather than written out whole:
@@ -53,39 +53,6 @@ GRAPH_PIPELINE = "pipeline:CustomPreSchedulingPasses"
 #: the push on. ``summarize.py`` matches the bare ``pass:`` prefix and so never
 #: tripped it; the tests, which need whole names, did.
 GRAPH_PASS_PREFIX = GRAPH_PIPELINE.replace("pipeline:", "pass:") + ":"
-
-#: The FX-graph pipeline whose ``input_nodes`` is an FX node count, read for
-#: ``graph_nodes``. ``CustomPreGradPasses`` returns before opening its region
-#: unless a node carries ``meta["val"]`` on a Spyre device, and the pre-grad
-#: graph only carries ``example_value`` -- so it is absent from every real
-#: record and ``graph_nodes`` was never produced by a sweep, only by a test.
-#: ``CustomPrePasses`` is the pipeline that does run; the node pipelines reuse
-#: ``input_nodes`` for a *scheduler* node count, so taking a max over every
-#: pipeline would mix two different units into one metric.
-FX_PIPELINE = "pipeline:CustomPrePasses"
-
-#: Event ``meta`` keys that describe the graph. Any other number on a pass event is a
-#: counter, so a counter added to the compiler shows up here with no edit.
-_GRAPH_META_KEYS = frozenset(
-    "input_operations output_operations input_nodes output_nodes passes".split()
-)
-
-
-def _has_ancestor(
-    event: dict[str, Any], ordinals: set[int], parent_of: dict[int, Any]
-) -> bool:
-    """Whether this event is inside another event of the same name.
-
-    Walks the whole parent chain rather than checking the immediate parent: a
-    region can recurse with other regions in between, and ``GraphLowering.run``
-    does.
-    """
-    parent = event["parent_ordinal"]
-    while parent is not None:
-        if parent in ordinals:
-            return True
-        parent = parent_of.get(parent)
-    return False
 
 
 @dataclass
@@ -128,99 +95,48 @@ class Record:
         """
         return self.meta.get("compiled") is True
 
+    @functools.cached_property
+    def summary(self) -> dict[str, Any]:
+        """This record's events, read once. Every accessor below comes off it."""
+        return summarize_events(self.events, self.meta)
+
     def total_ns(self, name: str) -> int:
-        return sum(e["inclusive_ns"] for e in self.events if e["name"] == name)
+        """Inclusive time under ``name``, counting outermost entries only."""
+        if name == COMPILE_EVENT:
+            return int(self.summary["total_ns"])
+        return int(self.summary["regions"].get(name, 0))
 
     def ran_backend(self) -> bool:
-        return any(e["name"] == BACKEND_EVENT for e in self.events)
+        return self.summary["backend_ns"] is not None
 
     def backend_ns(self) -> int:
-        return sum(e["inclusive_ns"] for e in self.events if e["name"] == BACKEND_EVENT)
+        return int(self.summary["backend_ns"] or 0)
 
     def graph_operations(self) -> int | None:
         """Largest pre-scheduling graph compiled; None, not 0, if there was none."""
-        sizes = [
-            (e.get("meta") or {})["input_operations"]
-            for e in self.events
-            if e["name"] == GRAPH_PIPELINE
-            and "input_operations" in (e.get("meta") or {})
-        ]
-        return max(sizes) if sizes else None
+        return self.summary["graph_operations"]
 
     def graph_nodes(self) -> int | None:
-        """FX nodes entering the pre-grad pipeline, or None if it did not report.
+        """FX nodes entering the pre-grad pipeline, or None if it did not report."""
+        return self.summary["graph_nodes"]
 
-        Read from one named pipeline, not maxed over every pipeline: the node
-        pipelines put a *scheduler* node count under the same key, and a max over both
-        silently reports whichever unit happens to be larger.
+    def counters(self) -> dict[str, float]:
+        """Work counts summed per compile: pass counts bare, stage counts by region.
+
+        Values stay as recorded: a pass reports durations through the same ``meta``
+        dict, and rounding those to int silently zeroes a sub-second clock.
         """
-        sizes = [
-            (e.get("meta") or {})["input_nodes"]
-            for e in self.events
-            if e["name"] == FX_PIPELINE and "input_nodes" in (e.get("meta") or {})
-        ]
-        return max(sizes) if sizes else None
-
-    def counters(self) -> dict[str, int]:
-        """Work counts from pass and stage event metadata.
-
-        Pass counts are summed under their bare key: they are per-pass instances of
-        the same measurement, and a compile total is what a dashboard wants. Stage
-        counts are keyed by their region instead, because two stages can carry the
-        same key for different things, and summing those would report a number that
-        is neither.
-
-        Pipelines are skipped: they repeat the totals of the passes inside them.
-        """
-        totals: dict[str, int] = {}
-        for event in self.events:
-            name = event["name"]
-            if name.startswith("pass:"):
-                prefix = ""
-            elif name.startswith("stage:"):
-                prefix = name[len("stage:") :].replace(":", ".") + "."
-            else:
-                continue
-            for key, value in (event.get("meta") or {}).items():
-                if key in _GRAPH_META_KEYS or not isinstance(value, (int, float)):
-                    continue
-                if isinstance(value, bool):
-                    continue
-                full = prefix + key
-                totals[full] = totals.get(full, 0) + value
-        return totals
+        return dict(self.summary["counters"])
 
     def per_region(self) -> dict[str, float]:
-        """Every pass's and stage's own counters and graph sizes, keyed by region.
+        """Every pass's and stage's own counters and entry sizes, keyed by region.
 
         ``counters`` sums a pass's counts into a compile total, which is what a
-        dashboard wants and what the complexity audit cannot use: a claim about
-        one pass is in that pass's own variables, against the operation count at
-        *its* entry rather than at pipeline entry. Both are emitted -- the summed
-        keys are unchanged, these are additional.
-
-        Keys are dotted (``pass.Pipeline.name.counter.read_writes.misses``), which
-        is also what keeps them out of the secret scanner's way: the colon form of
-        a pass event name reads as a password assignment and blocks a push.
-
-        A reentrant region's values are summed, which is right for a count and for
-        an entry size both: two entries of one pass are two lots of work.
+        dashboard wants and what the complexity audit cannot use: a claim about one
+        pass is in that pass's own variables, against the operation count at *its*
+        entry rather than at pipeline entry. Both are emitted.
         """
-        out: dict[str, float] = {}
-        for event in self.events:
-            name = event["name"]
-            if not name.startswith(("pass:", "stage:")):
-                continue
-            base = metric_key(name)[: -len("_ms")]
-            for key, value in (event.get("meta") or {}).items():
-                if not isinstance(value, (int, float)) or isinstance(value, bool):
-                    continue
-                if key in _GRAPH_META_KEYS:
-                    full = f"{base}.{key}"
-                else:
-                    full = f"{base}.{counter_metric_key(key)}"
-                out[full] = out.get(full, 0.0) + float(value)
-        return out
+        return self.summary["per_region"]
 
     def run_metrics(self) -> dict[str, float]:
         """Run-level numbers the child recorded alongside the events."""
@@ -252,28 +168,9 @@ class Record:
         return False
 
     def by_prefix(self, prefix: str) -> dict[str, int]:
-        """Inclusive time per region name, counting a reentrant region once.
-
-        Several regions are entered inside themselves: ``GraphLowering.run``
-        recurses through subgraphs, and the ``_recursive_*`` graph passes are
-        named for doing so. Summing every event of one name then counts the
-        inner time at each level it appears -- 71% over on
-        ``GraphLowering.run`` for a Granite layer at S=1024, 186% on
-        ``_recursive_joint_graph_passes``. Only the outermost entry of each name
-        is counted, which is the wall time that name was inside.
-
-        Self time is not a substitute: it is right only where the nested entry
-        is the region's only child, and ``_recursive_post_grad_passes`` reads
-        109 ms self against 436 ms of real cost because it has other children
-        too.
-        """
-        parent_of = {event["ordinal"]: event["parent_ordinal"] for event in self.events}
-        totals: dict[str, int] = {}
-        for name, events in self._by_name(prefix).items():
-            ordinals = {event["ordinal"] for event in events}
-            outer = [e for e in events if not _has_ancestor(e, ordinals, parent_of)]
-            totals[name] = sum(int(event["inclusive_ns"]) for event in outer)
-        return totals
+        """Inclusive time per region name, outermost entries of each name only."""
+        regions = self.summary["regions"]
+        return {k: v for k, v in regions.items() if k.startswith(prefix)}
 
     def _by_name(self, prefix: str) -> dict[str, list[dict[str, Any]]]:
         grouped: dict[str, list[dict[str, Any]]] = {}
@@ -283,52 +180,19 @@ class Record:
         return grouped
 
     def self_by_prefix(self, prefix: str) -> dict[str, int]:
-        """Self time per region: inclusive minus direct children.
+        """Self time per region name, summed over every entry.
 
         Recorded alongside the inclusive series because they answer different
-        questions and neither substitutes for the other. Inclusive is what the
-        frontend subtraction needs and what shows the nesting; it also sums to more
-        than the compile, so ranking regions by it puts every ancestor of the hot
-        pass at ~100% and says nothing. Self time is what ranks cost.
+        questions. Inclusive is what the frontend subtraction needs and what shows
+        the nesting; it also sums to more than the compile, so ranking regions by it
+        puts every ancestor of the hot pass at ~100%. Self time is what ranks cost.
         """
-        totals: dict[str, int] = {}
-        for event in self.events:
-            if event["name"].startswith(prefix):
-                totals[event["name"]] = totals.get(event["name"], 0) + int(
-                    event["self_ns"]
-                )
-        return totals
+        totals = self.summary["self_ns"]
+        return {k: v for k, v in totals.items() if k.startswith(prefix)}
 
 
 #: Rows-file version; a consumer that does not know it should refuse the file.
 ROWS_SCHEMA = "frontend-timing-rows/2"
-
-#: Suffixes on a counter name that mean it is a duration, not a count. A pass
-#: reports both through the same ``meta`` dict, and the name is the only thing
-#: that distinguishes them: ``read_writes.extract_ns`` and
-#: ``cpsat_solve.solver_wall_s`` are clocks, and they spread 14% and 64% within
-#: one point on a real sweep where every count beside them was identical.
-#: Emitting them as ``counter.*`` made "the counters are reproducible" false of
-#: the prefix as a whole, which is the one property the counters are read for.
-#: They go under ``duration.*`` instead, and anything else a pass adds is still
-#: a counter with no edit here.
-_DURATION_SUFFIXES = ("_ns", "_s", "_ms", "_us", "_wall_s")
-
-
-def counter_metric_key(name: str) -> str:
-    """``counter.<name>`` for a count, ``duration.<name>`` for a clock."""
-    prefix = "duration" if name.endswith(_DURATION_SUFFIXES) else "counter"
-    return f"{prefix}.{name}"
-
-
-def metric_key(event_name: str) -> str:
-    """``stage:Owner:what`` -> ``stage.Owner.what_ms``, safe as a warehouse Map key.
-
-    Each region also gets a ``..._self_ms`` sibling. New metric names are additive, so
-    a reader written against an older rows file keeps working and simply does not see
-    them.
-    """
-    return event_name.replace(":", ".") + "_ms"
 
 
 @dataclass
