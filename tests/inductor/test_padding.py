@@ -1025,6 +1025,27 @@ class TestArgNameToIndexTracer(unittest.TestCase):
             ["x", "y"],
         )
 
+    def test_reduction_same_buffer_twice(self) -> None:
+        # batchmatmul(x, x): arg_index=1 must resolve to x too.
+        self.assertEqual(
+            self._trace(
+                lambda: ops.reduction(
+                    torch.float16,
+                    torch.float16,
+                    BATCH_MATMUL_OP,
+                    (self._load("x"), self._load("x")),
+                )
+            ),
+            ["x", "x"],
+        )
+
+    def test_skipped_argument_is_detected(self) -> None:
+        # The check covers the first pair of entries too.
+        tracer = ArgNameToIndexTracer()
+        tracer.name2inx = {"a": [0], "b": [2]}
+        with self.assertRaisesRegex(AssertionError, "Skipped argument"):
+            tracer.get_inx2arg()
+
     def test_indirect_indexing(self) -> None:
         tracer = ArgNameToIndexTracer()
         with V.set_ops_handler(tracer):

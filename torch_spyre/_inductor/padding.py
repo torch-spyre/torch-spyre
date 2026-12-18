@@ -2673,7 +2673,7 @@ class ArgNameToIndexTracer(DefaultHandler):
         inx2arg = []
 
         for i, (index, name) in enumerate(index_entries):
-            if i > 1:
+            if i > 0:
                 assert index_entries[i - 1][0] in [index, index - 1], "Skipped argument"
             inx2arg.append(name)
 
@@ -2724,7 +2724,8 @@ class ArgNameToIndexTracer(DefaultHandler):
         self._check_operand(reduction_type, value)
         for i, v in enumerate(value):
             assert isinstance(v, ArgName)
-            self.name2inx[v.name] = [i]
+            # Append, as _default and scan do: batchmatmul(x, x) is x twice.
+            self.name2inx.setdefault(v.name, []).append(i)
         self.consumers.append(reduction_type)
         return _OP_RESULT
 
