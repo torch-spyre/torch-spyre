@@ -85,11 +85,12 @@ def _advancing_level(op: Operation, dep: MemoryDep) -> int | None:
     Liveness only needs to know whether the write depends on a level's variable,
     not its affine step, so this never raises: a non-affine use is still a per-trip
     dependence. The variables are ``loop_facts.loop_variables``, outermost first,
-    paired with the op's ``loop_depth`` levels as in ``loop_facts._index_advance``. When their count differs from the depth the
-    pairing of variable to level is unknown, and so is a strict op that lists none
-    (a compiler bug that codegen reports with its own message): both widen to the
-    outermost loop, the safe direction. A non-strict op with no variable has none in
-    its index and does not widen.
+    paired with the op's ``loop_depth`` levels as in ``loop_facts._index_advance``.
+    When their count differs from the depth the pairing of variable to level is
+    unknown, and so is a strict op that lists none (a compiler bug that codegen
+    reports with its own message): both widen to the outermost loop, the safe
+    direction. A non-strict op with no variable has none in its index and does not
+    widen.
     """
     if not is_looped(op):
         return None
