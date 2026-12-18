@@ -1927,6 +1927,100 @@ def _topk_peel(
     return values, indices
 
 
+# Shortest chunk worth splitting into: below it, the extra copies and the merge cost
+# more than the scan saves.
+# TODO: measure the crossover; the shortest chunk timed is 8,192 (one row of 131,072).
+TOPK_SPLIT_MIN_CHUNK = 4096
+
+
+def _topk_split_chunks(input: torch.Tensor, k: int, dim: int) -> int:
+    """Chunks to split a 2-D topk's search dim into, or 0 to run it whole.
+
+    topk splits k across cores and its rows lie on the stick, so a few rows leave
+    the stick mostly empty while every core scans the whole search dim. Cutting
+    the dim into ``chunks`` pieces stacked as rows fills the stick: one row of
+    131,072 fp32 at k=128 takes 4.5 ms split in 16, 12 ms whole.
+    """
+    if input.dim() != 2 or dim != 1 or k > TOPK_MAX_K:
+        return 0
+    rows, n = input.shape
+    if not (isinstance(rows, int) and isinstance(n, int)):
+        return 0
+    # A stick is 128 bytes. Plain arithmetic: Dynamo traces this decomposition on
+    # some paths and cannot trace get_elem_in_stick.
+    lanes = 128 // input.element_size()
+    # One row runs as two (see _topk_split).
+    stacked_rows = max(rows, 2)
+    # TODO(#7352): stack fewer rows than a stick holds; padding the partly filled
+    # stick of the stacked input trips on its cat, whose write has no index range.
+    if lanes % stacked_rows:
+        return 0
+    split_k = _topk_split_k(k, lanes)
+    chunks = lanes // stacked_rows
+    if (
+        split_k > TOPK_MAX_K
+        or not legal_topk_k_splits(split_k)
+        or chunks < 2
+        or n % (chunks * lanes)
+        or n // chunks < max(split_k, TOPK_SPLIT_MIN_CHUNK)
+    ):
+        return 0
+    return chunks
+
+
+def _topk_split_k(k: int, lanes: int) -> int:
+    """k rounded up to whole sticks, the k each stage of a split ranks.
+
+    TODO: rank a part-stick k; the one-hot index select then broadcasts a
+    stick-major position onto a new stick dim, which has no layout.
+    """
+    return -(-k // lanes) * lanes
+
+
+def _topk_split(
+    input: torch.Tensor, k: int, chunks: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """topkvalue/topkindex along dim 1, with the search dim cut into ``chunks``.
+
+    Stage 1 ranks the stick-aligned column slices stacked as rows; stage 2 ranks
+    the ``chunks * k`` candidates of each row. The indices follow the values
+    through stage 2 by a one-hot select on the stage-2 positions, so among equal
+    values the lowest index still comes first.
+
+    One row is padded to two and the pad dropped at the end: with one row, the
+    restickify of a one-row read overruns its allocation into the stage-2 input.
+    TODO(#7351): rank one row as one once that restickify stays in bounds.
+    """
+    out_k = k
+    k = _topk_split_k(k, 128 // input.element_size())
+    one_row = input.size(0) == 1
+    if one_row:
+        input = torch.constant_pad_nd(input, [0, 0, 0, 1], 0.0)
+    rows, n = input.shape
+    chunk = n // chunks
+    stacked = torch.cat(
+        [input[:, c * chunk : (c + 1) * chunk] for c in range(chunks)], 0
+    )
+    values = torch.ops.spyre.topkvalue(stacked, k, 1)
+    indices = torch.ops.spyre.topkindex(stacked, k, 1)
+    # Restickify padding cannot pad a cat output, so the candidates are copied
+    # into buffers of their own.
+    cand_values = torch.ops.spyre.copy(
+        torch.cat([values[c * rows : (c + 1) * rows] for c in range(chunks)], 1)
+    )
+    cand_indices = torch.cat(
+        [indices[c * rows : (c + 1) * rows] + c * chunk for c in range(chunks)], 1
+    )
+    values = torch.ops.spyre.topkvalue(cand_values, k, 1)
+    positions = torch.ops.spyre.topkindex(cand_values, k, 1)
+    ramp = torch.arange(chunks * k, device=input.device, dtype=positions.dtype)
+    picked = positions[..., None] == ramp
+    indices = torch.where(picked, cand_indices[:, None, :], 0.0).sum(-1)
+    if one_row:
+        values, indices = values[:1], indices[:1]
+    return values[:, :out_k], indices[:, :out_k]
+
+
 @register_spyre_decompositions([torch.ops.aten.topk])
 def spyre_topk(
     input: torch.Tensor,
@@ -2045,7 +2139,15 @@ def spyre_topk(
     # sorted=False is a no-op: our reduction always returns sorted output.
     # Index stays in the input dtype (not int64) all the way out; topkindex's
     # fake reports it so Dynamo traces it with no meta conflict.
-    if padded_k <= TOPK_MAX_K:
+    # TODO(#7352): split an upcast fp16/bf16 input too, stacking the slices before
+    # the upcast; upcasting first fails with "no mechanism to resolve stick
+    # incompatibility" on a reduction.
+    split_chunks = (
+        _topk_split_chunks(input, padded_k, dim) if input.dtype == value_dtype else 0
+    )
+    if split_chunks:
+        values, indices = _topk_split(input, padded_k, split_chunks)
+    elif padded_k <= TOPK_MAX_K:
         values = torch.ops.spyre.topkvalue(input, padded_k, dim)
         indices = torch.ops.spyre.topkindex(input, padded_k, dim)
     else:
