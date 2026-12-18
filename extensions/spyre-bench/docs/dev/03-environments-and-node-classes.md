@@ -82,6 +82,20 @@ spyre-bench plan --catalog examples/docs-environment --environment two-cards --p
 {"summary": {"run": 0, "skip": 1, "reasons": {"capacity": 1}}, "leg": {"devices": {"spyre/pf": 1}}}
 ```
 
+A NodeClass with `match.labels` also gates the leg. `--node-labels KEY=VALUE[,KEY=VALUE]` states the labels of the nodes the
+leg runs on; a case whose NodeClass wants a label the leg does not carry is skipped with `node_class_mismatch`. Without
+`--node-labels` the check is skipped, and a NodeClass matched by `nodes` or `node_regex` only is not checked. The plan
+record carries `placement.node_class` and `placement.node_labels` so the launcher can pick matching nodes.
+
+```bash validated
+spyre-bench plan --catalog examples/docs-environment --environment two-cards --purpose nightly --select smoke \
+    --arch x86_64 --node-labels example.com/pool=metal-b --subject-id 9b8e17c5-d204-5f60-8a31-2c7f90e4b1d2 --out plan-class.json # exit=4
+```
+
+```json validated subset-of=plan-class.json
+{"summary": {"run": 0, "skip": 1, "reasons": {"node_class_mismatch": 1}}, "leg": {"node_labels": {"example.com/pool": "metal-b"}}}
+```
+
 ## CPU pinning
 
 `host.cpu_pinning` states where the benchmarked process tree must run: `none`, `device_local` (the CPUs local to the

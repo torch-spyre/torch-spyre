@@ -214,6 +214,18 @@ def parse_devices(text):
     return out
 
 
+def parse_node_labels(raw):
+    if raw is None:
+        return None
+    out = {}
+    for part in str(raw).split(","):
+        k, sep, v = part.partition("=")
+        if not (sep and k.strip() and v.strip()):
+            raise UsageError(f"--node-labels {raw!r}: KEY=VALUE[,KEY=VALUE]")
+        out[k.strip()] = v.strip()
+    return out
+
+
 def build_leg(a):
     devices = parse_devices(cliutil.pick(a.devices, "BENCH_DEVICES"))
     nodes = cliutil.pick(a.nodes, "BENCH_NODES")
@@ -226,6 +238,8 @@ def build_leg(a):
         "reference_node": cliutil.flag_on(a.reference_node, "BENCH_REFERENCE_NODE"),
         "env_id": cliutil.pick(a.env_id, "BENCH_ENV_ID"),
     }
+    if labels := parse_node_labels(cliutil.pick(a.node_labels, "BENCH_NODE_LABELS")):
+        leg["node_labels"] = labels
     return leg
 
 
@@ -351,6 +365,10 @@ def parser():
     ap.add_argument("--arch", help="arch of this leg (default: the host's)")
     ap.add_argument("--devices", help="CLASS=COUNT[,CLASS=COUNT]: capacity of this leg (default: unchecked)")
     ap.add_argument("--nodes", help="nodes of this leg (default: unchecked)")
+    ap.add_argument(
+        "--node-labels",
+        help="KEY=VALUE[,KEY=VALUE]: node labels this leg runs on (default: unchecked; BENCH_NODE_LABELS)",
+    )
     ap.add_argument("--reference-node", action="store_true", help="this leg is a reference node")
     ap.add_argument("--env-id", help="env_id of this leg, required for exact-environment reuse")
     ap.add_argument("--store", choices=("none", "clickhouse"), help="reuse lookup source (BENCH_STORE, default none)")

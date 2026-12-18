@@ -136,6 +136,33 @@ class DocsCatalogs(unittest.TestCase):
                 self.assertEqual((case["action"], case["reason"]), ("skip", reason))
                 self.assertIs(case["clean"]["requested"], True)
 
+    def test_node_class_labels_gate_the_leg(self):
+        cases = (
+            ([], "run", "", {"example.com/pool": "metal-a"}),
+            (["--node-labels", "example.com/pool=metal-a,extra=1"], "run", "", {"example.com/pool": "metal-a"}),
+            (["--node-labels", "example.com/pool=metal-b"], "skip", "node_class_mismatch", {"example.com/pool": "metal-a"}),
+            (["--node-labels", "other=x"], "skip", "node_class_mismatch", {"example.com/pool": "metal-a"}),
+        )  # fmt: skip
+        for flags, action, reason, wanted in cases:
+            with self.subTest(flags), tempfile.TemporaryDirectory() as t:
+                out = Path(t) / "plan.json"
+                rc, so, se = verb(
+                    "plan", "--catalog", X / "docs-environment", "--environment", "two-cards", "--purpose",
+                    "nightly", "--select", "smoke", "--subject-id", SUBJECT, "--arch", "x86_64", "--out", out,
+                    *flags,
+                )  # fmt: skip
+                self.assertEqual(rc, 4 if action == "skip" else 0, so + se)
+                case = json.loads(out.read_text())["cases"][0]
+                self.assertEqual((case["action"], case["reason"]), (action, reason))
+                self.assertEqual((case.get("placement") or {}).get("node_labels"), wanted)
+
+    def test_node_labels_flag_is_validated(self):
+        rc, so, se = verb(
+            "plan", "--catalog", X / "docs-environment", "--purpose", "nightly", "--select", "smoke", "--node-labels", "nokey"
+        )  # fmt: skip
+        self.assertEqual(rc, 2, so + se)
+        self.assertIn("KEY=VALUE", so + se)
+
     def test_changing_a_pinned_digest_is_a_new_benchmark(self):
         with tempfile.TemporaryDirectory() as t:
             d = Path(t) / "docs-data"
