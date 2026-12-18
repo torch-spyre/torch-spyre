@@ -1408,7 +1408,7 @@ def _local_lx_scatter_geometry(graph, producer, consumer):
     rw = op_read_writes(consumer)
     reads = [dep for dep in rw.reads if dep.name == producer.get_name()]
     write = _single_write(producer, producer.get_name())
-    index_names, _, _ = indirect_info_from_op(consumer)
+    index_names = indirect_info_from_op(consumer).store.names
     if (
         write is None
         or len(reads) != 1

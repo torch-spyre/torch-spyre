@@ -43,6 +43,7 @@ from torch._inductor.ir import NoneLayout
 from torch._inductor.utils import run_and_get_code, InputType
 
 from torch_spyre._inductor import config, spyre_hint
+from torch_spyre._inductor.propagate_hints import get_op_hints
 from torch_spyre._inductor.loop_queries import LoopProgram
 import torch_spyre._inductor.core_mapping as core_mapping_module
 import torch_spyre._inductor.pass_utils as pass_utils_module
@@ -690,6 +691,54 @@ class TestNamedWorkDivisionHint(InductorTestCase):
             )
         self.assertIn("LoopSpec(", source_codes[0])
         self._assert_user_hint_logged()
+
+    @config.patch(
+        {
+            "bundle_symbolic_args": True,
+            "lx_planning": True,
+            "allow_all_ops_in_lx_planning": True,
+            "sencores": 8,
+        }
+    )
+    def test_spyre_hint_inside_for_each_tile_body_reaches_work_division(self):
+        # #5080: the op inside the body also has the loop's while_loop node among
+        # its origins, whose meta["custom"] holds only the scan snapshot stamp.
+        M, N = 128, 128
+        x = torch.randn(M, N, dtype=torch.float16).to("spyre")
+        _declare_tensor_dim("M", M)
+        _declare_tensor_dim("N", N)
+        _name_tensor_dims(x, ["M", "N"])
+
+        def fn(x):
+            def body(_, ops):
+                (x_tile,) = ops
+                with spyre_hint(work_div={"N": 2}):
+                    return None, torch.abs(x_tile)
+
+            _, out = for_each_tile(body, (x,), dims=(0,), tile_size=M // 4, out_dim=0)
+            return out
+
+        with (
+            mock_patch(_LAUNCH_JOBPLAN),
+            mock_patch(_PREPARE_KERNEL),
+            mock_backend_compiler(),
+        ):
+            _, source_codes = run_and_get_code(
+                torch.compile(fn, dynamic=False, fullgraph=True), x
+            )
+        self.assertIn("LoopSpec(", source_codes[0])
+        self._assert_user_hint_logged()
+
+    def test_get_op_hints_skips_an_origin_without_hints(self):
+        stamp = SimpleNamespace(meta={"custom": {"spyre_scan_snapshot_seq": 0}})
+        hinted = SimpleNamespace(meta={"custom": {"_hint_3": {"work_div": {"N": 2}}}})
+        bare = SimpleNamespace(meta={})
+
+        self.assertEqual(
+            get_op_hints(SimpleNamespace(origins=[stamp, bare, hinted])),
+            {3: {"work_div": {"N": 2}}},
+        )
+        self.assertEqual(get_op_hints(SimpleNamespace(origins=[stamp, bare])), {})
 
     @config.patch({"sencores": 8})
     def test_non_divisible_split_raises(self):

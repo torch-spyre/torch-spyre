@@ -15,6 +15,7 @@
 """Report extracted cost features and keep the latest diagnostic totals."""
 
 import os
+from collections.abc import Sequence
 
 from .cost_model import explain
 from .loop_node import all_ops
@@ -121,7 +122,7 @@ def _record_last_io(feats: list) -> None:
     }
 
 
-def dump_cost_model(operations: list) -> None:
+def dump_cost_model(operations: Sequence) -> None:
     """Print per-op cost features + predicted latency; no-op unless SPYRE_DUMP_COST.
 
     Treats the whole op list as one bundle (matching full fusion, e.g. softmax);
