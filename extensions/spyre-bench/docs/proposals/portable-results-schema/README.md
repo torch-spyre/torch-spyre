@@ -6,8 +6,10 @@ this folder holds the machine-readable parts so reviewers can validate against t
 | File | What it is |
 |---|---|
 | `results.schema.json` | JSON Schema (Draft 2020-12) for the `BenchmarkResults` envelope |
+| `examples/vllm-serve-single.json` | **start here** — one run, no repeats, targeting a benchmark already in the store |
+| `examples/vllm-serve-repeats-existing.json` | the same benchmark measured three times, folded to one averaged row |
 | `examples/vllm-serve-sweep.json` | a 3-point vLLM concurrency sweep carrying dimensions the dashboard has no field for (`kv_cache_dtype`, `quantization`, a team-private `x-aiops.trace_window`) |
-| `examples/sglang-serve-repeats.json` | an SGLang run measured three times, in the same envelope |
+| `examples/sglang-serve-repeats.json` | an SGLang run measured three times, kept as samples rather than meaned |
 | `examples/run-metadata-sidecar.json` | the `RunMetadata` sidecar a launch script writes beside raw harness output |
 | `examples/sglang-adapter.json` | a `ResultsAdapter`: reading a new harness shape as a data file, not a converter change |
 | `examples/well-known-names.json` | seed `DimensionRegistry` — canonical names and aliases, so one dimension is not spelled three ways |
@@ -52,5 +54,25 @@ EOF
   `bench_allseq_c5.json` and against `vllm/benchmarks/serve.py`), which is why the format has no
   harness-version field: nothing produces it, so it could only be hand-fed. A team that wants it
   writes `run_props: {"harness_version": "…"}`, which needs no schema change.
+
+### It lands on a benchmark that already exists
+
+`vllm-serve-single.json` and `vllm-serve-repeats-existing.json` were written against a row already
+uploaded by the current `convert-vllm`
+(`serve_gpt-oss-20b-bf16_ds-trace-db2-32k_mc-spyre-4card_tp4_c5_n200_len32768_seqs32_in200`,
+`iterations: 600`, `run.repeat_count: "3"`). Resolving each one reproduces it:
+
+| Check | Result |
+|---|---|
+| derived name equals the uploaded row's name | yes, exactly |
+| folded mean equals the uploaded `request_throughput` | yes, to the last bit |
+| folded `iterations` equals the uploaded `600` | yes (3 × 200) |
+| folded `run_props["run.repeat_count"]` equals `"3"` | yes |
+| the single-run file carries no `run.repeat_count`, `iterations: 200` | yes |
+| **both resolve to the same `benchmark_id`** — `a8cd9900-4e75-53a7-8efa-9a928f43b46f` | yes |
+
+The last row is the one that matters for adoption: a team moving to this format keeps uploading to
+the **same** benchmark, so existing trend lines continue rather than restarting. Repeating a run, or
+not repeating it, does not change the identity either.
 
 No converter or dashboard code is included: this is the format only.

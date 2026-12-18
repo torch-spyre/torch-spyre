@@ -1,0 +1,41 @@
+{
+  "apiVersion": "bench/v1alpha1",
+  "kind": "BenchmarkResults",
+  "producer": {
+    "harness": "vllm",
+    "command": "vllm bench serve --model unsloth/gpt-oss-20b-BF16 --max-concurrency 5 --num-prompts 200"
+  },
+  "defaults": {
+    "backend": "spyre",
+    "props": {
+      "model": "unsloth/gpt-oss-20b-BF16",
+      "run_mode": "serve",
+      "tensor_parallel": 4,
+      "max_model_len": 32768,
+      "max_num_seqs": 32,
+      "input_len": 200,
+      "dataset": "trace-db2-32k",
+      "machine_config": "spyre-4card"
+    },
+    "run_props": {
+      "arch": "s390x"
+    }
+  },
+  "cases": [
+    {
+      "props": { "concurrency": 5, "num_prompts": 200 },
+      "measurements": {
+        "request_throughput": [0.08177829639860112],
+        "output_throughput": [37.22098271434131],
+        "total_token_throughput": [1423.5736857838567],
+        "mean_ttft_ms": [1718.0795984105982],
+        "median_ttft_ms": [448.3103193536711],
+        "p99_ttft_ms": [19875.47388168864],
+        "mean_itl_ms": [124.21170255134678],
+        "mean_tpot_ms": [125.0481796971156],
+        "mean_e2el_ms": [58128.20325359198]
+      },
+      "iterations": 200
+    }
+  ]
+}
