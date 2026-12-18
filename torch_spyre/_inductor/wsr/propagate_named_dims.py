@@ -38,7 +38,7 @@ from ..pass_utils import (
     find_reduction_var,
     host_coordinates,
     device_coordinates,
-    indirect_sizes_from_op,
+    indirect_info_from_op,
     loop_var_ranges_from_dim_hints,
     op_out_coords,
 )
@@ -247,7 +247,7 @@ def get_input_named_dims(inputs: list, op=None) -> dict:
     Real names win over _untracked_ placeholders when both inputs cover the same sym.
     """
     loop_var_dims: dict[sympy.Symbol, list[str]] = {}
-    ind_sizes = indirect_sizes_from_op(op)
+    ind_sizes = indirect_info_from_op(op).layout_side.sizes
     for inp in inputs:
         new = compute_input_named_dims(inp, op, ind_sizes=ind_sizes)
         for sym, names in new.items():
@@ -487,7 +487,7 @@ def _propagate_named_dims_impl(graph: GraphLowering) -> None:
             rw = op.get_read_writes()
             inputs = [d for d in rw.reads if isinstance(d, MemoryDep)]
             if logger.isEnabledFor(logging.DEBUG):
-                ind_sizes = indirect_sizes_from_op(op)
+                ind_sizes = indirect_info_from_op(op).layout_side.sizes
                 for dep in inputs:
                     _log_dep_debug("input", dep, ind_sizes)
                 for dep in rw.writes:
