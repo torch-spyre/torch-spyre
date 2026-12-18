@@ -27,6 +27,12 @@ That does not scale, in two separate ways:
 And it is about to get worse, because the same conversation is starting with SGLang. The answer
 cannot be "send us your format and we will add fields".
 
+What teams already do is run native `vllm bench` and then post-process its JSON into a shape of
+their own — because the native output does not carry the dimensions they care about. Today each
+team's shape is different and lands on us as a request for new fields. **The fix is to give that
+post-processed file a declared schema**, so the shape is agreed once and the conversion stays where
+it already is.
+
 ## What already works, and must not change
 
 The destination needs nothing new. The generic `benchmarks` results shape — the one `convert-vllm`
@@ -62,13 +68,41 @@ and is the only extensible identity model we have. **This proposal standardises 
 
 One portable envelope, with open prop dictionaries and no per-dimension code anywhere.
 
+### The workflow this is designed for
+
+Nothing changes about how a team runs a benchmark. They run **native** `vllm bench` (or
+`sglang.bench_serving`), get its JSON, and then post-process it into their own shape — which is what
+they already do today, because the native output does not carry the dimensions they care about.
+
+**This proposal is a schema for that post-processed file.** Instead of each team inventing a shape
+and then asking us to add fields for it, they write to one declared schema, and spyre-bench ingests
+anything that complies:
+
+```text
+native vllm bench JSON ──(a team's own post-process)──> BenchmarkResults ──> spyre-bench ──> store
+                       └─(or a ResultsAdapter, if they hand us the raw file)─┘
+```
+
+No change to vLLM, to SGLang, or to how either is invoked. The schema is the interface; the
+conversion step is where it already happens.
+
+### Who performs the conversion is a deployment choice, not a schema one
+
+The same file is the target in all three cases, so this can be decided per team and changed later:
+
+| Who converts | When it fits |
+|---|---|
+| **The team**, in their post-processing script | they already post-process; this is the default and the cheapest for us |
+| **`spyre-bench convert-vllm`** | the team wants to hand us something closer to raw, and a `ResultsAdapter` can read it |
+| **The upload path** (dashboard or CLI) | a one-off upload with no tooling on the producing side |
+
 Three pieces, each independently useful:
 
 | Piece | Who writes it | Solves |
 |---|---|---|
-| **A. `BenchmarkResults` envelope** | a team's own wrapper or harness | teams whose tooling can emit our shape directly (SGLang, custom) |
-| **B. `RunMetadata` sidecar** | the launch script, beside raw harness output | "we don't want to type the launch params" for raw vLLM/SGLang JSON |
-| **C. `ResultsAdapter` profile** | spyre-bench maintainers, once per harness | reading a harness shape we have never seen, with no Python change |
+| **A. `BenchmarkResults` envelope** | the team's post-process step (or their harness wrapper) | **the main answer** — one declared shape every team writes to, vLLM and SGLang alike |
+| **B. `RunMetadata` sidecar** | the launch script, beside raw harness output | teams who would rather not post-process at all and hand us raw files |
+| **C. `ResultsAdapter` profile** | spyre-bench maintainers, once per harness | reading a shape we have never seen, with no Python change |
 
 ### A. The `BenchmarkResults` envelope
 
@@ -142,6 +176,27 @@ rule: `{run_mode}_{model}[_ds-…][_mc-…][_tp…][_c…][_n…][_len…][_seqs
 benchmark measured twice; the file does not need a repeat field. `fold: mean | samples | separate`
 on the envelope says what to do with them, defaulting to the `--repeats` behaviour already shipped.
 
+#### What a team's post-process actually has to do
+
+Deliberately small, because this is the step every producing team owns. From a native
+`vllm bench serve --output-json` file:
+
+| Native field | Goes to | Note |
+|---|---|---|
+| `request_throughput`, `output_throughput`, `total_token_throughput` | `cases[].measurements` | one sample each |
+| `mean_*_ms`, `median_*_ms`, `std_*_ms`, `p*_*_ms` | `cases[].measurements` | keep whatever the run measured |
+| `completed` | `cases[].iterations` | the n behind the aggregates |
+| `model_id` | `defaults.props.model` | |
+| `max_concurrency`, `num_prompts` | `cases[].props` | the dimensions that vary across a sweep |
+| `input_lens`, `output_lens`, `ttfts`, `itls`, `generated_texts`, `errors` | **dropped** | raw per-request arrays are never measurements |
+| `date`, `duration`, `endpoint_type`, `label`, `tokenizer_id` | dropped, or `run_props` if wanted | not identity |
+| anything the team knows and vLLM does not | `defaults.props` / `defaults.run_props` | the point of the exercise |
+
+In other words: lift the scalars into `measurements`, put the sweep's varying dimensions on the
+case, put everything the team knows about the server and the environment in `defaults`, and drop the
+sample arrays. A reference implementation of this is a short script, and spyre-bench can ship one as
+an example so each team is not writing it from scratch.
+
 ### B. The `RunMetadata` sidecar
 
 For teams who will not change their harness: drop one file beside the raw output. It is the
@@ -162,9 +217,13 @@ For teams who will not change their harness: drop one file beside the raw output
 The launch script writes it once, next to `bench_all_seq_c5.json`. Upload both, and the nine form
 fields are never touched.
 
-#### For vLLM specifically, there may be no need for a sidecar at all
+#### Noted, but not recommended: vLLM's own `--metadata`
 
-`vllm bench serve` already has an arbitrary key-value escape hatch into its own output. `--metadata
+Recorded because reviewers will find it and ask. **It is not the proposal**, because it requires
+every team to change how they invoke the bench, and the premise here is that they keep running
+native `vllm bench` exactly as they do now.
+
+`vllm bench serve` has an arbitrary key-value escape hatch into its own output. `--metadata
 KEY=VALUE` writes each pair straight into the top level of the result JSON — the help text's own
 example is `--metadata version=0.3.3 tp=1`:
 
@@ -177,28 +236,24 @@ if args.metadata:
             result_json[kvstring[0].strip()] = kvstring[1].strip()
 ```
 
-So a team can carry every dimension we want **in the raw file**, by adding one flag to the bench
-command they already run:
+A team *could* therefore carry the dimensions in the raw file by adding one flag:
 
 ```bash
-vllm bench serve ... --metadata tensor_parallel=4 max_model_len=32768 \
-    kv_cache_dtype=fp8 dataset=trace-aiops machine_config=spyre-4card
+vllm bench serve ... --metadata tensor_parallel=4 kv_cache_dtype=fp8 dataset=trace-aiops
 ```
 
-What that needs from us is small: `convert-vllm` lifts unrecognised top-level keys into `props`
-(opt-in, resolved through the dimension registry) instead of ignoring them. No sidecar, no envelope,
-no new form field — and it works with the version of vLLM teams already have.
+Why it is not the answer here:
 
-Two caveats worth noting in review:
+- **It changes the run procedure for every team and every job**, which is precisely what we are
+  trying to avoid. Post-processing a file they already post-process costs them nothing new.
+- **It is vLLM-specific**, so SGLang and anything else still need the envelope. Adopting it as the
+  primary route means maintaining two mechanisms instead of one.
+- **Every value arrives as a string** (`kvstring[1].strip()`), so declared types have to be coerced
+  on our side anyway.
 
-- **Every `--metadata` value is a string** (`kvstring[1].strip()`), so `tp=1` arrives as `"1"`. For
-  identity that is harmless, because the hash stringifies anyway — but the registry's declared types
-  must be used to coerce before anything numeric is done with the value.
-- **It is vLLM-specific.** SGLang and custom harnesses still need (A) or (B), so this does not
-  replace the envelope; it makes the envelope unnecessary for the single biggest producer.
-
-**Recommendation:** if the team wants one change first, it is this one — reading `--metadata` keys —
-not the envelope. It is the shortest path from "they don't want to feed manually" to "they don't."
+It is worth supporting opportunistically — `convert-vllm` lifting unrecognised top-level keys into
+`props` is cheap, and it means a team that *has* used `--metadata` is not punished for it. But the
+contract teams write to is the envelope.
 
 ### C. The `ResultsAdapter` profile
 
@@ -316,13 +371,15 @@ being the only way in, which is what makes the next request a file rather than a
 
 1. **Nothing breaks.** The envelope converts to exactly the rows `convert-vllm` emits today; the
    store sees no new shape, so existing identities and trend lines are untouched.
-2. **First and cheapest:** `convert-vllm` lifts `vllm bench --metadata` keys into `props`. Teams
-   change a bench command, not a harness, and nothing else in this proposal has to land first.
+2. **First:** publish the schema and a reference post-processor, and teach `spyre-bench` to read a
+   `BenchmarkResults` file. A team's custom JSON becomes compliant by changing their post-process
+   step, which is the only thing that has to move for the first team to be unblocked.
 3. `convert-vllm` gains `--run-metadata <file>` (read a sidecar) and `--props k=v` /
    `--run-props k=v` (open key-values), which together make the nine flags a shorthand rather than
    the vocabulary.
 4. SGLang lands as a `ResultsAdapter` file plus an example, with no converter change.
-5. The nine dashboard fields stay; the free-form editor and the sidecar attachment are added.
+5. The nine dashboard fields stay; the free-form editor and the envelope attachment are added.
+6. Opportunistically, `convert-vllm` lifts `--metadata` keys from raw files for teams that used them.
 
 ## Deliberately not in this proposal
 
@@ -335,20 +392,23 @@ being the only way in, which is what makes the next request a file rather than a
 
 Worth being explicit, because "the harness reports it" is often false:
 
-| Field | Written by | Available today? |
+| Field | Written by | In native harness output? |
 |---|---|---|
-| metrics, `iterations`, `concurrency`, `num_prompts`, `model` | the harness, in its own output | yes |
-| launch params (`tensor_parallel`, `max_model_len`, …) | the launch script, via `--metadata`, a sidecar, or the envelope | **only if the team passes them** — vLLM's client never reports them |
-| `dataset`, `machine_config` | the launch script or the uploader | as above |
-| `producer.harness_version` | the team's wrapper, from `vllm.__version__` / `sglang.__version__`, or `--metadata version=…` | **no** — verified: real `vllm bench serve` output has no version field at all |
-| `arch`, `machine` | the launch script, or the dashboard form | partly |
-| `run.repeat_count`, `source_file`, `upload_id` | spyre-bench and the ingest | yes, derived |
+| metrics, `iterations`, `concurrency`, `num_prompts`, `model` | the harness | **yes** — copied through by the post-process |
+| launch params (`tensor_parallel`, `max_model_len`, `max_num_seqs`, …) | the team's post-process, from what its launch script knows | **no** — the bench client never sees how the server was started |
+| `dataset`, `machine_config` | the team's post-process | **no** |
+| team-specific dimensions (`kv_cache_dtype`, `x-<team>.*`, …) | the team's post-process | **no** — and this is why they post-process at all |
+| `producer.harness_version` | the team's post-process, from `vllm.__version__` / `sglang.__version__` | **no** — verified: real `vllm bench serve` output has no version field at all |
+| `arch`, `machine`, `machine_notes` | the team's post-process, or the dashboard form | **no** |
+| `name`, `run.repeat_count`, `source_file`, `upload_id` | spyre-bench and the ingest | derived, never authored |
 
 `harness_version` is authored **once**, in `producer.harness_version`; the converter copies it into
 `run_props`. A producer never writes it in both places.
 
 ## Review questions
 
+0. Do we agree the contract is the **post-processed** file, with each team owning the conversion
+   from native harness output, rather than spyre-bench growing a reader per team shape?
 1. Is the `props` / `run_props` rule above the right line, and is `harness_version` on the right
    side of it?
 2. Should an unknown prop name warn (proposed) or fail? Warning keeps teams unblocked; failing
