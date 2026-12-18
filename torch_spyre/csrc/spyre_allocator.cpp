@@ -360,8 +360,9 @@ c10::DataPtr SpyreAllocator::allocateReplicatedStorage(
       num_domains, " domains but only ", num_cores, " active cores");
 
   // Copy k's domain, and core c's copy. Core c's shard lives in domain
-  // c % num_domains (allocateShardTable), so core c always reads the copy in
-  // the domain of its own shard.
+  // c % num_domains (allocateShardTable), so core c reads the copy in the
+  // domain of its own shard. That is the shard numbering convention, not
+  // Flex's core_affinity, which this does not consult.
   const uint32_t num_copies =
       locality == ReplicaLocality::kCore ? num_cores : num_domains;
   TORCH_CHECK(

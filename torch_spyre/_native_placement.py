@@ -320,7 +320,8 @@ def replicated_receipt_from_native(
                     f"copy {ordinal} of a per-HBM-group replica is in memory "
                     f"domain {physical['physical_domain_id']}, not {ordinal}"
                 )
-            # Core c's copy sits in the domain of its own shard, c % D.
+            # Core c's copy sits in the domain of its own shard, c % D (the
+            # shard numbering convention, not Flex's core_affinity).
             if (
                 locality is ReplicaLocality.CORE
                 and physical["physical_domain_id"] != ordinal % num_domains
