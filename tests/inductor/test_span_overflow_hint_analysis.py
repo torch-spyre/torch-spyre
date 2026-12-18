@@ -19,7 +19,7 @@ These tests intentionally mirror the compiler layers used by user
 
 1. Planner: span_overflow_hint_analysis returns a selected dim and split count.
 2. Adapter: span_overflow_groups creates a synthetic DimHint/group.
-3. Coarse-tile IR: coarse_tile consumes the group and stamps CoarseTileInfo.
+3. Coarse-tile IR: the lowering consumes the group and stamps a strict LoopMember.
 4. Scheduler/codegen: generated source contains the expected LoopSpec count.
 
 Coverage in this file:
@@ -30,7 +30,7 @@ Coverage in this file:
 - planner boundary errors when no legal divisor validates post-tile span;
 - hard failure when output MemoryDep address math is unavailable;
 - adapter mapping with both constant and symbolic batch output coordinates;
-- coarse_tile stamping of ranges/layout/CoarseTileInfo;
+- the lowering's stamping of ranges/layout/LoopMember;
 - equivalence between auto span-overflow hints and manual spyre_hint codegen.
 """
 
@@ -59,7 +59,6 @@ from torch._inductor.ir import (
     StorageBox,
     TensorBox,
 )
-from torch._inductor.scheduler import SchedulerNode
 from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import run_and_get_code
 from torch._inductor.virtualized import V
@@ -67,15 +66,17 @@ from torch._inductor.virtualized import V
 sys.path.insert(0, os.path.join(os.path.dirname(__file__)))
 from utils_inductor import mock_backend_compiler, compare_with_cpu  # noqa: E402
 
+
 from torch_spyre._C import SpyreTensorLayout
 from torch_spyre._inductor import config
 from torch_spyre._inductor.constants import BATCH_MATMUL_OP, RESTICKIFY_OP
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.propagate_hints import DimHint
-from torch_spyre._inductor.wsr.coarse_tile import (
-    _apply_plan,
-    coarse_tile_post_stickify,
-    plan_coarse_tile_groups,
+from torch_spyre._inductor.wsr.coarse_tile import _divide_reduction_ranges
+from torch_spyre._inductor.wsr.loop_tiling_lowering import (
+    TiledDim,
+    build_loop_tiling_plan,
+    tile_groups,
 )
 from torch_spyre._inductor.wsr.coarse_tile_span_overflow import (
     _SPAN_OVERFLOW_HINT_ID,
@@ -88,11 +89,9 @@ from torch_spyre._inductor.scratchpad.allocator import (
     _op_read_span_is_evaluable,
     _spec_within_read_distance,
 )
+from torch_spyre._inductor.loop_facts import enclosing_loops
+from torch_spyre._inductor.pass_utils import IndirectSide
 from torch_spyre._inductor.scratchpad.plan_solver import TileAxis, TileSpec
-from torch_spyre._inductor.scheduler import (
-    CountedLoopSchedulerNode,
-    build_loop_scheduler_nodes,
-)
 from torch_spyre._inductor.wsr.span_overflow_hint_analysis import (
     ChunkingInfo,
     SpanOverflowTileLevel,
@@ -109,6 +108,30 @@ import torch_spyre._inductor.wsr.span_overflow_hint_analysis as soha
 
 _LAUNCH_JOBPLAN = "torch_spyre.execution.kernel_runner.launch_jobplan"
 _PREPARE_KERNEL = "torch_spyre.execution.kernel_runner.prepare_kernel"
+
+
+def rejects_nested_loops(test):
+    """Run ``test`` and expect the compile to be refused for its two-level loop.
+
+    The lowering builds one standalone loop per group and refuses a group with
+    more levels (#6088). The wrapped body is what the test did before the
+    refusal, kept so it can be restored when nested loops are supported; until
+    then it is expected to raise before reaching its assertions.
+
+    TODO: when #6088 is fixed, remove this decorator: the body is the positive
+    test.
+    """
+    import functools
+
+    @functools.wraps(test)
+    def wrapper(self, *args, **kwargs):
+        with self.assertRaisesRegex(
+            InductorError, r"nested loop tiling is not supported.*#6088"
+        ):
+            test(self, *args, **kwargs)
+
+    wrapper._expects_raise = True
+    return wrapper
 
 
 def _fixed_tiled_layout(shape, dtype=torch.float16):
@@ -150,6 +173,12 @@ def _default_read_writes_for_output(name, shape, layout):
     return SimpleNamespace(reads=set(), writes={_output_write_dep(name, shape, layout)})
 
 
+# Stands in for indirect_info_from_op(op) on an op with an indirect read.
+_GATHER_INFO = SimpleNamespace(load=IndirectSide(present=True))
+# Stands in for indirect_info_from_op(op) whose layout side sizes no symbol.
+_EMPTY_SIZES_INFO = SimpleNamespace(layout_side=IndirectSide(present=True))
+
+
 def _pointwise_op(shape, name="buf0"):
     """Return a real ComputedBuffer with a lightweight Pointwise mock."""
     data = MagicMock(spec=Pointwise)
@@ -165,6 +194,23 @@ def _pointwise_op(shape, name="buf0"):
         return_value=_default_read_writes_for_output(name, shape, layout)
     )
     return op
+
+
+def _overflowing_candidate():
+    """An output candidate whose span is twice the limit, for planner tests."""
+    return soha.SpanOverflowCandidate(
+        ChunkingInfo(
+            total_bytes=2 * MAX_SPAN_BYTES,
+            per_core_span=2 * MAX_SPAN_BYTES,
+            core_split_estimate=1,
+            selected_device_dim_size=_E2E_SHAPE[1],
+            selected_device_span_stride_elems=256 * 64,
+            selected_host_dim=1,
+            stick_elems=64,
+            reason="output span overflow",
+        ),
+        source="output",
+    )
 
 
 def _reduction_op(shape, reduction_ranges=(64,), name="buf0", reduction_type="sum"):
@@ -306,8 +352,12 @@ _E2E_SPLIT_COUNT = 5
 _E2E_TILE_SHAPE = [1, 1639, 256, 64]
 
 
-def _manual_h_hint_group(op, hint_id=1, split_count=_E2E_SPLIT_COUNT):
-    """Return the coarse-tile group produced by spyre_hint over dim H."""
+def _pretiled_h_group(op, hint_id=1, split_count=_E2E_SPLIT_COUNT):
+    """Return a hand-built one-level coarse-tile group splitting dim H.
+
+    It stands for a group a for_each_tile loop would have produced: the op
+    carries a ``DimHint`` over H, as an op that is already tiled does.
+    """
     hint = DimHint(
         dim_names=["H"],
         split_count=split_count,
@@ -317,24 +367,6 @@ def _manual_h_hint_group(op, hint_id=1, split_count=_E2E_SPLIT_COUNT):
     )
     op.dim_hints = [hint]
     return [([op], [(hint_id, sympy.Integer(split_count))])]
-
-
-def _scheduler_node_for_op(op, name):
-    """Return a minimal SchedulerNode mock wrapping one IR op."""
-    scheduler = MagicMock()
-    scheduler.name_to_fused_node = {}
-    scheduler.removed_ops = set()
-
-    snode = MagicMock(spec=SchedulerNode)
-    snode.scheduler = scheduler
-    snode.node = op
-    snode.get_name.return_value = name
-    snode.get_nodes.return_value = [snode]
-    snode.ancestors = set()
-    snode.min_order = 0
-    snode.max_order = 0
-    snode.unmet_dependencies = set()
-    return snode
 
 
 class TestSpanOverflowGroups(InductorTestCase):
@@ -576,8 +608,8 @@ class TestSpanOverflowGroups(InductorTestCase):
                 lambda layout, dep, indirect: list(producer_coords),
             ),
             patch(
-                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_sizes_from_op",
-                lambda op: {},
+                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_info_from_op",
+                lambda op: _EMPTY_SIZES_INFO,
             ),
             config.patch({"sencores": 8, "ignore_span_overflow_hints": False}),
         ):
@@ -718,8 +750,8 @@ class TestSpanOverflowGroups(InductorTestCase):
                 ],
             ),
             patch(
-                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_sizes_from_op",
-                lambda op: {},
+                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_info_from_op",
+                lambda op: _EMPTY_SIZES_INFO,
             ),
             config.patch({"sencores": 8, "ignore_span_overflow_hints": False}),
         ):
@@ -781,8 +813,8 @@ class TestSpanOverflowGroups(InductorTestCase):
                 ],
             ),
             patch(
-                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_sizes_from_op",
-                lambda op: {},
+                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_info_from_op",
+                lambda op: _EMPTY_SIZES_INFO,
             ),
             config.patch({"sencores": 8, "ignore_span_overflow_hints": False}),
         ):
@@ -843,8 +875,8 @@ class TestSpanOverflowGroups(InductorTestCase):
                 ],
             ),
             patch(
-                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_sizes_from_op",
-                lambda op: {},
+                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_info_from_op",
+                lambda op: _EMPTY_SIZES_INFO,
             ),
             patch(
                 "torch_spyre._inductor.wsr.coarse_tile_span_overflow._bmm_k_symbol",
@@ -915,8 +947,8 @@ class TestSpanOverflowGroups(InductorTestCase):
                 ],
             ),
             patch(
-                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_sizes_from_op",
-                lambda op: {},
+                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_info_from_op",
+                lambda op: _EMPTY_SIZES_INFO,
             ),
             config.patch({"sencores": 8, "ignore_span_overflow_hints": False}),
         ):
@@ -989,8 +1021,8 @@ class TestSpanOverflowGroups(InductorTestCase):
                 ],
             ),
             patch(
-                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_sizes_from_op",
-                lambda op: {},
+                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_info_from_op",
+                lambda op: _EMPTY_SIZES_INFO,
             ),
             config.patch({"sencores": 8, "ignore_span_overflow_hints": False}),
         ):
@@ -1034,8 +1066,8 @@ class TestSpanOverflowGroups(InductorTestCase):
                 ],
             ),
             patch(
-                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_sizes_from_op",
-                lambda op: {},
+                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_info_from_op",
+                lambda op: _EMPTY_SIZES_INFO,
             ),
             config.patch({"sencores": 8, "ignore_span_overflow_hints": False}),
         ):
@@ -1084,8 +1116,8 @@ class TestSpanOverflowGroups(InductorTestCase):
                 ],
             ),
             patch(
-                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_sizes_from_op",
-                lambda op: {},
+                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_info_from_op",
+                lambda op: _EMPTY_SIZES_INFO,
             ),
             config.patch({"sencores": 8, "ignore_span_overflow_hints": False}),
         ):
@@ -1193,8 +1225,8 @@ class TestSpanOverflowGroups(InductorTestCase):
                 ],
             ),
             patch(
-                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_sizes_from_op",
-                lambda op: {},
+                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_info_from_op",
+                lambda op: _EMPTY_SIZES_INFO,
             ),
             config.patch({"sencores": 8, "ignore_span_overflow_hints": False}),
         ):
@@ -1239,8 +1271,8 @@ class TestSpanOverflowGroups(InductorTestCase):
                 ],
             ),
             patch(
-                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_sizes_from_op",
-                lambda op: {},
+                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_info_from_op",
+                lambda op: _EMPTY_SIZES_INFO,
             ),
             config.patch({"sencores": 8, "ignore_span_overflow_hints": False}),
         ):
@@ -1315,8 +1347,8 @@ class TestSpanOverflowGroups(InductorTestCase):
                 host_coords,
             ),
             patch(
-                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_sizes_from_op",
-                lambda op: {},
+                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_info_from_op",
+                lambda op: _EMPTY_SIZES_INFO,
             ),
             config.patch({"sencores": 8, "ignore_span_overflow_hints": False}),
         ):
@@ -1374,8 +1406,8 @@ class TestSpanOverflowGroups(InductorTestCase):
                 host_coords,
             ),
             patch(
-                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_sizes_from_op",
-                lambda op: {},
+                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_info_from_op",
+                lambda op: _EMPTY_SIZES_INFO,
             ),
             config.patch({"sencores": 8, "ignore_span_overflow_hints": False}),
         ):
@@ -1474,8 +1506,8 @@ class TestSpanOverflowGroups(InductorTestCase):
                 ],
             ),
             patch(
-                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_sizes_from_op",
-                lambda op: {},
+                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_info_from_op",
+                lambda op: _EMPTY_SIZES_INFO,
             ),
             config.patch({"sencores": 8, "ignore_span_overflow_hints": False}),
         ):
@@ -1542,8 +1574,8 @@ class TestSpanOverflowGroups(InductorTestCase):
                 host_coords,
             ),
             patch(
-                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_sizes_from_op",
-                lambda op: {},
+                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_info_from_op",
+                lambda op: _EMPTY_SIZES_INFO,
             ),
             config.patch({"sencores": 8, "ignore_span_overflow_hints": False}),
         ):
@@ -1608,8 +1640,8 @@ class TestSpanOverflowGroups(InductorTestCase):
                 ],
             ),
             patch(
-                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_sizes_from_op",
-                lambda op: {},
+                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_info_from_op",
+                lambda op: _EMPTY_SIZES_INFO,
             ),
             config.patch({"sencores": 8, "ignore_span_overflow_hints": False}),
         ):
@@ -1731,8 +1763,8 @@ class TestSpanOverflowGroups(InductorTestCase):
                 ],
             ),
             patch(
-                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_sizes_from_op",
-                lambda op: {},
+                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_info_from_op",
+                lambda op: _EMPTY_SIZES_INFO,
             ),
             patch(
                 "torch_spyre._inductor.wsr.coarse_tile_span_overflow._bmm_k_symbol",
@@ -1895,8 +1927,8 @@ class TestSpanOverflowGroups(InductorTestCase):
                 ],
             ),
             patch(
-                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_sizes_from_op",
-                lambda op: {},
+                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_info_from_op",
+                lambda op: _EMPTY_SIZES_INFO,
             ),
             config.patch({"sencores": 8, "ignore_span_overflow_hints": False}),
         ):
@@ -1908,9 +1940,9 @@ class TestSpanOverflowGroups(InductorTestCase):
             ):
                 _apply_span_overflow(_graph([producer, matmul1, matmul2]))
 
-    def test_k_only_plan_rejects_manually_tiled_producer(self):
+    def test_k_only_plan_rejects_loop_tiled_producer(self):
         producer = _pointwise_op(_E2E_SHAPE, name="buf0")
-        _manual_h_hint_group(producer)
+        _pretiled_h_group(producer)
         bmm = _reduction_op(
             _E2E_SHAPE,
             name="buf1",
@@ -2067,8 +2099,8 @@ class TestSpanOverflowGroups(InductorTestCase):
                 ],
             ),
             patch(
-                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_sizes_from_op",
-                lambda op: {},
+                "torch_spyre._inductor.wsr.coarse_tile_span_overflow.indirect_info_from_op",
+                lambda op: _EMPTY_SIZES_INFO,
             ),
             config.patch({"sencores": 4, "ignore_span_overflow_hints": False}),
         ):
@@ -2086,18 +2118,18 @@ class TestSpanOverflowGroups(InductorTestCase):
         self.assertEqual(restickify_weight.dim_hints[0].loop_var, sympy.Symbol("d0"))
         self.assertEqual(lm_head_bmm.dim_hints[0].loop_var, sympy.Symbol("d1"))
 
-    def test_manually_hinted_producer_blocks_auto_tiled_consumer(self):
-        """A user spyre_hint on a producer must also guard its auto-tiled consumer.
+    def test_loop_tiled_producer_blocks_auto_tiled_consumer(self):
+        """A for_each_tile-tiled producer must also guard its auto-tiled consumer.
 
         auto_tiled_producers only tracks producers this pass tiles itself.
-        assign_dim_hints runs earlier and leaves dim_hints set on any
-        manually-hinted op, so a consumer this pass independently decides to
-        auto-tile must also be checked against those -- reading a manually
-        tiled producer has the exact same unsynchronized-loop-nest risk as
-        reading one this pass auto-tiled itself.
+        splice_while_loops runs earlier and leaves dim_hints set on every op a
+        for_each_tile loop tiles, so a consumer this pass independently
+        decides to auto-tile must also be checked against those -- reading a
+        loop-tiled producer has the exact same unsynchronized-loop-nest risk
+        as reading one this pass auto-tiled itself.
         """
         producer = _pointwise_op(_E2E_SHAPE, name="buf1")
-        _manual_h_hint_group(producer)  # simulates a user spyre_hint
+        _pretiled_h_group(producer)  # simulates a for_each_tile loop
 
         consumer = _pointwise_op(_E2E_SHAPE, name="buf0")
         consumer.get_read_writes = MagicMock(
@@ -2205,10 +2237,10 @@ class TestSpanOverflowGroups(InductorTestCase):
         self.assertEqual(groups[0][0], [unhinted_op])
         self.assertEqual(getattr(hinted_op, "dim_hints")[0].hint_id, 1)
 
-    def test_ignore_wsr_hints_config_suppresses_groups(self):
+    def test_ignore_span_overflow_hints_config_suppresses_groups(self):
         op = _pointwise_op(_E2E_SHAPE)
 
-        with config.patch({"sencores": 4, "ignore_wsr_hints": True}):
+        with config.patch({"sencores": 4, "ignore_span_overflow_hints": True}):
             groups = _run_span_overflow_groups(op)
 
         self.assertEqual(groups, [])
@@ -2243,16 +2275,75 @@ class TestSpanOverflowPointwisePlannerAndAdapter(InductorTestCase):
             with self.assertRaisesRegex(Unsupported, "no combined split"):
                 plan_span_overflow_tile(op, max_cores=1)
 
-    def test_planner_skips_pointwise_with_indirect_reads(self):
+    def test_gather_candidates_move_to_data_dims(self):
+        # The index is read over H, the dim whose coordinate overflows, so the
+        # candidate moves to L, the only data dim other than the stick dim D,
+        # keeping its span.
         op = _pointwise_op(_E2E_SHAPE)
+        h = sympy.Symbol("h")
+        writes = op.get_read_writes.return_value.writes
+        op.get_read_writes.return_value = SimpleNamespace(
+            reads={MemoryDep("idx", h, (h,), (_E2E_SHAPE[1],))}, writes=writes
+        )
+        overflow = _overflowing_candidate()
 
-        with patch(
-            "torch_spyre._inductor.wsr.span_overflow_hint_analysis.indirect_info_from_op",
-            return_value=({"arg1"}, {}, {sympy.Symbol("indirect0"): 8}),
+        with (
+            patch.object(
+                soha,
+                "indirect_info_from_op",
+                return_value=SimpleNamespace(
+                    load=IndirectSide(present=True, names=frozenset({"idx"})),
+                ),
+            ),
+            patch.object(soha, "_stick_host_dim", return_value=3),
         ):
-            plan = plan_span_overflow_tile(op, max_cores=4)
+            candidates = soha._gather_data_dim_candidates(op, [overflow])
 
-        self.assertIsNone(plan)
+        self.assertEqual([c.chunking_info.selected_host_dim for c in candidates], [2])
+        self.assertEqual(candidates[0].chunking_info.per_core_span, 2 * MAX_SPAN_BYTES)
+
+    def test_indirect_access_planned_only_for_pointwise(self):
+        # A gather is an indirect read inside a Pointwise op and is planned
+        # here; any other indirect-access op keeps its own lowering path.
+        with patch.object(soha, "_has_indirect_reads", return_value=True):
+            self.assertIsNone(
+                plan_span_overflow_tile(_reduction_op(_E2E_SHAPE), max_cores=4)
+            )
+            with (
+                patch.object(
+                    soha,
+                    "_output_span_candidates_from_op",
+                    return_value=[_overflowing_candidate()],
+                ),
+                patch.object(
+                    soha, "_plan_indirect_access_tile", return_value=None
+                ) as planned,
+            ):
+                plan_span_overflow_tile(_pointwise_op(_E2E_SHAPE), max_cores=4)
+
+        planned.assert_called_once()
+
+    def test_plain_pointwise_reaches_cost_search_without_work_division_check(self):
+        # The work-division check and the exact tile count apply to indirect
+        # access only; an ordinary overflowing Pointwise op must still reach
+        # the shared cost search directly.
+        op = _pointwise_op(_E2E_SHAPE)
+        overflowing = _overflowing_candidate()
+
+        with (
+            patch.object(
+                soha, "_output_span_candidates_from_op", return_value=[overflowing]
+            ),
+            patch.object(soha, "_has_indirect_reads", return_value=False),
+            patch.object(soha, "fits_span_without_tiling") as fits,
+            patch.object(
+                soha, "_search_min_cost_tile_plan", return_value=None
+            ) as search,
+        ):
+            plan_span_overflow_tile(op, max_cores=32)
+
+        fits.assert_not_called()
+        search.assert_called_once()
 
     def test_reduction_output_planner_selects_dim_and_split_count(self):
         op = _reduction_op(_E2E_SHAPE)
@@ -3830,7 +3921,7 @@ class TestSpanOverflowPointwisePlannerAndAdapter(InductorTestCase):
 
         with patch(
             "torch_spyre._inductor.wsr.span_overflow_hint_analysis.indirect_info_from_op",
-            return_value=({"arg1"}, {}, {sympy.Symbol("indirect0"): 8}),
+            return_value=_GATHER_INFO,
         ):
             plan = plan_span_overflow_tile(op, max_cores=4)
 
@@ -3850,7 +3941,7 @@ class TestSpanOverflowPointwisePlannerAndAdapter(InductorTestCase):
         with (
             patch(
                 "torch_spyre._inductor.wsr.span_overflow_hint_analysis.indirect_info_from_op",
-                return_value=({"arg0"}, {}, {sympy.Symbol("indirect0"): 8}),
+                return_value=_GATHER_INFO,
             ),
             patch(
                 "torch_spyre._inductor.wsr.span_overflow_hint_analysis._input_read_deps",
@@ -4063,13 +4154,13 @@ class TestSpanOverflowPointwisePlannerAndAdapter(InductorTestCase):
         with config.patch({"sencores": 4, "ignore_span_overflow_hints": False}):
             graph = _graph([op])
             groups = _apply_span_overflow(graph)
-            coarse_tile_post_stickify(graph, groups)
+            tile_groups(graph, groups)
 
         self.assertEqual(list(op.data.ranges), _E2E_TILE_SHAPE)
         self.assertEqual(list(op.layout.size), _E2E_TILE_SHAPE)
-        self.assertEqual(op.loop_info.loop_count, [sympy.Integer(_E2E_SPLIT_COUNT)])
-        self.assertEqual(op.loop_info.loop_tiled_dims, [[1]])
-        self.assertEqual(op.loop_info.loop_tiled_reduction_dims, [[]])
+        self.assertEqual(op.loop_member.loop_count, [sympy.Integer(_E2E_SPLIT_COUNT)])
+        self.assertEqual(op.loop_member.loop_tiled_dims, [[1]])
+        self.assertEqual(op.loop_member.loop_tiled_reduction_dims, [[]])
 
     def test_combined_plan_reaches_coarse_tile_planner(self):
         bmm = _reduction_op(
@@ -4113,6 +4204,10 @@ class TestSpanOverflowPointwisePlannerAndAdapter(InductorTestCase):
                 _out_coords_for_bhld,
             ),
             patch(
+                "torch_spyre._inductor.wsr.loop_tiling_common.op_out_coords",
+                _out_coords_for_bhld,
+            ),
+            patch(
                 "torch_spyre._inductor.wsr.coarse_tile_span_overflow._bmm_k_symbol",
                 return_value=sympy.Symbol("k"),
             ),
@@ -4126,6 +4221,11 @@ class TestSpanOverflowPointwisePlannerAndAdapter(InductorTestCase):
                 "_loop_var_to_reduction_ranges_pos",
                 return_value=0,
             ),
+            patch(
+                "torch_spyre._inductor.wsr.loop_tiling_common."
+                "_loop_var_to_reduction_ranges_pos",
+                return_value=0,
+            ),
             config.patch(
                 {
                     "sencores": 8,
@@ -4135,7 +4235,6 @@ class TestSpanOverflowPointwisePlannerAndAdapter(InductorTestCase):
             ),
         ):
             groups = _apply_span_overflow(graph)
-            coarse_plan = plan_coarse_tile_groups(graph.operations, groups)
 
         self.assertEqual(groups[0][0], [bmm])
         self.assertEqual(
@@ -4143,10 +4242,6 @@ class TestSpanOverflowPointwisePlannerAndAdapter(InductorTestCase):
             [sympy.Integer(5), sympy.Integer(4)],
         )
         self.assertEqual([hint.is_reduction for hint in bmm.dim_hints], [False, True])
-        info = coarse_plan[id(bmm)]
-        self.assertEqual(info.loop_count, [sympy.Integer(5), sympy.Integer(4)])
-        self.assertEqual(info.loop_tiled_dims, [[1], []])
-        self.assertEqual(info.loop_tiled_reduction_dims, [[], [0]])
         self.assertEqual(list(bmm.data.ranges), [1, 20, 16, 64])
         self.assertEqual(list(bmm.data.reduction_ranges), [256])
 
@@ -4172,6 +4267,29 @@ class TestSpanOverflowAdditionalPlannerCases(InductorTestCase):
         self.assertEqual(symbol_to_dim[b], 0)
         self.assertEqual(symbol_to_dim[s], 1)
         self.assertNotIn(sympy.Integer(0), symbol_to_dim)
+
+    def test_post_tile_layout_follows_permuted_host_strides(self):
+        """The validated tile layout is the one ``_divide_ranges`` applies: on
+        a permuted buffer its strides are ``compute_tile_stride``'s, not the
+        contiguous ones, and its device layout follows them."""
+        dtype = torch.float16
+        size, stride, order = [8, 8, 64, 512], [32768, 262144, 512, 1], [0, 1, 2, 3]
+        layout = FixedTiledLayout(
+            "spyre:0",
+            dtype,
+            [sympy.Integer(s) for s in size],
+            [sympy.Integer(s) for s in stride],
+            SpyreTensorLayout(size, stride, dtype, order),
+        )
+
+        tiled = soha._post_tile_layout_for_splits(layout, {0: 2}, "op", 3)
+
+        tile_size, tile_stride = [4, 8, 64, 512], [32768, 131072, 512, 1]
+        self.assertEqual([int(s) for s in tiled.stride], tile_stride)
+        self.assertEqual(
+            tiled.device_layout,
+            SpyreTensorLayout(tile_size, tile_stride, dtype, order),
+        )
 
     def test_single_reduction_dim_output_controlled_input_span_plans(self):
         op = _reduction_op((4_194_304,), reduction_ranges=(64,))
@@ -4881,7 +4999,7 @@ class TestSpanOverflowAdditionalPlannerCases(InductorTestCase):
         with patch.object(
             soha,
             "indirect_info_from_op",
-            return_value=({"arg0"}, {}, {sympy.Symbol("indirect0"): 8}),
+            return_value=_GATHER_INFO,
         ):
             plan = plan_span_overflow_tile(op, max_cores=4)
 
@@ -5254,10 +5372,13 @@ class TestSpanOverflowGenericReductionRangeTiling(InductorTestCase):
                     op, ((0, 2, True),), [_SPAN_OVERFLOW_HINT_ID]
                 )
                 levels = [(_SPAN_OVERFLOW_HINT_ID, sympy.Integer(2))]
-                plan = plan_coarse_tile_groups([op], [([op], levels)])
-                _apply_plan([op], (0,), levels, {op.get_operation_name(): 0}, plan)
-                self.assertEqual(op.loop_info.loop_count, [2])
-                self.assertEqual(op.loop_info.loop_tiled_reduction_dims, [[tiled_pos]])
+                # One level only: the lowering refuses a nest, so the plan's position
+                # and the divide are checked directly.
+                (group,) = build_loop_tiling_plan([op], [([op], levels)]).groups
+                (planned,) = group.ops
+                self.assertEqual(group.trip_count, 2)
+                self.assertEqual(planned.tiled, TiledDim(tiled_pos, True))
+                _divide_reduction_ranges(op, sympy.Integer(2), [planned.tiled.position])
                 self.assertEqual([int(r) for r in op.data.reduction_ranges], expected)
 
     def test_output_only_overflow_on_reduction_op_is_not_a_reduction_tile(self):
@@ -5563,7 +5684,7 @@ class TestSpanOverflowLargeShapeContract(InductorTestCase):
                 auto_graph = _graph([auto_op])
                 auto_groups = _apply_span_overflow(auto_graph)
                 manual_graph = _graph([manual_op])
-                manual_groups = _manual_h_hint_group(manual_op)
+                manual_groups = _pretiled_h_group(manual_op)
 
                 self.assertEqual(len(auto_groups), 1)
                 self.assertEqual(len(manual_groups), 1)
@@ -5577,47 +5698,32 @@ class TestSpanOverflowLargeShapeContract(InductorTestCase):
                 self.assertEqual(auto_op.dim_hints[0].loop_var, sympy.Symbol("h"))
                 self.assertEqual(manual_op.dim_hints[0].loop_var, sympy.Symbol("h"))
 
-                # Layer 3: coarse_tile stamps identical per-tile IR shape.
-                coarse_tile_post_stickify(auto_graph, auto_groups)
-                coarse_tile_post_stickify(manual_graph, manual_groups)
+                # Layer 3: the lowering stamps identical per-tile IR shape.
+                tile_groups(auto_graph, auto_groups)
+                tile_groups(manual_graph, manual_groups)
 
         self.assertEqual(list(auto_op.data.ranges), _E2E_TILE_SHAPE)
         self.assertEqual(list(manual_op.data.ranges), _E2E_TILE_SHAPE)
         self.assertEqual(list(auto_op.layout.size), _E2E_TILE_SHAPE)
         self.assertEqual(list(manual_op.layout.size), _E2E_TILE_SHAPE)
-        self.assertEqual(auto_op.loop_info.loop_count, [sympy.Integer(5)])
-        self.assertEqual(manual_op.loop_info.loop_count, [sympy.Integer(5)])
-        self.assertEqual(auto_op.loop_info.loop_tiled_dims, [[1]])
-        self.assertEqual(manual_op.loop_info.loop_tiled_dims, [[1]])
-        self.assertEqual(auto_op.loop_info.loop_tiled_reduction_dims, [[]])
-        self.assertEqual(manual_op.loop_info.loop_tiled_reduction_dims, [[]])
+        self.assertEqual(auto_op.loop_member.loop_count, [sympy.Integer(5)])
+        self.assertEqual(manual_op.loop_member.loop_count, [sympy.Integer(5)])
+        self.assertEqual(auto_op.loop_member.loop_tiled_dims, [[1]])
+        self.assertEqual(manual_op.loop_member.loop_tiled_dims, [[1]])
+        self.assertEqual(auto_op.loop_member.loop_tiled_reduction_dims, [[]])
+        self.assertEqual(manual_op.loop_member.loop_tiled_reduction_dims, [[]])
 
-        # Layer 4: scheduler wrapping sees the same counted loop on both paths.
-        created = []
-
-        def fake_create(snodes, loop_count):
-            node = MagicMock(spec=CountedLoopSchedulerNode)
-            node.snodes = snodes
-            node.loop_count = loop_count
-            node.get_nodes.return_value = snodes
-            node.get_name.return_value = "_".join(n.get_name() for n in snodes)
-            node.scheduler = snodes[0].scheduler
-            created.append(node)
-            return node
-
-        auto_snode = _scheduler_node_for_op(auto_op, "auto_snode")
-        manual_snode = _scheduler_node_for_op(manual_op, "manual_snode")
-        with patch.object(
-            CountedLoopSchedulerNode, "create", staticmethod(fake_create)
-        ):
-            auto_wrapped = build_loop_scheduler_nodes([auto_snode])
-            manual_wrapped = build_loop_scheduler_nodes([manual_snode])
-
-        self.assertEqual(len(auto_wrapped), 1)
-        self.assertEqual(len(manual_wrapped), 1)
-        self.assertEqual(created[0].loop_count, sympy.Integer(5))
-        self.assertEqual(created[1].loop_count, sympy.Integer(5))
-        self.assertEqual(auto_wrapped[0].loop_count, manual_wrapped[0].loop_count)
+        # Layer 4: the readers after the lowering see the same counted loop on both
+        # paths (``enclosing_loops`` reads the lowering's record until the nodes
+        # are built).
+        for op in (auto_op, manual_op):
+            (level,) = enclosing_loops(op)
+            self.assertEqual(level.trip_count, sympy.Integer(5))
+            self.assertEqual(level.tiled_dims, (1,))
+        self.assertEqual(
+            [x.group_path for x in enclosing_loops(auto_op)],
+            [x.group_path for x in enclosing_loops(manual_op)],
+        )
 
 
 def _forced_span_plan_on_dim1(split_count, expect_size):
@@ -5721,10 +5827,7 @@ def _forced_span_plan(shape, levels):
 def _forced_reduction_range_plan(split_count, reduction_size, output_split=None):
     """Force a non-matmul Reduction onto a reduction-range tile plan.
 
-    The automatic-span-overflow analogue of the manual
-    ``spyre_hint(expected_reduction_dims=...)`` tests in
-    ``test_coarse_tile_e2e.py``: it drives the *planner output*
-    (``is_reduction=True``), so the full
+    It drives the *planner output* (``is_reduction=True``), so the full
     ``span_overflow_groups -> coarse_tile -> identity-fill/combine/drain``
     path runs for a plain sum/max/min and its result is checked against CPU.
 
@@ -5850,8 +5953,8 @@ class TestSpanOverflowPointwiseCodegen(InductorTestCase):
     #   "writer-advance check failed for 'coarse_tile_copy_buf1' -- level 0
     #    tiles output dims [1] but output_tiled_dims has no extents for that
     #    level, so its write pointer would not advance there."
-    # _insert_copy_op keyed the synthesized copy-out writer's per-level
-    # extents by RAW dim index, while _tiled_dims_for_dep matched those keys
+    # (Legacy transform, deleted in stage 7a.6.) Its copy-out writer keyed the
+    # per-level extents by RAW dim index, while the dep matcher matched those keys
     # against the SQUEEZED dN symbols of dep.index. This group's terminal
     # reduction has output [1, 20] -> divided [1, 4]; the leading unit dim is
     # squeezed away, so the raw key 1 matched no symbol, output_tiled_dims
@@ -6137,6 +6240,7 @@ class TestSpanOverflowPointwiseCodegen(InductorTestCase):
             "ignore_span_overflow_hints": False,
         }
     )
+    @rejects_nested_loops
     def test_reduction_multilevel_codegen_contains_nested_auto_loop_specs(self):
         x = torch.randn(20, 16, 64, dtype=torch.float16).to("spyre")
 
@@ -6260,6 +6364,7 @@ class TestSpanOverflowPointwiseCodegen(InductorTestCase):
             "ignore_span_overflow_hints": False,
         }
     )
+    @rejects_nested_loops
     def test_generic_combined_output_and_reduction_range_codegen(self):
         # Both an output dim and the reduced axis overflow -> a nested plan
         # (outer output level, inner reduction level), the same shape as BMM's
@@ -6482,10 +6587,8 @@ class TestSpanOverflowNumericValidation(InductorTestCase):
     regression test. These tests close that gap for both the matmul case and
     the non-matmul-reduction case this change adds.
 
-    No kernel-launch mocking here (unlike ``test_coarse_tile_e2e.py``'s
-    codegen-only tests) -- ``compare_with_cpu`` runs the compiled function for
-    real, the same pattern ``test_coarse_tile_e2e.py`` already uses for its
-    own real numeric tests (e.g. ``test_hint_matmul_row_tiling``).
+    No kernel-launch mocking here, unlike the codegen-only tests above --
+    ``compare_with_cpu`` runs the compiled function for real.
     """
 
     @config.patch(
@@ -6725,7 +6828,15 @@ class TestSpanOverflowNumericValidation(InductorTestCase):
             ((1, 17, 16, 64), ((1, 17),)),
         ):
             with self.subTest(shape=shape, levels=levels):
-                self._assert_unit_tiling_matches_cpu(shape, levels)
+                if len(levels) > 1:
+                    # TODO(#6088): a two-level group is refused; this becomes a
+                    # positive case when nested loops are supported.
+                    with self.assertRaisesRegex(
+                        InductorError, r"nested loop tiling is not supported.*#6088"
+                    ):
+                        self._assert_unit_tiling_matches_cpu(shape, levels)
+                else:
+                    self._assert_unit_tiling_matches_cpu(shape, levels)
 
     @config.patch(
         {
@@ -6751,9 +6862,19 @@ class TestSpanOverflowNumericValidation(InductorTestCase):
             with self.subTest(out_shape=out_shape, levels=levels):
                 torch.manual_seed(0xAFFE)
                 x = torch.randn(in_shape, dtype=torch.float16)
-                self._assert_forced_tiling_matches_cpu(
-                    lambda x: x.sum(dim=0), (x,), out_shape, levels
-                )
+                if len(levels) > 1:
+                    # TODO(#6088): a two-level group is refused; this becomes a
+                    # positive case when nested loops are supported.
+                    with self.assertRaisesRegex(
+                        InductorError, r"nested loop tiling is not supported.*#6088"
+                    ):
+                        self._assert_forced_tiling_matches_cpu(
+                            lambda x: x.sum(dim=0), (x,), out_shape, levels
+                        )
+                else:
+                    self._assert_forced_tiling_matches_cpu(
+                        lambda x: x.sum(dim=0), (x,), out_shape, levels
+                    )
 
     # The three Reduction-producer directions below execute a group whose
     # PRODUCER is a tiled reduction reading a full-size buffer (a graph input).
@@ -7353,6 +7474,7 @@ class TestSpanOverflowNumericValidation(InductorTestCase):
             "ignore_span_overflow_hints": False,
         }
     )
+    @rejects_nested_loops
     def test_generic_combined_output_and_reduction_range_numeric(self):
         """A nested plan -- outer output-dim level + inner reduction-range
         level -- on a plain ``sum``, executed for real and compared to CPU.
@@ -7498,6 +7620,49 @@ class TestSpanOverflowNumericValidation(InductorTestCase):
             ):
                 run_and_get_code(cfn, x)
 
+    @config.patch({"sencores": 4, "ignore_span_overflow_hints": False})
+    @patch(
+        "torch_spyre._inductor.wsr.span_overflow_hint_analysis.MAX_SPAN_BYTES",
+        64 * 1024,
+    )
+    @rejects_nested_loops
+    def test_permuted_same_size_dims_tile_numeric(self):
+        """Span-overflow tiling of a permuted buffer whose two leading dims have
+        the same size, which the stick tile count ceil(512/64) = 8 also equals.
+
+        Host strides (32768, 262144, 512, 1): neither size-8 dim has its
+        contiguous stride, so the device layout can only be resized by the
+        buffer's own strides.  Resizing by contiguous strides shrank the wrong
+        device dim and gave wrong results.
+
+        The planner reaches that coincidence only with a two-level plan (a 64 KB
+        limit gives ``[4, 4]``); no one-level plan of this buffer has a tile count
+        of 8 (measured: ``[4]`` at 512 KB, ``[2]`` from 1 MB). The nested loop is
+        refused (#6088), so this regression has no coverage until that is fixed:
+        ``test_span_overflow_gate.py::test_a_forced_one_level_plan_of_a_buffer_is_right``
+        covers the permuted buffer at 4 tiles, and ``test_span_overflow_loop_terms.py``'s
+        ``test_a_permuted_buffer_tiled_eight_ways_uses_its_own_stride`` the
+        coincidence at one level.
+        """
+        torch.manual_seed(0xAFFE)
+        x = torch.randn(8, 8, 64, 512, dtype=torch.float16).permute(1, 0, 2, 3)
+
+        def fn(x):
+            return torch.abs(x) + 1
+
+        def assert_tiled(src):
+            self.assertIn("LoopSpec(", src)
+
+        compare_with_cpu(
+            fn,
+            x,
+            run_compile=True,
+            run_eager=False,
+            source_check=assert_tiled,
+            atol=0.05,
+            rtol=0.05,
+        )
+
 
 class TestReadDistanceDrop(InductorTestCase):
     """Device-free tests for the discovery-path read-distance filter.
@@ -7566,6 +7731,28 @@ class TestReadDistanceDrop(InductorTestCase):
                 )
             )
 
+    def test_an_uneven_count_is_judged_by_the_untiled_span(self):
+        # The validator divides exactly, so a count that does not divide its
+        # range (#741 stage 2) is judged untiled: 6 tiles of 1366 rows over an
+        # extent of 8195 would read less than the 5 that fit, yet relieve
+        # nothing. That assertion is the guard: the validator fails open, so
+        # without the untiled judgment it would accept the count.
+        overflowing = _pointwise_op(_E2E_SHAPE)
+        uneven = TileSpec((TileAxis(host_dim=1, count=6),))
+        with config.patch({"sencores": 4}):
+            self.assertFalse(_spec_within_read_distance(overflowing, uneven, 4))
+        # And on an op whose untiled read fits, an uneven count fits too. The
+        # fail-open validator would accept it as well; this only keeps the
+        # untiled judgment from refusing what fits.
+        fitting = _pointwise_op((1, 10, 256, 64), name="fits")
+        with config.patch({"sencores": 4}):
+            self.assertTrue(_spec_within_read_distance(fitting, TileSpec(), 4))
+            self.assertTrue(
+                _spec_within_read_distance(
+                    fitting, TileSpec((TileAxis(host_dim=1, count=3),)), 4
+                )
+            )
+
 
 class TestSpanOverflowMutationE2E(InductorTestCase):
     """Span-overflow auto-tiling on a post-stickify mutation (no spyre_hint)."""
@@ -7582,61 +7769,13 @@ class TestSpanOverflowMutationE2E(InductorTestCase):
         }
     )
     def test_span_overflow_mutation_case_external_input_layout_mismatch(self):
-        """Originally a regression repro for the Case 2/"Case 3"
-        layout-reconciliation gap; now an xfail for a separate, deeper,
-        pre-existing bug this task's fix newly exposes on this exact op.
+        """``x + y`` with ``x`` a transposed (non-contiguous) view, tiled by automatic
+        span-overflow planning; the compiled result matches the CPU.
 
-        Task 2 (this task) deleted the direct-mutation Case 2/"Case 3"
-        branch in `_propagate_tiled_op` entirely, so every cross-loop-group
-        write -- including this test's -- now takes the `_insert_copy_op`
-        path unconditionally. That fix *is* correct and closes the gap this
-        test originally targeted: `TestCoarseTileBufferPropagation`'s
-        `test_case2_condition_now_produces_copy_op` unit test directly
-        confirms the old Case 2 branch's code no longer exists and the
-        copy-op path is taken instead. A control probe run without any
-        divergent input layout at all (plain contiguous `x`/`y`, same
-        shapes, same span-overflow trigger) confirms the external-input-
-        layout-mismatch scenario is no longer what's failing here.
-
-        What still fails: `_insert_copy_op`'s interaction with a
-        post-stickify, span-overflow-scaled `full_buf` has its own,
-        independent, pre-existing addressing bug in `superdsc.py`'s per-arg
-        `device_size`/`device_coordinates` handling -- confirmed present on
-        the *pre-Task-2* code too, via a second control probe that forces a
-        real inside-consumer (so the OLD Case 2/"Case 3" branch does not
-        apply and the OLD code already takes the Case 1 copy-op path) on
-        this same post-stickify span-overflow setup: it fails the same way
-        (~87% mismatch) with zero divergent input layouts. This is the same
-        general class of latent Case-1-copy-path bug flagged as "item 4,
-        out of scope" in task-1-report.md (there triggered by a 3-input
-        case); here it's shown to need neither 3 inputs nor a divergent
-        layout, only `_insert_copy_op` + post-stickify span-overflow with
-        `loop_count > 1`. It was never exercised end to end before because,
-        pre-Task-2, an op with no inside consumers and no loop-internal
-        input (this test's exact shape) always took Case 2 instead, and no
-        other post-stickify span-overflow e2e test in this file forces
-        Case 1 with `loop_count > 1`.
-
-        This bug is in `_insert_copy_op`/`superdsc.py` addressing, not in
-        the Case 2/"Case 3" deletion this task performs, and is out of this
-        task's scope (its fix would require changes to `superdsc.py`, not
-        listed in this task's file scope). Per this task's explicit
-        instructions, this test stays `@unittest.expectedFailure` -- do not
-        un-xfail a test that still fails, and do not reinstate any form of
-        the deleted Case 2/"Case 3" branch as a workaround.
-
-        Confirmed failure mode (current code, post-Task-2 fix): 15779/16384
-        elements (96.3%) mismatch at atol=0.01/rtol=0.01, max abs diff
-        ~6.74 -- still far outside fp16 rounding noise, but a different
-        mismatch count/magnitude than the pre-fix 12221/16384 (74.6%),
-        max abs diff ~5.89 recorded in task-1-report.md, consistent with a
-        different root cause now being hit.
-
-        MAX_SPAN_BYTES is patched down so a small tensor triggers automatic
-        span-overflow tiling without needing a multi-hundred-MB real
-        allocation (technique matches
-        test_span_overflow_hint_analysis.py's TestSpanOverflowNumericValidation
-        class).
+        MAX_SPAN_BYTES is patched down so a small tensor triggers span-overflow
+        tiling without a multi-hundred-MB allocation (the technique of
+        ``TestSpanOverflowNumericValidation``). The operand layouts differ, so the
+        copy-out of the tiled op has to reconcile them.
         """
         from unittest.mock import patch as patch2
 
@@ -7674,6 +7813,7 @@ class TestAutoSpanOverflowBmmE2E(InductorTestCase):
             "enable_reduction_tiling": True,
         }
     )
+    @rejects_nested_loops
     def test_auto_span_overflow_bmm_combined_correct(self):
         """Automatic span planning selects output+K tiling without spyre_hint."""
         B, M, K, N = 1, 128, 512, 32
@@ -7725,6 +7865,7 @@ class TestAutoSpanOverflowBmmE2E(InductorTestCase):
         self.assertTrue(source_codes)
         return source_codes[0]
 
+    @rejects_nested_loops
     def test_auto_span_overflow_bmm_combined_loopspec(self):
         """Automatic M+K planning emits the expected nested loop counts."""
         src = self._auto_span_overflow_bmm_source(enable_reduction_tiling=True)
@@ -7751,3 +7892,36 @@ class TestAutoSpanOverflowBmmE2E(InductorTestCase):
             "no combined split.*makes all spans fit",
         ):
             self._auto_span_overflow_bmm_source(enable_reduction_tiling=False)
+
+
+class TestCompareWithCpuSourceCheck(InductorTestCase):
+    """``compare_with_cpu(..., source_check=fn)`` calls ``fn`` with the generated code.
+
+    Many tests in this file pass a ``source_check`` (the ``LoopSpec`` and ``count=``
+    assertions of ``_assert_forced_tiling_matches_cpu``). The helper once compared
+    ``device == "spyre"`` where ``device`` is a ``torch.device``, which is ``False``,
+    so none of them ran. These pin that it runs."""
+
+    @staticmethod
+    def _run(source_check):
+        x = torch.randn(64, 64, dtype=torch.float16)
+        compare_with_cpu(
+            lambda x: x + 1,
+            x,
+            run_compile=True,
+            run_eager=False,
+            source_check=source_check,
+        )
+
+    def test_source_check_is_called_with_the_generated_code(self):
+        seen = []
+        self._run(seen.append)
+        self.assertEqual(len(seen), 1)
+        self.assertIn("OpSpec(", seen[0])
+
+    def test_a_failing_source_check_fails_the_test(self):
+        def refuse(source):
+            raise AssertionError("source_check ran")
+
+        with self.assertRaisesRegex(AssertionError, "source_check ran"):
+            self._run(refuse)

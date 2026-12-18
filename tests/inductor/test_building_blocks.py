@@ -18,12 +18,14 @@ import sys
 import unittest
 from unittest import mock
 
+import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch._dynamo.utils import counters
 
 from torch_spyre._inductor.wsr.for_each_tile import for_each_tile
-from torch._inductor.utils import run_and_get_code
+from torch._inductor.utils import fresh_cache, run_and_get_code
 from torch_spyre._C import SpyreTensorLayout, get_device_dtype
 from torch_spyre._inductor import spyre_hint  # noqa: F401
 from torch_spyre._inductor import config
@@ -396,6 +398,57 @@ class TestBuildingBlocks(unittest.TestCase):
         self.assertEqual(sum(source.count("LoopSpec(") for source in sources), 1)
         self.assertNotIn("while_loop_carry_snapshot", "\n".join(sources))
 
+    def test_chained_matched_attention_compiles(self):
+        """Two attentions fused post-grad compile and match CPU (#6418).
+
+        Upstream fuse_attention rewrites each bmm -> softmax -> bmm into
+        _scaled_dot_product_fused_attention_overrideable after AOT decomposition,
+        and fallback_random chains the second behind the first with control_deps.
+        The chain names the first one's unread logsumexp and other seed buffers,
+        which deadcode_elimination removed; the scheduler then raised KeyError.
+        A direct F.scaled_dot_product_attention is decomposed during AOT tracing
+        and never takes this path. The fusion is off in Spyre compiles (#7185), so
+        this test turns it back on to keep covering the chain.
+        """
+
+        def attn(q, k, v):
+            return torch.bmm(torch.bmm(q, k.transpose(1, 2)).softmax(-1), v)
+
+        def fn(q, k, v):
+            a1 = attn(q, k, v)
+            return a1, attn(a1, k, v)
+
+        # Only q is scaled, by 1/sqrt(64).
+        # logits are ~N(0, 1), so neither softmax is near uniform and
+        # a wrong first attention moves both outputs by up to ~|a1| ~ 1,
+        # far above the tolerance.
+        q = torch.randn(2, 64, 64, dtype=torch.float16) * 0.125
+        k = torch.randn(2, 64, 64, dtype=torch.float16)
+        v = torch.randn(2, 64, 64, dtype=torch.float16)
+        expected = fn(q.float(), k.float(), v.float())
+        # fuse_attention runs in the joint graph, which a warm AOT/FX cache skips.
+        # start cold so the pattern match (and the chain) always happen.
+        torch._dynamo.reset()
+        counters.clear()
+        with (
+            fresh_cache(),
+            mock.patch(
+                "torch_spyre._inductor.patches._attention_fusion_disabled",
+                return_value=False,
+            ),
+        ):
+            actual = torch.compile(fn, dynamic=False)(
+                q.to(DEVICE), k.to(DEVICE), v.to(DEVICE)
+            )
+        # Both must be pattern-matched, or the test no longer covers the chain.
+        self.assertEqual(counters["inductor"]["fuse_attention"], 2)
+        # fp32 reference on the same fp16 values. The second attention's
+        # logits (a1 . k) reach ~15, where fp16 spacing is 2**-7, which moves
+        # its softmax weights by ~0.8%, ~2e-2 on outputs up to ~3 (max 2.1e-2
+        # measured on x86_64 over 5 seeds; the first attention, 6.6e-3).
+        for got, ref in zip(actual, expected):
+            torch.testing.assert_close(got.cpu().float(), ref, atol=3e-2, rtol=1e-2)
+
     def test_causal_sdpa_unpadded_kv_no_inf(self):
         """Regression: causal SDPA must not produce inf when seqlen_kv % 64 != 0.
 
@@ -570,6 +623,14 @@ class TestBuildingBlocks(unittest.TestCase):
                 1,
             ],
             device_dtype=get_device_dtype(dtype),
+            valid_elements={
+                (0, 6): head_dim,
+                (1,): 1,
+                (2,): 1,
+                (3,): 1,
+                (4,): 1,
+                (5,): query_heads,
+            },
         )
 
         expected = sdpa(query, key, value, mask)
@@ -644,6 +705,57 @@ class TestBuildingBlocks(unittest.TestCase):
             (1, 64, 1, 8, 128),
             copy_sizes,
             "the fallback was not the contracted one-Lk-tile staging buffer",
+        )
+
+    @mock.patch(
+        "torch_spyre._inductor.decompositions._sdpa_kv_block_sizes",
+        new=lambda _: [64],
+    )
+    # patch the cpsat time to bypass the CI job stall timeout
+    @config.patch(
+        {
+            "cpsat_time_limit_seconds": 30,
+        }
+    )
+    def test_noncontiguous_kv_prefix_direct_read_respects_span_limit(self):
+        """A direct read held past the per-core span limit keeps its staging copy.
+
+        Work division checks the limit against the copy; the direct read addresses
+        the source, which can sweep further per core. A 1-byte limit forces the
+        proof's span check to decline, and the result is still correct.
+        """
+        from torch_spyre._inductor import read_copy_elision
+
+        torch._dynamo.reset_code_caches()
+        torch._inductor.codecache.FxGraphCache.clear()
+        prove = read_copy_elision._prove_matmul_direct_read
+        details = []
+
+        def record_detail(consumer, copy_op, record):
+            direct_op, detail = prove(consumer, copy_op, record)
+            details.append(detail)
+            return direct_op, detail
+
+        with (
+            mock.patch.object(
+                read_copy_elision, "_direct_read_span_limit", return_value=1
+            ),
+            mock.patch.object(
+                read_copy_elision,
+                "_prove_matmul_direct_read",
+                side_effect=record_detail,
+            ),
+        ):
+            self._run_granite_gqa_with_finite_broadcast_mask(
+                LQ=128,
+                LK=128,
+                kv_padding=64,
+            )
+
+        self.assertTrue(details, "expected a direct-read proof attempt")
+        self.assertTrue(
+            any("per-core span" in detail for detail in details),
+            f"the span check did not decline the direct read: {details}",
         )
 
     @mock.patch(
@@ -957,3 +1069,136 @@ def test_op_spec_has_no_tile_advance_fields():
     field_names = {f.name for f in dataclasses.fields(OpSpec)}
     assert "tile_advance_expr" not in field_names
     assert "full_tiled_extent" not in field_names
+
+
+# Regression for #5458, with fixed weights and a common input prefix.
+def fixed_inputs(tokens):
+    # Preserve the issue's *failing* 2048-token tensors exactly. Draw the extra
+    # 64 tokens separately so changing the extent cannot change either weight.
+    generator = torch.Generator().manual_seed(1234)
+    x = torch.randn(1, 2048, 768, generator=generator).half()
+    wi = (0.02 * torch.randn(2304, 768, generator=generator)).half()
+    wo = (0.02 * torch.randn(768, 1152, generator=generator)).half()
+    tail = torch.randn(1, 64, 768, generator=torch.Generator().manual_seed(5678)).half()
+    assert tokens in (1984, 2048, 2112)
+    return torch.cat((x, tail), dim=1)[:, :tokens].contiguous(), wi, wo
+
+
+def tanh_gelu(x):
+    return (
+        0.5
+        * x
+        * (1.0 + torch.tanh(math.sqrt(2.0 / math.pi) * (x + 0.044715 * x * x * x)))
+    )
+
+
+def geglu(x, wi, wo, *, decomposed=False, approximate="tanh"):
+    inp, gate = F.linear(x, wi).chunk(2, dim=-1)
+    activated = tanh_gelu(inp) if decomposed else F.gelu(inp, approximate=approximate)
+    return F.linear(activated * gate, wo)
+
+
+def reference(x, wi, wo, *, approximate="tanh"):
+    return geglu(x.float(), wi.float(), wo.float(), approximate=approximate).half()
+
+
+@pytest.mark.parametrize("tokens", [1984, 2048, 2112])
+@pytest.mark.parametrize(
+    ("decomposed", "approximate"),
+    [(False, "none"), (False, "tanh"), (True, "tanh")],
+    ids=["native-none", "native-tanh", "decomposed-tanh"],
+)
+def test_fused_geglu(tokens, decomposed, approximate):
+    # Keep the final-output-only graph: returning intermediates changes fusion
+    # and allocation, so it could mask a defect. Match the GELU approximation.
+    import torch_spyre  # noqa: F401
+
+    # Each parameter case must compile independently of earlier guard sets.
+    torch._dynamo.reset()
+    x, wi, wo = fixed_inputs(tokens)
+    # Native Spyre currently uses tanh for both modes. The none case guards
+    # the public reproducer, not full erf semantics (the mode gap here is tiny).
+    expected = reference(x, wi, wo, approximate=approximate)
+
+    def fn(x, wi, wo):
+        return geglu(x, wi, wo, decomposed=decomposed, approximate=approximate)
+
+    with torch._inductor.config.patch(force_disable_caches=True):
+        actual = torch.compile(fn, fullgraph=True, dynamic=False)(
+            x.to("spyre"), wi.to("spyre"), wo.to("spyre")
+        ).cpu()
+    assert torch.isfinite(actual).all()
+    difference = (actual.float() - expected.float()).abs()
+    bad = difference > 0.05
+    torch.testing.assert_close(
+        actual,
+        expected,
+        rtol=0,
+        atol=0.05,
+        msg=lambda message: (
+            f"tokens={tokens}, decomposed={decomposed}, approximate={approximate}; "
+            f"max_error={difference.max().item()}, "
+            f"mismatches={bad.sum().item()}/{bad.numel()}, "
+            f"affected_tokens={bad.any(dim=-1).sum().item()}, "
+            f"affected_columns={bad.any(dim=1).sum().item()}\n{message}"
+        ),
+    )
+
+
+def test_gelu_pinned_layout_reorder():
+    """Keep #5458 covered even if Inductor changes its preferred GEGLU layout."""
+    from sympy import Integer, Mod, floor, symbols
+
+    from op_specs.runner import run_op_specs
+    from torch_spyre._C import DataFormats, ElementArrangement, SpyreTensorLayout
+    from torch_spyre._inductor import config
+    from torch_spyre._inductor.op_spec import OpSpec, TensorArg
+
+    c0, c1, core_id = symbols("c0 c1 core_id")
+    dtype = DataFormats.SEN169_FP16
+    source = torch.randn(
+        2048, 2304, generator=torch.Generator().manual_seed(5458)
+    ).half()
+    expected = F.gelu(source[:, :1152].float(), approximate="tanh").half()
+    actual = torch.zeros_like(expected)
+    layouts = [
+        SpyreTensorLayout(
+            device_size=[2048, 36, 64],
+            stride_map=[2304, 64, 1],
+            device_dtype=dtype,
+            valid_elements={(0,): 2048, (1, 2): 2304},
+            element_arrangement=ElementArrangement.STANDARD,
+        ),
+        SpyreTensorLayout(
+            device_size=[18, 2048, 64],
+            stride_map=[64, 1152, 1],
+            device_dtype=dtype,
+            valid_elements={(0, 2): 1152, (1,): 2048},
+            element_arrangement=ElementArrangement.STANDARD,
+        ),
+    ]
+    op = OpSpec(
+        op="gelufwd",
+        is_reduction=False,
+        iteration_space={c0: (Integer(2048), 32), c1: (Integer(1152), 1)},
+        op_info={},
+        core_id_to_work_slice={c0: Mod(core_id, 32), c1: Integer(0)},
+        args=[
+            TensorArg(
+                is_input=index == 0,
+                arg_index=index,
+                device_dtype=dtype,
+                device_size=size,
+                device_coordinates=coordinates,
+                allocation={"hbm": index},
+            )
+            for index, size, coordinates in [
+                (0, [2048, 36, 64], [c0, floor(c1 / 64), Mod(c1, 64)]),
+                (1, [18, 2048, 64], [floor(c1 / 64), c0, Mod(c1, 64)]),
+            ]
+        ],
+    )
+    with config.patch(bundle_symbolic_args=True):
+        run_op_specs("gelu_pinned_layout_5458", [op], [source, actual], layouts=layouts)
+    assert torch.isfinite(actual).all()
+    torch.testing.assert_close(actual, expected, atol=0.05, rtol=0)

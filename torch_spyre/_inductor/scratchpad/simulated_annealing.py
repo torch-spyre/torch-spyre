@@ -34,7 +34,7 @@
 # it cheaply considers (n-1) neighbours every iteration.
 #
 # In order to adjust this algorithm to our setting, we hold a
-# PermutationBasedLayoutSolver from plan_solver as a member. It lets us use a
+# NativePermutationLayoutSolver as a member. It lets us use a
 # permutation of buffers as a source of a layout plan, and modify the permutation
 # and see the modification in the layout plan by repeated swapping. Each
 # reinsertion sweep runs on a throwaway plan.copy(), so the live plan only performs
@@ -62,10 +62,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     LifetimeBoundBuffer,
     MemoryPlanSolver,
 )
-from torch_spyre._inductor.scratchpad.greedy_solver import GreedyLayoutSolver
-from torch_spyre._inductor.scratchpad.permutation_layout import (
-    make_permutation_packer,
-)
+from torch_spyre._C import NativePermutationLayoutSolver
 
 
 class SolverToPermutation:
@@ -98,19 +95,43 @@ class SolverToPermutation:
 
 
 SolverInitialOption: TypeAlias = (
-    list[int] | Literal["first_fit", "best_fit", "greedy"] | MemoryPlanSolver
+    list[int] | Literal["first_fit", "best_fit"] | MemoryPlanSolver
 )
 SolverScheduleOption: TypeAlias = CoolingSchedule | Literal["auto"]
 
 
 class SimulatedAnnealingLayoutSolver(MemoryPlanSolver):
-    """Drives simulated annealing over a :class:`PermutationBasedLayoutSolver`.
+    """Drives simulated annealing over a :class:`NativePermutationLayoutSolver`.
 
     The layout is held as a *member* (``self.plan``), not a base class. This lets
     each reinsertion sweep run on a throwaway ``plan.copy()`` while the live plan
     only ever performs the single rotation that is actually accepted (and the
     cleanup swaps) -- so the live layout is never churned through a full sweep.
     """
+
+    @classmethod
+    def supports_paired_buffers(cls) -> bool:
+        return False
+
+    @classmethod
+    def decides_lx_relayouts(cls) -> bool:
+        return False
+
+    @classmethod
+    def generates_divisions(cls) -> bool:
+        return False
+
+    @classmethod
+    def chooses_tilings(cls) -> bool:
+        return False
+
+    @classmethod
+    def tilings_from_menu(cls) -> bool:
+        return False
+
+    @classmethod
+    def ranks_auto_tilings_by_cost(cls) -> bool:
+        return False
 
     def __init__(
         self,
@@ -153,16 +174,14 @@ class SimulatedAnnealingLayoutSolver(MemoryPlanSolver):
                 initial = BestFitLayoutSolver(
                     copy.deepcopy(self.buffers), size, alignment
                 )
-            elif initial == "greedy":
-                initial = GreedyLayoutSolver(
-                    copy.deepcopy(self.buffers), size, alignment
-                )
 
             assert isinstance(initial, MemoryPlanSolver)
             convertor = SolverToPermutation(initial)
             self.initial = convertor.permutation(self.buffers)
 
-        self.plan = make_permutation_packer(self.buffers, self.initial, size, alignment)
+        self.plan = NativePermutationLayoutSolver(
+            self.buffers, self.initial, size, alignment
+        )
         self.quality_logs: list[list[float]] = []
         self.temperature_logs: list[list[float]] = []
         self.best_quality = self.plan.quality()
@@ -205,8 +224,8 @@ class SimulatedAnnealingLayoutSolver(MemoryPlanSolver):
         """True once every buffer is fully allocated below capacity.
 
         Quality is then at its upper bound -- each buffer already contributes
-        its full :func:`buffer_quality`, so no rotation or swap can improve it
-        and the search can stop.
+        its full use-weighted size, so no rotation or swap can improve it and
+        the search can stop.
         """
         return self.plan.count_allocated() == len(self.buffers)
 
@@ -221,7 +240,7 @@ class SimulatedAnnealingLayoutSolver(MemoryPlanSolver):
         # Commit the best permutation seen, so finalize() writes it rather than
         # whatever state annealing happened to end in.
         if self.plan.permutation != self.best_permutation:
-            self.plan = make_permutation_packer(
+            self.plan = NativePermutationLayoutSolver(
                 self.buffers, list(self.best_permutation), self.size, self.alignment
             )
 

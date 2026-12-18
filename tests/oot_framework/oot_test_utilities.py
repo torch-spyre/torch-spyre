@@ -7,6 +7,7 @@ oot_test_utilities.py -- Utility functions for the OOT PyTorch test framework.
 from __future__ import annotations
 
 import ast
+import copy
 import json
 import platform as _platform
 import os
@@ -342,6 +343,79 @@ def _select_entry_by_op_index(method_name: str) -> Optional[Any]:
     return model_ops_entry_by_unique_name.get(m.group("unique"))
 
 
+def _select_case_by_op_index(method_name: str) -> Optional[Any]:
+    """Resolve the ops.include item behind a test_model_ops_db variant, whose
+    mode/reason/raises declare the expectation for this one case; None when the
+    name is not a model-ops variant or the suite is not loaded."""
+    m = _MODEL_OPS_VARIANT_RE.match(method_name)
+    if not m:
+        return None
+    try:
+        from models.test_model_ops_v2 import (  # type: ignore
+            model_ops_case_by_unique_name,
+        )
+    except ImportError:
+        return None
+    return model_ops_case_by_unique_name.get(m.group("unique"))
+
+
+def effective_suite_global(file_entry: Any, merged_global: Any) -> Any:
+    """Return the global section a file runs under (issues #7039/#7040).
+
+    FileEntry.suite_global -- threaded onto each file entry by
+    merge_yaml_configs() with the ORIGIN config's own global section -- wins
+    when set, so merging suites with different dtype support cannot widen
+    the narrower suite's supported_dtypes filter (e.g. an upstream-beta
+    config with bfloat16/bool/float16/float32/int64 merged with a model-ops
+    config listing all dtypes). A file whose source config declared no
+    global at all falls back to the merged top-level global -- the union --
+    which is also what a single-config run uses.
+    """
+    if file_entry.suite_global is not None:
+        return file_entry.suite_global
+    return merged_global
+
+
+def _platform_tags(entry: Any) -> List[str]:
+    """Return YAML tags on *entry* that gate the entry to a host architecture."""
+    return [
+        t for t in (getattr(entry, "tags", None) or []) if t.startswith("platform__")
+    ]
+
+
+def _filter_entries_by_platform(entries: Sequence[Any]) -> List[Any]:
+    """Keep platform-restricted YAML entries only on the matching arch.
+
+    An entry with no ``platform__*`` tags applies everywhere. An entry tagged
+    ``platform__s390x`` / ``platform__ppc64le`` applies only on those arches.
+    When any matching platform-specific entry exists, those take precedence
+    over unrestricted entries so an s390x/ppc64le xfail can override a
+    global mandatory_success.
+    """
+    current = f"platform__{_OOT_PLATFORM_ARCH}"
+    matching_specific: List[Any] = []
+    unrestricted: List[Any] = []
+    for entry in entries:
+        ptags = _platform_tags(entry)
+        if not ptags:
+            unrestricted.append(entry)
+        elif current in ptags:
+            matching_specific.append(entry)
+    return matching_specific or unrestricted
+
+
+def _platform_excluded(entry: Any) -> bool:
+    """True when *entry* carries an ``exclude__plat_<arch>`` tag for this arch.
+
+    Unlike ``platform__<arch>`` (which picks between sibling entries), this
+    disables the tagged entry outright on that one arch -- used by
+    ``OOTTestBase._should_run`` so the exclusion stays scoped to the tagged
+    entry even when other entries share the same merged test file.
+    """
+    tag = f"exclude__plat_{_OOT_PLATFORM_ARCH}"
+    return tag in (getattr(entry, "tags", None) or [])
+
+
 def _select_entry_for_variant(
     entries: List[Any],
     method_name: str,
@@ -355,6 +429,8 @@ def _select_entry_for_variant(
     effective dtype set.
 
     Selection rules:
+      0. Platform tags (``platform__<arch>``) — a tagged entry applies only
+         on that arch and, when it matches, overrides untagged entries.
       1. Entry whose effective dtype set contains the variant's dtype.
       2. Entry with no dtype restriction (effective set is None) acts as
          a wildcard / fallback.
@@ -365,6 +441,10 @@ def _select_entry_for_variant(
     """
     # Deferred imports to avoid circular dependency at module level.
     from .oot_test_matching import extract_dtype_from_name, parse_dtype
+
+    entries = _filter_entries_by_platform(entries)
+    if not entries:
+        return None
 
     if len(entries) == 1:
         return entries[0]
@@ -410,8 +490,13 @@ def _extract_op_name_from_method(
         return None
     remainder = method_name[len(base_test_name) + 1 :]  # "add_<device>_float16"
     # op name is the first segment before the device suffix
-    if f"_{oot_device_type}_" in remainder:
-        return remainder.split(f"_{oot_device_type}_")[0]
+    device_infix = f"_{oot_device_type}_"
+    if device_infix in remainder:
+        return remainder.split(device_infix)[0]
+    # OpDTypes.none tests have no dtype suffix: test_dtypes_bitwise_and_spyre
+    device_suffix = f"_{oot_device_type}"
+    if remainder.endswith(device_suffix) and remainder != oot_device_type:
+        return remainder[: -len(device_suffix)]
     return None
 
 
@@ -664,6 +749,7 @@ def _merge_file_entries(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 "unlisted_test_mode": entry.get("unlisted_test_mode", "xfail"),
                 "tests": list(entry.get("tests") or []),
                 "labels": list(entry.get("labels") or []),
+                "suite_global": copy.deepcopy(entry.get("suite_global")),
             }
         else:
             existing = merged[path]
@@ -675,6 +761,27 @@ def _merge_file_entries(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                     f"[oot_merge] WARNING: conflicting unlisted_test_mode for "
                     f"path '{path}': keeping '{existing['unlisted_test_mode']}', "
                     f"ignoring '{incoming_mode}'.",
+                    file=sys.stderr,
+                )
+
+            # Same-path entries from different source configs keep the first
+            # config's suite_global (insertion order, matching the
+            # unlisted_test_mode rule above) so a file never inherits a
+            # WIDER dtype set than the first config that claimed it. Warn
+            # when the dropped one differs -- identical globals (e.g. every
+            # model-ops config naming test_model_ops_v2.py) stay silent.
+            incoming_global = entry.get("suite_global")
+            if existing["suite_global"] is None and incoming_global is not None:
+                existing["suite_global"] = copy.deepcopy(incoming_global)
+            elif (
+                existing["suite_global"] is not None
+                and incoming_global is not None
+                and existing["suite_global"] != incoming_global
+            ):
+                print(
+                    f"[oot_merge] WARNING: conflicting suite_global for path "
+                    f"'{path}': keeping the first config's global section, "
+                    f"ignoring the later one.",
                     file=sys.stderr,
                 )
 
@@ -789,17 +896,31 @@ def merge_yaml_configs(
         suites.append(suite)
 
     # ---- Merge `files` entries ----------------------------------------
-    # Thread each source config's own test_suite_config.labels onto its file
-    # entries BEFORE merging. The merged document has no single top-level
-    # labels field that could represent per-file provenance once files from
-    # different configs are combined, so this is how a file's origin labels
-    # (e.g. "integration") survive the merge -- see FileEntry.labels.
+    # Thread each source config's own test_suite_config.labels AND global
+    # section onto its file entries BEFORE merging. The merged document has
+    # no single top-level labels field that could represent per-file
+    # provenance once files from different configs are combined, so this is
+    # how a file's origin labels (e.g. "integration") survive the merge --
+    # see FileEntry.labels.
+    #
+    # The per-file global (FileEntry.suite_global) exists because the merged
+    # top-level global is the UNION of every source config's lists (see
+    # _deep_merge_globals). Unioning supported_dtypes across suites with
+    # different dtype support silently disables dtype filtering for the
+    # narrower suite: an upstream-beta config (bfloat16/bool/float16/
+    # float32/int64) merged with a model-ops config (all dtypes) stops
+    # skipping complex/float64/unsigned variants of the beta files and they
+    # fail as mandatory_success (issues #7039/#7040). Each file therefore
+    # runs under its own suite's global; the merged union remains as a
+    # fallback for files whose source config declared no global at all.
     all_file_entries: List[Dict[str, Any]] = []
     for suite in suites:
         suite_labels = suite.get("labels") or []
+        suite_global = copy.deepcopy(suite.get("global"))
         for f in suite.get("files") or []:
             f = dict(f)
             f["labels"] = list(suite_labels)
+            f["suite_global"] = suite_global
             all_file_entries.append(f)
 
     merged_files = _merge_file_entries(all_file_entries)

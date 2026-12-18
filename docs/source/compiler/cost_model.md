@@ -5,13 +5,21 @@ IR, without running it. It exists so the compiler can compare two candidate plan
 different coarse tile sizes, different work divisions, different scratchpad placements —
 cheaply enough to do it during compilation.
 
-It is **off by default** and adds nothing to a normal compile.
+This page documents the **standalone reporting pass** in `cost_model_pass.py`, reached through
+`SPYRE_DUMP_COST`. It is **off by default** and adds nothing to a normal compile. Turning it on
+**prints** a prediction and does nothing else — the pass never changes what gets compiled. The
+estimate is also returned as a value, so a pass or a tool can read it during compilation and
+choose between two plans; see
+[Using it as an API during compilation](#using-it-as-an-api-during-compilation). Nothing in the
+compiler consumes that report yet.
 
-Today, turning it on **prints** a prediction and does nothing else — it never changes what
-gets compiled. The estimate is also returned as a value, so a pass or a tool can read it
-during compilation and choose between two plans; see
-[Using it as an API during compilation](#using-it-as-an-api-during-compilation). Nothing in
-the compiler consumes it yet.
+The `cost_model.py` *module* is a different matter: the co-optimizer builds a symbolic
+`cost_expr` out of `predict_by_bundle`/`predict_bundles` and minimizes it, so the pricing this
+page describes does drive compilation on that path — it is how core divisions and LX residency
+get chosen. See [The co-optimizer](co_optimizer.md#cost-model) for how each
+solver consumes the expression, [Joint core-division + LX placement](sa_co_optimization.md#the-objective)
+for the simulated-annealing path, and
+[CpSatLayoutSolver](scratchpad_planning.md#cpsatlayoutsolver) for the CP-SAT one.
 
 > **Not to be confused with** `work_division.cost_model_matmul_division`, an unrelated
 > model that chooses a matmul work division. This page describes the whole-program
@@ -281,6 +289,12 @@ once rather than once each, and the turnaround and overlap terms are taken over 
 totals. Per-operation prices do not sum to the kernel price, which is why the per-operation
 column is an attribution.
 
+A pointwise operation is priced as memory traffic, with one exception.
+Three operations are limited by the work each core does per element, not by the bytes they move: int32 `mul` (1.87 ns per element per core), int32 `add` (0.43) and float16 `div` (0.44).
+Their time is `elements * ns / cores` until the memory time exceeds it, which was measured at 32 cores for int32 `mul` and at 4 for the other two.
+These are charged on the compute side (`CostParams.pointwise_core_ns_per_elem`), so an operation whose operands all stay in LX is no longer free on any number of cores.
+The other float16 operations measured cost about 0.08 ns per element per core and are memory-bound from 2 cores up; they carry no compute charge.
+
 A matmul input can be loaded separately by each consumer core or loaded once and shared.
 The extractor records the consumer count as `replication` and shared loads as `broadcast`.
 For separate loads, an M split repeats the right-hand input and an N split repeats the
@@ -320,6 +334,11 @@ count directly. Two loops of 128 experts, each expert a `[64, 128]` output with 
 
 Both cost 128 experts of work on both models. A reduction-tiled loop makes one pass per
 K slice; a loop that tiles an output dimension walks its output once and makes one pass.
+
+The two also price a loop-invariant matmul operand differently. The allocator
+(`loop_reread_scale = 0`) leaves its repeated passes in `R` at the peak rate. The report
+takes them out of `R` and charges them once through the fitted `loop_reread_scale` term
+(see the [appendix](#appendix-the-re-fetch-column)).
 
 ### Delivering the operand a loop walks
 
@@ -365,6 +384,24 @@ replication-aware model needs a measured multicast rate. Coarse loops are exclud
 from this delivery estimate because their delivery was not measured and they have
 separate re-read pricing.
 
+### Ownership of single-pass reused-operand delivery
+
+For a reused matmul input, the stream estimate overlaps the existing sharing and
+short-burst charges. Every reader keeps its short-burst charge, which the burst
+term sums over the readers of an input. Each reader's remaining excess over
+bytes/peak is `max(sharing, stream - burst)`, and ownership aggregates that: a
+shared boundary input pays the maximum among its readers once; internal reads add.
+The stream correction then subtracts the sharing total already charged for those
+reads. Readers without a stream estimate still participate in their boundary
+input's maximum with their sharing charge. Unrelated reads are unchanged.
+
+For example, two `64x768 @ 768x768` matmuls sharing a weight use eight-way and
+sixteen-way M splits. Both complete delivery excesses are 13.217 us, although the
+sixteen-way reader already pays 5.362 us in sharing. The shared load pays 13.217 us.
+Taking separate maxima of sharing and stream remainder would incorrectly charge
+18.579 us. With short runs, each reader also pays its own burst charge, whether or
+not another reader of the input is priced by the stream estimate.
+
 ### DMA requests of a loop matmul's operand reads
 
 A core reads its slice of an operand as contiguous runs, and each run is one DMA request.
@@ -408,9 +445,9 @@ Where it does not apply:
   ops with proven geometry use that term too, in any bundle, looped or not; the
   general read-burst term then declines them to avoid a second request charge.
   This arithmetic extension uses the per-trip footprint and the rate at the largest
-  calibrated core count at or below the choice. At an uncalibrated count this adds
-  pricing where the general burst term charged zero. A matmul never enters the
-  transport term.
+  calibrated core count at or below the choice. The general burst term prices its
+  reads by the same law and the same rate rule, so an uncalibrated count is priced
+  there too. A matmul never enters the transport term.
 
 The report has no menu, so the delivery estimate is absent there and the report charges
 the whole request excess. Two things are assumptions, not measurements: the rate at core
@@ -513,7 +550,7 @@ checkout builds its own database from zero:
 ```bash
 python3 docs/source/user_guide/examples/run_cost_model_sweep.py --dry-run   # what it would run
 python3 docs/source/user_guide/examples/run_cost_model_sweep.py --limit 20  # a timed pilot
-python3 docs/source/user_guide/examples/run_cost_model_sweep.py             # 1535 configurations
+python3 docs/source/user_guide/examples/run_cost_model_sweep.py             # 1762 configurations
 python3 tools/cost_model/eval_model.py                                      # score, no hardware
 ```
 
@@ -576,9 +613,9 @@ BENCH_OP=matmul_row_tiling BENCH_ROWS=4096 BENCH_COLS=2048 BENCH_N=1024 \
 
 ```text
       kernel   predicted us  ops
-           0          423.1  1
-                      423.1    loop 0, runs 8 times
-                      423.1      mm HBM   58.7 MB = 8 x 7.3 MB   re-fetch 29.4 MB
+           0          410.3  1
+                      410.3    loop 0, runs 8 times
+                      410.3      mm HBM   58.7 MB = 8 x 7.3 MB   re-fetch 29.4 MB
 ```
 
 The three tensors total 29.4 MB — A is 16.8, the output 8.4, B only 4.2 — yet the loop

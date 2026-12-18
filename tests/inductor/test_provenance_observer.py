@@ -26,7 +26,7 @@ from torch._inductor import config as inductor_config
 from torch._inductor.virtualized import V
 
 from torch_spyre._inductor.dedup_constants import _drop_constant
-from torch_spyre._inductor.loop_info import copy_op_metadata
+from torch_spyre._inductor.pass_utils import copy_op_metadata
 from torch_spyre._inductor.op_spec import ProvenanceTransform
 from torch_spyre._inductor.provenance import (
     _SPYRE_PROV_HISTORY_ATTR,
@@ -38,6 +38,7 @@ from torch_spyre._inductor.provenance import (
     reset_provenance_warnings,
 )
 from torch_spyre._inductor.split_multi_ops import _make_intermediate_bufs
+from torch_spyre._inductor.loop_node import flat_view
 
 
 @pytest.fixture
@@ -57,6 +58,12 @@ def prov_logs():
             logger.setLevel(prev_level)
 
 
+class _ReadWrites:
+    def __init__(self):
+        self.reads = []
+        self.writes = []
+
+
 class _Buf:
     """Minimal ComputedBuffer stand-in: mutable origins/origin_node."""
 
@@ -70,6 +77,12 @@ class _Buf:
 
     def get_operation_name(self):
         return self._name
+
+    def get_outputs(self):
+        return []
+
+    def get_read_writes(self):
+        return _ReadWrites()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -335,7 +348,7 @@ class TestSplitMultiOpsProvenance:
         prior = ProvenanceTransform("rewrite", "prior_pass")
         setattr(parent, _SPYRE_PROV_HISTORY_ATTR, (prior,))
 
-        operations = []
+        operations = [parent]
         graph_lowering = _FakeGraphLowering(graph, operations)
         _make_intermediate_bufs(
             [
@@ -351,15 +364,16 @@ class TestSplitMultiOpsProvenance:
             {0: input_node.name},
             SimpleNamespace(dtype=torch.float32, device=torch.device("cpu")),
             operations,
-            0,
+            parent,
             graph_lowering,
             orig_node,
             parent,
             final_op_name="add",
         )
 
-        assert len(operations) == 2
-        handles = [build_debug_handle(buffer) for buffer in operations]
+        assert len(operations) == 3
+        assert operations[-1] is parent  # the new buffers go before it
+        handles = [build_debug_handle(buffer) for buffer in operations[:2]]
         assert all(handle is not None for handle in handles)
         assert {handle.source.to_str() for handle in handles} == {"/tmp/model.py:41:0"}
         assert {handle.aten_op for handle in handles} == {
@@ -623,7 +637,7 @@ class TestPipelineWrapping:
                 self.operations = ops
 
         def dropping_gl_pass(graph):
-            for op in graph.operations:
+            for op in flat_view(graph.operations):
                 op.origins = set()
 
         monkeypatch.setattr(

@@ -14,7 +14,8 @@
 
 
 import math
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping, Sequence
+from sympy import Expr, Symbol
 from typing import Optional
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.graph import GraphLowering
@@ -27,7 +28,15 @@ from torch.utils._sympy.value_ranges import ValueRanges, bound_sympy
 
 
 from torch_spyre._C import get_device_size_in_bytes
+from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.ir import FixedTiledLayout
+from torch_spyre._inductor.loop_facts import (
+    is_looped,
+    output_advances_anywhere,
+    read_advances_anywhere,
+)
+from torch_spyre._inductor.loop_node import all_ops, flat_view
+from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.pass_utils import (
     PerCoreView,
     _per_core_view_on_buf,
@@ -37,6 +46,7 @@ from torch_spyre._inductor.pass_utils import (
 )
 from torch._inductor.ir import MutationLayoutSHOULDREMOVE, ComputedBuffer
 from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
+
 
 # Op outputs NOT eligible for LX-pinning; every other op is eligible by
 # default. `convolution` is aten's direct-conv op name; it is listed because a
@@ -70,153 +80,59 @@ def clone_at_graph_boundaries() -> bool:
     return "clone" not in OP_OUTPUT_NOT_GOOD_FOR_LX_REUSE
 
 
-def calculate_liveness(graph: GraphLowering) -> dict[str, list[int]]:
-    """Return a dict mapping each buffer name to the sorted list of operation indices
-    at which that buffer is accessed (read or written).  Graph inputs are seeded with
-    an empty list; unused inputs remain empty.
+def liveness(program: LoopProgram) -> dict[str, list[int]]:
+    """The slots at which each buffer is accessed, from the program.
 
-    Indices are *distinct*: one entry per accessing operation, not per access.
-    ``rw.reads | rw.writes`` is a set of dependencies rather than of names, so an
-    op that touches one buffer through two different index expressions -- e.g. the
-    fused ``x[:, 0:512] + x[:, 512:1024]``, which reads ``arg0_1`` at
-    ``1024*d0 + d1`` and at ``1024*d0 + d1 + 512`` -- contributes two deps naming
-    it, and appending per dep would repeat that op's index.  A repeat is not
-    meaningful here (``start_time``/``end_time`` bracket the list and cannot see
-    it) and it inflates ``read_count``, so it is dropped.  This is what lets
-    :class:`~torch_spyre._inductor.scratchpad.plan_solver.LifetimeBoundBuffer`
-    require strictly increasing ``uses``, and makes ``read_count == 0`` mean
-    exactly "written but never read" for a computed buffer.
-
-    Note: previously, unused graph inputs did not appear in the returned dict at
-    all.  Now they appear with an empty list, and ``_build_bound_buffers`` skips
-    them on ``not uses``."""
-    liveness: dict[str, list[int]] = {}
-    for input_name in graph.graph_input_names:
-        liveness[input_name] = []
-    for i, op in enumerate(graph.operations):
-        rw = op_read_writes(op)
-        for mem_dep in rw.reads | rw.writes:
-            buf_name = mem_dep.name
-            uses = liveness.setdefault(buf_name, [])
-            # Ops are walked in order, so only the tail can repeat i.
-            if not uses or uses[-1] != i:
-                uses.append(i)
-    return liveness
+    Every graph input first, seeded with ``[]``, then each buffer some op
+    accesses, in order of first access, mapped to its sorted distinct slots
+    (one per accessing op, not per access).  ``program`` must be built from the
+    graph, or with ``input_names=`` (it needs the graph's input names).  Call
+    ``program.check_current(graph, where=...)`` first where the graph may have
+    been edited since the program was built."""
+    uses: dict[str, list[int]] = {name: [] for name in program.input_names()}
+    for name in program.accessed_buffers():
+        uses[name] = program.uses(name)
+    return uses
 
 
-def counted_loop_group_path(op: Operation) -> tuple[int, ...]:
-    """The counted-loop group path ``op`` runs in, outermost first; ``()`` if none.
+def buffer_lifetimes(program: LoopProgram) -> dict[str, tuple[int, int]]:
+    """Each accessed buffer's lifetime ``(start, end)``, end exclusive.
 
-    Mirrors scheduler._loop_group_id: only SchedulerNodes join a counted loop.
-    An extern kernel keeps its loop_info (e.g. a loop-body constant that
-    dedup_and_promote_constants hoisted to the graph head) but runs once,
-    outside the loop.
-    """
-    if isinstance(op, ExternKernel):
-        return ()
-    return tuple(getattr(getattr(op, "loop_info", None), "loop_group_id", ()) or ())
-
-
-def counted_loop_entry(
-    operations: list[Operation], op: Operation
-) -> Optional[Operation]:
-    """First operation of the outermost counted loop that ``op`` runs in.
-
-    ``None`` when ``op`` is not a counted-loop member.  "First" is the same
-    textual position :func:`counted_loop_lifetime_overrides` uses as that loop's
-    start, so a value placed immediately before the returned operation is
-    inside the interval those overrides already reserve for a value born
-    outside the loop and read inside it.
-    """
-    outer = counted_loop_group_path(op)[:1]
-    if not outer:
-        return None
-    return next(
-        (o for o in operations if counted_loop_group_path(o)[:1] == outer), None
-    )
-
-
-def counted_loop_lifetime_overrides(
-    graph: GraphLowering,
-) -> tuple[dict[str, int], dict[str, int]]:
-    """Return lifetime bounds for values reused by counted loops.
-
-    The graph contains one textual copy of a loop body.  Ordinary liveness
-    therefore sees only the first runtime iteration and may reuse a value's LX
-    address later in that body, even though the next iteration reads it again.
-    A value born outside a loop and read inside it must stay alive through that
-    loop, including the backedge from its last textual read to its first read in
-    the next iteration. Model it as live for the loop's full textual interval.
-    This records that storage fact without adding fake reads to
-    :func:`calculate_liveness`, while unrelated loop-local temporaries retain
-    their ordinary per-iteration lifetimes.
-    """
-
-    group_path = counted_loop_group_path
-
-    loop_start: dict[tuple[int, ...], int] = {}
-    loop_end: dict[tuple[int, ...], int] = {}
-    birth_group: dict[str, tuple[int, ...]] = {
-        name: () for name in graph.graph_input_names
-    }
-    first_access: dict[str, int] = {}
-    last_access: dict[str, int] = {}
-
-    for index, op in enumerate(graph.operations):
-        path = group_path(op)
-        for depth in range(1, len(path) + 1):
-            loop = path[:depth]
-            loop_start.setdefault(loop, index)
-            loop_end[loop] = index
-        rw = op_read_writes(op)
-        for dep in rw.writes:
-            birth_group.setdefault(dep.name, path)
-            first_access.setdefault(dep.name, index)
-            last_access[dep.name] = index
-        for dep in rw.reads:
-            birth_group.setdefault(dep.name, ())
-            first_access.setdefault(dep.name, index)
-            last_access[dep.name] = index
-
-    start_overrides: dict[str, int] = {}
-    end_overrides: dict[str, int] = {}
-    for index, op in enumerate(graph.operations):
-        consumer_path = group_path(op)
-        if not consumer_path:
+    This is the buffer's whole lifetime, loops included: ``live_interval``
+    widened by the loops that need it, so ``end`` is one past its last slot.
+    :func:`liveness` gives only the accesses.  A buffer with no uses (a storage
+    reached only through an in-place write) has no entry.  Keys follow
+    ``program.accessed_buffers()``.  Call ``program.check_current(graph, ...)``
+    first where the graph may have changed since the program was built."""
+    lifetimes: dict[str, tuple[int, int]] = {}
+    for name in program.accessed_buffers():
+        if not program.uses(name):
             continue
-        for dep in op_read_writes(op).reads:
-            producer_path = birth_group.get(dep.name, ())
-            common = 0
-            while (
-                common < len(producer_path)
-                and common < len(consumer_path)
-                and producer_path[common] == consumer_path[common]
-            ):
-                common += 1
-            if common == len(consumer_path):
-                continue
-            enclosing_loop = consumer_path[: common + 1]
-            start = loop_start[enclosing_loop]
-            end = loop_end[enclosing_loop] + 1
-            # Each bound is decided on its own, for every crossing value and not
-            # only tagged carries. A loop-invariant read inside the body is also
-            # read on every iteration, so a loop-local that dies before its first
-            # in-loop read can share its address and clobber it across the
-            # backedge; and gating the start on the end's condition skips it
-            # entirely for a value that is also read after the loop.
-            if start < first_access.get(dep.name, index):
-                start_overrides[dep.name] = min(
-                    start_overrides.get(dep.name, start), start
-                )
-            if end > last_access.get(dep.name, index) + 1:
-                end_overrides[dep.name] = max(end_overrides.get(dep.name, 0), end)
-    return start_overrides, end_overrides
+        interval = program.live_interval(name)
+        assert interval is not None, name  # a buffer with uses has an interval
+        lo, hi = interval
+        lifetimes[name] = (lo, hi + 1)
+    return lifetimes
 
 
-def counted_loop_lifetime_end_overrides(graph: GraphLowering) -> dict[str, int]:
-    """Compatibility wrapper returning only counted-loop lifetime ends."""
+def loop_entry(program: LoopProgram, op: Operation) -> Optional[Operation]:
+    """First operation of the outermost loop ``op`` runs in, per ``program``.
 
-    return counted_loop_lifetime_overrides(graph)[1]
+    The loop is ``program.outermost(op)`` (a built ``LoopNode`` or a pending
+    loop) and its first operation is the first slot of ``program.span``, which
+    is where :func:`buffer_lifetimes` starts the lifetime of a value born
+    outside the loop and read inside it, so a value placed immediately before
+    the returned operation is inside the interval it reserves.
+    ``None`` when ``op`` runs in no loop.  Call
+    ``program.check_current(graph, ...)`` first where the graph may have
+    changed since the program was built.
+    """
+    outer = program.outermost(op)
+    if outer is None:
+        return None
+    span = program.span(outer)
+    assert span is not None  # op runs in it, so the loop has a slot
+    return program.ops()[span[0]]
 
 
 def mem_usage_by_buf(
@@ -235,7 +151,7 @@ def mem_usage_by_buf(
     num_cores_per_op, _, _ = get_ncores_for_buffers(graph, cache)
     mem_usage: dict = {}
 
-    for op in graph.operations:
+    for op in all_ops(graph.operations):
         buf_name = op.name
         buf = graph.get_buffer(buf_name)
         num_cores = num_cores_per_op.get(buf_name, -1)
@@ -293,6 +209,39 @@ def is_empty_tiled_layout(layout: object) -> bool:
     )
 
 
+def storage_has_single_writer(
+    graph: GraphLowering,
+    producer: Operation,
+    *,
+    transferred_mutations: Sequence[Operation] = (),
+) -> bool:
+    """Prove fresh storage has no aliases or writers beyond its producer.
+
+    Explicitly transferred mutations (a collective and its later accesses,
+    moved onto a private drain) are exempted, including the alias an in-place
+    collective declares on its operand. Ordinary gathered sources have no
+    exemption. Inspect mutation/alias declarations as well as liveness
+    dependencies.
+    """
+    name = producer.get_name()
+    for op in all_ops(graph.operations):
+        if any(op is moved for moved in transferred_mutations):
+            continue
+        try:
+            if (
+                name in op.get_mutation_names()
+                or name in op.get_inputs_that_alias_output()
+                or (
+                    op is not producer
+                    and any(dep.name == name for dep in op_read_writes(op).writes)
+                )
+            ):
+                return False
+        except NotImplementedError:
+            return False
+    return True
+
+
 def buffer_not_read_in_full(graph: GraphLowering, buf_name: str) -> bool:
     """True if any consumer reads less than the whole ``buf_name`` (a sliced,
     partial, or multi-offset read), or if the footprint can't be proven to
@@ -335,7 +284,7 @@ def buffer_not_read_in_full(graph: GraphLowering, buf_name: str) -> bool:
         full = math.prod(int(concretize_expr(s)) for s in size)
     except (TypeError, ValueError):
         return True
-    for op in graph.operations:
+    for op in all_ops(graph.operations):
         for dep in op_read_writes(op).reads:
             if dep.name != buf_name:
                 continue
@@ -354,37 +303,25 @@ def _is_tiled_advancing(op: Operation) -> bool:
     JSON (see ``compute_ops.py``'s ``is_tiled_lx`` check), so a buffer that
     advances per loop iteration has no way to express its address change if
     pinned to LX. This derives the same answer ``is_tiled_lx`` derives, but
-    earlier (at IR/allocation time) and directly from ``loop_info``, letting
-    the allocator exclude such buffers from LX candidacy up front instead of
-    crashing at codegen time.
+    earlier (at IR/allocation time) and directly from the write's index,
+    letting the allocator exclude such buffers from LX candidacy up front
+    instead of crashing at codegen time.
 
-    Note this checks ``output_tiled_dims`` -- whether *this op's own write*
-    advances -- not ``loop_tiled_dims``, which only says the op is tiled at
+    Note this asks whether *this op's own write* advances (its index has a
+    nonzero coefficient on a loop variable), not whether the op is tiled at
     all. A loop-internal buffer (e.g. drained by a copy op every iteration)
     can be tiled yet have its own write pinned at a fixed address; such a
-    buffer is LX-eligible.
-
-    Also checks ``squeezed_advance_output``: a dim tiled down to per-tile
-    extent 1 (e.g. a coarse-tiled batch dim with one tile per iteration) is
-    squeezed out of the write's own index entirely, so it never appears in
-    ``output_tiled_dims`` even though the write's device address genuinely
-    advances every iteration (see ``loop_info.py``'s
-    ``squeezed_advance_output`` docstring). Missing this let a
-    mutation_write_back accumulator (e.g. flash attention's running max/
-    denominator carry) reside in LX, where the advance later crashed --
-    or, if the crash path were ever bypassed, silently pinned every
-    iteration to the same address.
+    buffer is LX-eligible. A dim tiled down to per-tile extent 1 is squeezed out
+    of the write's own dims but still moves the address, and the index shows it:
+    missing it once let a mutation_write_back accumulator (e.g. flash attention's
+    running max/denominator carry) reside in LX, where the advance later crashed.
     """
     layout = getattr(op, "layout", None)
     if not isinstance(layout, FixedTiledLayout):
         return False
-    loop_info = getattr(op, "loop_info", None)
-    if loop_info is None:
-        return False
-    if any(dims for dims in loop_info.output_tiled_dims):
-        return True
-    squeezed_advance_output = getattr(loop_info, "squeezed_advance_output", None) or []
-    return any(level for level in squeezed_advance_output)
+    # The loop fact (False for an op in no loop) lives in loop_facts; the layout
+    # gate above is an LX question and stays here.
+    return output_advances_anywhere(op)
 
 
 def _is_read_advancing_anywhere(
@@ -397,53 +334,27 @@ def _is_read_advancing_anywhere(
     op *reads* ``name`` via a reference that advances across that reader's
     own coarse-tile loop (e.g. a full HBM buffer with a fixed write, copied
     into a nested tile every outer iteration). ``SpyreKernel.
-    _general_tile_advance`` derives a read reference's
-    ``device_tile_advance_expr`` from the *consuming* op's own
-    ``loop_info.tiled_dims_per_read``, not from the producer's
-    ``output_tiled_dims`` -- so a reader can advance even when the
+    _index_tile_advance`` derives a read reference's
+    ``device_tile_advance_expr`` from the *consuming* op's own index, not
+    from the producer's write -- so a reader can advance even when the
     producer's own write is fixed. ``compute_ops.py``'s ``is_tiled_lx``
     check applies to every ``TensorArg`` (read and write) at codegen time,
     so missing this at allocation time defers the same
     ``NotImplementedError`` to codegen instead of routing the buffer to
     HBM up front.
 
-    Mirrors ``_general_tile_advance``'s own positional dep-index matching:
-    for each reader op, ``name``'s occurrences among that op's
-    ``MemoryDep`` reads are matched in order to
-    ``loop_info.tiled_dims_per_read`` by position.
+    For each reader op, each of ``name``'s ``MemoryDep`` reads is asked
+    whether its index moves with one of the op's loop variables.
     """
     for reader_op, dep in buf_user_deps.get(name, []):
-        loop_info = getattr(reader_op, "loop_info", None)
-        if loop_info is None:
+        if not is_looped(reader_op):
             continue
+        # read_advances_anywhere is False when dep is not one of the reader's
+        # MemoryDep reads (it is name's write on this op).
         read_deps = [
             d for d in op_read_writes(reader_op).reads if isinstance(d, MemoryDep)
         ]
-        if dep not in read_deps:
-            continue  # dep is name's write on this op, not a read
-        dep_idx = read_deps.index(dep)
-        if dep_idx >= len(loop_info.tiled_dims_per_read):
-            continue
-        # Mirrors _general_tile_advance's own per-level loop: a dep whose
-        # outer per-level list is non-empty but every level's own
-        # (dim, extent) list is empty (e.g. [[], []]) still advances by
-        # zero -- _general_tile_advance's `if not dim_extent_pairs:
-        # continue` never contributes a term for such a level, so the
-        # resulting device_tile_advance_expr is None, not merely small.
-        if any(loop_info.tiled_dims_per_read[dep_idx]):
-            return True
-        # Mirror _is_tiled_advancing's squeezed_advance_output check on the
-        # read side: a dim tiled down to per-tile extent 1 is squeezed out
-        # of this read's own index, so it never appears in
-        # tiled_dims_per_read even though the read's device address
-        # genuinely advances every iteration (see loop_info.py's
-        # squeezed_advance_per_read docstring).
-        squeezed_advance_per_read = (
-            getattr(loop_info, "squeezed_advance_per_read", None) or []
-        )
-        if dep_idx < len(squeezed_advance_per_read) and any(
-            squeezed_advance_per_read[dep_idx]
-        ):
+        if read_advances_anywhere(reader_op, dep, reads=read_deps):
             return True
     return False
 
@@ -502,18 +413,22 @@ def ops_in_offset_mutation_component(
     Symbolic coarse-tile offsets do not seed the walk; see
     :func:`_writes_at_constant_offset`.
     """
-    seeds = [op.name for op in graph.operations if _writes_at_constant_offset(op)]
+    seeds = [
+        op.name for op in all_ops(graph.operations) if _writes_at_constant_offset(op)
+    ]
     if not seeds:
         return set()
 
     successors: dict[str, set[str]] = {}
-    op_names = {op.name for op in graph.operations}
-    for op in graph.operations:
+    op_names = {op.name for op in all_ops(graph.operations)}
+    for op in all_ops(graph.operations):
         for dep in op_read_writes(op).reads:
             successors.setdefault(dep.name, set()).add(op.name)
         layout = getattr(op, "layout", None)
         if isinstance(layout, MutationLayoutSHOULDREMOVE):
-            target = layout.target.get_name()
+            # The name MutationLayoutSHOULDREMOVE itself marks mutated: the
+            # target unwrapped to its Buffer.
+            target = layout.get_buffer().get_name()
             successors.setdefault(op.name, set()).add(target)
             successors.setdefault(target, set()).add(op.name)
 
@@ -530,7 +445,7 @@ def ops_in_offset_mutation_component(
 
 def get_buffer_users(graph: GraphLowering) -> dict[str, list[Operation]]:
     buf_users_read_and_write: dict[str, list[Operation]] = {}
-    for op in graph.operations:
+    for op in all_ops(graph.operations):
         rw = op_read_writes(op)
         for dep in rw.reads | rw.writes:  # union of the OrderedSets
             buf = dep.name  # buffer name, i.e. a str
@@ -549,7 +464,7 @@ def _get_buffer_user_deps(
     that's a within-core data hazard, not just cross-op disagreement.
     """
     buf_user_deps: dict[str, list[tuple[Operation, MemoryDep]]] = {}
-    for op in graph.operations:
+    for op in all_ops(graph.operations):
         rw = op_read_writes(op)
         for dep in rw.reads | rw.writes:
             buf_user_deps.setdefault(dep.name, []).append((op, dep))
@@ -565,7 +480,7 @@ def _op_num_cores(op: Operation) -> int:
 def get_ncores_for_buffers(
     graph: GraphLowering,
     cache: Optional[dict] = None,
-    drained_readers: Optional[Mapping[str, str]] = None,
+    drained_readers: Optional[Mapping[str, Collection[str]]] = None,
 ) -> tuple[dict[str, int], dict[str, str], dict[str, PerCoreView]]:
     """
     Return ``(num_cores, mismatch_reasons, accepted_views)``, where ``num_cores`` maps each
@@ -581,18 +496,21 @@ def get_ncores_for_buffers(
     share only within a single graph, since the cache key includes the
     op name and `dep` (which carries the buffer name).
 
-    ``drained_readers`` maps a loop-carry storage to the collective that a
-    validated drain plan will repoint at the post-loop drain.  The judge runs
-    before that rewrite, so that collective's use is not one of the storage's.
+    ``drained_readers`` maps a loop-carry storage to the post-loop accesses (a
+    collective, its waits, later readers) that a validated drain plan will
+    repoint at the post-loop drain.  The judge runs before that rewrite, so
+    their uses are not the storage's.
     """
+    from .lx_relayout import is_partial_lx_read, local_lx_subrange_certificate
+
     result: dict[str, int] = {}
     mismatch_reasons_cache: dict[str, str] = {}
     accepted_views: dict[str, PerCoreView] = {}
     buf_user_deps = _get_buffer_user_deps(graph)
     for buf_name, users in buf_user_deps.items():
-        drained_reader = (drained_readers or {}).get(buf_name)
-        if drained_reader is not None:
-            users = [(op, dep) for op, dep in users if op.get_name() != drained_reader]
+        drained = (drained_readers or {}).get(buf_name)
+        if drained:
+            users = [(op, dep) for op, dep in users if op.get_name() not in drained]
         layout = getattr(graph.try_get_buffer(buf_name), "layout", None)
         if is_empty_tiled_layout(layout):
             # Reject before the unsplit whole-buffer view shortcut and before
@@ -676,6 +594,20 @@ def get_ncores_for_buffers(
                     f"op '{ref_op_name}' ref {ref_view} != '{op.get_name()}' {view}"
                 )
                 break
+        if mismatch_reason is None:
+            producer = graph.try_get_buffer(buf_name)
+            for op, dep in users:
+                if dep in op_read_writes(op).reads and is_partial_lx_read(
+                    producer, dep
+                ):
+                    if (
+                        local_lx_subrange_certificate(
+                            graph, producer, op, ref_view, ref_view
+                        )
+                        is None
+                    ):
+                        mismatch_reason = f"partial LX read on '{op.get_name()}'"
+                        break
         if mismatch_reason is not None:
             num_cores = -1
             mismatch_reasons_cache[buf_name] = mismatch_reason
@@ -719,6 +651,19 @@ def get_op_pointwise_inputs(op: Operation) -> list[str]:
     ]
 
 
+def _padded_it_space(op: Operation) -> dict[Symbol, Expr]:
+    """``op``'s padded iteration extents, or ``{}`` (keep ``dep.ranges``) for
+    an op that is not divided by work division."""
+    from torch_spyre._inductor.work_division import padded_iteration_space
+
+    if not isinstance(op, ComputedBuffer):
+        return {}
+    try:
+        return padded_iteration_space(op)
+    except Unsupported:
+        return {}
+
+
 def _would_produce_lx_back_gap(
     graph: GraphLowering,
     buf_name: str,
@@ -726,31 +671,50 @@ def _would_produce_lx_back_gap(
 ) -> bool:
     """Check if pinning a buffer to LX would produce a backGapCore_.
 
-    A backGap fires when device_size[d] > it_dim_size for any device dimension d.
-    The backend supports backGap for HBM but not for LX, so buffers triggering
-    this condition must stay in HBM.
+    A backGap fires when the in-core iteration and physical device extents
+    differ, including the negative gap used for overlapping unfold reads.
+    Generic LX gaps remain unsupported. The allocator may admit only a
+    certified prefix-slice gather whose unsplit-K consumer uses a uniform
+    outer tail gap, with a guaranteed disjoint full-buffer copy.
+
+    The coverage is measured over the padded extents that codegen actually
+    iterates over, so a padded dim that is fully iterated has no gap.
     """
+    from .lx_relayout import local_lx_subrange_geometry
+
     buf = graph.get_buffer(buf_name)
     stl = buf.layout.device_layout
     device_size = stl.device_size
 
+    operations = flat_view(graph.operations)
     for use_idx in uses:
-        op = graph.operations[use_idx]
+        op = operations[use_idx]
+        padded = _padded_it_space(op)
         rw = op_read_writes(op)
         for dep in rw.reads | rw.writes:
             if dep.name != buf_name:
+                continue
+            if (
+                dep in rw.reads
+                and local_lx_subrange_geometry(graph, buf, op) is not None
+            ):
+                # Emission uses the proved compact input shape. Other readers
+                # still undergo the ordinary back-gap test below.
                 continue
             try:
                 coords = device_coordinates(stl, dep, None)
             except Exception:
                 continue
+            ranges: dict[Symbol, Expr] = {
+                sym: padded.get(sym, extent) for sym, extent in dep.ranges.items()
+            }
             for d, coord_expr in enumerate(coords[:-1]):
                 syms = coord_expr.free_symbols
                 if not syms:
                     if device_size[d] > 1:
                         return True
                     continue
-                if any(sym not in dep.ranges for sym in syms):
+                if any(sym not in ranges for sym in syms):
                     continue
                 # A device coordinate may be walked by several iteration symbols
                 # (``2*d0 + floor(d2/64)``), so the covered extent is the
@@ -761,15 +725,26 @@ def _would_produce_lx_back_gap(
                     int(
                         bound_sympy(
                             coord_expr,
-                            {
-                                sym: ValueRanges(0, int(dep.ranges[sym]) - 1)
-                                for sym in syms
-                            },
+                            {sym: ValueRanges(0, int(ranges[sym]) - 1) for sym in syms},
                         ).upper
                     )
                     + 1
                 )
-                if device_size[d] > covered:
+                if device_size[d] > covered or (
+                    device_size[d] < covered and coord_expr.as_coeff_Add()[1] in syms
+                ):
+                    return True
+                # Normalization splits an affine coordinate such as 2*w + k
+                # into nested axes. The original axis can be fully covered
+                # while its inner k axis needs a negative backGap. Check that
+                # overlap before allowing this buffer to reside in LX.
+                from torch_spyre._inductor.work_division_constraints import (
+                    overlapping_coordinate_extents,
+                )
+
+                if overlapping_coordinate_extents(
+                    coord_expr, {sym: int(ranges[sym]) for sym in syms}
+                ):
                     return True
     return False
 

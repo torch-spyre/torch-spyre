@@ -45,8 +45,10 @@ from torch.utils._sympy.functions import ModularIndexing
 
 from torch_spyre._C import SpyreTensorLayout
 from torch_spyre._inductor import config
+from torch_spyre._inductor.constants import BATCH_MATMUL_FP8_OP, BATCH_MATMUL_OP
 from torch_spyre._inductor.ir import FixedTiledLayout
 from torch_spyre._inductor.scratchpad.plan_solver import TileAxis, TileSpec
+from torch_spyre._inductor.wsr import enumerate_tilings as enumerate_tilings_module
 from torch_spyre._inductor.wsr.enumerate_tilings import (
     _MAX_AUTO_TILE_SPLIT_COUNT,
     _reduction_split_counts,
@@ -177,6 +179,18 @@ def _expected_output_specs(dim_sizes, stick_dim, max_dims):
     return specs
 
 
+def _one_level_loop_info():
+    """A real one-level loop stamp: an op that is a member of a coarse-tiling loop."""
+    from torch_spyre._inductor.loop_node import LoopMember
+
+    return LoopMember(
+        loop_group_id=(0,),
+        loop_count=[2],
+        loop_tiled_dims=[[]],
+        loop_tiled_reduction_dims=[[]],
+    )
+
+
 class TestOutputEnumeration(unittest.TestCase):
     def test_untiled_option_present_and_first(self):
         opts = enumerate_tile_options(_pointwise_op((512, 256, 128)))
@@ -211,6 +225,8 @@ class TestOutputEnumeration(unittest.TestCase):
         self.assertTrue(build_tiling_space(op).is_empty)
 
     def test_all_output_splits_are_exact_divisors(self):
+        # With no graph to check reads against, no uneven count is offered
+        # (``TestUnevenEnumeration`` covers them).
         shape = (512, 256, 128)
         for spec in enumerate_tile_options(_pointwise_op(shape)):
             for axis in spec.axes:
@@ -238,6 +254,65 @@ class TestOutputEnumeration(unittest.TestCase):
     def test_non_computed_buffer_returns_only_untiled(self):
         opts = enumerate_tile_options(MagicMock())
         self.assertEqual(opts, [TileSpec()])
+
+
+def _copy_op(shape, held, name="buf0", source="in0"):
+    """``name[d0, d1] = source[d0, d1]`` over ``shape``, and the graph it reads
+    from: ``source`` holds ``held`` rows on the device."""
+    op = _pointwise_op(shape, name)
+    write = next(iter(op.get_read_writes().writes))
+    source_layout = _fixed_tiled_layout((held, *shape[1:]))
+    read = MemoryDep(source, write.index, write.var_names, write.size)
+    op.get_read_writes = MagicMock(
+        return_value=SimpleNamespace(reads={read}, writes={write})
+    )
+    buffers = {source: SimpleNamespace(get_layout=lambda: source_layout)}
+    return op, SimpleNamespace(try_get_buffer=buffers.get)
+
+
+class TestUnevenEnumeration(unittest.TestCase):
+    """Counts that do not divide an output range, offered where the last tile
+    may run into padding (#741 stage 2). A range of 10 has the uneven counts 3
+    (tiles of 4) and 4 (tiles of 3), both reaching 12; 6 to 9 make a last tile
+    of padding only, so they are not canonical."""
+
+    def _uneven(self, op, graph, host_dim=0):
+        with V.set_graph_handler(graph):
+            return enumerate_tilings_module._uneven_split_counts(op, host_dim)
+
+    def test_an_op_reading_nothing_along_the_range_is_offered_both(self):
+        counts, refused = self._uneven(_pointwise_op((10, 64)), SimpleNamespace())
+        self.assertEqual((counts, refused), ([3, 4], None))
+
+    def test_a_source_that_holds_the_padding_admits_them(self):
+        self.assertEqual(self._uneven(*_copy_op((10, 64), held=12)), ([3, 4], None))
+
+    def test_a_source_without_the_padding_refuses_them(self):
+        for held in (10, 11):
+            with self.subTest(held=held):
+                counts, refused = self._uneven(*_copy_op((10, 64), held=held))
+                self.assertEqual(counts, [])
+                self.assertIn("arrive padded", refused)
+
+    def test_the_menu_keeps_exact_divisors_and_adds_the_uneven(self):
+        op, graph = _copy_op((10, 64), held=12)
+        with V.set_graph_handler(graph):
+            self.assertEqual(_counts(enumerate_tile_options(op), 0), [2, 3, 4, 5, 10])
+
+    def test_without_a_graph_none_is_offered(self):
+        counts, refused = enumerate_tilings_module._uneven_split_counts(
+            _pointwise_op((10, 64)), 0
+        )
+        self.assertEqual(counts, [])
+        self.assertIn("no graph", refused)
+
+    def test_a_matmul_is_offered_none(self):
+        for reduction_type in (BATCH_MATMUL_OP, BATCH_MATMUL_FP8_OP):
+            with self.subTest(reduction_type):
+                op = _reduction_op((10, 64), (64,), reduction_type=reduction_type)
+                counts, refused = self._uneven(op, SimpleNamespace())
+                self.assertEqual(counts, [])
+                self.assertIn("matmul", refused)
 
 
 class TestReductionEnumeration(unittest.TestCase):
@@ -306,8 +381,13 @@ class TestApplyRefusals(unittest.TestCase):
         op = _pointwise_op((1, 64, 40, 128))
         self.assertNotEqual(enumerate_tile_options(op), [TileSpec()])  # non-vacuity
         dl = op.layout.device_layout
+        device_size = [64, 80, 1, 64]
         op.layout.device_layout = SpyreTensorLayout(
-            [64, 80, 1, 64], [5120, 64, -1, 1], dl.device_dtype, dl.element_arrangement
+            [64, 80, 1, 64],
+            [5120, 64, 0, 1],
+            dl.device_dtype,
+            {(i,): device_size[i] for i in range(len(device_size))},
+            dl.element_arrangement,
         )
         self.assertEqual(enumerate_tile_options(op), [TileSpec()])
 
@@ -439,7 +519,9 @@ class TestApplyRefusals(unittest.TestCase):
         with V.set_graph_handler(GraphLowering(fx.symbolic_trace(lambda: None))):
             s0 = V.graph.sizevars.shape_env.create_symbol(8, ConstantSource("s0"))
             op = _pointwise_op(shape)
-            self.assertEqual(_counts(enumerate_tile_options(op), 1), [2, 4, 8])
+            # 3 is uneven (tiles of 3 into padding): the mock reads nothing,
+            # so no read has to hold the padding (#741 stage 2).
+            self.assertEqual(_counts(enumerate_tile_options(op), 1), [2, 3, 4, 8])
             op.layout.stride = [256 * s0, 256, 1]
             options = enumerate_tile_options(op)
         self.assertEqual(options, [TileSpec()])
@@ -577,7 +659,7 @@ class TestTilingSpace(unittest.TestCase):
         self.assertEqual(space.neighbours(TileSpec()), [])
 
     def test_an_op_the_hint_passes_already_tiled_is_offered_nothing(self):
-        # ``CoarseTilingPass`` stamps ``op.dim_hints`` wholesale, so a tiling
+        # ``apply_tilings`` stamps ``op.dim_hints`` wholesale, so a tiling
         # chosen here for an already-hinted op would clobber the group it is
         # part of. The marker both earlier passes leave set is the guard.
         op = _pointwise_op((512, 256, 128))
@@ -586,6 +668,75 @@ class TestTilingSpace(unittest.TestCase):
         space = build_tiling_space(op)
         self.assertTrue(space.is_empty)
         self.assertEqual(space.enumerate(), [TileSpec()])
+
+    def test_a_loop_group_member_without_hints_is_offered_nothing(self):
+        # ``coarse_tile`` adds members -- a group's copy-out, a restickify of a
+        # tiled read -- that carry ``loop_member`` but no ``dim_hints``.
+        op = _pointwise_op((512, 256, 128))
+        op.loop_member = _one_level_loop_info()
+        space = build_tiling_space(op)
+        self.assertTrue(space.is_empty)
+        self.assertEqual(space.enumerate(), [TileSpec()])
+
+
+class TestRefusalLog(unittest.TestCase):
+    """One DEBUG line per call: what the op is offered, and why the rest is
+    refused."""
+
+    def _log(self, op, **kwargs):
+        with self.assertLogs(enumerate_tilings_module.logger, level="DEBUG") as logs:
+            build_tiling_space(op, **kwargs)
+        return "\n".join(logs.output)
+
+    def test_an_offered_op_names_each_refused_dim(self):
+        log = self._log(_pointwise_op((1, 6, 128)))
+        self.assertIn("buf0 is offered coarse tiling counts {1: [2, 3, 6]}", log)
+        # Dim 0's reason is forwarded from _split_candidates_for_host_dim, so
+        # match only the word that identifies it.
+        self.assertIn("dim 0: ", log)
+        self.assertIn("unsplittable", log)
+        self.assertIn("dim 2: the stick dim", log)
+
+    def test_a_dim_whose_every_count_breaks_a_reader_says_so(self):
+        # Dim 1's only count, 2, is a unit tile the rank-changing reader refuses.
+        log = self._log(_pointwise_op((4, 2, 128)), readers=[_reader((8, 128))])
+        self.assertIn("counts {0: [2]}", log)
+        self.assertIn("dim 1: every count leaves a unit tile", log)
+
+    def test_a_dim_the_lowering_refuses_says_why(self):
+        with patch.object(
+            enumerate_tilings_module,
+            "try_resolve_tile_axis_loop_vars",
+            return_value=(None, "no loop var"),
+        ):
+            log = self._log(_pointwise_op((4, 8, 256)))
+        self.assertIn("buf0 is offered coarse tiling counts {}", log)
+        self.assertIn("dim 0: no loop var; dim 1: no loop var; dim 2: the stick", log)
+
+    def test_an_op_refused_whole_says_why(self):
+        def hinted(op):
+            op.dim_hints = [object()]
+
+        def grouped(op):
+            op.loop_member = _one_level_loop_info()
+
+        for mark, reason in (
+            (hinted, "already tiled by the hint or span-overflow pass"),
+            (grouped, "already a member of a coarse-tiling loop group"),
+        ):
+            with self.subTest(reason=reason):
+                op = _pointwise_op((512, 256, 128))
+                mark(op)
+                self.assertIn(
+                    f"buf0 is offered no coarse tiling: {reason}", self._log(op)
+                )
+        with patch(
+            "torch_spyre._inductor.wsr.enumerate_tilings._stick_host_dim",
+            return_value=None,
+        ):
+            log = self._log(_pointwise_op((512, 256, 128)))
+        self.assertIn("cannot name its stick dim", log)
+        self.assertIn("a MagicMock, not a ComputedBuffer", self._log(MagicMock()))
 
 
 if __name__ == "__main__":

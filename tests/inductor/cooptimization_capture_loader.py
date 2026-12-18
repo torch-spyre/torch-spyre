@@ -45,7 +45,7 @@ from pathlib import Path
 
 from torch_spyre._inductor.scratchpad.plan_solver import (
     BufferType,
-    CoreDivision,
+    CoreDivisionAndTiling,
     CoreDivisionBuffer,
 )
 
@@ -65,11 +65,11 @@ class CapturedGraph:
         return {b.name: b for b in self.buffers}
 
 
-def _cd(d: dict) -> CoreDivision:
+def _cd(d: dict) -> CoreDivisionAndTiling:
     # Keys serialize as strings; the real substrate keys them by int stride.
     output = {int(k): v for k, v in d["output_splits"].items()}
     reduction = {int(k): v for k, v in d["reduction_splits"].items()}
-    return CoreDivision(
+    return CoreDivisionAndTiling(
         splits={**output, **reduction}, reduction_syms=frozenset(reduction)
     )
 

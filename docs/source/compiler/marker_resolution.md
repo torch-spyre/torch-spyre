@@ -4,7 +4,7 @@
 > slice of the `for_each_tile`/`WhileLoop`-splice pipeline: how a
 > `tile_dim_marker` op is resolved during marker consumption, and why that
 > resolution matters to later passes. It intentionally does not attempt
-> `coarse_tiling_loops.md`'s full depth yet — expect this doc to grow as
+> `loop_nodes.md`'s full depth yet — expect this doc to grow as
 > the surrounding nested-`for_each_tile` work continues.
 
 ## Background
@@ -32,10 +32,10 @@ via the `_marker_resolution` accessor -- same attribute-on-op pattern as
 
 ## Why the distinction matters (issue #4581)
 
-Three sites test for "is this a marker" via `_marker_dim(op) is not None`:
-`coarse_tile.py`'s coarse-tile planning and read-copy-planning sites
-correctly mean "any marker, either kind" (a kept marker has nothing for
-either of those passes to do). `_synthesize_dim_hints_for_group`
+Several sites test for "is this a marker" via `_marker_dim(op) is not None`:
+`coarse_tile.py`'s coarse-tile planning site correctly means "any marker,
+either kind" (a kept marker has nothing for that pass to do).
+`_synthesize_dim_hints_for_group`
 (`for_each_tile_lowering.py`) means something narrower -- "skip only a
 marker whose transform has already been fused elsewhere" -- but used the
 same broad test, silently starving a `STAR_DEP_KEPT` marker's own upstream
@@ -53,7 +53,7 @@ later.
 
 ## Open areas (not yet in this doc)
 
-- A worked, real-IR example (in `coarse_tiling_loops.md`'s style) once a
+- A worked, real-IR example (in `loop_nodes.md`'s style) once a
   concrete nested-fixture trace is available to capture.
 - How arbitrary nesting depth and sibling `WhileLoop`s interact with this
   mechanism in practice -- validated by the fixture family in

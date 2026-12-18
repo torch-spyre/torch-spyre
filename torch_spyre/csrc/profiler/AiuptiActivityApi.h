@@ -13,7 +13,14 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  *
- * Portions derived from libkineto AIU plugin.
+ * Portions derived from the libkineto AIU plugin, formerly at
+ * libkineto/src/plugin/aiupti in https://github.com/pytorch/kineto
+ * (last present at commit 44196e07; removed in pytorch/kineto#1366):
+ *
+ *     Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * Those portions are licensed under the BSD 3-Clause License; see
+ * LICENSE in that repository for the full license text.
  */
 #pragma once
 
@@ -43,7 +50,7 @@ class AiuptiActivityApi {
 
   static AiuptiActivityApi& singleton();
 
-  static void pushCorrelationID(int id, CorrelationFlowType type);
+  static void pushCorrelationID(uint64_t id, CorrelationFlowType type);
   static void popCorrelationID(CorrelationFlowType type);
 
   void enableAiuptiActivities(
@@ -54,6 +61,9 @@ class AiuptiActivityApi {
 
   virtual std::unique_ptr<AiuptiActivityBufferDeque> activityBuffers();
 
+  // Iterate every buffer to exhaustion without releasing its storage. A
+  // completed iteration resets libaiupti's cursor, so the deque can be
+  // replayed.
   virtual const std::pair<int, int> processActivities(
       AiuptiActivityBufferDeque&,
       std::function<void(const Pti_Activity*)> handler);
@@ -69,7 +79,6 @@ class AiuptiActivityApi {
   std::unique_ptr<AiuptiActivityBufferDeque> readyAiuTraceBuffers_;
   std::mutex mutex_;
   std::atomic<uint32_t> tracingEnabled_{0};
-  bool externalCorrelationEnabled_{false};
 
   int processActivitiesForBuffer(
       uint8_t* buf, size_t validSize,

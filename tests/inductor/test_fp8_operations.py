@@ -23,13 +23,17 @@ Tests cover:
 
 import pytest
 import torch
+from torch._dynamo.exc import TorchRuntimeError
 from torch._inductor.exc import InductorError
 from utils_inductor import (
     DEVICE,
+    _compile_and_run,
     cached_randn,
     compare_with_pytorch,
+    expects_raise,
 )
 
+from torch_spyre._inductor import config
 from torch_spyre._inductor.constants import (
     FP8_E4M3FN_MAX,
     FP8_E4M3FN_MIN,
@@ -49,6 +53,26 @@ FP16_SAFE_LARGE_VALUE = (
 )
 MIXED_SIGNS_SCALE = 100.0  # Scale factor to test moderate value ranges with mixed positive/negative values
 
+# FVT Section 11: Granite FP8 activation widths, non-stick-multiple widths, ranks 1-4.
+PER_TOKEN_MODEL_SHAPES = [
+    ("SBPT-01", (1, 64, 4096)),
+    ("SBPT-02", (1, 512, 4096)),
+    ("SBPT-03", (4, 128, 4096)),
+    ("SBPT-04", (1, 1, 4096)),
+    ("SBPT-05", (4, 1, 4096)),
+    ("SBPT-06", (1, 64, 12800)),
+    ("SBPT-07", (1, 1, 12800)),
+    ("SBPT-08", (1, 1, 100)),
+    ("SBPT-09", (1, 1, 4095)),
+    ("SBPT-10", (1, 1, 4097)),
+    ("SBPT-11", (4, 16, 4095)),
+    ("SBPT-12", (4096,)),
+    ("SBPT-13", (8, 4096)),
+    ("SBPT-14", (2, 8, 4096)),
+    ("SBPT-15", (1, 2, 8, 4096)),
+]
+SENCORES_BASE = (1, 32)
+
 
 def _fp8_reference_quantize_dequantize(x, scale):
     """CPU reference for FP8 quantize→dequantize: clamp, cast to FP8, cast back, rescale."""
@@ -64,14 +88,14 @@ class TestFP8Operations:
         """Test basic FP16→FP8 format conversion with qfp8ch.
 
         Tests:
-        - Basic conversion with shape [1, 2, 8]
+        - Basic conversion with shape [1, 2, 128]
         - Roundtrip: FP16 → FP8 → FP16 with scaling
         - Verifies qfp8ch operation is used internally
 
         Note: We use dequantize_fp8_with_scale for FP8→FP16 conversion
         because direct .to(torch.float16) cannot transfer to CPU.
         """
-        x = cached_randn((1, 2, 8), scale=1.0, dtype=torch.float16)
+        x = cached_randn((1, 2, 128), scale=1.0, dtype=torch.float16)
         scale = torch.ones((1, 2, 1), dtype=torch.float16)
 
         def spyre_fn(x, scale):
@@ -86,16 +110,31 @@ class TestFP8Operations:
             # CPU reference: direct format conversion with identity scale
             return _fp8_reference_quantize_dequantize(x, scale)
 
+        device_result = _compile_and_run(spyre_fn, (x, scale), DEVICE)
         compare_with_pytorch(
             spyre_fn,
             pytorch_fn,
             x,
             scale,
-            atol=0.0,
-            rtol=0.0,
+            # The device rounds the input to DLFloat16 before FP8, so a value next to
+            # the midpoint of two FP8 values can land one E4M3 step (12.5%) away, and
+            # it does not match the CPU on FP8 subnormals (below 2**-6).
+            atol=2**-6,
+            rtol=0.125,
+            target=device_result,
+        )
+        # The tolerance alone accepts a conversion that is one step off everywhere, so
+        # also bound how many normal-range values may differ from the CPU (3 of 251
+        # today); a wrong rounding mode, or a one-step bias, gets half or more wrong.
+        reference = pytorch_fn(x, scale)
+        normal = reference.abs() >= 2**-6
+        mismatched = (device_result != reference)[normal].float().mean().item()
+        assert mismatched <= 0.02, (
+            f"{mismatched:.1%} of normal-range values differ from the CPU"
         )
 
-    def test_fp8todl16_basic_conversion(self):
+    @pytest.mark.parametrize("shape", [(1, 2, 128), (1, 2, 8)])
+    def test_fp8todl16_basic_conversion(self, shape):
         """Test FP8→FP16 dtype conversion with fp8todl16.
 
         Tests:
@@ -109,7 +148,7 @@ class TestFP8Operations:
         scaling cannot transfer to CPU, so we use identity scale (ones) to enable
         CPU transfer while still testing the fp8todl16 operation.
         """
-        x = cached_randn((1, 2, 8), scale=1.0, dtype=torch.float16)
+        x = cached_randn(shape, scale=1.0, dtype=torch.float16)
         scale = torch.ones((1, 2, 1), dtype=torch.float16)
 
         def spyre_fn(x, scale):
@@ -145,16 +184,17 @@ class TestFP8Operations:
     @pytest.mark.parametrize(
         "shape,scale_value,mean,std",
         [
-            ((1, 2, 32), 0.01, 0.0, 1.0),
-            ((1, 2, 32), 0.01, 0.0, 5.0),
-            ((1, 2, 32), 0.1, 0.0, 1.0),
-            ((1, 2, 32), 0.1, 0.0, 5.0),
-            ((1, 2, 32), 0.5, 0.0, 1.0),
-            ((1, 2, 32), 0.5, 0.0, 5.0),
+            ((1, 2, 128), 0.01, 0.0, 1.0),
+            ((1, 2, 128), 0.01, 0.0, 5.0),
+            ((1, 2, 128), 0.1, 0.0, 1.0),
+            ((1, 2, 128), 0.1, 0.0, 5.0),
+            ((1, 2, 128), 0.5, 0.0, 1.0),
+            ((1, 2, 128), 0.5, 0.0, 5.0),
+            ((1, 2, 128), 1.0, 0.0, 1.0),
+            ((1, 2, 128), 1.0, 0.0, 5.0),
+            ((1, 2, 128), 2.0, 0.0, 1.0),
+            ((1, 2, 128), 2.0, 0.0, 5.0),
             ((1, 2, 32), 1.0, 0.0, 1.0),
-            ((1, 2, 32), 1.0, 0.0, 5.0),
-            ((1, 2, 32), 2.0, 0.0, 1.0),
-            ((1, 2, 32), 2.0, 0.0, 5.0),
         ],
     )
     def test_quantize_dequantize_fp8_small_range(
@@ -177,11 +217,11 @@ class TestFP8Operations:
     @pytest.mark.parametrize(
         "shape,scale_value,mean,std",
         [
-            ((1, 2, 32), 0.01, 10.0, 50.0),
-            ((1, 2, 32), 0.1, 10.0, 50.0),
-            ((1, 2, 32), 0.5, 10.0, 50.0),
-            ((1, 2, 32), 1.0, 10.0, 50.0),
-            ((1, 2, 32), 2.0, 10.0, 50.0),
+            ((1, 2, 128), 0.01, 10.0, 50.0),
+            ((1, 2, 128), 0.1, 10.0, 50.0),
+            ((1, 2, 128), 0.5, 10.0, 50.0),
+            ((1, 2, 128), 1.0, 10.0, 50.0),
+            ((1, 2, 128), 2.0, 10.0, 50.0),
         ],
     )
     def test_quantize_dequantize_fp8_medium_range(
@@ -208,16 +248,16 @@ class TestFP8Operations:
     @pytest.mark.parametrize(
         "shape,scale_value,mean,std",
         [
-            ((1, 2, 32), 0.01, 100.0, 100.0),
-            ((1, 2, 32), 0.01, 200.0, 200.0),
-            ((1, 2, 32), 0.1, 100.0, 100.0),
-            ((1, 2, 32), 0.1, 200.0, 200.0),
-            ((1, 2, 32), 0.5, 100.0, 100.0),
-            ((1, 2, 32), 0.5, 200.0, 200.0),
-            ((1, 2, 32), 1.0, 100.0, 100.0),
-            ((1, 2, 32), 1.0, 200.0, 200.0),
-            ((1, 2, 32), 2.0, 100.0, 100.0),
-            ((1, 2, 32), 2.0, 200.0, 200.0),
+            ((1, 2, 128), 0.01, 100.0, 100.0),
+            ((1, 2, 128), 0.01, 200.0, 200.0),
+            ((1, 2, 128), 0.1, 100.0, 100.0),
+            ((1, 2, 128), 0.1, 200.0, 200.0),
+            ((1, 2, 128), 0.5, 100.0, 100.0),
+            ((1, 2, 128), 0.5, 200.0, 200.0),
+            ((1, 2, 128), 1.0, 100.0, 100.0),
+            ((1, 2, 128), 1.0, 200.0, 200.0),
+            ((1, 2, 128), 2.0, 100.0, 100.0),
+            ((1, 2, 128), 2.0, 200.0, 200.0),
         ],
     )
     def test_quantize_dequantize_fp8_boundary_cases(
@@ -234,7 +274,8 @@ class TestFP8Operations:
             mean,
             std,
             atol=FP8_E4M3FN_MAX_SPACING * scale_value,
-            rtol=0.0,
+            # One FP8 step plus the fp16 rounding of the rescaled value
+            rtol=0.005,
         )
 
     @pytest.mark.parametrize(
@@ -274,6 +315,35 @@ class TestFP8Operations:
         (qfp8ch / activation quantization).
         """
         shape = (2, 4, 128, 512)
+        x = cached_randn(shape, dtype=torch.float16, scale=1.0) * 2.0 + 1.0
+        scale = torch.tensor([1.0], dtype=torch.float16)
+
+        def spyre_fn(x, scale):
+            x_fp8 = torch.ops.spyre.quantize_fp8_with_scale(x, scale)
+            return torch.ops.spyre.dequantize_fp8_with_scale(x_fp8, scale)
+
+        def pytorch_fn(x, scale):
+            return _fp8_reference_quantize_dequantize(x, scale)
+
+        compare_with_pytorch(spyre_fn, pytorch_fn, x, scale, atol=0.5, rtol=0.1)
+
+    @pytest.mark.parametrize(
+        "shape",
+        [
+            (2, 12, 384, 128),
+            (1, 12, 384, 128),
+            (1, 12, 384, 384),
+            (2, 12, 128, 128),
+            (1, 12, 128, 128),
+        ],
+        ids=lambda s: "x".join(str(d) for d in s),
+    )
+    def test_quantize_dequantize_fp8_attention_shapes(self, shape):
+        """Test FP8 quantize/dequantize at the 4D attention activation shapes.
+
+        These are mat1 of the test_fp8_scaled_bmm shapes in test_inductor_ops.py,
+        so the activation quantizer can be checked without a matmul in the graph.
+        """
         x = cached_randn(shape, dtype=torch.float16, scale=1.0) * 2.0 + 1.0
         scale = torch.tensor([1.0], dtype=torch.float16)
 
@@ -355,7 +425,7 @@ class TestFP8Operations:
         fp8todl16 (dequantize uses a 1D flat read), so a naive quantize→dequantize
         roundtrip will not match a CPU reference. Numerical correctness of the
         qfp8wt → batchmatmulfp8 path is covered by test_fp8_scaled_mm in
-        test_inductor_ops.py.
+        test_inductor_ops.py and by fp8/test_fp8_scaled_mm.py.
         """
         weight = cached_randn((128, 128), dtype=torch.float16, scale=1.0)
         scale = torch.max(torch.abs(weight)).reshape(1)
@@ -381,7 +451,7 @@ class TestFP8Operations:
         since that path produces a flat QFP8CH layout compatible with
         fp8todl16. Verifies numerical correctness via a compiled roundtrip.
         """
-        x = cached_randn((1, 2, 8), dtype=torch.float16, scale=1.0)
+        x = cached_randn((1, 2, 128), dtype=torch.float16, scale=1.0)
         scale = torch.tensor([1.0], dtype=torch.float16)
 
         def spyre_fn(inp, s):
@@ -392,6 +462,45 @@ class TestFP8Operations:
             return _fp8_reference_quantize_dequantize(inp, s)
 
         compare_with_pytorch(spyre_fn, pytorch_fn, x, scale, atol=0.5, rtol=0.1)
+
+    def test_quantscalepertokenfp8_eager_mode(self):
+        """Test quantscalepertokenfp8 in eager mode via compile_once.
+
+        Validates that quantscalepertokenfp8 can be called directly without
+        torch.compile and returns a numerically correct per-token scale tensor.
+
+        The CPU reference is ``amax(|x|, dim=-1, keepdim=True) / FP8_E4M3FN_MAX``,
+        clipped from below by ``QUANTSCALEPERTOKENFP8_CLIP_MIN`` to match the
+        hardware's clipMin guard.  FP16 encoding of ``mulConst = 1 / 448.0``
+        introduces up to one ULP of rounding (≈ 9.8e-4 relative), so atol=1e-3
+        is sufficient.
+        """
+        x = cached_randn((2, 4, 128), dtype=torch.float16, scale=1.0)
+        x_d = x.to(DEVICE)
+
+        # Call directly without torch.compile — exercises the compile_once eager path.
+        scale_d = torch.ops.spyre.quantscalepertokenfp8(x_d)
+
+        # Shape: last dim collapsed to 1.
+        assert scale_d.shape == (2, 4, 1), (
+            f"Expected shape (2, 4, 1), got {scale_d.shape}"
+        )
+        assert scale_d.dtype == torch.float16, (
+            f"Expected dtype torch.float16, got {scale_d.dtype}"
+        )
+
+        # Numerical reference: amax / FP8_E4M3FN_MAX, clipped at QUANTSCALEPERTOKENFP8_CLIP_MIN.
+        scale_ref = (
+            x.abs().amax(dim=-1, keepdim=True).to(torch.float16) / FP8_E4M3FN_MAX
+        ).clamp(min=QUANTSCALEPERTOKENFP8_CLIP_MIN)
+
+        torch.testing.assert_close(
+            scale_d.cpu(),
+            scale_ref,
+            atol=1e-3,
+            rtol=0.0,
+            msg="quantscalepertokenfp8 eager mode: scale mismatch vs CPU reference",
+        )
 
     def _run_quantize_dequantize_fp8_test(
         self,
@@ -556,7 +665,7 @@ class TestFP8Operations:
     @pytest.mark.parametrize(
         "shape,scale_ub",
         [
-            ((2, 4, 8), FP8_E4M3FN_MAX),
+            ((2, 4, 128), FP8_E4M3FN_MAX),
             ((1, 128, 512), FP8_E4M3FN_MAX),
         ],
     )
@@ -602,6 +711,7 @@ class TestFP8Operations:
             ("large", (2, 4, 8)),
             ("mixed_signs", (2, 4, 32)),
             ("large_hidden", (1, 1, 8192)),
+            ("sub_stick_token", (1, 1, 8)),
         ],
     )
     def test_quantscalepertokenfp8_edge_cases(self, input_type, shape):
@@ -613,6 +723,7 @@ class TestFP8Operations:
         - large: Values near FP16 max (65504)
         - mixed_signs: Positive and negative values
         - large_hidden: Very large hidden dimension
+        - sub_stick_token: A single token shorter than one stick
         """
         if input_type == "zeros":
             x = cached_randn(shape, dtype=torch.float16, scale=1.0) * 0.0
@@ -626,7 +737,7 @@ class TestFP8Operations:
             )
         elif input_type == "mixed_signs":
             x = cached_randn(shape, dtype=torch.float16, scale=1.0) * MIXED_SIGNS_SCALE
-        elif input_type == "large_hidden":
+        elif input_type in ("large_hidden", "sub_stick_token"):
             x = cached_randn(shape, dtype=torch.float16, scale=1.0)
         else:
             raise ValueError(f"Unknown input_type: {input_type}")
@@ -683,6 +794,118 @@ class TestFP8Operations:
                 compare_with_pytorch(spyre_fn, pytorch_fn, x)
         else:
             compare_with_pytorch(spyre_fn, pytorch_fn, x, atol=1e-3, rtol=2e-3)
+
+    @pytest.mark.parametrize(
+        "shape,sencores",
+        [
+            pytest.param(shape, n, id=f"{'x'.join(map(str, shape))}-cores{n}")
+            for _, shape in PER_TOKEN_MODEL_SHAPES
+            for n in SENCORES_BASE
+        ],
+    )
+    def test_quantscalepertokenfp8_model_shapes(self, shape, sencores):
+        """SBPT-01..SBPT-15: the per-token scale matches the CPU result."""
+        x = cached_randn(shape, dtype=torch.float16, scale=1.0) * 2.0 + 1.0
+
+        def spyre_fn(x):
+            return torch.ops.spyre.quantscalepertokenfp8(x)
+
+        def pytorch_fn(x):
+            scale = torch.amax(torch.abs(x), dim=-1, keepdim=True) / FP8_E4M3FN_MAX
+            return scale.clamp(min=QUANTSCALEPERTOKENFP8_CLIP_MIN)
+
+        with config.patch({"sencores": sencores}):
+            compare_with_pytorch(spyre_fn, pytorch_fn, x, atol=1e-3, rtol=2e-3)
+
+    @expects_raise
+    @pytest.mark.parametrize("sencores", SENCORES_BASE, ids=lambda n: f"cores{n}")
+    def test_quantscalepertokenfp8_rejects_scalar(self, sencores):
+        """SBPT-16: a scalar (0-dim) input is rejected."""
+
+        def fn(x):
+            return torch.ops.spyre.quantscalepertokenfp8(x)
+
+        x = torch.tensor(1.0, dtype=torch.float16)
+        with (
+            config.patch({"sencores": sencores}),
+            pytest.raises(TorchRuntimeError, match="at least 1 dimension"),
+        ):
+            _compile_and_run(fn, (x,), DEVICE)
+
+    # Sliced FP16 -> FP8 reads (#6239). qfp8ch writes sticks of 128 elements, so a
+    # slice's output stick pairs two FP16 sticks.
+    @staticmethod
+    def _sliced_qfp8ch(row, col):
+        """``dq(qfp8ch(a[slice])) + dq(qfp8ch(b[slice])).t()`` and its CPU reference.
+
+        The transpose makes the consumer want the other operand's stick on another
+        dim, so the FP16 input has to be restickified before the conversion.
+        """
+        x = cached_randn((128, 128), differentiation=f"qfp8ch_slice_x_{row}_{col}")
+        y = cached_randn((128, 128), differentiation=f"qfp8ch_slice_y_{row}_{col}")
+        scale = torch.ones((64, 1), dtype=torch.float16)
+
+        def window(t):
+            return t[row : row + 64, col : col + 64]
+
+        def spyre_fn(a, b, scale):
+            qa = torch.ops.spyre.qfp8ch(window(a))
+            qb = torch.ops.spyre.qfp8ch(window(b))
+            return (
+                torch.ops.spyre.dequantize_fp8_with_scale(qa, scale)
+                + torch.ops.spyre.dequantize_fp8_with_scale(qb, scale).t()
+            )
+
+        def pytorch_fn(a, b, scale):
+            return (
+                _fp8_reference_quantize_dequantize(window(a), scale)
+                + _fp8_reference_quantize_dequantize(window(b), scale).t()
+            )
+
+        return spyre_fn, pytorch_fn, (x, y, scale)
+
+    def test_qfp8ch_sliced_mid_stick_offset(self):
+        """Both slices start mid-stick on the columns and one is transposed.
+
+        Slicing must not change the answer, so the result is compared exactly with
+        the same window copied into a tensor of its own. The CPU reference only
+        bounds it: the device rounds the input to DLFloat16 before FP8, so a value
+        next to a midpoint can land one E4M3 step off, and the sum of two such
+        values can be off by a step of either (0.25 for |v| in [2, 4))."""
+        spyre_fn, pytorch_fn, args = self._sliced_qfp8ch(0, 32)
+        x, y, scale = args
+        sliced = _compile_and_run(spyre_fn, args, DEVICE)
+
+        def whole_fn(a, b, scale):
+            qa = torch.ops.spyre.qfp8ch(a)
+            qb = torch.ops.spyre.qfp8ch(b)
+            return (
+                torch.ops.spyre.dequantize_fp8_with_scale(qa, scale)
+                + torch.ops.spyre.dequantize_fp8_with_scale(qb, scale).t()
+            )
+
+        whole = _compile_and_run(
+            whole_fn,
+            (x[:64, 32:96].contiguous(), y[:64, 32:96].contiguous(), scale),
+            DEVICE,
+        )
+        assert torch.equal(sliced, whole), "slicing changed the converted values"
+        compare_with_pytorch(
+            spyre_fn, pytorch_fn, *args, atol=0.5, rtol=0.125, target=sliced
+        )
+
+    @expects_raise
+    def test_qfp8ch_sliced_stick_aligned_offset_rejected(self):
+        """A slice that starts on the second stick of a pair is rejected, with or
+        without a consumer that moves the stick: the FP8 stick pair cannot start
+        inside a stick pair of the input.
+
+        See #7299. When this is supported the test must become a positive one,
+        like test_qfp8ch_sliced_mid_stick_offset.
+        """
+        spyre_fn, _, args = self._sliced_qfp8ch(0, 64)
+        with pytest.raises(InductorError, match="staggered read starting at stick"):
+            _compile_and_run(spyre_fn, args, DEVICE)
 
 
 # Test utilities for FP8 operations

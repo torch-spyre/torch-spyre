@@ -14,8 +14,10 @@
 
 """The v2 ClickHouse schema as classes: one class per table, sharing `Table`."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, TypedDict
+
+from spyre_clickhouse_ingest.batching import insert_chunks
 
 # The DDL's CHECK constraints, re-expressed: unreadable from the server at ingest
 # time. Keep in step with schema/10-functional-tests.sql and schema/20-artifacts.sql.
@@ -27,15 +29,23 @@ REF_KIND_VALUES = frozenset({"pullspec", "glob", "url"})
 RESULT_KIND_VALUES = frozenset({"functional", "performance", "capability"})
 # Which capability analysis produced a capability_runs row; also the test_type of a
 # result_kind='capability' verdict.
-CAPABILITY_TYPE_VALUES = frozenset({"model_ops", "model_modules", "model_support"})
+CAPABILITY_TYPE_VALUES = frozenset(
+    {"model_ops", "model_modules", "model_support", "model_serving"}
+)
 # spyre-test-framework's stages, each its own leg.
 SUITE_STAGE_VALUES = frozenset(
     {"fvt", "fvt-static", "fvt-dynamic", "svt", "svt-static", "svt-dynamic"}
 )
+# spyre-bench's legs: a timing run and a score, each its own leg beside the legacy perf one.
+BENCH_TYPE_VALUES = frozenset({"bench", "bench-quality"})
+# quality: accuracy evals (lm-eval tasks, MTEB, RAG), benchmark rows apart from perf's gates.
 TEST_TYPE_VALUES = (
-    frozenset({"smoke", "unit", "integration", "regression", "trunk", "perf"})
+    frozenset(
+        {"smoke", "unit", "integration", "regression", "trunk", "perf", "quality"}
+    )
     | SUITE_STAGE_VALUES
     | CAPABILITY_TYPE_VALUES
+    | BENCH_TYPE_VALUES
 )
 STATE_VALUES = frozenset({"passed", "failed", "error", "running"})
 # artifact_result_reasons.failure_reason, and props['failure_reason'] on a non-passing verdict:
@@ -66,6 +76,9 @@ CAPABILITY_STATUS_VALUES = frozenset(
 )
 
 RUN_SOURCE_VALUES = frozenset({"jenkins", "gha"})
+RUN_LINK_RELATION_VALUES = frozenset({"launched", "retry_of"})
+RUN_LINK_EVIDENCE_VALUES = frozenset({"recorded", "cited", "inferred"})
+RUN_LINK_CONFIDENCE_VALUES = frozenset({"exact", "timestamp", "low", "unresolved"})
 PIPELINE_TYPE_VALUES = frozenset(
     {"orchestrator", "component-build", "product-test", "gha-workflow", "gha-job"}
 )
@@ -88,6 +101,7 @@ EVENT_TYPE_VALUES = frozenset(
 )
 DISPATCH_STATE_VALUES = frozenset({"queued", "triggered", "failed", "skipped"})
 REQUESTED_BY_VALUES = frozenset({"user", "pipeline"})
+RBAC_SUBJECT_TYPE_VALUES = frozenset({"user", "group"})
 DISPATCHED_BY_VALUES = REQUESTED_BY_VALUES | {"auto"}
 
 # NOT constrained, deliberately: the DDL declares tag_family and arch without a CHECK.
@@ -138,6 +152,9 @@ class Table:
     enums: tuple[tuple[str, frozenset[str]], ...] = ()
     # id column for cross-run identity dedup; None for fact tables, which append freely.
     identity: str | None = None
+    # True for a ReplacingMergeTree whose sort key a resent row repeats: a blind retry of a
+    # failed batch collapses on merge. Plain MergeTree and SummingMergeTree tables stay False.
+    idempotent: bool = False
     # The TypedDict shape a caller should build for this table -- checked by mypy/the editor,
     # never at runtime; `row()` below is still what actually validates a row.
     Row: type = dict
@@ -172,16 +189,34 @@ class Table:
 
     @classmethod
     def insert(
-        cls, client, rows: Sequence[Mapping[str, Any]], db: str | None = None
+        cls,
+        client,
+        rows: Sequence[Mapping[str, Any]],
+        db: str | None = None,
+        landed: Callable[[], int] | None = None,
     ) -> int:
-        """Insert dicts, ordering every row through the one column list."""
+        """Insert dicts, ordering every row through the one column list, in retried batches.
+
+        A Replicated target goes through `writes.insert` (token, retry, park); otherwise
+        `landed` counts this call's rows already stored (see batching.insert_chunks).
+        """
         if not rows:
             return 0
         ordered = [cls.row(r) for r in rows]
-        client.insert(
-            cls.name, ordered, column_names=list(cls.columns), database=db or None
+        from . import writes  # lazily: the offline modes never import the retry module
+
+        stored = writes.insert(client, cls.name, ordered, list(cls.columns), db or None)
+        if stored is not None:
+            return stored
+        return insert_chunks(
+            client,
+            cls.name,
+            ordered,
+            list(cls.columns),
+            database=db or None,
+            already_landed=landed,
+            idempotent=cls.idempotent,
         )
-        return len(ordered)
 
     @classmethod
     def insert_identities(
@@ -444,6 +479,7 @@ class ArtifactRefRow(TypedDict):
 class ArtifactRefs(Table):
     """How a consumer obtains an artifact, and the address that takes."""
 
+    idempotent = True
     name = "artifact_refs"
     columns = (
         "artifact_id",
@@ -528,6 +564,7 @@ class ArtifactResultReasonRow(TypedDict):
 class ArtifactResultReasons(Table):
     """Why a verdict did not pass, written after the verdict itself; one row per source."""
 
+    idempotent = True
     name = "artifact_result_reasons"
     columns = (
         "artifact_id",
@@ -559,6 +596,8 @@ class PipelineRuns(Table):
     shape the gha_runs poller writes through.
     """
 
+    idempotent = True
+
     name = "pipeline_runs"
     columns = (
         "run_key",
@@ -585,6 +624,7 @@ class PipelineRuns(Table):
         "repo",
         "pr_number",
         "sha",
+        "test_with",
         "component",
         "arches",
         "result",
@@ -620,6 +660,8 @@ class CiRunTimings(Table):
     columns. `leg` and every `*_ms` are MATERIALIZED in the DDL, so they are not modelled here:
     the server derives them and ignores a value a writer supplies.
     """
+
+    idempotent = True
 
     name = "ci_run_timings"
     columns = (
@@ -703,6 +745,7 @@ class CiRunTimings(Table):
 class ArtifactSubscriptions(Table):
     """Who an artifact triggers; one row per version, the newest updated_at wins."""
 
+    idempotent = True
     name = "artifact_subscriptions"
     columns = (
         "subscription_id",
@@ -732,11 +775,51 @@ class ArtifactSubscriptions(Table):
         "payload_fields",
         "credential_id",
         "owner",
+        "updated_by",
         "notes",
         "props",
     )
     required = ("subscription_id", "target")
     enums = (("target_type", TARGET_TYPE_VALUES),)
+
+
+class RbacRoles(Table):
+    """A named set of '<resource>:<action>' permissions; the newest updated_at wins."""
+
+    idempotent = True
+    name = "rbac_roles"
+    columns = (
+        "role_id",
+        "updated_at",
+        "active",
+        "permissions",
+        "description",
+        "updated_by",
+        "props",
+    )
+    required = ("role_id",)
+
+
+class RbacBindings(Table):
+    """A role given to a user or OpenShift group, limited to a scope; the newest updated_at wins."""
+
+    idempotent = True
+    name = "rbac_bindings"
+    columns = (
+        "binding_id",
+        "updated_at",
+        "active",
+        "subject_type",
+        "subject",
+        "role_id",
+        "scope",
+        "expires_at",
+        "updated_by",
+        "notes",
+        "props",
+    )
+    required = ("binding_id", "subject", "role_id")
+    enums = (("subject_type", RBAC_SUBJECT_TYPE_VALUES),)
 
 
 class DispatchRequests(Table):
@@ -762,6 +845,7 @@ class DispatchRequests(Table):
 class ArtifactDispatches(Table):
     """One dispatch, upserted on every state change; written only by the dispatcher."""
 
+    idempotent = True
     name = "artifact_dispatches"
     columns = (
         "dispatch_id",
@@ -797,6 +881,45 @@ class ArtifactDispatches(Table):
     )
 
 
+class DispatchTargets(Table):
+    """The dispatcher's allow-list, one snapshot per publish; an empty list is one '' / '' row."""
+
+    name = "dispatch_targets"
+    columns = (
+        "target_type",
+        "target_prefix",
+        "credential_id",
+        "published_at",
+        "job_run",
+    )
+    required = ("published_at",)
+
+
+class PipelineRunLinks(Table):
+    """A launcher-recorded run-to-run edge: an intent first, then the resolved child run."""
+
+    name = "pipeline_run_links"
+    columns = (
+        "link_id",
+        "observed_at",
+        "from_run_key",
+        "to_run_key",
+        "relation",
+        "evidence_kind",
+        "confidence",
+        "target",
+        "dispatched_at",
+        "recorded_by",
+        "props",
+    )
+    required = ("link_id", "from_run_key")
+    enums = (
+        ("relation", RUN_LINK_RELATION_VALUES),
+        ("evidence_kind", RUN_LINK_EVIDENCE_VALUES),
+        ("confidence", RUN_LINK_CONFIDENCE_VALUES),
+    )
+
+
 # Constant API, kept so installed consumers name one table model rather than copying it.
 TEST_CASES = TestCases
 TEST_CASE_RUNS = TestCaseRuns
@@ -810,10 +933,14 @@ ARTIFACT_TAGS = ArtifactTags
 ARTIFACT_RESULTS = ArtifactResults
 ARTIFACT_RESULT_REASONS = ArtifactResultReasons
 PIPELINE_RUNS = PipelineRuns
+PIPELINE_RUN_LINKS = PipelineRunLinks
 CI_RUN_TIMINGS = CiRunTimings
 ARTIFACT_SUBSCRIPTIONS = ArtifactSubscriptions
+RBAC_ROLES = RbacRoles
+RBAC_BINDINGS = RbacBindings
 DISPATCH_REQUESTS = DispatchRequests
 ARTIFACT_DISPATCHES = ArtifactDispatches
+DISPATCH_TARGETS = DispatchTargets
 
 TABLES = {
     t.name: t
@@ -830,10 +957,14 @@ TABLES = {
         Capabilities,
         CapabilityRuns,
         PipelineRuns,
+        PipelineRunLinks,
         CiRunTimings,
         ArtifactSubscriptions,
+        RbacRoles,
+        RbacBindings,
         DispatchRequests,
         ArtifactDispatches,
+        DispatchTargets,
     )
 }
 

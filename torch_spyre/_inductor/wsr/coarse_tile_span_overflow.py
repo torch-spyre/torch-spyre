@@ -16,7 +16,7 @@
 
 Builds coarse-tile groups automatically when an op's per-core working set
 would overflow available span, for consumption by
-``coarse_tile_post_stickify()`` in ``coarse_tile.py``. Runs
+``tile_groups()`` in ``loop_tiling_lowering.py``. Runs
 POST-stickification (see ``passes.py``'s
 ``_maybe_coarse_tile_span_overflow``) — requires ``FixedTiledLayout``
 (``device_layout``) on all ops.
@@ -28,17 +28,25 @@ import sympy
 
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.graph import GraphLowering
-from torch._inductor.ir import ComputedBuffer, Operation, Pointwise, Reduction
+from torch._inductor.ir import (
+    ComputedBuffer,
+    Operation,
+    Pointwise,
+    Reduction,
+    Scan,
+)
 
 from ..errors import Unsupported
 from ..logging_utils import get_inductor_logger
 from ..propagate_hints import DimHint
-from ..pass_utils import op_out_coords, host_coordinates, indirect_sizes_from_op
+from ..pass_utils import op_out_coords, host_coordinates, indirect_info_from_op
 from ..ir import FixedTiledLayout
+from ..loop_node import all_ops
 from .coarse_tile import _loop_var_to_reduction_ranges_pos
 from .span_overflow_hint_analysis import (
     SpanOverflowTilePlan,
     _bmm_k_symbol,
+    _is_indirect_access_related,
     can_conform_pointwise_tile,
     plan_span_overflow_tile,
 )
@@ -151,12 +159,12 @@ def _consumer_shares_group_tiled_dim(
         for dep in op.get_read_writes().reads:
             if isinstance(dep, MemoryDep):
                 reads.setdefault(dep.name, []).append(dep)
-        indirect = indirect_sizes_from_op(op)
+        indirect = indirect_info_from_op(op).layout_side.sizes
     except (AttributeError, TypeError, ValueError, RuntimeError, KeyError, IndexError):
         # op_out_coords internally calls host_coordinates, which can raise the
         # same ValueError/RuntimeError/IndexError as the direct call below, so
         # this list must cover that set too (plus AttributeError for the
-        # get_read_writes()/indirect_sizes_from_op attribute access).
+        # get_read_writes()/indirect_info_from_op attribute access).
         return False
 
     # Collect the tiling symbols *per level*, not unioned across levels.  Levels
@@ -365,20 +373,20 @@ def _dims_to_hints(
 def span_overflow_groups(
     graph: GraphLowering,
 ) -> tuple[list[tuple], list[tuple[Operation, list[DimHint]]]]:
-    """Build coarse_tile_post_stickify() groups from automatic span-overflow
+    """Build tile_groups() groups from automatic span-overflow
     plans.
 
-    This adapter converts SpanOverflowTilePlans into the same group shape as
-    user spyre_hint annotations: ``[(ops, [(hint_id, count)])]``.  Ops that
-    already carry user dim hints are left for the user-hint grouping path.
+    This adapter converts SpanOverflowTilePlans into the same group shape that
+    for_each_tile's lowering builds: ``[(ops, [(hint_id, count)])]``.  Ops that
+    a for_each_tile loop already tiles (they carry dim hints) are left alone.
     ``is_reduction`` is not carried in the group-level ``levels`` list; it
     lives on each op's own ``DimHint`` and is consulted directly by
-    ``plan_coarse_tile_groups``.
+    ``build_loop_tiling_plan``.
 
     Returns a ``(groups, dim_hint_assignments)`` pair.  ``dim_hint_assignments``
     is a list of ``(op, dim_hints)`` pairs this function decided on but did
     NOT apply — applying them (setting ``op.dim_hints``) is the caller's
-    responsibility, and must happen before ``coarse_tile_post_stickify()``/
+    responsibility, and must happen before ``tile_groups()``/
     ``validate_coarse_tile_groups`` run, since ``dim_hints`` is an input those
     consume, not something they produce.  Keeping the assignment out of this
     function's own decision logic keeps ``span_overflow_groups`` a pure
@@ -440,13 +448,9 @@ def span_overflow_groups(
     """
     from .. import config
 
-    if config.ignore_wsr_hints or config.ignore_span_overflow_hints:
-        logger.debug(
-            "[span-overflow groups] disabled ignore_wsr_hints=%s ignore_span_overflow_hints=%s",
-            config.ignore_wsr_hints,
-            config.ignore_span_overflow_hints,
-        )
-        return [], []
+    # Indirect access is considered even with hints off: work division cannot
+    # bring a large one under the span limit. Every other op waits for the opt-in.
+    indirect_only = config.ignore_span_overflow_hints
 
     logger.debug(
         "[span-overflow groups] begin ops=%d sencores=%s",
@@ -463,14 +467,15 @@ def span_overflow_groups(
     # reading such a producer gets a precise "multi-consumer not yet supported"
     # error rather than the generic pointwise-only conflict message.
     reduction_joined_producers: set[str] = set()
-    # Producers already tiled by a user spyre_hint (assign_dim_hints runs
-    # before this pass and leaves dim_hints set; hints_to_coarse_tile_groups
-    # only reads it, it never clears it). An op reading one of these has the
+    # Producers already tiled by a for_each_tile loop: splice_while_loops runs
+    # earlier and stamps their dim_hints, and this pass never clears them (it
+    # applies span-overflow hints only after planning, so any dim_hints seen
+    # here came from a for_each_tile loop). An op reading one of these has the
     # same unsynchronized-loop-nest risk as reading an auto_tiled_producers
     # entry, so both sets guard the same conflict checks below.
-    manually_hinted_producers: set[str] = {
+    loop_tiled_producers: set[str] = {
         op.get_name()
-        for op in graph.operations
+        for op in all_ops(graph.operations)
         if isinstance(op, ComputedBuffer) and getattr(op, "dim_hints", [])
     }
     _PwDims = tuple[tuple[int, int, bool], ...]
@@ -532,11 +537,11 @@ def span_overflow_groups(
         current_signature = None
         current_root_is_reduction = False
 
-    for op in graph.operations:
+    for op in all_ops(graph.operations):
         if not isinstance(op, ComputedBuffer):
             flush_current_group()
             continue
-        if not isinstance(op.data, (Pointwise, Reduction)):
+        if not isinstance(op.data, (Pointwise, Scan, Reduction)):
             flush_current_group()
             continue
         if isinstance(op.data, Reduction) and not list(op.data.ranges):
@@ -548,6 +553,9 @@ def span_overflow_groups(
         if getattr(op, "dim_hints", []):
             flush_current_group()
             continue
+        if indirect_only and not _is_indirect_access_related(op):
+            flush_current_group()
+            continue
 
         read_deps = _auto_span_read_deps(op)
         current_group_names = {grouped_op.get_name() for grouped_op, _ in current_group}
@@ -555,7 +563,7 @@ def span_overflow_groups(
         plan = plan_span_overflow_tile(op, config.sencores)
         if plan is None:
             # op needs no coarse tiling of its own.  It's always safe to leave
-            # it outside any loop: Pass 3's outside-consumer path
+            # it outside any loop: Pass 2's outside-consumer path
             # (coarse_tile.py) already patches consumers of a tiled producer
             # to read a full, reassembled buffer, and plan_span_overflow_tile
             # returning None here means that op's own full-size reads/writes
@@ -584,7 +592,7 @@ def span_overflow_groups(
         )
 
         completed_conflicts = sorted(
-            read_deps & (auto_tiled_producers | manually_hinted_producers)
+            read_deps & (auto_tiled_producers | loop_tiled_producers)
         )
         joined_conflicts = sorted(set(completed_conflicts) & reduction_joined_producers)
         if joined_conflicts:
@@ -608,8 +616,8 @@ def span_overflow_groups(
                 f"Cannot auto-tile {op.get_name()}: it reads already-tiled "
                 f"producer(s) {completed_conflicts} that are not in an open "
                 "group this op can join — either their coarse-tile group has "
-                "already been flushed, or they were tiled by a user "
-                "spyre_hint. Automatic span-overflow grouping can only fuse a "
+                "already been flushed, or they are tiled by a for_each_tile "
+                "loop. Automatic span-overflow grouping can only fuse a "
                 "consumer into a producer's group while that group is still "
                 "open (the producers must be contiguous with the consumer), so "
                 "tiling this producer and consumer independently can produce "

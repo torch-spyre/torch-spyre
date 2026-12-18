@@ -59,6 +59,7 @@ KERNEL_PROVENANCE_KEY_VERSION = 1
 KERNEL_PROVENANCE_KEY_BASE32_WIDTH = 16
 _KERNEL_PROVENANCE_KEY_ALPHABET = frozenset("abcdefghijklmnopqrstuvwxyz234567")
 
+_SYMBOL_BOUNDS_TYPE = "dict[str, tuple[int, int]]"
 _EXPECTED_OP_SPEC_SCHEMA = {
     "op": "str",
     "is_reduction": "bool",
@@ -68,9 +69,9 @@ _EXPECTED_OP_SPEC_SCHEMA = {
     "tiled_symbols": "list[list[Symbol]]",
     "core_id_to_work_slice": "dict[Symbol, Expr] | None",
     "tiled_symbol_trip_counts": "dict[Symbol, int]",
-    "symbolic_dim_bounds": "dict[str, tuple[int, int]]",
     "node_output_ranges": "tuple[Expr, ...] | None",
     "completed_producer_cores": "tuple[int, ...]",
+    "completed_reduction_positions": "tuple[int, ...]",
     "debug_handle": "DebugHandle | None",
 }
 _EXPECTED_TENSOR_ARG_SCHEMA = {
@@ -85,6 +86,11 @@ _EXPECTED_TENSOR_ARG_SCHEMA = {
     "element_arrangement": "ElementArrangement",
     "work_division": "TensorWorkDivision | None",
     "kernel_local": "bool",
+    "replicated_scalar": "bool",
+    "non_unified_shard_bytes": "int",
+    "non_unified_shard_dim": "Symbol | None",
+    "non_unified_offset_bytes": "int",
+    "stride_map": "list[int] | None",
 }
 _EXPECTED_TENSOR_WORK_DIVISION_SCHEMA = {
     "work_slices": "dict[Symbol, int]",
@@ -94,6 +100,12 @@ _EXPECTED_TENSOR_WORK_DIVISION_SCHEMA = {
 _EXPECTED_LOOP_SPEC_SCHEMA = {
     "count": "Expr",
     "body": "list[Any]",
+    "count_symbol_bounds": _SYMBOL_BOUNDS_TYPE,
+    "count_symbol_sources": _SYMBOL_BOUNDS_TYPE,
+    "count_from_buffer": "CountSource | None",
+    # Compile time only: always None in a finished kernel (codegen refuses
+    # one that is not), so it never enters the bundle key.
+    "pending_count_source": "tuple | None",
 }
 
 
@@ -262,7 +274,6 @@ def _canonical_spec(spec: object) -> object:
                 for level in spec.tiled_symbols
             ],
             "tiled_symbol_trip_counts": _canonical_value(spec.tiled_symbol_trip_counts),
-            "symbolic_dim_bounds": _canonical_value(spec.symbolic_dim_bounds),
             "node_output_ranges": _canonical_value(spec.node_output_ranges),
             # Preserve position and multiplicity in the bundle fingerprint.
             # The descriptor separately deduplicates its consumer-facing list.
@@ -283,13 +294,34 @@ def _canonical_spec(spec: object) -> object:
             result["completed_producer_cores"] = _canonical_value(
                 spec.completed_producer_cores
             )
+        if spec.completed_reduction_positions:
+            result["completed_reduction_positions"] = _canonical_value(
+                spec.completed_reduction_positions
+            )
         return result
     if isinstance(spec, LoopSpec):
-        return {
+        result = {
             "kind": "loop",
             "count": _canonical_value(spec.count),
             "body": [_canonical_spec(child) for child in spec.body],
         }
+        # Present only when there is something to carry, the same way
+        # completed_producer_cores is handled above. A concrete loop has no
+        # bounds, so its bundle key is unchanged by this field existing, which
+        # matters because that key names every profiler event and a symbolic
+        # feature should not rename them for kernels that are not symbolic. Two
+        # loops that differ by having bounds still get different keys, so the
+        # discriminating power is the same.
+        if spec.count_symbol_bounds:
+            result["count_symbol_bounds"] = _canonical_value(spec.count_symbol_bounds)
+        if spec.count_symbol_sources:
+            result["count_symbol_sources"] = _canonical_value(spec.count_symbol_sources)
+        # Same rule: absent for a loop without one, so existing keys are kept.
+        if spec.count_from_buffer is not None:
+            result["count_from_buffer"] = _canonical_value(
+                dataclasses.asdict(spec.count_from_buffer)
+            )
+        return result
     raise TypeError(f"Unsupported finalized kernel spec: {type(spec).__qualname__}")
 
 
@@ -334,6 +366,25 @@ def _canonical_tensor_arg(arg: TensorArg) -> object:
     # keep the exact key they had before this field existed.
     if arg.kernel_local:
         result["kernel_local"] = True
+    # Same rule, same reason: only set on the KTIR path, so an SDSC identity is
+    # unchanged.  It belongs in the identity at all because it changes what the
+    # emitter reads out of the buffer -- one lane or the whole stick.
+    if arg.replicated_scalar:
+        result["replicated_scalar"] = True
+    if arg.non_unified_shard_bytes:
+        result["non_unified_shard_bytes"] = arg.non_unified_shard_bytes
+    # Same rule as shard_bytes: sharded kernels only.  The shard dim changes
+    # the emitted SDSC (which dim the split lands on), so it belongs in the
+    # identity; ordinary tensors keep their exact pre-field key.
+    if arg.non_unified_shard_dim is not None:
+        result["non_unified_shard_dim"] = _canonical_value(arg.non_unified_shard_dim)
+    # Same rule again: a box read of sharded storage only.  The offset is
+    # baked into the bundle's start addresses, so two boxes of one tensor at
+    # different offsets are different kernels.
+    if arg.non_unified_offset_bytes:
+        result["non_unified_offset_bytes"] = arg.non_unified_offset_bytes
+    # stride_map is left out: it only guides binding the coordinates, so its
+    # effect is already in device_coordinates.
     return result
 
 

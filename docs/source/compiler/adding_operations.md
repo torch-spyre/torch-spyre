@@ -1,7 +1,19 @@
 # Spyre Inductor Operation Cookbook
 
-This document describe the common patterns used to define operations
+This document describes the common patterns used to define operations
 in the front-end compiler.
+
+:::{figure} ../_static/images/op-cookbook-patterns.svg
+:alt: Decision flow over the five operation-definition patterns: direct mapping to a SpyreOpFuncs method, Spyre decomposition, Spyre lowering, custom op, and custom op as a CPU fallback, each with its file and decorator.
+:width: 100%
+:align: center
+
+The operation-definition patterns, as a guide to which one to reach for. Each
+leaf names the file and the decorator or method it uses. The sections below
+describe each pattern in full. The cookbook also covers related conventions,
+such as modifying existing kernels and preserving provenance, that are not
+operation-definition patterns and are not shown here.
+:::
 
 ## Direct mapping from ATen to OpFunc
 
@@ -26,6 +38,10 @@ that are performed before the graph is lowered to loop level IR.
 
 We define Spyre-specific lowerings from ATen operations to Inductor's
 loop level IR in [lowering.py](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/_inductor/lowering.py) using the `@register_spyre_lowering` decorator.
+
+See the [custom op example](https://github.com/torch-spyre/torch-spyre/blob/main/docs/source/user_guide/examples/custom_op.py) for a
+runnable script that defines a custom op and registers a Spyre lowering with
+`register_spyre_lowering`.
 
 ## Spyre-specific OpFuncs
 
@@ -63,9 +79,9 @@ unsupported cases to a CPU fallback. The pattern is:
    [fallbacks.py](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/ops/fallbacks.py)
    using `@register_fallback`.
 
-Canonical examples are `spyre::max_dim_int64_fallback` and
-`spyre::min_dim_int64_fallback`, which fall back to CPU for int64 reductions
-while the fp16/fp32 cases run natively on Spyre via decomposition.
+The example is `spyre::histc_cpu`, which `spyre_histc` uses when it keeps the
+input off the device (a compare table over its size limit, or a symbolic
+length) while other inputs are binned natively on Spyre.
 
 ## Extending finalized kernel schemas
 
@@ -107,7 +123,7 @@ canonicalization and test equivalent independently constructed values.
 
 When a compiler pass needs to alter how an existing `ComputedBuffer` computes
 its values, always wrap the original `inner_fn` using a `WrapperHandler`
-subclass — never attempt to rebuild `inner_fn` from scratch.
+subclass, never rebuild `inner_fn` from scratch.
 
 **Why:** `inner_fn` index expressions are symbolic; they are bound to the
 specific `sympy` objects created during lowering. Rebuilding the function from
@@ -152,7 +168,7 @@ site has already been converted.
   when reconstructing a buffer's body. It forwards `operation_name`, provenance,
   and Spyre operation metadata.
 + `copy_op_metadata(src, dst)` in
-  [loop_info.py](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/_inductor/loop_info.py)
+  [pass_utils.py](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/_inductor/pass_utils.py)
   carries only Spyre operation metadata such as loop and layout annotations.
   Provenance is intentionally owned by the provenance helpers, not this
   metadata-copy channel.

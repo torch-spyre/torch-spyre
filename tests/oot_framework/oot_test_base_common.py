@@ -53,7 +53,9 @@ from oot_framework.oot_upstream_patcher import (
     _OOTTestTypeMarkerPatcher,
 )
 from oot_framework.oot_test_config_models import (
+    GlobalConfig,
     OOTTestConfig,
+    OpsNamedItem,
     Precision,
     SupportedOpConfig,
     SupportedModuleConfig,
@@ -68,11 +70,16 @@ from oot_framework.oot_test_utilities import (
     _get_privateuse1_device_type,
     _log_warning,
     _log_error,
+    _platform_excluded,
+    _platform_tags,
     _regex_entries_for_name,
     _build_test_entry_map,
+    _select_case_by_op_index,
     _select_entry_by_op_index,
     _select_entry_for_variant,
     _extract_op_name_from_method,
+    _OOT_PLATFORM_ARCH,
+    effective_suite_global,
 )
 
 warnings.filterwarnings("ignore", category=pytest.PytestUnknownMarkWarning)
@@ -194,30 +201,46 @@ class OOTTestBase(PrivateUse1TestBase):  # type: ignore[name-defined]  # noqa: F
 
         config: OOTTestConfig = load_yaml_config(path)
 
+        file_entry: FileEntry = resolve_current_file(config, path)
+
+        # In a multi-config (merged) run the top-level global section is the
+        # UNION of every source config's lists (superset semantics, see
+        # merge_yaml_configs/_deep_merge_globals). Unioning supported_dtypes
+        # across suites with different dtype support silently disables dtype
+        # filtering for the narrower suite -- e.g. an upstream-beta config
+        # (bfloat16/bool/float16/float32/int64) merged with a model-ops
+        # config (all dtypes) stops skipping complex/float64/unsigned
+        # variants of the beta files and they fail as mandatory_success
+        # (issues #7039/#7040). merge_yaml_configs() therefore threads each
+        # source config's own global onto its file entries as
+        # FileEntry.suite_global; prefer it over the merged union when set
+        # (effective_suite_global). A file whose source config declared no
+        # global falls back to the merged top-level global, which is also
+        # what a single-config run uses.
+        global_config: GlobalConfig = effective_suite_global(
+            file_entry, config.global_config
+        )
+
         # global op filtering and overrides
-        cls._supported_ops = config.global_config.resolved_supported_ops()
-        op_configs = config.global_config.resolved_supported_ops_config()
+        cls._supported_ops = global_config.resolved_supported_ops()
+        op_configs = global_config.resolved_supported_ops_config()
         if op_configs:
             apply_op_config_overrides(op_configs)
             cls.SUPPORTED_OPS_CONFIG = op_configs
 
         # global modules filtering and overrides
-        cls._supported_modules = config.global_config.resolved_supported_modules()
-        module_configs = config.global_config.resolved_supported_modules_config()
+        cls._supported_modules = global_config.resolved_supported_modules()
+        module_configs = global_config.resolved_supported_modules_config()
         if module_configs:
             cls.SUPPORTED_MODULES_CONFIG = module_configs
             # Register module input generators for modules with inline inputs
             cls._register_module_input_generators(module_configs)
 
-        cls.GLOBAL_SUPPORTED_DTYPES = config.global_config.resolved_supported_dtypes()
-        cls.GLOBAL_DTYPE_PRECISION = (
-            config.global_config.resolved_supported_dtypes_precision()
-        )
+        cls.GLOBAL_SUPPORTED_DTYPES = global_config.resolved_supported_dtypes()
+        cls.GLOBAL_DTYPE_PRECISION = global_config.resolved_supported_dtypes_precision()
         cls.GLOBAL_DTYPE_FORCE_XFAIL = (
-            config.global_config.resolved_supported_dtypes_force_xfail()
+            global_config.resolved_supported_dtypes_force_xfail()
         )
-
-        file_entry: FileEntry = resolve_current_file(config, path)
 
         # Prefer file_entry.labels: for a multi-config directory run,
         # merge_yaml_configs() threads each source config's own
@@ -351,6 +374,8 @@ class OOTTestBase(PrivateUse1TestBase):  # type: ignore[name-defined]  # noqa: F
                 # getattr(module_info, "apply_device_layout", False) so a
                 # ModuleInfo from any other source stays valid.
                 module_info.apply_device_layout = module_item.apply_device_layout
+                module_info.fp8_linears = list(module_item.fp8_linears)
+                module_info.module_precision = module_item.precision
                 module_db.append(module_info)
                 existing_names.add(module_name)
             except Exception as e:
@@ -404,6 +429,7 @@ class OOTTestBase(PrivateUse1TestBase):  # type: ignore[name-defined]  # noqa: F
         base_test_name: str,
         generic_cls_name: str,
         entry: Optional["TestEntry"] = None,
+        case: Optional["OpsNamedItem"] = None,
     ) -> tuple:
         """Decide the behaviour of test variant based on config modes.
 
@@ -412,6 +438,10 @@ class OOTTestBase(PrivateUse1TestBase):  # type: ignore[name-defined]  # noqa: F
         ``instantiate_test``).  Passing it in avoids a second map lookup and
         ensures the correct entry is used when multiple entries share the same
         base test name.
+
+        ``case`` is the single ops.include item this variant was built from
+        (model-ops only).  A mode set there is the most specific declaration
+        there is, so it wins over the entry's blanket mode.
 
         Returns (enabled: bool, reason: Optional[str], xfail: bool, strict: bool)
         """
@@ -438,6 +468,12 @@ class OOTTestBase(PrivateUse1TestBase):  # type: ignore[name-defined]  # noqa: F
         else:
             effective_mode = cls.UNLISTED_TEST_MODE  # only for truly unlisted tests
 
+        # A per-case mode names one op with one set of inputs, so it overrides
+        # the entry's mode and the force_xfail flips below.
+        case_mode: Optional[str] = getattr(case, "mode", None)
+        if case_mode is not None:
+            effective_mode = case_mode
+
         # per-test label filter — skip if this entry's labels don't include the
         # active TEST_TYPE.  Empty labels means "no restriction; run whenever the
         # suite runs" so the check is a no-op for unlabelled entries. There is no
@@ -455,6 +491,12 @@ class OOTTestBase(PrivateUse1TestBase):  # type: ignore[name-defined]  # noqa: F
                 and test_type not in entry.labels
             ):
                 return False, f"Excluded by TEST_TYPE={test_type!r}", False, False
+
+        # Per-entry platform exclusion -- an entry tagged exclude__plat_<arch> is
+        # disabled only on that arch, even when other entries share this file
+        # (e.g. a merged multi-model run on Power).
+        if entry is not None and _platform_excluded(entry):
+            return False, f"Excluded on platform {_OOT_PLATFORM_ARCH!r}", False, False
 
         # dtype filtering — extract dtype from method_name and check against supported
         dtype_str = extract_dtype_from_name(method_name)
@@ -502,12 +544,12 @@ class OOTTestBase(PrivateUse1TestBase):  # type: ignore[name-defined]  # noqa: F
             ):
                 return False, f"Excluded op: {op_name}", False, False
 
-        if effective_mode == MODE_MANDATORY_SUCCESS:
+        if case_mode is None and effective_mode == MODE_MANDATORY_SUCCESS:
             op_cfg = cls.SUPPORTED_OPS_CONFIG.get(op_name) if op_name else None
             if op_cfg is not None and op_cfg.force_xfail:
                 effective_mode = MODE_XFAIL
 
-        if effective_mode == MODE_MANDATORY_SUCCESS and dtype_str:
+        if case_mode is None and effective_mode == MODE_MANDATORY_SUCCESS and dtype_str:
             try:
                 dtype = parse_dtype(dtype_str)
                 if dtype in cls.GLOBAL_DTYPE_FORCE_XFAIL:
@@ -760,10 +802,25 @@ class OOTTestBase(PrivateUse1TestBase):  # type: ignore[name-defined]  # noqa: F
                         method_name,
                         cls.GLOBAL_SUPPORTED_DTYPES,
                     )
+                # A later YAML block tagged platform__<arch> (e.g. s390x /
+                # ppc64le xfail) must override the untagged mandatory_success
+                # sibling. Dtype matching alone keeps the first entry and the
+                # extra xfail never applies (#3902).
+                current_plat = f"platform__{_OOT_PLATFORM_ARCH}"
+                for _pe in all_entries_for_name:
+                    if current_plat in _platform_tags(_pe):
+                        resolved_entry = _pe
+                        break
 
             # Tags for this specific variant = tags from the resolved entry only
             variant_tags: List[str] = (
                 list(resolved_entry.tags) if resolved_entry else []
+            )
+
+            # The ops.include item behind this variant (model-ops only), whose
+            # mode/reason/raises declare the expectation for this one case.
+            resolved_case: Optional[OpsNamedItem] = _select_case_by_op_index(
+                method_name
             )
 
             enabled, reason, is_xfail, is_strict = cls._should_run(
@@ -773,6 +830,7 @@ class OOTTestBase(PrivateUse1TestBase):  # type: ignore[name-defined]  # noqa: F
                 if generic_cls is not None
                 else "",
                 entry=resolved_entry,
+                case=resolved_case,
             )
 
             if not enabled:
@@ -869,8 +927,17 @@ class OOTTestBase(PrivateUse1TestBase):  # type: ignore[name-defined]  # noqa: F
             if is_xfail:
                 existing_fn = cls.__dict__.get(method_name)
                 if existing_fn is not None:
+                    # A per-case declaration says why it fails and with what;
+                    # an entry-level mode carries neither.
+                    xfail_kwargs: Dict[str, object] = {}
+                    if resolved_case is not None:
+                        if resolved_case.reason:
+                            xfail_kwargs["reason"] = resolved_case.reason
+                        raises = resolved_case.resolved_raises()
+                        if raises is not None:
+                            xfail_kwargs["raises"] = raises
 
-                    def _make_xfail_wrapper(fn, strict):
+                    def _make_xfail_wrapper(fn, strict, mark_kwargs=xfail_kwargs):
                         # Factory function to capture fn and strict per-method.
                         # Without this, all closures in the loop would share the
                         # last values of existing_fn and is_strict.
@@ -906,7 +973,7 @@ class OOTTestBase(PrivateUse1TestBase):  # type: ignore[name-defined]  # noqa: F
                         # since the unittest runner ignores pytest.mark.xfail on TestCase methods.
                         existing_marks = list(getattr(fn, "pytestmark", []))
                         _xfail_wrapper.pytestmark = existing_marks + [
-                            pytest.mark.xfail(strict=strict).mark
+                            pytest.mark.xfail(strict=strict, **mark_kwargs).mark
                         ]
                         # Copy per-variant tags onto wrapper so the hook can find them
                         # via fn._spyre_method_tags / fn._oot_method_tags when resolving

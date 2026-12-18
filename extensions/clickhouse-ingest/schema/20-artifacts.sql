@@ -15,7 +15,8 @@ CREATE TABLE IF NOT EXISTS artifacts
     -- four fields needs nothing threaded to it; the inputs stay in `props` since a uuid can't be read back.
     artifact_id   UUID,
     component     LowCardinality(String),
-    -- amd64 | ppc64le | s390x, plus 'multi' for manifest-join refs; run_id's hash folds to x86_64.
+    -- amd64 | ppc64le | s390x, plus 'multi' for manifest-join refs and 'noarch' for architecture-independent
+    -- data (a reference); run_id's hash folds to x86_64.
     arch          LowCardinality(String),
     kind          LowCardinality(String),   -- image | rpm | wheel | generic
     artifact_name String,                   -- e.g. ibm-flex-devel; display only, NOT identity
@@ -139,7 +140,7 @@ CREATE TABLE IF NOT EXISTS artifact_results
 
 
     CONSTRAINT chk_state       CHECK state       IN ('passed','failed','error','running'),
-    -- capability: the model_ops/model_modules/model_support analyses, whose per-capability rows
+    -- capability: the model_ops/model_modules/model_support/model_serving analyses, whose per-capability rows
     -- live in capability_runs. This and chk_test_type are declared last, in this order: migrations
     -- re-add them and the server appends.
     CONSTRAINT chk_result_kind CHECK result_kind IN
@@ -147,11 +148,13 @@ CREATE TABLE IF NOT EXISTS artifact_results
     -- Closes a v1 defect where image names leaked into test_type. Not an Enum: an unknown value
     -- would throw on insert instead of needing an ALTER, and Enum declaration order would silently
     -- reorder tier_satisfies()'s ladder comparisons. The fvt*/svt* values are spyre-test-framework's
-    -- stages, each its own leg; model_ops/model_modules/model_support are result_kind 'capability'.
+    -- stages, each its own leg; model_ops/model_modules/model_support/model_serving are result_kind
+    -- 'capability'.
     CONSTRAINT chk_test_type   CHECK test_type   IN
-        ('smoke','unit','integration','regression','trunk','perf',
+        ('smoke','unit','integration','regression','trunk','perf','quality',
          'fvt','fvt-static','fvt-dynamic','svt','svt-static','svt-dynamic',
-         'model_ops','model_modules','model_support'),
+         'model_ops','model_modules','model_support','model_serving',
+         'bench','bench-quality'),
 
     -- run_id can't lead the sort key (reads want "this artifact's verdicts" first), so this index
     -- covers the reverse direction; built inline since ALTER...ADD INDEX registers but builds nothing.

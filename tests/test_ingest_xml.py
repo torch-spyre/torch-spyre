@@ -204,8 +204,9 @@ def test_benchmarks_are_stamped_with_the_callers_component(
     monkeypatch.setattr(
         ingest,
         "insert_benchmarks",
-        lambda client, db, comp, run_id, entries, **kw: written.append(comp)
-        or len(entries),
+        lambda client, db, comp, run_id, entries, **kw: (
+            written.append(comp) or len(entries)
+        ),
     )
     _run_main(
         ingest,
@@ -290,12 +291,19 @@ class FakeClient:
             return _Result([[self.already_ingested]])
         if "FROM test_runs" in sql:
             return _Result([[0]])
+        if "SELECT count() FROM test_cases" in sql or "FROM run_properties" in sql:
+            return _Result([[self._stored(sql)]])
         raise AssertionError(f"unexpected query: {sql}")
+
+    def _stored(self, sql):
+        """Rows a batch-failure probe would count: what this fake has inserted so far."""
+        table = "test_cases" if "FROM test_cases" in sql else "run_properties"
+        return sum(len(rows) for t, rows, _ in self.inserts if t == table)
 
     def command(self, sql):
         self.commands.append(sql)
 
-    def insert(self, table, rows, column_names=None):
+    def insert(self, table, rows, column_names=None, **kw):
         self.inserts.append((table, rows, column_names))
 
 
@@ -365,6 +373,7 @@ FULL_RUN_SCHEMA = {
 
 def _run_main(ingest, monkeypatch, xml_path, client, extra_argv=None):
     monkeypatch.setenv("CLICKHOUSE_HOST", "stub")
+    monkeypatch.setenv("INGEST_SCHEMA", "v1")  # these tests cover the legacy v1 writer
     monkeypatch.setattr(ingest, "get_client", lambda: client)
     argv = ["ingest_xml.py", "--xml-file", str(xml_path)]
     if extra_argv:
@@ -548,6 +557,174 @@ def test_quality_columns_are_omitted_when_absent(ingest):
     assert len(rows[0]) == len(columns)
 
 
+BACKFILL_RUN_SCHEMA = {
+    "benchmark_runs": list(FULL_RUN_SCHEMA["benchmark_runs"])
+    + [
+        "is_backfill",
+        "historical_measurement_timestamp",
+        "replay_timestamp",
+    ],
+}
+
+
+def test_parse_historical_measurement_rejects_unpadded(ingest):
+    with pytest.raises(ValueError, match="YYYY-MM-DD"):
+        ingest.parse_historical_measurement("2026-9-6")
+
+
+def test_parse_historical_measurement_utc_midnight(ingest):
+    dt = ingest.parse_historical_measurement("2026-09-16")
+    assert dt == datetime(2026, 9, 16, tzinfo=UTC)
+
+
+def test_parse_replay_timestamp_rejects_date_only(ingest):
+    # fromisoformat would accept this as midnight — must refuse.
+    with pytest.raises(ValueError, match="time component"):
+        ingest.parse_replay_timestamp("2026-10-07")
+
+
+def test_parse_replay_timestamp_accepts_iso_with_time(ingest):
+    dt = ingest.parse_replay_timestamp("2026-10-07T15:30:00Z")
+    assert dt == datetime(2026, 10, 7, 15, 30, 0, tzinfo=UTC)
+    dt_space = ingest.parse_replay_timestamp("2026-10-07 15:30:00")
+    assert dt_space == datetime(2026, 10, 7, 15, 30, 0, tzinfo=UTC)
+
+
+def test_build_backfill_meta_rejects_before_any_xml(ingest):
+    # main() calls this before connect / file loop — invalid CLI must raise here.
+    with pytest.raises(ValueError, match="time component"):
+        ingest.build_backfill_meta(
+            is_backfill=True,
+            historical_measurement="2026-09-16",
+            replay_timestamp="2026-10-07",
+        )
+    with pytest.raises(ValueError, match="YYYY-MM-DD"):
+        ingest.build_backfill_meta(
+            is_backfill=True,
+            historical_measurement="2026-9-6",
+            replay_timestamp="2026-10-07T15:30:00Z",
+        )
+
+
+def test_build_backfill_meta_forward_empty(ingest):
+    assert ingest.build_backfill_meta() == {}
+    # Explicit None is omitted (same as not passing the flags).
+    assert (
+        ingest.build_backfill_meta(historical_measurement=None, replay_timestamp=None)
+        == {}
+    )
+
+
+def test_build_backfill_meta_rejects_supplied_blank(ingest):
+    # Blank must not look like "omitted" — that would ingest as forward and
+    # source_file-dedup a corrected retry.
+    with pytest.raises(ValueError, match="supplied blank"):
+        ingest.build_backfill_meta(historical_measurement=" ")
+    with pytest.raises(ValueError, match="supplied blank"):
+        ingest.build_backfill_meta(historical_measurement="")
+    with pytest.raises(ValueError, match="supplied blank"):
+        ingest.build_backfill_meta(replay_timestamp="\t")
+    with pytest.raises(ValueError, match="supplied blank"):
+        ingest.build_backfill_meta(is_backfill=True, replay_timestamp="   ")
+
+
+def test_apply_backfill_args_sets_scalars_without_touching_created_at(ingest):
+    created = datetime(2026, 10, 7, 12, 0, 0, tzinfo=UTC)
+    run_meta = {"source_file": "report.xml", "created_at": created}
+    ingest.apply_backfill_args(
+        run_meta,
+        is_backfill=True,
+        historical_measurement="2026-09-16",
+        replay_timestamp="2026-10-07T15:30:00Z",
+    )
+    assert run_meta["is_backfill"] == 1
+    assert run_meta["historical_measurement_timestamp"] == datetime(
+        2026, 9, 16, tzinfo=UTC
+    )
+    assert run_meta["replay_timestamp"] == datetime(2026, 10, 7, 15, 30, 0, tzinfo=UTC)
+    # Rafael: created_at is never the historical-day signal.
+    assert run_meta["created_at"] == created
+    assert run_meta["created_at"] != run_meta["historical_measurement_timestamp"]
+
+
+def test_apply_backfill_args_noop_on_forward(ingest):
+    run_meta = {"source_file": "report.xml", "created_at": datetime.now(UTC)}
+    ingest.apply_backfill_args(run_meta)
+    assert "is_backfill" not in run_meta
+    assert "historical_measurement_timestamp" not in run_meta
+    assert "replay_timestamp" not in run_meta
+
+
+def test_backfill_columns_stored_when_present(ingest):
+    client = FakeClient(dict(BACKFILL_RUN_SCHEMA))
+    created = datetime(2026, 10, 7, 12, 0, 0, tzinfo=UTC)
+    hist = datetime(2026, 9, 16, tzinfo=UTC)
+    replay = datetime(2026, 10, 7, 15, 30, 0, tzinfo=UTC)
+    ingest.insert_benchmark_run(
+        client,
+        1,
+        {
+            "source_file": "report.xml",
+            "created_at": created,
+            "version_info": json.dumps(FULL_PROVENANCE),
+            "is_backfill": 1,
+            "historical_measurement_timestamp": hist,
+            "replay_timestamp": replay,
+        },
+    )
+    _, rows, columns = client.inserts[0]
+    assert "is_backfill" in columns
+    assert "historical_measurement_timestamp" in columns
+    assert "replay_timestamp" in columns
+    assert rows[0][columns.index("is_backfill")] == 1
+    assert rows[0][columns.index("historical_measurement_timestamp")] == hist.replace(
+        tzinfo=None
+    )
+    assert rows[0][columns.index("replay_timestamp")] == replay.replace(tzinfo=None)
+    assert rows[0][columns.index("created_at")] == created.replace(tzinfo=None)
+    assert (
+        rows[0][columns.index("created_at")]
+        != rows[0][columns.index("historical_measurement_timestamp")]
+    )
+
+
+def test_backfill_refuses_insert_when_schema_absent(ingest):
+    # Soft-dropping then inserting would source_file-dedup a post-migration retry.
+    client = FakeClient(dict(FULL_RUN_SCHEMA))
+    with pytest.raises(ingest.BackfillSchemaIncomplete, match="dashboard migration"):
+        ingest.insert_benchmark_run(
+            client,
+            1,
+            {
+                "source_file": "report.xml",
+                "created_at": datetime.now(UTC),
+                "version_info": json.dumps(FULL_PROVENANCE),
+                "is_backfill": 1,
+                "historical_measurement_timestamp": datetime(2026, 9, 16, tzinfo=UTC),
+                "replay_timestamp": datetime(2026, 10, 7, 15, 30, 0, tzinfo=UTC),
+            },
+        )
+    assert client.inserts == []
+
+
+def test_forward_insert_omits_backfill_keys(ingest):
+    client = FakeClient(dict(BACKFILL_RUN_SCHEMA))
+    ingest.insert_benchmark_run(
+        client,
+        1,
+        {
+            "source_file": "report.xml",
+            "created_at": datetime.now(UTC),
+            "version_info": json.dumps(FULL_PROVENANCE),
+        },
+    )
+    _, rows, columns = client.inserts[0]
+    assert "is_backfill" not in columns
+    assert "historical_measurement_timestamp" not in columns
+    assert "replay_timestamp" not in columns
+    assert len(rows[0]) == len(columns)
+
+
 def test_success_full_provenance_inserts_benchmark_rows(ingest, monkeypatch, tmp_path):
     xml = _write_suite(
         tmp_path,
@@ -689,8 +866,7 @@ def test_ingest_uses_the_shared_library_not_a_local_copy(ingest):
     for name in (
         "component_of",
         "run_id_for",
-        "cases_already_ingested",
-        "insert_test_results",
+        "replace_case_attempt",
         "extract_properties",
         "promote_xpass",
         "source_and_external_run_id",
@@ -913,7 +1089,7 @@ def test_an_icr_image_with_no_registry_credentials_still_gets_its_verdict(
     monkeypatch.setattr(Registry, "from_env", lambda: Unauthorized())
     c = _ArtifactClient()
     legs = {(_RUN_ID, "fvt"): {"failed": 0, "total": 4, "duration_s": 3.0}}
-    image = "icr.io/ai_sw_accel/2.0/prod/hf-adapters-devel@sha256:" + "ab" * 32
+    image = "icr.io/example/2.0/prod/hf-adapters-devel@sha256:" + "ab" * 32
     args = _args(artifact_id="", artifact=f"image:{image}", arch="s390x",
                  jenkins_run_key="job#1", run_url="https://ci.example.com/job/1/")  # fmt: skip
     ingest._write_artifact_verdicts(c, "db", args, legs)
@@ -966,7 +1142,7 @@ def test_strict_fails_on_a_misc_fallback(ingest, monkeypatch, tmp_path, strict, 
     xml.write_text("<testsuites><testsuite name='pytest'><testcase classname='tests.test_ops' "
                    "name='test_a' time='1'/></testsuite></testsuites>", encoding="utf-8")  # fmt: skip
 
-    def verdicts(c, db, args, legs):
+    def verdicts(c, db, args, legs, incomplete=frozenset()):
         args.misc_tags = ["v1.2"]
         return True
 
@@ -980,26 +1156,31 @@ def test_strict_fails_on_a_misc_fallback(ingest, monkeypatch, tmp_path, strict, 
     assert caught.value.code == code
 
 
-def test_a_tag_that_cannot_be_filed_costs_the_tag_not_the_verdicts(ingest):
+def test_a_tag_in_a_new_family_is_filed_under_it(ingest):
     c = _ArtifactClient()
     legs = {(_RUN_ID, "svt"): {"failed": 0, "total": 1, "duration_s": 1.0}}
     args = _named_image_args(tags=["v1.2"], tag_family="no-such-family")
     assert ingest._write_artifact_verdicts(c, "db", args, legs)
     rows = {t: [dict(zip(cols, r)) for r in rs] for t, rs, cols in c.inserts}
-    assert "artifact_tags" not in rows
+    assert [(t["tag"], t["tag_family"]) for t in rows["artifact_tags"]] == [
+        ("v1.2", "no-such-family")
+    ]
     assert len(rows["artifact_results"]) == 1
 
 
-def test_a_bad_tag_costs_only_itself(ingest):
+def test_a_tag_in_a_new_family_does_not_displace_the_other_tags(ingest):
     c = _ArtifactClient()
     legs = {(_RUN_ID, "svt"): {"failed": 0, "total": 1, "duration_s": 1.0}}
     args = _named_image_args(tags=["release-2026-10-08", ("v1.2", "no-such-family")])
     assert ingest._write_artifact_verdicts(c, "db", args, legs)
-    rows = {t: [dict(zip(cols, r)) for r in rs] for t, rs, cols in c.inserts}
-    assert [(t["tag"], t["tag_family"]) for t in rows["artifact_tags"]] == [
-        ("release-2026-10-08", "release")
+    tags = [
+        (d["tag"], d["tag_family"])
+        for t, rs, cols in c.inserts
+        if t == "artifact_tags"
+        for d in (dict(zip(cols, r)) for r in rs)
     ]
-    assert len(rows["artifact_results"]) == 1
+    assert tags == [("release-2026-10-08", "release"), ("v1.2", "no-such-family")]
+    assert sum(len(rs) for t, rs, _ in c.inserts if t == "artifact_results") == 1
 
 
 def test_verdicts_that_were_not_recorded_are_reported_for_strict(ingest):
@@ -1119,7 +1300,9 @@ def test_the_tag_date_defaults_to_the_runs_start_day(ingest, monkeypatch, tmp_pa
     )
     seen = []
     monkeypatch.setattr(
-        ingest, "_write_artifact_verdicts", lambda c, db, args, legs: seen.append(args)
+        ingest,
+        "_write_artifact_verdicts",
+        lambda c, db, args, legs, incomplete=frozenset(): seen.append(args),
     )
     _run_main(ingest, monkeypatch, xml, FakeClient(dict(FULL_RUN_SCHEMA)))
     _run_main(ingest, monkeypatch, xml, FakeClient(dict(FULL_RUN_SCHEMA)),

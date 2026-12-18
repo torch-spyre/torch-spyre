@@ -95,6 +95,30 @@ class FirstFitLayoutSolver(MemoryPlanSolver):
     (address=None).
     """
 
+    @classmethod
+    def supports_paired_buffers(cls) -> bool:
+        return False
+
+    @classmethod
+    def decides_lx_relayouts(cls) -> bool:
+        return False
+
+    @classmethod
+    def generates_divisions(cls) -> bool:
+        return False
+
+    @classmethod
+    def chooses_tilings(cls) -> bool:
+        return False
+
+    @classmethod
+    def tilings_from_menu(cls) -> bool:
+        return False
+
+    @classmethod
+    def ranks_auto_tilings_by_cost(cls) -> bool:
+        return False
+
     def _all_minus(
         self,
         gaps: list[Gap],

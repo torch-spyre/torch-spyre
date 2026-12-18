@@ -13,7 +13,14 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  *
- * Portions derived from libkineto AIU plugin.
+ * Portions derived from the libkineto AIU plugin, formerly at
+ * libkineto/src/plugin/aiupti in https://github.com/pytorch/kineto
+ * (last present at commit 44196e07; removed in pytorch/kineto#1366):
+ *
+ *     Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * Those portions are licensed under the BSD 3-Clause License; see
+ * LICENSE in that repository for the full license text.
  */
 
 #include "AiuptiActivityApi.h"
@@ -23,6 +30,7 @@
 #include <cassert>
 #include <chrono>
 #include <cstdlib>
+#include <flex/flex.hpp>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -39,35 +47,16 @@ AiuptiActivityApi& AiuptiActivityApi::singleton() {
   return instance;
 }
 
-void AiuptiActivityApi::pushCorrelationID(int id, CorrelationFlowType type) {
+void AiuptiActivityApi::pushCorrelationID(uint64_t id,
+                                          CorrelationFlowType type) {
 #ifdef HAS_AIUPTI
-  if (!singleton().externalCorrelationEnabled_) {
-    return;
-  }
-  switch (type) {
-    case Default:
-      // TODO(kavya): implement AIUPTI PushExternalCorrelationId
-      break;
-    case User:
-      // TODO(kavya): implement AIUPTI PushExternalCorrelationId
-      break;
-  }
+  flex::telemetry::PushExternalCorrelationId(id, type == User);
 #endif
 }
 
 void AiuptiActivityApi::popCorrelationID(CorrelationFlowType type) {
 #ifdef HAS_AIUPTI
-  if (!singleton().externalCorrelationEnabled_) {
-    return;
-  }
-  switch (type) {
-    case Default:
-      // TODO(kavya): implement AIUPTI PopExternalCorrelationId
-      break;
-    case User:
-      // TODO(kavya): implement AIUPTI PopExternalCorrelationId
-      break;
-  }
+  flex::telemetry::PopExternalCorrelationId(type == User);
 #endif
 }
 
@@ -128,7 +117,6 @@ AiuptiActivityApi::activityBuffers() {
   }
 
 #ifdef HAS_AIUPTI
-  std::chrono::time_point<std::chrono::system_clock> t1;
   AIUPTI_CALL(aiuptiFlushAllActivities());
 #endif
 
@@ -227,7 +215,6 @@ void AiuptiActivityApi::enableAiuptiActivities(
   AIUPTI_CALL(aiuptiActivityRegisterCallbacks(bufferRequestedTrampoline,
                                               bufferCompletedTrampoline));
   bool activityEnabled = false;
-  externalCorrelationEnabled_ = false;
   for (const auto& activity : selected_activities) {
     if (activity == libkineto::ActivityType::GPU_MEMCPY) {
       AIUPTI_CALL(aiuptiActivityEnable(AIUPTI_ACTIVITY_KIND_MEMCPY));
@@ -246,6 +233,7 @@ void AiuptiActivityApi::enableAiuptiActivities(
       activityEnabled = true;
     }
     if (activity == libkineto::ActivityType::PRIVATEUSE1_RUNTIME) {
+      AIUPTI_CALL(aiuptiActivityEnable(AIUPTI_ACTIVITY_KIND_THREAD));
       AIUPTI_CALL(aiuptiActivityEnable(AIUPTI_ACTIVITY_KIND_RUNTIME));
       activityEnabled = true;
     }
@@ -267,6 +255,7 @@ void AiuptiActivityApi::enableAiuptiActivities(
       AIUPTI_CALL(aiuptiActivityEnable(AIUPTI_ACTIVITY_KIND_MEMORY));
       AIUPTI_CALL(aiuptiActivityEnable(AIUPTI_ACTIVITY_KIND_MEMSET));
       AIUPTI_CALL(aiuptiActivityEnable(AIUPTI_ACTIVITY_KIND_CMPT));
+      AIUPTI_CALL(aiuptiActivityEnable(AIUPTI_ACTIVITY_KIND_THREAD));
       AIUPTI_CALL(aiuptiActivityEnable(AIUPTI_ACTIVITY_KIND_RUNTIME));
       AIUPTI_CALL(aiuptiActivityEnable(AIUPTI_ACTIVITY_KIND_DRIVER));
     }
@@ -300,6 +289,7 @@ void AiuptiActivityApi::disablePtiActivities(
     }
     if (activity == libkineto::ActivityType::PRIVATEUSE1_RUNTIME) {
       AIUPTI_CALL(aiuptiActivityDisable(AIUPTI_ACTIVITY_KIND_RUNTIME));
+      AIUPTI_CALL(aiuptiActivityDisable(AIUPTI_ACTIVITY_KIND_THREAD));
       activityDisabled = true;
     }
     if (activity == libkineto::ActivityType::PRIVATEUSE1_DRIVER) {
@@ -318,10 +308,10 @@ void AiuptiActivityApi::disablePtiActivities(
       AIUPTI_CALL(aiuptiActivityDisable(AIUPTI_ACTIVITY_KIND_MEMSET));
       AIUPTI_CALL(aiuptiActivityDisable(AIUPTI_ACTIVITY_KIND_CMPT));
       AIUPTI_CALL(aiuptiActivityDisable(AIUPTI_ACTIVITY_KIND_RUNTIME));
+      AIUPTI_CALL(aiuptiActivityDisable(AIUPTI_ACTIVITY_KIND_THREAD));
       AIUPTI_CALL(aiuptiActivityDisable(AIUPTI_ACTIVITY_KIND_DRIVER));
     }
   }
-  externalCorrelationEnabled_ = false;
 #endif
 }
 

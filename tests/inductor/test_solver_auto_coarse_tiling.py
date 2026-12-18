@@ -17,13 +17,15 @@
 import contextlib
 import dataclasses
 import functools
-import pytest
 import os
+import random
 import sys
+import pytest
+import regex as re
 import torch
 import unittest
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from types import SimpleNamespace
 from typing import Optional
 
@@ -32,8 +34,10 @@ from unittest.mock import MagicMock, patch
 
 from torch._inductor import config as t_inductor_config
 from torch._inductor.dependencies import MemoryDep
+from torch._inductor.exc import InductorError
 from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import ComputedBuffer, FlexibleLayout, Pointwise, Reduction
+from torch._inductor.utils import run_and_get_code
 from torch._inductor.virtualized import V
 
 from torch_spyre._C import SpyreTensorLayout
@@ -43,15 +47,35 @@ from torch_spyre._inductor import config as ts_inductor_config
 from torch_spyre._inductor import passes as ts_passes
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.ir import FixedTiledLayout
-from torch_spyre._inductor.loop_info import CoarseTileInfo
+from torch_spyre._inductor.loop_node import LoopMember
+from torch_spyre._inductor.pass_utils import PerCoreView
+
+from utils_inductor import assert_layout_equal, expects_raise, loop_member_view
+from torch_spyre._inductor.loop_facts import read_advance
+from torch_spyre._inductor.loop_node import all_ops
 from torch_spyre._inductor.passes import CustomPreSchedulingPasses
+from torch_spyre._inductor.scratchpad import sa_cooptimizer as sa
 from torch_spyre._inductor.scratchpad.allocator import (
     CoOptimizingAllocator,
     _spec_within_read_distance,
+    commit_lx_views,
     select_allocator,
 )
-from torch_spyre._inductor.scratchpad.plan_solver import TileAxis, TileSpec
+from torch_spyre._inductor.scratchpad.coarse_tiling import (
+    splits_on_tile,
+)
+from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
+from torch_spyre._inductor.scratchpad.plan_solver import (
+    CoreDivisionAndTiling,
+    CoreDivisionBuffer,
+    RelayoutCopyBuffer,
+    TileAxis,
+    TileSpec,
+    relayout_copy_name,
+)
+from torch_spyre._inductor.scratchpad.utils import get_ncores_for_buffers
 from torch_spyre._inductor.wsr import for_each_tile
+from torch_spyre._inductor.loop_node import flat_view, top_level
 
 sys.path.insert(0, os.path.dirname(__file__))
 from test_scratchpad_use import _ParameterizedScratchpadMeta  # noqa: E402
@@ -64,33 +88,9 @@ except ImportError:
     _HAS_ORTOOLS = False
 
 
-def expected_unimplemented(fn):
-    """Expect a test to fail *only* by reaching an unbuilt part of the feature.
-
-    ``unittest.expectedFailure`` absorbs any exception, so a test written
-    against a gate that does not exist yet would be satisfied by the resulting
-    ``AttributeError`` -- and would stay satisfied after the feature landed
-    wrong.  This narrows the expectation to one declared cause and fails the
-    test on anything else, including a clean pass (the signal to delete the
-    marker).
-
-    Because it is imperative rather than a pytest mark, ``-m 'not xfail'`` does
-    not deselect these; they still run and still xfail at runtime.
-
-    Nothing here is specific to coarse tiling; it belongs in
-    ``utils_inductor.py`` once a second suite wants it.
-    """
-
-    @functools.wraps(fn)
-    def wrapper(self, *args, **kwargs):
-        try:
-            fn(self, *args, **kwargs)
-        except NotImplementedError as exc:
-            pytest.xfail(f"not built yet: {exc}")
-        else:
-            self.fail(f"{fn.__name__} passed -- remove @expected_unimplemented")
-
-    return wrapper
+# Layout solvers that choose coarse tilings under ``config.auto_coarse_tiling``
+# (with ``co_optimizing_lx_planning``, on by default).
+_TILING_SOLVERS = frozenset({"cpsat", "simulated_annealing"})
 
 
 # The trip counts of a loop nest, outermost level first.  An op at an outer
@@ -99,11 +99,11 @@ def expected_unimplemented(fn):
 _Counts = tuple[int, ...]
 
 
-def _counts(info: CoarseTileInfo) -> _Counts:
+def _counts(info: LoopMember) -> _Counts:
     return tuple(int(count) for count in info.loop_count)
 
 
-def _describe(tiling: dict[str, CoarseTileInfo]) -> str:
+def _describe(tiling: dict[str, LoopMember]) -> str:
     """One line per tiled op: its loop path, trip counts and tiled dims."""
     return "\n".join(
         f"  {name}: loop_group_id={info.loop_group_id} "
@@ -112,19 +112,19 @@ def _describe(tiling: dict[str, CoarseTileInfo]) -> str:
     )
 
 
-def _nests(tiling: dict[str, CoarseTileInfo]) -> dict[int, dict[str, CoarseTileInfo]]:
+def _nests(tiling: dict[str, LoopMember]) -> dict[int, dict[str, LoopMember]]:
     """The tiled ops grouped into loop nests, keyed by outermost loop id.
 
     ``loop_group_id[0]`` names an op's outermost loop, so ops sharing it sit in
     one nest however deep each of them goes.
     """
-    nests: dict[int, dict[str, CoarseTileInfo]] = {}
+    nests: dict[int, dict[str, LoopMember]] = {}
     for name, info in tiling.items():
         nests.setdefault(info.loop_group_id[0], {})[name] = info
     return nests
 
 
-def _nest_mismatch(nest: dict[str, CoarseTileInfo], expected: _Counts) -> Optional[str]:
+def _nest_mismatch(nest: dict[str, LoopMember], expected: _Counts) -> Optional[str]:
     """Why ``nest`` is not a loop nest with trip counts ``expected``, or None.
 
     The longest ``loop_group_id`` in ``nest`` is its path.  Every op must sit
@@ -136,7 +136,7 @@ def _nest_mismatch(nest: dict[str, CoarseTileInfo], expected: _Counts) -> Option
 
     Prefix holds for a nest that tiles only output dims, which is all these
     cases write.  A nest that tiles a reduction dim can give its fill op a
-    subset of levels that skips one (``_compute_fill_loop_info_planned``);
+    subset of levels that skips one (the legacy transform's fill);
     such a nest never matches here, and no case expects one to.
     """
     path = max((info.loop_group_id for info in nest.values()), key=len)
@@ -180,6 +180,10 @@ class _TilingCase:
     explicit_auto_pins:
         The loops for the *explicit_auto* mode, where automatic tiling is on
         as well.  What must survive is each loop exactly as written.
+    sa_may_stay_untiled:
+        Why the SA co-optimizer's own objective prices this model untiled, so
+        its *auto* mode is an expected failure rather than a broken search;
+        ``None`` where tiling pays.
     """
 
     inner: Callable[..., torch.Tensor]
@@ -191,6 +195,7 @@ class _TilingCase:
     explicit_auto_pins: tuple[tuple[str, int], ...]
     atol: float
     rtol: float
+    sa_may_stay_untiled: Optional[str] = None
 
     @property
     def explicit_nest(self) -> _Counts:
@@ -252,21 +257,57 @@ class CollectTilingPasses(CustomPreSchedulingPasses):
 
     ``torch_spyre._inductor.patches.enable_spyre_context`` installs
     ``CustomPreSchedulingPasses`` itself, so observing its result means
-    substituting this subclass for it.  ``coarse_tile`` stamps ``loop_info``
+    substituting this subclass for it.  ``coarse_tile`` stamps ``loop_member``
     well before the scheduler is built, so reading it here sees the final plan.
 
-    ``tiling`` maps every coarse-tiled op to its ``CoarseTileInfo``: the loops
-    codegen will emit, whichever pass stamped them.
+    ``tiling`` maps every coarse-tiled op to its ``LoopMember``: the loops
+    codegen will emit, whichever pass stamped them. ``core_splits`` maps each
+    of them to its committed core division over its output: the split factor
+    of each dim, keyed by that dim's stride in the output index.
+    ``lx_resident`` names those of them whose buffer was placed in LX.
+    ``read_names`` maps each of them to the buffers it reads, in the order of
+    its ``read_advances`` entries.
     """
 
-    tiling: dict[str, CoarseTileInfo] = {}
+    tiling: dict[str, LoopMember] = {}
+    read_advances: dict[str, list[tuple]] = {}
+    read_names: dict[str, list[str]] = {}
+    core_splits: dict[str, dict[int, int]] = {}
+    lx_resident: set[str] = set()
 
     def __call__(self, graph: GraphLowering) -> None:
         super().__call__(graph)
-        type(self).tiling = {
-            op.get_name(): op.loop_info
-            for op in graph.operations
-            if getattr(op, "loop_info", None) is not None
+        # Leaf ops: graph.operations keeps its LoopNodes after the pipeline
+        # (they reach the scheduler as nodes); a LoopNode is not an op in a loop.
+        tiled = [op for op in all_ops(graph.operations) if loop_member_view(op)]
+        type(self).tiling = {op.get_name(): loop_member_view(op) for op in tiled}
+        # Per op, the advance of each read per trip at each level, from the record or
+        # the index, whichever the op carries.
+        type(self).read_advances = {
+            op.get_name(): [
+                tuple(read_advance(op, dep))
+                for dep in op.get_read_writes().reads
+                if isinstance(dep, MemoryDep)
+            ]
+            for op in tiled
+        }
+        type(self).read_names = {
+            op.get_name(): [
+                dep.name
+                for dep in op.get_read_writes().reads
+                if isinstance(dep, MemoryDep)
+            ]
+            for op in tiled
+        }
+        type(self).core_splits = {
+            op.get_name(): dict(op.op_it_space_splits[0])
+            for op in tiled
+            if getattr(op, "op_it_space_splits", None) is not None
+        }
+        type(self).lx_resident = {
+            op.get_name()
+            for op in tiled
+            if "lx" in getattr(op.get_layout(), "allocation", {})
         }
 
 
@@ -295,15 +336,19 @@ class AutomatedCoarseTilingTests(
         *,
         layout_solver: str,
         auto_tiling: bool,
-    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, CoarseTileInfo]]:
+    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, LoopMember]]:
         """Compile ``case`` and return (cpu_result, device_result, tiling)."""
+        # Only a joint solver chooses tilings; elsewhere the flag is inert.
+        if auto_tiling and layout_solver not in _TILING_SOLVERS:
+            raise NotImplementedError(f"{layout_solver} does not choose tilings")
+
         cpu_result = case.model(())(*(arg.to("cpu") for arg in case.args))
 
         CollectTilingPasses.tiling = {}
-        # Auto tiling needs the joint CP-SAT co-opt path on (R8.1): the solver
-        # carries and applies the tiling candidates only under
-        # co_optimizing_lx_planning + layout_solver="cpsat". The two gates
-        # default off, so they are patched on only for the auto modes.
+        # Auto tiling needs a joint co-opt path on: the solver carries and
+        # applies the tiling candidates only under co_optimizing_lx_planning,
+        # and only once auto_coarse_tiling is on, which defaults off -- so the
+        # gates are patched on only for the auto modes.
         tiling_cfg = (
             dict(
                 co_optimizing_lx_planning=True,
@@ -324,6 +369,9 @@ class AutomatedCoarseTilingTests(
             ts_inductor_config.patch(
                 allow_all_ops_in_lx_planning=True,
                 layout_solver=layout_solver,
+                # Raise, not warn, when CP-SAT cannot lower the cost objective:
+                # a fallback solve still tiles as pinned, so it would pass.
+                _cpsat_warn_on_cost_expr=False,
                 **tiling_cfg,
             ),
             patch.object(ts_passes, "CustomPreSchedulingPasses", CollectTilingPasses),
@@ -383,17 +431,19 @@ class AutomatedCoarseTilingTests(
 
     def _check_tiling_discovered(self, case: "_TilingCase", solver: str) -> None:
         """With no loops at all, the compiler picks a tiling by itself."""
-        if solver == "simulated_annealing":
-            raise NotImplementedError
         cpu, device, tiling = self._compile_and_collect(
             case, (), layout_solver=solver, auto_tiling=True
         )
+        self._assert_matches_cpu(case, device, cpu)
+        # The one pytest.xfail AGENTS.md allows: it runs after the CPU check, so it
+        # cannot hide a wrong answer. Update AGENTS.md if this moves or goes away.
+        if not tiling and solver == "simulated_annealing" and case.sa_may_stay_untiled:
+            pytest.xfail(case.sa_may_stay_untiled)
         self.assertTrue(
             tiling,
             "Auto tiling is on and no loops were written, but no op was "
             "coarse-tiled -- the tile search found nothing to do",
         )
-        self._assert_matches_cpu(case, device, cpu)
 
     def _check_loops_preserved_with_auto(
         self, case: "_TilingCase", solver: str
@@ -452,7 +502,10 @@ class AutomatedCoarseTilingTests(
         cover the whole model, so the explicit_auto mode writes the same nest
         and leaves the compiler nothing outside it to tile.
         """
-        seq_len, in_dim, hidden_dim, out_dim = 8192, 256, 1024, 256
+        # S is large enough that the hidden activations (S x Dh) do not fit LX
+        # untiled. At a size where they do, a nest only adds the copy-out at
+        # its boundary and the solve rightly leaves the model untiled.
+        seq_len, in_dim, hidden_dim, out_dim = 32768, 256, 1024, 256
         fc1 = torch.nn.Linear(in_dim, hidden_dim).half()
         fc2 = torch.nn.Linear(hidden_dim, out_dim).half()
 
@@ -484,6 +537,10 @@ class AutomatedCoarseTilingTests(
             explicit_auto_pins=(("S", 2), ("Dout", 2)),
             atol=0.02,
             rtol=0.05,
+            # Tiling buf5 two ways on dim 1 gains nothing in the expression and
+            # adds a 5120 ns copy-out; the SA tiled it only where its anneal
+            # stopped short, and #5103's burst term moved that stop.
+            sa_may_stay_untiled="the SA's objective prices this MLP untiled",
         )
 
     def _swiglu_case(self) -> "_TilingCase":
@@ -574,10 +631,6 @@ class AutomatedCoarseTilingTests(
             decorators.append(
                 unittest.skipUnless(_HAS_ORTOOLS, "the cpsat solver needs ortools")
             )
-        if params["solver_method"] in ("simulated_annealing") and params[
-            "tiling_mode"
-        ] in ("auto"):
-            decorators.append(expected_unimplemented)
         return decorators
 
     def run_case(self, params: dict, factory: Callable) -> None:
@@ -585,6 +638,84 @@ class AutomatedCoarseTilingTests(
         self._CHECKS[params["tiling_mode"]](
             self, factory(self), params["solver_method"]
         )
+
+    # ------------------------------------------------------------------
+    # Parallel SA restarts
+    # ------------------------------------------------------------------
+    def _compile_recording_sa_plans(self, case: "_TilingCase", parallel: bool):
+        """Compile ``case`` with the SA's auto tiling at four restarts, in
+        forked children or in sequence, and return the device result, the
+        tiling, and per solve what it wrote back."""
+        plans = []
+        real = sa.SaCoOptimizingSolver.plan_layout_and_core_divisions
+
+        def plan(solver, cost_expr=None):
+            out = real(solver, cost_expr)
+            stats = dict(solver.last_solve_stats)
+            plans.append(
+                SimpleNamespace(
+                    view=[
+                        (
+                            b.name,
+                            b.chosen_division,
+                            str(b.core_divisions[b.chosen_division]),
+                            b.address,
+                            b.spill_reason,
+                        )
+                        for b in out
+                    ],
+                    workers=(stats.pop("workers"), stats.pop("failed_workers")),
+                    stats={k: v for k, v in stats.items() if k != "wall_s"},
+                    # Buffers whose winning division is generated and tiled.
+                    generated_tiled=[
+                        b.name
+                        for b, config in zip(out, solver.chosen)
+                        if config.menu_index is None and not config.tiling.is_untiled
+                    ],
+                )
+            )
+            return out
+
+        with (
+            patch.object(
+                sa.SaCoOptimizingSolver, "plan_layout_and_core_divisions", plan
+            ),
+            ts_inductor_config.patch(
+                sa_coopt_restarts=4, sa_coopt_parallel=parallel, num_cpus=2
+            ),
+        ):
+            _, device, tiling = self._compile_and_collect(
+                case, (), layout_solver="simulated_annealing", auto_tiling=True
+            )
+        return device, tiling, plans
+
+    def test_sa_parallel_restarts_send_back_a_generated_tiled_division(self):
+        """A forked restart sends its divisions back pickled, and a generated
+        tiled ``CoreDivisionAndTiling`` carries Inductor index symbols; the card-free
+        corpus has no generated divisions at all. Parallel and sequential
+        restarts must give the same plan, tiling and kernel results."""
+        case = self._mlp_case()
+        seq_device, seq_tiling, seq_plans = self._compile_recording_sa_plans(
+            case, parallel=False
+        )
+        torch.compiler.reset()
+        par_device, par_tiling, par_plans = self._compile_recording_sa_plans(
+            case, parallel=True
+        )
+        self.assertTrue(par_plans, "the SA solved nothing")
+        self.assertEqual(len(par_plans), len(seq_plans))
+        for seq, par in zip(seq_plans, par_plans):
+            self.assertEqual(seq.workers, (1, 0))
+            self.assertEqual(par.workers, (2, 0), "the restarts did not fork")
+            self.assertEqual(par.view, seq.view)
+            self.assertEqual(par.stats, seq.stats)
+            self.assertEqual(par.generated_tiled, seq.generated_tiled)
+        self.assertTrue(
+            any(p.generated_tiled for p in par_plans),
+            "no winning division is both generated and tiled, so none crossed the pipe",
+        )
+        self.assertEqual(_describe(par_tiling), _describe(seq_tiling))
+        self.assertTrue(torch.equal(par_device, seq_device))
 
 
 # ---------------------------------------------------------------------------
@@ -733,7 +864,7 @@ class DiscoveryReadDistanceTests(unittest.TestCase):
         self.assertEqual(options, [TileSpec()])
 
     def test_reshaping_reader_drops_the_unit_tile(self):
-        # d3:64 leaves a 1-extent tile, which CoarseTilingPass cannot retile
+        # d3:64 leaves a 1-extent tile, which apply_tilings cannot retile
         # for a reader that views the output through another rank.
         op = _pointwise_op((2, 8, 5, 64, 128))
         reader = MagicMock(spec=ComputedBuffer)
@@ -817,13 +948,42 @@ class DiscoveryReadDistanceTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # Loop nests follow tile ownership, not TileSpec equality
 # ---------------------------------------------------------------------------
+_CHOSEN_TILINGS = "torch_spyre._inductor.scratchpad.coarse_tiling.chosen_tilings"
 _D0_BY_4 = TileSpec((TileAxis(host_dim=0, count=4),))
 _D1_BY_4 = TileSpec((TileAxis(host_dim=1, count=4),))
+_D0_BY_2 = TileSpec((TileAxis(host_dim=0, count=2),))
+_D1_BY_2 = TileSpec((TileAxis(host_dim=1, count=2),))
 
 
 def _reads_graph_inputs_only(op) -> bool:
     graph_inputs = set(V.graph.graph_inputs)
     return all(dep.name in graph_inputs for dep in op.get_read_writes().reads)
+
+
+def _hold_division_along_tiled_dim(cores: int):
+    """Narrow each tiled op's division menu to ``cores`` along its one tiled dim.
+
+    The hold has to be in the menu, ahead of the solve. The solve places a
+    buffer in LX at the per-core footprint of the division it chooses for it,
+    so a division swapped in after the solve keeps addresses spaced for
+    another footprint: two buffers the solve stacked then overlap, and one it
+    merged in place do not, whichever of the two equal plans CP-SAT returned.
+    """
+    enumerate_divisions = CoOptimizingAllocator._enumerate_core_divisions
+
+    def held(alloc, op, max_cores, graph=None, tiling_menu=None):
+        divisions, whole_space = enumerate_divisions(
+            alloc, op, max_cores, graph, tiling_menu
+        )
+        kept = [
+            division
+            for division in divisions
+            if len(division.tile_splits) == 1
+            and division.splits == {division.tile_splits[0][0]: cores}
+        ]
+        return (kept, False) if kept else (divisions, whole_space)
+
+    return patch.object(CoOptimizingAllocator, "_enumerate_core_divisions", held)
 
 
 @unittest.skipUnless(_HAS_ORTOOLS, "the cpsat solver needs ortools")
@@ -841,7 +1001,7 @@ class TileOwnershipGroupingTests(unittest.TestCase):
     ``consumer_menu`` replaces the discovered menus: the producer ``a = x + y``
     (the one op that reads only graph inputs) is offered ``d0:4`` alone, and
     every other op ``consumer_menu``. The ``_apply`` cases skip the solve's
-    choice instead, so they check ``CoarseTilingPass``'s own refusal.
+    choice instead, so they check ``apply_tilings``'s own refusal.
     """
 
     def setUp(self):
@@ -857,8 +1017,6 @@ class TileOwnershipGroupingTests(unittest.TestCase):
             if consumer_menu is not None:
 
                 def offered(alloc, op, max_cores):
-                    if getattr(alloc, "_suppress_tiling", False):
-                        return [TileSpec()]
                     if _reads_graph_inputs_only(op):
                         return [_D0_BY_4]
                     return consumer_menu
@@ -907,17 +1065,26 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         """Compile ``fn`` as though the solve had tiled every op ``d0:4``.
 
         Bypasses the solve's own pairing, so what is left to split an
-        out-of-step group is ``CoarseTilingPass`` itself.
+        out-of-step group is ``apply_tilings`` itself. The solve is offered no
+        tiling: it places every buffer untiled, and a tiling it chose itself
+        would place each buffer at that tiling's footprint, which ``d0:4``
+        then does not fit.
         """
 
-        def chosen(alloc, graph, allocation):
+        def chosen(graph, allocation):
             return {
                 op.get_operation_name(): _D0_BY_4
-                for op in graph.operations
+                for op in flat_view(graph.operations)
                 if isinstance(op, ComputedBuffer)
             }
 
-        with patch.object(CoOptimizingAllocator, "_chosen_tilings", chosen):
+        def offered(alloc, op, max_cores):
+            return [TileSpec()]
+
+        with (
+            patch.object(CoOptimizingAllocator, "_tiling_candidates", offered),
+            patch(_CHOSEN_TILINGS, chosen),
+        ):
             return self._compile(fn, args)
 
     def _assert_group_split(self, fn):
@@ -938,6 +1105,39 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         # sum(0) drops the producer's dim 0, so the consumer's d0 is dim 1.
         self._assert_group_split(lambda x, y: (x + y).sum(dim=0))
 
+    def test_apply_builds_each_tiled_group_into_a_loop_node(self):
+        """The allocator's tiling goes through the same transform as span-overflow
+        and is built into LoopNodes after the pass, one per group, each with its own
+        loop variable."""
+        from torch_spyre._inductor.loop_checker import find_violations
+        from torch_spyre._inductor.loop_node import LoopNode, all_ops
+
+        seen: dict = {}
+        original = ts_passes._hand_off_loop_nodes
+
+        def spy(graph):
+            nodes = [
+                op for op in top_level(graph.operations) if isinstance(op, LoopNode)
+            ]
+            seen["nodes"] = [
+                (
+                    n.get_name(),
+                    n.induction,
+                    [o.get_operation_name() for o in all_ops(n.body)],
+                )
+                for n in nodes
+            ]
+            seen["violations"] = find_violations(list(top_level(graph.operations)))
+            return original(graph)
+
+        with patch.object(ts_passes, "_hand_off_loop_nodes", spy):
+            self._assert_group_split(lambda x, y: (x + y).sum(dim=0))
+        self.assertEqual(len(seen["nodes"]), 2, seen["nodes"])
+        inductions = [n[1] for n in seen["nodes"]]
+        self.assertNotIn(None, inductions)
+        self.assertEqual(len({i.name for i in inductions}), 2, inductions)
+        self.assertEqual(seen["violations"], [])
+
     def test_apply_splits_a_narrowing_consumer_from_the_nest(self):
         # Same dim, half the rows: tile t reads 8 rows where the producer
         # wrote 16.
@@ -951,19 +1151,48 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         x = torch.randn(64, 64, 128, dtype=torch.float16)
         y = torch.randn(64, 64, 128, dtype=torch.float16)
 
-        def chosen(alloc, graph, allocation):
+        def chosen(graph, allocation):
             return {
                 op.get_operation_name(): _D1_BY_4
-                for op in graph.operations
+                for op in flat_view(graph.operations)
                 if isinstance(op, ComputedBuffer) and not _reads_graph_inputs_only(op)
             }
 
         with (
-            patch.object(CoOptimizingAllocator, "_chosen_tilings", chosen),
+            patch(_CHOSEN_TILINGS, chosen),
             self.assertRaises(Exception) as refusal,
         ):
             self._compile(lambda x, y: (x + y).repeat(1, 2, 1) * 2, (x, y))
         self.assertIn("more than once along", str(refusal.exception))
+
+    @expects_raise
+    def test_apply_refuses_a_nested_tiling(self):
+        """A two-level choice makes one group with two loop levels, and the
+        lowering builds one standalone loop per group (#6088). The search is
+        bounded to one level (``MAX_SEARCH_TILE_DEPTH``); forcing a nest checks the
+        apply itself.
+
+        TODO: when nested loops are supported this becomes a positive test."""
+        x = torch.randn(64, 64, 128, dtype=torch.float16)
+        y = torch.randn(64, 64, 128, dtype=torch.float16)
+        nested = TileSpec(
+            (TileAxis(host_dim=0, count=2), TileAxis(host_dim=1, count=2))
+        )
+
+        def chosen(graph, allocation):
+            return {
+                op.get_operation_name(): nested
+                for op in flat_view(graph.operations)
+                if isinstance(op, ComputedBuffer)
+            }
+
+        with (
+            patch(_CHOSEN_TILINGS, chosen),
+            self.assertRaises(InductorError) as refusal,
+        ):
+            self._compile(lambda x, y: (x + y) * 2, (x, y))
+        self.assertIn("nested loop tiling is not supported", str(refusal.exception))
+        self.assertIn("#6088", str(refusal.exception))
 
     def test_apply_accepts_a_consumer_that_reads_in_step(self):
         x = torch.randn(64, 64, 128, dtype=torch.float16)
@@ -983,22 +1212,22 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         # [1, 32, 1, 64] for [64, 32, 1, 64]. The apply instead gives the full
         # buffer the producer's own device layout, read before the tile is
         # divided, so the untiled consumer reads a buffer of the size it
-        # expects. The enumerator does not offer this tiling; forcing it checks
-        # the apply itself.
+        # expects. The enumerator does not offer this tiling, so the menu
+        # offers it alone: the solve then picks a division the tile can state,
+        # which forcing ``chosen_tilings`` after the solve would not.
         x = torch.randn(1, 64, 2048, dtype=torch.float16)
         y = torch.randn(1, 64, 2048, dtype=torch.float16)
         unit_tile = TileSpec((TileAxis(host_dim=1, count=64),))
 
-        def chosen(alloc, graph, allocation):
-            return {
-                op.get_operation_name(): unit_tile
-                for op in graph.operations
-                if isinstance(op, ComputedBuffer) and _reads_graph_inputs_only(op)
-            }
+        def offered(alloc, op, max_cores):
+            return [unit_tile] if _reads_graph_inputs_only(op) else [TileSpec()]
 
-        with patch.object(CoOptimizingAllocator, "_chosen_tilings", chosen):
-            cpu, device, _ = self._compile(lambda x, y: (x + y) * 2, (x, y))
+        with patch.object(CoOptimizingAllocator, "_tiling_candidates", offered):
+            cpu, device, tiling = self._compile(lambda x, y: (x + y) * 2, (x, y))
         self._assert_close(device, cpu)
+        nests = list(_nests(tiling).values())
+        self.assertEqual(len(nests), 1, _describe(tiling))
+        self.assertIsNone(_nest_mismatch(nests[0], (64,)), _describe(tiling))
 
     def test_permuted_consumer_shares_the_nest_on_the_matching_dim(self):
         # d1:4 is the consumer tiling that walks the producer's dim 0, so the
@@ -1015,6 +1244,205 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         self.assertEqual(len(nests), 1, _describe(tiling))
         self.assertEqual(len(self._model_ops(nests[0])), 2, _describe(tiling))
         self.assertIsNone(_nest_mismatch(nests[0], (4,)), _describe(tiling))
+
+    def test_a_tile_is_divided_across_cores_along_its_tiled_dim(self):
+        # Every op runs one d0:4 nest, 16 rows to a tile, and is held to 4
+        # cores along those 16 rows, whatever division the objective prefers:
+        # each core gets a slice of the tiled dim itself.
+        x = torch.randn(64, 64, 128, dtype=torch.float16)
+        y = torch.randn(64, 64, 128, dtype=torch.float16)
+        with _hold_division_along_tiled_dim(4):
+            cpu, device, tiling = self._compile(
+                lambda x, y: (x + y) * 2 + 1, (x, y), consumer_menu=[_D0_BY_4]
+            )
+        self._assert_close(device, cpu)
+        (nest,) = _nests(tiling).values()
+        model_ops = self._model_ops(nest)
+        self.assertEqual(len(model_ops), 3, _describe(tiling))
+        dim_0_stride = 64 * 128
+        for name in model_ops:
+            splits = CollectTilingPasses.core_splits[name]
+            self.assertEqual(splits, {dim_0_stride: 4}, name)
+
+    def test_a_cut_tile_resides_on_the_tiled_graph(self):
+        # The producer is tiled and its readers are not, so it is a cut: its
+        # copy op drains each tile into a full HBM buffer for them and is the
+        # tile's only reader. The solve splits the tiled dim across cores, and
+        # the copy has to read the tile sliced the same way. Held to a whole
+        # tiled dim it could not, and the tile the solve had placed in LX was
+        # demoted to HBM on the tiled graph.
+        x = torch.randn(64, 64, 128, dtype=torch.float16)
+        y = torch.randn(64, 64, 128, dtype=torch.float16)
+        cpu, device, tiling = self._compile(
+            lambda x, y: (x + y) * 2 + 1, (x, y), consumer_menu=[TileSpec()]
+        )
+        self._assert_close(device, cpu)
+        (nest,) = _nests(tiling).values()
+        (producer,) = self._model_ops(nest)
+        self.assertIn(producer, CollectTilingPasses.lx_resident, _describe(tiling))
+
+    def test_a_matmul_cut_tile_resides_on_the_tiled_graph(self):
+        # The matmul is tiled and is the graph output, so it is a cut and its
+        # copy op is the tile's only reader. The copy has no reduction axis,
+        # and reads the tile from LX only where each core holds a slice of the
+        # output. The solve once split the matmul's reduction axis too, for a
+        # tile it had placed in LX, and the tiled graph spilled the tile.
+        x = torch.rand(64, 64, 128, dtype=torch.float16)
+        w = torch.rand(128, 128, dtype=torch.float16)
+        cpu, device, tiling = self._compile(
+            lambda x, w: x @ w, (x, w), consumer_menu=[TileSpec()]
+        )
+        self._assert_close(device, cpu)
+        (nest,) = _nests(tiling).values()
+        (producer,) = self._model_ops(nest)
+        self.assertIn(producer, CollectTilingPasses.lx_resident, _describe(tiling))
+
+    def test_a_unit_tile_keeps_the_plan_the_solve_made(self):
+        # Every op is offered d0:64 alone, a tile one row long. Such a tile no
+        # longer iterates dim 0, so its iteration symbols are numbered from
+        # dim 1: what the solve called d1 is the tile's d0. The division the
+        # solve chose is carried onto the tile under the tile's own symbols.
+        # Taken under the old ones it did not fit the tile, and the whole plan
+        # was given up for first-fit placement, which left every tile in HBM.
+        x = torch.randn(64, 64, 128, dtype=torch.float16)
+        y = torch.randn(64, 64, 128, dtype=torch.float16)
+        unit_tile = TileSpec((TileAxis(host_dim=0, count=64),))
+
+        def offered(alloc, op, max_cores):
+            return [unit_tile]
+
+        with patch.object(CoOptimizingAllocator, "_tiling_candidates", offered):
+            cpu, device, tiling = self._compile(lambda x, y: (x + y) * 2 + 1, (x, y))
+        self._assert_close(device, cpu)
+        (nest,) = _nests(tiling).values()
+        model_ops = self._model_ops(nest)
+        self.assertEqual(len(model_ops), 3, _describe(tiling))
+        for name in model_ops:
+            self.assertIn(name, CollectTilingPasses.lx_resident, _describe(tiling))
+
+    def test_a_consumer_in_the_next_nest_reads_every_row_of_a_unit_row_producer(
+        self,
+    ):
+        # The producer takes one row per tile; the consumer runs a nest of its
+        # own, so it is redirected to the producer's full buffer, and it is
+        # re-traced against the producer's one-row tile on the way. A size-1
+        # dim has no term in an index, so the consumer's row vanished from
+        # its read and every row of a consumer tile read the first of its 16.
+        x = torch.randn(64, 64, 128, dtype=torch.float16)
+        y = torch.randn(64, 64, 128, dtype=torch.float16)
+        unit_rows = TileSpec((TileAxis(host_dim=0, count=64),))
+
+        def offered(alloc, op, max_cores):
+            return [unit_rows] if _reads_graph_inputs_only(op) else [_D0_BY_4]
+
+        with patch.object(CoOptimizingAllocator, "_tiling_candidates", offered):
+            cpu, device, tiling = self._compile(lambda x, y: (x + y) * 2, (x, y))
+        self._assert_close(device, cpu)
+        self.assertEqual(len(_nests(tiling)), 2, _describe(tiling))
+        (consumer,) = [
+            name
+            for name, info in tiling.items()
+            if tuple(info.loop_count) == (4,)
+            and not name.startswith("coarse_tile_copy_")
+        ]
+        # The redirected read reached codegen advancing a tile's 16 rows along
+        # dim 0 (16 rows of 8192 elements): without this the body would pass on a
+        # read held still.
+        outer = [advance[0] for advance in CollectTilingPasses.read_advances[consumer]]
+        self.assertIn(16 * 64 * 128, outer, _describe(tiling))
+
+    def _assert_redirected_read_steps_one_row(self, tiling):
+        """The repeat, which reads only the producer's buffer from outside its
+        64-trip nest, advances one producer row (64 * 128 elements) per trip,
+        and by nothing else."""
+        consumer_nest = {
+            name
+            for name, info in tiling.items()
+            if tuple(info.loop_count) == (64,)
+            and not name.startswith("coarse_tile_copy_")
+        }
+        (repeat,) = [
+            name
+            for name in consumer_nest
+            if not consumer_nest & set(CollectTilingPasses.read_names[name])
+        ]
+        self.assertEqual(
+            CollectTilingPasses.read_advances[repeat], [(64 * 128,)], _describe(tiling)
+        )
+
+    def test_a_unit_row_consumer_in_the_next_nest_advances_its_read(self):
+        # The producer takes two tiles of 64 rows; the repeat after it takes
+        # one row per tile in a nest of its own, so it is redirected to the
+        # producer's full buffer. Its own tiling divides its row dim down to
+        # one element, which leaves no symbol for that dim in its read, and
+        # every trip once read the producer's row 0.
+        x = torch.randn(128, 64, 128, dtype=torch.float16)
+        y = torch.randn(128, 64, 128, dtype=torch.float16)
+        halves = TileSpec((TileAxis(host_dim=0, count=2),))
+        unit_rows = TileSpec((TileAxis(host_dim=0, count=64),))
+
+        def offered(alloc, op, max_cores):
+            return [halves] if _reads_graph_inputs_only(op) else [unit_rows]
+
+        with patch.object(CoOptimizingAllocator, "_tiling_candidates", offered):
+            cpu, device, tiling = self._compile(
+                lambda x, y: (x + y)[:64].repeat(1, 2, 1) * 2, (x, y)
+            )
+        self._assert_close(device, cpu)
+        self.assertEqual(len(_nests(tiling)), 2, _describe(tiling))
+        # The redirected read reached codegen advancing one producer row
+        # (64 * 128 elements) per trip: without this the body would pass on a
+        # read held still.
+        self._assert_redirected_read_steps_one_row(tiling)
+
+    def test_a_unit_row_consumer_of_a_tiled_reduction_advances_its_read(self):
+        # As above, but the producer is a sum tiled along its reduced dim, so
+        # the repeat is redirected to the reduction's accumulator, not to a
+        # copied-out buffer. The redirect once added the unit dim back to the
+        # read's advance, on top of the step planning had recorded for it.
+        x = torch.randn(128, 8, 64, 128, dtype=torch.float16)
+        reduced_halves = TileSpec((TileAxis(host_dim=0, count=2, is_reduction=True),))
+        unit_rows = TileSpec((TileAxis(host_dim=0, count=64),))
+
+        def offered(alloc, op, max_cores):
+            return [reduced_halves] if _reads_graph_inputs_only(op) else [unit_rows]
+
+        with patch.object(CoOptimizingAllocator, "_tiling_candidates", offered):
+            cpu, device, tiling = self._compile(
+                lambda x: x.sum(dim=1)[:64].repeat(1, 2, 1) * 2, (x,)
+            )
+        self._assert_close(device, cpu)
+        self.assertTrue(
+            any(any(info.loop_tiled_reduction_dims) for info in tiling.values()),
+            _describe(tiling),
+        )
+        self._assert_redirected_read_steps_one_row(tiling)
+
+    def test_untiled_op_splits_a_skip_connection_into_two_nests(self):
+        # a -> b -> c with a -> c as well. a and c may only be tiled d0:4 and
+        # b, between them, only untiled. Loop groups are consecutive runs, so
+        # a and c cannot share a nest across b whatever their own edge allows:
+        # a is copied out, and b and c both read its full buffer.
+        x = torch.randn(64, 64, 128, dtype=torch.float16)
+        y = torch.randn(64, 64, 128, dtype=torch.float16)
+
+        def fn(x, y):
+            a = x + y
+            b = a * a
+            return a + b
+
+        def offered(alloc, op, max_cores):
+            # b is the one op with a single buffer to read.
+            reads = {dep.name for dep in op.get_read_writes().reads}
+            if len(reads) == 1:
+                return [TileSpec()]
+            return [_D0_BY_4]
+
+        with patch.object(CoOptimizingAllocator, "_tiling_candidates", offered):
+            cpu, device, tiling = self._compile(fn, (x, y))
+        self._assert_close(device, cpu)
+        nests = [self._model_ops(nest) for nest in _nests(tiling).values()]
+        self.assertEqual([len(ops) for ops in nests], [1, 1], _describe(tiling))
 
     def test_mutation_op_compiles(self):
         # copy_forced writes through its target's layout, which has no device
@@ -1057,6 +1485,76 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         cpu, device, _ = self._compile(fn, (x, y))
         self._assert_close(device, cpu)
 
+    def _assert_disagreeing_reads_refused(self, fn):
+        """Forced onto an op whose two reads of one buffer walk the tiled axis
+        differently, the apply refuses the spec instead of compiling it.
+
+        Each read does get its own advance, and each is right on its own, but
+        the device returned 70% wrong values: of the four d0 tiles only the
+        first came out right, the rest reading elements of the producer that
+        belong to another tile. The enumerator does not offer such an axis either --
+        both come from the one authority, try_resolve_tile_axis_loop_vars -- so
+        forcing it is what checks the refusal.
+        """
+        x = torch.randn(64, 64, 128, dtype=torch.float16)
+        y = torch.randn(64, 64, 128, dtype=torch.float16)
+        with self.assertRaises(Exception) as refusal:
+            self._compile_with_both_tiled_d0(fn, (x, y))
+        self.assertIn("two ways", str(refusal.exception))
+
+    def test_apply_refuses_a_transposed_second_read_of_one_producer(self):
+        def fn(x, y):
+            a = x + y
+            return a + a.permute(1, 0, 2)
+
+        self._assert_disagreeing_reads_refused(fn)
+
+    def test_apply_refuses_a_broadcast_second_read_of_one_producer(self):
+        # The broadcast read holds still on the tiled axis while the other read
+        # advances along it, which is the same disagreement.
+        def fn(x, y):
+            a = x + y
+            return a + a[0:1]
+
+        self._assert_disagreeing_reads_refused(fn)
+
+    def test_apply_takes_two_reads_that_agree(self):
+        # Both reads walk the tiled axis the same way, so there is nothing to
+        # disagree about: in step they share one nest, transposed they share one
+        # advance, and both are exact.
+        x = torch.randn(64, 64, 128, dtype=torch.float16)
+        y = torch.randn(64, 64, 128, dtype=torch.float16)
+
+        def in_step_twice(x, y):
+            a = x + y
+            return a + a
+
+        def transposed_twice(x, y):
+            a = x + y
+            return a.permute(1, 0, 2) + a.permute(1, 0, 2)
+
+        for fn, nests in ((in_step_twice, 1), (transposed_twice, 2)):
+            with self.subTest(fn=fn.__name__):
+                cpu, device, tiling = self._compile_with_both_tiled_d0(fn, (x, y))
+                self._assert_close(device, cpu)
+                self.assertEqual(len(_nests(tiling)), nests, _describe(tiling))
+
+    def test_apply_takes_two_reads_that_agree_only_on_the_tiled_axis(self):
+        # The comparison is per axis. Along d0 both reads move the same way,
+        # so they want the same advance and the tile is exact; that one read
+        # holds still on d1 where the other walks it does not matter, because
+        # d1 is not the axis being tiled.
+        x = torch.randn(64, 64, 128, dtype=torch.float16)
+        y = torch.randn(64, 64, 128, dtype=torch.float16)
+
+        def fn(x, y):
+            a = x + y
+            return a + a[:, 0:1]
+
+        cpu, device, tiling = self._compile_with_both_tiled_d0(fn, (x, y))
+        self._assert_close(device, cpu)
+        self.assertEqual(self._model_ops(tiling), ["buf0", "buf1"], _describe(tiling))
+
     def test_consumer_that_repeats_its_producer(self):
         # Unforced. repeat walks dim 1 of its input twice. The solve once tiled
         # the repeat on that dim, which the apply took and codegen then could
@@ -1086,61 +1584,494 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         self._assert_close(device, cpu)
 
 
-class ReplanAfterTilingGateTests(unittest.TestCase):
-    """``_materialize_selection`` applies chosen tilings and solves again only
-    for an engine whose ``replans_after_tiling()`` is true; any other engine's
-    first placement stands, whatever tilings its allocation carries."""
+def _counts_on_dim(menu, host_dim):
+    """The single-level output counts ``menu`` offers on ``host_dim``."""
+    return sorted(
+        spec.axes[0].count
+        for spec in menu
+        if spec.depth == 1
+        and not spec.axes[0].is_reduction
+        and spec.axes[0].host_dim == host_dim
+    )
 
-    _CHOICES = {"buf0": _D0_BY_4}
 
-    def _materialize(self, layout_solver, **patches):
-        with ts_inductor_config.patch(
-            co_optimizing_lx_planning=True, layout_solver=layout_solver
+@unittest.skipUnless(_HAS_ORTOOLS, "the cpsat solver needs ortools")
+class PaddedBufferTilingTests(unittest.TestCase):
+    """Coarse tiling a buffer whose device layout is padded on a dim (#6824).
+
+    The input is padded on the device only: the host shape is unchanged and
+    ``valid_elements`` records the real count. ``2 * x`` inherits that layout,
+    so the op coarse tiling divides has a padded output. ``_resize_device_layout``
+    used to match device dims to host dims by size, which a padded dim fails,
+    and refused the tiling. Every op is forced to one tiling (``d0:4`` unless
+    a test says otherwise), since the solve does not tile anything this small.
+
+    The ``unevenly`` tests tile a padded dim into tiles that do not divide it
+    (#741 stage 2): every tile has the rounded-up extent and the last one runs
+    into the padding. The forced tiling keeps the core split the solve chose
+    for the untiled op, so their tiles are sized to take it.
+    """
+
+    def setUp(self):
+        torch.manual_seed(0x6824)
+        torch.compiler.reset()
+        self.addCleanup(torch.compiler.reset)
+
+    def _run_tiled(self, shape, padded, spec=_D0_BY_4, fn=None, tiling_patch=None):
+        """Compile ``fn`` (``2 * x`` by default) with every op tiled ``spec`` on
+        an input of ``shape`` whose device dims ``padded`` (``{device dim:
+        extent}``) are padded; check it against CPU exactly and return the
+        tiling and the input and output device layouts. ``tiling_patch``
+        replaces the patch that forces ``spec`` past the solve."""
+        if fn is None:
+            # Rounding through bf16 makes the values, and their doubles, exact
+            # in dl16, Spyre's on-device format.
+            fn = lambda t: 2 * t  # noqa: E731
+            x_cpu = torch.randn(*shape).bfloat16().half()
+        else:
+            # Quarter integers in [-1, 1) stay exact in dl16 through a few adds
+            # and multiplies by small integers, and through a sum of 64 of them.
+            x_cpu = (torch.randint(-4, 4, shape) / 4).half()
+        base = SpyreTensorLayout(list(shape), torch.float16)
+        device_size = list(base.device_size)
+        for dim, extent in padded.items():
+            self.assertLess(device_size[dim], extent)
+            device_size[dim] = extent
+        stl = SpyreTensorLayout(
+            device_size, base.stride_map, base.device_dtype, base.valid_elements
+        )
+        x = x_cpu.to(device=DEVICE_NAME, device_layout=stl)
+
+        def chosen(graph, allocation):
+            return {
+                op.get_operation_name(): spec
+                for op in flat_view(graph.operations)
+                if isinstance(op, ComputedBuffer)
+            }
+
+        CollectTilingPasses.tiling = {}
+        with (
+            torch.no_grad(),
+            t_inductor_config.patch(force_disable_caches=True),
+            ts_inductor_config.patch(
+                sencores=4,
+                co_optimizing_lx_planning=True,
+                auto_coarse_tiling=True,
+                layout_solver="cpsat",
+                allow_all_ops_in_lx_planning=True,
+            ),
+            patch.object(ts_passes, "CustomPreSchedulingPasses", CollectTilingPasses),
+            patch(_CHOSEN_TILINGS, chosen) if tiling_patch is None else tiling_patch,
         ):
-            alloc = select_allocator()
-            solver = alloc._build_solver([])
-            allocation = [MagicMock()]
-            graph = SimpleNamespace(operations=[])
-            with contextlib.ExitStack() as stack:
-                chosen = stack.enter_context(
-                    patch.object(
-                        CoOptimizingAllocator,
-                        "_chosen_tilings",
-                        return_value=self._CHOICES,
-                    )
-                )
-                apply = stack.enter_context(
-                    patch(
-                        "torch_spyre._inductor.scratchpad.coarse_tiling."
-                        "CoarseTilingPass"
-                    )
-                )
-                for name, value in patches.items():
-                    stack.enter_context(
-                        patch.object(CoOptimizingAllocator, name, return_value=value)
-                    )
-                result = alloc._materialize_selection(graph, solver, allocation)
-            return solver, allocation, result, chosen, apply
+            out = torch.compile(fn, dynamic=False)(x)
 
-    def test_annealer_placement_stands(self):
-        solver, allocation, result, chosen, apply = self._materialize(
-            "simulated_annealing"
+        torch.testing.assert_close(out.cpu(), fn(x_cpu), atol=0.0, rtol=0.0)
+        return (
+            CollectTilingPasses.tiling,
+            x.device_tensor_layout(),
+            out.device_tensor_layout(),
         )
-        self.assertFalse(solver.replans_after_tiling())
-        self.assertIs(result[0], solver)
-        self.assertIs(result[1], allocation)
-        chosen.assert_not_called()
-        apply.assert_not_called()
 
-    @unittest.skipUnless(_HAS_ORTOOLS, "the cpsat solver needs ortools")
-    def test_cpsat_applies_and_solves_again(self):
-        second_solver, second_allocation = MagicMock(), [MagicMock()]
-        _, _, result, _, apply = self._materialize(
-            "cpsat",
-            _prepare_buffers=[],
-            _build_solver=second_solver,
-            _solve=second_allocation,
+    def _assert_tiled_keeping_padding(self, shape, padded, spec=_D0_BY_4, fn=None):
+        tiling, in_stl, out_stl = self._run_tiled(shape, padded, spec, fn)
+        nests = list(_nests(tiling).values())
+        self.assertEqual(len(nests), 1, _describe(tiling))
+        self.assertIsNone(
+            _nest_mismatch(nests[0], spec.level_counts), _describe(tiling)
         )
-        apply.assert_called_once_with(self._CHOICES)
-        self.assertIs(result[0], second_solver)
-        self.assertIs(result[1], second_allocation)
+        # The full output buffer keeps the padded layout its tiles write into.
+        assert_layout_equal(self, out_stl, in_stl)
+
+    def test_tiles_the_padded_dim(self):
+        # Device dims [sticks, rows, 64]: 60 rows padded to 64, tiled 4 x 15.
+        # #6673 tested this tiling as rejected; this is the positive form its
+        # TODO(#741) asked for.
+        self._assert_tiled_keeping_padding((60, 64), {1: 64})
+
+    def test_tiles_beside_a_padded_dim(self):
+        # Device dims [d1, sticks, d0, 64]: d1's 60 padded to 64, d0 tiled.
+        self._assert_tiled_keeping_padding((4, 60, 128), {0: 64})
+
+    def test_tiles_beside_a_padded_dim_the_size_of_another(self):
+        # d1 padded to 64, the size of d0: matching by size cannot tell the
+        # two device dims of extent 64 apart.
+        self._assert_tiled_keeping_padding((64, 60, 128), {0: 64})
+
+    def test_tiles_beside_padded_sticks(self):
+        # 128 columns in 3 sticks rather than 2.
+        self._assert_tiled_keeping_padding((4, 60, 128), {1: 3})
+
+    def test_tiles_a_padded_dim_unevenly(self):
+        # 7 rows padded to 8, in 2 tiles of 4: the last tile's fourth row is
+        # padding, and the full output buffer holds it.
+        self._assert_tiled_keeping_padding((7, 64), {1: 8}, _D0_BY_2)
+
+    def test_tiles_a_chain_unevenly(self):
+        # 61 rows padded to 64, in 4 tiles of 16, through two intermediates
+        # that stay tiles of the loop.
+        self._assert_tiled_keeping_padding(
+            (61, 64), {1: 64}, _D0_BY_4, lambda t: ((t + 1) * 2) - 3
+        )
+
+    def test_tiles_unevenly_under_a_core_split_that_does_not_divide_the_tile(self):
+        # 10 rows padded to 12, in 4 tiles of 3, under the solve's 4-way core
+        # split of the rows. Codegen narrows the split to one that divides the
+        # tile, gcd(4, 3) = 1: every kernel of a tile runs on one core.
+        # TODO(#741) stage 2, rounding a tile up to a multiple of the core split:
+        # a tile of 4 rows (16 in all) would split 4/4.
+        _, codes = run_and_get_code(
+            self._assert_tiled_keeping_padding, (10, 64), {1: 12}, _D0_BY_4
+        )
+        splits = re.findall(
+            r"sympify\('c\d+'\): \(sympify\('\d+'\),\s*(\d+)\)", "\n".join(codes)
+        )
+        self.assertTrue(splits, "no iteration space in the generated code")
+        self.assertEqual(set(splits), {"1"}, "each tile should run on one core")
+
+    def test_tiles_a_padded_middle_dim_unevenly(self):
+        # Device dims [d1, sticks, d0, 64]: d1's 7 padded to 8, in 2 tiles of 4.
+        self._assert_tiled_keeping_padding(
+            (4, 7, 128), {0: 8}, _D1_BY_2, lambda t: (t + 1) * 2
+        )
+
+    def test_the_solve_places_an_uneven_tiling_it_chooses(self):
+        # 10 rows padded to 12, offered 3 tiles of 4 alone. The row sums get
+        # a fresh layout of 10 rows, so a tile of 4 is more than a third of
+        # it: the solve must place it at the tile's size (tile_sizes), or the
+        # apply's footprint check refuses the plan.
+        spec = TileSpec((TileAxis(host_dim=0, count=3),))
+
+        def offered(alloc, op, max_cores):
+            return [spec]
+
+        tiling, _, _ = self._run_tiled(
+            (10, 64),
+            {1: 12},
+            spec,
+            lambda t: t.sum(dim=1, keepdim=True) * 2,
+            tiling_patch=patch.object(
+                CoOptimizingAllocator, "_tiling_candidates", offered
+            ),
+        )
+        nests = list(_nests(tiling).values())
+        self.assertEqual(len(nests), 1, _describe(tiling))
+        self.assertIsNone(_nest_mismatch(nests[0], (3,)), _describe(tiling))
+
+    def test_the_menu_offers_uneven_counts_over_a_padded_input(self):
+        # 10 rows padded to 12: 3 tiles of 4 and 4 of 3 both reach 12, so the
+        # menu offers them beside the divisors; over the unpadded input it
+        # offers the divisors alone.
+        real = CoOptimizingAllocator._tiling_candidates
+        menus: dict[str, list] = {}
+
+        def recording(alloc, op, max_cores):
+            menu = real(alloc, op, max_cores)
+            menus[op.get_name()] = menu
+            return menu
+
+        for padded, expected in (({1: 12}, [2, 3, 4, 5, 10]), ({}, [2, 5, 10])):
+            with self.subTest(padded=padded):
+                menus.clear()
+                torch.compiler.reset()
+                self._run_tiled(
+                    (10, 64),
+                    padded,
+                    tiling_patch=patch.object(
+                        CoOptimizingAllocator, "_tiling_candidates", recording
+                    ),
+                )
+                (menu,) = menus.values()
+                self.assertEqual(_counts_on_dim(menu, 0), expected)
+
+    def _assert_row_sum_tiled_into_a_padded_output(self, fn):
+        # 7 rows padded to 8, in 2 tiles of 4. The row sum's output gets a
+        # fresh, unpadded layout, so the full buffer the copy-out writes the
+        # last tile into has to be padded to 8 rows for it.
+        tiling, _, out_stl = self._run_tiled((7, 64), {1: 8}, _D0_BY_2, fn)
+        nests = list(_nests(tiling).values())
+        self.assertEqual(len(nests), 1, _describe(tiling))
+        self.assertIsNone(_nest_mismatch(nests[0], (2,)), _describe(tiling))
+        # Device dims [1, 1, rows, 64]: 8 rows, 7 of them valid.
+        self.assertEqual(list(out_stl.device_size), [1, 1, 8, 64])
+        self.assertEqual(out_stl.valid_elements[(2,)], 7)
+
+    def test_tiles_a_row_sum_unevenly_into_a_padded_output(self):
+        self._assert_row_sum_tiled_into_a_padded_output(
+            lambda t: t.sum(dim=1, keepdim=True)
+        )
+
+    def test_tiles_a_row_sum_chain_unevenly(self):
+        # The row sum is a tile of the loop, unpadded in its own layout; its
+        # consumer reads it tile by tile, so both stay in one group.
+        self._assert_row_sum_tiled_into_a_padded_output(
+            lambda t: t.sum(dim=1, keepdim=True) * 2
+        )
+
+    @expects_raise
+    def test_uneven_tiling_of_an_unpadded_input_is_refused(self):
+        # The last tile would read row 7 of a 7-row input. A graph input cannot
+        # be padded in place, so it has to arrive padded.
+        with self.assertRaisesRegex(
+            Exception,
+            "2 tiles of 4 do not divide range 7 of buf0, so the last tile reads "
+            "arg0_1 up to 8, but arg0_1 holds 7 there",
+        ):
+            self._run_tiled((7, 64), {}, _D0_BY_2)
+
+    @expects_raise
+    def test_uneven_tiling_of_the_stick_dim_is_refused(self):
+        # 192 columns in 5 tiles: a tile on the stick dim would have to be
+        # whole sticks. TODO(#741) stage 2, tiling the stick dim unevenly in
+        # whole sticks: round such a tile up to whole sticks.
+        with self.assertRaisesRegex(
+            Exception,
+            "5 tiles do not divide range 192 of buf0, and that range is not one "
+            "non-stick device dim of its output",
+        ):
+            self._run_tiled(
+                (8, 192), {0: 4}, TileSpec((TileAxis(host_dim=1, count=5),))
+            )
+
+    @expects_raise
+    def test_uneven_tiling_of_an_in_place_update_is_refused(self):
+        # The copy-back writes into the graph input's own storage, which the
+        # graph cannot pad, so the uneven tiling is refused even though the
+        # input arrives padded. (An even tiling of it is refused as well: the
+        # plan does not lower a mutation yet.) TODO(#741): accept it when the
+        # input's storage holds the padding.
+        def update_in_place(t):
+            t.mul_(2)
+            return t
+
+        with self.assertRaisesRegex(
+            Exception,
+            r"2 tiles do not divide range 7 of buf\d+, which updates arg0_1 in "
+            "place",
+        ):
+            self._run_tiled((7, 64), {1: 8}, _D0_BY_2, update_in_place)
+
+    @expects_raise
+    def test_uneven_tiling_of_a_gather_is_refused(self):
+        # A row gather through a 7-entry index, in 2 tiles of 4: the last tile
+        # would take the index's padding row as an index. TODO(#741): accept it
+        # once padded index rows are known to hold valid indices.
+        index = torch.tensor([6, 0, 5, 1, 4, 2, 3], dtype=torch.int32)
+        index_on_device = index.to(DEVICE_NAME)
+
+        def gather_rows(t):
+            return t[index_on_device if t.device.type == DEVICE_NAME else index]
+
+        with self.assertRaisesRegex(
+            Exception,
+            r"2 tiles do not divide range 7 of buf\d+, which reads or writes "
+            "through an index tensor",
+        ):
+            self._run_tiled((7, 64), {1: 8}, _D0_BY_2, gather_rows)
+
+
+class SplitsOnTileTests(unittest.TestCase):
+    """``splits_on_tile`` restates a core division on the symbols the tiled op
+    iterates, from the ``symbols_on_tile`` stamp ``apply_tilings`` leaves on
+    it."""
+
+    _D0, _D1 = sympy.symbols("d0 d1")
+
+    def test_an_op_the_apply_did_not_tile_keeps_its_symbols(self):
+        untiled = SimpleNamespace()
+        self.assertEqual(splits_on_tile(untiled, {self._D1: 2}), {self._D1: 2})
+
+    def test_a_unit_tile_renumbers_the_dims_after_it(self):
+        # A (64, 64, 128) op tiled d0:64 is a (1, 64, 128) tile: it no longer
+        # iterates dim 0, and what was d1 is its d0.
+        tile = SimpleNamespace(symbols_on_tile={self._D1: self._D0})
+        self.assertEqual(splits_on_tile(tile, {self._D1: 2}), {self._D0: 2})
+
+    def test_a_split_of_a_dim_the_tile_no_longer_iterates_is_refused(self):
+        tile = SimpleNamespace(symbols_on_tile={self._D1: self._D0})
+        self.assertIsNone(splits_on_tile(tile, {self._D0: 2}))
+
+    def test_a_unit_split_of_a_dim_the_tile_no_longer_iterates_is_dropped(self):
+        tile = SimpleNamespace(symbols_on_tile={self._D1: self._D0})
+        self.assertEqual(
+            splits_on_tile(tile, {self._D0: 1, self._D1: 2}), {self._D0: 2}
+        )
+
+
+class CommitLxViewsTests(unittest.TestCase):
+    """``commit_lx_views`` sets ``lx_view`` on each buffer placed in LX. A
+    buffer takes the view the residency judge accepts for it; the source of
+    an accepted relayout takes the source view of its plan instead."""
+
+    def setUp(self):
+        ops = {name: _pointwise_op((4, 64), name=name) for name in ("a", "b")}
+        self.graph = SimpleNamespace(
+            operations=list(ops.values()), try_get_buffer=ops.get
+        )
+        # What the judge itself accepts for each buffer of this graph.
+        _, _, self.judged = get_ncores_for_buffers(self.graph)
+
+    @staticmethod
+    def _buf(name, address=None):
+        return CoreDivisionBuffer(
+            name, 128, [0, 1], core_divisions=[CoreDivisionAndTiling()], address=address
+        )
+
+    def test_a_resident_buffer_takes_the_view_the_judge_accepted(self):
+        resident, spilled = self._buf("a", address=0), self._buf("b")
+        commit_lx_views(self.graph, [resident, spilled], [])
+        self.assertEqual(resident.lx_view, self.judged["a"])
+        self.assertIsNone(spilled.lx_view)
+
+    def test_a_relayout_source_takes_the_view_its_plan_carries(self):
+        core_id = sympy.Symbol("core_id")
+        plan = LXRelayoutPlan(
+            "a",
+            ("b",),
+            PerCoreView(((0, 4),), ((0, core_id),), num_cores=4),
+            PerCoreView(((0, 2),), ((0, sympy.floor(core_id / 2)),), num_cores=4),
+            4,
+        )
+        self.assertNotEqual(plan.source_view, self.judged["a"])
+        source, consumer = self._buf("a", address=0), self._buf("b", address=128)
+        # The copy is in the allocation but is not a buffer of the graph:
+        # materialize_lx_relayouts gives its destination the plan's view.
+        copy = RelayoutCopyBuffer(
+            relayout_copy_name("a", 0),
+            128,
+            [1, 2],
+            core_divisions=[CoreDivisionAndTiling()],
+            address=256,
+            relayout_parent="a",
+            group=0,
+        )
+        commit_lx_views(self.graph, [source, copy, consumer], [plan])
+        self.assertIs(source.lx_view, plan.source_view)
+        self.assertEqual(consumer.lx_view, self.judged["b"])
+        self.assertIsNone(copy.lx_view)
+
+
+class _HeldDivisions(sa._GeneratedDivisions):
+    """A buffer's divisions restricted to one tiling, and optionally one split."""
+
+    spec = TileSpec()
+    pinned = False
+
+    def can_move(self) -> bool:
+        return not self.pinned and super().can_move()
+
+    def can_split(self) -> bool:
+        return not self.pinned and super().can_split()
+
+    def retiled(
+        self, config: sa.DivisionConfig, tiling: TileSpec
+    ) -> Optional[sa.DivisionConfig]:
+        return super().retiled(config, tiling) if tiling == self.spec else None
+
+    def _step_moves(self, config: sa.DivisionConfig) -> list[sa.DivisionConfig]:
+        if self.pinned:
+            return []
+        return [c for c in super()._step_moves(config) if c.tiling == self.spec]
+
+    def _draw_tiling(self, rng: random.Random) -> TileSpec:
+        return self.spec
+
+    def anchor(
+        self, config: sa.DivisionConfig, rng: random.Random
+    ) -> Optional[sa.DivisionConfig]:
+        c = None if self.pinned else super().anchor(config, rng)
+        return c if c is None or c.tiling == self.spec else None
+
+
+def _hold_tilings(
+    hold: Mapping[str, tuple[int, Optional[dict[str, int]]]], held: set[str]
+) -> contextlib.ExitStack:
+    """Hold each ``hold`` buffer's tiling (host dim x 2) and optional splits.
+
+    Every other buffer still anneals. The recolor flood assigns configs without
+    asking a source, so it is filtered too. ``held`` collects the buffers held.
+    """
+    build = sa.SaCoOptimizingSolver._build_sources
+    flood = sa.SaCoOptimizingSolver._flood_region
+
+    def build_sources(solver: sa.SaCoOptimizingSolver) -> None:
+        build(solver)
+        for i, (buf, src) in enumerate(zip(solver._bufs, solver._sources)):
+            if not isinstance(src, sa._GeneratedDivisions):
+                continue
+            source = _HeldDivisions(src.space, src.seed_config)
+            if buf.name in hold:
+                host_dim, pin = hold[buf.name]
+                source.spec = TileSpec((TileAxis(host_dim=host_dim, count=2),))
+                splits = {a: (pin or {}).get(str(a), 1) for a in src.space.axes}
+                assert src.space.admits(splits, source.spec), (buf.name, splits)
+                division = src.space.division(splits, source.spec)
+                source.seed_config = src.config_for(division)
+                source.pinned = pin is not None
+                held.add(buf.name)
+            solver._sources[i] = source
+
+    def flood_region(
+        solver: sa.SaCoOptimizingSolver, anchor: int, config: sa.DivisionConfig
+    ) -> dict[int, sa.DivisionConfig]:
+        return {
+            k: v
+            for k, v in flood(solver, anchor, config).items()
+            if v.tiling == solver._sources[k].spec
+        }
+
+    stack = contextlib.ExitStack()
+    stack.enter_context(
+        patch.object(sa.SaCoOptimizingSolver, "_build_sources", build_sources)
+    )
+    stack.enter_context(
+        patch.object(sa.SaCoOptimizingSolver, "_flood_region", flood_region)
+    )
+    return stack
+
+
+class HeldSolverTilingTests(unittest.TestCase):
+    """States the SA co-optimizer can reach, held so the result is deterministic."""
+
+    def setUp(self):
+        torch.manual_seed(0)
+        torch.compiler.reset()
+        self.addCleanup(torch.compiler.reset)
+
+    def test_gqa_query_tiled_in_two_groups_and_split_on_kv_heads(self):
+        # buf0 (q transposed to [b, hq, s, d]) and buf1 (q viewed [b, hkv, g, s,
+        # d] times the scale) are tiled on s in two single-op groups, and buf1
+        # is split 8 ways on hkv. buf1 reads buf0's copy-out through a view
+        # traced at full scale; rescaling it again read heads 8*hkv + 2*g.
+        b, s, hq, hkv, d = 1, 64, 32, 8, 128
+
+        def attention(
+            qh: torch.Tensor, kh: torch.Tensor, vh: torch.Tensor
+        ) -> torch.Tensor:
+            q, k, v = (t.transpose(1, 2) for t in (qh, kh, vh))
+            out = torch.nn.functional.scaled_dot_product_attention(
+                q, k, v, enable_gqa=True
+            )
+            return out.transpose(1, 2).reshape(b, s, hq * d)
+
+        args = [
+            torch.randn(b, s, heads, d, dtype=torch.float16) for heads in (hq, hkv, hkv)
+        ]
+        expected = attention(*(arg.float() for arg in args))
+        held: set[str] = set()
+        with (
+            t_inductor_config.patch(force_disable_caches=True),
+            ts_inductor_config.patch(
+                lx_planning=True,
+                auto_coarse_tiling=True,
+                layout_solver="simulated_annealing",
+                co_optimizing_lx_planning=True,
+            ),
+            _hold_tilings({"buf0": (2, None), "buf1": (3, {"d0": 8})}, held),
+        ):
+            compiled = torch.compile(attention, dynamic=False)
+            actual = compiled(*(arg.to(DEVICE_NAME) for arg in args))
+
+        self.assertEqual(held, {"buf0", "buf1"})
+        actual = actual.to("cpu").float()
+        rel_l2 = float((actual - expected).norm() / expected.norm())
+        self.assertLess(rel_l2, 0.01)  # fp16 lands at 0.003

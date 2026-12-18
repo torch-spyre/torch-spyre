@@ -85,7 +85,7 @@ built differs between pipeline stages:
 
 | Stage | Symbol name | Source |
 |---|---|---|
-| Pre-scheduler (`propagate_layouts`) | `tmp0`, `tmp1`, … (Inductor-assigned) | `indirect_sizes_from_op(op)` in `pass_utils.py` — re-executes `inner_fn` via `_IndirectIndexFinder`, which intercepts `indirect_indexing()` calls and captures the size argument |
+| Pre-scheduler (`propagate_layouts`) | `tmp0`, `tmp1`, … (Inductor-assigned) | `indirect_info_from_op(op).load.sizes` in `pass_utils.py` — re-executes `inner_fn` via `_IndirectIndexFinder`, which intercepts `indirect_indexing()` calls and captures the size argument |
 | Post-scheduler (`SpyreKernel`) | `indirect0`, `indirect1`, … (Spyre-assigned) | `SpyreKernel.indirect_sizes` — populated by `SpyreKernelOpsHandler.indirect_indexing()` during kernel body execution; passed to `compute_coordinates` from `create_tensor_arg` |
 
 If `indirect_sizes=None` is passed — as is the case for structural callers that
@@ -122,7 +122,7 @@ the pipeline stage:
 
 | Helper | When to use | How it works |
 |---|---|---|
-| `indirect_access_subs_from_op(op)` | Pre-scheduler (`propagate_layouts`) | Re-executes `inner_fn` via `_IndirectIndexFinder` to discover which buffer's load fed each indirect symbol |
+| `indirect_info_from_op(op).markers` | Pre-scheduler (`propagate_layouts`) | Re-executes `inner_fn` via `_IndirectIndexFinder` to discover which buffer's load fed each indirect symbol |
 | `indirect_access_subs_from_kernel(indirect_vars)` | Post-scheduler (`SpyreKernel`) | Reads `SpyreKernel.indirect_vars`, which `SpyreKernelOpsHandler.indirect_indexing()` populates live during codegen |
 
 Both return the same dict shape, so every downstream caller sees a uniform
@@ -156,8 +156,8 @@ through the following stages.
 
 ### 1. propagate_layouts (pre-scheduler)
 
-`compute_layouts` is called for the `Pointwise` node.  Both
-`indirect_sizes_from_op` and `indirect_access_subs_from_op` re-execute `inner_fn`
+`compute_layouts` is called for the `Pointwise` node.  Reading the `sizes` and
+`markers` of `indirect_info_from_op(op).load` re-executes `inner_fn`
 via `_IndirectIndexFinder` to recover the size and the source buffer name for
 `tmp0`.
 
@@ -263,6 +263,44 @@ stick_exprs = {
 
 ---
 
+## Non-stick dimension order
+
+Stick compatibility settles which dimension is the stick. Indirect access adds
+a second, independent layout requirement on the non-stick dimensions: the
+indexed dimension of a gather value tensor, and the scattered dimension of a
+scatter destination, must sit at device position 0. This is a hardware
+requirement of how the indexed address is formed, so it holds regardless of the
+stick choice.
+
+:::{figure} ../_static/images/indirect-access-dim-order.svg
+:alt: reorder_nonstick_dims moves the indexed dimension of a gather or scatter tensor to device position 0, ahead of the other non-stick dimensions.
+:width: 90%
+:align: center
+
+`reorder_nonstick_dims` pins the indexed dimension to device position 0,
+whatever its position in the tensor's logical dimension order.
+:::
+
+Three passes enforce it, in pipeline order:
+
+- `reorder_nonstick_dims` (phase 1) records the position-0 constraint for gather
+  and scatter tensors in `pinned_dims` while layouts are still being chosen, and
+  its phase 2 performance reorders respect those pins. Cases that need a copy
+  node, graph inputs and scatter mutation destinations, are deferred.
+- `reorder_nonstick_dims_mutation` runs after `insert_restickify`, once every
+  buffer has a committed `FixedTiledLayout`, and executes the deferred reorders
+  by rewriting a producer's layout or inserting a relayout copy.
+- `enforce_indirect_access_layout` runs after `insert_restickify` and checks that
+  a gather value tensor's committed dim order places the indexed dimension at
+  position 0; where it does not, it rewrites the producer's output layout or
+  inserts a `spyre.restickify` copy in the required layout.
+
+See [Layout Optimization](layout_optimization.md) for where
+`reorder_nonstick_dims` and `reorder_nonstick_dims_mutation` sit in the full
+pre-scheduling sequence.
+
+---
+
 ## Op spec layout
 
 For an unfused gather the scheduler produces **two** op specs:
@@ -300,9 +338,10 @@ the input arg.
 ## Current limitations
 
 - Only 1-D index tensors (a single indirect symbol per data dep) are supported.
-- Scatter index tensors (`aten.scatter_`, `aten.index_put_`) are correctly
-  detected via `_find_scatter_index_buf_names` and excluded from stick
-  compatibility checks. However, `IndirectAccess` coordinates on output args
-  (the codegen side of scatter) are not yet wired up in SuperDSC generation.
-- The fused (single op spec) path is disabled because `IndirectAccess` coordinates
-  are not yet handled in SuperDSC generation.
+- Scatter index tensors (`aten.scatter_`, `aten.index_put_`) are detected via
+  `_find_scatter_index_buf_names` and excluded from stick compatibility checks.
+  A runtime-indexed scatter carried through a counted loop is supported; see the
+  partial-scatter-carry section of
+  [Working Set Reduction](working_set_reduction.md).
+- The fused (single op spec) gather path is disabled because `IndirectAccess`
+  coordinates are not yet handled in SuperDSC generation.

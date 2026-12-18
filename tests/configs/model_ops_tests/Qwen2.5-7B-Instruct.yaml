@@ -17,7 +17,10 @@ test_suite_config:
       - name: bfloat16
         precision:
           atol: 0.005
-          rtol: 0.005
+          # rtol 0.008 (> 2^-7 = 0.0078125, the max relative size of one bf16 step):
+          # device results, computed via DLFloat16, can differ from the CPU reference
+          # by one bf16 step.
+          rtol: 0.008
       - name: int8
         precision:
           atol: 0.005
@@ -78,13 +81,18 @@ test_suite_config:
       tests:
         - names:
             - TestSpyreModelOps::test_model_ops_db
-          mode: xfail
+          mode: mandatory_success
           tags:
             - model__Qwen2.5-7B-Instruct
+            - exclude__plat_ppc64le
           edits:
             ops:
               include:
                 - name: torch.nn.functional.embedding
+                  mode: xfail_strict
+                  raises: torch._inductor.exc.InductorError
+                  reason: 'a restickify of the whole [152064, 3584] vocab table needs a per-core span of 259.875 MB, over the 256 MB limit (#6882, device
+                    side #4218)'
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -1004,9 +1012,10 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.int64
                           device: cuda:0
-                          init: randint
+                          init: randperm
                           init_args:
                             high: 2048
+                            numel: 39
                       - tensor:
                           shape: [1, 4, 39, 128]
                           stride: [19968, 128, 512, 1]
@@ -1284,6 +1293,9 @@ test_suite_config:
                     - constant
                     - torch.getitem.6
                 - name: torch.nn.functional.linear
+                  mode: xfail_strict
+                  raises: torch._inductor.exc.InductorError
+                  reason: a restickify of the whole [152064, 3584] weight needs a per-core span of 259.875 MB, over the 256 MB limit (#6882)
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -1308,6 +1320,10 @@ test_suite_config:
                     - constant
                     - torch.nn.functional.linear.6
                 - name: torch.nn.functional.embedding
+                  mode: xfail_strict
+                  raises: torch._inductor.exc.InductorError
+                  reason: 'a restickify of the whole [152064, 3584] vocab table needs a per-core span of 259.875 MB, over the 256 MB limit (#6882, device
+                    side #4218)'
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -2091,9 +2107,10 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.int64
                           device: cuda:0
-                          init: randint
+                          init: randperm
                           init_args:
                             high: 2048
+                            numel: 1
                       - tensor:
                           shape: [1, 4, 1, 128]
                           stride: [512, 128, 128, 1]
@@ -2124,9 +2141,10 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.int64
                           device: cuda:0
-                          init: randint
+                          init: randperm
                           init_args:
                             high: 2048
+                            numel: 1
                       - tensor:
                           shape: [1, 4, 1, 128]
                           stride: [512, 128, 512, 1]
@@ -2424,6 +2442,9 @@ test_suite_config:
                     - constant
                     - torch.getitem.10
                 - name: torch.nn.functional.linear
+                  mode: xfail_strict
+                  raises: torch._inductor.exc.InductorError
+                  reason: a restickify of the whole [152064, 3584] weight needs a per-core span of 259.875 MB, over the 256 MB limit (#6882)
                   sample_inputs_func:
                     args:
                       - tensor:

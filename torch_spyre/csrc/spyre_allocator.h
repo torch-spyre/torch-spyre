@@ -17,21 +17,92 @@
 
 #include <c10/core/CachingDeviceAllocator.h>
 #include <c10/core/Device.h>
+#include <c10/core/ScalarType.h>
 #include <c10/core/Stream.h>
 
 #include <flex/flex.hpp>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <utility>
+#include <vector>
 
 namespace spyre {
 
-struct SharedOwnerCtx {
-  flex::CompositeAddress composite_addr;
-  signed char device_id;
+// Defined in spyre_mem.cpp: a single-shard view whose DataPtr context is the
+// SharedOwnerCtx below. Forward-declared so the ctx can point back at it.
+struct ShardViewCtx;
 
-  SharedOwnerCtx(flex::CompositeAddress addr, signed char dev_id)
-      : composite_addr(std::move(addr)), device_id(dev_id) {}
+// Sharding of a tensor's storage: shard i (the i-th equal slice along
+// shard_dim) lives in that shard's own allocation, encoded in the
+// shard-local device layout (shard_device_bytes). Address-free.
+//
+// resize_ / set_ semantics for sharded storage (#5825), enforced against
+// these fields:
+//
+// - resize_ to the same shape is a no-op. Any other shape reallocates as
+//   sharded storage with the same shard_dim and num_shards and a
+//   recomputed shard-local layout, provided the new shape keeps the
+//   tensor's rank, has no zero-sized dim, still divides into non-empty
+//   shards along shard_dim, and the tensor is the whole base (offset 0,
+//   the recorded global shape -- not a view). Two
+//   deliberate deviations from PyTorch's resize_ contract: contents are
+//   UNDEFINED (PyTorch preserves existing elements in flat order and
+//   keeps the storage when shrinking; per-shard allocations cannot honor
+//   either), and only the resized tensor moves to the new storage
+//   (aliases of it keep the old storage and stay valid on it, where
+//   PyTorch's in-place storage growth would carry them along). A sharded
+//   tensor never silently becomes unified storage. Shape admissibility
+//   beyond divisibility (whole sticks, one divided device dim) is the
+//   compiler's check, which fails closed at compile time.
+// - set_ of sharded storage is allowed only onto the storage's exact
+//   recorded geometry: offset 0, sizes == global_shape, contiguous
+//   strides (an omitted stride means contiguous), and the recorded dtype.
+//   Anything else fails closed, as does
+//   setting non-sharded storage onto a sharded tensor (a silent
+//   conversion to unified storage).
+//
+// The shard table, not chunk position in some composite, defines shard
+// identity: shard i backs core i. Nothing may treat sharded storage as
+// one linear pointer or embed live addresses in compiled artifacts.
+struct ShardedStorageInfo {
+  int64_t shard_dim;
+  uint32_t num_shards;
+  uint64_t shard_device_bytes;
+  // Shape and dtype the storage was allocated for; the copy path checks
+  // tensor metadata against them. Filled in by spyre_empty_sharded; the
+  // dtype default makes a future caller that forgets to set it fail the
+  // copy check instead of reading an indeterminate value.
+  std::vector<int64_t> global_shape;
+  c10::ScalarType dtype = c10::ScalarType::Undefined;
+};
+
+struct SharedOwnerCtx {
+  // Non-sharded storage: the owning allocation. Sharded storage: a non-owning
+  // whole-storage view over the shards' chunks (hand-built, so its destructor
+  // never frees); the owning per-shard allocations live in shard_addrs.
+  flex::CompositeAddress composite_addr;
+  // Sharded storage only: one owning plain allocation per shard, indexed by
+  // shard ordinal (shard i backs core i). Empty for non-sharded storage.
+  std::vector<flex::CompositeAddress> shard_addrs;
+  signed char device_id;
+  flex::MemoryType memory_type;
+  // Set only for sharded storage.
+  std::optional<ShardedStorageInfo> sharding;
+  // Declared Replicate() placement: ordinary unified storage (one copy that
+  // every core reads) that the user asked to be treated as replicated. A
+  // placement tag only; it changes neither the layout nor the addressing, and
+  // it is never set together with `sharding`.
+  bool replicated = false;
+  // Set only on the SharedOwnerCtx embedded in a ShardViewCtx: points back
+  // at the enclosing view so the view's DataPtr deleter can free it.
+  ShardViewCtx* shard_view = nullptr;
+
+  SharedOwnerCtx(flex::CompositeAddress addr, signed char dev_id,
+                 flex::MemoryType mem_type)
+      : composite_addr(std::move(addr)),
+        device_id(dev_id),
+        memory_type(mem_type) {}
 };
 
 // A custom allocator for our custom device, which returns a handle to the
@@ -62,18 +133,30 @@ struct SpyreAllocator final : public c10::DeviceAllocator {
   c10::CachingDeviceAllocator::DeviceStats getDeviceStats(
       c10::DeviceIndex device) override;
 
+  std::pair<size_t, size_t> getMemoryInfo(c10::DeviceIndex device) override;
+
   void resetAccumulatedStats(c10::DeviceIndex device) override;
 
   void resetPeakStats(c10::DeviceIndex device) override;
 
-  void recordAlloc(size_t nbytes, void* data, int device);
+  void recordAlloc(size_t nbytes, void* data, int device,
+                   flex::MemoryType memory_type);
 
-  void recordRelease(size_t nbytes, void* data, int device);
+  void recordRelease(size_t nbytes, void* data, int device,
+                     flex::MemoryType memory_type);
 
   c10::DataPtr allocate(size_t nbytes) override;
 
   c10::DataPtr allocate(size_t nbytes,
                         const flex::AllocationDirective& directive);
+
+  // Allocate sharded storage: num_shards plain per-shard allocations of
+  // shard_device_bytes, shard i bound to Flex memory domain
+  // i % num_memory_domains, tagged with the sharding record. The returned
+  // DataPtr owns them through a SharedOwnerCtx.
+  static c10::DataPtr allocateShardedStorage(int64_t shard_dim,
+                                             uint32_t logical_chunks,
+                                             uint64_t shard_device_bytes);
 
   static void ReportAndDelete(void* ctx_void);
 

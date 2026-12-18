@@ -13,8 +13,7 @@
 # limitations under the License.
 """Capture real IR/OpSpec/bundle.mlir for the coarse-tiling loops doc's
 `for_each_tile` small example: `y = a + b; z = y * c`, tiled along dim 0
-with `for_each_tile`, the direct-loop-info analog of
-`capture_coarse_tile_ir.py`'s `spyre_hint`-driven example.
+with `for_each_tile`.
 
 See docs/tools/README.md for usage. In short:
 
@@ -23,7 +22,7 @@ See docs/tools/README.md for usage. In short:
 
 Set SPYRE_LOG_PASSES=splice_while_loops (or another pass name, or "all")
 together with --debug to additionally dump per-pass IR snapshots, e.g.
-immediately after splice_while_loops stamps loop_info and before later
+immediately after splice_while_loops builds the loop node and before later
 passes (split_multi_ops, stickification, work division, scratchpad
 planning) touch anything.
 """

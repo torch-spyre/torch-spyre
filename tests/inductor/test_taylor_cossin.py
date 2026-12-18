@@ -128,9 +128,9 @@ map" at N = 16, 32, 65, 80, 96, 129, 160, 224.  The rule is the pairing, not
 graph, while pure fp16 pointwise ops are bit-exact, so this is the backend cast
 and not the decomposition.  #2818 has since been closed by rejecting such a cast
 (#3809: "cannot rescale device layout"), and ``test_low_precision_odd_stick_count_rejected``
-pins that rejection.  Some odd-count shapes still come back wrong without
-an error (#5361).  All model head dims (64, 128, 256) are even-stick and
-unaffected.
+pins that rejection.  Odd stick-pair widths are padded via boundary slice/expand
+(#5048, #6065), while single partial sticks are rejected.  All model head dims
+(64, 128, 256) are even-stick and unaffected.
 
 Note: fp32 itself can only represent values near 128000 with spacing ~0.008,
 which is larger than π; a linspace sweep at |x|_max=128000 is meaningless in
@@ -461,7 +461,7 @@ _DEVICE_INTEGRAL_DTYPES = [
     pytest.param(torch.int32, False, id="int32"),
     pytest.param(torch.int64, True, id="int64"),
     pytest.param(torch.int8, True, id="int8"),
-    pytest.param(torch.bool, True, id="bool"),
+    pytest.param(torch.bool, False, id="bool"),
 ]
 
 
@@ -475,8 +475,8 @@ def test_integral_promotes_on_device(op_name, dtype, cast_offloads):
     runs on device for every integral dtype and only the *input cast* differs.
     int32 -> fp32 is element-size preserving, so no stick reordering is emitted
     and the promotion costs nothing in layout terms -- nothing offloads at all.
-    int64 / int8 -> fp32 and bool -> fp32 do offload the cast, for reasons that
-    differ per dtype and none of which is cos/sin's:
+    int64 / int8 -> fp32 do offload the cast, for reasons that differ per dtype
+    and neither of which is cos/sin's:
 
     * int64 has no *distinct* device representation today: int32 is its only
       physical form (H2D downcasts it -- "Backend Spyre does not support int64" in
@@ -498,14 +498,10 @@ def test_integral_promotes_on_device(op_name, dtype, cast_offloads):
       is the plain one: ``DtypeOpTable`` carries no int8 -> fp32 entry at all, so
       the cast has nowhere to go but CPU.  The promoted polynomial still runs on
       device and the result matches aten.
-    * bool -> fp32 *is* supported (``is_supported`` returns True, via
-      ``dl16tofp32``).  It offloads here because these inputs are *host* bools:
-      a DMA-copied bool InputBuffer has a different HBM element ordering, and
-      ``dl16tofp32`` reorders sticks, so ``to_dtype`` in
-      ``_inductor/lowering.py`` deliberately routes that one case to CPU rather
-      than read the buffer back shuffled.  A device-computed bool takes the
-      native path, and bool -> fp16 is an IDENTITY byte copy that is safe even
-      from host.  So this offload is a correctness guard, not a gap.
+    * bool -> fp32 runs on device (``dl16tofp32``) and does not offload. Its
+      float32 result is staggered, and its 17-element stick dim fits one fp32
+      stick, so the stick pair is completed by padding and the result reads back
+      like the others.
 
     The split is visible in ``output_code.py`` under ``TORCH_COMPILE_DEBUG=1``,
     and it is the *only* difference between these dtypes: the FX graph is
@@ -513,8 +509,8 @@ def test_integral_promotes_on_device(op_name, dtype, cast_offloads):
     ``prims.convert_element_type(arg0_1, torch.float32)`` node ahead of the
     polynomial nodes -- so the divergence is entirely in how that one node
     lowers.  int32 fuses it into the kernel as ``OpSpec(op='int32tofp32')`` at op
-    #0, widening ``IEEE_INT32`` straight into LX at no HBM cost; int64 / int8 /
-    host-bool instead emit
+    #0, widening ``IEEE_INT32`` straight into LX at no HBM cost; int64 / int8
+    instead emit
     ``buf0 = torch.ops.spyre.to_dtype_cpu.default(arg0_1, torch.float32)`` in
     ``call()`` ahead of the kernel, whose OpSpec list then starts at ``mul``.
     Recorded for future reference rather than as a task: it is a D2H+H2D round
@@ -525,8 +521,8 @@ def test_integral_promotes_on_device(op_name, dtype, cast_offloads):
 
     ``cast_offloads`` records which dtypes offload, and the allowance is by
     warning text so a cos/sin offload still fails the test.  Either way it is the
-    cast op's business, not this decomposition's: cos/sin of an int64 or bool
-    tensor works, and the assertions below check dtype and value against aten.
+    cast op's business, not this decomposition's: cos/sin of an int64 tensor
+    works, and the assertions below check dtype and value against aten.
     For int64 the only real caveat is the range Spyre supports at all, since H2D
     truncates int64 to int32 before any op sees the tensor.
 
@@ -549,26 +545,23 @@ def test_integral_promotes_on_device(op_name, dtype, cast_offloads):
     torch.testing.assert_close(out, expected, atol=1e-4, rtol=1e-4)
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+@pytest.mark.parametrize("dtype, tol", _UPCAST_DTYPES)
 @pytest.mark.parametrize("op_name", ["cos", "sin"])
-def test_low_precision_odd_stick_count_rejected(op_name, dtype):
-    """The fp32 upcast at an odd fp32-stick count is rejected, not computed wrongly.
+def test_low_precision_odd_stick_count(op_name, dtype, tol):
+    """The fp32 upcast stays accurate at an odd number of fp32 sticks.
 
     (2, 3, 32) spans an odd number of fp32 sticks, so the closing fp32 ->
-    fp16/bf16 cast cannot rescale the device layout to whole fp16 sticks, and the
-    compiler says so ("cannot rescale device layout", #3809).  A bare
-    ``(x.float() * 2.0).to(dtype)`` on this shape is rejected the same way with no
-    cos/sin in the graph, so this is the backend cast and not the decomposition.
-    If the cast is ever supported this stops raising and has to become a positive
-    test.
-
+    fp16/bf16 cast narrows a stick dim that does not fill whole fp16 sticks.
     Every shape in ``_SPYRE_SHAPES`` has an even fp32-stick count, which is why
-    the rest of the suite cannot see this.
+    the rest of the suite cannot see this. Scored like
+    ``test_low_precision_compiles_and_accurate``, against the input as the device
+    holds it.
     """
     op = getattr(torch, op_name)
     x = torch.linspace(-3.0, 3.0, 192, dtype=dtype).reshape(2, 3, 32)
-    with pytest.raises(Exception, match="cannot rescale device layout"):
-        _compile_on_spyre(op, x)
+    held = x.to("spyre").cpu()
+    out = _compile_on_spyre(op, x)
+    torch.testing.assert_close(out, op(held.double()).to(dtype), atol=tol, rtol=tol)
 
 
 def test_cos_sin_non_contiguous():

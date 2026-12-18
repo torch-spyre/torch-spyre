@@ -53,20 +53,20 @@ scratchpad memory. (`hbm_pool` was renamed from the older key name `pool`;
 if you see `'pool'` in older docs or history, it refers to the same thing.)
 Whether a buffer's address is pinned (no `affine.apply` needed) or needs
 per-iteration `affine.apply` addressing is determined by
-`loop_info.output_tiled_dims`/`tiled_dims_per_read` and
-`TensorArg.device_tile_advance_expr` — not a standalone flag. (An older
+the loop variable's coefficient in the access's index (read through
+`loop_facts.read_advance`) and `TensorArg.device_tile_advance_expr` — not a standalone flag. (An older
 `per_tile_fixed` boolean duplicated this decision and was removed; if you
 see it mentioned in older docs or history, it's the same "pinned vs.
-advancing" distinction now derived from `loop_info`/
-`device_tile_advance_expr` directly.) `lx` buffers are typically pinned;
+advancing" distinction now derived from the index (`loop_facts.read_advance`)
+and `device_tile_advance_expr` directly.) `lx` buffers are typically pinned;
 `hbm_pool` buffers are ordinary HBM addresses that usually still need
 per-iteration addressing like any other HBM operand — but check
-`loop_info`/`device_tile_advance_expr` for the specific buffer rather than
+`loop_facts.read_advance`/`device_tile_advance_expr` for the specific buffer rather than
 assuming from the allocation kind alone.
 
 ## `WrapperHandler` swaps must account for stride, not just name
 
-CLAUDE.md's "wrap, never reconstruct" rule for `ComputedBuffer.inner_fn`
+AGENTS.md's "wrap, never reconstruct" rule for `ComputedBuffer.inner_fn`
 covers *why* to use a `WrapperHandler`. The failure mode to watch for once
 you're using one: a plain `NameSwapHandler`-style rename forwards a
 consumer's load index **unmodified**. That's correct when the old and new
@@ -83,6 +83,28 @@ they don't. Any new pass that swaps a buffer name/identity under a
 consumer's `inner_fn` should check whether this applies — a bare rename
 is only safe when the swap is addressing-equivalent.
 
+## Reading `graph.operations`
+
+During the pre-scheduling pipeline `graph.operations` is a
+`loop_node.GuardedOperations`: it cannot be iterated or indexed, and a raw edit
+raises. A pass names the read with `flat_view` (leaf ops in program order, live),
+`walk_ops` (each op with its enclosing loops), `all_ops` (a generator over the
+leaves) or `top_level` (the real top-level entries, for code that reads the
+nesting), and edits through the `loop_node` helpers. `len`, `in`, `append` and a
+slice from a `len()` mark work, for Inductor. The Scheduler gets the real list.
+
+## Asking loop questions
+
+The flat order (`flat_view`, `all_ops`) is program order, not
+execution count or time. Ordering ("does A come before B") is fine; do not derive
+how often an op runs, which loops two ops share, or a buffer's lifetime from
+positions in it. Ask `loop_queries.LoopProgram` for those (`executions`,
+`shared_loops`, `same_iteration`, `span`, `uses`, `runtime_reads`,
+`live_interval`). Build it from the graph, `LoopProgram(graph)`, once per pass and
+again after an edit; from a list, pass
+`input_names=graph.graph_input_names`. Ask `loop_facts` for what a loop tiles
+and how an access advances (`enclosing_loops`, `read_advance`).
+
 ## Test execution conventions
 
 Never run Spyre tests in parallel (the device is exclusive to one
@@ -93,5 +115,5 @@ for the specific suites to run locally instead.
 
 ## Adding to this skill
 
-Follow the top-level `CLAUDE.md` conventions for `SKILL.md` frontmatter:
+Follow the top-level `AGENTS.md` conventions for `SKILL.md` frontmatter:
 a quoted single-line `description`, not a multi-line `>-` block scalar.
