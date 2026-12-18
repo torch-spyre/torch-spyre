@@ -81,7 +81,13 @@ from torch_spyre._inductor.constants import (
     STAGGERED_EAS,
 )
 from torch_spyre._inductor.logging_utils import get_inductor_logger
-from torch_spyre._inductor.op_spec import LoopSpec, OpSpec, TensorArg, UnimplementedOp
+from torch_spyre._inductor.op_spec import (
+    IndirectAccess,
+    LoopSpec,
+    OpSpec,
+    TensorArg,
+    UnimplementedOp,
+)
 from torch_spyre._inductor.pass_utils import coeff_through_floor
 
 # The module's one logger, and the reason it has one is ``PlanFusion``: a table
@@ -372,6 +378,20 @@ class Access:
     index_coeffs: tuple[tuple[int, ...], ...]  # [view dim][level]
     elems: ElemTypes
     buffer: Buffer | None = None  # None for an internal (threaded) buffer
+    indirect: Indirect | None = None  # gather/scatter: ``dim`` read through an index
+
+
+@dataclasses.dataclass(frozen=True)
+class Indirect:
+    """View dim ``dim`` is addressed through the 1-D i32 ``index`` buffer.
+
+    ``addr_divisor``: dataflow-scheduler#222 workaround (the indirect path reads
+    the table base in elements, the runtime passes bytes).  Drop once fixed.
+    """
+
+    dim: int
+    index: Buffer
+    addr_divisor: int
 
 
 # ---------------------------------------------------------------------------
@@ -1754,9 +1774,23 @@ class KernelPlan:
         access is built from, so a view and the tiles into it cannot disagree, and
         emission has nothing left to derive.
         """
+        # Index tensors address another operand rather than feed the compute.
+        spec, gathers = _strip_gathers(spec)
         out, inputs = validated_roles(spec)
         dtype = dtype_of(spec)
         recipe = KtirBuilder.RECIPES[spec.op]
+        # A relayout identity: the store does the transpose via permuted strides.
+        out_perm = _identity_permutation(spec.op, inputs, out)
+        out_real = out
+        in_perm = in_real = None
+        if out_perm is not None and buf_id(out) in gathers:
+            # Scatter: keep the table in its own order, read the source permuted.
+            in_perm = tuple(out_perm.index(i) for i in range(len(out_perm)))
+            in_real = inputs[0]
+            inputs = [_permuted_arg(in_real, in_perm)]
+            out_perm = None
+        if out_perm is not None:
+            out = _permuted_arg(out, out_perm)
         for arg in inputs:
             # In-place (input buffer aliases the output) is not supported yet.
             if buf_id(arg) == buf_id(out):
@@ -1864,12 +1898,24 @@ class KernelPlan:
         # AT is the op's business, not the buffer's arrangement (see ``unfused``).
         accesses: dict[str, Access] = {}
         for position, arg in enumerate((*inputs, out)):
-            access = self._access_of(
-                arg,
-                levels,
-                head=_reads_stick_head(arg),
-                unfused=position in recipe.unfused,
-            )
+            if arg is out and out_perm is not None:
+                access = _permuted_access(
+                    self._access_of(
+                        out_real, levels, unfused=position in recipe.unfused
+                    ),
+                    out_perm,
+                )
+            elif in_perm is not None and in_real is not None and arg is inputs[0]:
+                access = _permuted_access(self._access_of(in_real, levels), in_perm)
+            elif buf_id(arg) in gathers:
+                access = self._gather_access(arg, gathers[buf_id(arg)], levels)
+            else:
+                access = self._access_of(
+                    arg,
+                    levels,
+                    head=_reads_stick_head(arg),
+                    unfused=position in recipe.unfused,
+                )
             earlier = accesses.get(buf_id(arg))
             if earlier is not None and earlier.elems != access.elems:
                 # Two accesses to one buffer at two element types WITHIN ONE STAGE.
@@ -1991,6 +2037,145 @@ class KernelPlan:
         if head:
             extent = (*extent[:-1], 1)
         return _access(arg, extent, [*rows, *q], layout, elems, buffer)
+
+    def _gather_access(
+        self, arg: TensorArg, gather: Gather, levels: Sequence[Level]
+    ) -> Access:
+        """``arg``'s whole table, tiled to the index count along ``gather.dim``."""
+        dim, index_arg, table_size = gather
+        access = self._access_of(
+            dataclasses.replace(arg, device_size=list(table_size)), levels
+        )
+        if any(any(row) for row in access.index_coeffs):
+            raise NotImplementedError(
+                f"OpSpec->KTIR: gather of {arg.name!r} is split across cores or "
+                "looped; only a single-tile gather is supported yet"
+            )
+        elems = ElemTypes.of(index_arg.device_dtype)
+        if elems.storage != "i32":
+            raise NotImplementedError(
+                f"OpSpec->KTIR: index {index_arg.name!r} is {elems.storage}, not i32"
+            )
+        sizes = [int(s) for s in index_arg.device_size]
+        [axis] = [d for d, s in enumerate(sizes) if s != 1]
+        index = _buffer(
+            index_arg,
+            Layout(extent=(sizes[axis],), strides=(row_major_strides(sizes)[axis],)),
+            elems,
+            bake_addresses=self.options.bake_addresses,
+            frontend_pool_allocation=self.options.frontend_pool_allocation,
+        )
+        self.buffers.setdefault(buf_id(index_arg), index)
+        extent = list(access.extent)
+        extent[dim] = sizes[axis]
+        return dataclasses.replace(
+            access,
+            extent=tuple(extent),
+            indirect=Indirect(dim, index, num_bytes(arg.device_dtype)),
+        )
+
+
+# (gathered dim, index tensor, table's real device size)
+Gather = tuple[int, TensorArg, tuple[Any, ...]]
+
+
+def _strip_gathers(spec: OpSpec) -> tuple[OpSpec, dict[str, Gather]]:
+    """``spec`` with its index tensors dropped and each ``IndirectAccess(idx)``
+    coordinate replaced by the symbol ``idx`` walks, plus the gathers by buf_id.
+    """
+    inputs = {arg.name: arg for arg in spec.args if arg.is_input}
+    gathers: dict[str, Gather] = {}
+    index_names: set[str | None] = set()
+    args: list[TensorArg] = []
+    for arg in spec.args:
+        coords = list(arg.device_coordinates)
+        dims = [d for d, c in enumerate(coords) if isinstance(c, IndirectAccess)]
+        if (
+            any(
+                d not in dims and hasattr(c, "has") and c.has(IndirectAccess)
+                for d, c in enumerate(coords)
+            )
+            or len(dims) > 1
+        ):
+            raise NotImplementedError(
+                f"OpSpec->KTIR: {arg.name!r} needs a single bare IndirectAccess"
+            )
+        if not dims:
+            args.append(arg)
+            continue
+        [dim] = dims
+        index = inputs[str(coords[dim].args[0])]
+        index_names.add(index.name)
+        symbols = set().union(
+            *(getattr(c, "free_symbols", set()) for c in index.device_coordinates)
+        )
+        sizes = [int(s) for s in index.device_size]
+        wide = [d for d, s in enumerate(sizes) if s != 1]
+        if (
+            len(symbols) != 1
+            or len(wide) != 1
+            or sizes[wide[0]] != int(spec.iteration_space[next(iter(symbols))][0])
+        ):
+            raise NotImplementedError(
+                f"OpSpec->KTIR: index {index.name!r} must be 1-D (size {sizes})"
+            )
+        count = sizes[wide[0]]
+        coords[dim] = next(iter(symbols))
+        size = list(arg.device_size)
+        size[dim] = count
+        stripped = dataclasses.replace(arg, device_coordinates=coords, device_size=size)
+        gathers[buf_id(stripped)] = (dim, index, tuple(arg.device_size))
+        args.append(stripped)
+    if not gathers:
+        return spec, {}
+    args = [a for a in args if not (a.is_input and a.name in index_names)]
+    return dataclasses.replace(spec, args=args), gathers
+
+
+def _identity_permutation(
+    op: str, inputs: Sequence[TensorArg], out: TensorArg
+) -> tuple[int, ...] | None:
+    """``perm`` with ``out.coords[perm[i]] == input.coords[i]`` when an identity
+    only reorders device axes; else None."""
+    if op != "identity" or len(inputs) != 1:
+        return None
+    src, dst = list(inputs[0].device_coordinates), list(out.device_coordinates)
+    if src == dst or not len(src) == len(dst) == len(set(dst)) or set(src) != set(dst):
+        return None
+    perm = tuple(dst.index(c) for c in src)
+    sizes_match = all(
+        int(out.device_size[p]) == int(inputs[0].device_size[i])
+        for i, p in enumerate(perm)
+    )
+    return perm if sizes_match else None
+
+
+def _permuted_arg(arg: TensorArg, perm: Sequence[int]) -> TensorArg:
+    return dataclasses.replace(
+        arg,
+        device_coordinates=[arg.device_coordinates[p] for p in perm],
+        device_size=[arg.device_size[p] for p in perm],
+    )
+
+
+def _permuted_access(access: Access, perm: Sequence[int]) -> Access:
+    """Same bytes (each axis keeps its stride), walked in ``perm`` order."""
+    buffer = access.buffer
+    if buffer is not None:
+        lay = buffer.layout
+        buffer = dataclasses.replace(
+            buffer,
+            layout=Layout(
+                extent=tuple(lay.extent[p] for p in perm),
+                strides=tuple(lay.strides[p] for p in perm),
+            ),
+        )
+    return dataclasses.replace(
+        access,
+        extent=tuple(access.extent[p] for p in perm),
+        index_coeffs=tuple(access.index_coeffs[p] for p in perm),
+        buffer=buffer,
+    )
 
 
 def _base_address_elements(arg: TensorArg) -> int:
@@ -3171,6 +3356,8 @@ class KtirBuilder:
         is not emitted, and an empty sum is the function-entry ``%c0`` rather than
         a fresh zero, so a dim no level walks indexes the view with the one zero.
         """
+        if access.indirect is not None:
+            return self.indirect_tile(access, stage)
         sizes = list(access.extent)
         ivs = self.env.ivs()
         indices = []
@@ -3222,6 +3409,55 @@ class KtirBuilder:
         return self.val(
             ktdp.load(result=tensor_t, access_tile=self.access_tile(access, stage))
         )
+
+    def indirect_tile(self, access: Access, stage: int):
+        """``ktdp.construct_indirect_access_tile``: axis ``ind.dim`` subscripts the
+        index view, the rest the table; each subscript is ``%c0 + v``.  The table
+        has its own view (base / ``addr_divisor``, #222)."""
+        ind = access.indirect
+        assert ind is not None and access.buffer is not None
+        sizes = list(access.extent)
+        rank = len(sizes)
+        key = (stage, access.buffer.buf_id + "#gather")
+        if key not in self.views:
+            base = self.bases[access.buffer.buf_id]
+            if ind.addr_divisor != 1:
+                base = self.val(arith.DivSIOp(base, self.icst_index(ind.addr_divisor)))
+            self.views[key] = self.memory_view(base, access.buffer)
+        table = self.views[key]
+        index = self.view(stage, ind.index)
+        captured = ir.AffineExpr.get_dim(0)
+        maps = [
+            ir.AffineMapAttr.get(
+                ir.AffineMap.get(
+                    1 + rank,
+                    0,
+                    [ir.AffineExpr.get_add(captured, ir.AffineExpr.get_dim(1 + i))],
+                )
+            )
+            for i in range(rank)
+        ]
+        tile = self.val(
+            ktdp.construct_indirect_access_tile(
+                result=ktdp.AccessTileType.get(sizes, self.index_t),
+                base=table,
+                per_dim_subscript_kinds=ir.ArrayAttr.get(
+                    [ir.BoolAttr.get(i == ind.dim) for i in range(rank)]
+                ),
+                per_dim_subscript_maps=ir.ArrayAttr.get(maps),
+                indirect_memrefs=[index],
+                captured_variables=[self.c0],
+                symbol_operands=[],
+                variables_space_set=self.coord_set(sizes),
+                variables_space_order=ir.AffineMapAttr.get(
+                    ir.AffineMap.get_identity(rank)
+                ),
+            )
+        )
+        block = tile.owner.regions[0].blocks.append(*([self.index_t] * rank))
+        with ir.InsertionPoint(block):
+            ktdp.region_terminator()
+        return tile
 
     def result(self, buf_id: str, access: Access | None, value, stage: int) -> None:
         """Dispose of an op's result: thread it, or store it through ``access``.
@@ -3400,6 +3636,12 @@ class KtirBuilder:
                 kind=BindingKind.PAYLOAD,
                 binding=_written_here(lambda mask, a, b: spyreop.select(mask, a, b)),
             ),
+        ),
+        # Relayout/gather copy.  Not a bare ``linalg.yield %in``: the backend
+        # folds that away and has no stage to pin (needs ktir-mlir-frontend#83).
+        "identity": Recipe(
+            arity=1,
+            arms=Arm(kind=BindingKind.PAYLOAD, binding=lambda: spyreop.identity),
         ),
         "sum": Recipe(
             arity=1, arms=Arm(kind=BindingKind.COMBINER, binding=lambda: arith.addf)
