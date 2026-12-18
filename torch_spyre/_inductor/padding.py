@@ -2234,6 +2234,11 @@ class DomainRangeSolver(DefaultHandler):
     """
 
     def __init__(self):
+        # indirect_indexing calls made so far in the body being traced: the
+        # InvalidDomain one raises names its call by this ordinal, which is how
+        # ArgNameToIndexTracer.indirect_operands is indexed. Reset it before
+        # each trace of a body.
+        self.indirect_calls = 0
         self.non_zero_reals = S.Reals - FiniteSet(0)
         self.positive_numbers = Interval(0, sympy.oo)
         self.booleans = FiniteSet(0, 1)
@@ -2256,11 +2261,15 @@ class DomainRangeSolver(DefaultHandler):
         wrap_neg: bool = True,
     ) -> sympy.Symbol:
         zero = FiniteSet(0)
+        call = self.indirect_calls
+        self.indirect_calls += 1
         # Due to the risk of invalid memory access we only admit 0 as padding.
         # is_subset compares by value: a computed zero is Float(0.0), which
         # sympy does not compare equal to Integer(0).
         if not x.is_subset(zero):
-            raise InvalidDomain(zero, "indirect_indexing")
+            # arg_index is the call's ordinal, not an operand position: a body
+            # can index with several tensors (index_put with three indices).
+            raise InvalidDomain(zero, "indirect_indexing", arg_index=call)
         return _INDIRECT_INDEX_SYM
 
     def scan(
@@ -2811,7 +2820,7 @@ class DomainRangeTracer(DomainRangeSolver):
     def trace_op(self, op, input_buffers: dict[str, Buffer]) -> tuple[bool, bool]:
         # Built on the first violation only: an op that violates no domain
         # never needs to map an operand back to its buffer.
-        index2arg: list[str] | None = None
+        index2arg: OperandMap | None = None
         do_coord_mask = False
         do_pad = False
         # Fixed point loop until we can either allow the inputs to pass unmodified or
@@ -2819,6 +2828,7 @@ class DomainRangeTracer(DomainRangeSolver):
         # first try and 1 retry for each argument
         for i in range(1 + len(input_buffers)):
             try:
+                self.indirect_calls = 0
                 _call_inner(op)
                 break
             except InvalidDomain as inv_domain:
@@ -2995,6 +3005,11 @@ class ArgNameToIndexTracer(DefaultHandler):
     body it left fused, where an operand is another op's result (to_dtype(b))
     or two ops take operands, is refused with Unsupported rather than blaming
     the wrong buffer.
+
+    indirect_indexing is not counted as such an op. Its InvalidDomain names the
+    call by its ordinal in the body, so its operands are kept apart, in
+    indirect_operands, in call order: a body may index with several tensors
+    (index_put with three index tensors) next to the op that takes operands.
     """
 
     def __init__(self):
@@ -3004,6 +3019,8 @@ class ArgNameToIndexTracer(DefaultHandler):
         self.leaf_counter = 0
         # Names of the ops that took operands, in call order.
         self.consumers = list[str]()
+        # The operand of each indirect_indexing call, in call order.
+        self.indirect_operands = list[str]()
 
     @staticmethod
     def _refuse(reason: str) -> Unsupported:
@@ -3047,6 +3064,14 @@ class ArgNameToIndexTracer(DefaultHandler):
     def _default(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]):
         if name in ("store", "store_reduction"):
             return
+        if name == "indirect_indexing":
+            index = args[0] if args else kwargs.get("x")
+            self._check_operand(name, index)
+            assert isinstance(index, ArgName), (
+                f"indirect_indexing operand is not a load or a leaf: {index!r}"
+            )
+            self.indirect_operands.append(index.name)
+            return _INDIRECT_INDEX_SYM
         for argname, arg in kwargs.items():
             assert not isinstance(arg, ArgName), (
                 f"Can't determine order of kwargs. Found kwarg {argname}"
@@ -3062,9 +3087,6 @@ class ArgNameToIndexTracer(DefaultHandler):
                 self.name2inx[arg.name].append(counter)
                 counter = counter + 1
 
-        if name == "indirect_indexing":
-            self.consumers.append(name)
-            return _INDIRECT_INDEX_SYM
         if counter == 0:
             # A leaf such as index_expr: an operand slot of its own, like a
             # constant.
@@ -3113,25 +3135,43 @@ class ArgNameToIndexTracer(DefaultHandler):
         return ArgName(name)
 
 
-def inx2arg(op: ComputedBuffer):
+@dataclasses.dataclass(frozen=True)
+class OperandMap:
+    """The names InvalidDomain.arg_index resolves to, from inx2arg."""
+
+    # The operands of the body's op, by position.
+    operands: list[str]
+    # The operand of each indirect_indexing call, by call ordinal.
+    indirect_operands: list[str]
+
+
+def inx2arg(op: ComputedBuffer) -> OperandMap:
     arg_pos_tracer = ArgNameToIndexTracer()
     with V.set_ops_handler(arg_pos_tracer):
         _call_inner(op)
-    return arg_pos_tracer.get_inx2arg()
+    return OperandMap(
+        arg_pos_tracer.get_inx2arg(), list(arg_pos_tracer.indirect_operands)
+    )
 
 
 def _blamed_input(
     op: ComputedBuffer,
     inv_domain: InvalidDomain,
-    index2arg: list[str],
+    operand_map: OperandMap,
     input_buffers: dict[str, Buffer],
 ) -> str:
     """The input buffer that inv_domain blames, which padding can fix."""
+    if inv_domain.func == "indirect_indexing":
+        index2arg = operand_map.indirect_operands
+        what = "indirect_indexing calls"
+    else:
+        index2arg = operand_map.operands
+        what = "operands"
     if inv_domain.arg_index >= len(index2arg):
         raise Unsupported(
             f"padding inference on {op.get_name()}: {inv_domain.func} blames "
             f"operand {inv_domain.arg_index}, but the body has "
-            f"{len(index2arg)} operands"
+            f"{len(index2arg)} {what}"
         )
     name = index2arg[inv_domain.arg_index]
     if name not in input_buffers:
