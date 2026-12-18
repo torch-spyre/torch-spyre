@@ -612,6 +612,42 @@ class TestStickRelocation(unittest.TestCase):
                 ):
                     torch.compile(fn, dynamic=False)(a, b)
 
+    @expects_raise
+    def test_pad_of_reshapes_of_offset_views_is_rejected(self):
+        # The same offset read, copied by F.pad (a constant_pad_nd writer) instead
+        # of torch.cat, reads wrong values too (3200 of 3424 for the first case)
+        # if only cat writers are checked. Main refuses each case in the padding
+        # pass ("restickify written into a slice"); here the per-writer offset
+        # check refuses it first.
+        # TODO: a positive test once the copy accounts for the offset.
+        def offset_view(*shape):
+            return torch.randn(2, *shape, dtype=torch.float16).to("spyre")[1]
+
+        cases = {
+            "pad on the stick dim": (
+                (1, 8, 4, 100),
+                lambda a: torch.nn.functional.pad(a.reshape(1, 8, -1), (0, 28)) * 2,
+            ),
+            "pad on the stick dim, short rows": (
+                (1, 8, 2, 7),
+                lambda a: torch.nn.functional.pad(a.reshape(1, 8, -1), (0, 28)) * 2,
+            ),
+            "pad off the stick dim": (
+                (1, 4, 8, 7),
+                lambda a: torch.nn.functional.pad(a.reshape(1, 4, 56), (0, 0, 0, 4))
+                * 2,
+            ),
+        }
+        for name, (shape, fn) in cases.items():
+            with self.subTest(name):
+                a = offset_view(*shape)
+                torch.compiler.reset()
+                with (
+                    inductor_config.patch(force_disable_caches=True),
+                    pytest.raises(InductorError, match="Unexpected stick expression"),
+                ):
+                    torch.compile(fn, dynamic=False)(a)
+
 
 def _upcast_random_values(shape, fn):
     """A compiled float16 to float32 ``fn`` on random values, and its CPU result."""

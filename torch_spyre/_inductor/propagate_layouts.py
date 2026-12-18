@@ -3531,7 +3531,7 @@ def _fresh_allocation_layout(
     sparse layout: it keeps the generic layout, as on main.
     """
     name = op.get_name()
-    _refuse_unservable_offset_source([w for w in writers if _is_cat_writer(w)], name)
+    _refuse_unservable_offset_source(writers, name)
     if all(_is_cat_or_pad_writer(w) for w in writers) and (
         _every_source_read_unservable(writers, name)
     ):
@@ -3592,11 +3592,12 @@ def _refuse_unservable_offset_source(writers: list[ComputedBuffer], name: str) -
     ``device_coordinates`` raises its own error first, "Unexpected stick
     expression"; the second raise is for a read it does not reject.
 
-    Only ``torch.cat`` writers are passed in (``_is_cat_writer``). A
-    ``constant_pad_nd`` writer is left alone, as on main: its read can start at
-    an offset that its layout cannot serve without being a reshape of an offset
-    view (a pad inside a ``for_each_tile`` loop reads at a tile offset), and it
-    then fails later, with the error it had before.
+    Every writer is checked, not only ``torch.cat`` ones: an ``F.pad`` of such
+    a reshape is lowered to a ``constant_pad_nd`` copy that would get the same
+    wrong values, where main refused it in ``insert_restickify_padding``. A pad
+    inside a ``for_each_tile`` loop that reads at an unservable tile offset is
+    refused here too (the SigLIP encoder, #6556); main refused that graph later,
+    in batchmatmul.
 
     Only the first candidate layout is checked: it is the one the copy reads
     through, as in ``_find_alt_target_stl``. ``_every_source_read_unservable``
@@ -3619,12 +3620,6 @@ def _refuse_unservable_offset_source(writers: list[ComputedBuffer], name: str) -
                     f"a read at a storage offset its layout cannot serve "
                     f"({arg.dep.name}), copied into {name}"
                 )
-
-
-def _is_cat_writer(writer: ComputedBuffer) -> bool:
-    """Whether ``writer`` copies a piece of a ``torch.cat`` (``torch.stack``
-    decomposes to one) into its output buffer, as ``lower_cat`` lowers it."""
-    return _lowered_from(writer, aten.cat.default)
 
 
 def _is_cat_or_pad_writer(writer: ComputedBuffer) -> bool:
