@@ -156,6 +156,75 @@ def test_runtime_data_metadata(native_traces):
     assert barrier["args"]["fence_size"] == 3
     assert send["name"] == "aiuLaunchP2PRdmaSend"
     assert send["args"]["num_dest_ranks"] == 5
+    dma, roundtrip, unicast = spans[42], spans[43], spans[44]
+    assert dma["args"]["bytes"] == 4096
+    assert roundtrip["args"]["cb_idx"] == 2
+    assert unicast["name"] == "aiuP2PRdmaSend"
+    assert unicast["args"]["bytes"] == 1024
+    for correlation in (45, 46, 47):
+        assert spans[correlation]["args"]["wsi_id"] == 7
+    # Of a collective's own spans, only invocation spans carry collective_id,
+    # equal to their correlation.
+    assert spans[47]["args"]["collective_id"] == 47
+    assert "collective_id" not in spans[45]["args"]
+    assert "collective_id" not in spans[46]["args"]
+    reduce_scatter = spans[50]
+    assert reduce_scatter["name"] == "aiuCommsCollReduceScatter"
+    assert reduce_scatter["args"]["wsi_id"] == 8
+    assert reduce_scatter["args"]["collective_id"] == 50
+    # An artifact load carries the collective it worked for under the same key.
+    tagged, untagged = spans[48], spans[49]
+    assert tagged["name"] == "aiuCommsArtifactLoad"
+    assert tagged["args"]["collective_id"] == 0
+    assert tagged["args"]["bytes"] == 4096
+    assert "collective_id" not in untagged["args"]
+    assert "coll_id" not in tagged["args"]
+    # Conversions name each data format; 0 is "none", and an unknown value is
+    # shown as the raw field. No direction or format means neither key.
+    convert = spans[51]
+    assert convert["name"] == "aiuDataConvert"
+    assert convert["args"]["direction"] == "HtoD"
+    assert convert["args"]["dtype"] == "IEEE_FP32->SEN169_FP16"
+    assert convert["args"]["bytes"] == 2048
+    assert spans[52]["args"]["direction"] == "DtoH"
+    assert spans[52]["args"]["dtype"] == "none->SEN169_FP16"
+    assert spans[53]["args"]["dtype"] == "250->none"
+    assert "direction" not in spans[53]["args"]
+    assert "direction" not in spans[54]["args"]
+    assert "dtype" not in spans[54]["args"]
+
+
+def test_coll_event_metadata(native_traces):
+    events = _read(native_traces / "coll-events.json")["traceEvents"]
+    spans = {
+        event["args"]["correlation"]: event
+        for event in events
+        if event.get("ph") == "X" and "correlation" in event.get("args", {})
+    }
+    signal = spans[60]
+    assert signal["name"] == "Memcpy (DtoH)"
+    assert signal["args"]["coll_group"] == "Allreduce"
+    assert signal["args"]["coll_event"] == "SIGNAL_ACK"
+    assert signal["args"]["coll_peer"] == 1
+    assert (signal["args"]["dmi_type"], signal["args"]["dmo_type"]) == (3, 5)
+    # A tagged copy that names no peer (UINT32_MAX) has no coll_peer.
+    assert spans[61]["args"]["coll_event"] == "SEND_DATA"
+    assert "coll_peer" not in spans[61]["args"]
+    # An untagged collective copy, and a non-collective copy with a stray peer.
+    for correlation in (62, 63):
+        assert "coll_event" not in spans[correlation]["args"]
+        assert "coll_peer" not in spans[correlation]["args"]
+    # Compute records carry coll_event but never coll_peer; their peers are
+    # peer_mask (when non-zero) and peer_rank (when not UINT32_MAX).
+    wait, send = spans[65], spans[66]
+    assert wait["name"] == "coll_wait"
+    assert wait["args"]["coll_event"] == "WAIT_DATA"
+    assert wait["args"]["peer_mask"] == "0x6"
+    assert "peer_rank" not in wait["args"]
+    assert send["args"]["coll_event"] == "SEND_DATA"
+    assert send["args"]["peer_rank"] == 2
+    assert "peer_mask" not in send["args"]
+    assert not {"coll_peer"} & (wait["args"].keys() | send["args"].keys())
 
 
 @pytest.mark.parametrize("prefix", ["reused", "scheduled-reused"])
@@ -200,6 +269,9 @@ def _capture_native_traces(output):
     runtime = Path(os.environ["RUNTIME_INSTALL_DIR"])
     aiupti = Path(os.environ.get("LIBAIUPTI_INSTALL_DIR") or runtime)
     external = Path(os.environ.get("SHARED_DEPS_DIR", csrc / "external"))
+    # AiuptiActivityHandlers.cpp names dtypes through deeptools' sendefs.h; the
+    # symbols resolve through libflex's own deeptools dependency, as in setup.py.
+    deeptools = Path(os.environ.get("DEEPTOOLS_INSTALL_DIR") or runtime)
     fixture = load(
         name="spyre_native_trace_fixture",
         sources=[
@@ -219,6 +291,7 @@ def _capture_native_traces(output):
             str(csrc / "profiler"),
             str(runtime / "include"),
             str(aiupti / "include"),
+            str(deeptools / "include"),
             str(external / "nlohmann/include"),
             str(Path(torch.__file__).parent / "include/kineto"),
         ],
@@ -267,6 +340,12 @@ def _capture_native_traces(output):
     ) as prof:
         fixture.emit_runtime_metadata()
     prof.export_chrome_trace(str(output / "runtime-metadata.json"))
+
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CPU]
+    ) as prof:
+        fixture.emit_coll_events()
+    prof.export_chrome_trace(str(output / "coll-events.json"))
 
     lookups = []
     for window in range(2):

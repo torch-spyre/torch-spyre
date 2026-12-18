@@ -1302,6 +1302,10 @@ def generate_sdsc(
             declared = int(ps.get("totalSize_", span))
             if nsplits == 1:
                 return max(span, declared)
+            if _coord_padding(str(dim), is_input) == "padded_nozeropad":
+                # A padded split axis reads exactly its halo-inclusive span per
+                # core: e.g. 7 outputs per core, k9 s1 -> (7-1)*1 + 9 = 15.
+                return span
             return max(span, span + int(ps.get("unneededPad_", 0)))
         return (
             _coord_size(str(dim), sdsc_spec.iteration_space[dim], is_input) // nsplits
@@ -1334,13 +1338,31 @@ def generate_sdsc(
             return sdsc_spec.input_coord_padding.get(str(dim), "nopad")
         return "nopad"
 
-    def _memorg_extra(is_input: bool) -> dict:
+    # Any windowed spatial dim with a real (non-zero) requested pad; the emitted
+    # padFront_/padBack_ are post-absorption residuals, so add the unneeded parts
+    # back.  The HBM input stays unpadded; the backend fills the LX pad lanes
+    # from the padval constant (default 0) only when the input's lx memOrg_
+    # says isZeroPadded.  Pools and the depthwise conv2d both set
+    # emit_memorg_padding; the depthwise conv's pad lanes are filled on chip
+    # too (the DSC resolves the shifted start address of a core slice that
+    # starts after the front pad), so both take isZeroPadded=1 on the windowed
+    # input.  The forward conv2d (CONV2D_FWD_OP) never carries padding (the
+    # decomposition routes pad>0 dense convs to im2col+matmul).
+    has_window_pad = (
+        sdsc_spec.opfunc in POOL_OPS or sdsc_spec.opfunc == DEPTHWISE_CONV2D_OP
+    ) and any(
+        int(ps.get("padFront_", 0)) + int(ps.get("unneededPadFront_", 0)) > 0
+        or int(ps.get("padBack_", 0)) + int(ps.get("unneededPadBack_", 0)) > 0
+        for ps in sdsc_spec.padding_sizes.values()
+    )
+
+    def _memorg_extra(is_input: bool, zero_pad_lx: bool = False) -> dict:
         """Extra memOrg_ padding fields, emitted only when the op needs them."""
         if not sdsc_spec.emit_memorg_padding:
             return {}
         return {
             "isPadded": 1 if is_input else 0,
-            "isZeroPadded": 0,
+            "isZeroPadded": 1 if (zero_pad_lx and has_window_pad) else 0,
         }
 
     active_core_ids = sdsc_spec.completed_producer_cores or tuple(
@@ -1625,7 +1647,11 @@ def generate_sdsc(
                                         "lx": {
                                             "isPresent": 1,
                                             **(
-                                                _memorg_extra(i < sdsc_spec.num_inputs)
+                                                _memorg_extra(
+                                                    i < sdsc_spec.num_inputs,
+                                                    # windowed activation only
+                                                    zero_pad_lx=i == 0,
+                                                )
                                                 if sdsc_spec.opfunc
                                                 != DEPTHWISE_CONV2D_OP
                                                 or i == 0

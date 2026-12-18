@@ -13,12 +13,13 @@
 # limitations under the License.
 
 
-"""Deterministic counts of the frontend's analysis calls.
+"""Deterministic counts of the frontend's analysis calls, and of its solve's size.
 
 Timing says a pass is slow. A counter says *why*: how many times it asked the
 same question. The two answer different things and fail differently -- a
 stopwatch is noisy and unassertable, while a count is reproducible to a fraction
-of a percent and can carry a test bound.
+of a percent and can carry a test bound. The ``cpsat.*`` counters do the same for
+the CP-SAT solve in LX planning: they say how big a model it was given.
 The #4113 fix was confirmed by a call count, not by a stopwatch, and the
 complexity audit (#4220) needs one falsifying counter per claim.
 
@@ -86,6 +87,32 @@ DEVICE_COORDINATES_REQUESTS = "device_coordinates.requests"
 # doing 200 extractions per op is not necessarily dominated by them. Measured at
 # ~143 us a call, which made that distinction decidable.
 READ_WRITES_EXTRACT_NS = "read_writes.extract_ns"
+# The size of the CP-SAT solve in LX planning. Each solve adds one to
+# CPSAT_SOLVES, and its model's variables and constraints to the next two. The
+# cost objective is minimized in one solve per graph. The ladder objective, which
+# a solve falls back to, solves once per stage, so its sizes add up over the
+# stages: read the sizes against the solves.
+CPSAT_SOLVES = "cpsat.solves"
+CPSAT_VARIABLES = "cpsat.variables"
+CPSAT_CONSTRAINTS = "cpsat.constraints"
+# The entries of each model's look-up constraints, which CPSAT_CONSTRAINTS counts
+# once each, however long their lists. An element constraint (a cost-objective
+# table, or a division tied to its per-core size) adds its list. A table
+# constraint (the division pairs a producer and its consumer may take) adds rows.
+CPSAT_TABLE_ENTRIES = "cpsat.table_entries"
+# The menu the joint solve chooses from: each buffer's candidate core divisions,
+# tiled ones included, counted once per joint solve. Step 2 of #5682 adds menus
+# for the ops a stick-layout pass adds after the solve, and Step 3 adds a stick
+# choice; this counter shows that growth.
+CPSAT_DIVISION_CANDIDATES = "cpsat.division_candidates"
+# Accesses of a looped op whose advance the cost-feature extractor could not read
+# (cost_features._committed_access): each is priced as re-transferred at every
+# level. Expected to stay 0; a nonzero count means some loop prices at its maximum.
+ACCESS_ADVANCE_REFUSALS = "cost_features.access_advance_refusals"
+# Tile loops refused because an operand's per-trip advance cannot be addressed
+# (spyre_kernel._check_tile_advance_is_expressible), so that a model that starts
+# failing there can be traced to the check.
+TILE_ADVANCE_REFUSALS = "tile_advance.refusals"
 
 
 class PassCounters:
@@ -213,7 +240,13 @@ def counted_region() -> Iterator[dict[str, int]]:
 
 
 __all__ = [
+    "ACCESS_ADVANCE_REFUSALS",
     "COUNTERS",
+    "CPSAT_CONSTRAINTS",
+    "CPSAT_DIVISION_CANDIDATES",
+    "CPSAT_SOLVES",
+    "CPSAT_TABLE_ENTRIES",
+    "CPSAT_VARIABLES",
     "DEVICE_COORDINATES",
     "DEVICE_COORDINATES_REQUESTS",
     "HOST_COORDINATES",
@@ -222,6 +255,7 @@ __all__ = [
     "READ_WRITES_EXTRACT_NS",
     "READ_WRITES_MISSES",
     "READ_WRITES_REQUESTS",
+    "TILE_ADVANCE_REFUSALS",
     "counted_region",
     "counting",
     "paused",

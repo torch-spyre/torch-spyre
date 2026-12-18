@@ -1756,6 +1756,28 @@ def scatter_carry_fn(values, indices, output, *, transpose_source=False):
     return result
 
 
+def scatter_add_zero_init_fn(values, indices, *, rows):
+    """An in-graph zero accumulator that every step ``index_add``s into.
+
+    The functional ``index_add`` clones its destination and scatters into the
+    clone; once ``apply_loop_carries`` binds that clone to the accumulator, it
+    is a full-buffer identity copy of the storage into itself on every trip,
+    which ``loop_carries.elide_loop_carry_self_copies`` removes. This is the
+    routed-MoE accumulate shape the pass exists for.
+    """
+    from torch_spyre._inductor.wsr import for_each_tile
+
+    def body(dst, tiles):
+        value, ids = tiles
+        return dst.index_add(0, ids[0], value[0]), None
+
+    init = torch.zeros(rows, values.shape[-1], dtype=values.dtype, device=values.device)
+    result, _ = for_each_tile(
+        body, (values, indices), dims=(0, 0), tile_size=1, init=init
+    )
+    return result
+
+
 def scatter_carry_old_value_fn(values, indices, output):
     from torch_spyre._inductor.wsr import for_each_tile
 
