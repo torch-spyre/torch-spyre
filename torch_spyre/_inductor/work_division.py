@@ -3071,10 +3071,28 @@ def _cost_model_matmul_planner(
     # source elems_per_stick from the QFP8WT weight input instead (issue #4466).
     if op.data.reduction_type == BATCH_MATMUL_FP8_OP:
         fp8_weight_td = next(
-            td
-            for td in input_tds
-            if td.layout.device_layout.element_arrangement == ElementArrangement.QFP8WT
+            (
+                td
+                for td in input_tds
+                if td.layout.device_layout.element_arrangement
+                == ElementArrangement.QFP8WT
+            ),
+            None,
         )
+        if fp8_weight_td is None:
+            # batchmatmulfp8 reads its weight in QFP8WT 2D sticks; an operand
+            # that lost the arrangement on the way here (#6808) would also skip
+            # the QFP8WT split constraints, so stop with a message.
+            operands = ", ".join(
+                f"{td.dep.name}: {td.layout.device_layout.element_arrangement}"
+                for td in input_tds
+            )
+            raise Unsupported(
+                f"{op.get_name()} ({BATCH_MATMUL_FP8_OP}) has no QFP8WT weight "
+                f"operand ({operands}); produce mat2 with qfp8wt or "
+                f"quantize_weight_fp8_with_scale, or gather it from a "
+                f"zeros_qfp8wt cache"
+            )
         fp8_device_dtype = fp8_weight_td.layout.device_layout.device_dtype
         elems_per_stick = fp8_device_dtype.elems_per_stick()
     else:

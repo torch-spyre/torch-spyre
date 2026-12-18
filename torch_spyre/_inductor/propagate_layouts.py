@@ -2548,6 +2548,96 @@ def _is_supported_pointwise_layout(
     return True
 
 
+def _qfp8wt_gather_layouts(
+    op: Operation,
+    output: FixedLayout,
+    output_dep: MemoryDep,
+    args: list[PropArg],
+    ind_names: set[str],
+    ind_sizes: dict | None,
+) -> list[SpyreTensorLayout]:
+    """Output layouts of a gather from a QFP8WT tensor, in its arrangement.
+
+    A gather (``index_select``, indexing) on a batch dim of a QFP8WT tensor, a
+    dim outside the [K, N] matrix its 2D stick spans, copies whole QFP8WT
+    matrices. Codegen addresses an indexed copy of a QFP8WT tensor in 2D sticks,
+    so the output holds QFP8WT data and keeps the source's device layout, with
+    only the gathered dim resized. Tagged STANDARD instead, a ``scaled_bmm`` on
+    the gathered pages of a ``zeros_qfp8wt`` KV cache loses the QFP8WT
+    work-division constraints and has no QFP8WT weight (#6808).
+
+    Returns [] when the op is not such a gather, and the caller lays it out as
+    any other pointwise op.
+    """
+    if not ind_sizes:
+        return []
+    values = [arg for arg in args if arg.dep.name not in ind_names]
+    if len(values) != 1:
+        return []
+    (value,) = values
+    if not value.layouts or any(
+        stl.element_arrangement != ElementArrangement.QFP8WT for stl in value.layouts
+    ):
+        return []
+    # Spyre has no fp8 arithmetic, so an fp8 op whose only value read is an fp8
+    # tensor is a copy.
+    if output.dtype != value.layout.dtype:
+        return []
+    rank = len(output.size)
+    if rank < 3 or len(value.layout.size) != rank:
+        return []
+    out_size = [concretize_expr(s) for s in output.size]
+    in_size = [concretize_expr(s) for s in value.layout.size]
+    # The source's stride_map is reused, so host strides must match (a gather
+    # on dim 0 of a contiguous tensor).
+    if [concretize_expr(s) for s in output.stride] != [
+        concretize_expr(s) for s in value.layout.stride
+    ]:
+        return []
+
+    ind_syms = set(ind_sizes)
+    host_coords = host_coordinates(value.layout, value.dep, ind_sizes, op=op)
+    gathered = [h for h, c in enumerate(host_coords) if c.free_symbols & ind_syms]
+    # A gather on K or N would split the 2D stick.
+    if len(gathered) != 1 or gathered[0] >= rank - 2:
+        return []
+    (g,) = gathered
+    if any(out_size[h] != in_size[h] for h in range(rank) if h != g):
+        return []
+
+    results: list[SpyreTensorLayout] = []
+    for stl in value.layouts:
+        dev_coords = try_device_coordinates(stl, value.dep, ind_sizes, op=op)
+        if dev_coords is None:
+            continue
+        dev_dims = [i for i, c in enumerate(dev_coords) if c.free_symbols & ind_syms]
+        if len(dev_dims) != 1:
+            continue
+        (d,) = dev_dims
+        # The gathered host dim must be one whole device dim to be resized.
+        if (
+            stl.device_size[d] != in_size[g]
+            or stl.valid_elements.get((d,)) != in_size[g]
+        ):
+            continue
+        device_size = list(stl.device_size)
+        device_size[d] = out_size[g]
+        valid_elements = dict(stl.valid_elements)
+        valid_elements[(d,)] = out_size[g]
+        candidate = SpyreTensorLayout(
+            device_size,
+            list(stl.stride_map),
+            stl.device_dtype,
+            valid_elements,
+            ElementArrangement.QFP8WT,
+        )
+        if try_device_coordinates(candidate, output_dep, ind_sizes, op=op) is None:
+            continue
+        if candidate not in results:
+            results.append(candidate)
+    return results
+
+
 def _multi_arg_pointwise_layouts(
     op: Operation,
     output: FixedLayout,
@@ -2585,6 +2675,14 @@ def _multi_arg_pointwise_layouts(
                 arg.layouts[:] = lane0
         else:
             ea_args.append(arg)
+
+    # A gather from a QFP8WT tensor keeps its arrangement and layout.
+    qfp8wt_layouts = _qfp8wt_gather_layouts(
+        op, output, output_dep, args, ind_names, ind_sizes
+    )
+    if qfp8wt_layouts:
+        op.restick_cost_fn = AllSameNode.from_args(args, qfp8wt_layouts, output_dep, op)
+        return qfp8wt_layouts
 
     # Phase 2 — EA resolution.
     # Determine output ElementArrangement from inputs; prunes arg.layouts in

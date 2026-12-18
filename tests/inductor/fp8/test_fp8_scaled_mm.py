@@ -60,7 +60,7 @@ _XFAIL_4308 = pytest.mark.xfail(
     raises=InductorError,
     reason="https://github.com/torch-spyre/torch-spyre/issues/4308: K%128!=0 fails to "
     "compile: padding K leaves a STANDARD weight, so the FP8 matmul cost model finds no "
-    "QFP8WT input (StopIteration); past that, dbo-opt cannot zero-fill FP8 padding",
+    "QFP8WT input; past that, dbo-opt cannot zero-fill FP8 padding",
 )
 
 _XFAIL_4310 = pytest.mark.xfail(
@@ -68,7 +68,7 @@ _XFAIL_4310 = pytest.mark.xfail(
     raises=InductorError,
     reason="https://github.com/torch-spyre/torch-spyre/issues/4310: a raw FP8 weight "
     "moved with .to(device) is STANDARD, not QFP8WT, so the FP8 matmul cost model "
-    "raises StopIteration at compile",
+    "rejects it at compile",
 )
 
 
@@ -1292,7 +1292,7 @@ class TestFP8UpstreamAPI:
         strict=True,
         raises=InductorError,
         reason="https://github.com/torch-spyre/torch-spyre/issues/4310: raw FP8 weight "
-        "has no QFP8WT input, so the FP8 matmul cost model raises StopIteration; K=64 "
+        "has no QFP8WT input, so the FP8 matmul cost model rejects it; K=64 "
         "then also hits https://github.com/torch-spyre/torch-spyre/issues/4308",
     )
     def test_upstream_k64_fp16_scale(self):

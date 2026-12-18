@@ -297,6 +297,42 @@ class TestPagedCacheWrite:
                 ).cpu()
                 assert_bound(out, *ref_scores(q, expected, bt))
 
+    def test_page_rewrite_through_bmm(self):
+        """Rewrite pages by reading them back through an identity scaled_bmm.
+
+        The K store of a serving loop that keeps no fp16 staging buffer (#6808):
+        gather the pages, read them out to fp16 as I @ page with scaled_bmm
+        (M = head_dim, so the planner needs the gathered pages to stay QFP8WT),
+        put the new tokens' columns in, re-quantize with qfp8wt and scatter the
+        pages back (assert_cache_holds).
+        """
+        ids = [1, 3]
+        cache, expected = _filled(ids, 4, "PAWR-09")
+        nbw, kv, d = len(ids), GRANITE.kv, GRANITE.d
+        blocks = torch.tensor(ids).int()
+        token_rows = torch.tensor([5, BS + 7]).int()  # one new token per page
+        k_new = _fp8_exact((len(token_rows), kv * d), ("k_new", "PAWR-09"))
+
+        def fn(eye, s, cache, blocks, token_rows, k_new):
+            i8 = torch.ops.spyre.quantize_fp8_with_scale(
+                eye.expand(nbw, kv, d, d).contiguous(), s
+            )
+            old = torch.ops.spyre.scaled_bmm(
+                i8, cache.index_select(0, blocks), out_dtype=torch.float16
+            )
+            rows = old.permute(0, 3, 1, 2).reshape(nbw * BS, kv * d)
+            rows = rows.index_copy(0, token_rows, k_new)
+            new = rows.reshape(nbw, BS, kv, d).permute(0, 2, 3, 1)
+            cache.index_copy_(0, blocks, torch.ops.spyre.qfp8wt(new.contiguous()))
+
+        eye = torch.eye(d, dtype=torch.float16)
+        with _cores(SEMANTIC_CORES):
+            _run(fn, (eye, _unit(), cache, blocks, token_rows, k_new.half()))
+        rows = expected[blocks.long()].permute(0, 3, 1, 2).reshape(nbw * BS, kv * d)
+        rows[token_rows.long()] = k_new
+        expected[blocks.long()] = rows.reshape(nbw, BS, kv, d).permute(0, 2, 3, 1)
+        assert_cache_holds(cache, expected)
+
     @pytest.mark.parametrize(
         "fvt_id",
         [_p("PAWR-08", "granite-8b")],
@@ -404,8 +440,8 @@ class TestPagedBlockTable:
 
         ``fold`` puts the group in M (Q [1, KV, gqa, D]); ``expand`` expands the
         page to every query head (the repeat_kv form, M = 1). Both are how a GQA
-        model would score a page. With a freshly quantized weight the same shapes
-        compile; with a page from the cache they do not today.
+        model would score a page. The gathered page keeps the cache's QFP8WT
+        arrangement, so M > 1 compiles as with a freshly quantized weight (#6808).
         """
         with expect_known_failure(request):
             geo = GEOMETRIES[geometry]
