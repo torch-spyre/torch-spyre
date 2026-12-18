@@ -4177,6 +4177,75 @@ def test_compute_restickify_target_layout_several_dims_is_valid_or_refused(
             ), (target, o, n, pos)
 
 
+# (id, host rows, device rows, accepted). x[4, rows, 64] is read as
+# x.reshape(4 * rows, 64) in the default layout, so the merged variable is
+# held as Mod(new, rows) on device dim 0 (the rows, padded to device rows) and
+# floor(new / rows) on device dim 2.
+SEVERAL_DIMS_PADDED_CASES = [
+    ("61", 61, 61, False),
+    # Padding past the host extent does not make Mod(new, 61) whole sticks.
+    ("61_padded_to_64", 61, 64, False),
+    ("128", 128, 128, True),
+    # Accepted, and sized by the 128 rows that hold data, not the 192.
+    ("128_padded_to_192", 128, 192, True),
+]
+
+
+@pytest.mark.parametrize(
+    "rows,device_rows,accepted",
+    [case[1:] for case in SEVERAL_DIMS_PADDED_CASES],
+    ids=[case[0] for case in SEVERAL_DIMS_PADDED_CASES],
+)
+def test_compute_restickify_target_layout_several_dims_sizes_by_valid_extent(
+    rows, device_rows, accepted
+):
+    """Moving the stick to a variable spread over several device dims sizes the
+    dim that moves by its valid extent, not its device extent.
+
+    Before this fix, a dim of 61 padded to 64 passed the whole-sticks check,
+    although the variable is still Mod(new, 61) on it.
+    """
+    import sympy
+    from torch._inductor.dependencies import MemoryDep
+    from torch._inductor.ir import FixedLayout
+    from torch_spyre._inductor import pass_utils
+    from torch_spyre._inductor.propagate_layouts import PropArg
+
+    old, new = sympy.symbols("old new", integer=True, nonnegative=True)
+    shape = [4, rows, 64]
+    stride = _row_major_stride(shape)
+    host = FixedLayout(DEVICE, torch.float16, shape, stride)
+    dep = MemoryDep("x", old + 64 * new, (old, new), (64, 4 * rows))
+    stl = SpyreTensorLayout(shape, stride, torch.float16, [0, 1, 2])
+    device_size = list(stl.device_size)
+    assert device_size == [rows, 1, 4, 64]
+    device_size[0] = device_rows
+    stl = SpyreTensorLayout(
+        device_size, stl.stride_map, stl.device_dtype, stl.valid_elements
+    )
+    ic = pass_utils.host_coordinates(host, dep, None)
+    idc = pass_utils.device_coordinates(stl, dep, None)
+    assert sum(new in c.free_symbols for c in idc[:-1]) == 2
+
+    result = pass_utils.compute_restickify_target_layout(
+        stl, host, new, ic, idc, arg=PropArg(dep, host, [stl])
+    )
+    if not accepted:
+        assert result is None
+        return
+    assert result is not None
+    assert list(result.device_size) == [64, rows // 64, 4, 64]
+    assert dict(result.valid_elements)[(1, 3)] == rows
+    coords = pass_utils.device_coordinates(result, dep, None)
+    floor_mod = {"floor": lambda v: v // 1, "Mod": lambda a, b: a % b}
+    at = sympy.lambdify((old, new), coords, modules=[floor_mod, "math"])
+    smap = list(result.stride_map)
+    for o, n in itertools.product(range(64), range(4 * rows)):
+        pos = [int(v) for v in at(o, n)]
+        assert all(0 <= p < d for p, d in zip(pos, result.device_size)), (o, n, pos)
+        assert sum(p * s for p, s in zip(pos, smap)) == o + 64 * n, (o, n, pos)
+
+
 # (id, x host shape, x dim_order, y host shape, y dim_order, rows sliced off x,
 # x restickified). The pointwise reads x, minus its first rows, through y's
 # shape, so x's stick variable is y's first dim and y's stick sits on the

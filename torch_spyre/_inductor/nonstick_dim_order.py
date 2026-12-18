@@ -155,6 +155,30 @@ class _DeferredReorder(NamedTuple):
     kind: Literal["copy", "producer_rewrite"]
 
 
+def redirect_deferred_reorders(
+    graph: GraphLowering,
+    op: ComputedBuffer,
+    new_op: ComputedBuffer,
+    shuffled: dict[str, tuple[str, ElementArrangement]],
+) -> None:
+    """Point the reorders deferred for ``op`` at the ``new_op`` that replaced it.
+
+    ``shuffled`` maps each shuffled operand to its copy and the copy's EA.
+    """
+    deferred = getattr(graph, "nonstick_deferred", [])
+    for i, entry in enumerate(deferred):
+        if entry.op is not op:
+            continue
+        entry = entry._replace(op=new_op)
+        if entry.kind == "copy" and entry.buf_name in shuffled:
+            name, ea = shuffled[entry.buf_name]
+            entry = entry._replace(
+                buf_name=name,
+                required_stl=entry.required_stl.with_element_arrangement(ea),
+            )
+        deferred[i] = entry
+
+
 def _is_dense_contiguous(size: list[int], stride: list[int]) -> bool:
     """Return True if (size, stride) describes a dense row-major contiguous tensor.
 
@@ -1325,8 +1349,12 @@ def reorder_nonstick_dims_mutation(graph: GraphLowering) -> None:
     """
     for entry in getattr(V.graph, "nonstick_deferred", []):
         buf = graph.try_get_buffer(entry.buf_name)
-        if buf is None:
+        # insert_restickify also rebuilds ops between the two phases, without
+        # redirect_deferred_reorders, so take the instance the graph holds now.
+        op = graph.try_get_buffer(entry.op.get_name())
+        if buf is None or op is None:
             continue
+        entry = entry._replace(op=op)
         if entry.kind == "producer_rewrite":
             _rewrite_producer_layout(buf, entry.required_stl)
         elif entry.kind == "copy":

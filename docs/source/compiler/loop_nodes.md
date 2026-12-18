@@ -379,6 +379,8 @@ the lowering's `loop_member`.
 | `strict_loop_vars(op)` | whether the loop-tiling lowering made the op's loops |
 | `read_advance(op, dep)`, `output_advance(op)` | the per-trip advance of a read or of the write, one entry per level, in host elements |
 | `read_advances_anywhere`, `output_advances_anywhere`, `advancing_levels` | whether and where an access moves with the loop |
+| `access_advance(op, dep)` | the per-trip advance of any one access of `op` (a read or its write), one entry per level; `()` for an op in no loop |
+| `access_transfers(op, dep)` | how many times `op` transfers what `dep` addresses over its nest: the product of the trip counts of the levels at which the access does not advance (`repeating_levels(op, advances)`); 1 for an op in no loop |
 
 `loop_facts` answers membership: what a loop tiles and how an access advances. It
 does not say how often an op runs or when a buffer is live. The flat order a pass
@@ -439,7 +441,17 @@ layout (`SpyreKernel._index_tile_advance`) to get each `TensorArg`'s
 `device_tile_advance_expr`. An op of a `for_each_tile` loop that lists no loop
 variable does not move with the loop: its advance is zero at every level. An op
 of the loop-tiling lowering always lists the variable of every level, so one that
-lists none is a compiler bug and raises (`strict_loop_vars`).
+lists none is a compiler bug and raises (`strict_loop_vars`). A variable count that
+differs from the loop depth raises too; both raise `LoopVariablePairingError`.
+
+In a committed loop the loop variable is the only thing that moves an address from
+trip to trip. A level's `tiled_dims` say which dims it tiles, but a looped op's
+ranges are already one tile, so the tiled dim's own symbol spans that tile and does
+not advance: a body temporary indexed by it alone is at the same addresses every
+trip, and `access_transfers` counts it once per trip. The cost features price each
+access of a looped op by `access_transfers`. A candidate tiling, which prices an op
+the solver has not put in a loop yet (its ranges still span the whole extent), reads
+the tiled symbols instead (`cost_features._candidate_loop_factor`).
 
 ## Editing a graph that holds loops
 
@@ -807,7 +819,7 @@ redirected by `_patch_consumers`: `NameSwapHandler` swaps the name,
 | File (under `torch_spyre/_inductor/`) | What it holds |
 |---|---|
 | `loop_node.py` | `LoopMember`, `LoopCarryRecord`, `LoopNode`, `OpsView`, `GuardedOperations`, the accessors, the edit helpers, `request_loop_nodes` / `build_pending_loop_nodes` / `collapse` (build nodes), `expand` (flatten) |
-| `loop_facts.py` | the read API: `LoopLevel`, `enclosing_loops`, `counted_loop_path`, `is_looped`, `shared_loop_depth`, `loop_depth`, `strict_loop_vars`, `read_advance`, `output_advance`, `advancing_levels` |
+| `loop_facts.py` | the read API: `LoopLevel`, `enclosing_loops`, `counted_loop_path`, `is_looped`, `shared_loop_depth`, `loop_depth`, `strict_loop_vars`, `read_advance`, `output_advance`, `advancing_levels`, `access_advance`, `access_transfers`, `repeating_levels` |
 | `loop_checker.py` | `check_loops`, `find_violations`, `LoopStructureError` |
 | `loop_carries.py` | `apply_loop_carries` |
 | `loop_scheduler.py` | `LoopSchedulerNode`, `_check_members`, the per-compile `Scheduler` patches, `SUPPORTED_RELEASES`, `loop_scheduler_supported`, `refuse_release` |

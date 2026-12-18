@@ -109,6 +109,13 @@ class LoopCarryRecord:
     storage_view: Any = field(default=None, compare=False, repr=False)
 
 
+def is_loop_carry_storage(op: Any) -> bool:
+    """True only for storage explicitly created as a counted-loop carry."""
+
+    record = getattr(op, "_loop_carry_record", None)
+    return isinstance(record, LoopCarryRecord) and record.storage_name == op.get_name()
+
+
 @dataclass(frozen=True)
 class LoopCountSource:
     """Where a loop whose trip count is read on the device finds that count.
