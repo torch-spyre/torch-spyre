@@ -80,7 +80,8 @@ from ..pass_utils import (
     origin_in_graph,
     try_device_coordinates,
 )
-from .utils import _op_num_cores, is_loop_carry_storage, storage_has_single_writer
+from ..loop_node import is_loop_carry_storage
+from .utils import _op_num_cores, storage_has_single_writer
 
 logger = get_inductor_logger("lx_relayout")
 _DESTINATION_PREFIX = "__spyre_lx_relayout__"

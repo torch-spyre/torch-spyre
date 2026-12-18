@@ -94,12 +94,26 @@ class LoopCarryRecord:
     initial value is a view of the storage (a transposed init), else None.
     ``loop_carries.apply_loop_carries`` uses it as the mutation target, as the
     splice did when it made the write in place itself.
+
+    The update need not rewrite the whole storage.  After
+    ``loop_carries.elide_loop_carry_self_copies`` removes a functional
+    scatter's identity clone, the declared update is that ``Scatter``, which
+    writes only the selected rows; the rest of the storage keeps its value
+    from the previous trip.  A consumer must not assume the update covers
+    every element.
     """
 
     storage_name: str
     update_name: str
     loop_origin: "torch.fx.Node | None" = None
     storage_view: Any = field(default=None, compare=False, repr=False)
+
+
+def is_loop_carry_storage(op: Any) -> bool:
+    """True only for storage explicitly created as a counted-loop carry."""
+
+    record = getattr(op, "_loop_carry_record", None)
+    return isinstance(record, LoopCarryRecord) and record.storage_name == op.get_name()
 
 
 @dataclass(frozen=True)
