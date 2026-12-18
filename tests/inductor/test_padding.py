@@ -2307,6 +2307,21 @@ class TestCoordinateMasking(unittest.TestCase):
             result.cpu(), torch.full((full, width), 1.5, dtype=dtype)
         )
 
+    def test_codegen_rejects_a_mask_padding_expects_but_it_drops(self) -> None:
+        # padding._drops_pointwise_mask copies the broadcast rule of
+        # superdsc._get_coordinate_mask. If they disagree, padding records the
+        # padding of a mask that codegen never applies, so codegen refuses.
+        full, half = full_half_stick(torch.float16)
+        x = torch.full((full, half), 3, dtype=torch.float16, device="spyre")
+        y = torch.full((full, 1), 2, dtype=torch.float16, device="spyre")
+        torch.compiler.reset()
+        compiled = torch.compile(lambda a, b: a / b, fullgraph=True, dynamic=False)
+        with patch.object(padding, "_drops_pointwise_mask", return_value=False):
+            with self.assertRaisesRegex(
+                InductorError, "_drops_pointwise_mask disagrees"
+            ):
+                compiled(x, y)
+
     @parametrize("dtype", COORD_MASK_DTYPES)
     @parametrize("half_sticks", [1, 5, 11])
     def test_division_by_broadcast_records_no_padding(self, dtype, half_sticks) -> None:

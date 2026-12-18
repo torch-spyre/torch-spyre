@@ -2883,6 +2883,20 @@ def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
             # than assuming 0 -- ops with their own constants shift it (see #4390).
             masking_const_id = len(constants)
             constants["samv-maskvalue"] = mask_value
+        elif (
+            not op_spec.is_reduction
+            and op_spec.op != BATCH_MATMUL_OP
+            and any(p > 0 for p in padding.values())
+        ):
+            # track_padding_value asked for this mask and recorded the output
+            # padding it gives, because padding._drops_pointwise_mask, its copy
+            # of the broadcast rule in _get_coordinate_mask, said codegen
+            # keeps it. Unmasked, the recorded padding would be wrong.
+            raise AssertionError(
+                f"{op_spec.op}: padding analysis expects a coordinate mask "
+                f"(value {mask_value}) that codegen drops; "
+                "padding._drops_pointwise_mask disagrees with _get_coordinate_mask"
+            )
 
     # Forward conv2d (#3284), like matmul, counts only the non-output args as
     # inputs. Depthwise conv2d (#3510) is a reduction that feeds its output
