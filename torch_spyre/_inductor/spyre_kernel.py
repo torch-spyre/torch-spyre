@@ -110,7 +110,6 @@ from .pass_utils import (
     is_restickify_coords,
     restickify_sweep_dim,
     alignment_coordinates,
-    loop_var_ranges_from_dim_hints,
     per_trip_index,
 )
 from .views import (
@@ -121,10 +120,11 @@ from .views import (
 )
 from .logging_utils import get_inductor_logger
 from .loop_facts import (
-    _loop_coefficient,
+    access_advance,
     advancing_levels,
     enclosing_loops,
     is_looped,
+    loop_variables,
     strict_loop_vars,
 )
 from .op_spec import (
@@ -1331,10 +1331,10 @@ class SpyreKernel(Kernel[CSEVariable]):
         ir_node = getattr(node, "node", None)
         if ir_node is None:
             return None
-        hinted = list(loop_var_ranges_from_dim_hints(ir_node))
-        if not hinted or len(hinted) != len(enclosing_loops(ir_node)):
+        variables = loop_variables(ir_node)
+        if not variables or len(variables) != len(enclosing_loops(ir_node)):
             return None
-        return hinted[level_idx] if level_idx < len(hinted) else None
+        return variables[level_idx] if level_idx < len(variables) else None
 
     @staticmethod
     def _host_dim_to_index_symbol(ir_node: Any, dim: int) -> sympy.Symbol:
@@ -1409,28 +1409,19 @@ class SpyreKernel(Kernel[CSEVariable]):
         """The advance read from the INDEX alone: each level's loop variable's
         coefficient in ``dep.index``, projected to device elements.
 
-        Level ``i``'s variable is the ``i``-th loop-variable hint of the op's
-        ``dim_hints`` (``loop_var_ranges_from_dim_hints``, outermost first), which
-        is what ``per_trip_index`` already reads; every op in a loop node that
-        indexes with a node's induction variable lists it there (measured on 1,545
-        ops, none disagrees). Returns ``None`` when the op lists no loop variable
-        (it is in a loop but nothing it indexes moves with it) or has no matching
-        dependency; otherwise the advance and the dependency it was read from. A
-        count of loop variables that differs from the loop depth leaves the pairing
-        of variable to level unknown, which nothing can guess: that raises.
+        Level ``i``'s variable and step are ``loop_facts``' (``loop_variables``,
+        ``access_advance``, outermost first). Returns ``None`` when the op lists no
+        loop variable (it is in a loop but nothing it indexes moves with it) or has
+        no matching dependency; otherwise the advance and the dependency it was read
+        from. ``access_advance`` raises ``LoopVariablePairingError`` when the
+        variables cannot be paired with the levels: a count that differs from the
+        loop depth, or an op the loop-tiling lowering made that lists none.
         """
         ir_node = self.current_node.node
-        hinted = list(loop_var_ranges_from_dim_hints(ir_node))
-        if not hinted:
+        variables = loop_variables(ir_node)
+        # A strict op that lists none goes on, for access_advance to refuse.
+        if not variables and not strict_loop_vars(ir_node):
             return None
-        if len(hinted) != len(enclosing_loops(ir_node)):
-            # Level i's variable is the i-th hint only if there is one hint per
-            # level.
-            raise RuntimeError(
-                f"{ir_node.get_operation_name()} lists {len(hinted)} loop "
-                f"variable(s) for {len(enclosing_loops(ir_node))} loop level(s): its "
-                "advances cannot be read from the index"
-            )
         reads_writes = self._tile_advance_read_writes(ir_node)
         if is_input:
             scheduler = getattr(V.graph, "scheduler", None)
@@ -1453,8 +1444,8 @@ class SpyreKernel(Kernel[CSEVariable]):
         # An indirect index operand has its own check, _check_indirect_index_step.
         is_indirect_index = name in (self.indirect_var_names() or ())
         total: "sympy.Expr" = sympy.S.Zero
-        for level, variable in enumerate(hinted):
-            coefficient = _loop_coefficient(dep.index, variable)
+        steps = access_advance(ir_node, dep)
+        for level, coefficient in enumerate(steps):
             if coefficient == 0:
                 continue
             if not is_indirect_index:
