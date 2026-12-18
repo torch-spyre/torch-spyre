@@ -2915,9 +2915,17 @@ def to_dtype(x, dst_dtype, use_compute_types=True, *, skip_trunc=False):
         as_float = to_dtype(x, torch.float32, use_compute_types)
         return to_dtype(as_float, dst_dtype, use_compute_types)
 
-    # A cast to bool tests against zero rather than converting a value.
-    if src_dtype in integer and dst_dtype == torch.bool:
-        return lower_ne_scalar(x, 0)
+    # A cast to bool tests against zero rather than converting a value. The device
+    # would keep a float as it is, but logical_and multiplies its operands and
+    # logical_or takes their maximum, which are right only for 0 and 1.
+    if dst_dtype == torch.bool:
+        if src_dtype in float16_format:
+            # NaN is True, but the device's fp16 compare finds NaN != 0 false. It
+            # finds NaN == 0 false too, so negate that. An fp32 inf that was
+            # converted to fp16 is a NaN here as well.
+            return lower_eq_scalar(lower_eq_scalar(x, 0), 0)
+        if src_dtype == torch.float32 or src_dtype in integer:
+            return lower_ne_scalar(x, 0)
 
     # Check if conversion is supported by backend
     if not DtypeOpTable.is_supported(src_dtype, dst_dtype):
@@ -3749,6 +3757,32 @@ lower_gt_tensor, lower_gt_scalar = _register_cmp_lowerings("gt", "gt")
 lower_ge_tensor, lower_ge_scalar = _register_cmp_lowerings("ge", "ge")
 
 
+def _register_logical_lowering(aten_packet):
+    """Register a two-operand logical op that converts its operands with to_dtype.
+
+    The stock lowering converts them to bool with Inductor's own cast, which
+    bypasses the test against zero in ``to_dtype``.
+    """
+    stock = lowering.lowerings[aten_packet.default]
+
+    @register_spyre_lowering(
+        aten_packet.default,
+        name=aten_packet.__name__,
+        type_promotion_kind=None,
+        override_return_dtype=torch.bool,
+    )
+    def _logical(x, y):
+        if _is_host_cmp(x, y):
+            return stock(x, y)
+        return stock(_convert_to_dtype(x, torch.bool), _convert_to_dtype(y, torch.bool))
+
+    return _logical
+
+
+lower_logical_and = _register_logical_lowering(torch.ops.aten.logical_and)
+lower_logical_or = _register_logical_lowering(torch.ops.aten.logical_or)
+
+
 @register_spyre_lowering(torch.ops.spyre.qfp8ch)
 def lower_qfp8ch(x):
     """
@@ -3901,6 +3935,17 @@ def lower_prod_dim(x, dim, keepdim=False):
     return with_int_as_float32(_prod_dim_impl, x, out_dtype=torch.int64)
 
 
+def _realized_fp16_to_bool(x):
+    """Cast to bool an fp16 buffer realized inside a lowering.
+
+    The cast is two compares. split_multi_ops cannot split them once they are fused
+    over a buffer that has no FX node, so the first one gets its own buffer.
+    """
+    is_zero = lower_eq_scalar(x, 0)
+    is_zero.realize()
+    return lower_eq_scalar(is_zero, 0)
+
+
 @register_spyre_lowering(torch.ops.aten.any.dim, type_promotion_kind=None)
 @register_spyre_lowering(torch.ops.aten.any.dims, type_promotion_kind=None)
 def lower_any_dim(x, dim, keepdim=False):
@@ -3919,7 +3964,7 @@ def lower_any_dim(x, dim, keepdim=False):
         **kwargs,
     )
     result.realize()
-    return to_dtype(result, torch.bool)
+    return _realized_fp16_to_bool(result)
 
 
 @register_spyre_lowering(torch.ops.aten.any.default, type_promotion_kind=None)
@@ -3935,7 +3980,7 @@ def lower_any_def(x):
         **kwargs,
     )
     result.realize()
-    return to_dtype(result, torch.bool)
+    return _realized_fp16_to_bool(result)
 
 
 # ============================================================================
