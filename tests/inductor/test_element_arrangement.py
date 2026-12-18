@@ -31,10 +31,10 @@ from unittest import mock
 import pytest
 import sympy
 import torch
-from torch._dynamo.exc import BackendCompilerFailed
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.exc import InductorError
 from torch._inductor.ir import ComputedBuffer, Pointwise
+from torch._inductor.utils import fresh_cache
 from torch._inductor.virtualized import V
 from torch_spyre._C import (
     ElementArrangement,
@@ -43,6 +43,8 @@ from torch_spyre._C import (
 )
 from torch_spyre._inductor.constants import DEVICE_NAME
 from torch_spyre._inductor.dtype_ops import DtypeOpTable
+from torch_spyre._inductor import config as spyre_config
+from torch_spyre._inductor import element_arrangement
 from torch_spyre._inductor.element_arrangement import validate_ops
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.propagate_hints import spyre_hint
@@ -841,6 +843,38 @@ def test_staggered_into_fresh_allocation(program, conversion):
     assert torch.equal(restored.cpu(), round_trip(a, b))
 
 
+@pytest.mark.parametrize("conversion", list(_STAGGERING_CONVERSIONS))
+def test_staggered_index_copy_into_fresh_allocation(conversion):
+    """index_copy_ of a converted tensor into a fresh empty keeps the arrangement.
+
+    The value the mutation writer stores (``convert(a)``) is computed after the
+    ``empty`` allocation, so the allocation is laid out only at that writer,
+    once the value carries its arrangement (issue #6462). Before that deferral
+    the allocation was tagged STANDARD while the writer stored staggered data,
+    and the mis-tagged rows read back wrong. A permutation index writes every
+    row, so the whole allocation is defined and the comparison is exact.
+    """
+    dtype, convert, expected_ea, restore = _STAGGERING_CONVERSIONS[conversion]
+    a = _small_int_fp16((4, 64), 7).to(dtype)
+    idx = torch.tensor([3, 0, 2, 1])
+
+    def fn(a, idx):
+        src = convert(a)
+        out = torch.empty_like(src)
+        out.index_copy_(0, idx, src)
+        return out
+
+    out = torch.compile(fn)(a.to(DEVICE_NAME), idx.to(DEVICE_NAME))
+    assert_ea(out, expected_ea)
+
+    def round_trip(a, idx):
+        return restore(fn(a, idx))
+
+    restored = torch.compile(round_trip)(a.to(DEVICE_NAME), idx.to(DEVICE_NAME))
+    assert_ea(restored, ElementArrangement.STANDARD)
+    assert torch.equal(restored.cpu(), round_trip(a, idx))
+
+
 _WHOLE_STICK_DIM_PROGRAMS = {
     # Width 100 is not a multiple of 64, but each write covers the whole stick dim.
     "dl16_to_fp32_cat_rows": (
@@ -985,42 +1019,58 @@ def test_staggered_write_with_orderless_reads(program):
     assert torch.equal(restored.cpu(), round_trip(a, b, idx))
 
 
-@expects_raise
-def test_pad_of_staggered_with_odd_fp32_sticks_raises():
-    """A DL16_TO_FP32 stick dim of 3 fp32 sticks has no room for its last pair."""
+def test_pad_of_staggered_with_odd_fp32_sticks():
+    """A DL16_TO_FP32 stick dim of 3 fp32 sticks has no room for its last pair.
+
+    The pad's writes cannot keep the stagger, so its output stays STANDARD and the
+    staggered source is shuffled back first.
+    """
     a = _small_int_fp16((4, 96), 7)
 
     def fn(a):
         return torch.nn.functional.pad(a.float(), (0, 0, 0, 4))
 
-    with pytest.raises(InductorError, match="not whole units"):
-        torch.compile(fn)(a.to(DEVICE_NAME))
+    torch._dynamo.reset()
+    result = torch.compile(fn)(a.to(DEVICE_NAME))
+    assert_ea(result, ElementArrangement.STANDARD)
+    assert torch.equal(result.cpu(), fn(a))
 
 
-@expects_raise
-def test_cat_of_staggered_and_standard_raises():
-    """One allocation cannot hold a staggered and a STANDARD writer."""
+@pytest.mark.parametrize("staggered_first", [True, False])
+def test_cat_of_staggered_and_standard(staggered_first):
+    """A staggered and a STANDARD writer leave the allocation STANDARD.
+
+    One allocation cannot be tagged with an arrangement only some writers store,
+    so the staggered source is shuffled to STANDARD before the write.
+    """
     a = _small_int_fp16((4, 64), 7)
-    c = torch.ones(4, 64, dtype=torch.float32)
+    c = _small_int_fp16((4, 64), 5, base=10).float()
 
     def fn(a, c):
-        return torch.cat([a.float(), c])
+        parts = [a.float(), c] if staggered_first else [c, a.float()]
+        return torch.cat(parts)
 
-    with pytest.raises(InductorError, match="mixed element arrangements"):
-        torch.compile(fn)(a.to(DEVICE_NAME), c.to(DEVICE_NAME))
+    torch._dynamo.reset()
+    result = torch.compile(fn)(a.to(DEVICE_NAME), c.to(DEVICE_NAME))
+    assert_ea(result, ElementArrangement.STANDARD)
+    assert torch.equal(result.cpu(), fn(a, c))
 
 
-@expects_raise
-def test_pad_of_staggered_inside_stick_pair_raises():
-    """A pad that splits DL16_TO_FP32 stick pairs cannot keep the stagger."""
+def test_pad_of_staggered_inside_stick_pair():
+    """A pad that splits DL16_TO_FP32 stick pairs cannot keep the stagger.
+
+    The output stays STANDARD and the staggered source is shuffled back first.
+    """
     a = _small_int_fp16((4, 64), 7)
 
     def fn(a):
         # Width 128 leaves room for whole pairs; both fills and the copy split one.
         return torch.nn.functional.pad(a.float(), (32, 32))
 
-    with pytest.raises(InductorError, match="not whole units"):
-        torch.compile(fn)(a.to(DEVICE_NAME))
+    torch._dynamo.reset()
+    result = torch.compile(fn)(a.to(DEVICE_NAME))
+    assert_ea(result, ElementArrangement.STANDARD)
+    assert torch.equal(result.cpu(), fn(a))
 
 
 @pytest.mark.parametrize("tokens", [1, 64])
@@ -1047,6 +1097,105 @@ def test_fp32_reduction_cast_into_matmul(tokens, fp16):
     m = torch.randint(-1, 2, (128, 128)).to(fp16)
     result = torch.compile(fn)(y.to(DEVICE_NAME), w.to(DEVICE_NAME), m.to(DEVICE_NAME))
     torch.testing.assert_close(result.cpu(), fn(y, w, m), rtol=0, atol=0)
+
+
+def _ternary(shape, seed):
+    # Values in {-1, 0, 1}: a matmul over K <= 128 sums to an integer of
+    # magnitude <= 128, exact in bf16 and DLFloat16.
+    g = torch.Generator().manual_seed(seed)
+    return torch.randint(-1, 2, shape, generator=g).float()
+
+
+def _one_hot_rows(rows, cols, seed):
+    # One 1 per row, so x @ y selects rows of y and keeps its values exact.
+    g = torch.Generator().manual_seed(seed)
+    picks = torch.randint(0, cols, (rows,), generator=g)
+    return torch.nn.functional.one_hot(picks, cols).float()
+
+
+# K and N on and off whole 64-element sticks. An N of whole sticks lets the output
+# keep a staggered y's order; otherwise y is shuffled first.
+_MATMUL_KN = [(128, 128), (100, 128), (128, 100), (128, 65)]
+
+
+@pytest.mark.parametrize("k, n", _MATMUL_KN, ids=lambda v: str(v))
+@pytest.mark.parametrize(
+    "x_staggered, y_staggered",
+    [(True, False), (False, True), (True, True)],
+    ids=["staggered_x", "staggered_y", "staggered_both"],
+)
+@pytest.mark.parametrize(
+    "fp16", DtypeOpTable.fp16_types(), ids=lambda dt: str(dt).replace("torch.", "")
+)
+def test_matmul_of_staggered_operands(x_staggered, y_staggered, k, n, fp16):
+    """A matmul reads an on-device fp32 -> fp16 cast as either operand.
+
+    A staggered x is shuffled, and a staggered y is read in place when N is whole
+    sticks, the output then keeping y's order.
+    """
+    torch._dynamo.reset()
+    x32, y32 = _ternary((64, k), 0), _ternary((k, n), 1)
+    x = x32 if x_staggered else x32.to(fp16)
+    y = y32 if y_staggered else y32.to(fp16)
+
+    def fn(x, y):
+        return x.to(fp16) @ y.to(fp16)
+
+    result = torch.compile(fn, dynamic=False)(x.to(DEVICE_NAME), y.to(DEVICE_NAME))
+    in_place = y_staggered and n % 64 == 0
+    assert_ea(
+        result,
+        ElementArrangement.FP32_TO_DL16 if in_place else ElementArrangement.STANDARD,
+    )
+    assert torch.equal(result.cpu(), (x32 @ y32).to(fp16))
+
+
+@pytest.mark.parametrize("k", [128, 100])
+def test_matmul_of_a_staggered_value_with_itself(k):
+    """s @ s on one staggered buffer: shuffling it for x shuffles y too."""
+    torch._dynamo.reset()
+    s32 = _ternary((k, k), 2)
+
+    def fn(s):
+        s16 = s.to(torch.float16)
+        return s16 @ s16
+
+    result = torch.compile(fn, dynamic=False)(s32.to(DEVICE_NAME))
+    assert_ea(result, ElementArrangement.STANDARD)
+    assert torch.equal(result.cpu(), (s32 @ s32).half())
+
+
+# Consumers of x @ y_staggered, an output in y's staggered order. x selects rows of
+# y, so every value stays exact.
+_STAGGERED_MATMUL_CONSUMERS = {
+    "add_broadcast": lambda out, x, p: out + x[:, :1],
+    "sum_along_stick": lambda out, x, p: out.sum(-1),
+    "upcast": lambda out, x, p: out.float() * 2,
+    "matmul_as_x": lambda out, x, p: out @ p,
+    "matmul_as_y": lambda out, x, p: p[: out.shape[0], : out.shape[0]] @ out,
+    "bmm_as_y": lambda out, x, p: torch.bmm(
+        torch.stack([x, x]), torch.stack([out, out])
+    ),
+}
+
+
+@pytest.mark.parametrize("program", list(_STAGGERED_MATMUL_CONSUMERS))
+def test_consumers_of_matmul_output_in_staggered_order(program):
+    """The op reading a matmul output that keeps y's staggered order."""
+    torch._dynamo.reset()
+    consume = _STAGGERED_MATMUL_CONSUMERS[program]
+    x = _one_hot_rows(64, 64, 3).half()
+    y32 = _ternary((64, 128), 4)
+    p = _one_hot_rows(128, 128, 5).half()
+
+    def fn(x, y, p):
+        return consume(x @ y.to(torch.float16), x, p)
+
+    result = torch.compile(fn, dynamic=False)(
+        x.to(DEVICE_NAME), y32.to(DEVICE_NAME), p.to(DEVICE_NAME)
+    )
+    expected = consume(x.float() @ y32, x.float(), p.float())
+    assert torch.equal(result.cpu().float(), expected.float())
 
 
 @pytest.mark.parametrize("n", [1, 8, 33, 100])
@@ -2060,6 +2209,36 @@ class TestEAShuffle:
             tol=self._STICK_REDUCTION_TOL.get(program),
         )
 
+    @expects_raise
+    @_FP16
+    @pytest.mark.parametrize(
+        "ea", [EA.DL16_TO_FP32, EA.FP32_TO_DL16], ids=["dl16_to_fp32", "fp32_to_dl16"]
+    )
+    @pytest.mark.parametrize("validate", [True, False], ids=["validate", "no_validate"])
+    def test_unshuffled_staggered_stick_reduction_is_refused(self, validate, ea, fp16):
+        """A stick reduction that reads padding lanes is refused, not miscompiled.
+
+        With the shuffle pass's stick-reduction rule disabled, the sum reaches
+        codegen over a staggered stick of 100 elements. It must be refused with
+        ``SPYRE_VALIDATE_OP_SPECS`` on or off. A fresh cache keeps a program compiled
+        with the rule from being reused, as the cache key does not see the patch.
+        """
+        with (
+            fresh_cache(),
+            mock.patch.object(
+                element_arrangement, "_staggered_stick_reductions", return_value=set()
+            ),
+            mock.patch.object(spyre_config, "validate_op_specs", validate),
+            pytest.raises(InductorError, match="reads padding lanes"),
+        ):
+            self._check(
+                self._cast_then(lambda x, y: x.sum(dim=-1)),
+                (4, 100),
+                fp16,
+                ea,
+                reset_dynamo=True,
+            )
+
     SCAN_PROGRAMS = {
         "scan": lambda x, y: torch.ops.spyre.non_zero_pos_to_idx(
             x.to(y.dtype), 0, -1.0
@@ -2067,7 +2246,7 @@ class TestEAShuffle:
         "scan_fused": lambda x, y: torch.ops.spyre.non_zero_pos_to_idx(
             x.to(y.dtype) * 2, 0, -1.0
         )
-        + 1,
+        + 1.0,
     }
 
     @_FP16
@@ -2164,31 +2343,22 @@ class TestEAShuffle:
 
         self._check(fn, shape, fp16, ea=EA.FP32_TO_DL16, reset_dynamo=True)
 
-    # The two do not overlap: @expects_raise only tags the test so the
-    # LX-planning suite does not copy it (the rejection fires before the second
-    # op that suite appends); the pytest.raises below is what asserts the
-    # rejection. Generated tests get both from the ``expect_raise`` PARAMS key
-    # (test_inductor_ops.py); a hand-written test must say them separately.
-    @expects_raise
     @_FP16
     def test_ea_shuffle_of_sliced_operand_one_row(self, fp16):
-        """One row leaves no dim to move the fp32 stick onto, so it is rejected.
+        """One row of a sliced staggered operand matches the CPU.
 
-        TODO(#5556): restickify the staggered tensor itself, so a slice of it
-        can be read back; until then this fails at compile time, not with wrong
-        values.
+        With one row there is no other dim to move the fp32 stick onto, so it
+        used to be rejected ("no mechanism to resolve stick incompatibility",
+        TODO(#5556)). A staggered operand is now shuffled back to STANDARD before
+        a restickify reads it, so the slice compiles and is read back correctly.
         """
-        with pytest.raises(
-            (InductorError, BackendCompilerFailed),
-            match="no mechanism to resolve stick incompatibility",
-        ):
-            self._check(
-                lambda x, y: x.to(y.dtype)[:, 32:96] + y[:, 32:96],
-                (1, 128),
-                fp16,
-                ea=EA.FP32_TO_DL16,
-                reset_dynamo=True,
-            )
+        self._check(
+            lambda x, y: x.to(y.dtype)[:, 32:96] + y[:, 32:96],
+            (1, 128),
+            fp16,
+            ea=EA.FP32_TO_DL16,
+            reset_dynamo=True,
+        )
 
     @expects_raise
     @_FP16

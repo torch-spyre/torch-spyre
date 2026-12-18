@@ -84,7 +84,10 @@ problem. The leg sizes the pool to the selection (`sendnn_bench.py scale`, one
 replica per shard, floored at 2 and capped by `SENDNN_MAX_REPLICAS`) and each shard
 claims a replica by label, so two shards never measure on one card — which would
 perturb both. Operators stay in one shard: they are a single suite invocation
-however many are selected.
+however many are selected. Once the last shard is done a final job shrinks the
+pool back to the manifest's floor (`sendnn_bench.py shrink`), so a wide selection
+does not leave its surplus cards checked out; it stands down while any replica is
+still claimed, so a concurrent run keeps the card it is measuring on.
 
 The cap is a guard, not a quota grant. Cards come from the shared `spyre-x1` claim
 and the `dev` Kueue queue, so replicas above what that queue admits sit `Pending`
