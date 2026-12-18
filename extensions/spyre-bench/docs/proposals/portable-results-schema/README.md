@@ -15,6 +15,10 @@ this folder holds the machine-readable parts so reviewers can validate against t
 | `examples/well-known-names.json` | seed `DimensionRegistry` — canonical names and aliases, so one dimension is not spelled three ways |
 | `examples/resolved/*.json` | **what spyre-bench emits** for three of the above: the ingest-ready `benchmarks` rows, so input and output can be read side by side |
 
+**A team uploads the `BenchmarkResults` file — never a `resolved/` one.** The resolved rows are an
+internal intermediate that spyre-bench produces; they are in this folder so reviewers can check the
+correspondence, not as something anyone authors.
+
 ## Where `run.repeat_count` comes from
 
 A common first question: the repeats envelope has no `run.repeat_count`, because a producer **cannot

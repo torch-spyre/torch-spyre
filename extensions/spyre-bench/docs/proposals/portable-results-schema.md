@@ -101,6 +101,41 @@ conversion step is where it already happens. Both routes end at **one** format, 
 shape to validate, a single resolver into ingest rows, and nothing downstream that has to know which
 route a file took.
 
+### What a team uploads
+
+**`BenchmarkResults`.** That is the only file a producing team ever writes or attaches. spyre-bench
+resolves it — merging `defaults` into each case, deriving each `name`, folding repeats — into the
+generic `benchmarks` rows the ingest already takes.
+
+```text
+BenchmarkResults  ──spyre-bench resolves──>  {"benchmarks": [...]}  ──>  seal  ──>  upload
+(what a team writes)                         (internal intermediate)
+```
+
+The resolved rows are shown in `portable-results-schema/examples/resolved/` **for review only**, so
+the correspondence can be checked. A team neither writes nor uploads one.
+
+Resolution belongs in spyre-bench rather than in each team's script, for two reasons that matter:
+
+- **Name derivation must be one implementation.** If every team derives its own names, they drift
+  from the props they are supposed to describe, and the guarantee that a name cannot contradict its
+  props is lost.
+- **`run.repeat_count` must not be self-reported.** It is trustworthy only because the resolver
+  counts the cases that folded; this is why the schema forbids `run.*` in an authored file.
+
+#### Neither upload path accepts the envelope yet
+
+Worth stating plainly, because it is the actual work item:
+
+- The ingest's `offline.benchmark_entries` requires a top-level `{"benchmarks": [...]}` list and
+  **refuses** a `BenchmarkResults` file outright.
+- The dashboard's `_json_kind` sniffer tests for `kind == "Result"` with a `bench/` apiVersion, then
+  for a `benchmarks` list. An envelope matches neither, so it falls through to the `vllm` default
+  and is **misclassified**, silently.
+
+So the minimum to make the envelope uploadable is: the resolver, plus one `_json_kind` branch that
+recognises `kind: BenchmarkResults`. Until both exist, the only uploadable form is the resolved one.
+
 ### Who performs the conversion is a deployment choice, not a schema one
 
 The same file is the target in all three cases, so this can be decided per team and changed later:
