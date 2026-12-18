@@ -1301,6 +1301,14 @@ def spyre__local_scalar_dense(self):
     return self.cpu().item()
 
 
+def _is_fp32_held_index(t: torch.Tensor) -> bool:
+    """``t`` is an fp32-held int32 index: see ``is_fp32_held_index``."""
+    # Imported here: torch_spyre._inductor imports this module's package.
+    from torch_spyre._inductor.constants import is_fp32_held_index
+
+    return is_fp32_held_index(t.dtype, t.device_tensor_layout().device_dtype)
+
+
 @torch.library.register_kernel("aten::_copy_from", ["spyre"])
 def spyre__copy_from(self, dst, non_blocking=False):
     if self.numel() == 0:
@@ -1334,9 +1342,23 @@ def spyre__copy_from(self, dst, non_blocking=False):
     # Fix: restickify (or apply the reverse conversion) when
     # self.device_tensor_layout().element_arrangement is not STANDARD before
     # calling copy_tensor. The information is already available at this point.
-    if (self.device.type == "cpu" and dst.device.type == "spyre") or (
-        self.device.type == "spyre" and dst.device.type == "cpu"
-    ):
+    if self.device.type == "spyre" and dst.device.type == "cpu":
+        if dst.dtype == torch.int32 and _is_fp32_held_index(self):
+            # An index held in fp32 on the device (host int32, as the result of
+            # spyre::non_zero_pos_to_idx): the D2H conversion table has no
+            # fp32 -> int32 pair, so read it as fp32 and cast on the host.
+            # Remove this host copy once the backend supports the pair:
+            # deeptools#5086
+            # Always blocking, even for non_blocking=True: the cast below reads
+            # tmp on the host at once, so the stream is synchronised here. Slow
+            # in a hot loop: read such an index back once, not per step.
+            tmp = torch.empty(dst.shape, dtype=torch.float32)
+            copy_tensor(self, tmp, False)
+            dst.copy_(tmp.to(torch.int32))
+            return dst
+        copy_tensor(self, dst, non_blocking)
+        return dst
+    if self.device.type == "cpu" and dst.device.type == "spyre":
         copy_tensor(self, dst, non_blocking)
         return dst
     elif self.device.type == "spyre" and self.device == dst.device:
@@ -1360,6 +1382,27 @@ def spyre__copy_from(self, dst, non_blocking=False):
         ):
             cpu_tmp = self.to("cpu")
             copy_tensor(cpu_tmp, dst, non_blocking)
+        elif (
+            dst.dtype == torch.int32
+            and _is_fp32_held_index(self)
+            and not _is_fp32_held_index(dst)
+        ):
+            # An index held in fp32 on the device (host int32) copied into an
+            # ordinary int32 tensor: the d2d kernel moves the bits without
+            # converting, so they would be read back as int32 garbage. Convert on
+            # the host (the D2D read above casts fp32 -> int32), as for a view at
+            # an offset below. Remove with the host cast above: deeptools#5086.
+            cpu_tmp = self.to("cpu")
+            if (
+                dst.storage_offset() == 0
+                and dst.is_contiguous()
+                and dst.shape == self.shape
+            ):
+                copy_tensor(cpu_tmp, dst, non_blocking)
+            else:
+                torch.ops.spyre.copy_from_d2d(
+                    cpu_tmp.to(self.device), dst, 0, dst.storage_offset()
+                )
         elif not _d2d_offset_is_stick_aligned(self.storage_offset(), self.dtype):
             # The d2d kernel cannot read from an offset inside a stick (e.g.
             # ``x[1]`` of a 1-D tensor, issue #4329), but the D2H DMA honors
