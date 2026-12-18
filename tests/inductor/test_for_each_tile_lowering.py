@@ -3260,6 +3260,12 @@ class TestDrainMaterialization(unittest.TestCase):
             broken = dataclasses.replace(record, storage_name="not_the_storage")
             with mock.patch.object(storage, "_loop_carry_record", broken):
                 self.assertEqual(self._validate(graph), {})
+        with self.subTest("scatter update"):
+            # A partial-write update (what elide_loop_carry_self_copies leaves)
+            # is not proven safe LX-resident, so it keeps the HBM carry.
+            self.assertIsInstance(update, ir.ComputedBuffer)
+            with mock.patch.object(update, "data", mock.Mock(spec=ir.Scatter)):
+                self.assertEqual(self._validate(graph), {})
         # An update two loops deep: test_no_drain_plan_for_an_update_two_levels_deep.
         with self.subTest("storage is itself a loop member"):
             from torch_spyre._inductor.loop_node import LoopMember
