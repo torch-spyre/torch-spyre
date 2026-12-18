@@ -16,7 +16,7 @@
 import math
 from collections.abc import Collection, Mapping, Sequence
 from sympy import Expr, Symbol
-from typing import Any, Optional
+from typing import Optional
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import (
@@ -35,7 +35,7 @@ from torch_spyre._inductor.loop_facts import (
     output_advances_anywhere,
     read_advances_anywhere,
 )
-from torch_spyre._inductor.loop_node import LoopCarryRecord, all_ops, flat_view
+from torch_spyre._inductor.loop_node import all_ops, flat_view
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.pass_utils import (
     PerCoreView,
@@ -46,13 +46,6 @@ from torch_spyre._inductor.pass_utils import (
 )
 from torch._inductor.ir import MutationLayoutSHOULDREMOVE, ComputedBuffer
 from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
-
-
-def is_loop_carry_storage(op: Any) -> bool:
-    """True only for storage explicitly created as a counted-loop carry."""
-
-    record = getattr(op, "_loop_carry_record", None)
-    return isinstance(record, LoopCarryRecord) and record.storage_name == op.get_name()
 
 
 # Op outputs NOT eligible for LX-pinning; every other op is eligible by
