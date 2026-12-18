@@ -509,6 +509,54 @@ class OffsetMutationPinTest(TestCase):
 
 
 @unittest.skipUnless(HAS_ORTOOLS, "default cpsat layout_solver needs ortools")
+class TestPartialLxReadOfAnInput(TestCase):
+    """``has_partial_lx_read`` applies the post-solve ownership judge's rule
+    (``is_partial_lx_read``) to a buffer's reads, so the residency gate refuses
+    what the judge would refuse after the solve (issue #6905)."""
+
+    d0, d1 = sympy.symbols("d0 d1", integer=True, nonnegative=True)
+    s15 = sympy.Symbol("s15", integer=True, positive=True)
+
+    def _graph(self, size, reads):
+        from torch._inductor.dependencies import ReadWrites
+        from torch.utils._ordered_set import OrderedSet
+
+        op = SimpleNamespace(
+            get_read_writes=lambda: ReadWrites(
+                OrderedSet(reads), OrderedSet(), OrderedSet()
+            )
+        )
+        layout = SimpleNamespace(size=size)
+        return SimpleNamespace(
+            operations=[op],
+            try_get_buffer=lambda _name: SimpleNamespace(layout=layout),
+        )
+
+    def _read(self, name="w"):
+        index = 128 * self.d0 + self.d1
+        return MemoryDep(name, index, (self.d0, self.d1), (512, 128))
+
+    def test_a_whole_read_of_a_declared_dim_at_its_maximum_is_partial(self):
+        from torch_spyre._inductor.scratchpad.utils import has_partial_lx_read
+
+        # The read covers 512 rows; the buffer has s15 (declared, max 512): the
+        # judge cannot prove the two equal, so it calls the read partial.
+        graph = self._graph([self.s15, 128], [self._read()])
+        self.assertTrue(has_partial_lx_read(graph, "w"))
+
+    def test_a_whole_read_of_a_static_buffer_is_not_partial(self):
+        from torch_spyre._inductor.scratchpad.utils import has_partial_lx_read
+
+        graph = self._graph([512, 128], [self._read()])
+        self.assertFalse(has_partial_lx_read(graph, "w"))
+
+    def test_reads_of_other_buffers_are_not_considered(self):
+        from torch_spyre._inductor.scratchpad.utils import has_partial_lx_read
+
+        graph = self._graph([self.s15, 128], [self._read("other")])
+        self.assertFalse(has_partial_lx_read(graph, "w"))
+
+
 class TestBackGapProducingBufferExclusion(TestCase):
     """A cat whose internal seam is not stick-aligned (an 8-wide piece next
     to a 120-wide one, seam at column 8 of a 64-element stick) must be

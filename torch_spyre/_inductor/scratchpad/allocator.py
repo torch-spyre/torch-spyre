@@ -117,6 +117,7 @@ from torch_spyre._inductor.scratchpad.utils import (
     dep_has_constant_offset,
     get_op_pointwise_inputs,
     buffer_not_read_in_full,
+    has_partial_lx_read,
     is_empty_tiled_layout,
     get_ncores_for_buffers,
     _is_tiled_advancing,
@@ -1752,7 +1753,7 @@ class ScratchpadAllocator:
             return "extern kernel user or live across extern kernel"
         if not GraphEditor.all_uses_are_rewritable(graph, uses):
             return "use is not rewritable to the clone"
-        if buffer_not_read_in_full(graph, name):
+        if buffer_not_read_in_full(graph, name) or has_partial_lx_read(graph, name):
             return "partial/offset read"
         if _read_after_mutation(graph, name, uses):
             return "read after in-place mutation"

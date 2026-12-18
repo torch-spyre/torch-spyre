@@ -537,6 +537,31 @@ def _get_buffer_user_deps(
     return buf_user_deps
 
 
+def has_partial_lx_read(graph: GraphLowering, name: str) -> bool:
+    """True if some op reads ``name`` in a way the post-solve ownership judge
+    (:func:`get_ncores_for_buffers`, through ``lx_relayout.is_partial_lx_read``)
+    calls partial.
+
+    The residency gate's own full-read check, :func:`buffer_not_read_in_full`,
+    reads a declared ``dynamic=`` dimension at its declared maximum; the judge
+    does not, so a whole read of such a buffer passes the gate and is refused
+    after the solve, failing the compile. The graph-input gate asks this too, so
+    it never admits what the judge will refuse. (Unifying the two is #7370.)
+    """
+    from .lx_relayout import is_partial_lx_read
+
+    producer = graph.try_get_buffer(name)
+    for op in all_ops(graph.operations):
+        for dep in op_read_writes(op).reads:
+            if (
+                isinstance(dep, MemoryDep)
+                and dep.name == name
+                and is_partial_lx_read(producer, dep)
+            ):
+                return True
+    return False
+
+
 def _op_num_cores(op: Operation) -> int:
     """Cores implied by symbol-keyed ownership (defaults to one)."""
     ownership = getattr(op, "iteration_space_ownership", None)

@@ -858,24 +858,37 @@ class TestForEachTileE2E(_DynamoResetTestCase):
         reasons: dict[str, set] = {}
         built: dict[str, int | None] = {}
         orig_reason = ScratchpadAllocator._input_residency_reason
-        orig_build = CoOptimizingAllocator._build_cd_bound_buffers
+        orig_cd_build = CoOptimizingAllocator._build_cd_bound_buffers
+        orig_build = ScratchpadAllocator._build_bound_buffers
 
         def record_reason(self, graph, name, uses, **kwargs):
             reason = orig_reason(self, graph, name, uses, **kwargs)
             reasons.setdefault(name, set()).add(reason)
             return reason
 
-        def record_build(self, *args, **kwargs):
-            buffers = orig_build(self, *args, **kwargs)
-            built.update({b.name: getattr(b, "served_reads", None) for b in buffers})
-            return buffers
+        def recorder(orig):
+            def record_build(self, *args, **kwargs):
+                buffers = orig(self, *args, **kwargs)
+                built.update(
+                    {b.name: getattr(b, "served_reads", None) for b in buffers}
+                )
+                return buffers
+
+            return record_build
 
         torch._dynamo.reset()
         with (
             config.patch(lx_planning=True),
             patch.object(ScratchpadAllocator, "_input_residency_reason", record_reason),
+            # The joint planner builds its buffers here, the placement-only
+            # ladder (CO_OPTIMIZING_LX_PLANNING=0) in _build_bound_buffers.
             patch.object(
-                CoOptimizingAllocator, "_build_cd_bound_buffers", record_build
+                CoOptimizingAllocator,
+                "_build_cd_bound_buffers",
+                recorder(orig_cd_build),
+            ),
+            patch.object(
+                ScratchpadAllocator, "_build_bound_buffers", recorder(orig_build)
             ),
         ):
             compiled = torch.compile(
@@ -895,8 +908,8 @@ class TestForEachTileE2E(_DynamoResetTestCase):
         # arg1_1 is pool (inputs in call order).
         self.assertIn("arg1_1", reasons, "the planner never judged pool")
         self.assertNotIn("no consumer reads it from LX", reasons["arg1_1"])
-        # The joint planner built pool's buffer: one flat use, read on each of
-        # the loop's 4 trips, less the clone-in.
+        # The planner built pool's buffer: one flat use, read on each of the
+        # loop's 4 trips, less the clone-in.
         self.assertEqual(built.get("arg1_1"), 3)
 
     def test_cat_in_body_read_through_restickify(self):
