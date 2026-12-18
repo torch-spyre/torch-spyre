@@ -102,7 +102,12 @@ from .constants import BATCH_MATMUL_FP8_OP, BATCH_MATMUL_OP, STAGGERED_EAS
 from .errors import Unsupported
 from .ir import FixedTiledLayout
 from .logging_utils import get_inductor_logger
-from .loop_facts import enclosing_loops, is_looped, read_advances_anywhere
+from .loop_facts import (
+    enclosing_loops,
+    is_looped,
+    loop_term,
+    read_advances_anywhere,
+)
 from .loop_node import (
     LoopNode,
     OpsView,
@@ -665,10 +670,11 @@ def _y_read_view(
     raises ``Unsupported``.
     """
     ranges = dict(y_dep.ranges)
+    # Only the loop's own term comes out (``loop_facts``; zero for a read no loop
+    # moves, the only kind that reaches here). Any other symbol left in the
+    # offset, such as a data-dependent one, makes the read no view.
     index = concretize_index(sympy.sympify(y_dep.index), set(ranges))
-    for symbol in loop_induction_symbols(index, ranges):
-        index = index - index.coeff(symbol) * symbol
-    index = sympy.expand(index)
+    index = sympy.expand(index - loop_term(op, y_dep))
     variables = [v for v in ranges if v in index.free_symbols]
     strides = {v: index.coeff(v) for v in variables}
     offset = sympy.expand(index - sum(strides[v] * v for v in variables))
