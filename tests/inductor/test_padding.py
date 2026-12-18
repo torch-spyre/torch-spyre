@@ -56,6 +56,7 @@ from torch_spyre._C import get_elem_in_stick, SpyreTensorLayout
 from torch_spyre._inductor import config as ts_inductor_config
 from torch_spyre._inductor import passes
 from torch_spyre._inductor.codegen import superdsc
+from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.wsr.for_each_tile import for_each_tile
 from torch_spyre._inductor.constants import BATCH_MATMUL_OP
 from torch_spyre._inductor.ir import (
@@ -1035,25 +1036,67 @@ class TestArgNameToIndexTracer(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "kwargs"):
             self._trace(lambda: ops.clamp(self._load("x"), min=self._load("y")))
 
-    def test_nested_operands_index_within_their_own_op(self) -> None:
-        # Expected behavior, not a bug. Each load records its position among
-        # the ArgName args of the op that consumes it, and the positions of
-        # different ops are merged, so for exp(a) * (b / c) the indices are
-        # a: 0 (in exp), b: 0 and c: 1 (in truediv). The merged list is then
-        # not the operand order of any single op: index 1 resolves to b, not
-        # to truediv's divisor c. This is fine on Spyre because split_multi_ops
-        # runs before track_padding_value and leaves one arithmetic op per
-        # body, so inx2arg only sees single-op bodies, where arg_index is the
-        # op's own operand position. If padding analysis ever runs on unsplit
-        # bodies, this mapping must change.
-        tracer = ArgNameToIndexTracer()
-        with V.set_ops_handler(tracer):
-            ops.mul(
-                ops.exp(self._load("a")),
-                ops.truediv(self._load("b"), self._load("c")),
+    def test_nested_operand_is_refused(self) -> None:
+        # truediv(a, to_dtype(b)): b is not truediv's operand, to_dtype's
+        # result is, so arg_index=1 cannot name a buffer. split_multi_ops
+        # leaves no such body; a fused one must not blame a.
+        with self.assertRaisesRegex(Unsupported, "reads the result of another op"):
+            self._trace(
+                lambda: ops.truediv(
+                    self._load("a"), ops.to_dtype(self._load("b"), torch.float16)
+                )
             )
-        self.assertEqual(tracer.name2inx, {"a": [0], "b": [0], "c": [1]})
-        self.assertEqual(tracer.get_inx2arg(), ["a", "b", "c"])
+
+    def test_reduction_over_an_op_is_refused(self) -> None:
+        # An int or bool sum lowers to reduction(to_dtype(load)).
+        with self.assertRaisesRegex(Unsupported, "reads the result of another op"):
+            self._trace(
+                lambda: ops.reduction(
+                    torch.int64,
+                    torch.int64,
+                    "sum",
+                    ops.to_dtype(self._load("b"), torch.int64),
+                )
+            )
+
+    def test_two_ops_taking_operands_are_refused(self) -> None:
+        # exp(a) and truediv(b, c) both number their operands from 0, so
+        # arg_index=1 would resolve to b, not to the divisor c.
+        with self.assertRaisesRegex(Unsupported, "more than one op"):
+            self._trace(
+                lambda: (
+                    ops.exp(self._load("a")),
+                    ops.truediv(self._load("b"), self._load("c")),
+                )
+            )
+
+    def test_index_expr_takes_a_slot(self) -> None:
+        # truediv(index_expr, x): arg_index=1 must still resolve to x.
+        inx = self._trace(
+            lambda: ops.truediv(ops.index_expr(_I, torch.int32), self._load("x"))
+        )
+        self.assertEqual(len(inx), 2)
+        self.assertTrue(inx[0].startswith("__leaf_"))
+        self.assertEqual(inx[1], "x")
+
+
+class TestArgIndexResolvedOnViolationOnly(unittest.TestCase):
+    """trace_op maps operands to buffers only for an op that violates a domain."""
+
+    def _compiled_ops_mapped(self, fn) -> list[str]:
+        torch.compiler.reset()
+        x = torch.rand(4, 100, dtype=torch.float16, device="spyre")
+        y = torch.rand(4, 100, dtype=torch.float16, device="spyre") + 1
+        with patch.object(padding, "inx2arg", wraps=padding.inx2arg) as mapped:
+            torch.compile(fn, fullgraph=True, dynamic=False)(x, y)
+        return [call.args[0].get_name() for call in mapped.call_args_list]
+
+    def test_no_violation_maps_nothing(self) -> None:
+        self.assertEqual(self._compiled_ops_mapped(lambda x, y: x + y), [])
+
+    def test_violation_maps_its_op(self) -> None:
+        # The divisor's padding is unknown, so realdiv rejects it.
+        self.assertEqual(len(self._compiled_ops_mapped(lambda x, y: x / y)), 1)
 
 
 # ---------------------------------------------------------------------------
@@ -1904,7 +1947,6 @@ class TestInsertPaddingIR(unittest.TestCase):
         wrong one would read the wrong place after the first trip.  It must raise
         rather than leave the unpadded step in place (#5573).
         """
-        from torch_spyre._inductor.errors import Unsupported
         from torch_spyre._inductor.padding import restride_loop_step
 
         # Two dims of size 2 and 3 share stride 4 (an overlapping view).

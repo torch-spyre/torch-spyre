@@ -2446,7 +2446,9 @@ class DomainRangeTracer(DomainRangeSolver):
         return input_buffers, any_input_padded
 
     def trace_op(self, op, input_buffers: dict[str, Buffer]) -> tuple[bool, bool]:
-        index2arg = inx2arg(op)
+        # Built on the first violation only: an op that violates no domain
+        # never needs to map an operand back to its buffer.
+        index2arg: list[str] | None = None
         do_coord_mask = False
         do_pad = False
         # Fixed point loop until we can either allow the inputs to pass unmodified or
@@ -2457,7 +2459,9 @@ class DomainRangeTracer(DomainRangeSolver):
                 _call_inner(op)
                 break
             except InvalidDomain as inv_domain:
-                name = index2arg[inv_domain.arg_index]
+                if index2arg is None:
+                    index2arg = inx2arg(op)
+                name = _blamed_input(op, inv_domain, index2arg, input_buffers)
                 buf = input_buffers[name]
                 do_coord_mask = can_coord_mask(inv_domain.func, buf.layout.dtype)
                 do_pad = not do_coord_mask
@@ -2606,6 +2610,13 @@ class ArgName:
     name: str
 
 
+class _OpResult:
+    """The value of an op that consumed operands: not a buffer of its own."""
+
+
+_OP_RESULT = _OpResult()
+
+
 class ArgNameToIndexTracer(DefaultHandler):
     """Helper to map argument names to operand indices
 
@@ -2613,12 +2624,37 @@ class ArgNameToIndexTracer(DefaultHandler):
     2 dependencies which means that we should be able to match the argument
     index to the argument name. But for example, x * x has only one read
     dependency. This tracer is meant to build this mapping.
+
+    InvalidDomain.arg_index is a position among the operands of the op that
+    raised it, so the mapping is only sound for a body with one op that takes
+    operands, each a load or a leaf (a constant, an index_expr). That is the
+    shape split_multi_ops leaves, and it runs before track_padding_value. A
+    body it left fused, where an operand is another op's result (to_dtype(b))
+    or two ops take operands, is refused with Unsupported rather than blaming
+    the wrong buffer.
     """
 
     def __init__(self):
         super().__init__()
         self.name2inx = dict[str, list[int]]()
         self.constant_counter = 0
+        self.leaf_counter = 0
+        # Names of the ops that took operands, in call order.
+        self.consumers = list[str]()
+
+    @staticmethod
+    def _refuse(reason: str) -> Unsupported:
+        return Unsupported(
+            f"padding inference on a body {reason}; split_multi_ops should "
+            "have split it into one op per buffer"
+        )
+
+    def _check_operand(self, name: str, arg: Any) -> None:
+        if isinstance(arg, _OpResult):
+            raise self._refuse(f"where {name} reads the result of another op")
+        if isinstance(arg, (tuple, list)):
+            for a in arg:
+                self._check_operand(name, a)
 
     def get_inx2arg(self) -> list[str]:
         for name, indices in self.name2inx.items():
@@ -2630,6 +2666,11 @@ class ArgNameToIndexTracer(DefaultHandler):
             for index in indices
         ]
         index_entries.sort(key=lambda pair: pair[0])
+
+        if len(self.consumers) > 1:
+            raise self._refuse(
+                f"with more than one op taking operands ({', '.join(self.consumers)})"
+            )
 
         inx2arg = []
 
@@ -2647,6 +2688,9 @@ class ArgNameToIndexTracer(DefaultHandler):
             assert not isinstance(arg, ArgName), (
                 f"Can't determine order of kwargs. Found kwarg {argname}"
             )
+            self._check_operand(name, arg)
+        for arg in args:
+            self._check_operand(name, arg)
 
         counter = 0
         for arg in args:
@@ -2656,7 +2700,16 @@ class ArgNameToIndexTracer(DefaultHandler):
                 counter = counter + 1
 
         if name == "indirect_indexing":
+            self.consumers.append(name)
             return _INDIRECT_INDEX_SYM
+        if counter == 0:
+            # A leaf such as index_expr: an operand slot of its own, like a
+            # constant.
+            leaf = f"__leaf_{self.leaf_counter}"
+            self.leaf_counter += 1
+            return ArgName(leaf)
+        self.consumers.append(name)
+        return _OP_RESULT
 
     def load(self, name: str, index: sympy.Expr) -> ArgName:
         return ArgName(name)
@@ -2667,23 +2720,28 @@ class ArgNameToIndexTracer(DefaultHandler):
         src_dtype: torch.dtype,
         reduction_type,
         value: Set | tuple[Set, ...],
-    ) -> None:
+    ) -> _OpResult:
         if not isinstance(value, tuple):
             value = (value,)
+        self._check_operand(reduction_type, value)
         for i, v in enumerate(value):
             assert isinstance(v, ArgName)
             self.name2inx[v.name] = [i]
+        self.consumers.append(reduction_type)
+        return _OP_RESULT
 
     def scan(
         self,
         dtypes: tuple[torch.dtype, ...],
         combine_fn: Any,
         values: tuple[ArgName, ...],
-    ) -> tuple[None, ...]:
+    ) -> tuple[_OpResult, ...]:
+        self._check_operand("scan", values)
         for i, v in enumerate(values):
             assert isinstance(v, ArgName)
             self.name2inx.setdefault(v.name, []).append(i)
-        return tuple(None for _ in values)
+        self.consumers.append("scan")
+        return tuple(_OP_RESULT for _ in values)
 
     def constant(self, value: Union[bool, float, int], dtype: torch.dtype):
         name = f"__const_{self.constant_counter}"
@@ -2696,6 +2754,29 @@ def inx2arg(op: ComputedBuffer):
     with V.set_ops_handler(arg_pos_tracer):
         _call_inner(op)
     return arg_pos_tracer.get_inx2arg()
+
+
+def _blamed_input(
+    op: ComputedBuffer,
+    inv_domain: InvalidDomain,
+    index2arg: list[str],
+    input_buffers: dict[str, Buffer],
+) -> str:
+    """The input buffer that inv_domain blames, which padding can fix."""
+    if inv_domain.arg_index >= len(index2arg):
+        raise Unsupported(
+            f"padding inference on {op.get_name()}: {inv_domain.func} blames "
+            f"operand {inv_domain.arg_index}, but the body has "
+            f"{len(index2arg)} operands"
+        )
+    name = index2arg[inv_domain.arg_index]
+    if name not in input_buffers:
+        # A constant or an index_expr: its value is not padding.
+        raise Unsupported(
+            f"padding inference on {op.get_name()}: {inv_domain.func} rejects "
+            f"operand {inv_domain.arg_index}, which is not an input buffer"
+        )
+    return name
 
 
 # NOTE: the mask value is a large finite negative, not -inf. encode_constant()
