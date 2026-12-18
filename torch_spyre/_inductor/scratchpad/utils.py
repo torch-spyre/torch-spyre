@@ -33,11 +33,9 @@ from torch_spyre._inductor.ir import FixedTiledLayout
 from torch_spyre._inductor.logging_utils import get_inductor_logger
 from torch_spyre._inductor.loop_facts import (
     LoopVariablePairingError,
-    access_advance,
     is_looped,
     output_advances_anywhere,
     read_advances_anywhere,
-    repeating_levels,
 )
 from torch_spyre._inductor.loop_node import all_ops, flat_view
 from torch_spyre._inductor.loop_queries import LoopProgram
@@ -48,7 +46,7 @@ from torch_spyre._inductor.pass_utils import (
     concretize_expr,
     op_read_writes,
     device_coordinates,
-    trip_count_estimate,
+    estimated_access_transfers,
 )
 from torch._inductor.ir import MutationLayoutSHOULDREMOVE, ComputedBuffer
 from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
@@ -118,11 +116,12 @@ def served_reads_by_buffer(program: LoopProgram) -> dict[str, int]:
     with no ``MemoryDep`` read of that name (an alias, an in-place write) counts
     one.
 
-    Each level's trip count is read as the cost model reads it, by
-    :func:`~torch_spyre._inductor.pass_utils.trip_count_estimate`, level by level
-    as ``cost_features`` does: a declared ``dynamic=`` dimension at its declared
-    maximum, a data-dependent count as one trip. An advance ``loop_facts``
-    refuses to read counts one read, and is counted in
+    The count is the cost model's,
+    :func:`~torch_spyre._inductor.pass_utils.estimated_access_transfers`: each
+    level's trip count estimated on its own, a declared ``dynamic=`` dimension at
+    its declared maximum, a data-dependent count as one trip. An advance
+    ``loop_facts`` refuses to read counts one read (the cost model instead prices
+    every level; each errs on its own safe side), and is counted in
     ``pass_counters.SERVED_READS_REFUSALS``. In a program with no
     loops every op counts one, so this is the flat count of uses."""
     ops = program.ops()
@@ -144,8 +143,7 @@ def _reads_served_by(op, name: str) -> int:
         if not isinstance(dep, MemoryDep) or dep.name != name:
             continue
         try:
-            levels = repeating_levels(op, access_advance(op, dep))
-            transfers = math.prod(trip_count_estimate(lv.trip_count) for lv in levels)
+            transfers = estimated_access_transfers(op, dep)
         except (Unsupported, LoopVariablePairingError) as e:
             if COUNTERS.enabled:
                 COUNTERS.bump(SERVED_READS_REFUSALS)

@@ -999,6 +999,22 @@ def test_each_level_estimates_its_own_trip_count():
     assert _served(ops, ["in0"])["in0"] == 3
 
 
+def test_estimated_access_transfers_estimates_each_level():
+    # The one statement of the estimate that cost_features and the LX planner
+    # share: each level's count estimated on its own, then multiplied. The exact
+    # count (access_transfers) stays the symbolic product.
+    from torch_spyre._inductor.loop_facts import access_transfers
+    from torch_spyre._inductor.pass_utils import (
+        estimated_access_transfers,
+        op_read_writes,
+    )
+
+    op = _stamped("k", gid=(0, 1), counts=(_U[2], 4), reads=["in0"])
+    (dep,) = [d for d in op_read_writes(op).reads if isinstance(d, MemoryDep)]
+    assert estimated_access_transfers(op, dep) == 4
+    assert access_transfers(op, dep) == 4 * _U[2]
+
+
 def test_a_refused_advance_counts_one_read_and_is_counted():
     from torch_spyre._inductor import pass_counters
     from torch_spyre._inductor.pass_counters import COUNTERS

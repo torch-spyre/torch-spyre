@@ -840,7 +840,8 @@ class TestForEachTileE2E(_DynamoResetTestCase):
         cloning it into LX serves a read every trip after the first. The count
         gate counts those reads (``served_reads_by_buffer``), not the one flat
         use, so it no longer refuses ``pool`` as "no consumer reads it from LX",
-        and the buffer the planner builds for it carries them (issue #6905)."""
+        the buffer the planner builds for it carries them, and the solve places
+        it in LX (issue #6905)."""
         from torch_spyre._inductor.scratchpad.allocator import (
             CoOptimizingAllocator,
             ScratchpadAllocator,
@@ -860,6 +861,12 @@ class TestForEachTileE2E(_DynamoResetTestCase):
         orig_reason = ScratchpadAllocator._input_residency_reason
         orig_cd_build = CoOptimizingAllocator._build_cd_bound_buffers
         orig_build = ScratchpadAllocator._build_bound_buffers
+        orig_push = ScratchpadAllocator._push_allocation
+        placed: set[str] = set()
+
+        def record_push(self, graph, buffers, *args, **kwargs):
+            placed.update(b.name for b in buffers if b.address is not None)
+            return orig_push(self, graph, buffers, *args, **kwargs)
 
         def record_reason(self, graph, name, uses, **kwargs):
             reason = orig_reason(self, graph, name, uses, **kwargs)
@@ -890,6 +897,7 @@ class TestForEachTileE2E(_DynamoResetTestCase):
             patch.object(
                 ScratchpadAllocator, "_build_bound_buffers", recorder(orig_build)
             ),
+            patch.object(ScratchpadAllocator, "_push_allocation", record_push),
         ):
             compiled = torch.compile(
                 gather_by_loop_invariant_index_tiled_fn,
@@ -911,6 +919,9 @@ class TestForEachTileE2E(_DynamoResetTestCase):
         # The planner built pool's buffer: one flat use, read on each of the
         # loop's 4 trips, less the clone-in.
         self.assertEqual(built.get("arg1_1"), 3)
+        # And the solve placed it: the spill cost those reads give it outweighs
+        # its clone-in, with room to spare in LX.
+        self.assertIn("arg1_1", placed, "pool was admitted but not placed in LX")
 
     def test_cat_in_body_read_through_restickify(self):
         """A cat inside the body whose output a later pass reads in another

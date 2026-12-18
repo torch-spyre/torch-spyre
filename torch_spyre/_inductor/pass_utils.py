@@ -102,10 +102,12 @@ from .constants import (
 from .ir import FixedTiledLayout, SpyreConstantFallback
 from .logging_utils import get_inductor_logger, warn_once
 from .loop_facts import (
+    access_advance,
     enclosing_loops,
     is_looped,
     loop_term,
     loop_variables,
+    repeating_levels,
     shared_loop_depth,
 )
 from .loop_node import LoopNode, OpsView, all_ops, record_member, replace_op
@@ -607,6 +609,32 @@ def trip_count_estimate(count) -> int:
             e,
         )
         return 1
+
+
+def estimated_transfers(levels) -> int:
+    """The estimated transfer count of an access re-transferred at each of
+    ``levels`` (``loop_facts.LoopLevel``): the product of each level's
+    :func:`trip_count_estimate`.
+
+    Each level is estimated on its own, then multiplied: an estimate of the
+    exact product (:func:`loop_facts.access_transfers`) is not this, since one
+    unresolved level would make the whole product one trip. The cost model
+    (``cost_features``) and the LX planner (``scratchpad.utils``) both count
+    transfers through here, so they agree on the number."""
+    return math.prod(trip_count_estimate(level.trip_count) for level in levels)
+
+
+def estimated_access_transfers(op: Operation, dep) -> int:
+    """:func:`estimated_transfers` of the levels at which access ``dep`` of
+    ``op`` does not advance (``loop_facts.repeating_levels``); 1 for an op in no
+    loop.
+
+    Raises as ``loop_facts.access_advance`` does (``Unsupported``,
+    ``LoopVariablePairingError``). The caller decides what a refusal counts:
+    the cost model prices every enclosing level, which over-prices; the LX
+    planner counts one read, which under-admits. Each errs on its own safe
+    side."""
+    return estimated_transfers(repeating_levels(op, access_advance(op, dep)))
 
 
 # The dimensions declared with ``tensor.to("spyre", dynamic=...)`` for the compile
