@@ -854,6 +854,17 @@ Environment Variables
      - Wall-clock limit on one backend-compiler (``dbo-opt``) invocation,
        on both the SDSC bundle and KTIR paths (default ``60``;
        non-positive values disable the limit)
+   * - ``SPYRE_BACKEND_PASS_TIMING``
+     - Record each ``dbo-opt`` run in ``<temp
+       dir>/spyre-pass-timing-<uid>/<pid>-<ns>/<kernel>/<bundle dir name>/``,
+       one ``<pid>-<ns>`` directory per process: its start, end,
+       duration and exit status as ``dbo-opt.span.rank<RANK>.json`` and,
+       through ``dbo-opt``'s ``--dbo-pass-trace-to`` (newer deeptools only),
+       each pass execution with its start, duration and thread as
+       ``dbo-opt.passes.rank<RANK>.json``; a profiler trace exported with
+       ``export_chrome_trace`` gets the runs of its process that it overlaps.
+       Debug aid; ``1``/``true``/``yes`` or ``0``/``false``/``no`` (default
+       ``0``), and not part of the cache key
    * - ``ENABLE_LX_CONTEXT_SWITCHING``
      - Bracket opaque ``FallbackKernel`` calls that have no native Spyre
        lowering with per-buffer LX dump and restore clones, so LX-resident
