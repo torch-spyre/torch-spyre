@@ -2569,8 +2569,6 @@ class DomainRangeSolver(DefaultHandler):
 
 @dataclasses.dataclass(frozen=True)
 class PaddingDecision:
-    # The value of the output padding, of the tensor has padding
-    output_padding: float | None
     # True if the op supports masking and the input needs fixing
     do_mask: bool
     # True if the op doesn't support masking and the input needs fixing
@@ -2660,14 +2658,14 @@ class DomainRangeTracer(DomainRangeSolver):
 
         if isinstance(op, InputsKernel):
             self.handle_graph_input(op, padded)
-            return PaddingDecision(None, False, False, {})
+            return PaddingDecision(False, False, {})
 
         if _is_allocation(op):
             # An empty() allocation writes nothing: its memory, padding
             # included, holds whatever was there. Tracing it would load
             # Inductor's zero-element placeholder, a NaN constant.
             self.buffer_range[op.name] = _user_values() if padded else EmptySet
-            return PaddingDecision(None, False, False, {})
+            return PaddingDecision(False, False, {})
 
         if padded or any_input_padded:
             # Even if the output of this op is not padded, we need to run
@@ -2708,17 +2706,8 @@ class DomainRangeTracer(DomainRangeSolver):
             )
 
         overwrites = {}
-        output_padding = None
 
         if do_coord_mask or do_pad:
-            if padded:
-                # Record the output padding only when it is proven to be one
-                # value. Later graphs trust a recorded value and skip masking,
-                # so picking an element of a wider set (e.g. the Reals a
-                # masked reduction leaves) would claim a padding that is
-                # not there.
-                output_padding = _single_padding_value(self.buffer_range[op.name])
-
             for arg_name, pad_set in self.buffer_input[op.name].items():
                 overwrites[arg_name] = float(pick_element(pad_set))
 
@@ -2728,9 +2717,7 @@ class DomainRangeTracer(DomainRangeSolver):
                     f"different padding values: {overwrites}"
                 )
 
-        return PaddingDecision(
-            output_padding, do_coord_mask, do_pad, overwrites, unsafe=unsafe
-        )
+        return PaddingDecision(do_coord_mask, do_pad, overwrites, unsafe=unsafe)
 
     def handle_graph_input(self, op, padded):
         if not padded:
@@ -3473,23 +3460,9 @@ def _input_padding_range(layout: SpyreTensorLayout) -> Set:
     """Possible values in the padding of a padded graph input.
 
     A graph input may have been DMA'd from the host or written by an earlier
-    graph or eager kernel, so the padding is only known when the runtime
-    recorded a constant padding value in the tensor's layout.
-
-    The recorded value is not trusted yet: the dynamo guard does not compare
-    the padding state (see the TODO on SpyreTensorLayout::operator== in
-    spyre_tensor_impl.h), so a graph compiled for a recorded value could be
-    reused for an input without one. TODO: set _TRUST_RECORDED_PADDING once
-    the guard compares the padding state.
+    graph or eager kernel, so its padding can hold any value.
     """
-    if _TRUST_RECORDED_PADDING and (value := layout.padding_value) is not None:
-        return FiniteSet(value)
     return _user_values()
-
-
-# Whether _input_padding_range uses the padding value recorded in an input's
-# layout. Off until the recompile guard covers it; tests patch it on.
-_TRUST_RECORDED_PADDING = False
 
 
 # The padding each kind of graph-input producer leaves, as a function so the
@@ -3514,15 +3487,6 @@ _ASSUMED_PADDING: dict[type, Callable[[], Set]] = {
     # whatever the copy left there.
     DeviceCopy: _user_values,
 }
-
-
-def _single_padding_value(pad_set: Set) -> float | None:
-    """The padding value pad_set proves, or None if it is not one finite value."""
-    if isinstance(pad_set, FiniteSet) and len(pad_set) == 1:
-        (value,) = pad_set
-        if value.is_finite and value.is_real:
-            return float(value)
-    return None
 
 
 def get_or_pick_pad_value(inv_domain: InvalidDomain, dtype: torch.dtype):
@@ -3554,11 +3518,6 @@ def track_padding_value(graph: GraphLowering) -> None:
         for op in list(operations):
             decision = tracer.run_node(op)
             if decision.do_mask:
-                if decision.output_padding is not None:
-                    # Set the propagated output padding. Any dtype and element
-                    # arrangement can record it, even one that cannot be
-                    # masked or overwritten: the padding is still a constant.
-                    op.layout.device_layout.padding_value = decision.output_padding
                 op.input_mask_values = decision.input_vals
             elif decision.unsafe:
                 # TODO: no mechanism masks or overwrites the padding of a
@@ -3579,36 +3538,6 @@ def track_padding_value(graph: GraphLowering) -> None:
                 )
 
             tracer.handle_mutation_output(op)
-
-    _record_mutated_input_padding(graph, tracer)
-
-
-def _record_mutated_input_padding(
-    graph: GraphLowering, tracer: DomainRangeTracer
-) -> None:
-    """Record the padding each graph input is left with by its mutations.
-
-    A graph input is a runtime tensor whose layout carries a recorded padding
-    value that later graphs trust (see _input_padding_range). A graph that
-    writes an input must update that record, or it keeps claiming the value
-    from before the write.
-
-    The wrapper decides which inputs to update: every Spyre input in
-    graph.mutated_inputs, after its last use (see
-    _SpyreWrapperCodegenMixin._input_padding_update). This only supplies the
-    value, so it lists just the inputs whose final padding is proven to be one
-    value; the wrapper clears any other mutated input (unknown padding, a
-    fallback-kernel mutation, or an input with no device layout).
-    """
-    padding: dict[str, float] = {}
-    for name in graph.graph_input_names:
-        pad_set = tracer.buffer_range.get(name)
-        stl = _get_stl(graph, graph.get_buffer(name))
-        if pad_set is None or stl is None:
-            continue
-        if (value := _single_padding_value(pad_set)) is not None:
-            padding[name] = value
-    graph._spyre_input_padding = padding  # type: ignore[attr-defined]
 
 
 # --------------------------------------------------------------------------- #

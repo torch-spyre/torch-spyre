@@ -27,11 +27,9 @@ import unittest
 from unittest.mock import patch
 from typing import Any, Callable, Optional, TypeVarTuple, Unpack, override
 
-import pytest
 import sympy
 from sympy import FiniteSet, Interval, S, oo
 import torch
-from torch._dynamo.testing import CompileCounter
 import torch.fx as fx
 from torch._inductor import config as t_inductor_config
 from torch._inductor.exc import InductorError
@@ -2375,7 +2373,7 @@ class TestCoordinateMasking(unittest.TestCase):
     @parametrize("dtype", COORD_MASK_DTYPES)
     @parametrize("shape", SHAPES)
     def test_division(self, shape, dtype) -> None:
-        # Copied from the host, so the padding is recorded as 0: 0 / 0 must be
+        # Copied from the host, so the padding holds 0: 0 / 0 must be
         # coordinate-masked.
         a_spyre = torch.full(shape, 2, dtype=dtype).to("spyre")
         b_spyre = torch.full(shape, 2, dtype=dtype).to("spyre")
@@ -2423,8 +2421,8 @@ class TestCoordinateMasking(unittest.TestCase):
 
     def test_codegen_rejects_a_mask_padding_expects_but_it_drops(self) -> None:
         # padding._drops_pointwise_mask copies the broadcast rule of
-        # superdsc._get_coordinate_mask. If they disagree, padding records the
-        # padding of a mask that codegen never applies, so codegen refuses.
+        # superdsc._get_coordinate_mask. If they disagree, padding propagates
+        # the padding of a mask that codegen never applies, so codegen refuses.
         full, half = full_half_stick(torch.float16)
         x = torch.full((full, half), 3, dtype=torch.float16, device="spyre")
         y = torch.full((full, 1), 2, dtype=torch.float16, device="spyre")
@@ -2438,11 +2436,11 @@ class TestCoordinateMasking(unittest.TestCase):
 
     @parametrize("dtype", COORD_MASK_DTYPES)
     @parametrize("half_sticks", [1, 5, 11])
-    def test_division_by_broadcast_records_no_padding(self, dtype, half_sticks) -> None:
+    def test_division_by_broadcast_sum(self, dtype, half_sticks) -> None:
         # The sum leaves its padding unknown, so realdiv asks for a mask on the
         # divisor. The divisor is broadcast along the padded stick dim, so
         # codegen drops that mask, and the quotient's padding is whatever
-        # x / garbage gives: no padding value may be recorded for it.
+        # x / garbage gives; the valid lanes must still be right.
         full, half = full_half_stick(dtype)
         width = half * half_sticks
         a_spyre = torch.full((full, width), 3, dtype=dtype, device="spyre")
@@ -2453,7 +2451,6 @@ class TestCoordinateMasking(unittest.TestCase):
         compiled = torch.compile(fn, fullgraph=True, dynamic=False)
         result = compiled(a_spyre)
 
-        self.assertIsNone(result.device_tensor_layout().padding_value)
         torch.testing.assert_close(
             result.cpu(), torch.full((full, width), 1.0 / width, dtype=dtype)
         )
@@ -2461,9 +2458,9 @@ class TestCoordinateMasking(unittest.TestCase):
     @parametrize("dtype", COORD_MASK_DTYPES)
     @parametrize("shape", SHAPES)
     def test_exp(self, shape, dtype) -> None:
-        # The reinterpreted view carries a fresh layout with no recorded
-        # padding value, so the analysis must assume the padding (222s from
-        # the full allocation) can hold anything.
+        # The analysis cannot know the padding of a graph input, so it must
+        # assume the padding (222s from the full allocation) can hold
+        # anything.
         unpadded = unpad_shape(shape, dtype)
         a_spyre_full = torch.full(unpadded, 222, dtype=dtype, device="spyre")
         a_spyre = try_reinterpret_host_shape(a_spyre_full, shape)
@@ -2482,7 +2479,7 @@ class TestCoordinateMasking(unittest.TestCase):
     @parametrize("dtype", COORD_MASK_DTYPES)
     @parametrize("shape", SHAPES)
     def test_pow_neg(self, shape, dtype) -> None:
-        # Copied from the host, so the padding is recorded as 0, which the op
+        # Copied from the host, so the padding holds 0, which the op
         # cannot take: the kernel must coordinate-mask it.
         a_spyre = torch.full(shape, 0.5, dtype=dtype).to("spyre")
 
@@ -2501,7 +2498,7 @@ class TestCoordinateMasking(unittest.TestCase):
     @parametrize("dtype", COORD_MASK_DTYPES)
     @parametrize("shape", SHAPES)
     def test_reciprocal(self, shape, dtype) -> None:
-        # Copied from the host, so the padding is recorded as 0, which the op
+        # Copied from the host, so the padding holds 0, which the op
         # cannot take: the kernel must coordinate-mask it.
         a_spyre = torch.full(shape, 0.5, dtype=dtype).to("spyre")
 
@@ -2521,7 +2518,7 @@ class TestCoordinateMasking(unittest.TestCase):
     @parametrize("shape", SHAPES)
     def test_rsqrt(self, shape, dtype) -> None:
         full, half = full_half_stick(dtype)
-        # Copied from the host, so the padding is recorded as 0, which the op
+        # Copied from the host, so the padding holds 0, which the op
         # cannot take: the kernel must coordinate-mask it.
         a_spyre = torch.full(shape, 0.5, dtype=dtype).to("spyre")
 
@@ -2540,7 +2537,7 @@ class TestCoordinateMasking(unittest.TestCase):
     @parametrize("dtype", COORD_MASK_DTYPES)
     @parametrize("shape", SHAPES)
     def test_log(self, shape, dtype) -> None:
-        # Copied from the host, so the padding is recorded as 0, which the op
+        # Copied from the host, so the padding holds 0, which the op
         # cannot take: the kernel must coordinate-mask it.
         a_spyre = torch.full(shape, 0.5, dtype=dtype).to("spyre")
 
@@ -2723,13 +2720,11 @@ class TestMatmulPaddingNaN(unittest.TestCase):
 
 
 @instantiate_parametrized_tests
-class TestRecordedPadding(unittest.TestCase):
-    """The padding value recorded on a tensor's layout must stay true.
+class TestGraphInputPadding(unittest.TestCase):
+    """The padding of a graph input is unknown to the padding analysis.
 
-    A fill records its value as the padding, and the padding analysis of a
-    later graph trusts it for a graph input. A graph that writes the input must
-    update the record (the wrapper's set_tensor_padding_value), or the next
-    graph reads padding it no longer holds.
+    A fill, a host copy or an earlier graph may have left any value there, so
+    a graph that needs a known padding on an input must mask it.
     """
 
     # 3 fp16 elements in a 64-element stick: 61 padding elements.
@@ -2746,10 +2741,9 @@ class TestRecordedPadding(unittest.TestCase):
     def _filled(self, value: float) -> torch.Tensor:
         t = torch.empty(self.SIZE, dtype=torch.float16, device="spyre")
         t.fill_(value)
-        self.assertEqual(t.device_tensor_layout().padding_value, value)
         return t
 
-    def test_compiled_inplace_clears_recorded_padding(self) -> None:
+    def test_compiled_inplace_then_sum(self) -> None:
         t = self._filled(5.0)
 
         def scale(x):
@@ -2757,14 +2751,11 @@ class TestRecordedPadding(unittest.TestCase):
             return x
 
         torch.compile(scale, fullgraph=True, dynamic=False)(t)
-        self.assertIsNone(t.device_tensor_layout().padding_value)
         # The sum must not count the padding, whatever it now holds.
         result = torch.compile(lambda x: x.sum(), dynamic=False)(t)
         torch.testing.assert_close(result.cpu(), torch.tensor(30.0).half())
 
-    def test_compiled_double_inplace_clears_recorded_padding(self) -> None:
-        # A second mutation must not reseed the input from its pre-graph
-        # padding (5), which the first mutation already overwrote.
+    def test_compiled_double_inplace(self) -> None:
         t = self._filled(5.0)
 
         def scale_shift(x):
@@ -2773,7 +2764,6 @@ class TestRecordedPadding(unittest.TestCase):
             return x
 
         torch.compile(scale_shift, fullgraph=True, dynamic=False)(t)
-        self.assertIsNone(t.device_tensor_layout().padding_value)
         torch.testing.assert_close(t.cpu(), torch.full((self.SIZE,), 11.0).half())
 
     def test_dynamic_recompile_of_inplace(self) -> None:
@@ -2804,37 +2794,9 @@ class TestRecordedPadding(unittest.TestCase):
         result = torch.compile(fn, fullgraph=True)(x_dev)
         torch.testing.assert_close(result.cpu(), fn(x))
 
-    # TODO(mbayser): SpyreTensorLayout's operator== (and std::hash) skip the
-    # padding fields for now, so the layout guard does not recompile when only
-    # an input's recorded padding changes; see the TODO in
-    # torch_spyre/csrc/spyre_tensor_impl.h. Remove this xfail when they are
-    # compared again.
-    @pytest.mark.xfail(
-        strict=True,
-        raises=AssertionError,
-        reason=(
-            "SpyreTensorLayout equality ignores the recorded padding, so a graph "
-            "compiled for one padding value is reused for another"
-        ),
-    )
-    def test_recorded_padding_change_recompiles(self) -> None:
-        # The padding analysis trusts an input's recorded padding, so a graph
-        # compiled for padding 0 must not be reused for padding 5.
-        zero_padded = torch.ones(self.SIZE, dtype=torch.float16).to("spyre")
-        five_padded = self._filled(5.0)
-        self.assertEqual(zero_padded.device_tensor_layout().padding_value, 0.0)
-        self.assertEqual(five_padded.device_tensor_layout().padding_value, 5.0)
-
-        counter = CompileCounter()
-        compiled = torch.compile(lambda x: x.sum(), backend=counter, dynamic=False)
-        compiled(zero_padded)
-        self.assertEqual(counter.frame_count, 1)
-        compiled(five_padded)
-        self.assertEqual(counter.frame_count, 2)
-
-    def test_unmaskable_op_on_unrecorded_padding_warns(self) -> None:
+    def test_unmaskable_op_on_unknown_padding_warns(self) -> None:
         # Depthwise conv needs zero padding on both inputs and cannot be
-        # coordinate-masked. With no recorded padding on either input the
+        # coordinate-masked. With the padding of both inputs unknown the
         # analysis must ask for zero padding on each input in turn: the
         # reduction has to name the input it rejects (arg_index), or the retries
         # keep blaming input 0 and end in "Infinite loop". No pass rewrites
@@ -2858,10 +2820,6 @@ class TestRecordedPadding(unittest.TestCase):
                 [3, 1, 1, 64], [1, -1, 3, 3], dtype, {(0,): 3, (1,): 0, (2, 3): 16}
             )
         )
-        # An in-place compiled graph leaves the padding unrecorded.
-        for t in (x_dev, w_dev):
-            torch.compile(lambda a: a.mul_(1), dynamic=False)(t)
-            self.assertIsNone(t.device_tensor_layout().padding_value)
 
         def conv(x, w):
             return torch.conv1d(x, w, None, stride=1, padding=0, groups=16)
@@ -2872,29 +2830,15 @@ class TestRecordedPadding(unittest.TestCase):
         # The padding is in fact still zero here, so the result is correct.
         torch.testing.assert_close(result.cpu(), conv(x, w), atol=0.5, rtol=0.1)
 
-    def test_eager_inplace_clears_recorded_padding(self) -> None:
+    def test_eager_inplace_then_sum(self) -> None:
         # In-place eager ops write self through a compiled copy_from_d2d.
         t = self._filled(5.0)
         t.add_(1)
-        self.assertIsNone(t.device_tensor_layout().padding_value)
         torch.testing.assert_close(t.sum().cpu(), torch.tensor(18.0).half())
 
-    def test_view_does_not_inherit_recorded_padding(self) -> None:
-        t = self._filled(5.0)
-        self.assertIsNone(t.view(self.SIZE).device_tensor_layout().padding_value)
-        self.assertIsNone(t.detach().device_tensor_layout().padding_value)
-        self.assertEqual(t.device_tensor_layout().padding_value, 5.0)
-
-    def test_h2d_records_zero_padding(self) -> None:
-        t = torch.tensor([1.0, -2.0, 3.0], dtype=torch.float16).to("spyre")
-        self.assertEqual(t.device_tensor_layout().padding_value, 0.0)
-
-    @parametrize("trust", [False, True])
-    def test_recorded_padding_trusted_only_when_enabled(self, trust) -> None:
-        # The sum needs zero padding. The H2D copy records 0, but until the
-        # recompile guard covers the padding state the analysis must not rely
-        # on it, so the sum is still masked.
-        # TODO: drop the parametrization when _TRUST_RECORDED_PADDING goes away.
+    def test_host_copy_input_is_masked(self) -> None:
+        # The sum needs zero padding. The H2D copy leaves 0 there, but the
+        # analysis cannot know that for a graph input, so the sum is masked.
         from torch_spyre._inductor import padding
 
         masked: dict[str, bool] = {}
@@ -2915,14 +2859,10 @@ class TestRecordedPadding(unittest.TestCase):
 
         x = torch.tensor([1.0, -2.0, 3.0], dtype=torch.float16)
         x_spyre = x.to("spyre")
-        self.assertEqual(x_spyre.device_tensor_layout().padding_value, 0.0)
-        with (
-            patch.object(passes, "track_padding_value", capture),
-            patch.object(padding, "_TRUST_RECORDED_PADDING", trust),
-        ):
+        with patch.object(passes, "track_padding_value", capture):
             result = torch.compile(lambda a: a.sum(), dynamic=False)(x_spyre)
         self.assertTrue(masked, "no op traced")
-        self.assertEqual(any(masked.values()), not trust, masked)
+        self.assertTrue(any(masked.values()), masked)
         torch.testing.assert_close(result.cpu(), x.sum(), atol=0.05, rtol=0.05)
 
     def test_allocation_padding_is_unknown_not_nan(self) -> None:
