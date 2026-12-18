@@ -15554,7 +15554,9 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     dynamic=False,
                 )(x.to("spyre"))
 
-    def test_spyre_topk_dtype(self, rows: int, v: int, dtype: torch.dtype, index_dtype: torch.dtype):
+    def test_spyre_topk_dtype(
+        self, rows: int, v: int, dtype: torch.dtype, index_dtype: torch.dtype
+    ):
         x = torch.randn(rows, v, generator=torch.Generator().manual_seed(rows * v))
         xd = x.to(dtype).to("spyre").cpu()
 

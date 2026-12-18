@@ -318,6 +318,8 @@ def _(
     if out_size:
         out_size[norm_dim] = k
     return input.new_empty(out_size), input.new_empty(out_size, dtype=dtype)
+
+
 def non_zero_pos_to_idx_dtype(x_dtype: torch.dtype, padval: torch.types.Number):
     """Host dtype of the ``non_zero_pos_to_idx`` result.
 
