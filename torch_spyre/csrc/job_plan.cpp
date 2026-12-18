@@ -40,6 +40,7 @@ namespace {
 struct CorrectionUploadCounters {
   std::atomic<uint64_t> launches{0};
   std::atomic<uint64_t> prefixed{0};
+  std::atomic<uint64_t> from_layout{0};
   std::atomic<uint64_t> bytes_full{0};
   std::atomic<uint64_t> bytes_sent{0};
 };
@@ -56,6 +57,7 @@ CorrectionUploadStats correction_upload_stats() {
   CorrectionUploadStats stats;
   stats.launches = counters.launches.load();
   stats.prefixed = counters.prefixed.load();
+  stats.from_layout = counters.from_layout.load();
   stats.bytes_full = counters.bytes_full.load();
   stats.bytes_sent = counters.bytes_sent.load();
   return stats;
@@ -335,9 +337,9 @@ bool JobPlanStepHostCompute::loopCorrectionPrefix(const LaunchContext& ctx,
   // region was before the kernel's first launch. The device reads a fixed
   // window from each copy's start, and the entries past a copy's own flits go
   // to dummy addresses by construction, so those bytes never reach the
-  // program. That is backend-internal: an explicit marker on the Hcm (slot
-  // count and bytes per slot) would replace this inference. The backend-side
-  // follow-up on this correction's launch cost is DeepTools issue 5016.
+  // program. That is backend-internal. A backend with the fix for DeepTools
+  // issue 5016 records the layout on the Hcm, and loopLayoutPrefix reads it
+  // in place of this inference.
   const size_t copies = static_cast<size_t>(max_count);
   if (copies_bytes_ % copies != 0) {
     return false;
@@ -347,6 +349,49 @@ bool JobPlanStepHostCompute::loopCorrectionPrefix(const LaunchContext& ctx,
     return false;
   }
   *bytes = address_table_bytes_ + static_cast<size_t>(count) * stride;
+  return true;
+}
+
+bool JobPlanStepHostCompute::loopLayoutPrefix(
+    const std::vector<flex::HostComputeArg>& args, size_t* bytes) const {
+  if (!loop_layout_) {
+    return false;
+  }
+  const LoopLayout& layout = *loop_layout_;
+  if (args.size() != layout.trips.numInputs) {
+    return false;
+  }
+  // Only the dimensions the trip counts read are needed. An address there
+  // would be a trip count this step cannot know, so it uploads whole.
+  std::vector<deeptools::VariableDefinition::ValueType> inputs(
+      layout.trips.numInputs, 0);
+  for (const size_t slot : layout.trip_inputs) {
+    const int64_t* value = std::get_if<int64_t>(&args[slot]);
+    if (value == nullptr) {
+      return false;
+    }
+    inputs[slot] = *value;
+  }
+  std::vector<deeptools::VariableDefinition::ValueType> values;
+  try {
+    values = deeptools::VariableDefinition::evaluate(layout.trips, inputs);
+  }
+  catch (const std::exception&) {
+    return false;
+  }
+  // The host's own count of the copies read (DeepTools issue 5016): a level
+  // runs at least one trip, the latch tests after it, and at most its maximum.
+  int64_t last = 0;
+  for (const LoopLayout::Level& level : layout.levels) {
+    int64_t trips = level.max_iterations;
+    if (level.trip) {
+      trips = std::clamp<int64_t>(values[layout.trips.slotsOf[*level.trip]], 1,
+                                  level.max_iterations);
+    }
+    last += (trips - 1) * level.stride;
+  }
+  *bytes =
+      address_table_bytes_ + static_cast<size_t>(last + 1) * layout.slot_bytes;
   return true;
 }
 
@@ -436,6 +481,11 @@ void JobPlanStepHostCompute::construct(LaunchContext& ctx,
     }
   }
 
+  // The copies this launch reads, from the backend's layout when it records
+  // one, worked out before args goes to flex.
+  size_t layout_bytes = 0;
+  const bool from_layout = symbolic && loopLayoutPrefix(args, &layout_bytes);
+
   auto* params = flex::createHostComputeParams(handle_.get(), correction_size_,
                                                input_buffer_, std::move(args));
 
@@ -462,7 +512,10 @@ void JobPlanStepHostCompute::construct(LaunchContext& ctx,
 
   // A symbolic loop's correction holds one slot per candidate iteration and
   // the device reads slot k at iteration k only, so the upload stops after the
-  // slots this launch runs. The host compute above still fills every slot.
+  // slots this launch runs. A backend that records the copy layout (DeepTools
+  // issue 5016) fills only up to the last copy read, and the upload stops at
+  // that same copy. Without it the host fills every slot and
+  // loopCorrectionPrefix works out the prefix from the blob.
   CorrectionUploadCounters& counters = correction_upload_counters();
   counters.launches++;
   counters.bytes_full += host_buffer->size();
@@ -471,9 +524,15 @@ void JobPlanStepHostCompute::construct(LaunchContext& ctx,
   // the cut was measured against a separate upload only, and a batched
   // correction keeps the path it has.
   size_t upload_bytes = host_buffer->size();
-  bool cut = symbolic && !ctx.batch_program_corrections &&
-             loopCorrectionPrefix(ctx, &upload_bytes) &&
-             upload_bytes < host_buffer->size();
+  bool cut = symbolic && !ctx.batch_program_corrections;
+  if (cut) {
+    if (from_layout) {
+      upload_bytes = layout_bytes;
+    } else {
+      cut = loopCorrectionPrefix(ctx, &upload_bytes);
+    }
+    cut = cut && upload_bytes < host_buffer->size();
+  }
   if (cut) {
     cut = uploadPrefix(stream, *host_buffer, upload_bytes);
   }
@@ -486,6 +545,9 @@ void JobPlanStepHostCompute::construct(LaunchContext& ctx,
                         << " bytes";
   if (cut) {
     counters.prefixed++;
+    if (from_layout) {
+      counters.from_layout++;
+    }
     return;
   }
 
