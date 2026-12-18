@@ -12,9 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Bitwise ops and shifts on the bits of float32 data, through int32 views.
+"""Bitwise ops and shifts on int16 tensors and on the bits of float32 and float16 data.
 
-float32 is IEEE on the device too, so its results match the CPU bit for bit.
+float32 is IEEE on the device too, so its results match the CPU bit for bit, as do
+int16 tensors. float16 is held as DLFloat16, whose bits differ from IEEE fp16: those
+results are checked against the device's own bits of the input, read through the
+same views.
 """
 
 import pytest
@@ -39,6 +42,18 @@ def _run(fn, *args):
 
 def _fp32(seed):
     return torch.randn(SHAPE, generator=torch.Generator().manual_seed(seed))
+
+
+def _fp16(seed):
+    # Halves of small integers: exact in DLFloat16, both signs.
+    g = torch.Generator().manual_seed(seed)
+    return (torch.randint(-1024, 1024, SHAPE, generator=g) / 2).to(torch.float16)
+
+
+def _int32(seed):
+    g = torch.Generator().manual_seed(seed)
+    bits = torch.randint(0, 2**32, SHAPE, generator=g)
+    return torch.where(bits >= 2**31, bits - 2**32, bits).to(I32)
 
 
 class TestBitwiseOnFloat32Bits:
@@ -68,24 +83,108 @@ class TestBitwiseOnFloat32Bits:
         assert torch.equal(_run(lambda a: a.view(I32) + 1, x), x.view(I32) + 1)
 
 
-class TestSixteenBitLanesRaise:
-    """Bitwise ops and shifts on 16-bit lanes, not supported yet."""
+class TestBitwiseOnFloat16Bits:
+    """fp16 data seen as int16, against the device's own (DLFloat16) bits."""
 
-    # TODO: 16-bit lanes need the backend compiler's SENINT16 restickify and
-    # identity; when they land these must match the device's own bits.
-    @expects_raise
+    @staticmethod
+    def _lanes(t16):
+        return t16.view(I32)
+
+    def _device_bits(self, *xs):
+        z = torch.zeros(SHAPE[0], SHAPE[1] // 2, dtype=I32)
+        return _run(
+            lambda *a: tuple(self._lanes(t.view(I16)) + a[-1] for t in a[:-1]), *xs, z
+        )
+
     @pytest.mark.parametrize(
-        "fn, match",
+        "name, dev_op, host_op, nargs",
         [
-            (lambda a, b: a.view(I16) ^ b.view(I16), "bitwise_xor on operands"),
-            (lambda a, b: a.view(I16) << 3, "bitwise_left_shift on torch.int16"),
+            ("and", lambda a, b: a & b, lambda p, q: p & q, 2),
+            ("or", lambda a, b: a | b, lambda p, q: p | q, 2),
+            ("xor", lambda a, b: a ^ b, lambda p, q: p ^ q, 2),
+            ("not", lambda a: ~a, lambda p: ~p, 1),
+            ("mask", lambda a: a & 0x7FFF, lambda p: p & 0x7FFF7FFF, 1),
+            ("lshift", lambda a: a << 6, lambda p: (p.view(I16) << 6).view(I32), 1),
+            ("rshift", lambda a: a >> 9, lambda p: (p.view(I16) >> 9).view(I32), 1),
         ],
-        ids=["xor_of_fp16_bits", "lshift_of_fp16_bits"],
     )
-    def test_raises(self, fn, match):
-        a = torch.ones(SHAPE, dtype=torch.float16)
-        with pytest.raises(Exception, match=match):
-            _compile(fn)(a.to(DEVICE), a.to(DEVICE))
+    def test_matches_device_bits(self, name, dev_op, host_op, nargs):
+        xs = [_fp16(s) for s in range(nargs)]
+        bits = self._device_bits(*xs)
+        z = torch.zeros(SHAPE[0], SHAPE[1] // 2, dtype=I32)
+        got = _run(
+            lambda *a: self._lanes(dev_op(*(t.view(I16) for t in a[:-1]))) + a[-1],
+            *xs,
+            z,
+        )
+        assert torch.equal(got, host_op(*bits))
+
+
+class TestBitwiseOnInt16Words:
+    """int32 lanes seen as pairs of int16 words, against the CPU."""
+
+    def test_xor_of_int32_lanes_as_int16(self):
+        a, b = _int32(7), _int32(8)
+        z = torch.zeros_like(a)
+        fn = lambda x, y, zz: (x.view(I16) ^ y.view(I16)).view(I32) + zz  # noqa: E731
+        assert torch.equal(_run(fn, a, b, z), fn(a, b, z))
+
+    # 16 and 20 are outside the 16-bit lane: torch gives 0 for `<<` and the sign
+    # fill for `>>`.
+    @pytest.mark.parametrize("amount", [0, 1, 7, 15, 16])
+    def test_lshift(self, amount):
+        x = _int32(9)
+        z = torch.zeros_like(x)
+        fn = lambda t, zz: (t.view(I16) << amount).view(I32) + zz  # noqa: E731
+        assert torch.equal(_run(fn, x, z), fn(x, z))
+
+    @pytest.mark.parametrize("amount", [1, 8, 15, 20])
+    def test_rshift(self, amount):
+        x = _int32(10)
+        z = torch.zeros_like(x)
+        fn = lambda t, zz: (t.view(I16) >> amount).view(I32) + zz  # noqa: E731
+        assert torch.equal(_run(fn, x, z), fn(x, z))
+
+
+def _int16(seed):
+    g = torch.Generator().manual_seed(seed)
+    return torch.randint(-(2**15), 2**15, SHAPE, generator=g, dtype=I16)
+
+
+class TestInt16Tensors:
+    """int16 tensors copied to and from the device, against the CPU."""
+
+    def test_round_trip_keeps_every_value(self):
+        x = torch.arange(-(2**15), 2**15, dtype=torch.int32).to(I16).reshape(256, 256)
+        assert torch.equal(x.to(DEVICE).cpu(), x)
+
+    @pytest.mark.parametrize(
+        "name, fn, nargs",
+        [
+            ("and", lambda a, b: a & b, 2),
+            ("or", lambda a, b: a | b, 2),
+            ("xor", lambda a, b: a ^ b, 2),
+            ("not", lambda a: ~a, 1),
+            ("mask", lambda a: a & 0x7FFF, 1),
+            ("lshift", lambda a: a << 5, 1),
+            ("rshift", lambda a: a >> 11, 1),
+        ],
+    )
+    def test_matches_cpu(self, name, fn, nargs):
+        xs = [_int16(20 + s) for s in range(nargs)]
+        assert torch.equal(_run(fn, *xs), fn(*xs))
+
+    @pytest.mark.parametrize("value", [5, -1, -(2**15)])
+    def test_full(self, value):
+        def fn(x):
+            return torch.full(SHAPE, value, dtype=I16, device=x.device)
+
+        got = _run(fn, torch.zeros(SHAPE, dtype=I16))
+        assert torch.equal(got, torch.full(SHAPE, value, dtype=I16))
+
+    def test_full_eager(self):
+        got = torch.full(SHAPE, -2, dtype=I16, device=DEVICE).cpu()
+        assert torch.equal(got, torch.full(SHAPE, -2, dtype=I16))
 
 
 class TestUnsoundViewsRaise:

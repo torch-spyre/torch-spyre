@@ -54,6 +54,13 @@ _SCALAR_ADD_XFAIL_TO_DTYPE = pytest.mark.xfail(
     reason="the int8 to float32 conversion falls back to the CPU and warns, "
     "and the test asserts no warning (#5364)",
 )
+# The same gap as int8's (#5364): int16 has no device conversion to float32 either.
+_SCALAR_ADD_XFAIL_INT16_TO_DTYPE = pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="the int16 to float32 conversion falls back to the CPU and warns, "
+    "and the test asserts no warning (#5364)",
+)
 
 # Same #5364 CPU-fallback warn as int8, now that uint8 host transfers work:
 # "conversion from torch.uint8 to torch.float32 is falling back to cpu".
@@ -93,10 +100,6 @@ def _queue_matmuls():
 # A missing feature, not a design limit: scalar eager add is rejected for SEN143_FP8
 # today; when #1474 lands this fails and the case has to go back to a normal one.
 _SCALAR_ADD_RAISES_FP8 = _expect_raise(r"add on DataFormats\.SEN143_FP8")
-# TODO: ISSUE: https://github.com/torch-spyre/torch-spyre/issues/925
-_SCALAR_ADD_SKIP_INT = pytest.mark.skip(
-    reason="Spyre backend does not support int32/int16 dtype - causes segfault/crash in data format converter"
-)
 
 _SCALAR_ADD_FALLBACK_FULL_WARN = r"torch\.ops\.spyre\.full is falling back to cpu"
 
@@ -1211,7 +1214,8 @@ class TestSpyre(TestCase):
             )
             self._assert_zero_dim_roundtrip(x, x_cpu, dtype)
 
-    # Scalar 0-dim: spyre -> add(2.) -> cpu. int8: the conversion to float32 warns (#5364).
+    # Scalar 0-dim: spyre -> add(2.) -> cpu. int8, int16: the conversion to float32
+    # warns (#5364).
     # float8: SEN143_FP8 unsupported. float16/float32: pass; ignore known full() CPU fallback warn.
     @parametrize(
         "dtype, scalar_factory, ignored_warning_message",
@@ -1237,12 +1241,11 @@ class TestSpyre(TestCase):
             subtest(
                 (torch.int16, lambda: torch.tensor(10, dtype=torch.int16), None),
                 name="int16",
-                decorators=[_SCALAR_ADD_SKIP_INT],
+                decorators=[_SCALAR_ADD_XFAIL_INT16_TO_DTYPE],
             ),
             subtest(
                 (torch.int32, lambda: torch.tensor(10, dtype=torch.int32), None),
                 name="int32",
-                decorators=[_SCALAR_ADD_SKIP_INT],
             ),
             subtest(
                 (
@@ -1994,14 +1997,10 @@ class TestSpyre(TestCase):
         self.assertEqual(t.dtype, torch.uint8)
 
     def test_supported_dtypes_still_transferable(self):
-        """The width gate must not reject dtypes whose host width matches.
-
-        int16 is excluded because isDCIConversionSupported has no
-        {SENINT16, SENINT16} pair, so its H2D fails on the conversion check
-        rather than on this gate.
-        """
+        """The width gate must not reject dtypes whose host width matches."""
         for dtype in (
             torch.int8,
+            torch.int16,
             torch.int32,
             torch.int64,
             torch.bool,
