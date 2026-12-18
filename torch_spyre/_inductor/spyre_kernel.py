@@ -15,7 +15,7 @@
 from dataclasses import dataclass, field
 import itertools
 import math
-from typing import Any, Callable, Self, Sequence, Tuple, Union
+from typing import Any, Callable, NoReturn, Self, Sequence, Tuple, Union
 from abc import ABC
 
 import torch
@@ -86,6 +86,7 @@ from .sharded_hbm import placement_of, shard_box_offset_bytes
 from .scratchpad.lx_relayout import (
     materialized_lx_relayout_for_destination,
 )
+from .pass_counters import COUNTERS, TILE_ADVANCE_REFUSALS
 from .pass_utils import (
     concretize_expr,
     declared_dims_in,
@@ -108,7 +109,12 @@ from .pass_utils import (
     loop_var_ranges_from_dim_hints,
     per_trip_index,
 )
-from .views import align_tensors, stick_dims_from_size, tiling_expr_to_device_expr
+from .views import (
+    align_tensors,
+    stick_dims_from_size,
+    tile_step_device_dim,
+    tiling_expr_to_device_expr,
+)
 from .logging_utils import get_inductor_logger
 from .loop_facts import (
     _loop_coefficient,
@@ -631,6 +637,71 @@ class SpyreKernelOpsHandler(DefaultHandler):
         return (PointwiseOp(combined.op, list(values), combined.op_info),)
 
 
+def _check_tile_advance_is_expressible(
+    layout: Any, step: sympy.Expr, trips: Any, name: str, op_name: str = ""
+) -> None:
+    """Refuse a loop whose per-trip advance of ``name`` the device cannot address.
+
+    This applies to every tile loop, not only to one decomposition: each refusal
+    names an advance whose trips would otherwise read the wrong elements. A
+    refusal is logged at debug level and counted as
+    ``pass_counters.TILE_ADVANCE_REFUSALS``, so that a model that starts failing
+    here can be traced to this check.
+
+    ``tiling_expr_to_device_expr`` puts a level's whole per-trip step on one device
+    dim (``tile_step_device_dim``), as one coefficient per level. Two cases cannot
+    be expressed that way, and the trips would read the wrong elements:
+
+    - the step lands on the stick, the last device dim: a later trip would start
+      inside a stick, which is not addressable (a tile of the stick dim smaller
+      than a stick);
+    - ``step * trips`` exceeds the dim's extent: a later trip would have to carry
+      into an outer device dim, as for a dim that a reshape merged from several
+      dims whose blocks the device lays out apart (the batch of
+      ``x.reshape(-1, K)`` for a ``[N, H, W, K]`` ``x``).
+    """
+    if not (isinstance(trips, int) and trips > 1 and step.is_Integer and step > 0):
+        return
+    device_size, stride_map = layout.device_size, layout.stride_map
+    dim = tile_step_device_dim(device_size, stride_map, step)
+    if dim < 0 or not (
+        sympy.sympify(stride_map[dim]).is_Integer
+        and sympy.sympify(device_size[dim]).is_Integer
+    ):
+        return
+    extent = f"device dim {dim} ({int(device_size[dim])} x {int(stride_map[dim])})"
+    if dim == len(device_size) - 1:
+        # TODO(#7275): lay the tiled dim out of the stick, or tile whole sticks.
+        _refuse_tile_advance(
+            f"tile loop over {name}: a step of {int(step)} elements lands inside "
+            f"the stick, {extent}; a tile of the stick dim needs whole sticks",
+            layout,
+            op_name,
+        )
+    if int(step) * trips > int(stride_map[dim]) * int(device_size[dim]):
+        # TODO(#7275): carry the advance into the outer device dim with a second
+        # loop level (an outer level over the block, an inner one over its tiles).
+        _refuse_tile_advance(
+            f"tile loop over {name}: {trips} trips of {int(step)} elements overrun "
+            f"{extent}; a tiled dim merged from several device dims needs a tile "
+            "that covers whole blocks of its outer dim",
+            layout,
+            op_name,
+        )
+
+
+def _refuse_tile_advance(message: str, layout: Any, op_name: str) -> NoReturn:
+    COUNTERS.bump(TILE_ADVANCE_REFUSALS)
+    logger.debug(
+        "refusing a tile advance in %s: %s (device_size %s, stride_map %s)",
+        op_name or "<unknown op>",
+        message,
+        list(layout.device_size),
+        list(layout.stride_map),
+    )
+    raise Unsupported(message)
+
+
 def _tile_advance_expr_from_dep(
     dep: MemoryDep,
     tiled_dim_extents: dict[int, sympy.Expr],
@@ -1037,11 +1108,22 @@ class SpyreKernel(Kernel[CSEVariable]):
             return None
         layout = tensor.layout.device_layout
         op_name = ir_node.get_operation_name()
+        loops = enclosing_loops(ir_node)
+        # An indirect index operand has its own check, _check_indirect_index_step.
+        is_indirect_index = name in (self.indirect_var_names() or ())
         total: "sympy.Expr" = sympy.S.Zero
         for level, variable in enumerate(hinted):
             coefficient = _loop_coefficient(dep.index, variable)
             if coefficient == 0:
                 continue
+            if not is_indirect_index:
+                _check_tile_advance_is_expressible(
+                    layout,
+                    coefficient,
+                    max_trip_count(loops[level].trip_count),
+                    name,
+                    op_name,
+                )
             total += tiling_expr_to_device_expr(
                 layout.device_size,
                 layout.stride_map,

@@ -101,7 +101,13 @@ from .constants import (
 )
 from .ir import FixedTiledLayout, SpyreConstantFallback
 from .logging_utils import get_inductor_logger, warn_once
-from .loop_facts import enclosing_loops, is_looped, shared_loop_depth
+from .loop_facts import (
+    enclosing_loops,
+    is_looped,
+    loop_term,
+    loop_variables,
+    shared_loop_depth,
+)
 from .loop_node import LoopNode, OpsView, all_ops, record_member, replace_op
 from .pass_counters import (
     COUNTERS,
@@ -6362,31 +6368,18 @@ def moved_loop_term(
         return None
     if not n_levels or shared_loop_depth == 0:
         return None
-    index = sympy.sympify(read.index)
-    symbols = loop_induction_symbols(index, set())
+    # Raises Unsupported for a non-affine use of a loop variable, which would
+    # leave the variable in the consumer's index while the copy took nothing.
+    term = loop_term(op, read)
     if shared_loop_depth != n_levels:
-        hinted = list(loop_var_ranges_from_dim_hints(op))
-        shared = (
-            set(hinted[:shared_loop_depth]) if len(hinted) == n_levels else set(symbols)
-        )
-        if shared & set(symbols):
+        shared = set(loop_variables(op)[:shared_loop_depth])
+        if shared & term.free_symbols:
             raise Unsupported(
                 f"place_copy_in_consumer_loops: the read of {read.name} advances "
                 f"with a loop the copy shares with {op.get_name()} but "
                 "the consumer's loop is deeper, so its loop term cannot be moved"
             )
         return None
-    term = sympy.S.Zero
-    for symbol in symbols:
-        term += index.coeff(symbol) * symbol
-    if any(symbol in (index - term).free_symbols for symbol in symbols):
-        # ``coeff`` reads only the linear part: floor(u / 2) or Mod(u, 2) would
-        # leave the variable in the consumer's index while the copy took nothing.
-        raise Unsupported(
-            f"place_copy_in_consumer_loops: the loop variable of {read.name} "
-            f"is used non-linearly in {index}, so its advance cannot move to the "
-            "copy"
-        )
     return term if term != 0 else None
 
 
@@ -6418,6 +6411,8 @@ def place_copy_in_consumer_loops(
     source: str,
     consumer: ComputedBuffer,
     read: MemoryDep | None,
+    *,
+    per_trip_term: sympy.Expr | None = None,
 ) -> sympy.Expr | None:
     """Make ``copy`` a member of ``consumer``'s loops; return the loop term moved to it.
 
@@ -6431,6 +6426,9 @@ def place_copy_in_consumer_loops(
       to ``copy`` (``copy`` reads ``source`` at the advance) and the caller drops it
       from the consumer's read of ``copy``, which sits at a fixed address
       (``drop_loop_terms``).
+    - ``per_trip_term`` is given: ``copy`` is the slice of a loop-invariant
+      ``source`` one trip reads, built at the slice's origin. It tiles what the
+      consumer tiles and takes the term, as a tiled-stage copy does.
     - otherwise ``copy`` is a fixed whole-operand copy: it tiles nothing, and a
       symbolic extent is pinned at its declared maximum
       (``pin_fixed_copy_extent_to_declared_max``).
@@ -6444,6 +6442,10 @@ def place_copy_in_consumer_loops(
     levels = enclosing_loops(consumer)
     if not levels:
         return None
+    if per_trip_term is not None:
+        join_consumer_loops(copy, consumer, tiled=True)
+        give_copy_the_loop_term(copy, consumer, source, per_trip_term)
+        return per_trip_term
     source_buf = V.graph.try_get_buffer(source)
     depth = shared_loop_depth(source_buf, consumer)
     tiled = is_looped(source_buf) and depth > 0

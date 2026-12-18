@@ -114,14 +114,6 @@ def pool_allocated_by_frontend() -> bool:
 # it also lowers conv1d (3D input).
 conv2d_direct_lowering: bool = os.environ.get("SPYRE_CONV2D_DIRECT", "0") == "1"
 
-# Allow the pool lowering to accept a geometrically unsafe shape: batch > 1
-# with a size-1 spatial output, whose result reads from the wrong batch (the
-# guard in lowering.py says which shapes are correct). It lives here, not as
-# an os.environ read next to the guard, so that save_config_portable folds it
-# into the Inductor cache key: the guard decides whether the lowering raises,
-# so an entry compiled under one value must not be reused under the other.
-pool_unsafe: bool = os.environ.get("TORCH_SPYRE_POOL_UNSAFE", "0") == "1"
-
 # Extend the phase-2 matmul perf reorder (NDO) to the matmul's own output
 # buffer in addition to its input buffers. Off by default until the
 # interaction with downstream span limits is fully validated.
@@ -138,6 +130,15 @@ ndo_matmul_output_reorder: bool = (
 # out (e.g. to measure the shuffle or once the planner models strided spans).
 disable_conv2d_spatial_split: bool = (
     os.environ.get("SPYRE_INDUCTOR_DISABLE_CONV2D_SPATIAL_SPLIT", "1") == "1"
+)
+
+# Allow splitting a padded pool's padded output spatial dims across cores, as
+# long as each core keeps more outputs than the pad (the backend's own work
+# division applies the same limit).  Off by default: the backend cannot run
+# these splits correctly yet (torch-spyre#7087).  Padded spatial dims then
+# stay whole on each core.
+pool_padded_spatial_split: bool = (
+    os.environ.get("SPYRE_POOL_PADDED_SPATIAL_SPLIT", "0") == "1"
 )
 
 # Opt-in OpSpec->KTIR emitter (experimental, #3380). When enabled the scheduler
