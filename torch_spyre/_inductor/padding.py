@@ -2194,8 +2194,10 @@ class DomainRangeSolver(DefaultHandler):
         # silu's minimum is ~-0.2785 (-0.27856 in fp16).
         return self._unary_op(lambda x: x * _sigmoid(x), x0, Interval(-0.279, oo))
 
-    @_propagates_nan
     def where(self, condition, input, other):
+        # A selection, not arithmetic: the result holds what either branch
+        # holds, NaN included, whatever the condition holds. _propagates_nan
+        # would make it NaN-only when one branch or the condition is.
         return input.union(other)
 
     def _default(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:

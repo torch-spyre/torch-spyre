@@ -708,6 +708,21 @@ class TestDomainRangeSolverNaN(unittest.TestCase):
         )
         self.assertSetEqual(self.s.softplus(_NAN_SET, 1.0, 20.0), _NAN_SET)
 
+    def test_where_keeps_the_other_branch_of_a_nan_only_branch(self) -> None:
+        # where selects a branch, so a NaN-only branch or condition does not
+        # make the result NaN-only.
+        self.assertSetEqual(
+            self.s.where(FiniteSet(1), _NAN_SET, Interval(0, 1)),
+            Interval(0, 1).union(_NAN_SET),
+        )
+        self.assertSetEqual(
+            self.s.where(FiniteSet(1), FiniteSet(2), _NAN_SET),
+            FiniteSet(2, _NAN),
+        )
+        self.assertSetEqual(
+            self.s.where(_NAN_SET, FiniteSet(0), FiniteSet(2)), FiniteSet(0, 2)
+        )
+
     @parametrize(
         "op", ["eq", "ne", "lt", "le", "gt", "ge", "logical_and", "logical_or"]
     )
