@@ -106,7 +106,7 @@ from .scheduler import (
 )
 from .constants import DEVICE_NAME
 from .deadcode_elimination import deadcode_elimination
-from .loop_carries import apply_loop_carries
+from .loop_carries import apply_loop_carries, elide_loop_carry_self_copies
 from .loop_checker import check_loops
 from .loop_node import (
     GuardedOperations,
@@ -610,6 +610,7 @@ class CustomPreSchedulingPasses:
             # that exercises every one with a carry: add a pass here only
             # after checking it the same way.
             apply_loop_carries,
+            elide_loop_carry_self_copies,
             propagate_spyre_tensor_layouts,
             validate_ops,
             optimize_restickify_locations,

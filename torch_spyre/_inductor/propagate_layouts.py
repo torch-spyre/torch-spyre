@@ -81,6 +81,7 @@ from .constants import (
     COPY_BACK_CANDIDATE_ATTR,
     DEVICE_NAME,
     ELIDED_COPY_BACK_ATTR,
+    is_fp32_held_index,
     MASK_BY_INDEX_OP,
     MATMUL_REDUCTION_OPS,
     REDUCTIONS_NON_STICK_DIM_ONLY,
@@ -96,6 +97,7 @@ from .ir import (
     SpyreArangeFallback,
 )
 from .loop_node import OpsView, all_ops, flat_view, remove_op
+from .padding import carry_input_padding
 from .pass_utils import (
     collapse_valid_elements,
     compute_restickify_target_layout,
@@ -1112,9 +1114,15 @@ def _default_pointwise_layout(
     # For a bool output this op is dtype-preserving data movement or a
     # same-width reinterpret (reshape/transpose/etc); reuse the input STL's
     # physical format directly.
-    out_device_dtype, out_dtype_for_layout = resolve_output_formats(
-        output.dtype, stl.device_dtype
-    )
+    if output.dtype == torch.int32 and is_fp32_held_index(
+        in_layout.dtype, stl.device_dtype
+    ):
+        # A copy of an fp32-held int32 index keeps the fp32 format.
+        out_device_dtype, out_dtype_for_layout = DataFormats.IEEE_FP32, torch.float32
+    else:
+        out_device_dtype, out_dtype_for_layout = resolve_output_formats(
+            output.dtype, stl.device_dtype
+        )
     in_dtype_for_layout = (
         bool_layout_dtype(stl.device_dtype, "source")
         if in_layout.dtype == torch.bool
@@ -1157,6 +1165,7 @@ def _default_pointwise_layout(
 
     c_size = [concretize_expr(s) for s in output.size]
     c_stride = [concretize_expr(s) for s in output.stride]
+    original_stl = stl
     in_device_coords = try_device_coordinates(stl, dep, None)
     if in_device_coords is None:
         # As in _reduction_layout: a dense relocation of the stick serves the
@@ -1210,6 +1219,13 @@ def _default_pointwise_layout(
             stick_expr,
             out_dtype_for_layout,
         )
+    # Those layouts are built from the host size. Carry the padding of the input
+    # as it stands. When the input was relocated, ``dep`` cannot be coordinatized
+    # on ``original_stl``, so this changes nothing.
+    output_stls = [
+        carry_input_padding(op, out_stl, output_dep, [(original_stl, dep)])
+        for out_stl in output_stls
+    ]
     # A pointwise op keeps each element where it was, so its output holds the
     # input's staggered arrangement even when the access is not an identity (e.g.
     # a narrow). Left STANDARD, insert_ea_shuffle sees nothing to reorder and a
@@ -1396,6 +1412,12 @@ def _clone_layout(
     # get_device_dtype(torch.bool) can't express that.
     if output.dtype == torch.bool:
         dtype_for_layout = bool_layout_dtype(in_stl.device_dtype, "clone")
+    elif output.dtype == torch.int32 and is_fp32_held_index(
+        args[0].layout.dtype, in_stl.device_dtype
+    ):
+        # An index held in fp32 on the device (host int32): the copy keeps the
+        # fp32 format, or the fp32 bits would be labelled int32.
+        dtype_for_layout = torch.float32
     else:
         dtype_for_layout = output.dtype
     stick_size = get_elem_in_stick(dtype_for_layout)
@@ -2554,9 +2576,22 @@ def _multi_arg_pointwise_layouts(
     bool_device_dtype = (
         infer_bool_device_dtype(args) if output.dtype == torch.bool else None
     )
-    out_device_dtype, out_dtype_for_layout = resolve_output_formats(
-        output.dtype, bool_device_dtype
-    )
+    value_args = [arg for arg in args if arg.dep.name not in ind_names]
+    if (
+        output.dtype == torch.int32
+        and value_args
+        and all(
+            is_fp32_held_index(arg.layout.dtype, next(iter(arg.layouts)).device_dtype)
+            for arg in value_args
+        )
+    ):
+        # A gather (flip, index_select) of an index held in fp32 on the device:
+        # the values keep that format, as in _default_pointwise_layout.
+        out_device_dtype, out_dtype_for_layout = DataFormats.IEEE_FP32, torch.float32
+    else:
+        out_device_dtype, out_dtype_for_layout = resolve_output_formats(
+            output.dtype, bool_device_dtype
+        )
 
     can_use_same_layout = True
 
@@ -2582,6 +2617,9 @@ def _multi_arg_pointwise_layouts(
     results: list[SpyreTensorLayout] = []
     output_ndim = len(output.size)
 
+    # Every candidate of every operand: a dim grows only if they all agree.
+    padding_reads = [(stl, arg.dep) for arg in args for stl in arg.layouts]
+
     def _try_stick_dim(stick_dim) -> SpyreTensorLayout | None:
         dim_order = _compute_dim_order(stick_dim, c_size, out_coords)
         if _is_supported_pointwise_layout(
@@ -2595,8 +2633,14 @@ def _multi_arg_pointwise_layouts(
             stick_size,
             op,
         ):
-            return SpyreTensorLayout(
-                c_size, c_stride, out_dtype_for_layout, dim_order, output_ea
+            # Built from the host size: carry the padding the inputs share.
+            return carry_input_padding(
+                op,
+                SpyreTensorLayout(
+                    c_size, c_stride, out_dtype_for_layout, dim_order, output_ea
+                ),
+                output_dep,
+                padding_reads,
             )
         return None
 
@@ -2755,10 +2799,15 @@ def _reduction_layouts(
     (one element per stick), as in ``_topk_layouts``.
     """
     arg = args[0]
-    layouts = []
+    layouts: list[SpyreTensorLayout] = []
     for stl in arg.layouts:
+        # A reduced dim is not an output coordinate, so only the dims the
+        # reduction keeps can take the input's padding.
         layouts.extend(
-            _reduction_layout_from_stl(op, output, output_dep, arg.dep, arg.layout, stl)
+            carry_input_padding(op, out_stl, output_dep, [(stl, arg.dep)])
+            for out_stl in _reduction_layout_from_stl(
+                op, output, output_dep, arg.dep, arg.layout, stl
+            )
         )
     non_stick_only = op.data.reduction_type in REDUCTIONS_NON_STICK_DIM_ONLY
     if (
@@ -2856,7 +2905,11 @@ def _topk_layouts(
         else:
             out_dim_order = [d for d in range(len(output.size)) if d != out_stick_dim]
             out_dim_order += [out_stick_dim]
-        results.append(SpyreTensorLayout(c_size, c_stride, output.dtype, out_dim_order))
+        # Device format of the input: a host_int32 topkvalue is host int32 but
+        # device fp32 (an fp32-held index, see is_fp32_held_index).
+        results.append(
+            SpyreTensorLayout(c_size, c_stride, x.layout.dtype, out_dim_order)
+        )
 
     op.restick_cost_fn = AllSameNode.from_args(
         args, results, output_dep, op, forbidden_stick_sym=reduction_var
@@ -2892,7 +2945,11 @@ def _scan_layouts(
             f"{op.get_name()} (scan): scan symbol {sym} is not shared by the input "
             f"index {x.dep.index} and output index {output_dep.index}"
         )
-    stick_size = get_elem_in_stick(output.dtype)
+    # The result has the device format of the input. For an fp32 input the host
+    # dtype is int32 (non_zero_pos_to_idx), so the layout is not built from
+    # ``output.dtype``: an fp32-held index, see is_fp32_held_index.
+    layout_dtype = x.layout.dtype
+    stick_size = get_elem_in_stick(layout_dtype)
 
     # Candidate output stick dims: a stick that is already off the scan dim
     # passes through; a stick on the scan dim must move to any other dim,
@@ -2923,7 +2980,7 @@ def _scan_layouts(
         SpyreTensorLayout(
             c_size,
             c_stride,
-            output.dtype,
+            layout_dtype,
             [d for d in range(len(output.size)) if d != stick_dim] + [stick_dim],
         )
         for stick_dim in out_stick_dims

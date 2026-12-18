@@ -14,7 +14,7 @@
 
 """spyre-bench convert-vllm: native `vllm bench` JSON -> the generic "benchmarks" results shape.
 
-  spyre-bench convert-vllm FILE [FILE ...] [--model NAME] [--arch A] [--out PATH]
+  spyre-bench convert-vllm FILE [FILE ...] [--model NAME] [--arch A] [--out PATH] [--repeats]
 
 Reads what `vllm bench {latency,throughput,serve} --output-json` wrote and emits
 `{"benchmarks": [...]}` -- the shape the ingest's `kind: "benchmarks"` bundle carries in
@@ -23,6 +23,10 @@ Reads what `vllm bench {latency,throughput,serve} --output-json` wrote and emits
 row naming its model in props can never collide with another model's; the ingest's own
 filename-driven `kind: "vllm"` path keys on name tokens alone and silently merges two models
 uploaded under one filename, which is what this exists to avoid.
+
+Repeats: `--repeats` folds inputs that convert to the SAME benchmark -- same name, same props --
+into one row, so three runs of one configuration upload as one averaged row rather than three rows
+the store cannot tell apart. See fold_repeats for why that has to happen here.
 
 Scope: this writes results content only. It does not seal a bundle.json around it and never talks
 to Artifactory or ClickHouse -- `spyre-bench upload` does that with the output. It is also not the
@@ -91,6 +95,14 @@ _NAME_TOKENS = (
 )  # fmt: skip
 
 _SLUG_STRIP_RE = re.compile(r"[^a-z0-9.-]+")
+
+# How many repeats a folded row averaged, recorded as a RUN prop. Never a prop: props are identity
+# (`bundle.generic_entries` hashes `sorted(props)`), so a 3-repeat row and a later 4-repeat row of
+# the same configuration have to stay one series. Spelled apart from the ingest's own `run.repeat`
+# (spyre_clickhouse_ingest.vllm.REPEAT_PROP), which is a repeat's INDEX on an unfolded row.
+REPEAT_COUNT_PROP = "run.repeat_count"
+# What a metric becomes when repeats are folded.
+REPEAT_METRICS = ("mean", "samples")
 
 
 def detect_schema(record):
@@ -264,6 +276,87 @@ def convert_record(record, where, a):
     }
 
 
+def identity(row):
+    """What makes two converted rows the same benchmark: its name and every prop, stringified and
+    sorted -- the key `bundle.generic_entries` hashes. Two rows sharing it are one benchmark
+    measured twice, whatever the files they came from were called."""
+    return (row["name"], tuple(sorted((k, str(v)) for k, v in row["props"].items())))
+
+
+def fold_repeats(batch, how="mean", warn=None):
+    """One row from repeats of one benchmark, or `batch[0]` when there is only the one.
+
+    `how` says what a metric becomes: "mean" its arithmetic mean across the repeats that measured
+    it, "samples" every repeat's value, in the order the files were read. Either is honest in the
+    results shape, whose `measurements` is a metric's SAMPLES (spyre_clickhouse_ingest.schema
+    BenchmarkRunRow), and the store means a multi-sample metric for display -- so "samples" shows
+    the same headline number and keeps the spread, while "mean" is the one the file itself states.
+
+    `iterations` is summed: the aggregates now stand for every repeat's requests together, which is
+    how the writer's own `_merge_fact` totals them. The repeat count lands in `run_props`.
+
+    Folding belongs here rather than being left to the store. The writer merges one row per
+    (benchmark, backend), so repeats left as separate rows in ONE generic results file collapse
+    there anyway -- samples concatenated, iterations summed, nobody told. The ingest's native vLLM
+    path escapes that by inserting once per repeat under `run.repeat` (spyre_clickhouse_ingest
+    .vllm, "One insert per repeat"), which the generic `benchmarks` bundle has no equivalent of.
+    Doing the arithmetic here makes it explicit and keeps the row count honest.
+    """
+    if len(batch) == 1:
+        return batch[0]
+    samples = {}
+    for r in batch:
+        for metric, values in r["measurements"].items():
+            samples.setdefault(metric, []).extend(values)
+    if warn is not None:
+        for metric in sorted(samples):
+            measured = sum(metric in r["measurements"] for r in batch)
+            if measured != len(batch):
+                warn.append(
+                    f"{batch[0]['name']}: {metric} was measured by {measured} of {len(batch)} repeats, so its "
+                    f"{how} is over those {measured} (a run's --metric-percentiles decide which percentiles it has)"
+                )
+    return {
+        **batch[0],
+        "measurements": {m: [sum(v) / len(v)] if how == "mean" else list(v) for m, v in sorted(samples.items())},
+        "iterations": sum(r["iterations"] for r in batch),
+        "run_props": {**batch[0]["run_props"], REPEAT_COUNT_PROP: str(len(batch))},
+    }
+
+
+def group_repeats(path_rows, how="mean", warn=None):
+    """`path_rows` regrouped by identity: [(sources, [one folded row]), ...], first-seen order.
+
+    Keyed on the converted identity, never on the file name -- repeats of one run are commonly
+    written by one script under one name, and the dashboard renames duplicate uploads apart before
+    they ever reach this, so a name is neither necessary nor sufficient for telling repeats apart.
+    """
+    groups = {}
+    for sources, rows in path_rows:
+        for r in rows:
+            found = groups.setdefault(identity(r), ([], []))
+            found[0].extend(sources)
+            found[1].append(r)
+    return [(sources, [fold_repeats(rows, how, warn)]) for sources, rows in groups.values()]
+
+
+def refuse_duplicates(rows):
+    """Raise when two rows are the same benchmark: written as they are, the store would merge them
+    with their samples concatenated and say nothing, which is `--repeats` without the arithmetic."""
+    seen, repeated = set(), []
+    for r in rows:
+        key = identity(r)
+        if key in seen and r["name"] not in repeated:
+            repeated.append(r["name"])
+        seen.add(key)
+    if repeated:
+        raise UsageError(
+            f"{', '.join(repeated)}: converted more than once from these inputs. Pass --repeats to fold repeats of "
+            "one run into a single averaged row, or tell them apart with the launch parameter they differ in "
+            "(--tensor-parallel/--max-model-len/--dataset/...)"
+        )
+
+
 def read_records(path):
     """The records in one --output-json file: its object, or the objects of a list of them."""
     try:
@@ -289,37 +382,48 @@ def _fan_out(path_rows, out):
     `results --benchmarks-dir`."""
     out.mkdir(parents=True, exist_ok=True)
     written = {}
-    for path, rows in path_rows:
+    for sources, rows in path_rows:
         target = out / f"{rows[0]['name']}.json"
         if target in written:
             raise UsageError(
-                f"{path} and {written[target]} both convert to {target.name}: they differ in something this "
-                "cannot see (a server launch parameter), so give each its own --model/--tensor-parallel/..., "
-                "or merge them by passing --out as a single .json file"
+                f"{', '.join(str(p) for p in sources)} and {written[target]} both convert to {target.name}: they are "
+                "either repeats of one run, which --repeats folds into a single averaged row, or they differ in "
+                "something this cannot see (a server launch parameter), so give each its own "
+                "--model/--tensor-parallel/..., or merge them by passing --out as a single .json file"
             )
-        written[target] = path
+        written[target] = ", ".join(str(p) for p in sources)
         target.write_text(json.dumps({"benchmarks": rows}, indent=2, sort_keys=True) + "\n")
         print(f"wrote {target} ({len(rows)} row(s))", file=sys.stderr)
 
 
 def execute(a):
+    if a.repeat_metrics and not a.repeats:
+        raise UsageError("--repeat-metrics describes how --repeats folds a metric, so it needs --repeats")
     paths = [Path(p) for p in a.inputs]
     missing = [str(p) for p in paths if not p.is_file()]
     if missing:
         raise UsageError(f"{', '.join(missing)}: no such file")
-    path_rows = convert_paths(paths, a)
+    path_rows = [([path], rows) for path, rows in convert_paths(paths, a)]
+    if a.repeats:
+        warn = []
+        path_rows = group_repeats(path_rows, a.repeat_metrics or "mean", warn)
+        for message in warn:
+            print(f"warning: {message}", file=sys.stderr)
     rows = [row for _, batch in path_rows for row in batch]
+    # After folding: --repeats is how three inputs legitimately become the one row --name can name.
     if a.name and len(rows) != 1:
         raise UsageError(f"--name names one benchmark, but {len(rows)} rows were converted")
     if not a.out:
-        if len(paths) > 1:
+        if len(paths) > 1 and len(rows) != 1:
             raise UsageError("--out PATH: more than one input has nowhere to print to")
+        refuse_duplicates(rows)
         print(json.dumps({"benchmarks": rows}, indent=2, sort_keys=True))
         return cliutil.EXIT_OK
     out = Path(a.out)
     if a.out.endswith(("/", "\\")) or out.is_dir():
         _fan_out(path_rows, out)
         return cliutil.EXIT_OK
+    refuse_duplicates(rows)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps({"benchmarks": rows}, indent=2, sort_keys=True) + "\n")
     print(f"wrote {out} ({len(rows)} row(s))", file=sys.stderr)
@@ -351,6 +455,13 @@ def parser():
     ap.add_argument("--backend", default="spyre", help="the stack measured (default spyre)")
     ap.add_argument("--arch", help="where it ran, e.g. s390x: recorded as run_props.arch (default: unrecorded)")
     ap.add_argument("--name", help="the benchmark name, overriding the one built from the model and the dimensions")
+    ap.add_argument("--repeats", action="store_true",
+                    help="fold inputs that convert to the same benchmark (same model, same launch parameters, same "
+                         "client dimensions) into one row: metrics averaged, iterations summed, the count recorded "
+                         f"as run_props[{REPEAT_COUNT_PROP!r}]")  # fmt: skip
+    ap.add_argument("--repeat-metrics", choices=REPEAT_METRICS,
+                    help="with --repeats, what a metric becomes: 'mean' (default) the mean over the repeats, "
+                         "'samples' every repeat's value, which the store means for display and keeps the spread of")  # fmt: skip
     return ap
 
 
