@@ -907,9 +907,10 @@ def fork_inner_compiles(
 
     ``ranks=(rank, world)`` compiles only the graphs whose key hashes to ``rank``. It
     needs ``config.device_agnostic_cache`` and one FX graph cache directory for all
-    ranks: with a directory per rank (vLLM's, without ``aot_compile``) each rank's
-    second run compiles the graphs it left, which is slower than no split. The caller
-    barriers the ranks before the second run.
+    ranks: with a directory per rank (vLLM's, without ``aot_compile``) or ranks on
+    other hosts, each rank's second run compiles the graphs it left, slower than no
+    split, and only ``SecondPassCheck``'s warning shows it. The caller barriers the
+    ranks before the second run.
 
     The device-agnostic cache shares keys between the ranks, so whether a graph is
     cached can differ between them. A graph with a collective then never runs in the
