@@ -2560,6 +2560,60 @@ class TestCoordinateMasking(unittest.TestCase):
             assert (exposed_padding < 1e-2).all().item()
 
 
+class TestNonStandardArrangementPadding(unittest.TestCase):
+    """Only an input whose live elements end its stick can be masked."""
+
+    def _decisions(self, fn, x) -> tuple[dict[str, Any], torch.Tensor]:
+        decisions: dict[str, padding.PaddingDecision] = {}
+        track = padding.track_padding_value
+
+        def capture(graph: GraphLowering) -> None:
+            tracer_cls = padding.DomainRangeTracer
+            orig_run = tracer_cls.run_node
+
+            def run_node(tracer, op):
+                decision = orig_run(tracer, op)
+                if isinstance(op, ComputedBuffer):
+                    decisions[op.get_name()] = decision
+                return decision
+
+            with patch.object(tracer_cls, "run_node", run_node):
+                track(graph)
+
+        with patch.object(passes, "track_padding_value", capture):
+            result = torch.compile(fn, dynamic=False)(x.to("spyre"))
+        self.assertTrue(decisions, "no op traced")
+        return decisions, result
+
+    def test_staggered_input_in_one_run_is_masked(self) -> None:
+        # The fp16 -> fp32 upcast leaves its output in DL16_TO_FP32. Its 3 live
+        # elements fit in the first run of the write group, so they are still
+        # one interval at the start of the stick and the sum is masked.
+        x = torch.tensor([1.0, -2.0, 3.0], dtype=torch.float16)
+        decisions, result = self._decisions(lambda a: a.float().sum(), x)
+        self.assertFalse(any(d.unsafe for d in decisions.values()), decisions)
+        self.assertTrue(any(d.do_mask for d in decisions.values()), decisions)
+        torch.testing.assert_close(result.cpu(), x.float().sum(), atol=0.05, rtol=0.05)
+
+    def test_staggered_input_across_runs_is_unsafe(self) -> None:
+        # 69 elements leave 5 in the last write group of the DL16_TO_FP32
+        # upcast, more than one run, so its live and padding lanes alternate:
+        # log's input can be neither masked nor overwritten, and is reported.
+        x = torch.rand(69, dtype=torch.float16) + 0.5
+        with self.assertLogs(padding.logger, "WARNING") as logs:
+            decisions, result = self._decisions(lambda a: a.float().log(), x)
+        unsafe = [d for d in decisions.values() if d.unsafe]
+        self.assertTrue(unsafe, decisions)
+        for d in unsafe:
+            self.assertFalse(d.do_mask or d.do_overwrite, d)
+            self.assertEqual(d.input_vals, {}, d)
+        self.assertTrue(
+            any("cannot be masked or overwritten" in m for m in logs.output),
+            logs.output,
+        )
+        torch.testing.assert_close(result.cpu(), x.float().log(), atol=0.05, rtol=0.05)
+
+
 class TestMatmulPaddingNaN(unittest.TestCase):
     """Regression tests for matmul output corruption that surfaces as NaNs.
 

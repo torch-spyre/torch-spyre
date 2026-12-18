@@ -2577,6 +2577,9 @@ class PaddingDecision:
     do_overwrite: bool
     # The value to set the input padding to with masking or overwriting
     input_vals: dict[str, float]
+    # True if an input needs fixing but the op cannot be masked and its
+    # inputs cannot be overwritten (see _has_non_standard_arrangement)
+    unsafe: bool = False
 
 
 class DomainRangeTracer(DomainRangeSolver):
@@ -2601,6 +2604,8 @@ class DomainRangeTracer(DomainRangeSolver):
         # op name -> (arg name -> adjusted )
         self.buffer_input = dict[str, dict[str, Set]]()
         self.graph = graph
+        # op name -> (input name -> arrangement insert_ea_shuffle gives it)
+        self.shuffle_plan: dict[str, dict[str, ElementArrangement]] = {}
 
     def start_op(self, op):
         self.current_op = op
@@ -2678,6 +2683,17 @@ class DomainRangeTracer(DomainRangeSolver):
             do_coord_mask, do_pad = False, True
             self.buffer_range[op.name] = _user_values()
 
+        unsafe = False
+        if (do_coord_mask or do_pad) and _has_non_standard_arrangement(
+            op, self.graph, self.shuffle_plan.get(op.name, {})
+        ):
+            # Neither fix is available: the inputs keep the padding that made
+            # the trace ask for one, and the output padding is whatever the op
+            # computes from it.
+            do_coord_mask = do_pad = False
+            unsafe = True
+            self.buffer_range[op.name] = _user_values()
+
         if not padded:
             self.buffer_range[op.name] = EmptySet
         elif is_restickify_op(op, self.graph):
@@ -2712,7 +2728,9 @@ class DomainRangeTracer(DomainRangeSolver):
                     f"different padding values: {overwrites}"
                 )
 
-        return PaddingDecision(output_padding, do_coord_mask, do_pad, overwrites)
+        return PaddingDecision(
+            output_padding, do_coord_mask, do_pad, overwrites, unsafe=unsafe
+        )
 
     def handle_graph_input(self, op, padded):
         if not padded:
@@ -3354,6 +3372,51 @@ def _drops_pointwise_mask(op: Operation, graph: GraphLowering) -> bool:
     )
 
 
+def _has_non_standard_arrangement(
+    op: Operation,
+    graph: GraphLowering,
+    shuffled: Mapping[str, ElementArrangement],
+) -> bool:
+    """Whether an input of op is in an arrangement its padding cannot be fixed in.
+
+    Coordinate masking, which the backend compiler applies, keeps one interval
+    at the end of the innermost dim (the stick), so it needs the live elements
+    of the op's inputs at the start of their last stick, as in STANDARD order.
+    The output's arrangement does not matter: an op reading such inputs can be
+    masked whatever it writes. Nothing overwrites the padding of a
+    non-STANDARD input yet either.
+
+    A staggered arrangement permutes the elements of a write group, but its
+    live elements still form one interval when the read's stick extent leaves
+    at most one run of them in the last group, or lacks only its last run
+    (stick_reduction_reads_padding); insert_ea_shuffle relies on the mask
+    then. Any other staggered extent, or one that is not a known integer, and
+    every other arrangement, is reported.
+
+    shuffled maps an input to the arrangement insert_ea_shuffle, which runs
+    after this analysis, will make the op read it in instead.
+    """
+    for dep in op_read_writes(op).reads:
+        buf = graph.get_buffer(dep.name)
+        if buf is None or isinstance(buf, TorchBindObject):
+            continue
+        stl = _get_stl(graph, buf)
+        if stl is None:
+            continue
+        ea = shuffled.get(dep.name, stl.element_arrangement)
+        if ea == ElementArrangement.STANDARD:
+            continue
+        if ea not in STAGGERED_EAS or not isinstance(dep, MemoryDep):
+            return True
+        sym = _stick_symbol(stl, dep)
+        extent = dep.ranges.get(sym) if sym is not None else None
+        if extent is None or not extent.is_Integer:
+            return True
+        if stick_reduction_reads_padding(ea, stl.device_size[-1], int(extent)):
+            return True
+    return False
+
+
 def is_spyre_layout(layout: Layout):
     return layout.device.type == DEVICE_NAME
 
@@ -3481,8 +3544,11 @@ def track_padding_value(graph: GraphLowering) -> None:
     re-run the analysis, so a pass that breaks that assumption must update the
     padding it changes.
     """
+    from .element_arrangement import shuffle_plan
+
     operations = flat_view(graph.operations)
     tracer = DomainRangeTracer(graph)
+    tracer.shuffle_plan = shuffle_plan(graph)
 
     with V.set_ops_handler(SetDtypeTracer(tracer)):
         for op in list(operations):
@@ -3494,6 +3560,15 @@ def track_padding_value(graph: GraphLowering) -> None:
                     # masked or overwritten: the padding is still a constant.
                     op.layout.device_layout.padding_value = decision.output_padding
                 op.input_mask_values = decision.input_vals
+            elif decision.unsafe:
+                # TODO: no mechanism masks or overwrites the padding of a
+                # non-STANDARD element arrangement yet.
+                logger.warning(
+                    "Operation input buffer may contain incompatible values in the "
+                    "padding, and its element arrangement cannot be masked or "
+                    "overwritten. op=%s",
+                    op.get_operation_name(),
+                )
             elif decision.do_overwrite:
                 # TODO: if coord masking is not available, the padding must be overwritten.
                 # For now there are no passes to do that, so we log a warning
