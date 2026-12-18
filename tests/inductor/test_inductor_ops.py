@@ -7696,7 +7696,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             },
         },
         (
-            # An fp16-backed and an fp32-backed bool share no stick size.
+            # An fp16-backed and an fp32-backed bool are converted to one format.
             "test_logical_mixed_bool_mask",
             "test_logical_int_mask_compiled",
         ): {
@@ -7704,15 +7704,12 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 "and": lambda x, a: torch.logical_and(x >= 0, a < 1000),
             },
             "param_sets": {
-                "fp16_int32_64": (
-                    cached_randn((64,), dtype=torch.float16),
-                    torch.randint(-50, 1050, (64,), dtype=torch.int32),
-                ),
-            },
-            # TODO: a missing feature. When mixed bool formats are converted to one
-            # format this stops raising, and the case has to become a positive one.
-            "expect_raise": {
-                "and_fp16_int32_64": "torch.bool result from operands with device",
+                f"fp16_int32_{n}": (
+                    cached_randn((n,), dtype=torch.float16),
+                    # About half are below the 1000 the op compares with.
+                    torch.randint(950, 1050, (n,), dtype=torch.int32),
+                )
+                for n in (64, 130)
             },
         },
         (
@@ -14349,6 +14346,49 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         result = torch.compile(torch.logical_or, dynamic=False)(x_spyre, y_spyre).cpu()
         torch.testing.assert_close(result, torch.logical_or(x, y))
 
+    def test_bool_mixed_formats(self):
+        # A host bool is stored as fp16 and an fp32 comparison's result as fp32
+        # (#6514). 130 columns would expose a wrong element order within a stick.
+        mask = torch.arange(260).view(2, 130) % 5 != 1
+        x = (torch.arange(260).view(2, 130) % 3).to(torch.float32)
+        for op in (torch.logical_and, torch.logical_or):
+
+            def fn(mask, x, op=op):
+                return op(mask, x > 0)
+
+            result = torch.compile(fn, dynamic=False)(
+                mask.to("spyre"), x.to("spyre")
+            ).cpu()
+            torch.testing.assert_close(result, fn(mask, x))
+
+    @expects_raise
+    def test_bool_mixed_formats_into_fp16_slice(self):
+        # The result goes into part of an fp16 bool, which cannot be widened. This
+        # must be a clear error, not a backend compiler crash.
+        # TODO: a missing feature. When a mixed result can be written into an fp16
+        # slice this stops raising, and the test has to become a positive one.
+        a = torch.arange(260).view(2, 130) % 5 != 1
+        b = (torch.arange(260).view(2, 130) % 3).to(torch.float32)
+
+        def direct(a, b):
+            m = a.clone()
+            m[:, 0:64] = m[:, 0:64] & (b[:, 0:64] > 0)
+            return m
+
+        def through_another_op(a, b):
+            m = a.clone()
+            both = torch.logical_and(m[:, 0:64], b[:, 0:64] > 0)
+            m[:, 0:64] = torch.logical_or(both, b[:, 0:64] > 1)
+            return m
+
+        for fn in (direct, through_another_op):
+            with self.subTest(fn=fn.__name__):
+                with pytest.raises(
+                    InductorError,
+                    match="Unsupported: .*torch.bool result from operands with device",
+                ):
+                    torch.compile(fn, dynamic=False)(a.to("spyre"), b.to("spyre"))
+
     def test_bool_add(self):
         # torch.add(bool, bool) is routed to logical_or by upstream Inductor
         # (override_fn_when_input_bool="logical_or" on aten.add), so this
@@ -19271,6 +19311,28 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 self._assert_conversion_on_device(
                     "notequal", lambda x: x.to(torch.bool), x.to(src)
                 )
+
+    def test_float_to_bool_cpu(self):
+        # A bool made from a float holds 0 or 1, not the float. logical_and multiplies
+        # its operands, so 1e-5 kept as it is would underflow to False, and logical_or
+        # takes their maximum, so a negative value would lose to 0.
+        values = [1e-5, 0.0, -2.0, float("nan"), float("inf"), -0.0, 1.0] * 10
+        fns = {
+            "to_float": lambda x, y: x.bool().float(),
+            "bool_and": lambda x, y: x.bool() & y.bool(),
+            "logical_and": torch.logical_and,
+            "logical_or": lambda x, y: torch.logical_or(x, torch.zeros_like(x)),
+            "any": lambda x, y: torch.logical_and(x.any(dim=0), y.any(dim=0)),
+            "any_full": lambda x, y: torch.logical_and(x[:, :2].any(), y[:, :2].any()),
+            "all": lambda x, y: torch.logical_and(x.all(dim=0), y.all(dim=0)),
+        }
+        for dtype in (torch.float16, torch.float32):
+            x = torch.tensor([values, values], dtype=dtype)
+            for name, fn in fns.items():
+                with self.subTest(dtype=dtype, fn=name):
+                    self.compare_with_cpu(
+                        fn, x, x.clone(), atol=0.0, rtol=0.0, run_eager=False
+                    )
 
     def test_bool_staggered_ea_src_to_fp16_cpu(self):
         # Both operands upcast in-graph, so the bool carries a DL16_TO_FP32 EA
