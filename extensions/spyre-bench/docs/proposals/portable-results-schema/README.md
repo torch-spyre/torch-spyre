@@ -13,6 +13,35 @@ this folder holds the machine-readable parts so reviewers can validate against t
 | `examples/run-metadata-sidecar.json` | the `RunMetadata` sidecar a launch script writes beside raw harness output |
 | `examples/sglang-adapter.json` | a `ResultsAdapter`: reading a new harness shape as a data file, not a converter change |
 | `examples/well-known-names.json` | seed `DimensionRegistry` — canonical names and aliases, so one dimension is not spelled three ways |
+| `examples/resolved/*.json` | **what spyre-bench emits** for three of the above: the ingest-ready `benchmarks` rows, so input and output can be read side by side |
+
+## Where `run.repeat_count` comes from
+
+A common first question: the repeats envelope has no `run.repeat_count`, because a producer **cannot
+write one**. The schema's `propName` pattern is `^(?!run\.)…`, so `run.*` is rejected in both `props`
+and `run_props` — a file cannot claim three repeats while carrying one.
+
+Repeats are expressed as *cases with identical props*, and spyre-bench derives the count when it
+folds. Compare the pair:
+
+```jsonc
+// examples/vllm-serve-repeats-existing.json  -- authored: 3 cases, same props, fold: mean
+"fold": "mean",
+"cases": [ {"props": {"concurrency": 5, "num_prompts": 200}, "iterations": 200, ...},   // x3
+```
+
+```jsonc
+// examples/resolved/vllm-serve-repeats-existing.json  -- emitted: 1 row
+"iterations": 600,                       // summed
+"run_props": {
+  "arch": "s390x",
+  "run.repeat_count": "3"                // derived here, never authored
+}
+```
+
+`examples/resolved/sglang-serve-repeats.json` shows the other setting: with `fold: "samples"` the
+row keeps `"request_throughput": [1.21, 1.18, 1.24]` instead of one mean, and still reports
+`run.repeat_count: "3"`.
 
 Only the two `BenchmarkResults` examples are covered by `results.schema.json`; the sidecar, adapter
 and registry are sketched here and get their own schemas if the shape is agreed.

@@ -193,6 +193,11 @@ rule: `{run_mode}_{model}[_ds-…][_mc-…][_tp…][_c…][_n…][_len…][_seqs
 benchmark measured twice; the file does not need a repeat field. `fold: mean | samples | separate`
 on the envelope says what to do with them, defaulting to the `--repeats` behaviour already shipped.
 
+A producer therefore never writes the repeat count: `run.*` is rejected by the schema, and
+`run_props["run.repeat_count"]` appears only on the **emitted** row, derived from how many cases
+folded. A file cannot claim three repeats while carrying one. See
+`portable-results-schema/examples/resolved/` for the authored-versus-emitted pair.
+
 **`fold: mean` is approximate for dispersion metrics, and the spec should say so.** A serving run
 reports `std_*`, `p99_*` and `p100_*` alongside the means, and the mean of three runs' `std_ttft_ms`
 is **not** the standard deviation of the pooled 600 requests — nor is the mean of three p99s the p99
