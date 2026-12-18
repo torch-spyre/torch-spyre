@@ -1685,10 +1685,10 @@ def _nested_tiled_attention(q, k, v):
 
 
 class TestForEachTileAttentionFusionE2E(_DynamoResetTestCase):
-    """Upstream's attention fusion is kept out of loop bodies (#7185): the fused op
-    is an extern kernel, which cannot run in a counted loop."""
+    """Upstream's attention fusion is off in Spyre compiles (#7185): the fused op is
+    an extern kernel, which cannot run in a counted loop and is slower outside one."""
 
-    def _run(self, fn, fusions):
+    def _run(self, fn):
         from torch._dynamo.utils import counters
 
         args = [cached_randn((4, 4, 128, 64), differentiation=i) for i in range(3)]
@@ -1698,17 +1698,17 @@ class TestForEachTileAttentionFusionE2E(_DynamoResetTestCase):
         with torch._inductor.config.patch(force_disable_caches=True):
             compiled = torch.compile(fn, backend="inductor", fullgraph=True)
             out = compiled(*(a.to(DEVICE_NAME) for a in args))
-        self.assertEqual(counters["inductor"]["fuse_attention"], fusions)
+        self.assertEqual(counters["inductor"]["fuse_attention"], 0)
         torch.testing.assert_close(out.cpu().float(), ref, atol=2e-2, rtol=2e-2)
 
     def test_attention_in_loop_body(self):
-        self._run(_tiled_attention, fusions=0)
+        self._run(_tiled_attention)
 
     def test_attention_in_nested_loop_body(self):
-        self._run(_nested_tiled_attention, fusions=0)
+        self._run(_nested_tiled_attention)
 
-    def test_attention_outside_loop_still_fuses(self):
-        self._run(_attention_core, fusions=1)
+    def test_attention_outside_loop(self):
+        self._run(_attention_core)
 
 
 class TestForEachTileNestedMapE2E(_DynamoResetTestCase):
