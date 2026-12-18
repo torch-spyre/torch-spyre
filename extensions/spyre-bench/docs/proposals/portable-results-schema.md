@@ -370,6 +370,44 @@ Applied:
 | `arch`, `machine`, `machine_notes` | `run_props` | two hosts of one configuration are one series |
 | `run.repeat_count`, `image` | `run_props` | describe the run, not the measurement |
 
+### Adding a prop to an existing benchmark re-keys it
+
+The most important operational consequence of the whole design, and the one to read twice.
+
+Because the generic path hashes **every** prop (`disc_keys = tuple(sorted(props))`), adding a
+dimension to a benchmark that is already being uploaded gives it a **new `benchmark_id`**, and its
+trend line restarts. Measured on the example in this folder:
+
+| Props | `benchmark_id` |
+|---|---|
+| the 10 props of `vllm-serve-single.json` | `a8cd9900-4e75-53a7-8efa-9a928f43b46f` |
+| the same 10 **plus** `kv_cache_dtype: "fp8"` | `1914e503-d112-556b-87dc-bf9cc26c36c7` |
+| the same 10 **plus** `x-aiops.trace_window` | `21d22caf-a3b2-5649-8e3f-43cf17d4edef` |
+
+So "a new dimension is a key in a file rather than a code change" is true of the **mechanism** — no
+flag, no form field, no release — but it is not free of consequence in the **data**. The cost simply
+moves from us to the series.
+
+Note this is the opposite of how the fixed-key profiles behave, where `props` (stored) and
+`disc`/`disc_keys` (hashed) are separate, so a prop can be added with no effect on any id at all.
+Two paths, opposite answers to the same action: worth knowing which one you are on.
+
+**What to do about it**, in order of preference:
+
+1. **Decide the prop set when the benchmark starts.** State every dimension in `defaults` from the
+   first upload, even ones that never vary yet. An unchanging prop costs nothing and keeps the
+   series stable when a second value finally appears.
+2. **If the dimension only needs to be searchable, put it in `run_props`.** Free, no re-key, still
+   queryable and groupable. The identity rule already says this ("are two runs differing in it
+   comparable?"), but the cost asymmetry makes it sharper: guessing wrong towards `props` costs a
+   re-key, guessing wrong towards `run_props` costs a merged series.
+3. **Accept the break** when the dimension genuinely changes what is measured — a new series is the
+   honest outcome, and the old one stays readable.
+4. **Backfill** if the history must stay one line: re-upload the earlier runs carrying the new prop,
+   so the whole series shares the new id.
+
+### The failure modes
+
 The failure mode in each direction is worth stating plainly, because neither is loud:
 
 - **A dimension wrongly in `props`** fragments one trend line into many, and the dashboard shows a
@@ -485,11 +523,15 @@ reintroduce the manual entry this proposal removes, which is why the harness ver
    gets its own reader alongside, which is non-breaking but means two paths into the store.
    Recommendation: (a), with the old shape kept behind a flag for one release.
 1. Is the `props` / `run_props` rule above the right line?
-2. Should an unknown prop name warn (proposed) or fail? Warning keeps teams unblocked; failing
+2. Given that adding a prop re-keys a benchmark, should a benchmark's prop set be **sealed** once
+   it has been uploaded — a validator warning, or a refusal, when a later upload of the same name
+   carries a prop the earlier ones did not? That turns a silent trend-line restart into a visible
+   one, at the cost of blocking a team mid-stream.
+3. Should an unknown prop name warn (proposed) or fail? Warning keeps teams unblocked; failing
    keeps the vocabulary clean.
-3. Is `x-<team>.` the right escape hatch for private dimensions, or should everything be registered?
-4. Do we want `fold` in the envelope, or should repeat handling stay a converter flag?
-5. Who owns the well-known-name registry, and what is the SLA for adding one?
+4. Is `x-<team>.` the right escape hatch for private dimensions, or should everything be registered?
+5. Do we want `fold` in the envelope, or should repeat handling stay a converter flag?
+6. Who owns the well-known-name registry, and what is the SLA for adding one?
 
 ## Appendix
 
