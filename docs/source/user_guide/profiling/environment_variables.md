@@ -303,6 +303,16 @@ did not move is omitted rather than recorded as zero.
 | `read_writes.extract_ns` | Nanoseconds spent inside those extractions, so a count can be sized rather than guessed |
 | `device_coordinates` | Device-space coordinate constructions |
 | `host_coordinates` | Host-space coordinate constructions |
+| `cpsat.solves` | CP-SAT solves in LX planning: one per graph with the cost objective, one per stage with the ladder objective it falls back to |
+| `cpsat.variables` | Variables of those solves' models, summed |
+| `cpsat.constraints` | Constraints of those solves' models, summed |
+| `cpsat.table_entries` | Entries of those models' look-up constraints, summed: each element constraint's list and each table constraint's rows. `cpsat.constraints` counts each such constraint once, however long its list |
+| `cpsat.division_candidates` | Candidate core divisions the joint solve chooses from, over all its buffers |
+
+The `cpsat.*` counters measure the size of the LX-planning solve rather than
+analysis calls. `tests/inductor/test_solver_size_bounds.py` bounds them per
+graph operation, and bounds how much they grow per operation when the graph
+grows.
 
 `read_writes.extractions` and `read_writes.extract_ns` cover
 `ComputedBuffer.get_read_writes` only. The

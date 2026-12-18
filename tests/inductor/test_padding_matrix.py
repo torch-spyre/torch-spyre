@@ -81,6 +81,7 @@ from torch_spyre._inductor.scratchpad import allocator
 from torch_spyre._inductor.scratchpad import utils as scratchpad_utils
 from torch_spyre._inductor.scratchpad.plan_solver import TileAxis, TileSpec
 from torch_spyre.constants import DEVICE_NAME
+from torch_spyre._inductor.loop_node import flat_view
 
 sys.path.insert(0, os.path.dirname(__file__))
 from utils_inductor import expects_raise, strict_xfail  # noqa: E402
@@ -412,7 +413,7 @@ def _compile_tiled(
     def chosen(graph, allocation):
         return {
             op.get_operation_name(): spec
-            for op in graph.operations
+            for op in flat_view(graph.operations)
             if isinstance(op, ComputedBuffer)
         }
 

@@ -78,7 +78,7 @@ from .lx_read_contracts import (
     normalize_local_read as normalize_local_lx_subrange,
 )
 from .ir import FixedTiledLayout, SpyreConstantFallback
-from .padding import stick_reduction_reads_padding, write_group_elems
+from .padding import write_group_elems
 from .sharded_hbm import placement_of, shard_box_offset_bytes
 from .scratchpad.lx_relayout import (
     materialized_lx_relayout_for_destination,
@@ -126,7 +126,7 @@ from .op_spec import (
     is_lx_relayout_identity,
     walk_loop_specs,
 )
-from .op_spec_validation import validate_op_specs
+from .op_spec_validation import check_staggered_stick_reduction, validate_op_specs
 from .provenance import build_debug_handle
 from .padding import pad_iteration_space
 import logging
@@ -2591,47 +2591,6 @@ def _has_staggered_ea(op_spec: OpSpec) -> bool:
     )
 
 
-def _check_staggered_reduction_reads_live_elements(op_spec: OpSpec) -> None:
-    """Refuse a reduction over a staggered stick dim whose live lanes masking misses.
-
-    A staggered arrangement interleaves runs of 4 elements within each write group
-    of 64, and the backend masks one tail interval, so only an extent within 4 of a
-    multiple of 64 leaves the padding at the end (``stick_reduction_reads_padding``).
-    ``insert_ea_shuffle`` shuffles any other operand to STANDARD first, so this
-    catches only a reduction it does not recognize.
-    """
-    if not op_spec.is_reduction:
-        return
-    output_vars = set().union(
-        *(coord.free_symbols for coord in op_spec.args[-1].device_coordinates)
-    )
-    for arg in op_spec.args[:-1]:
-        if arg.element_arrangement not in (
-            ElementArrangement.DL16_TO_FP32,
-            ElementArrangement.FP32_TO_DL16,
-        ):
-            continue
-        stick_vars = arg.device_coordinates[-1].free_symbols
-        if len(stick_vars) != 1:
-            continue
-        (stick_var,) = stick_vars
-        if stick_var in output_vars or stick_var not in op_spec.iteration_space:
-            continue
-        extent = sympy.sympify(op_spec.iteration_space[stick_var][0])
-        if extent.is_Integer and stick_reduction_reads_padding(
-            arg.element_arrangement, arg.device_size[-1], int(extent)
-        ):
-            group_elems = write_group_elems(
-                {arg.element_arrangement}, [arg.device_size[-1]]
-            )
-            # TODO(#4014): mask the live lanes of each stick of a staggered group.
-            raise Unsupported(
-                f"{op_spec.op} over a stick dim of {extent} elements of a "
-                f"{arg.element_arrangement.name} input, which holds them in "
-                f"groups of {group_elems}"
-            )
-
-
 def _arg_eps(arg: TensorArg) -> int:
     """Elements per stick of ``arg``'s layout.
 
@@ -2839,7 +2798,7 @@ def simplify_op_spec(
         # symbol on both operands, so align_tensors matches them by that symbol.
         _restickify_restore_elided_dim(op_spec)
 
-    _check_staggered_reduction_reads_live_elements(op_spec)
+    check_staggered_stick_reduction(op_spec, stage="before_simplification")
     if _has_staggered_ea(op_spec):
         # Iterate whole sticks before align_tensors re-intersects the planned split
         # with the first operand's stick count, so the split and LX placement survive.
