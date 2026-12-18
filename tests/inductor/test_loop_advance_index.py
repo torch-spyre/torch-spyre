@@ -38,9 +38,13 @@ from torch.utils._ordered_set import OrderedSet
 
 from torch_spyre._inductor import spyre_kernel
 from torch_spyre._inductor.errors import Unsupported
+from torch_spyre._inductor.loop_facts import (
+    LoopVariablePairingError,
+    _loop_coefficient,
+)
 from torch_spyre._inductor.pass_counters import TILE_ADVANCE_REFUSALS, counted_region
 from torch_spyre._inductor.propagate_hints import DimHint
-from torch_spyre._inductor.spyre_kernel import _loop_coefficient, _matching_read_deps
+from torch_spyre._inductor.spyre_kernel import _matching_read_deps
 from torch_spyre._inductor.wsr.for_each_tile_lowering import _split_loop_term
 from torch_spyre._inductor.wsr.loop_tiling_common import _NameSwapHandler
 
@@ -114,7 +118,7 @@ class TestMatchingReadDeps:
         assert _matching_read_deps([_dep("a", D0)], "z", {}) == []
 
 
-def _kernel(*, reads=(), writes=(), hints=(), levels=1, consumed=None):
+def _kernel(*, reads=(), writes=(), hints=(), levels=1, consumed=None, strict=False):
     """A kernel whose current node has the given dependencies and loop hints."""
     kernel = spyre_kernel.SpyreKernel.__new__(spyre_kernel.SpyreKernel)
     kernel._tile_advance_seen = dict(consumed or {})
@@ -137,6 +141,7 @@ def _kernel(*, reads=(), writes=(), hints=(), levels=1, consumed=None):
             loop_count=[4] * levels,
             loop_tiled_dims=[[] for _ in range(levels)],
             loop_tiled_reduction_dims=[[] for _ in range(levels)],
+            strict_loop_vars=strict,
         ),
         get_operation_name=lambda: "op7",
         get_read_writes=lambda: ReadWrites(
@@ -231,6 +236,28 @@ class TestIndexTileAdvance:
     def test_no_matching_read_means_no_index_value(self):
         kernel = _kernel(reads=[_dep("other", D1)], hints=[U0], consumed={"buf": 1})
         assert kernel._index_tile_advance(TENSOR, True, "buf") is None
+
+    def test_index_tile_advance_reads_its_steps_from_loop_facts(self, monkeypatch):
+        """The steps are ``loop_facts.access_advance``'s, not a restatement of it
+        (#7329): a step it reports is the step the advance projects."""
+        monkeypatch.setattr(
+            spyre_kernel, "access_advance", lambda op, dep: (sympy.Integer(128),)
+        )
+        kernel = _kernel(
+            reads=[_dep("buf", 64 * U0 + D1)], hints=[U0], consumed={"buf": 1}
+        )
+        tensor = _tensor([8, 64], [64, 1])
+        expr, _ = kernel._index_tile_advance(tensor, True, "buf")
+        assert expr == sympy.floor(128 * kernel._tile_advance_symbols[0])
+
+    def test_a_strict_op_that_lists_no_variable_is_refused(self):
+        """An op the loop-tiling lowering made lists every level's variable; one
+        that lists none is a compiler bug, which ``loop_facts`` raises (#7329)."""
+        kernel = _kernel(
+            reads=[_dep("buf", D1)], hints=[], consumed={"buf": 1}, strict=True
+        )
+        with pytest.raises(LoopVariablePairingError, match="lists none"):
+            kernel._index_tile_advance(TENSOR, True, "buf")
 
 
 def _layout(device_size, stride_map):
