@@ -991,6 +991,14 @@ def test_an_unbacked_trip_count_serves_one_read():
     assert _served(ops, ["in0"])["in0"] == 0
 
 
+def test_each_level_estimates_its_own_trip_count():
+    # An unbacked outer count (one trip, estimated) around a known inner one
+    # (4 trips): the read is fixed at both levels, so it is served 1 * 4 times,
+    # as cost_features prices it, not 1 for the unresolved product.
+    ops = [_stamped("k", gid=(0, 1), counts=(_U[2], 4), reads=["in0"])]
+    assert _served(ops, ["in0"])["in0"] == 3
+
+
 def test_a_refused_advance_counts_one_read_and_is_counted():
     from torch_spyre._inductor import pass_counters
     from torch_spyre._inductor.pass_counters import COUNTERS

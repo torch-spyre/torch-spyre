@@ -33,10 +33,11 @@ from torch_spyre._inductor.ir import FixedTiledLayout
 from torch_spyre._inductor.logging_utils import get_inductor_logger
 from torch_spyre._inductor.loop_facts import (
     LoopVariablePairingError,
-    access_transfers,
+    access_advance,
     is_looped,
     output_advances_anywhere,
     read_advances_anywhere,
+    repeating_levels,
 )
 from torch_spyre._inductor.loop_node import all_ops, flat_view
 from torch_spyre._inductor.loop_queries import LoopProgram
@@ -109,17 +110,20 @@ def served_reads_by_buffer(program: LoopProgram) -> dict[str, int]:
     not one of them: for a computed buffer it is the producing write, and for a
     graph input the clone-in that pinning cannot avoid. Every other accessing op
     serves as many reads as it transfers the buffer over its loop nest
-    (``loop_facts.access_transfers``): a read that stays at the same addresses
-    every trip is served once per trip, and one that walks the buffer is served
-    once, since each element is read once either way. An op with several reads
-    of the buffer counts once, at the largest; one that reaches it with no
-    ``MemoryDep`` read of that name (an alias, an in-place write) counts one.
+    (``loop_facts.access_transfers``, the product of the trip counts of the
+    levels at which the read does not advance): a read that stays at the same
+    addresses every trip is served once per trip, and one that walks the buffer
+    is served once, since each element is read once either way. An op with
+    several reads of the buffer counts once, at the largest; one that reaches it
+    with no ``MemoryDep`` read of that name (an alias, an in-place write) counts
+    one.
 
-    A trip count is read as the cost model reads it, by
-    :func:`~torch_spyre._inductor.pass_utils.trip_count_estimate`: a declared
-    ``dynamic=`` dimension at its declared maximum, a data-dependent count as one
-    trip. An advance ``loop_facts`` refuses to read counts one read, and is
-    counted in ``pass_counters.SERVED_READS_REFUSALS``. In a program with no
+    Each level's trip count is read as the cost model reads it, by
+    :func:`~torch_spyre._inductor.pass_utils.trip_count_estimate`, level by level
+    as ``cost_features`` does: a declared ``dynamic=`` dimension at its declared
+    maximum, a data-dependent count as one trip. An advance ``loop_facts``
+    refuses to read counts one read, and is counted in
+    ``pass_counters.SERVED_READS_REFUSALS``. In a program with no
     loops every op counts one, so this is the flat count of uses."""
     ops = program.ops()
     inputs = set(program.input_names())
@@ -140,7 +144,8 @@ def _reads_served_by(op, name: str) -> int:
         if not isinstance(dep, MemoryDep) or dep.name != name:
             continue
         try:
-            transfers = trip_count_estimate(access_transfers(op, dep))
+            levels = repeating_levels(op, access_advance(op, dep))
+            transfers = math.prod(trip_count_estimate(lv.trip_count) for lv in levels)
         except (Unsupported, LoopVariablePairingError) as e:
             if COUNTERS.enabled:
                 COUNTERS.bump(SERVED_READS_REFUSALS)
