@@ -379,6 +379,68 @@ def _contiguity_stride_first():
 
 
 @contextmanager
+def _keep_loop_body_attention_unfused():
+    """Keep upstream's attention fusion out of ``scan`` / ``while_loop`` bodies.
+
+    The fusion (``fuse_attention``, the ``_sfdp_pattern_*`` entries) rewrites
+    matmul/softmax/matmul into ``_scaled_dot_product_fused_attention_overrideable``
+    after the decomposition table has been applied, so Spyre's decomposition of
+    that op never sees it and it lowers to a ``FallbackKernel``. An extern kernel
+    cannot run in a counted loop, while the unfused ops can (#7185). Outside a
+    loop body the fusion is left on.
+    """
+    import torch._inductor.compile_fx as cfx
+    from torch._inductor.fx_passes import joint_graph
+
+    loop_hops = (torch.ops.higher_order.scan, torch.ops.higher_order.while_loop)
+    key = "spyre_in_loop_body"
+    old_recursive = cfx._recursive_joint_graph_passes
+    old_passes = cfx.joint_graph_passes
+
+    @wraps(old_recursive)
+    def recursive(gm, *args, **kwargs):
+        # Runs on a parent before its subgraphs, so nested bodies are marked too.
+        in_body = gm.meta.get(key, False)
+        for node in gm.graph.nodes:
+            if in_body or node.target in loop_hops:
+                for arg in (node, *node.all_input_nodes):
+                    if arg.op == "get_attr":
+                        sub = getattr(gm, str(arg.target), None)
+                        if isinstance(sub, torch.fx.GraphModule):
+                            sub.meta[key] = True
+        return old_recursive(gm, *args, **kwargs)
+
+    @wraps(old_passes)
+    def passes(graph, input_device=None):
+        if not graph.meta.get(key, False):
+            return old_passes(graph, input_device)
+        joint_graph.lazy_init(input_device)  # registers the patterns, once
+        fusions = [
+            entry
+            for entries in joint_graph.patterns.patterns.values()
+            for entry in entries
+            if (getattr(entry, "pattern_name", None) or "").startswith("_sfdp_pattern_")
+        ]
+        assert fusions, "Couldn't find attention fusion. This patch needs review."
+        saved = [entry.extra_check for entry in fusions]
+        for entry in fusions:
+            entry.extra_check = lambda match: False
+        try:
+            return old_passes(graph, input_device)
+        finally:
+            for entry, check in zip(fusions, saved):
+                entry.extra_check = check
+
+    cfx._recursive_joint_graph_passes = recursive
+    cfx.joint_graph_passes = passes
+    try:
+        yield
+    finally:
+        cfx._recursive_joint_graph_passes = old_recursive
+        cfx.joint_graph_passes = old_passes
+
+
+@contextmanager
 def enable_spyre_context(
     example_inputs: list[InputType],
     declared_dims: "dict[str, tuple[int, int, int]] | None" = None,
@@ -545,6 +607,7 @@ def enable_spyre_context(
         _resolve_scan_shapes_by_expression(),
         _clear_scan_scalar_output_error(),
         _contiguity_stride_first(),
+        _keep_loop_body_attention_unfused(),
         enable_spyre_lowerings(),
         # Analysis-call counters ride the timing gate: they exist to annotate
         # timing records, and a second knob would let the two disagree.
