@@ -21,8 +21,7 @@
     },
     "run_props": {
       "arch": "s390x",
-      "machine": "spyre-node3",
-      "harness_version": "0.4.6"
+      "machine": "spyre-node3"
     }
   },
   "fold": "samples",

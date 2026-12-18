@@ -46,7 +46,11 @@ EOF
 - The dimensions no form field exists for land in identity with no code change:
   `disc_keys` came back as `('concurrency', 'dataset', 'input_len', 'kv_cache_dtype',
   'machine_config', 'max_model_len', 'max_num_seqs', 'model', 'num_prompts', 'quantization',
-  'run_mode', 'tensor_parallel', 'x-aiops.trace_window')`, while `arch`, `machine`,
-  `machine_notes` and `harness_version` stayed out of the hash as run context.
+  'run_mode', 'tensor_parallel', 'x-aiops.trace_window')`, while `arch`, `machine` and
+  `machine_notes` stayed out of the hash as run context.
+- Real `vllm bench serve` output carries **no version field** (checked against an actual
+  `bench_allseq_c5.json` and against `vllm/benchmarks/serve.py`), which is why
+  `producer.harness_version` is authored rather than extracted — and why the SGLang adapter's
+  `$.sglang_version` is marked as an unverified placeholder.
 
 No converter or dashboard code is included: this is the format only.
