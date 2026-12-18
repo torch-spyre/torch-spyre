@@ -552,6 +552,25 @@ def test_routing_matrix_mm_rejects_a_computed_operand():
 
 
 @requires_emulation
+@expects_raise
+@pytest.mark.parametrize("locality", ["hbm_group", "core"])
+def test_routing_matrix_mm_rejects_a_localized_replica_operand(locality):
+    """Fail closed: a per-core or per-HBM-group Replicate() routing matrix
+    cannot be sliced along the contraction dim (each core starts at its own
+    copy's first byte, not its K slice)."""
+    n = num_shards()
+    f_per_shard, d, t = 128, 64, 512
+    y_e_cpu = _sign((f_per_shard * n, d), seed=2)
+    y_e = _sharded(y_e_cpu, 0, n)
+    a_cpu = torch.zeros(t, f_per_shard * n, dtype=torch.float16)
+    a_cpu[torch.arange(t), (torch.arange(t) * 2) % (f_per_shard * n)] = 1.0
+    a = torch.spyre.to_sharded(a_cpu, Replicate(), locality=locality)
+
+    with pytest.raises(RuntimeError, match="shard it with Shard.d. instead"):
+        torch.compile(lambda a_mat, z: torch.mm(a_mat, z), dynamic=False)(a, y_e)
+
+
+@requires_emulation
 def test_combine_routing_matrix_mm_matches_cpu(launched):
     """The combine as a routing-matrix matmul: y = A @ y_e with A [T, F]
     Replicate()d (host-built 0/1 routing matrix) against y_e [F, d]
