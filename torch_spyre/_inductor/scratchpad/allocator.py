@@ -4660,6 +4660,10 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 divs = _legal_fixed_division(
                     op, [_upstream_core_division(graph, op)], reason
                 )
+            elif isinstance(op, ComputedBuffer) and op.is_no_op():
+                # A zero-element op emits no kernel, so it has no work to divide
+                # and its empty layout has no stick dims to enumerate (#4929).
+                divs = [_fixed_core_division(op)]
             elif self.prune and isinstance(op, ComputedBuffer):
                 divs = [
                     _core_division(op, splits)

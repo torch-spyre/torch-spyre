@@ -3436,6 +3436,17 @@ def _scan_mutation_layout_inputs(
                 consumer_counts[read.name] += 1
         if not isinstance(op.layout, MutationLayoutSHOULDREMOVE):
             continue
+        # A zero-element writer (a scatter into an empty tensor, say) writes
+        # nothing and is scheduled as a NopKernelSchedulerNode, which emits no
+        # kernel, as upstream Inductor does. It has no sticks to place, so it is
+        # left out of the groups: the stick expression of an empty target is
+        # meaningless and _find_alt_target_stl would fail on it (#4929).
+        if op.is_no_op():
+            continue
+        # A sliced mutate_to target collapses to a ReinterpretView.
+        target = op.layout.target
+        while isinstance(target, ReinterpretView):
+            target = target.data
         # An unnamed target has no buffer to key a group by; the main loop
         # skips it too.
         name = _mutation_target_name(op)
@@ -3453,6 +3464,13 @@ def _scan_mutation_layout_inputs(
         target_layout = target_buffer.get_layout()
         if not isinstance(target_layout, FixedLayout):
             continue
+        # A zero-sized target has no stick to write, so when its write needs an
+        # alternative layout the stick expression is meaningless (it comes out as
+        # e.g. ``8*d0``). Only that case is rejected, below, with a clear error. A
+        # write that needs no alt layout (masked_fill_ on an empty tensor) still
+        # compiles.
+        # TODO: a missing feature (#4929); lower a write into an empty tensor to
+        # a no-op instead.
         # A sliced target's own layout describes the slice, not the allocation,
         # so synthesizing an STL from it would under-count its sticks.
         target_stl = _target_device_layout(group[0].layout.target, name)
