@@ -166,6 +166,7 @@ from for_each_tile_fixtures import (
     reshape_mul_sum_tiled_reference,
     reshape_sum_tiled_fn,
     reshape_sum_tiled_reference,
+    scatter_add_zero_init_fn,
     scatter_carry_fn,
     scatter_carry_old_value_fn,
     softmax_row_tiled_fn,
@@ -427,6 +428,74 @@ class TestForEachTileE2E(_DynamoResetTestCase):
         self.assertIn("top_level", result, "the pipeline did not run")
         self.assertEqual(result["top_level"], [])
         self.assertEqual(len(result["in_body"]), 4, result["in_body"])
+
+    def test_scatter_add_carry_drops_its_self_copy_and_matches_cpu(self):
+        """The clone a functional ``index_add`` makes of its zero accumulator is
+        bound to the accumulator by ``apply_loop_carries``, leaving a full-buffer
+        copy of the storage into itself on every trip. After
+        ``elide_loop_carry_self_copies`` no op in the loop copies the storage
+        into itself, and the result still equals CPU exactly.
+
+        This pins the pass to the IR real lowering produces: if the clone's
+        form changes, the pass stops firing and the first assertion fails. The
+        copy-in/copy-back relayout pair stays: it reads and writes different
+        addresses, which the pass leaves alone.
+        """
+        from torch._inductor import ir
+
+        from torch_spyre._inductor.pass_utils import identity_load
+        from torch_spyre.ops.fallbacks import FallbackWarning
+
+        rows, steps, picked, cols = 96, 4, 32, 64
+        generator = torch.Generator().manual_seed(7228)
+        # Eighths in [-1, 1): every partial sum is exact in fp16 and fp32.
+        values = (
+            torch.randint(-8, 8, (steps, picked, cols), generator=generator) / 8
+        ).to(torch.float16)
+        # Unique rows within a step, so index_add has one writer per row.
+        indices = torch.stack(
+            [torch.randperm(rows, generator=generator)[:picked] for _ in range(steps)]
+        )
+        expected = torch.zeros(rows, cols)
+        for value, ids in zip(values, indices):
+            expected.index_add_(0, ids, value.float())
+
+        self_copies: dict = {}
+
+        class _Record(CustomPreSchedulingPasses):
+            def __call__(self, graph) -> None:
+                super().__call__(graph)
+                self_copies["in_loop"] = [
+                    op.get_name()
+                    for node in graph.operations
+                    if isinstance(node, LoopNode)
+                    for op in all_ops(node.body)
+                    if isinstance(
+                        getattr(op, "layout", None), ir.MutationLayoutSHOULDREMOVE
+                    )
+                    and (load := identity_load(op)) is not None
+                    and load[0] == op.layout.get_buffer().get_name()
+                ]
+
+        with (
+            config.patch(
+                backend_loop_unroll=False, lx_planning=True, hbm_pool_planning=True
+            ),
+            torch.inference_mode(),
+            warnings.catch_warnings(),
+            # A cache hit would skip the pipeline this test inspects.
+            torch._inductor.config.patch(force_disable_caches=True),
+            patch.object(ts_passes, "CustomPreSchedulingPasses", _Record),
+        ):
+            warnings.simplefilter("error", FallbackWarning)
+            actual = torch.compile(
+                functools.partial(scatter_add_zero_init_fn, rows=rows),
+                fullgraph=True,
+                dynamic=False,
+            )(values.to(DEVICE_NAME), indices.to(torch.int32).to(DEVICE_NAME))
+        self.assertIn("in_loop", self_copies, "the pipeline did not run")
+        self.assertEqual(self_copies["in_loop"], [])
+        torch.testing.assert_close(actual.cpu().float(), expected, atol=0, rtol=0)
 
     def test_scatter_carry_preserves_old_value_read_after_update(self):
         from torch_spyre._C import SpyreTensorLayout, get_device_dtype

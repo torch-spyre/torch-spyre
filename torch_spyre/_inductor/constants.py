@@ -391,3 +391,24 @@ POOL_DIM_LABELS = ["mb", "i", "j", "out", "ki", "kj"]
 # for free, so the mapping stays aligned with the surviving iteration-space
 # dims.
 CONV_DIM_LABELS = ["mb", "i", "j", "out", "in", "ki", "kj"]
+
+# Largest magnitude below which float32 holds every integer exactly.
+FLOAT32_EXACT_LIMIT = 1 << 24
+
+
+def is_fp32_held_index(
+    host_dtype: torch.dtype | None, device_dtype: DataFormats
+) -> bool:
+    """True for an fp32-held int32 index: host int32 over an IEEE_FP32 device format.
+
+    ``host_dtype=None`` is for a caller that knows the tensor is an index, hence
+    int32 on the host (PyTorch refuses a float one), and has only its device format.
+
+    ``spyre::non_zero_pos_to_idx`` (fp32 input, integral ``padval``) and
+    ``topkvalue(host_int32=True)`` return one, so it reaches the backend, which
+    reads an fp32 tensor of integers as an index, with no conversion. Every value
+    is an integer of magnitude at most ``FLOAT32_EXACT_LIMIT``. Data movement and
+    a conversion to float32 keep the format; any other conversion would label the
+    fp32 bits as another integer type. Test for it here, not by hand.
+    """
+    return host_dtype in (None, torch.int32) and device_dtype == DataFormats.IEEE_FP32
