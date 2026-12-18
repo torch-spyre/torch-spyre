@@ -37,6 +37,7 @@ from torch._inductor.ir import (
     ComputedBuffer,
     MutationLayoutSHOULDREMOVE,
     ReinterpretView,
+    Reduction,
     Scatter,
 )
 from torch_spyre._C import SpyreTensorLayout
@@ -533,6 +534,10 @@ def _spread_small_gather_index(
     table (left to the companion issue, #7036).
     """
     from . import config
+
+    # A gather fused into a matmul keeps its index as laid out.
+    if isinstance(op.data, Reduction):
+        return op
 
     looped = is_looped(op)
     index_names = {

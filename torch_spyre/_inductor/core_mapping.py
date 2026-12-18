@@ -28,6 +28,7 @@ from sympy import Expr, Integer, Mod, Symbol, floor, sympify
 from sympy.utilities.misc import as_int
 
 from torch_spyre._C import DataFormats, get_device_size_in_bytes
+from .indirect_access import get_index_load_names
 from .op_spec import TensorArg, TensorWorkDivision
 from .slice_ownership import factor_slice_axis, project_slice_axis
 
@@ -654,7 +655,15 @@ def matmul_reduction_dim(
     """
     inputs: list[set[Symbol]] = []
     outputs: set[Symbol] = set()
+    args = list(args)
+    # An index tensor of a gather fused into the matmul is read by position, not
+    # contracted: it never indexes K, so leave it out of the inputs.
+    index_names: set[str] = set()
     for arg in args:
+        index_names |= get_index_load_names(arg)
+    for arg in args:
+        if getattr(arg, "name", "") in index_names:
+            continue
         indexed = {
             symbol
             for coordinate in arg.device_coordinates
