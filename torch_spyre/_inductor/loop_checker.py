@@ -87,7 +87,9 @@ from .loop_node import (
     LoopNode,
     all_ops,
     in_building_loop,
+    known_loop_free,
     runs_once_outside_loops,
+    top_level,
     walk_ops,
 )
 
@@ -424,9 +426,19 @@ def check_loops(graph: Any, *, where: str) -> None:
     """
     if not checking_enabled() or in_building_loop():
         return
-    operations = getattr(graph.operations, "real", graph.operations)
+    operations = list(top_level(graph.operations))
     if not any(isinstance(op, LoopNode) for op in operations):
         return
+    if known_loop_free(graph.operations):
+        # The container reads a loop-free list as its own flat order, so this
+        # node would be read as a leaf op.
+        raise LoopStructureError(
+            where,
+            [
+                "graph.operations is marked loop-free but holds a LoopNode: a "
+                "node was placed without build_pending_loop_nodes or collapse"
+            ],
+        )
     inputs = set(getattr(graph, "graph_inputs", {})) | set(
         getattr(graph, "constants", {})
     )

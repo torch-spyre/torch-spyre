@@ -166,6 +166,7 @@ from for_each_tile_fixtures import (
     reshape_mul_sum_tiled_reference,
     reshape_sum_tiled_fn,
     reshape_sum_tiled_reference,
+    scatter_add_zero_init_fn,
     scatter_carry_fn,
     scatter_carry_old_value_fn,
     softmax_row_tiled_fn,
@@ -427,6 +428,74 @@ class TestForEachTileE2E(_DynamoResetTestCase):
         self.assertIn("top_level", result, "the pipeline did not run")
         self.assertEqual(result["top_level"], [])
         self.assertEqual(len(result["in_body"]), 4, result["in_body"])
+
+    def test_scatter_add_carry_drops_its_self_copy_and_matches_cpu(self):
+        """The clone a functional ``index_add`` makes of its zero accumulator is
+        bound to the accumulator by ``apply_loop_carries``, leaving a full-buffer
+        copy of the storage into itself on every trip. After
+        ``elide_loop_carry_self_copies`` no op in the loop copies the storage
+        into itself, and the result still equals CPU exactly.
+
+        This pins the pass to the IR real lowering produces: if the clone's
+        form changes, the pass stops firing and the first assertion fails. The
+        copy-in/copy-back relayout pair stays: it reads and writes different
+        addresses, which the pass leaves alone.
+        """
+        from torch._inductor import ir
+
+        from torch_spyre._inductor.pass_utils import identity_load
+        from torch_spyre.ops.fallbacks import FallbackWarning
+
+        rows, steps, picked, cols = 96, 4, 32, 64
+        generator = torch.Generator().manual_seed(7228)
+        # Eighths in [-1, 1): every partial sum is exact in fp16 and fp32.
+        values = (
+            torch.randint(-8, 8, (steps, picked, cols), generator=generator) / 8
+        ).to(torch.float16)
+        # Unique rows within a step, so index_add has one writer per row.
+        indices = torch.stack(
+            [torch.randperm(rows, generator=generator)[:picked] for _ in range(steps)]
+        )
+        expected = torch.zeros(rows, cols)
+        for value, ids in zip(values, indices):
+            expected.index_add_(0, ids, value.float())
+
+        self_copies: dict = {}
+
+        class _Record(CustomPreSchedulingPasses):
+            def __call__(self, graph) -> None:
+                super().__call__(graph)
+                self_copies["in_loop"] = [
+                    op.get_name()
+                    for node in graph.operations
+                    if isinstance(node, LoopNode)
+                    for op in all_ops(node.body)
+                    if isinstance(
+                        getattr(op, "layout", None), ir.MutationLayoutSHOULDREMOVE
+                    )
+                    and (load := identity_load(op)) is not None
+                    and load[0] == op.layout.get_buffer().get_name()
+                ]
+
+        with (
+            config.patch(
+                backend_loop_unroll=False, lx_planning=True, hbm_pool_planning=True
+            ),
+            torch.inference_mode(),
+            warnings.catch_warnings(),
+            # A cache hit would skip the pipeline this test inspects.
+            torch._inductor.config.patch(force_disable_caches=True),
+            patch.object(ts_passes, "CustomPreSchedulingPasses", _Record),
+        ):
+            warnings.simplefilter("error", FallbackWarning)
+            actual = torch.compile(
+                functools.partial(scatter_add_zero_init_fn, rows=rows),
+                fullgraph=True,
+                dynamic=False,
+            )(values.to(DEVICE_NAME), indices.to(torch.int32).to(DEVICE_NAME))
+        self.assertIn("in_loop", self_copies, "the pipeline did not run")
+        self.assertEqual(self_copies["in_loop"], [])
+        torch.testing.assert_close(actual.cpu().float(), expected, atol=0, rtol=0)
 
     def test_scatter_carry_preserves_old_value_read_after_update(self):
         from torch_spyre._C import SpyreTensorLayout, get_device_dtype
@@ -765,6 +834,60 @@ class TestForEachTileE2E(_DynamoResetTestCase):
             atol=0,
             rtol=0,
         )
+
+    def test_cat_in_body_read_through_restickify(self):
+        """A cat inside the body whose output a later pass reads in another
+        layout (here transposed, for the matmul) must read the slices the cat
+        writes, not the empty buffer it fills."""
+
+        def tiled_matmul_with_cat(x, w):
+            def body(_, tiles):
+                tile, weight = tiles
+                halves = torch.cat([weight[:64], weight[64:] + 1], 0)
+                return None, tile @ halves.t()
+
+            _, out = for_each_tile(body, (x, w), dims=(0, None), tile_size=2, out_dim=0)
+            return out
+
+        # Exact in fp16: every product sum stays within +-384.
+        x = (torch.arange(4 * 128 * 128) % 3 - 1).half().reshape(4, 128, 128)
+        w = (torch.arange(128 * 128) % 4 - 1).half().reshape(128, 128)
+        expected = x.float() @ torch.cat([w[:64], w[64:] + 1], 0).float().t()
+        compiled = torch.compile(tiled_matmul_with_cat, fullgraph=True, dynamic=False)
+        actual = compiled(x.to(DEVICE_NAME), w.to(DEVICE_NAME)).cpu()
+        torch.testing.assert_close(actual.float(), expected, atol=0, rtol=0)
+
+    def test_restickified_input_tiled_within_a_stick(self):
+        """A loop input restickified with the tiled dim in the stick, tiled at
+        half a stick: each trip must read its own rows, not the first tile's.
+        (fp16 cumsum over dim 1 restickifies its input to put the rows in the
+        stick.) The cost model must be able to price every access of the
+        per-trip copy this builds, which needs its loop variables paired with
+        its levels."""
+        from torch_spyre._inductor import pass_counters
+
+        def tiled_cumsum(x):
+            _, out = for_each_tile(
+                lambda _, tiles: (None, torch.cumsum(tiles[0], 1)),
+                (x,),
+                dims=(0,),
+                tile_size=32,
+                out_dim=0,
+            )
+            return out
+
+        # Exact in fp16: every partial sum stays within +-18.
+        x = ((torch.arange(128 * 6) % 7) - 3).half().reshape(128, 6)
+        compiled = torch.compile(tiled_cumsum, fullgraph=True, dynamic=False)
+        with pass_counters.counted_region() as counts:
+            actual = compiled(x.to(DEVICE_NAME)).cpu()
+        torch.testing.assert_close(
+            actual.float(), torch.cumsum(x.float(), 1), atol=0, rtol=0
+        )
+        # The cost-feature extractor ran (it asks its coordinate memo) and
+        # refused no access.
+        assert counts.get(pass_counters.DEVICE_COORDINATES_REQUESTS, 0) > 0
+        assert counts.get(pass_counters.ACCESS_ADVANCE_REFUSALS, 0) == 0
 
     def test_computed_where_condition_in_broadcast_tile(self):
         from torch_spyre.ops.fallbacks import FallbackWarning

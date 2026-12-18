@@ -141,6 +141,7 @@ them with `PARAMS`, and `pr-review` checks them.
 | `TORCH_COMPILE_DEBUG=1` | Dump Inductor debug artifacts |
 | `TORCH_SPYRE_DOWNCAST_WARN=0` | Suppress int64→int32 downcast warnings |
 | `SPYRE_DUMP_COST=1` | Predicted-runtime report after pre-scheduling |
+| `SPYRE_POOL_PADDED_SPATIAL_SPLIT=1` | Allow splitting a padded pool's padded output spatial dims across cores (off: backend cannot run these splits yet, torch-spyre#7087) |
 | `TORCH_SPYRE_TIMING=1` | Structured per-compile frontend timing records |
 | `TORCH_SPYRE_TIMING_OUT` | Where to write them (pid inserted: `rec.json` -> `rec.<pid>.json`) |
 | `TORCH_SPYRE_TIMING_TRACE=1` | Frontend timing regions as spans in a `torch.profiler` trace |
@@ -181,8 +182,16 @@ causing silent wrong-code bugs (see issue #2797). Canonical examples of the
 correct pattern: `NameSwapHandler` in `insert_restickify.py`,
 `_SplitOpsHandler`/`_IntermediateOpHandler` in `split_multi_ops.py`.
 
+**Reading `graph.operations`: name the read.**
+During the pre-scheduling pipeline `graph.operations` cannot be iterated or
+indexed. Name the read with a `loop_node` accessor: `flat_view` (leaf ops in
+program order, live), `walk_ops` (each op with its enclosing loops), `all_ops` (a
+generator over the leaves) or `top_level` (the real top-level entries, for code
+that reads the nesting). Edit through the `loop_node` helpers. `len`, `in`,
+`append` and a slice from a `len()` mark still work, for Inductor.
+
 **Loop questions: ask the program model, not positions.**
-The flat order (`graph.operations` in a pass, `all_ops`) is program order, which is
+The flat order (`flat_view`, `all_ops`) is program order, which is
 fine for "does A come before B". It is not execution count or time: do not derive
 how often an op runs, which loops two ops share, or when a buffer is live from
 positions in it. Ask `LoopProgram` in `torch_spyre/_inductor/loop_queries.py`
