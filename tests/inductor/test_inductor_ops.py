@@ -3984,6 +3984,20 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     0,
                     -1.0,
                 ),
+                # A non-finite padval cannot be held by the int32 an fp32 input
+                # otherwise gives, so the result keeps the fp32 dtype (the RFC's
+                # prefill pads with -inf).
+                "2d_dim0_neg_inf_fp32": (
+                    _nonzero_pattern((64, 256), 0.5, seed=36, dtype=torch.float32),
+                    0,
+                    float("-inf"),
+                ),
+                # The RFC's decode pads with E, a finite value that stays int32.
+                "2d_dim0_padval_e_fp32": (
+                    _nonzero_pattern((128, 32), 0.5, seed=37, dtype=torch.float32),
+                    0,
+                    128.0,
+                ),
                 # A length-1 scan dim is rejected: Scan.create would copy the input.
                 # TODO: lower it as where(x != 0, 0, padval) and make this positive.
                 "dim_len1": (
@@ -14925,9 +14939,11 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
 
     def test_non_zero_pos_to_idx_fused_cpu(self, x, dim: int, padval: float):
         # Doubling keeps the zero pattern and stays exact in fp16 (at most 198);
-        # the consumer adds 1 to every counter and pad value.
+        # the consumer adds 1.0 to every counter and pad value. A float constant:
+        # an fp32 input gives an int32 result, whose int constant would be a real
+        # int32 buffer that the fp32-held counter cannot be added to.
         def fn(x):
-            return torch.ops.spyre.non_zero_pos_to_idx(x * 2, dim, padval) + 1
+            return torch.ops.spyre.non_zero_pos_to_idx(x * 2, dim, padval) + 1.0
 
         self.compare_with_cpu(fn, x, run_eager=False, atol=0, rtol=0)
 

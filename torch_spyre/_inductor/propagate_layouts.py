@@ -81,6 +81,7 @@ from .constants import (
     COPY_BACK_CANDIDATE_ATTR,
     DEVICE_NAME,
     ELIDED_COPY_BACK_ATTR,
+    is_fp32_held_index,
     MASK_BY_INDEX_OP,
     MATMUL_REDUCTION_OPS,
     REDUCTIONS_NON_STICK_DIM_ONLY,
@@ -1112,9 +1113,15 @@ def _default_pointwise_layout(
     # For a bool output this op is dtype-preserving data movement or a
     # same-width reinterpret (reshape/transpose/etc); reuse the input STL's
     # physical format directly.
-    out_device_dtype, out_dtype_for_layout = resolve_output_formats(
-        output.dtype, stl.device_dtype
-    )
+    if output.dtype == torch.int32 and is_fp32_held_index(
+        in_layout.dtype, stl.device_dtype
+    ):
+        # A copy of an fp32-held int32 index keeps the fp32 format.
+        out_device_dtype, out_dtype_for_layout = DataFormats.IEEE_FP32, torch.float32
+    else:
+        out_device_dtype, out_dtype_for_layout = resolve_output_formats(
+            output.dtype, stl.device_dtype
+        )
     in_dtype_for_layout = (
         bool_layout_dtype(stl.device_dtype, "source")
         if in_layout.dtype == torch.bool
@@ -1396,6 +1403,12 @@ def _clone_layout(
     # get_device_dtype(torch.bool) can't express that.
     if output.dtype == torch.bool:
         dtype_for_layout = bool_layout_dtype(in_stl.device_dtype, "clone")
+    elif output.dtype == torch.int32 and is_fp32_held_index(
+        args[0].layout.dtype, in_stl.device_dtype
+    ):
+        # An index held in fp32 on the device (host int32): the copy keeps the
+        # fp32 format, or the fp32 bits would be labelled int32.
+        dtype_for_layout = torch.float32
     else:
         dtype_for_layout = output.dtype
     stick_size = get_elem_in_stick(dtype_for_layout)
@@ -2554,9 +2567,22 @@ def _multi_arg_pointwise_layouts(
     bool_device_dtype = (
         infer_bool_device_dtype(args) if output.dtype == torch.bool else None
     )
-    out_device_dtype, out_dtype_for_layout = resolve_output_formats(
-        output.dtype, bool_device_dtype
-    )
+    value_args = [arg for arg in args if arg.dep.name not in ind_names]
+    if (
+        output.dtype == torch.int32
+        and value_args
+        and all(
+            is_fp32_held_index(arg.layout.dtype, next(iter(arg.layouts)).device_dtype)
+            for arg in value_args
+        )
+    ):
+        # A gather (flip, index_select) of an index held in fp32 on the device:
+        # the values keep that format, as in _default_pointwise_layout.
+        out_device_dtype, out_dtype_for_layout = DataFormats.IEEE_FP32, torch.float32
+    else:
+        out_device_dtype, out_dtype_for_layout = resolve_output_formats(
+            output.dtype, bool_device_dtype
+        )
 
     can_use_same_layout = True
 
@@ -2856,7 +2882,11 @@ def _topk_layouts(
         else:
             out_dim_order = [d for d in range(len(output.size)) if d != out_stick_dim]
             out_dim_order += [out_stick_dim]
-        results.append(SpyreTensorLayout(c_size, c_stride, output.dtype, out_dim_order))
+        # Device format of the input: a host_int32 topkvalue is host int32 but
+        # device fp32 (an fp32-held index, see is_fp32_held_index).
+        results.append(
+            SpyreTensorLayout(c_size, c_stride, x.layout.dtype, out_dim_order)
+        )
 
     op.restick_cost_fn = AllSameNode.from_args(
         args, results, output_dep, op, forbidden_stick_sym=reduction_var
@@ -2892,7 +2922,11 @@ def _scan_layouts(
             f"{op.get_name()} (scan): scan symbol {sym} is not shared by the input "
             f"index {x.dep.index} and output index {output_dep.index}"
         )
-    stick_size = get_elem_in_stick(output.dtype)
+    # The result has the device format of the input. For an fp32 input the host
+    # dtype is int32 (non_zero_pos_to_idx), so the layout is not built from
+    # ``output.dtype``: an fp32-held index, see is_fp32_held_index.
+    layout_dtype = x.layout.dtype
+    stick_size = get_elem_in_stick(layout_dtype)
 
     # Candidate output stick dims: a stick that is already off the scan dim
     # passes through; a stick on the scan dim must move to any other dim,
@@ -2923,7 +2957,7 @@ def _scan_layouts(
         SpyreTensorLayout(
             c_size,
             c_stride,
-            output.dtype,
+            layout_dtype,
             [d for d in range(len(output.size)) if d != stick_dim] + [stick_dim],
         )
         for stick_dim in out_stick_dims
