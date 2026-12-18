@@ -224,6 +224,48 @@ SPYRE_INT16_OPS: frozenset[str] = frozenset({ROTLXORI16_OP})
 SPYRE_I16_TO_FP32_OPS: frozenset[str] = frozenset(
     {I16_LOW24_TO_FP32_OP, I16_TOP3_TO_FP32_OP}
 )
+# The bitwise ops, constant shifts included, work on the bits of each 32-bit lane:
+# every operand (int32 or fp32) is described as fp32, whatever the data.
+SPYRE_BITWISE_OPS: frozenset[str] = frozenset(
+    {
+        "bitwiseand",
+        "bitwiseor",
+        "bitwisexor",
+        "bitwisenot",
+        "bitwiseleftshift",
+        "bitwiserightshift",
+    }
+)
+# Dtypes a same-width view(dtype) may join. The device holds each at PyTorch's
+# element size, so the view reads the device's bytes unchanged. For float32 and
+# int32 these are PyTorch's bits. float16 is held as DLFloat16, so a view of
+# float16 data sees DLFloat16 bit patterns, not the IEEE fp16 bits a view on
+# the CPU sees; int16 is here for code that works on the device's own words,
+# such as the RNG reading int32 words as int16. int64 (kept in 32 bits), bool
+# (DLFloat16 0.0/1.0) and uint8 (32 bits) are not held at PyTorch's element
+# size, and bfloat16 (held as DLFloat16) is left out.
+SPYRE_RAW_BITS_DTYPES: frozenset = frozenset(
+    {torch.float32, torch.int32, torch.float16, torch.int16}
+)
+
+
+def check_bit_view(src: torch.dtype, dst: torch.dtype) -> None:
+    """Refuse a view(dtype) outside SPYRE_RAW_BITS_DTYPES.
+
+    The view reads the device's bytes: PyTorch's bits for float32 and int32, and
+    DLFloat16 bit patterns for float16 data.
+    """
+    if src == dst:
+        return
+    if src not in SPYRE_RAW_BITS_DTYPES or dst not in SPYRE_RAW_BITS_DTYPES:
+        # TODO: views of int8 may be sound (one byte on both sides) once checked.
+        from .errors import Unsupported
+
+        raise Unsupported(
+            f"view of a {src} tensor as {dst}: a same-width view is supported "
+            "only between float32, int32, float16 and int16"
+        )
+
 
 # DLFloat16's largest finite value (0x7FFE); 0x7FFF is NaN-Infinity.
 DLFLOAT16_MAX = (1.0 + 510.0 / 512.0) * float(2**32)
