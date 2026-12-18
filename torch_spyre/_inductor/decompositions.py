@@ -5006,7 +5006,9 @@ def spyre_all(
     tmp = torch.abs(tmp)
     result = torch.amin(tmp, dim=dim, keepdim=keepdim)
 
-    return result.to(torch.bool)
+    # Not ``.to(torch.bool)``, which keeps the value as it is: logical_and multiplies
+    # its operands, and a product of small nonzero values underflows to False.
+    return torch.ne(result, 0)
 
 
 def _masked_scatter_reject_reason(

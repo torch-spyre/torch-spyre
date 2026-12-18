@@ -96,7 +96,13 @@ from .ir import (
     SpyreEmptyFallback,
     SpyreArangeFallback,
 )
-from .loop_node import OpsView, all_ops, flat_view, remove_op
+from .loop_node import (
+    OpsView,
+    all_ops,
+    flat_view,
+    is_loop_carry_storage,
+    remove_op,
+)
 from .padding import carry_input_padding
 from .pass_utils import (
     collapse_valid_elements,
@@ -241,8 +247,9 @@ def infer_bool_device_dtype(args: list[PropArg]) -> DataFormats:
     operand format because multi-arg pointwise ops require all args to share the
     same stick element size.
 
-    Type promotion guarantees that all pointwise operands share one format, so
-    any operand's device layout reveals the output format.
+    Type promotion gives numeric operands one format, but not bools: they share a
+    dtype whatever their format. ``unify_bool_formats`` widens mixed bool operands
+    before this runs. Any mix it leaves is rejected here with Unsupported.
     """
     formats = {stl.device_dtype for arg in args for stl in arg.layouts}
     if len(formats) != 1 or bool_equivalent_dtype(next(iter(formats))) is None:
@@ -3341,6 +3348,28 @@ def _mutation_layout_dtype(
     return bool_layout_dtype(target_stl.device_dtype, "mutation target")
 
 
+def _check_mutation_bool_formats(
+    op: ComputedBuffer, args: list[PropArg], target_stl: SpyreTensorLayout
+) -> None:
+    """Raise Unsupported if a bool op written in place mixes operand formats.
+
+    The op takes its target's layout, so ``infer_bool_device_dtype`` never sees its
+    operands, and the mix would abort the backend compiler instead.
+    """
+    if op.get_dtype() != torch.bool or not isinstance(op.data, Pointwise):
+        return
+    ind_names = indirect_info_from_op(op).layout_side.names
+    value_args = [arg for arg in args if arg.dep.name not in ind_names]
+    if len(value_args) < 2:  # noqa: PLR2004
+        return
+    formats = {stl.device_dtype for arg in value_args for stl in arg.layouts}
+    if formats != {target_stl.device_dtype}:
+        raise Unsupported(
+            f"torch.bool result written in place in device format "
+            f"{target_stl.device_dtype} from operands with device format(s) {formats}"
+        )
+
+
 def _is_substick_write(
     write_stick: sympy.Expr,
     target_layout: FixedLayout,
@@ -4471,6 +4500,7 @@ def propagate_spyre_tensor_layouts(
                         target_buf.layouts = [qfp8wt_stl]
                     target_stl = qfp8wt_stl
 
+                _check_mutation_bool_formats(op, args, target_stl)
                 op.layouts = [target_stl]
                 split_stl = None
                 if alt_stl is None and len(args) == 1:
@@ -4517,6 +4547,13 @@ def propagate_spyre_tensor_layouts(
                 op.restick_cost_fn = AnyInNode.from_args()
             elif isinstance(op.data, (Pointwise, Reduction, Scan)):
                 op.layouts = compute_layouts(op, output, output_dep, args)
+                if output.dtype == torch.bool and is_loop_carry_storage(op):
+                    # A widened initial value is staggered. Restore its order in
+                    # this copy, which runs once, not in the loop on every trip.
+                    op.layouts = [
+                        stl.with_element_arrangement(ElementArrangement.STANDARD)
+                        for stl in op.layouts
+                    ]
             else:
                 logger.warning(f"Warning: unhandled node type {type(op.data)}")
         elif isinstance(op, _CollectiveKernel):

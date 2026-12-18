@@ -497,6 +497,89 @@ class TestForEachTileE2E(_DynamoResetTestCase):
         self.assertEqual(self_copies["in_loop"], [])
         torch.testing.assert_close(actual.cpu().float(), expected, atol=0, rtol=0)
 
+    def _check_bool_carry(self, combine, init_value, x, reduce=torch.all):
+        """Reduce ``x`` by tiles into a bool accumulator; return the casts and
+        shuffles the compiled loop body holds."""
+
+        def fn(x):
+            init = torch.full(
+                (x.shape[1],), init_value, dtype=torch.bool, device=x.device
+            )
+
+            def body(acc, tiles):
+                return combine(acc, reduce(tiles[0], dim=0)), None
+
+            return for_each_tile(body, (x,), dims=(0,), tile_size=144, init=init)[0]
+
+        in_loop: dict = {}
+
+        class _Record(CustomPreSchedulingPasses):
+            def __call__(self, graph) -> None:
+                super().__call__(graph)
+                in_loop["conversions"] = [
+                    op.get_name()
+                    for node in graph.operations
+                    if isinstance(node, LoopNode)
+                    for op in all_ops(node.body)
+                    if getattr(op, "ea_shuffle", False)
+                    or any(
+                        origin.target == torch.ops.prims.convert_element_type.default
+                        and op.get_dtype() == torch.float32
+                        for origin in getattr(op.data, "origins", ())
+                    )
+                ]
+
+        with (
+            # A cache hit would skip the pipeline this test inspects.
+            torch._inductor.config.patch(force_disable_caches=True),
+            patch.object(ts_passes, "CustomPreSchedulingPasses", _Record),
+        ):
+            actual = torch.compile(fn, fullgraph=True)(x.to(DEVICE_NAME)).cpu()
+        torch.testing.assert_close(actual, fn(x))
+        self.assertIn("conversions", in_loop, "the pipeline did not run")
+        return in_loop["conversions"]
+
+    def _bool_carry_input(self, value):
+        # 130 columns span several sticks, and the zeros sit at positions a wrong
+        # element order would move.
+        x = torch.full((1440, 130), value, dtype=torch.float32)
+        for col in (0, 3, 65, 128):
+            x[(col * 37) % 1440, col] = 0
+        return x
+
+    def test_bool_carry_all_of_fp32_tiles(self):
+        """The accumulator starts as an fp16-backed bool and each tile gives an
+        fp32-backed one (#6514). The initial value is widened before the loop, so
+        the body holds no conversion."""
+        conversions = self._check_bool_carry(
+            torch.logical_and, True, self._bool_carry_input(1.0)
+        )
+        self.assertEqual(conversions, [])
+
+    def test_bool_carry_all_of_small_values(self):
+        """``torch.all`` gives 0/1, so ten tiles of 1e-5 do not underflow when
+        ``logical_and`` multiplies them (#6514)."""
+        self._check_bool_carry(torch.logical_and, True, self._bool_carry_input(1e-5))
+
+    def test_bool_carry_logical_or_of_fp32_tiles(self):
+        conversions = self._check_bool_carry(
+            torch.logical_or,
+            False,
+            1 - self._bool_carry_input(1.0),
+            reduce=lambda tile, dim: torch.amax(tile, dim=dim) > 0.5,
+        )
+        self.assertEqual(conversions, [])
+
+    def test_bool_carry_replaced_by_fp32_tiles(self):
+        """The body returns the tile's fp32-backed bool itself, which is stored
+        straight into the fp16-backed accumulator (#6515)."""
+        x = torch.ones((1440, 130), dtype=torch.float32)
+        # Only the last tile's result is kept, so the zero in the first is not seen.
+        x[-1, [0, 3, 65, 128]] = 0
+        x[0, 5] = 0
+        conversions = self._check_bool_carry(lambda acc, tile: tile, True, x)
+        self.assertEqual(conversions, [])
+
     def test_scatter_carry_preserves_old_value_read_after_update(self):
         from torch_spyre._C import SpyreTensorLayout, get_device_dtype
         from torch_spyre.ops.fallbacks import FallbackWarning
