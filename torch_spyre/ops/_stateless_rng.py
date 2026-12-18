@@ -31,8 +31,7 @@ has no int16 producers (no int16 arange, fill or host copy), so every tensor the
 caller sees is int32 or float32. The cipher computes on the int16 view of
 int32 tensors: each int32 element holds two 16-bit words, its low and high
 halves, which belong to two cipher instances. The uniform ops read the four
-output words back as int32 elements; per element they give four 24-bit uniforms
-(the low 24 bits of each) and a fifth from their top bytes.
+output words back as int32 elements and make one uniform of each 32-bit word.
 
 Counter of instance ``2k + p`` of a row (element ``k``, ``p`` = low or high half):
 ``(half_p(k), half_p(swap16(k)), half_p(c2), half_p(c3))``, where ``swap16``
@@ -50,7 +49,7 @@ from torch_spyre._inductor.errors import Unsupported
 __all__ = ["stateless_rng_keys", "stateless_uniform"]
 
 ROUNDS = 8
-UNIFORMS_PER_ELEMENT = 5
+UNIFORMS_PER_ELEMENT = 4
 ELEMENTS_PER_STICK = 32
 # A row's elements are padded to whole groups of this many sticks, a multiple of
 # 32, so the sticks split evenly over 32 cores.
@@ -59,8 +58,8 @@ STICKS_PER_ROW_UNIT = 32
 MAX_ELEMENTS = 1 << 24
 MAX_COLS = UNIFORMS_PER_ELEMENT * MAX_ELEMENTS
 MAX_OFFSET = 1 << 31
-# The largest uniform; the cipher's 1.0 is clamped to it, so every uniform is in
-# (0, 1).
+# The largest uniform; a word that rounds to 1.0 is clamped to it, so every
+# uniform is in (0, 1).
 UNIFORM_MAX = 1.0 - 2.0**-24
 
 # The low 16 bits of Threefry-4x32's key-schedule parity, 0x1BD11BDA.
@@ -165,20 +164,23 @@ def stateless_uniform(keys: torch.Tensor, cols: int) -> torch.Tensor:
     """``[rows, cols]`` float32 uniforms in (0, 1) from the device key tensor.
 
     ``keys`` is ``stateless_rng_keys(...)`` moved to the device. Runs inside a compiled
-    graph on Spyre; ``cols`` is static. The uniforms are 24-bit, ``k * 2**-24``
-    for ``k`` in 1 .. 2**24 - 1, and the largest, ``1 - 2**-24``, has twice the
-    weight of the others: the cipher's 1.0 is clamped to it. There is no option
-    for the unclamped (0, 1]: it differs only by that 2**-24 of weight, which
-    matters to a threshold ``u <= p`` only for ``p`` above ``1 - 2**-24``. A
-    narrower draw is a prefix of a wider one with the same keys, so separate draws
-    in one step need separate offsets or seeds.
+    graph on Spyre; ``cols`` is static. Each uniform is ``(w + 0.5) * 2**-32`` of
+    a 32-bit cipher word ``w``, in float32. Below 2**-9 it is exact, so the small
+    values that decide a Gumbel-max or exponential-race draw keep every bit of
+    ``w`` (the smallest is about 1.2e-10). From 2**-9 up it is rounded, and may
+    be one float32 step from the correctly rounded value. A word that rounds to
+    1.0 (about the top 2**-25 of them) is clamped to the largest uniform,
+    ``1 - 2**-24``, giving it about 2**-25 more weight than its neighbors; that
+    matters to a threshold ``u <= p`` only for ``p`` above ``1 - 2**-24``.
+    A narrower draw is a prefix of a wider one with the same keys, so separate
+    draws in one step need separate offsets or seeds.
 
     For an exponential variate, as in Gumbel-max or the exponential race, use
     ``-torch.log1p(-u)``, not ``-torch.log(u)``. On the device, float32 ``log``
     near 1 is off by about 2**-24, so ``-torch.log(u)`` is 0 at the largest
     uniform and up to 2x off next to it, where its variate is smallest and wins.
-    ``-torch.log1p(-u)`` is accurate to 1.2e-6 relative over every uniform value,
-    and it puts the clamp's double weight on the largest variate (about 16.6),
+    ``-torch.log1p(-u)`` is accurate to 1.4e-6 relative over every uniform value,
+    and it puts the clamp's extra weight on the largest variate (about 16.6),
     which practically never wins, rather than on the smallest.
 
     The values for given keys and columns may change between releases, for
@@ -203,15 +205,43 @@ def stateless_uniform(keys: torch.Tensor, cols: int) -> torch.Tensor:
     words = keys.view(torch.int16)  # [KEY_WORDS, rows, 1, 64]
     key = [words[i] for i in range(KEY_WORDS)]
     w = _threefry(*_counter_words(elements, keys.device), key)
-    to24, top3 = torch.ops.spyre.i16_low24_to_fp32, torch.ops.spyre.i16_top3_to_fp32
-    u = [to24(w[0]), to24(w[1]), to24(w[2]), to24(w[3]), top3(*w[:3])]
+    u = _uniforms32(w)
     # Interleaved by stick, so a column's value does not depend on ``cols``: row
-    # sticks ``5 * s`` to ``5 * s + 4`` hold the five uniforms of element stick
+    # sticks ``4 * s`` to ``4 * s + 3`` hold the four uniforms of element stick
     # ``s``. Whole sticks keep each core's reads and writes in contiguous runs.
     sticks = elements // ELEMENTS_PER_STICK
     u = torch.cat([x.reshape(rows, sticks, 1, ELEMENTS_PER_STICK) for x in u], dim=2)
     u = u.reshape(rows, sticks * UNIFORMS_PER_ELEMENT * ELEMENTS_PER_STICK)
     return torch.clamp(u, max=UNIFORM_MAX)[:, :cols]
+
+
+def _floor(x: torch.Tensor) -> torch.Tensor:
+    """``floor`` of non-negative float32 values, as float32."""
+    return torch.ops.spyre.to_int_floored(x, torch.int32).to(torch.float32)
+
+
+def _uniforms32(w: list[torch.Tensor]) -> list[torch.Tensor]:
+    """``(w + 0.5) * 2**-32`` of each int32 output word ``w``, as float32.
+
+    Each word is split into its top byte and its low 24 bits, as exact integers
+    in float32, and the two are summed at their weights. Words below 2**23 give
+    exact values; for larger ones float32 rounds the sum.
+    """
+    # TODO: with int32 shifts and masks (torch-spyre#5852), take each word's
+    # halves as ``(w >> 16) & 0xFFFF`` and ``w & 0xFFFF`` and sum
+    # ``hi * 2**-16 + (lo + 0.5) * 2**-32``, which needs neither conversion op
+    # nor the byte split below.
+    to24, top3 = torch.ops.spyre.i16_low24_to_fp32, torch.ops.spyre.i16_top3_to_fp32
+    low = [to24(x) * 2.0**24 - 1 for x in w]
+    # top3 packs three words' top bytes into one 24-bit value, (t0, t1, t2).
+    packed = top3(w[0], w[1], w[2]) * 2.0**24 - 1
+    t0 = _floor(packed * 2.0**-16)
+    rest = packed - t0 * 65536
+    t1 = _floor(rest * 2.0**-8)
+    t2 = rest - t1 * 256
+    t3 = _floor((top3(w[3], w[3], w[3]) * 2.0**24 - 1) * 2.0**-16)
+    tops = (t0, t1, t2, t3)
+    return [t * 2.0**-8 + (lo + 0.5) * 2.0**-32 for t, lo in zip(tops, low)]
 
 
 def _counter_words(elements: int, device) -> tuple[torch.Tensor, torch.Tensor]:

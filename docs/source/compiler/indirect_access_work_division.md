@@ -151,7 +151,8 @@ which returns the `IndirectAccess`-aware device coordinates of every shared
 indirect tensor of an op:
 
 * gather — each indirect value *read*;
-* scatter — the indirect destination *write*, applying `indirect_store_subs_from_op`
+* scatter — the indirect destination *write*, applying the markers of
+  `indirect_info_from_op(op).store`
   so the row axis becomes an `IndirectAccess` and only its data dims remain as
   coordinate symbols.
 
@@ -276,18 +277,67 @@ each for 256.
 ## Detection: load side vs. store side
 
 Both directions discover their indirect symbols before scheduling via
-`indirect_access_subs_from_op`
+`indirect_info_from_op`
 ([pass_utils.py](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/_inductor/pass_utils.py)),
-which merges:
+which returns an `IndirectInfo` with one `IndirectSide` per direction:
 
-* `_build_indirect_load_subs` — re-executes `inner_fn` with `_IndirectIndexFinder`
-  to learn which buffer's **load** produced each indirect index (gather);
-* `_build_indirect_store_subs` — recovers the scatter index buffer from the
-  `Scatter.output_indexer` closure (via `_find_scatter_index_buf_names`) and maps
-  each indirect symbol in the **write** dep to it (scatter).
+* `.load`, built by `_indirect_load_side` — re-executes `inner_fn` with
+  `_IndirectIndexFinder` to learn which buffer's **load** produced each indirect
+  index (gather);
+* `.store`, built by `_indirect_store_side` — re-executes the
+  `Scatter.output_indexer` closure to recover the scatter index buffers and maps
+  each indirect symbol in the **write** dep to its index access (scatter).
 
-Both map an indirect symbol to `IndirectAccess(name)`, which `device_coordinates`
-substitutes into the shared table's coordinates.
+Each side's `symbols` maps an indirect symbol to an `IndirectSymbol`, whose
+`access` is the index-buffer load that chooses it, or None for a computed
+scatter index (`rows[r] + offsets[c]`) or one that could not be paired with its
+`indirect_indexing()` call. The side's `names` are the index buffers, including
+every buffer a computed index reads. Ask `names` (or `IndirectInfo.names` for both
+sides) which buffers are index buffers.
+
+Each side also carries the valid range of every indirect symbol, taken from the size
+argument of the `indirect_indexing()` call that produced it (in `inner_fn` for a
+gather, in `output_indexer` for a scatter). The ranges are resolved only when a
+pass reads `sizes`, so a pass that needs only the index buffer names or the
+markers never hits a refusal to size them.
+
+Both sides' `markers` map an indirect symbol to `IndirectAccess(name)`, which
+`device_coordinates` substitutes into the shared table's coordinates. A symbol
+with no exact access is marked with a placeholder name, `scatter_idx_<i>`, which
+names no buffer.
+
+Use `side.present` to ask whether a side has indirect access and `side.symbols`
+to ask whether any symbols were recovered. An `IndirectSide` object is always
+truthy, even when empty. `layout_side` selects the store for a scatter and the
+load otherwise, preserving the layout passes' choice of side; it does not
+combine the two sides.
+
+An `IndirectInfo` analyses one unchanged op under the current `V.graph`. Its
+sides and their sizes are cached on first access: create and read it inside
+that graph context, keep it local to the query, and build a new one after the op
+or its inputs are rewritten. It is not a snapshot that can be retained across
+passes. Pair its sizes with the op's own dependencies (`op_read_writes(op)`),
+because scheduler dependencies may rename the symbols.
+
+### Scatter sizing and layout behavior
+
+Scatter sizes now come from each `indirect_indexing()` call, replacing the old
+stride-based inference. Repeated loads of an index buffer retain their separate
+accesses and extents; a computed index retains its extent and all buffer names
+without claiming to be a single load. This improves analysis without changing
+the scatter's runtime indexing semantics.
+
+Requesting sizes raises `Unsupported` if scatter symbols cannot be paired with
+their calls, or if a symbolic extent has no declared maximum. Returning `None`
+would silently omit the row from coordinate analysis and could allow an invalid
+work division. Names and markers remain available without resolving sizes.
+
+Restickify planning explicitly removes scatter rows from the write coordinates.
+This preserves its previous behavior, when missing scatter sizes caused those
+rows to be skipped, and leaves stick-row placement to the later destination
+re-tile. Mutation-layout propagation uses the op's own dependencies so their
+symbols match the recovered sizes; this avoids a missing-symbol error from
+mixing scheduler dependencies with pre-scheduler sizes.
 
 ## Worked examples
 
@@ -364,10 +414,15 @@ In both cases the index sets the parallelism:
   `SENCORES` sticks or more, such as `Q = 1000`, still runs on one core. Lifting
   the cap is future work.
 
-* **Multi-index scatter is not divided.** When the destination index is built
-  from more than one index tensor, `_build_indirect_store_subs` cannot
-  unambiguously map each indirect symbol to its source buffer, so it returns no
-  subs and the op stays unsplit (correct, serial).
+* **A scatter whose index symbols cannot be paired is rejected.**
+  `_indirect_store_side` pairs each indirect symbol of the write with its
+  own `indirect_indexing()` call in `output_indexer`, which also works when the
+  index is built from several index tensors, or from one tensor loaded twice.
+  The size comes from the call, so a computed index (not a single load) is
+  still sized; its sub is a placeholder, as it names no single access. When
+  the symbol count does not match the call count, a caller that asks for sizes
+  gets `Unsupported` rather than a destination whose rows it cannot size; a
+  caller that asks only for the markers gets placeholder subs.
 
 ## Implementation
 

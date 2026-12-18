@@ -41,6 +41,7 @@ from torch_spyre._inductor import deadcode_elimination as dce_module
 from torch_spyre._inductor.ir import AllGatherKernel, AllReduceKernel, WaitKernel
 from torch_spyre._inductor.wsr import for_each_tile_lowering
 from torch_spyre._inductor.deadcode_elimination import deadcode_elimination
+from torch_spyre._inductor.loop_node import flat_view
 
 _c10d = torch.ops._c10d_functional
 
@@ -399,9 +400,9 @@ class TestForEachTileCarryIsCollected(unittest.TestCase):
         original = dce_module.deadcode_elimination
 
         def record(graph):
-            before = {op.get_operation_name() for op in graph.operations}
+            before = {op.get_operation_name() for op in flat_view(graph.operations)}
             original(graph)
-            after = {op.get_operation_name() for op in graph.operations}
+            after = {op.get_operation_name() for op in flat_view(graph.operations)}
             tallies.append((before, after))
 
         torch._dynamo.reset()
