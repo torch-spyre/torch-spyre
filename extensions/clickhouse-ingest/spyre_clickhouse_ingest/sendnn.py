@@ -95,6 +95,7 @@ def _section(line: str) -> dict | None:
             # The report names no model (`Granite Config: bs1_pl512_...` only): the FMS Granite
             # run's rows take results.LEGACY_GRANITE_MODEL, never the bare family "granite".
             "operation_name": LEGACY_GRANITE_MODEL,
+            "model": LEGACY_GRANITE_MODEL,
             "config_name": layer or m["config"],
             **({"run_mode": mode} if mode else {}),
             "batch_size": int(cfg["batch_size"]) if cfg else None,

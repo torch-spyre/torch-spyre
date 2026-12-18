@@ -105,6 +105,8 @@ def test_two_granite_models_in_one_report_are_two_benchmarks(tmp_path):
     names = {r["operation_name"] for r in rows}
     assert names == {"granite-3.3-2b-instruct", "granite-4.0-1b-base"}
     entries = results._bench_entries(rows)
+    models = {e["props"].get("model") for e in entries}
+    assert models == {"granite-3.3-2b-instruct", "granite-4.0-1b-base"}
     ids = {
         BenchmarkId.derive(
             "torch-spyre", e["name"], e["tags"], e["disc"], e["disc_keys"]
@@ -141,6 +143,32 @@ def test_sendnn_names_the_fms_granite_run_as_results_does():
     assert sendnn.LEGACY_GRANITE_MODEL == results.LEGACY_GRANITE_MODEL
     (rec,) = [r for r in [sendnn._section("Granite Config: bs1_pl512_full_model")] if r]
     assert rec["operation_name"] == results.LEGACY_GRANITE_MODEL
+    (entry,) = results._bench_entries([rec])
+    assert entry["props"]["model"] == results.LEGACY_GRANITE_MODEL
+
+
+def test_model_in_props_does_not_change_benchmark_id():
+    """props['model'] is stored for filtering without altering disc_keys hash."""
+    rec = {
+        "record_type": "model",
+        "operation_name": "granite-3.3-2b-instruct",
+        "config_name": "full_model",
+        "run_mode": "decode_only",
+        "kernel_name": "Total",
+        "is_total": 1,
+    }
+    (entry,) = results._bench_entries([rec])
+    assert entry["props"]["model"] == "granite-3.3-2b-instruct"
+    assert "model" not in entry["disc_keys"]
+
+    id_with_model = BenchmarkId.derive(
+        "torch-spyre", entry["name"], entry["tags"], entry["disc"], entry["disc_keys"]
+    )
+    disc_no_model = {k: v for k, v in entry["disc"].items() if k != "model"}
+    id_without_model = BenchmarkId.derive(
+        "torch-spyre", entry["name"], entry["tags"], disc_no_model, entry["disc_keys"]
+    )
+    assert id_with_model == id_without_model
 
 
 def test_benchmark_config_tag_alone_is_not_a_model(tmp_path):

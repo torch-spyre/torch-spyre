@@ -72,8 +72,8 @@ def test_the_merged_report_lands_on_prods_benchmark_ids():
     # config_name and run_mode split out of the one config string, the way report.xml's own
     # `config__`/`mode__` tags already arrive. bs/pl stay as props: they are not hashed.
     assert granite["props"] == {
-        "record_type": "model", "config_name": "full_model", "run_mode": "prefill_only",
-        "batch_size": "1", "prompt_length": "512",
+        "record_type": "model", "model": "granite-8b-fms", "config_name": "full_model",
+        "run_mode": "prefill_only", "batch_size": "1", "prompt_length": "512",
     }  # fmt: skip
 
 

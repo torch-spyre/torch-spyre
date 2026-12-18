@@ -383,6 +383,9 @@ def parse_benchmark_xml(
             num_runs_val = _opt_float(tags, "num_runs")
             num_runs_int = int(num_runs_val) if num_runs_val is not None else None
 
+        model = (
+            _model_operation_name(op_name, tags) if is_granite else tags.get("model")
+        )
         benchmarks.append(
             {
                 "benchmark_id": uuid.uuid4().int >> 64,
@@ -390,6 +393,7 @@ def parse_benchmark_xml(
                 "operation_name": _model_operation_name(op_name, tags)
                 if is_granite
                 else op_name,
+                "model": model,
                 "config_name": config_name,
                 "input_shapes": None if is_granite else (shapes_str or None),
                 "batch_size": batch_size,
@@ -488,6 +492,11 @@ def parse_kernel_xml(
         if is_granite:
             batch_size, prompt_length = _model_shape(operation_name, tags)
 
+        model = (
+            _model_operation_name(operation_name, tags)
+            if is_granite
+            else tags.get("model")
+        )
         kernels.append(
             {
                 "kernel_id": uuid.uuid4().int >> 64,
@@ -495,6 +504,7 @@ def parse_kernel_xml(
                 "operation_name": _model_operation_name(operation_name, tags)
                 if is_granite
                 else (operation_name or None),
+                "model": model,
                 "kernel_name": kernel_name,
                 # A section's Total is the sum of its siblings; flagged so
                 # queries can aggregate without double-counting.
@@ -618,6 +628,7 @@ def _exit_if_perf_zero(
 # model rows and 0/297 op rows -- a discriminator, not a number measured.
 _V2_BENCH_PROP_KEYS = (
     "record_type",
+    "model",
     "config_name",
     "input_shapes",
     "run_mode",
@@ -884,16 +895,22 @@ def _bench_entries(records: list, run_props: dict | None = None) -> list:
             **(rec.get("run_context") or {}),
             **(run_props or {}),
         }
+        model_val = rec.get("model") or (
+            rec.get("operation_name") if rec.get("record_type") == "model" else None
+        )
+        props = {
+            k: str(rec[k])
+            for k in _V2_BENCH_PROP_KEYS
+            if rec.get(k) is not None and str(rec[k]) != ""
+        }
+        if model_val and "model" not in props:
+            props["model"] = str(model_val)
         entries.append(
             {
                 "name": rec.get("operation_name") or "",
                 "tags": sorted({t for t in (rec.get("tags") or []) if t}),
                 "backend": _bench_backend(rec),
-                "props": {
-                    k: str(rec[k])
-                    for k in _V2_BENCH_PROP_KEYS
-                    if rec.get(k) is not None and str(rec[k]) != ""
-                },
+                "props": props,
                 "measurements": {
                     k: [float(rec[k])]
                     for k in _V2_BENCH_METRIC_KEYS
