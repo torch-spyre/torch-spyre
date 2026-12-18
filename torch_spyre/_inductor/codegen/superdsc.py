@@ -25,6 +25,7 @@ from torch._inductor.virtualized import V
 from torch_spyre._C import DataFormats, ElementArrangement
 from torch_spyre._inductor import config as _spyre_config
 from torch_spyre._inductor.constants import (
+    is_fp32_held_index,
     BATCH_MATMUL_OP,
     CONV2D_DIM_LABELS,
     CONV2D_FWD_OP,
@@ -110,6 +111,9 @@ class SDSCArgs:
     # when this arg is sharded storage; None otherwise. Read only by the
     # codegen guard verify_non_unified_split.
     non_unified_shard_dim: Symbol | None = None
+    # Device bytes from each core's chunk start to its read, for a box read of
+    # sharded storage (TensorArg.non_unified_offset_bytes); 0 otherwise.
+    non_unified_offset_bytes: int = 0
 
     @property
     def bundle_local(self) -> bool:
@@ -365,14 +369,10 @@ def _get_matmul_coordinate_mask(
       K zeroes those lanes. K is rounded up by ``_extend_matmul_k_to_padded``,
       which reports the padding it added.
 
-    The backend masks one dim at a time, so when both qualify only K is
-    masked. Garbage in K's padding reaches every valid output element, while
-    garbage in N's padding reaches only the output's padding columns. Those
-    columns are then left as the kernel's padding made them, not zeroed: a
-    consumer that contracts or reduces over them masks them itself (a chained
-    matmul K-masks them, a reduction masks its reduced stick dim). A symbolic
-    dim is never masked (the iteration space holds its maximum, so a mask
-    computed from it would not match the runtime extent).
+    When both qualify, both are masked: the backend gives the activation's
+    loads the K mask and the kernel's and output's the N mask. A symbolic dim
+    is never masked (the iteration space holds its maximum, so a mask computed
+    from it would not match the runtime extent).
     """
     if len(inputs) < 2:
         return {}
@@ -389,12 +389,7 @@ def _get_matmul_coordinate_mask(
             or (activation.scales.get(dim) == 1 and dim not in arg.scales)
         )
     }
-    if len(mask) > 1:
-        # The backend masks one dim at a time: keep K, whose padding lanes
-        # would corrupt valid outputs. N's padding lanes only reach the
-        # output's padding columns.
-        mask = {dim: m for dim, m in mask.items() if dim not in arg.scales}
-    return mask if len(mask) == 1 else {}
+    return mask
 
 
 def _get_coordinate_mask(
@@ -1519,6 +1514,17 @@ def _create_sdsc_tensors(
     sdsc_args: list[SDSCArgs] = []
     matmul_n_dim = injected_dims.get("matmul_n_dim")
 
+    # An indirect store's destination dim order, for broadcasting its data
+    # inputs in Step 2b below; the same for every input, so computed once.
+    scatter_dest_order: list[Symbol] | None = None
+    if has_indirect_access and is_indirect_value_tensor(op_spec.args[-1]):
+        scatter_dest_order, _ = _get_device_dim_order(
+            op_spec.args[-1],
+            symbol_mapping,
+            op_spec,
+            tensor_position=len(op_spec.args) - 1,
+        )
+
     for i, arg in enumerate(op_spec.args):
         is_qfp8wt_2d_stick = _is_qfp8wt_2d_stick(arg, op_spec)
         if is_qfp8wt_2d_stick:
@@ -1627,6 +1633,24 @@ def _create_sdsc_tensors(
                     d for d in op_dim_order if d not in dim_order and d != mb_sym
                 ]
                 dim_order = dim_order + reduced_dims
+
+        # Step 2b: an indirect store's data input is broadcast over the
+        # destination dims it lacks: take the destination's dim order and
+        # read those dims with scale -1 (#6719). When Step 2 ran, it already
+        # appended every missing op dim, so this only acts when it did not.
+        # Inputs that carry all the destination's dims (the usual scatter
+        # source) are left as they are.
+        if (
+            scatter_dest_order is not None
+            and i not in index_tensor_indices
+            and not is_indirect_value_tensor(arg)
+        ):
+            broadcast_dims = [d for d in scatter_dest_order if d not in dim_order]
+            if broadcast_dims:
+                dim_order = scatter_dest_order + [
+                    d for d in dim_order if d not in scatter_dest_order
+                ]
+                reduced_dims = reduced_dims + broadcast_dims
 
         if is_matmul and i == 0 and matmul_x_reuse_dims:
             # Two cases for reuse dims on x:
@@ -2035,13 +2059,18 @@ def _create_sdsc_tensors(
                 layout_labels,
             )
 
-        # Index tensors carry 32-bit integer indices; re-label as SENUINT32 since
-        # the backend's gather index conversion requires SENUINT32.
-        arg_data_format = (
-            DataFormats.SENUINT32
-            if (has_indirect_access and i in index_tensor_indices)
-            else _get_data_format(op_spec.op, arg.device_dtype)
-        )
+        # Index tensors carry 32-bit integer indices; the backend's index
+        # conversion reads SENUINT32 or IEEE_FP32 (integers held in a float).
+        # Keep fp32 as it is: relabelling it would read the float bits as
+        # integers. An index is int32 on the host (PyTorch refuses a float
+        # one), so its device format alone tells an fp32-held one apart.
+        if has_indirect_access and i in index_tensor_indices:
+            if is_fp32_held_index(None, arg.device_dtype):
+                arg_data_format = DataFormats.IEEE_FP32
+            else:
+                arg_data_format = DataFormats.SENUINT32
+        else:
+            arg_data_format = _get_data_format(op_spec.op, arg.device_dtype)
 
         # allocation keys are mutually exclusive (see TensorArg.allocation
         # docstring in op_spec.py); this chain just reads whichever one is
@@ -2076,6 +2105,7 @@ def _create_sdsc_tensors(
             device_tile_advance_expr=arg.device_tile_advance_expr,
             element_arrangement=arg.element_arrangement,
             non_unified_shard_bytes=arg.non_unified_shard_bytes,
+            non_unified_offset_bytes=arg.non_unified_offset_bytes,
             non_unified_shard_dim=(
                 # Map the planner's raw pinned symbol to the emitted dim
                 # label, the same rename every other symbol gets, so the
