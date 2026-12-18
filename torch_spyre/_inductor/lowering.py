@@ -58,6 +58,7 @@ from .constants import (
     QUANTSCALEPERTOKENFP8_CLIP_MAX,
     QUANTSCALEPERTOKENFP8_CLIP_MIN,
     QUANTSCALEPERTOKENFP8_OP,
+    check_bit_view,
 )
 from .errors import Unsupported
 from .ir import (
@@ -174,7 +175,7 @@ def register_fallback_over_decomp(fallback_ops):
     Checking both tables closes the gap where an overload is present in the
     global post-autograd table (e.g. via ``_refs`` registrations) but absent
     from Inductor's decomposition table — which is what caused the CI guard to
-    fire for ``cumsum`` and ``bitwise_xor`` after Spyre unregistered those lowerings.
+    fire for ``cumsum`` after Spyre unregistered its lowering.
     """
     added = []
     for op in fallback_ops:
@@ -743,12 +744,11 @@ def lower_depthwise_conv2d(x, w, stride, padding, dilation, groups):
             f"Input and output channels and groups should all be equal for depthwiseconv2d: {C_in}, {C_out}, {groups}"
         )
 
-    if tuple(padding) != (0, 0):
-        raise Unsupported(
-            f"Depthwise conv2d currently only supports zero padding; got padding={padding}. "
-            "Support for non-zero padding requires changes to the Spyre runtime to handle "
-            "non-zero tensor allocation addresses."
-        )
+    # Non-zero padding is NOT materialized: the input stays unpadded in HBM and
+    # the backend fills the LX pad lanes on chip (codegen emits "padded_nozeropad"
+    # plus the paddingSizes_ window entries, exactly as for a padded pool). The
+    # DSC handles the symbolic start address of a core slice that starts after
+    # the front pad (addConstOffsetToStartAddr in deeptools).
 
     if tuple(dilation) != (1, 1):
         raise Unsupported(
@@ -1746,6 +1746,35 @@ def lower_silu(x):
     return pw
 
 
+def _lower_shift_by_constant(op, x, amount: int):
+    """A shift as its own kernel, the amount passed as a scalar like clamp's bounds.
+
+    The amount becomes the instruction immediate, so it must reach the op
+    handler as a Python int and not as a constant buffer.
+    """
+    fn = lowering.ops_wrapper(op.__name__)
+    pw = Pointwise.create(
+        device=x.get_device(),
+        dtype=x.get_dtype(),
+        inner_fn=lambda index: fn(x.make_loader()(index), amount),
+        ranges=x.get_size(),
+        origin_node=x.get_origin_node(),
+        traceback=x.get_traceback(),
+    )
+    pw.realize()
+    return pw
+
+
+@register_spyre_lowering(torch.ops.spyre.shift_left)
+def lower_shift_left(x, amount):
+    return _lower_shift_by_constant(torch.ops.spyre.shift_left, x, amount)
+
+
+@register_spyre_lowering(torch.ops.spyre.shift_right)
+def lower_shift_right(x, amount):
+    return _lower_shift_by_constant(torch.ops.spyre.shift_right, x, amount)
+
+
 @register_spyre_lowering(torch.ops.spyre.softplus)
 def lower_softplus(x, beta=1.0, threshold=20.0):
     fn = lowering.ops_wrapper(torch.ops.spyre.softplus.__name__)
@@ -1785,6 +1814,13 @@ def lower_i16_top3_to_fp32(a, b, c):
     return _spyre_pointwise(
         torch.ops.spyre.i16_top3_to_fp32, a, b, c, dtype=torch.float32
     )
+
+
+@register_spyre_lowering(torch.ops.aten.view.dtype, type_promotion_kind=None)
+def lower_view_dtype(x, dtype):
+    """``x.view(dtype)`` between dtypes of SPYRE_RAW_BITS_DTYPES (check_bit_view)."""
+    check_bit_view(x.get_dtype(), dtype)
+    return lowering.to_dtype_bitcast(x, dtype)
 
 
 @register_spyre_lowering(torch.ops.spyre.clamp)
@@ -2249,8 +2285,7 @@ def lower_spyre_from_d2d(src, dst, src_off, dst_off):
             # STANDARD layout unshuffled. Realized into a buffer of its own, the
             # cast keeps the staggered tag and the copy into dst restores the
             # order. TODO(#7288): drop the extra buffer and kernel once a staggered
-            # cast into a fixed STANDARD layout is shuffled. fp16 -> fp32 at some
-            # shapes, e.g. [4, 64], is wrong even when realized (#7288).
+            # cast into a fixed STANDARD layout is shuffled.
             src.realize()
     if list(src.get_size()) != list(dst.get_size()):
         # Broadcast src (narrowed in copy_from_d2d, or an unexpanded copy_ source).
