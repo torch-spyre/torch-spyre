@@ -69,7 +69,7 @@ logger = get_inductor_logger("sdsc_compile")
 
 
 def _backend_compile_timeout() -> float | None:
-    """The dbo-opt timeout for ``subprocess.run``: None when the knob is <= 0.
+    """The dbo/dbo-opt timeout for ``subprocess.run``: None when the knob is <= 0.
 
     See ``backend_compile_timeout_seconds`` in ``_inductor/config``.
     """
@@ -77,9 +77,9 @@ def _backend_compile_timeout() -> float | None:
     return timeout if timeout > 0 else None
 
 
-def _timeout_message(timeout: float | None) -> str:
+def _timeout_message(timeout: float | None, tool: str) -> str:
     return (
-        f"dbo-opt timed out after {timeout}s; raise "
+        f"{tool} timed out after {timeout}s; raise "
         "SPYRE_BACKEND_COMPILE_TIMEOUT_SECONDS (config "
         "backend_compile_timeout_seconds, <= 0 disables) if this kernel "
         "legitimately needs longer."
@@ -181,20 +181,18 @@ def _new_uncached_bundle_dir_prefix() -> str:
 
 
 def _check_backend_compiler_on_path() -> None:
-    """Raise unless ``dbo-opt`` can be found, before a bundle is emitted.
+    """Raise unless ``dbo`` can be found, before a bundle is emitted.
 
     Deliberately narrower than ``_check_ktir_device_prerequisites``: the bundle
-    path treats ``KTIR_DEVICE_MLIR`` as optional (dbo-opt falls back to the
-    spyre_dd2_basic under DEEPTOOLS_PATH), so requiring it here would reject a
-    working setup.
+    path never passes ``--device``, so it has no device prerequisite.
 
     ``dxp_standalone`` was invoked with no such check, so a missing binary
-    surfaced as a bare FileNotFoundError from subprocess.run. Now that dbo-opt
+    surfaced as a bare FileNotFoundError from subprocess.run. Now that dbo
     is on the path of every compile, say what to do about it instead.
     """
-    if shutil.which("dbo-opt") is None:
+    if shutil.which("dbo") is None:
         raise RuntimeError(
-            "cannot compile the bundle: dbo-opt not found.\n  - put dbo-opt on PATH"
+            "cannot compile the bundle: dbo not found.\n  - put dbo on PATH"
         )
 
 
@@ -240,11 +238,9 @@ def _run_backend_compiler(
     kernel_name: str,
     compile_dir: str,
     env: dict[str, str],
-    backend_loop_unroll: bool,
-    ktir_device_mlir: str,
     timeout: float | None,
 ) -> str:
-    """Compile one materialized bundle with dbo-opt and return its directory.
+    """Compile one materialized bundle with dbo and return its directory.
 
     This function is module-level and its arguments are intentionally simple so
     Inductor's subprocess compile pool can pickle and execute it.  Bundle
@@ -252,39 +248,23 @@ def _run_backend_compiler(
     compiler and never construct a runner or touch the device runtime.
 
     ``env`` is the parent's os.environ snapshot, so PATH reaches the worker and
-    the dbo-opt lookup below resolves the same binary the parent would.
-    ``backend_loop_unroll`` is the resolved parent config used for the cache key;
-    workers must not re-read it from their own config or environment.
-    ``ktir_device_mlir`` is the same parent-side device override used for the key.
-    ``timeout`` is likewise resolved in the parent (``_backend_compile_timeout``)
+    the dbo lookup below resolves the same binary the parent would.
+    ``timeout`` is resolved in the parent (``_backend_compile_timeout``)
     so a runtime config change reaches pool workers too.
     """
     _check_backend_compiler_on_path()
 
-    cmd = ["dbo-opt"]
-    # Only when configured: with no --device the dataflow scheduler falls back
-    # to the spyre_dd2_basic under DEEPTOOLS_PATH, so passing an empty value
-    # would be worse than omitting the flag.  KTIR_DEVICE_MLIR is reused rather
-    # than given a bundle-path spelling of its own.
-    if ktir_device_mlir:
-        cmd.append(f"--device={ktir_device_mlir}")
-    # Always pass the resolved value, including the default, so compilation
-    # matches the cache key instead of depending on dbo-opt's own default.
-    cmd.append(f"--enable-loop-unroll={int(backend_loop_unroll)}")
-    cmd += [
+    cmd = [
+        "dbo",
         f"--export-dir={compile_dir}",
-        "-kEmitSpyreCode",
         os.path.join(compile_dir, "bundle.mlir"),
     ]
 
-    with torch.profiler.record_function(f"dbo-opt:{kernel_name}"):
+    with torch.profiler.record_function(f"dbo:{kernel_name}"):
         try:
-            # capture_output: dbo-opt is an MLIR *-opt tool, so it prints the
-            # transformed module to stdout as a matter of course.
-            # ``dxp_standalone -d`` did not, which is why nothing captured it
-            # before -- left uncaptured, every kernel dumps its whole bundle
-            # module into the user's terminal.  Capturing also makes the
-            # compiler's own diagnostics available to the error paths below.
+            # capture_output: keeps the compiler's output off the user's
+            # terminal and makes its diagnostics available to the error paths
+            # below.
             proc = subprocess.run(
                 cmd,
                 capture_output=True,
@@ -295,12 +275,12 @@ def _run_backend_compiler(
             )
             # The KTIR path (#3651) reports that dbo-opt can exit 0 having
             # written nothing, so treat the artifact -- not the return code --
-            # as the success condition. Not independently confirmed for the
-            # bundle frontend, but the check is cheap either way.
+            # as the success condition. Not independently confirmed for dbo,
+            # but the check is cheap either way.
             spyrecode = os.path.join(compile_dir, "spyreCodeDir", "spyrecode.json")
             if not os.path.exists(spyrecode):
                 raise RuntimeError(
-                    f"dbo-opt exited 0 but wrote no {spyrecode}.\n"
+                    f"dbo exited 0 but wrote no {spyrecode}.\n"
                     f"command: {' '.join(cmd)}\n"
                     f"stderr:\n{proc.stderr}"
                 )
@@ -316,7 +296,7 @@ def _run_backend_compiler(
                 code_dir=compile_dir,
             )
             raise RuntimeError(
-                f"{_timeout_message(timeout)}\ncommand: {' '.join(cmd)}"
+                f"{_timeout_message(timeout, 'dbo')}\ncommand: {' '.join(cmd)}"
             ) from exc
         except subprocess.CalledProcessError as exc:
             try_collect(
@@ -330,7 +310,7 @@ def _run_backend_compiler(
             # the compiler's diagnostics no longer reach the terminal on their
             # own, so a bare CalledProcessError would report only an exit code.
             raise RuntimeError(
-                f"dbo-opt failed with exit code {exc.returncode}.\n"
+                f"dbo failed with exit code {exc.returncode}.\n"
                 f"command: {' '.join(cmd)}\nstderr:\n{exc.stderr}"
             ) from exc
         except Exception as exc:
@@ -461,8 +441,6 @@ class SpyreAsyncCompile(AsyncCompile):
         kernel_name: str,
         compile_dir: str,
         *,
-        backend_loop_unroll: bool,
-        ktir_device_mlir: str,
         timeout: float | None,
     ) -> Future[str] | None:
         """Submit the backend compile to Inductor's pool, or compile inline."""
@@ -484,18 +462,14 @@ class SpyreAsyncCompile(AsyncCompile):
                     kernel_name,
                     compile_dir,
                     dict(os.environ),
-                    backend_loop_unroll,
-                    ktir_device_mlir,
                     timeout,
                 )
 
-        with timing_recorder.stage(_BACKEND_STAGE, kernel=kernel_name, tool="dbo-opt"):
+        with timing_recorder.stage(_BACKEND_STAGE, kernel=kernel_name, tool="dbo"):
             _run_backend_compiler(
                 kernel_name,
                 compile_dir,
                 dict(os.environ),
-                backend_loop_unroll,
-                ktir_device_mlir,
                 timeout,
             )
         return None
@@ -527,8 +501,6 @@ class SpyreAsyncCompile(AsyncCompile):
         kernel_name: str,
         specs: Sequence[OpSpec | LoopSpec | UnimplementedOp],
         pool_size: int,
-        backend_loop_unroll: bool,
-        ktir_device_mlir: str,
         precomputed_key: str | None,
     ) -> str | None:
         """Return the kernel-cache key, or None to compile without the cache.
@@ -543,12 +515,7 @@ class SpyreAsyncCompile(AsyncCompile):
         mode = _spyre_config.precomputed_kernel_key
         trusted_key = None
         if mode in ("1", "verify"):
-            trusted_key = resolve_precomputed_key(
-                precomputed_key,
-                pool_size,
-                backend_loop_unroll=backend_loop_unroll,
-                ktir_device_mlir=ktir_device_mlir,
-            )
+            trusted_key = resolve_precomputed_key(precomputed_key, pool_size)
         if trusted_key is not None and mode == "1":
             register_precomputed_key(trusted_key, kernel_name, specs)
             return trusted_key
@@ -565,8 +532,6 @@ class SpyreAsyncCompile(AsyncCompile):
                 specs,
                 kernel_name=kernel_name,
                 pool_size=pool_size,
-                backend_loop_unroll=backend_loop_unroll,
-                ktir_device_mlir=ktir_device_mlir,
             )
         except RuntimeError as e:
             logger.warning(
@@ -634,10 +599,8 @@ class SpyreAsyncCompile(AsyncCompile):
         if _spyre_config.kernel_cost_dir:
             record_kernel_cost(kernel_name, specs, kernel_provenance)
 
-        # Keep cache identity and the worker's compiler argument on the same
-        # config snapshot, including overrides made with config.patch.
-        backend_loop_unroll = _spyre_config.backend_loop_unroll
-        ktir_device_mlir = _spyre_config.ktir_device_mlir
+        # Snapshot the worker's timeout here, so overrides made with
+        # config.patch are honoured.
         timeout = _backend_compile_timeout()
         use_cache = (
             _spyre_config.spyre_kernel_cache
@@ -658,8 +621,6 @@ class SpyreAsyncCompile(AsyncCompile):
                 kernel_name,
                 specs,
                 pool_size,
-                backend_loop_unroll,
-                ktir_device_mlir,
                 precomputed_key,
             )
             if cache_key is not None:
@@ -694,8 +655,6 @@ class SpyreAsyncCompile(AsyncCompile):
                     task = self._submit_backend_compile(
                         kernel_name,
                         compile_dir,
-                        backend_loop_unroll=backend_loop_unroll,
-                        ktir_device_mlir=ktir_device_mlir,
                         timeout=timeout,
                     )
                     if task is not None:
@@ -729,12 +688,10 @@ class SpyreAsyncCompile(AsyncCompile):
         output_dir = get_output_dir(kernel_name, sdsc_bundle_dir_prefix)
         symbol_kinds = _compile_to_dir(kernel_name, output_dir, specs, pool_size)
         if _spyre_config.frontend_only:
-            return _skip_backend(kernel_name, output_dir, "dbo-opt")
+            return _skip_backend(kernel_name, output_dir, "dbo")
         task = self._submit_backend_compile(
             kernel_name,
             output_dir,
-            backend_loop_unroll=backend_loop_unroll,
-            ktir_device_mlir=ktir_device_mlir,
             timeout=timeout,
         )
         if task is not None:
@@ -896,7 +853,7 @@ class SpyreAsyncCompile(AsyncCompile):
                     code_dir=output_dir,
                 )
                 raise RuntimeError(
-                    f"OpSpec->KTIR: {_timeout_message(timeout)}\n"
+                    f"OpSpec->KTIR: {_timeout_message(timeout, 'dbo-opt')}\n"
                     f"command: {' '.join(cmd)}"
                 ) from exc
             except subprocess.CalledProcessError as exc:

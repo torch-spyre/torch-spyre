@@ -160,21 +160,21 @@ compiler.
 
 ### Stage 7: Backend Compiler
 
-**File:** External `dbo-opt` binary (deeptools)
+**File:** External `dbo` binary (deeptools)
 
 **What happens:** `bundle.mlir` + SuperDSC JSON → `spyreCodeDir/`
 (`spyrecode.json`, `init_binary.bin`).
 
 **Failure symptoms:**
 
-- `dbo-opt` exit code != 0
+- `dbo` exit code != 0
 - Compilation timeout (default 60s; set `SPYRE_BACKEND_COMPILE_TIMEOUT_SECONDS`)
 - Exit 0 having written no `spyreCodeDir/spyrecode.json`
 
 **Debugging:**
 
 - Check `TORCH_COMPILE_DEBUG=1` output for the input JSON
-- Re-run `dbo-opt --export-dir=<dir> -kEmitSpyreCode <dir>/bundle.mlir`
+- Re-run `dbo --export-dir=<dir> <dir>/bundle.mlir`
   manually; add `DBO_DEBUG=1` for numbered per-pass dumps
 - Check `torch_spyre/execution/async_compile.py` for the invocation
 

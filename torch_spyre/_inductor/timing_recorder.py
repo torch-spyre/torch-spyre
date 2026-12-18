@@ -780,7 +780,7 @@ def stage(name: str, **meta: Any) -> ContextManager[_Event]:
     With ``timing_trace`` on and a profiler recording, the region is also a span
     of the same name in the profiler trace, whether or not ``timing`` is on.
     ``BACKEND_COMPILE_EVENT`` is the exception: its call sites already open a
-    ``dbo-opt:<kernel>`` span of their own, in every trace, so a second span
+    ``dbo:<kernel>`` (or ``dbo-opt:<kernel>``) span of their own, in every trace, so a second span
     for the same region would only repeat it.
     """
     region: ContextManager[_Event] = (

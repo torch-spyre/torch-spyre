@@ -51,7 +51,6 @@ from torch._inductor.utils import run_and_get_code
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.proxy_tensor import make_fx
 
-import torch_spyre._inductor.config as spyre_config
 from torch_spyre._inductor.decompositions import spyre_linear_attention
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.linear_attention import (
@@ -1005,18 +1004,6 @@ class TestLinearAttentionCompiledPath(unittest.TestCase):
         self.assertEqual(tuple(state.shape), (1, 1, 64, 64))
         self.assertTrue(torch.isfinite(output.cpu().float()).all())
         self.assertTrue(torch.isfinite(state.cpu().float()).all())
-
-    def test_chunk_loop_without_backend_unrolling(self):
-        """The backend unrolls counted loops by default
-        (``SPYRE_BACKEND_LOOP_UNROLL``). With it off the loop must still compile
-        and give the same answer, so the non-unrolled path is covered too."""
-        with spyre_config.patch({"backend_loop_unroll": False}):
-            inputs, (output, state), source = self._compile_op(4)
-
-        self._assert_one_counted_loop(source, 4)
-        ref_output, ref_state = reference_linear_attention(*inputs)
-        _assert_fp16_close(output, ref_output, "output")
-        _assert_fp16_close(state, ref_state, "state")
 
     def test_eager_call_on_device_is_refused(self):
         """Outside ``torch.compile`` the op has no device implementation. It

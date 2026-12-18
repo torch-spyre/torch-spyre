@@ -153,7 +153,7 @@ prof.export_chrome_trace("trace.json")
   such as `_compile.compile_inner (dynamo_timed)`.
 - `stage:SpyreAsyncCompile:backend_compile` is not a span either. When the
   backend runs in this process (one compile thread, or the KTIR path), its
-  call already has a `dbo-opt:<kernel>` span, with or without this setting.
+  call already has a `dbo:<kernel>` (`dbo-opt:<kernel>` on the KTIR path) span, with or without this setting.
   With more than one compile thread, Inductor's worker processes run the
   backend, so neither is in the trace; the time the compile spends waiting
   for them is PyTorch's `async_compile.wait` span.
@@ -241,7 +241,7 @@ Compiles that are not for Spyre are recorded too, as phase trees with no
 
 ### Skipping the backend
 
-The backend compiler -- `dbo-opt`, by either the sdsc or the `TORCH_SPYRE_KTIR=1`
+The backend compiler -- `dbo` on the sdsc route, `dbo-opt` on the `TORCH_SPYRE_KTIR=1`
 route -- is invoked once per kernel and usually dominates compile
 wall time, so paying for it on every frontend measurement is what makes a sweep
 expensive. `TORCH_SPYRE_FRONTEND_ONLY=1` runs the frontend in

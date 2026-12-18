@@ -182,7 +182,7 @@ def _outermost_loop_dims(specs) -> set[str]:
     outermost, and a prefix of the correction would send the wrong copies.
     Whether the backend keeps such a loop is its own choice: it always keeps a
     loop whose count is symbolic or read from device memory, and it unrolls a
-    constant-count loop or not by its unroll setting and cost model. So a
+    constant-count loop or not by its own cost model. So a
     dimension is left out as soon as any loop at all sits above its outermost
     loop, and nothing here depends on what the backend unrolls.
 
