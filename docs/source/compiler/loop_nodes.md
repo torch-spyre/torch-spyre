@@ -498,6 +498,7 @@ Every structural edit names where the op goes, with a helper from `loop_node.py`
 | `replace_with_ops(ops, old, new_ops)` | put `new_ops`, in order, where `old` is, each placed as `replace_op` places `new`; `old`'s tiling is forgotten unless a new op takes its name, and no ops removes `old` |
 | `remove_op(ops, op)` | remove from whichever list holds it, and forget its tiling |
 | `remove_ops(ops, select)` | remove every leaf op `select` picks, each as `remove_op` does; returns them in program order, and leaves an emptied node in place |
+| `retarget_buffer_deps(graph, removed, replacement=None)` | a pass removing a buffer points the ordering deps that named it at `replacement`, or drops them; `rewrite_deps(graph, mapping)` is the same for many names at once |
 | `hoist_to_front(operations, ops)` | move `ops`, in order, out of any loop to the head of the top-level list; takes a plain list, the container or a view (`OpsView.hoist_to_front(ops)` is the same edit) |
 | `top_level_entry(ops, op)` | the entry of the top-level list that holds `op`: the op itself, or the outermost node around it |
 
@@ -506,6 +507,13 @@ Every structural edit names where the op goes, with a helper from `loop_node.py`
 body op keeps the op in that body (it runs every trip). Each helper keeps the op's
 `_loop_chain` and the nodes' `tiling` right, and each accepts `graph.operations`
 (the container), a view, or the real nested list.
+
+**Removing a buffer:** a pass that adds a name to `graph.removed_buffers` also
+calls `retarget_buffer_deps` (or `rewrite_deps`), with the buffer that now carries
+the value or `None` when nothing does. `additional_buffer_deps` and
+`additional_star_deps` are ordering-only, so their names reach the scheduler
+through `name_to_buf`; a removed one left behind fails the compile with
+`KeyError` (issues #6418, #6967).
 
 A Spyre extern kernel (one that `runs_once_outside_loops`) never goes in a body;
 one on another device is placed like any op. `insert_before`, `insert_after`,

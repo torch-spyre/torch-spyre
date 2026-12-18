@@ -23,7 +23,13 @@ from torch._inductor.virtualized import V
 from .ir import SpyreConstantFallback
 from .logging_utils import get_inductor_logger
 from .read_copy_elision import ReadCopyElisionRecord
-from .loop_node import OpsView, flat_view, hoist_to_front, remove_op
+from .loop_node import (
+    OpsView,
+    flat_view,
+    hoist_to_front,
+    remove_op,
+    retarget_buffer_deps,
+)
 from .pass_utils import NameSwapHandler, invalidate_op_read_writes, set_inner_fn
 from .provenance import merge_provenance
 
@@ -179,6 +185,13 @@ def _drop_constant(
     )
     remove_op(operations, dup)
     V.graph.removed_buffers.add(D)
+    # A weak dep on the duplicate now orders against the canonical constant.
+    retarget_buffer_deps(
+        V.graph,
+        D,
+        C,
+        removed_operation_name=op_name,
+    )
     V.graph.name_to_buffer.pop(D, None)
     V.graph.name_to_op.pop(op_name, None)
     # Merge the duplicate's users into the canonical's user list so that passes
