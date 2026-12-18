@@ -933,7 +933,10 @@ def _plan_row_parallel_with_replica(
     - the sharded read's only reduced dim is its shard dim (the
       contraction), like the matched-pair rule;
     - the replica's read walks the sharded side's contraction symbol (a
-      matmul against anything else is not this shape).
+      matmul against anything else is not this shape);
+    - the replica must be a unified copy, not a localized (per-core or
+      per-HBM-group) replica: each core starts at the beginning of its own
+      copy, so it cannot be sliced along the contraction dim.
     """
     if len(reads) != 1 or len(unsharded_reads) != 1:
         return False
@@ -959,6 +962,7 @@ def _plan_row_parallel_with_replica(
             f"operand's shard dim; {replica.name}'s read does not walk the "
             f"contraction symbol {contraction_sym}"
         )
+    _require_whole_localized_read(name, replica, contraction_sym)
     # The same stick rule the both-sharded row-parallel shape enforces: the
     # contraction dim may be an innermost dim only if the shard boundary
     # falls on whole sticks.
