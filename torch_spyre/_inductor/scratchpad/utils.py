@@ -30,22 +30,29 @@ from torch.utils._sympy.value_ranges import ValueRanges, bound_sympy
 from torch_spyre._C import get_device_size_in_bytes
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.ir import FixedTiledLayout
+from torch_spyre._inductor.logging_utils import get_inductor_logger
 from torch_spyre._inductor.loop_facts import (
+    LoopVariablePairingError,
+    access_transfers,
     is_looped,
     output_advances_anywhere,
     read_advances_anywhere,
 )
 from torch_spyre._inductor.loop_node import all_ops, flat_view
 from torch_spyre._inductor.loop_queries import LoopProgram
+from torch_spyre._inductor.pass_counters import COUNTERS, SERVED_READS_REFUSALS
 from torch_spyre._inductor.pass_utils import (
     PerCoreView,
     _per_core_view_on_buf,
     concretize_expr,
     op_read_writes,
     device_coordinates,
+    trip_count_estimate,
 )
 from torch._inductor.ir import MutationLayoutSHOULDREMOVE, ComputedBuffer
 from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
+
+logger = get_inductor_logger("scratchpad.utils")
 
 
 # Op outputs NOT eligible for LX-pinning; every other op is eligible by
@@ -93,6 +100,60 @@ def liveness(program: LoopProgram) -> dict[str, list[int]]:
     for name in program.accessed_buffers():
         uses[name] = program.uses(name)
     return uses
+
+
+def served_reads_by_buffer(program: LoopProgram) -> dict[str, int]:
+    """The reads LX residency would serve for each buffer, from the program.
+
+    The keys and their order are :func:`liveness`'s. A buffer's first use is
+    not one of them: for a computed buffer it is the producing write, and for a
+    graph input the clone-in that pinning cannot avoid. Every other accessing op
+    serves as many reads as it transfers the buffer over its loop nest
+    (``loop_facts.access_transfers``): a read that stays at the same addresses
+    every trip is served once per trip, and one that walks the buffer is served
+    once, since each element is read once either way. An op with several reads
+    of the buffer counts once, at the largest; one that reaches it with no
+    ``MemoryDep`` read of that name (an alias, an in-place write) counts one.
+
+    A trip count is read as the cost model reads it, by
+    :func:`~torch_spyre._inductor.pass_utils.trip_count_estimate`: a declared
+    ``dynamic=`` dimension at its declared maximum, a data-dependent count as one
+    trip. An advance ``loop_facts`` refuses to read counts one read, and is
+    counted in ``pass_counters.SERVED_READS_REFUSALS``. In a program with no
+    loops every op counts one, so this is the flat count of uses."""
+    ops = program.ops()
+    inputs = set(program.input_names())
+    served: dict[str, int] = {}
+    for name, uses in liveness(program).items():
+        is_input = name in inputs
+        reads = uses if is_input else uses[1:]
+        total = sum(_reads_served_by(ops[slot], name) for slot in reads)
+        served[name] = max(0, total - (1 if is_input else 0))
+    return served
+
+
+def _reads_served_by(op, name: str) -> int:
+    """How many reads of ``name`` residency would serve to ``op``: the largest
+    transfer count among ``op``'s reads of it, at least 1."""
+    best = 1
+    for dep in op_read_writes(op).reads:
+        if not isinstance(dep, MemoryDep) or dep.name != name:
+            continue
+        try:
+            transfers = trip_count_estimate(access_transfers(op, dep))
+        except (Unsupported, LoopVariablePairingError) as e:
+            if COUNTERS.enabled:
+                COUNTERS.bump(SERVED_READS_REFUSALS)
+            logger.debug(
+                "%s: the advance of its read of %s cannot be read (%s); "
+                "counted as one read",
+                op.get_name(),
+                name,
+                e,
+            )
+            transfers = 1
+        best = max(best, transfers)
+    return best
 
 
 def buffer_lifetimes(program: LoopProgram) -> dict[str, tuple[int, int]]:
