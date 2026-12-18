@@ -168,14 +168,7 @@ class TestSdpaScalarHyperparameters:
         """
         Causal SDPA: ``masked_fill`` with a negative **Python float** ``-1.0e4`` (in-range for FP16).
         """
-        if execution_mode == "eager":
-            strict_xfail(
-                request,
-                torch._inductor.exc.InductorError,
-                "insert_restickify_padding asserts len(syms) == 1 for the "
-                "transpose fused into the matmul (#4671)",
-            )
-        else:
+        if execution_mode == "compiled":
             strict_xfail(
                 request,
                 torch._inductor.exc.InductorError,
@@ -214,19 +207,10 @@ class TestSdpaScalarHyperparameters:
             run_eager=(execution_mode == "eager"),
         )
 
-    def test_sdpa_masked_fill_zero_dim_tensor_scalar_fp16(
-        self, request, execution_mode
-    ):
+    def test_sdpa_masked_fill_zero_dim_tensor_scalar_fp16(self, execution_mode):
         """
         Causal mask with fill = **0-D tensor** ``torch.tensor(-1.0e4, dtype=float16)`` (tensor “scalar”).
         """
-        if execution_mode == "eager":
-            strict_xfail(
-                request,
-                torch._inductor.exc.InductorError,
-                "insert_restickify_padding asserts len(syms) == 1 for the "
-                "transpose fused into the matmul (#4671)",
-            )
         b, h, s, d = (
             self._MASK_SMALL["b"],
             self._MASK_SMALL["h"],
