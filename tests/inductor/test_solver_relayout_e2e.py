@@ -123,7 +123,7 @@ class _Observed:
                 collect_lx_relayout_plans,
                 materialized_lx_relayouts,
             )
-            from torch_spyre._inductor.scratchpad.utils import is_loop_carry_storage
+            from torch_spyre._inductor.loop_node import is_loop_carry_storage
 
             self.plans.extend(plans)
             self.carry_plans.extend(

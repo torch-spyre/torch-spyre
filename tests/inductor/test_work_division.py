@@ -82,7 +82,7 @@ from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.ir import FixedTiledLayout
 from torch_spyre._inductor.loop_node import LoopMember
 from torch_spyre._inductor.loop_node import LoopCarryRecord
-from torch_spyre._inductor.pass_utils import copy_op_metadata
+from torch_spyre._inductor.pass_utils import copy_op_metadata, device_coordinates
 from torch_spyre._inductor.pass_utils import PerCoreView, SchedNodeArg, op_read_writes
 from torch_spyre._inductor.scratchpad import allocator as allocator_module
 from torch_spyre._inductor.scratchpad import coarse_tiling as coarse_tiling_module
@@ -136,7 +136,10 @@ from torch_spyre._inductor.work_division import (
     work_division_splits_are_legal,
 )
 from torch_spyre._inductor.op_spec import IndirectAccess
-from torch_spyre._inductor.padding import _pad_iteration_space
+from torch_spyre._inductor.padding import (
+    _pad_iteration_space,
+    carry_input_padding,
+)
 from torch_spyre._inductor.loop_node import flat_view
 from torch_spyre._inductor.work_division_constraints import (
     JOINT_TILING_AND_DIVISION_ATTR,
@@ -1553,6 +1556,184 @@ class TestPadIterationSpaceIndirect(unittest.TestCase):
 
     def test_raw_indirect_symbol_keeps_rows(self):
         self.assertEqual(self._pad(sympy.Symbol("tmp0")), self.it_space)
+
+
+class TestCarryInputPadding(unittest.TestCase):
+    """``carry_input_padding`` grows a fresh output STL's non-stick dim to the
+    padded extent its reads agree on, so that ``pad_iteration_space`` can then
+    grow the op (#741 stage 1 item 1).
+
+    The op is a sum over ``k`` of ``x[rows, k, cols]`` into ``out[rows, cols]``,
+    ``rows`` 7 and ``x``'s rows padded to 8 unless a test says otherwise. No op
+    is passed unless a test says otherwise, which skips the checks on the op.
+    """
+
+    def setUp(self):
+        self.rows, self.k, self.cols = _isym("d0"), _isym("d1"), _isym("d2")
+        self.out = _tensor_dep("out", (7, 64), (self.rows, self.cols))
+
+    def _x(self, padded_rows=8):
+        x = _tensor_dep("x", (7, 3, 64), (self.rows, self.k, self.cols))
+        return x if padded_rows is None else _with_padded_dim(x, self.rows, padded_rows)
+
+    def _carry(self, reads, out=None, op=None):
+        out = self.out if out is None else out
+        return carry_input_padding(
+            op,
+            out.layout.device_layout,
+            out.dep,
+            [(r.layout.device_layout, r.dep) for r in reads],
+        )
+
+    def test_padded_input_pads_the_output(self):
+        carried = self._carry([self._x()])
+        # Device dims are [sticks, rows, 64]: only the rows grow, and
+        # valid_elements keeps the 7 real ones.
+        self.assertEqual(list(carried.device_size), [1, 8, 64])
+        self.assertEqual(dict(carried.valid_elements), {(0, 2): 64, (1,): 7})
+        fresh = self.out.layout.device_layout
+        self.assertEqual(list(carried.stride_map), list(fresh.stride_map))
+
+    def test_the_carried_output_lets_the_op_grow(self):
+        """The point of carrying: ``_pad_iteration_space`` grows the rows over
+        the input and the carried output, as it does not over the fresh one."""
+        x = self._x()
+        it_space = {
+            self.rows: sympy.Integer(7),
+            self.k: sympy.Integer(3),
+            self.cols: sympy.Integer(64),
+        }
+
+        def pad(out_stl):
+            out_coords = device_coordinates(out_stl, self.out.dep)
+            accesses = [
+                (x.device_coords, list(x.layout.device_layout.device_size)),
+                (out_coords, list(out_stl.device_size)),
+            ]
+            return _pad_iteration_space(
+                it_space, out_coords, out_stl.valid_elements, accesses
+            )
+
+        self.assertEqual(pad(self.out.layout.device_layout), it_space)
+        self.assertEqual(pad(self._carry([x]))[self.rows], 8)
+
+    def test_unpadded_input_leaves_the_output(self):
+        fresh = self.out.layout.device_layout
+        self.assertIs(self._carry([self._x(None)]), fresh)
+
+    def test_candidates_that_disagree_leave_the_output(self):
+        # One candidate of x is padded, the other not: the solver may pick
+        # either, so the output cannot assume the padding.
+        fresh = self.out.layout.device_layout
+        self.assertIs(self._carry([self._x(), self._x(None)]), fresh)
+        self.assertIs(self._carry([self._x(8), self._x(16)]), fresh)
+
+    def test_a_slice_of_live_rows_leaves_the_output(self):
+        # x's 8 device rows are all live; the op reads the first 7. Row 7 is
+        # not padding, so there is nothing to carry (CD13's ``t[:61] * 2``).
+        live = {(0,): 3, (1, 3): 64, (2,): 8}
+        x = _with_padded_dim(self._x(None), self.rows, 8, valid_elements=live)
+        self.assertIs(self._carry([x]), self.out.layout.device_layout)
+
+    def test_broadcast_operand_does_not_constrain(self):
+        bias = _tensor_dep("bias", (64,), (self.cols,))
+        carried = self._carry([self._x(), bias])
+        self.assertEqual(list(carried.device_size), [1, 8, 64])
+
+    def test_a_var_no_read_mentions_is_not_grown(self):
+        bias = _tensor_dep("bias", (64,), (self.cols,))
+        fresh = self.out.layout.device_layout
+        self.assertIs(self._carry([bias]), fresh)
+
+    def test_an_already_padded_output_is_left_alone(self):
+        # Its device extent is not the host extent: it is padded already, or
+        # holds a slice of a larger buffer.
+        out = _with_padded_dim(self.out, self.rows, 16)
+        self.assertIs(self._carry([self._x()], out), out.layout.device_layout)
+
+    def test_a_var_on_the_output_stick_is_not_grown(self):
+        # out[cols, rows] = x[rows, cols]: rows is the output's stick dim.
+        x = _with_padded_dim(
+            _tensor_dep("x", (7, 64), (self.rows, self.cols)), self.rows, 8
+        )
+        out = _tensor_dep("out", (64, 7), (self.cols, self.rows))
+        self.assertIs(self._carry([x], out), out.layout.device_layout)
+
+    def test_a_transposed_read_pads_the_output(self):
+        # out[cols, rows] = x[rows, cols], the output's stick on cols as x's is:
+        # device dims [sticks, rows, 64], rows a non-stick dim of both.
+        x = _with_padded_dim(
+            _tensor_dep("x", (7, 64), (self.rows, self.cols)), self.rows, 8
+        )
+        stl = SpyreTensorLayout([64, 7], [7, 1], torch.float16, [1, 0])
+        dep = MemoryDep(
+            "out", 7 * self.cols + self.rows, (self.cols, self.rows), (64, 7)
+        )
+        carried = carry_input_padding(None, stl, dep, [(x.layout.device_layout, x.dep)])
+        self.assertEqual(list(carried.device_size), [1, 8, 64])
+        self.assertEqual(dict(carried.valid_elements), {(0, 2): 64, (1,): 7})
+
+    def test_an_indirect_read_leaves_the_output(self):
+        # out[rows, cols] = x[idx[rows], cols]: the gather's source coordinate
+        # is not an iteration var, as for _pad_iteration_space.
+        idx = _isym("tmp0")
+        source = TensorDep(
+            dep=MemoryDep("src", 64 * idx + self.cols, (self.rows, self.cols), (7, 64)),
+            layout=_fixed_tiled_layout((100, 64)),
+        )
+        fresh = self.out.layout.device_layout
+        self.assertIs(self._carry([self._x(), source]), fresh)
+
+    def _operand(self, name, padded_rows):
+        """``name[rows, cols]``, its rows padded to ``padded_rows``."""
+        td = _tensor_dep(name, (7, 64), (self.rows, self.cols))
+        return _with_padded_dim(td, self.rows, padded_rows)
+
+    def test_two_padded_operands_that_agree_pad_the_output(self):
+        # out[rows, cols] = x[rows, cols] + y[rows, cols], both padded to 8.
+        carried = self._carry([self._operand("x", 8), self._operand("y", 8)])
+        self.assertEqual(list(carried.device_size), [1, 8, 64])
+        self.assertEqual(dict(carried.valid_elements), {(0, 2): 64, (1,): 7})
+
+    def test_two_padded_operands_that_disagree_leave_the_output(self):
+        reads = [self._operand("x", 8), self._operand("y", 16)]
+        self.assertIs(self._carry(reads), self.out.layout.device_layout)
+
+    def _op(self):
+        return _computed_buffer((7, 64), name="out")
+
+    def test_an_op_outside_any_loop_pads_the_output(self):
+        carried = self._carry([self._x()], op=self._op())
+        self.assertEqual(list(carried.device_size), [1, 8, 64])
+
+    def test_an_op_in_a_loop_leaves_the_output(self):
+        # pad_iteration_space keeps a looped op at its valid extent, so a padded
+        # output would hold rows the op never writes.
+        op = self._op()
+        op.loop_member = LoopMember(
+            loop_group_id=(0,),
+            loop_count=[2],
+            loop_tiled_dims=[[]],
+            loop_tiled_reduction_dims=[[]],
+        )
+        fresh = self.out.layout.device_layout
+        self.assertIs(self._carry([self._x()], op=op), fresh)
+
+    def test_a_mutation_leaves_the_output(self):
+        # Every op that writes a buffer in place commits the same layout, and
+        # each sees different reads, so none of them carries.
+        op = self._op()
+        op.layout = MagicMock(spec=MutationLayoutSHOULDREMOVE)
+        fresh = self.out.layout.device_layout
+        self.assertIs(self._carry([self._x()], op=op), fresh)
+
+    def test_a_loop_carry_storage_leaves_the_output(self):
+        # The loop body writes the storage in place, at the storage's layout, and
+        # does not grow inside the loop.
+        op = self._op()
+        op._loop_carry_record = LoopCarryRecord(storage_name="out", update_name="upd")
+        fresh = self.out.layout.device_layout
+        self.assertIs(self._carry([self._x()], op=op), fresh)
 
 
 class TestWorkDivisionContextPadding(unittest.TestCase):
