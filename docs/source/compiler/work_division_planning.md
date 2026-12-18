@@ -575,7 +575,9 @@ Split plain reductions (`K_FAST_REDUCTION_OPS`: sum, mean, max, min, prod,
 exx2, absmax and quantscalepertokenfp8) get the same order unless
 `SPYRE_K_FAST_PLAIN_REDUCTIONS=0`. So do direct conv2d and conv1d
 (`SPYRE_CONV2D_DIRECT=1`) when they split their in-channel loop, unless
-`SPYRE_K_FAST_CONV2D=0`.
+`SPYRE_K_FAST_CONV2D=0`. So do topk and the index-masking ops (keep_by_index,
+mask_by_index) when they split k, unless `SPYRE_K_FAST_TOPK=0`. topk's output
+indexes k, so for topk the loop is the split loop that no input indexes.
 
 :::{figure} ../_static/images/work-division/core-id-k-mapping.svg
 :alt: Default core order places the two K slices of one output tile four cores apart; contiguous_dim on K places them on adjacent cores.

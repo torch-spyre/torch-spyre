@@ -141,11 +141,13 @@ them with `PARAMS`, and `pr-review` checks them.
 | `TORCH_COMPILE_DEBUG=1` | Dump Inductor debug artifacts |
 | `TORCH_SPYRE_DOWNCAST_WARN=0` | Suppress int64→int32 downcast warnings |
 | `SPYRE_DUMP_COST=1` | Predicted-runtime report after pre-scheduling |
+| `SPYRE_POOL_PADDED_SPATIAL_SPLIT=1` | Allow splitting a padded pool's padded output spatial dims across cores (off: backend cannot run these splits yet, torch-spyre#7087) |
 | `TORCH_SPYRE_TIMING=1` | Structured per-compile frontend timing records |
 | `TORCH_SPYRE_TIMING_OUT` | Where to write them (pid inserted: `rec.json` -> `rec.<pid>.json`) |
 | `TORCH_SPYRE_TIMING_TRACE=1` | Frontend timing regions as spans in a `torch.profiler` trace |
 | `TORCH_SPYRE_KERNEL_COST_DIR` | Per-kernel cost sidecar: `kernel_cost.<pid>.jsonl`; also runs the cost model quietly |
 | `SPYRE_BACKEND_COMPILE_TIMEOUT_SECONDS` | Seconds allowed for each `dbo-opt` invocation (default 60; non-positive disables) |
+| `SPYRE_BACKEND_PASS_TIMING=1` | Record each `dbo-opt` run and its passes (`--dbo-pass-trace-to`) under `<temp dir>/spyre-pass-timing-<uid>/<pid>-<ns>/` (one dir per process), and add them to the profiler traces that process exports |
 | `TORCH_SPYRE_FRONTEND_ONLY=1` | Stop each compile before the backend compiler; no runnable kernel, measurement only |
 | `TORCH_SPYRE_FFT_DIRECT_MAX` | Largest FFT length run as one direct `(2n, 2n)` matmul (`torch_spyre.ops.fft`); longer lengths use the four-step factorization (default 32768) |
 | `TORCH_SPYRE_FFT_W_CACHE_BYTES` | Byte budget for the cached fp16 DFT matrices (`torch_spyre.ops.fft`); LRU-evicted when exceeded (default: forward+inverse at the direct ceiling) |

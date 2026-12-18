@@ -1003,7 +1003,7 @@ class _ScatterScenarios:
             out.scatter_(0, i, s)
             return out
 
-        # TODO(#6163): the copy-back restickify cannot be padded in place. Once
+        # TODO(#6730): the copy-back restickify cannot be padded in place. Once
         # insert_restickify_padding restickifies into a fresh stick-multiple
         # buffer and copies it into the target, turn this into a positive test
         # that compares with the CPU result via _assert_compiled_matches_cpu.

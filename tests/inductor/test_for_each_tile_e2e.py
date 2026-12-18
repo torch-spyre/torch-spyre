@@ -497,6 +497,128 @@ class TestForEachTileE2E(_DynamoResetTestCase):
         self.assertEqual(self_copies["in_loop"], [])
         torch.testing.assert_close(actual.cpu().float(), expected, atol=0, rtol=0)
 
+    def _check_bool_carry(self, combine, init, x, *init_args, reduce=torch.all):
+        """Reduce ``x`` by tiles into a bool accumulator; return the casts and
+        shuffles the compiled loop body holds.
+
+        The accumulator starts filled with ``init``, or as ``init(*init_args)``."""
+
+        def fn(x, *init_args):
+            if callable(init):
+                start = init(*init_args)
+            else:
+                start = torch.full(
+                    (x.shape[1],), init, dtype=torch.bool, device=x.device
+                )
+
+            def body(acc, tiles):
+                return combine(acc, reduce(tiles[0], dim=0)), None
+
+            return for_each_tile(body, (x,), dims=(0,), tile_size=144, init=start)[0]
+
+        in_loop: dict = {}
+
+        class _Record(CustomPreSchedulingPasses):
+            def __call__(self, graph) -> None:
+                super().__call__(graph)
+                in_loop["conversions"] = [
+                    op.get_name()
+                    for node in graph.operations
+                    if isinstance(node, LoopNode)
+                    for op in all_ops(node.body)
+                    if getattr(op, "ea_shuffle", False)
+                    or any(
+                        origin.target == torch.ops.prims.convert_element_type.default
+                        and op.get_dtype() == torch.float32
+                        for origin in getattr(op.data, "origins", ())
+                    )
+                ]
+
+        with (
+            # A cache hit would skip the pipeline this test inspects.
+            torch._inductor.config.patch(force_disable_caches=True),
+            patch.object(ts_passes, "CustomPreSchedulingPasses", _Record),
+        ):
+            args = [arg.to(DEVICE_NAME) for arg in (x, *init_args)]
+            actual = torch.compile(fn, fullgraph=True)(*args).cpu()
+        torch.testing.assert_close(actual, fn(x, *init_args))
+        self.assertIn("conversions", in_loop, "the pipeline did not run")
+        return in_loop["conversions"]
+
+    def _bool_carry_input(self, value):
+        # 130 columns span several sticks, and the zeros sit at positions a wrong
+        # element order would move.
+        x = torch.full((1440, 130), value, dtype=torch.float32)
+        for col in (0, 3, 65, 128):
+            x[(col * 37) % 1440, col] = 0
+        return x
+
+    def test_bool_carry_all_of_fp32_tiles(self):
+        """The accumulator starts as an fp16-backed bool and each tile gives an
+        fp32-backed one (#6514). The initial value is widened before the loop, so
+        the body holds no conversion."""
+        conversions = self._check_bool_carry(
+            torch.logical_and, True, self._bool_carry_input(1.0)
+        )
+        self.assertEqual(conversions, [])
+
+    def test_bool_carry_all_of_small_values(self):
+        """``torch.all`` gives 0/1, so ten tiles of 1e-5 do not underflow when
+        ``logical_and`` multiplies them (#6514)."""
+        self._check_bool_carry(torch.logical_and, True, self._bool_carry_input(1e-5))
+
+    def test_bool_carry_logical_or_of_fp32_tiles(self):
+        conversions = self._check_bool_carry(
+            torch.logical_or,
+            False,
+            1 - self._bool_carry_input(1.0),
+            reduce=lambda tile, dim: torch.amax(tile, dim=dim) > 0.5,
+        )
+        self.assertEqual(conversions, [])
+
+    def test_bool_carry_replaced_by_fp32_tiles(self):
+        """The body returns the tile's fp32-backed bool itself, which is stored
+        straight into the fp16-backed accumulator (#6515)."""
+        x = torch.ones((1440, 130), dtype=torch.float32)
+        # Only the last tile's result is kept, so the zero in the first is not seen.
+        x[-1, [0, 3, 65, 128]] = 0
+        x[0, 5] = 0
+        conversions = self._check_bool_carry(lambda acc, tile: tile, True, x)
+        self.assertEqual(conversions, [])
+
+    def test_bool_carry_computed_initial_value(self):
+        """An initial value computed from fp16-backed bools ends up in the
+        accumulator's own storage op. Its operands are widened and put back in
+        order, or the result would be read in the wrong element order."""
+        a = torch.arange(130) % 5 != 1
+        b = torch.arange(130) % 7 != 2
+        for name, init, args in (
+            ("and", torch.logical_and, (a, b)),
+            ("or", torch.logical_or, (a, b)),
+            ("not", torch.logical_not, (a,)),
+        ):
+            with self.subTest(init=name):
+                conversions = self._check_bool_carry(
+                    torch.logical_and, init, self._bool_carry_input(1.0), *args
+                )
+                self.assertEqual(conversions, [])
+
+    def test_bool_carry_staggered_initial_value(self):
+        """An initial value that is already fp32-backed, in staggered order, is not
+        ours to reorder: labelling it as standard gave a wrong answer."""
+        # TODO: a missing feature. When a staggered bool can be shuffled into a
+        # carry this stops raising, and the test has to become a positive one.
+        from torch._inductor.exc import InductorError
+
+        start = (torch.arange(130) % 9 != 0).to(torch.float16)
+        with pytest.raises(InductorError, match="Unsupported: .*shuffle iterates"):
+            self._check_bool_carry(
+                torch.logical_and,
+                lambda h: h.to(torch.float32) > 0,
+                self._bool_carry_input(1.0),
+                start,
+            )
+
     def test_scatter_carry_preserves_old_value_read_after_update(self):
         from torch_spyre._C import SpyreTensorLayout, get_device_dtype
         from torch_spyre.ops.fallbacks import FallbackWarning
@@ -834,6 +956,60 @@ class TestForEachTileE2E(_DynamoResetTestCase):
             atol=0,
             rtol=0,
         )
+
+    def test_cat_in_body_read_through_restickify(self):
+        """A cat inside the body whose output a later pass reads in another
+        layout (here transposed, for the matmul) must read the slices the cat
+        writes, not the empty buffer it fills."""
+
+        def tiled_matmul_with_cat(x, w):
+            def body(_, tiles):
+                tile, weight = tiles
+                halves = torch.cat([weight[:64], weight[64:] + 1], 0)
+                return None, tile @ halves.t()
+
+            _, out = for_each_tile(body, (x, w), dims=(0, None), tile_size=2, out_dim=0)
+            return out
+
+        # Exact in fp16: every product sum stays within +-384.
+        x = (torch.arange(4 * 128 * 128) % 3 - 1).half().reshape(4, 128, 128)
+        w = (torch.arange(128 * 128) % 4 - 1).half().reshape(128, 128)
+        expected = x.float() @ torch.cat([w[:64], w[64:] + 1], 0).float().t()
+        compiled = torch.compile(tiled_matmul_with_cat, fullgraph=True, dynamic=False)
+        actual = compiled(x.to(DEVICE_NAME), w.to(DEVICE_NAME)).cpu()
+        torch.testing.assert_close(actual.float(), expected, atol=0, rtol=0)
+
+    def test_restickified_input_tiled_within_a_stick(self):
+        """A loop input restickified with the tiled dim in the stick, tiled at
+        half a stick: each trip must read its own rows, not the first tile's.
+        (fp16 cumsum over dim 1 restickifies its input to put the rows in the
+        stick.) The cost model must be able to price every access of the
+        per-trip copy this builds, which needs its loop variables paired with
+        its levels."""
+        from torch_spyre._inductor import pass_counters
+
+        def tiled_cumsum(x):
+            _, out = for_each_tile(
+                lambda _, tiles: (None, torch.cumsum(tiles[0], 1)),
+                (x,),
+                dims=(0,),
+                tile_size=32,
+                out_dim=0,
+            )
+            return out
+
+        # Exact in fp16: every partial sum stays within +-18.
+        x = ((torch.arange(128 * 6) % 7) - 3).half().reshape(128, 6)
+        compiled = torch.compile(tiled_cumsum, fullgraph=True, dynamic=False)
+        with pass_counters.counted_region() as counts:
+            actual = compiled(x.to(DEVICE_NAME)).cpu()
+        torch.testing.assert_close(
+            actual.float(), torch.cumsum(x.float(), 1), atol=0, rtol=0
+        )
+        # The cost-feature extractor ran (it asks its coordinate memo) and
+        # refused no access.
+        assert counts.get(pass_counters.DEVICE_COORDINATES_REQUESTS, 0) > 0
+        assert counts.get(pass_counters.ACCESS_ADVANCE_REFUSALS, 0) == 0
 
     def test_computed_where_condition_in_broadcast_tile(self):
         from torch_spyre.ops.fallbacks import FallbackWarning
@@ -1657,6 +1833,60 @@ class TestForEachTilePointwiseE2E(_DynamoResetTestCase):
         )
 
 
+def _attention_core(q, k, v):
+    scores = torch.matmul(q, k.transpose(-2, -1)) * 0.125
+    return torch.matmul(torch.softmax(scores, dim=-1), v)
+
+
+def _tiled_attention(q, k, v):
+    def body(_, tiles):
+        return None, _attention_core(*tiles)
+
+    _, out = for_each_tile(body, (q, k, v), dims=(0, 0, 0), tile_size=2, out_dim=0)
+    return out
+
+
+def _nested_tiled_attention(q, k, v):
+    def outer(_, batch_tiles):
+        def inner(_, head_tiles):
+            return None, _attention_core(*head_tiles)
+
+        _, out = for_each_tile(
+            inner, batch_tiles, dims=(1, 1, 1), tile_size=2, out_dim=1
+        )
+        return None, out
+
+    _, out = for_each_tile(outer, (q, k, v), dims=(0, 0, 0), tile_size=2, out_dim=0)
+    return out
+
+
+class TestForEachTileAttentionFusionE2E(_DynamoResetTestCase):
+    """Upstream's attention fusion is off in Spyre compiles (#7185): the fused op is
+    an extern kernel, which cannot run in a counted loop and is slower outside one."""
+
+    def _run(self, fn):
+        from torch._dynamo.utils import counters
+
+        args = [cached_randn((4, 4, 128, 64), differentiation=i) for i in range(3)]
+        ref = _attention_core(*(a.float() for a in args))
+        counters.clear()
+        # Caches off: a cache hit skips the joint graph passes under test.
+        with torch._inductor.config.patch(force_disable_caches=True):
+            compiled = torch.compile(fn, backend="inductor", fullgraph=True)
+            out = compiled(*(a.to(DEVICE_NAME) for a in args))
+        self.assertEqual(counters["inductor"]["fuse_attention"], 0)
+        torch.testing.assert_close(out.cpu().float(), ref, atol=2e-2, rtol=2e-2)
+
+    def test_attention_in_loop_body(self):
+        self._run(_tiled_attention)
+
+    def test_attention_in_nested_loop_body(self):
+        self._run(_nested_tiled_attention)
+
+    def test_attention_outside_loop(self):
+        self._run(_attention_core)
+
+
 class TestForEachTileNestedMapE2E(_DynamoResetTestCase):
     """Two-level nested for_each_tile, both levels pure map mode (no carry).
 
@@ -2279,6 +2509,93 @@ class TestForEachTileSubStickAdvanceE2E(_DynamoResetTestCase):
         compiled = torch.compile(substick_gather_fn, backend="inductor", fullgraph=True)
         with pytest.raises(InductorError, match="cuts tensor.*physical stick"):
             compiled(pool, ids, init)
+
+
+# --- torch.gather along the stick dim inside a for_each_tile body (#7204) ----
+
+LASTDIM_GATHER_SHAPE = (640, 3, 4)
+
+
+def lastdim_gather_tiled_fn(x, idx, tile_size):
+    """``torch.gather(x_tile, -1, idx_tile)`` for every row tile of ``x``."""
+
+    def body(carry, tiles):
+        x_tile, idx_tile = tiles
+        return carry, torch.gather(x_tile, -1, idx_tile)
+
+    _, out = for_each_tile(body, (x, idx), dims=(0, 0), tile_size=tile_size, out_dim=0)
+    return out
+
+
+def _lastdim_gather_inputs():
+    x = cached_randn(LASTDIM_GATHER_SHAPE, dtype=torch.float16)
+    gen = torch.Generator().manual_seed(7204)
+    idx = torch.randint(
+        0, LASTDIM_GATHER_SHAPE[-1], LASTDIM_GATHER_SHAPE, generator=gen
+    )
+    return x, idx
+
+
+class TestForEachTileLastDimGatherE2E(_DynamoResetTestCase):
+    """#7204: ``torch.gather`` along the stick dim inside a ``for_each_tile`` body.
+
+    The gathered dim is the stick, so the gather constraint in
+    ``reorder_nonstick_dims`` re-tiles the value table to move it off the stick.
+    The re-tile read the table's device coordinates without ``op``, so the splice
+    trip counter ``u0`` was never pinned to trip zero ("indirect symbol u0 not
+    found in indirect_sizes").
+
+    The compile test stops once op specs are generated, so it checks that bug and
+    nothing past it. The end-to-end test records what still fails: the gather
+    returns wrong values (#4327).
+    """
+
+    def _compiles(self, tile_size):
+        from torch._inductor.utils import fresh_cache
+
+        x, idx = _lastdim_gather_inputs()
+        compiled = torch.compile(
+            functools.partial(lastdim_gather_tiled_fn, tile_size=tile_size),
+            backend="inductor",
+            fullgraph=True,
+        )
+        # frontend_only stops the compile after layout planning and op-spec
+        # generation, where the bug failed; calling the result raises this.
+        with fresh_cache(), config.patch(frontend_only=True):
+            with pytest.raises(RuntimeError, match="TORCH_SPYRE_FRONTEND_ONLY=1"):
+                compiled(x.to(DEVICE_NAME), idx.to(DEVICE_NAME))
+
+    def test_compiles_tile_64(self):
+        """Pins the splice trip counter when re-tiling the value table."""
+        self._compiles(64)
+
+    def _run_e2e(self, tile_size):
+        x, idx = _lastdim_gather_inputs()
+        compiled = torch.compile(
+            functools.partial(lastdim_gather_tiled_fn, tile_size=tile_size),
+            backend="inductor",
+            fullgraph=True,
+        )
+        out = compiled(x.to(DEVICE_NAME), idx.to(DEVICE_NAME))
+        # A gather only copies values, but they reach the host through dl16
+        # (see dl16_round), whose relative step is about 2**-9: 1e-2 covers that.
+        torch.testing.assert_close(
+            out.cpu().float(),
+            torch.gather(x, -1, idx).float(),
+            atol=1e-2,
+            rtol=1e-2,
+        )
+
+    @pytest.mark.xfail(
+        strict=True,
+        raises=AssertionError,
+        reason=(
+            "#4327: a compiled gather along the last dim returns wrong values, "
+            "with or without for_each_tile"
+        ),
+    )
+    def test_e2e_tile_64(self):
+        self._run_e2e(64)
 
 
 # --- Slice(dim, extent) as the for_each_tile#5763 remedy --------------------
