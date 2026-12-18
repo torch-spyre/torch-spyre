@@ -65,11 +65,16 @@ uploaded by the current `convert-vllm`
 | Check | Result |
 |---|---|
 | derived name equals the uploaded row's name | yes, exactly |
-| folded mean equals the uploaded `request_throughput` | yes, to the last bit |
+| **all 23 metrics** are carried, `std_*` and `p100_*` included | yes — the full set of the real row |
+| every folded mean equals the uploaded value | yes, to the last bit, for all 23 |
 | folded `iterations` equals the uploaded `600` | yes (3 × 200) |
 | folded `run_props["run.repeat_count"]` equals `"3"` | yes |
 | the single-run file carries no `run.repeat_count`, `iterations: 200` | yes |
 | **both resolve to the same `benchmark_id`** — `a8cd9900-4e75-53a7-8efa-9a928f43b46f` | yes |
+
+The three repeat values of each metric are set symmetrically about the uploaded value, so the mean
+is exact and a reviewer can check any metric by hand. Note that meaning `std_*` and `p99_*`/`p100_*`
+across repeats is approximate — see the `fold` discussion in the proposal.
 
 The last row is the one that matters for adoption: a team moving to this format keeps uploading to
 the **same** benchmark, so existing trend lines continue rather than restarting. Repeating a run, or
