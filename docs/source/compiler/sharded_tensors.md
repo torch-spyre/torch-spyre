@@ -321,7 +321,10 @@ memory domain `k % D`):
 | `"core"` | one per active core (`SENCORES`, 8 or 16) | copy `c` | `k % D` |
 
 Shard *c* is allocated in domain `c % D`, so with either localized layout core
-*c* reads a copy in the domain of its own shard. On a backend with one memory
+*c* reads a copy in the domain of its own shard. This is a numbering
+convention, not the hardware map: Flex's per-domain `core_affinity` (on 1p5,
+domain 0 serves cores 0-2, domain 1 cores 2-4, and so on) is not consulted
+yet, so a core's copy is not necessarily in a domain that lists it. On a backend with one memory
 domain (*D* = 1), `"core"` still keeps `SENCORES` copies, all in that one
 domain, and `"hbm_group"` keeps one; the layouts differ in the receipt and the
 compile signature, not in where the bytes sit. `"hbm_group"` needs *D* no
@@ -338,8 +341,8 @@ Reads of a localized replica see copy 0, an ordinary unified tensor
 (`.cpu()` and eager reads are unchanged). Writes must reach every copy:
 `copy_` from the CPU and `fill_` of the whole tensor write all of them;
 anything else that would write one copy (a copy from the device or into a
-view, a fill of a view, `resize_`, `set_`, in-place writes in a compiled
-graph, and a `copy_kv_page_raw` reload into it) fails closed. Collectives
+view, a fill of a view, `resize_`, in-place writes in a compiled graph, and
+a `copy_kv_page_raw` reload into it) fails closed. Collectives
 (`dist.broadcast`, `dist.all_reduce` and the rest) also reach copy 0 only,
 so they reject a localized replica as input or output, read-only uses
 included; native collective support is not provided yet. A `copy_` or
@@ -348,6 +351,14 @@ or transfer error) may already have written some copies: after it, the
 replica's contents are undefined, and the whole tensor must be written again
 before it is read or launched. `locality` with a `Shard` placement raises
 `ValueError`.
+
+`set_` follows the sharded rule. Onto replicated storage it is allowed only at
+the storage's exact recorded geometry (offset 0, the recorded shape,
+contiguous strides, the recorded dtype), as a metadata-only rebind: the tensor
+then reads that storage's copies, with its locality, copy count and core map,
+and every write path still checks the storage. A localized replica set onto
+any other storage, and any sharded tensor set onto replicated storage, fail
+closed, because they would silently change the storage kind.
 
 The tag costs compiles today: the same bias used once as a plain tensor and
 once as `Replicate()` compiles twice, to a bit-identical kernel. That

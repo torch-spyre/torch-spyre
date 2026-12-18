@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from torch.distributed.tensor import Shard
 
+# Mirrored in C++ by is_supported_shard_count (csrc/spyre_allocator.h): change both.
 SUPPORTED_SHARD_COUNTS = (8, 16)
 
 

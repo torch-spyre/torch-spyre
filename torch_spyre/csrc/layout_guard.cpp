@@ -56,7 +56,6 @@ struct ShardingKey {
   int64_t shard_dim = 0;
   uint32_t num_shards = 0;
   uint64_t shard_device_bytes = 0;
-  bool operator==(const ShardingKey&) const = default;
 };
 
 using ReservedDims = std::optional<std::map<int64_t, ReservedDimInfo>>;
@@ -86,6 +85,31 @@ std::optional<ShardingKey> sharding_key(const at::Tensor& tensor) {
                      .shard_device_bytes = info.shard_device_bytes};
 }
 
+// sharding_key(tensor) == key, read off the tensor's storage record in place.
+// A guard runs on every call of a compiled graph, and building the live key
+// would copy a replica's core_to_replica each time. Only the fields
+// sharding_key() sets for the tensor's kind are compared: the others are
+// default in any key it builds.
+bool sharding_matches(const std::optional<ShardingKey>& key,
+                      const at::Tensor& tensor) {
+  if (const ReplicatedStorageInfo* replication = replication_of(tensor)) {
+    return key.has_value() && key->replicated &&
+           key->locality == replication->locality &&
+           key->num_copies == replication->num_copies &&
+           key->core_to_replica == replication->core_to_replica;
+  }
+  if (!spyre_is_sharded(tensor)) {
+    return !key.has_value();
+  }
+  const auto* ctx = static_cast<const SharedOwnerCtx*>(
+      tensor.storage().data_ptr().get_context());
+  const auto& info = *ctx->sharding;
+  return key.has_value() && !key->replicated &&
+         key->shard_dim == info.shard_dim &&
+         key->num_shards == info.num_shards &&
+         key->shard_device_bytes == info.shard_device_bytes;
+}
+
 class LayoutGuard {
  public:
   // None for a tensor not on Spyre. A Spyre tensor without a SpyreTensorLayout,
@@ -107,7 +131,7 @@ class LayoutGuard {
     const SpyreTensorImpl* impl = spyre_impl(tensor);
     return impl != nullptr && impl->spyre_layout == layout_ &&
            tensor.storage_offset() == storage_offset_ &&
-           sharding_key(tensor) == sharding_ && same_reservation(*impl);
+           sharding_matches(sharding_, tensor) && same_reservation(*impl);
   }
 
   // The text the Python lambda's verbose code part used to carry.

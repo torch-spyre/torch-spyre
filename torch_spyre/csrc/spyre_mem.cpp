@@ -2114,7 +2114,7 @@ at::Tensor spyre_empty_sharded(c10::IntArrayRef size, c10::ScalarType dtype,
               "spyre_empty_sharded expected a Spyre device, got ", device);
   TORCH_CHECK(spyre::is_supported_dtype(dtype),
               "Spyre backend does not support dtype ", dtype);
-  TORCH_CHECK(num_shards == 8 || num_shards == 16,
+  TORCH_CHECK(is_supported_shard_count(num_shards),
               "sharded tensors support 8 or 16 shards, got ", num_shards);
   const int64_t rank = static_cast<int64_t>(size.size());
   TORCH_CHECK(rank > 0, "sharded tensors must not be scalars");
@@ -2169,7 +2169,7 @@ at::Tensor spyre_empty_replicated(c10::IntArrayRef size, c10::ScalarType dtype,
   TORCH_CHECK(locality != ReplicaLocality::kUnified,
               "a unified replica is an ordinary unified tensor; allocate it "
               "and mark it with spyre_mark_replicated");
-  TORCH_CHECK(num_cores == 8 || num_cores == 16,
+  TORCH_CHECK(is_supported_shard_count(num_cores),
               "localized replicas are read by 8 or 16 cores, got ", num_cores);
   TORCH_CHECK(!size.empty(), "replicated tensors must not be scalars");
   const c10::DeviceGuard device_guard(device);
@@ -2448,6 +2448,43 @@ uint64_t replica_device_address(const at::Tensor& replicated,
       flex::CompositeAddress(chunk));
 }
 
+namespace {
+// Whether set_(storage, storage_offset, size, stride) onto `result` is exactly
+// the geometry a storage was allocated for: offset 0, the recorded global
+// shape, contiguous strides, and the recorded dtype. Sharded and localized
+// replicated storage record a contiguous base, so the expected strides follow
+// from the shape.
+bool set_matches_recorded_geometry(const at::Tensor& result,
+                                   c10::ScalarType recorded_dtype,
+                                   const std::vector<int64_t>& global_shape,
+                                   int64_t storage_offset,
+                                   c10::IntArrayRef size,
+                                   c10::IntArrayRef stride) {
+  bool geometry_ok = storage_offset == 0 &&
+                     result.scalar_type() == recorded_dtype &&
+                     size.equals(c10::IntArrayRef(global_shape));
+  if (geometry_ok) {
+    // An empty stride is PyTorch's "contiguous" default (as set_storage_cpu_
+    // treats it): the schema of set_.source_Storage_storage_offset defaults
+    // stride=[], so x.set_(storage, 0, x.shape) passes an empty IntArrayRef.
+    // A non-empty stride must match the rank before indexing it -- a short
+    // one would read out of bounds here, before at::cpu::set_'s own check.
+    if (stride.empty()) {
+      // Contiguous by definition; nothing to verify.
+    } else if (stride.size() != size.size()) {
+      geometry_ok = false;
+    } else {
+      int64_t expected = 1;
+      for (size_t d = size.size(); d-- > 0;) {
+        geometry_ok = geometry_ok && stride[d] == expected;
+        expected *= std::max<int64_t>(size[d], 1);
+      }
+    }
+  }
+  return geometry_ok;
+}
+}  // namespace
+
 at::Tensor& spyre_set_storage(at::Tensor& result, at::Storage storage,
                               int64_t storage_offset, c10::IntArrayRef size,
                               c10::IntArrayRef stride) {
@@ -2459,44 +2496,57 @@ at::Tensor& spyre_set_storage(at::Tensor& result, at::Storage storage,
   // contiguous strides, and the recorded dtype. Within those bounds the
   // rebinding is a metadata-only no-op on the per-shard allocations, which
   // is what set_(source) of an identically-shaped sharded tensor and the
-  // aliasing patterns built on it need.
-  TORCH_CHECK(!spyre_is_localized_replica(result),
-              "set_ is not supported on per-core or per-HBM-group replicated "
-              "Spyre tensors");
+  // aliasing patterns built on it need. Localized replicated storage follows
+  // the same rule, for the same reason: the tensor then reads the storage's
+  // copies, and every write path still checks the storage.
+  SharedOwnerCtx* ctx = nullptr;
   if (storage.device().is_privateuseone() &&
       storage.data_ptr().get_context() != nullptr) {
-    auto* ctx = static_cast<SharedOwnerCtx*>(storage.data_ptr().get_context());
-    // Rebinding to one copy of a localized replica would make writes reach
-    // that copy alone.
-    TORCH_CHECK(ctx->replica_addrs.empty(),
-                "set_ is not supported on per-core or per-HBM-group "
-                "replicated Spyre storage");
+    ctx = static_cast<SharedOwnerCtx*>(storage.data_ptr().get_context());
+  }
+  const bool storage_is_replica = ctx != nullptr && !ctx->replica_addrs.empty();
+  // A replicated tensor set onto any other storage would silently become
+  // unified or sharded storage; keep failing closed.
+  TORCH_CHECK(storage_is_replica || !spyre_is_localized_replica(result),
+              "set_ of non-replicated storage onto a per-core or "
+              "per-HBM-group replicated Spyre tensor is not supported (it "
+              "would silently convert the tensor to another storage kind)");
+  if (storage_is_replica) {
+    TORCH_CHECK(ctx->replication.has_value(),
+                "localized replica storage has no replication record");
+    TORCH_CHECK(!spyre_is_sharded(result),
+                "set_ of replicated storage onto a sharded Spyre tensor is "
+                "not supported (it would silently convert the tensor to "
+                "replicated storage)");
+    const ReplicatedStorageInfo& info = *ctx->replication;
+    TORCH_CHECK(
+        set_matches_recorded_geometry(result, info.dtype, info.global_shape,
+                                      storage_offset, size, stride),
+        "set_ on per-core or per-HBM-group replicated Spyre storage requires "
+        "the storage's exact geometry: shape ",
+        info.global_shape, ", contiguous, offset 0, dtype ", info.dtype,
+        " (got shape ", size, ", strides ", stride, ", offset ", storage_offset,
+        ")");
+    // Validate before mutating, as the sharded branch does: a dtype
+    // round-trip RESULT has no device layout and must be rejected before
+    // at::cpu::set_ rebinds it.
+    auto* impl = spyre_impl_or_reject(result, "set_", kSetAdvice);
+    auto& out = at::cpu::set_(result, storage, storage_offset, size, stride);
+    // A max reservation describes the old allocation and must not survive
+    // onto the replica's default layout.
+    impl->reserved_dims.clear();
+    // Every copy has the layout a plain .to("spyre") of this shape gets (see
+    // spyre_empty_replicated), and so does the tensor now.
+    impl->spyre_layout = SpyreTensorLayout(info.global_shape, info.dtype);
+    impl->dma_sizes = size.vec();
+    impl->dma_strides = impl->strides().vec();
+    return out;
+  }
+  if (ctx != nullptr) {
     if (ctx->sharding.has_value()) {
       const ShardedStorageInfo& info = *ctx->sharding;
-      bool geometry_ok = storage_offset == 0 &&
-                         result.scalar_type() == info.dtype &&
-                         size.equals(c10::IntArrayRef(info.global_shape));
-      if (geometry_ok) {
-        // The base of sharded storage is contiguous, so the expected
-        // strides follow from the shape. An empty stride is PyTorch's
-        // "contiguous" default (as set_storage_cpu_ treats it): the schema
-        // of set_.source_Storage_storage_offset defaults stride=[], so
-        // x.set_(storage, 0, x.shape) passes an empty IntArrayRef. A
-        // non-empty stride must match the rank before indexing it -- a
-        // short one would read out of bounds here, before at::cpu::set_'s
-        // own check.
-        if (stride.empty()) {
-          // Contiguous by definition; nothing to verify.
-        } else if (stride.size() != size.size()) {
-          geometry_ok = false;
-        } else {
-          int64_t expected = 1;
-          for (size_t d = size.size(); d-- > 0;) {
-            geometry_ok = geometry_ok && stride[d] == expected;
-            expected *= std::max<int64_t>(size[d], 1);
-          }
-        }
-      }
+      const bool geometry_ok = set_matches_recorded_geometry(
+          result, info.dtype, info.global_shape, storage_offset, size, stride);
       TORCH_CHECK(geometry_ok,
                   "set_ on sharded Spyre storage requires the storage's "
                   "exact geometry: shape ",
