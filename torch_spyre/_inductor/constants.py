@@ -299,9 +299,12 @@ CONV2D_LAYOUT_LABELS = ["OUTPUT", "INPUT", "KERNEL", "KERNEL_IDX"]
 
 # Most extreme *finite* fp16 values, used as max/min reduction identities.
 #
-# Used by padding analysis for reduction padding masks (padding.get_pad_value)
-# and by the max_pool2d lowering to fill the explicitly-materialized pad halo.
-# See padding.py (_FP16_MAX) for why they are not +-inf.
+# Finite rather than +/-inf: inf encodes as NaN through these paths, and
+# max(x, NaN) == NaN would poison the whole reduction, not just the padded
+# lanes (see padding.py, _FP16_MAX).  Used by padding analysis for reduction
+# padding masks (padding.get_pad_value) and by the max_pool2d lowering as the
+# ``padval`` the backend fills the LX pad lanes with (_MAX_POOL_PAD_VALUE in
+# lowering.py).
 FP16_MAX = 65504.0
 FP16_MIN = -65504.0
 
@@ -384,3 +387,24 @@ POOL_DIM_LABELS = ["mb", "i", "j", "out", "ki", "kj"]
 # for free, so the mapping stays aligned with the surviving iteration-space
 # dims.
 CONV_DIM_LABELS = ["mb", "i", "j", "out", "in", "ki", "kj"]
+
+# Largest magnitude below which float32 holds every integer exactly.
+FLOAT32_EXACT_LIMIT = 1 << 24
+
+
+def is_fp32_held_index(
+    host_dtype: torch.dtype | None, device_dtype: DataFormats
+) -> bool:
+    """True for an fp32-held int32 index: host int32 over an IEEE_FP32 device format.
+
+    ``host_dtype=None`` is for a caller that knows the tensor is an index, hence
+    int32 on the host (PyTorch refuses a float one), and has only its device format.
+
+    ``spyre::non_zero_pos_to_idx`` (fp32 input, integral ``padval``) and
+    ``topkvalue(host_int32=True)`` return one, so it reaches the backend, which
+    reads an fp32 tensor of integers as an index, with no conversion. Every value
+    is an integer of magnitude at most ``FLOAT32_EXACT_LIMIT``. Data movement and
+    a conversion to float32 keep the format; any other conversion would label the
+    fp32 bits as another integer type. Test for it here, not by hand.
+    """
+    return host_dtype in (None, torch.int32) and device_dtype == DataFormats.IEEE_FP32

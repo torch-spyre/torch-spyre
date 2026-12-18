@@ -1000,12 +1000,16 @@ class TestSpliceWhileLoop(unittest.TestCase):
         while_op.body_subgraph.graph.name_to_buffer = {
             "while_loop_body_graph_0_0_buf5": produced_buf
         }
+        while_op.body_subgraph.graph.mutated_buffers = {
+            "while_loop_body_graph_0_0_buf5"
+        }
 
         graph = mock.Mock()
         graph.operations = [while_op]
         graph.name_to_op = {}
         graph.name_to_buffer = {}
         graph.buffers = []
+        graph.mutated_buffers = set()
 
         carries = bridge.carry_bindings_for(while_op)
         self.assertEqual(len(carries), 1)
@@ -1026,6 +1030,7 @@ class TestSpliceWhileLoop(unittest.TestCase):
         )
         self.assertIn(produced_buf, graph.buffers)
         self.assertEqual(graph.name_to_op.get("producer_op"), producer_op)
+        self.assertIn("while_loop_body_graph_0_0_buf5", graph.mutated_buffers)
 
     def test_mutated_carry_read_elsewhere_detected_as_extra_reader(self):
         """A read of a mutated carry's placeholder AFTER its own producer
@@ -3260,6 +3265,12 @@ class TestDrainMaterialization(unittest.TestCase):
             broken = dataclasses.replace(record, storage_name="not_the_storage")
             with mock.patch.object(storage, "_loop_carry_record", broken):
                 self.assertEqual(self._validate(graph), {})
+        with self.subTest("scatter update"):
+            # A partial-write update (what elide_loop_carry_self_copies leaves)
+            # is not proven safe LX-resident, so it keeps the HBM carry.
+            self.assertIsInstance(update, ir.ComputedBuffer)
+            with mock.patch.object(update, "data", mock.Mock(spec=ir.Scatter)):
+                self.assertEqual(self._validate(graph), {})
         # An update two loops deep: test_no_drain_plan_for_an_update_two_levels_deep.
         with self.subTest("storage is itself a loop member"):
             from torch_spyre._inductor.loop_node import LoopMember
@@ -4067,7 +4078,7 @@ class TestConsumeTileDimMarkers(unittest.TestCase):
         from torch._inductor.dependencies import MemoryDep
 
         from torch_spyre._inductor.pass_utils import (
-            _scatter_index_buf_names_ordered,
+            indirect_info_from_op,
             redirect_computed_buffer_reads,
         )
         from torch_spyre._inductor.wsr.for_each_tile_lowering import (
@@ -4125,7 +4136,7 @@ class TestConsumeTileDimMarkers(unittest.TestCase):
                         graph.get_buffer(dep.name).get_layout(),
                         ir.MutationLayoutSHOULDREMOVE,
                     )
-            (marker_name,) = _scatter_index_buf_names_ordered(scatter)
+            (marker_name,) = indirect_info_from_op(scatter).store.names
             marker = graph.name_to_buffer[marker_name]
             self.assertEqual(marker.tile_marker_dim, 0)
             (upstream,) = [
@@ -4137,7 +4148,9 @@ class TestConsumeTileDimMarkers(unittest.TestCase):
 
             _consume_tile_dim_markers(group, graph.operations)
             scatter = graph.name_to_buffer[scatter.get_name()]
-            self.assertEqual(_scatter_index_buf_names_ordered(scatter), [upstream.name])
+            self.assertEqual(
+                indirect_info_from_op(scatter).store.names, {upstream.name}
+            )
             (index_read,) = [
                 dep
                 for dep in scatter.get_read_writes().reads
@@ -4152,7 +4165,7 @@ class TestConsumeTileDimMarkers(unittest.TestCase):
             scatter = redirect_computed_buffer_reads(
                 scatter, {upstream.name: renamed}, graph.operations, pass_name="test"
             )
-            self.assertEqual(_scatter_index_buf_names_ordered(scatter), [renamed])
+            self.assertEqual(indirect_info_from_op(scatter).store.names, {renamed})
             (index_read,) = [
                 dep
                 for dep in scatter.get_read_writes().reads

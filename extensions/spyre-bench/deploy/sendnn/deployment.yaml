@@ -124,10 +124,9 @@ spec:
             claimName: sendnn-bench-suite
       containers:
         - name: sendnn
-          # v1.2.2, not the newer v1.3.2: this is the tag a pod is actually
-          # running torch_sendnn on today. Move it with `oc set image` and let
-          # the readiness probe judge the new tag before trusting it.
-          image: icr.io/ibmaiu_internal/1.0/x86_64/release/spyre:v1.2.2
+          # v1.3.2 carries torch 2.11.0+cpu, the torch sendnn-inference pins.
+          # Move it with `oc set image` and let the probe judge a new tag first.
+          image: icr.io/ibmaiu_internal/1.0/x86_64/release/spyre:v1.3.2
           imagePullPolicy: IfNotPresent
           env:
             - name: FLEX_COMPUTE

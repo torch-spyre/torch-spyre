@@ -80,7 +80,8 @@ from ..pass_utils import (
     origin_in_graph,
     try_device_coordinates,
 )
-from .utils import _op_num_cores, is_loop_carry_storage, storage_has_single_writer
+from ..loop_node import is_loop_carry_storage
+from .utils import _op_num_cores, storage_has_single_writer
 
 logger = get_inductor_logger("lx_relayout")
 _DESTINATION_PREFIX = "__spyre_lx_relayout__"
@@ -1407,7 +1408,7 @@ def _local_lx_scatter_geometry(graph, producer, consumer):
     rw = op_read_writes(consumer)
     reads = [dep for dep in rw.reads if dep.name == producer.get_name()]
     write = _single_write(producer, producer.get_name())
-    index_names, _, _ = indirect_info_from_op(consumer)
+    index_names = indirect_info_from_op(consumer).store.names
     if (
         write is None
         or len(reads) != 1

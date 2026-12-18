@@ -63,6 +63,23 @@ two series. `--machine` and `--machine-notes` record the host and free notes as 
 splitting a series. Any dataset name is accepted; `spyre-bench catalogs --datasets` lists the ones
 this package ships, and the dashboard's upload page offers the same defaults plus an Other field.
 
+### The same run measured more than once
+
+`--repeats` folds inputs that convert to the same benchmark into one row — metrics meaned,
+`iterations` summed, the count recorded as `run_props["run.repeat_count"]`:
+
+```bash
+spyre-bench convert-vllm run1/bench.json run2/bench.json run3/bench.json \
+    --repeats --tensor-parallel 4 --arch s390x --out results/
+```
+
+Repeats are recognised by that identity, not by filename, so the usual case — one script writing
+one filename three times — works. `--repeat-metrics samples` keeps each repeat's value rather than
+meaning them; the store means a multi-sample metric for display either way. Without the flag, two
+inputs converging on one benchmark are refused, because writing them as two rows lets the store
+merge them silently. On the dashboard's **Convert vLLM JSON** tab the same thing is the
+*Average repeats of one run* checkbox.
+
 ## Air-gapped sites
 
 A site with no connection collects results, seals them into a bundle, verifies it offline, transfers it, and a

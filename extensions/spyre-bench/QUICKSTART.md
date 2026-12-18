@@ -178,6 +178,12 @@ spyre-bench convert-vllm serve.json --dataset trace-cics --machine-config spyre-
     --machine spyre-node7 --machine-notes "warm cache" --arch s390x --out results/
 #   -> results/serving_gpt-oss-20b-bf16_ds-trace-cics_mc-spyre-4card_c5_n200.json
 
+# The same run measured three times: fold the repeats into one averaged row
+spyre-bench convert-vllm run1/bench_all_seq_c5.json run2/bench_all_seq_c5.json \
+    run3/bench_all_seq_c5.json --repeats --tensor-parallel 4 --arch s390x --out results/
+#   -> one results/serving_..._tp4_c5_n200.json, metrics meaned, iterations 600,
+#      run_props["run.repeat_count"] = "3"
+
 # The Dataset defaults this package ships (the dashboard picker offers the same list)
 spyre-bench catalogs --datasets --json
 ```
@@ -187,6 +193,22 @@ two datasets — or on two card counts — stays two trend lines; both also name
 so the results files do not collide. `--machine` and `--machine-notes` are run context
 (`run_props`) and never split a series. Any dataset name is accepted; the packaged catalog's are
 just the defaults.
+
+`--repeats` folds inputs that convert to the **same** benchmark — same model, same launch
+parameters, same client dimensions — into one row. What makes two files repeats is that identity,
+never their filename: a script run three times writes one name three times, and the dashboard
+renames duplicate uploads apart before the converter sees them. A dimension the records disagree on
+(a different `max_concurrency`, say) makes them separate benchmarks, and they stay separate rows.
+
+Folded metrics are the mean across the repeats, `iterations` is their sum, and the count lands in
+`run_props["run.repeat_count"]` — run context, so three repeats today and four next week stay one
+trend line. `--repeat-metrics samples` keeps every repeat's value instead; the store means a
+multi-sample metric for display, so the headline number is the same and the spread survives.
+A metric only some repeats measured (a run's `--metric-percentiles` decide which percentiles it
+has) is still folded, over the repeats that measured it, and named on stderr.
+
+Without `--repeats`, two inputs converting to one benchmark are refused rather than written as two
+rows: the store would merge them with their samples concatenated and say nothing.
 
 Converted rows are a `benchmarks` bundle, not this engine's own `bench` one, so the ingest seals
 them (`spyre-bench upload` seals a directory of engine `Result` files instead). Seal, then upload
