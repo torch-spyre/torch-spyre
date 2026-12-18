@@ -3140,10 +3140,10 @@ def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
             and op_spec.op != BATCH_MATMUL_OP
             and any(p > 0 for p in padding.values())
         ):
-            # track_padding_value asked for this mask and propagated the output
+            # track_padding_value asked for this mask and recorded the output
             # padding it gives, because padding._drops_pointwise_mask, its copy
             # of the broadcast rule in _get_coordinate_mask, said codegen
-            # keeps it. Unmasked, the padding it propagated would be wrong.
+            # keeps it. Unmasked, the recorded padding would be wrong.
             raise AssertionError(
                 f"{op_spec.op}: padding analysis expects a coordinate mask "
                 f"(value {mask_value}) that codegen drops; "
