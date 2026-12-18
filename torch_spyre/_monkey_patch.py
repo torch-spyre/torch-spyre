@@ -405,6 +405,9 @@ def _patch_tensor_for_spyre():
             # DeviceCopy nodes into the compiled graph. A FunctionalTensor is
             # AOTAutograd tracing outside Dynamo: aot_compile runs the backend
             # after the Dynamo trace has ended, so is_compiling() is False there.
+            # TODO(pytorch/pytorch#209410): drop the FunctionalTensor check once
+            # aot_compile_fullgraph calls the backend under
+            # _compile_session_context().
             if (
                 torch.compiler.is_compiling()
                 or isinstance(self, torch._subclasses.FakeTensor)
@@ -604,12 +607,106 @@ def _patch_tensor_for_spyre():
     # ``orig_to`` semantics for them).
     torch._dynamo.allow_in_graph(torch.Tensor.to)
     torch.empty = spyre_empty
+    # Same as torch.full below: torch.jit.script matches torch.empty by identity in
+    # its builtin table, so scripting any function that calls it fails once patched.
+    # Recheck on a PyTorch upgrade (torch.jit._builtins is private).
+    torch.jit._builtins._register_builtin(spyre_empty, "aten::empty")
     # AOTAutogradCache finds a graph's call targets by import path; publish both
     # wrappers at module level so graphs that call them can be cached (see
     # torch_spyre._inductor._allow_tensor_wrapper_caching).
     for wrapper in (spyre_to, spyre_empty):
         wrapper.__qualname__ = wrapper.__name__
         globals()[wrapper.__name__] = wrapper
+
+    orig_full = torch.full
+    # The torch.full kwargs that torch.empty also takes.
+    _FULL_EMPTY_KWARGS = {"dtype", "device", "layout", "requires_grad", "pin_memory"}
+    # The torch.full kwargs that device_layout= handles or rejects by name; any other
+    # one (``names=``, ...) would be dropped, so it is refused.
+    _FULL_LAYOUT_KWARGS = _FULL_EMPTY_KWARGS | {"out"}
+
+    def _full_dtype_from_tensor(fill_value):
+        """The dtype torch.full gives a constant filled from a tensor: bool, int64,
+        or the default float or complex dtype, whatever the tensor's own dtype."""
+        from torch._prims_common import dtype_to_type, type_to_dtype
+
+        return type_to_dtype(dtype_to_type(fill_value.dtype))
+
+    def spyre_full(size, fill_value, *, device_layout=None, **kwargs):
+        if device_layout is None:
+            # While compiling, Dynamo rewrites torch.full(size, tensor) as empty +
+            # fill_, so the tensor is not read with .item().  Its handler is looked up
+            # by the torch.full that exists when Dynamo first builds its handler
+            # table, which is after this patch, so it is keyed on this wrapper and
+            # never matches.  Do the same rewrite here (as Dynamo does, a Parameter is
+            # left alone).  This mirrors handle_full in torch/_dynamo/variables/torch.py
+            # as of torch 2.14; recheck it on a PyTorch upgrade.
+            if (
+                isinstance(fill_value, torch.Tensor)
+                and not isinstance(fill_value, torch.nn.Parameter)
+                and torch.compiler.is_compiling()
+                and kwargs.keys() <= _FULL_EMPTY_KWARGS
+                and not kwargs.get("requires_grad")
+            ):
+                if kwargs.get("dtype") is None:
+                    kwargs["dtype"] = _full_dtype_from_tensor(fill_value)
+                return orig_empty(size, **kwargs).fill_(fill_value.detach())
+            return orig_full(size, fill_value, **kwargs)
+        from torch_spyre._C import SpyreTensorLayout
+
+        if not isinstance(device_layout, SpyreTensorLayout):
+            raise TypeError(
+                "torch.full device_layout= must be a SpyreTensorLayout, "
+                f"got {type(device_layout).__name__}"
+            )
+        if not isinstance(fill_value, (bool, int, float)):
+            raise TypeError(
+                "torch.full with device_layout= needs a Python bool, int or float "
+                f"fill_value, got {type(fill_value).__name__}"
+            )
+        kwargs = {k: v for k, v in kwargs.items() if v is not None}
+        unsupported = [k for k in kwargs if k not in _FULL_LAYOUT_KWARGS]
+        unsupported += [
+            k for k in ("out", "requires_grad", "pin_memory") if kwargs.get(k)
+        ]
+        if kwargs.get("layout", torch.strided) != torch.strided:
+            unsupported.append("layout")
+        if unsupported:
+            raise TypeError(
+                f"torch.full with device_layout= does not support {unsupported}"
+            )
+        device = kwargs.get("device")
+        # Default to float16 (Spyre's default dtype) rather than inferring from
+        # fill_value like real torch.full would: callers using device_layout= are
+        # explicitly targeting Spyre and must pass dtype= if they want another one.
+        # The dtype is checked in spyre::full_with_layout (FULL_LAYOUT_DTYPES).
+        dtype = kwargs.get("dtype") or torch.float16
+        # The layout is checked against size inside spyre::full_with_layout (and its
+        # fake kernel), not here: Dynamo inlines this wrapper, and checking the size
+        # here would specialize a dynamic size before the lowering can reject it.
+        return torch.ops.spyre.full_with_layout(
+            list(size),
+            float(fill_value),
+            torch.device(device if device is not None else "spyre"),
+            dtype,
+            device_layout,
+        )
+
+    # Unlike spyre_to, spyre_full is not allow_in_graph: Dynamo inlines it, so a graph
+    # holds the torch.ops.spyre.full_with_layout call (the SpyreTensorLayout argument
+    # is a constant opaque type, see customops._register_stl_as_constant) and no
+    # wrapper that the AOTAutograd cache would need to know.
+    # Dynamo inlines spyre_full only because its cached trace-rule map is built
+    # before torch.full is patched here.  If that order flips, spyre_full would be
+    # looked up as a leaf and land in the graph;
+    # test_graph_with_full_layout_is_cached_without_the_wrapper_flag (in
+    # tests/inductor/test_tensor_wrapper_cache_flag.py) checks the wrapper is gone.
+    # Recheck on a PyTorch upgrade.
+    torch.full = spyre_full
+    # torch.jit.script resolves torch.full by identity against its builtin table, so
+    # without this any scripted function calling torch.full fails once patched.
+    # Recheck on a PyTorch upgrade (torch.jit._builtins is private).
+    torch.jit._builtins._register_builtin(spyre_full, "aten::full")
 
     # ── Optimal weight loading (issue #1339) ──────────────
     # Patch dim_order=[1,0] transfer + nn.Module.to override (issue #1339).

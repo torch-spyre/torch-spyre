@@ -32,6 +32,7 @@ import torch_spyre._inductor.passes as _passes
 import torch_spyre._inductor.wsr.propagate_named_dims as _pnd
 from torch_spyre._inductor import spyre_hint as _spyre_hint
 from torch_spyre._inductor.pass_utils import find_reduction_var
+from torch_spyre._inductor.loop_node import flat_view
 from utils_inductor import _compile_and_run, mock_backend_compiler
 
 DEVICE = torch.device("spyre")
@@ -78,7 +79,7 @@ def _run_and_capture(
         output_names = set(graph.get_output_names())
         output_ops = [
             op
-            for op in graph.operations
+            for op in flat_view(graph.operations)
             if isinstance(op, ComputedBuffer)
             and op.get_name() in output_names
             and hasattr(op, "_dim_prop_info")

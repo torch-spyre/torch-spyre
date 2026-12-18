@@ -1304,6 +1304,115 @@ class TestSpyre(TestCase):
         out = (x.to("spyre") + 1.0).cpu()
         torch.testing.assert_close(out, x + 1.0, atol=0, rtol=0)
 
+    # A device-to-device copy of a torch.bool tensor emitted no kernel and left
+    # the destination as it was (#6043). Destinations that start all False and
+    # all True catch a dropped copy whichever way the source leans.
+    @parametrize("shape", [(64,), (256,), (67, 256)])
+    @parametrize("source", ["host", "fp16_compare"])
+    def test_d2d_copy_bool(self, shape, source):
+        g = torch.Generator().manual_seed(6043)
+        if source == "host":
+            ref = torch.randn(shape, generator=g) > 0
+            src = ref.to("spyre")
+        else:
+            x = torch.randn(shape, generator=g, dtype=torch.float16)
+            ref = x > 0
+            src = x.to("spyre") > 0
+        for make_dst in (torch.zeros_like, torch.ones_like):
+            dst = make_dst(src)
+            dst.copy_(src)
+            torch.testing.assert_close(dst.cpu(), ref, atol=0, rtol=0)
+        torch.testing.assert_close(src.clone().cpu(), ref, atol=0, rtol=0)
+
+    # A bool source broadcast into a larger destination goes through the
+    # broadcast branch of the copy_from_d2d lowering: expand(...).clone() is the
+    # repro of #6043, and copy_ of one row broadcasts the same way.
+    @parametrize("n", [64, 256])
+    def test_d2d_copy_bool_broadcast(self, n):
+        g = torch.Generator().manual_seed(6043)
+        ref = torch.randn(3, n, generator=g) > 0
+        src = ref.to("spyre")
+        expected = ref[:1].expand(4, n)
+        torch.testing.assert_close(
+            src[:1].expand(4, n).clone().cpu(), expected, atol=0, rtol=0
+        )
+        for make_dst in (torch.zeros, torch.ones):
+            dst = make_dst(4, n, dtype=torch.bool).to("spyre")
+            dst.copy_(src[:1])
+            torch.testing.assert_close(dst.cpu(), expected, atol=0, rtol=0)
+
+    # A stick-aligned slice of a bool tensor reaches the lowering with its
+    # offset dropped, and _reoffset puts it back on the raw bool inputs. The
+    # elements outside the slice must keep their values.
+    def test_d2d_copy_bool_slice(self):
+        g = torch.Generator().manual_seed(6043)
+        ref = torch.randn(256, generator=g) > 0
+        src = ref.to("spyre")
+        for fill in (False, True):
+            expected = torch.full((256,), fill)
+            expected[64:128] = ref[64:128]
+            dst = torch.full((256,), fill).to("spyre")
+            dst[64:128].copy_(src[64:128])
+            torch.testing.assert_close(dst.cpu(), expected, atol=0, rtol=0)
+
+    # copy_ between dtypes converts to the destination's dtype, as .to() does.
+    # Float sources get non-integer values, negative ones included, so a float ->
+    # int copy that floors instead of truncating fails (#5126); fp16 -> bool gets
+    # zeros and non-zero fractions. fp16 -> int32 and bool -> int32 change the
+    # elements per stick, which the lowering converts in a buffer of its own.
+    @parametrize(
+        "src_dtype,dst_dtype",
+        [
+            (torch.float16, torch.bool),
+            (torch.float16, torch.int32),
+            (torch.float32, torch.int32),
+            (torch.int32, torch.float32),
+            (torch.bool, torch.float16),
+            (torch.bool, torch.int32),
+        ],
+    )
+    def test_d2d_copy_converts_dtype(self, src_dtype, dst_dtype):
+        g = torch.Generator().manual_seed(6043)
+        values = torch.randint(-4, 5, (256,), generator=g).to(torch.float32)
+        if src_dtype.is_floating_point:
+            values[:6] = torch.tensor([-0.4, -1.5, 2.7, 0.4, -2.7, 1.5])
+        src = values.to(src_dtype)
+        dst = torch.zeros(256, dtype=dst_dtype).to("spyre")
+        dst.copy_(src.to("spyre"))
+        torch.testing.assert_close(dst.cpu(), src.to(dst_dtype), atol=0, rtol=0)
+
+    # A compiled copy_ into a graph input is functionalized into aten.copy, which
+    # converts the dtype, and a same-dtype copy_ write-back. Upstream's aten.copy
+    # lowering emitted one conversion op, which the device lacks for the pairs that
+    # go through float32 (fp16/bf16/bool -> int32, int32 -> fp16/bf16), so they
+    # raised Unsupported, and its fp32 -> int32 floored the negative fractions
+    # (#5126). The shapes cover a sub-stick row, one fp16 stick per row, whole
+    # stick pairs, and a row that ends inside a stick pair.
+    @parametrize("shape", [(4, 8), (4, 64), (2, 128), (3, 96)])
+    @parametrize(
+        "src_dtype,dst_dtype",
+        [
+            (torch.float16, torch.int32),
+            (torch.bfloat16, torch.int32),
+            (torch.bool, torch.int32),
+            (torch.int32, torch.float16),
+            (torch.int32, torch.bfloat16),
+            (torch.float32, torch.int32),
+            (torch.float16, torch.float32),
+            (torch.float32, torch.float16),
+        ],
+    )
+    def test_compiled_copy_converts_dtype(self, shape, src_dtype, dst_dtype):
+        g = torch.Generator().manual_seed(6043)
+        values = torch.randint(-4, 5, shape, generator=g).to(torch.float32)
+        if src_dtype.is_floating_point:
+            values.view(-1)[:6] = torch.tensor([-0.4, -1.5, 2.7, 0.4, -2.7, 1.5])
+        src = values.to(src_dtype)
+        dst = torch.full(shape, 7, dtype=dst_dtype).to("spyre")
+        torch._dynamo.reset()
+        torch.compile(lambda d, s: d.copy_(s), dynamic=False)(dst, src.to("spyre"))
+        torch.testing.assert_close(dst.cpu(), src.to(dst_dtype), atol=0, rtol=0)
+
     def test_cross_device_copy_dtypes(self):
         dtype_configs = {
             torch.int8: lambda: (torch.rand(64, 64) * 100).to(dtype=torch.int8),
