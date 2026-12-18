@@ -52,6 +52,7 @@ __all__: list[str] = [
     "get_downcast_warning",
     "get_elem_in_stick",
     "get_reserved_dims",
+    "carries_reservation",
     "get_spyre_tensor_layout",
     "get_device_size_in_bytes",
     "kernel_provenance_registry_stats",
@@ -485,6 +486,13 @@ def get_reserved_dims(
     Return {dim: {'min', 'max', 'granularity'}} for a tensor.to(
     "spyre", dynamic=...) reservation, or None. Never raises, even
     for a non-Spyre tensor.
+    """
+
+def carries_reservation(tensor: torch.Tensor) -> bool:
+    """
+    Whether the tensor carries a tensor.to("spyre", dynamic=...)
+    reservation, intact or not (a detach() or view of a declared tensor
+    does). Never raises, even for a non-Spyre tensor.
     """
 
 @typing.overload
