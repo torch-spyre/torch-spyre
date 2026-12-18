@@ -160,8 +160,45 @@ For teams who will not change their harness: drop one file beside the raw output
 ```
 
 The launch script writes it once, next to `bench_all_seq_c5.json`. Upload both, and the nine form
-fields are never touched. This is the smallest change that solves the stated complaint, and it
-works for raw vLLM output today.
+fields are never touched.
+
+#### For vLLM specifically, there may be no need for a sidecar at all
+
+`vllm bench serve` already has an arbitrary key-value escape hatch into its own output. `--metadata
+KEY=VALUE` writes each pair straight into the top level of the result JSON — the help text's own
+example is `--metadata version=0.3.3 tp=1`:
+
+```python
+# vllm/benchmarks/serve.py
+if args.metadata:
+    for item in args.metadata:
+        if "=" in item:
+            kvstring = item.split("=", 1)
+            result_json[kvstring[0].strip()] = kvstring[1].strip()
+```
+
+So a team can carry every dimension we want **in the raw file**, by adding one flag to the bench
+command they already run:
+
+```bash
+vllm bench serve ... --metadata tensor_parallel=4 max_model_len=32768 \
+    kv_cache_dtype=fp8 dataset=trace-aiops machine_config=spyre-4card
+```
+
+What that needs from us is small: `convert-vllm` lifts unrecognised top-level keys into `props`
+(opt-in, resolved through the dimension registry) instead of ignoring them. No sidecar, no envelope,
+no new form field — and it works with the version of vLLM teams already have.
+
+Two caveats worth noting in review:
+
+- **Every `--metadata` value is a string** (`kvstring[1].strip()`), so `tp=1` arrives as `"1"`. For
+  identity that is harmless, because the hash stringifies anyway — but the registry's declared types
+  must be used to coerce before anything numeric is done with the value.
+- **It is vLLM-specific.** SGLang and custom harnesses still need (A) or (B), so this does not
+  replace the envelope; it makes the envelope unnecessary for the single biggest producer.
+
+**Recommendation:** if the team wants one change first, it is this one — reading `--metadata` keys —
+not the envelope. It is the shortest path from "they don't want to feed manually" to "they don't."
 
 ### C. The `ResultsAdapter` profile
 
@@ -279,10 +316,13 @@ being the only way in, which is what makes the next request a file rather than a
 
 1. **Nothing breaks.** The envelope converts to exactly the rows `convert-vllm` emits today; the
    store sees no new shape, so existing identities and trend lines are untouched.
-2. `convert-vllm` gains `--metadata <file>` (read a sidecar) and `--props k=v` / `--run-props k=v`
-   (open key-values), which together make the nine flags a shorthand rather than the vocabulary.
-3. SGLang lands as a `ResultsAdapter` file plus an example, with no converter change.
-4. The nine dashboard fields stay; the free-form editor and the sidecar attachment are added.
+2. **First and cheapest:** `convert-vllm` lifts `vllm bench --metadata` keys into `props`. Teams
+   change a bench command, not a harness, and nothing else in this proposal has to land first.
+3. `convert-vllm` gains `--run-metadata <file>` (read a sidecar) and `--props k=v` /
+   `--run-props k=v` (open key-values), which together make the nine flags a shorthand rather than
+   the vocabulary.
+4. SGLang lands as a `ResultsAdapter` file plus an example, with no converter change.
+5. The nine dashboard fields stay; the free-form editor and the sidecar attachment are added.
 
 ## Deliberately not in this proposal
 
@@ -290,6 +330,22 @@ being the only way in, which is what makes the next request a file rather than a
 - **No change to the fixed-key profiles.** They cannot absorb new keys without re-keying history;
   new dimensions go through `generic`.
 - **No implementation.** This is the format, for review, before any code moves.
+
+## Who writes each field
+
+Worth being explicit, because "the harness reports it" is often false:
+
+| Field | Written by | Available today? |
+|---|---|---|
+| metrics, `iterations`, `concurrency`, `num_prompts`, `model` | the harness, in its own output | yes |
+| launch params (`tensor_parallel`, `max_model_len`, …) | the launch script, via `--metadata`, a sidecar, or the envelope | **only if the team passes them** — vLLM's client never reports them |
+| `dataset`, `machine_config` | the launch script or the uploader | as above |
+| `producer.harness_version` | the team's wrapper, from `vllm.__version__` / `sglang.__version__`, or `--metadata version=…` | **no** — verified: real `vllm bench serve` output has no version field at all |
+| `arch`, `machine` | the launch script, or the dashboard form | partly |
+| `run.repeat_count`, `source_file`, `upload_id` | spyre-bench and the ingest | yes, derived |
+
+`harness_version` is authored **once**, in `producer.harness_version`; the converter copies it into
+`run_props`. A producer never writes it in both places.
 
 ## Review questions
 

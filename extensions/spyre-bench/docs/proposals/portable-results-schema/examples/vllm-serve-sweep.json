@@ -24,8 +24,7 @@
     "run_props": {
       "arch": "s390x",
       "machine": "spyre-node7",
-      "machine_notes": "warm cache, exclusive node",
-      "harness_version": "0.11.0"
+      "machine_notes": "warm cache, exclusive node"
     }
   },
   "fold": "mean",

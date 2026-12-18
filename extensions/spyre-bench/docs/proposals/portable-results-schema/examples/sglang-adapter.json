@@ -24,7 +24,8 @@
     { "key": "run_mode", "value": "serving" }
   ],
   "run_props": [
-    { "key": "harness_version", "from": "$.sglang_version" }
+    { "key": "harness_version", "from": "$.sglang_version", "optional": true,
+      "_review_note": "PLACEHOLDER: not verified against real sglang.bench_serving output. If the harness reports no version, this is dropped and the version is authored in producer.harness_version instead." }
   ],
   "iterations": { "from": "$.completed" }
 }
