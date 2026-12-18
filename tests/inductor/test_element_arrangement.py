@@ -1686,17 +1686,17 @@ def test_ea_h2d_d2h_h2d_chain(src_dtype, dst_dtype, expected_ea, shape):
 
 
 def test_ea_staggered_host_storage_offset():
-    """Host slices with pair-aligned offsets succeed; mid-pair offsets raise."""
+    """Dense host slices: D2H at a mid-stick or aligned offset, H2D at an aligned one."""
     # DL16_TO_FP32: pair is 64 elements (2 FP32 sticks)
     x_dl16 = torch.arange(4 * 128, dtype=torch.float16).reshape(4, 128)
     y_fp32 = _convert_one_row_per_core(x_dl16, torch.float32)
     assert_ea(y_fp32, ElementArrangement.DL16_TO_FP32)
 
-    # Mid-pair offset (32 elements) -> rejected
-    host_buf = torch.empty(32 + 4 * 128, dtype=torch.float32)
-    mid_pair_slice = host_buf[32:].view(4, 128)
-    with pytest.raises(RuntimeError, match="not aligned to a stick pair boundary"):
-        mid_pair_slice.copy_(y_fp32)
+    # Mid-pair offset (32 elements), leaving the host elements before it alone
+    host_buf = torch.full((32 + 4 * 128,), -1.0)
+    host_buf[32:].view(4, 128).copy_(y_fp32)
+    assert torch.equal(host_buf[:32], torch.full((32,), -1.0))
+    assert torch.equal(host_buf[32:].view(4, 128), x_dl16.to(torch.float32))
 
     # Pair-aligned offset (64 elements) -> succeeds
     host_buf2 = torch.empty(64 + 4 * 128, dtype=torch.float32)
@@ -1710,11 +1710,11 @@ def test_ea_staggered_host_storage_offset():
     y_odd_fp32 = _convert_one_row_per_core(x_odd, torch.float32)
     assert_ea(y_odd_fp32, ElementArrangement.DL16_TO_FP32)
 
-    # Mid-pair offset (32 elements) -> rejected
-    host_buf_odd = torch.empty(32 + 4 * 68, dtype=torch.float32)
-    mid_pair_slice_odd = host_buf_odd[32:].view(4, 68)
-    with pytest.raises(RuntimeError, match="not aligned to a stick pair boundary"):
-        mid_pair_slice_odd.copy_(y_odd_fp32)
+    # Mid-pair offset (32 elements)
+    host_buf_odd = torch.full((32 + 4 * 68,), -1.0)
+    host_buf_odd[32:].view(4, 68).copy_(y_odd_fp32)
+    assert torch.equal(host_buf_odd[:32], torch.full((32,), -1.0))
+    assert torch.equal(host_buf_odd[32:].view(4, 68), x_odd.to(torch.float32))
 
     # Pair-aligned offset (64 elements) with boundary slice -> succeeds
     host_buf2_odd = torch.empty(64 + 4 * 68, dtype=torch.float32)
@@ -1737,17 +1737,38 @@ def test_ea_staggered_host_storage_offset():
     y_dl16 = _convert_one_row_per_core(x_fp32, torch.float16)
     assert_ea(y_dl16, ElementArrangement.FP32_TO_DL16)
 
-    # Mid-stick offset (32 elements) -> rejected
-    host_buf_fp16 = torch.empty(32 + 4 * 128, dtype=torch.float16)
-    mid_stick_slice = host_buf_fp16[32:].view(4, 128)
-    with pytest.raises(RuntimeError, match="not aligned to a stick boundary"):
-        mid_stick_slice.copy_(y_dl16)
+    # Mid-stick offset (32 elements)
+    host_buf_fp16 = torch.full((32 + 4 * 128,), -1.0, dtype=torch.float16)
+    host_buf_fp16[32:].view(4, 128).copy_(y_dl16)
+    assert torch.equal(host_buf_fp16[:32], torch.full((32,), -1.0).half())
+    assert torch.equal(host_buf_fp16[32:].view(4, 128), y_dl16.cpu())
 
     # Stick-aligned offset (64 elements) -> succeeds
     host_buf2_fp16 = torch.empty(64 + 4 * 128, dtype=torch.float16)
     stick_aligned_slice = host_buf2_fp16[64:].view(4, 128)
     stick_aligned_slice.copy_(y_dl16)
     assert torch.equal(stick_aligned_slice, y_dl16.cpu())
+
+
+@expects_raise
+@pytest.mark.parametrize(
+    "width,src_dtype,dst_dtype,match",
+    [
+        (128, torch.float16, torch.float32, "not aligned to a stick pair boundary"),
+        (68, torch.float16, torch.float32, "not aligned to a stick pair boundary"),
+        (128, torch.float32, torch.float16, "not aligned to a stick boundary"),
+    ],
+    ids=["dl16_to_fp32", "dl16_to_fp32_odd", "fp32_to_dl16"],
+)
+def test_ea_staggered_h2d_mid_stick_host_offset_raises(
+    width, src_dtype, dst_dtype, match
+):
+    """A H2D copy from a host slice at a mid-stick (or mid-pair) offset is refused."""
+    # TODO: copy these once the H2D walk is rebased onto the slice.
+    y = _convert_one_row_per_core(torch.zeros(4, width, dtype=src_dtype), dst_dtype)
+    host_buf = torch.arange(32 + 4 * width).to(dst_dtype)
+    with pytest.raises(RuntimeError, match=match):
+        y.copy_(host_buf[32:].view(4, width))
 
 
 def test_ea_staggered_device_storage_offset():
