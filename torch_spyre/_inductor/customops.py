@@ -31,7 +31,7 @@ from torch_spyre._runtime import ensure_runtime_initialized
 from torch_spyre.ops.eager import compile_once
 from torch_spyre.ops.fallbacks import warn_fallback
 
-from .constants import FP8_E4M3FN_MAX
+from .constants import FLOAT32_EXACT_LIMIT, FP8_E4M3FN_MAX
 from .dtype_ops import DtypeOpTable
 from .errors import Unsupported
 from .linear_attention import (
@@ -233,15 +233,30 @@ def _(
 
 
 @torch.library.custom_op("spyre::topkvalue", mutates_args=(), device_types="spyre")
-def topkvalue(x: torch.Tensor, k: int, dim: int) -> torch.Tensor:
+def topkvalue(
+    x: torch.Tensor, k: int, dim: int, host_int32: bool = False
+) -> torch.Tensor:
+    """Values of the ``k`` largest elements of ``x`` along ``dim``, in descending order.
+
+    ``host_int32=True`` (float32 input only) returns them as an index: int32 on
+    the host and fp32 on the device, with no conversion, so they index a scatter
+    or a gather directly. The keys must be integers of magnitude below 2**24, and
+    each of the ``k`` results must be finite. This is not checked: a ``-inf``
+    result (a row with fewer than ``k`` finite keys) is not an index, and it reads
+    back to the host as ``INT32_MIN``, so scattering with it writes a wrong row
+    silently. The caller must guarantee ``k`` finite keys per row.
+    """
     pass  # Never runs: Inductor lowers this op (lowering.py); the fake gives shapes.
 
 
 @topkvalue.register_fake
-def _(x: torch.Tensor, k: int, dim: int) -> torch.Tensor:
+def _(x: torch.Tensor, k: int, dim: int, host_int32: bool = False) -> torch.Tensor:
     norm_dim = dim % len(x.size())
     out_size = list(x.size())
     out_size[norm_dim] = k
+    if host_int32:
+        # Host int32, device fp32: the values index directly.
+        return x.new_empty(out_size, dtype=torch.int32)
     return x.new_empty(out_size)
 
 
@@ -303,6 +318,25 @@ def _(
     if out_size:
         out_size[norm_dim] = k
     return input.new_empty(out_size), input.new_empty(out_size, dtype=dtype)
+def non_zero_pos_to_idx_dtype(x_dtype: torch.dtype, padval: torch.types.Number):
+    """Host dtype of the ``non_zero_pos_to_idx`` result.
+
+    An fp32 input whose ``padval`` is an integer of magnitude at most 2**24 gives
+    an index: int32 on the host and fp32 on the device, where the counter and the
+    padval are both exact. Any other ``padval`` (``-inf`` in the RFC's prefill,
+    NaN, a fraction such as 0.5, or a value past 2**24 such as 1e30) cannot be
+    held by int32 without changing it, so the result keeps the input dtype. The
+    fake, the CPU kernel and the lowering all use this, so they agree.
+    """
+    # The magnitude test comes first: it is False for NaN and +-inf, and it keeps
+    # float() from seeing a Python int too large to convert (OverflowError).
+    if (
+        x_dtype == torch.float32
+        and abs(padval) <= FLOAT32_EXACT_LIMIT
+        and float(padval).is_integer()
+    ):
+        return torch.int32
+    return x_dtype
 
 
 @torch.library.custom_op(
@@ -315,8 +349,13 @@ def non_zero_pos_to_idx(
 
     A counter starts at 0 along ``dim``. Each non-zero element gets the counter
     value and advances it; each zero element gets ``padval``. The output has the
-    shape and dtype of ``x``: ``[0, 5, 0, 3]`` along dim 0 with ``padval=-1``
-    gives ``[-1, 0, -1, 1]``.
+    shape of ``x``: ``[0, 5, 0, 3]`` along dim 0 with ``padval=-1`` gives
+    ``[-1, 0, -1, 1]``. For an fp32 ``x`` and an integral ``padval`` of magnitude
+    at most 2**24 the result is an index: int32 on the host and fp32 on the
+    device, so it indexes (scatter, ``index_put``) with no copy or conversion.
+    Any other ``padval`` (``-inf`` in the RFC's prefill, NaN, a fraction, or a
+    magnitude over 2**24) cannot be held by int32 as given, so then, and for any
+    other ``x``, the result keeps the dtype of ``x``.
 
     Compiled (``torch.compile``) only, run as a scan on Spyre. Needs at least 2
     dims, a static ``dim`` extent of 2 to 1024 for fp16 or 2 to 2**24 for fp32
@@ -350,7 +389,7 @@ def count_non_zero_round_up(x: torch.Tensor, roundup: int, dim: int) -> torch.Te
 @non_zero_pos_to_idx.register_fake
 def _(x: torch.Tensor, dim: int, padval: torch.types.Number) -> torch.Tensor:
     # A scan keeps the shape of its input along every dim, including ``dim``.
-    return x.new_empty(x.size())
+    return x.new_empty(x.size(), dtype=non_zero_pos_to_idx_dtype(x.dtype, padval))
 
 
 @torch.library.register_kernel("spyre::non_zero_pos_to_idx", ["cpu"])
@@ -366,7 +405,10 @@ def non_zero_pos_to_idx_cpu(
     dim = dim % x.ndim
     nz = x != 0
     counter = torch.cumsum(nz.to(torch.int64), dim=dim) - 1
-    return torch.where(nz, counter.to(x.dtype), torch.full_like(x, padval))
+    out_dtype = non_zero_pos_to_idx_dtype(x.dtype, padval)
+    return torch.where(
+        nz, counter.to(out_dtype), torch.full_like(x, padval, dtype=out_dtype)
+    )
 
 
 @count_non_zero_round_up.register_fake
