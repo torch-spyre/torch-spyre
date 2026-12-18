@@ -4322,14 +4322,25 @@ def conv_transpose2d_via_matmul_col2im(
       1. cols = x @ W: a channel-last (N, H, W, C_in) x (C_in, kH*kW*C_out)
          matmul gives (N, H, W, kH, kW, C_out) with no wasted MACs (unlike
          zero-inserting the input and running a stride-1 conv).
-      2. col2im without a scatter-add (Spyre has none, and slice_scatter with
-         step > 1 is rejected): write tap a = q*s + r. Taps with the same q
-         form one slab whose r index is the output phase, so the slab permuted
-         to (N, H, s, W, s, C) and shifted by q rows is already in the
-         interleaved output's coordinates. Merging (H, s) -> H*s and
-         (W, s) -> W*s is a view; each merged slab is cropped by the padding
-         and output_padding, and the col2im is the sum of the ceil(k/s)^2
-         cropped slabs. When k == s there is one slab and no add.
+      2. col2im as a sum of shifted slabs, not a scatter-add: write tap
+         a = q*s + r. Taps with the same q form one slab whose r index is the
+         output phase, so the slab permuted to (N, H, s, W, s, C) and shifted
+         by q rows is already in the interleaved output's coordinates.
+         Merging (H, s) -> H*s and (W, s) -> W*s is a view; each merged slab
+         is cropped by the padding and output_padding, and the col2im is the
+         sum of the ceil(k/s)^2 cropped slabs. When k == s there is one slab
+         and no add.
+
+    Why not a scatter-add: Spyre does lower accumulating scatters
+    (``scatter_add_``, ``index_put(..., accumulate=True)``) and decomposes
+    ``index_add`` (``spyre_index_add``), but an accumulating scatter runs on a
+    single core, since splitting it across cores would need backend atomic
+    adds (docs/source/compiler/indirect_access_work_division.md), and
+    ``spyre_index_add`` is exact only for unique indices. A col2im adds
+    ceil(k/s)^2 contributions into every output pixel, so as a scatter it
+    would run the whole output on one core; the slab sum is dense, index-free
+    pointwise work over all cores. ``slice_scatter`` with step > 1, the other
+    way to write a strided tap, is rejected on Spyre.
 
     Everything stays channel-last with C_out on the stick: the matmul's own
     output layout. Slicing, padding and merging only touch non-stick dims,
