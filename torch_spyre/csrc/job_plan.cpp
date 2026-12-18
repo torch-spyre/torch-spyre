@@ -474,8 +474,8 @@ void JobPlanStepHostCompute::construct(LaunchContext& ctx,
   // region, and taking the cut correction out of the batch costs an upload of
   // its own, which measured slower than the bytes it saves for corrections of
   // a few hundred KiB.
-  // TODO: cut a batched correction once flex accepts a correction shorter
-  // than its region, and change the tests that assert the whole upload here.
+  // Once flex accepts a correction shorter than its region, cut a batched
+  // correction here and change the tests that assert the whole upload.
   if (ctx.batch_program_corrections) {
     counters.batched++;
   }
