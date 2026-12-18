@@ -798,6 +798,24 @@ def test_row_parallel_bmm_with_a_replicated_operand_matches_cpu(launched):
 
 @requires_emulation
 @expects_raise
+@pytest.mark.parametrize("locality", ["hbm_group", "core"])
+def test_row_parallel_mm_rejects_a_localized_replicated_operand(locality):
+    """Fail closed: a per-core or per-HBM-group Replicate() operand in a
+    row-parallel matmul cannot be sliced along the contraction dim (each
+    core starts at its own copy's first byte, not its K slice)."""
+    n = num_shards()
+    m, k, out = 64, 64 * n, 64
+    x_cpu = _small_ints((m, k))
+    w_cpu = _small_ints((k, out), seed=1)
+    x = _sharded(x_cpu, 1, n)
+    w = torch.spyre.to_sharded(w_cpu, Replicate(), locality=locality)
+
+    with pytest.raises(RuntimeError, match="shard it with Shard.d. instead"):
+        torch.compile(lambda a, b: torch.mm(a, b), dynamic=False)(x, w)
+
+
+@requires_emulation
+@expects_raise
 def test_row_parallel_mm_rejects_sub_stick_k():
     """A per-core K slice that is not whole sticks cannot be chunk-addressed
     (a stick cannot be split between cores), so the layout check fails
