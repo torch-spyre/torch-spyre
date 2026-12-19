@@ -173,7 +173,7 @@ class Box:
     chosen_division: Optional[int] = None
     # Solver-chosen relayouts feeding this consumer: parent_buf_name -> the
     # fired candidate with the destination address (bytes) of the group's copy
-    # (:class:`RelayoutCopyBuffer`). Written back by the solver when this
+    # (:class:`Relayout`). Written back by the solver when this
     # consumer reads the parent through a resident copy. Every consumer served
     # by one copy carries the same address; the commit path materializes one
     # plan per fired group (``FiredRelayoutGroup.from_chosen``).
@@ -340,7 +340,7 @@ class Box:
         The per-axis split symbols (:attr:`sym_core_divs`) carry the division's
         *shape* into the cost model; this carries its *identity*, for terms that
         are tables over candidates rather than functions of the splits - the
-        relayout price (:meth:`RelayoutCopyBuffer.cost_term`) is one. Engines
+        relayout price (:meth:`Relayout.cost_term`) is one. Engines
         bind it to their division variable (CP-SAT) or to the chosen index (the
         annealer's ``chosen``)."""
         return division_symbol(self.name)

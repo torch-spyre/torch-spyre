@@ -101,11 +101,8 @@ from torch_spyre._inductor.optimizer.graph import (
     ceil_div,
     SpyreOptimizationGraph,
 )
-from torch_spyre._inductor.optimizer.solver.plan_solver import (
-    CoreDivisionLayoutSolver,
-    RelayoutCharge,
-    RelayoutCopyBuffer,
-)
+from torch_spyre._inductor.optimizer.solver.plan_solver import CoreDivisionLayoutSolver
+from torch_spyre._inductor.optimizer.steps import Relayout, RelayoutCharge
 from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.scratchpad.lx_relayout import ChosenRelayout
 from torch_spyre._C import NativePermutationLayoutSolver
@@ -970,7 +967,7 @@ def _decode_child(
 class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
     """SA joint core-division + LX-placement engine.
 
-    Decides LX relayouts: the allocator hands it one ``RelayoutCopyBuffer`` per
+    Decides LX relayouts: the allocator hands it one ``Relayout`` per
     relayout group, the search switches each on or off, and a consumer reading
     a resident parent through a resident copy gets ``chosen_relayouts``.
 
@@ -1102,7 +1099,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         is per. Per decision, not per slot: a relayout copy carries no division
         decision (which one an edge reads is the divisions' call), and a graph
         can carry thousands."""
-        return sum(not isinstance(b, RelayoutCopyBuffer) for b in self._bufs)
+        return sum(not isinstance(b, Relayout) for b in self._bufs)
 
     # -- restarts ------------------------------------------------------------
 
@@ -1471,7 +1468,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
                 1 if name in resident else 0
             )
             # The division's identity, for table terms over candidates (the
-            # relayout price is one; see RelayoutCopyBuffer.cost_term): the menu
+            # relayout price is one; see Relayout.cost_term): the menu
             # position naming the choice, which a generated config finds by its
             # key. One the menu does not carry binds outside every table, which
             # reads as unpriced (RelayoutCharge).
@@ -1548,9 +1545,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         while the copy is resident, else nothing. A term this cannot place
         stays in the expression, which still prices it."""
         is_lx_of = {
-            buf.sym_is_lx: buf.name
-            for buf in self._bufs
-            if isinstance(buf, RelayoutCopyBuffer)
+            buf.sym_is_lx: buf.name for buf in self._bufs if isinstance(buf, Relayout)
         }
         if not is_lx_of:
             return [], cost_expr
@@ -1660,8 +1655,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         self._anchor_candidates = [
             i
             for i in range(n)
-            if self._sources[i].can_split()
-            and not isinstance(bufs[i], RelayoutCopyBuffer)
+            if self._sources[i].can_split() and not isinstance(bufs[i], Relayout)
         ]
         self._build_operation_positions()
         # Whether any buffer can carry a tiling at all, so the companion term
@@ -1689,7 +1683,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         self._precompute_spill_costs()
 
     def _build_relayout_topology(self) -> None:
-        """Index the relayout copies (:class:`RelayoutCopyBuffer`) the
+        """Index the relayout copies (:class:`Relayout`) the
         allocator handed over: each copy's source, each source's copies, and
         per edge which copy a consumer reads its parent through under which
         pair of divisions.
@@ -1714,7 +1708,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
             tuple[int, int], dict[tuple[int, int], tuple[int, RelayoutCandidate]]
         ] = {}
         for idx, buf in enumerate(self._bufs):
-            if not isinstance(buf, RelayoutCopyBuffer):
+            if not isinstance(buf, Relayout):
                 continue
             source = self._name_to_idx.get(buf.relayout_parent)
             if source is None:
@@ -1769,9 +1763,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         # The occupants the layout moves draw from (:meth:`_draw_layout_buffer`):
         # every buffer but the copies, which join while eligible.
         self._layout_buffers = [
-            idx
-            for idx, b in enumerate(self._bufs)
-            if not isinstance(b, RelayoutCopyBuffer)
+            idx for idx, b in enumerate(self._bufs) if not isinstance(b, Relayout)
         ]
         self._has_copies = len(self._layout_buffers) < n
         if self._relayout_source:
@@ -1958,8 +1950,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         neither the spill costs nor the bandwidth constant can move."""
         # A relayout copy left out of LX moves nothing: the shuffle does not fire.
         self._spill_costs = [
-            0 if isinstance(b, RelayoutCopyBuffer) else self._spill_cost(b)
-            for b in self._bufs
+            0 if isinstance(b, Relayout) else self._spill_cost(b) for b in self._bufs
         ]
         self._total_spill_cost = sum(self._spill_costs)
         self._names = [b.name for b in self._bufs]
@@ -2017,7 +2008,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         # next gate down.
         if b.residency_reason is not None:
             return False
-        if isinstance(b, RelayoutCopyBuffer):
+        if isinstance(b, Relayout):
             return self._relayout_copy_eligible(idx)
         if self._per_core_size(idx, self.chosen[idx]) > self.limit:
             return False
@@ -2034,7 +2025,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
 
     # -- relayout copies -----------------------------------------------------
     #
-    # A RelayoutCopyBuffer is the LX destination of one relayout group, and its
+    # A Relayout is the LX destination of one relayout group, and its
     # residency is the decision that the shuffle fires; its price is the
     # RelayoutCharge term the allocator adds to ``cost_expr``. What the copy
     # cannot carry as data is the coupling: a resident copy needs its source
@@ -2324,7 +2315,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         # here, it sorts after them, and the seed pi of the buffers is the one
         # the solve without relayouts starts from.
         for idx in range(n):
-            if isinstance(self._bufs[idx], RelayoutCopyBuffer):
+            if isinstance(self._bufs[idx], Relayout):
                 ff_bufs[idx].residency_reason = "relayout copy (off in the seed)"
         # Deep-copied so FirstFit lays out its own objects, never the ones the
         # solver mutates; SolverToPermutation reads addresses back by name.
@@ -2799,7 +2790,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         Only the consumers the copy can serve (``_relayout_consumers``, built
         with the topology): a candidate whose edge the solve does not carry
         would move a consumer no copy reads for."""
-        copy = cast(RelayoutCopyBuffer, self._bufs[copy_idx])
+        copy = cast(Relayout, self._bufs[copy_idx])
         source = self._relayout_source[copy_idx]
         served = set(self._relayout_consumers[copy_idx])
         anchored = self._relayout_anchored(exclude=copy_idx)

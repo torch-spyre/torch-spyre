@@ -243,7 +243,7 @@ Nothing gives that residency back yet; a tile-local staging copy, placed by the 
 
 ### LX relayouts
 
-The allocator hands the engine one `RelayoutCopyBuffer` per relayout group, as it does CP-SAT, and the objective carries each copy's `RelayoutCharge` price term.
+The allocator hands the engine one `Relayout` per relayout group, as it does CP-SAT, and the objective carries each copy's `RelayoutCharge` price term.
 A copy is the LX destination of one (source, destination view) shuffle, and its residency is the decision that the shuffle fires.
 A candidate is keyed by the (source, consumer) pair of menu positions, and the consumer's division fixes the view it reads, so on a given edge the divisions alone name the copy that serves it.
 
