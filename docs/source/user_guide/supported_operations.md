@@ -83,6 +83,7 @@ The values may change between releases, for example with a different generator.
 | `torch.ceil` | Y | Y | Spyre | Custom decomposition |
 | `torch.sign` | Y | Y | Spyre | Custom decomposition |
 | `torch.signbit` | Y | Y | Spyre | Custom decomposition; `signbit(-0.0)` gives `False`, since the device cannot tell `-0.0` from `0.0` |
+| `torch.isnan` | Y | Y | Spyre | Custom decomposition for fp16, bf16, fp32, integer and bool (all `False`). An fp32 host NaN other than `0x7FC00000` or `0xFFC00000` is not detected, because the device treats it as a finite value (#5190) |
 | `torch.logical_not` | Y | Y | Spyre | Custom decomposition |
 | `torch.bitwise_not` | Y | Y | Spyre | int32 (and int64, held in 32 bits on device) runs natively via `bitwisenot`, also on int32 views of float32 data; bool runs as `logical_not`; other integer dtypes raise `Unsupported` |
 | `torch.sin` | Y | Y | Spyre | Custom decomposition (Cody-Waite range reduction + degree-9 Taylor); max abs error ~5e-5 in fp32 |
