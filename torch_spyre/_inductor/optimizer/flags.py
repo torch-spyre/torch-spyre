@@ -32,6 +32,8 @@ class Restriction(Flag):
     SCAN_AXIS_UNSPLIT = auto()  # the dim a prefix scan runs along stays unsplit
     KEEP_BY_INDEX_K_SPLIT = auto()  # an index-only K axis splits to the fewest
     # cores that leave a core at most four results
+    KEEP_BY_INDEX_SEARCH_UNSPLIT = auto()  # the full-search output axis stays
+    # unsplit
     INDIRECT_ACCESS = auto()  # a gather table's or scatter destination's data dims
     # stay unsplit, as does an entry dim whose last index stick is partial
 
