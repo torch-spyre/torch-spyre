@@ -2516,6 +2516,7 @@ def _is_supported_pointwise_layout(
     ind_sizes: dict | None,
     stick_size: int,
     op: Operation,
+    relocated_index: AbstractSet[str] = frozenset(),
 ) -> bool:
     """Return True if dim_order is a valid output layout for all pointwise inputs.
 
@@ -2541,6 +2542,10 @@ def _is_supported_pointwise_layout(
             output_ea,
         )
         coord = try_device_coordinates(in_stl, arg.dep, ind_sizes, op=op)
+        if coord is None and arg.dep.name in relocated_index:
+            # Restickified to a layout its read can use
+            # (``compute_restickify_needed``), so it takes no part in the output's.
+            continue
         if coord is None or not is_stick_expr_offset_free(coord[-1], stick_size):
             return False
         # For indirect-access value tensors, the stick dimension cannot
@@ -2584,11 +2589,19 @@ def _multi_arg_pointwise_layouts(
         ]
 
     ea_args = []
+    # Index operands no candidate layout can serve a read of: they are
+    # restickified, so they do not constrain the output's layout.
+    relocated_index: set[str] = set()
     for arg in args:
         if arg.dep.name in ind_names:
             lane0 = _lane0_candidates(arg)
             if lane0:
                 arg.layouts[:] = lane0
+            elif all(
+                try_device_coordinates(stl, arg.dep, ind_sizes, op=op) is None
+                for stl in arg.layouts
+            ):
+                relocated_index.add(arg.dep.name)
         else:
             ea_args.append(arg)
 
@@ -2675,6 +2688,7 @@ def _multi_arg_pointwise_layouts(
             ind_sizes,
             stick_size,
             op,
+            relocated_index,
         ):
             # Built from the host size: carry the padding the inputs share.
             return carry_input_padding(

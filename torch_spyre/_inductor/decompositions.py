@@ -1894,6 +1894,29 @@ def silu(input: torch.Tensor) -> torch.Tensor:
     return torch.ops.spyre.silu(input)
 
 
+# The longest dim whose index each dtype holds exactly, for an index returned in
+# the input dtype: float16 up to 1024, the most DLFloat16 holds; bfloat16 only up
+# to 256, the most bfloat16 holds once it reaches the host.
+_ARG_REDUCE_EXACT_INDEX_LIMIT = {
+    torch.float16: FP16_TOPK_MAX_DIM,
+    torch.bfloat16: BF16_TOPK_MAX_DIM,
+}
+
+
+def _index_in_dtype(index: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """An integer-valued float index in ``dtype``, as ``spyre::argmax`` returns it."""
+    if dtype in (torch.int64, torch.int32):
+        # The index is integer-valued, so flooring converts it exactly.
+        # TODO(#5580): squeeze before converting, so the values share sticks
+        # rather than each fill one in the keepdim shape. A float16/bfloat16
+        # index becomes an integer through a staggered float32 value, which a
+        # conversion of the squeezed view tags STANDARD.
+        return torch.ops.spyre.to_int_floored(index, dtype)
+    if index.dtype != dtype:
+        return index.to(dtype)
+    return index
+
+
 def _topk_peel(
     input: torch.Tensor, num_chunks: int, dim: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -2021,13 +2044,13 @@ def _topk_split(
     return values[:, :out_k], indices[:, :out_k]
 
 
-@register_spyre_decompositions([torch.ops.aten.topk])
-def spyre_topk(
+def _spyre_topk(
     input: torch.Tensor,
     k: int,
     dim: Optional[int] = -1,
     largest: bool = True,
     sorted: bool = True,
+    dtype: torch.dtype = torch.int64,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``topk`` along ``dim``; a k over TOPK_MAX_K is peeled in chunks of it.
 
@@ -2047,15 +2070,38 @@ def spyre_topk(
     A k over TOPK_MAX_K is peeled by one ``for_each_tile`` loop (``_topk_peel``),
     so the graph and the compile time do not grow with k.
     """
+    if dtype not in (torch.int64, torch.int32, torch.float32, input.dtype):
+        raise Unsupported(f"topk of {input.dtype} returning {dtype}")
     if dim is None:
         dim = -1
+    dim = canonicalize_dim(input.dim(), dim)
     if input.size(dim) == 1:
-        return input.clone(), torch.zeros_like(input, dtype=torch.int64)
+        return input.clone(), torch.zeros_like(input, dtype=dtype)
     if not largest:
         # The smallest k of x are the largest k of -x. Negating here, before the
         # back-padding below, keeps the pad in topk's key space.
-        values, indices = spyre_topk(-input, k, dim, largest=True, sorted=sorted)
+        values, indices = _spyre_topk(
+            -input, k, dim, largest=True, sorted=sorted, dtype=dtype
+        )
         return -values, indices
+
+    n = input.size(dim)
+    limit = _ARG_REDUCE_EXACT_INDEX_LIMIT.get(dtype)
+    if limit is not None:
+        if not isinstance(n, int) or n > limit:
+            raise Unsupported(
+                f"topk along a dim of {n} elements returning "
+                f"{dtype}: its index is exact only up to {limit}"
+            )
+    elif isinstance(n, int) and n > _FLOAT32_EXACT_LIMIT:
+        # topkindex produces float32 indices exact up to 2**24. Symbolic dims (SymInt)
+        # bypass this static check under the assumption that practical dynamic sizes
+        # (e.g. sequence lengths) remain well below 2**24.
+        raise Unsupported(
+            f"topk over a dim of {n} elements: at most "
+            f"{_FLOAT32_EXACT_LIMIT} have an exact float32 index"
+        )
+
     # topk splits k across cores, so a k that cannot be split is bumped to the next
     # size that can (e.g. a prime above 32). A k over TOPK_MAX_K is peeled in whole
     # chunks of TOPK_MAX_K by one loop, so it is rounded up to a multiple of it.
@@ -2137,8 +2183,6 @@ def spyre_topk(
         input = _nan_first_key(input, largest=True).to(torch.float32)
 
     # sorted=False is a no-op: our reduction always returns sorted output.
-    # Index stays in the input dtype (not int64) all the way out; topkindex's
-    # fake reports it so Dynamo traces it with no meta conflict.
     # TODO(#7352): split an upcast fp16/bf16 input too, stacking the slices before
     # the upcast; upcasting first fails with "no mechanism to resolve stick
     # incompatibility" on a reduction.
@@ -2168,7 +2212,33 @@ def spyre_topk(
         indices = indices.transpose(dim, dim + 1).contiguous()
     if squeeze_1d:
         values, indices = values.squeeze(0), indices.squeeze(0)
+    indices = _index_in_dtype(indices, dtype)
     return values, indices
+
+
+@register_spyre_decompositions([torch.ops.aten.topk])
+def spyre_topk(
+    input: torch.Tensor,
+    k: int,
+    dim: Optional[int] = -1,
+    largest: bool = True,
+    sorted: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return _spyre_topk(
+        input, k, dim=dim, largest=largest, sorted=sorted, dtype=torch.int64
+    )
+
+
+@register_spyre_decompositions([torch.ops.spyre.topk.default])
+def spyre_topk_dtype(
+    input: torch.Tensor,
+    k: int,
+    dim: Optional[int] = -1,
+    largest: bool = True,
+    sorted: bool = True,
+    dtype: torch.dtype = torch.int64,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return _spyre_topk(input, k, dim=dim, largest=largest, sorted=sorted, dtype=dtype)
 
 
 @register_spyre_decompositions(
@@ -2241,7 +2311,7 @@ def spyre_sort(
     values, indices = spyre_topk(input, n, dim=dim, largest=descending, sorted=True)
     if not orig_dtype.is_floating_point:
         values = values.to(orig_dtype)
-    return values, indices.to(torch.int64)
+    return values, indices
 
 
 def _histc_bin_index(x, lo, hi, width_den, bins, repair_division=False):
@@ -3531,11 +3601,6 @@ def spyre_max_dim_decomp(input, dim, keepdim=False):
 # is (l, c) with v = l * chunks + c.
 _ARG_REDUCE_CHUNKS = 1024
 
-# The longest dim whose index each dtype holds exactly, for an index returned in
-# the input dtype: float16 up to 1024, the most DLFloat16 holds; bfloat16 only up
-# to 256, the most bfloat16 holds once it reaches the host.
-_ARG_REDUCE_EXACT_INDEX_LIMIT = {torch.float16: _ARG_REDUCE_CHUNKS, torch.bfloat16: 256}
-
 
 def _nan_first_key(x: torch.Tensor, largest: bool) -> torch.Tensor:
     """x, or -x for the smallest, with every NaN written as a positive NaN.
@@ -3820,20 +3885,6 @@ def _flat_first_max_index_2d(
         x = x.to(torch.float32)
     index, _, _ = _first_max_index_of_chunk_view(x, 0, largest, nan_first, hint_dtype)
     return _index_in_dtype(index, dtype)
-
-
-def _index_in_dtype(index: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-    """An integer-valued float index in ``dtype``, as ``spyre::argmax`` returns it."""
-    if dtype in (torch.int64, torch.int32):
-        # The index is integer-valued, so flooring converts it exactly.
-        # TODO(#5580): squeeze before converting, so the values share sticks
-        # rather than each fill one in the keepdim shape. A float16/bfloat16
-        # index becomes an integer through a staggered float32 value, which a
-        # conversion of the squeezed view tags STANDARD.
-        return torch.ops.spyre.to_int_floored(index, dtype)
-    if index.dtype != dtype:
-        return index.to(dtype)
-    return index
 
 
 def _arg_reduce(
