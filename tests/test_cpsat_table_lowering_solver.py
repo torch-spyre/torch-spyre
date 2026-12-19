@@ -176,40 +176,40 @@ def test_under_auto_coarse_tiling_the_solve_sets_its_cost_aside(auto_coarse_tili
     [(True, True, True), (True, False, False), (False, False, True)],
     ids=["ranks_by_cost", "ranks_by_its_own", "auto_tiling_off"],
 )
-def test_the_allocator_builds_no_cost_for_a_solver_that_ranks_auto_tilings_itself(
+def test_the_builder_prices_nothing_for_a_family_that_ranks_auto_tilings_itself(
     auto_coarse_tiling, ranks_by_cost, built
 ):
-    """Whether the cost ranks the tilings of auto coarse tiling is the solver's to
-    say (ranks_auto_tilings_by_cost). One that says so is handed the expression, an
-    empty graph's 0, which is not None. One that does not is handed None, and
-    nothing is built for it: the graph's memory usage is not read. With auto coarse
-    tiling off the answer is not asked, and the expression is built."""
+    """Whether the cost ranks the tilings of auto coarse tiling is the family's to
+    say (ranks_auto_tilings_by_cost). One that says so has the graph priced, an
+    empty graph's no bundles, which is not None. One that does not has nothing
+    priced: the graph's memory usage is not read. With auto coarse tiling off the
+    answer is not asked, and the graph is priced."""
     from types import SimpleNamespace
 
-    import torch_spyre._inductor.scratchpad.allocator as allocator_module
     from torch_spyre._inductor.loop_queries import LoopProgram
+    from torch_spyre._inductor.optimizer import builder
 
-    solver = mock.create_autospec(
-        allocator_module.CoreDivisionLayoutSolver, instance=True
+    family = SimpleNamespace(
+        __name__="Family",
+        chooses_tilings=lambda: True,
+        ranks_auto_tilings_by_cost=lambda: ranks_by_cost,
     )
-    solver.buffers = []
-    solver.chooses_tilings.return_value = True
-    solver.ranks_auto_tilings_by_cost.return_value = ranks_by_cost
-    solver.plan_layout_and_core_divisions.return_value = []
-    allocator = allocator_module.CoOptimizingAllocator(
-        # Never built: the test hands _solve the mock directly.
-        layout_planning=allocator_module.SaCoOptimizingSolver,
-        size=0,
+    planner = SimpleNamespace(
+        layout_planning=family, _pricing_operations=lambda lowering, boxes: []
     )
-    graph = SimpleNamespace(operations=[], get_output_names=lambda: [])
+    graph = graph_of([], 0)
+    lowering = SimpleNamespace(operations=[])
     with (
         config.patch({"auto_coarse_tiling": auto_coarse_tiling}),
-        mock.patch.object(
-            allocator_module, "mem_usage_by_buf", return_value={}
-        ) as mem_usage,
+        mock.patch.object(builder, "mem_usage_by_buf", return_value={}) as mem_usage,
     ):
-        allocator._solve(solver, graph, program=LoopProgram([], input_names=()))
-    solver.plan_layout_and_core_divisions.assert_called_once_with(0 if built else None)
+        builder.price_nodes(
+            graph,
+            lowering,
+            program=LoopProgram([], input_names=()),
+            planner=planner,
+        )
+    assert graph.bundles == (() if built else None)
     assert mem_usage.called == built
 
 

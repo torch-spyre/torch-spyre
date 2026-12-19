@@ -27,8 +27,10 @@ if TYPE_CHECKING:
     from torch._inductor.dependencies import MemoryDep
     from torch._inductor.ir import ComputedBuffer
 
+    from torch_spyre._inductor.cost_model import OpFeatures
     from torch_spyre._inductor.ir import FixedTiledLayout
     from torch_spyre._inductor.optimizer.nodes import CoarseTileLocal
+    from torch_spyre._inductor.optimizer.tiling import TileSpec
     from torch_spyre._inductor.scratchpad.lx_relayout import RelayoutCandidate
 
 
@@ -68,6 +70,11 @@ class Restickify(Step):
     coarse_tile_local: "CoarseTileLocal | Exception | None" = field(
         default=None, kw_only=True
     )
+    # Its span-overflow menu and priced features, as on a ``ComputeNode``.
+    span_overflow_menu: "tuple[TileSpec, ...] | None" = field(
+        default=None, kw_only=True
+    )
+    features: "OpFeatures | None" = field(default=None, kw_only=True)
 
     @classmethod
     def fields_from_ir(cls, op: "ComputedBuffer") -> dict[str, Any]:

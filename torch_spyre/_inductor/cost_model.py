@@ -191,7 +191,7 @@ import builtins
 import dataclasses
 import itertools
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Container, Mapping, Sequence
 
 import regex
 import sympy
@@ -3644,25 +3644,34 @@ def _explain_matmul_bundled(lines: list, ops: list, p: CostParams) -> str:
     return "\n".join(lines)
 
 
+def bundle_members(operations: Sequence, names: Container[str]) -> list[list[str]]:
+    """The bundles ``operations`` will become, each as the ``names`` of its ops
+    that are priced, in schedule order."""
+    from .fusion import estimate_bundles
+
+    bundles: list[list[str]] = []
+    for group in estimate_bundles(operations):
+        # ``getattr``: an op the caller could not model may be an extern or
+        # fallback node carrying no buffer name at all. Either way -- no name,
+        # or a name that is not priced -- it is skipped.
+        members = [
+            name
+            for op in group
+            if (name := getattr(op, "name", None)) is not None and name in names
+        ]
+        if members:  # a group with no modellable ops is not a bundle
+            bundles.append(members)
+    return bundles
+
+
 def group_features_by_bundle(
     operations: Sequence, features_by_buffer: Mapping[str, OpFeatures]
 ) -> list[list[OpFeatures]]:
     """Group caller-supplied per-op features into the bundles ``operations`` will become."""
-    from .fusion import estimate_bundles
-
-    bundles: list[list[OpFeatures]] = []
-    for group in estimate_bundles(operations):
-        feats: list[OpFeatures] = []
-        for op in group:
-            # ``getattr``: an op the caller could not model may be an extern or
-            # fallback node carrying no buffer name at all. Either way -- no name,
-            # or a name with no features -- it is skipped.
-            name = getattr(op, "name", None)
-            if name is not None and name in features_by_buffer:
-                feats.append(features_by_buffer[name])
-        if feats:  # a group with no modellable ops is not a bundle
-            bundles.append(feats)
-    return bundles
+    return [
+        [features_by_buffer[name] for name in members]
+        for members in bundle_members(operations, features_by_buffer)
+    ]
 
 
 def charge_boundary_reads_once(bundles: list) -> list:
@@ -3713,35 +3722,16 @@ def charge_boundary_reads_once(bundles: list) -> list:
     return out
 
 
-def predict_bundles(
-    operations: Sequence,
-    features_by_buffer: Mapping[str, OpFeatures],
-    params: CostParams | None = None,
-) -> list[tuple[list[str], float]]:
-    """The terms :func:`predict_by_bundle` sums: one ``(buffer names, latency)``
-    per estimated bundle, in schedule order; the names are the buffers the
-    bundle's ops store (the ``features_by_buffer`` keys). The latency is a number for
-    concrete features and a sympy expression over the solver's residency and
-    split symbols for the co-optimizing allocator's symbolic features; the
-    cost-expression dump (``SPYRE_DUMP_COST_EXPR_FILE``) records these terms."""
-    grouped = group_features_by_bundle(operations, features_by_buffer)
-    priced = charge_boundary_reads_once(grouped)
-    # Name each op by the buffer it was looked up under (``features_by_buffer``
-    # key), falling back to its own display name.
-    #
-    # Names come from GROUPED and prices from PRICED, because
-    # ``charge_boundary_reads_once`` rebuilds any op whose boundary read an
-    # earlier bundle already paid for (``dataclasses.replace``). That gives the
-    # copy a new ``id()``, so an identity lookup against it misses and falls back
-    # to ``OpFeatures.name`` -- the op KIND ("sub"), not the buffer. The dump's
-    # whole join key is the buffer name, and the rewrite fires on exactly the
-    # shape the dump is most wanted for: several bundles reading one graph input
-    # (softmax reads its input in both ``amax`` and ``sub``). The rewrite
-    # preserves bundle and op order, so the two lists zip positionally.
-    buffer_of = {id(feat): name for name, feat in features_by_buffer.items()}
+def price_bundles(
+    bundles: Sequence[Sequence[OpFeatures]], params: CostParams | None = None
+) -> list:
+    """The latency of each of ``bundles``, in order, with each graph input's
+    clone-in load charged once (:func:`charge_boundary_reads_once`). A number
+    for concrete features, and a sympy expression over the solver's residency
+    and split symbols for the co-optimizing allocator's symbolic features."""
     return [
-        ([buffer_of.get(id(o), o.name) for o in names], predict_ops(bundle, params))
-        for names, bundle in zip(grouped, priced)
+        predict_ops(bundle, params)
+        for bundle in charge_boundary_reads_once([list(b) for b in bundles])
     ]
 
 
@@ -3752,7 +3742,7 @@ def predict_by_bundle(
 ) -> float:
     """Predicted latency (ns) for ``operations``, scored one bundle at a time."""
     return sum(
-        term for _, term in predict_bundles(operations, features_by_buffer, params)
+        price_bundles(group_features_by_bundle(operations, features_by_buffer), params)
     )
 
 

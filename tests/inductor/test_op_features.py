@@ -82,6 +82,7 @@ class CandidateDivisionTest(TestCase):
             self.assertEqual(_work_slices(op, division), expected)
 
     def test_symbolic_and_concrete_prices_receive_the_whole_legal_menu(self):
+        from torch_spyre._inductor.optimizer.builder import node_features
         from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
 
         m, n, k = sympy.symbols("m n k", integer=True, positive=True)
@@ -91,7 +92,9 @@ class CandidateDivisionTest(TestCase):
             CoreDivisionAndTiling(splits={m: 8, n: 2}),
         ]
         expected = [{m: 16, n: 1, k: 1}, {m: 8, n: 2, k: 1}]
-        buffers = {"out": SimpleNamespace(name="out", core_divisions=divisions)}
+        node = SimpleNamespace(
+            name="out", core_divisions=divisions, span_overflow_menu=None
+        )
         with (
             patch(
                 "torch_spyre._inductor.scratchpad.sa_cooptimizer.iteration_space_from_op",
@@ -106,14 +109,12 @@ class CandidateDivisionTest(TestCase):
             # The fake op has no read/writes to classify its split axes from;
             # this test is about the candidate menu, not the reduction axes.
             patch(
-                "torch_spyre._inductor.scratchpad.allocator._reduction_syms",
+                "torch_spyre._inductor.work_division._reduction_syms",
                 return_value=frozenset(),
             ),
         ):
             program = object()  # forwarded as is: extract_op_features is patched
-            CoOptimizingAllocator._extract_op_features(
-                None, None, "out", buffers, {}, program=program, op=op
-            )
+            node_features(node, op, {}, program=program)
             self.assertEqual(
                 extract.call_args.kwargs["candidate_work_slices"], expected
             )
@@ -142,11 +143,11 @@ class CandidateDivisionTest(TestCase):
 
     def test_an_uneven_candidate_is_priced_with_its_padding(self):
         """A candidate tiling of 3 over a range of 10 runs the op over 12 (#741
-        stage 2). The allocator hands the extractor that as ``sym_padding``:
+        stage 2). The builder hands the extractor that as ``sym_padding``:
         6/5 when the menu holds only that tiling, and ``1 + padding / 10`` over
         the buffer's padding symbol when the solve still chooses."""
-        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
         from sog_boxes import box
+        from torch_spyre._inductor.optimizer.builder import node_features
         from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
 
         row = sympy.Symbol("row", integer=True, positive=True)
@@ -181,20 +182,12 @@ class CandidateDivisionTest(TestCase):
                     return_value=([row], None),
                 ),
                 patch(
-                    "torch_spyre._inductor.scratchpad.allocator._reduction_syms",
+                    "torch_spyre._inductor.work_division._reduction_syms",
                     return_value=frozenset(),
                 ),
             ):
-                CoOptimizingAllocator._extract_op_features(
-                    None,
-                    None,
-                    "out",
-                    {"out": buffer},
-                    {},
-                    program=object(),
-                    op=op,
-                    menu=menu,
-                )
+                buffer.span_overflow_menu = tuple(menu)
+                node_features(buffer, op, {}, program=object())
                 self.assertEqual(extract.call_args.kwargs["sym_padding"], expected)
 
 
@@ -315,7 +308,7 @@ class OpColsTest(TestCase):
 class SymbolicTiledFeatureTest(TestCase):
     """Coarse-tiled features carrying the co-optimizer's UNDECIDED symbols.
 
-    ``CoOptimizingAllocator._extract_op_features`` keys ``is_lx`` and the core
+    The builder's ``node_features`` keys ``is_lx`` and the core
     splits on the solver's own variables, so a coarse-tiled op reaches
     ``predict_ops`` with a symbolic per-core tile height. Every tiling surface
     keyed on it is a piecewise power law, and branching on a symbol raised
@@ -573,8 +566,8 @@ class SymbolicTiledFeatureTest(TestCase):
         )
 
     def test_predict_by_bundle_handles_a_mixed_symbolic_and_concrete_bundle(self):
-        """``predict_by_bundle`` -- what ``CoOptimizingAllocator._solve`` actually
-        calls (allocator.py:1845) -- groups ``operations`` via
+        """``predict_by_bundle`` -- the grouping and pricing ``spyre_v1_cost``
+        prices the builder's bundles by -- groups ``operations`` via
         ``fusion.estimate_bundles`` before any op reaches ``predict_ops``. Real IR
         operations aren't available from this JSON fixture, so the grouping is
         stubbed to put one symbolic-tiled op and one concrete op in the SAME
@@ -614,7 +607,7 @@ class SymbolicTiledFeatureTest(TestCase):
 class SymbolicMatmulSplitCostTest(TestCase):
     """A matmul whose CORE SPLITS -- not just ``is_lx`` -- are undecided symbols.
 
-    ``CoOptimizingAllocator._extract_op_features`` builds the work slices from
+    The builder's ``node_features`` builds the work slices from
     ``Sym.core_divs``, so ``cost_features._matmul_features`` sees one
     ``sympy.Symbol`` per split and a matmul reaches ``predict_ops`` with symbolic
     ``m``/``n``/``k``, symbolic ``cores`` and a symbolic ``matmul_rows_per_core``.

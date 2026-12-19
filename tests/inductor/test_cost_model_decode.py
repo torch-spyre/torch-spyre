@@ -1319,8 +1319,8 @@ def test_a_read_carrying_only_the_levels_tiled_dim_is_re_read_every_trip(
     assert (read.advances_with_loop_var, read.loop_factor) == (False, 8)
 
 
-# Through the callers. The allocator builds its objective from
-# ``CoOptimizingAllocator._extract_op_features`` (the legal menu goes in) and prices
+# Through the callers. The cost builds its objective from the builder's
+# ``node_features`` (the legal menu goes in) and prices
 # with its own ``_COST_PARAMS``; the report calls ``extract_op_features(op)`` with no
 # menu and the default params.
 
@@ -1356,8 +1356,8 @@ def _allocator_features(
 ):
     """The allocator's extraction with its legal ``menu``. ``chosen`` is a menu
     index, or a ``{dim: split symbol}`` map that keeps the splits symbolic."""
+    from torch_spyre._inductor.optimizer.builder import node_features
     from torch_spyre._inductor.scratchpad import sa_cooptimizer
-    from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
     from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 
     monkeypatch.setattr(sa_cooptimizer, "iteration_space_from_op", lambda _: it_space)
@@ -1368,20 +1368,14 @@ def _allocator_features(
     # The splits stand in for the buffer's split symbols: concrete at a candidate.
     splits = menu[chosen] if isinstance(chosen, int) else chosen
     monkeypatch.setattr(Sym, "core_divs", staticmethod(lambda _box: splits))
-    buffers = {
-        "buf1": SimpleNamespace(
-            core_divisions=[CoreDivisionAndTiling(splits=dict(s)) for s in menu]
-        )
-    }
+    node = SimpleNamespace(
+        name="buf1",
+        core_divisions=[CoreDivisionAndTiling(splits=dict(s)) for s in menu],
+        span_overflow_menu=None,
+    )
     with V.set_graph_handler(graph or _StubGraph()):
-        return CoOptimizingAllocator._extract_op_features(
-            None,
-            None,
-            "buf1",
-            buffers,
-            is_lx or {},
-            program=LoopProgram([op], input_names=()),
-            op=op,
+        return node_features(
+            node, op, is_lx or {}, program=LoopProgram([op], input_names=())
         )
 
 

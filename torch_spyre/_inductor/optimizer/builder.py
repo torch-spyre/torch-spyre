@@ -38,9 +38,14 @@ from torch_spyre._inductor.optimizer.graph import (
     SpyreOptimizationGraph,
 )
 from torch_spyre._inductor.optimizer.hardware import Hardware, OpFactory, SPYRE_V1
-from torch_spyre._inductor.optimizer.nodes import InputNode
-from torch_spyre._inductor.optimizer.steps import Relayout
-from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
+from torch_spyre._inductor.optimizer.nodes import ComputeNode, InputNode
+from torch_spyre._inductor.optimizer.steps import Relayout, Restickify
+from torch_spyre._inductor.optimizer.symbols import Sym
+from torch_spyre._inductor.optimizer.tiling import (
+    CoreDivisionAndTiling,
+    TileAxis,
+    TileSpec,
+)
 from torch_spyre._inductor.padding import is_restickify_op
 from torch_spyre._inductor.scratchpad.boundary_clones import _drained_accesses
 from torch_spyre._inductor.scratchpad.graph_editor import (
@@ -69,10 +74,13 @@ if TYPE_CHECKING:
         RelayoutCandidate,
         RelayoutPrice,
     )
+    from torch_spyre._inductor.cost_model import OpFeatures
     from torch_spyre._inductor.work_division import ResidencyEdge
-    from torch_spyre._inductor.wsr.coarse_tile import TileSpec
 
 logger = get_inductor_logger("optimizer.builder")
+# The allocator's: the cost objective was built there, and its debug lines keep
+# the logger they were written under.
+cost_logger = get_inductor_logger("scratchpad.allocator")
 
 
 def connect(parent: Box, child: Box, *, drained: bool = False) -> DataEdge:
@@ -307,6 +315,189 @@ def add_relayout_copies(
     return copies
 
 
+def node_features(
+    node: "ComputeNode | Restickify",
+    op: Any,
+    is_lx: Mapping[str, Any],
+    *,
+    program: "LoopProgram",
+    stands_in_for: Any = None,
+) -> "OpFeatures":
+    """The symbolic features of ``op``, the op of ``node``.
+
+    Same extraction as ``dump_cost_model.extract_op_features``, but keyed off
+    the node's *symbolic* core-division vars (``Sym.core_divs``) instead of
+    concrete values, so the resulting features price over the solver's own
+    decision variables. The extractor reads each arg's symbolic residency from
+    ``is_lx`` (built once over the graph's boxes, not per op); the node supplies
+    its own candidate divisions.
+
+    Candidate coarse tilings enter the same way: each tiled axis's symbolic
+    count (``Sym.tile_counts``) is keyed on the op's own loop variable for that
+    axis. With no tiled candidate there are none, and the extractor reads the
+    op's committed tiling (its enclosing loops) as before. A node with a
+    ``span_overflow_menu`` is priced tiled whatever ``auto_coarse_tiling``
+    says: with its concrete tile counts when the menu holds one tiling, so the
+    expression keeps no tile-count symbol, and by the same symbolic counts when
+    it holds several. An output axis a candidate may tile unevenly also carries
+    its padded extent over the device extent, ``1 + padding / device`` over the
+    padding symbol (``Sym.paddings``): the extra output the last tile computes
+    and writes (#741 stage 2).
+
+    ``program`` is the graph's; ``stands_in_for`` is the graph's op when ``op``
+    is a pricing view's stand-in for it (see ``extract_op_features``).
+    """
+    import sympy
+
+    from torch_spyre._inductor.cost_features import extract_op_features
+    from torch_spyre._inductor.errors import Unsupported
+    from torch_spyre._inductor.scratchpad.coarse_tiling import (
+        try_resolve_tile_axis_loop_vars,
+    )
+    from torch_spyre._inductor.scratchpad.sa_cooptimizer import _work_slices
+    from torch_spyre._inductor.work_division import _reduction_syms
+
+    menu = node.span_overflow_menu
+    splits = Sym.core_divs(node)
+    division = CoreDivisionAndTiling(
+        splits=splits, reduction_syms=_reduction_syms(op, splits)
+    )
+    ws = _work_slices(op, division)
+    sym_tiling: dict = {}
+    sym_padding: dict = {}
+    if menu is not None and len(menu) == 1:
+        (only,) = menu
+        loop_vars, reason = try_resolve_tile_axis_loop_vars(op, only)
+        if loop_vars is None:
+            raise Unsupported(reason)
+        for var, axis in zip(loop_vars, only.axes):
+            sym_tiling[var] = sym_tiling.get(var, 1) * axis.count
+            if not axis.is_reduction and axis.host_dim in node.padded_extents:
+                _, device = node.padded_extents[axis.host_dim]
+                padded = node.padded_extent(axis.host_dim, only)
+                sym_padding[var] = sympy.Rational(padded, device)
+    elif menu is not None or config.auto_coarse_tiling:
+        for (host_dim, is_reduction), symbol in Sym.tile_counts(node).items():
+            spec = TileSpec((TileAxis(host_dim, 1, is_reduction),))
+            loop_vars, reason = try_resolve_tile_axis_loop_vars(op, spec)
+            if loop_vars is None:
+                raise Unsupported(reason)
+            (var,) = loop_vars
+            sym_tiling[var] = sym_tiling.get(var, 1) * symbol
+            padding = Sym.paddings(node).get(host_dim)
+            if not is_reduction and padding is not None:
+                _, device = node.padded_extents[host_dim]
+                sym_padding[var] = 1 + padding / device
+    return extract_op_features(
+        op,
+        ws,
+        program=program,
+        stands_in_for=stands_in_for,
+        is_lx=is_lx,
+        sym_tiling=sym_tiling or None,
+        sym_padding=sym_padding or None,
+        candidate_work_slices=[
+            _work_slices(op, candidate) for candidate in node.core_divisions
+        ],
+    )
+
+
+def price_nodes(
+    graph: SpyreOptimizationGraph,
+    lowering: "GraphLowering",
+    *,
+    program: "LoopProgram",
+    planner: "CoOptimizingAllocator",
+) -> None:
+    """Set the features of each of ``graph``'s nodes the cost prices, and the
+    bundles they are expected to fuse into (``graph.bundles``), or the error
+    that stopped them (``graph.cost_error``).
+
+    A node is priced when its op is a computed buffer of ``lowering`` and its
+    pricing view (``_pricing_operations``) holds it. Nothing is priced for a
+    family that ranks the tilings of the ``auto_coarse_tiling`` search by an
+    objective of its own and would set the cost aside (CP-SAT, by its ladder):
+    pricing extracts features over every tiled candidate, and a candidate that
+    raises would log "cost objective unavailable" for an objective nothing
+    uses.
+    """
+    from torch_spyre._inductor.cost_model import bundle_members
+    from torch_spyre._inductor.scratchpad.allocator import _stood_in_for
+
+    family = planner.layout_planning
+    assert family is not None
+    if (
+        config.auto_coarse_tiling
+        and family.chooses_tilings()
+        and not family.ranks_auto_tilings_by_cost()
+    ):
+        cost_logger.debug(
+            "cost objective not built: under auto_coarse_tiling %s ranks "
+            "tilings by its own objective",
+            family.__name__,
+        )
+        return
+    boxes = {box.name: box for box in graph.boxes}
+    # Built once here, not per op: every op's residency lookup is against this
+    # same whole-graph map, and rebuilding it per op turns an O(boxes) cost
+    # into O(ops * boxes) on the full graph.
+    is_lx = {name: Sym.is_lx(name) for name in boxes}
+    pricing_ops = planner._pricing_operations(lowering, graph.boxes)
+    pricing_by_name = {op.get_name(): op for op in pricing_ops}
+    # The pricing view swaps a projected direct read in for its consumer
+    # (``project_transport_read_copies``). The program holds the graph's op,
+    # so a stand-in's trip is asked of the op of the same name here.
+    operations = flat_view(lowering.operations)
+    graph_op_by_name = {op.get_name(): op for op in operations}
+    # ``mem_usage_by_buf`` keys on ``op.name`` over ``graph.operations``, so
+    # every node priced here belongs to an op the grouping will see -- a node
+    # whose buffer is absent from ``graph.operations`` would silently drop out
+    # of the objective.
+    names = [
+        name
+        for name in mem_usage_by_buf(lowering)
+        if isinstance(lowering.get_buffer(name), ComputedBuffer)
+        and name in boxes
+        and name in pricing_by_name
+    ]
+    # Logged, not asserted: dropping a node from the objective changes what
+    # the solver optimizes without failing anything, so it has to be visible,
+    # but it is not worth killing a plan over. Empty today.
+    unscored = set(names) - {getattr(op, "name", None) for op in operations}
+    if unscored:
+        cost_logger.debug(
+            "cost objective omits %d buffer(s) absent from graph.operations: %s",
+            len(unscored),
+            sorted(unscored),
+        )
+    nodes: dict[str, ComputeNode | Restickify] = {}
+    for name in names:
+        node = boxes[name]
+        assert isinstance(node, (ComputeNode, Restickify)), name
+        nodes[name] = node
+    # A candidate tiling can raise Unsupported (an axis with no resolvable loop
+    # variable) or ValueError (candidates on an already coarse-tiled op), and
+    # either costs the objective, not the compile: the cost reports it.
+    try:
+        features = {
+            name: node_features(
+                node,
+                pricing_by_name[name],
+                is_lx,
+                program=program,
+                stands_in_for=_stood_in_for(pricing_by_name[name], graph_op_by_name),
+            )
+            for name, node in nodes.items()
+        }
+        bundles = bundle_members(pricing_ops, features)
+    except (ValueError, RuntimeError, TypeError) as e:
+        graph.cost_error = e
+        return
+    for name, node in nodes.items():
+        node.features = features[name]
+    graph.bundles = tuple(tuple(nodes[name] for name in members) for members in bundles)
+
+
 class Builder:
     """Builds the :class:`SpyreOptimizationGraph` the co-optimizing planner
     solves over a lowering.
@@ -373,9 +564,10 @@ class Builder:
                 planner=planner,
                 in_place=in_place,
                 division_map=division_map,
+                menus=menus,
             )
             if not pending:
-                return graph
+                break
             buffers = graph.boxes
             pricing = {
                 op.get_name(): op
@@ -397,7 +589,7 @@ class Builder:
                 )
             ]
             if not rejected:
-                return graph
+                break
             for name in rejected:
                 op = pending.pop(name)
                 fixed = _upstream_core_division(lowering, op)
@@ -413,6 +605,8 @@ class Builder:
             # allocation context and recheck the remaining expanded reads.
             # Rejection is monotonic, so this terminates after at most one pin
             # per deferred read, without changing the graph or the late proof.
+        price_nodes(graph, lowering, program=program, planner=planner)
+        return graph
 
     def build_pass(
         self,
@@ -422,16 +616,20 @@ class Builder:
         planner: "CoOptimizingAllocator",
         in_place: Mapping[str, list[str]] | None,
         division_map: "_DivisionMap",
+        menus: Mapping[str, tuple["TileSpec", ...]] | None = None,
     ) -> SpyreOptimizationGraph:
         """One build of :meth:`build` over fixed menus: ``in_place`` names the
-        in-place candidates of each op output, and ``division_map`` each op's
-        division menu.
+        in-place candidates of each op output, ``division_map`` each op's
+        division menu, and ``menus`` the span-overflow tilings of the ops that
+        have them.
 
         ``planner`` supplies the solver family's choices, the validated drain
         plans and the per-core LX budget.
         """
         program.check_current(lowering, where="Builder.build_pass")
-        build = BuildPass(self.hardware, lowering, program, planner, division_map)
+        build = BuildPass(
+            self.hardware, lowering, program, planner, division_map, menus or {}
+        )
         return build.run({} if in_place is None else in_place)
 
 
@@ -450,8 +648,10 @@ class BuildPass:
         program: "LoopProgram",
         planner: "CoOptimizingAllocator",
         division_map: "_DivisionMap",
+        menus: Mapping[str, tuple["TileSpec", ...]],
     ) -> None:
         self.hardware = hardware
+        self.menus = menus
         self.lowering = lowering
         self.program = program
         self.planner = planner
@@ -680,6 +880,9 @@ class BuildPass:
             self._set_division_menus(
                 box, self.op_by_name.get(name), readers_by_name.get(name, ())
             )
+            if name in self.menus:
+                assert isinstance(box, (ComputeNode, Restickify)), name
+                box.span_overflow_menu = self.menus[name]
             self.boxes.append(box)
 
     def _set_division_menus(
