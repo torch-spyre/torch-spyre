@@ -18,6 +18,7 @@ import os
 import threading
 import unittest
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 import torch
@@ -38,6 +39,7 @@ from torch_spyre.model_utils import (
     dma_moe_per_expert_scale_to_spyre,
     install_module_tensor,
     load_model_to_spyre,
+    module_overrides_apply,
     module_tensor_layout,
     patch_module_to_for_spyre,
     start_upload_thread,
@@ -65,6 +67,33 @@ def _spyre_available() -> bool:
 
 #: Decorator: skip the test when no Spyre hardware is present.
 requires_spyre = unittest.skipUnless(_spyre_available(), "requires Spyre hardware")
+
+
+def _fake_dma(t, target_dtype=None):
+    """Stand-in for a DMA helper: a host copy with the dtype it asks for."""
+    return t.detach().to(target_dtype or t.dtype, copy=True)
+
+
+class _AppliesItself(nn.Module):
+    """Overrides ``_apply``, so the walk hands its subtree to it."""
+
+    def _apply(self, fn, recurse=True):
+        return super()._apply(fn, recurse)
+
+
+def _model_with_int_tensors() -> nn.Module:
+    """Floating and integer parameters and buffers, at the root and under a
+    submodule that overrides ``_apply``."""
+    model = nn.Module()
+    model.own = _AppliesItself()
+    for module in (model, model.own):
+        module.scale = nn.Parameter(torch.ones(64, dtype=torch.float32))
+        module.index = nn.Parameter(
+            torch.arange(64, dtype=torch.int32), requires_grad=False
+        )
+        module.register_buffer("inv_freq", torch.ones(64, dtype=torch.float32))
+        module.register_buffer("position_ids", torch.arange(64))
+    return model
 
 
 @instantiate_parametrized_tests
@@ -601,7 +630,7 @@ class TestLoadModelToSpyre(TestCase):
         self.assertEqual(kw, {"target_dtype": torch.bfloat16})
         (arg,), kw = mocks["_dma_to_spyre_indirect_access"].call_args
         self.assertTrue(torch.equal(arg, embed.weight))
-        self.assertEqual(kw, {"target_dtype": None})
+        self.assertEqual(kw, {"target_dtype": f16})
         (arg,), kw = mocks["_dma_to_spyre_default"].call_args
         self.assertTrue(torch.equal(arg, linear.bias))
         self.assertEqual(kw, {"target_dtype": f16})
@@ -611,23 +640,137 @@ class TestLoadModelToSpyre(TestCase):
         self.assertIs(linear.weight, held)
         self.assertEqual(linear.weight.device.type, "cpu")
 
-    def test_upload_module_tensor_takes_a_layout_chosen_earlier(self):
-        """A layout chosen on the walking thread is used as given, so the
-        upload thread does not decide again and does not warn."""
+    def test_upload_module_tensor_chooses_the_layout_for_its_own_dtype(self):
+        """288 tiles into fp32 sticks but not into fp16 sticks. An fp32 table
+        uploaded at fp16 gets the default layout, with no warning from the
+        upload and no error, whatever layout was asked for before."""
         from torch_spyre import model_utils
 
-        embed = nn.Embedding(1000, 100, dtype=torch.float16)  # 100 % 64 != 0
-        with self.assertWarns(UserWarning):
-            layout = module_tensor_layout(embed, "weight", embed.weight)
+        embed = nn.Embedding(16, 288, dtype=torch.float32)
+        self.assertEqual(
+            module_tensor_layout(embed, "weight", embed.weight), "embedding"
+        )
         with (
             mock.patch.object(model_utils, "_dma_to_spyre_default") as default,
+            mock.patch.object(model_utils, "_dma_to_spyre_indirect_access") as gather,
             warnings.catch_warnings(),
         ):
             warnings.simplefilter("error")
-            upload_module_tensor(embed, "weight", embed.weight, layout=layout)
-        default.assert_called_once()
-        with self.assertRaisesRegex(ValueError, "unknown layout 'tiled'"):
-            upload_module_tensor(embed, "weight", embed.weight, layout="tiled")
+            upload_module_tensor(embed, "weight", embed.weight, torch.float16)
+        self.assertEqual(default.call_args.kwargs, {"target_dtype": torch.float16})
+        gather.assert_not_called()
+
+    def test_upload_module_tensor_chooses_fp8_from_its_own_flag(self):
+        """An fp8 Linear weight uploaded with ``use_fp8_weights`` gets the fp8
+        layout even if the caller asked for the layout without the flag."""
+        from torch_spyre import model_utils
+
+        linear = nn.Linear(64, 128, dtype=torch.float16)
+        fp8 = torch.zeros(128, 64).to(torch.float8_e4m3fn)
+        self.assertEqual(module_tensor_layout(linear, "weight", fp8), "linear")
+        with (
+            mock.patch.object(model_utils, "_dma_to_spyre_fp8_kernel") as kernel,
+            mock.patch.object(model_utils, "_dma_to_spyre_dim_order_swapped") as swap,
+        ):
+            upload_module_tensor(linear, "weight", fp8, use_fp8_weights=True)
+        kernel.assert_called_once()
+        swap.assert_not_called()
+
+    def test_upload_as_embedding_that_does_not_tile_raises(self):
+        """The indirect-access helper returns None for a table that does not
+        tile; that is an error, not a None device tensor."""
+        from torch_spyre import model_utils
+
+        with (
+            mock.patch.object(
+                model_utils, "_dma_to_spyre_indirect_access", return_value=None
+            ),
+            self.assertRaisesRegex(ValueError, "embed.weight: hidden dim 100 does not"),
+        ):
+            model_utils._upload_as(
+                "embedding", torch.ones(4, 100), torch.float16, "embed.weight"
+            )
+
+    def test_upload_module_tensor_rejects_an_unsupported_dtype(self):
+        linear = nn.Linear(64, 128)
+        with self.assertRaisesRegex(ValueError, "no Spyre device representation"):
+            upload_module_tensor(linear, "weight", linear.weight, torch.complex64)
+
+    def test_dtype_applies_to_floating_tensors_only(self):
+        """As in ``nn.Module.to``, an integer parameter or buffer keeps its
+        dtype: per tensor, in the walk, and under an ``_apply`` override."""
+        from torch_spyre import model_utils
+
+        model = _model_with_int_tensors()
+        expected = {
+            "scale": torch.float16,
+            "index": torch.int32,
+            "inv_freq": torch.float16,
+            "position_ids": torch.int64,
+        }
+        with (
+            mock.patch.object(model_utils, "_ensure_spyre_runtime"),
+            mock.patch.object(model_utils, "_dma_to_spyre_default", _fake_dma),
+        ):
+            for name, dtype in expected.items():
+                dev = upload_module_tensor(
+                    model, name, getattr(model, name), torch.float16
+                )
+                self.assertEqual(dev.dtype, dtype, name)
+            load_model_to_spyre(model, dtype=torch.float16, num_threads=1)
+        for name, dtype in expected.items():
+            self.assertEqual(getattr(model, name).dtype, dtype, name)
+            self.assertEqual(getattr(model.own, name).dtype, dtype, f"own.{name}")
+        self.assertFalse(model.index.requires_grad)
+
+    @requires_spyre
+    def test_integer_tensors_keep_dtype_and_values_on_spyre(self):
+        """The same on the device, where the values must survive too."""
+        model = _model_with_int_tensors()
+        dev = upload_module_tensor(
+            model, "position_ids", model.position_ids, torch.float16
+        )
+        self.assertEqual(dev.dtype, torch.int64)
+        self.assertTrue(torch.equal(dev.cpu(), torch.arange(64)))
+
+        load_model_to_spyre(model, dtype=torch.float16)
+        for module in (model, model.own):
+            for t in (*module._parameters.values(), *module._buffers.values()):
+                self.assertEqual(t.device.type, "spyre")
+            self.assertEqual(module.scale.dtype, torch.float16)
+            self.assertEqual(module.inv_freq.dtype, torch.float16)
+            self.assertEqual(module.index.dtype, torch.int32)
+            self.assertEqual(module.position_ids.dtype, torch.int64)
+            self.assertTrue(
+                torch.equal(module.index.cpu(), torch.arange(64, dtype=torch.int32))
+            )
+            self.assertTrue(torch.equal(module.position_ids.cpu(), torch.arange(64)))
+
+    def test_module_overrides_apply_checks_the_whole_path(self):
+        """An override anywhere from the model to the target counts, both ends
+        included; one beside or below the path does not."""
+
+        def build(override=None):
+            model = nn.Module()
+            model.mid = nn.Module()
+            model.mid.leaf = nn.Linear(4, 4)
+            model.side = _AppliesItself()
+            if override is not None:
+                module = model.get_submodule(override)
+                module._apply = lambda fn, recurse=True: module
+            return model
+
+        self.assertFalse(module_overrides_apply(build(), "mid.leaf"))
+        for override in ("", "mid", "mid.leaf"):
+            with self.subTest(override=override):
+                self.assertTrue(module_overrides_apply(build(override), "mid.leaf"))
+        self.assertFalse(module_overrides_apply(build("mid.leaf"), "mid"))
+        # A class-level override, and the default path: the module alone.
+        self.assertTrue(module_overrides_apply(build(), "side"))
+        self.assertTrue(module_overrides_apply(_AppliesItself()))
+        self.assertFalse(module_overrides_apply(build("mid")))
+        with self.assertRaises(AttributeError):
+            module_overrides_apply(build(), "mid.nope")
 
     def test_install_module_tensor_keeps_a_parameter_and_replaces_a_buffer(self):
         """A parameter stays the same object, with its class, attributes and
@@ -689,9 +832,11 @@ class TestLoadModelToSpyre(TestCase):
             install_module_tensor(model, "scale", torch.ones(4))
 
     def test_load_model_uses_the_per_tensor_api(self):
-        """The walk chooses each layout with ``module_tensor_layout`` and the
-        results are put in with ``install_module_tensor``, ties included, so the
-        model path and a per-tensor caller share one implementation."""
+        """The walk chooses each layout with ``module_tensor_layout``, uploads
+        with ``upload_module_tensor`` and puts the results in with
+        ``install_module_tensor``, ties included, so the model path and a
+        per-tensor caller share one implementation. The log counts each tensor
+        under its layout."""
         from torch_spyre import model_utils
 
         model = nn.Module()
@@ -701,16 +846,18 @@ class TestLoadModelToSpyre(TestCase):
         model.norm = nn.LayerNorm(256, dtype=torch.float16)
         model.register_buffer("pos", torch.arange(4))
 
-        def fake_dma(t, target_dtype=None):
-            return t.detach().clone()
-
-        chosen, installed = [], []
+        chosen, uploaded, installed = [], [], []
         real_layout = model_utils.module_tensor_layout
+        real_upload = model_utils.upload_module_tensor
         real_install = model_utils.install_module_tensor
 
         def layout(module, name, *args):
             chosen.append((name, real_layout(module, name, *args)))
             return chosen[-1][1]
+
+        def upload(*args, path):
+            uploaded.append(path)
+            return real_upload(*args, path=path)
 
         def install(module, name, dev, **kwargs):
             installed.append((module, name, kwargs))
@@ -718,16 +865,30 @@ class TestLoadModelToSpyre(TestCase):
 
         with (
             mock.patch.object(model_utils, "_ensure_spyre_runtime"),
-            mock.patch.object(model_utils, "_dma_to_spyre_default", fake_dma),
-            mock.patch.object(model_utils, "_dma_to_spyre_indirect_access", fake_dma),
+            mock.patch.object(model_utils, "_dma_to_spyre_default", _fake_dma),
+            mock.patch.object(model_utils, "_dma_to_spyre_indirect_access", _fake_dma),
             mock.patch.object(model_utils, "module_tensor_layout", layout),
+            mock.patch.object(model_utils, "upload_module_tensor", upload),
             mock.patch.object(model_utils, "install_module_tensor", install),
-            self.assertLogs("spyre.inductor.model_utils", "WARNING"),
+            self.assertLogs("spyre.inductor.model_utils", "INFO") as logs,
         ):
             load_model_to_spyre(model, num_threads=1)
 
         self.assertEqual(
-            chosen, [("weight", "embedding"), ("weight", "other"), ("bias", "other")]
+            chosen,
+            [
+                ("weight", "embedding"),
+                ("weight", "other"),
+                ("bias", "other"),
+                ("pos", "buffer"),
+            ],
+        )
+        self.assertEqual(uploaded, ["embed.weight", "norm.weight", "norm.bias", "pos"])
+        self.assertIn(
+            "0 Linear weights (dim_order=[1,0]), 0 FP8 KERNEL weights, "
+            "1 Embedding tables (indirect-access layout), 2 other params and "
+            "1 buffers",
+            logs.output[-1],
         )
         by_slot = {(id(m), n): kw for m, n, kw in installed}
         self.assertEqual(len(installed), 4)  # embed (tied), norm x2, pos
@@ -743,9 +904,8 @@ class TestLoadModelToSpyre(TestCase):
         """Uploading each tensor on a pool of upload threads with the public
         API gives the same layouts and bytes as ``load_model_to_spyre``."""
         import copy
-        from concurrent.futures import ThreadPoolExecutor
 
-        from torch_spyre._C import current_device, get_spyre_tensor_layout
+        from torch_spyre._C import get_spyre_tensor_layout
 
         model = nn.Sequential(
             nn.Embedding(1000, 256, dtype=torch.float16),
@@ -770,20 +930,10 @@ class TestLoadModelToSpyre(TestCase):
         with ThreadPoolExecutor(
             upload_thread_count(4),
             initializer=start_upload_thread,
-            initargs=(current_device(),),
+            initargs=(torch.spyre.current_device(),),
         ) as pool:
             futures = [
-                (
-                    module,
-                    name,
-                    pool.submit(
-                        upload_module_tensor,
-                        module,
-                        name,
-                        tensor,
-                        layout=module_tensor_layout(module, name, tensor),
-                    ),
-                )
+                (module, name, pool.submit(upload_module_tensor, module, name, tensor))
                 for module, name, tensor in slots
             ]
             for module, name, future in futures:
@@ -895,9 +1045,10 @@ class TestLoadModelToSpyre(TestCase):
                 def run(i=i, m=m):
                     if i == fail_at:
                         raise RuntimeError("upload failed")
-                    return m.weight.data + 1, "linear"
+                    return m.weight.data + 1
 
-                out.append(model_utils._Upload(m, "weight", f"{i}.weight", run, []))
+                path = f"{i}.weight"
+                out.append(model_utils._Upload(m, "weight", path, "linear", run, []))
             return out
 
         with (

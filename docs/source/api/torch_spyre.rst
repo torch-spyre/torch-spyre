@@ -511,21 +511,30 @@ host first, can use them to place every tensor as ``model.to("spyre")`` does.
 
    Set up the calling thread to upload: set its device to *device_index* and
    give it its own stream from the pool. Use it as a ``ThreadPoolExecutor``
-   ``initializer``.
+   ``initializer``, with the caller's ``torch.spyre.current_device()``.
+
+.. function:: torch_spyre.model_utils.module_overrides_apply(model, module_path="")
+
+   True if any module from *model* down to *module_path* (a dotted path, both
+   ends included) overrides ``_apply``. :func:`load_model_to_spyre` hands such a
+   subtree to its ``_apply``, so a per-tensor caller must not upload its tensors.
 
 .. function:: torch_spyre.model_utils.module_tensor_layout(module, name, tensor, dtype=None, use_fp8_weights=False)
 
-   Choose the layout for *tensor* as ``module.<name>``: ``"fp8_kernel"``,
-   ``"linear"``, ``"embedding"``, ``"other"`` or ``"buffer"``. An
-   ``nn.Embedding`` table whose hidden dim does not tile into sticks warns and
-   gets ``"other"``; call this on the thread that walks the model.
+   The layout that :func:`upload_module_tensor` gives *tensor* as
+   ``module.<name>`` for the same arguments: ``"fp8_kernel"``, ``"linear"``,
+   ``"embedding"``, ``"other"`` or ``"buffer"``. An ``nn.Embedding`` table whose
+   hidden dim does not tile into sticks warns and gets ``"other"``; call this on
+   the thread that walks the model to get the warning there. An upload does not
+   need this call.
 
-.. function:: torch_spyre.model_utils.upload_module_tensor(module, name, tensor, dtype=None, use_fp8_weights=False, *, layout=None)
+.. function:: torch_spyre.model_utils.upload_module_tensor(module, name, tensor, dtype=None, use_fp8_weights=False, *, path=None)
 
-   Upload *tensor* to Spyre in that layout and return the device tensor, without
-   putting it into *module*. Safe to call on an upload thread. A submodule that
-   overrides ``_apply`` is not consulted: :func:`load_model_to_spyre` hands such
-   a subtree to its ``_apply``, and a per-tensor caller must do the same.
+   Choose that layout, without the warning, upload *tensor* to Spyre in it and
+   return the device tensor, without putting it into *module*. Safe to call on an
+   upload thread. *dtype* applies to floating-point and complex tensors only, as
+   in ``nn.Module.to``; other tensors, and ``"fp8_kernel"`` weights, keep their
+   dtype. *path* names the tensor in the debug log.
 
 .. function:: torch_spyre.model_utils.install_module_tensor(module, name, device_tensor, *, ties=(), path=None)
 
@@ -540,9 +549,10 @@ host first, can use them to place every tensor as ``model.to("spyre")`` does.
 
       from concurrent.futures import ThreadPoolExecutor
 
-      from torch_spyre._C import current_device
+      import torch
       from torch_spyre.model_utils import (
           install_module_tensor,
+          module_overrides_apply,
           module_tensor_layout,
           start_upload_thread,
           upload_module_tensor,
@@ -552,13 +562,16 @@ host first, can use them to place every tensor as ``model.to("spyre")`` does.
       with ThreadPoolExecutor(
           upload_thread_count(),
           initializer=start_upload_thread,
-          initargs=(current_device(),),
+          initargs=(torch.spyre.current_device(),),
       ) as pool:
-          layout = module_tensor_layout(module, "weight", host)
-          future = pool.submit(
-              upload_module_tensor, module, "weight", host, layout=layout
-          )
-          install_module_tensor(module, "weight", future.result())
+          if not module_overrides_apply(model, module_path):
+              module = model.get_submodule(module_path)
+              # Optional: raises the embedding warning on this thread.
+              module_tensor_layout(module, "weight", host, dtype)
+              future = pool.submit(
+                  upload_module_tensor, module, "weight", host, dtype
+              )
+              install_module_tensor(module, "weight", future.result())
 
 Tensor Layouts
 --------------
