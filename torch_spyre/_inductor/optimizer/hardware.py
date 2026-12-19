@@ -18,6 +18,7 @@ from dataclasses import dataclass
 
 from torch._inductor.ir import Buffer, ComputedBuffer, Operation
 
+from torch_spyre._inductor.constants import SPYRE_LX_ALLOCATION_GRANULARITY_BYTES
 from torch_spyre._inductor.optimizer.nodes import ComputeNode, OpaqueNode, OpNode
 from torch_spyre._inductor.optimizer.steps import Restickify
 from torch_spyre._inductor.pass_utils import op_short_name
@@ -30,6 +31,8 @@ class Hardware:
     name: str
     #: The most bytes one core may span in one tensor access.
     span_limit: int
+    #: Byte boundary every LX address is a multiple of.
+    alignment: int = SPYRE_LX_ALLOCATION_GRANULARITY_BYTES
 
 
 SPYRE_V1 = Hardware(name="spyre_v1", span_limit=256 * 1024 * 1024)

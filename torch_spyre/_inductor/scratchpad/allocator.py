@@ -81,7 +81,7 @@ from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.work_division_constraints import (
     JOINT_TILING_AND_DIVISION_ATTR,
 )
-from torch_spyre._inductor.optimizer.graph import Box
+from torch_spyre._inductor.optimizer.graph import Box, SpyreOptimizationGraph
 from torch_spyre._inductor.optimizer.hardware import (
     OpFactory,
     span_limit,
@@ -1311,7 +1311,9 @@ class ScratchpadAllocator:
     def _build_solver(self, buffers: Sequence[Any]) -> MemoryPlanSolver:
         """Build a fresh solver over ``buffers`` from :attr:`layout_planning`."""
         assert self.layout_planning is not None
-        return self.layout_planning(buffers, self.size)
+        return self.layout_planning(
+            SpyreOptimizationGraph(list(buffers), self.size, target_hardware())
+        )
 
     def plan_allocation(
         self,
@@ -1850,7 +1852,7 @@ class ScratchpadAllocator:
 
         Nothing is dropped for eligibility: an ineligible buffer is handed over
         carrying its ``residency_reason`` and the solver declines to place it
-        (see :meth:`MemoryPlanSolver.excluded`). Only buffers with no lifetime at
+        (see :meth:`SpyreOptimizationGraph.excluded`). Only buffers with no lifetime at
         all are skipped -- an unused graph input has no ``uses[0]``, so there is
         no interval to reason about.
 
@@ -4124,7 +4126,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         program = LoopProgram(graph)
         current_uses = liveness(program)
         by_name = {b.name: b for b in allocation}
-        gaps = FirstFitLayoutSolver([], self.size)
+        gaps = FirstFitLayoutSolver(
+            SpyreOptimizationGraph([], self.size, target_hardware())
+        )
         placed: list[Box] = []
         for b in allocation:
             if b.address is None:

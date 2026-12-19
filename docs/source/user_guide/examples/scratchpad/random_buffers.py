@@ -27,12 +27,15 @@ Requires matplotlib and numpy.
 """
 
 import copy
+from dataclasses import replace
 import math
 import random as rnd
 
 # Importing torch_spyre without torch currently sometimes fails.
 import torch  # noqa: F401
 
+from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
+from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
 from torch_spyre._inductor.optimizer.nodes import ComputeNode
 from torch_spyre._inductor.scratchpad.cooling_schedules import (
     peak_memory_load,
@@ -78,15 +81,15 @@ print(
 
 # First-fit baseline on a deep copy so buffer.address fields stay clean.
 ff_buffers = copy.deepcopy(buffers)
-FirstFitLayoutSolver(ff_buffers, capacity).plan_layout()
+FirstFitLayoutSolver(
+    SpyreOptimizationGraph(ff_buffers, capacity, SPYRE_V1)
+).plan_layout()
 ff_quality = sum(b.size for b in ff_buffers if b.address is not None)
 print(f"First-fit quality: {ff_quality}/{total_size}")
 
 # Simulated annealing, seeded from the first-fit ordering.
 solver = SimulatedAnnealingLayoutSolver(
-    buffers,
-    capacity,
-    alignment=1,
+    SpyreOptimizationGraph(buffers, capacity, replace(SPYRE_V1, alignment=1)),
     initial="first_fit",
     random=random,
     schedule=ExponentialCoolingSchedule(

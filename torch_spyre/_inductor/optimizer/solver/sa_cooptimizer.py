@@ -95,7 +95,7 @@ from torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver import (
 from torch_spyre._inductor.optimizer.solver.simulated_annealing import (
     SolverToPermutation,
 )
-from torch_spyre._inductor.optimizer.graph import Box
+from torch_spyre._inductor.optimizer.graph import Box, SpyreOptimizationGraph
 from torch_spyre._inductor.optimizer.solver.plan_solver import (
     BufferType,
     CoreDivisionBuffer,
@@ -979,13 +979,12 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
     restarts run. There is nothing to configure per call.
 
     Args:
-        buffers: the buffers to plan, in the allocator's order. Declared as
-            ``Sequence[Box]`` to match the base constructor the
-            allocator calls, but every buffer passed must be a
-            :class:`CoreDivisionBuffer` -- the engine reads each one's
-            ``core_divisions``, its residency relation to each parent
-            (``division_space`` and ``residency_edges`` where the allocator
-            built them, ``cd_parent_matches`` otherwise), and its cost symbols.
+        graph: what to plan. Its ``boxes`` are in the allocator's order,
+            and every one must be a :class:`CoreDivisionBuffer` -- the engine
+            reads each one's ``core_divisions``, its residency relation to each
+            parent (``division_space`` and ``residency_edges`` where the
+            allocator built them, ``cd_parent_matches`` otherwise), and its
+            cost symbols.
 
             **Mutated in place, and their order is an index.** The returned list
             is these same objects with ``chosen_division`` and ``address``
@@ -993,8 +992,6 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
             first. Position ``i`` is the index used by ``chosen``, by the packer's
             permutation, and by the cost objective. Solvers are single-use:
             construct a fresh one per buffer set.
-        size: scratchpad capacity in bytes.
-        alignment: placement alignment (128 = one Spyre stick).
     """
 
     @classmethod
@@ -1019,16 +1016,14 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
 
     def __init__(
         self,
-        buffers: Sequence[Box],
-        size: int,
-        alignment: int = 128,
+        graph: SpyreOptimizationGraph,
     ) -> None:
-        super().__init__(buffers, size, alignment)
-        # Narrowed from the contravariant parameter type (see the ``buffers``
-        # arg). Same objects as the base's ``self.buffers``, so write-back
+        super().__init__(graph)
+        # Narrowed from ``graph.boxes``' type (see the ``graph`` arg). Same
+        # objects as the base's ``self.buffers``, so write-back
         # through either name is visible in both.
         self._bufs: Sequence[CoreDivisionBuffer] = cast(
-            "list[CoreDivisionBuffer]", list(buffers)
+            "list[CoreDivisionBuffer]", list(graph.boxes)
         )
         # Built from ``cost_expr`` once ``plan_layout_and_core_divisions`` has it
         # (see :meth:`_build_score_fn`); ``None`` until then, which also means
@@ -2018,8 +2013,9 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         producer writes a partial sum no child may read from LX -- so such a
         producer is always gated out here."""
         b = self._bufs[idx]
-        # Not ``MemoryPlanSolver.excluded()``: that folds in a ``min_footprint >
-        # limit`` test, which is division-dependent and is the next gate down.
+        # Not ``SpyreOptimizationGraph.excluded()``: that folds in a
+        # ``min_footprint > limit`` test, which is division-dependent and is the
+        # next gate down.
         if b.residency_reason is not None:
             return False
         if isinstance(b, RelayoutCopyBuffer):
@@ -2272,9 +2268,9 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         """Plain lifetime buffers the packer and FirstFit consume; ``sizes`` are
         the current per-core footprints.
 
-        ``residency_reason`` is carried so ``MemoryPlanSolver.excluded()`` sees the
-        fixed pins during the FirstFit seed pass; the packer ignores it, taking an
-        explicit ``eligible`` mask instead.
+        ``residency_reason`` is carried so ``SpyreOptimizationGraph.excluded()``
+        sees the fixed pins during the FirstFit seed pass; the packer ignores it,
+        taking an explicit ``eligible`` mask instead.
         """
         out = []
         for i, b in enumerate(self._bufs):
@@ -2334,7 +2330,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         # Deep-copied so FirstFit lays out its own objects, never the ones the
         # solver mutates; SolverToPermutation reads addresses back by name.
         pi = SolverToPermutation(
-            FirstFitLayoutSolver(copy.deepcopy(ff_bufs), self.limit, self.alignment)
+            FirstFitLayoutSolver(replace(self.graph, boxes=copy.deepcopy(ff_bufs)))
         ).permutation(ff_bufs)
 
         return NativePermutationLayoutSolver(
