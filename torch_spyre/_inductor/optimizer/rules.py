@@ -21,9 +21,9 @@ which names it in the ``Unsupported`` error a conflict raises.
 """
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from sympy import Expr, Symbol
+from sympy import Expr, Symbol, divisors
 from torch._inductor.ir import ComputedBuffer
 
 from torch_spyre._inductor.optimizer.division_frame import (
@@ -33,14 +33,15 @@ from torch_spyre._inductor.optimizer.division_frame import (
 )
 from torch_spyre._inductor.optimizer.flags import PortFact, Restriction
 from torch_spyre._inductor.optimizer.hardware import SPYRE_V1, OpFactory
-from torch_spyre._inductor.optimizer.nodes import OpNode
+from torch_spyre._inductor.optimizer.nodes import ComputeNode, OpNode, known
 from torch_spyre._inductor.optimizer.steps import Restickify
 from torch_spyre._inductor.pass_utils import concretize_expr
 
 if TYPE_CHECKING:
     from torch_spyre._inductor.work_division import TensorDep
 
-SplitRule = Callable[[OpNode | Restickify, DivisionFrame], ConstraintResult]
+# A rule's first argument is of a class that carries its flag.
+SplitRule = Callable[[Any, DivisionFrame], ConstraintResult]
 
 
 def coordinate_mask_blocked_vars(
@@ -139,10 +140,43 @@ def qfp8wt_split_domains(
     return ConstraintResult(allowed_splits=allowed_splits)
 
 
+def indirect_access_split_domains(
+    node: ComputeNode, frame: DivisionFrame
+) -> ConstraintResult:
+    """Keep indirect shared-data and unsafe partial-stick dims unsplit, and limit an
+    index entry dim to per-core entry counts the backend accepts.
+
+    A gather value table and scatter destination have one shared base on every
+    core. Their data dims must therefore stay at split=1. A partial index stick
+    also stays unsplit. Other index-entry dims remain available for multicore
+    work.
+    """
+    allowed: dict[Symbol, frozenset[int]] = {
+        sym: frozenset({1}) for sym in known(node.indirect_unsplit)
+    }
+    # An index entry dim divided by entries: the backend needs each core's
+    # entries along the split stick to divide the index stick size or be a
+    # multiple of it, unless the whole index fits in one stick.
+    for sym, eps in known(node.index_entry_stick_sizes).items():
+        if sym in allowed or sym not in frame.it_space:
+            continue
+        entries = concretize_expr(frame.it_space[sym])
+        allowed[sym] = frozenset(
+            factor
+            for factor in divisors(entries)
+            if factor == 1
+            or entries <= eps
+            or eps % (entries // factor) == 0
+            or (entries // factor) % eps == 0
+        )
+    return ConstraintResult(allowed_splits=allowed)
+
+
 SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.PADDED_REDUCTION_UNSPLIT: coordinate_mask_blocked_vars,
     Restriction.ENCODED_K_UNSPLIT: qfp8wt_matmul_k_split_domains,
     Restriction.QFP8WT_UNSPLIT: qfp8wt_split_domains,
+    Restriction.INDIRECT_ACCESS: indirect_access_split_domains,
 }
 
 

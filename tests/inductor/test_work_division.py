@@ -160,7 +160,6 @@ from torch_spyre._inductor.work_division_constraints import (
     collect_work_division_constraints,
     conv_spatial_blocked_vars,
     direct_read_source_stick_split_domains,
-    indirect_access_split_domains,
     keep_by_index_k_split_constraint,
     keep_by_index_pinned_search_space_vars,
     overlapping_coordinate_extents,
@@ -3778,7 +3777,7 @@ class TestCollectWorkDivisionConstraints(unittest.TestCase):
             "conv_spatial_blocked_vars",
             Restriction.QFP8WT_UNSPLIT,
             Restriction.ENCODED_K_UNSPLIT,
-            "indirect_access_split_domains",
+            Restriction.INDIRECT_ACCESS,
         )
         with ExitStack() as stack:
             # The placeholder is a pointwise op: let its class carry the rules
@@ -6130,8 +6129,9 @@ class TestTopKConstraints(unittest.TestCase):
 
 
 class TestIndirectAccessSplitDomains(unittest.TestCase):
+    # A compute node's ``indirect_unsplit`` is derived where the node is made.
     _PATCH_TARGET = (
-        "torch_spyre._inductor.work_division_constraints.indirect_forbidden_split_syms"
+        "torch_spyre._inductor.optimizer.nodes.indirect_forbidden_split_syms"
     )
 
     _PLACEHOLDER_OP = _computed_buffer((128,), name="indirect_placeholder_buf")
@@ -6147,16 +6147,33 @@ class TestIndirectAccessSplitDomains(unittest.TestCase):
             it_space_adjusted={data_dim: 4, partial_entry: 8, _isym("entry"): 16},
         )
         with patch(self._PATCH_TARGET, return_value={data_dim, partial_entry}):
-            result = indirect_access_split_domains(ctx)
+            result = _rule_result(Restriction.INDIRECT_ACCESS, ctx)
         self.assertEqual(
             result.allowed_splits,
             {data_dim: frozenset({1}), partial_entry: frozenset({1})},
         )
 
+    def test_rule_raises_what_deriving_the_field_raised(self):
+        """Making the node never raises; the rule raises in its slot, as the old
+        function did when it asked the op."""
+        ctx = _make_context(self._PLACEHOLDER_OP, self._PLACEHOLDER_TD)
+        error = Unsupported("no index layout")
+        with patch(self._PATCH_TARGET, side_effect=error):
+            node = rules_module.node_for_op(ctx.op)
+        self.assertIs(node.indirect_unsplit, error)
+        with self.assertRaises(Unsupported) as raised:
+            rules_module.splits_while_stuck(node, Restriction.INDIRECT_ACCESS, ctx)
+        self.assertIs(raised.exception, error)
+
+    def test_restickify_carries_no_indirect_rule(self):
+        """A restickify is a plain copy: it never reads through an index."""
+        self.assertIn(Restriction.INDIRECT_ACCESS, ComputeNode.RESTRICTIONS)
+        self.assertNotIn(Restriction.INDIRECT_ACCESS, Restickify.RESTRICTIONS)
+
     def test_non_indirect_op_yields_no_domains(self):
         ctx = _make_context(self._PLACEHOLDER_OP, self._PLACEHOLDER_TD)
         with patch(self._PATCH_TARGET, return_value=set()):
-            result = indirect_access_split_domains(ctx)
+            result = _rule_result(Restriction.INDIRECT_ACCESS, ctx)
         self.assertEqual(result.allowed_splits, {})
 
 
