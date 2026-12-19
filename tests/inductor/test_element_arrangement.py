@@ -1447,6 +1447,9 @@ def test_d2h_expanded_view_of_padded_pair(src_dtype):
 # (base shape, view).
 _PADDED_PAIR_WHOLE_VIEWS = {
     "transpose": ((4, 16), lambda y: y.t()),
+    # A row count that does not divide the stick: a wrong pair stride overruns.
+    "transpose_3x32": ((3, 32), lambda y: y.t()),
+    "transpose_5x16": ((5, 16), lambda y: y.t()),
     "permute": ((2, 3, 16), lambda y: y.permute(1, 0, 2)),
     "flatten": ((4, 16), lambda y: y.view(-1)),
     "unsqueeze": ((4, 16), lambda y: y.unsqueeze(0)),
@@ -1465,7 +1468,7 @@ def test_d2h_whole_view_of_padded_pair(view, src_dtype):
 
 # Views of a whole padded-pair tensor that keep its stick dim on its own host dim.
 _PADDED_PAIR_WHOLE_H2D_VIEWS = {
-    k: _PADDED_PAIR_WHOLE_VIEWS[k] for k in ("transpose", "permute", "unsqueeze")
+    k: v for k, v in _PADDED_PAIR_WHOLE_VIEWS.items() if k != "flatten"
 }
 
 
@@ -1529,19 +1532,94 @@ def test_padded_pair_written_then_consumed(rows):
     torch.testing.assert_close(out.cpu(), replacement * 2 + 1, atol=1e-6, rtol=1e-6)
 
 
-# TODO(#6648, #6932): copy these once the staging walk follows the padded width.
+# Host views of a whole padded-pair tensor with other strides: (width, base
+# shape, view of the base). Row strides 40 and 48 are not a multiple of the width.
+_PADDED_PAIR_STRIDED_HOST_VIEWS = {
+    f"w{w}-s{s}": (w, (4, s), lambda b, w=w: b[:, :w])
+    for w, s in [(16, 32), (16, 48), (16, 40), (32, 64), (32, 96), (32, 48)]
+} | {"w16-transpose": (16, (16, 4), lambda b: b.t())}
+
+
+@pytest.mark.parametrize("view", list(_PADDED_PAIR_STRIDED_HOST_VIEWS))
+def test_d2h_padded_pair_into_strided_host_view(view):
+    """D2H into a gapped or transposed host view; the gaps keep their sentinel."""
+    width, base_shape, take_view = _PADDED_PAIR_STRIDED_HOST_VIEWS[view]
+    x = _padded_pair_source((4, width), torch.float16)
+    y = _padded_pair_float32(x)
+    base = torch.full(base_shape, -7.0)
+    expected = base.clone()
+    take_view(expected).copy_(x.float())
+    take_view(base).copy_(y)
+    assert torch.equal(base, expected)
+
+
+@pytest.mark.parametrize("view", list(_PADDED_PAIR_STRIDED_HOST_VIEWS))
+def test_h2d_padded_pair_from_strided_host_view(view):
+    """H2D from a gapped or transposed host view reads only its own elements."""
+    width, base_shape, take_view = _PADDED_PAIR_STRIDED_HOST_VIEWS[view]
+    y = _padded_pair_float32(_padded_pair_source((4, width), torch.float16))
+    new_values = _padded_pair_source((4, width), torch.float16).float().flip(-1)
+    new_values += 0.5
+    src = take_view(torch.full(base_shape, -7.0))
+    src.copy_(new_values)
+    y.copy_(src)
+    assert torch.equal(y.cpu(), new_values)
+
+
+# Views of a (4, 16) padded-pair tensor that split its stick dim.
+_PADDED_PAIR_SPLIT_VIEWS = {
+    "outer_piece": lambda y: y.view(4, 2, 8),
+    "inner_piece": lambda y: y.view(4, 8, 2),
+    "permuted": lambda y: y.view(4, 2, 8).permute(1, 0, 2),
+}
+_SPLITS_STICK_DIM = "splits the stick dim of a DL16_TO_FP32"
+
+
+# TODO: copy these once the staging walk can join the pieces.
 @expects_raise
 @pytest.mark.parametrize("direction", ["d2h", "h2d"])
-@pytest.mark.parametrize("width,row_stride", [(16, 32), (16, 48), (32, 64)])
-def test_padded_pair_with_gapped_host_view_raises(width, row_stride, direction):
-    """A copy between a padded-pair tensor and a host view with row gaps is refused."""
-    y = _padded_pair_float32(_padded_pair_source((4, width), torch.float16))
-    host = torch.zeros(4, row_stride, dtype=torch.float32)[:, :width]
-    with pytest.raises(RuntimeError, match=_VIEW_OF_PADDED_PAIR):
+@pytest.mark.parametrize("view", ["outer_piece", "inner_piece"])
+def test_padded_pair_split_stick_view_with_gapped_host_raises(view, direction):
+    """A copy between a split-stick view and a gapped host view is refused."""
+    y = _padded_pair_float32(_padded_pair_source((4, 16), torch.float16))
+    dev = _PADDED_PAIR_SPLIT_VIEWS[view](y)
+    width = dev.shape[-1]
+    host = torch.zeros(*dev.shape[:-1], width + 4)[..., :width]
+    with pytest.raises(RuntimeError, match=_SPLITS_STICK_DIM):
         if direction == "d2h":
-            host.copy_(y)
+            host.copy_(dev)
         else:
-            y.copy_(host)
+            dev.copy_(host)
+
+
+# TODO: copy these once the staging walk can join the pieces.
+@expects_raise
+@pytest.mark.parametrize("view", list(_PADDED_PAIR_SPLIT_VIEWS))
+def test_h2d_into_split_stick_view_of_padded_pair_raises(view):
+    """An H2D copy into a split-stick view is refused, host strides alike."""
+    take_view = _PADDED_PAIR_SPLIT_VIEWS[view]
+    y = _padded_pair_float32(_padded_pair_source((4, 16), torch.float16))
+    with pytest.raises(RuntimeError, match=_SPLITS_STICK_DIM):
+        take_view(y).copy_(take_view(torch.zeros(4, 16)))
+
+
+@pytest.mark.parametrize("view", list(_PADDED_PAIR_SPLIT_VIEWS))
+def test_d2h_split_stick_view_of_padded_pair(view):
+    """A D2H copy of a split-stick view to a host with its strides reads back."""
+    take_view = _PADDED_PAIR_SPLIT_VIEWS[view]
+    x = _padded_pair_source((4, 16), torch.float16)
+    y = _padded_pair_float32(x)
+    assert torch.equal(take_view(y).cpu(), take_view(x.float()))
+
+
+# TODO(#6543): copy a stride-0 source into a staggered tensor.
+@expects_raise
+def test_h2d_padded_pair_from_source_expanded_along_rows_raises():
+    """An H2D copy from a source expanded along an outer dim is refused."""
+    y = _padded_pair_float32(_padded_pair_source((4, 16), torch.float16))
+    row = torch.arange(16.0)
+    with pytest.raises(RuntimeError, match=_VIEW_OF_PADDED_PAIR):
+        y.copy_(row.expand(4, 16))
 
 
 @expects_raise
@@ -1625,16 +1703,44 @@ def test_ea_restore_h2d(src_dtype, dst_dtype, expected_ea, shape):
     )
 
 
+# The compiled-consumer check also runs the odd-stick gapped host rows
+# (width 68 needs 3 fp32 sticks, so the pair-boundary staging path runs;
+# stride 136 is a whole multiple of the width, 160 is not): the H2D copy
+# must leave the device buffer in staggered order for a compiled kernel to
+# read back, not just for the D2H restore.
+EA_H2D_COMPILED_CONSUMER_GAPPED_PARAMS = {
+    f"float16_to_float32-(4,68)-gapped-s{s}": (
+        torch.float16,
+        torch.float32,
+        ElementArrangement.DL16_TO_FP32,
+        (4, 68),
+        s,
+    )
+    for s in (136, 160)
+}
+
+
 @pytest.mark.parametrize(
-    "src_dtype, dst_dtype, expected_ea, shape",
-    EA_H2D_BASIC_TEST_PARAMS.values(),
-    ids=EA_H2D_BASIC_TEST_PARAMS.keys(),
+    "src_dtype, dst_dtype, expected_ea, shape, host_row_stride",
+    [(*params, None) for params in EA_H2D_BASIC_TEST_PARAMS.values()]
+    + list(EA_H2D_COMPILED_CONSUMER_GAPPED_PARAMS.values()),
+    ids=list(EA_H2D_BASIC_TEST_PARAMS.keys())
+    + list(EA_H2D_COMPILED_CONSUMER_GAPPED_PARAMS.keys()),
 )
-def test_ea_restore_h2d_compiled_consumer(src_dtype, dst_dtype, expected_ea, shape):
+def test_ea_restore_h2d_compiled_consumer(
+    src_dtype, dst_dtype, expected_ea, shape, host_row_stride
+):
     x, new = _make_x_and_new(shape, src_dtype, dst_dtype)
 
     y = _convert_one_row_per_core(x, dst_dtype)
     assert_ea(y, expected_ea)
+
+    if host_row_stride is not None:
+        # Embed `new` in a wider base so the copied source is a host view
+        # with gaps between rows: the pair-boundary H2D path.
+        base = torch.zeros(shape[0], host_row_stride, dtype=new.dtype)
+        base[:, : shape[1]] = new
+        new = base[:, : shape[1]]
 
     # H2D copy into the staggered buffer.
     y.copy_(new)
@@ -1787,6 +1893,25 @@ def test_ea_dl16_to_fp32_stick_dim_slice_d2h(columns):
     start, end = columns
     got = y_fp32[:, start:end].cpu()
     assert torch.equal(got, x_dl16[:, start:end].to(torch.float32))
+
+
+@pytest.mark.parametrize("stride", [136, 160], ids=["s136", "s160"])
+def test_ea_dl16_to_fp32_stick_dim_slice_d2h_gapped_host(stride):
+    """D2H of an odd-stick column slice into a host view with gaps between rows.
+
+    The copy stages the whole tensor and writes the slice into the host view on
+    the CPU. The gap columns keep their sentinel, so a copy that writes past the
+    valid width fails here.
+    """
+    x_dl16 = (torch.arange(4 * 128) % 251).to(torch.float16).reshape(4, 128)
+    y_fp32 = _convert_one_row_per_core(x_dl16, torch.float32)
+    assert_ea(y_fp32, ElementArrangement.DL16_TO_FP32)
+
+    base = torch.full((4, stride), -1.0, dtype=torch.float32)
+    base[:, :32].copy_(y_fp32[:, 8:40])
+    expected = base.clone()
+    expected[:, :32] = x_dl16[:, 8:40].to(torch.float32)
+    assert torch.equal(base, expected)
 
 
 @pytest.mark.parametrize(
@@ -2582,27 +2707,194 @@ def test_ea_h2d_gapped_host_rows():
 def test_ea_d2h_gapped_host_rows(base_width):
     """D2H of a staggered tensor into a host view with gaps between rows."""
     # Width 128 is whole stick pairs; 192 is not a multiple of it, 256 is.
+    # The gap columns hold a sentinel, not zeros: the staging padding is
+    # zero too, so a copy that widens a row to the padded stick width must
+    # fail here instead of writing zeros over zeros.
     x = (torch.arange(4 * 128) % 251).to(torch.float16).reshape(4, 128)
     y = _convert_one_row_per_core(x, torch.float32)
     assert_ea(y, ElementArrangement.DL16_TO_FP32)
-    base = torch.zeros(4, base_width, dtype=torch.float32)
+    base = torch.full((4, base_width), -1.0, dtype=torch.float32)
     base[:, :128].copy_(y)
-    expected = torch.zeros_like(base)
+    expected = base.clone()
     expected[:, :128] = x.to(torch.float32)
     assert torch.equal(base, expected)
 
 
-@expects_raise
-def test_ea_d2h_gapped_host_rows_unrescalable_stride_raises():
-    """A pair-boundary width into a row stride the padded rescale cannot map."""
-    # Width 96 (3 fp32 sticks) pads to 128; row stride 160 is not a multiple of 96.
-    # TODO(#6932): positive once the staging rescale stops using the host stride.
+# An odd stick count makes the copy run the pair-boundary staging path.
+# Row strides 192 and 136 are whole multiples of the width, 160 and 200 are
+# not, and none of that matters to the copy: the boundary dcsi walks the
+# host view with its own strides and the staging buffer densely.
+_ODD_STICK_GAPPED_ROWS = [(96, 192), (96, 160), (68, 136), (68, 200)]
+
+
+@pytest.mark.parametrize(
+    "width, stride",
+    _ODD_STICK_GAPPED_ROWS,
+    ids=[f"w{w}s{s}" for w, s in _ODD_STICK_GAPPED_ROWS],
+)
+def test_ea_h2d_gapped_host_rows_odd_stick_count(width, stride):
+    """H2D of a gapped host view into an odd-stick-count staggered tensor.
+
+    Widths 96 and 68 need 3 fp32 sticks, so the last stick pair straddles
+    real data and padding and the pair-boundary staging path runs. Issue
+    #6648 filed the stride-136 case as wrong values and the stride-200 case
+    as a rejection.
+    """
+    base = (torch.arange(4 * stride) % 251).to(torch.float32).reshape(4, stride)
+    src = base[:, :width]
+    y = _convert_one_row_per_core(
+        torch.zeros(4, width, dtype=torch.float16), torch.float32
+    )
+    assert_ea(y, ElementArrangement.DL16_TO_FP32)
+    y.copy_(src)
+    assert torch.equal(y.cpu(), src)
+
+
+@pytest.mark.parametrize(
+    "width, stride",
+    _ODD_STICK_GAPPED_ROWS,
+    ids=[f"w{w}s{s}" for w, s in _ODD_STICK_GAPPED_ROWS],
+)
+def test_ea_d2h_gapped_host_rows_odd_stick_count(width, stride):
+    """D2H of an odd-stick-count staggered tensor into a gapped host view.
+
+    The mirror of the H2D case: issue #6932 filed the stride-192 case as a
+    staging-buffer overrun and the stride-160 case as a rejection. The gap
+    columns keep their sentinel: only the valid columns are written, so a
+    copy that widens a row to the padded stick width fails here.
+    """
+    x = (torch.arange(4 * width) % 251).to(torch.float16).reshape(4, width)
+    y = _convert_one_row_per_core(x, torch.float32)
+    assert_ea(y, ElementArrangement.DL16_TO_FP32)
+    base = torch.full((4, stride), -1.0, dtype=torch.float32)
+    base[:, :width].copy_(y)
+    expected = base.clone()
+    expected[:, :width] = x.to(torch.float32)
+    assert torch.equal(base, expected)
+
+
+def test_ea_h2d_transposed_host_view_odd_stick_count():
+    """H2D of a transposed host view: the stick dim is strided, not gapped.
+
+    The boundary dcsi covers every host dim with the view's own strides,
+    so a view whose gaps are not between rows copies exactly too.
+    """
+    storage = (torch.arange(96 * 4) % 251).to(torch.float32).reshape(96, 4)
+    src = storage.t()  # [4, 96] with strides [1, 4]
+    y = _convert_one_row_per_core(
+        torch.zeros(4, 96, dtype=torch.float16), torch.float32
+    )
+    assert_ea(y, ElementArrangement.DL16_TO_FP32)
+    y.copy_(src)
+    assert torch.equal(y.cpu(), src)
+
+
+def test_ea_d2h_transposed_host_view_odd_stick_count():
+    """D2H into a transposed host view: the stick dim is strided, not gapped."""
     x = (torch.arange(4 * 96) % 251).to(torch.float16).reshape(4, 96)
     y = _convert_one_row_per_core(x, torch.float32)
     assert_ea(y, ElementArrangement.DL16_TO_FP32)
-    base = torch.zeros(4, 160, dtype=torch.float32)
-    with pytest.raises(RuntimeError, match="Cannot rescale host stride 160"):
-        base[:, :96].copy_(y)
+    storage = torch.zeros(96, 4, dtype=torch.float32)
+    storage.t().copy_(y)  # [4, 96] with strides [1, 4]
+    assert torch.equal(storage.t(), x.to(torch.float32))
+
+
+# Rank-3 and rank-4 gapped host views (PR review item 1): the base keeps
+# 200 columns per innermost row and the view takes the leading 68 (3
+# sticks, odd), so every dim outside the stick dim strides over gaps.
+_HIGH_RANK_GAPPED_SHAPES = [(2, 4, 68), (2, 2, 4, 68)]
+
+
+@pytest.mark.parametrize("shape", _HIGH_RANK_GAPPED_SHAPES, ids=["rank3", "rank4"])
+def test_ea_h2d_gapped_host_rows_odd_stick_count_high_rank(shape):
+    """H2D of a rank-3/4 gapped host view into an odd-stick staggered tensor."""
+    base = (
+        (torch.arange(math.prod(shape[:-1]) * 200) % 251)
+        .to(torch.float32)
+        .reshape(shape[:-1] + (200,))
+    )
+    src = base[..., :68]
+    y = _convert_one_row_per_core(
+        torch.zeros(shape, dtype=torch.float16), torch.float32
+    )
+    assert_ea(y, ElementArrangement.DL16_TO_FP32)
+    y.copy_(src)
+    assert torch.equal(y.cpu(), src)
+
+
+@pytest.mark.parametrize("shape", _HIGH_RANK_GAPPED_SHAPES, ids=["rank3", "rank4"])
+def test_ea_d2h_gapped_host_rows_odd_stick_count_high_rank(shape):
+    """D2H of an odd-stick staggered tensor into a rank-3/4 gapped host view.
+
+    The mirror of the H2D case: the gap columns keep their -1.0 sentinel,
+    so a copy that widens a row to the padded stick width fails here.
+    """
+    x = (torch.arange(math.prod(shape)) % 251).to(torch.float16).reshape(shape)
+    y = _convert_one_row_per_core(x, torch.float32)
+    assert_ea(y, ElementArrangement.DL16_TO_FP32)
+    base = torch.full(shape[:-1] + (200,), -1.0, dtype=torch.float32)
+    base[..., :68].copy_(y)
+    expected = base.clone()
+    expected[..., :68] = x.to(torch.float32)
+    assert torch.equal(base, expected)
+
+
+# Slices of an odd-stick-count device tensor that cut a row or an outer dim: a
+# row slice, a pair-aligned flat slice and a mid-pair flat slice (#7081). D2H
+# stages the whole tensor and slices it on the CPU; H2D is rejected (#6705).
+_SLICED_ODD_STICK_CONSTRUCTIONS = (
+    "row_slice",
+    "flat_pair_aligned",
+    "flat_mid_pair",
+)
+
+
+# Host row strides: 68 is a packed host, 136 and 160 are gapped.
+_SLICED_ODD_STICK_HOST_STRIDES = [68, 136, 160]
+_STRIDE_IDS = [f"s{s}" for s in _SLICED_ODD_STICK_HOST_STRIDES]
+
+
+def _sliced_odd_stick_device(construction):
+    """A [4, 68] slice of a [8, 68] DL16_TO_FP32 device tensor, and its values."""
+    x = (torch.arange(8 * 68) % 251).to(torch.float16).reshape(8, 68)
+    big = _convert_one_row_per_core(x, torch.float32)
+    assert_ea(big, ElementArrangement.DL16_TO_FP32)
+
+    def take_slice(t):
+        if construction == "row_slice":
+            return t[4:]
+        if construction == "flat_pair_aligned":
+            return t.view(-1)[256:528].view(4, 68)
+        return t.view(-1)[32:304].view(4, 68)
+
+    return take_slice(big), take_slice(x.to(torch.float32))
+
+
+# TODO(#6705): positive once flex rebases dimwise_ea onto the compact buffer.
+@expects_raise
+@pytest.mark.parametrize("construction", _SLICED_ODD_STICK_CONSTRUCTIONS)
+@pytest.mark.parametrize("stride", _SLICED_ODD_STICK_HOST_STRIDES, ids=_STRIDE_IDS)
+def test_ea_h2d_gapped_host_rows_into_sliced_odd_stick_device_raises(
+    construction, stride
+):
+    """H2D of a host view into a sliced odd-stick tensor raises, writing nothing."""
+    src = torch.full((4, stride), -1.0, dtype=torch.float32)[:, :68]
+    dev, expected = _sliced_odd_stick_device(construction)
+    with pytest.raises(RuntimeError, match=_H2D_INTO_SLICE):
+        dev.copy_(src)
+    assert torch.equal(dev.cpu(), expected)
+
+
+@pytest.mark.parametrize("construction", _SLICED_ODD_STICK_CONSTRUCTIONS)
+@pytest.mark.parametrize("stride", _SLICED_ODD_STICK_HOST_STRIDES, ids=_STRIDE_IDS)
+def test_ea_d2h_sliced_odd_stick_device_into_gapped_host_rows(construction, stride):
+    """D2H of a sliced odd-stick tensor into a host view; the gaps are kept."""
+    dev, values = _sliced_odd_stick_device(construction)
+    base = torch.full((4, stride), -1.0, dtype=torch.float32)
+    base[:, :68].copy_(dev)
+    expected = torch.full_like(base, -1.0)
+    expected[:, :68] = values
+    assert torch.equal(base, expected)
 
 
 def test_qfp8ch_d2h_gapped_host_rows_matches_contiguous():
