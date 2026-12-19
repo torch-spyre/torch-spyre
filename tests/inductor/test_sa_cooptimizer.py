@@ -81,7 +81,7 @@ from torch_spyre._inductor.optimizer.tiling import (
     TileSpec,
 )
 from synthetic_cooptimization_graphs import synthetic_graphs
-from sog_boxes import box, graph_of, in_place
+from sog_boxes import box, edge, graph_of, in_place, wire
 from utils_inductor import (
     ir_computed_buffer,
     ir_input_loader,
@@ -1355,11 +1355,11 @@ def _div(partition):
     return CoreDivisionAndTiling(splits=({1: partition} if partition > 1 else {}))
 
 
-def _cdbuf(name, parents, matches, size=1024, uses=(0, 1), divisions=None):
-    """A minimal buffer with the given parent-compatibility pairs and menu, by
-    default a 3-entry one (index 0 trivial, 1 split-2, 2 split-4). ``size`` /
-    ``uses`` are overridable for the fixtures that need layout pressure (the
-    flood tests do not care)."""
+def _cdbuf(name, size=1024, uses=(0, 1), divisions=None):
+    """A minimal buffer with the given menu, by default a 3-entry one (index 0
+    trivial, 1 split-2, 2 split-4); :func:`wire` joins it to its parents.
+    ``size`` / ``uses`` are overridable for the fixtures that need layout
+    pressure (the flood tests do not care)."""
     return box(
         name=name,
         size=size,
@@ -1369,8 +1369,6 @@ def _cdbuf(name, parents, matches, size=1024, uses=(0, 1), divisions=None):
         core_divisions=list(
             [_div(1), _div(2), _div(4)] if divisions is None else divisions
         ),
-        parents=parents,
-        cd_parent_matches=matches,
         boundary=BufferType.Intermediate,
     )
 
@@ -1386,42 +1384,33 @@ def _flood(buffers, anchor_name, index):
 
 
 class FloodRegionTest(TestCase):
-    """The cd_parent_matches flood, on controlled synthetic graphs."""
+    """The division-pairs flood, on controlled synthetic graphs."""
 
     def test_chain_propagates_full_region(self):
         # A -> B -> C, every edge compatible at index 1: the split propagates end
         # to end.
-        bufs = [
-            _cdbuf("A", [], {}),
-            _cdbuf("B", ["A"], {"A": [(1, 1)]}),
-            _cdbuf("C", ["B"], {"B": [(1, 1)]}),
-        ]
+        bufs = [_cdbuf("A"), _cdbuf("B"), _cdbuf("C")]
+        wire(bufs, {"B": {"A": [(1, 1)]}, "C": {"B": [(1, 1)]}})
         self.assertEqual(_flood(bufs, "A", 1), {"A": 1, "B": 1, "C": 1})
 
     def test_deterministic_tie_break_picks_smallest(self):
         # A's index 1 is compatible with both B-1 and B-2; the flood takes the
         # smallest, independent of pair list order.
-        bufs = [
-            _cdbuf("A", [], {}),
-            _cdbuf("B", ["A"], {"A": [(1, 2), (1, 1)]}),
-        ]
+        bufs = [_cdbuf("A"), _cdbuf("B")]
+        wire(bufs, {"B": {"A": [(1, 2), (1, 1)]}})
         self.assertEqual(_flood(bufs, "A", 1)["B"], 1)
 
     def test_boundary_stops_flood(self):
         # The A->B edge carries no compatible pair for A's tiling 1 (only for 2),
         # so B is outside the region -- a boundary emerges for free.
-        bufs = [
-            _cdbuf("A", [], {}),
-            _cdbuf("B", ["A"], {"A": [(2, 1)]}),
-        ]
+        bufs = [_cdbuf("A"), _cdbuf("B")]
+        wire(bufs, {"B": {"A": [(2, 1)]}})
         self.assertEqual(_flood(bufs, "A", 1), {"A": 1})
 
     def test_upward_flood_reaches_parents(self):
         # Anchor the child; the flood must also go up the inverse relation.
-        bufs = [
-            _cdbuf("A", [], {}),
-            _cdbuf("B", ["A"], {"A": [(1, 1)]}),
-        ]
+        bufs = [_cdbuf("A"), _cdbuf("B")]
+        wire(bufs, {"B": {"A": [(1, 1)]}})
         self.assertEqual(_flood(bufs, "B", 1), {"A": 1, "B": 1})
 
     def test_join_accepts_internal_seam(self):
@@ -1429,12 +1418,15 @@ class FloodRegionTest(TestCase):
         # from both but assigned once (first-wins by frontier index: from B);
         # the C->D edge becomes an accepted internal seam, and the flood never
         # fails.
-        bufs = [
-            _cdbuf("A", [], {}),
-            _cdbuf("B", ["A"], {"A": [(1, 1)]}),
-            _cdbuf("C", ["A"], {"A": [(1, 2)]}),
-            _cdbuf("D", ["B", "C"], {"B": [(1, 1)], "C": [(2, 2)]}),
-        ]
+        bufs = [_cdbuf(name) for name in "ABCD"]
+        wire(
+            bufs,
+            {
+                "B": {"A": [(1, 1)]},
+                "C": {"A": [(1, 2)]},
+                "D": {"B": [(1, 1)], "C": [(2, 2)]},
+            },
+        )
         self.assertEqual(_flood(bufs, "A", 1), {"A": 1, "B": 1, "C": 2, "D": 1})
 
 
@@ -1494,11 +1486,9 @@ def _chain(n=8):
     permutation-insensitive, which would make the assertions below vacuous)."""
     bufs = []
     for i in range(n):
-        parents = [f"B{i - 1}"] if i else []
-        matches = {f"B{i - 1}": [(0, 0), (1, 1), (2, 2)]} if i else {}
-        bufs.append(
-            _cdbuf(f"B{i}", parents, matches, size=1024 * (1 + i % 4), uses=[i, i + 3])
-        )
+        bufs.append(_cdbuf(f"B{i}", size=1024 * (1 + i % 4), uses=[i, i + 3]))
+        if i:
+            edge(bufs[i - 1], bufs[i], pairs=[(0, 0), (1, 1), (2, 2)])
     return bufs
 
 
@@ -1599,11 +1589,11 @@ def _unsplittable_chain(n=4):
     the engine could ever propose."""
     bufs = []
     for i in range(n):
-        parents = [f"B{i - 1}"] if i else []
-        matches = {f"B{i - 1}": [(0, 0)]} if i else {}
-        b = _cdbuf(f"B{i}", parents, matches, uses=[i, i + 3])
+        b = _cdbuf(f"B{i}", uses=[i, i + 3])
         b.core_divisions = [_div(1)]
         bufs.append(b)
+        if i:
+            edge(bufs[i - 1], b, pairs=[(0, 0)])
     return bufs
 
 
@@ -1992,17 +1982,15 @@ class ReorderSweepTest(TestCase):
 class ForeignParentTest(TestCase):
     """``parents`` naming buffers the solver does not own.
 
-    ``_build_cd_bound_buffers`` assigns ``parents = info["op_inputs"]`` without
+    ``_build_cd_bound_buffers`` connects ``info["op_inputs"]`` without
     intersecting the solver's buffer set, so graph inputs, constants and extern
     outputs land there on a real compile. This used to assert, which made the
     joint path unusable on 10 of the 11 corpus graphs.
     """
 
     def test_unowned_parent_is_skipped_not_asserted(self):
-        bufs = [
-            _cdbuf("A", [], {}),
-            _cdbuf("B", ["A", "arg0_1"], {"A": [(1, 1)], "arg0_1": [(1, 1)]}),
-        ]
+        bufs = [_cdbuf("A"), _cdbuf("B")]
+        wire(bufs, {"B": {"A": [(1, 1)], "arg0_1": [(1, 1)]}})
         solver = SaCoOptimizingSolver(graph_of(bufs, 1 << 30))
         solver._precompute_topology()
         # The owned edge survives; the unowned one leaves no trace behind.
@@ -2011,10 +1999,8 @@ class ForeignParentTest(TestCase):
         self.assertEqual(set(solver._relations), {(0, 1)})
 
     def test_graph_with_only_unowned_parents_still_solves(self):
-        bufs = [
-            _cdbuf("A", ["arg0_1"], {"arg0_1": [(1, 1)]}),
-            _cdbuf("B", ["arg1_1"], {"arg1_1": [(2, 2)]}),
-        ]
+        bufs = [_cdbuf("A"), _cdbuf("B")]
+        wire(bufs, {"A": {"arg0_1": [(1, 1)]}, "B": {"arg1_1": [(2, 2)]}})
         solver = SaCoOptimizingSolver(graph_of(bufs, 1 << 30))
         out = solver.plan_layout_and_core_divisions()
         self.assertEqual(len(out), 2)
@@ -2031,7 +2017,8 @@ class MemoryOnlyFallbackTest(TestCase):
     """
 
     def test_no_cost_expr_means_no_score_fn(self):
-        buffers = [_cdbuf("A", [], {}), _cdbuf("B", ["A"], {"A": [(1, 1)]})]
+        buffers = [_cdbuf("A"), _cdbuf("B")]
+        wire(buffers, {"B": {"A": [(1, 1)]}})
         solver = SaCoOptimizingSolver(graph_of(buffers, 1 << 30))
         solver.plan_layout_and_core_divisions()
         self.assertIsNone(solver._score_fn)
@@ -2068,7 +2055,8 @@ class CostExprScoringTest(TestCase):
     """
 
     def test_residency_symbol_drives_the_score(self):
-        buffers = [_cdbuf("A", [], {}), _cdbuf("B", ["A"], {"A": [(0, 0)]})]
+        buffers = [_cdbuf("A"), _cdbuf("B")]
+        wire(buffers, {"B": {"A": [(0, 0)]}})
         solver = SaCoOptimizingSolver(graph_of(buffers, 1 << 30))
         cost_expr = 1000 * (1 - buffers[1].sym_is_lx)
         solver.plan_layout_and_core_divisions(cost_expr)
@@ -2080,7 +2068,7 @@ class CostExprScoringTest(TestCase):
 
     def test_core_division_symbol_drives_the_score(self):
         # _div(1)/_div(2)/_div(4) (see _cdbuf) -> sym_cores 1/2/4 at menu index 0/1/2.
-        buffers = [_cdbuf("A", [], {})]
+        buffers = [_cdbuf("A")]
         solver = SaCoOptimizingSolver(graph_of(buffers, 1 << 30))
         cost_expr = buffers[0].sym_cores * 10
         solver.plan_layout_and_core_divisions(cost_expr)
@@ -2099,9 +2087,7 @@ class CostExprScoringTest(TestCase):
         tiled = CoreDivisionAndTiling(
             splits={0: 2}, tiling=TileSpec((TileAxis(host_dim=0, count=4),))
         )
-        buffers = [
-            _cdbuf("A", [], {}, divisions=[CoreDivisionAndTiling(splits={0: 2}), tiled])
-        ]
+        buffers = [_cdbuf("A", divisions=[CoreDivisionAndTiling(splits={0: 2}), tiled])]
         solver = SaCoOptimizingSolver(graph_of(buffers, 1 << 30))
         (sym,) = buffers[0].sym_tile_counts.values()
         solver.plan_layout_and_core_divisions(sym * 10)
@@ -2132,8 +2118,6 @@ class CostExprScoringTest(TestCase):
                     splits={0: 4, 1: 2, 2: 2}, reduction_syms=frozenset({2})
                 ),
             ],
-            parents=[],
-            cd_parent_matches={},
             boundary=BufferType.Intermediate,
         )
         solver = SaCoOptimizingSolver(graph_of([buf], 1 << 30))
@@ -2157,7 +2141,7 @@ class CostExprScoringTest(TestCase):
         # The tiling half of the two tests above: a chosen ``TileSpec`` reaches
         # the scorer through the per-axis symbol its buffer declares, and an
         # axis no level cuts values at 1 rather than dropping out.
-        buf = _cdbuf("A", [], {})
+        buf = _cdbuf("A")
         buf.division_space = _two_axis_space(tiling=_tiling_space({0: [2, 4], 1: [2]}))
         solver = SaCoOptimizingSolver(graph_of([buf], 1 << 30))
         syms = buf.sym_tile_counts
@@ -2185,7 +2169,7 @@ class CostExprScoringTest(TestCase):
         # position. A generated config carries no ``menu_index``, so it must be
         # resolved by choice; one the menu does not carry (here, any tiled one)
         # has no position and must read as unpriced, never as some entry.
-        buf = _cdbuf("A", [], {}, divisions=_TWO_AXIS_MENU)
+        buf = _cdbuf("A", divisions=_TWO_AXIS_MENU)
         buf.division_space = _two_axis_space(tiling=_tiling_space())
         prices = [1000 * (position + 1) for position in range(len(_TWO_AXIS_MENU))]
         cost_expr = RelayoutCharge(1, buf.sym_division, *prices)
@@ -2210,7 +2194,7 @@ class CostExprScoringTest(TestCase):
         # buffer's padding symbol binds to count * ceil(extent / count) less the
         # device extent under the chosen config's tiling, and to 0 where the
         # count divides the range or the axis is untiled.
-        buf = _cdbuf("A", [], {})
+        buf = _cdbuf("A")
         buf.division_space = _two_axis_space(tiling=_tiling_space({0: [2, 3]}))
         buf.padded_extents = {0: (10, 10)}
         solver = SaCoOptimizingSolver(graph_of([buf], 1 << 30))
@@ -2230,7 +2214,7 @@ class CostExprScoringTest(TestCase):
 
     def test_a_space_without_tilings_declares_no_tile_symbol(self):
         # Every engine but this one, and this one with auto_coarse_tiling off.
-        plain = _cdbuf("A", [], {})
+        plain = _cdbuf("A")
         self.assertEqual(plain.sym_tile_counts, {})
         plain.division_space = _two_axis_space()
         self.assertEqual(plain.sym_tile_counts, {})
@@ -2239,7 +2223,7 @@ class CostExprScoringTest(TestCase):
         # A dynamic-shape symbol (or anything else the allocator's build could
         # have left in) that isn't one of these buffers' own symbols must not
         # be silently ignored or crash -- it disqualifies the whole expression.
-        buffers = [_cdbuf("A", [], {})]
+        buffers = [_cdbuf("A")]
         solver = SaCoOptimizingSolver(graph_of(buffers, 1 << 30))
         cost_expr = sympy.Symbol("mystery_shape_var")
         solver.plan_layout_and_core_divisions(cost_expr)
@@ -2343,7 +2327,7 @@ class ConfigStateTest(TestCase):
         # symbols, and deduplicated by physical partition -- and Inductor's
         # symbols are positional, so two consumers indexing the buffer
         # differently can commit the same map. Both entries are choices.
-        buf = _cdbuf("A", [], {})
+        buf = _cdbuf("A")
         buf.core_divisions = [_div(1), _div(2), _div(2)]
         solver = SaCoOptimizingSolver(graph_of([buf], 1 << 30))
         solver._precompute_topology()
@@ -2397,9 +2381,7 @@ class DivisionSourceTest(TestCase):
     gets is the allocator's choice and not the search's."""
 
     def test_both_sources_offer_the_same_one_axis_moves(self):
-        menu = _primed(
-            [_cdbuf("A", [], {}, divisions=_TWO_AXIS_MENU)], 1 << 30
-        )._sources[0]
+        menu = _primed([_cdbuf("A", divisions=_TWO_AXIS_MENU)], 1 << 30)._sources[0]
         generated = _GeneratedDivisions(_two_axis_space(), menu.seed())
         for config in menu.configs:
             self.assertEqual(
@@ -2420,10 +2402,8 @@ class DivisionSourceTest(TestCase):
         self.assertFalse(_one_axis_apart(_axis_div(d0=2), _axis_div(d0=2)))
 
     def test_a_source_with_nothing_to_offer_is_filtered_out_statically(self):
-        pinned = _cdbuf("A", [], {}, divisions=[_axis_div()])
-        solver = _primed(
-            [pinned, _cdbuf("B", [], {}, divisions=_TWO_AXIS_MENU)], 1 << 30
-        )
+        pinned = _cdbuf("A", divisions=[_axis_div()])
+        solver = _primed([pinned, _cdbuf("B", divisions=_TWO_AXIS_MENU)], 1 << 30)
         self.assertEqual(solver._flippable(), [1])
         self.assertEqual(solver._anchor_candidates, [1])
         # And the generated side agrees: a single-factor domain cannot move.
@@ -2441,9 +2421,7 @@ class DivisionSourceTest(TestCase):
     def test_a_recolor_anchor_splits_and_reaches_past_one_axis(self):
         """Recolor is the long-range move: its anchor is drawn from the whole
         space, not from the one-axis neighbours a flip takes."""
-        menu = _primed(
-            [_cdbuf("A", [], {}, divisions=_TWO_AXIS_MENU)], 1 << 30
-        )._sources[0]
+        menu = _primed([_cdbuf("A", divisions=_TWO_AXIS_MENU)], 1 << 30)._sources[0]
         generated = _GeneratedDivisions(_two_axis_space(), menu.seed())
         rng = rnd.Random(0)
         for source in (menu, generated):
@@ -2460,7 +2438,7 @@ class DivisionSourceTest(TestCase):
             any(generated.anchor(generated.seed(), rng) is None for _ in range(60))
         )
         # An op with no splitting division to draw offers no anchor.
-        frozen = _primed([_cdbuf("A", [], {}, divisions=[_axis_div()])], 1 << 30)
+        frozen = _primed([_cdbuf("A", divisions=[_axis_div()])], 1 << 30)
         self.assertIsNone(frozen._sources[0].anchor(frozen.chosen[0], rng))
 
 
@@ -2477,8 +2455,9 @@ class TilingBoundaryResidencyTest(TestCase):
     """``SaCoOptimizingSolver._read_across_a_tiling_boundary``."""
 
     def _pair(self, parent_tiling=TileSpec(), child_tiling=TileSpec()):
-        parent = _cdbuf("P", [], {}, divisions=_TWO_AXIS_MENU)
-        child = _cdbuf("C", ["P"], {"P": [(0, 0)]}, divisions=_TWO_AXIS_MENU)
+        parent = _cdbuf("P", divisions=_TWO_AXIS_MENU)
+        child = _cdbuf("C", divisions=_TWO_AXIS_MENU)
+        edge(parent, child, pairs=[(0, 0)])
         for buf in (parent, child):
             buf.division_space = _two_axis_space(tiling=_tiling_space())
         solver = _primed([parent, child], 1 << 30)
@@ -2514,11 +2493,7 @@ class TilingBoundaryResidencyTest(TestCase):
 def _menu_seed():
     """The seed config a menu source hands over -- unsplit and untiled, which
     is where every search starts."""
-    return (
-        _primed([_cdbuf("A", [], {}, divisions=_TWO_AXIS_MENU)], 1 << 30)
-        ._sources[0]
-        .seed()
-    )
+    return _primed([_cdbuf("A", divisions=_TWO_AXIS_MENU)], 1 << 30)._sources[0].seed()
 
 
 class TilingInTheConfigTest(TestCase):
@@ -2530,7 +2505,7 @@ class TilingInTheConfigTest(TestCase):
         """The whole payoff channel. Every tiling-sensitive term in the cost
         model is a derate bounded by 1.0, so a tiling can only pay by bringing
         this under the capacity gate and being repaid in freed traffic."""
-        buf = _cdbuf("A", [], {}, divisions=_TWO_AXIS_MENU)  # size 1024
+        buf = _cdbuf("A", divisions=_TWO_AXIS_MENU)  # size 1024
         solver = _primed([buf], 1 << 30)
         space = _two_axis_space(tiling=_tiling_space())
         source = _GeneratedDivisions(space, solver._sources[0].seed())
@@ -2545,7 +2520,7 @@ class TilingInTheConfigTest(TestCase):
         """An uneven count's tiles are ``ceil(extent / count)`` long (#741
         stage 2), so ``size / count`` would understate the footprint: the
         packer sees the predicted tile (``tile_sizes``) over the partition."""
-        buf = _cdbuf("A", [], {}, divisions=_TWO_AXIS_MENU)  # size 1024
+        buf = _cdbuf("A", divisions=_TWO_AXIS_MENU)  # size 1024
         buf.tile_sizes = {_tile(3): 400}
         solver = _primed([buf], 1 << 30)
         space = _two_axis_space(tiling=_tiling_space({0: [3]}))
@@ -2641,7 +2616,7 @@ class GeneratedWriteBackTest(TestCase):
     where it is given one -- the allocator's contract, unchanged."""
 
     def test_a_generated_choice_the_menu_carries_resolves_to_its_position(self):
-        buf = _cdbuf("A", [], {}, divisions=_TWO_AXIS_MENU)
+        buf = _cdbuf("A", divisions=_TWO_AXIS_MENU)
         buf.division_space = _two_axis_space()
         solver = _primed([buf], 1 << 30)
         source = solver._sources[0]
@@ -2661,7 +2636,7 @@ class GeneratedWriteBackTest(TestCase):
         the tiling and no enumerated entry carries one, so *every* tiled config
         takes the append branch -- including one whose splits the menu already
         has."""
-        buf = _cdbuf("A", [], {}, divisions=_TWO_AXIS_MENU)
+        buf = _cdbuf("A", divisions=_TWO_AXIS_MENU)
         buf.division_space = _two_axis_space(tiling=_tiling_space())
         solver = _primed([buf], 1 << 30)
         twin = _axis_div(d0=4, d1=2)
@@ -2677,7 +2652,7 @@ class GeneratedWriteBackTest(TestCase):
 
     def test_a_division_the_menu_does_not_carry_is_registered(self):
         # What a truncated menu leaves.
-        buf = _cdbuf("A", [], {}, divisions=[_axis_div(), _axis_div(d0=2)])
+        buf = _cdbuf("A", divisions=[_axis_div(), _axis_div(d0=2)])
         buf.division_space = _two_axis_space()
         solver = _primed([buf], 1 << 30)
         config = solver._sources[0].config_for(_axis_div(d0=4, d1=2))
@@ -2692,8 +2667,9 @@ class EdgeRelationTest(TestCase):
 
     @staticmethod
     def _pair_graph(matches, spaces=False, edge=None):
-        parent = _cdbuf("P", [], {}, divisions=_TWO_AXIS_MENU)
-        child = _cdbuf("C", ["P"], {"P": matches}, divisions=_TWO_AXIS_MENU)
+        parent = _cdbuf("P", divisions=_TWO_AXIS_MENU)
+        child = _cdbuf("C", divisions=_TWO_AXIS_MENU)
+        wire([parent, child], {"C": {"P": matches}})  # ``edge`` is the residency one
         if spaces:
             parent.division_space = _two_axis_space()
             child.division_space = _two_axis_space()
@@ -2708,8 +2684,9 @@ class EdgeRelationTest(TestCase):
         # the two apart: a pair naming the later entry must leave the earlier
         # one incompatible, which is the physical check the pair stands for.
         divisions = [_axis_div(), _axis_div(d0=2), _axis_div(d0=2)]
-        parent = _cdbuf("P", [], {}, divisions=divisions)
-        child = _cdbuf("C", ["P"], {"P": [(2, 2)]}, divisions=divisions)
+        parent = _cdbuf("P", divisions=divisions)
+        child = _cdbuf("C", divisions=divisions)
+        edge(parent, child, pairs=[(2, 2)])
         solver = _primed([parent, child], 1 << 30)
         relation = solver._relations[(0, 1)]
         parent_configs = solver._sources[0].configs
@@ -2831,8 +2808,8 @@ class MoveAlphabetTest(TestCase):
     def test_a_flip_lands_on_a_one_axis_neighbour(self):
         solver = _primed(
             [
-                _cdbuf("A", [], {}, divisions=_TWO_AXIS_MENU),
-                _cdbuf("B", [], {}, divisions=_TWO_AXIS_MENU),
+                _cdbuf("A", divisions=_TWO_AXIS_MENU),
+                _cdbuf("B", divisions=_TWO_AXIS_MENU),
             ],
             1 << 30,
         )
@@ -2853,7 +2830,7 @@ class MoveAlphabetTest(TestCase):
     def test_a_flip_with_no_neighbour_left_is_a_no_op(self):
         # Legal only at the extremes, so the seed has no one-axis move at all:
         # the move is skipped rather than made illegal or forced.
-        buf = _cdbuf("A", [], {}, divisions=_TWO_AXIS_MENU)
+        buf = _cdbuf("A", divisions=_TWO_AXIS_MENU)
         buf.division_space = _two_axis_space(
             legal=lambda splits: splits[_AXIS_0] * splits[_AXIS_1] in (1, 8)
         )
@@ -2899,7 +2876,7 @@ class TestCoarseTilingIsGatedOnTheFlag(TestCase):
 def _run_buffer(name, position, space=None):
     """A two-axis buffer that sits at a stated operation position, so it can be
     part of a coarse-tiling run."""
-    buf = _cdbuf(name, [], {}, divisions=_TWO_AXIS_MENU)
+    buf = _cdbuf(name, divisions=_TWO_AXIS_MENU)
     buf.uses = [position, position + 1]
     buf.op_position = position
     buf.division_space = space
@@ -2920,8 +2897,8 @@ def _run_solver(names, untiled=(), parents=None):
             position,
             _two_axis_space(tiling=None if name in untiled else _tiling_space()),
         )
-        buf.parents = list((parents or {}).get(name, ()))
         bufs.append(buf)
+    wire(bufs, {child: dict.fromkeys(of) for child, of in (parents or {}).items()})
     return _primed(bufs, 1 << 30)
 
 
@@ -2970,7 +2947,7 @@ class ContiguousTilingRunTest(TestCase):
         # An input clone, or any buffer built without operation order: it is in
         # no run, so nothing can establish that a group containing it is
         # contiguous, and declining is the safe direction.
-        buf = _cdbuf("A", [], {}, divisions=_TWO_AXIS_MENU)
+        buf = _cdbuf("A", divisions=_TWO_AXIS_MENU)
         buf.division_space = _two_axis_space(tiling=_tiling_space())
         solver = _primed([buf], 1 << 30)
         self.assertIsNone(solver._position_of[0])
@@ -3076,8 +3053,8 @@ class ApplyGroupAgreementTest(TestCase):
                 op.get_name(), at, _two_axis_space(tiling=_tiling_space())
             )
             buf.tile_reads = CoOptimizingAllocator._tile_reads(V.graph, op, op_by_name)
-            buf.parents = sorted(buf.tile_reads)
             bufs.append(buf)
+        wire(bufs, {buf.name: dict.fromkeys(sorted(buf.tile_reads)) for buf in bufs})
         solver = _primed(bufs, 1 << 30)
         for idx in range(len(bufs)):
             solver.chosen[idx] = _config(
@@ -3167,7 +3144,7 @@ class ApplyGroupAgreementTest(TestCase):
     def test_the_edge_relation_takes_the_readers_alignment(self):
         parent = _run_buffer("P", 0, _two_axis_space(tiling=_tiling_space()))
         child = _run_buffer("C", 1, _two_axis_space(tiling=_tiling_space()))
-        child.parents = ["P"]
+        edge(parent, child)
         child.residency_edges = {"P": mock.MagicMock()}
         reads = mock.MagicMock()
         reads.aligned.side_effect = lambda parent_spec, child_spec: all(
@@ -3224,7 +3201,7 @@ class CompanionBufferPricingTest(TestCase):
         # 13 of 20 seeds with 80, so a retune that cuts a two-buffer budget may
         # need to touch this test.
         bufs = [self._sized_run_buffer("A", 0), self._sized_run_buffer("B", 1)]
-        bufs[1].parents = ["A"]
+        edge(bufs[0], bufs[1])
         bufs[1].residency_edges = {"A": self._identity_edge()}
         solver = SaCoOptimizingSolver(graph_of(bufs, 512))
         with self.assertLogs(sa_module.logger, level="DEBUG") as logs:
@@ -3337,7 +3314,7 @@ class CostDumpScoreTest(TestCase):
         bufs = [_run_buffer("A", 0, _two_axis_space(tiling=_tiling_space()))]
         for position, name in ((1, "B"), (2, "C")):
             bufs.append(_run_buffer(name, position, _two_axis_space()))
-            bufs[-1].parents = ["A"]
+            edge(bufs[0], bufs[-1])
         cost_expr = 1e6 / bufs[0].sym_tile_counts[0, False]
         solver = SaCoOptimizingSolver(graph_of(bufs, 1 << 30))
         result = solver.plan_layout_and_core_divisions(cost_expr)

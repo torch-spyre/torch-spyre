@@ -133,7 +133,7 @@ the same inputs and the same cost model:
   steps per buffer, using three move types — **reorder** (re-place a buffer in `pi`,
   weight 0.5), **flip** (change one buffer's division, or move a coarse-tiling boundary, weight
   0.3), and **recolor** (flood a coordinated division change across a connected region via the
-  `cd_parent_matches` compatibility relation, weight 0.2) — and returns the best state seen, so
+  edges' `division_pairs` compatibility relation, weight 0.2) — and returns the best state seen, so
   the result is never worse than the seed. See [Joint core-division + LX placement](sa_co_optimization.md) for the
   full mechanics.
 

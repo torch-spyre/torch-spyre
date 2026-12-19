@@ -192,8 +192,8 @@ def cost_expr_record(
         # index pairs the residency gate admitted on each incoming edge. Pairs
         # are stored as INDICES into the two buffers' ``cores`` lists, so a
         # reader can render them as core counts without the record repeating
-        # the divisions. Keyed by the CONSUMER, which is where ``parents`` and
-        # ``cd_parent_matches`` are populated. A parent with an EMPTY pair list
+        # the divisions. Keyed by the CONSUMER, whose ``parents()`` edges carry
+        # the ``division_pairs``. A parent with an EMPTY pair list
         # divides no way this buffer can read locally; a parent absent from
         # ``matches`` altogether was refused an edge outright, which is the
         # louder of the two signals (issue #4655 was of that kind). Relayout copies are excluded, as
@@ -204,7 +204,7 @@ def cost_expr_record(
                 "cores": [cd.cores_used for cd in b.core_divisions],
                 "labels": [cd.label for cd in b.core_divisions],
                 "chosen": b.chosen_division,
-                "parents": list(b.parents),
+                "parents": [edge.parent.name for edge in b.parents()],
                 # Why this buffer never reached the solver, in the allocator's
                 # own words ("op not allowed", "partial/offset read"). None
                 # means it DID reach the solver, and ``bindings`` says what the
@@ -212,8 +212,9 @@ def cost_expr_record(
                 # conflate: excluded, weighed and declined, or resident.
                 "reason": b.residency_reason,
                 "matches": {
-                    parent: [list(pair) for pair in pairs]
-                    for parent, pairs in (b.cd_parent_matches or {}).items()
+                    edge.parent.name: [list(pair) for pair in edge.division_pairs]
+                    for edge in b.parents()
+                    if edge.division_pairs is not None
                 },
             }
             for b in buffers

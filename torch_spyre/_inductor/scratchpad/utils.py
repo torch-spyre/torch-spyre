@@ -474,7 +474,7 @@ def ops_in_offset_mutation_component(
 
     Re-slicing an offset write or its downstream users can make its address
     arithmetic unschedulable or produce wrong results, including when all
-    involved buffers are in HBM. ``cd_parent_matches`` only constrains LX
+    involved buffers are in HBM. ``division_pairs`` only constrain LX
     residency, so adding mutation edges there cannot replace this guard.
 
     Follow reads from buffer to consumer, and MutationLayout links in both

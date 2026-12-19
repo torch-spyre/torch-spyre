@@ -127,12 +127,11 @@ class CaptureRehydrationTest(TestCase):
             names = set(by_name)
             for b in g.buffers:
                 ctx = f"{tag} {b.name}"
-                for p in b.parents:
+                for read in b.parents():
+                    p = read.parent.name
                     self.assertIn(p, names, f"{ctx}: parent {p!r} unknown")
-                for p, pairs in b.cd_parent_matches.items():
-                    self.assertIn(p, b.parents, f"{ctx}: match parent {p!r}")
                     parent = by_name[p]
-                    for pj, cj in pairs:
+                    for pj, cj in read.division_pairs or ():
                         self.assertTrue(
                             0 <= pj < len(parent.core_divisions),
                             f"{ctx}: parent idx {pj} out of range",
@@ -239,9 +238,9 @@ class CaptureAssumptionsTest(TestCase):
             by_name = g.by_name()
             kids = Counter()
             for c in g.buffers:
-                for p in c.parents:
-                    if p in by_name:
-                        kids[p] += 1
+                for read in c.parents():
+                    if read.parent.name in by_name:
+                        kids[read.parent.name] += 1
             for b in g.buffers:
                 reads_served = b.read_count - (1 if b.first_use_is_read else 0)
                 self.assertEqual(
