@@ -2319,14 +2319,10 @@ class SAModel:
         the per-core footprints. A buffer's in-place parents outside the solve
         are left out."""
         return [
-            PackerRecord(
-                b.name,
-                sizes[i],
-                b.uses,
-                b.first_use_is_read,
-                b.start_time,
-                b.end_time,
-                [
+            PackerRecord.of(
+                b,
+                size=sizes[i],
+                in_place_parents=[
                     e.parent.name
                     for e in b.in_place
                     if e.parent.name in self._name_to_idx
