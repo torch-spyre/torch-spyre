@@ -87,7 +87,11 @@ from torch_spyre._inductor.optimizer.graph import (
     ceil_div,
     SpyreOptimizationGraph,
 )
-from torch_spyre._inductor.optimizer.builder import connect_reads, set_in_place
+from torch_spyre._inductor.optimizer.builder import (
+    connect_reads,
+    set_division_pairs,
+    set_in_place,
+)
 from torch_spyre._inductor.optimizer.hardware import OpFactory, SPYRE_V1
 from torch_spyre._inductor.optimizer.nodes import InputNode
 from torch_spyre._inductor.scratchpad.plan_solver import (
@@ -2025,7 +2029,7 @@ class ScratchpadAllocator:
         With ``division_invariant`` the last condition (per-core size + core-div) is
         skipped: those depend on a core division the joint solver has not chosen
         yet, so it enforces them itself (``eff_size`` equality + the
-        ``cd_parent_matches`` gate). Only the first three (division-invariant)
+        ``division_pairs`` gate). Only the first three (division-invariant)
         preconditions are checked.
 
         This is the sole definition of a legal in-place edge, shared by
@@ -4652,7 +4656,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
 
         The per-core size match and core-division compatibility depend on the
         division the ILP has not yet chosen, so they are enforced in the solver
-        (``eff_size`` equality + the ``cd_parent_matches`` gate). What stays as a
+        (``eff_size`` equality + the ``division_pairs`` gate). What stays as a
         pre-filter is division-invariant: lifetime adjacency
         (``in_end == out_start``, the single-tick-handoff invariant the solver's
         no-overlap relaxation relies on but cannot re-derive) and identical device
@@ -4729,7 +4733,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         path uses -- with ``division_is_fixed=False``: this allocator *chooses*
         each op's core division, so pre-rejecting a buffer whose users disagree
         under the upstream-committed division would be premature. The solver's
-        ``cd_parent_matches`` slicing gate decides that instead. ``ncores`` is
+        ``division_pairs`` slicing gate decides that instead. ``ncores`` is
         therefore not needed here.
         """
         return self._residency_reasons(
@@ -4908,8 +4912,6 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                         uses_by_buffer[input_name],
                         first_use_is_read=True,
                         core_divisions=divs,
-                        parents=[],
-                        cd_parent_matches={},
                         residency_reason=None,
                         lifetime=live_ranges[input_name],
                         boundary=BufferType.Input,
@@ -4918,8 +4920,12 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 )
 
         # Per op output, what joins it into the graph once every box exists:
-        # its reads in order (the drained ones flagged) and its in-place parents.
-        reads: dict[str, tuple[list[str], set[str], list[str], list[str]]] = {}
+        # its reads in order (the drained ones flagged), its in-place parents
+        # and the division pairs the residency gate admits per parent.
+        reads: dict[
+            str,
+            tuple[list[str], set[str], list[str], list[str], dict[str, list]],
+        ] = {}
         for output_name, info in mem_usage.items():
             uses = uses_by_buffer[output_name]
 
@@ -5110,8 +5116,6 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 # input-clone loop above sets this True.)
                 first_use_is_read=False,
                 core_divisions=buf_divisions,
-                parents=parent_proj,
-                cd_parent_matches=cd_parent_matches,
                 cd_parent_relayouts=cd_parent_relayouts,
                 residency_edges=residency_edges,
                 residency_reason=residency_reason,
@@ -5151,12 +5155,19 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             # The carry storages a carry update or read reaches through an
             # alias are reads too, after the op's own.
             carry_reads = parent_proj[len(original_parent_proj) :]
-            reads[output_name] = (info["op_inputs"], drained, carry_reads, parents)
+            reads[output_name] = (
+                info["op_inputs"],
+                drained,
+                carry_reads,
+                parents,
+                cd_parent_matches,
+            )
         nodes = {b.name: b for b in buffers}
-        for output_name, (names, drained, carry_reads, parents) in reads.items():
+        for output_name, (names, drained, carry_reads, parents, pairs) in reads.items():
             connect_reads(nodes[output_name], names, nodes, drained=drained)
             connect_reads(nodes[output_name], carry_reads, nodes)
             set_in_place(nodes[output_name], parents)
+            set_division_pairs(nodes[output_name], pairs)
         buffers.extend(self._relayout_copy_buffers(buffers, self.size))
         return buffers
 
@@ -5395,7 +5406,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         """Whether the solver this allocator feeds generates divisions at all
         (``generates_divisions()``).
 
-        The others read ``core_divisions`` and ``cd_parent_matches`` exactly as
+        The others read ``core_divisions`` and ``division_pairs`` exactly as
         before and would never look at a space. Building one is not free -- a
         ``WorkDivisionContext`` and a factor domain per axis, per buffer -- so an
         engine that would ignore the answer does not pay for it.

@@ -25,7 +25,7 @@ constraint model over :class:`Box`es:
   total core usage (``cores = cores_used``, including any reduction-axis split).
 * **Slicing-match residency gate.** A resident buffer's division must induce the
   same per-core slicing as *every* consumer's, using the precomputed
-  ``cd_parent_matches`` pairs over the ``parents`` (producer/consumer) edges; a
+  ``division_pairs`` on the ``parents()`` (producer/consumer) edges; a
   buffer with no consumer, or a consumer with no compatible pair, can never
   reside (``_CoreDivisionBufferWithCpVars.constrain_residency``).
 * **Placement** is a global ``AddNoOverlap2D`` over optional rectangles
@@ -150,6 +150,7 @@ from torch_spyre._inductor.optimizer.graph import (
     Box,
     BufferType,
     ceil_div,
+    DataEdge,
     SpyreOptimizationGraph,
 )
 from torch_spyre._inductor.scratchpad.plan_solver import (
@@ -395,10 +396,7 @@ class _LifetimeBufferWithCpVars:
 
     # -- producer/consumer edges (joint model only; none when division-fixed) --
     @property
-    def parents(self) -> list[str]:
-        return []
-
-    def match_pairs(self, parent: str) -> list[tuple[int, int]]:
+    def parents(self) -> list[DataEdge]:
         return []
 
     # ------------------------------ residency ------------------------------
@@ -595,15 +593,12 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars):
         return lit
 
     @property
-    def parents(self) -> list[str]:
-        return self.buffer.parents
-
-    def match_pairs(self, parent: str) -> list[tuple[int, int]]:
-        return self.buffer.cd_parent_matches.get(parent, [])
+    def parents(self) -> list[DataEdge]:
+        return self.buffer.parents()
 
     def constrain_residency(self, model, kids, bufs, copies) -> None:
         """Slicing-consistency gate: a resident buffer's division must match
-        *every* consumer's division under the ``cd_parent_matches`` pairs, or
+        *every* consumer's division under the edges' ``division_pairs``, or
         the consumer must read it through a resident relayout copy.
 
         ``via_full`` exempts a consumer that reads this buffer's copied-out
@@ -670,11 +665,12 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars):
         """An active merge means the child reuses the parent's exact per-core
         storage, so their chosen divisions must have equal per-core footprints
         and must induce the same per-core slicing of that storage (the
-        ``cd_parent_matches`` pairs; no pairs => merge forbidden)."""
+        in-place edge's ``division_pairs``; no pairs => merge forbidden)."""
         model.add(self.eff_size == parent.eff_size).OnlyEnforceIf(edge)
+        read = next(e for e in self.buffer.in_place if e.parent.name == parent.name)
         _gate_divisions(
             model,
-            self.match_pairs(parent.name),
+            read.division_pairs or (),
             parent.division,
             self.division,
             edge,
@@ -1040,7 +1036,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         Which ops share a nest is decided over op order, not the edge alone:
         see :meth:`_add_tiling_groups`. A consumer that shares its producer's
         nest reads it one tile at a time, so their chosen divisions must be a
-        ``cd_parent_matches`` pair, whose views are owned per (tile, core); a
+        ``division_pairs`` pair, whose views are owned per (tile, core); a
         pair that is not must be split by a cut. A tiled graph output, or a
         tiled buffer with no modelled consumer (one read only by an extern
         kernel), is a cut unconditionally, since its value must reach HBM
@@ -2057,14 +2053,14 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         self, bufs: dict[str, _LifetimeBufferWithCpVars]
     ) -> dict[str, list[tuple[str, list[tuple[int, int]]]]]:
         """parent name -> list of (child name, match_pairs), where ``match_pairs``
-        is the child's ``cd_parent_matches[parent]`` (empty when the edge has no
-        compatible division). The child's ``parents`` define the edges; a
-        placement-only buffer declares none, so the map is empty there."""
+        is the edge's ``division_pairs`` (empty when the edge has no compatible
+        division). The child's ``parents`` define the edges; a placement-only
+        buffer declares none, so the map is empty there."""
         children_of: dict[str, list[tuple[str, list[tuple[int, int]]]]] = {}
         for sb in bufs.values():
-            for parent in sb.parents:
-                children_of.setdefault(parent, []).append(
-                    (sb.name, sb.match_pairs(parent))
+            for edge in sb.parents:
+                children_of.setdefault(edge.parent.name, []).append(
+                    (sb.name, list(edge.division_pairs or ()))
                 )
         return children_of
 
@@ -2079,7 +2075,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         """Pin out every buffer ``forced`` non-resident (decided declaratively by
         :meth:`MemoryPlanSolver.partition`) and install the per-buffer residency
         gate. In the joint model that gate is the slicing match, driven entirely
-        by the precomputed ``cd_parent_matches`` pairs; placement-only buffers
+        by the precomputed ``division_pairs``; placement-only buffers
         have no gate.
 
         A buffer with an ``untiled_bar`` resides only tiled; one the model

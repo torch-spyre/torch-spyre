@@ -56,7 +56,7 @@ from torch_spyre._inductor.optimizer.tiling import (
     TileSpec,
 )
 from utils_inductor import cached_randn, compare_with_cpu
-from sog_boxes import box, graph_of, in_place
+from sog_boxes import box, edge, graph_of, in_place
 
 try:
     from ortools.sat.python import cp_model  # noqa: F401
@@ -519,8 +519,8 @@ def _in_place_descendants(buffers) -> dict[str, set[str]]:
     """
     children: dict[str, list[str]] = {}
     for b in buffers:
-        for edge in b.in_place:
-            children.setdefault(edge.parent.name, []).append(b.name)
+        for joined in b.in_place:
+            children.setdefault(joined.parent.name, []).append(b.name)
 
     descendants: dict[str, set[str]] = {}
 
@@ -1285,20 +1285,10 @@ class JointDivisionSolverTests(BaseLayoutSolverTests):
         # whole-buffer division. Any in-place / producer edges a base test
         # declares need matching pairs so the slicing gate permits the
         # merge/residency (whole <-> whole is the (0, 0) pair).
-        edges = {p.name for p in in_place_of} | set(kwargs.get("parents", []))
-        matches = {p: [(0, 0)] for p in edges}
-        matches.update(kwargs.pop("cd_parent_matches", {}))
-        return in_place(
-            box(
-                name,
-                size,
-                uses,
-                core_divisions=_whole(),
-                cd_parent_matches=matches,
-                **kwargs,
-            ),
-            *in_place_of,
-        )
+        child = box(name, size, uses, core_divisions=_whole(), **kwargs)
+        for parent in in_place_of:
+            edge(parent, child, pairs=[(0, 0)], in_place=True)
+        return child
 
     def solve(self, buffers, size=LARGE_SIZE, alignment=1):
         # The base buffers carry no consumer edges, so under the residency gate
@@ -1313,16 +1303,10 @@ class JointDivisionSolverTests(BaseLayoutSolverTests):
             # zero and the solver can't represent any placement; the layout is
             # trivially all-spilled, so return the buffers unplaced directly.
             return buffers
-        names = [b.name for b in buffers]
         last = max(max(b.uses) for b in buffers)
-        sink = box(
-            "__sink__",
-            1,
-            [last + 1],
-            core_divisions=_whole(),
-            parents=names,
-            cd_parent_matches={n: [(0, 0)] for n in names},
-        )
+        sink = box("__sink__", 1, [last + 1], core_divisions=_whole())
+        for buffer in buffers:
+            edge(buffer, sink, pairs=[(0, 0)])
         self.last_solver = self.solver_class(
             graph_of(buffers + [sink], size, alignment)
         )
@@ -1341,8 +1325,8 @@ class JointDivisionSolverTests(BaseLayoutSolverTests):
         # its in-place parent G's storage. The chain tail TERMINAL is
         # consumer-less and is correctly force-spilled by the no-consumer
         # residency gate, so it is the one buffer left without an address.
-        # parents / cd_parent_matches are set by the chain loop below, so only
-        # the fields that differ from the defaults are passed here: every buffer
+        # The chain loop below joins the producer->consumer edges, so only the
+        # fields that differ from the defaults are passed here: every buffer
         # carries the whole-only division, and P declares its in-place parents.
         buffers = [
             box("A", 60, [0, 2], core_divisions=_whole()),
@@ -1374,13 +1358,17 @@ class JointDivisionSolverTests(BaseLayoutSolverTests):
             ),
         ]
         for i in range(1, len(buffers)):
-            buffers[i].cd_parent_matches = {buffers[i - 1].name: [(0, 0)]}
-            buffers[i].parents = [buffers[i - 1].name]
+            edge(buffers[i - 1], buffers[i], pairs=[(0, 0)])
         buffers_by_name = {b.name: b for b in buffers}
-        in_place(buffers_by_name["P"], buffers_by_name["G"], buffers_by_name["N"])
-        # The in-place merge gate matches on cd_parent_matches, not on the linear
-        # parents chain, so P's in-place parents G/N need explicit pairs too.
-        buffers_by_name["P"].cd_parent_matches.update({"G": [(0, 0)], "N": [(0, 0)]})
+        # The in-place merge gate matches on the in-place edge's pairs, so P's
+        # in-place parents G/N carry the whole <-> whole pair too.
+        for parent in ("G", "N"):
+            edge(
+                buffers_by_name[parent],
+                buffers_by_name["P"],
+                pairs=[(0, 0)],
+                in_place=True,
+            )
 
         results = self.solver_class(
             graph_of(buffers, 120, 1)
@@ -1415,18 +1403,16 @@ class JointDivisionSolverTests(BaseLayoutSolverTests):
             400,
             [1, 3],
             core_divisions=_divs(),
-            parents=["P"],
-            cd_parent_matches={"P": [(0, 0), (1, 1)]},
         )
+        edge(P, C, pairs=[(0, 0), (1, 1)])
         # Give C a downstream consumer so it isn't force-spilled by no_consumer.
         D = box(
             "D",
             100,
             [3, 4],
             core_divisions=_divs(),
-            parents=["C"],
-            cd_parent_matches={"C": [(0, 0), (1, 1)]},
         )
+        edge(C, D, pairs=[(0, 0), (1, 1)])
         result = {
             b.name: b
             for b in self.solver_class(
@@ -1469,8 +1455,8 @@ class JointDivisionSolverTests(BaseLayoutSolverTests):
             1000,
             [1, 2],
             core_divisions=_divs(),
-            parents=["P"],
         )
+        edge(P, C)
         result = {
             b.name: b
             for b in self.solver_class(
@@ -1548,13 +1534,12 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
         # exactly what the lifetime-shortening encoding must allow. A sink keeps
         # the tail residency-eligible.
         gp = box("gp", 100, [0, 1], core_divisions=_whole())
-        p = in_place(box("p", 100, [1, 2], core_divisions=_whole()), gp)
-        c = in_place(box("c", 100, [2, 3], core_divisions=_whole()), p)
+        p = box("p", 100, [1, 2], core_divisions=_whole())
+        c = box("c", 100, [2, 3], core_divisions=_whole())
         sink = box("__sink__", 1, [4], core_divisions=_whole())
         chain = [gp, p, c, sink]
         for i in range(1, len(chain)):
-            chain[i].parents = [chain[i - 1].name]
-            chain[i].cd_parent_matches = {chain[i - 1].name: [(0, 0)]}
+            edge(chain[i - 1], chain[i], pairs=[(0, 0)], in_place=chain[i] is not sink)
         res = {
             b.name: b
             for b in self.solver_class(
@@ -1588,25 +1573,15 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
         gp = box(
             "gp", 100, [0], first_use_is_read=True, core_divisions=_whole()
         )  # end_time=1
-        c = in_place(
-            box(
-                "c",
-                100,
-                [0, 1],
-                core_divisions=_whole(),
-                parents=["gp"],
-                cd_parent_matches={"gp": [(0, 0)]},
-            ),
-            gp,
-        )
+        c = box("c", 100, [0, 1], core_divisions=_whole())
+        edge(gp, c, pairs=[(0, 0)], in_place=True)
         sink = box(
             "__sink__",
             1,
             [2],
             core_divisions=_whole(),
-            parents=["c"],
-            cd_parent_matches={"c": [(0, 0)]},
         )
+        edge(c, sink, pairs=[(0, 0)])
         res = {
             b.name: b
             for b in self.solver_class(
@@ -1639,9 +1614,9 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             100,
             [1, 2],
             core_divisions=[CoreDivisionAndTiling(splits={256: 4})],
-            parents=["big"],
             residency_reason="no consumer reads it from LX",
         )
+        edge(big, C)
         solver = self.solver_class(graph_of([leaf, big, C], 200, 1))
         result = {b.name: b for b in solver.plan_layout_and_core_divisions()}
 
@@ -1711,17 +1686,16 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             128,
             [2, 3],
             core_divisions=[tiled],
-            parents=["a", "b"],
-            cd_parent_matches={"a": [(0, 0)], "b": [(0, 0), (1, 0)]},
         )
+        edge(a, c, pairs=[(0, 0)])
+        edge(b, c, pairs=[(0, 0), (1, 0)])
         sink = box(
             "__sink__",
             1,
             [3],
             core_divisions=_whole(),
-            parents=["c"],
-            cd_parent_matches={"c": [(0, 0)]},
         )
+        edge(c, sink, pairs=[(0, 0)])
         self.assertEqual(self._chosen_tiling([a, b, c, sink], "b"), spec)
 
     def test_cut_stage_counts_a_tiled_graph_output(self):
@@ -1743,17 +1717,15 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             128,
             [1, 2],
             core_divisions=[CoreDivisionAndTiling(tiling=spec)],
-            parents=["out"],
-            cd_parent_matches={"out": [(0, 0), (1, 0)]},
         )
+        edge(out, consumer, pairs=[(0, 0), (1, 0)])
         sink = box(
             "__sink__",
             1,
             [2],
             core_divisions=_whole(),
-            parents=["consumer"],
-            cd_parent_matches={"consumer": [(0, 0)]},
         )
+        edge(consumer, sink, pairs=[(0, 0)])
         self.assertTrue(
             self._chosen_tiling([out, consumer, sink], "out").is_untiled,
         )
@@ -1782,18 +1754,16 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
                 CoreDivisionAndTiling(),
                 CoreDivisionAndTiling(splits={sympy.Symbol("x"): 2}, tiling=spec),
             ],
-            parents=["a"],
-            cd_parent_matches={"a": [(0, 0)]},
             residency_reason=barred,
         )
+        edge(a, b, pairs=[(0, 0)])
         sink = box(
             "__sink__",
             1,
             [2],
             core_divisions=_whole(),
-            parents=["b"],
-            cd_parent_matches={"b": [(0, 0), (1, 0)]},
         )
+        edge(b, sink, pairs=[(0, 0), (1, 0)])
         self.assertTrue(self._chosen_tiling([a, b, sink], "b").is_untiled)
 
     def test_cut_stage_splits_a_pair_an_untileable_op_sits_between(self):
@@ -1821,18 +1791,17 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             128,
             [2, 3],
             core_divisions=[CoreDivisionAndTiling(tiling=spec)],
-            parents=["a", "b"],
-            cd_parent_matches={"a": [(0, 0), (1, 0)], "b": [(0, 0)]},
             residency_reason=barred,
         )
+        edge(a, c, pairs=[(0, 0), (1, 0)])
+        edge(b, c, pairs=[(0, 0)])
         sink = box(
             "__sink__",
             1,
             [3],
             core_divisions=_whole(),
-            parents=["c"],
-            cd_parent_matches={"c": [(0, 0)]},
         )
+        edge(c, sink, pairs=[(0, 0)])
         self.assertTrue(self._chosen_tiling([a, b, c, sink], "a").is_untiled)
 
     def test_cut_stage_joins_a_matched_pair_with_different_specs(self):
@@ -1855,27 +1824,24 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             128,
             [1, 2],
             core_divisions=[CoreDivisionAndTiling(), CoreDivisionAndTiling(tiling=d1)],
-            parents=["a"],
-            cd_parent_matches={"a": [(0, 1)]},
             residency_reason=barred,
         )
+        edge(a, b, pairs=[(0, 1)])
         c = box(
             "c",
             128,
             [2, 3],
             core_divisions=[CoreDivisionAndTiling(tiling=d0)],
-            parents=["b"],
-            cd_parent_matches={"b": [(1, 0)]},
             residency_reason=barred,
         )
+        edge(b, c, pairs=[(1, 0)])
         sink = box(
             "__sink__",
             1,
             [3],
             core_divisions=_whole(),
-            parents=["c"],
-            cd_parent_matches={"c": [(0, 0)]},
         )
+        edge(c, sink, pairs=[(0, 0)])
         self.assertEqual(self._chosen_tiling([a, b, c, sink], "b"), d1)
 
     def _plan(self, buffers, size):
@@ -1888,14 +1854,9 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
 
     @staticmethod
     def _sink(parent):
-        return box(
-            "__sink__",
-            1,
-            [99],
-            core_divisions=_whole(),
-            parents=[parent],
-            cd_parent_matches={parent: [(0, 0)]},
-        )
+        sink = box("__sink__", 1, [99], core_divisions=_whole())
+        edge(parent, sink, pairs=[(0, 0)])
+        return sink
 
     # The cost objective with tilings on the menus: the span-overflow menus,
     # which never hold untiled. Residency is barred, so it cannot decide.
@@ -1978,10 +1939,9 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
                 CoreDivisionAndTiling(tiling=d2),
                 CoreDivisionAndTiling(tiling=d4),
             ],
-            parents=["a"],
-            cd_parent_matches={"a": [(0, 0), (0, 1)]},
             residency_reason=self._BARRED,
         )
+        edge(a, c, pairs=[(0, 0), (0, 1)])
         solver = self.solver_class(graph_of([a, c], 1 << 20, 1))
         # A spilled cut tile is written to HBM and read back by its copy.
         copy_ns = 2 * 128 * solver._ns_per_unit()
@@ -2092,12 +2052,13 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
                         core_divisions=[
                             CoreDivisionAndTiling(tiling=spec) for spec in menu
                         ],
-                        parents=["p"],
-                        cd_parent_matches={"p": [(0, i) for i in range(len(menu))]},
                         residency_reason=self._BARRED,
                     )
                     for slot, name, menu in ((1, "near", (d2, d4)), (2, "far", (d4,)))
                 )
+                for reader in (near, far):
+                    pairs = [(0, i) for i in range(len(reader.core_divisions))]
+                    edge(p, reader, pairs=pairs)
                 solver = self.solver_class(graph_of([p, near, far], 1 << 20, 1))
                 result = {
                     buf.name: buf for buf in solver.plan_layout_and_core_divisions(None)
@@ -2131,8 +2092,9 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
         # tile is read by its copy op and resides.
         spec = TileSpec((TileAxis(host_dim=0, count=2),))
         p = box("p", 128, [0, 1], core_divisions=[CoreDivisionAndTiling(tiling=spec)])
-        c = box("c", 128, [1, 2], core_divisions=_whole(), parents=["p"])
-        res = self._plan([p, c, self._sink("c")], size=1 << 20)
+        c = box("c", 128, [1, 2], core_divisions=_whole())
+        edge(p, c)
+        res = self._plan([p, c, self._sink(c)], size=1 << 20)
         self.assertIsNotNone(res["p"].address)
 
     def test_a_cut_tile_takes_the_space_it_resides_in(self):
@@ -2148,10 +2110,10 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             1,
             [2, 3],
             core_divisions=_whole(),
-            parents=["q", "p"],
-            cd_parent_matches={"q": [(0, 0)]},
         )
-        res = self._plan([q, p, r, self._sink("r")], size=100)
+        edge(q, r, pairs=[(0, 0)])
+        edge(p, r)
+        res = self._plan([q, p, r, self._sink(r)], size=100)
         self.assertIsNotNone(res["p"].address)
         self.assertIsNone(res["q"].address)
 
@@ -2177,8 +2139,9 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
                 ),
             ],
         )
-        c = box("c", 128, [1, 2], core_divisions=_whole(), parents=["p"])
-        res = self._plan([p, c, self._sink("c")], size=1 << 20)
+        c = box("c", 128, [1, 2], core_divisions=_whole())
+        edge(p, c)
+        res = self._plan([p, c, self._sink(c)], size=1 << 20)
         self.assertIsNotNone(res["p"].address)
         self.assertEqual(res["p"].chosen_division, 0)
 
@@ -2196,18 +2159,16 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             80,
             [1, 2],
             core_divisions=tiled,
-            parents=["w"],
-            cd_parent_matches={"w": [(0, 0)]},
         )
+        edge(w, b, pairs=[(0, 0)])
         c = box(
             "c",
             80,
             [2, 3],
             core_divisions=tiled,
-            parents=["b"],
-            cd_parent_matches={"b": [(0, 0)]},
         )
-        res = self._plan([w, b, c, self._sink("c")], size=100)
+        edge(b, c, pairs=[(0, 0)])
+        res = self._plan([w, b, c, self._sink(c)], size=100)
         self.assertIsNone(res["w"].address)
         self.assertIsNotNone(res["b"].address)
         self.assertIsNotNone(res["c"].address)
@@ -2230,8 +2191,9 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
                     ],
                 )
                 p.padded_extents = {0: (12, 12)}
-                c = box("c", 1200, [1, 2], core_divisions=_whole(), parents=["p"])
-                res = self._plan([p, c, self._sink("c")], size=capacity)
+                c = box("c", 1200, [1, 2], core_divisions=_whole())
+                edge(p, c)
+                res = self._plan([p, c, self._sink(c)], size=capacity)
                 self.assertEqual((res["p"].address is not None), capacity > 1)
                 tiling = res["p"].core_divisions[res["p"].chosen_division].tiling
                 self.assertEqual(tiling.count_for((0, False)), 6)
@@ -2315,10 +2277,9 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             1,
             [1, 2],
             core_divisions=_whole(),
-            parents=["p"],
-            cd_parent_matches={"p": [(0, 0)]},
         )
-        res = self._plan([p, c, self._sink("c")], size=100)
+        edge(p, c, pairs=[(0, 0)])
+        res = self._plan([p, c, self._sink(c)], size=100)
         chosen = res["p"].core_divisions[res["p"].chosen_division]
         self.assertTrue(chosen.tiling.is_untiled)
 
@@ -2329,18 +2290,9 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
         spec = TileSpec((TileAxis(host_dim=0, count=2),))
         either = [CoreDivisionAndTiling(), CoreDivisionAndTiling(tiling=spec)]
         p = box("p", 128, [0, 1], core_divisions=list(either))
-        c = in_place(
-            box(
-                "c",
-                128,
-                [1, 2],
-                core_divisions=list(either),
-                parents=["p"],
-                cd_parent_matches={"p": [(0, 0), (1, 1)]},
-            ),
-            p,
-        )
-        res = self._plan([p, c, self._sink("c")], size=100)
+        c = box("c", 128, [1, 2], core_divisions=list(either))
+        edge(p, c, pairs=[(0, 0), (1, 1)], in_place=True)
+        res = self._plan([p, c, self._sink(c)], size=100)
         for name in ("p", "c"):
             chosen = res[name].core_divisions[res[name].chosen_division]
             self.assertEqual(chosen.tiling, spec, name)
@@ -2363,18 +2315,18 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             128,
             [1, 2],
             core_divisions=_whole(),
-            parents=["a"],
             residency_reason="keep b out of the choice",
         )
+        edge(a, b)
         c = box(
             "c",
             128,
             [2, 3],
             core_divisions=[CoreDivisionAndTiling(tiling=spec)],
-            parents=["a", "b"],
-            cd_parent_matches={"a": [(0, 0)]},
         )
-        res = self._plan([a, b, c, self._sink("c")], size=64)
+        edge(a, c, pairs=[(0, 0)])
+        edge(b, c)
+        res = self._plan([a, b, c, self._sink(c)], size=64)
         self.assertIsNotNone(res["a"].address)
         self.assertIsNotNone(res["c"].address)
 
@@ -2872,28 +2824,27 @@ class TestCpSatUnallocatedReads(TestCase):
     such a read is enough to pin a buffer that has no candidate children, that a
     truly-unread buffer is still forced out, that an ordinary parent edge pins,
     and -- when each edge's match is derived from the two ops' fixed divisions
-    -- that an edge whose divisions disagree (empty ``cd_parent_matches``) does
+    -- that an edge whose divisions disagree (empty ``division_pairs``) does
     *not* pin the producer. All without a Spyre device.
     """
 
     def _mk(self, name, uses, parents=(), matches=None, barred=False):
-        """A single-fixed-division box. ``matches`` overrides
-        the per-parent match pairs; by default every parent edge is compatible
-        (``[(0, 0)]``), matching a producer/consumer whose fixed divisions slice
-        the buffer identically.
+        """A single-fixed-division box reading ``parents``. ``matches``
+        overrides the per-parent match pairs by name; by default every parent
+        edge is compatible (``[(0, 0)]``), matching a producer/consumer whose
+        fixed divisions slice the buffer identically.
         """
-        if matches is None:
-            matches = {p: [(0, 0)] for p in parents}
-        return box(
+        made = box(
             name,
             128,
             list(uses),
             first_use_is_read=False,
             core_divisions=[CoreDivisionAndTiling()],
-            parents=list(parents),
-            cd_parent_matches=matches,
             residency_reason="no consumer reads it from LX" if barred else None,
         )
+        for parent in parents:
+            edge(parent, made, pairs=(matches or {}).get(parent.name, [(0, 0)]))
+        return made
 
     def _pinned(self, bufs):
         out = CpSatLayoutSolver(
@@ -2914,9 +2865,8 @@ class TestCpSatUnallocatedReads(TestCase):
 
     def test_candidate_parent_edge_still_pins(self):
         """The ordinary producer->consumer edge still pins the producer."""
-        pinned = self._pinned(
-            [self._mk("b0", [0, 1]), self._mk("b1", [1, 2], parents=["b0"])]
-        )
+        b0 = self._mk("b0", [0, 1])
+        pinned = self._pinned([b0, self._mk("b1", [1, 2], parents=[b0])])
         self.assertIn("b0", pinned)
 
     def test_mismatched_fixed_divisions_do_not_pin(self):
@@ -2925,11 +2875,9 @@ class TestCpSatUnallocatedReads(TestCase):
         The producer then has no compatible child and no unallocated
         read, so the solver declines to pin it (it falls back to HBM) even though
         the consumer still lists it as a parent."""
+        b0 = self._mk("b0", [0, 1])
         pinned = self._pinned(
-            [
-                self._mk("b0", [0, 1]),
-                self._mk("b1", [1, 2], parents=["b0"], matches={"b0": []}),
-            ]
+            [b0, self._mk("b1", [1, 2], parents=[b0], matches={"b0": []})]
         )
         self.assertNotIn("b0", pinned)
 

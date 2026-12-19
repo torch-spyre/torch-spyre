@@ -54,7 +54,7 @@ from __future__ import annotations
 from cooptimization_capture_loader import CapturedGraph
 from torch_spyre._inductor.optimizer.graph import Box, BufferType
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
-from sog_boxes import box
+from sog_boxes import box, edge
 
 _SIZE = 65536  # bytes; a plausible per-buffer footprint (mirrors capture scale)
 
@@ -83,8 +83,7 @@ _STD_MENU = [_trivial(), _osplit(2), _osplit(4)]
 
 def _buf(
     name: str,
-    parents: list[str],
-    matches: dict[str, list[tuple[int, int]]],
+    parents: list[tuple[Box, list[tuple[int, int]]]],
     *,
     lifetime: tuple[int, int],
     menu: list[CoreDivisionAndTiling] | None = None,
@@ -94,23 +93,24 @@ def _buf(
     """One synthetic buffer. ``lifetime`` is ``(first_use, last_use)`` -- adjacent
     buffers are given overlapping windows so a tight capacity forces real packing
     pressure (spills / eligibility toggles), mirroring the captures' rolling
-    ``uses``. ``matches`` maps each parent name to its ``(parent_idx, child_idx)``
+    ``uses``. ``parents`` pairs each parent with its ``(parent_idx, child_idx)``
     compatible menu-index pairs."""
     first, last = lifetime
-    return box(
+    made = box(
         name=name,
         size=size,
         uses=[first, last],
         first_use_is_read=bool(parents),
         residency_reason=residency_reason,
         core_divisions=list(menu if menu is not None else _STD_MENU),
-        parents=list(parents),
-        cd_parent_matches=dict(matches),
         # No synthetic buffer is a graph output, so every one is an intermediate
         # whose producer write residency saves (matches the captures, where
         # boundary_cost is zero for all but the single output buffer).
         boundary=BufferType.Intermediate,
     )
+    for parent, pairs in parents:
+        edge(parent, made, pairs=pairs)
+    return made
 
 
 # Edge-compatibility shorthands (menu-index pairs on a parent->child edge):
@@ -122,10 +122,9 @@ _BOUNDARY = [(0, 0)]  # only the trivial tiling crosses -> region boundary
 def _chain(prefix: str, length: int) -> list[Box]:
     """A uniform pointwise chain ``b0 -> b1 -> ... `` of ``length`` ops; every edge
     propagates any tiling (one region spanning the whole chain)."""
-    bufs = [_buf(f"{prefix}0", [], {}, lifetime=(0, 1))]
+    bufs = [_buf(f"{prefix}0", [], lifetime=(0, 1))]
     for i in range(1, length):
-        prev = f"{prefix}{i - 1}"
-        bufs.append(_buf(f"{prefix}{i}", [prev], {prev: _UNIFORM}, lifetime=(i, i + 1)))
+        bufs.append(_buf(f"{prefix}{i}", [(bufs[-1], _UNIFORM)], lifetime=(i, i + 1)))
     return bufs
 
 
@@ -142,13 +141,13 @@ def wide_join() -> list[Box]:
     compatible with the root on the uniform relation, but the sink only matches
     each middle on a *distinct* tiling, so no single sink coloring satisfies every
     parent -- the flood assigns the sink once and accepts the rest as seams."""
-    root = _buf("root", [], {}, lifetime=(0, 7))
-    middles = [
-        _buf(f"m{i}", ["root"], {"root": _UNIFORM}, lifetime=(1, 8)) for i in range(6)
-    ]
+    root = _buf("root", [], lifetime=(0, 7))
+    middles = [_buf(f"m{i}", [(root, _UNIFORM)], lifetime=(1, 8)) for i in range(6)]
     # sink[c] matches m_i on tiling index (i % 2) + 1 -> parents disagree.
-    sink_matches = {f"m{i}": [(0, 0), ((i % 2) + 1, (i % 2) + 1)] for i in range(6)}
-    sink = _buf("sink", [f"m{i}" for i in range(6)], sink_matches, lifetime=(8, 9))
+    sink_reads = [
+        (m, [(0, 0), ((i % 2) + 1, (i % 2) + 1)]) for i, m in enumerate(middles)
+    ]
+    sink = _buf("sink", sink_reads, lifetime=(8, 9))
     return [root, *middles, sink]
 
 
@@ -157,23 +156,18 @@ def multi_region() -> list[Box]:
     crosses), so a split tiling floods within a region and stops at each boundary
     -- three distinct regions, not one."""
     bufs: list[Box] = []
-    prev_tail: str | None = None
     t = 0
     for r in range(3):
         for j in range(3):
-            name = f"r{r}_{j}"
-            if j == 0 and prev_tail is not None:
+            if j == 0 and bufs:
                 # region entry: boundary edge from the previous region's tail.
-                matches = {prev_tail: _BOUNDARY}
-                parents = [prev_tail]
+                parents = [(bufs[-1], _BOUNDARY)]
             elif j == 0:
-                matches, parents = {}, []
+                parents = []
             else:
-                p = f"r{r}_{j - 1}"
-                matches, parents = {p: _UNIFORM}, [p]
-            bufs.append(_buf(name, parents, matches, lifetime=(t, t + 2)))
+                parents = [(bufs[-1], _UNIFORM)]
+            bufs.append(_buf(f"r{r}_{j}", parents, lifetime=(t, t + 2)))
             t += 1
-        prev_tail = f"r{r}_2"
     return bufs
 
 
@@ -183,57 +177,37 @@ def k_split_consumers() -> list[Box]:
     edge -- so ``kprod`` is gated out of LX whenever it selects that division
     (the compatibility gate, not the fixed pin)."""
     # producer: clean output menu; consumers read it split on the reduction axis.
-    producer = _buf("producer", [], {}, lifetime=(0, 3))
+    producer = _buf("producer", [], lifetime=(0, 3))
     # consumer menu: index 0 trivial, index 1 output-split-2, index 2 K-split-2.
     kmenu = [_trivial(), _osplit(2), _rsplit(2)]
     # producer's clean index 0 is compatible with the consumer's trivial (0,0) and
     # its K-split read (0,2): a K-split reading a clean parent via the ring.
-    c0 = _buf(
-        "kcons0",
-        ["producer"],
-        {"producer": [(0, 0), (0, 2)]},
-        lifetime=(1, 2),
-        menu=kmenu,
-    )
-    c1 = _buf(
-        "kcons1",
-        ["producer"],
-        {"producer": [(0, 0), (0, 2)]},
-        lifetime=(2, 3),
-        menu=kmenu,
-    )
+    c0 = _buf("kcons0", [(producer, [(0, 0), (0, 2)])], lifetime=(1, 2), menu=kmenu)
+    c1 = _buf("kcons1", [(producer, [(0, 0), (0, 2)])], lifetime=(2, 3), menu=kmenu)
     # kprod: a producer with a reduction-split menu entry. Its child edge only
     # carries a pair for its clean index 0, so choosing the reduction index (2)
     # leaves it with no compatible child pair -> gated out of LX.
-    kprod = _buf("kprod", [], {}, lifetime=(3, 5), menu=kmenu)
-    tail = _buf("ktail", ["kprod"], {"kprod": [(0, 0), (1, 1)]}, lifetime=(4, 5))
+    kprod = _buf("kprod", [], lifetime=(3, 5), menu=kmenu)
+    tail = _buf("ktail", [(kprod, [(0, 0), (1, 1)])], lifetime=(4, 5))
     return [producer, c0, c1, kprod, tail]
 
 
 def pinned_heavy() -> list[Box]:
     """Resident ops interleaved with several pinned buffers spanning distinct
     ``residency_reason`` values. Pins still gate neighbors via
-    ``cd_parent_matches`` and contribute always-HBM traffic."""
+    ``division_pairs`` and contribute always-HBM traffic."""
     reasons = ["extern kernel user", "mutation target", "graph output (no clone)"]
-    bufs = [_buf("head", [], {}, lifetime=(0, 1))]
-    prev = "head"
+    bufs = [_buf("head", [], lifetime=(0, 1))]
     t = 1
     for i in range(3):
         pin = _buf(
             f"pin{i}",
-            [prev],
-            {prev: _UNIFORM},
+            [(bufs[-1], _UNIFORM)],
             lifetime=(t, t + 2),
             residency_reason=reasons[i],
         )
-        cur = _buf(
-            f"res{i}",
-            [f"pin{i}"],
-            {f"pin{i}": _UNIFORM},
-            lifetime=(t + 1, t + 3),
-        )
+        cur = _buf(f"res{i}", [(pin, _UNIFORM)], lifetime=(t + 1, t + 3))
         bufs.extend([pin, cur])
-        prev = f"res{i}"
         t += 2
     return bufs
 
@@ -242,21 +216,17 @@ def big_chain() -> list[Box]:
     """~48 buffers across several regions -- compile-time-budget / burst-scaling
     exercise and a heavier determinism load."""
     bufs: list[Box] = []
-    prev_tail: str | None = None
     t = 0
     for r in range(8):
         for j in range(6):
-            name = f"g{r}_{j}"
-            if j == 0 and prev_tail is not None:
-                matches, parents = {prev_tail: _BOUNDARY}, [prev_tail]
+            if j == 0 and bufs:
+                parents = [(bufs[-1], _BOUNDARY)]
             elif j == 0:
-                matches, parents = {}, []
+                parents = []
             else:
-                p = f"g{r}_{j - 1}"
-                matches, parents = {p: _UNIFORM}, [p]
-            bufs.append(_buf(name, parents, matches, lifetime=(t, t + 3)))
+                parents = [(bufs[-1], _UNIFORM)]
+            bufs.append(_buf(f"g{r}_{j}", parents, lifetime=(t, t + 3)))
             t += 1
-        prev_tail = f"g{r}_5"
     return bufs
 
 

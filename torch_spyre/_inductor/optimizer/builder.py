@@ -14,9 +14,10 @@
 
 
 """How the allocator joins the boxes it built into a graph: reads become data
-edges, and in-place permissions name those edges."""
+edges, which carry the division pairs the residency gate admits, and in-place
+permissions name those edges."""
 
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Mapping, Sequence
 
 from torch_spyre._inductor.optimizer.graph import Box, DataEdge, InPort
 from torch_spyre._inductor.optimizer.nodes import InputNode
@@ -69,3 +70,25 @@ def set_in_place(child: Box, parents: Iterable[str]) -> None:
         return next((edge for edge in reads if not edge.drained), reads[0])
 
     child.in_place = tuple(read_of(name) for name in parents)
+
+
+def set_division_pairs(
+    child: Box, pairs: Mapping[str, Sequence[tuple[int, int]]]
+) -> None:
+    """Put each parent's ``(parent division, child division)`` pairs on every
+    read of it in ``child.parents()``. A parent ``pairs`` leaves out keeps
+    ``None``: the gate built no edge for it.
+
+    Raises ``RuntimeError`` for a name that is none of those reads: the pairs
+    are computed over the op's undrained reads, so that is a broken premise.
+    """
+    named = {edge.parent.name for edge in child.parents()}
+    for name in pairs:
+        if name not in named:
+            raise RuntimeError(
+                f"division pairs for {name}, which {child.name} does not read "
+                "before a drain"
+            )
+    for edge in child.parents():
+        if edge.parent.name in pairs:
+            edge.division_pairs = tuple((a, b) for a, b in pairs[edge.parent.name])

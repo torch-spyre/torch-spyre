@@ -58,7 +58,7 @@ from torch.testing._internal.common_utils import (
 from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 from torch.utils._ordered_set import OrderedSet
 from utils_inductor import mock_op_split_space
-from sog_boxes import box, graph_of
+from sog_boxes import box, edge, graph_of
 
 from torch_spyre._C import (
     DataFormats,
@@ -714,7 +714,7 @@ class TestRestickifyBarrierDeferredOnJointPath(unittest.TestCase):
     happened to leave on the op, not any division the joint solver could
     actually pick. On the joint path (``division_is_fixed=False``) that
     committed division may disagree with a perfectly compatible candidate the
-    solver's own ``cd_parent_matches``/``constrain_residency`` gate would
+    solver's own ``division_pairs``/``constrain_residency`` gate would
     later select, permanently barring a buffer the solver would otherwise
     place. The fixed-division (placement) path has no such downstream gate,
     so it must still apply the barrier up front.
@@ -4447,8 +4447,12 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             editor.change_graph_output.assert_called_once_with(storage_op, drain)
             # Why: the reader's edge on the storage admits the identical
             # slicings, and the solver committed one of them.
-            matches = built["consumer"].cd_parent_matches.get("plain")
-            self.assertEqual(matches, [(0, 0), (1, 1)])
+            (matches,) = [
+                edge.division_pairs
+                for edge in built["consumer"].parents()
+                if edge.parent.name == "plain"
+            ]
+            self.assertEqual(matches, ((0, 0), (1, 1)))
             self.assertIn(
                 (storage.chosen_division, solved["consumer"].chosen_division), matches
             )
@@ -4463,7 +4467,12 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             editor.push_allocation_with_clone.assert_not_called()
             editor.change_graph_output.assert_not_called()
             # Why: the reader's edge on the storage exists but admits no pair.
-            self.assertEqual(built["consumer"].cd_parent_matches.get("plain"), [])
+            (matches,) = [
+                edge.division_pairs
+                for edge in built["consumer"].parents()
+                if edge.parent.name == "plain"
+            ]
+            self.assertEqual(matches, ())
 
     def test_post_loop_all_reduce_reads_a_drain_of_the_resident_carry(self):
         """A carry reduced in place after its loop stays in LX.
@@ -4552,7 +4561,8 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             self.assertEqual(plan.post_loop_accesses, (all_reduce, wait, tail_op))
             self.assertIsNotNone(solved["plain"].address)
             for name in ("all_reduce", "wait", "tail"):
-                self.assertNotIn("plain", built[name].parents)
+                read = [edge.parent.name for edge in built[name].parents()]
+                self.assertNotIn("plain", read)
             # Live to its last access (tail), not to the graph exit.
             self.assertEqual(built["plain"].end_time, ops.index(tail_op) + 1)
             self.assertLess(built["plain"].end_time, len(ops))
@@ -4574,8 +4584,12 @@ class TestResidencyEdgeMatching(unittest.TestCase):
         with self.subTest("without a plan the all_reduce edge keeps it in HBM"):
             _plans, built, solved, editor_cls = run(with_plan=False)
             self.assertIsNone(solved["plain"].address)
-            self.assertIn("plain", built["all_reduce"].parents)
-            self.assertNotIn("plain", built["all_reduce"].cd_parent_matches)
+            pairs = {
+                edge.parent.name: edge.division_pairs
+                for edge in built["all_reduce"].parents()
+            }
+            self.assertIn("plain", pairs)
+            self.assertIsNone(pairs["plain"])
             editor_cls.return_value.replace_post_loop_accesses.assert_not_called()
 
     def test_a_returned_carry_reduced_in_place_drains_with_its_collective(self):
@@ -6759,8 +6773,8 @@ class TestResidencyEdgeInversion(unittest.TestCase):
                 size=1024,
                 uses=[1, 2],
                 core_divisions=[CoreDivisionAndTiling()],
-                parents=["p"],
             )
+            edge(parent, consumer)
             consumer.division_space = self._tiled_consumer_space({0: [2]})
             consumer.residency_edges = {"p": self._edge()}
             solver = SaCoOptimizingSolver(graph_of([parent, consumer], 1 << 30))

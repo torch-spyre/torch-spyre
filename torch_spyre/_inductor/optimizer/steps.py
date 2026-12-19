@@ -127,10 +127,10 @@ class Relayout(Step):
     ``core_divisions`` holds one division sliced that many ways, so the
     per-core footprint every engine derives through :meth:`per_core_size` is
     exactly that span. For a broadcast the copy therefore lives on the
-    consumer's cores while its source stays on fewer. ``parents`` is
-    deliberately empty: the source edge is a relayout coupling, not a
+    consumer's cores while its source stays on fewer. It has no data edge
+    (``parents()`` is empty): the source edge is a relayout coupling, not a
     slicing-match edge, and listing it would make engines that gate residency on
-    ``cd_parent_matches`` refuse the source outright.
+    ``division_pairs`` refuse the source outright.
     """
 
     relayout_parent: str = ""

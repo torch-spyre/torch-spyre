@@ -43,7 +43,11 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from torch_spyre._inductor.optimizer.builder import connect_reads, set_in_place
+from torch_spyre._inductor.optimizer.builder import (
+    connect_reads,
+    set_division_pairs,
+    set_in_place,
+)
 from torch_spyre._inductor.optimizer.graph import Box, BufferType
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 from sog_boxes import box
@@ -86,23 +90,29 @@ def _buf(d: dict) -> Box:
         first_use_is_read=d["first_use_is_read"],
         residency_reason=d["residency_reason"],
         core_divisions=[_cd(cd) for cd in d["core_divisions"]],
-        parents=list(d["parents"]),
-        cd_parent_matches={
-            p: [tuple(pair) for pair in pairs]
-            for p, pairs in d["cd_parent_matches"].items()
-        },
         boundary=boundary,
     )
 
 
 def _bufs(ds: list[dict]) -> list[Box]:
-    """The captured buffers, each joined to its in-place parents (a parent the
-    capture lacks is a source node outside it)."""
+    """The captured buffers, each joined to its parents with their division
+    pairs and to its in-place parents (a parent the capture lacks is a source
+    node outside it; an in-place parent that is no parent was read after a
+    drain)."""
     buffers = [_buf(d) for d in ds]
     nodes: dict[str, Box] = {b.name: b for b in buffers}
     for b, d in zip(buffers, ds):
-        connect_reads(b, d["in_place_parents"], nodes)
+        drained = [p for p in d["in_place_parents"] if p not in d["parents"]]
+        connect_reads(b, d["parents"], nodes)
+        connect_reads(b, drained, nodes, drained=drained)
         set_in_place(b, d["in_place_parents"])
+        set_division_pairs(
+            b,
+            {
+                p: [(pair[0], pair[1]) for pair in pairs]
+                for p, pairs in d["cd_parent_matches"].items()
+            },
+        )
     return buffers
 
 
