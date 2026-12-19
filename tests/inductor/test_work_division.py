@@ -48,6 +48,7 @@ from torch._inductor.ir import (
     Pointwise,
     Reduction,
     ReinterpretView,
+    Scan,
     StorageBox,
     TensorBox,
 )
@@ -110,6 +111,7 @@ from torch_spyre._inductor.optimizer.nodes import (
     ComputeNode,
     MatmulNode,
     OpaqueNode,
+    ScanNode,
     TopKNode,
 )
 from torch_spyre._inductor.optimizer.steps import Restickify
@@ -6155,6 +6157,52 @@ class TestTopKConstraints(unittest.TestCase):
         )
         self.assertEqual(splits[k], 8)
         self.assertEqual(splits[search], 1)
+
+
+class TestScanAxisUnsplit(unittest.TestCase):
+    """SCAN_AXIS_UNSPLIT keeps the dim a scan runs along on one core."""
+
+    def _split(self, scan_var, it_space):
+        node = ScanNode(name="scan_out", size=0, uses=[], scan_var=scan_var)
+        ctx = _make_context(
+            _computed_buffer((4, 8), name="scan_out"),
+            _tensor_dep("scan_out", (4, 8), tuple(it_space)),
+            it_space=it_space,
+        )
+        return rules_module.splits_while_stuck(
+            node, Restriction.SCAN_AXIS_UNSPLIT, ctx
+        )[1]
+
+    def test_a_scan_op_makes_a_scan_node_naming_its_dim(self):
+        scanned = _isym("scanned")
+        op = _computed_buffer((4, 8), name="scan_out")
+        op.data = MagicMock(spec=Scan)
+        with patch(
+            "torch_spyre._inductor.optimizer.nodes.find_scan_var",
+            return_value=scanned,
+        ):
+            node = rules_module.node_for_op(op)
+        self.assertIs(type(node), ScanNode)
+        self.assertEqual(node.scan_var, scanned)
+
+    def test_the_scanned_dim_is_pinned_to_one(self):
+        rows, scanned = _isym("rows"), _isym("scanned")
+        result = self._split(scanned, {rows: 4, scanned: 8})
+        self.assertEqual(result.allowed_splits, {scanned: frozenset({1})})
+
+    def test_a_scan_symbol_outside_the_iteration_space_is_unsupported(self):
+        rows = _isym("rows")
+        with self.assertRaisesRegex(
+            Unsupported,
+            r": scan_out \(scan\): scan symbol scanned is not in the iteration space",
+        ):
+            self._split(_isym("scanned"), {rows: 4})
+
+    def test_a_scan_that_could_not_name_its_dim_raises_when_the_rule_runs(self):
+        error = Unsupported("scan_out: scan with 2 scan dims")
+        with self.assertRaises(Unsupported) as raised:
+            self._split(error, {_isym("rows"): 4})
+        self.assertIs(raised.exception, error)
 
 
 class TestIndirectAccessSplitDomains(unittest.TestCase):
