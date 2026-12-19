@@ -2007,6 +2007,25 @@ def _bmm_fp32_out(x, y):
     return torch.bmm(x, y, out_dtype=torch.float32)
 
 
+def _compile_topk_counting_splits(fn, x, expect_split: bool):
+    """Run ``fn`` compiled on ``x`` and check whether topk took the split.
+
+    Caches are off so the decomposition is traced, not loaded.
+    """
+    from torch_spyre._inductor import decompositions
+
+    with (
+        torch._inductor.config.patch(force_disable_caches=True),
+        mock.patch.object(
+            decompositions, "_topk_split", wraps=decompositions._topk_split
+        ) as split,
+    ):
+        torch._dynamo.reset()
+        out = torch.compile(fn, dynamic=False)(x.to("spyre"))
+    assert split.called == expect_split, f"split taken: {split.called}"
+    return out
+
+
 class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
     torch.manual_seed(0xAFFE)  # seeds cached_randn/cached_xavier calls in PARAMS below
 
@@ -3255,6 +3274,17 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             "param_sets": {
                 "one_row_k50": (1, 50),
                 "rows8_k128": (8, 128),
+            },
+        },
+        ("test_topk_split_gate", "test_topk_split_gate"): {
+            "param_sets": {
+                # Each pair straddles the shortest dim the split pays off on.
+                "one_row_short": (1, 32768, False),
+                "one_row_long": (1, 65536, True),
+                "rows4_short": (4, 8192, False),
+                "rows4_long": (4, 16384, True),
+                "rows16_short": (16, 16384, False),
+                "rows16_long": (16, 32768, True),
             },
         },
         ("test_topk_one_row_upcast", "test_topk_of_upcast_one_row"): {
@@ -15920,10 +15950,25 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             values, indices = torch.topk(x, k, dim=-1)
             return values, indices.to(torch.int64)
 
-        values, indices = torch.compile(fn, dynamic=False)(x.to("spyre"))
+        values, indices = _compile_topk_counting_splits(fn, x, expect_split=True)
         want = torch.sort(x, dim=-1, descending=True, stable=True)
         assert torch.equal(values.cpu(), want.values[:, :k])
         assert torch.equal(indices.cpu(), want.indices[:, :k])
+
+    def test_topk_split_gate(self, rows: int, n: int, expect_split: bool):
+        # The split runs only from the dim length where it is faster, and either
+        # way the result matches CPU.
+        k = 64
+        x = torch.randn(rows, n, generator=torch.Generator().manual_seed(rows + n))
+
+        def fn(x):
+            values, indices = torch.topk(x, k, dim=-1)
+            return values, indices.to(torch.int64)
+
+        values, indices = _compile_topk_counting_splits(fn, x, expect_split)
+        want = torch.topk(x, k, dim=-1)
+        assert torch.equal(values.cpu(), want.values)
+        assert torch.equal(indices.cpu(), want.indices)
 
     def test_topk_of_upcast_one_row(self, shape):
         # With one row the topk's reduced stick can move only onto the size-1 dim,

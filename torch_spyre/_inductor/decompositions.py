@@ -1927,10 +1927,18 @@ def _topk_peel(
     return values, indices
 
 
-# Shortest chunk worth splitting into: below it, the extra copies and the merge cost
-# more than the scan saves.
-# TODO: measure the crossover; the shortest chunk timed is 8,192 (one row of 131,072).
-TOPK_SPLIT_MIN_CHUNK = 4096
+def _topk_split_min_dim(rows: int) -> int:
+    """Shortest search dim a split of ``rows`` rows pays off on.
+
+    Below it, the copies and the second stage cost more than the scan they save.
+    Measured on float32 at k=32 and k=128 with 32 cores. One row also pays for the
+    row padded on, and 16 rows stack only two chunks, so both need a longer dim.
+    """
+    if rows == 1:
+        return 65536
+    if rows >= 16:
+        return 32768
+    return 16384
 
 
 def _topk_split_chunks(input: torch.Tensor, k: int, dim: int) -> int:
@@ -1938,8 +1946,8 @@ def _topk_split_chunks(input: torch.Tensor, k: int, dim: int) -> int:
 
     topk splits k across cores and its rows lie on the stick, so a few rows leave
     the stick mostly empty while every core scans the whole search dim. Cutting
-    the dim into ``chunks`` pieces stacked as rows fills the stick: one row of
-    131,072 fp32 at k=128 takes 4.5 ms split in 16, 12 ms whole.
+    the dim into ``chunks`` pieces stacked as rows fills the stick: two rows of
+    131,072 fp32 at k=128 take 1.9 ms split in 16, 12 ms whole.
     """
     if input.dim() != 2 or dim != 1 or k > TOPK_MAX_K:
         return 0
@@ -1962,7 +1970,8 @@ def _topk_split_chunks(input: torch.Tensor, k: int, dim: int) -> int:
         or not legal_topk_k_splits(split_k)
         or chunks < 2
         or n % (chunks * lanes)
-        or n // chunks < max(split_k, TOPK_SPLIT_MIN_CHUNK)
+        or n // chunks < split_k
+        or n < _topk_split_min_dim(rows)
     ):
         return 0
     return chunks
@@ -2003,8 +2012,8 @@ def _topk_split(
     )
     values = torch.ops.spyre.topkvalue(stacked, k, 1)
     indices = torch.ops.spyre.topkindex(stacked, k, 1)
-    # Restickify padding cannot pad a cat output, so the candidates are copied
-    # into buffers of their own.
+    # TODO(#7352): rank the cat output in place; restickify padding cannot pad a
+    # cat output, so the candidates are copied into buffers of their own.
     cand_values = torch.ops.spyre.copy(
         torch.cat([values[c * rows : (c + 1) * rows] for c in range(chunks)], 1)
     )
