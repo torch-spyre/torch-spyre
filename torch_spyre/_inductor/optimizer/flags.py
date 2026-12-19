@@ -44,6 +44,8 @@ class Restriction(Flag):
     # unsplit, or split only to more outputs per core than the pad
     PADDED_CONV_SPATIAL = auto()  # a padded depthwise conv's channel and padded
     # output spatial dims stay unsplit
+    MULTI_AXIS_REDUCTION_UNSPLIT = auto()  # a plain reduction over several axes
+    # splits none of them; a cross-shard ring reduction only its shard dim
     INDIRECT_ACCESS = auto()  # a gather table's or scatter destination's data dims
     # stay unsplit, as does an entry dim whose last index stick is partial
 
