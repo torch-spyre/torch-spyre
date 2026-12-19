@@ -4439,9 +4439,13 @@ def spyre_cumsum(
     # A shift of n already covers the whole scan, so stop there.
     offset = 1
     while offset < n:
-        sliced = torch.ops.aten.slice.Tensor(result, -2, 0, n - offset)
-        # pad takes two values per dim, innermost first; this left-pads dim -2.
-        shifted = torch.ops.aten.constant_pad_nd(sliced, [0, 0, offset, 0], 0)
+        # Pad the whole result and keep its first n rows, rather than slice
+        # n - offset rows and pad them: the backend splits a copy into chunks by
+        # divisors of its row count, and n - offset can have none that fit LX
+        # (2**17 - 1 is prime). pad takes two values per dim, innermost first;
+        # this left-pads dim -2.
+        padded = torch.ops.aten.constant_pad_nd(result, [0, 0, offset, 0], 0)
+        shifted = torch.ops.aten.slice.Tensor(padded, -2, 0, n)
         result = result + shifted
         offset *= 2
     return result.squeeze(-1) if rank1 else result.transpose(dim, -2)

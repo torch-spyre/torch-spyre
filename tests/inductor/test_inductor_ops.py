@@ -411,6 +411,10 @@ CUMSUM_PARAM_SETS = {
     # 5-D
     "5d_dim_0_fp32": (0, cached_randn((4, 2, 3, 4, 32), dtype=torch.float32)),
     "5d_dim_2_fp32": (2, cached_randn((2, 3, 9, 4, 32), dtype=torch.float32)),
+    # Long scans: a shift by 1 or 2 that copied n - 1 or n - 2 rows would copy
+    # 2**17 - 1 or 2 * 75967, which have no divisor that fits LX.
+    "2d_dim_1_fp32_n131072": (1, cached_randn((2, 131072), dtype=torch.float32)),
+    "2d_dim_1_fp32_n151936": (1, cached_randn((2, 151936), dtype=torch.float32)),
     "5d_dim_neg1_fp32": (-1, cached_randn((2, 3, 4, 5, 32), dtype=torch.float32)),
     "5d_dim_neg2_fp32": (-2, cached_randn((2, 3, 4, 32, 5), dtype=torch.float32)),
     # fp32, n not a stick multiple
