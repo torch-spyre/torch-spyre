@@ -23,6 +23,7 @@ Invariants checked:
 - Consistency: device_coordinates symbols <= iteration_space keys
 - Array: len(device_coordinates) == len(device_size) per TensorArg
 - Op-specific: matmul arg counts, reduction flag consistency
+- Indirect: an index tensor is read in STANDARD order
 - Tiling: tiled_symbols entries <= iteration_space keys
 - LoopSpec: non-empty body, positive count
 """
@@ -53,6 +54,7 @@ from .op_spec import (
     UnimplementedOp,
     is_lx_relayout_identity,
 )
+from .padding import stick_reduction_reads_padding, write_group_elems
 
 logger = get_inductor_logger("op_spec_validation")
 
@@ -117,6 +119,9 @@ BINARY_OPS = frozenset(
         "sub",
         "mul",
         "muli32toi32",
+        "bitwiseand",
+        "bitwiseor",
+        "bitwisexor",
         "realdiv",
         "maximum",
         "minimum",
@@ -221,6 +226,49 @@ def validate_op_specs(
             )
 
 
+def check_staggered_stick_reduction(op_spec: OpSpec, stage: str) -> None:
+    """A reduction over a staggered stick dim must read only its live lanes.
+
+    A staggered arrangement interleaves runs of 4 elements within each write group
+    of 64, and the backend masks one tail interval, so only an extent within 4 of a
+    multiple of 64 leaves the padding at the end (``stick_reduction_reads_padding``).
+    ``insert_ea_shuffle`` shuffles each operand that would read padding to STANDARD
+    first, so this holds for every reduction it recognizes.
+
+    ``simplify_op_spec`` calls this on every op, whatever ``SPYRE_VALIDATE_OP_SPECS``
+    says, as a wrong result would be silent. ``validate_op_specs`` would be too late:
+    by then ``_adjust_for_staggered_ea`` may have rounded a stick extent up to whole
+    write groups, hiding a partial last group.
+    """
+    if not op_spec.is_reduction:
+        return
+    output_vars = set().union(
+        *(coord.free_symbols for coord in op_spec.args[-1].device_coordinates)
+    )
+    for arg in op_spec.args[:-1]:
+        stick_vars = arg.device_coordinates[-1].free_symbols
+        if len(stick_vars) != 1:
+            continue
+        (stick_var,) = stick_vars
+        if stick_var in output_vars or stick_var not in op_spec.iteration_space:
+            continue
+        extent = sympy.sympify(op_spec.iteration_space[stick_var][0])
+        if extent.is_Integer and stick_reduction_reads_padding(
+            arg.element_arrangement, arg.device_size[-1], int(extent)
+        ):
+            group_elems = write_group_elems(
+                {arg.element_arrangement}, [arg.device_size[-1]]
+            )
+            raise OpSpecValidationError(
+                op_spec,
+                "a reduction over a staggered stick dim reads padding lanes",
+                f"{op_spec.op} over a stick dim of {extent} elements of a "
+                f"{arg.element_arrangement.name} input, which holds them in "
+                f"groups of {group_elems}",
+                stage,
+            )
+
+
 def _validate_loop_spec(loop: LoopSpec, stage: str, loop_depth: int) -> None:
     """Validate a LoopSpec and recurse into its body."""
     if not loop.body:
@@ -258,6 +306,7 @@ def _validate_op_spec(op_spec: OpSpec, stage: str, loop_depth: int) -> None:
     _check_symbol_consistency(op_spec, stage)
     _check_tiled_symbols(op_spec, stage, loop_depth)
     _check_stick_constraints(op_spec, stage)
+    _check_index_arrangement(op_spec, stage)
     _check_completed_reduction_route(op_spec, stage)
     _check_op_specific_constraints(op_spec, stage)
     _check_scan_constraints(op_spec, stage)
@@ -730,6 +779,30 @@ def _indirect_index_tensor_names(op_spec: OpSpec) -> set[str]:
                     if isinstance(node, IndirectAccess):
                         names.add(str(node.args[0]))
     return names
+
+
+def _check_index_arrangement(op_spec: OpSpec, stage: str) -> None:
+    """The index tensor of an indirect access must be in STANDARD order.
+
+    A gather or scatter reads its index element by element as an address, so a
+    staggered index gives each position another position's index.
+    ``insert_ea_shuffle`` shuffles a staggered index to STANDARD first, so this
+    holds for every index it sees.
+    """
+    if stage != STICK_STAGE:
+        return
+    index_tensor_names = _indirect_index_tensor_names(op_spec)
+    for arg in op_spec.args:
+        if (
+            arg.name in index_tensor_names
+            and arg.element_arrangement in constants.STAGGERED_EAS
+        ):
+            raise OpSpecValidationError(
+                op_spec,
+                "an indirect access reads a staggered index",
+                f"index {arg.name} is {arg.element_arrangement.name}",
+                stage,
+            )
 
 
 def _check_stick_constraints(op_spec: OpSpec, stage: str) -> None:

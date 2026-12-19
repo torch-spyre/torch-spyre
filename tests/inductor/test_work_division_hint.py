@@ -43,6 +43,7 @@ from torch._inductor.ir import NoneLayout
 from torch._inductor.utils import run_and_get_code, InputType
 
 from torch_spyre._inductor import config, spyre_hint
+from torch_spyre._inductor.propagate_hints import get_op_hints
 from torch_spyre._inductor.loop_queries import LoopProgram
 import torch_spyre._inductor.core_mapping as core_mapping_module
 import torch_spyre._inductor.pass_utils as pass_utils_module
@@ -690,6 +691,54 @@ class TestNamedWorkDivisionHint(InductorTestCase):
             )
         self.assertIn("LoopSpec(", source_codes[0])
         self._assert_user_hint_logged()
+
+    @config.patch(
+        {
+            "bundle_symbolic_args": True,
+            "lx_planning": True,
+            "allow_all_ops_in_lx_planning": True,
+            "sencores": 8,
+        }
+    )
+    def test_spyre_hint_inside_for_each_tile_body_reaches_work_division(self):
+        # #5080: the op inside the body also has the loop's while_loop node among
+        # its origins, whose meta["custom"] holds only the scan snapshot stamp.
+        M, N = 128, 128
+        x = torch.randn(M, N, dtype=torch.float16).to("spyre")
+        _declare_tensor_dim("M", M)
+        _declare_tensor_dim("N", N)
+        _name_tensor_dims(x, ["M", "N"])
+
+        def fn(x):
+            def body(_, ops):
+                (x_tile,) = ops
+                with spyre_hint(work_div={"N": 2}):
+                    return None, torch.abs(x_tile)
+
+            _, out = for_each_tile(body, (x,), dims=(0,), tile_size=M // 4, out_dim=0)
+            return out
+
+        with (
+            mock_patch(_LAUNCH_JOBPLAN),
+            mock_patch(_PREPARE_KERNEL),
+            mock_backend_compiler(),
+        ):
+            _, source_codes = run_and_get_code(
+                torch.compile(fn, dynamic=False, fullgraph=True), x
+            )
+        self.assertIn("LoopSpec(", source_codes[0])
+        self._assert_user_hint_logged()
+
+    def test_get_op_hints_skips_an_origin_without_hints(self):
+        stamp = SimpleNamespace(meta={"custom": {"spyre_scan_snapshot_seq": 0}})
+        hinted = SimpleNamespace(meta={"custom": {"_hint_3": {"work_div": {"N": 2}}}})
+        bare = SimpleNamespace(meta={})
+
+        self.assertEqual(
+            get_op_hints(SimpleNamespace(origins=[stamp, bare, hinted])),
+            {3: {"work_div": {"N": 2}}},
+        )
+        self.assertEqual(get_op_hints(SimpleNamespace(origins=[stamp, bare])), {})
 
     @config.patch({"sencores": 8})
     def test_non_divisible_split_raises(self):
@@ -1343,13 +1392,24 @@ def test_movement_rule_reads_the_owner_maps(
             {_LOOP: 8},
             "ownership mismatch",
         ),
-        # A direct axis beyond the exact proof cap is a limit.
+        # A direct axis that must be proved value by value is a limit beyond
+        # the exact proof cap.
         (
             _view({0: 2}, {0: floor(_CORE_ID / 4)}, 8),
-            (65538,),
-            (_LOOP,),
-            {_LOOP: 65538},
-            "proof limit.*65538.*65536",
+            (65544,),
+            (Mod(_LOOP + 4 * Mod(_LOOP, 4), 65544),),
+            {_LOOP: 65544},
+            "proof limit.*65544.*65536",
+        ),
+        # A quotient/remainder coordinate is bounded from partition endpoints,
+        # so the cap does not apply: the clone of an [8, 262144] fp32 input
+        # under the 32-way stick split its readers accepted (issue #7013).
+        (
+            _view({0: 32}, {0: Mod(_CORE_ID, 32)}, 32),
+            (8192, 8, 32),
+            (floor(_LOOP / 32), _FUSED, Mod(_LOOP, 32)),
+            {_FUSED: 8, _LOOP: 262144},
+            {_LOOP: 32},
         ),
     ],
 )
@@ -2465,6 +2525,15 @@ def _compile_with_lx_copies(fn, args, *, cores, **config_overrides):
         (32, 64, 128, 32, 512, {"K": 2, "M": 4}, "mm2", {"P": 8}),
         # More consumer cores than the producer has.
         (32, 64, 128, 64, 64, {"K": 2, "M": 4}, "add", {"M": 16}),
+        # Every consumer core reads all finished pieces: fan-in is the number
+        # of finishing cores, 9 to 12. The completed-reduction route has no
+        # fan-in cap. These rows keep it from inheriting the ordinary
+        # relayout cap of 8. The #7055 failure needs a second split
+        # destination axis, so at least 40 producer cores: not planned here.
+        (18, 144, 128, 32, 1152, {"K": 2, "M": 9}, "mm2", {"P": 18}),
+        (20, 160, 128, 32, 1280, {"K": 2, "M": 10}, "mm2", {"P": 20}),
+        (22, 176, 128, 32, 1408, {"K": 2, "M": 11}, "mm2", {"P": 22}),
+        (24, 192, 128, 32, 1536, {"K": 2, "M": 12}, "mm2", {"P": 24}),
     ],
     # A consumer that gathers every finished piece onto one core is no longer
     # listed: the co-optimizing solver prices that copy above the single HBM
@@ -2485,6 +2554,10 @@ def _compile_with_lx_copies(fn, args, *, cores, **config_overrides):
         "producer-on-8-of-32-fewer-cores",
         "producer-on-8-of-32-replicated",
         "producer-on-8-of-32-more-cores",
+        "fan-in-9-of-18",
+        "fan-in-10-of-20",
+        "fan-in-11-of-22",
+        "fan-in-12-of-24",
     ],
 )
 def test_split_k_result_reaches_a_consumer_on_other_cores(
@@ -3502,7 +3575,7 @@ def test_candidate_division_reduction_follows_the_ownership_policy(k_fast):
         iter_space=(m, n, k),
         write_index=128 * m + n,
         stick_host_stride=1,
-        k_fast=k_fast,
+        k_fast_indexed=frozenset({m, n}) if k_fast else None,
     )
     reduction = pass_utils_module.completed_reduction_for_splits(
         prep, {m: 2, n: 4, k: 4}, 32

@@ -18,6 +18,7 @@ import math
 from contextlib import contextmanager
 from contextvars import ContextVar
 import dataclasses
+import functools
 from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
@@ -58,7 +59,7 @@ from torch._inductor.ir import (
 from torch._inductor.ops_handler import DefaultHandler, WrapperHandler
 from torch._inductor.scheduler import SchedulerNode
 from torch._inductor.graph import GraphLowering
-from torch._inductor.utils import sympy_subs
+from torch._inductor.utils import sympy_index_symbol, sympy_subs
 from torch.utils._sympy.functions import FloorDiv
 from torch._inductor.dependencies import (
     MemoryDep,
@@ -92,6 +93,7 @@ from .constants import (
     INDEX_MASKING_OPS,
     INDIRECT_RELAYOUT_ATTR,
     K_FAST_REDUCTION_OPS,
+    K_FAST_TOPK_OPS,
     MATMUL_REDUCTION_OPS,
     REDUCTIONS_NON_STICK_DIM_ONLY,
     RESTICKIFY_SUPPORTED_DEVICE_DTYPES,
@@ -99,7 +101,13 @@ from .constants import (
 )
 from .ir import FixedTiledLayout, SpyreConstantFallback
 from .logging_utils import get_inductor_logger, warn_once
-from .loop_facts import enclosing_loops, is_looped, shared_loop_depth
+from .loop_facts import (
+    enclosing_loops,
+    is_looped,
+    loop_term,
+    loop_variables,
+    shared_loop_depth,
+)
 from .loop_node import LoopNode, OpsView, all_ops, record_member, replace_op
 from .pass_counters import (
     COUNTERS,
@@ -161,6 +169,9 @@ _SPYRE_METADATA_ATTRS = (
     # passes find them by this tag, and must still see it after any
     # rebuild of the buffer (e.g. when its input is redirected).
     "ea_shuffle",
+    # Marks a copy of a bool that unify_bool_formats widened to fp32 for a loop carry;
+    # propagate_spyre_tensor_layouts restores its element order.
+    "_bool_carry_widened",
     # Marks the relayout copy that feeds a gather; span-overflow planning finds
     # the copy by this tag, so a rebuild of it must keep the tag.
     INDIRECT_RELAYOUT_ATTR,
@@ -1424,25 +1435,14 @@ def op_out_coords(op: ComputedBuffer) -> list[sympy.Expr]:
     """Return host coordinates for the output dep of a ComputedBuffer."""
     output_dep = next(iter(op.get_read_writes().writes))
     eff = _effective_output_layout(op)
-    sizes = indirect_sizes_from_op(op)
+    sizes = indirect_info_from_op(op).layout_side.sizes
 
-    # Only fold in a loop var's range when this dep's own index actually
-    # carries that var: merging unconditionally would turn `sizes=None` --
-    # a Scatter op's deliberate "I can't size the scatter-row symbol, skip
-    # unknowns silently" signal (see indirect_sizes_from_op /
-    # _build_indirect_store_subs) -- into a real-but-incomplete dict the
-    # moment for_each_tile stamps a dim_hints loop var onto the op, even
-    # when that var plays no part in THIS op's write index. compute_coordinates
-    # then raises Unsupported for the still-unresolved scatter symbol instead
-    # of skipping it, e.g. an index_copy write whose destination row is a
-    # loaded, data-dependent position (tmp0) rather than an affine function
-    # of the spliced loop var.
-    # This covers only the case where the write index carries no OTHER
-    # unresolved symbol besides the loop var: a write index carrying both
-    # the loop var and a data-dependent row (e.g. a scattered index_copy
-    # whose destination mixes a loaded position with the spliced loop var)
-    # would still leave sizes incomplete and hit the same Unsupported path
-    # this fix avoids for the loop-var-only case.
+    # A WhileLoop-splice loop var (for_each_tile's dim_hints) is folded into
+    # the write index without being a ``ranges`` key, so its range must be
+    # supplied here. Only add the vars this write index actually carries:
+    # turning ``sizes=None`` (no indirect access, so unknown symbols are
+    # skipped) into a dict makes compute_coordinates strict about every other
+    # symbol in the index.
     loop_var_ranges = loop_var_ranges_from_dim_hints(op)
     if loop_var_ranges:
         free_syms = output_dep.index.free_symbols
@@ -1562,51 +1562,304 @@ def identity_load(
     return name, sympy.sympify(index), indices
 
 
-def _scatter_index_buf_names_ordered(op: ComputedBuffer) -> list[str]:
-    """Read scatter index dependencies through the indexer, including wrapped ones.
+class _ScatterIndexLoad:
+    """Opaque token for the index buffers an ``output_indexer`` value reads.
 
-    Requires an active ``V.graph``: indirect indexers consult its ``sizevars``.
+    ``names`` are the index buffers the value was computed from, in first-load
+    order. ``index`` is the access when the value is one load (possibly
+    converted, see ``_ScatterIndexRecorder.VALUE_PRESERVING_OPS``) and None when
+    it combines several loads, of one buffer or more.
     """
-    from torch._inductor.dependencies import extract_read_writes
+
+    def __init__(self, names: tuple[str, ...], index: Any):
+        self.names = names
+        self.index = index
+
+    def access(self) -> "tuple[str, Any] | None":
+        """(buffer, index) of the single load this value is, or None."""
+        if len(self.names) == 1 and self.index is not None:
+            return self.names[0], self.index
+        return None
+
+
+class _ScatterIndexRecorder:
+    """Records each ``indirect_indexing()`` in ``output_indexer``, in call order.
+
+    The store-side twin of ``_IndirectIndexFinder``. Inductor's scatter
+    lowerings (``index_put_``, ``scatter``, ``index_copy``) call
+    ``ops.indirect_indexing(index_loader(idx), size)`` inside
+    ``output_indexer``, once per index tensor in index position order. Each
+    call is recorded as (index_value, size) at the call itself, so the buffer
+    and the size of one index are never paired with another index's. ``size``
+    is kept raw: resolving it (``indirect_index_range``) can raise for a
+    symbolic extent, which a caller that only needs the index buffers must not
+    hit. ``index_value`` is None when the index reads no buffer.
+
+    ``index_loader`` may be an unrealized pointwise, so the loaded value can
+    pass through ops on its way in. A conversion keeps it the same load; any
+    other op makes it a computed value that still names every buffer it read
+    but no longer claims a single access.
+    """
+
+    VALUE_PRESERVING_OPS = frozenset({"to_dtype", "to_dtype_bitcast", "identity"})
+
+    def __init__(self):
+        from torch._inductor.ops_handler import MockHandler
+
+        self._mock = MockHandler()
+        self.calls: list[tuple[_ScatterIndexLoad | None, Any]] = []
+
+    def load(self, name: str, index):
+        return _ScatterIndexLoad((name,), index)
+
+    def indirect_indexing(self, index_var, size, check=True, wrap_neg=True):
+        load = index_var if isinstance(index_var, _ScatterIndexLoad) else None
+        self.calls.append((load, size))
+        return sympy.S.Zero
+
+    def __getattr__(self, attr):
+        mock_op = getattr(self._mock, attr)
+
+        def op(*args, **kwargs):
+            tokens = [
+                a for a in (*args, *kwargs.values()) if isinstance(a, _ScatterIndexLoad)
+            ]
+            if not tokens:
+                return mock_op(*args, **kwargs)
+            if (
+                attr in self.VALUE_PRESERVING_OPS
+                and len(tokens) == 1
+                and args
+                and args[0] is tokens[0]
+            ):
+                return tokens[0]
+            names = tuple(dict.fromkeys(n for t in tokens for n in t.names))
+            return _ScatterIndexLoad(names, None)
+
+        return op
+
+
+def _scatter_index_calls(
+    op: ComputedBuffer,
+) -> "list[tuple[_ScatterIndexLoad | None, Any]]":
+    """Re-execute ``output_indexer`` once; return its indirect_indexing() calls.
+
+    One (index_value, raw_size) entry per call, in call (index position) order.
+    Each call is its own symbol in the op's write index, even when two calls
+    load the same buffer at the same index. Returns [] for a non-Scatter op.
+    """
+    from torch._inductor.virtualized import V as _V
 
     if not isinstance(op.data, Scatter):
         return []
-    rw = extract_read_writes(op.data.output_indexer, op.data.ranges, normalize=False)
-    return [dep.name for dep in rw.reads if isinstance(dep, MemoryDep)]
+    recorder = _ScatterIndexRecorder()
+    (index_vars,) = op.data.inner_fn_args()
+    with _V.set_ops_handler(recorder):
+        op.data.output_indexer(index_vars)
+    return recorder.calls
 
 
-def _find_scatter_index_buf_names(op: ComputedBuffer) -> set[str]:
-    """Return names of deps whose loaded values are used as indices in scatter output_indexer."""
-    return set(_scatter_index_buf_names_ordered(op))
-
-
-def _build_indirect_store_subs(
+def _scatter_index_access(
     op: ComputedBuffer,
-) -> "tuple[dict[sympy.Symbol, sympy.Expr], dict[sympy.Symbol, int] | None]":
-    """Map indirect symbols in scatter writes to (IndexedBase subs, sizes).
+    load: "_ScatterIndexLoad | None",
+    reads: "list[MemoryDep]",
+) -> "tuple[str, sympy.Expr] | None":
+    """(buffer, index in ``reads``' variables) of a scatter index, or None.
 
-    For Scatter ops, the scatter indices are loop vars in write_dep.index.
-    Identify which loop vars come from scatter index buffers by extracting
-    those buffers and seeing which symbols appear in their index expressions.
-    Returns ({sym: IndexedBase[...]}, None) -- sizes is always None since the
-    scattered-dim size isn't recoverable from op alone; see compute_coordinates,
-    which treats sizes=None as "skip unknown symbols silently."
+    None when the index is not a single load. The recorder sees the load in
+    ``inner_fn_args`` variables and the deps use their own, so when the buffer
+    is read more than once the recorded index is renamed positionally and
+    matched against those reads. If none matches (dependency extraction
+    simplified it), the access is not guessed.
+    """
+    access = None if load is None else load.access()
+    if access is None:
+        return None
+    name, index = access
+    candidates = [d for d in reads if d.name == name]
+    if len(candidates) == 1:
+        return name, candidates[0].index
+    (index_vars,) = op.data.inner_fn_args()
+    renamed = sympy_subs(
+        sympy.sympify(index),
+        {v: sympy_index_symbol(f"d{i}") for i, v in enumerate(index_vars)},
+    )
+    for d in candidates:
+        if d.index == renamed:
+            return name, d.index
+    return None
 
-    "Not a loop range key" is this function's only evidence that a write
-    symbol is a runtime-chosen scatter row, and a WhileLoop-splice loop_var
-    (e.g. ``u0``, see wsr/for_each_tile_lowering.py's
-    ``_synthesize_dim_hints_for_group``) breaks that inference: it is
-    deliberately folded into the write index without ever being a
-    ``dep.ranges`` key, so it looked exactly like a scatter row. That made
-    ``_shared_indirect_coords`` treat an ordinary tile-advancing spliced
-    write as a scatter destination and then fail in
-    ``compute_coordinates``/work-division with "indirect symbol u0 not found
-    in indirect_sizes {}". Exclude those symbols explicitly, the same way
-    ``concretize_index`` already excludes them from its own
-    "not a loop var, therefore a size symbol" inference.
+
+@dataclass(frozen=True)
+class IndirectSymbol:
+    """How one indirect symbol of an IndirectSide is chosen.
+
+    ``access`` is the index-buffer load that chooses it, ``IndexedBase(buf)[index]``
+    with ``index`` in the op's dependency variables. It is None when the symbol
+    is not chosen by one load: a computed scatter index (``rows[r] + offs[c]``,
+    an ``index_expr``), or a scatter symbol that could not be paired with its
+    ``indirect_indexing()`` call.
+    """
+
+    access: sympy.Indexed | None
+    # Raw ``indirect_indexing()`` size argument, resolved by IndirectSide.sizes
+    # (``indirect_index_range``); None when no size was recorded.
+    _raw_size: Any = field(default=None, repr=False)
+
+
+@dataclass(frozen=True, eq=False)
+class IndirectSide:
+    """One side of an op's indirect access: its indirect reads, or its scatter write.
+
+    ``present`` says whether the side has any indirect access at all.
+    ``symbols`` maps each indirect symbol, in index position order, to how it
+    is chosen. ``names`` are the index buffers: for a scatter they include every
+    buffer a computed index reads, even when no symbol has an exact access. A
+    side can be present without symbols: a gather whose index buffer the
+    re-execution could not identify.
+
+    Test ``side.present`` for an indirect access or ``side.symbols`` for known
+    symbols. The side object itself is always truthy, including an empty side.
+
+    The sizes are resolved only when ``sizes`` is read, so a caller that needs
+    only names or markers never hits a size refusal.
+    """
+
+    present: bool = False
+    symbols: "Mapping[sympy.Symbol, IndirectSymbol]" = field(default_factory=dict)
+    names: frozenset[str] = frozenset()
+    # Set when the symbols cannot be sized at all; ``sizes`` raises with it.
+    _unsized_reason: str | None = field(default=None, repr=False)
+
+    @property
+    def markers(self) -> "dict[sympy.Symbol, sympy.Expr]":
+        """``{sym: IndirectAccess(index_buf)}`` for every symbol, for substitution.
+
+        A symbol with no exact access is marked with a placeholder buffer name,
+        ``scatter_idx_<position>``, which names no real buffer: ask ``names``,
+        not the markers, which buffers are index buffers.
+        """
+        return {
+            sym: IndirectAccess(
+                sympy.Symbol(
+                    f"scatter_idx_{i}" if s.access is None else s.access.base.name
+                )
+            )
+            for i, (sym, s) in enumerate(self.symbols.items())
+        }
+
+    @functools.cached_property
+    def sizes(self) -> "dict[sympy.Symbol, int] | None":
+        """``{sym: valid range}`` from each symbol's ``indirect_indexing()`` call.
+
+        The three states, which the coordinate helpers treat differently:
+
+        * None when the side has no indirect access; ``compute_coordinates``
+          then skips unknown symbols silently.
+        * A dict, possibly missing symbols or empty, for a side that is present:
+          a gather whose index buffer or size was not recovered has no entry, and
+          ``compute_coordinates`` raises Unsupported for that unknown symbol.
+        * Raises Unsupported for scatter symbols that cannot be paired with their
+          calls: a planner given None would silently drop the row from the
+          coordinates and treat the destination's runtime-chosen dims as free to
+          split. It also raises for a symbolic extent without a declared maximum
+          (``indirect_index_range``).
+
+        The symbols are those of ``op.get_read_writes()``: pass these sizes only
+        with that op's own deps, not a scheduler node's renormalized ones.
+        """
+        if not self.present:
+            return None
+        if self._unsized_reason is not None:
+            raise Unsupported(self._unsized_reason)
+        return {
+            sym: indirect_index_range(s._raw_size)
+            for sym, s in self.symbols.items()
+            if s._raw_size is not None
+        }
+
+
+@dataclass(frozen=True, eq=False)
+class IndirectInfo:
+    """The indirect accesses of a ComputedBuffer (pre-scheduler).
+
+    ``load`` covers the indirect reads (gathers) and ``store`` the scatter
+    write. Each side is computed on first access, by re-executing ``inner_fn``
+    or ``output_indexer`` under the current ``V.graph``, and then cached.
+
+    This is an analysis of one unchanged op in one graph context, not a
+    snapshot: keep it local to one query, read it while the graph that holds
+    the op is the current ``V.graph``, and build a new one after the op or its
+    inputs are rewritten. A retained object could otherwise combine a side read
+    before a rewrite with a side read after it.
+    """
+
+    _op: "ComputedBuffer | None" = None
+
+    @functools.cached_property
+    def load(self) -> IndirectSide:
+        return IndirectSide() if self._op is None else _indirect_load_side(self._op)
+
+    @functools.cached_property
+    def store(self) -> IndirectSide:
+        return IndirectSide() if self._op is None else _indirect_store_side(self._op)
+
+    @property
+    def layout_side(self) -> IndirectSide:
+        """The side layout passes describe the op by.
+
+        The write of a Scatter, the reads of any other op. This is a layout
+        policy, not the op's whole indirect access: a scatter's indirect reads
+        are on ``load``, so ``layout_side.names`` is not every index buffer of a
+        scatter. Ask ``load`` or ``store`` when the access is known, and
+        ``names`` for every index buffer.
+        """
+        is_scatter = self._op is not None and isinstance(self._op.data, Scatter)
+        return self.store if is_scatter else self.load
+
+    @property
+    def names(self) -> frozenset[str]:
+        """The index buffers of both sides."""
+        return self.load.names | self.store.names
+
+    @property
+    def markers(self) -> "dict[sympy.Symbol, sympy.Expr]":
+        """IndirectAccess markers of both sides, for the work division planner."""
+        return {**self.load.markers, **self.store.markers}
+
+
+def indirect_info_from_op(op: "ComputedBuffer | None") -> IndirectInfo:
+    """The indirect accesses of ``op``; see IndirectInfo.
+
+    ``op=None`` (no ComputedBuffer) gives an info whose sides are both empty.
+    """
+    return IndirectInfo(op)
+
+
+def _indirect_store_side(op: ComputedBuffer) -> IndirectSide:
+    """The scatter write of ``op``; empty for an op that is not a Scatter.
+
+    The store-side twin of ``_indirect_load_side``. The scatter indices are the
+    symbols in the write index that are not loop vars. Each is paired with its
+    own ``indirect_indexing()`` call in ``output_indexer``, which carries the
+    size: the valid range of the destination row it selects. A symbol whose
+    index is one load records that access of the index buffer; a computed index
+    records none (it is still sized).
+
+    When the symbols cannot be paired with the calls, no symbol records an
+    access, so the op is still recognised as a scatter, and reading ``sizes``
+    raises.
+
+    A WhileLoop-splice loop_var (e.g. ``u0``, see
+    wsr/for_each_tile_lowering.py's ``_synthesize_dim_hints_for_group``) is
+    folded into the write index without being a ``dep.ranges`` key, so it
+    would look like a scatter row; such vars are excluded explicitly, as
+    ``concretize_index`` and ``_indirect_load_side`` do.
     """
     from sympy import IndexedBase
 
+    if not isinstance(op.data, Scatter):
+        return IndirectSide()
     rw = op_read_writes(op)
     writes = [
         d
@@ -1614,7 +1867,7 @@ def _build_indirect_store_subs(
         if isinstance(d, MemoryDep) and isinstance(d.index, sympy.Basic)
     ]
     if not writes:
-        return {}, None
+        return IndirectSide()
     write_dep = writes[0]
 
     # Extract scatter index symbols (symbols in write_dep.index not in loop
@@ -1625,125 +1878,45 @@ def _build_indirect_store_subs(
     scatter_index_syms = all_write_syms - loop_syms
 
     if not scatter_index_syms:
-        # No scatter symbols found.
-        return {}, None
+        return IndirectSide()
 
-    # Try to map scatter symbols to index buffers from the closure.
-    index_buf_names = _scatter_index_buf_names_ordered(op)
-    if index_buf_names:
-        # Build map of all read deps by name
-        read_deps = [d for d in rw.reads if isinstance(d, MemoryDep)]
-        dep_by_name = {d.name: d for d in read_deps}
+    # Recover each symbol's relative creation order from its numeric
+    # tmp<N> suffix. Dependency extraction numbers the indirect_indexing()
+    # calls in the order output_indexer makes them (index position order, see
+    # lowering.py's index_output_size_and_inner_fn), one symbol per call, so
+    # sorting by suffix lines the symbols up with _scatter_index_calls --
+    # free_symbols itself is an unordered set.
+    def _sym_sort_key(s: sympy.Symbol) -> tuple[int, int, str]:
+        m = regex.search(r"(\d+)$", s.name)
+        return (0, int(m.group(1)), "") if m else (1, 0, s.name)
 
-        # Recover each symbol's relative creation order from its numeric
-        # tmp<N> suffix. Inductor's LoopBody.add_indirect assigns indirect
-        # placeholder symbols with a monotonic counter as output_indexer
-        # iterates over `indices` in position order (lowering.py's
-        # index_output_size_and_inner_fn), and the placeholder is later
-        # substituted 1:1 with the real tmp<N> CSE variable. So sorting by
-        # suffix recovers the same order as `indices` -- free_symbols itself
-        # is an unordered set and cannot be zipped directly.
-        def _sym_sort_key(s: sympy.Symbol) -> tuple[int, int, str]:
-            m = regex.search(r"(\d+)$", s.name)
-            return (0, int(m.group(1)), "") if m else (1, 0, s.name)
+    ordered_syms = sorted(scatter_index_syms, key=_sym_sort_key)
+    index_calls = _scatter_index_calls(op)
+    names = frozenset(
+        name for load, _ in index_calls if load is not None for name in load.names
+    )
 
-        ordered_syms = sorted(scatter_index_syms, key=_sym_sort_key)
+    if len(ordered_syms) != len(index_calls):
+        return IndirectSide(
+            present=True,
+            symbols={sym: IndirectSymbol(None) for sym in ordered_syms},
+            names=names,
+            _unsized_reason=(
+                f"scatter {op.get_name()}: cannot pair its index symbols "
+                f"{[str(s) for s in ordered_syms]} with its {len(index_calls)} "
+                "indirect_indexing() calls, so the scattered rows cannot be sized"
+            ),
+        )
 
-        # CSE can dedupe two indices entries that load the same buffer at the
-        # same index expression, so len(ordered_syms) may be < len(indices).
-        # Only pair positionally when counts agree -- pairing at a mismatched
-        # count would silently attribute one index buffer's symbol to
-        # another, which is the exact bug this replaces.
-        subs = {}
-        if len(ordered_syms) == len(index_buf_names):
-            for sym, index_buf_name in zip(ordered_syms, index_buf_names):
-                if index_buf_name not in dep_by_name:
-                    continue
-                index_dep = dep_by_name[index_buf_name]
-                subs[sym] = IndexedBase(index_dep.name)[index_dep.index]
-        else:
-            logger.warning(
-                "_build_indirect_store_subs: %d scatter symbols but %d index "
-                "buffers (CSE likely deduped identical index loads) -- "
-                "cannot safely pair symbols to buffers positionally; "
-                "falling back to placeholder subs. symbols=%s indices=%s",
-                len(ordered_syms),
-                len(index_buf_names),
-                ordered_syms,
-                index_buf_names,
-            )
-        if subs:
-            return subs, None
-
-    # Fallback: if we couldn't extract index buffer names from the closure,
-    # create placeholder subs so that scatter_access_subs can be built.
-    # The actual buffer names don't matter for layout enforcement.
-    subs = {
-        sym: IndexedBase(f"scatter_idx_{i}")[sym]
-        for i, sym in enumerate(scatter_index_syms)
-    }
-
-    # The valid range for a scatter-index symbol isn't recoverable here (it's
-    # the mutation target's scattered-dim size, not visible from op alone).
-    # Return None, matching indirect_info_from_op's documented convention:
-    # sizes=None tells compute_coordinates to skip unknown symbols silently
-    # rather than raising Unsupported or misreading a fabricated size.
-    return subs, None
-
-
-def indirect_info_from_op(
-    op: "ComputedBuffer | None",
-) -> "tuple[set[str], dict[sympy.Symbol, sympy.Expr], dict[sympy.Symbol, int] | None]":
-    """Return (dep_names, access_subs, sizes) for a ComputedBuffer in one inner_fn pass.
-
-    Pass op=None when there is no ComputedBuffer (e.g. structural callers that only
-    check stick compatibility or layout shape). Returns (set(), {}, None), where
-    sizes=None tells compute_coordinates to skip unknown symbols silently rather than
-    raising Unsupported. None is returned when op has no indirect reads. If indirect
-    reads exist but none resolve to a known buffer (unexpected), sizes={} is returned;
-    in normalize_coordinates this still produces opaque-Term fallback (same as None),
-    but in compute_coordinates an unknown symbol would raise Unsupported.
-    """
-    if op is None:
-        return set(), {}, None
-
-    from torch._inductor.ir import Scatter
-
-    # For scatter ops, extract info from the write side instead of reads.
-    if isinstance(op.data, Scatter):
-        subs, sizes = _build_indirect_store_subs(op)
-        scatter_names: set[str] = set()
-        for expr in subs.values():
-            if hasattr(expr, "base") and hasattr(expr.base, "name"):
-                scatter_names.add(expr.base.name)
-        access_subs = {
-            sym: IndirectAccess(sympy.Symbol(expr.base.name))
-            for sym, expr in subs.items()
-            if hasattr(expr, "base")
-        }
-        return scatter_names, access_subs, sizes
-
-    # For gather and other ops, use the read side.
-    subs, sizes = _build_indirect_load_subs(op)
-    names: set[str] = {expr.base.name for expr in subs.values()}
-    names |= _find_scatter_index_buf_names(op)
-    access_subs = {
-        sym: IndirectAccess(sympy.Symbol(expr.base.name)) for sym, expr in subs.items()
-    }
-    return names, access_subs, sizes
-
-
-def indirect_sizes_from_op(
-    op: "ComputedBuffer | None",
-) -> "dict[sympy.Symbol, int] | None":
-    """Build {indirect_sym → size} for a ComputedBuffer (pre-scheduler).
-
-    Returns the valid index range for each indirect symbol, captured from the
-    size argument of indirect_indexing() during inner_fn re-execution.
-    Pass op=None when there is no ComputedBuffer; returns None.
-    """
-    _, _, sizes = indirect_info_from_op(op)
-    return sizes
+    reads = [d for d in rw.reads if isinstance(d, MemoryDep)]
+    symbols: dict[sympy.Symbol, IndirectSymbol] = {}
+    for sym, (load, size) in zip(ordered_syms, index_calls):
+        access = _scatter_index_access(op, load, reads)
+        if access is not None:
+            name, index = access
+            access = IndexedBase(name)[index]
+        symbols[sym] = IndirectSymbol(access, size)
+    return IndirectSide(present=True, symbols=symbols, names=names)
 
 
 class _LoadSentinel:
@@ -1766,9 +1939,10 @@ class _IndirectIndexFinder:
 
         self._mock = MockHandler()
         self._pending_indirect_index_buf: str | None = None
-        self._pending_indirect_index_size: int | None = None
+        self._pending_indirect_index_size: Any = None
         self.indirect_index_by_buf: dict[str, str] = {}
-        self.indirect_index_size_by_buf: dict[str, int] = {}
+        # Raw indirect_indexing() sizes; see indirect_index_range to resolve.
+        self.indirect_index_size_by_buf: dict[str, Any] = {}
 
     def load(self, name: str, index):
         if self._pending_indirect_index_buf is not None:
@@ -1795,7 +1969,7 @@ class _IndirectIndexFinder:
                     "chained indirect indexing is not supported"
                 )
             self._pending_indirect_index_buf = index_var.name
-            self._pending_indirect_index_size = indirect_index_range(size)
+            self._pending_indirect_index_size = size
         return sympy.S.Zero
 
     def __getattr__(self, attr):
@@ -1804,8 +1978,12 @@ class _IndirectIndexFinder:
 
 def _find_indirect_index_bufs(
     op: ComputedBuffer,
-) -> "tuple[dict[str, str], dict[str, int]]":
-    """Re-execute inner_fn and return ({data_buf: index_buf}, {data_buf: size}) mappings."""
+) -> "tuple[dict[str, str], dict[str, Any]]":
+    """Re-execute inner_fn and return ({data_buf: index_buf}, {data_buf: size}).
+
+    The sizes are the raw ``indirect_indexing()`` arguments; resolve one with
+    ``indirect_index_range``.
+    """
     from torch._inductor.virtualized import V as _V
 
     finder = _IndirectIndexFinder()
@@ -1814,14 +1992,15 @@ def _find_indirect_index_bufs(
     return finder.indirect_index_by_buf, finder.indirect_index_size_by_buf
 
 
-def _build_indirect_load_subs(
-    op: ComputedBuffer,
-) -> "tuple[dict[sympy.Symbol, sympy.Expr], dict[sympy.Symbol, int] | None]":
-    """Map indirect symbols to (IndexedBase subs, sizes).
+def _indirect_load_side(op: ComputedBuffer) -> IndirectSide:
+    """The indirect reads of ``op``; empty when it has none.
 
     Pre-scheduler only: re-executes inner_fn via _IndirectIndexFinder to learn
     which buffer's load produced each indirect index and what size it carries.
-    Returns ({sym: IndexedBase[...]}, {sym: size}).
+    If indirect reads exist but none resolve to a known buffer (unexpected),
+    the side is present with no symbols, so ``sizes`` is {}: normalize_coordinates
+    still produces the opaque-Term fallback (as for None), but
+    compute_coordinates raises Unsupported for an unknown symbol.
     """
     from sympy import IndexedBase
 
@@ -1832,15 +2011,15 @@ def _build_indirect_load_subs(
         if isinstance(d, MemoryDep) and isinstance(d.index, sympy.Basic)
     ]
     if not any(d.is_indirect() for d in reads):
-        return {}, None
+        return IndirectSide()
     indirect_index_buf_map, indirect_index_size_map = _find_indirect_index_bufs(op)
     dep_by_name = {d.name: d for d in reads}
     # A loop var is folded into the index without being a ``ranges`` key, so it
     # looks exactly like an indirect symbol. Exclude it the same way
-    # ``_build_indirect_store_subs`` does for the write side.
+    # ``_indirect_store_side`` does for the write side.
     loop_vars = set(loop_var_ranges_from_dim_hints(op))
-    subs = {}
-    sizes = {}
+    symbols: dict[sympy.Symbol, IndirectSymbol] = {}
+    names: set[str] = set()
     for d in reads:
         if not d.is_indirect():
             continue
@@ -1855,85 +2034,10 @@ def _build_indirect_load_subs(
         if len(indirect_syms) > 1:
             raise Unsupported(f"multiple indirect symbols in {d.name}: {indirect_syms}")
         for sym in indirect_syms:
-            subs[sym] = IndexedBase(indirect_index_dep.name)[indirect_index_dep.index]
-            if size is not None:
-                sizes[sym] = size
-    return subs, sizes
-
-
-def indirect_store_sizes(
-    dep: MemoryDep, layout: "FixedTiledLayout"
-) -> "dict[sympy.Symbol, int]":
-    """Map each store-side indirect symbol to its destination row extent.
-
-    The indirect symbol selects a scatter-destination row; its valid range is
-    the destination's host extent along the scattered dimension, recovered by
-    matching the symbol's linear coefficient in the write index to a host
-    stride. device_coordinates() needs these integer ranges (not IndirectAccess
-    markers) to process the row symbol as an ordinary loop var; unlike gather,
-    there is no load-side indirect_indexing() call to recover the size from on
-    the store side, so we derive it from the layout instead.
-    """
-    host_size = [concretize_expr(s) for s in layout.size]
-    host_stride = [concretize_expr(s) for s in layout.stride]
-    sizes: dict[sympy.Symbol, int] = {}
-    index = dep.index
-    for sym in index.free_symbols:
-        if sym in dep.ranges:
-            continue
-        coeff = index.coeff(sym)
-        for dim, st in enumerate(host_stride):
-            if st == coeff:
-                sizes[sym] = host_size[dim]
-                break
-    return sizes
-
-
-def _wrap_indirect_subs(
-    raw: dict[sympy.Symbol, sympy.Expr],
-) -> "dict[sympy.Symbol, sympy.Expr]":
-    """Convert index buffer references to IndirectAccess markers.
-
-    Takes mappings like {sym → IndexedBase(name)[index]} and converts them to
-    {sym → IndirectAccess(name)}. Used by both load and store builders to mark
-    which dimensions are accessed indirectly.
-    """
-    return {
-        sym: IndirectAccess(sympy.Symbol(expr.base.name)) for sym, expr in raw.items()
-    }
-
-
-def indirect_access_subs_from_op(
-    op: ComputedBuffer,
-) -> "dict[sympy.Symbol, sympy.Expr]":
-    """Find all indirect accesses in an operation and mark them appropriately.
-
-    Called before scheduling to identify which dimensions are accessed through
-    runtime indices. Handles both gather (indirect reads) and scatter (indirect
-    writes). Returns substitutions that mark these dimensions with IndirectAccess
-    so the work division planner knows not to split them incorrectly.
-
-    Uses indirect_info_from_op() for the load side (already returns IndirectAccess
-    markers), then merges scatter store-side subs via _build_indirect_store_subs.
-    """
-    _, load_subs, _ = indirect_info_from_op(op)
-    store_subs_raw, _ = _build_indirect_store_subs(op)
-    store_subs = _wrap_indirect_subs(store_subs_raw)
-    return {**load_subs, **store_subs}
-
-
-def indirect_store_subs_from_op(
-    op: ComputedBuffer,
-) -> "dict[sympy.Symbol, sympy.Expr]":
-    """Find indirect accesses in scatter writes only.
-
-    This is the write-only version of `indirect_access_subs_from_op`. Marks
-    the scatter destination's row dimension as IndirectAccess so it stays at a
-    shared base address across cores (same treatment as gather value tables).
-    Returns empty for non-scatter operations.
-    """
-    store_subs_raw, _ = _build_indirect_store_subs(op)
-    return _wrap_indirect_subs(store_subs_raw)
+            access = IndexedBase(indirect_index_dep.name)[indirect_index_dep.index]
+            symbols[sym] = IndirectSymbol(access, size)
+            names.add(indirect_index_dep.name)
+    return IndirectSide(present=True, symbols=symbols, names=frozenset(names))
 
 
 def indirect_access_subs_from_kernel(
@@ -1964,7 +2068,7 @@ def host_coordinates(
     Args:
         layout: Host layout of the tensor being accessed.
         dep: Memory dependency describing the access index and loop ranges.
-        indirect_sizes: {indirect_sym → size} from indirect_sizes_from_op(), or
+        indirect_sizes: {indirect_sym → size} from ``IndirectSide.sizes``, or
             None for structural callers (stick-compatibility checks, layout
             matching) where indirect coordinates are irrelevant.
         op: when given, splice trip counters in the dep index are pinned to trip
@@ -2281,7 +2385,7 @@ def device_coordinates(
     Args:
         stl: Device layout (SpyreTensorLayout) of the tensor being accessed.
         dep: Memory dependency describing the access index and loop ranges.
-        indirect_sizes: {indirect_sym → size} from indirect_sizes_from_op(), or
+        indirect_sizes: {indirect_sym → size} from ``IndirectSide.sizes``, or
             None for structural callers (stick-compatibility checks, layout
             matching) where indirect coordinates are irrelevant.
         op: when given, splice trip counters in the dep index are pinned to trip
@@ -2438,9 +2542,9 @@ def _shared_indirect_coords(op: "ComputedBuffer") -> list[list[Expr]]:
     # (indirect_sizes), not the IndirectAccess marker map. Compute the coordinates
     # with the raw indirect symbol treated as a normal loop var, then xreplace the
     # subs to mark the runtime-chosen row.
-    subs = indirect_access_subs_from_op(op)
-    if subs:
-        ind_sizes = indirect_sizes_from_op(op)
+    info = indirect_info_from_op(op)
+    if info.load.symbols:
+        subs, ind_sizes = info.load.markers, info.load.sizes
         for d in op_read_writes(op).reads:
             if isinstance(d, MemoryDep) and d.is_indirect():
                 layout = _fixed_read_layout(V.graph.get_buffer(d.name))
@@ -2452,8 +2556,8 @@ def _shared_indirect_coords(op: "ComputedBuffer") -> list[list[Expr]]:
 
     # Scatter destination: the write, with its runtime-chosen row marked the same
     # way (integer row extent for coordinates, then xreplace to IndirectAccess).
-    store_subs = indirect_store_subs_from_op(op)
-    if store_subs:
+    if info.store.present:
+        store_subs, store_sizes = info.store.markers, info.store.sizes
         write = next(iter(op_read_writes(op).writes))
         # Resolve the scatter destination's layout, leniently unwrapping the
         # in-place-mutation layout (mirrors work_division._resolve_layout; inlined
@@ -2462,8 +2566,7 @@ def _shared_indirect_coords(op: "ComputedBuffer") -> list[list[Expr]]:
         layout = op.get_layout()
         if isinstance(layout, MutationLayoutSHOULDREMOVE):
             layout = layout.real_layout()
-        ind_sizes = indirect_store_sizes(write, layout)
-        coords = device_coordinates(layout.device_layout, write, ind_sizes)
+        coords = device_coordinates(layout.device_layout, write, store_sizes)
         coords_lists.append([c.xreplace(store_subs) for c in coords])
 
     return coords_lists
@@ -2518,8 +2621,7 @@ def indirect_forbidden_split_syms(op: "ComputedBuffer") -> set[Symbol]:
     syms = shared_indirect_data_syms(op)  # (1)
 
     # (2) keys off the index's logical entry count (d.ranges[stick_var]).
-    subs = indirect_access_subs_from_op(op)
-    index_names = {e.args[0].name for e in subs.values() if e.args}
+    index_names = indirect_info_from_op(op).names
     for d in op_read_writes(op).reads:
         if not (isinstance(d, MemoryDep) and d.name in index_names):
             continue
@@ -2556,7 +2658,7 @@ def indirect_store_entry_syms(
 
     if not isinstance(op.data, Scatter) or op.data.scatter_mode is not None:
         return set()
-    if not indirect_store_subs_from_op(op):
+    if not indirect_info_from_op(op).store.present:
         return set()
     if forbidden is None:
         forbidden = indirect_forbidden_split_syms(op)
@@ -3042,18 +3144,38 @@ def iteration_space_with_splits(
 # but are here to avoid circular dependences in those files
 
 
-def _zero_outer_dim_for_stick(stl: SpyreTensorLayout, idc: list) -> int | None:
+def _const_outer_dim_for_stick(stl: SpyreTensorLayout, idc: list) -> int | None:
     """Pick the outer device dim a stick variable that is absent from idc occupies.
 
     Prefers a zero-coordinate dim in the stick's own valid_elements group, so the
     restickify rewrites the stick group rather than an unrelated size-1 dim (which
-    would leave one dim in two valid_elements keys).  Falls back to the first
-    zero-coordinate dim.
+    would leave one dim in two valid_elements keys).
+
+    A read of a slice that starts on a stick boundary pins the dim that counts the
+    sticks to the stick the offset names, so its coordinate is a nonzero constant
+    (``x[:, 64:128]`` of an fp16 ``[128, 128]`` reads at ``[1, d0, d1]``).  With no
+    zero coordinate in the stick's group, that dim is the one: it is in the stick's
+    group and steps one stick of the stick's host dim.  A zero elsewhere (a leading
+    ``x[0]`` dim) is not the count dim, so it does not stop that search.
+
+    Only when neither is found does it fall back to the first zero-coordinate dim.
     """
     zeros = [j for j in range(len(idc) - 1) if idc[j] == sympy.S.Zero]
     stick_dim = len(stl.device_size) - 1
     stick_key = next((k for k in stl.valid_elements if stick_dim in k), ())
-    return next((j for j in zeros if j in stick_key), next(iter(zeros), None))
+    in_group = next((j for j in zeros if j in stick_key), None)
+    if in_group is not None:
+        return in_group
+    stick_step = stl.stride_map[stick_dim] * stl.device_size[stick_dim]
+    counted = next(
+        (
+            j
+            for j in range(len(idc) - 1)
+            if j in stick_key and idc[j].is_Integer and stl.stride_map[j] == stick_step
+        ),
+        None,
+    )
+    return counted if counted is not None else next(iter(zeros), None)
 
 
 def restickify_device_size(
@@ -3164,10 +3286,10 @@ def compute_restickify_target_layout(
     the new stick holds that variable's innermost values.  When the variable is
     held by one device dim, that dim moves to the stick.  When it is spread over
     several, only its innermost dim (smallest host stride) moves, sized by that
-    dim alone, and the others keep their part; if that dim is not a whole number
-    of sticks, the result is None.  So for ``k = 128*h + d`` held as
-    ``floor(k/128)`` and ``Mod(k, 128)``, a target of ``floor(k/128)`` still puts
-    ``Mod(k, 64)`` (from ``d``) on the stick.
+    dim's valid extent alone, and the others keep their part; if that extent is
+    not a whole number of sticks, the result is None.  So for ``k = 128*h + d``
+    held as ``floor(k/128)`` and ``Mod(k, 128)``, a target of ``floor(k/128)``
+    still puts ``Mod(k, 64)`` (from ``d``) on the stick.
 
     A target_stick_expr of 0 is the stick of a size-1 dim, which has no host dim
     to match; it is handled by compute_size1_restickify_layout.  Any other
@@ -3229,7 +3351,7 @@ def compute_restickify_target_layout(
     old_stride_map = list(stl.stride_map)
     old_sd_outer_dim = next(
         iter(old_var_outer_dims),
-        _zero_outer_dim_for_stick(stl, idc),
+        _const_outer_dim_for_stick(stl, idc),
     )
     if old_sd_outer_dim is None:
         return None
@@ -3241,12 +3363,16 @@ def compute_restickify_target_layout(
         # with the smallest host stride (its lowest digits) to the stick, sized
         # by that dim alone; its other dims keep their part of the variable.
         new_sd_outer_dim = min(candidates, key=lambda j: stl.stride_map[j])
-        new_sd_host_size = stl.device_size[new_sd_outer_dim]
+        # Size the dim by its valid extent, not its device extent: a dim padded
+        # on the device (61 to 64) still holds Mod(var, 61).
+        new_sd_host_size = stl.valid_elements.get(
+            (new_sd_outer_dim,), stl.device_size[new_sd_outer_dim]
+        )
         new_sd_host_stride = stl.stride_map[new_sd_outer_dim]
         # The stick holds only that dim's part of the variable, so its coordinate
         # is Mod(var, size).  Only a size that is a multiple of stick_size gives
-        # Mod(var, stick_size); any other size (for example 16) gives a stick
-        # coordinate that is not Mod(var, stick_size), even padded.
+        # Mod(var, stick_size); any other size (for example 16, or 61 padded to
+        # 64) gives a stick coordinate that is not Mod(var, stick_size).
         if new_sd_host_size % stick_size != 0:
             return None
     else:
@@ -3329,7 +3455,7 @@ def compute_size1_restickify_layout(
         return None
     old_sd_outer_dim = next(
         iter(old_var_outer_dims),
-        _zero_outer_dim_for_stick(stl, idc),
+        _const_outer_dim_for_stick(stl, idc),
     )
     if old_sd_outer_dim is None:
         return None
@@ -3847,6 +3973,27 @@ def sparse_target_for_unservable_read(
     return None
 
 
+def _without_scatter_rows(
+    dep: MemoryDep, rows: "Sequence[sympy.Symbol] | Mapping[sympy.Symbol, Any]"
+) -> MemoryDep:
+    """``dep`` with a scatter's runtime-chosen row symbols ``rows`` set to 0.
+
+    Restickify planning (optimize_restickify_locations) runs before
+    reorder_nonstick_dims_mutation re-tiles a scatter destination whose
+    indexed dim is its stick (one entry per stick). So where the scatter row
+    lands on the destination's stick is not the planner's to judge: the
+    re-tile moves it off the stick later. The planner compares the rest of the
+    write's coordinates only, with each row at 0.
+
+    This preserves the planner's earlier behavior when scatter sizes were
+    None and coordinate computation skipped the row symbols implicitly.
+    """
+    zeros = {sym: sympy.S.Zero for sym in rows if sym in dep.index.free_symbols}
+    if not zeros:
+        return dep
+    return dataclasses.replace(dep, index=sympy_subs(dep.index, zeros))
+
+
 def compute_restickify_needed(
     in_stl: SpyreTensorLayout,
     in_host: FixedLayout,
@@ -3869,7 +4016,15 @@ def compute_restickify_needed(
       (True, None)    — restickify needed but infeasible
 
     """
-    ind_names, _, ind_sizes = indirect_info_from_op(op)
+    if op is not None and isinstance(op.data, Scatter):
+        # The scatter rows are zeroed out of the write below, and no read
+        # carries them, so they need no size; the markers name them.
+        store = indirect_info_from_op(op).store
+        ind_names, ind_sizes = store.names, None
+        out_dep = _without_scatter_rows(out_dep, store.markers)
+    else:
+        load = indirect_info_from_op(op).load
+        ind_names, ind_sizes = load.names, load.sizes
     if in_dep.name in ind_names:
         return False, None
     idc = try_device_coordinates(in_stl, in_dep, ind_sizes, op=op)
@@ -4134,24 +4289,16 @@ def compute_size1_restickify_target(
     in_host: FixedLayout,
     in_dep: MemoryDep,
     op: "ComputedBuffer | None" = None,
-    indirect_sizes: "dict[sympy.Symbol, int] | None" = None,
 ) -> "SpyreTensorLayout | None":
     """Target STL that moves in_stl's stick onto a dim of size 1.
 
     Used when the input's stick var must leave the stick (e.g. topk's
     reduction var) and no other dim can take it.
-
-    ``indirect_sizes`` overrides the sizes recovered from ``op``. A scatter
-    destination needs it: ``indirect_info_from_op`` cannot recover the
-    scattered dim's size from the op alone, and without it the indirect
-    symbol is dropped from the coordinates.
     """
     # Local import avoids circular dependency (propagate_layouts imports pass_utils).
     from .propagate_layouts import PropArg  # noqa: PLC0415
 
-    _, _, ind_sizes = indirect_info_from_op(op)
-    if indirect_sizes is not None:
-        ind_sizes = indirect_sizes
+    ind_sizes = indirect_info_from_op(op).layout_side.sizes
     idc = try_device_coordinates(in_stl, in_dep, ind_sizes, op=op)
     if idc is None:
         return None
@@ -4911,6 +5058,7 @@ def is_k_fast_reduction(reduction_type: str) -> bool:
         reduction_type in MATMUL_REDUCTION_OPS
         or (config.k_fast_plain_reductions and reduction_type in K_FAST_REDUCTION_OPS)
         or (config.k_fast_conv2d and reduction_type == CONV2D_FWD_OP)
+        or (config.k_fast_topk and reduction_type in K_FAST_TOPK_OPS)
     )
 
 
@@ -4920,17 +5068,29 @@ def _is_k_fast_op(op: Operation) -> bool:
     return is_k_fast_reduction(op.data.reduction_type)
 
 
-def _k_fast_dim(
-    op: Operation, splits: dict[sympy.Symbol, int]
-) -> Optional[sympy.Symbol]:
-    """The loop whose slices K-fast puts on adjacent cores, if ``op`` has one.
+def _k_fast_indexed(op: Operation) -> Optional[frozenset[sympy.Symbol]]:
+    """Loops that ``split_reduction_dim`` skips to find ``op``'s K-fast loop.
 
-    Codegen (``spyre_kernel._finalize_core_mapping``) uses the same rule.
+    topk splits k, which no input indexes, so these are the loops its inputs
+    index. For the other ops they are the loops the output indexes. None if
+    ``op`` gets no K-fast order. Codegen (``spyre_kernel._finalize_core_mapping``)
+    uses the same rule.
     """
     if not _is_k_fast_op(op):
         return None
-    write = next(iter(op_read_writes(op).writes))
-    return split_reduction_dim(splits, write.index.free_symbols)
+    read_writes = op_read_writes(op)
+    if op.data.reduction_type in TOPK_OPS:
+        reads = [read for read in read_writes.reads if isinstance(read, MemoryDep)]
+        return frozenset().union(*(read.index.free_symbols for read in reads))
+    return frozenset(next(iter(read_writes.writes)).index.free_symbols)
+
+
+def _k_fast_dim(
+    op: Operation, splits: dict[sympy.Symbol, int]
+) -> Optional[sympy.Symbol]:
+    """The loop whose slices K-fast puts on adjacent cores, if ``op`` has one."""
+    indexed = _k_fast_indexed(op)
+    return None if indexed is None else split_reduction_dim(splits, indexed)
 
 
 def is_topk(op: Operation) -> bool:
@@ -5148,7 +5308,8 @@ class _ViewPrep:
     num_stick_dim: Optional[int]
     num_stick: int
     num_stick_stride: int
-    k_fast: bool
+    # _k_fast_indexed(op): None unless the op gets the K-fast order.
+    k_fast_indexed: Optional[frozenset[sympy.Symbol]]
     # Finished views of this ``(op, dep, buf_name)``, keyed by candidate (see
     # ``_per_core_view_from_prep``). Every prep gets its own dict.
     view_cache: dict = field(default_factory=dict, compare=False, repr=False)
@@ -5234,7 +5395,7 @@ def _prepare_per_core_view(
         num_stick_dim=num_stick_dim,
         num_stick=num_stick,
         num_stick_stride=num_stick_stride,
-        k_fast=_is_k_fast_op(op),
+        k_fast_indexed=_k_fast_indexed(op),
     )
 
 
@@ -5281,13 +5442,8 @@ def _default_core_to_slot(
     """
     iter_symbols = tuple(prep.iter_space)
     dim_splits = tuple(int(splits[sym]) for sym in iter_symbols)
-    reduced = (
-        split_reduction_dim(
-            dict(zip(iter_symbols, dim_splits)), prep.write_index.free_symbols
-        )
-        if prep.k_fast
-        else None
-    )
+    indexed, by_dim = prep.k_fast_indexed, dict(zip(iter_symbols, dim_splits))
+    reduced = None if indexed is None else split_reduction_dim(by_dim, indexed)
     contiguous_dim = None if reduced is None else iter_symbols.index(reduced)
     return core_to_slice_mapping(
         iter_symbols, dim_splits, num_cores, contiguous_dim=contiguous_dim
@@ -6103,7 +6259,7 @@ def _strip_stack_traces(text: str) -> str:
     return _STACK_TRACES_BLOCK_RE.sub("", text)
 
 
-def format_operations(operations: list[Operation]) -> str:
+def format_operations(operations: Sequence[Operation]) -> str:
     """Format LLIR operations including torch-spyre custom metadata.
 
     A LoopNode prints as a header line followed by its body, each body line
@@ -6235,31 +6391,18 @@ def moved_loop_term(
         return None
     if not n_levels or shared_loop_depth == 0:
         return None
-    index = sympy.sympify(read.index)
-    symbols = loop_induction_symbols(index, set())
+    # Raises Unsupported for a non-affine use of a loop variable, which would
+    # leave the variable in the consumer's index while the copy took nothing.
+    term = loop_term(op, read)
     if shared_loop_depth != n_levels:
-        hinted = list(loop_var_ranges_from_dim_hints(op))
-        shared = (
-            set(hinted[:shared_loop_depth]) if len(hinted) == n_levels else set(symbols)
-        )
-        if shared & set(symbols):
+        shared = set(loop_variables(op)[:shared_loop_depth])
+        if shared & term.free_symbols:
             raise Unsupported(
                 f"place_copy_in_consumer_loops: the read of {read.name} advances "
                 f"with a loop the copy shares with {op.get_name()} but "
                 "the consumer's loop is deeper, so its loop term cannot be moved"
             )
         return None
-    term = sympy.S.Zero
-    for symbol in symbols:
-        term += index.coeff(symbol) * symbol
-    if any(symbol in (index - term).free_symbols for symbol in symbols):
-        # ``coeff`` reads only the linear part: floor(u / 2) or Mod(u, 2) would
-        # leave the variable in the consumer's index while the copy took nothing.
-        raise Unsupported(
-            f"place_copy_in_consumer_loops: the loop variable of {read.name} "
-            f"is used non-linearly in {index}, so its advance cannot move to the "
-            "copy"
-        )
     return term if term != 0 else None
 
 
@@ -6291,6 +6434,8 @@ def place_copy_in_consumer_loops(
     source: str,
     consumer: ComputedBuffer,
     read: MemoryDep | None,
+    *,
+    per_trip_term: sympy.Expr | None = None,
 ) -> sympy.Expr | None:
     """Make ``copy`` a member of ``consumer``'s loops; return the loop term moved to it.
 
@@ -6304,6 +6449,9 @@ def place_copy_in_consumer_loops(
       to ``copy`` (``copy`` reads ``source`` at the advance) and the caller drops it
       from the consumer's read of ``copy``, which sits at a fixed address
       (``drop_loop_terms``).
+    - ``per_trip_term`` is given: ``copy`` is the slice of a loop-invariant
+      ``source`` one trip reads, built at the slice's origin. It tiles what the
+      consumer tiles and takes the term, as a tiled-stage copy does.
     - otherwise ``copy`` is a fixed whole-operand copy: it tiles nothing, and a
       symbolic extent is pinned at its declared maximum
       (``pin_fixed_copy_extent_to_declared_max``).
@@ -6317,6 +6465,10 @@ def place_copy_in_consumer_loops(
     levels = enclosing_loops(consumer)
     if not levels:
         return None
+    if per_trip_term is not None:
+        join_consumer_loops(copy, consumer, tiled=True)
+        give_copy_the_loop_term(copy, consumer, source, per_trip_term)
+        return per_trip_term
     source_buf = V.graph.try_get_buffer(source)
     depth = shared_loop_depth(source_buf, consumer)
     tiled = is_looped(source_buf) and depth > 0

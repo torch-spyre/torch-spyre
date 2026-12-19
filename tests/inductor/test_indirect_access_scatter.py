@@ -467,7 +467,7 @@ class _ScatterScenarios:
         """Regression: P=1 index_put on a 2-D default-layout destination.
 
         The core P=1 bug: Inductor eliminates the scatter-index loop when the
-        index has exactly one element.  Before the fix, _build_indirect_store_subs
+        index has exactly one element.  Before the fix, the store-side builder
         returned no scatter symbols, requirement was None, and the destination
         layout was never enforced -- so out[idx] = src silently wrote nothing.
         This is the simplest 2-D manifestation of that path.
@@ -987,9 +987,9 @@ class _ScatterScenarios:
 
         The indexed coordinate is the stick, so the destination is re-tiled to
         one entry per stick (copy-in, scatter, copy-back). The re-tile needs the
-        scattered dim's size, which the op alone cannot supply, so
-        nonstick_dim_order passes it in; without it the compile fails earlier
-        with 'cannot re-tile: no size-1 stick target'.
+        scattered dim's size, recovered from the output_indexer's
+        indirect_indexing() call. Restickify planning leaves the scatter row
+        for this later re-tile, so it does not reject the original stick layout.
 
         The copy-back is a restickify written into a mutation target, which
         insert_restickify_padding cannot pad, so the compile is rejected there.
@@ -1003,7 +1003,7 @@ class _ScatterScenarios:
             out.scatter_(0, i, s)
             return out
 
-        # TODO(#6163): the copy-back restickify cannot be padded in place. Once
+        # TODO(#6730): the copy-back restickify cannot be padded in place. Once
         # insert_restickify_padding restickifies into a fresh stick-multiple
         # buffer and copies it into the target, turn this into a positive test
         # that compares with the CPU result via _assert_compiled_matches_cpu.

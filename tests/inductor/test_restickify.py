@@ -35,6 +35,7 @@ from torch.spyre import SpyreTensorLayout
 
 import torch_spyre._inductor.optimize_restickify as _optimize_restickify
 from torch_spyre._inductor import config
+from torch_spyre._inductor.loop_node import flat_view
 from torch._inductor.exc import InductorError
 from utils_inductor import _compile_and_run, compare_with_cpu, expects_raise
 
@@ -1159,6 +1160,15 @@ def _xt_layout(dtype=torch.float16):
             0,
         ),
         (
+            (S, S),
+            0.5,
+            {"dtype": torch.bfloat16},
+            _xt_layout(torch.bfloat16),
+            (S, S),
+            "t",
+            0,
+        ),
+        (
             (2, S, S),
             0.5,
             {"dtype": torch.float16},
@@ -1180,7 +1190,7 @@ def _xt_layout(dtype=torch.float16):
         # The pinned constant is the graph output: _compare checks its host strides.
         ((S, S), 0.5, {"dtype": torch.float16}, _xt_layout(), (S, S), "none", None),
     ],
-    ids=["fp16", "int_fill", "fp32", "rank3", "padded", "graph_output"],
+    ids=["fp16", "int_fill", "fp32", "bf16", "rank3", "padded", "graph_output"],
 )
 def test_full_with_layout_compiled(size, fill, kwargs, layout, x_shape, consumer, cost):
     """torch.full(device_layout=) pins the constant to the consumer's layout, so the
@@ -1203,11 +1213,12 @@ def test_full_with_layout_compiled(size, fill, kwargs, layout, x_shape, consumer
     [
         ((S, S), torch.float16, "spyre"),
         ((S, S), torch.float32, "spyre"),
+        ((S, S), torch.bfloat16, "spyre"),
         ((S, 100), torch.float16, "spyre"),
         # On the CPU the layout is ignored, so a CPU reference run still works.
         ((S, S), torch.float16, "cpu"),
     ],
-    ids=["fp16", "fp32", "fp16_padded", "cpu_ignores_layout"],
+    ids=["fp16", "fp32", "bf16", "fp16_padded", "cpu_ignores_layout"],
 )
 def test_full_with_layout_eager(shape, dtype, device):
     """Eager torch.full(device_layout=) fills every element. The device is a str, so
@@ -1269,7 +1280,7 @@ def test_full_with_layout_recompiles_per_layout():
 @pytest.mark.parametrize(
     "fill, kwargs, layout, match",
     [
-        (1, {"dtype": torch.int32}, _xt_layout(), "only supports float16 and float32"),
+        (1, {"dtype": torch.float64}, _xt_layout(), "only supports"),
         (0.5, {}, ([2, S, 64], [S * S // 2, 1, S]), "must be a SpyreTensorLayout"),
         # empty_with_layout does not compare the two, so the values would be wrong.
         (0.5, {"dtype": torch.float32}, _xt_layout(), "does not match dtype"),
@@ -1279,7 +1290,7 @@ def test_full_with_layout_recompiles_per_layout():
         (0.5, {"pin_memory": True}, _xt_layout(), "does not support"),
     ],
     ids=[
-        "int32",
+        "float64",
         "not_a_layout",
         "dtype_mismatch",
         "tensor_fill",
@@ -1296,22 +1307,77 @@ def test_full_with_layout_rejects(fill, kwargs, layout, match):
 
 
 @expects_raise
+def test_full_with_layout_rejects_size_mismatch():
+    """A layout built for [S, S] does not describe a [S, 2 * S] constant."""
+    with pytest.raises(TypeError, match="was built for host extents"):
+        torch.full(
+            (S, 2 * S),
+            0.5,
+            dtype=torch.float16,
+            device="spyre",
+            device_layout=_xt_layout(),
+        )
+
+
+def test_full_torch_jit_script():
+    """The torch.full patch must not break torch.jit.script of a function that calls
+    torch.full (spyre_full is registered as the aten::full builtin)."""
+
+    def fn(x):
+        return x + torch.full([4], 1.0)
+
+    scripted = torch.jit.script(fn)
+    torch.testing.assert_close(scripted(torch.zeros(4)), torch.ones(4))
+
+
+def test_empty_torch_jit_script():
+    """Likewise for torch.empty (spyre_empty is registered as the aten::empty
+    builtin)."""
+
+    def fn(x):
+        return torch.empty([4]).fill_(1.0) + x
+
+    scripted = torch.jit.script(fn)
+    torch.testing.assert_close(scripted(torch.zeros(4)), torch.ones(4))
+
+
+@expects_raise
 @pytest.mark.parametrize(
-    "dtype, layout, error, match",
+    "dtype, layout, size, error, match",
     [
-        # An int32 layout passes the dtype match check, so the lowering's own dtype
-        # guard is the one that rejects.
-        (torch.int32, _xt_layout(torch.int32), InductorError, "unsupported dtype"),
+        # int64 is an identity dtype and its layout passes the dtype match check, so
+        # the lowering's own guard (no device constant fill) is the one that rejects.
+        (
+            torch.int64,
+            _xt_layout(torch.int64),
+            [S, S],
+            InductorError,
+            "no device constant fill",
+        ),
         # The fake kernel raises the mismatch; Dynamo reports it as TorchRuntimeError.
-        (torch.float32, _xt_layout(), TorchRuntimeError, "does not match dtype"),
+        (
+            torch.float32,
+            _xt_layout(),
+            [S, S],
+            TorchRuntimeError,
+            "does not match dtype",
+        ),
+        # The fake kernel also checks the layout against the size.
+        (
+            torch.float16,
+            _xt_layout(),
+            [S, 2 * S],
+            TorchRuntimeError,
+            "was built for host extents",
+        ),
     ],
-    ids=["lowering_dtype", "fake_kernel_mismatch"],
+    ids=["lowering_dtype", "fake_kernel_mismatch", "fake_kernel_size_mismatch"],
 )
-def test_full_with_layout_rejects_compiled(dtype, layout, error, match):
+def test_full_with_layout_rejects_compiled(dtype, layout, size, error, match):
     """Calling spyre::full_with_layout directly, past spyre_full's checks."""
 
     def fn(x):
-        return torch.ops.spyre.full_with_layout([S, S], 0.5, x.device, dtype, layout)
+        return torch.ops.spyre.full_with_layout(size, 0.5, x.device, dtype, layout)
 
     x = torch.randn((S, S), dtype=torch.float16)
     torch._dynamo.reset()
@@ -1793,7 +1859,7 @@ def _restickify_readers_by_source(fn, *args):
 
     def capturing_insert_restickify(graph):
         insert_restickify(graph)
-        for op in graph.operations:
+        for op in flat_view(graph.operations):
             if not _is_restickify_op(op):
                 continue
             for read in op.get_read_writes().reads:
@@ -3665,7 +3731,7 @@ def _restickify_output_sizes(fn, *args):
         run_one_pass(self, graph, pipeline, pass_fn, pass_name)
         if pass_fn is not _padding.insert_restickify_padding:
             return
-        for op in graph.operations:
+        for op in flat_view(graph.operations):
             if _padding.is_restickify_op(op, graph):
                 sizes.append(list(op.get_layout().device_layout.device_size))
 
@@ -4111,6 +4177,75 @@ def test_compute_restickify_target_layout_several_dims_is_valid_or_refused(
             ), (target, o, n, pos)
 
 
+# (id, host rows, device rows, accepted). x[4, rows, 64] is read as
+# x.reshape(4 * rows, 64) in the default layout, so the merged variable is
+# held as Mod(new, rows) on device dim 0 (the rows, padded to device rows) and
+# floor(new / rows) on device dim 2.
+SEVERAL_DIMS_PADDED_CASES = [
+    ("61", 61, 61, False),
+    # Padding past the host extent does not make Mod(new, 61) whole sticks.
+    ("61_padded_to_64", 61, 64, False),
+    ("128", 128, 128, True),
+    # Accepted, and sized by the 128 rows that hold data, not the 192.
+    ("128_padded_to_192", 128, 192, True),
+]
+
+
+@pytest.mark.parametrize(
+    "rows,device_rows,accepted",
+    [case[1:] for case in SEVERAL_DIMS_PADDED_CASES],
+    ids=[case[0] for case in SEVERAL_DIMS_PADDED_CASES],
+)
+def test_compute_restickify_target_layout_several_dims_sizes_by_valid_extent(
+    rows, device_rows, accepted
+):
+    """Moving the stick to a variable spread over several device dims sizes the
+    dim that moves by its valid extent, not its device extent.
+
+    Before this fix, a dim of 61 padded to 64 passed the whole-sticks check,
+    although the variable is still Mod(new, 61) on it.
+    """
+    import sympy
+    from torch._inductor.dependencies import MemoryDep
+    from torch._inductor.ir import FixedLayout
+    from torch_spyre._inductor import pass_utils
+    from torch_spyre._inductor.propagate_layouts import PropArg
+
+    old, new = sympy.symbols("old new", integer=True, nonnegative=True)
+    shape = [4, rows, 64]
+    stride = _row_major_stride(shape)
+    host = FixedLayout(DEVICE, torch.float16, shape, stride)
+    dep = MemoryDep("x", old + 64 * new, (old, new), (64, 4 * rows))
+    stl = SpyreTensorLayout(shape, stride, torch.float16, [0, 1, 2])
+    device_size = list(stl.device_size)
+    assert device_size == [rows, 1, 4, 64]
+    device_size[0] = device_rows
+    stl = SpyreTensorLayout(
+        device_size, stl.stride_map, stl.device_dtype, stl.valid_elements
+    )
+    ic = pass_utils.host_coordinates(host, dep, None)
+    idc = pass_utils.device_coordinates(stl, dep, None)
+    assert sum(new in c.free_symbols for c in idc[:-1]) == 2
+
+    result = pass_utils.compute_restickify_target_layout(
+        stl, host, new, ic, idc, arg=PropArg(dep, host, [stl])
+    )
+    if not accepted:
+        assert result is None
+        return
+    assert result is not None
+    assert list(result.device_size) == [64, rows // 64, 4, 64]
+    assert dict(result.valid_elements)[(1, 3)] == rows
+    coords = pass_utils.device_coordinates(result, dep, None)
+    floor_mod = {"floor": lambda v: v // 1, "Mod": lambda a, b: a % b}
+    at = sympy.lambdify((old, new), coords, modules=[floor_mod, "math"])
+    smap = list(result.stride_map)
+    for o, n in itertools.product(range(64), range(4 * rows)):
+        pos = [int(v) for v in at(o, n)]
+        assert all(0 <= p < d for p, d in zip(pos, result.device_size)), (o, n, pos)
+        assert sum(p * s for p, s in zip(pos, smap)) == o + 64 * n, (o, n, pos)
+
+
 # (id, x host shape, x dim_order, y host shape, y dim_order, rows sliced off x,
 # x restickified). The pointwise reads x, minus its first rows, through y's
 # shape, so x's stick variable is y's first dim and y's stick sits on the
@@ -4215,3 +4350,85 @@ def test_a_kernel_source_shares_its_common_loop_prefix():
 
     assert shared_loop_depth(_LoopStub((0, 1), [2, 3]), _LoopStub((0, 2), [2, 3])) == 1
     assert shared_loop_depth(_LoopStub((0,), [4]), _LoopStub((0,), [4])) == 1
+
+
+# ------- Restickify of a slice that starts on a stick boundary (#6239) ---------
+#
+# ``x[:, 64:128]`` of an fp16 [128, 128] reads the second stick of every row, so its
+# device coordinates are [1, d0, d1]: the dim that counts the sticks holds the
+# constant 1, not 0. The restickify target looked only for a zero coordinate to
+# reuse for the old stick's count, found none, and the edge was reported as having
+# no restickify (``no mechanism to resolve stick incompatibility``). No dtype
+# conversion is involved, so these guard the shared target code outside conversions.
+
+SLICE_WINDOW = 64
+# (id, row offset, column offset): the second stick of every row, with and without a
+# row offset. Both read the constant 1 on the stick-count dim.
+STICK_BOUNDARY_SLICES = [("row0", 0, 64), ("row64", 64, 64)]
+
+
+def _window(t, row, col):
+    return t[row : row + SLICE_WINDOW, col : col + SLICE_WINDOW]
+
+
+@pytest.fixture(params=STICK_BOUNDARY_SLICES, ids=lambda p: p[0])
+def stick_boundary_slice(request):
+    _, row, col = request.param
+    # Two bands of 256 values: a sum of two stays under 1024, where every fp16
+    # integer is exact, so a misplaced element shows up as a wrong value.
+    x = _arange(128, 128, span=256)
+    y = _arange(128, 128, base=256, span=256)
+    return x, y, row, col
+
+
+def test_add_of_a_slice_and_the_transpose_of_another_slice(stick_boundary_slice):
+    x, y, row, col = stick_boundary_slice
+    _strict(
+        lambda a, b: _window(a, row, col) + _window(b, row, col).t(),
+        x,
+        y,
+    )
+
+
+def test_multiply_a_slice_by_its_own_transpose(stick_boundary_slice):
+    x, _, row, col = stick_boundary_slice
+    # Products of values below 32 stay under 1024, exact in fp16.
+    _strict(lambda a: _window(a, row, col) * _window(a, row, col).t(), x % 32)
+
+
+def test_sum_over_the_rows_of_a_slice_plus_a_transposed_slice(stick_boundary_slice):
+    x, y, row, col = stick_boundary_slice
+    _compare(
+        lambda a, b: (_window(a, row, col) + _window(b, row, col).t()).sum(1),
+        x * 0.01,
+        y * 0.01,
+    )
+
+
+def test_matmul_of_the_transpose_of_a_slice(stick_boundary_slice):
+    x, _, row, col = stick_boundary_slice
+    w = torch.randn((SLICE_WINDOW, SLICE_WINDOW), dtype=torch.float16) * 0.1
+    _compare(lambda a, w: _window(a, row, col).t() @ w, x * 0.01, w)
+
+
+def test_matmul_with_the_transpose_of_a_slice_on_the_right(stick_boundary_slice):
+    x, _, row, col = stick_boundary_slice
+    w = torch.randn((SLICE_WINDOW, SLICE_WINDOW), dtype=torch.float16) * 0.1
+    _compare(lambda a, w: w @ _window(a, row, col).t(), x * 0.01, w)
+
+
+# ``x[0]`` of a 3-D input pins its leading dim to the constant 0, so the device
+# coordinates are [d0, 1, 0, d1]: a zero that is not the stick-count dim sits after
+# it. The restickify must still reuse the dim that counts the sticks (the constant
+# 1), not that zero.
+def test_add_of_a_slice_of_the_first_plane_and_the_transpose_of_another(
+    stick_boundary_slice,
+):
+    x, y, row, col = stick_boundary_slice
+    x3 = torch.stack([x, x + 1])
+    y3 = torch.stack([y, y + 1])
+    _strict(
+        lambda a, b: _window(a[0], row, col) + _window(b[0], row, col).t(),
+        x3,
+        y3,
+    )

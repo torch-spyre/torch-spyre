@@ -149,14 +149,11 @@ _VISION_POOL_PROJ_FAIL = (
     "reshape(9, -1, C).sum(0) in for_each_tile: AssertionError Unsupported coordinate expression 64*c2/9 (non-unit fraction in views.py Term.from_coordinate), #1353",
     InductorError,
 )
+# The encoder's constant_pad_nd inside the for_each_tile body reads at a tile offset
+# its layout cannot serve, so it is refused before batchmatmul is reached (#6556).
 _SIGLIP_ENCODER_REJECT = (
     "#6556",
-    r"batchmatmul: cannot restickify any input layout",
-)
-# The fp32 YOLO conv modules lower to an fp32 batchmatmul, which Spyre rejects (#5779).
-_YOLO_CONV_REJECT = (
-    "#5779",
-    r"batchmatmul on DataFormats\.IEEE_FP32",
+    r"Unexpected stick expression",
 )
 _YOLO_BN_FAIL = (
     "LoopStructureError after insert_restickify_padding: the loop structure is inconsistent, #6487",
@@ -2125,7 +2122,6 @@ CASES: tuple[Case, ...] = (
         ),
         op="conv",
         dtype=torch.float32,
-        reject=_YOLO_CONV_REJECT,
     ),
     Case(
         "yolo26_Conv2d",
@@ -2140,7 +2136,6 @@ CASES: tuple[Case, ...] = (
         ),
         op="conv",
         dtype=torch.float32,
-        reject=_YOLO_CONV_REJECT,
     ),
     Case(
         "yolo26_BatchNorm2d",
@@ -2181,7 +2176,6 @@ CASES: tuple[Case, ...] = (
         ),
         op="conv",
         dtype=torch.float32,
-        reject=_YOLO_CONV_REJECT,
     ),
     Case(
         "yolo26_Bottleneck",
@@ -2196,7 +2190,6 @@ CASES: tuple[Case, ...] = (
         ),
         op="conv",
         dtype=torch.float32,
-        reject=_YOLO_CONV_REJECT,
     ),
     Case(
         "yolo26_C3k",

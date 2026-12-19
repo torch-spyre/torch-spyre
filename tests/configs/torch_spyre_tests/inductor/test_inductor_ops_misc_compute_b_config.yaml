@@ -33,8 +33,11 @@ test_suite_config:
             # inplace / copy — test_inplace_copy.* covers noncontiguous variant too
             - TestOps::test_inplace_copy.*
             - TestOps::test_inplace_op.*
-            # bitwise (fallback path)
+            # bitwise
             - TestOps::test_bitwise_and.*
+            - TestOps::test_bitwise_shift.*
+            - TestOps::test_bitwise_int32.*
+            - TestOps::test_bitwise_bool.*
             - TestOps::test_bitwise_not.*
             - TestOps::test_bitwise_or.*
             # device-side isclose, which runs through eager bitwise_and_
@@ -78,6 +81,7 @@ test_suite_config:
             # pooling
             - TestOps::test_avg_pool2d.*
             - TestOps::test_max_pool2d.*
+            - TestOps::test_pool2d_geometry.*
             # invalid-dim error-path tests
             - TestOps::test_core_reduction_invalid_dims_api.*
             - TestOps::test_core_reduction_invalid_dims_spyre.*

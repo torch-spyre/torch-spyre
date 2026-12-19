@@ -43,8 +43,8 @@ from torch._inductor.ir import (
 from torch_spyre._C import ElementArrangement, get_device_size_in_bytes
 
 from . import config
+from .constants import BATCH_MATMUL_FP8_OP, BATCH_MATMUL_OP, DEVICE_NAME, POOL_OPS
 from .core_mapping import CompletedReduction
-from .constants import BATCH_MATMUL_FP8_OP, BATCH_MATMUL_OP, DEVICE_NAME
 from .errors import Unsupported
 from .loop_node import all_ops, flat_view
 from .ir import (
@@ -1024,18 +1024,13 @@ class CoreDivision:
 def op_axes(op: ComputedBuffer) -> tuple[Axis, ...]:
     """``op``'s iteration variables as axes, in iteration-space order.
 
-    A reduction axis is one that the write of a reduction does not range over.
-    :func:`iteration_space_from_op` builds a reduction's space that way, as the
-    write's ranges followed by the symbols only the reads add, so no device
-    layout is needed to tell the two apart.
+    The reduction axes are those :func:`_reduction_syms` names, as in the solver's
+    :class:`CoreDivisionAndTiling`.
     """
     space = iteration_space_from_op(op)
-    if not isinstance(op.data, Reduction):
-        return tuple(Axis(sym, extent) for sym, extent in space.items())
-    (write,) = op_read_writes(op).writes
+    reductions = _reduction_syms(op, space)
     return tuple(
-        Axis(sym, extent, reduction=sym not in write.ranges)
-        for sym, extent in space.items()
+        Axis(sym, extent, reduction=sym in reductions) for sym, extent in space.items()
     )
 
 
@@ -1380,15 +1375,24 @@ UNTILED = TileSpec()
 
 
 def _reduction_syms(
-    op: Operation, splits: dict[sympy.Symbol, int]
+    op: Operation, syms: Iterable[sympy.Symbol]
 ) -> frozenset[sympy.Symbol]:
-    """Get reduction symbols for an operation."""
+    """Those of ``syms`` that are reduction axes of ``op``: the ones absent from its
+    write index, so that a split on them does not slice the output.
+
+    This is the one rule for a reduction axis. :func:`op_axes`,
+    :func:`_core_division` and :class:`OpSplitSpace` all ask it, and
+    ``splits_by_index_coeff`` divides the scheduler transport the same way. It
+    reads the index, not the op type or the write's ranges: a scatter's entry dim,
+    hidden by its indirect store, is a reduction axis here, and so is an output
+    symbol the write ranges over but whose stride is 0. An op with no indexed write
+    has none.
+    """
     rw = op_read_writes(op)
     write = next((d for d in rw.writes if isinstance(d, MemoryDep)), None)
     if write is None:
         return frozenset()
-    index_syms = write.index.free_symbols
-    return frozenset(set(splits) - index_syms)
+    return frozenset(set(syms) - write.index.free_symbols)
 
 
 def _core_division(
@@ -1687,9 +1691,8 @@ def build_op_split_space(
         context = work_division_context_for_op(op, max_cores)
     except Unsupported:
         return None
-    rw = op_read_writes(op)
-    write = next((d for d in rw.writes if isinstance(d, MemoryDep)), None)
-    if write is None or context is None:
+    has_indexed_write = any(isinstance(d, MemoryDep) for d in op_read_writes(op).writes)
+    if not has_indexed_write or context is None:
         return None
     axes = context.axes
     if tiling is not None:
@@ -1704,7 +1707,7 @@ def build_op_split_space(
     return OpSplitSpace(
         op=op,
         context=context,
-        output_axes=frozenset(a for a in axes if a in write.index.free_symbols),
+        output_axes=frozenset(axes) - _reduction_syms(op, axes),
         factor_domains={axis: context.factor_domain(axis) for axis in axes},
         tiling=tiling,
     )
@@ -2351,6 +2354,89 @@ def _default_split(
     return splits, output_dims, reduction_dims
 
 
+def _pool_batch_first_planner(
+    op: ComputedBuffer,
+    splits: dict[Symbol, int],
+    output_dims: list[Symbol],
+    reduction_dims: list[Symbol],
+    it_space_adjusted: dict[Symbol, Expr],
+    committed_splits: dict[Symbol, int],
+    max_cores: int,
+    allowed_splits: dict[Symbol, frozenset[int]],
+) -> tuple[dict[Symbol, int], list[Symbol]]:
+    """Override the default split for a pool to split the batch first.
+
+    A pool keeps several images per core when the largest-dim-first policy
+    spends the cores on output rows first; the backend scheduler then cannot
+    fit its initial chunk in LX (8x64x128x128 k8 s8: i 16 x mb 2 leaves 4
+    images per core and fails, mb 8 x i 4 compiles and is exact).
+
+    Returns ``(splits, output_dims)`` unchanged for non-pools, a batch of 1, a
+    batch that is already the first priority, or a batch-first split that would
+    use fewer cores than the default. Modeled on _cost_model_matmul_planner:
+    _default_split stays free of op-specific rules.
+
+    Blocked dims need no separate argument: ``output_dims`` and
+    ``reduction_dims`` are the lists _default_split returns, which it has
+    already filtered against ``blocked``, so the planner only reorders dims that
+    may be split.  A blocked batch is absent from ``output_dims``, and
+    _pool_batch_var then returns None (no reorder).  ``committed_splits`` and
+    ``allowed_splits`` are passed through unchanged, so span floors and split
+    domains (e.g. padded_pool_spatial_blocked_vars) still hold.
+    """
+    batch = _pool_batch_var(op, output_dims, it_space_adjusted)
+    if batch is None or output_dims[0] is batch:
+        return splits, output_dims
+    batch_first = [batch] + [v for v in output_dims if v is not batch]
+    alt_splits = multi_dim_iteration_space_split(
+        it_space_adjusted,
+        max_cores,
+        batch_first,
+        reduction_dims,
+        committed_splits,
+        allowed_splits,
+    )
+    if math.prod(alt_splits.values()) < math.prod(splits.values()):
+        return splits, output_dims
+    return alt_splits, batch_first
+
+
+def _pool_batch_var(
+    op: ComputedBuffer,
+    output_dims: list[Symbol],
+    it_space: dict[Symbol, Expr],
+) -> Symbol | None:
+    """The batch loop var of a pool reduction, or None.
+
+    A pool's ranges are ``[N, C, H_out, W_out]`` (see ``_lower_pool2d``), so the
+    batch is the first var of the output write -- the same positional reading
+    ``conv_spatial_blocked_vars`` uses for the spatial dims.  A size-1 batch
+    has no var, so the first var must also match ``N`` in size.
+    """
+    data = getattr(op, "data", None)
+    if not isinstance(data, Reduction) or data.reduction_type not in POOL_OPS:
+        return None
+    writes = list(op_read_writes(op).writes)
+    if len(writes) != 1 or not isinstance(writes[0], MemoryDep):
+        return None
+    write_vars = list(writes[0].ranges)
+    if not write_vars:
+        return None
+    first = write_vars[0]
+    if first not in output_dims:
+        return None
+    try:
+        # A dynamic batch may not concretize; keep the default split then (the
+        # removed wrong-batch guard handled the same call the same way).
+        n_batch = int(concretize_expr(data.ranges[0]))
+        first_size = int(concretize_expr(it_space[first]))
+    except (TypeError, ValueError):
+        return None
+    if n_batch <= 1 or first_size != n_batch:
+        return None
+    return first
+
+
 def work_distribution_pass(
     op: ComputedBuffer,
     args: list[SchedNodeArg],
@@ -2428,6 +2514,16 @@ def work_distribution_pass(
         committed_splits,
         max_cores,
         blocked,
+        allowed_splits,
+    )
+    splits, output_dims = _pool_batch_first_planner(
+        op,
+        splits,
+        output_dims,
+        reduction_dims,
+        oi_space.it_space_adjusted,
+        committed_splits,
+        max_cores,
         allowed_splits,
     )
 
