@@ -1066,6 +1066,7 @@ def generate_sdsc(
                             offset=total,
                             arg_index=tensor.arg_index,
                         ),
+                        key=derived_key,
                     )
                     core_addr_keys.append(derived_key)
             non_unified_core_addr_keys[tensor.arg_index] = core_addr_keys
