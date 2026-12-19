@@ -27,7 +27,7 @@ from sympy import Expr, Symbol, divisors
 from torch._inductor.ir import ComputedBuffer
 
 from torch_spyre._inductor import config
-from torch_spyre._inductor.constants import TOPK_MAX_K_PER_CORE
+from torch_spyre._inductor.constants import _MAX_K_PER_CORE, TOPK_MAX_K_PER_CORE
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.optimizer.division_frame import (
     ConstraintResult,
@@ -38,6 +38,7 @@ from torch_spyre._inductor.optimizer.flags import PortFact, Restriction
 from torch_spyre._inductor.optimizer.hardware import SPYRE_V1, OpFactory
 from torch_spyre._inductor.optimizer.nodes import (
     ComputeNode,
+    KeepByIndexNode,
     OpNode,
     ScanNode,
     TopKNode,
@@ -251,12 +252,61 @@ def scan_split_domains(node: ScanNode, frame: DivisionFrame) -> ConstraintResult
     return ConstraintResult(allowed_splits={sym: frozenset({1})})
 
 
+def _keep_by_index_axes(
+    node: KeepByIndexNode, frame: DivisionFrame
+) -> set[Symbol] | None:
+    """Return the index-only K axes of a keep_by_index / mask_by_index op."""
+    write_syms = known(node.write_index_syms)
+    if write_syms is None:
+        return None
+    iteration_vars = set(frame.it_space)
+    output_vars = {sym for sym in write_syms if sym in iteration_vars}
+    # The indices input is the one that introduces K, a symbol absent from the
+    # values/output index. This is structural rather than name-based: argument
+    # names are scheduler-generated and therefore not a stable identifier.
+    index_vars = set().union(
+        *(
+            {
+                sym
+                for sym in td.dep.index.free_symbols
+                if isinstance(sym, Symbol) and sym in iteration_vars
+            }
+            for td in frame.input_tds
+            if td.dep.index.free_symbols & (iteration_vars - output_vars)
+        )
+    )
+    if not index_vars:
+        index_vars = set(frame.reduction_vars)
+    return index_vars - output_vars
+
+
+def keep_by_index_k_split_constraint(
+    node: KeepByIndexNode, frame: DivisionFrame
+) -> ConstraintResult:
+    """Pin index-only K to the smallest split that leaves at most four results/core."""
+    axes = _keep_by_index_axes(node, frame)
+    if axes is None:
+        return ConstraintResult()
+    allowed_splits = {}
+    for axis in axes:
+        size = concretize_expr(frame.it_space[axis])
+        legal = legal_topk_k_splits(size)
+        if not legal:
+            raise Unsupported(
+                f"keep_by_index(k={size}): no divisor within {config.sencores} "
+                f"cores gives k_per_core <= {_MAX_K_PER_CORE}."
+            )
+        allowed_splits[axis] = frozenset({min(legal)})
+    return ConstraintResult(allowed_splits=allowed_splits)
+
+
 SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.PADDED_REDUCTION_UNSPLIT: coordinate_mask_blocked_vars,
     Restriction.ENCODED_K_UNSPLIT: qfp8wt_matmul_k_split_domains,
     Restriction.QFP8WT_UNSPLIT: qfp8wt_split_domains,
     Restriction.TOPK_SPLITS: topk_split_domains,
     Restriction.SCAN_AXIS_UNSPLIT: scan_split_domains,
+    Restriction.KEEP_BY_INDEX_K_SPLIT: keep_by_index_k_split_constraint,
     Restriction.INDIRECT_ACCESS: indirect_access_split_domains,
 }
 
