@@ -43,7 +43,13 @@ from torch._inductor.ir import (
 from torch_spyre._C import ElementArrangement, get_device_size_in_bytes
 
 from . import config
-from .constants import BATCH_MATMUL_FP8_OP, BATCH_MATMUL_OP, DEVICE_NAME, POOL_OPS
+from .constants import (
+    BATCH_MATMUL_FP8_OP,
+    BATCH_MATMUL_OP,
+    DEVICE_NAME,
+    POOL_OPS,
+    SPYRE_STICK_BYTES,
+)
 from .core_mapping import CompletedReduction
 from .errors import Unsupported
 from .loop_node import all_ops, flat_view
@@ -87,7 +93,7 @@ from .pass_utils import (
     tile_ownership_view,
 )
 from .propagate_hints import get_op_hints
-from .scratchpad.plan_solver import CoreDivisionAndTiling, TileAxis, TileSpec
+from .optimizer.tiling import CoreDivisionAndTiling, TileAxis, TileSpec
 from .work_division_constraints import (
     ConstraintResult,
     WorkDivConstraintContext,
@@ -1288,7 +1294,7 @@ def work_division_context_for_op(
 ) -> "WorkDivisionContext | None":
     """Build the context for ``op``, doing the candidate-invariant work once.
 
-    When ``tiling`` is a non-empty :class:`~.scratchpad.plan_solver.TileSpec`
+    When ``tiling`` is a non-empty :class:`~.optimizer.tiling.TileSpec`
     the context describes the *per-tile* frame: each tiled dim's iteration
     extent is divided by its tile count, so factor domains and per-core spans
     are the tiled op's, not the whole op's. A division is only meaningful
@@ -2649,7 +2655,7 @@ _M_MIN = _PT_ROWS // 2  # below half a PT pass an m-split buys nothing
 _PEAK_MACS_US_CORE = (98.304e12 / 2 / 32) / 1e6  # DL16 peak / 32 cores, MACs/us/core
 _HBM_BW_GBS = 204.8  # LPDDR5 aggregate peak bandwidth
 _DTYPE_BYTES = 2  # fp16
-_STICK_BYTES = 128  # fixed HW stick size in bytes for every DataFormats
+_STICK_BYTES = SPYRE_STICK_BYTES
 _PSUM_PER_CORE_ELEM_US = 1.0e-3
 _BMM_PSUM_PER_CORE_ELEM_US = 1.0e-4
 _COHORT_LIMIT = 8  # cores sharing a broadcast before it contends for bandwidth
