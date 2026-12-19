@@ -13,24 +13,57 @@
 # limitations under the License.
 
 
-"""How the allocator joins the boxes it built into a graph: reads become data
-edges, which carry the division pairs the residency gate admits, the residency
-relations, tile reads and priced relayouts built for them, and in-place
-permissions name those edges. The relayout copies the solve may fire are added
-last, as :class:`Relayout` steps."""
+"""How the co-optimizing planner's graph is built: a box per cloned graph input
+and per op output (:class:`BuildPass`), then reads as data edges, which carry the
+division pairs the residency gate admits, the residency relations, tile reads
+and priced relayouts built for them, and in-place permissions name those edges.
+The relayout copies the solve may fire are added last, as :class:`Relayout`
+steps."""
 
+import functools
 from collections.abc import Collection, Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
+from torch._inductor.ir import ComputedBuffer
+
+from torch_spyre._C import get_device_size_in_bytes
 from torch_spyre._inductor.logging_utils import get_inductor_logger
-from torch_spyre._inductor.optimizer.graph import Box, DataEdge, InPort
+from torch_spyre._inductor.loop_node import LoopCarryRecord, flat_view
+from torch_spyre._inductor.optimizer.graph import (
+    Box,
+    BufferType,
+    DataEdge,
+    InPort,
+)
+from torch_spyre._inductor.optimizer.hardware import Hardware, OpFactory
 from torch_spyre._inductor.optimizer.nodes import InputNode
 from torch_spyre._inductor.optimizer.steps import Relayout
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
+from torch_spyre._inductor.scratchpad.graph_editor import (
+    input_clone_view_failure,
+    preview_input_clone,
+)
+from torch_spyre._inductor.scratchpad.utils import (
+    buffer_lifetimes,
+    clone_at_graph_boundaries,
+    flat_served_reads,
+    get_buffer_users,
+    liveness,
+    mem_usage_by_buf,
+)
 
 if TYPE_CHECKING:
+    from torch._inductor.graph import GraphLowering
+
+    from torch_spyre._inductor.loop_queries import LoopProgram
+    from torch_spyre._inductor.scratchpad.allocator import (
+        CoOptimizingAllocator,
+        _DivisionMap,
+    )
     from torch_spyre._inductor.scratchpad.coarse_tiling import TileReads
-    from torch_spyre._inductor.scratchpad.lx_relayout import RelayoutCandidate
+    from torch_spyre._inductor.scratchpad.lx_relayout import (
+        RelayoutCandidate,
+    )
     from torch_spyre._inductor.work_division import ResidencyEdge
 
 logger = get_inductor_logger("optimizer.builder")
@@ -266,3 +299,296 @@ def add_relayout_copies(
         )
     boxes.extend(copies)
     return copies
+
+
+class BuildPass:
+    """One build of the co-optimizing planner's graph over a lowering: the
+    facts its steps share.
+
+    ``planner`` supplies the solver family's choices, the validated drain plans
+    and the per-core LX budget; ``division_map`` each op's division menu.
+    """
+
+    def __init__(
+        self,
+        hardware: Hardware,
+        lowering: "GraphLowering",
+        program: "LoopProgram",
+        planner: "CoOptimizingAllocator",
+        division_map: "_DivisionMap",
+    ) -> None:
+        self.hardware = hardware
+        self.lowering = lowering
+        self.program = program
+        self.planner = planner
+        self.divisions = division_map.divisions
+        self.enumerated = division_map.enumerated
+        self.factory = OpFactory(hardware)
+        self.boxes: list[Box] = []
+        self.nodes: dict[str, Box] = {}
+        self.prep_cache: dict = {}
+        self.mem_usage = mem_usage_by_buf(lowering)
+        self.flat_ops = flat_view(lowering.operations)
+        self.op_by_name = {op.name: op for op in self.flat_ops}
+        self.graph_output_names = set(lowering.get_output_names())
+        self.input_clone_matches: dict[str, dict[str, list[tuple[int, int]]]] = {}
+        # Consumer op name -> input clones for which it is the last reader, and
+        # so may reuse the clone's LX slot in place (reverse-parent, #3212).
+        # Stays empty unless cloning is on, making the reverse-parent step in
+        # _set_in_place a no-op otherwise.
+        self.last_consumer_clones: dict[str, list[str]] = {}
+
+    def add_boxes(self) -> None:
+        """Every box: an :class:`InputNode` per cloned graph input, then per op
+        output the class :class:`OpFactory` picks."""
+        self._set_lifetimes()
+        self._set_residency()
+        self._add_carry_edges()
+        if clone_at_graph_boundaries():
+            self._add_clones()
+        self._add_nodes()
+        self.nodes = {box.name: box for box in self.boxes}
+
+    def _set_lifetimes(self) -> None:
+        """Each buffer's access ticks, served reads and live interval, and the
+        reads that come after a post-loop drain."""
+        # Local import: the allocator imports this module.
+        from torch_spyre._inductor.scratchpad.allocator import (
+            _drained_accesses,
+            _extend_drained_lifetimes,
+        )
+
+        self.uses_by_buffer = liveness(self.program)
+        # The flat count, not served_reads_by_buffer: this planner trades core
+        # divisions for residency, and prices that trade wrong for a read
+        # repeated across a loop's trips (#7373).
+        self.served_reads = flat_served_reads(self.uses_by_buffer)
+        self.live_ranges = buffer_lifetimes(self.program)
+        # A planned drain is a new post-solve op that reads the carry storage
+        # after the loop, so a graph-output storage must stay live to the graph
+        # exit.  This is inside the solve, so the extension only removes reuse
+        # and stays priced -- it adds no cost term and no capacity.
+        self.drain_plans = self.planner._validated_drain_plans
+        if self.drain_plans:
+            _extend_drained_lifetimes(
+                self.live_ranges, self.drain_plans, len(self.lowering.operations)
+            )
+        # A collective has no division pair with any resident buffer, so its
+        # edge to a carry would force the carry into HBM.  A planned drain is
+        # what that collective (and every later access) reads instead, so those
+        # edges do not exist.
+        self.drained_accesses = _drained_accesses(self.drain_plans)
+
+    def _set_residency(self) -> None:
+        """Why each buffer may not reside, if it may not."""
+        # Ops whose menu offers a tiling: the solve decides their untiled-only
+        # bars (``untiled_bar``) instead of the allocator.
+        self.tileable = {
+            name
+            for name, divs in self.divisions.items()
+            if any(not cd.tiling.is_untiled for cd in divs)
+        }
+        self.residency_by_buf = self.planner._residency_by_buf(
+            self.lowering,
+            self.mem_usage,
+            self.uses_by_buffer,
+            self.drain_plans,
+            self.tileable,
+            served_reads=self.served_reads,
+            program=self.program,
+        )
+
+    def _add_carry_edges(self) -> None:
+        """The ownership edge of each loop-carry update, and the carries' extra
+        writers."""
+        planner, lowering = self.planner, self.lowering
+        # Resolve every compiler-tagged carry before constructing any buffer.
+        # If its aliased update cannot be represented as a physical-ownership
+        # edge, fail closed by leaving the storage in HBM.  The storage usually
+        # precedes its update in graph order, so doing this up front avoids
+        # discovering the malformed contract after its solver record is built.
+        self.carry_update_edges: dict[str, "ResidencyEdge"] = {}
+        for update_op in self.flat_ops:
+            record = getattr(update_op, "_loop_carry_record", None)
+            if not isinstance(record, LoopCarryRecord):
+                continue
+            if record.update_name != update_op.get_name():
+                continue
+            edge = planner._loop_carry_update_edge(
+                update_op, self.op_by_name, self.prep_cache, graph=lowering
+            )
+            if edge is None:
+                if self.residency_by_buf.get(record.storage_name) is None:
+                    self.residency_by_buf[record.storage_name] = (
+                        "loop carry update ownership unavailable"
+                    )
+                continue
+            if self.residency_by_buf.get(record.storage_name) is None:
+                self.carry_update_edges[record.update_name] = edge
+        self.carry_writers = planner._add_carry_writer_edges(
+            lowering,
+            self.op_by_name,
+            self.prep_cache,
+            self.residency_by_buf,
+            self.carry_update_edges,
+        )
+
+    def _add_clones(self) -> None:
+        """An :class:`InputNode` box per graph input the planner clones into LX."""
+        buffer_users = get_buffer_users(self.lowering)
+        for input_name in self.planner._eligible_clone_inputs(
+            self.lowering,
+            self.uses_by_buffer,
+            served_reads=self.served_reads,
+            program=self.program,
+        ):
+            self._add_clone(input_name, list(buffer_users.get(input_name, [])))
+
+    def _add_clone(self, input_name: str, consumers: list[Any]) -> None:
+        lowering = self.lowering
+        # The preview takes its loop metadata from the first consumer, as the
+        # push will after the solve. ``apply_chosen_tilings`` runs in between
+        # and restamps the ops it tiles, but ``_views_for_divs`` reports a tiled
+        # division unrepresentable, so an input with a tiled consumer is never
+        # placed and the push sees the consumer this preview saw.
+        clone = preview_input_clone(
+            lowering, lowering.get_buffer(input_name), consumers
+        )
+        divs, matches = self.planner._clone_divisions_and_matches(
+            input_name,
+            consumers,
+            self.divisions,
+            self.prep_cache,
+            clone_view_failure=functools.partial(input_clone_view_failure, clone),
+        )
+        # No division matched any consumer, or the clone can own none of the
+        # views they accept -> the clone has no valid core division and could
+        # never reside, so don't hand an unplaceable buffer to the solver (it
+        # would trip the >=1-division invariant). The input simply stays in
+        # HBM, as it would uncloned.
+        if not divs:
+            return
+        self.input_clone_matches[input_name] = matches
+        self.residency_by_buf[input_name] = None
+        # Only the op at the clone's last-use tick both reads the clone and
+        # writes its own output, so only it satisfies the single handoff tick
+        # for reusing the clone's slot in place.
+        last_use = self.uses_by_buffer[input_name][-1]
+        self.last_consumer_clones.setdefault(self.flat_ops[last_use].name, []).append(
+            input_name
+        )
+        dev_layout = lowering.get_buffer(input_name).layout.device_layout
+        self.boxes.append(
+            InputNode(
+                input_name,
+                get_device_size_in_bytes(dev_layout),
+                self.uses_by_buffer[input_name],
+                first_use_is_read=True,
+                core_divisions=divs,
+                residency_reason=None,
+                lifetime=self.live_ranges[input_name],
+                boundary=BufferType.Input,
+                served_reads=self.served_reads.get(input_name, 0),
+            )
+        )
+
+    def _add_nodes(self) -> None:
+        """A box per op output, of the class :class:`OpFactory` picks."""
+        position_by_name = {op.name: index for index, op in enumerate(self.flat_ops)}
+        served_reads, outputs = self.served_reads, self.graph_output_names
+        readers_by_name: dict[str, list[ComputedBuffer]] = {}
+        if self.planner._solver_chooses_tilings:
+            for reader in self.flat_ops:
+                if isinstance(reader, ComputedBuffer):
+                    for read in {r.name for r in reader.get_read_writes().reads}:
+                        readers_by_name.setdefault(read, []).append(reader)
+        for name, info in self.mem_usage.items():
+            box = self.factory.box_class(self.lowering.get_buffer(name))(
+                name,
+                info["size"],  # total footprint; solver divides per chosen cd
+                self.uses_by_buffer[name],
+                # An op output is a computed buffer: ``uses[0]`` is the
+                # producing write, as on the placement path. (Only an input
+                # clone sets this True.)
+                first_use_is_read=False,
+                core_divisions=self.divisions[name],
+                residency_reason=self.residency_by_buf[name],
+                untiled_bar=self.planner._untiled_residency_bar(
+                    name,
+                    served_reads=served_reads.get(name, 0),
+                    graph_output_names=outputs,
+                )
+                if name in self.tileable
+                else None,
+                lifetime=self.live_ranges[name],
+                op_position=position_by_name.get(name),
+                served_reads=served_reads.get(name, 0),
+                boundary=BufferType.Output
+                if name in outputs
+                else BufferType.Intermediate,
+            )
+            self._set_division_menus(
+                box, self.op_by_name.get(name), readers_by_name.get(name, ())
+            )
+            self.boxes.append(box)
+
+    def _set_division_menus(
+        self, box: Box, op: Any, readers: Sequence[ComputedBuffer]
+    ) -> None:
+        """The op's split space (``readers`` read its output), for a solver
+        that generates divisions from it; ``core_divisions`` is the menu."""
+        if (
+            op is not None
+            and box.name in self.enumerated
+            and self.planner._solver_generates_divisions
+        ):
+            box.division_space = self.planner._division_space(op, readers)
+
+    def _set_in_place(self, box: Box, op: Any, candidates: list[str]) -> None:
+        """The parents whose LX slot ``box`` may take in place, in order."""
+        # Local import: the allocator imports this module.
+        from torch_spyre._inductor.scratchpad.allocator import (
+            _handoff_child_start,
+            _handoff_parent_end,
+        )
+
+        name, live_ranges, lowering = box.name, self.live_ranges, self.lowering
+        # Drain plans can extend a parent's lifetime after the in-place
+        # candidates were computed. Recheck adjacency with the same final
+        # bounds handed to the solver so stale handoffs cannot reach it.
+        parents = [
+            parent
+            for parent in candidates
+            if _handoff_parent_end(parent, live_ranges)
+            == _handoff_child_start(name, live_ranges)
+        ]
+        # Reverse-parent edge (#3212): when this op is an input clone's last
+        # reader, let it reuse the clone's LX slot in place. Division-invariant
+        # gate (pointwise child reading the clone + matching device layout;
+        # single tick guaranteed by "last reader"); per-core size and core
+        # division are deferred to the solver, which also gates the merge on the
+        # read's division pairs. Multi-output ops carry a MultiOutputLayout
+        # with no single device_layout and cannot alias one clone, so they are
+        # skipped.
+        out_layout = lowering.get_buffer(name).layout
+        for clone_name in self.last_consumer_clones.get(name, []):
+            if clone_name in parents:
+                continue
+            clone_layout = lowering.get_buffer(clone_name).layout
+            if (
+                op is None
+                or not hasattr(out_layout, "device_layout")
+                or not hasattr(clone_layout, "device_layout")
+            ):
+                continue
+            if self.planner._inplace_edge_ok(
+                child_pointwise_inputs=self.planner._op_inputs_good_for_lx_inplace(op),
+                parent_name=clone_name,
+                child_device_layout=out_layout.device_layout,
+                parent_device_layout=clone_layout.device_layout,
+                child_start=_handoff_child_start(name, live_ranges),
+                parent_end=_handoff_parent_end(clone_name, live_ranges),
+                division_invariant=True,
+            ):
+                parents.append(clone_name)
+        set_in_place(box, parents)

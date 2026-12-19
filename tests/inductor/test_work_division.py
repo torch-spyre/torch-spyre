@@ -4322,6 +4322,14 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                 stack.enter_context(
                     patch(f"torch_spyre._inductor.scratchpad.{target}", **kwargs)
                 )
+            # The builder reads them through its own imports.
+            for target, kwargs in (
+                ("clone_at_graph_boundaries", {"return_value": True}),
+                ("mem_usage_by_buf", {"return_value": mem_usage}),
+            ):
+                stack.enter_context(
+                    patch(f"torch_spyre._inductor.optimizer.builder.{target}", **kwargs)
+                )
             # The program reads each op's accesses through its own import.
             stack.enter_context(
                 patch(
