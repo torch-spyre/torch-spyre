@@ -2053,18 +2053,8 @@ def main(argv=None, assigned_trust=""):
         _exit_if_perf_zero(args.trigger_type, 0, expected=True)
         sys.exit(0)
 
-    print(
-        f"Connecting to ClickHouse at "
-        f"{os.environ['CLICKHOUSE_HOST']}:{os.environ.get('CLICKHOUSE_PORT', '443')} ..."
-    )
-    client = get_client()
-    if args.dry_run:
-        # Every write below goes through this one client, so none reaches the database.
-        client = DryRunClient(client)
-        print("  dry run: reads only, nothing is written")
-    # One client, both generations: v2 is reached by QUALIFYING every statement with this
-    # database name (see target_database). "" means v2 is not configured, which every v2 site
-    # treats as "skip".
+    # v2 statements are qualified with this database; "" means v2 is not configured and every
+    # v2 site skips. Resolved before connecting, so --strict reports a missing v2 database itself.
     v2db = target_database() if args.write_v2 else ""
     if args.write_v2 and not v2db:
         print(
@@ -2077,6 +2067,17 @@ def main(argv=None, assigned_trust=""):
                 file=sys.stderr,
             )
             sys.exit(1)
+    print(
+        f"Connecting to ClickHouse at "
+        f"{os.environ['CLICKHOUSE_HOST']}:{os.environ.get('CLICKHOUSE_PORT', '443')} ..."
+    )
+    # A v2-only run connects on the v2 database, never on the v1 default, which some replicas
+    # lack (Code 81). v1/both, and a v2 run with no v2 database, connect exactly as before.
+    client = get_client(database=v2db if not args.write_v1 else "")
+    if args.dry_run:
+        # Every write below goes through this one client, so none reaches the database.
+        client = DryRunClient(client)
+        print("  dry run: reads only, nothing is written")
     client.command("SELECT 1")
     print("Connected.\n")
     if args.purpose and not v2db:

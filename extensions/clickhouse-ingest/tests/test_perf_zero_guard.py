@@ -41,7 +41,7 @@ def ingest(monkeypatch, tmp_path, xml, name, tier="perf"):
     (tmp_path / name).write_text(xml)
     monkeypatch.setenv("CLICKHOUSE_HOST", "ch.invalid")
     monkeypatch.setenv("CLICKHOUSE_DB_V2", "spyre_v2")
-    monkeypatch.setattr(results, "get_client", lambda: LiveClient())
+    monkeypatch.setattr(results, "get_client", lambda **_: LiveClient())
     results.main(
         ["--xml-dir", str(tmp_path), "--schema", "v2", "--run-id", RUN, "--trigger-type", tier,
          "--arch", "x86_64", "--artifact", WHEEL, "--repository", "torch-spyre/torch-spyre",
