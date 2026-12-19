@@ -408,11 +408,12 @@ scratchpad_planning(graph, allocator=ScratchpadAllocator())
 3. **Layout planning.** The solver partitions off every barred buffer
    (`MemoryPlanSolver.partition`), then assigns an `address` to each of the
    rest it can fit; whatever is left gets `address=None` and stays on HBM.
-4. **Push allocation.** Successful placements are written to
-   `layout.allocation["lx"] = addr` on each buffer's `FixedTiledLayout`.
+4. **Push allocation.** `apply_plan` (in `optimizer/apply_plan.py`) writes
+   each successful placement to `layout.allocation["lx"] = addr` on the
+   buffer's `FixedTiledLayout`.
 5. **Post-passes.** Reserved for solver-driven graph mutations such as op
    re-ordering. Output-boundary cloning already runs as part of push
-   allocation: `_push_allocation` calls
+   allocation: `apply_plan` calls
    `graph_editor.push_allocation_with_clone(..., input=False)` and
    `change_graph_output` to promote a producer to LX and clone the value
    back to a graph output.
