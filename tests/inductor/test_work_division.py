@@ -108,6 +108,7 @@ from torch_spyre._inductor.optimizer import rules as rules_module
 from torch_spyre._inductor.optimizer.flags import Restriction
 from torch_spyre._inductor.optimizer.hardware import SPYRE_V1, OpFactory
 from torch_spyre._inductor.optimizer.nodes import (
+    COMPUTE_KINDS,
     ComputeNode,
     KeepByIndexNode,
     MatmulNode,
@@ -166,7 +167,6 @@ from torch_spyre._inductor.work_division_constraints import (
     JOINT_TILING_AND_DIVISION_ATTR,
     ConstraintResult,
     WorkDivConstraintContext,
-    aligned_ownership_split_domains,
     coarse_tile_local_dim_split_domains,
     collect_work_division_constraints,
     direct_read_source_stick_split_domains,
@@ -1116,13 +1116,20 @@ class TestAlignedOwnershipSplitDomains(unittest.TestCase):
             (2, 64),
             lambda d0, d1: 64 * ModularIndexing(d0, 1, 2) + ModularIndexing(d1, 1, 64),
         )
-        result = aligned_ownership_split_domains(ctx)
+        result = _rule_result(Restriction.ALIGNED_OWNERSHIP, ctx)
         self.assertEqual(result.allowed_splits[rows], frozenset({1, 3, 6}))
         self.assertFalse(result.blocked)
 
+    def test_every_kernel_and_a_pinned_restickify_carry_the_rule(self):
+        """The old function judged every op the pass divides."""
+        flag = Restriction.ALIGNED_OWNERSHIP
+        for kind in (ComputeNode, *COMPUTE_KINDS, Restickify):
+            self.assertIn(flag, kind.RESTRICTIONS)
+        self.assertNotIn(flag, OpaqueNode.RESTRICTIONS)
+
     def test_affine_read_leaves_rows_unconstrained(self):
         ctx, rows = self._context((6, 128), lambda d0, d1: 128 * d0 + d1)
-        result = aligned_ownership_split_domains(ctx)
+        result = _rule_result(Restriction.ALIGNED_OWNERSHIP, ctx)
         self.assertNotIn(rows, result.allowed_splits)
 
     def test_reduced_loop_splits_one_aligned_segment_at_most(self):
@@ -1145,7 +1152,7 @@ class TestAlignedOwnershipSplitDomains(unittest.TestCase):
             reduction_vars=[r],
         )
         self.assertEqual(
-            aligned_ownership_split_domains(ctx).allowed_splits[r],
+            _rule_result(Restriction.ALIGNED_OWNERSHIP, ctx).allowed_splits[r],
             frozenset({1, 2, 4}),
         )
         # A loop the output ranges over is no reduction dim: every split that
@@ -1154,7 +1161,7 @@ class TestAlignedOwnershipSplitDomains(unittest.TestCase):
         ctx.output_td = _tensor_dep("pointwise", (16, 128), (r, cols))
         ctx.reduction_vars = []
         self.assertEqual(
-            aligned_ownership_split_domains(ctx).allowed_splits[r],
+            _rule_result(Restriction.ALIGNED_OWNERSHIP, ctx).allowed_splits[r],
             frozenset({1, 2, 4, 8, 16}),
         )
 
@@ -2491,7 +2498,7 @@ class TestMatmulRowOrderSplitDomains(unittest.TestCase):
             reduction_vars=[k],
         )
         self.assertEqual(
-            aligned_ownership_split_domains(ctx).allowed_splits[rows],
+            _rule_result(Restriction.ALIGNED_OWNERSHIP, ctx).allowed_splits[rows],
             frozenset({1, 2, 4, 8}),
         )
         # Matching physical row order must not ban a one-core matmul.
@@ -2500,14 +2507,14 @@ class TestMatmulRowOrderSplitDomains(unittest.TestCase):
             _fixed_tiled_layout((2, 4, 64)),
         )
         self.assertEqual(
-            aligned_ownership_split_domains(ctx).allowed_splits[rows],
+            _rule_result(Restriction.ALIGNED_OWNERSHIP, ctx).allowed_splits[rows],
             frozenset({1, 2, 4, 8}),
         )
         ctx.output_td = output
         # Non-matmuls retain the same contiguous-ownership split domain.
         ctx.op = _computed_buffer((8, 64))
         self.assertEqual(
-            aligned_ownership_split_domains(ctx).allowed_splits[rows],
+            _rule_result(Restriction.ALIGNED_OWNERSHIP, ctx).allowed_splits[rows],
             frozenset({1, 2, 4, 8}),
         )
         # One row segment remains unrestricted, including a one-core matmul.
@@ -2518,7 +2525,9 @@ class TestMatmulRowOrderSplitDomains(unittest.TestCase):
             (rows, k),
             element_arrangement=ElementArrangement.FP32_TO_DL16,
         )
-        self.assertNotIn(rows, aligned_ownership_split_domains(ctx).allowed_splits)
+        self.assertNotIn(
+            rows, _rule_result(Restriction.ALIGNED_OWNERSHIP, ctx).allowed_splits
+        )
 
 
 class TestWorkDivisionSplitLegality(unittest.TestCase):
