@@ -21,7 +21,13 @@ from typing import Any, ClassVar, TypeVar
 from sympy import Symbol
 from torch._inductor.ir import Buffer, ComputedBuffer, Operation, Reduction
 
-from torch_spyre._inductor.constants import BATCH_MATMUL_FP8_OP, BATCH_MATMUL_OP
+from torch_spyre._inductor.constants import (
+    BATCH_MATMUL_FP8_OP,
+    BATCH_MATMUL_OP,
+    CONV2D_FWD_OP,
+    CONV_OPS,
+    POOL_OPS,
+)
 from torch_spyre._inductor.optimizer.flags import Restriction
 from torch_spyre._inductor.optimizer.graph import Box
 from torch_spyre._inductor.pass_utils import (
@@ -204,6 +210,49 @@ class KeepByIndexNode(ComputeNode):
         }
 
 
+def _conv_kernel_dims(op: ComputedBuffer) -> int:
+    """How many of a forward conv's kernel dims are wider than one; 0 for any
+    other windowed op."""
+    assert isinstance(op.data, Reduction)
+    if op.data.reduction_type != CONV2D_FWD_OP:
+        return 0
+    op_info = getattr(op.data, "op_info", None)
+    conv_params = op_info.get("conv_params", {}) if isinstance(op_info, dict) else {}
+    return sum(int(conv_params.get(name, 1)) > 1 for name in ("kernel_h", "kernel_w"))
+
+
+@dataclass
+class WindowedReductionNode(ComputeNode):
+    """A pool or a convolution: a reduction over a kernel window that slides
+    across the output's spatial dims."""
+
+    RESTRICTIONS: ClassVar[Restriction] = (
+        ComputeNode.RESTRICTIONS | Restriction.REDUCTION_WINDOW_UNSPLIT
+    )
+
+    # The op's reduction type (a pool or a conv); empty on a node made with no IR.
+    reduction_type: str = field(default="", kw_only=True)
+    # A forward conv's kernel dims wider than one, as ``derived`` returns them.
+    kernel_dims: int | Exception = field(default=0, kw_only=True)
+
+    @classmethod
+    def matches(cls, op: Operation | Buffer) -> bool:
+        return (
+            isinstance(op, ComputedBuffer)
+            and isinstance(op.data, Reduction)
+            and op.data.reduction_type in POOL_OPS | CONV_OPS
+        )
+
+    @classmethod
+    def fields_from_ir(cls, op: ComputedBuffer) -> dict[str, Any]:
+        assert isinstance(op.data, Reduction)
+        return {
+            **super().fields_from_ir(op),
+            "reduction_type": op.data.reduction_type,
+            "kernel_dims": derived(lambda: _conv_kernel_dims(op)),
+        }
+
+
 @dataclass
 class OpaqueNode(OpNode):
     """An op that is no ``ComputedBuffer`` (an extern kernel, a fallback): the
@@ -217,4 +266,5 @@ COMPUTE_KINDS: tuple[type[ComputeNode], ...] = (
     TopKNode,
     ScanNode,
     KeepByIndexNode,
+    WindowedReductionNode,
 )
