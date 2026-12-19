@@ -101,6 +101,11 @@ from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
 )
 from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
 from torch_spyre._inductor.scratchpad.plan_solver import CoreDivisionLayoutSolver
+from torch_spyre._inductor.optimizer import rules as rules_module
+from torch_spyre._inductor.optimizer.flags import Restriction
+from torch_spyre._inductor.optimizer.hardware import SPYRE_V1, OpFactory
+from torch_spyre._inductor.optimizer.nodes import ComputeNode, OpaqueNode
+from torch_spyre._inductor.optimizer.steps import Restickify
 from torch_spyre._inductor.optimizer.tiling import (
     CoreDivisionAndTiling,
     TileAxis,
@@ -152,7 +157,6 @@ from torch_spyre._inductor.work_division_constraints import (
     coarse_tile_local_dim_split_domains,
     collect_work_division_constraints,
     conv_spatial_blocked_vars,
-    coordinate_mask_blocked_vars,
     direct_read_source_stick_split_domains,
     indirect_access_split_domains,
     keep_by_index_k_split_constraint,
@@ -2932,48 +2936,68 @@ class TestCostModelConstraints(unittest.TestCase):
         self.assertAlmostEqual(separate_bytes_total, 105_332_736, delta=1.0)
 
 
+def _rule_result(flag, ctx):
+    """What rule ``flag`` answers for ``ctx.op``'s graph object in ``ctx``."""
+    return rules_module.splits_while_stuck(rules_module.node_for_op(ctx.op), flag, ctx)[
+        1
+    ]
+
+
 class TestCoordinateMaskBlockedVars(unittest.TestCase):
-    """coordinate_mask_blocked_vars only reads reduction_vars/stick_vars/it_space,
+    """PADDED_REDUCTION_UNSPLIT only reads reduction_vars/stick_vars/it_space,
     so output_td/op are irrelevant here and stand in with a placeholder."""
 
     _PLACEHOLDER_OP = _computed_buffer((128,), name="placeholder_buf")
     _PLACEHOLDER_TD = _tensor_dep("placeholder_buf", (128,), (_isym("_placeholder"),))
 
-    def test_padded_stick_aligned_reduction_dim_is_blocked(self):
-        r0 = _isym("r0")
+    def _blocked(self, it_space, stick_vars, reduction_vars):
         ctx = _make_context(
             self._PLACEHOLDER_OP,
             self._PLACEHOLDER_TD,
-            it_space={r0: 10},
-            stick_vars={r0: 64},
-            reduction_vars=[r0],
+            it_space=it_space,
+            stick_vars=stick_vars,
+            reduction_vars=reduction_vars,
         )
-        result = coordinate_mask_blocked_vars(ctx)
-        self.assertEqual(result.blocked, {r0})
+        return _rule_result(Restriction.PADDED_REDUCTION_UNSPLIT, ctx).blocked
+
+    def test_padded_stick_aligned_reduction_dim_is_blocked(self):
+        r0 = _isym("r0")
+        self.assertEqual(self._blocked({r0: 10}, {r0: 64}, [r0]), {r0})
 
     def test_stick_aligned_reduction_dim_is_not_blocked(self):
         r0 = _isym("r0")
-        ctx = _make_context(
-            self._PLACEHOLDER_OP,
-            self._PLACEHOLDER_TD,
-            it_space={r0: 128},
-            stick_vars={r0: 64},
-            reduction_vars=[r0],
-        )
-        result = coordinate_mask_blocked_vars(ctx)
-        self.assertEqual(result.blocked, set())
+        self.assertEqual(self._blocked({r0: 128}, {r0: 64}, [r0]), set())
 
     def test_non_stick_var_is_not_blocked(self):
+        r0 = _isym("r0")
+        self.assertEqual(self._blocked({r0: 10}, {}, [r0]), set())
+
+    def test_every_kernel_class_carries_the_rule(self):
+        """The old function judged every op the pass divides, a pre-inserted
+        restickify included; an op with no kernel carries no rule."""
+        flag = Restriction.PADDED_REDUCTION_UNSPLIT
+        factory = OpFactory(SPYRE_V1)
+        node = factory.make(self._PLACEHOLDER_OP)
+        self.assertIs(type(node), ComputeNode)
+        self.assertIn(flag, ComputeNode.RESTRICTIONS)
+        self.assertIn(flag, Restickify.RESTRICTIONS)
+        self.assertNotIn(flag, OpaqueNode.RESTRICTIONS)
+
+    def test_conflict_names_the_rule_as_before(self):
+        """The error a conflict raises names the rule as the old function did."""
         r0 = _isym("r0")
         ctx = _make_context(
             self._PLACEHOLDER_OP,
             self._PLACEHOLDER_TD,
             it_space={r0: 10},
-            stick_vars={},
+            stick_vars={r0: 64},
             reduction_vars=[r0],
+            committed_splits={r0: 2},
         )
-        result = coordinate_mask_blocked_vars(ctx)
-        self.assertEqual(result.blocked, set())
+        with self.assertRaisesRegex(
+            Unsupported, r"blocked dim.*\(coordinate_mask_blocked_vars\)"
+        ):
+            collect_work_division_constraints(ctx)
 
 
 class TestConvSpatialBlockedVars(unittest.TestCase):
@@ -3723,7 +3747,7 @@ class TestCollectWorkDivisionConstraints(unittest.TestCase):
 
     def _collect(self, results, **context_kwargs):
         rules = (
-            "coordinate_mask_blocked_vars",
+            Restriction.PADDED_REDUCTION_UNSPLIT,
             "conv_spatial_blocked_vars",
             "qfp8wt_split_domains",
             "qfp8wt_matmul_k_split_domains",
@@ -3731,6 +3755,14 @@ class TestCollectWorkDivisionConstraints(unittest.TestCase):
         )
         with ExitStack() as stack:
             for rule, result in zip(rules, results):
+                if isinstance(rule, Restriction):
+                    stack.enter_context(
+                        patch.dict(
+                            rules_module.SPLIT_RULES,
+                            {rule: lambda _node, _frame, result=result: result},
+                        )
+                    )
+                    continue
                 stack.enter_context(
                     patch(
                         f"{self._PATCH_TARGET}.{rule}",

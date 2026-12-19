@@ -29,6 +29,7 @@ every rule.
 import dataclasses
 import math
 import typing
+from collections.abc import Iterator
 
 import sympy
 from sympy import Expr, Symbol, divisors
@@ -76,6 +77,13 @@ from .pass_utils import (
     find_scan_var,
 )
 from .logging_utils import get_inductor_logger
+from .optimizer.division_frame import (
+    ConstraintResult,
+    DivisionFrame,
+    merge_constraint_results,
+)
+from .optimizer.flags import Restriction
+from .optimizer.rules import node_for_op, splits_while_stuck
 from .propagate_hints import get_op_hints
 from .views import align_tensors_pure
 from .wsr.coarse_tile import _raw_to_squeezed_pos
@@ -98,18 +106,12 @@ logger = get_inductor_logger("work_division_constraints")
 _MIN_SOURCE_AWARE_DIRECT_READ_TRIPS = 3
 
 
-@dataclasses.dataclass
-class WorkDivConstraintContext:
-    """Everything a constraint needs to decide which dims it restricts."""
+@dataclasses.dataclass(kw_only=True)
+class WorkDivConstraintContext(DivisionFrame):
+    """Everything a constraint needs to decide which dims it restricts: the frame
+    ``op`` is divided in, and ``op``."""
 
     op: ComputedBuffer
-    it_space: dict[Symbol, Expr]
-    it_space_adjusted: dict[Symbol, Expr]
-    output_td: "TensorDep"
-    input_tds: "list[TensorDep]"
-    stick_vars: dict[Symbol, int]
-    reduction_vars: list[Symbol]
-    committed_splits: dict[Symbol, int]
 
     @classmethod
     def from_op_iteration_space(
@@ -132,89 +134,51 @@ class WorkDivConstraintContext:
         )
 
 
-@dataclasses.dataclass
-class ConstraintResult:
-    """A constraint's verdict on the iteration space in a WorkDivConstraintContext.
-
-    ``blocked`` dims must remain unsplit (composes by union across
-    constraints). ``allowed_splits`` maps each dim to its hard legal factors
-    (composes by intersection).
-    """
-
-    blocked: set[Symbol] = dataclasses.field(default_factory=set)
-    allowed_splits: dict[Symbol, frozenset[int]] = dataclasses.field(
-        default_factory=dict
-    )
-
-
 def collect_work_division_constraints(
     ctx: WorkDivConstraintContext,
 ) -> ConstraintResult:
     """Run every constraint below against ``ctx`` and merge the results.
 
+    A ``Restriction`` is a rule of ``optimizer/rules.py``, asked of the op's graph
+    object; it applies when the object's class carries it. The rest are the
+    functions below, not yet moved there.
+
     Raises Unsupported if a blocked dimension or hard domain conflicts with a
     prior span-limit commitment, or intersections between domains are empty.
     """
-    blocked: set[Symbol] = set()
-    allowed_splits: dict[Symbol, frozenset[int]] = {}
-    for constraint in (
-        coordinate_mask_blocked_vars,
-        conv_spatial_blocked_vars,
-        padded_pool_spatial_blocked_vars,
-        padded_conv_spatial_blocked_vars,
-        reduction_window_blocked_vars,
-        coarse_tile_local_dim_split_domains,
-        direct_read_source_stick_split_domains,
-        aligned_ownership_split_domains,
-        restickify_padding_blocked_vars,
-        qfp8wt_split_domains,
-        qfp8wt_matmul_k_split_domains,
-        topk_split_domains,
-        scan_split_domains,
-        keep_by_index_k_split_constraint,
-        keep_by_index_pinned_search_space_vars,
-        keep_by_index_search_adjacent_blocked_vars,
-        indirect_access_split_domains,
-        plain_reduction_k_split_domains,
-        overlapping_window_split_domains,
-    ):
-        result = constraint(ctx)
+    node = node_for_op(ctx.op)
 
-        forced = {s for s in result.blocked if ctx.committed_splits.get(s, 1) > 1}
-        if forced:
-            raise Unsupported(
-                f"{ctx.op.get_name()}: blocked dim(s) "
-                f"{sorted(str(s) for s in forced)} conflict with hardware "
-                f"memory-span split(s) "
-                f"{[(str(s), ctx.committed_splits[s]) for s in forced]} "
-                f"({constraint.__name__})."
-            )
-        blocked |= result.blocked
+    def results() -> Iterator[tuple[str, ConstraintResult]]:
+        for constraint in (
+            Restriction.PADDED_REDUCTION_UNSPLIT,
+            conv_spatial_blocked_vars,
+            padded_pool_spatial_blocked_vars,
+            padded_conv_spatial_blocked_vars,
+            reduction_window_blocked_vars,
+            coarse_tile_local_dim_split_domains,
+            direct_read_source_stick_split_domains,
+            aligned_ownership_split_domains,
+            restickify_padding_blocked_vars,
+            qfp8wt_split_domains,
+            qfp8wt_matmul_k_split_domains,
+            topk_split_domains,
+            scan_split_domains,
+            keep_by_index_k_split_constraint,
+            keep_by_index_pinned_search_space_vars,
+            keep_by_index_search_adjacent_blocked_vars,
+            indirect_access_split_domains,
+            plain_reduction_k_split_domains,
+            overlapping_window_split_domains,
+        ):
+            if isinstance(constraint, Restriction):
+                yield splits_while_stuck(node, constraint, ctx)
+            else:
+                # The name is read only for an error, as before: a test may
+                # patch a constraint with a mock, which has no ``__name__``.
+                name = getattr(constraint, "__name__", repr(constraint))
+                yield name, constraint(ctx)
 
-        for sym, allowed in result.allowed_splits.items():
-            allowed = frozenset(allowed)
-            if not allowed:
-                raise Unsupported(
-                    f"{ctx.op.get_name()}: empty legal split domain for {sym} "
-                    f"({constraint.__name__})."
-                )
-            if sym in allowed_splits:
-                allowed &= allowed_splits[sym]
-                if not allowed:
-                    raise Unsupported(
-                        f"{ctx.op.get_name()}: conflicting legal split domains "
-                        f"for {sym} ({constraint.__name__})."
-                    )
-            committed_split = ctx.committed_splits.get(sym)
-            if committed_split is not None and committed_split not in allowed:
-                raise Unsupported(
-                    f"{ctx.op.get_name()}: legal split domain for {sym} is "
-                    f"{sorted(allowed)} ({constraint.__name__}), but hardware "
-                    f"memory-span limit committed {committed_split}."
-                )
-            allowed_splits[sym] = allowed
-
-    return ConstraintResult(blocked=blocked, allowed_splits=allowed_splits)
+    return merge_constraint_results(ctx.op.get_name(), results(), ctx.committed_splits)
 
 
 def _direct_read_source_dep(
@@ -393,23 +357,6 @@ def aligned_ownership_split_domains(
         )
 
     return ConstraintResult(allowed_splits=allowed_splits)
-
-
-def coordinate_mask_blocked_vars(ctx: WorkDivConstraintContext) -> ConstraintResult:
-    """Block reduction stick vars that cannot be split across cores.
-
-    The backend cannot coordinate-mask a dim spread over cores (mirrors
-    ``_get_coordinate_mask`` in codegen/superdsc.py). ``ctx.it_space`` must be
-    the element-valued iteration space, since padding is defined on element
-    counts.
-    """
-    blocked = {
-        v
-        for v in ctx.reduction_vars
-        if v in ctx.stick_vars
-        and concretize_expr(ctx.it_space[v]) % ctx.stick_vars[v] != 0
-    }
-    return ConstraintResult(blocked=blocked)
 
 
 def conv_spatial_blocked_vars(ctx: WorkDivConstraintContext) -> ConstraintResult:

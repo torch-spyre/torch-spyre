@@ -49,3 +49,8 @@ class OpFactory:
         if op_short_name(op) == "restickify":
             return Restickify
         return ComputeNode
+
+    def make(self, op: Operation | Buffer) -> OpNode | Restickify:
+        """The graph object of ``op`` outside any graph, for a caller that asks
+        only about the op's kind: it has no size and no uses."""
+        return self.box_class(op)(name=op.get_name(), size=0, uses=[])

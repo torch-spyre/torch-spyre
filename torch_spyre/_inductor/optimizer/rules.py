@@ -1,0 +1,79 @@
+# Copyright 2026 The Torch-Spyre Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""The work-division rules a graph class names with its ``RESTRICTIONS``.
+
+``splits_while_stuck`` turns one flag into the split domains it forces on a node
+or step, read from it and from a ``DivisionFrame``: the iteration space and tensor
+deps the caller judges it in. A rule keeps the name of the function it replaced,
+which names it in the ``Unsupported`` error a conflict raises.
+"""
+
+from collections.abc import Callable
+
+from torch._inductor.ir import ComputedBuffer
+
+from torch_spyre._inductor.optimizer.division_frame import (
+    ConstraintResult,
+    DivisionFrame,
+)
+from torch_spyre._inductor.optimizer.flags import Restriction
+from torch_spyre._inductor.optimizer.hardware import SPYRE_V1, OpFactory
+from torch_spyre._inductor.optimizer.nodes import OpNode
+from torch_spyre._inductor.optimizer.steps import Restickify
+from torch_spyre._inductor.pass_utils import concretize_expr
+
+SplitRule = Callable[[OpNode | Restickify, DivisionFrame], ConstraintResult]
+
+
+def coordinate_mask_blocked_vars(
+    node: OpNode | Restickify, frame: DivisionFrame
+) -> ConstraintResult:
+    """Block reduction stick vars that cannot be split across cores.
+
+    The backend cannot coordinate-mask a dim spread over cores (mirrors
+    ``_get_coordinate_mask`` in codegen/superdsc.py). ``frame.it_space`` must be
+    the element-valued iteration space, since padding is defined on element
+    counts.
+    """
+    return ConstraintResult(
+        blocked={
+            v
+            for v in frame.reduction_vars
+            if v in frame.stick_vars
+            and concretize_expr(frame.it_space[v]) % frame.stick_vars[v] != 0
+        }
+    )
+
+
+SPLIT_RULES: dict[Restriction, SplitRule] = {
+    Restriction.PADDED_REDUCTION_UNSPLIT: coordinate_mask_blocked_vars,
+}
+
+
+def node_for_op(op: ComputedBuffer) -> OpNode | Restickify:
+    """The graph object that carries ``op``'s rules, for a caller with no graph."""
+    return OpFactory(SPYRE_V1).make(op)
+
+
+def splits_while_stuck(
+    node: OpNode | Restickify, flag: Restriction, frame: DivisionFrame
+) -> tuple[str, ConstraintResult]:
+    """The split domains ``flag`` forces on ``node`` in ``frame``, with the rule's
+    name. Empty when ``node``'s class does not carry the flag. Raises
+    ``Unsupported`` where the rule cannot divide the op at all."""
+    rule = SPLIT_RULES[flag]
+    if flag not in type(node).RESTRICTIONS:
+        return rule.__name__, ConstraintResult()
+    return rule.__name__, rule(node, frame)
