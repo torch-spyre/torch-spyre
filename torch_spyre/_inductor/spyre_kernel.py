@@ -1466,12 +1466,13 @@ class SpyreKernel(Kernel[CSEVariable]):
         indexed = self._index_tile_advance(tensor, is_input, name)
         if indexed is None:
             if strict_loop_vars(ir_node):
-                # The lowering lists the variable of every level on every member,
-                # so a shim op with no advance in its index is a bug, not a zero.
+                # A shim op that lists no loop variable has already raised in
+                # _index_tile_advance (loop_facts); what is left is an access with
+                # no dependency to read its advance from, a bug, not a zero.
                 raise RuntimeError(
                     f"{ir_node.get_operation_name()} is a loop shim op but its "
-                    f"{'read' if is_input else 'write'} of {name} has no advance in "
-                    "the index: the op lists no loop variable for its levels"
+                    f"{'read' if is_input else 'write'} of {name} has no dependency "
+                    "to read its advance from"
                 )
             return None
         from_index, _ = indexed
