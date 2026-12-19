@@ -493,10 +493,11 @@ auto identity_dim_ea(const std::vector<int>& tiles,
  * @param device_offset: storage offset of the dev tensor
  * @param stl: SpyreTensorLayout of dev tensor
  * @param host2device: direction of data conversion
- * @param whole_dense_copy: the dev tensor covers its whole allocation, densely
- *                          and from storage offset 0, and the CPU tensor has
- *                          its strides (not a slice, an expanded view, or a
- *                          host view with gaps)
+ * @param whole_device_copy: the dev tensor covers its whole allocation,
+ *                           densely and from storage offset 0, and the CPU
+ *                           tensor has its strides or, for a contiguous dev
+ *                           tensor, other positive strides (not a slice and
+ *                           not an expanded source)
  * @param dimwise_ea: EA shuffle: receives, one entry per host dim (outermost
  *                    first), the permutation between STANDARD and the
  *                    staggered element arrangement of stl. The caller puts it
@@ -513,7 +514,7 @@ auto identity_dim_ea(const std::vector<int>& tiles,
 auto get_device_stride_infos(
     c10::IntArrayRef sizes, c10::IntArrayRef strides, int64_t cpu_offset,
     int64_t device_offset, SpyreTensorLayout stl, bool host2device,
-    bool whole_dense_copy,
+    bool whole_device_copy,
     std::vector<deeptools::perdim_element_arrangement>& dimwise_ea,
     EaPairBoundary& ea_boundary) -> std::vector<DataConversionStrideInfo> {
   std::vector<std::vector<int>> tile_map = get_tile_map(sizes, strides, stl);
@@ -580,19 +581,19 @@ auto get_device_stride_infos(
           "valid_elements[{0}] == 1: ",
           stl.toString());
       // TODO(#6705): a slice of such a tensor needs the EA shuffle described
-      // for the slice, not the whole tensor, and a host view with gaps between
-      // rows needs the pair dim's stride rescaled to the padded staging walk.
-      // Until then such a copy is refused rather than written or read back
-      // wrong. (A D2H copy of an expanded view moves the whole allocation and
-      // expands it on the host, so it is whole.)
-      TORCH_CHECK(whole_dense_copy,
+      // for the slice, not the whole tensor. Until then such a copy is
+      // refused rather than written or read back wrong. A host view with
+      // gaps between rows or a transposed host view is fine: the pair dim
+      // walks the staging buffer at its staging stride below. (A D2H copy of
+      // an expanded view moves the whole allocation and expands it on the
+      // host, so it is whole.)
+      TORCH_CHECK(whole_device_copy,
                   "Copies of a view of a DL16_TO_FP32 tensor whose stick dim "
-                  "fits one float32 stick, or of such a tensor to or from a "
-                  "host view with other strides, are not supported yet "
-                  "(#6705): the EA shuffle describes the whole "
-                  "tensor in dense order. Copy the whole tensor to or from a "
-                  "host tensor with the device tensor's strides and take the "
-                  "view on the host instead.");
+                  "fits one float32 stick, or of such a tensor from an "
+                  "expanded host source, are not supported yet (#6705, "
+                  "#6543): the EA shuffle describes the whole tensor in "
+                  "dense order. Copy the whole tensor and take the view on "
+                  "the host instead.");
       pair_dev_dim = 0;
       tile_map[stick_host_dim].push_back(pair_dev_dim);  // the outermost tile
       stick_count_dev_dim = pair_dev_dim;
@@ -1594,14 +1595,24 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
       same_host_strides &= dev_tensor->size(d) == 1 ||
                            cpu_tensor->stride(d) == dev_tensor->stride(d);
     }
-    const bool whole_dense_copy =
+    // A contiguous dev tensor also takes a host view with other positive
+    // strides (gaps between rows, a transposed view): the pair boundary walks
+    // the host at its own strides. A stride-0 (expanded) source is not
+    // supported yet (#6543).
+    bool strided_host_view =
+        dev_tensor->is_contiguous() && cpu_tensor->dim() == dev_tensor->dim();
+    for (int64_t d = 0; strided_host_view && d < cpu_tensor->dim(); d++) {
+      strided_host_view &=
+          cpu_tensor->size(d) == 1 || cpu_tensor->stride(d) > 0;
+    }
+    const bool whole_device_copy =
         dev_tensor->storage_offset() == 0 &&
         dev_tensor->is_non_overlapping_and_dense() &&
         dev_tensor->numel() == c10::multiply_integers(dma_sizes) &&
-        same_host_strides;
+        (same_host_strides || strided_host_view);
     dci.dcsi_ = get_device_stride_infos(
         cpu_sizes, cpu_strides, cpu_offset, device_offset, stl, host2device,
-        whole_dense_copy, dimwise_ea, ea_boundary);
+        whole_device_copy, dimwise_ea, ea_boundary);
     // A D2H copy of a slice can build dimwise_ea entries whose device offsets
     // reach past the coordinate space they describe (a host dim of the slice
     // that no longer maps to its device dim, e.g. y[1] of a 3D tensor). The

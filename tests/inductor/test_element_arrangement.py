@@ -1430,19 +1430,48 @@ def test_padded_pair_written_then_consumed(rows):
     torch.testing.assert_close(out.cpu(), replacement * 2 + 1, atol=1e-6, rtol=1e-6)
 
 
-# TODO(#6705): copy these once the staging walk follows the padded width.
-@expects_raise
-@pytest.mark.parametrize("direction", ["d2h", "h2d"])
-@pytest.mark.parametrize("width,row_stride", [(16, 32), (16, 48), (32, 64)])
-def test_padded_pair_with_gapped_host_view_raises(width, row_stride, direction):
-    """A copy between a padded-pair tensor and a host view with row gaps is refused."""
+# Host views of a whole padded-pair tensor with other strides: (width, base
+# shape, view of the base). Row strides 40 and 48 are not a multiple of the width.
+_PADDED_PAIR_STRIDED_HOST_VIEWS = {
+    f"w{w}-s{s}": (w, (4, s), lambda b, w=w: b[:, :w])
+    for w, s in [(16, 32), (16, 48), (16, 40), (32, 64), (32, 96), (32, 48)]
+} | {"w16-transpose": (16, (16, 4), lambda b: b.t())}
+
+
+@pytest.mark.parametrize("view", list(_PADDED_PAIR_STRIDED_HOST_VIEWS))
+def test_d2h_padded_pair_into_strided_host_view(view):
+    """D2H into a gapped or transposed host view; the gaps keep their sentinel."""
+    width, base_shape, take_view = _PADDED_PAIR_STRIDED_HOST_VIEWS[view]
+    x = _padded_pair_source((4, width), torch.float16)
+    y = _padded_pair_float32(x)
+    base = torch.full(base_shape, -7.0)
+    expected = base.clone()
+    take_view(expected).copy_(x.float())
+    take_view(base).copy_(y)
+    assert torch.equal(base, expected)
+
+
+@pytest.mark.parametrize("view", list(_PADDED_PAIR_STRIDED_HOST_VIEWS))
+def test_h2d_padded_pair_from_strided_host_view(view):
+    """H2D from a gapped or transposed host view reads only its own elements."""
+    width, base_shape, take_view = _PADDED_PAIR_STRIDED_HOST_VIEWS[view]
     y = _padded_pair_float32(_padded_pair_source((4, width), torch.float16))
-    host = torch.zeros(4, row_stride, dtype=torch.float32)[:, :width]
+    new_values = _padded_pair_source((4, width), torch.float16).float().flip(-1)
+    new_values += 0.5
+    src = take_view(torch.full(base_shape, -7.0))
+    src.copy_(new_values)
+    y.copy_(src)
+    assert torch.equal(y.cpu(), new_values)
+
+
+# TODO(#6543): copy a stride-0 source into a staggered tensor.
+@expects_raise
+def test_h2d_padded_pair_from_source_expanded_along_rows_raises():
+    """An H2D copy from a source expanded along an outer dim is refused."""
+    y = _padded_pair_float32(_padded_pair_source((4, 16), torch.float16))
+    row = torch.arange(16.0)
     with pytest.raises(RuntimeError, match=_VIEW_OF_PADDED_PAIR):
-        if direction == "d2h":
-            host.copy_(y)
-        else:
-            y.copy_(host)
+        y.copy_(row.expand(4, 16))
 
 
 @expects_raise

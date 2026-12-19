@@ -239,12 +239,14 @@ allocated and `dimShape_ = 128`. Host column 96 is in the second pair
   `device_size` `[2, 1, 4, 32]`), and the host copy reads that dim as the
   second stick of the pair. Wider stick dims fill whole pairs without it: 33 to
   64 elements take two FP32 sticks. Such a padded pair is copied only as the
-  whole tensor, to or from a host tensor with its strides. A D2H copy of a
+  whole tensor. The host side may be a view with gaps between rows or a
+  transposed view, which the copy walks at its own strides. A D2H copy of a
   slice therefore copies the whole tensor and takes the slice on the CPU (see
-  *Known limitations*). An H2D copy into a slice, a copy to or from a host
-  view with gaps between rows, and an H2D copy into a view that merges the
+  *Known limitations*). An H2D copy into a slice, an H2D copy from an
+  expanded (stride-0) source, and an H2D copy into a view that merges the
   stick dim with another host dim (`y.view(-1)`) raise instead of being read
-  or written wrong ([#6705][issue-6705], [#7094][issue-7094]).
+  or written wrong ([#6705][issue-6705], [#6543][issue-6543],
+  [#7094][issue-7094]).
 * **Stick dimension:** the stick dim must be identified unambiguously from the
   tile map, otherwise `Unable to determine the stick dimension for
   DL16_TO_FP32` is raised.
@@ -443,5 +445,6 @@ STANDARD, even when the op has a single operand.
   (issue [#6705][issue-6705]).
 
 [issue-5556]: https://github.com/torch-spyre/torch-spyre/issues/5556
+[issue-6543]: https://github.com/torch-spyre/torch-spyre/issues/6543
 [issue-6705]: https://github.com/torch-spyre/torch-spyre/issues/6705
 [issue-7094]: https://github.com/torch-spyre/torch-spyre/issues/7094
