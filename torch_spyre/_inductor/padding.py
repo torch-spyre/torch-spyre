@@ -672,21 +672,24 @@ def _y_read_view(
     or modulo index, a stride that is not a positive integer, overlapping dims)
     raises ``Unsupported``.
     """
-    ranges = dict(y_dep.ranges)
-    # Only the loop's own term comes out (``loop_facts``; zero for a read no loop
-    # moves, the only kind that reaches here). Any other symbol left in the
-    # offset, such as a data-dependent one, makes the read no view.
-    index = concretize_index(sympy.sympify(y_dep.index), set(ranges))
-    index = sympy.expand(index - loop_term(op, y_dep))
-    variables = [v for v in ranges if v in index.free_symbols]
-    strides = {v: index.coeff(v) for v in variables}
-    offset = sympy.expand(index - sum(strides[v] * v for v in variables))
 
     def unsupported(reason: str) -> Unsupported:
         return Unsupported(
             f"insert_bmm_padding: {op.get_name()} reads {y_buf.get_name()} at "
             f"{y_dep.index}, {reason}"
         )
+
+    # Only a read no loop moves reaches here (the caller checks
+    # ``_read_advances_per_trip``). One that moves would be copied as trip 0's view
+    # on every trip, so it is refused (``loop_facts``), not stripped. Any other
+    # symbol left in the offset, such as a data-dependent one, makes the read no view.
+    if loop_term(op, y_dep) != 0:
+        raise unsupported("which moves with its loop; a view of it is one trip's")
+    ranges = dict(y_dep.ranges)
+    index = sympy.expand(concretize_index(sympy.sympify(y_dep.index), set(ranges)))
+    variables = [v for v in ranges if v in index.free_symbols]
+    strides = {v: index.coeff(v) for v in variables}
+    offset = sympy.expand(index - sum(strides[v] * v for v in variables))
 
     if not (
         offset.is_Integer
