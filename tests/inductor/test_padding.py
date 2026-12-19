@@ -2399,5 +2399,136 @@ class TestPaddedInputCoreDivision(unittest.TestCase):
             self.assertEqual(stl.valid_elements, {(0, 2): 64, (1,): rows})
 
 
+class TestYReadView(unittest.TestCase):
+    """``_y_read_view`` reads the matmul's view of ``y`` from its read index. The
+    padding pass reaches it only for a read that no loop moves (issue #7329)."""
+
+    d0, d1 = sympy.symbols("d0 d1", integer=True, nonnegative=True)
+
+    def _view(self, index, op=None):
+        from torch._inductor.dependencies import MemoryDep
+        from torch._inductor.ir import FixedLayout, InputBuffer
+
+        from torch_spyre._inductor.padding import _y_read_view
+
+        y_buf = InputBuffer(
+            name="y",
+            layout=FixedLayout(
+                torch.device("cpu"), torch.float16, [sympy.Integer(65536)], [1]
+            ),
+        )
+        y_dep = MemoryDep("y", index, (self.d0, self.d1), (16, 64))
+        op = op or type("Op", (), {"get_name": lambda self: "mm"})()
+        return _y_read_view(op, y_buf, y_dep, self.d0, 16)
+
+    def test_y_read_view_keeps_a_static_read(self):
+        view, k_dim = self._view(2048 + 64 * self.d0 + self.d1)
+        self.assertEqual(list(view.layout.size), [16, 64])
+        self.assertEqual(list(view.layout.stride), [64, 1])
+        self.assertEqual(view.layout.offset, 2048)
+        self.assertEqual(k_dim, 0)
+
+    def test_y_read_view_refuses_a_data_dependent_offset(self):
+        # u5 is a data-dependent offset (an unbacked symbol from .item()), not a
+        # loop variable: this op is in no loop. A view taken at u5 = 0 would
+        # pad the wrong rows whenever u5 != 0, so the read is not a view.
+        from torch_spyre._inductor.errors import Unsupported
+
+        u5 = sympy.Symbol("u5", integer=True, nonnegative=True)
+        with self.assertRaisesRegex(Unsupported, "not offset"):
+            self._view(1024 * u5 + 64 * self.d0 + self.d1)
+
+    @expects_raise
+    def test_a_data_dependent_offset_into_padded_y_is_refused(self):
+        """``x @ w.narrow(0, start.item(), 40)``: K = 40 is padded, and the copy of
+        ``y`` would be taken at ``u = 0``. Before #7329 the pass made that copy and
+        codegen failed later ("indirect symbol ... not found"); now the padding pass
+        refuses the read. TODO: when a data-dependent offset into a padded matmul's
+        ``y`` is supported, compare against CPU for a ``start`` other than 0."""
+        k = 40
+
+        def sliced_mm(x, w, start):
+            i = start.item()
+            torch._check(i >= 0)
+            torch._check(i + k <= w.size(0))
+            return x @ w.narrow(0, i, k)
+
+        torch.compiler.reset()
+        x = torch.randn(16, k, dtype=torch.float16).to("spyre")
+        w = torch.randn(4 * k, 64, dtype=torch.float16).to("spyre")
+        compiled = torch.compile(sliced_mm, fullgraph=True)
+        with (
+            torch._dynamo.config.patch(capture_scalar_outputs=True),
+            self.assertRaisesRegex(
+                InductorError, "insert_bmm_padding: .* not offset \\+ stride"
+            ),
+        ):
+            compiled(x, w, torch.tensor(k))
+
+    def test_y_read_view_refuses_a_read_its_loop_moves(self):
+        # The padding pass reaches here only for a read no loop moves. Should one
+        # that moves get through, the view would be trip 0's on every trip: refuse.
+        from types import SimpleNamespace
+
+        from torch_spyre._inductor.errors import Unsupported
+        from torch_spyre._inductor.propagate_hints import DimHint
+
+        u0 = sympy.Symbol("u0", integer=True, nonnegative=True)
+        op = SimpleNamespace(
+            get_name=lambda: "mm",
+            get_operation_name=lambda: "mm",
+            dim_hints=[
+                DimHint(
+                    dim_names=["_while_loop"],
+                    split_count=1,
+                    loop_var=u0,
+                    is_reduction=False,
+                    loop_var_range=4,
+                )
+            ],
+            loop_member=SimpleNamespace(
+                loop_group_id=(0,),
+                loop_count=[4],
+                loop_tiled_dims=[[]],
+                loop_tiled_reduction_dims=[[]],
+            ),
+        )
+        with self.assertRaisesRegex(Unsupported, "moves with its loop"):
+            self._view(4096 * u0 + 64 * self.d0 + self.d1, op=op)
+
+
+class TestPaddedLoadHandler(unittest.TestCase):
+    """The padded-load handler re-addresses a load of ``y`` in the padded
+    buffer. A term in a symbol that is not one of the op's iteration variables
+    (a loop variable, or a data-dependent offset) cannot be placed by
+    ``compute_coordinates``, so the handler carries it re-strided (#7329)."""
+
+    def test_padded_load_carries_a_data_dependent_offset(self):
+        from torch_spyre._inductor.padding import _PaddedLoadHandler
+
+        d0, d1 = sympy.symbols("d0 d1", integer=True, nonnegative=True)
+        u5 = sympy.Symbol("u5", integer=True, nonnegative=True)
+        loads = []
+
+        class _Record:
+            def load(self, name, index):
+                loads.append((name, index))
+
+        # y is four [16, 64] blocks; u5 picks one. The padded buffer pads K
+        # (16) to 64 rows, so a block is 4096 elements there.
+        handler = _PaddedLoadHandler(
+            _Record(),
+            "y",
+            [4, 16, 64],
+            [1024, 64, 1],
+            "y_padded",
+            lambda c: 4096 * c[0] + 64 * c[1] + c[2],
+            {d0: 16, d1: 64},
+            [4096, 64, 1],
+        )
+        handler.load("y", 1024 * u5 + 64 * d0 + d1)
+        self.assertEqual(loads, [("y_padded", 4096 * u5 + 64 * d0 + d1)])
+
+
 if __name__ == "__main__":
     unittest.main()

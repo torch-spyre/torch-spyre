@@ -36,11 +36,7 @@ def _symbol_kernel(hinted, loops):
     kernel._tile_advance_symbols = {}
     kernel.current_node = SimpleNamespace(node=object())
     patches = (
-        mock.patch.object(
-            spyre_kernel,
-            "loop_var_ranges_from_dim_hints",
-            lambda node: dict.fromkeys(hinted, 4),
-        ),
+        mock.patch.object(spyre_kernel, "loop_variables", lambda node: list(hinted)),
         mock.patch.object(spyre_kernel, "enclosing_loops", lambda node: [0] * loops),
     )
     return kernel, patches
