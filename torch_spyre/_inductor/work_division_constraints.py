@@ -53,7 +53,6 @@ from .constants import (
     DEPTHWISE_CONV2D_OP,
     INDEX_MASKING_OPS,
     POOL_OPS,
-    _MAX_K_PER_CORE,
     TOPK_OPS,
 )
 from .core_mapping import aligned_split_keeps_blocks, aligned_split_segment_count
@@ -77,7 +76,7 @@ from .optimizer.division_frame import (
     port_facts,
 )
 from .optimizer.flags import PortFact, Restriction
-from .optimizer.rules import legal_topk_k_splits, node_for_op, splits_while_stuck
+from .optimizer.rules import node_for_op, splits_while_stuck
 from .propagate_hints import get_op_hints
 from .views import align_tensors_pure
 from .wsr.coarse_tile import _raw_to_squeezed_pos
@@ -157,7 +156,7 @@ def collect_work_division_constraints(
             Restriction.ENCODED_K_UNSPLIT,
             Restriction.TOPK_SPLITS,
             Restriction.SCAN_AXIS_UNSPLIT,
-            keep_by_index_k_split_constraint,
+            Restriction.KEEP_BY_INDEX_K_SPLIT,
             keep_by_index_pinned_search_space_vars,
             keep_by_index_search_adjacent_blocked_vars,
             Restriction.INDIRECT_ACCESS,
@@ -825,59 +824,6 @@ def restickify_padding_blocked_vars(
 def has_qfp8wt_tensor(tds: "list[TensorDep]") -> bool:
     """True if any tensor carries the QFP8WT (2D stick) element arrangement."""
     return any(PortFact.QFP8WT in port_facts(td) for td in tds)
-
-
-def _keep_by_index_axes(ctx: WorkDivConstraintContext) -> set[Symbol] | None:
-    """Return the index-only K axes of a keep_by_index / mask_by_index op."""
-    if not (
-        isinstance(ctx.op.data, Reduction)
-        and ctx.op.data.reduction_type in INDEX_MASKING_OPS
-    ):
-        return None
-    writes = op_read_writes(ctx.op).writes
-    if not writes:
-        return None
-    iteration_vars = set(ctx.it_space)
-    output_vars = {
-        sym
-        for sym in next(iter(writes)).index.free_symbols
-        if isinstance(sym, Symbol) and sym in iteration_vars
-    }
-    # The indices input is the one that introduces K, a symbol absent from the
-    # values/output index. This is structural rather than name-based: argument
-    # names are scheduler-generated and therefore not a stable identifier.
-    index_vars = set().union(
-        *(
-            {
-                sym
-                for sym in td.dep.index.free_symbols
-                if isinstance(sym, Symbol) and sym in iteration_vars
-            }
-            for td in ctx.input_tds
-            if td.dep.index.free_symbols & (iteration_vars - output_vars)
-        )
-    )
-    if not index_vars:
-        index_vars = set(ctx.reduction_vars)
-    return index_vars - output_vars
-
-
-def keep_by_index_k_split_constraint(ctx: WorkDivConstraintContext) -> ConstraintResult:
-    """Pin index-only K to the smallest split that leaves at most four results/core."""
-    axes = _keep_by_index_axes(ctx)
-    if axes is None:
-        return ConstraintResult()
-    allowed_splits = {}
-    for axis in axes:
-        size = concretize_expr(ctx.it_space[axis])
-        legal = legal_topk_k_splits(size)
-        if not legal:
-            raise Unsupported(
-                f"keep_by_index(k={size}): no divisor within {config.sencores} "
-                f"cores gives k_per_core <= {_MAX_K_PER_CORE}."
-            )
-        allowed_splits[axis] = frozenset({min(legal)})
-    return ConstraintResult(allowed_splits=allowed_splits)
 
 
 def _keep_by_index_search_axis(ctx: WorkDivConstraintContext) -> Symbol | None:

@@ -28,8 +28,10 @@ from torch_spyre._inductor.pass_utils import (
     find_scan_var,
     indirect_forbidden_split_syms,
     indirect_index_entry_stick_sizes,
+    is_index_masking_op,
     is_scan,
     is_topk,
+    op_read_writes,
 )
 
 _T = TypeVar("_T")
@@ -162,6 +164,43 @@ class ScanNode(ComputeNode):
         }
 
 
+def _write_index_syms(op: ComputedBuffer) -> frozenset[Symbol] | None:
+    """The vars of ``op``'s first write's index; None when it writes nothing."""
+    writes = op_read_writes(op).writes
+    if not writes:
+        return None
+    return frozenset(
+        sym for sym in next(iter(writes)).index.free_symbols if isinstance(sym, Symbol)
+    )
+
+
+@dataclass
+class KeepByIndexNode(ComputeNode):
+    """A keep_by_index or mask_by_index: it keeps the values at K selected
+    indices along a search axis."""
+
+    RESTRICTIONS: ClassVar[Restriction] = (
+        ComputeNode.RESTRICTIONS | Restriction.KEEP_BY_INDEX_K_SPLIT
+    )
+
+    # The vars of the output's index, as ``derived`` returns them; None when the
+    # op writes nothing, or on a node made with no IR.
+    write_index_syms: frozenset[Symbol] | Exception | None = field(
+        default=None, kw_only=True
+    )
+
+    @classmethod
+    def matches(cls, op: Operation | Buffer) -> bool:
+        return isinstance(op, Operation) and is_index_masking_op(op)
+
+    @classmethod
+    def fields_from_ir(cls, op: ComputedBuffer) -> dict[str, Any]:
+        return {
+            **super().fields_from_ir(op),
+            "write_index_syms": derived(lambda: _write_index_syms(op)),
+        }
+
+
 @dataclass
 class OpaqueNode(OpNode):
     """An op that is no ``ComputedBuffer`` (an extern kernel, a fallback): the
@@ -170,4 +209,9 @@ class OpaqueNode(OpNode):
 
 #: The kinds of compute op with rules of their own, each a ``ComputeNode``
 #: subclass. No op matches two of them.
-COMPUTE_KINDS: tuple[type[ComputeNode], ...] = (MatmulNode, TopKNode, ScanNode)
+COMPUTE_KINDS: tuple[type[ComputeNode], ...] = (
+    MatmulNode,
+    TopKNode,
+    ScanNode,
+    KeepByIndexNode,
+)
