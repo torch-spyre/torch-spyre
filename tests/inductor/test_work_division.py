@@ -114,6 +114,7 @@ from torch_spyre._inductor.optimizer.nodes import (
     OpaqueNode,
     ScanNode,
     TopKNode,
+    WindowedReductionNode,
 )
 from torch_spyre._inductor.optimizer.steps import Restickify
 from torch_spyre._inductor.optimizer.tiling import (
@@ -172,7 +173,6 @@ from torch_spyre._inductor.work_division_constraints import (
     overlapping_window_split_domains,
     padded_conv_spatial_blocked_vars,
     padded_pool_spatial_blocked_vars,
-    reduction_window_blocked_vars,
     restickify_padding_blocked_vars,
 )
 from torch_spyre._inductor.wsr.enumerate_tilings import (
@@ -3375,12 +3375,14 @@ class TestFinalMappingConstraints(unittest.TestCase):
             reduction_type=AVGPOOL2D_OP,
             reduction_ranges=(3, 3),
         )
-        result = reduction_window_blocked_vars(
+        self.assertIs(type(rules_module.node_for_op(op)), WindowedReductionNode)
+        result = _rule_result(
+            Restriction.REDUCTION_WINDOW_UNSPLIT,
             _make_context(
                 op,
                 self._PLACEHOLDER_TD,
                 reduction_vars=[ki, kj],
-            )
+            ),
         )
 
         self.assertEqual(result.blocked, {ki, kj})
@@ -3394,12 +3396,13 @@ class TestFinalMappingConstraints(unittest.TestCase):
             reduction_ranges=(64, 3, 1),
         )
         op.data.op_info = {"conv_params": {"kernel_h": 3, "kernel_w": 1}}
-        result = reduction_window_blocked_vars(
+        result = _rule_result(
+            Restriction.REDUCTION_WINDOW_UNSPLIT,
             _make_context(
                 op,
                 self._PLACEHOLDER_TD,
                 reduction_vars=[channel, ki],
-            )
+            ),
         )
 
         self.assertEqual(result.blocked, {ki})
@@ -3520,16 +3523,18 @@ class TestDepthwiseConvWindowBlocked(unittest.TestCase):
         )
         return x, w, x_dev, w_dev
 
+    _WINDOW = Restriction.REDUCTION_WINDOW_UNSPLIT
+
     def _compile_depthwise(self):
         """Compile and run the depthwise conv, recording each (ctx, result) of
-        reduction_window_blocked_vars on it. Returns the device output, the
-        CPU reference, and the recorded pairs."""
+        the kernel-window rule on it. Returns the device output, the CPU
+        reference, and the recorded pairs."""
         captured = []
-        real_window = work_division_constraints.reduction_window_blocked_vars
+        real_window = rules_module.SPLIT_RULES[self._WINDOW]
 
-        def window(ctx):
-            result = real_window(ctx)
-            if getattr(ctx.op.data, "reduction_type", None) == DEPTHWISE_CONV2D_OP:
+        def window(node, ctx):
+            result = real_window(node, ctx)
+            if node.reduction_type == DEPTHWISE_CONV2D_OP:
                 captured.append((ctx, result))
             return result
 
@@ -3537,9 +3542,7 @@ class TestDepthwiseConvWindowBlocked(unittest.TestCase):
         torch._dynamo.reset()
         with (
             fresh_cache(),
-            patch.object(
-                work_division_constraints, "reduction_window_blocked_vars", window
-            ),
+            patch.dict(rules_module.SPLIT_RULES, {self._WINDOW: window}),
         ):
             out = torch.compile(self._conv)(x_dev, w_dev).cpu()
         self.assertTrue(captured, "depthwise conv never reached work division")
@@ -3577,11 +3580,11 @@ class TestDepthwiseConvWindowBlocked(unittest.TestCase):
         from torch._inductor.exc import InductorError
 
         forced = {}
-        real_window = work_division_constraints.reduction_window_blocked_vars
+        real_window = rules_module.SPLIT_RULES[self._WINDOW]
 
-        def force_kh_split(ctx):
-            if getattr(ctx.op.data, "reduction_type", None) != DEPTHWISE_CONV2D_OP:
-                return real_window(ctx)
+        def force_kh_split(node, ctx):
+            if node.reduction_type != DEPTHWISE_CONV2D_OP:
+                return real_window(node, ctx)
             kh = min(self._kernel_window(ctx), key=str)
             forced["kh"] = kh
             return ConstraintResult(allowed_splits={kh: frozenset({3})})
@@ -3590,11 +3593,7 @@ class TestDepthwiseConvWindowBlocked(unittest.TestCase):
         torch._dynamo.reset()
         with (
             fresh_cache(),
-            patch.object(
-                work_division_constraints,
-                "reduction_window_blocked_vars",
-                force_kh_split,
-            ),
+            patch.dict(rules_module.SPLIT_RULES, {self._WINDOW: force_kh_split}),
             pytest.raises(
                 InductorError,
                 match="cannot be represented by the scheduler's "
