@@ -46,7 +46,6 @@ from .constants import (
     SPYRE_FP32_OPS,
     INT16_WORDS_KEY,
     SPYRE_INT16_OPS,
-    SPYRE_I16_TO_FP32_OPS,
     SPYRE_BITWISE_OPS,
     check_bit_view,
     SPYRE_INT32_OPS,
@@ -263,11 +262,6 @@ _LANE_BITS = {
     DataFormats.IEEE_FP32: 32,
     DataFormats.IEEE_INT32: 32,
 }
-
-
-def _i16_to_fp32_format(is_input: bool) -> DataFormats:
-    """The format an i16-to-fp32 op binds: int32 elements in, fp32 out."""
-    return DataFormats.IEEE_INT32 if is_input else DataFormats.IEEE_FP32
 
 
 def _require_bitwise_operands(op: str, *operands: RValue) -> None:
@@ -511,14 +505,6 @@ class SpyreOpFuncs:
     @staticmethod
     def addi16(a, b):
         return PointwiseOp("add", [a, b], {INT16_WORDS_KEY: True})
-
-    @staticmethod
-    def i16_low24_to_fp32(x):
-        return PointwiseOp("i16_low24_to_fp32", [x])
-
-    @staticmethod
-    def i16_top3_to_fp32(a, b, c):
-        return PointwiseOp("i16_top3_to_fp32", [a, b, c])
 
     @staticmethod
     def rotlxori16(x, y, n):
@@ -1792,10 +1778,6 @@ class SpyreKernel(Kernel[CSEVariable]):
                 or (
                     (op in SPYRE_INT16_OPS or op_info.get(INT16_WORDS_KEY))
                     and arg.device_dtype == DataFormats.SENINT16
-                )
-                or (
-                    op in SPYRE_I16_TO_FP32_OPS
-                    and arg.device_dtype == _i16_to_fp32_format(arg.is_input)
                 )
                 or (op in SPYRE_BITWISE_OPS and arg.device_dtype in _LANE_BITS)
                 or arg.device_dtype == DataFormats.SEN169_FP16
