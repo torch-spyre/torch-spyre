@@ -88,9 +88,14 @@ from torch_spyre._inductor.optimizer.graph import (
     SpyreOptimizationGraph,
 )
 from torch_spyre._inductor.optimizer.builder import (
+    add_relayout_copies,
     connect_reads,
+    relayout_copy_name,
     set_division_pairs,
     set_in_place,
+    set_relayouts,
+    set_residency,
+    set_tile_reads,
 )
 from torch_spyre._inductor.optimizer.hardware import OpFactory, SPYRE_V1
 from torch_spyre._inductor.optimizer.nodes import InputNode
@@ -99,8 +104,6 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionLayoutSolver,
     MemoryPlanSolver,
     SolveError,
-    build_relayout_copy,
-    relayout_copy_name,
 )
 from torch_spyre._inductor.optimizer.steps import Relayout
 from torch_spyre._inductor.optimizer.tiling import (
@@ -4022,9 +4025,10 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         """
         by_name = {b.name: b for b in allocation}
         fired = FiredRelayoutGroup.from_chosen(
-            chosen
+            read.chosen_relayout
             for consumer in allocation
-            for chosen in getattr(consumer, "chosen_relayouts", {}).values()
+            for read in consumer.parents()
+            if read.chosen_relayout is not None
         )
         plans: list[LXRelayoutPlan] = []
         for group in fired:
@@ -4920,11 +4924,21 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 )
 
         # Per op output, what joins it into the graph once every box exists:
-        # its reads in order (the drained ones flagged), its in-place parents
-        # and the division pairs the residency gate admits per parent.
+        # its reads in order (the drained ones flagged), its in-place parents,
+        # and per parent the division pairs the residency gate admits, the
+        # residency relation, the priced relayouts and the tile reads.
         reads: dict[
             str,
-            tuple[list[str], set[str], list[str], list[str], dict[str, list]],
+            tuple[
+                list[str],
+                set[str],
+                list[str],
+                list[str],
+                dict[str, list],
+                dict[str, ResidencyEdge],
+                dict[str, list[RelayoutCandidate]],
+                dict[str, "TileReads"],
+            ],
         ] = {}
         for output_name, info in mem_usage.items():
             uses = uses_by_buffer[output_name]
@@ -5116,8 +5130,6 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 # input-clone loop above sets this True.)
                 first_use_is_read=False,
                 core_divisions=buf_divisions,
-                cd_parent_relayouts=cd_parent_relayouts,
-                residency_edges=residency_edges,
                 residency_reason=residency_reason,
                 untiled_bar=self._untiled_residency_bar(
                     output_name,
@@ -5144,8 +5156,11 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             if isinstance(op, ComputedBuffer):
                 buffer.tile_sizes = _uneven_tile_sizes(op, buffer)
                 buffer.padded_extents = _uneven_padded_extents(op, buffer)
-            if self._solver_chooses_tilings and isinstance(op, ComputedBuffer):
-                buffer.tile_reads = self._tile_reads(graph, op, op_by_name)
+            tile_reads = (
+                self._tile_reads(graph, op, op_by_name)
+                if self._solver_chooses_tilings and isinstance(op, ComputedBuffer)
+                else {}
+            )
             buffers.append(buffer)
             drained = {
                 parent
@@ -5161,22 +5176,38 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 carry_reads,
                 parents,
                 cd_parent_matches,
+                residency_edges,
+                cd_parent_relayouts,
+                tile_reads,
             )
         nodes = {b.name: b for b in buffers}
-        for output_name, (names, drained, carry_reads, parents, pairs) in reads.items():
-            connect_reads(nodes[output_name], names, nodes, drained=drained)
-            connect_reads(nodes[output_name], carry_reads, nodes)
-            set_in_place(nodes[output_name], parents)
-            set_division_pairs(nodes[output_name], pairs)
-        buffers.extend(self._relayout_copy_buffers(buffers, self.size))
+        for output_name, (
+            names,
+            drained,
+            carry_reads,
+            parents,
+            pairs,
+            relations,
+            relayouts,
+            tile_reads,
+        ) in reads.items():
+            child = nodes[output_name]
+            connect_reads(child, names, nodes, drained=drained)
+            connect_reads(child, carry_reads, nodes)
+            set_in_place(child, parents)
+            set_division_pairs(child, pairs)
+            set_residency(child, relations)
+            set_relayouts(child, relayouts)
+            set_tile_reads(child, tile_reads)
+        add_relayout_copies(buffers, self.size)
         return buffers
 
     @staticmethod
     def _tile_reads(
         graph: GraphLowering, op: ComputedBuffer, op_by_name: dict[str, Operation]
     ) -> dict[str, "TileReads"]:
-        """``Box.tile_reads`` for ``op``: one per computed
-        buffer it reads."""
+        """The :class:`TileReads` of ``op``'s reads (``DataEdge.tile_reads``):
+        one per computed buffer it reads, by name."""
         # Local import: ``coarse_tiling`` imports this module.
         from torch_spyre._inductor.scratchpad.coarse_tiling import TileReads
 
@@ -5349,57 +5380,6 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 else None,
             )
         return edges
-
-    @staticmethod
-    def _relayout_copy_buffers(
-        buffers: Sequence[Box],
-        capacity: int | None = None,
-    ) -> list[Relayout]:
-        """One :class:`Relayout` per relayout group enumerated across
-        ``buffers``: the destination the solver places, live from the group's
-        first consumer to its last, carrying every priced candidate that lands
-        on it. A group whose source is not among the buffers has nothing to
-        shuffle from and gets no copy; the solver then ignores its candidates.
-
-        ``capacity`` is the planner's per-core LX budget. A group whose
-        destination span alone exceeds it can never be resident, so building a
-        copy for it only adds a buffer the solver must place and prove out; such
-        groups get no copy either (the residency gate ignores candidates whose
-        group has none). On the 304-op decode attention graph these copies are a
-        measurable share of a model whose presolve alone outlived the time limit.
-        """
-        by_name = {b.name: b for b in buffers}
-        groups: dict[tuple[str, int], list[RelayoutCandidate]] = {}
-        for consumer in buffers:
-            for candidates in consumer.cd_parent_relayouts.values():
-                for candidate in candidates:
-                    groups.setdefault(candidate.group_key, []).append(candidate)
-        ticks = {b.name: b.start_time for b in buffers}
-        copies: list[Relayout] = []
-        oversized = 0
-        for (parent, group), candidates in sorted(groups.items()):
-            source = by_name.get(parent)
-            if source is None:
-                logger.debug(
-                    "[lx solver relayout] %s/g%d: source is not in the solve; "
-                    "no copy built",
-                    parent,
-                    group,
-                )
-                continue
-            copy = build_relayout_copy(source, group, candidates, ticks)
-            if capacity is not None and copy.per_core_footprint > capacity:
-                oversized += 1
-                continue
-            copies.append(copy)
-        if oversized:
-            logger.debug(
-                "[lx solver relayout] %d relayout group(s) skipped: destination "
-                "span exceeds the %d-byte LX budget",
-                oversized,
-                capacity,
-            )
-        return copies
 
     @property
     def _solver_generates_divisions(self) -> bool:

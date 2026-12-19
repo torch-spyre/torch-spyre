@@ -24,6 +24,7 @@ import sympy
 from torch_spyre._inductor import config
 from torch_spyre._inductor.cost_model import CostParams
 from torch_spyre._inductor.dump_common import emit_json_line
+from torch_spyre._inductor.optimizer.builder import add_relayout_copies
 from torch_spyre._inductor.pass_utils import PerCoreView
 from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
 from torch_spyre._inductor.scratchpad.lx_relayout import RelayoutCandidate
@@ -64,24 +65,25 @@ def _buffers():
         64,
         [1, 2],
         core_divisions=[CoreDivisionAndTiling(splits={1: 4})],
-        cd_parent_relayouts={
-            "P": [
-                RelayoutCandidate(
-                    parent="P",
-                    consumer="C",
-                    source_division=1,
-                    consumer_division=0,
-                    group=0,
-                    source_view=_view(0),
-                    destination_view=_view(1),
-                    cost_ns=3000.0,
-                    source_footprint_bytes=16,
-                    destination_footprint_bytes=16,
-                )
-            ]
-        },
     )
-    edge(p, c)
+    edge(
+        p,
+        c,
+        relayouts=[
+            RelayoutCandidate(
+                parent="P",
+                consumer="C",
+                source_division=1,
+                consumer_division=0,
+                group=0,
+                source_view=_view(0),
+                destination_view=_view(1),
+                cost_ns=3000.0,
+                source_footprint_bytes=16,
+                destination_footprint_bytes=16,
+            )
+        ],
+    )
     return p, c
 
 
@@ -148,7 +150,7 @@ def test_solved_bindings_bind_the_padding_of_the_chosen_tiling():
 
 def test_record_evaluates_every_term_under_the_solved_plan():
     p, c = _buffers()
-    (copy,) = CoOptimizingAllocator._relayout_copy_buffers([p, c])
+    (copy,) = add_relayout_copies([p, c])
     p.address, p.chosen_division = 0, 1
     c.address, c.chosen_division = 16, 0
     copy.address = 32
@@ -313,7 +315,7 @@ def test_record_carries_the_divisions_the_choice_was_made_over():
     p, c = _buffers()
     # The gate admits only P's axis-1 split as a per-core match for C.
     c.parents()[0].division_pairs = ((0, 0),)
-    (copy,) = CoOptimizingAllocator._relayout_copy_buffers([p, c])
+    (copy,) = add_relayout_copies([p, c])
     p.address, p.chosen_division = 0, 1
     c.address, c.chosen_division = 16, 0
     copy.address = 32
@@ -344,7 +346,7 @@ def test_a_parent_the_gate_refused_outright_is_still_listed():
     """
     p, c = _buffers()
     c.parents()[0].division_pairs = None  # the gate built no edge for P at all
-    (copy,) = CoOptimizingAllocator._relayout_copy_buffers([p, c])
+    (copy,) = add_relayout_copies([p, c])
     p.address, p.chosen_division = 0, 1
     c.address, c.chosen_division = 16, 0
     copy.address = 32

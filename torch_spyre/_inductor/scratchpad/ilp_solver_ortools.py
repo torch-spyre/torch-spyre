@@ -626,7 +626,8 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars):
             child_w = bufs[child]
             served: list = []
             by_group: dict[tuple[str, int], list] = {}
-            for candidate in child_w.buffer.cd_parent_relayouts.get(self.name, ()):
+            read = child_w.buffer.read_of(self.name)
+            for candidate in () if read is None else read.relayouts:
                 if candidate.group_key in copies:
                     by_group.setdefault(candidate.group_key, []).append(candidate)
             for key, candidates in sorted(by_group.items()):
@@ -794,11 +795,8 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         the placement-only wrapper, whose footprint is ``size`` as given."""
         units = ceil_div(buffer.size, self.alignment)
         if buffer.core_divisions:
-            # A fresh ``chosen_relayouts``: a shallow copy would share the
-            # caller's dict, so the solve would write into it and keep entries
-            # from before.
             return _CoreDivisionBufferWithCpVars(
-                buffer=replace(buffer, size=units, chosen_relayouts={}),
+                buffer=replace(buffer, size=units),
                 capacity_units=self._capacity_units,
                 model=model,
             )
@@ -853,10 +851,6 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             )
             if b.core_divisions:
                 b.chosen_division = sb.chosen_division
-                b.chosen_relayouts = {
-                    parent: chosen.scaled(self.alignment)
-                    for parent, chosen in sb.chosen_relayouts.items()
-                }
         return list(buffers)
 
     # ------------------------------------------------------------------
@@ -2184,8 +2178,12 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
 
         # Read back the relayouts: a consumer whose served literal is set reads
         # its parent from that copy, under the division pair the literal
-        # pinned. Recorded on the consumer with the copy's FINAL address (after
-        # the justify slide) for the commit path.
+        # pinned. Recorded on the consumer's read of the parent with the copy's
+        # FINAL address (after the justify slide), in bytes, for the commit
+        # path. The copies share their edges with the caller's boxes, so the
+        # record lands there; a box with core divisions drops what an earlier
+        # solve recorded.
+        chosen: list[tuple[DataEdge, ChosenRelayout]] = []
         for name, sb in bufs.items():
             for source_name, reads in sb.relayout_reads.items():
                 fired = [copy_w for lit, copy_w in reads if solver.BooleanValue(lit)]
@@ -2205,9 +2203,22 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                     for c in copy_w.buffer.candidates_for(name)
                     if c.source_division == i and c.consumer_division == j
                 ]
-                sb.buffer.chosen_relayouts[source_name] = ChosenRelayout(
-                    candidate, offsets[copy_w.name]
+                read = sb.buffer.read_of(source_name)
+                assert read is not None, f"{name} does not read {source_name}"
+                chosen.append(
+                    (
+                        read,
+                        ChosenRelayout(candidate, offsets[copy_w.name]).scaled(
+                            self.alignment
+                        ),
+                    )
                 )
+        for sb in bufs.values():
+            if sb.buffer.core_divisions:
+                for read in sb.buffer.reads():
+                    read.chosen_relayout = None
+        for read, relayout in chosen:
+            read.chosen_relayout = relayout
         return by_name
 
     @staticmethod

@@ -89,12 +89,31 @@ class DataEdge:
     slicing-match predicate: ``None`` (the allocator built no residency edge)
     or no pairs means no compatible division, so the gate forbids the
     merge/residency across this edge.
+
+    ``relayouts`` are the priced routes by which the parent could stay
+    LX-resident by RELAYING OUT to this read's slicing: division pairs whose
+    views differ but are relayout-compatible (a permutation), priced by the
+    fitted relayout law. They sit on the parent's first undrained read
+    (:meth:`Box.read_of`), only for a solver whose ``decides_lx_relayouts()``
+    holds. ``chosen_relayout`` is the one the solve fired, with the address of
+    its group's copy (:class:`Relayout`), written back on that same read;
+    every consumer one copy serves carries the same address.
+
+    ``residency`` is the view relation a solver that generates divisions asks
+    instead of ``division_pairs``, and ``tile_reads`` says whether the child
+    reads the parent tile by tile under a pair of specs (filled only where the
+    solver chooses tilings). Each is on every read of the parent it was built
+    for; ``None`` where the allocator built none.
     """
 
     src: OutPort = field(repr=False)
     dst: InPort = field(repr=False)
     drained: bool = False
     division_pairs: Optional[tuple[tuple[int, int], ...]] = None
+    relayouts: tuple["RelayoutCandidate", ...] = ()
+    residency: Optional["ResidencyEdge"] = None
+    tile_reads: Optional["TileReads"] = None
+    chosen_relayout: Optional["ChosenRelayout"] = None
 
     @property
     def parent(self) -> "Box":
@@ -176,23 +195,6 @@ class Box:
     # tiling. Empty where the division is fixed upstream (the placement path),
     # and then the footprint is ``size``.
     core_divisions: list[CoreDivisionAndTiling] = field(default_factory=list)
-    # parent_buf_name -> priced ``RelayoutCandidate`` records for the division
-    # pairs where the parent could stay LX-resident by RELAYING OUT to this
-    # consumer's slicing: the two views differ but are relayout-compatible (a
-    # permutation), priced by the fitted relayout law. Sibling of the edge's
-    # ``division_pairs`` (which hold the free, equal-view pairs); populated
-    # only for a solver whose ``decides_lx_relayouts()`` holds, for its
-    # relayout decision variables. The record carries the views, core count,
-    # group and price, so the solver and the commit path never re-derive them.
-    cd_parent_relayouts: dict[str, list["RelayoutCandidate"]] = field(
-        default_factory=dict
-    )
-    # The same relation per candidate rather than per pair: one edge per divided
-    # producer this buffer reads, keyed by the parent's name. A solver
-    # that generates divisions asks these instead of indexing the table, and
-    # constructs the division on the other end of an edge by inverting the view.
-    # Empty where the allocator has not built them (they need the live ops).
-    residency_edges: dict[str, "ResidencyEdge"] = field(default_factory=dict)
     # This buffer's producing op's legal divisions as a space to move in --
     # ``core_divisions`` without materializing it. ``None`` where the allocator
     # built none (see ``allocator._DivisionMap``).
@@ -206,18 +208,7 @@ class Box:
     # solver reads as "operation order is unknown here, so no tiling may span
     # more than nothing".
     op_position: Optional[int] = None
-    # Parent name -> whether this buffer's op reads that computed parent tile
-    # by tile under a pair of specs; a pair it does not breaks a run there
-    # (``derive_tiling_groups``). Filled only where the solver chooses tilings.
-    tile_reads: dict[str, "TileReads"] = field(default_factory=dict)
     chosen_division: Optional[int] = None
-    # Solver-chosen relayouts feeding this consumer: parent_buf_name -> the
-    # fired candidate with the destination address (bytes) of the group's copy
-    # (:class:`Relayout`). Written back by the solver when this
-    # consumer reads the parent through a resident copy. Every consumer served
-    # by one copy carries the same address; the commit path materializes one
-    # plan per fired group (``FiredRelayoutGroup.from_chosen``).
-    chosen_relayouts: dict[str, "ChosenRelayout"] = field(default_factory=dict)
     boundary: BufferType = BufferType.Intermediate
     # Tiling -> device bytes of one tile, for each tiling of this buffer's op
     # whose count does not divide the range it tiles (#741 stage 2): every tile
@@ -309,6 +300,18 @@ class Box:
             new.out.edges = [edges[id(e)] for e in box.out.edges]
             new.in_place = tuple(edges[id(e)] for e in box.in_place)
         return memo[id(self)]
+
+    def reads(self) -> list[DataEdge]:
+        """This box's reads, in read order, drained ones included."""
+        return [port.edge for port in self.in_ports if port.edge is not None]
+
+    def read_of(self, name: str) -> Optional[DataEdge]:
+        """This box's read of the box named ``name``: the first the drain
+        leaves alone, else the first; ``None`` when it reads none."""
+        reads = [edge for edge in self.reads() if edge.parent.name == name]
+        return next(
+            (edge for edge in reads if not edge.drained), next(iter(reads), None)
+        )
 
     def parents(self) -> list[DataEdge]:
         """The producer->consumer edges the residency gate weighs: this box's

@@ -16,7 +16,7 @@ allocator and the other solvers, see [Scratchpad Planning](scratchpad_planning.m
 `CoOptimizingAllocator(layout_planning=SaCoOptimizingSolver)`. The allocator builds one
 node per graph buffer — carrying the candidate division menu, the
 `division_pairs` compatibility relation on its data edges, and, where it could derive them, the per-candidate
-machinery that stands in for both (`division_space` and `residency_edges`) — and hands the list to
+machinery that stands in for both (`division_space` and each edge's `residency`) — and hands the list to
 the solver, which mutates it in place with a `chosen_division` and an `address`.
 
 It runs as a **pre-scheduling pass**: `V.graph` is live but
@@ -257,7 +257,7 @@ That is already a fixpoint, since dropping a source orphans only its own copies.
 A dropped buffer's range still pushed others out while the packer ran, which teaching the packer the coupling would avoid.
 It has not been needed: on the decode (ctx 512 and 2048) and prefill (128 and 512) attention graphs no final plan drops anything, and only the search's intermediate states do (21% of them on prefill 512), which the score prices.
 The write-back logs any drop at debug level (`_log_coupling_drops`), the signal to look for before changing the packer.
-The score, the dump and the write-back all read that resident set, and the write-back records each relayout read in `chosen_relayouts`, as CP-SAT does.
+The score, the dump and the write-back all read that resident set, and the write-back records each relayout read on its edge (`chosen_relayout`), as CP-SAT does.
 The eligibility that resident set rests on is kept incrementally: each move updates only the buffers it can change, and the cleanup reads only the eligible copies.
 So before committing anything, the write-back recounts eligibility from scratch and raises if the tracked state disagrees (`_check_tracked_eligibility`), and raises if a resident source has a mismatched consumer with no resident copy to read it through.
 Both are explicit raises, not asserts: either failure would commit a consumer reading LX in the wrong layout, and `python -O` strips an assert.

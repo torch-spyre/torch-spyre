@@ -972,7 +972,8 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
 
     Decides LX relayouts: the allocator hands it one ``Relayout`` per
     relayout group, the search switches each on or off, and a consumer reading
-    a resident parent through a resident copy gets ``chosen_relayouts``.
+    a resident parent through a resident copy records it on that read
+    (``DataEdge.chosen_relayout``).
 
     The search is fully determined by the module constants above and by
     ``config.sa_coopt_restarts`` and ``config.sa_coopt_steps_per_buffer``: the
@@ -984,8 +985,8 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         graph: what to plan. Its ``boxes`` are in the allocator's order,
             and every one must carry candidate divisions -- the engine
             reads each one's ``core_divisions``, its residency relation to each
-            parent (``division_space`` and ``residency_edges`` where the
-            allocator built them, the edges' ``division_pairs`` otherwise), and its
+            parent (``division_space`` and the edges' ``residency`` where the
+            allocator built them, their ``division_pairs`` otherwise), and its
             cost symbols.
 
             **Mutated in place, and their order is an index.** The returned list
@@ -1808,7 +1809,12 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
             reader = self._position_of[idx]
             if reader is None:
                 continue
-            for name, reads in sorted(buf.tile_reads.items()):
+            tile_reads = {
+                edge.parent.name: edge.tile_reads
+                for edge in buf.reads()
+                if edge.tile_reads is not None
+            }
+            for name, reads in sorted(tile_reads.items()):
                 p_idx = self._name_to_idx.get(name)
                 producer = None if p_idx is None else self._position_of[p_idx]
                 if producer is None or producer >= reader:
@@ -1894,16 +1900,15 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         otherwise the pair table, which is what a clone parent, a
         non-``ComputedBuffer`` op and a division-pinned op still have.
         """
-        p_name = read.parent.name
         parent_source = self._sources[p_idx]
         child_source = self._sources[c_idx]
-        edge = self._bufs[c_idx].residency_edges.get(p_name)
+        edge = read.residency
         if (
             edge is not None
             and isinstance(parent_source, _GeneratedDivisions)
             and isinstance(child_source, _GeneratedDivisions)
         ):
-            reads = self._bufs[c_idx].tile_reads.get(p_name)
+            reads = read.tile_reads
             if reads is None:
                 return _ViewRelation(edge, parent_source, child_source)
 
@@ -3515,13 +3520,16 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
             b.chosen_division = self._menu_position(i, self.chosen[i])
             # Replaced, not merged, as ``CpSatLayoutSolver`` does: only this
             # solve's reads are recorded below.
-            b.chosen_relayouts = {}
+            for read_edge in b.reads():
+                read_edge.chosen_relayout = None
             b.address = addr
             spilled = b.residency_reason or _SOLVER_CHOSE_SPILL
             b.spill_reason = spilled if addr is None else None
         for source, consumer, copy_idx, candidate in reads:
-            self._bufs[consumer].chosen_relayouts[self._bufs[source].name] = (
-                ChosenRelayout(candidate, cast(int, addresses[copy_idx]))
+            served = self._bufs[consumer].read_of(self._bufs[source].name)
+            assert served is not None, "a relayout read is one of the consumer's reads"
+            served.chosen_relayout = ChosenRelayout(
+                candidate, cast(int, addresses[copy_idx])
             )
 
     def _check_tracked_eligibility(self) -> None:
