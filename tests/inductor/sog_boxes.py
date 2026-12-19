@@ -16,7 +16,7 @@
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
-from typing import Optional
+from typing import Optional, TYPE_CHECKING
 
 from torch_spyre._inductor.optimizer.builder import (
     connect,
@@ -26,6 +26,14 @@ from torch_spyre._inductor.optimizer.builder import (
 from torch_spyre._inductor.optimizer.graph import Box, DataEdge, SpyreOptimizationGraph
 from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
 from torch_spyre._inductor.optimizer.nodes import ComputeNode, InputNode
+
+if TYPE_CHECKING:
+    from torch_spyre._inductor.scratchpad.coarse_tiling import TileReads
+    from torch_spyre._inductor.scratchpad.lx_relayout import (
+        ChosenRelayout,
+        RelayoutCandidate,
+    )
+    from torch_spyre._inductor.work_division import ResidencyEdge
 
 
 def box(*args, **fields) -> Box:
@@ -45,13 +53,20 @@ def edge(
     pairs: Optional[Pairs] = None,
     in_place: bool = False,
     drained: bool = False,
+    relayouts: Sequence["RelayoutCandidate"] = (),
+    residency: Optional["ResidencyEdge"] = None,
+    tile_reads: Optional["TileReads"] = None,
 ) -> DataEdge:
     """A read of ``parent`` by ``child`` whose residency gate admits the
     ``(parent division, child division)`` ``pairs``; with ``in_place`` also the
-    next of ``child``'s in-place parents."""
+    next of ``child``'s in-place parents. ``relayouts``, ``residency`` and
+    ``tile_reads`` go on the read as given."""
     joined = connect(parent, child, drained=drained)
     if pairs is not None:
         joined.division_pairs = tuple((a, b) for a, b in pairs)
+    joined.relayouts = tuple(relayouts)
+    joined.residency = residency
+    joined.tile_reads = tile_reads
     if in_place:
         child.in_place = (*child.in_place, joined)
     return joined
@@ -71,6 +86,15 @@ def wire(
             nodes[child],
             {name: pairs for name, pairs in by_parent.items() if pairs is not None},
         )
+
+
+def chosen_relayouts(child: Box) -> dict[str, "ChosenRelayout"]:
+    """The relayouts a solve fired for ``child``'s reads, by parent name."""
+    return {
+        read.parent.name: read.chosen_relayout
+        for read in child.reads()
+        if read.chosen_relayout is not None
+    }
 
 
 def in_place(child: Box, *parents: Box) -> Box:

@@ -14,7 +14,7 @@
 
 
 from collections.abc import Mapping, Sequence
-from typing import Optional, TYPE_CHECKING
+from typing import Optional
 from abc import ABC, abstractmethod
 import sympy
 from torch_spyre._inductor.logging_utils import get_inductor_logger
@@ -23,10 +23,6 @@ from torch_spyre._inductor.optimizer.graph import (
     SpyreOptimizationGraph,
 )
 from torch_spyre._inductor.optimizer.steps import Relayout
-from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
-
-if TYPE_CHECKING:
-    from torch_spyre._inductor.scratchpad.lx_relayout import RelayoutCandidate
 
 logger = get_inductor_logger("scratchpad.plan_solver")
 
@@ -144,17 +140,17 @@ def cost_expr_record(
         if isinstance(b, Relayout):
             continue  # excluded as from ``divisions``: a copy is not a consumer
         by_parent = {
-            parent: [
+            read.parent.name: [
                 {
                     "source_division": c.source_division,
                     "consumer_division": c.consumer_division,
                     "group": c.group,
                     "cost_ns": c.cost_ns,
                 }
-                for c in per_parent
+                for c in read.relayouts
             ]
-            for parent, per_parent in b.cd_parent_relayouts.items()
-            if per_parent
+            for read in b.parents()
+            if read.relayouts
         }
         if by_parent:
             priced_relayouts[b.name] = by_parent
@@ -249,71 +245,6 @@ def cost_expr_record(
     return record
 
 
-RELAYOUT_COPY_PREFIX = "__spyre_lx_relayout__:copy:"
-
-
-def relayout_copy_name(parent: str, group: int) -> str:
-    """Name of the copy buffer for relayout group ``group`` of ``parent``.
-
-    Shares the ``__spyre_lx_relayout__:`` prefix of the materialized
-    destination buffers so every synthetic-name gate in the allocator (nothing
-    to push, nothing to commit) applies, and differs from them so a copy can
-    never be mistaken for the buffer ``materialize_lx_relayouts`` creates."""
-    return f"{RELAYOUT_COPY_PREFIX}{parent}:g{group}"
-
-
-def build_relayout_copy(
-    parent: Box,
-    group: int,
-    candidates: Sequence["RelayoutCandidate"],
-    consumer_ticks: dict[str, int],
-) -> Relayout:
-    """The copy buffer for one relayout group, live from the group's first
-    consumer tick to its last. ``consumer_ticks`` maps each consumer to the
-    schedule position at which it reads (its own ``start_time``); the shuffle
-    that fills the copy is scheduled directly before the first of them."""
-    ordered = tuple(
-        sorted(
-            candidates,
-            key=lambda c: (c.consumer, c.source_division, c.consumer_division),
-        )
-    )
-    assert ordered, f"relayout group {parent.name}/g{group} has no candidates"
-    # The copy is the destination: its geometry is the destination view's span on
-    # the destination's cores. Candidates on one destination view may come from
-    # source divisions on DIFFERENT core counts (a producer's menu spans 1..32
-    # cores; every one of them may broadcast to a 32-core matmul consumer), each
-    # priced by its own source division, so only the destination count must agree.
-    cores = {c.destination_num_cores for c in ordered}
-    assert len(cores) == 1, (
-        f"relayout group {parent.name}/g{group} mixes destination core counts "
-        f"{sorted(cores)}"
-    )
-    assert all(c.parent == parent.name and c.group == group for c in ordered)
-    # One destination view per group, hence one span; the candidates were
-    # measured against the same layout, so a disagreement is an enumeration
-    # error, not something to take the max of.
-    spans = {c.destination_footprint_bytes for c in ordered}
-    assert len(spans) == 1, (
-        f"relayout group {parent.name}/g{group} mixes destination spans {sorted(spans)}"
-    )
-    num_cores = cores.pop()
-    return Relayout(
-        name=relayout_copy_name(parent.name, group),
-        size=spans.pop() * num_cores,
-        uses=sorted({consumer_ticks[c.consumer] for c in ordered}),
-        # A copy has no reduction axis.
-        core_divisions=[
-            CoreDivisionAndTiling(
-                splits={"relayout_copy": num_cores}, reduction_syms=frozenset()
-            )
-        ],
-        relayout_parent=parent.name,
-        group=group,
-        candidates=ordered,
-    )
-
-
 def check_in_place_parent_is_read(parent: Box, child_name: str) -> None:
     """Reject an in-place parent whose storage is never read before handover.
 
@@ -400,8 +331,8 @@ class MemoryPlanSolver(ABC):
     @abstractmethod
     def decides_lx_relayouts(cls) -> bool:
         """Places a :class:`Relayout` under the coupling its
-        docstring lists and writes ``chosen_relayouts`` back on the consumers it
-        serves. The allocator enumerates relayout candidates only for such a
+        docstring lists and writes ``DataEdge.chosen_relayout`` back on the
+        reads it serves. The allocator enumerates relayout candidates only for such a
         solver; the others never see a copy and their objective carries no
         relayout term."""
 
