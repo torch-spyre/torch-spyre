@@ -80,6 +80,7 @@ from torch_spyre._inductor.constants import (
     BATCH_MATMUL_OP,
     CONV2D_FWD_OP,
     DEPTHWISE_CONV2D_OP,
+    POOL_OPS,
     TOPK_OPS,
 )
 from torch_spyre._inductor.errors import Unsupported
@@ -105,6 +106,7 @@ from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
 from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
 from torch_spyre._inductor.scratchpad.plan_solver import CoreDivisionLayoutSolver
 from torch_spyre._inductor.optimizer import rules as rules_module
+from torch_spyre._inductor.optimizer.rules import overlapping_coordinate_extents
 from torch_spyre._inductor.optimizer.flags import Restriction
 from torch_spyre._inductor.optimizer.hardware import SPYRE_V1, OpFactory
 from torch_spyre._inductor.optimizer.nodes import (
@@ -170,8 +172,6 @@ from torch_spyre._inductor.work_division_constraints import (
     coarse_tile_local_dim_split_domains,
     collect_work_division_constraints,
     direct_read_source_stick_split_domains,
-    overlapping_coordinate_extents,
-    overlapping_window_split_domains,
 )
 from torch_spyre._inductor.wsr.enumerate_tilings import (
     TilingSpace,
@@ -1237,7 +1237,7 @@ class TestOverlappingWindowSplitDomains(unittest.TestCase):
 
     def test_unfold_read_domains(self):
         ctx, k = self._unfold_sum_context()
-        result = overlapping_window_split_domains(ctx)
+        result = _rule_result(Restriction.OVERLAPPING_WINDOW, ctx)
         self.assertEqual(result.allowed_splits, {k: frozenset({2, 4})})
         self.assertFalse(result.blocked)
 
@@ -1248,7 +1248,7 @@ class TestOverlappingWindowSplitDomains(unittest.TestCase):
             for coord in ctx.input_tds[0].device_coords
         ]
         self.assertEqual(
-            overlapping_window_split_domains(ctx).allowed_splits[k],
+            _rule_result(Restriction.OVERLAPPING_WINDOW, ctx).allowed_splits[k],
             frozenset({2, 4}),
         )
 
@@ -1256,22 +1256,35 @@ class TestOverlappingWindowSplitDomains(unittest.TestCase):
         ctx, k = self._unfold_sum_context()
         ctx.op.data.reduction_type = next(iter(TOPK_OPS))
         self.assertEqual(
-            overlapping_window_split_domains(ctx).allowed_splits[k],
+            _rule_result(Restriction.OVERLAPPING_WINDOW, ctx).allowed_splits[k],
             frozenset({2, 4}),
         )
+
+    def test_pool_and_conv_windows_carry_no_overlap_rule(self):
+        """SuperDSC reads their windows through its own fields."""
+        ctx, _ = self._unfold_sum_context()
+        for reduction_type in (*POOL_OPS, CONV2D_FWD_OP, DEPTHWISE_CONV2D_OP):
+            ctx.op.data.reduction_type = reduction_type
+            self.assertIsInstance(
+                rules_module.node_for_op(ctx.op), WindowedReductionNode
+            )
+            self.assertEqual(
+                _rule_result(Restriction.OVERLAPPING_WINDOW, ctx), ConstraintResult()
+            )
+        self.assertIn(Restriction.OVERLAPPING_WINDOW, Restickify.RESTRICTIONS)
 
     def test_symbolic_inner_window_is_rejected(self):
         ctx, k = self._unfold_sum_context()
         ctx.it_space[k] = sympy.Symbol("window_size", integer=True, positive=True)
         with self.assertRaisesRegex(Unsupported, "symbolic overlapping read"):
-            overlapping_window_split_domains(ctx)
+            _rule_result(Restriction.OVERLAPPING_WINDOW, ctx)
 
     def test_symbolic_outer_window_keeps_concrete_inner_constraint(self):
         ctx, k = self._unfold_sum_context()
         w = next(v for v in ctx.it_space if str(v) == "w")
         ctx.it_space[w] = sympy.Symbol("num_windows", integer=True, positive=True)
         self.assertEqual(
-            overlapping_window_split_domains(ctx).allowed_splits[k],
+            _rule_result(Restriction.OVERLAPPING_WINDOW, ctx).allowed_splits[k],
             frozenset({2, 4}),
         )
 
@@ -1297,7 +1310,7 @@ class TestOverlappingWindowSplitDomains(unittest.TestCase):
             it_space={b: 8, w: 7, j: 6, k: 4},
             reduction_vars=[k],
         )
-        domains = overlapping_window_split_domains(ctx).allowed_splits
+        domains = _rule_result(Restriction.OVERLAPPING_WINDOW, ctx).allowed_splits
         self.assertEqual(domains[k], frozenset({1, 2, 4}))
         self.assertEqual(domains[w], frozenset({7}))
         # The physical layout places b after the row axis in device_coords,
@@ -1307,7 +1320,9 @@ class TestOverlappingWindowSplitDomains(unittest.TestCase):
 
         # The same larger-stride role may be folded into the row coordinate.
         source.device_coords = [16 * b + 2 * w + k, sympy.S.Zero, sympy.S.Zero, j]
-        folded_domains = overlapping_window_split_domains(ctx).allowed_splits
+        folded_domains = _rule_result(
+            Restriction.OVERLAPPING_WINDOW, ctx
+        ).allowed_splits
         self.assertEqual(folded_domains[b], frozenset({8}))
 
     def test_reduced_equal_stride_window_does_not_pin_reduction_var(self):
@@ -1327,7 +1342,7 @@ class TestOverlappingWindowSplitDomains(unittest.TestCase):
             it_space={w: 8, j: 6, k: 3},
             reduction_vars=[k],
         )
-        domains = overlapping_window_split_domains(ctx).allowed_splits
+        domains = _rule_result(Restriction.OVERLAPPING_WINDOW, ctx).allowed_splits
         self.assertEqual(domains[k], frozenset({1, 3}))
         self.assertEqual(domains[w], frozenset({8}))
         # Single-axis K-splits are now supported for plain reductions, so
@@ -1342,7 +1357,9 @@ class TestOverlappingWindowSplitDomains(unittest.TestCase):
         output_td = _tensor_dep("buf0", (6, 128), (rows, cols))
         source = _tensor_dep("x", (6, 128), (rows, cols))
         ctx = _make_context(op, output_td, [source], it_space={rows: 6, cols: 128})
-        self.assertEqual(overlapping_window_split_domains(ctx), ConstraintResult())
+        self.assertEqual(
+            _rule_result(Restriction.OVERLAPPING_WINDOW, ctx), ConstraintResult()
+        )
 
 
 class TestDirectReadSourceStickSplitDomains(unittest.TestCase):

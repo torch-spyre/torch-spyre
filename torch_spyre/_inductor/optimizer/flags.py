@@ -51,6 +51,8 @@ class Restriction(Flag):
     ALIGNED_OWNERSHIP = auto()  # a split keeps each core's share of a dim one
     # contiguous block after tensor alignment, and divides one segment of a
     # reduced dim
+    OVERLAPPING_WINDOW = auto()  # an overlapping (unfold-style) read splits so no
+    # core sweeps an overlap
     INDIRECT_ACCESS = auto()  # a gather table's or scatter destination's data dims
     # stay unsplit, as does an entry dim whose last index stick is partial
 
