@@ -29,7 +29,7 @@ from torch_spyre._inductor.scratchpad.cooling_schedules import (
     peak_memory_load,
 )
 from torch_spyre._inductor.scratchpad.simulated_annealing import (
-    PackerBuffer,
+    PackerRecord,
     SimulatedAnnealingLayoutSolver,
 )
 
@@ -376,7 +376,7 @@ class SimulatedAnnealingTests(TestCase):
             initial = list(range(n))
             rng.shuffle(initial)
             initial_quality = NativePermutationLayoutSolver(
-                [PackerBuffer.of(b) for b in buffers], list(initial), cap, 128
+                [PackerRecord.of(b) for b in buffers], list(initial), cap, 128
             ).quality()
 
             self._run(buffers, cap, initial=initial, seed=seed)
@@ -405,7 +405,7 @@ class SimulatedAnnealingTests(TestCase):
             initial = list(range(n))
             rng.shuffle(initial)
             initial_quality = NativePermutationLayoutSolver(
-                [PackerBuffer.of(b) for b in buffers], list(initial), cap, 128
+                [PackerRecord.of(b) for b in buffers], list(initial), cap, 128
             ).quality()
 
             # Exercises the full streaming path: online move scale, snap off the
@@ -439,7 +439,7 @@ class SimulatedAnnealingStressTests(TestCase):
             initial = list(range(n))
             rng.shuffle(initial)
             initial_quality = NativePermutationLayoutSolver(
-                [PackerBuffer.of(b) for b in buffers], list(initial), cap, 128
+                [PackerRecord.of(b) for b in buffers], list(initial), cap, 128
             ).quality()
 
             schedule = ExponentialCoolingSchedule(

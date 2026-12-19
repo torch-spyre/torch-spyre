@@ -34,15 +34,15 @@ from torch_spyre._C import NativePermutationLayoutSolver
 from tests.inductor.reference_perm_layout import (
     ReferencePermutationBasedLayoutSolver,
 )
-from torch_spyre._inductor.scratchpad.simulated_annealing import PackerBuffer
+from torch_spyre._inductor.scratchpad.simulated_annealing import PackerRecord
 from tests.inductor.sog_boxes import box as sog_box
 
 ALIGNMENT = 128
 
 
-def box(*args, in_place_parents=(), **fields) -> PackerBuffer:
+def box(*args, in_place_parents=(), **fields) -> PackerRecord:
     """The packer's record of a fresh box, naming ``in_place_parents``."""
-    return PackerBuffer.of(sog_box(*args, **fields), in_place_parents=in_place_parents)
+    return PackerRecord.of(sog_box(*args, **fields), in_place_parents=in_place_parents)
 
 
 # Exhaustive randomized differential runs: thousands of seeds, larger problems,
@@ -69,7 +69,7 @@ def _random_buffers(rng, n, horizon=12, max_size=200, inplace_prob=0.25):
             parent_i = rng.randrange(child_i)
             parent = buffers[parent_i]
             child = buffers[child_i]
-            if parent.box.read_count == 0:
+            if len(parent.uses) == 1:
                 # A write-only parent has nothing to hand over, so the pair is
                 # not expressible at all (see ``check_in_place_parent_is_read``).
                 # Drawing one is possible because a base buffer may land on a
@@ -82,9 +82,9 @@ def _random_buffers(rng, n, horizon=12, max_size=200, inplace_prob=0.25):
             # and so that the child can itself act as an in-place parent; extend
             # by a tick when the child's own end is too early to supply one.
             handoff = parent.end_time - 1
-            child.box.uses = [handoff, max(child.end_time - 1, handoff + 1)]
-            child.size = rng.randint(1, parent.size)
-            child.in_place_parents = [parent.name]
+            last = max(child.end_time - 1, handoff + 1)
+            size = rng.randint(1, parent.size)
+            buffers[child_i] = _buf(child.name, size, handoff, last + 1, [parent.name])
     return buffers
 
 
@@ -1251,7 +1251,8 @@ class ConstructorGuardTestsMixin(MixinBase):
                 self.plan_class(buffers, bad, 10_000, 128)
 
     def test_empty_uses_raises(self):
-        bad = box(name="x", size=64, uses=[], in_place_parents=[])
+        # A record, not a box: a box with no uses has no lifetime to read.
+        bad = PackerRecord("x", 64, [], False, 0, 0, [])
         with self.assertRaises(ValueError):
             self.plan_class([bad], [0], 10_000, 128)
 

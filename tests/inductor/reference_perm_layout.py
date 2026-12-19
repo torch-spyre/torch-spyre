@@ -32,7 +32,7 @@ from typing import Optional
 import math
 
 from torch_spyre._inductor.optimizer.graph import Box
-from torch_spyre._inductor.scratchpad.simulated_annealing import PackerBuffer
+from torch_spyre._inductor.scratchpad.simulated_annealing import PackerRecord
 from torch_spyre._inductor.scratchpad.plan_solver import (
     check_in_place_parent_is_read,
 )
@@ -73,7 +73,7 @@ def buffer_quality(buf: Box) -> float:
 class ReferencePermutationBasedLayoutSolver:
     """Shared state and interface for capacity-bounded allocation plans.
 
-    A plan places a set of :class:`PackerBuffer` records into a
+    A plan places a set of :class:`PackerRecord` records into a
     fixed-capacity scratchpad following a *permutation*: an explicit allocation
     order given as a list of buffer indices. Buffer ``permutation[k]`` is
     allocated on top of every already-placed buffer whose lifetime overlaps it
@@ -115,7 +115,7 @@ class ReferencePermutationBasedLayoutSolver:
 
     def __init__(
         self,
-        buffers: list[PackerBuffer],
+        buffers: list[PackerRecord],
         permutation: list[int],
         capacity: int,
         alignment: int = 128,

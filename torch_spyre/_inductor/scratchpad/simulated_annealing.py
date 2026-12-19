@@ -73,8 +73,9 @@ class PackerRecord:
     footprint, its lifetime and its in-place parents (by name), and the
     ``address`` its ``finalize`` writes back.
 
-    Plain values, no graph object: the SA family builds these from its boxes
-    at the sizes it chooses, so a packer never holds a box.
+    Plain values, no graph object: the annealers build these from their boxes
+    (the co-optimizer at the per-core sizes it chooses), so a packer never
+    holds a box.
     """
 
     name: str
@@ -86,42 +87,6 @@ class PackerRecord:
     in_place_parents: list[str]
     address: Optional[int] = None
 
-
-@dataclass(eq=False)
-class PackerBuffer:
-    """What :class:`NativePermutationLayoutSolver` reads of one box, and the
-    ``address`` its ``finalize`` writes back.
-
-    The packer reads a box's in-place parents as names and its footprint as
-    ``size``, which a co-optimizer sets per division; the rest it reads off
-    the box. :meth:`of` names the parents of the box's ``in_place`` edges.
-    """
-
-    box: Box
-    size: int
-    in_place_parents: list[str]
-    address: Optional[int] = None
-
-    @property
-    def name(self) -> str:
-        return self.box.name
-
-    @property
-    def uses(self) -> list[int]:
-        return self.box.uses
-
-    @property
-    def first_use_is_read(self) -> bool:
-        return self.box.first_use_is_read
-
-    @property
-    def start_time(self) -> int:
-        return self.box.start_time
-
-    @property
-    def end_time(self) -> int:
-        return self.box.end_time
-
     @classmethod
     def of(
         cls,
@@ -129,12 +94,20 @@ class PackerBuffer:
         *,
         size: Optional[int] = None,
         in_place_parents: Optional[Iterable[str]] = None,
-    ) -> "PackerBuffer":
+    ) -> "PackerRecord":
         """``box``'s record, at ``size`` (default ``box.size``) and with
         ``in_place_parents`` (default: every parent of ``box.in_place``)."""
         if in_place_parents is None:
             in_place_parents = (edge.parent.name for edge in box.in_place)
-        return cls(box, box.size if size is None else size, list(in_place_parents))
+        return cls(
+            box.name,
+            box.size if size is None else size,
+            box.uses,
+            box.first_use_is_read,
+            box.start_time,
+            box.end_time,
+            list(in_place_parents),
+        )
 
 
 class SolverToPermutation:
@@ -247,7 +220,7 @@ class SimulatedAnnealingLayoutSolver(MemoryPlanSolver):
 
         # The packer lays out records of the boxes; finalize copies the
         # addresses back.
-        self._records = [PackerBuffer.of(b) for b in self.buffers]
+        self._records = [PackerRecord.of(b) for b in self.buffers]
         self.plan = NativePermutationLayoutSolver(
             self._records, self.initial, self.size, self.alignment
         )
