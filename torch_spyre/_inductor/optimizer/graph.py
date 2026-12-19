@@ -29,6 +29,8 @@ import sympy
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling, TileSpec
 
 if TYPE_CHECKING:
+    from torch._inductor.ir import Operation
+
     from torch_spyre._inductor.optimizer.hardware import Hardware
     from torch_spyre._inductor.pass_utils import PerCoreView
     from torch_spyre._inductor.scratchpad.boundary_clones import DrainPlan
@@ -189,9 +191,19 @@ class Box:
     # Written by the solver: why it left the buffer out of LX, when it says.
     spill_reason: Optional[str] = field(default=None, compare=False)
     # The post-loop drain of a loop carry, when one was planned before the
-    # solve: the one field that holds IR objects, which ``apply_plan`` needs to
-    # insert the drain. A copy of the box shares it.
+    # solve: one of the two fields that hold IR objects, which ``apply_plan``
+    # needs to insert the drain. A copy of the box shares it.
     drain: Optional["DrainPlan"] = field(default=None, repr=False, compare=False)
+    # The other writers of a loop carry (e.g. the copy-back of an all_reduce_
+    # into the loop result), each with the storage's ownership edge.
+    carry_writers: tuple[str, ...] = field(default=(), compare=False)
+    # Set by ``apply_plan`` on a spilled matmul result it stages in otherwise
+    # unused LX: its in-place collective (first) and every later access, which
+    # move onto the result's HBM drain. The other field holding IR objects; a
+    # copy of the box shares it.
+    collective_stage: Optional[tuple["Operation", ...]] = field(
+        default=None, repr=False, compare=False
+    )
     # The reads residency would serve, loop trips included
     # (``scratchpad.utils.served_reads_by_buffer``): what the spill costs price.
     # ``None`` (a buffer not built by the allocator) falls back to the flat count;
@@ -282,8 +294,9 @@ class Box:
         ports = ("out", "in_ports", "in_place")
         for box in found.values():
             memo[id(box)] = object.__new__(type(box))
-            # The drain holds IR objects: the copy shares them.
+            # The drain and the stage hold IR objects: the copy shares them.
             memo[id(box.drain)] = box.drain
+            memo[id(box.collective_stage)] = box.collective_stage
         for box in found.values():
             state = {k: v for k, v in vars(box).items() if k not in ports}
             new = memo[id(box)]

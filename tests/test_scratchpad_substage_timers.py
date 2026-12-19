@@ -281,6 +281,9 @@ class TestApplyPlanStages(TestCase):
             "divide_deferred_ops",
             "check_completed_reduction_plans",
             "commit_lx_views",
+            "_stage_collective_outputs",
+            "log_solver_decisions",
+            "_warn_spilled_carries",
             "_push_allocation",
             "_log_lx_pinning",
         )
@@ -291,9 +294,13 @@ class TestApplyPlanStages(TestCase):
             stack.enter_context(
                 mock.patch.object(apply_plan_module, "_spill_reasons", return_value={})
             )
-            apply_plan_module.apply_plan(
-                mock.Mock(), mock.Mock(), after_lx_views=mock.Mock(return_value={})
+            # A joint solve, so the post-solve region runs every step.
+            stack.enter_context(
+                mock.patch.object(
+                    apply_plan_module, "_chose_divisions", return_value=True
+                )
             )
+            apply_plan_module.apply_plan(mock.Mock(), mock.Mock())
         self.assertEqual(
             regions(RECORDER.events),
             [

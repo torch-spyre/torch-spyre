@@ -675,6 +675,7 @@ class BuildPass:
                 if name in outputs
                 else BufferType.Intermediate,
                 drain=self.drain_plans.get(name),
+                carry_writers=tuple(self.carry_writers.get(name, ())),
             )
             self._set_division_menus(
                 box, self.op_by_name.get(name), readers_by_name.get(name, ())
