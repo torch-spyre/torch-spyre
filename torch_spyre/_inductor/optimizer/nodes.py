@@ -430,17 +430,58 @@ class WindowedReductionNode(ComputeNode):
 
 
 @dataclass
+class ReductionNode(ComputeNode):
+    """A plain reduction: a ``Reduction`` of no kind with rules of its own (a
+    matmul, top-k, keep_by_index, pool or conv), whose partial results across
+    cores the backend combines along at most one split reduction dim."""
+
+    RESTRICTIONS: ClassVar[Restriction] = (
+        ComputeNode.RESTRICTIONS | Restriction.MULTI_AXIS_REDUCTION_UNSPLIT
+    )
+
+    # The reduction vars a cross-shard ring reduction (sharded_hbm) splits; None
+    # when the op is not one, or on a node made with no IR.
+    ring_pinned_syms: frozenset[Symbol] | None = field(default=None, kw_only=True)
+
+    @classmethod
+    def matches(cls, op: Operation | Buffer) -> bool:
+        return (
+            isinstance(op, ComputedBuffer)
+            and isinstance(op.data, Reduction)
+            and not any(kind.matches(op) for kind in _STRUCTURED_REDUCTIONS)
+        )
+
+    @classmethod
+    def fields_from_ir(cls, op: ComputedBuffer) -> dict[str, Any]:
+        return {
+            **super().fields_from_ir(op),
+            "ring_pinned_syms": (
+                frozenset(getattr(op, "shard_pinned_splits", {}) or {})
+                if getattr(op, "shard_ring_reduction", False)
+                else None
+            ),
+        }
+
+
+@dataclass
 class OpaqueNode(OpNode):
     """An op that is no ``ComputedBuffer`` (an extern kernel, a fallback): the
     solve has no kernel to divide, and its output has no device size."""
 
 
+# The reductions with rules of their own, which the plain-reduction rule leaves
+# to them.
+_STRUCTURED_REDUCTIONS: tuple[type[ComputeNode], ...] = (
+    MatmulNode,
+    TopKNode,
+    KeepByIndexNode,
+    WindowedReductionNode,
+)
+
 #: The kinds of compute op with rules of their own, each a ``ComputeNode``
 #: subclass. No op matches two of them.
 COMPUTE_KINDS: tuple[type[ComputeNode], ...] = (
-    MatmulNode,
-    TopKNode,
+    *_STRUCTURED_REDUCTIONS,
     ScanNode,
-    KeepByIndexNode,
-    WindowedReductionNode,
+    ReductionNode,
 )

@@ -47,13 +47,9 @@ from torch._inductor.utils import sympy_index_symbol
 from torch._inductor.virtualized import V
 
 from .constants import (
-    BATCH_MATMUL_OP,
-    BATCH_MATMUL_FP8_OP,
     CONV2D_FWD_OP,
     DEPTHWISE_CONV2D_OP,
-    INDEX_MASKING_OPS,
     POOL_OPS,
-    TOPK_OPS,
 )
 from .core_mapping import aligned_split_keeps_blocks, aligned_split_segment_count
 from .errors import Unsupported
@@ -159,7 +155,7 @@ def collect_work_division_constraints(
             Restriction.KEEP_BY_INDEX_SEARCH_UNSPLIT,
             Restriction.KEEP_BY_INDEX_ADJACENT_UNSPLIT,
             Restriction.INDIRECT_ACCESS,
-            plain_reduction_k_split_domains,
+            Restriction.MULTI_AXIS_REDUCTION_UNSPLIT,
             overlapping_window_split_domains,
         ):
             if isinstance(constraint, Restriction):
@@ -571,61 +567,6 @@ def restickify_padding_blocked_vars(
 def has_qfp8wt_tensor(tds: "list[TensorDep]") -> bool:
     """True if any tensor carries the QFP8WT (2D stick) element arrangement."""
     return any(PortFact.QFP8WT in port_facts(td) for td in tds)
-
-
-_STRUCTURED_REDUCTION_TYPES: frozenset[str] = frozenset(
-    {
-        BATCH_MATMUL_OP,
-        BATCH_MATMUL_FP8_OP,
-        CONV2D_FWD_OP,
-        DEPTHWISE_CONV2D_OP,
-        *INDEX_MASKING_OPS,
-        *TOPK_OPS,
-        *POOL_OPS,
-    }
-)
-
-
-def plain_reduction_k_split_domains(
-    ctx: WorkDivConstraintContext,
-) -> ConstraintResult:
-    """Apply backend constraints on plain reduction K-splits.
-
-    Multi-axis plain reductions: pin all reduction vars to split=1. The
-    backend supports at most one split reduction dimension per op, and
-    combining partial results across cores for arbitrary plain reduction
-    types is not validated on the ordinary (non-sharded) path, so the
-    frontend blocks them there. The shard-ring path is the validated
-    exception (#6984): a cross-shard ring reduction combines partials
-    across cores with every other reduction axis reduced shard-locally
-    first (see the shard_ring_reduction branch below).
-
-    Single-axis plain reductions: unconstrained — all types may K-split.
-
-    Structured reductions (matmul, conv, topk, pool) have their own blocking
-    or combine rules and are excluded via _STRUCTURED_REDUCTION_TYPES.
-    """
-    if not isinstance(ctx.op.data, Reduction):
-        return ConstraintResult()
-    if ctx.op.data.reduction_type in _STRUCTURED_REDUCTION_TYPES:
-        return ConstraintResult()
-    # A cross-shard reduction over the ring (sharded_hbm) splits exactly its
-    # pinned shard dim, which is a reduction var, and nothing else. That is
-    # the single split reduction dim the backend supports; keep every other
-    # reduction var unsplit.
-    if getattr(ctx.op, "shard_ring_reduction", False):
-        pinned = set(getattr(ctx.op, "shard_pinned_splits", {}) or {})
-        return ConstraintResult(
-            allowed_splits={
-                v: frozenset({1}) for v in ctx.reduction_vars if v not in pinned
-            }
-        )
-    # Multi-axis: backend supports at most one split reduction dim.
-    if len(ctx.reduction_vars) > 1:
-        return ConstraintResult(
-            allowed_splits={v: frozenset({1}) for v in ctx.reduction_vars}
-        )
-    return ConstraintResult()
 
 
 def _ordered_affine_coordinate_terms(

@@ -46,6 +46,7 @@ from torch_spyre._inductor.optimizer.nodes import (
     ComputeNode,
     KeepByIndexNode,
     OpNode,
+    ReductionNode,
     ScanNode,
     TopKNode,
     WindowedReductionNode,
@@ -500,6 +501,45 @@ def reduction_window_blocked_vars(
     return ConstraintResult(blocked=set(window_dims))
 
 
+def plain_reduction_k_split_domains(
+    node: ReductionNode, frame: DivisionFrame
+) -> ConstraintResult:
+    """Apply backend constraints on plain reduction K-splits.
+
+    Multi-axis plain reductions: pin all reduction vars to split=1. The
+    backend supports at most one split reduction dimension per op, and
+    combining partial results across cores for arbitrary plain reduction
+    types is not validated on the ordinary (non-sharded) path, so the
+    frontend blocks them there. The shard-ring path is the validated
+    exception (#6984): a cross-shard ring reduction combines partials
+    across cores with every other reduction axis reduced shard-locally
+    first (see the ring_pinned_syms branch below).
+
+    Single-axis plain reductions: unconstrained — all types may K-split.
+
+    Structured reductions (matmul, conv, topk, pool, keep_by_index) have their
+    own blocking or combine rules: their classes do not carry this one.
+    """
+    # A cross-shard reduction over the ring (sharded_hbm) splits exactly its
+    # pinned shard dim, which is a reduction var, and nothing else. That is
+    # the single split reduction dim the backend supports; keep every other
+    # reduction var unsplit.
+    if node.ring_pinned_syms is not None:
+        return ConstraintResult(
+            allowed_splits={
+                v: frozenset({1})
+                for v in frame.reduction_vars
+                if v not in node.ring_pinned_syms
+            }
+        )
+    # Multi-axis: backend supports at most one split reduction dim.
+    if len(frame.reduction_vars) > 1:
+        return ConstraintResult(
+            allowed_splits={v: frozenset({1}) for v in frame.reduction_vars}
+        )
+    return ConstraintResult()
+
+
 SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.PADDED_REDUCTION_UNSPLIT: coordinate_mask_blocked_vars,
     Restriction.ENCODED_K_UNSPLIT: qfp8wt_matmul_k_split_domains,
@@ -516,6 +556,7 @@ SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.PADDED_CONV_SPATIAL: padded_conv_spatial_blocked_vars,
     Restriction.REDUCTION_WINDOW_UNSPLIT: reduction_window_blocked_vars,
     Restriction.INDIRECT_ACCESS: indirect_access_split_domains,
+    Restriction.MULTI_AXIS_REDUCTION_UNSPLIT: plain_reduction_k_split_domains,
 }
 
 
