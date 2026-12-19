@@ -72,18 +72,18 @@ from torch_spyre._C import NativePermutationLayoutSolver
 from torch_spyre._inductor.wsr.enumerate_tilings import TilingSpace
 
 from cooptimization_capture_loader import load_captures
-from torch_spyre._inductor.optimizer.graph import BufferType, CoreDivisionBuffer
 from torch_spyre._inductor.scratchpad.plan_solver import (
     RelayoutCharge,
     cost_expr_record,
 )
+from torch_spyre._inductor.optimizer.graph import BufferType
 from torch_spyre._inductor.optimizer.tiling import (
     CoreDivisionAndTiling,
     TileAxis,
     TileSpec,
 )
 from synthetic_cooptimization_graphs import synthetic_graphs
-from sog_boxes import graph_of
+from sog_boxes import box, graph_of
 from utils_inductor import (
     ir_computed_buffer,
     ir_input_loader,
@@ -276,7 +276,7 @@ class GeometricValidityTest(TestCase):
     def _placed(name, size, uses, address, in_place_parents=()):
         """A buffer already carrying a solved division and address, for the
         checks that hand the validator a layout instead of solving one."""
-        buf = CoreDivisionBuffer(
+        buf = box(
             name=name,
             size=size,
             uses=list(uses),
@@ -471,7 +471,7 @@ class UnsizedBufferTest(TestCase):
         under test carried by the unsized buffer."""
 
         def buf(name, size, reason):
-            return CoreDivisionBuffer(
+            return box(
                 name=name,
                 size=size,
                 uses=[0, 1],
@@ -1361,7 +1361,7 @@ def _cdbuf(name, parents, matches, size=1024, uses=(0, 1), divisions=None):
     default a 3-entry one (index 0 trivial, 1 split-2, 2 split-4). ``size`` /
     ``uses`` are overridable for the fixtures that need layout pressure (the
     flood tests do not care)."""
-    return CoreDivisionBuffer(
+    return box(
         name=name,
         size=size,
         uses=list(uses),
@@ -2119,7 +2119,7 @@ class CostExprScoringTest(TestCase):
         # A single cost_expr mixing sym_is_lx with more than one sym_core_divs
         # entry (two output-split keys and one reduction-split key) at once --
         # the two tests above each isolate one symbol kind.
-        buf = CoreDivisionBuffer(
+        buf = box(
             name="A",
             size=1024,
             uses=[0, 1],
@@ -3382,7 +3382,7 @@ class TestQuench(TestCase):
         """Five ops offered 1 to 32 cores, priced only by the allocator's
         idle-core tie-break: under a nanosecond per op."""
         buffers = [
-            CoreDivisionBuffer(
+            box(
                 f"tied{i}",
                 64,
                 [i, i + 1],

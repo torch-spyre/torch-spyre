@@ -900,7 +900,7 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
             )
         allocator = am.CoOptimizingAllocator(CpSatLayoutSolver, size=2**20)
         if failure in ("source_clone", "relayout"):
-            from torch_spyre._inductor.optimizer.graph import CoreDivisionBuffer
+            from sog_boxes import box
             from torch_spyre._inductor.scratchpad.plan_solver import (
                 RelayoutCopyBuffer,
             )
@@ -913,7 +913,7 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
                 # Inject only the allocation-dependent choice, not divisions or
                 # the proof. Preparation must use the same context as pricing.
                 if failure == "source_clone":
-                    extra = CoreDivisionBuffer(
+                    extra = box(
                         "input", 128, [0, 1], core_divisions=[CoreDivisionAndTiling()]
                     )
                 else:

@@ -173,7 +173,7 @@ below the count, which keeps CP-SAT's products over it within the solver's integ
 model scales the op's output traffic by `1 + padding / device extent`, and its compute by the same
 factor for a pointwise op only; matmuls are never offered such a count, since their MACs are not
 scaled yet. The copy of an escaping buffer out to HBM is priced at the padded size too
-(`CoreDivisionBuffer.padded_size`). CP-SAT's tiling ladder, which drops a graph output's write-out
+(`Box.padded_size`). CP-SAT's tiling ladder, which drops a graph output's write-out
 as unavoidable, charges the padding on that write as a cut term, so both solvers price it.
 `predict_ops`'s real model has many more terms (turnaround,
 replicated-read pricing, access-pattern bandwidth overrides, and per-bundle dedup for a

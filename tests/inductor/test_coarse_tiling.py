@@ -112,7 +112,7 @@ from torch_spyre._inductor.scratchpad.coarse_tiling import (
     tile_spec_to_dim_hints,
     try_resolve_tile_axis_loop_vars,
 )
-from torch_spyre._inductor.optimizer.graph import ceil_div, CoreDivisionBuffer
+from torch_spyre._inductor.optimizer.graph import ceil_div
 from torch_spyre._inductor.optimizer.tiling import (
     CoreDivisionAndTiling,
     TileAxis,
@@ -130,6 +130,7 @@ from torch_spyre._inductor.wsr.tile import (
     compute_tile_index,
     compute_tile_stride,
 )
+from sog_boxes import box
 from utils_inductor import (
     assert_layout_equal,
     expects_raise,
@@ -7060,12 +7061,11 @@ class TestPredictFrame(unittest.TestCase):
             _uneven_padded_extents,
             _uneven_tile_sizes,
         )
-        from torch_spyre._inductor.optimizer.graph import CoreDivisionBuffer
         from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 
         op = self._reading_rows((10, 64), held=12, name="sized")
         even, uneven = (TileSpec((TileAxis(0, count),)) for count in (2, 3))
-        buffer = CoreDivisionBuffer(
+        buffer = box(
             "sized",
             10 * 64 * 2,
             [0, 1],
@@ -7858,7 +7858,7 @@ class TestTileSpecRepresentation(unittest.TestCase):
         self.assertIsNot(CoreDivisionAndTiling().tiling, CoreDivisionAndTiling().tiling)
 
     def test_min_footprint_inert_when_untiled(self):
-        buf = CoreDivisionBuffer(
+        buf = box(
             name="x",
             size=1024,
             uses=[0, 1],
@@ -7868,7 +7868,7 @@ class TestTileSpecRepresentation(unittest.TestCase):
 
     def test_min_footprint_shrinks_by_output_tile_count(self):
         spec = TileSpec((TileAxis(0, 4), TileAxis(1, 2)))  # 8 output tiles
-        buf = CoreDivisionBuffer(
+        buf = box(
             name="y",
             size=1024,
             uses=[0, 1],
@@ -7879,7 +7879,7 @@ class TestTileSpecRepresentation(unittest.TestCase):
     def test_min_footprint_reduction_level_does_not_shrink_accumulator(self):
         # The reduction-tiled op's own buffer is the accumulator: full extent.
         spec = TileSpec((TileAxis(0, 4), TileAxis(1, 3, is_reduction=True)))
-        buf = CoreDivisionBuffer(
+        buf = box(
             name="z",
             size=1024,
             uses=[0, 1],
@@ -9746,7 +9746,7 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
 
         out, reduction = sympy.symbols("out reduction", integer=True)
         placed = [
-            CoreDivisionBuffer(
+            box(
                 "split_k",
                 512,
                 [90],
@@ -10448,14 +10448,14 @@ class TestHoistedInputClone(unittest.TestCase):
         self.assertEqual(_in_place_handoff_children([x, child(0x3000)], {"x"}), {})
 
     def test_handoff_children_sizes_a_division_buffer_by_its_chosen_division(self):
-        """A ``CoreDivisionBuffer``'s ``size`` is its total footprint; the bytes
+        """A division box's ``size`` is its total footprint; the bytes
         it holds per core are ``per_core_size(chosen_division)``."""
         from torch_spyre._inductor.scratchpad.allocator import (
             _in_place_handoff_children,
         )
 
         x = SimpleNamespace(name="x", address=0x4000, size=0x1000, in_place_parents=[])
-        reader = CoreDivisionBuffer(
+        reader = box(
             name="reader",
             size=0x4000,
             uses=[3],

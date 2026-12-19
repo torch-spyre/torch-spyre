@@ -144,12 +144,12 @@ class CandidateDivisionTest(TestCase):
         6/5 when the menu holds only that tiling, and ``1 + padding / 10`` over
         the buffer's padding symbol when the solve still chooses."""
         from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-        from torch_spyre._inductor.optimizer.graph import CoreDivisionBuffer
+        from sog_boxes import box
         from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
 
         row = sympy.Symbol("row", integer=True, positive=True)
         uneven = TileSpec((TileAxis(0, 3),))
-        buffer = CoreDivisionBuffer(
+        buffer = box(
             "out",
             640,
             [0, 1],
@@ -633,7 +633,7 @@ class SymbolicMatmulSplitCostTest(TestCase):
     K_SPLIT = sympy.Symbol("split_buf5_r0", integer=True, positive=True)
     IS_LX = sympy.Symbol("is_lx_buf5", integer=True, nonnegative=True)
 
-    #: The candidate splits a ``CoreDivisionBuffer`` would offer: each split's value at
+    #: The candidate splits a division box would offer: each split's value at
     #: each of its division's candidates.
     RAW_SPLITS = (1, 2, 4, 8, 16, 32)
 

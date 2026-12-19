@@ -17,10 +17,10 @@
 During development of the SA co-optimizer, the buffer types were in flux. The
 branch was developed on top of an artificial substrate isolated from this
 churn. There was a test suite asserting that this substrate conformed to the
-protocols that defined it. When ``CoreDivisionBuffer`` landed, the test suite
+protocols that defined it. When the real buffer type landed, the test suite
 turned into this file, which pins the engine to the real classes:
 
-* the captured graphs rehydrate into real :class:`CoreDivisionBuffer` objects
+* the captured graphs rehydrate into real :class:`Box` objects
   that are well-formed, self-consistent, and a valid seed state (every op at
   division index 0);
 * the engine really is a :class:`CoreDivisionLayoutSolver` and accepts those
@@ -34,14 +34,15 @@ import unittest
 from collections import Counter
 from unittest import TestCase
 
-from torch_spyre._inductor.optimizer.graph import BufferType, CoreDivisionBuffer
+from torch_spyre._inductor.optimizer.graph import Box, BufferType
+from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionLayoutSolver,
     MemoryPlanSolver,
 )
 from torch_spyre._inductor.scratchpad.sa_cooptimizer import SaCoOptimizingSolver
 
-from sog_boxes import graph_of
+from sog_boxes import box, graph_of
 from cooptimization_capture_loader import (
     DEFAULT_CAPTURE_PATH,
     LARGE_CAPTURE_PATH,
@@ -96,7 +97,7 @@ class _NoOpSolver(CoreDivisionLayoutSolver):
 
 
 class CaptureRehydrationTest(TestCase):
-    """Captures load into real, well-formed ``CoreDivisionBuffer`` objects."""
+    """Captures load into real, well-formed ``Box`` objects."""
 
     def test_captures_load_and_are_non_empty(self):
         tags = list(_all_captures())
@@ -107,7 +108,7 @@ class CaptureRehydrationTest(TestCase):
     def test_buffers_are_the_real_class(self):
         for tag, g in _all_captures():
             for b in g.buffers:
-                self.assertIsInstance(b, CoreDivisionBuffer, f"{tag} {b.name}")
+                self.assertIsInstance(b, Box, f"{tag} {b.name}")
 
     def test_buffers_are_well_formed(self):
         for tag, g in _all_captures():
@@ -261,7 +262,7 @@ class EngineBindingTest(TestCase):
     def test_engine_accepts_real_core_division_buffers(self):
         """The check whose absence let the protocol drift from the real class.
 
-        A solve over unmodified rehydrated ``CoreDivisionBuffer`` objects must
+        A solve over unmodified rehydrated ``Box`` objects must
         write both solver outputs back without touching any field the real class
         does not have.
         """
@@ -273,7 +274,7 @@ class EngineBindingTest(TestCase):
         out = solver.plan_layout_and_core_divisions()
         self.assertEqual(len(out), len(graph.buffers))
         for b in out:
-            self.assertIsInstance(b, CoreDivisionBuffer)
+            self.assertIsInstance(b, Box)
             self.assertIsNotNone(b.chosen_division)
             self.assertTrue(0 <= b.chosen_division < len(b.core_divisions))
             if b.address is None:
@@ -334,12 +335,16 @@ class SpillCostTest(TestCase):
 
     @staticmethod
     def _buf(size, uses, boundary):
-        return CoreDivisionBuffer(
+        # One candidate division: the annealer only sees co-optimized boxes,
+        # which always carry divisions, and those are the boxes whose
+        # ``boundary`` the CP-SAT formula reads.
+        return box(
             name="x",
             size=size,
             uses=list(uses),
             first_use_is_read=False,
             boundary=boundary,
+            core_divisions=[CoreDivisionAndTiling()],
         )
 
     def test_intermediate_pays_the_producer_write(self):

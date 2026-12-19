@@ -65,7 +65,6 @@ from torch_spyre._inductor.scratchpad.coarse_tiling import (
     splits_on_tile,
 )
 from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
-from torch_spyre._inductor.optimizer.graph import CoreDivisionBuffer
 from torch_spyre._inductor.scratchpad.plan_solver import (
     RelayoutCopyBuffer,
     relayout_copy_name,
@@ -80,6 +79,7 @@ from torch_spyre._inductor.wsr import for_each_tile
 from torch_spyre._inductor.loop_node import flat_view, top_level
 
 sys.path.insert(0, os.path.dirname(__file__))
+from sog_boxes import box  # noqa: E402
 from test_scratchpad_use import _ParameterizedScratchpadMeta  # noqa: E402
 
 try:
@@ -1914,7 +1914,7 @@ class CommitLxViewsTests(unittest.TestCase):
 
     @staticmethod
     def _buf(name, address=None):
-        return CoreDivisionBuffer(
+        return box(
             name, 128, [0, 1], core_divisions=[CoreDivisionAndTiling()], address=address
         )
 

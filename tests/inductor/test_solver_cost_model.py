@@ -752,11 +752,11 @@ def _stamps(op, graph):
 
 def test_extractor_reads_residency_from_is_lx(monkeypatch):
     from torch._inductor.virtualized import V
-    from torch_spyre._inductor.optimizer.graph import CoreDivisionBuffer
+    from sog_boxes import box
 
     row, other, cores = sympy.symbols("row other cores", integer=True)
-    output = CoreDivisionBuffer("buf1", 128, [0])
-    source = CoreDivisionBuffer("buf0", 128, [0])
+    output = box("buf1", 128, [0])
+    source = box("buf0", 128, [0])
     is_lx = {output.name: output.sym_is_lx, source.name: source.sym_is_lx}
     op = _extractable_op("buf1", ["buf0", "outside"])
     rw = op.get_read_writes()

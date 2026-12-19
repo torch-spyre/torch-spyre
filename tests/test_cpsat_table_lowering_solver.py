@@ -27,10 +27,10 @@ import pytest
 import sympy
 
 from torch_spyre._inductor import config
-from torch_spyre._inductor.optimizer.graph import CoreDivisionBuffer
 from torch_spyre._inductor.scratchpad.plan_solver import solved_bindings
+from torch_spyre._inductor.optimizer.graph import Box
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
-from inductor.sog_boxes import graph_of
+from inductor.sog_boxes import box, graph_of
 
 needs_ortools = pytest.mark.skipif(
     importlib.util.find_spec("ortools") is None,
@@ -38,11 +38,11 @@ needs_ortools = pytest.mark.skipif(
 )
 
 
-def _buffers() -> list[CoreDivisionBuffer]:
+def _buffers() -> list[Box]:
     """A buffer whose two divisions use 8 and 32 cores, and one whose residency the
     objective prices."""
     return [
-        CoreDivisionBuffer(
+        box(
             "reduction_out",
             128,
             [0, 1],
@@ -52,11 +52,11 @@ def _buffers() -> list[CoreDivisionBuffer]:
             ],
             residency_reason="no consumer reads it from LX",
         ),
-        CoreDivisionBuffer("b1", 128, [1, 3], core_divisions=[CoreDivisionAndTiling()]),
+        box("b1", 128, [1, 3], core_divisions=[CoreDivisionAndTiling()]),
     ]
 
 
-def _cost(buffers: list[CoreDivisionBuffer]) -> sympy.Expr:
+def _cost(buffers: list[Box]) -> sympy.Expr:
     first, second = buffers
     return 32_000 / first.sym_cores + 4000 * (1 - second.sym_is_lx)
 
@@ -77,7 +77,7 @@ def test_the_solve_lowers_its_objective_from_tables_at_its_optimum():
 
 
 def _failing(
-    failure: str, buffers: list[CoreDivisionBuffer]
+    failure: str, buffers: list[Box]
 ) -> tuple[sympy.Expr, contextlib.AbstractContextManager]:
     """A cost the lowering fails on, and the patch to lower it under: a node of a
     class the numpy core has no function for ("refusal"), or a ValueError raised

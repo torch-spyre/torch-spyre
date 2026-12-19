@@ -21,7 +21,6 @@ import sympy
 from torch_spyre._inductor.logging_utils import get_inductor_logger
 from torch_spyre._inductor.optimizer.graph import (
     Box,
-    CoreDivisionBuffer,
     division_symbol,
     SpyreOptimizationGraph,
 )
@@ -103,8 +102,8 @@ def solved_bindings(buffers: Sequence[Box]) -> dict:
     bindings: dict = {}
     for buf in buffers:
         bindings[buf.sym_is_lx] = 1 if buf.address is not None else 0
-        chosen = getattr(buf, "chosen_division", None)
-        divisions = getattr(buf, "core_divisions", None)
+        chosen = buf.chosen_division
+        divisions = buf.core_divisions
         if chosen is None or not divisions or not 0 <= chosen < len(divisions):
             continue
         bindings[buf.sym_division] = chosen
@@ -210,9 +209,7 @@ def cost_expr_record(
                 }
                 for c in per_parent
             ]
-            for parent, per_parent in (
-                getattr(b, "cd_parent_relayouts", None) or {}
-            ).items()
+            for parent, per_parent in b.cd_parent_relayouts.items()
             if per_parent
         }
         if by_parent:
@@ -276,9 +273,7 @@ def cost_expr_record(
                 },
             }
             for b in buffers
-            if isinstance(b, CoreDivisionBuffer)
-            and not isinstance(b, RelayoutCopyBuffer)
-            and b.core_divisions
+            if not isinstance(b, RelayoutCopyBuffer) and b.core_divisions
         },
         "bindings": {str(k): v for k, v in bindings.items()},
         "objective_ns": objective_ns,
@@ -323,7 +318,7 @@ def relayout_copy_name(parent: str, group: int) -> str:
 
 
 @dataclass
-class RelayoutCopyBuffer(CoreDivisionBuffer):
+class RelayoutCopyBuffer(Box):
     """The LX destination of one relayout group, as a buffer the solver places.
 
     A group is one (source buffer, destination per-core view) pair, however many
@@ -429,7 +424,7 @@ class RelayoutCopyBuffer(CoreDivisionBuffer):
 
 
 def build_relayout_copy(
-    parent: CoreDivisionBuffer,
+    parent: Box,
     group: int,
     candidates: Sequence["RelayoutCandidate"],
     consumer_ticks: dict[str, int],
@@ -534,10 +529,7 @@ def _check_in_place_relationships(
                 # chosen division in ``CpSatLayoutSolver._add_inplace_relaxation``. Only
                 # the division-fixed case (plain ``Box``, no
                 # ``core_divisions``) keeps the static check.
-                if not (
-                    getattr(parent, "core_divisions", None)
-                    or getattr(child, "core_divisions", None)
-                ):
+                if not (parent.core_divisions or child.core_divisions):
                     if child.size > parent.size:
                         raise ValueError(
                             f"In-place child {child.name}.size={child.size} "
@@ -577,7 +569,7 @@ class MemoryPlanSolver(ABC):
     @abstractmethod
     def generates_divisions(cls) -> bool:
         """Generates each buffer's candidate divisions from its op's split
-        space (``CoreDivisionBuffer.division_space``) rather than only choosing
+        space (``Box.division_space``) rather than only choosing
         among the enumerated ``core_divisions``. The allocator builds a split
         space only for such a solver; with ``chooses_tilings`` too, the space
         carries the op's tilings, and the allocator applies the ones chosen."""
@@ -729,7 +721,7 @@ class CoreDivisionLayoutSolver(MemoryPlanSolver):
     @abstractmethod
     def plan_layout_and_core_divisions(
         self, cost_expr: sympy.Expr | None = None
-    ) -> list[CoreDivisionBuffer]:
+    ) -> list[Box]:
         """Choose each buffer's core division and its LX placement together.
 
         On top of the :meth:`plan_layout` contract, implementations write the

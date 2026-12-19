@@ -24,7 +24,7 @@ exercise only the **shape-invariant** SA guarantees (output contract,
 >= baseline, determinism, region flood, recolor-finds-regions), never the
 empirical schedule-quality assertions calibrated on the real corpus.
 
-Each graph is a plain list of ``CoreDivisionBuffer`` built to isolate one
+Each graph is a plain list of ``Box`` built to isolate one
 structure the captures under-cover:
 
 * ``chain_long`` / ``chain_short`` -- one uniform region of very different
@@ -52,8 +52,9 @@ structure the captures under-cover:
 from __future__ import annotations
 
 from cooptimization_capture_loader import CapturedGraph
-from torch_spyre._inductor.optimizer.graph import BufferType, CoreDivisionBuffer
+from torch_spyre._inductor.optimizer.graph import Box, BufferType
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
+from sog_boxes import box
 
 _SIZE = 65536  # bytes; a plausible per-buffer footprint (mirrors capture scale)
 
@@ -90,14 +91,14 @@ def _buf(
     size: int = _SIZE,
     residency_reason: str | None = None,
     in_place_parents: list[str] | None = None,
-) -> CoreDivisionBuffer:
+) -> Box:
     """One synthetic buffer. ``lifetime`` is ``(first_use, last_use)`` -- adjacent
     buffers are given overlapping windows so a tight capacity forces real packing
     pressure (spills / eligibility toggles), mirroring the captures' rolling
     ``uses``. ``matches`` maps each parent name to its ``(parent_idx, child_idx)``
     compatible menu-index pairs."""
     first, last = lifetime
-    return CoreDivisionBuffer(
+    return box(
         name=name,
         size=size,
         uses=[first, last],
@@ -120,7 +121,7 @@ _BOUNDARY = [(0, 0)]  # only the trivial tiling crosses -> region boundary
 
 
 # --- graph builders --------------------------------------------------------- #
-def _chain(prefix: str, length: int) -> list[CoreDivisionBuffer]:
+def _chain(prefix: str, length: int) -> list[Box]:
     """A uniform pointwise chain ``b0 -> b1 -> ... `` of ``length`` ops; every edge
     propagates any tiling (one region spanning the whole chain)."""
     bufs = [_buf(f"{prefix}0", [], {}, lifetime=(0, 1))]
@@ -130,15 +131,15 @@ def _chain(prefix: str, length: int) -> list[CoreDivisionBuffer]:
     return bufs
 
 
-def chain_long() -> list[CoreDivisionBuffer]:
+def chain_long() -> list[Box]:
     return _chain("c", 12)
 
 
-def chain_short() -> list[CoreDivisionBuffer]:
+def chain_short() -> list[Box]:
     return _chain("c", 3)
 
 
-def wide_join() -> list[CoreDivisionBuffer]:
+def wide_join() -> list[Box]:
     """``root`` fans out to ``m0..m5``, which all feed one ``sink``. Each middle is
     compatible with the root on the uniform relation, but the sink only matches
     each middle on a *distinct* tiling, so no single sink coloring satisfies every
@@ -153,11 +154,11 @@ def wide_join() -> list[CoreDivisionBuffer]:
     return [root, *middles, sink]
 
 
-def multi_region() -> list[CoreDivisionBuffer]:
+def multi_region() -> list[Box]:
     """Three uniform 3-op chains joined by boundary edges (only the trivial pair
     crosses), so a split tiling floods within a region and stops at each boundary
     -- three distinct regions, not one."""
-    bufs: list[CoreDivisionBuffer] = []
+    bufs: list[Box] = []
     prev_tail: str | None = None
     t = 0
     for r in range(3):
@@ -178,7 +179,7 @@ def multi_region() -> list[CoreDivisionBuffer]:
     return bufs
 
 
-def k_split_consumers() -> list[CoreDivisionBuffer]:
+def k_split_consumers() -> list[Box]:
     """A clean ``producer`` read by two K-split consumers via the PSUM ring, plus a
     reduction-split ``kprod`` whose partial-write index never appears on its child
     edge -- so ``kprod`` is gated out of LX whenever it selects that division
@@ -211,7 +212,7 @@ def k_split_consumers() -> list[CoreDivisionBuffer]:
     return [producer, c0, c1, kprod, tail]
 
 
-def pinned_heavy() -> list[CoreDivisionBuffer]:
+def pinned_heavy() -> list[Box]:
     """Resident ops interleaved with several pinned buffers spanning distinct
     ``residency_reason`` values. Pins still gate neighbors via
     ``cd_parent_matches`` and contribute always-HBM traffic."""
@@ -239,10 +240,10 @@ def pinned_heavy() -> list[CoreDivisionBuffer]:
     return bufs
 
 
-def big_chain() -> list[CoreDivisionBuffer]:
+def big_chain() -> list[Box]:
     """~48 buffers across several regions -- compile-time-budget / burst-scaling
     exercise and a heavier determinism load."""
-    bufs: list[CoreDivisionBuffer] = []
+    bufs: list[Box] = []
     prev_tail: str | None = None
     t = 0
     for r in range(8):

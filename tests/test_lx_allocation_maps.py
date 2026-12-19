@@ -188,14 +188,15 @@ from torch_spyre._inductor.optimizer.tiling import (
     CoreDivisionAndTiling, TileAxis, TileSpec,
 )
 from torch_spyre._inductor.optimizer.graph import (
-    BufferType, CoreDivisionBuffer, SpyreOptimizationGraph,
+    BufferType, SpyreOptimizationGraph,
 )
 from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
+from torch_spyre._inductor.optimizer.nodes import ComputeNode
 from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
 
 import sitecustomize
 import _spyre_allocation_capture as hook
-buffer = CoreDivisionBuffer(
+buffer = ComputeNode(
     name="cut_tile", size=8192, uses=[0, 2],
     core_divisions=[CoreDivisionAndTiling(tiling=TileSpec((TileAxis(0, 2),)))],
     op_position=0, boundary=BufferType.Output,
