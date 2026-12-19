@@ -48,6 +48,9 @@ class Restriction(Flag):
     # splits none of them; a cross-shard ring reduction only its shard dim
     RESTICKIFY_PADDING_UNSPLIT = auto()  # an unaligned restickify copy keeps its
     # source stick dim on one core
+    ALIGNED_OWNERSHIP = auto()  # a split keeps each core's share of a dim one
+    # contiguous block after tensor alignment, and divides one segment of a
+    # reduced dim
     INDIRECT_ACCESS = auto()  # a gather table's or scatter destination's data dims
     # stay unsplit, as does an entry dim whose last index stick is partial
 
