@@ -45,6 +45,10 @@ LATENCY = {"model_id": "org/qwen", "avg_latency": 2.5, "latencies": [2.4, 2.5, 2
            "percentiles": {"50": 2.5, "99": 2.6}}  # fmt: skip
 THROUGHPUT = {"model_id": "org/qwen", "elapsed_time": 12.0, "num_requests": 64,
               "requests_per_second": 5.3, "tokens_per_second": 1200.0}  # fmt: skip
+# The trust chain every converted row carries: a run we did not orchestrate builds no baseline and
+# supports no regression. Spelled out here rather than read off the module, so a change to the
+# defaults has to be made twice on purpose. run.trust is absent by design -- the channel assigns it.
+CONTEXT = {"run.validity": "external", "run.purpose": "upload"}
 
 
 def args(**over):
@@ -53,7 +57,7 @@ def args(**over):
             "tensor_parallel": None, "max_model_len": None, "max_num_seqs": None,
             "input_len": None, "output_len": None, "dataset": None, "machine": None,
             "machine_config": None, "machine_notes": None, "repeats": False,
-            "repeat_metrics": None}  # fmt: skip
+            "repeat_metrics": None, "purpose": None}  # fmt: skip
     return SimpleNamespace(**{**base, **over})
 
 
@@ -199,8 +203,8 @@ def test_throughput_records_its_own_count_field():
 
 
 def test_the_arch_is_recorded_only_when_given():
-    assert row()["run_props"] == {}
-    assert row(arch="s390x")["run_props"] == {"arch": "s390x"}
+    assert row()["run_props"] == CONTEXT
+    assert row(arch="s390x")["run_props"] == {"arch": "s390x", **CONTEXT}
 
 
 def test_the_dataset_and_hardware_config_key_the_benchmark_and_the_name():
@@ -214,9 +218,48 @@ def test_the_dataset_and_hardware_config_key_the_benchmark_and_the_name():
 
 def test_the_machine_and_notes_are_run_context_not_identity():
     got = row(machine="spyre-node7", machine_notes="warm cache")
-    assert got["run_props"] == {"machine": "spyre-node7", "machine_notes": "warm cache"}
+    assert got["run_props"] == {"machine": "spyre-node7", "machine_notes": "warm cache", **CONTEXT}
     assert not {"machine", "machine_notes"} & set(got["props"])
     assert "node7" not in got["name"]
+
+
+def test_a_converted_run_is_external_and_builds_no_baseline():
+    """The whole point of the converter: these results were not orchestrated, so they must not become
+    the baseline later runs are judged against, and must not support a regression on their own."""
+    got = row()["run_props"]
+    assert got["run.validity"] == "external"
+    assert got["run.purpose"] == convert_vllm.DEFAULT_PURPOSE == "upload"
+    # benchmark_baseline_purposes (schema 62) is ('nightly', 'weekly', 'merge'); the default is in none.
+    assert got["run.purpose"] not in ("nightly", "weekly", "merge")
+
+
+def test_run_trust_is_never_written_because_the_channel_assigns_it():
+    """spyre_clickhouse_ingest.offline refuses a results file carrying run.trust (RESERVED_RUN_KEYS),
+    so writing one here would make every converted upload unloadable."""
+    assert "run.trust" not in row()["run_props"]
+    assert "run.trust" not in convert_vllm.EXTERNAL_RUN_PROPS
+
+
+def test_purpose_can_be_declared_and_then_builds_baselines():
+    """An uploader who really did orchestrate the run says so explicitly; validity stays external."""
+    got = row(purpose="nightly")["run_props"]
+    assert got["run.purpose"] == "nightly"
+    assert got["run.validity"] == "external"
+
+
+def test_a_blank_purpose_falls_back_to_the_off_baseline_default():
+    for given in ("", "   ", None):
+        assert row(purpose=given)["run_props"]["run.purpose"] == convert_vllm.DEFAULT_PURPOSE
+
+
+def test_the_purpose_flag_reaches_the_written_file(tmp_path):
+    src = write(tmp_path, SERVE)
+    out = tmp_path / "results.json"
+    code, _, err = run_cli(str(src), "--purpose", "weekly", "--out", str(out))
+    assert code == 0, err
+    (got,) = json.loads(out.read_text())["benchmarks"]
+    assert got["run_props"]["run.purpose"] == "weekly"
+    assert got["run_props"]["run.validity"] == "external"
 
 
 def test_a_blank_metadata_flag_is_not_recorded_at_all():
@@ -275,7 +318,7 @@ def test_the_ingest_validator_accepts_the_dataset_and_machine_metadata(tmp_path)
     (entry,) = offline.benchmark_entries(out)
     assert entry["props"]["dataset"] == "trace-cics"
     assert entry["props"]["machine_config"] == "spyre-4card"
-    assert entry["run_props"] == {"arch": "s390x", "machine": "spyre-node7", "machine_notes": "warm cache"}
+    assert entry["run_props"] == {"arch": "s390x", "machine": "spyre-node7", "machine_notes": "warm cache", **CONTEXT}
 
 
 def test_two_datasets_are_two_benchmarks():
@@ -470,7 +513,7 @@ def test_repeats_fold_identical_filenames_into_one_averaged_row(tmp_path):
     (got,) = json.loads(out.read_text())["benchmarks"]
     assert got["measurements"]["request_throughput"] == [pytest.approx(0.7)]
     assert got["iterations"] == 600
-    assert got["run_props"] == {"arch": "s390x", convert_vllm.REPEAT_COUNT_PROP: "3"}
+    assert got["run_props"] == {"arch": "s390x", convert_vllm.REPEAT_COUNT_PROP: "3", **CONTEXT}
     assert got["props"]["tensor_parallel"] == 4
 
 
