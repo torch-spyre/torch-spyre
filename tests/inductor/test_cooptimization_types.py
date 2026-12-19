@@ -65,10 +65,6 @@ class _NoOpSolver(CoreDivisionLayoutSolver):
     """Minimal concrete engine: seeds every buffer, spills everything."""
 
     @classmethod
-    def supports_paired_buffers(cls) -> bool:
-        return False
-
-    @classmethod
     def decides_lx_relayouts(cls) -> bool:
         return False
 

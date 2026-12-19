@@ -21,7 +21,7 @@ from types import SimpleNamespace
 from typing import Callable, TypeVarTuple, Unpack, Optional, override
 
 import unittest
-from unittest.mock import create_autospec, patch
+from unittest.mock import patch
 import torch
 
 from torch._inductor import config as t_inductor_config
@@ -187,32 +187,6 @@ def test_nested_spyre_context_runs_pre_scheduling_once():
         GraphLowering._update_scheduler(graph)
 
     assert calls == [graph]
-
-
-def test_cooptimizing_allocator_rejects_relayout_results_without_asserts():
-    """Unsupported paired plans remain fail-closed under ``python -O``."""
-
-    import torch_spyre._inductor.scratchpad.allocator as allocator_module
-
-    solver = create_autospec(allocator_module.CoreDivisionLayoutSolver, instance=True)
-    solver.buffers = []
-    solver.plan_layout_and_core_divisions.return_value = [
-        SimpleNamespace(lx_relayout_plans=[object()])
-    ]
-    allocator = allocator_module.CoOptimizingAllocator(
-        # Never built: the test hands _solve the mock directly.
-        layout_planning=allocator_module.SaCoOptimizingSolver,
-        size=0,
-    )
-    graph = SimpleNamespace(operations=[], get_output_names=lambda: [])
-    with (
-        patch.object(allocator_module, "mem_usage_by_buf", return_value={}),
-        unittest.TestCase().assertRaisesRegex(
-            AssertionError, "CoOptimizingAllocator does not support LX relayout"
-        ),
-    ):
-        allocator._solve(solver, graph, program=LoopProgram([], input_names=()))
-    solver.plan_layout_and_core_divisions.assert_called_once()
 
 
 class CustomPreSchedulingPassesWithOurPasses(CustomPreSchedulingPasses):
@@ -1503,13 +1477,9 @@ class TestSolveErrorFallback(unittest.TestCase):
                 ) as fallback,
                 self.assertLogs(allocator_module.logger, level="INFO") as logs,
             ):
-                allocator_module.scratchpad_planning(
-                    graph, failing, lx_relayout_plans=[]
-                )
+                allocator_module.scratchpad_planning(graph, failing)
 
-        failed.assert_called_once_with(
-            graph, lx_relayout_plans=[], span_overflow_menus={}
-        )
+        failed.assert_called_once_with(graph, span_overflow_menus={})
         fallback.assert_called_once()
         fallback_alloc, replanned = fallback.call_args.args
         self.assertIs(type(fallback_alloc), allocator_module.ScratchpadAllocator)
@@ -1710,7 +1680,6 @@ class TestSolverCapabilities(unittest.TestCase):
 
     _NAMES = (
         "chooses_core_divisions",
-        "supports_paired_buffers",
         "decides_lx_relayouts",
         "generates_divisions",
         "chooses_tilings",

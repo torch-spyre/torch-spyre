@@ -891,11 +891,11 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
             mock.patch.object(allocator, "plan_allocation", calls.solve),
             mock.patch.object(fallback, "plan_allocation", calls.fallback),
         ):
-            allocator_module.scratchpad_planning(graph, allocator, lx_relayout_plans=[])
+            allocator_module.scratchpad_planning(graph, allocator)
         return calls.mock_calls
 
     def solve(menus):
-        return mock.call.solve(graph, lx_relayout_plans=[], span_overflow_menus=menus)
+        return mock.call.solve(graph, span_overflow_menus=menus)
 
     tile_kept = mock.call.tile(graph, ["kept"], hints)
     tile_left = mock.call.tile(graph, ["left"], hints)
