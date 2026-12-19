@@ -39,7 +39,10 @@ from torch_spyre._inductor import config, timing_recorder
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.ir import FixedTiledLayout
 from torch_spyre._inductor.logging_utils import get_inductor_logger
-from torch_spyre._inductor.loop_facts import enclosing_loops
+from torch_spyre._inductor.loop_facts import (
+    JOINT_TILING_AND_DIVISION_ATTR,
+    enclosing_loops,
+)
 from torch_spyre._inductor.loop_node import all_ops, flat_view
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.optimizer.builder import relayout_copy_name
@@ -95,9 +98,6 @@ from torch_spyre._inductor.scratchpad.utils import (
 from torch_spyre._inductor.work_division import (
     deferred_work_division,
     divide_deferred_ops,
-)
-from torch_spyre._inductor.work_division_constraints import (
-    JOINT_TILING_AND_DIVISION_ATTR,
 )
 
 # The allocator's logger: the logs keep the name they are filtered by.

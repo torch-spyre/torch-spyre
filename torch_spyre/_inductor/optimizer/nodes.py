@@ -15,11 +15,11 @@
 """The program's ops as graph nodes. Each node is the box of the op's output."""
 
 import dataclasses
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, TypeVar
 
-from sympy import Symbol
+from sympy import Expr, Symbol
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.ir import (
     Buffer,
@@ -31,6 +31,7 @@ from torch._inductor.ir import (
     StorageBox,
     TensorBox,
 )
+from torch._inductor.utils import sympy_index_symbol
 from torch._inductor.virtualized import V
 
 from torch_spyre._inductor.constants import (
@@ -43,7 +44,11 @@ from torch_spyre._inductor.constants import (
 )
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.ir import FixedTiledLayout
-from torch_spyre._inductor.loop_facts import enclosing_loops
+from torch_spyre._inductor.loop_facts import (
+    JOINT_TILING_AND_DIVISION_ATTR,
+    enclosing_loops,
+    is_looped,
+)
 from torch_spyre._inductor.optimizer.flags import Restriction
 from torch_spyre._inductor.optimizer.graph import Box
 from torch_spyre._inductor.pass_utils import (
@@ -151,6 +156,83 @@ def direct_read_of(op: ComputedBuffer) -> tuple[MemoryDep, FixedTiledLayout] | N
     return direct_read_source_dep(op)
 
 
+@dataclass(frozen=True)
+class CoarseTileLocal:
+    """The dims of a looped op its coarse-tile loops tile, for the
+    coarse-tile-local rule, with what the rule needs to leave a hinted one alone."""
+
+    #: Each tiled dim's iteration var with its extent in the op's own ranges, in
+    #: the order the loop levels name them, output dims before reduction dims.
+    tiled: tuple[tuple[Symbol, Expr], ...]
+    #: The dim names the op's ``work_div`` hints split.
+    hinted_dims: tuple[str, ...]
+    #: The op's ``work_div_loop_info``: the dim names behind each iteration var.
+    loop_var_dims: Mapping[Symbol, list[str]]
+
+
+def coarse_tile_local_of(op: ComputedBuffer) -> CoarseTileLocal | None:
+    """The dims ``op``'s coarse-tile loops tile; None when ``op`` is in no loop,
+    or its tiling and division were chosen together
+    (``JOINT_TILING_AND_DIVISION_ATTR``).
+
+    ``loop_tiled_dims`` and ``loop_tiled_reduction_dims`` name a tiled dim by its
+    raw position in ``op.data.ranges`` and ``reduction_ranges``; ``op``'s own
+    raw-to-squeezed table turns it into the iteration var ``d{i}``. The var MUST
+    be a ``sympy_index_symbol``, as every key of an iteration space is: a plain
+    ``Symbol`` of the same name compares unequal, and the rule would pin nothing.
+
+    A position past ``op``'s own rank is skipped: nodes inserted after coarse
+    tiling planned the loop group (``insert_restickify``,
+    ``_make_combine_buffer``) can inherit positions un-remapped, and such a node
+    has none of that dim in its space. A combine op is a ``Pointwise`` that
+    inherits its reduction's ``loop_tiled_reduction_dims``; with no
+    ``reduction_ranges`` it has no reduction dim to pin."""
+    # Imported here: the coarse-tiling modules import the optimizer.
+    from torch_spyre._inductor.propagate_hints import get_op_hints
+    from torch_spyre._inductor.wsr.loop_tiling_common import _raw_to_squeezed_pos
+
+    if not is_looped(op):
+        return None
+    levels = enclosing_loops(op)
+    if getattr(op, JOINT_TILING_AND_DIVISION_ATTR, False):
+        return None
+
+    raw_to_squeezed = _raw_to_squeezed_pos(op)
+    hinted_dims: dict[str, int] = {}
+    for _, hint_dict in sorted(get_op_hints(op).items()):
+        hinted_dims.update(hint_dict.get("work_div") or {})
+
+    tiled: list[tuple[Symbol, Expr]] = []
+
+    def add(raw_pos: int, ranges: Any, raw_base: int = 0) -> None:
+        # Output positions index data.ranges; reduction positions are offset by
+        # len(data.ranges), which the caller passes as raw_base.
+        local_pos = raw_pos - raw_base
+        if local_pos >= len(ranges):
+            return
+        squeezed = raw_to_squeezed.get(raw_pos)
+        if squeezed is None:
+            return
+        tiled.append((sympy_index_symbol(f"d{squeezed}"), ranges[local_pos]))
+
+    output_ranges = op.data.ranges
+    for level in levels:
+        for pos in level.tiled_dims:
+            add(pos, output_ranges)
+    n_output_dims = len(output_ranges)
+    reduction_ranges = getattr(op.data, "reduction_ranges", None)
+    if reduction_ranges is not None:
+        for level in levels:
+            for pos in level.tiled_reduction_dims:
+                add(n_output_dims + pos, reduction_ranges, raw_base=n_output_dims)
+
+    return CoarseTileLocal(
+        tiled=tuple(tiled),
+        hinted_dims=tuple(hinted_dims),
+        loop_var_dims=getattr(op, "work_div_loop_info", {}),
+    )
+
+
 @dataclass
 class OpNode(Box):
     """A graph input or an op of the program, as the box of its output. Never
@@ -177,6 +259,7 @@ class ComputeNode(OpNode):
         | Restriction.QFP8WT_UNSPLIT
         | Restriction.INDIRECT_ACCESS
         | Restriction.OVERLAPPING_WINDOW
+        | Restriction.COARSE_TILE_LOCAL_UNSPLIT
     )
 
     # Set from the op's IR by ``OpFactory.make``, each as ``derived`` returns it.
@@ -188,6 +271,10 @@ class ComputeNode(OpNode):
     # Elements per index stick of each index entry dim that divides by entries.
     index_entry_stick_sizes: dict[Symbol, int] | Exception = field(
         default_factory=dict, kw_only=True
+    )
+    # The dims the op's coarse-tile loops tile (``coarse_tile_local_of``).
+    coarse_tile_local: CoarseTileLocal | Exception | None = field(
+        default=None, kw_only=True
     )
 
     @classmethod
@@ -205,6 +292,7 @@ class ComputeNode(OpNode):
             "index_entry_stick_sizes": derived(
                 lambda: indirect_index_entry_stick_sizes(op)
             ),
+            "coarse_tile_local": derived(lambda: coarse_tile_local_of(op)),
         }
 
 
