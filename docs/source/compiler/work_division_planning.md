@@ -119,6 +119,9 @@ called **stick variables**. Before planning, they are converted from
 element counts to stick counts so core splits always align to stick
 boundaries. When tensors of different dtypes share a stick variable,
 the conversion uses the largest `elems_per_stick` across those tensors.
+The one exception is an indirect index's entry dim, which keeps its element
+count so a core may own less than one stick; see
+[section 3 of indirect access work division](indirect_access_work_division.md#3-split-the-index-entry-dim-in-entries).
 
 ### Per-core memory span (256 MB)
 

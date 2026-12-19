@@ -6284,6 +6284,58 @@ class TestSymbolKind(unittest.TestCase):
         self.assertEqual(kinds[1].base_sym_idx, 0)  # base is symbols[0]
         self.assertEqual(kinds[1].offset, symbols[1] - symbols[0])
 
+    def test_generate_sdsc_derived_symbols_not_shared_across_tensors(self):
+        """Two kernel tensors whose arg_index differs by one core's byte offset
+        (64) give the same bare-int c>0 address (0 + 128 == 64 + 64); their c>0
+        startAddressCoreCorelet_ entries must still get different symbol ids."""
+        s = Symbol("s")
+        core_id = Symbol("core_id")
+
+        def tensor(arg_index):
+            return SDSCArgs(
+                layout="A",
+                dim_order=[s],
+                data_format=_FP16,
+                scales={s: 1},
+                strides={s: 128},
+                offsets={s: 0},
+                max_dim_sizes={s: -1},
+                allocation={"hbm": arg_index},
+                start_address=arg_index,
+                backGap={},
+                arg_index=arg_index,
+            )
+
+        sdsc_spec = SDSCSpec(
+            opfunc="add",
+            execution_unit="sfp",
+            data_format=_FP16,
+            num_inputs=1,
+            iteration_space={s: 64},
+            num_cores=4,
+            work_slices={s: 4},
+            core_id_to_work_slice={s: Mod(core_id, 4)},
+            padding={},
+            layouts={
+                "A": {"dim_order": [s], "stick_dim_order": [s], "stick_size": [64]}
+            },
+            args=[tensor(0), tensor(64)],
+            constants={},
+            conv_params={},
+            coordinate_masking={},
+        )
+        sdsc_json, _, _, _ = generate_sdsc(0, sdsc_spec, [])
+        nodes = next(iter(sdsc_json.values()))["dscs_"][0]["add"]["scheduleTree_"]
+        a_ids, b_ids = (
+            {
+                v
+                for k, v in n["startAddressCoreCorelet_"]["data_"].items()
+                if k != "[0, 0, 0]"
+            }
+            for n in nodes
+        )
+        self.assertFalse(a_ids & b_ids)
+
     def test_bundle_kernel_derived_no_backward_scan(self):
         """bundle.py uses SymbolKind.base_sym_idx directly — no backward scan needed.
         Two ops, same kernel arg but different per-core offsets share one param."""

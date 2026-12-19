@@ -104,6 +104,7 @@ from .pass_utils import (
     iteration_space,
     iteration_space_with_splits,
     indirect_access_subs_from_kernel,
+    indirect_index_entry_syms,
     indirect_index_range,
     input_layout_for_operation,
     is_k_fast_reduction,
@@ -2025,6 +2026,16 @@ class SpyreKernel(Kernel[CSEVariable]):
             if self.indirect_vars
             else None,
             repeat_info=self._alignment_repeat_info,
+            # The same answer work division used (``indirect_index_entry_syms``),
+            # so alignment cannot count an index dim in entries where the plan
+            # split it in sticks, as in a counted loop.
+            # Named by the scheduler node's variables, which key the spec's
+            # iteration space (work division names them by the op's own).
+            entry_vars=(
+                indirect_index_entry_syms(ir_node, self.current_node.read_writes)
+                if self.indirect_vars
+                else frozenset()
+            ),
         )
         return op_spec
 
@@ -3242,6 +3253,7 @@ def simplify_op_spec(
     indirect_access_subs=None,
     *,
     repeat_info=None,
+    entry_vars: "frozenset[sympy.Symbol]" = frozenset(),
 ):
     # Both parameters must be provided together for gather kernels — indirect_sizes
     # decomposes symbols in align_tensors; indirect_access_subs replaces them with IndirectAccess.
@@ -3257,6 +3269,10 @@ def simplify_op_spec(
         # with the first operand's stick count, so the split and LX placement survive.
         _adjust_for_staggered_ea(op_spec)
 
+    # ``entry_vars`` (``indirect_index_entry_syms``) divide by entries, not sticks
+    # (a core may own fewer than one stick of one), so alignment must not round
+    # them up. They come from work division's own predicate, never rebuilt here.
+
     new_op_space_splits, new_tensors, work_division_remap = align_tensors(
         op_spec.iteration_space,
         [
@@ -3269,6 +3285,7 @@ def simplify_op_spec(
         ],
         indirect_sizes,
         repeat_info=repeat_info,
+        entry_vars=entry_vars,
     )
     op_spec.iteration_space = new_op_space_splits
 
