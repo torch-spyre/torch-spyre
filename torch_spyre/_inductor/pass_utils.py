@@ -3371,6 +3371,25 @@ def _host_size_stride_for_expr(
     return host_size[d], host_stride[d]
 
 
+def _pinned_stick_host_size_stride(
+    stl: SpyreTensorLayout, host_size: list, host_stride: list
+) -> tuple[int, int]:
+    """Host size and stride of the dim on ``stl``'s stick, or (1, 1) for none.
+
+    For a read whose stick coordinate is a constant: the stick then still holds
+    the host dim its stride names, which a restickify of the whole buffer moves.
+    """
+    stick_stride = stl.stride_map[-1]
+    dims = [
+        d
+        for d, (size, stride) in enumerate(zip(host_size, host_stride))
+        if size > 1 and stride == stick_stride
+    ]
+    if stick_stride > 0 and len(dims) == 1:
+        return host_size[dims[0]], stick_stride
+    return 1, 1
+
+
 def compute_restickify_target_layout(
     stl: SpyreTensorLayout,
     host_layout: FixedLayout,
@@ -3441,10 +3460,15 @@ def compute_restickify_target_layout(
             j for j in range(len(idc) - 1) if old_var in idc[j].free_symbols
         ]
     else:
-        # Constant stick expression: the old stick dim has no variable (size-1
-        # contraction dim in matmul).  Callers are responsible for rejecting this
-        # case for non-matmul ops before calling here.
-        old_sd_host_size, old_sd_host_stride = 1, 1
+        # Constant stick expression: the read has no variable on the old stick.
+        # Either the stick dim is size 1 (a size-1 contraction dim in matmul), or
+        # the read is pinned to one position of a longer stick dim (one row of a
+        # rows-on-stick buffer).  The restickify still copies the whole buffer,
+        # so the pinned dim keeps its host size.  Callers are responsible for
+        # rejecting this case for non-matmul ops before calling here.
+        old_sd_host_size, old_sd_host_stride = _pinned_stick_host_size_stride(
+            stl, host_size, host_stride
+        )
         old_var_outer_dims = []
         old_var = None
     if len(old_var_outer_dims) > 1:

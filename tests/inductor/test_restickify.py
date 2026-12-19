@@ -4055,6 +4055,41 @@ def test_compute_restickify_target_layout_factorized_new_sd():
     assert addresses == list(range(4 * 8 * 128))
 
 
+def test_compute_restickify_target_layout_pinned_read_covers_the_buffer():
+    """A read pinned to one row of a rows-on-stick buffer still moves every row.
+
+    Scenario: float32 host ``[32, 128]`` with the rows on the stick, read as row 3
+    (``128*3 + c``), so the read's stick coordinate is the constant 3.  The
+    restickify copies the whole buffer, so its target must hold all 32 rows, not
+    the one row the read names.
+    """
+    import sympy
+    from torch._inductor.dependencies import MemoryDep
+    from torch._inductor.ir import FixedLayout
+    from torch_spyre._C import SpyreTensorLayout as _CSTL
+    from torch_spyre._inductor import pass_utils
+    from torch_spyre._inductor.pass_utils import compute_restickify_target_layout
+    from torch_spyre._inductor.propagate_layouts import PropArg
+
+    c = sympy.Symbol("c", integer=True, nonnegative=True)
+    size, stride = [32, 128], [128, 1]
+    host = FixedLayout(DEVICE, torch.float32, size, stride)
+    dep = MemoryDep("x", 128 * 3 + c, (c,), (128,))
+    stl = _CSTL(size, stride, torch.float32, [1, 0])
+    assert list(stl.device_size) == [1, 128, 32]
+    ic = pass_utils.host_coordinates(host, dep, None)
+    idc = pass_utils.device_coordinates(stl, dep, None)
+    arg = PropArg(dep, host, [stl])
+    result = compute_restickify_target_layout(stl, host, c, ic, idc, arg=arg)
+    assert result is not None
+    sizes, strides = list(result.device_size), list(result.stride_map)
+    addresses = sorted(
+        sum(i * s for i, s in zip(index, strides))
+        for index in itertools.product(*(range(n) for n in sizes))
+    )
+    assert addresses == list(range(32 * 128))
+
+
 @pytest.mark.parametrize("part", ["high", "low"])
 def test_compute_restickify_target_layout_new_sd_sub_stick_part_refused(part):
     """A new stick variable whose lowest dim is less than a stick is refused.
