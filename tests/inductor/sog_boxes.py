@@ -18,7 +18,8 @@ from collections.abc import Iterable
 from dataclasses import replace
 from typing import Optional
 
-from torch_spyre._inductor.optimizer.graph import Box, SpyreOptimizationGraph
+from torch_spyre._inductor.optimizer.builder import connect
+from torch_spyre._inductor.optimizer.graph import Box, DataEdge, SpyreOptimizationGraph
 from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
 from torch_spyre._inductor.optimizer.nodes import ComputeNode, InputNode
 
@@ -28,6 +29,25 @@ def box(*args, **fields) -> Box:
     when ``first_use_is_read``, else an op output's (:class:`ComputeNode`)."""
     cls = InputNode if fields.get("first_use_is_read") else ComputeNode
     return cls(*args, **fields)
+
+
+def edge(
+    parent: Box, child: Box, *, in_place: bool = False, drained: bool = False
+) -> DataEdge:
+    """A read of ``parent`` by ``child``; with ``in_place`` also the next of
+    ``child``'s in-place parents."""
+    joined = connect(parent, child, drained=drained)
+    if in_place:
+        child.in_place = (*child.in_place, joined)
+    return joined
+
+
+def in_place(child: Box, *parents: Box) -> Box:
+    """``child`` reading each of ``parents`` and allowed to take its slot in
+    place, in that order. Returns ``child``."""
+    for parent in parents:
+        edge(parent, child, in_place=True)
+    return child
 
 
 def graph_of(
