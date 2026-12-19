@@ -30,6 +30,7 @@ def main(argv=None):
         "spool",
         "relay",
         "bench-verdicts",
+        "lint",
     )
     if not argv or argv[0] not in commands:
         sys.exit(
@@ -48,6 +49,22 @@ def main(argv=None):
         from .relay import main as run
     elif command == "bench-verdicts":
         from .bench_verdicts import main as run
+    elif command == "lint":
+        from argparse import ArgumentParser
+        from pathlib import Path
+
+        from .lint import lint
+
+        ap = ArgumentParser(
+            "lint", description="Lint a results bundle; prints a JSON report"
+        )
+        ap.add_argument(
+            "--from-bundle",
+            required=True,
+            type=Path,
+            help="bundle directory or sealed .tgz",
+        )
+        return lint(ap.parse_args(rest).from_bundle)
     elif any(a.split("=")[0] in OFFLINE_FLAGS for a in rest):
         from .offline import main as run
     else:
