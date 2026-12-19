@@ -1322,6 +1322,19 @@ def patch_env(gl: GraphLowering):
     gl.env.update(env)
 
 
+def tensorbox_buffer_name(tb: "TensorBox") -> "str | None":
+    """The buffer name of ``tb``, or None when it has none yet.
+
+    A gather fused into its bmm consumer (``patches.spyre_has_large_inner_fn``)
+    stays an unrealized ``Pointwise`` in ``GraphLowering.env``, and
+    ``get_name`` raises for it.
+    """
+    try:
+        return tb.get_name()
+    except NotImplementedError:
+        return None
+
+
 def find_fx_node(arg_name: str, graph_lowering: GraphLowering) -> torch.fx.Node | None:
     """Return the FX node whose lowered TensorBox has the given buffer name.
 
@@ -1343,7 +1356,7 @@ def find_fx_node(arg_name: str, graph_lowering: GraphLowering) -> torch.fx.Node 
         for fx_node, tb in graph_lowering.env.items()
         if isinstance(fx_node, torch.fx.Node)
         and isinstance(tb, TensorBox)
-        and tb.get_name() == arg_name
+        and tensorbox_buffer_name(tb) == arg_name
     ]
     if candidates:
         return candidates[0]

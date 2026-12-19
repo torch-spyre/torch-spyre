@@ -2150,6 +2150,14 @@ def _matmul_layouts(
                 d_coords,
             )
 
+    # An operand read through an index tensor (a gather fused into the matmul,
+    # see patches.spyre_has_large_inner_fn) adds the index buffer to the reads.
+    # It is not a matmul operand: set it aside, keep the matmul stick rules for
+    # x and y, and constrain the index like a pointwise index operand.
+    ind_names, _, ind_sizes = indirect_info_from_op(op)
+    idx_args = [a for a in args if a.dep.name in ind_names]
+    args = [a for a in args if a.dep.name not in ind_names]
+
     # ReadWrites.reads is an OrderedSet: two semantic operands collapse to one
     # MemoryDep when they are aliases with identical access.  Restore the pair.
     if len(args) == 1:
@@ -2259,10 +2267,41 @@ def _matmul_layouts(
         _matmul_output_arrangement(data, x, y, y_req_stl, output.dtype, n_size),
     )
 
+    cost_args = [x, y]
+    req_stls = [x_req_stl, y_req_stl]
+    if ind_names:
+        # The index symbol must stay off the stick of the operand it indexes:
+        # a stick moves whole, so an index inside it cannot be addressed.
+        for arg, req in ((x, x_req_stl), (y, y_req_stl)):
+            if arg.dep.name in ind_names:
+                continue
+            coords = try_device_coordinates(req, arg.dep, ind_sizes, op=op)
+            stick = coords[-1] if coords is not None else None
+            if stick is not None and any(
+                s in stick.free_symbols for s in (ind_sizes or {})
+            ):
+                raise Unsupported(
+                    f"{data.reduction_type}: the index of fused indirect access "
+                    f"into {arg.dep.name} lands on its stick {stick}"
+                )
+        # Index operands take the layout a pointwise gather gives them: a
+        # candidate read at lane 0 of each stick (see _multi_arg_pointwise_layouts).
+        for idx_arg in idx_args:
+            lane0 = [
+                stl
+                for stl in idx_arg.layouts
+                for c in [try_device_coordinates(stl, idx_arg.dep, ind_sizes, op=op)]
+                if c is not None and c[-1] == 0
+            ]
+            if lane0:
+                idx_arg.layouts[:] = lane0
+            cost_args.append(idx_arg)
+            req_stls.append(idx_arg.layouts[0])
+
     op.restick_cost_fn = FixedInOutNode.from_args(
-        [x, y],
+        cost_args,
         out_stl,
-        [x_req_stl, y_req_stl],
+        req_stls,
         op,
         output_dep,
     )

@@ -688,7 +688,9 @@ def _get_layout_label(
             and layout["stick_size"] == stick_size
         ):
             return label
-    label = layout_labels[len(layouts)]
+    # The first label not yet taken, not the one at position len(layouts): a
+    # matmul's index tensor takes KERNEL_IDX ahead of the output's turn.
+    label = next(name for name in layout_labels if name not in layouts)
     layouts[label] = {
         "dim_order": dim_order,
         "stick_dim_order": stick_dim_order,
@@ -2294,7 +2296,10 @@ def _create_sdsc_tensors(
                 # positional behaviour.
                 effective_stick = dim_order[-2:]
 
-        if has_indirect_access:
+        # A matmul keeps one layout label per operand: x, y and the output differ
+        # in dim order, which the shared OUTPUT label of get_indirect_layout_label
+        # would erase. Only its index tensor takes the indirect label.
+        if has_indirect_access and (i in index_tensor_indices or not is_matmul):
             label = get_indirect_layout_label(
                 i,
                 index_tensor_indices,
@@ -3166,10 +3171,17 @@ def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
     if is_matmul or is_conv or is_dtype_op:
         # Two-input reductions pad every arg so the activation (INPUT), weight
         # (KERNEL) and output stick dims are each rounded to the stick boundary.
+        # An index tensor of a fused gather (is_index_tensor) is not padded: its
+        # stick dim is the iteration dim it indexes, and rounding that up adds
+        # iterations past the real entries (a 48-entry index became 64 batches).
+        # Its own storage padding is unaffected.
+        keep = [
+            i for i, arg in enumerate(op_spec.args) if not is_index_tensor(arg, op_spec)
+        ]
         pad_args, pad_sdsc_args, dim_order = (
-            list(op_spec.args),
-            args,
-            [arg.dim_order for arg in args],
+            [op_spec.args[i] for i in keep],
+            [args[i] for i in keep],
+            [args[i].dim_order for i in keep],
         )
     elif op_spec.is_reduction:
         pad_args, pad_sdsc_args, dim_order = (
