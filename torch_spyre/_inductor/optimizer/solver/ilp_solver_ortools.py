@@ -84,7 +84,7 @@ solver's own answer; when it would not fit, the solver's offsets are kept.
 view, however many consumers read it), live from the group's first consumer to
 its last; the copy's residency IS the decision to shuffle, its rectangle sits in
 the same 2D no-overlap as every other buffer, and its price is an ordinary term
-of the shared objective (``Relayout.cost_term``: the fitted shuffle
+of the shared objective (``cost.relayout_charge``: the fitted shuffle
 cost of the source's chosen division, charged while the copy is resident). What
 this module adds is only the coupling the data cannot carry
 (``_constrain_relayout_copies`` and the relaxed gate in
@@ -839,14 +839,13 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         than divided."""
         return cast("list[Box]", list(self._plan_layout_generic()))
 
-    def plan_layout_and_core_divisions(
-        self, cost_expr: sympy.Expr | None = None
-    ) -> list[Box]:
+    def plan_layout_and_core_divisions(self) -> list[Box]:
         """Jointly choose each buffer's core division and its LX placement.
 
         The full model described in the module docstring. Every buffer must
         carry enumerated candidate divisions; the chosen index is written back
         to ``chosen_division`` for the allocator to commit."""
+        cost_expr = self._cost()
         buffers = self.buffers
         assert all(len(b.core_divisions) != 0 for b in buffers), (
             "All buffers must have at least 1 valid core division"
@@ -1997,7 +1996,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
     ) -> None:
         """The coupling a ``Relayout`` cannot carry as data: a resident
         copy needs its source resident under one of the divisions it was priced
-        for (its ``cost_term`` is a table over exactly those), and must serve at
+        for (its ``relayout_charge`` is a table over exactly those), and must serve at
         least one consumer (a copy nobody reads is a shuffle for nothing; the
         price already discourages it, this makes it infeasible). The consumer
         side -- reading the copy pins the division pair and requires the copy

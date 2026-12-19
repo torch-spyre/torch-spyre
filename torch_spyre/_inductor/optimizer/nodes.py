@@ -282,7 +282,7 @@ class ComputeNode(OpNode):
     )
     # Set by the builder: the tilings the solve picks from for a span-overflow
     # op, and the op's features over the solver's symbols, which the cost
-    # objective prices. None when there are none.
+    # prices (``optimizer/cost.py``). None when there are none.
     span_overflow_menu: tuple[TileSpec, ...] | None = field(default=None, kw_only=True)
     features: "OpFeatures | None" = field(default=None, kw_only=True)
 

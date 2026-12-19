@@ -1769,7 +1769,7 @@ class TestSolverCapabilities(unittest.TestCase):
                 )
 
         joint = placement(**all_false)
-        joint["plan_layout_and_core_divisions"] = lambda self, cost_expr=None: []
+        joint["plan_layout_and_core_divisions"] = lambda self: []
         for implied in ("tilings_from_menu", "ranks_auto_tilings_by_cost"):
             with (
                 self.subTest(implied=implied),

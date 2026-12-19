@@ -650,8 +650,8 @@ class AutomatedCoarseTilingTests(
         plans = []
         real = sa.SaCoOptimizingSolver.plan_layout_and_core_divisions
 
-        def plan(solver, cost_expr=None):
-            out = real(solver, cost_expr)
+        def plan(solver):
+            out = real(solver)
             stats = dict(solver.last_solve_stats)
             plans.append(
                 SimpleNamespace(

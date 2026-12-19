@@ -21,7 +21,6 @@ import sympy
 
 from torch_spyre._inductor.optimizer.flags import Restriction
 from torch_spyre._inductor.optimizer.graph import Box
-from torch_spyre._inductor.optimizer.symbols import Sym
 
 if TYPE_CHECKING:
     from torch._inductor.dependencies import MemoryDep
@@ -162,7 +161,7 @@ class Relayout(Step):
       already runs, so capacity vetoes it like any other buffer. One copy serves
       every consumer of the group: the model never re-shuffles a view it
       released, it spills the source instead.
-    * **The price is a plain objective term.** :meth:`cost_term` charges the
+    * **The price is a plain objective term.** ``cost.relayout_charge`` charges the
       shuffle, priced by the SOURCE's chosen division, through the shared sympy
       objective, so every engine charges it the same way and none needs a
       private cost binding.
@@ -230,24 +229,3 @@ class Relayout(Step):
                 f"{known} vs {c.cost_ns}"
             )
         return prices
-
-    def cost_term(self) -> sympy.Expr:
-        """The group's objective contribution: the fitted shuffle price of the
-        source's chosen division, charged once, only while the copy is resident.
-
-        ``RelayoutCharge(is_lx_copy, division_source, price_0, ..., price_n)``,
-        the table of prices in nanoseconds (rounded to the objective's integer
-        unit) indexed by the source's division, 0 where a division is unpriced.
-        Every argument is a symbol an engine already binds (``Sym.is_lx``,
-        ``Sym.division``) or a constant, so it lowers wherever the rest of
-        the objective does; see :class:`RelayoutCharge` for why it is one node
-        rather than a sum of deltas.
-        """
-        prices = self.cost_by_source_division
-        table = [
-            sympy.Integer(round(prices.get(i, 0.0)))
-            for i in range(max(prices, default=-1) + 1)
-        ]
-        return RelayoutCharge(
-            Sym.is_lx(self.name), Sym.division(self.relayout_parent), *table
-        )

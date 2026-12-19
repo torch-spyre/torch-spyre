@@ -18,6 +18,7 @@ from typing import Optional
 from abc import ABC, abstractmethod
 import sympy
 from torch_spyre._inductor.logging_utils import get_inductor_logger
+from torch_spyre._inductor.optimizer.cost import relayout_charge
 from torch_spyre._inductor.optimizer.graph import (
     Box,
     SpyreOptimizationGraph,
@@ -125,8 +126,8 @@ def cost_expr_record(
         {
             "copy": copy.name,
             "source": copy.relayout_parent,
-            "expr": sympy.srepr(copy.cost_term()),
-            "value_ns": _evaluate(copy.cost_term(), bindings),
+            "expr": sympy.srepr(relayout_charge(copy)),
+            "value_ns": _evaluate(relayout_charge(copy), bindings),
             "resident": copy.address is not None,
         }
         for copy in copies
@@ -476,9 +477,18 @@ class CoreDivisionLayoutSolver(MemoryPlanSolver):
     special case where there is nothing to choose.
     """
 
+    #: The objective the last joint solve minimized (``Hardware.cost`` of its
+    #: graph), for the cost-expression dump; None when it had none.
+    cost_expr: sympy.Expr | None = None
+
     @classmethod
     def chooses_core_divisions(cls) -> bool:
         return True
+
+    def _cost(self) -> sympy.Expr | None:
+        """The graph's objective on its card, kept as :attr:`cost_expr`."""
+        self.cost_expr = self.graph.hardware.cost(self.graph)
+        return self.cost_expr
 
     def off_expression_ns(self) -> dict[str, float]:
         """The terms this engine's objective adds outside ``cost_expr`` for the
@@ -491,9 +501,7 @@ class CoreDivisionLayoutSolver(MemoryPlanSolver):
         return None
 
     @abstractmethod
-    def plan_layout_and_core_divisions(
-        self, cost_expr: sympy.Expr | None = None
-    ) -> list[Box]:
+    def plan_layout_and_core_divisions(self) -> list[Box]:
         """Choose each buffer's core division and its LX placement together.
 
         On top of the :meth:`plan_layout` contract, implementations write the
@@ -501,9 +509,10 @@ class CoreDivisionLayoutSolver(MemoryPlanSolver):
         allocator to commit. Operates on :attr:`buffers`, each of which must
         carry its enumerated candidate core divisions.
 
-        ``cost_expr`` carries every :class:`Relayout`'s price as one
-        :class:`RelayoutCharge` node (:meth:`Relayout.cost_term`),
-        which each engine lowers in its own vocabulary.
+        The objective is the card's cost of the graph (:meth:`_cost`, once per
+        solve). It carries every :class:`Relayout`'s price as one
+        :class:`RelayoutCharge` node (``cost.relayout_charge``), which each
+        engine lowers in its own vocabulary.
 
         Returns:
             The same buffers, with placements and chosen divisions defined.
