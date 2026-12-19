@@ -66,8 +66,6 @@ from .pass_utils import (
     build_operation_alignment_inputs,
     concretize_expr,
     device_coordinates,
-    indirect_forbidden_split_syms,
-    indirect_index_entry_stick_sizes,
     is_restickify_coords,
     is_scan,
     op_read_writes,
@@ -165,7 +163,7 @@ def collect_work_division_constraints(
             keep_by_index_k_split_constraint,
             keep_by_index_pinned_search_space_vars,
             keep_by_index_search_adjacent_blocked_vars,
-            indirect_access_split_domains,
+            Restriction.INDIRECT_ACCESS,
             plain_reduction_k_split_domains,
             overlapping_window_split_domains,
         ):
@@ -1116,36 +1114,6 @@ def plain_reduction_k_split_domains(
             allowed_splits={v: frozenset({1}) for v in ctx.reduction_vars}
         )
     return ConstraintResult()
-
-
-def indirect_access_split_domains(ctx: WorkDivConstraintContext) -> ConstraintResult:
-    """Keep indirect shared-data and unsafe partial-stick dims unsplit, and limit an
-    index entry dim to per-core entry counts the backend accepts.
-
-    A gather value table and scatter destination have one shared base on every
-    core. Their data dims must therefore stay at split=1. A partial index stick
-    also stays unsplit. Other index-entry dims remain available for multicore
-    work.
-    """
-    allowed: dict[Symbol, frozenset[int]] = {
-        sym: frozenset({1}) for sym in indirect_forbidden_split_syms(ctx.op)
-    }
-    # An index entry dim divided by entries: the backend needs each core's
-    # entries along the split stick to divide the index stick size or be a
-    # multiple of it, unless the whole index fits in one stick.
-    for sym, eps in indirect_index_entry_stick_sizes(ctx.op).items():
-        if sym in allowed or sym not in ctx.it_space:
-            continue
-        entries = concretize_expr(ctx.it_space[sym])
-        allowed[sym] = frozenset(
-            factor
-            for factor in divisors(entries)
-            if factor == 1
-            or entries <= eps
-            or eps % (entries // factor) == 0
-            or (entries // factor) % eps == 0
-        )
-    return ConstraintResult(allowed_splits=allowed)
 
 
 def _ordered_affine_coordinate_terms(

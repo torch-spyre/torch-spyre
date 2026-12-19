@@ -27,6 +27,8 @@ class Restriction(Flag):
     # STAGGERED_EA
     QFP8WT_UNSPLIT = auto()  # a QFP8WT port's second stick dim and batch dims stay
     # unsplit
+    INDIRECT_ACCESS = auto()  # a gather table's or scatter destination's data dims
+    # stay unsplit, as does an entry dim whose last index stick is partial
 
 
 class PortFact(Flag):
