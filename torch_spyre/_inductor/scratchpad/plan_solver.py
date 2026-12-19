@@ -21,7 +21,7 @@ import itertools
 import math
 import sympy
 from torch_spyre._inductor.logging_utils import get_inductor_logger
-from torch_spyre._inductor.optimizer.graph import Box
+from torch_spyre._inductor.optimizer.graph import Box, SpyreOptimizationGraph
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling, TileSpec
 
 from enum import Enum
@@ -879,42 +879,19 @@ class MemoryPlanSolver(ABC):
             if getattr(cls, implied)() and not getattr(cls, prerequisite)():
                 raise TypeError(f"{cls.__name__}.{implied}() requires {prerequisite}()")
 
-    def __init__(self, buffers: Sequence[Box], size: int, alignment: int = 128):
-        """Initialize the solver with its buffers, a fixed scratchpad capacity,
-        and alignment.
+    def __init__(self, graph: SpyreOptimizationGraph):
+        """Initialize the solver over ``graph``. A solver instance is
+        single-use: construct a fresh one for each graph to plan.
 
-        ``buffers`` is a :class:`Sequence` (not ``list``) because ``Sequence`` is
-        covariant in its element type: that lets a caller hand over a
-        ``list[CoreDivisionBuffer]`` -- a subtype of ``Box`` -- and
-        still type-check.
-
-        Args:
-            buffers (Sequence[Box]): The set of candidate buffers
-                for memory planning. A solver instance is single-use: construct a
-                fresh one for each buffer set to plan.
-            size (int): Total scratchpad size in bytes. Buffers whose aligned
-                placement would exceed this limit are evicted (address=None).
-            alignment (int): Byte alignment boundary. Every buffer is placed at
-                the next address that is a multiple of this value. Defaults to
-                128 (one Spyre stick), which is also what every concrete solver
-                defaults to.
+        ``buffers`` are the graph's boxes, in its order; ``limit`` is its
+        capacity, in bytes (a box whose aligned placement would exceed it is
+        evicted, ``address=None``); and ``alignment`` is its card's: every box
+        is placed at an address that is a multiple of it.
         """
-        self.buffers: list[Box] = list(buffers)
-        self.limit = size
-        self.alignment = alignment
-
-    def excluded(self, buffer: Box) -> Optional[str]:
-        """Why ``buffer`` may not reside in LX, or ``None`` if it may."""
-        if buffer.residency_reason is not None:
-            return buffer.residency_reason
-        if buffer.untiled_bar is not None and not self.tilings_from_menu():
-            # Only a solver choosing among the menu's tilings can lift it.
-            return buffer.untiled_bar
-        if buffer.min_footprint > self.limit:
-            return (
-                f"min footprint {buffer.min_footprint} B > LX capacity {self.limit} B"
-            )
-        return None
+        self.graph = graph
+        self.buffers: list[Box] = list(graph.boxes)
+        self.limit = graph.capacity
+        self.alignment = graph.hardware.alignment
 
     def record_exclusions(self) -> dict[str, str]:
         """Compute and return the ``name -> reason`` map of every buffer in
@@ -927,7 +904,9 @@ class MemoryPlanSolver(ABC):
         """
         reasons: dict[str, str] = {}
         for buffer in self.buffers:
-            buffer.spill_reason = self.excluded(buffer)
+            buffer.spill_reason = self.graph.excluded(
+                buffer, lift_untiled_bar=self.tilings_from_menu()
+            )
             if buffer.spill_reason is not None:
                 reasons[buffer.name] = buffer.spill_reason
         return reasons

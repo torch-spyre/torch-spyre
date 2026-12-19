@@ -12,9 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Boxes for solver tests, as the allocator builds them."""
+"""Boxes and graphs for solver tests, as the allocator builds them."""
 
-from torch_spyre._inductor.optimizer.graph import Box
+from collections.abc import Iterable
+from dataclasses import replace
+from typing import Optional
+
+from torch_spyre._inductor.optimizer.graph import Box, SpyreOptimizationGraph
+from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
 from torch_spyre._inductor.optimizer.nodes import ComputeNode, InputNode
 
 
@@ -23,3 +28,12 @@ def box(*args, **fields) -> Box:
     when ``first_use_is_read``, else an op output's (:class:`ComputeNode`)."""
     cls = InputNode if fields.get("first_use_is_read") else ComputeNode
     return cls(*args, **fields)
+
+
+def graph_of(
+    boxes: Iterable[Box], size: int, alignment: Optional[int] = None
+) -> SpyreOptimizationGraph:
+    """A graph of ``boxes`` with ``size`` bytes of LX, on the Spyre card, or
+    on one like it with another ``alignment``."""
+    hardware = SPYRE_V1 if alignment is None else replace(SPYRE_V1, alignment=alignment)
+    return SpyreOptimizationGraph(list(boxes), size, hardware)

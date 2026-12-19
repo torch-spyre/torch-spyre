@@ -29,12 +29,15 @@ matplotlib and numpy.
 """
 
 import time
+from dataclasses import replace
 import random as rnd
 from collections import Counter
 
 # Importing torch_spyre without torch currently sometimes fails.
 import torch  # noqa: F401
 
+from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
+from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
 from torch_spyre._inductor.optimizer.nodes import ComputeNode
 from torch_spyre._inductor.scratchpad.cooling_schedules import (
     ExponentialCoolingSchedule,
@@ -89,9 +92,7 @@ last_solver: SimulatedAnnealingLayoutSolver | None = None
 t0 = time.perf_counter()
 for _ in range(N_RUNS):
     solver = SimulatedAnnealingLayoutSolver(
-        buffers,
-        size=CAPACITY,
-        alignment=1,
+        SpyreOptimizationGraph(buffers, CAPACITY, replace(SPYRE_V1, alignment=1)),
         initial="first_fit",
         schedule=_schedule(),
         random=rng,

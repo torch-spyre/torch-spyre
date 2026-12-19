@@ -149,7 +149,7 @@ from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
     lower_cost_with_tables,
 )
 from torch_spyre._inductor.scratchpad.lx_relayout import ChosenRelayout
-from torch_spyre._inductor.optimizer.graph import Box
+from torch_spyre._inductor.optimizer.graph import Box, SpyreOptimizationGraph
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionBuffer,
     ceil_div,
@@ -727,9 +727,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
 
     def __init__(
         self,
-        buffers: Sequence[Box],
-        size: int,
-        alignment: int = 128,
+        graph: SpyreOptimizationGraph,
         time_limit_seconds: Optional[float] = None,
         bottom_justify: bool = True,
     ) -> None:
@@ -740,7 +738,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 "Install it with 'pip install ortools' "
                 "or select a different layout_solver (e.g. 'firstfit')."
             )
-        super().__init__(buffers, size, alignment)
+        super().__init__(graph)
         # What the last solve cost and returned, for the cost-expression dump.
         # Here rather than on the base class: this is the only solver that
         # reports it, and the allocator reads it with a default, so the base

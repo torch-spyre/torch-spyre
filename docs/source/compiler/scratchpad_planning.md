@@ -374,7 +374,7 @@ The relevant code lives under `torch_spyre/_inductor/scratchpad/`:
 | File | Responsibility |
 |---|---|
 | `passes.py` | `ScratchpadOptimizationPass` ABC, `_NameSwapHandler` |
-| `plan_solver.py` | `MemoryPlanSolver` ABC (declarative exclusion via `partition`/`excluded`) |
+| `plan_solver.py` | `MemoryPlanSolver` ABC (declarative exclusion via `partition`) |
 | `firstfit_bestfit_solver.py` | `FirstFitLayoutSolver`, `BestFitLayoutSolver` |
 | `ilp_solver_ortools.py` | `CpSatLayoutSolver` (OR-Tools CP-SAT) |
 | `cpsat_table_lowering.py` | `lower_cost_with_tables`, the sympy cost expression as the CP-SAT objective: exact element tables, linear sums and `lin_min`/`lin_max` |
@@ -459,15 +459,15 @@ solver so it keeps participating in slicing matching and in-place chains: a
 forced-out consumer keeps its producers' residency viable instead of
 orphaning them, and an in-place parent reference always resolves. Honouring
 the verdict is therefore each solver's responsibility, via
-`MemoryPlanSolver.excluded`, and every solver (first-fit, best-fit,
+`SpyreOptimizationGraph.excluded`, and every solver (first-fit, best-fit,
 simulated annealing, CP-SAT) routes its exclusions through it.
 
 **Where a check belongs.** Precomputable from the graph ⇒ it lives in
 `_residency_reasons` as a reason string. Depends on the solver's free variables ⇒
 it stays a constraint in the solver: today that is only CP-SAT's per-edge
 slicing match over the division variables and its in-place merge gate.
-Capacity is the exception that belongs to neither allocator: it is solver
-state, so it lives on `MemoryPlanSolver.excluded` alongside the tag.
+Capacity is the exception that belongs to neither allocator: it is the
+graph's, so it lives on `SpyreOptimizationGraph.excluded` alongside the tag.
 
 The checks, in evaluation order (the first failure is the reason reported):
 

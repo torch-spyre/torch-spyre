@@ -32,6 +32,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     solved_bindings,
 )
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
+from inductor.sog_boxes import graph_of
 
 needs_ortools = pytest.mark.skipif(
     importlib.util.find_spec("ortools") is None,
@@ -70,7 +71,7 @@ def test_the_solve_lowers_its_objective_from_tables_at_its_optimum():
 
     buffers = _buffers()
     cost = _cost(buffers)
-    solver = CpSatLayoutSolver(buffers, 1 << 20, alignment=1)
+    solver = CpSatLayoutSolver(graph_of(buffers, 1 << 20, 1))
     result = solver.plan_layout_and_core_divisions(cost)
     stats = solver.last_solve_stats
     assert (stats["status"], stats["objective_used"]) == ("OPTIMAL", True)
@@ -107,7 +108,7 @@ def test_a_failure_in_the_lowering_leaves_the_solve(failure):
         assert config.cpsat_table_lowering_fallback is False  # off unless asked for
     buffers = _buffers()
     cost, patch = _failing(failure, buffers)
-    solver = CpSatLayoutSolver(buffers, 1 << 20, alignment=1)
+    solver = CpSatLayoutSolver(graph_of(buffers, 1 << 20, 1))
     settings = {
         "_cpsat_warn_on_cost_expr": True,
         "cpsat_table_lowering_fallback": False,
@@ -131,11 +132,11 @@ def test_with_the_fallback_configured_a_refused_cost_is_solved_by_the_ladder(fai
         # Residency, not the address: two workers may place equal plans apart.
         return [(b.name, b.address is not None, b.chosen_division) for b in planned]
 
-    ladder = CpSatLayoutSolver(_buffers(), 1 << 20, alignment=1)
+    ladder = CpSatLayoutSolver(graph_of(_buffers(), 1 << 20, 1))
     expected = plan(ladder.plan_layout_and_core_divisions())
     buffers = _buffers()
     cost, patch = _failing(failure, buffers)
-    solver = CpSatLayoutSolver(buffers, 1 << 20, alignment=1)
+    solver = CpSatLayoutSolver(graph_of(buffers, 1 << 20, 1))
     with (
         config.patch({"cpsat_table_lowering_fallback": True}),
         mock.patch.object(ilp_solver_ortools.logger, "warning") as warned,
@@ -161,7 +162,7 @@ def test_under_auto_coarse_tiling_the_solve_sets_its_cost_aside(auto_coarse_tili
     from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
 
     buffers = _buffers()
-    solver = CpSatLayoutSolver(buffers, 1 << 20, alignment=1)
+    solver = CpSatLayoutSolver(graph_of(buffers, 1 << 20, 1))
     with config.patch({"auto_coarse_tiling": auto_coarse_tiling}):
         solver.plan_layout_and_core_divisions(_cost(buffers))
     stats = solver.last_solve_stats

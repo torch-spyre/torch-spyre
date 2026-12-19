@@ -37,7 +37,7 @@ from torch_spyre._inductor.scratchpad.simulated_annealing import (
 from torch_spyre._inductor.scratchpad.plan_solver import (
     MemoryPlanSolver,
 )
-from sog_boxes import box
+from sog_boxes import box, graph_of
 
 AVAILABLE_LX_SIZE = _lx_planning_size()
 
@@ -463,7 +463,7 @@ class PatternTests:
             for buf in pattern.buffers.values()
             if buf.name not in pattern.inputs + pattern.outputs
         ]
-        solver = solver_type(buffers_to_plan, AVAILABLE_LX_SIZE)
+        solver = solver_type(graph_of(buffers_to_plan, AVAILABLE_LX_SIZE))
         planned_buffers = solver.plan_layout()
         planned_buffers = {buf.name: buf for buf in planned_buffers}
         # Verify that the currently implemented allocation is indeed valid

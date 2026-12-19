@@ -74,6 +74,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
 )
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 from test_sa_cooptimizer import _live_state  # noqa: E402
+from sog_boxes import graph_of
 
 _SPILL_NS = 20000.0  # what spilling P charges in the crafted objective
 _CORE = sympy.Symbol("core_id")
@@ -319,7 +320,7 @@ def engine(request):
 def _solve(engine, buffers, size=64, expr="default", **spill_ns):
     if expr == "default":
         expr = _objective(buffers, spill_ns)
-    solver = _ENGINES[engine](buffers, size, alignment=1)
+    solver = _ENGINES[engine](graph_of(buffers, size, 1))
     return {b.name: b for b in solver.plan_layout_and_core_divisions(expr)}
 
 
@@ -1032,7 +1033,7 @@ def _primed_annealer(buffers, size=64, expr="default"):
     test can drive the relayout machinery directly."""
     if expr == "default":
         expr = _objective(buffers)
-    solver = SaCoOptimizingSolver(buffers, size, alignment=1)
+    solver = SaCoOptimizingSolver(graph_of(buffers, size, 1))
     solver._score_fn = solver._build_score_fn(expr)
     solver._rng = random.Random(0)
     solver._precompute_topology()
@@ -1140,7 +1141,7 @@ def test_annealer_parallel_restarts_carry_the_copies_switched_on():
 
     def solve(parallel):
         buffers = _chain(1000.0)
-        solver = SaCoOptimizingSolver(buffers, 64, alignment=1)
+        solver = SaCoOptimizingSolver(graph_of(buffers, 64, 1))
         with config.patch(sa_coopt_restarts=4, sa_coopt_parallel=parallel, num_cpus=2):
             out = solver.plan_layout_and_core_divisions(
                 _objective(buffers, {"M": 20000.0})
@@ -1535,7 +1536,7 @@ def test_annealer_state_stays_consistent_through_a_full_anneal(bufs, spill):
     state adopted), the incremental eligible count and the tracked eligible
     copies must still equal a recount."""
     buffers = bufs()
-    solver = SaCoOptimizingSolver(buffers, 64, alignment=1)
+    solver = SaCoOptimizingSolver(graph_of(buffers, 64, 1))
     solver.plan_layout_and_core_divisions(_objective(buffers, spill))
     _assert_eligible_count(solver)
 

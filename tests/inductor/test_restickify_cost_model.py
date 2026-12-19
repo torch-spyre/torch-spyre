@@ -739,6 +739,7 @@ def test_real_allocator_keeps_proven_priced_direct_read_candidates(
     )
     from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
     from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
+    from sog_boxes import graph_of
 
     graph, stage, consumer = staged_transport_graph
     b, x, n = iteration_space_from_op(consumer)
@@ -755,7 +756,7 @@ def test_real_allocator_keeps_proven_priced_direct_read_candidates(
     buffers = allocator._prepare_buffers(graph, program=program)
     actual = next(buf for buf in buffers if buf.name == consumer.name)
     assert actual.core_divisions == ordinary
-    solver = CpSatLayoutSolver(buffers, allocator.size)
+    solver = CpSatLayoutSolver(graph_of(buffers, allocator.size))
     result = allocator._solve(solver, graph, program=program)
     selected = next(buf for buf in result if buf.name == consumer.name)
     chosen = selected.core_divisions[selected.chosen_division]
@@ -786,6 +787,7 @@ def test_a_projected_direct_read_is_priced_with_its_consumer_s_executions(
     )
     from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
     from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
+    from sog_boxes import graph_of
 
     graph, stage, consumer = staged_transport_graph
     b, x, n = iteration_space_from_op(consumer)
@@ -806,7 +808,7 @@ def test_a_projected_direct_read_is_priced_with_its_consumer_s_executions(
     with config.patch({"_cpsat_warn_on_cost_expr": False}):
         buffers = allocator._prepare_buffers(graph, program=program)
         allocator._solve(
-            CpSatLayoutSolver(buffers, allocator.size), graph, program=program
+            CpSatLayoutSolver(graph_of(buffers, allocator.size)), graph, program=program
         )
     stand_ins = [entry for entry in priced if not entry[0]]
     assert stand_ins, "no projected direct read was priced"
