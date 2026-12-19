@@ -27,11 +27,10 @@ import pytest
 import sympy
 
 from torch_spyre._inductor import config
-from torch_spyre._inductor.scratchpad.plan_solver import (
-    CoreDivisionAndTiling,
-    CoreDivisionBuffer,
-    solved_bindings,
-)
+from torch_spyre._inductor.scratchpad.plan_solver import solved_bindings
+from torch_spyre._inductor.optimizer.graph import Box
+from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
+from inductor.sog_boxes import box, graph_of
 
 needs_ortools = pytest.mark.skipif(
     importlib.util.find_spec("ortools") is None,
@@ -39,11 +38,11 @@ needs_ortools = pytest.mark.skipif(
 )
 
 
-def _buffers() -> list[CoreDivisionBuffer]:
+def _buffers() -> list[Box]:
     """A buffer whose two divisions use 8 and 32 cores, and one whose residency the
     objective prices."""
     return [
-        CoreDivisionBuffer(
+        box(
             "reduction_out",
             128,
             [0, 1],
@@ -53,11 +52,11 @@ def _buffers() -> list[CoreDivisionBuffer]:
             ],
             residency_reason="no consumer reads it from LX",
         ),
-        CoreDivisionBuffer("b1", 128, [1, 3], core_divisions=[CoreDivisionAndTiling()]),
+        box("b1", 128, [1, 3], core_divisions=[CoreDivisionAndTiling()]),
     ]
 
 
-def _cost(buffers: list[CoreDivisionBuffer]) -> sympy.Expr:
+def _cost(buffers: list[Box]) -> sympy.Expr:
     first, second = buffers
     return 32_000 / first.sym_cores + 4000 * (1 - second.sym_is_lx)
 
@@ -70,7 +69,7 @@ def test_the_solve_lowers_its_objective_from_tables_at_its_optimum():
 
     buffers = _buffers()
     cost = _cost(buffers)
-    solver = CpSatLayoutSolver(buffers, 1 << 20, alignment=1)
+    solver = CpSatLayoutSolver(graph_of(buffers, 1 << 20, 1))
     result = solver.plan_layout_and_core_divisions(cost)
     stats = solver.last_solve_stats
     assert (stats["status"], stats["objective_used"]) == ("OPTIMAL", True)
@@ -78,7 +77,7 @@ def test_the_solve_lowers_its_objective_from_tables_at_its_optimum():
 
 
 def _failing(
-    failure: str, buffers: list[CoreDivisionBuffer]
+    failure: str, buffers: list[Box]
 ) -> tuple[sympy.Expr, contextlib.AbstractContextManager]:
     """A cost the lowering fails on, and the patch to lower it under: a node of a
     class the numpy core has no function for ("refusal"), or a ValueError raised
@@ -107,7 +106,7 @@ def test_a_failure_in_the_lowering_leaves_the_solve(failure):
         assert config.cpsat_table_lowering_fallback is False  # off unless asked for
     buffers = _buffers()
     cost, patch = _failing(failure, buffers)
-    solver = CpSatLayoutSolver(buffers, 1 << 20, alignment=1)
+    solver = CpSatLayoutSolver(graph_of(buffers, 1 << 20, 1))
     settings = {
         "_cpsat_warn_on_cost_expr": True,
         "cpsat_table_lowering_fallback": False,
@@ -131,11 +130,11 @@ def test_with_the_fallback_configured_a_refused_cost_is_solved_by_the_ladder(fai
         # Residency, not the address: two workers may place equal plans apart.
         return [(b.name, b.address is not None, b.chosen_division) for b in planned]
 
-    ladder = CpSatLayoutSolver(_buffers(), 1 << 20, alignment=1)
+    ladder = CpSatLayoutSolver(graph_of(_buffers(), 1 << 20, 1))
     expected = plan(ladder.plan_layout_and_core_divisions())
     buffers = _buffers()
     cost, patch = _failing(failure, buffers)
-    solver = CpSatLayoutSolver(buffers, 1 << 20, alignment=1)
+    solver = CpSatLayoutSolver(graph_of(buffers, 1 << 20, 1))
     with (
         config.patch({"cpsat_table_lowering_fallback": True}),
         mock.patch.object(ilp_solver_ortools.logger, "warning") as warned,
@@ -161,7 +160,7 @@ def test_under_auto_coarse_tiling_the_solve_sets_its_cost_aside(auto_coarse_tili
     from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
 
     buffers = _buffers()
-    solver = CpSatLayoutSolver(buffers, 1 << 20, alignment=1)
+    solver = CpSatLayoutSolver(graph_of(buffers, 1 << 20, 1))
     with config.patch({"auto_coarse_tiling": auto_coarse_tiling}):
         solver.plan_layout_and_core_divisions(_cost(buffers))
     stats = solver.last_solve_stats

@@ -14,9 +14,9 @@ allocator and the other solvers, see [Scratchpad Planning](scratchpad_planning.m
 
 `config.layout_solver = "simulated_annealing"` with `co_optimizing_lx_planning` routes to
 `CoOptimizingAllocator(layout_planning=SaCoOptimizingSolver)`. The allocator builds one
-`CoreDivisionBuffer` per graph buffer — carrying the candidate division menu, the
-`cd_parent_matches` compatibility relation, and, where it could derive them, the per-candidate
-machinery that stands in for both (`division_space` and `residency_edges`) — and hands the list to
+node per graph buffer — carrying the candidate division menu, the
+`division_pairs` compatibility relation on its data edges, and, where it could derive them, the per-candidate
+machinery that stands in for both (`division_space` and each edge's `residency`) — and hands the list to
 the solver, which mutates it in place with a `chosen_division` and an `address`.
 
 It runs as a **pre-scheduling pass**: `V.graph` is live but
@@ -121,7 +121,7 @@ those (`_GeneratedDivisions`); the rest read the enumerated menu (`_MenuDivision
 producer→consumer edge likewise gets an `_EdgeRelation`, which the residency gate and the recolor
 flood ask: computed per candidate off the buffer's geometry where both ends generate
 (`_ViewRelation`, which inverts the per-core view to construct the other end's division), and the
-`cd_parent_matches` table projected onto choices otherwise (`_TableRelation`). Two things are still
+`division_pairs` table projected onto choices otherwise (`_TableRelation`). Two things are still
 keyed by menu position: the `chosen_division` written back, and the relayout candidates and their
 prices (see [LX relayouts](#lx-relayouts)). A generated division finds its position by its key; one
 the menu does not carry is unpriced for a relayout, and is appended to the menu at write-back,
@@ -158,9 +158,9 @@ tiling. What a tiling does is divide `_per_core_size` by `output_tile_count` as 
 `output_partition`, which can bring a buffer under `_eligible`'s capacity gate and be repaid in the
 HBM traffic residency then frees. A count that does not divide its axis (#741) has tiles of
 `ceil(extent / count)`, so its footprint is the tile the allocator predicts
-(`CoreDivisionBuffer.tile_sizes`) over `output_partition`. The padding its last tile computes is
+(`Box.tile_sizes`) over `output_partition`. The padding its last tile computes is
 priced through `sym_paddings`: output traffic always, compute for a pointwise op only. The companion
-charge moves the padded full buffer (`CoreDivisionBuffer.padded_size`), while an outside consumer
+charge moves the padded full buffer (`Box.padded_size`), while an outside consumer
 reads only its own extent of it. Such a count is offered only where every read advancing along the
 axis already holds the padding, never to a matmul (whose MACs the padding does not yet scale), and
 never to relieve a span: the span check judges it by the untiled op.
@@ -182,7 +182,7 @@ Four move types:
   *or* one coarse tile level, never both. A division step is the drawn buffer's alone. A tiling step
   moves a **boundary**: `_retile_boundary` re-specs the drawn op's run from it to one end, truncated
   at the first op that refuses the spec. Runs are the groups `derive_tiling_groups` forms, measured
-  over `CoreDivisionBuffer.op_position`. Tile levels are concatenated onto the neighbour list, not
+  over `Box.op_position`. Tile levels are concatenated onto the neighbour list, not
   weighted against it (`OpSplitSpace.neighbours`).
 
 * **recolor** (weight 0.1) — draw a splitting anchor division, flood the residency relation
@@ -225,7 +225,7 @@ two revisions only once each.
 
 ### What the tiling costs, as an objective symbol
 
-`CoreDivisionBuffer.sym_tile_counts` declares one symbol per tileable axis, keyed
+`Box.sym_tile_counts` declares one symbol per tileable axis, keyed
 `(host_dim, is_reduction)`. This engine's menu lists no tiling, so its keys are every output dim the
 buffer's division space may tile, and the annealer binds each through the chosen config's
 `TileSpec.count_for`, 1 for an axis it leaves untiled. `CoOptimizingAllocator._extract_op_features`
@@ -243,7 +243,7 @@ Nothing gives that residency back yet; a tile-local staging copy, placed by the 
 
 ### LX relayouts
 
-The allocator hands the engine one `RelayoutCopyBuffer` per relayout group, as it does CP-SAT, and the objective carries each copy's `RelayoutCharge` price term.
+The allocator hands the engine one `Relayout` per relayout group, as it does CP-SAT, and the objective carries each copy's `RelayoutCharge` price term.
 A copy is the LX destination of one (source, destination view) shuffle, and its residency is the decision that the shuffle fires.
 A candidate is keyed by the (source, consumer) pair of menu positions, and the consumer's division fixes the view it reads, so on a given edge the divisions alone name the copy that serves it.
 
@@ -257,7 +257,7 @@ That is already a fixpoint, since dropping a source orphans only its own copies.
 A dropped buffer's range still pushed others out while the packer ran, which teaching the packer the coupling would avoid.
 It has not been needed: on the decode (ctx 512 and 2048) and prefill (128 and 512) attention graphs no final plan drops anything, and only the search's intermediate states do (21% of them on prefill 512), which the score prices.
 The write-back logs any drop at debug level (`_log_coupling_drops`), the signal to look for before changing the packer.
-The score, the dump and the write-back all read that resident set, and the write-back records each relayout read in `chosen_relayouts`, as CP-SAT does.
+The score, the dump and the write-back all read that resident set, and the write-back records each relayout read on its edge (`chosen_relayout`), as CP-SAT does.
 The eligibility that resident set rests on is kept incrementally: each move updates only the buffers it can change, and the cleanup reads only the eligible copies.
 So before committing anything, the write-back recounts eligibility from scratch and raises if the tracked state disagrees (`_check_tracked_eligibility`), and raises if a resident source has a mismatched consumer with no resident copy to read it through.
 Both are explicit raises, not asserts: either failure would commit a consumer reading LX in the wrong layout, and `python -O` strips an assert.

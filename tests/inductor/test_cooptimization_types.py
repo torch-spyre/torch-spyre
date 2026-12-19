@@ -17,10 +17,10 @@
 During development of the SA co-optimizer, the buffer types were in flux. The
 branch was developed on top of an artificial substrate isolated from this
 churn. There was a test suite asserting that this substrate conformed to the
-protocols that defined it. When ``CoreDivisionBuffer`` landed, the test suite
+protocols that defined it. When the real buffer type landed, the test suite
 turned into this file, which pins the engine to the real classes:
 
-* the captured graphs rehydrate into real :class:`CoreDivisionBuffer` objects
+* the captured graphs rehydrate into real :class:`Box` objects
   that are well-formed, self-consistent, and a valid seed state (every op at
   division index 0);
 * the engine really is a :class:`CoreDivisionLayoutSolver` and accepts those
@@ -34,14 +34,15 @@ import unittest
 from collections import Counter
 from unittest import TestCase
 
+from torch_spyre._inductor.optimizer.graph import Box, BufferType
+from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 from torch_spyre._inductor.scratchpad.plan_solver import (
-    BufferType,
-    CoreDivisionBuffer,
     CoreDivisionLayoutSolver,
     MemoryPlanSolver,
 )
 from torch_spyre._inductor.scratchpad.sa_cooptimizer import SaCoOptimizingSolver
 
+from sog_boxes import box, graph_of
 from cooptimization_capture_loader import (
     DEFAULT_CAPTURE_PATH,
     LARGE_CAPTURE_PATH,
@@ -63,10 +64,6 @@ def _all_captures():
 
 class _NoOpSolver(CoreDivisionLayoutSolver):
     """Minimal concrete engine: seeds every buffer, spills everything."""
-
-    @classmethod
-    def supports_paired_buffers(cls) -> bool:
-        return False
 
     @classmethod
     def decides_lx_relayouts(cls) -> bool:
@@ -100,7 +97,7 @@ class _NoOpSolver(CoreDivisionLayoutSolver):
 
 
 class CaptureRehydrationTest(TestCase):
-    """Captures load into real, well-formed ``CoreDivisionBuffer`` objects."""
+    """Captures load into real, well-formed ``Box`` objects."""
 
     def test_captures_load_and_are_non_empty(self):
         tags = list(_all_captures())
@@ -111,7 +108,7 @@ class CaptureRehydrationTest(TestCase):
     def test_buffers_are_the_real_class(self):
         for tag, g in _all_captures():
             for b in g.buffers:
-                self.assertIsInstance(b, CoreDivisionBuffer, f"{tag} {b.name}")
+                self.assertIsInstance(b, Box, f"{tag} {b.name}")
 
     def test_buffers_are_well_formed(self):
         for tag, g in _all_captures():
@@ -130,12 +127,11 @@ class CaptureRehydrationTest(TestCase):
             names = set(by_name)
             for b in g.buffers:
                 ctx = f"{tag} {b.name}"
-                for p in b.parents:
+                for read in b.parents():
+                    p = read.parent.name
                     self.assertIn(p, names, f"{ctx}: parent {p!r} unknown")
-                for p, pairs in b.cd_parent_matches.items():
-                    self.assertIn(p, b.parents, f"{ctx}: match parent {p!r}")
                     parent = by_name[p]
-                    for pj, cj in pairs:
+                    for pj, cj in read.division_pairs or ():
                         self.assertTrue(
                             0 <= pj < len(parent.core_divisions),
                             f"{ctx}: parent idx {pj} out of range",
@@ -242,9 +238,9 @@ class CaptureAssumptionsTest(TestCase):
             by_name = g.by_name()
             kids = Counter()
             for c in g.buffers:
-                for p in c.parents:
-                    if p in by_name:
-                        kids[p] += 1
+                for read in c.parents():
+                    if read.parent.name in by_name:
+                        kids[read.parent.name] += 1
             for b in g.buffers:
                 reads_served = b.read_count - (1 if b.first_use_is_read else 0)
                 self.assertEqual(
@@ -265,17 +261,19 @@ class EngineBindingTest(TestCase):
     def test_engine_accepts_real_core_division_buffers(self):
         """The check whose absence let the protocol drift from the real class.
 
-        A solve over unmodified rehydrated ``CoreDivisionBuffer`` objects must
+        A solve over unmodified rehydrated ``Box`` objects must
         write both solver outputs back without touching any field the real class
         does not have.
         """
         _, graph = next(_all_captures())
         footprint = sum(max(0, b.size) for b in graph.buffers)
-        solver = SaCoOptimizingSolver(graph.buffers, max(1024, footprint // 2), 128)
+        solver = SaCoOptimizingSolver(
+            graph_of(graph.buffers, max(1024, footprint // 2))
+        )
         out = solver.plan_layout_and_core_divisions()
         self.assertEqual(len(out), len(graph.buffers))
         for b in out:
-            self.assertIsInstance(b, CoreDivisionBuffer)
+            self.assertIsInstance(b, Box)
             self.assertIsNotNone(b.chosen_division)
             self.assertTrue(0 <= b.chosen_division < len(b.core_divisions))
             if b.address is None:
@@ -283,7 +281,7 @@ class EngineBindingTest(TestCase):
 
     def test_placement_only_path_is_refused(self):
         """Joint-only engine: ``plan_layout`` is a loud stub, not a silent no-op."""
-        solver = SaCoOptimizingSolver([], 1 << 20, 128)
+        solver = SaCoOptimizingSolver(graph_of([], 1 << 20))
         with self.assertRaises(NotImplementedError):
             solver.plan_layout()
 
@@ -298,7 +296,9 @@ class EngineBindingTest(TestCase):
             if not pinned:
                 continue
             footprint = sum(max(0, b.size) for b in g.buffers)
-            solver = SaCoOptimizingSolver(g.buffers, max(1024, footprint // 2), 128)
+            solver = SaCoOptimizingSolver(
+                graph_of(g.buffers, max(1024, footprint // 2))
+            )
             out = solver.plan_layout_and_core_divisions()
             by_name = {b.name: b for b in out}
             for name in pinned:
@@ -317,7 +317,7 @@ class NoOpSolverABCTest(TestCase):
 
     def test_concrete_subclass_solves_and_writes_outputs(self):
         _, graph = next(_all_captures())
-        solver = _NoOpSolver(graph.buffers, size=4096, alignment=128)
+        solver = _NoOpSolver(graph_of(graph.buffers, 4096))
         self.assertEqual(solver.limit, 4096)
         self.assertEqual(solver.alignment, 128)
 
@@ -334,12 +334,16 @@ class SpillCostTest(TestCase):
 
     @staticmethod
     def _buf(size, uses, boundary):
-        return CoreDivisionBuffer(
+        # One candidate division: the annealer only sees co-optimized boxes,
+        # which always carry divisions, and those are the boxes whose
+        # ``boundary`` the CP-SAT formula reads.
+        return box(
             name="x",
             size=size,
             uses=list(uses),
             first_use_is_read=False,
             boundary=boundary,
+            core_divisions=[CoreDivisionAndTiling()],
         )
 
     def test_intermediate_pays_the_producer_write(self):

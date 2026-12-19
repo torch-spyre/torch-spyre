@@ -461,8 +461,8 @@ def _maybe_scratchpad_planning(graph: GraphLowering) -> None:
         return
     # The allocator (and its layout solver) is selected from config by
     # scratchpad_planning -> select_allocator; no allocator wiring here.
-    plans = anchor_lx_relayout_ownership(graph)
-    scratchpad_planning(graph, lx_relayout_plans=plans)
+    anchor_lx_relayout_ownership(graph)
+    scratchpad_planning(graph)
 
 
 def _log_after_pass(graph: GraphLowering, pass_name: str) -> None:

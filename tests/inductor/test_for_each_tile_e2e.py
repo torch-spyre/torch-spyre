@@ -963,10 +963,8 @@ class TestForEachTileE2E(_DynamoResetTestCase):
         ``served_reads`` of the buffer the planner built for it, and whether the
         solve placed it in LX. ``pool`` (``arg1_1``) is read at the same
         addresses on each of the loop's 4 trips."""
-        from torch_spyre._inductor.scratchpad.allocator import (
-            CoOptimizingAllocator,
-            ScratchpadAllocator,
-        )
+        from torch_spyre._inductor.optimizer.builder import Builder
+        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
 
         tokens, k, experts = 4, 8, 16
         idx = torch.randint(
@@ -981,7 +979,7 @@ class TestForEachTileE2E(_DynamoResetTestCase):
         built: dict[str, int | None] = {}
         placed: set[str] = set()
         orig_reason = ScratchpadAllocator._input_residency_reason
-        orig_cd_build = CoOptimizingAllocator._build_cd_bound_buffers
+        orig_cd_build = Builder.build_pass
         orig_build = ScratchpadAllocator._build_bound_buffers
         orig_push = ScratchpadAllocator._push_allocation
 
@@ -990,11 +988,11 @@ class TestForEachTileE2E(_DynamoResetTestCase):
             reasons.setdefault(name, set()).add(reason)
             return reason
 
-        def recorder(orig):
+        def recorder(orig, boxes=lambda buffers: buffers):
             def record_build(self, *args, **kwargs):
                 buffers = orig(self, *args, **kwargs)
                 built.update(
-                    {b.name: getattr(b, "served_reads", None) for b in buffers}
+                    {b.name: getattr(b, "served_reads", None) for b in boxes(buffers)}
                 )
                 return buffers
 
@@ -1010,12 +1008,10 @@ class TestForEachTileE2E(_DynamoResetTestCase):
             # A cache hit would skip the planner this test inspects.
             torch._inductor.config.patch(force_disable_caches=True),
             patch.object(ScratchpadAllocator, "_input_residency_reason", record_reason),
-            # The joint planner builds its buffers here, the placement-only
+            # The joint planner builds its graph here, the placement-only
             # ladder in _build_bound_buffers.
             patch.object(
-                CoOptimizingAllocator,
-                "_build_cd_bound_buffers",
-                recorder(orig_cd_build),
+                Builder, "build_pass", recorder(orig_cd_build, lambda g: g.boxes)
             ),
             patch.object(
                 ScratchpadAllocator, "_build_bound_buffers", recorder(orig_build)

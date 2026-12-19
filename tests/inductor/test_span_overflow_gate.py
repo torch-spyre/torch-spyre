@@ -63,12 +63,15 @@ from torch_spyre._inductor import config
 from torch_spyre._inductor import nonstick_dim_order, work_division
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.loop_queries import LoopProgram
+from torch_spyre._inductor.optimizer.builder import Builder
 from torch_spyre._inductor.scratchpad import allocator as allocator_module
 from torch_spyre._inductor.scratchpad import coarse_tiling, ilp_solver_ortools
 from torch_spyre._inductor.scratchpad.coarse_tiling import MAX_SEARCH_TILE_DEPTH
 from torch_spyre._inductor.scratchpad.plan_solver import (
-    CoreDivisionAndTiling,
     SolveError,
+)
+from torch_spyre._inductor.optimizer.tiling import (
+    CoreDivisionAndTiling,
     TileAxis,
     TileSpec,
 )
@@ -743,7 +746,7 @@ def test_a_k_tilings_combine_takes_the_split_of_the_op_it_drains():
     the accumulator, which the apply added too. Both take the drained op's output
     split. An added op that reads another planned op too takes none, whether the
     solve divided that op or not (``buf2``)."""
-    from torch_spyre._inductor.scratchpad.plan_solver import CoreDivisionAndTiling
+    from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
     from torch_spyre._inductor.work_division_constraints import (
         JOINT_TILING_AND_DIVISION_ATTR,
     )
@@ -891,11 +894,11 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
             mock.patch.object(allocator, "plan_allocation", calls.solve),
             mock.patch.object(fallback, "plan_allocation", calls.fallback),
         ):
-            allocator_module.scratchpad_planning(graph, allocator, lx_relayout_plans=[])
+            allocator_module.scratchpad_planning(graph, allocator)
         return calls.mock_calls
 
     def solve(menus):
-        return mock.call.solve(graph, lx_relayout_plans=[], span_overflow_menus=menus)
+        return mock.call.solve(graph, span_overflow_menus=menus)
 
     tile_kept = mock.call.tile(graph, ["kept"], hints)
     tile_left = mock.call.tile(graph, ["left"], hints)
@@ -920,11 +923,11 @@ def test_plan_allocation_passes_the_menus_to_the_candidates_and_the_solve():
     calls.solve.side_effect = StopIteration
     with (
         mock.patch.object(allocator_module, "validated_drain_plans"),
+        mock.patch.object(Builder, "build_pass"),
         mock.patch.multiple(
             allocator,
             _determine_in_place_division_invariant=MagicMock(),
             _division_map=calls.divide,
-            _build_cd_bound_buffers=MagicMock(),
             _build_solver=MagicMock(),
             _solve=calls.solve,
         ),
@@ -1099,6 +1102,9 @@ def test_the_allocator_asks_the_enumerator_for_one_level_only():
     the enumerator mocked. Each must reach it, and pass that bound. The enumerator's
     own behaviour at ``max_dims=1`` is tested in
     ``test_enumerate_tilings.test_max_dims_one_gives_no_nested_specs``."""
+    from types import SimpleNamespace
+
+    from torch_spyre._inductor.optimizer.tiling import TileSpec
     from torch_spyre._inductor.wsr import enumerate_tilings
 
     op = SimpleNamespace(
