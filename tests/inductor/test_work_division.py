@@ -71,7 +71,7 @@ from torch_spyre._C import (
 )
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor import pass_utils as pass_utils_module
-from torch_spyre._inductor import passes, work_division_constraints
+from torch_spyre._inductor import passes
 from torch_spyre._inductor import work_division as work_division_module
 from torch_spyre._inductor.loop_carries import apply_loop_carries
 from torch_spyre._inductor.constants import (
@@ -112,6 +112,7 @@ from torch_spyre._inductor.optimizer.nodes import (
     KeepByIndexNode,
     MatmulNode,
     OpaqueNode,
+    ReductionNode,
     ScanNode,
     TopKNode,
     WindowedReductionNode,
@@ -1049,8 +1050,10 @@ class TestPlainReductionKSplitDomains(unittest.TestCase):
                 op = _computed_buffer(
                     (128,), name="structured_reduce", reduction_type=kind
                 )
-                result = work_division_constraints.plain_reduction_k_split_domains(
-                    _make_context(op, output, reduction_vars=(k,))
+                self.assertNotIsInstance(rules_module.node_for_op(op), ReductionNode)
+                result = _rule_result(
+                    Restriction.MULTI_AXIS_REDUCTION_UNSPLIT,
+                    _make_context(op, output, reduction_vars=(k, _isym("r"))),
                 )
                 self.assertEqual(result.allowed_splits, {})
 
@@ -1072,6 +1075,19 @@ class TestPlainReductionKSplitDomains(unittest.TestCase):
                 context.committed_splits = {k: 2}
                 with self.assertRaisesRegex(Unsupported, "memory-span"):
                     collect_work_division_constraints(context)
+
+    def test_ring_reduction_splits_only_its_shard_dim(self):
+        m, k, r = (_isym(name) for name in ("m", "k", "r"))
+        op = _computed_buffer((128,), name="ring_reduce", reduction_type="sum")
+        op.shard_ring_reduction = True
+        op.shard_pinned_splits = {k: 4}
+        result = _rule_result(
+            Restriction.MULTI_AXIS_REDUCTION_UNSPLIT,
+            _make_context(
+                op, _tensor_dep("ring_reduce", (128,), (m,)), reduction_vars=(k, r)
+            ),
+        )
+        self.assertEqual(result.allowed_splits, {r: frozenset({1})})
 
 
 class TestAlignedOwnershipSplitDomains(unittest.TestCase):
@@ -3865,7 +3881,7 @@ class TestQfp8wtConstraints(unittest.TestCase):
             it_space={b: 4, m: 8, k: 64},
             reduction_vars=[k],
         )
-        self.assertIs(type(rules_module.node_for_op(op)), ComputeNode)
+        self.assertIs(type(rules_module.node_for_op(op)), ReductionNode)
         result = _rule_result(Restriction.ENCODED_K_UNSPLIT, ctx)
         self.assertEqual(result.allowed_splits, {})
 
@@ -6242,7 +6258,7 @@ class TestTopKConstraints(unittest.TestCase):
         search = _isym("search")
         op = _computed_buffer((8, 16), reduction_type="sum", reduction_ranges=(search,))
         node = rules_module.node_for_op(op)
-        self.assertIs(type(node), ComputeNode)
+        self.assertIs(type(node), ReductionNode)
         self.assertNotIn(Restriction.TOPK_SPLITS, type(node).RESTRICTIONS)
         self.assertIn(Restriction.TOPK_SPLITS, TopKNode.RESTRICTIONS)
 
