@@ -2438,6 +2438,33 @@ class TestYReadView(unittest.TestCase):
         with self.assertRaisesRegex(Unsupported, "not offset"):
             self._view(1024 * u5 + 64 * self.d0 + self.d1)
 
+    @expects_raise
+    def test_a_data_dependent_offset_into_padded_y_is_refused(self):
+        """``x @ w.narrow(0, start.item(), 40)``: K = 40 is padded, and the copy of
+        ``y`` would be taken at ``u = 0``. Before #7329 the pass made that copy and
+        codegen failed later ("indirect symbol ... not found"); now the padding pass
+        refuses the read. TODO: when a data-dependent offset into a padded matmul's
+        ``y`` is supported, compare against CPU for a ``start`` other than 0."""
+        k = 40
+
+        def sliced_mm(x, w, start):
+            i = start.item()
+            torch._check(i >= 0)
+            torch._check(i + k <= w.size(0))
+            return x @ w.narrow(0, i, k)
+
+        torch.compiler.reset()
+        x = torch.randn(16, k, dtype=torch.float16).to("spyre")
+        w = torch.randn(4 * k, 64, dtype=torch.float16).to("spyre")
+        compiled = torch.compile(sliced_mm, fullgraph=True)
+        with (
+            torch._dynamo.config.patch(capture_scalar_outputs=True),
+            self.assertRaisesRegex(
+                InductorError, "insert_bmm_padding: .* not offset \\+ stride"
+            ),
+        ):
+            compiled(x, w, torch.tensor(k))
+
     def test_y_read_view_refuses_a_read_its_loop_moves(self):
         # The padding pass reaches here only for a read no loop moves. Should one
         # that moves get through, the view would be trip 0's on every trip: refuse.
