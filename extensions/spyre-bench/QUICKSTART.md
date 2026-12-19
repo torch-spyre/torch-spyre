@@ -150,6 +150,90 @@ To rehearse the whole flow with no cards and no store at all:
 make bench-nightly-smoke        # plan -> run -> verdict -> report through a stub
 ```
 
+## Results measured somewhere else
+
+A run the engine never orchestrated still belongs on the dashboard. `convert-vllm` takes what
+`vllm bench {latency,throughput,serve} --output-json` wrote and emits the generic `benchmarks`
+results shape, so no field has to be renamed by hand to match `benchmarks` / `benchmark_runs`.
+
+```bash
+# Simplest: the model is read from the record's own model_id, printed to stdout
+spyre-bench convert-vllm bench_allseq_c5.json --arch s390x
+
+# Write one results file per input, ready to hand to the ingest
+spyre-bench convert-vllm bench_allseq_c5.json --arch s390x --out results/
+#   -> results/serving_gpt-oss-20b-bf16_c5_n200.json
+
+# Name the launch parameters the client cannot see, to match a catalog case exactly
+spyre-bench convert-vllm serve.json \
+    --model qwen05b --tensor-parallel 1 --max-model-len 4096 --max-num-seqs 4 \
+    --arch s390x --out results/
+#   -> results/serving_qwen05b_tp1_c16_n100_len4096_seqs4.json
+
+# Merge several runs into one results file
+spyre-bench convert-vllm run1.json run2.json --arch s390x --out results/benchmarks.json
+
+# Say which dataset the prompts came from and where it ran
+spyre-bench convert-vllm serve.json --dataset trace-cics --machine-config spyre-4card \
+    --machine spyre-node7 --machine-notes "warm cache" --arch s390x --out results/
+#   -> results/serving_gpt-oss-20b-bf16_ds-trace-cics_mc-spyre-4card_c5_n200.json
+
+# The same run measured three times: fold the repeats into one averaged row
+spyre-bench convert-vllm run1/bench_all_seq_c5.json run2/bench_all_seq_c5.json \
+    run3/bench_all_seq_c5.json --repeats --tensor-parallel 4 --arch s390x --out results/
+#   -> one results/serving_..._tp4_c5_n200.json, metrics meaned, iterations 600,
+#      run_props["run.repeat_count"] = "3"
+
+# The Dataset defaults this package ships (the dashboard picker offers the same list)
+spyre-bench catalogs --datasets --json
+```
+
+`--dataset` and `--machine-config` are part of the benchmark's identity (`props`), so one model on
+two datasets — or on two card counts — stays two trend lines; both also name-token (`ds-…`, `mc-…`),
+so the results files do not collide. `--machine` and `--machine-notes` are run context
+(`run_props`) and never split a series. Any dataset name is accepted; the packaged catalog's are
+just the defaults.
+
+`--repeats` folds inputs that convert to the **same** benchmark — same model, same launch
+parameters, same client dimensions — into one row. What makes two files repeats is that identity,
+never their filename: a script run three times writes one name three times, and the dashboard
+renames duplicate uploads apart before the converter sees them. A dimension the records disagree on
+(a different `max_concurrency`, say) makes them separate benchmarks, and they stay separate rows.
+
+Folded metrics are the mean across the repeats, `iterations` is their sum, and the count lands in
+`run_props["run.repeat_count"]` — run context, so three repeats today and four next week stay one
+trend line. `--repeat-metrics samples` keeps every repeat's value instead; the store means a
+multi-sample metric for display, so the headline number is the same and the spread survives.
+A metric only some repeats measured (a run's `--metric-percentiles` decide which percentiles it
+has) is still folded, over the repeats that measured it, and named on stderr.
+
+Without `--repeats`, two inputs converting to one benchmark are refused rather than written as two
+rows: the store would merge them with their samples concatenated and say nothing.
+
+Converted rows are a `benchmarks` bundle, not this engine's own `bench` one, so the ingest seals
+them (`spyre-bench upload` seals a directory of engine `Result` files instead). Seal, then upload
+the sealed bundle, or attach it on the dashboard upload page:
+
+```bash
+python -m spyre_clickhouse_ingest results --offline --benchmarks-dir results/ \
+    --component spyre-inference --trigger-type bench --arch s390x \
+    --artifact-id <build uuid> --out bundle.tgz
+spyre-bench upload bundle.tgz --apply      # already sealed: --arch and --test-type are its own
+```
+
+Two things the benchmark client cannot tell you, and one it can:
+
+- **It never reports the server's launch parameters.** `--tensor-parallel`, `--max-model-len`,
+  `--max-num-seqs`, `--input-len` and `--output-len` come from flags, and a dimension nobody gave is
+  left out of the name and the props rather than defaulted — a fabricated `tp1` would key a
+  four-card run as a one-card one.
+- **It does report concurrency and prompt count.** `max_concurrency` and `num_prompts` are read off
+  the record, so `_c5_n200` needs no flag.
+- **Every dimension is a prop, not just a name token.** The `benchmarks` kind keys a benchmark over
+  all of its props, so two models converted under one reused `--name` stay two benchmarks. This is
+  the difference from uploading the raw file as `kind: vllm`, which keys on the filename alone and
+  merges them.
+
 ## The kinds you will actually meet
 
 There are sixteen; these seven cover most reading.

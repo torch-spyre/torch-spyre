@@ -1154,6 +1154,46 @@ def mixed_ea_add_tiled_reference(A: torch.Tensor, B: torch.Tensor) -> torch.Tens
     return (A.float() + B).half()
 
 
+def upcast_add_chain_tiled_fn(A: torch.Tensor, tile_size: int) -> torch.Tensor:
+    """``upcast_add_tiled_fn`` with ``downcast_in_body`` false, plus fp32
+    pointwise ops between the loop's stacked fp32 output and the final
+    ``.half()``.
+
+    The ``* 2 + 3`` readers sit two ops away from the stacked output, so they
+    check that the output's staggered element arrangement reaches ops beyond
+    the first reader after the loop (issue #6462).
+    """
+
+    def body(_, ops):
+        (a_tile,) = ops
+        return None, a_tile.float() + 1.0
+
+    _, out = for_each_tile(body, (A,), dims=(0,), tile_size=tile_size, out_dim=0)
+    return (out * 2.0 + 3.0).half()
+
+
+def upcast_add_chain_tiled_reference(A: torch.Tensor) -> torch.Tensor:
+    return ((A.float() + 1.0) * 2.0 + 3.0).half()
+
+
+def upcast_add_fp32_out_tiled_fn(A: torch.Tensor, tile_size: int) -> torch.Tensor:
+    """``upcast_add_tiled_fn`` with ``downcast_in_body`` false, keeping the
+    fp32 output: the loop's staggered stacked output is read back to the host
+    directly, one fp32 pointwise op after the loop (issue #6462).
+    """
+
+    def body(_, ops):
+        (a_tile,) = ops
+        return None, a_tile.float() + 1.0
+
+    _, out = for_each_tile(body, (A,), dims=(0,), tile_size=tile_size, out_dim=0)
+    return out * 2.0
+
+
+def upcast_add_fp32_out_tiled_reference(A: torch.Tensor) -> torch.Tensor:
+    return (A.float() + 1.0) * 2.0
+
+
 def abs_add_mul_tiled_fn(
     A: torch.Tensor, B: torch.Tensor, C: torch.Tensor, tile_size: int
 ) -> torch.Tensor:
@@ -1712,6 +1752,28 @@ def scatter_carry_fn(values, indices, output, *, transpose_source=False):
         dims=(0, 0),
         tile_size=1,
         init=(torch.zeros_like(values[0]), output),
+    )
+    return result
+
+
+def scatter_add_zero_init_fn(values, indices, *, rows):
+    """An in-graph zero accumulator that every step ``index_add``s into.
+
+    The functional ``index_add`` clones its destination and scatters into the
+    clone; once ``apply_loop_carries`` binds that clone to the accumulator, it
+    is a full-buffer identity copy of the storage into itself on every trip,
+    which ``loop_carries.elide_loop_carry_self_copies`` removes. This is the
+    routed-MoE accumulate shape the pass exists for.
+    """
+    from torch_spyre._inductor.wsr import for_each_tile
+
+    def body(dst, tiles):
+        value, ids = tiles
+        return dst.index_add(0, ids[0], value[0]), None
+
+    init = torch.zeros(rows, values.shape[-1], dtype=values.dtype, device=values.device)
+    result, _ = for_each_tile(
+        body, (values, indices), dims=(0, 0), tile_size=1, init=init
     )
     return result
 

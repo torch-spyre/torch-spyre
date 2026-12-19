@@ -51,7 +51,7 @@ import torch
 from torch._inductor.exc import InductorError
 
 sys.path.insert(0, os.path.dirname(__file__))
-from utils_inductor import compare_with_cpu
+from utils_inductor import DEVICE, compare_with_cpu
 
 
 # ---------------------------------------------------------------------------
@@ -232,11 +232,6 @@ BINCOUNT = _xfail(
     "#5857: aten::bincount has no Spyre kernel",
     r"aten::bincount",
 )
-TOPK_FLOAT_IDS = _xfail(
-    AssertionError,
-    "#5847: topk returns float32 indices",
-    r"'dtype' do not match: torch\.float32 != torch\.int64",
-)
 # Eager: the topk reduction of the FP32 softmax of a BF16 [12, 128] input cannot
 # resolve the stick incompatibility of its DL16_TO_FP32 operand.
 TOPK_STICK_INCOMPATIBLE_EAGER = _xfail(
@@ -259,19 +254,21 @@ INDEX_ADD_DUPLICATES = _xfail(
 SORT_AT_DECODE = dict(decode_eager=BINCOUNT, decode_compiled=BINCOUNT)
 INDIRECT_RESTICKIFY_ARGS = _xfail(
     InductorError,
-    "restickify of an indirect store keeps its index arg in op_spec",
+    "#4327: restickify of an indirect store keeps its index arg in op_spec",
     "restickify op_spec has 3 args",
 )
 SCATTER_IA_RETILE = _xfail(
     InductorError,
-    "insert_restickify_padding cannot pad a restickify written into a slice of "
-    "another buffer (scatter-IA index buffer re-tiling)",
+    "#6163: insert_restickify_padding cannot pad a restickify written into a slice "
+    "of another buffer (scatter-IA index buffer re-tiling)",
     "insert_restickify_padding: restickify written into a slice of another buffer",
 )
-FLOAT_IDS_AS_INDEX = _xfail(
-    RuntimeError,
-    "#5847: float32 topk ids cannot index per_expert_scale",
-    "tensors used as indices must be long, int, byte or bool",
+# At T=1 the eager topk now passes. The test then stops at the index_put of the
+# grouped path.
+INDEX_PUT_EAGER = _xfail(
+    NotImplementedError,
+    "#692: aten::_index_put_impl_ has no Spyre kernel",
+    "aten::_index_put_impl_",
 )
 # With #5831 fixed, the compiled grouped_mm sort gets past split_multi_ops and
 # stops at the restickify of its gather (T=12).
@@ -279,19 +276,6 @@ SORT_RESTICKIFY = _xfail(
     InductorError,
     "#4327: restickify op_spec has 3 args",
     "restickify op_spec has 3 args",
-)
-# At T=1 the FP32 softmax of a BF16 [1, 128] input stages a DL16_TO_FP32 operand
-# too, and topk of it raises the same refusal as at T=12 (a size-1-stick
-# restickify of a staggered input would drop the stagger and read wrong data).
-# Before that check the T=1 topk compiled and returned wrong expert ids (distinct
-# or tied rows), which this case used to expect as "tied topk selects experts
-# outside the tied pool" (#4639). That expectation is not observable until the
-# refusal is lifted, and it is not shown that #4639 is the same bug.
-TOPK_STICK_INCOMPATIBLE_COMPILED = _xfail(
-    InductorError,
-    "#5856: compiled topk of a DL16_TO_FP32 input raises no mechanism to resolve "
-    "stick incompatibility",
-    "no mechanism to resolve stick incompatibility",
 )
 REPEAT_INTERLEAVE = _xfail(
     NotImplementedError,
@@ -516,6 +500,13 @@ def _gemma4_router(hidden, scale, proj, per_expert_scale, ids=None):
         weights = torch.softmax(logits, dim=-1, dtype=torch.float32).gather(-1, ids)
         weights = weights / weights.sum(dim=-1, keepdim=True)
     return weights * per_expert_scale[ids], ids
+
+
+def _weight_per_expert(weights, ids):
+    """[T, EXPERTS] weight of each expert, 0 where it was not chosen."""
+    return torch.zeros(ids.shape[0], EXPERTS, dtype=weights.dtype).scatter(
+        1, ids.long(), weights
+    )
 
 
 def _hf_dispatch(hidden, weights, ids):
@@ -821,8 +812,6 @@ def _f32(tensors):
     ("execution_mode", "T"),
     _cases(
         eager=TOPK_STICK_INCOMPATIBLE_EAGER,
-        compiled=TOPK_FLOAT_IDS,
-        decode_compiled=TOPK_FLOAT_IDS,
     ),
 )
 def test_G4_RT_001_batch_routing(execution_mode, T):
@@ -868,8 +857,7 @@ def test_G4_RT_001_batch_routing(execution_mode, T):
     ("execution_mode", "T"),
     _cases(
         eager=TOPK_STICK_INCOMPATIBLE_EAGER,
-        compiled=TOPK_FLOAT_IDS,
-        decode_compiled=TOPK_FLOAT_IDS,
+        decode_eager=NO_XFAIL,
         sentinel="eager-decode1",
     ),
 )
@@ -971,7 +959,7 @@ def test_G4_RT_003_per_expert_scale(execution_mode, T):
     ("execution_mode", "T"),
     _cases(
         eager=TOPK_STICK_INCOMPATIBLE_EAGER,
-        compiled=FLOAT_IDS_AS_INDEX,
+        decode_eager=INDEX_2D,
         sentinel="eager-decode1",
     ),
 )
@@ -984,7 +972,23 @@ def test_G4_RT_004_router_from_hidden_states(execution_mode, T):
     def fn(x, scale, proj, per_expert_scale):
         return _gemma4_router(x, scale, proj, per_expert_scale)
 
-    _compare_mode(execution_mode, fn, hidden, *params, atol=BF16_ATOL, rtol=BF16_RTOL)
+    if execution_mode == "compiled":
+        # Experts with equal bf16 logits tie, and the order topk returns them in is
+        # undefined, so the [T, 8] weights and ids may differ in order between
+        # devices. Compare what each expert gets (the chosen set and its weights),
+        # on the host: scattering into a device buffer inside the graph hits #6163.
+        got_w, got_ids = torch.compile(fn)(*(a.to(DEVICE) for a in (hidden, *params)))
+        ref_w, ref_ids = fn(hidden, *params)
+        torch.testing.assert_close(
+            _weight_per_expert(got_w.cpu(), got_ids.cpu()),
+            _weight_per_expert(ref_w, ref_ids),
+            atol=BF16_ATOL,
+            rtol=BF16_RTOL,
+        )
+    else:
+        _compare_mode(
+            execution_mode, fn, hidden, *params, atol=BF16_ATOL, rtol=BF16_RTOL
+        )
 
     weights, ids = fn(hidden, *params)
     assert weights.shape == ids.shape == (T, K8)
@@ -1138,7 +1142,7 @@ def test_G4_GM_004_inverse_permute_fp32_combine(execution_mode, T):
 
 @pytest.mark.parametrize(
     ("execution_mode", "T"),
-    _cases(eager=TOPK_STICK_INCOMPATIBLE_EAGER, compiled=FLOAT_IDS_AS_INDEX),
+    _cases(eager=TOPK_STICK_INCOMPATIBLE_EAGER, compiled=INDIRECT_RESTICKIFY_ARGS),
 )
 def test_G4_GM_005_router_and_grouped_mm_moe(execution_mode, T):
     """Gemma4TextRouter followed by grouped_mm_experts_forward."""
@@ -1257,8 +1261,9 @@ def test_G4_EC_002_empty_expert_segments(execution_mode, T):
     ("execution_mode", "T"),
     _cases(
         eager=TOPK_STICK_INCOMPATIBLE_EAGER,
-        compiled=TOPK_FLOAT_IDS,
-        decode_compiled=TOPK_STICK_INCOMPATIBLE_COMPILED,
+        compiled=INDIRECT_RESTICKIFY_ARGS,
+        decode_eager=INDEX_PUT_EAGER,
+        decode_compiled=SCATTER_IA_RETILE,
         sentinel="eager-decode1",
     ),
 )
@@ -1506,7 +1511,8 @@ def _decoder_case(kind, execution_mode, T):
     ("execution_mode", "T"),
     _cases(
         eager=TOPK_STICK_INCOMPATIBLE_EAGER,
-        compiled=FLOAT_IDS_AS_INDEX,
+        compiled=INDIRECT_RESTICKIFY_ARGS,
+        decode_eager=INDEX_2D,
         sentinel="eager-decode1",
     ),
 )
@@ -1519,7 +1525,8 @@ def test_G4_E2E_002_decoder_layer_sliding(execution_mode, T):
     ("execution_mode", "T"),
     _cases(
         eager=TOPK_STICK_INCOMPATIBLE_EAGER,
-        compiled=FLOAT_IDS_AS_INDEX,
+        compiled=INDIRECT_RESTICKIFY_ARGS,
+        decode_eager=INDEX_2D,
         sentinel="eager-decode1",
     ),
 )

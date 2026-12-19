@@ -426,28 +426,6 @@ int64_t spyre_reducescatter_plan_impl(int64_t num_elems, int64_t dtype_code,
   return handle;
 }
 
-// Convert split sizes to the int vector spyre-comms alltoallw expects,
-// checking each is non-negative and fits in an int.
-static std::vector<int> to_alltoall_splits(c10::IntArrayRef splits,
-                                           const char* which) {
-  std::vector<int> out;
-  out.reserve(splits.size());
-  for (int64_t s : splits) {
-    TORCH_CHECK(s >= 0 && s <= std::numeric_limits<int>::max(),
-                "alltoall: ", which, " split size out of range: ", s);
-    // spyre-comms alltoallw accepts a zero split when the plan is built but
-    // segfaults in Collective::Convert when tensors are applied.
-    // TODO(flaviabeo): allow zero splits once spyre-comms alltoallw handles
-    // them.
-    TORCH_CHECK(s > 0, "alltoall: zero-size ", which,
-                " splits are not supported yet (spyre-comms alltoallw crashes "
-                "on them); got ",
-                splits);
-    out.push_back(static_cast<int>(s));
-  }
-  return out;
-}
-
 // Gather every rank's split sizes over the c10d group `group_name` and return
 // them as one vector, [r0 input..., r0 output..., r1 input..., ...].  This is
 // a CPU allgather, so it runs on the group's CPU backend (e.g. gloo in
@@ -840,11 +818,7 @@ at::Tensor spyre_reducescatter_run_impl(const at::Tensor& input,
       staged_stl.toString(), "), got ", input_stl.toString());
   at::Tensor output =
       at::empty({input.size(0), input.size(2)}, input.options());
-  TORCH_CHECK(
-      get_device_size_in_bytes(get_spyre_tensor_layout(output)) * group_size ==
-          get_device_size_in_bytes(input_stl),
-      "reduce_scatter: per-rank output device size does not tile the "
-      "staged input");
+  check_reduce_scatter_output_tiles(output, input_stl, group_size);
 
   auto* output_ctx = static_cast<spyre::SharedOwnerCtx*>(
       output.storage().data_ptr().get_context());

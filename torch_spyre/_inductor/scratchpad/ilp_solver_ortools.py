@@ -160,6 +160,14 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     _check_in_place_relationships,
 )
 from torch_spyre._inductor import config, timing_recorder
+from torch_spyre._inductor.pass_counters import (
+    COUNTERS,
+    CPSAT_CONSTRAINTS,
+    CPSAT_DIVISION_CANDIDATES,
+    CPSAT_SOLVES,
+    CPSAT_TABLE_ENTRIES,
+    CPSAT_VARIABLES,
+)
 
 __all__ = ["CpSatLayoutSolver"]
 
@@ -273,6 +281,19 @@ def _gate_divisions(model, compatible, src_div, dst_div, enforce_lit) -> None:
     model.add_allowed_assignments([src_div, dst_div], compatible).only_enforce_if(
         enforce_lit
     )
+
+
+def _table_entries(model: "cp_model.CpModel") -> int:
+    """The entries of the model's look-up constraints: each element constraint's
+    list and each table constraint's rows (``CPSAT_TABLE_ENTRIES``)."""
+    entries = 0
+    for ct in model.proto.constraints:
+        if ct.has_element():
+            entries += len(ct.element.exprs)
+        elif ct.has_table():
+            # The rows one after another, one value per column.
+            entries += len(ct.table.values) // max(len(ct.table.exprs), 1)
+    return entries
 
 
 @dataclass
@@ -396,11 +417,9 @@ class _LifetimeBufferWithCpVars(Generic[_BufT]):
         plain :class:`LifetimeBoundBuffer`, whose boundary is not tracked,
         ``first_use_is_read`` marks the same distinction for inputs.
 
-        An input's first read is the clone-in that pinning cannot avoid, so it is
-        not one of the reads residency serves and is discounted from
-        ``read_count`` (which counts the buffer's reads, not the savings). For a
-        computed buffer the first use is the write and ``read_count`` already
-        excludes it, hence the discount is keyed on ``first_use_is_read``."""
+        The reads residency serves are ``residency_reads``: each read once per
+        time it is transferred over its loop nest, without an input's clone-in,
+        which pinning cannot avoid."""
         b = self.buffer
         boundary = getattr(b, "boundary", None)
         is_intermediate = (
@@ -408,7 +427,7 @@ class _LifetimeBufferWithCpVars(Generic[_BufT]):
             if boundary is not None
             else not b.first_use_is_read
         )
-        reads_served = b.read_count - (1 if b.first_use_is_read else 0)
+        reads_served = b.residency_reads
         # TODO(#7242): a spilled K-tiled partial result is written once per
         # trip, ``T`` times, but this prices one write. So under the ladder a K
         # tiling looks ``T - 1`` writes cheaper than it is.
@@ -774,6 +793,10 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         assert all(len(b.core_divisions) != 0 for b in buffers), (
             "All buffers must have at least 1 valid core division"
         )
+        if COUNTERS.enabled:
+            COUNTERS.bump(
+                CPSAT_DIVISION_CANDIDATES, sum(len(b.core_divisions) for b in buffers)
+            )
         return cast(
             "list[CoreDivisionBuffer]",
             list(self._plan_layout_generic(cost_expr=cost_expr)),
@@ -1606,6 +1629,14 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             "limit_s": limit_s if limited else None,
             "objective_used": objective,
         }
+        # The model's size, for test_solver_size_bounds.py and the timing record.
+        # Every solve that plans comes through here. The uniqueness probe, a debug
+        # check (``enable_uniqueness_check``), solves on its own: not counted.
+        COUNTERS.bump(CPSAT_SOLVES)
+        COUNTERS.bump(CPSAT_VARIABLES, len(model.proto.variables))
+        COUNTERS.bump(CPSAT_CONSTRAINTS, len(model.proto.constraints))
+        if COUNTERS.enabled:  # a walk over every constraint
+            COUNTERS.bump(CPSAT_TABLE_ENTRIES, _table_entries(model))
         return status
 
     def _run(

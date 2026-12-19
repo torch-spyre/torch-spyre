@@ -67,7 +67,7 @@ from torch_spyre._inductor.scratchpad import allocator as allocator_module
 from torch_spyre._inductor.scratchpad import coarse_tiling, ilp_solver_ortools
 from torch_spyre._inductor.scratchpad.coarse_tiling import MAX_SEARCH_TILE_DEPTH
 from torch_spyre._inductor.scratchpad.plan_solver import (
-    CoreDivision,
+    CoreDivisionAndTiling,
     SolveError,
     TileAxis,
     TileSpec,
@@ -75,6 +75,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
 from torch_spyre._inductor.wsr import span_overflow_hint_analysis
 from torch_spyre._inductor.wsr.coarse_tile import reject_nested_loops
 from torch_spyre.constants import DEVICE_NAME
+from torch_spyre._inductor.loop_node import flat_view
 
 from utils_inductor import expects_raise
 
@@ -158,7 +159,7 @@ def compile_span_overflow(fn, args, limit_bytes, *, in_solve=True):
 
     def spy(graph, groups, group_idx_offset=0):
         path = "solve" if in_solve_apply[0] else "pass"
-        before = {op.get_operation_name() for op in graph.operations}
+        before = {op.get_operation_name() for op in flat_view(graph.operations)}
         formed.extend(
             (
                 len(ops),
@@ -171,7 +172,7 @@ def compile_span_overflow(fn, args, limit_bytes, *, in_solve=True):
         result = original(graph, groups=groups, group_idx_offset=group_idx_offset)
         added.extend(
             op.get_operation_name()
-            for op in graph.operations
+            for op in flat_view(graph.operations)
             if op.get_operation_name() not in before
         )
         return result
@@ -742,15 +743,17 @@ def test_a_k_tilings_combine_takes_the_split_of_the_op_it_drains():
     the accumulator, which the apply added too. Both take the drained op's output
     split. An added op that reads another planned op too takes none, whether the
     solve divided that op or not (``buf2``)."""
-    from torch_spyre._inductor.scratchpad.plan_solver import CoreDivision
+    from torch_spyre._inductor.scratchpad.plan_solver import CoreDivisionAndTiling
     from torch_spyre._inductor.work_division_constraints import (
         JOINT_TILING_AND_DIVISION_ATTR,
     )
 
     x, k = sympy.symbols("x k")
     divisions = {
-        "buf0": CoreDivision(splits={x: 2, k: 2}, reduction_syms=frozenset({k})),
-        "buf1": CoreDivision(splits={x: 4}),
+        "buf0": CoreDivisionAndTiling(
+            splits={x: 2, k: 2}, reduction_syms=frozenset({k})
+        ),
+        "buf1": CoreDivisionAndTiling(splits={x: 4}),
     }
     planned = [
         SimpleNamespace(name=name, core_divisions=[division], chosen_division=0)
@@ -948,7 +951,7 @@ def test_a_candidate_off_the_menu_fails_the_solve_instead_of_the_compile():
             _DivisionPins=pins,
             _find_distinct_matmul_splits=lambda ops: ((), ()),
             _fp8_matmul_consumer_seeds=lambda graph: {},
-            _upstream_core_division=lambda graph, op: CoreDivision({}),
+            _upstream_core_division=lambda graph, op: CoreDivisionAndTiling({}),
             _legal_fixed_division=lambda op, divs, reason: divs,
         ),
         pytest.raises(SolveError, match="buf0: candidates off its span-overflow menu"),
@@ -976,9 +979,10 @@ def test_an_op_with_a_menu_is_offered_its_menu(auto):
         mock.patch.multiple(
             allocator_module,
             enumerate_work_division_candidates=enumerate_splits,
-            _core_division=lambda op, splits, tiling, tile_splits: CoreDivision(
-                splits, tiling=tiling
-            ),
+            _core_division=lambda op,
+            splits,
+            tiling,
+            tile_splits: CoreDivisionAndTiling(splits, tiling=tiling),
         ),
         mock.patch.object(
             coarse_tiling,
