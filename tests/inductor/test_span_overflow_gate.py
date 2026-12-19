@@ -65,6 +65,7 @@ from torch_spyre._inductor.optimizer import hardware
 from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.loop_queries import LoopProgram
+from torch_spyre._inductor.optimizer.builder import Builder
 from torch_spyre._inductor.scratchpad import allocator as allocator_module
 from torch_spyre._inductor.optimizer.solver import ilp_solver_ortools
 from torch_spyre._inductor.scratchpad import coarse_tiling
@@ -923,11 +924,11 @@ def test_plan_allocation_passes_the_menus_to_the_candidates_and_the_solve():
     calls.solve.side_effect = StopIteration
     with (
         mock.patch.object(allocator_module, "validated_drain_plans"),
+        mock.patch.object(Builder, "build_pass"),
         mock.patch.multiple(
             allocator,
             _determine_in_place_division_invariant=MagicMock(),
             _division_map=calls.divide,
-            _build_cd_bound_buffers=MagicMock(),
             _build_solver=MagicMock(),
             _solve=calls.solve,
         ),
