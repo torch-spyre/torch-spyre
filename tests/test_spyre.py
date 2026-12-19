@@ -2496,6 +2496,7 @@ class TestSpyre(TestCase):
             ((5, 5), 0),
             ((64, 64), 0),
             ((4, 128), 0),
+            ((4, 128), 1),
         ],
     )
     def test_copy_of_diagonal_to_cpu(self, shape, offset):
