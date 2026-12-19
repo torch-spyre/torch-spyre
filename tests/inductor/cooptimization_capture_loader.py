@@ -43,6 +43,7 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from torch_spyre._inductor.optimizer.builder import connect_reads, set_in_place
 from torch_spyre._inductor.optimizer.graph import Box, BufferType
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 from sog_boxes import box
@@ -83,7 +84,6 @@ def _buf(d: dict) -> Box:
         size=d["size"],
         uses=list(d["uses"]),
         first_use_is_read=d["first_use_is_read"],
-        in_place_parents=list(d["in_place_parents"]),
         residency_reason=d["residency_reason"],
         core_divisions=[_cd(cd) for cd in d["core_divisions"]],
         parents=list(d["parents"]),
@@ -93,6 +93,17 @@ def _buf(d: dict) -> Box:
         },
         boundary=boundary,
     )
+
+
+def _bufs(ds: list[dict]) -> list[Box]:
+    """The captured buffers, each joined to its in-place parents (a parent the
+    capture lacks is a source node outside it)."""
+    buffers = [_buf(d) for d in ds]
+    nodes: dict[str, Box] = {b.name: b for b in buffers}
+    for b, d in zip(buffers, ds):
+        connect_reads(b, d["in_place_parents"], nodes)
+        set_in_place(b, d["in_place_parents"])
+    return buffers
 
 
 def load_captures(
@@ -105,7 +116,7 @@ def load_captures(
     for case, graphs in raw.items():
         out[case] = [
             CapturedGraph(
-                buffers=[_buf(b) for b in g["inputs"]],
+                buffers=_bufs(g["inputs"]),
                 solved={s["name"]: s for s in g["solved"]},
             )
             for g in graphs

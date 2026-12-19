@@ -29,11 +29,12 @@ from torch_spyre._inductor.scratchpad.cooling_schedules import (
     peak_memory_load,
 )
 from torch_spyre._inductor.scratchpad.simulated_annealing import (
+    PackerBuffer,
     SimulatedAnnealingLayoutSolver,
 )
 
 from tests.inductor.reference_perm_layout import buffer_quality
-from tests.inductor.sog_boxes import box, graph_of
+from tests.inductor.sog_boxes import box, edge, graph_of
 
 # Heavy randomized anneals over many seeds, larger problems and longer
 # schedules. Skipped by default (slow); opt in with the env var.
@@ -68,7 +69,7 @@ def _random_buffers(rng, n, horizon=12, max_size=200):
             handoff = parent.uses[-1]
             child.uses = [handoff, max(child.uses[-1], handoff + 1)]
             child.size = rng.randint(1, parent.size)
-            child.in_place_parents = [parent.name]
+            edge(parent, child, in_place=True)
     return buffers
 
 
@@ -98,7 +99,9 @@ def _assert_feasible(buffers, capacity):
             u, v = committed[a], committed[c]
             if not u.overlaps_in_time(v):
                 continue
-            if u.name in v.in_place_parents or v.name in u.in_place_parents:
+            if any(e.parent is u for e in v.in_place) or any(
+                e.parent is v for e in u.in_place
+            ):
                 continue  # in-place pair may share an address
             assert u.address + u.size <= v.address or v.address + v.size <= u.address, (
                 f"{u.name}@{u.address}+{u.size} overlaps {v.name}@{v.address}+{v.size}"
@@ -373,7 +376,7 @@ class SimulatedAnnealingTests(TestCase):
             initial = list(range(n))
             rng.shuffle(initial)
             initial_quality = NativePermutationLayoutSolver(
-                copy.deepcopy(buffers), list(initial), cap, 128
+                [PackerBuffer.of(b) for b in buffers], list(initial), cap, 128
             ).quality()
 
             self._run(buffers, cap, initial=initial, seed=seed)
@@ -402,7 +405,7 @@ class SimulatedAnnealingTests(TestCase):
             initial = list(range(n))
             rng.shuffle(initial)
             initial_quality = NativePermutationLayoutSolver(
-                copy.deepcopy(buffers), list(initial), cap, 128
+                [PackerBuffer.of(b) for b in buffers], list(initial), cap, 128
             ).quality()
 
             # Exercises the full streaming path: online move scale, snap off the
@@ -436,7 +439,7 @@ class SimulatedAnnealingStressTests(TestCase):
             initial = list(range(n))
             rng.shuffle(initial)
             initial_quality = NativePermutationLayoutSolver(
-                copy.deepcopy(buffers), list(initial), cap, 128
+                [PackerBuffer.of(b) for b in buffers], list(initial), cap, 128
             ).quality()
 
             schedule = ExponentialCoolingSchedule(

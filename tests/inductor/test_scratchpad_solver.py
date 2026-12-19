@@ -56,7 +56,7 @@ from torch_spyre._inductor.optimizer.tiling import (
     TileSpec,
 )
 from utils_inductor import cached_randn, compare_with_cpu
-from sog_boxes import box, graph_of
+from sog_boxes import box, graph_of, in_place
 
 try:
     from ortools.sat.python import cp_model  # noqa: F401
@@ -519,8 +519,8 @@ def _in_place_descendants(buffers) -> dict[str, set[str]]:
     """
     children: dict[str, list[str]] = {}
     for b in buffers:
-        for parent in b.in_place_parents:
-            children.setdefault(parent, []).append(b.name)
+        for edge in b.in_place:
+            children.setdefault(edge.parent.name, []).append(b.name)
 
     descendants: dict[str, set[str]] = {}
 
@@ -579,8 +579,9 @@ def _assert_legal_layout(test, result, size, alignment):
 class BaseLayoutSolverTests:
     solver_class: type[MemoryPlanSolver] = None  # type: ignore[assignment]
 
-    def make_buffer(self, name, size, uses, **kwargs):
-        """Build the buffer flavour the solver under test consumes.
+    def make_buffer(self, name, size, uses, in_place_of=(), **kwargs):
+        """Build the buffer flavour the solver under test consumes, allowed to
+        take each of ``in_place_of``'s slots in place.
 
         The placement-only solvers (first-fit/best-fit) read only the
         fields on :class:`Box`, so the base suite constructs
@@ -588,7 +589,7 @@ class BaseLayoutSolverTests:
         boxes carrying whole-buffer divisions, since the
         joint solver requires enumerated core divisions on every buffer.
         """
-        return box(name, size, uses, **kwargs)
+        return in_place(box(name, size, uses, **kwargs), *in_place_of)
 
     def solve(self, buffers, size=LARGE_SIZE, alignment=1):
         self.last_solver = self.solver_class(graph_of(buffers, size, alignment))
@@ -649,13 +650,13 @@ class BaseLayoutSolverTests:
         self.assertIsNone(result["free"].spill_reason)
 
     def test_barred_in_place_parent_does_not_orphan_its_child(self):
-        # A barred parent leaves a dangling in_place_parents name once it is
+        # A barred parent leaves a dangling in_place edge once it is
         # partitioned out. The child must still be placed (on its own slot,
         # since there is none to inherit) rather than crashing the solver.
         parent = self.make_buffer(
             "parent", 40, [0, 1], residency_reason="mutation target"
         )
-        child = self.make_buffer("child", 40, [1, 2], in_place_parents=["parent"])
+        child = self.make_buffer("child", 40, [1, 2], in_place_of=[parent])
         result = {b.name: b for b in self.solve([parent, child])}
 
         self.assertIsNone(result["parent"].address)
@@ -683,7 +684,7 @@ class BaseLayoutSolverTests:
         # Matched on the message: ``solve`` also checks layout legality, and a
         # bare ``assertRaises`` would accept that unrelated failure as a pass.
         parent = self.make_buffer("parent", 40, [0])
-        child = self.make_buffer("child", 40, [0, 2], in_place_parents=["parent"])
+        child = self.make_buffer("child", 40, [0, 2], in_place_of=[parent])
         with self.assertRaisesRegex(ValueError, "computed buffer that is never read"):
             self.solve([parent, child], size=120)
 
@@ -695,7 +696,7 @@ class BaseLayoutSolverTests:
         # parent has no producer write to save and its one read is the clone-in,
         # so a cost-driven solver may legitimately decline to place it.
         parent = self.make_buffer("parent", 40, [0], first_use_is_read=True)
-        child = self.make_buffer("child", 40, [0, 2], in_place_parents=["parent"])
+        child = self.make_buffer("child", 40, [0, 2], in_place_of=[parent])
         self.solve([parent, child], size=120)
 
     def test_live_parent_footprint_not_reused_at_handoff(self):
@@ -706,7 +707,7 @@ class BaseLayoutSolverTests:
         # assertion; the checks below name the specific pair for a readable
         # failure.
         parent = self.make_buffer("parent", 40, [0, 1])
-        child = self.make_buffer("child", 5, [1, 3], in_place_parents=["parent"])
+        child = self.make_buffer("child", 5, [1, 3], in_place_of=[parent])
         stranger = self.make_buffer("stranger", 20, [1, 2])
         result = {b.name: b for b in self.solve([parent, child, stranger], size=120)}
 
@@ -732,8 +733,8 @@ class BaseLayoutSolverTests:
         # belong to the first child, and the rest still belongs to the parent for
         # the handoff tick.
         parent = self.make_buffer("parent", 40, [0, 1])
-        first = self.make_buffer("first", 20, [1, 3], in_place_parents=["parent"])
-        second = self.make_buffer("second", 5, [1], in_place_parents=["parent"])
+        first = self.make_buffer("first", 20, [1, 3], in_place_of=[parent])
+        second = self.make_buffer("second", 5, [1], in_place_of=[parent])
         result = {b.name: b for b in self.solve([parent, first, second], size=120)}
 
         placed = [b for b in result.values() if b.address is not None]
@@ -755,11 +756,12 @@ class BaseLayoutSolverTests:
         # still end below capacity: a solver -- or a post-pass that slides merged
         # units down -- has to spill rather than hand out an address that runs
         # past the limit.
+        parent = self.make_buffer("parent", 20, [0, 1])
         buffers = [
             self.make_buffer("stacked", 20, [0, 2]),
             self.make_buffer("late", 5, [6]),
-            self.make_buffer("parent", 20, [0, 1]),
-            self.make_buffer("child", 5, [1, 2, 5, 6], in_place_parents=["parent"]),
+            parent,
+            self.make_buffer("child", 5, [1, 2, 5, 6], in_place_of=[parent]),
         ]
         for b in self.solve(buffers, size=30, alignment=10):
             if b.address is not None:
@@ -838,9 +840,10 @@ class BaseLayoutSolverTests:
 
     def test_inplace_allocation(self):
         # Test that adding inplace options allows for more efficient peak usage
+        buffer0 = self.make_buffer("buffer0", LARGE_SIZE, [0, 3])
         buffers = [
-            self.make_buffer("buffer0", LARGE_SIZE, [0, 3]),
-            self.make_buffer("buffer1", LARGE_SIZE, [3], in_place_parents=["buffer0"]),
+            buffer0,
+            self.make_buffer("buffer1", LARGE_SIZE, [3], in_place_of=[buffer0]),
         ]
         self.verify_layout(buffers, [0, 0], LARGE_SIZE + 1, ALIGNMENT)
 
@@ -945,11 +948,9 @@ class BaseLayoutSolverTests:
     def test_child_reuses_parent_address(self):
         # P.end_time==5 (uses[-1]+1); C.start_time==4 (uses[0]); 5==4+1, so in-place is valid.
         # Without in-place, P's [0,20) would be subtracted and C would land at 20.
+        p = self.make_buffer("P", 20, [0, 4])
         self.verify_layout(
-            [
-                self.make_buffer("P", 20, [0, 4]),
-                self.make_buffer("C", 15, [4, 8], in_place_parents=["P"]),
-            ],
+            [p, self.make_buffer("C", 15, [4, 8], in_place_of=[p])],
             [0, 0],
             size=LARGE_SIZE,
         )
@@ -959,26 +960,22 @@ class BaseLayoutSolverTests:
         # P gets evicted (address=None), so C also cannot in-place and
         # must fall back to normal placement (placed independently, no overlap
         # conflict with evicted P).
+        p = self.make_buffer("P", 200, [0, 4])
         self.verify_layout(
-            [
-                self.make_buffer("P", 200, [0, 4]),
-                self.make_buffer("C", 15, [4, 8], in_place_parents=["P"]),
-            ],
+            [p, self.make_buffer("C", 15, [4, 8], in_place_of=[p])],
             [None, 0],
             size=100,
         )
 
     def test_rejects_wrong_end_time(self):
         p = box("P", 20, [0, 4])
-        c = box(
-            "C", 15, [3, 8], in_place_parents=["P"]
-        )  # uses[0]=3, need P.uses[-1]+1==4
+        c = in_place(box("C", 15, [3, 8]), p)  # uses[0]=3, need P.uses[-1]+1==4
         with self.assertRaises(ValueError):
             _check_in_place_relationships([p, c])
 
     def test_rejects_oversized_child(self):
         p = box("P", 10, [0, 4])
-        c = box("C", 15, [4, 8], in_place_parents=["P"])  # child larger than parent
+        c = in_place(box("C", 15, [4, 8]), p)  # child larger than parent
         with self.assertRaises(ValueError):
             _check_in_place_relationships([p, c])
 
@@ -988,7 +985,7 @@ class BaseLayoutSolverTests:
         # the same tick. P.end_time == C.start_time + 1 still holds, so only the
         # read-count invariant rejects this.
         p = box("P", 20, [3])
-        c = box("C", 15, [3, 8], in_place_parents=["P"])
+        c = in_place(box("C", 15, [3, 8]), p)
         self.assertEqual(p.end_time, c.start_time + 1)
         with self.assertRaises(ValueError):
             _check_in_place_relationships([p, c])
@@ -998,7 +995,7 @@ class BaseLayoutSolverTests:
         # legitimate; first_use_is_read is what distinguishes it from the
         # computed buffer above.
         p = box("P", 20, [3], first_use_is_read=True)
-        c = box("C", 15, [3, 8], in_place_parents=["P"])
+        c = in_place(box("C", 15, [3, 8]), p)
         _check_in_place_relationships([p, c])
 
     def test_uses_must_be_strictly_increasing(self):
@@ -1054,7 +1051,7 @@ class BaseLayoutSolverTests:
         # pass without ever reaching the rule it is named for. Matched on the
         # message for the same reason.
         p = box("P", 20, [2, 3])
-        c = box("C", 15, [3, 8], in_place_parents=["P"])
+        c = in_place(box("C", 15, [3, 8]), p)
         _check_in_place_relationships([p, c])  # baseline: accepted
         p.uses = [3, 3]  # bypasses __post_init__
         self.assertEqual(p.end_time, c.start_time + 1)  # geometry still holds
@@ -1072,14 +1069,17 @@ import json
 from dataclasses import replace
 from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
 from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
+from torch_spyre._inductor.optimizer.builder import connect_reads, set_in_place
 from torch_spyre._inductor.optimizer.nodes import ComputeNode
 from {solver_module} import {solver_class}
-def b(n, s, st, en, ipp=None):
+def b(n, s, st, en):
     uses = [st] if en - 1 == st else [st, en - 1]
-    return ComputeNode(name=n, size=s, uses=uses, in_place_parents=ipp or [])
+    return ComputeNode(name=n, size=s, uses=uses)
 # c has two in-place parents at distinct addresses, both in-place candidates for
 # its gap -> _build_gaps' iteration order decides in_place_parents[0].
-bufs = [b("pA", 100, 0, 3), b("pB", 80, 1, 3), b("c", 50, 2, 5, ["pA", "pB"])]
+bufs = [b("pA", 100, 0, 3), b("pB", 80, 1, 3), b("c", 50, 2, 5)]
+connect_reads(bufs[2], ["pA", "pB"], {{x.name: x for x in bufs}})
+set_in_place(bufs[2], ["pA", "pB"])
 graph = SpyreOptimizationGraph(bufs, 10_000, replace(SPYRE_V1, alignment=1))
 {solver_class}(graph).plan_layout()
 print("RESULT " + json.dumps({{x.name: x.address for x in bufs}}))
@@ -1166,7 +1166,7 @@ class ScoreOrderingTests:
         # old heuristic would tie and keep input order, pinning `plain`.
         plain = box("plain", 10, [0, 4])  # 5 / 2 = 2.5
         parent = box("parent", 10, [0, 4])  # (5 - 0.25) / 2
-        child = box("child", 10, [4, 8], in_place_parents=["parent"])
+        child = in_place(box("child", 10, [4, 8]), parent)
         # `plain` first in input order; without the discount the tie would
         # keep input order and pin `plain`.
         result = self.solve([plain, parent, child], size=10)
@@ -1178,7 +1178,7 @@ class ScoreOrderingTests:
     def test_failed_inplace_reuse_does_not_overlap_live_parent(self):
         parent = box("parent", 20, [0, 4])
         blocker = box("blocker", 5, [5, 8])
-        child = box("child", 10, [4, 8], in_place_parents=["parent"])
+        child = in_place(box("child", 10, [4, 8]), parent)
 
         result = self.solve([parent, blocker, child], size=30)
         by_name = {buffer.name: buffer.address for buffer in result}
@@ -1279,22 +1279,25 @@ class JointDivisionSolverTests(BaseLayoutSolverTests):
     # Narrower than the base suite's: these tests drive the joint entry point.
     solver_class: type[CoreDivisionLayoutSolver] = None  # type: ignore[assignment]
 
-    def make_buffer(self, name, size, uses, **kwargs):
+    def make_buffer(self, name, size, uses, in_place_of=(), **kwargs):
         # The joint solver requires every buffer to carry at least one core
         # division; the base suite's buffers are undivided, so attach the
         # whole-buffer division. Any in-place / producer edges a base test
         # declares need matching pairs so the slicing gate permits the
         # merge/residency (whole <-> whole is the (0, 0) pair).
-        edges = set(kwargs.get("in_place_parents", [])) | set(kwargs.get("parents", []))
+        edges = {p.name for p in in_place_of} | set(kwargs.get("parents", []))
         matches = {p: [(0, 0)] for p in edges}
         matches.update(kwargs.pop("cd_parent_matches", {}))
-        return box(
-            name,
-            size,
-            uses,
-            core_divisions=_whole(),
-            cd_parent_matches=matches,
-            **kwargs,
+        return in_place(
+            box(
+                name,
+                size,
+                uses,
+                core_divisions=_whole(),
+                cd_parent_matches=matches,
+                **kwargs,
+            ),
+            *in_place_of,
         )
 
     def solve(self, buffers, size=LARGE_SIZE, alignment=1):
@@ -1357,13 +1360,7 @@ class JointDivisionSolverTests(BaseLayoutSolverTests):
             box("M", 15, [12, 13], core_divisions=_whole()),
             box("N", 30, [13, 15], core_divisions=_whole()),
             box("O", 45, [14, 15], core_divisions=_whole()),
-            box(
-                "P",
-                30,
-                [15, 16],
-                in_place_parents=["G", "N"],
-                core_divisions=_whole(),
-            ),
+            box("P", 30, [15, 16], core_divisions=_whole()),
             box("Q", 75, [16, 17], core_divisions=_whole()),
             # Consumer-less tail: the allocator declares its non-residency
             # ("no consumer reads it from LX") up front, exactly as it would for
@@ -1380,6 +1377,7 @@ class JointDivisionSolverTests(BaseLayoutSolverTests):
             buffers[i].cd_parent_matches = {buffers[i - 1].name: [(0, 0)]}
             buffers[i].parents = [buffers[i - 1].name]
         buffers_by_name = {b.name: b for b in buffers}
+        in_place(buffers_by_name["P"], buffers_by_name["G"], buffers_by_name["N"])
         # The in-place merge gate matches on cd_parent_matches, not on the linear
         # parents chain, so P's in-place parents G/N need explicit pairs too.
         buffers_by_name["P"].cd_parent_matches.update({"G": [(0, 0)], "N": [(0, 0)]})
@@ -1550,8 +1548,8 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
         # exactly what the lifetime-shortening encoding must allow. A sink keeps
         # the tail residency-eligible.
         gp = box("gp", 100, [0, 1], core_divisions=_whole())
-        p = box("p", 100, [1, 2], core_divisions=_whole(), in_place_parents=["gp"])
-        c = box("c", 100, [2, 3], core_divisions=_whole(), in_place_parents=["p"])
+        p = in_place(box("p", 100, [1, 2], core_divisions=_whole()), gp)
+        c = in_place(box("c", 100, [2, 3], core_divisions=_whole()), p)
         sink = box("__sink__", 1, [4], core_divisions=_whole())
         chain = [gp, p, c, sink]
         for i in range(1, len(chain)):
@@ -1590,14 +1588,16 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
         gp = box(
             "gp", 100, [0], first_use_is_read=True, core_divisions=_whole()
         )  # end_time=1
-        c = box(
-            "c",
-            100,
-            [0, 1],
-            core_divisions=_whole(),
-            in_place_parents=["gp"],
-            parents=["gp"],
-            cd_parent_matches={"gp": [(0, 0)]},
+        c = in_place(
+            box(
+                "c",
+                100,
+                [0, 1],
+                core_divisions=_whole(),
+                parents=["gp"],
+                cd_parent_matches={"gp": [(0, 0)]},
+            ),
+            gp,
         )
         sink = box(
             "__sink__",
@@ -2329,14 +2329,16 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
         spec = TileSpec((TileAxis(host_dim=0, count=2),))
         either = [CoreDivisionAndTiling(), CoreDivisionAndTiling(tiling=spec)]
         p = box("p", 128, [0, 1], core_divisions=list(either))
-        c = box(
-            "c",
-            128,
-            [1, 2],
-            core_divisions=list(either),
-            parents=["p"],
-            cd_parent_matches={"p": [(0, 0), (1, 1)]},
-            in_place_parents=["p"],
+        c = in_place(
+            box(
+                "c",
+                128,
+                [1, 2],
+                core_divisions=list(either),
+                parents=["p"],
+                cd_parent_matches={"p": [(0, 0), (1, 1)]},
+            ),
+            p,
         )
         res = self._plan([p, c, self._sink("c")], size=100)
         for name in ("p", "c"):
@@ -2541,7 +2543,7 @@ class TestCpSatPlacementOnly(BaseLayoutSolverTests, TestCase):
         # no-overlap), not a division feature, so it must still fire when there
         # is no division to choose. Capacity fits only one of the two.
         parent = box("parent", 100, [0, 1])
-        child = box("child", 100, [1, 2], in_place_parents=["parent"])
+        child = in_place(box("child", 100, [1, 2]), parent)
         result = {b.name: b for b in self.solve([parent, child], size=150)}
         self.assertIsNotNone(result["parent"].address)
         self.assertEqual(result["parent"].address, result["child"].address)
@@ -2956,7 +2958,7 @@ class TestTopologicalSort(TestCase):
     These call the module-level helper directly with arbitrary lifetimes/sizes;
     the in-place invariants enforced elsewhere (parent.end_time ==
     child.start_time + 1, child.size <= parent.size) are not required here,
-    since _topological_sort only consumes in_place_parents for edges.
+    since _topological_sort only consumes the in_place edges.
     """
 
     @staticmethod
@@ -2968,8 +2970,8 @@ class TestTopologicalSort(TestCase):
         # ready node at a time, so topology alone fixes the order regardless of
         # the tie-break key or input order.
         gp = box("gp", 100, [0, 1])
-        p = box("p", 100, [2, 3], in_place_parents=["gp"])
-        c = box("c", 100, [4, 5], in_place_parents=["p"])
+        p = in_place(box("p", 100, [2, 3]), gp)
+        c = in_place(box("c", 100, [4, 5]), p)
         # Pass the inputs out of order to prove the result is driven by the
         # in-place edges, not the input order.
         self.assertEqual(self._names([c, p, gp], lambda b: 0), ["gp", "p", "c"])
@@ -2987,9 +2989,9 @@ class TestTopologicalSort(TestCase):
         # `a` deliberately has the LONGER lifetime, so the old lifetime-keyed
         # tie-break would (incorrectly) emit `b` before `a`.
         root = box("root", 100, [0])
-        mid = box("mid", 100, [1], in_place_parents=["root"])
-        a = box("a", 1, [2, 101], in_place_parents=["mid"])  # size 1, lifetime 100
-        b = box("b", 100, [2], in_place_parents=["mid"])  # size 100, lifetime 1
+        mid = in_place(box("mid", 100, [1]), root)
+        a = in_place(box("a", 1, [2, 101]), mid)  # size 1, lifetime 100
+        b = in_place(box("b", 100, [2]), mid)  # size 100, lifetime 1
 
         self.assertEqual(
             self._names([root, mid, a, b], lambda buf: buf.size),

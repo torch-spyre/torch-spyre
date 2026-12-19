@@ -2201,7 +2201,9 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         for bufs in captured:
             # Input clones are exactly the buffers whose first access is a read.
             input_clone_names = {b.name for b in bufs if b.first_use_is_read}
-            if any(set(b.in_place_parents) & input_clone_names for b in bufs):
+            if any(
+                {e.parent.name for e in b.in_place} & input_clone_names for b in bufs
+            ):
                 edge_found = True
                 break
         self.assertTrue(
@@ -2249,7 +2251,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         for bufs in captured:
             input_clones = {b.name for b in bufs if b.boundary == BufferType.Input}
             for b in bufs:
-                merged = set(b.in_place_parents) & input_clones
+                merged = {e.parent.name for e in b.in_place} & input_clones
                 # The CP-SAT merge also needs the division-match gate populated.
                 if merged and any(p in b.cd_parent_matches for p in merged):
                     edge_found = True
@@ -2489,9 +2491,9 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         for bufs in captured:
             for b in bufs:
                 # An output-feeding buffer is used as an in-place *parent*: some
-                # consumer names it in its in_place_parents (matches the docstring;
+                # consumer names it in its in_place (matches the docstring;
                 # the sibling aliasing test uses the same tighter check).
-                if set(b.in_place_parents) & output_feeders:
+                if {e.parent.name for e in b.in_place} & output_feeders:
                     merged = True
                     break
         self.assertTrue(
@@ -2565,7 +2567,9 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         # The hazard is real only if a returned (output-feeding) buffer is actually
         # named as an in-place parent by some consumer.
         reused = any(
-            set(b.in_place_parents) & output_feeders for bufs in captured for b in bufs
+            {e.parent.name for e in b.in_place} & output_feeders
+            for bufs in captured
+            for b in bufs
         )
         self.assertTrue(
             reused,
@@ -2629,7 +2633,9 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
                     ry, ru = ry.to("cpu"), ru.to("cpu")
 
         reused = any(
-            set(b.in_place_parents) & output_feeders for bufs in captured for b in bufs
+            {e.parent.name for e in b.in_place} & output_feeders
+            for bufs in captured
+            for b in bufs
         )
         self.assertTrue(
             reused,
@@ -2722,7 +2728,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         that may reside may name the clone as an in-place parent. Values must be
         unchanged.
 
-        The barred output can still list the clone in ``in_place_parents``:
+        The barred output can still list the clone in ``in_place``:
         the input-clone edge in ``_build_bound_buffers`` checks that the clone
         may reside, not the consumer. That entry is inert, since a barred buffer
         is never placed and so never takes the clone's slot, hence the check on
@@ -2774,7 +2780,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
             b.name
             for b in bound
             if b.residency_reason is None
-            and set(b.in_place_parents) & input_clone_names
+            and {e.parent.name for e in b.in_place} & input_clone_names
         }
         self.assertEqual(
             resident_children,

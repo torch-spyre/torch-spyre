@@ -92,7 +92,11 @@ from torch_spyre._inductor.work_division import (
 from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
     FirstFitLayoutSolver,
 )
-from torch_spyre._inductor.scratchpad.simulated_annealing import SolverToPermutation
+from torch_spyre._inductor.scratchpad.simulated_annealing import (
+    PackerBuffer,
+    SolverToPermutation,
+)
+from torch_spyre._inductor.optimizer.builder import connect
 from torch_spyre._inductor.optimizer.graph import (
     Box,
     BufferType,
@@ -2252,29 +2256,51 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
 
     # -- seed ----------------------------------------------------------------
 
-    def _lifetime_buffers(self, sizes: list[int]) -> list[Box]:
-        """Plain lifetime buffers the packer and FirstFit consume; ``sizes`` are
-        the current per-core footprints.
+    def _packer_buffers(self, sizes: list[int]) -> list[PackerBuffer]:
+        """The packer's records of the buffers; ``sizes`` are the current
+        per-core footprints. A buffer's in-place parents outside the solve are
+        left out."""
+        return [
+            PackerBuffer.of(
+                b,
+                size=sizes[i],
+                in_place_parents=[
+                    e.parent.name
+                    for e in b.in_place
+                    if e.parent.name in self._name_to_idx
+                ],
+            )
+            for i, b in enumerate(self._bufs)
+        ]
+
+    def _seed_boxes(self, sizes: list[int]) -> list[Box]:
+        """Plain lifetime boxes for the FirstFit seed pass, at ``sizes``, joined
+        in place among themselves only.
 
         ``residency_reason`` is carried so ``SpyreOptimizationGraph.excluded()``
-        sees the fixed pins during the FirstFit seed pass; the packer ignores it,
-        taking an explicit ``eligible`` mask instead.
+        sees the fixed pins. FirstFit rejects an in-place child larger than its
+        parent outright; the packer instead skips such a pair per move, as sizes
+        change with the division. Those pairs are dropped here, for the seed
+        pass only (an unsized parent clamps to 0 here).
         """
-        out = []
+        out = [
+            Box(
+                name=b.name,
+                size=sizes[i],
+                uses=list(b.uses),
+                first_use_is_read=b.first_use_is_read,
+                residency_reason=b.residency_reason,
+                lifetime=b.lifetime,
+                served_reads=b.served_reads,
+            )
+            for i, b in enumerate(self._bufs)
+        ]
         for i, b in enumerate(self._bufs):
-            out.append(
-                Box(
-                    name=b.name,
-                    size=sizes[i],
-                    uses=list(b.uses),
-                    first_use_is_read=b.first_use_is_read,
-                    in_place_parents=[
-                        p for p in b.in_place_parents if p in self._name_to_idx
-                    ],
-                    residency_reason=b.residency_reason,
-                    lifetime=b.lifetime,
-                    served_reads=b.served_reads,
-                )
+            out[i].in_place = tuple(
+                connect(out[self._name_to_idx[e.parent.name]], out[i])
+                for e in b.in_place
+                if e.parent.name in self._name_to_idx
+                and sizes[self._name_to_idx[e.parent.name]] >= sizes[i]
             )
         return out
 
@@ -2295,18 +2321,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         # index-for-index with the packer's ``eligible`` mask. Transient,
         # division-dependent ineligibility is deliberately *not* expressed here: it
         # must keep its slot so it can re-enter coherently.
-        ff_bufs = self._lifetime_buffers(sizes)
-        # FirstFit rejects an in-place child larger than its parent outright; the
-        # packer instead skips such a pair per move, as sizes change with the
-        # division. Drop those pairs for the seed pass only (an unsized parent
-        # clamps to 0 here).
-        for b in ff_bufs:
-            child_size = sizes[self._name_to_idx[b.name]]
-            b.in_place_parents = [
-                p
-                for p in b.in_place_parents
-                if sizes[self._name_to_idx[p]] >= child_size
-            ]
+        ff_bufs = self._seed_boxes(sizes)
         # Every copy starts off, so ineligible, and an ineligible occupant is
         # transparent to the packer. Left in this pass it would still take an
         # address, and so shape the order of the buffers around it; pinned
@@ -2322,7 +2337,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         ).permutation(ff_bufs)
 
         return NativePermutationLayoutSolver(
-            self._lifetime_buffers(sizes),
+            self._packer_buffers(sizes),
             pi,
             self.limit,
             self.alignment,
@@ -3087,7 +3102,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         sizes = [self._per_core_size(i, config) for i, config in enumerate(chosen)]
         eligible_mask = bytearray(result.eligible_mask)
         packer = NativePermutationLayoutSolver(
-            self._lifetime_buffers(sizes),
+            self._packer_buffers(sizes),
             list(result.permutation),
             self.limit,
             self.alignment,

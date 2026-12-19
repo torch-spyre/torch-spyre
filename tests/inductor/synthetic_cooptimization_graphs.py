@@ -90,7 +90,6 @@ def _buf(
     menu: list[CoreDivisionAndTiling] | None = None,
     size: int = _SIZE,
     residency_reason: str | None = None,
-    in_place_parents: list[str] | None = None,
 ) -> Box:
     """One synthetic buffer. ``lifetime`` is ``(first_use, last_use)`` -- adjacent
     buffers are given overlapping windows so a tight capacity forces real packing
@@ -103,7 +102,6 @@ def _buf(
         size=size,
         uses=[first, last],
         first_use_is_read=bool(parents),
-        in_place_parents=in_place_parents or [],
         residency_reason=residency_reason,
         core_divisions=list(menu if menu is not None else _STD_MENU),
         parents=list(parents),

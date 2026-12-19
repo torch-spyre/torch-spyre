@@ -352,7 +352,8 @@ def _check_in_place_relationships(
     """Reject any declared in-place pair that violates a required invariant."""
     buf_by_name = {b.name: b for b in buffers}
     for child in buffers:
-        for parent_name in child.in_place_parents:
+        for edge in child.in_place:
+            parent_name = edge.parent.name
             parent = buf_by_name.get(parent_name)
             if parent:
                 if parent.end_time != child.start_time + 1:

@@ -889,8 +889,8 @@ def plot_buffers(buffers: list[Box], max_height: int):
         addr = buffer.address
         if addr is None:
             continue
-        for p in buffer.in_place_parents:
-            pj = name_to_index.get(p)
+        for edge in buffer.in_place:
+            pj = name_to_index.get(edge.parent.name)
             if pj is None:
                 continue
             parent = buffers[pj]
