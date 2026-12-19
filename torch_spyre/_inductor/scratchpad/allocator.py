@@ -83,11 +83,11 @@ from torch_spyre._inductor.work_division_constraints import (
 )
 from torch_spyre._inductor.optimizer.graph import (
     Box,
-    BufferType,
     ceil_div,
     SpyreOptimizationGraph,
 )
 from torch_spyre._inductor.optimizer.builder import (
+    BuildPass,
     add_relayout_copies,
     connect_reads,
     relayout_copy_name,
@@ -132,7 +132,6 @@ from torch_spyre._inductor.scratchpad.utils import (
     dep_has_constant_offset,
     get_op_pointwise_inputs,
     buffer_not_read_in_full,
-    flat_served_reads,
     partial_lx_read_names,
     is_empty_tiled_layout,
     get_ncores_for_buffers,
@@ -4759,9 +4758,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         *,
         program: LoopProgram,
     ) -> list[Box]:
-        """Build the boxes handed to the solver: an :class:`InputNode` per
-        cloned graph input, and per op output the class :class:`OpFactory`
-        picks.
+        """Build the boxes handed to the solver (:meth:`BuildPass.add_boxes`)
+        and join them by their reads.
 
         Every buffer carries its candidate divisions and is sized by its
         *total* device footprint plus its producer edges (``parent_proj``); the
@@ -4783,156 +4781,24 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         # (see _cd_parent_relayouts).
         relayout_pair_costs: dict[tuple, Optional[RelayoutPrice]] = {}
         program.check_current(graph, where="_build_cd_bound_buffers")
-        uses_by_buffer = liveness(program)
-        # The flat count, not served_reads_by_buffer: this planner trades core
-        # divisions for residency, and prices that trade wrong for a read
-        # repeated across a loop's trips (#7373).
-        served_reads = flat_served_reads(uses_by_buffer)
-        live_ranges = buffer_lifetimes(program)
-        # A planned drain is a new post-solve op that reads the carry storage
-        # after the loop, so a graph-output storage must stay live to the graph
-        # exit.  This is inside the solve, so the extension only removes reuse
-        # and stays priced -- it adds no cost term and no capacity.
-        drain_plans = self._validated_drain_plans
-        if drain_plans:
-            _extend_drained_lifetimes(live_ranges, drain_plans, len(graph.operations))
-        # A collective has no division pair with any resident buffer, so its
-        # edge to a carry would force the carry into HBM.  A planned drain is
-        # what that collective (and every later access) reads instead, so those
-        # edges do not exist.
-        drained_accesses = _drained_accesses(drain_plans)
-        mem_usage = mem_usage_by_buf(graph)
+        build = BuildPass(SPYRE_V1, graph, program, self, division_map)
+        build.add_boxes()
+        buffers, nodes, op_by_name = build.boxes, build.nodes, build.op_by_name
+        drained_accesses, prep_cache = build.drained_accesses, build.prep_cache
+        residency_by_buf = build.residency_by_buf
+        carry_update_edges = build.carry_update_edges
+        input_clone_matches = build.input_clone_matches
         in_place = {} if in_place is None else in_place
-        operations = flat_view(graph.operations)
-        op_by_name = {op.name: op for op in operations}
-        position_by_name = {op.name: index for index, op in enumerate(operations)}
-        graph_output_names = set(graph.get_output_names())
-        readers_by_name: dict[str, list[ComputedBuffer]] = {}
-        if self._solver_chooses_tilings:
-            for reader in operations:
-                if isinstance(reader, ComputedBuffer):
-                    for name in {read.name for read in reader.get_read_writes().reads}:
-                        readers_by_name.setdefault(name, []).append(reader)
-
-        prep_cache: dict = {}
-        factory = OpFactory(SPYRE_V1)
-        buffers: list[Box] = []
-        # Ops whose menu offers a tiling: the solve decides their untiled-only
-        # bars (``untiled_bar``) instead of the allocator.
-        tileable = {
-            name
-            for name, divs in divisions.items()
-            if any(not cd.tiling.is_untiled for cd in divs)
-        }
-        residency_by_buf = self._residency_by_buf(
-            graph,
-            mem_usage,
-            uses_by_buffer,
-            drain_plans,
-            tileable,
-            served_reads=served_reads,
-            program=program,
-        )
-
-        # Resolve every compiler-tagged carry before constructing any buffer.
-        # If its aliased update cannot be represented as a physical-ownership
-        # edge, fail closed by leaving the storage in HBM.  The storage usually
-        # precedes its update in graph order, so doing this up front avoids
-        # discovering the malformed contract after its solver record is built.
-        carry_update_edges: dict[str, ResidencyEdge] = {}
-        for update_op in operations:
-            record = getattr(update_op, "_loop_carry_record", None)
-            if not isinstance(record, LoopCarryRecord):
-                continue
-            if record.update_name != update_op.get_name():
-                continue
-            edge = self._loop_carry_update_edge(
-                update_op, op_by_name, prep_cache, graph=graph
-            )
-            if edge is None:
-                if residency_by_buf.get(record.storage_name) is None:
-                    residency_by_buf[record.storage_name] = (
-                        "loop carry update ownership unavailable"
-                    )
-                continue
-            if residency_by_buf.get(record.storage_name) is None:
-                carry_update_edges[record.update_name] = edge
-        carry_writers = self._add_carry_writer_edges(
-            graph, op_by_name, prep_cache, residency_by_buf, carry_update_edges
-        )
-
-        input_clone_matches: dict[str, dict[str, list[tuple[int, int]]]] = {}
-        # Consumer op name -> input clones for which it is the last reader, and so
-        # may reuse the clone's LX slot in place (reverse-parent, #3212). Stays
-        # empty unless cloning is on, making the reverse-parent block in the output
-        # loop a no-op otherwise.
-        last_consumer_clones: dict[str, list[str]] = {}
-        if clone_at_graph_boundaries():
-            buffer_users = get_buffer_users(graph)
-            for input_name in self._eligible_clone_inputs(
-                graph, uses_by_buffer, served_reads=served_reads, program=program
-            ):
-                consumers = [op for op in buffer_users.get(input_name, [])]
-                # The preview takes its loop metadata from the first consumer,
-                # as the push will after the solve. ``apply_chosen_tilings``
-                # runs in between and restamps the ops it tiles, but
-                # ``_views_for_divs`` reports a tiled division unrepresentable,
-                # so an input with a tiled consumer is never placed and the
-                # push sees the consumer this preview saw.
-                clone = preview_input_clone(
-                    graph, graph.get_buffer(input_name), consumers
-                )
-                divs, matches = self._clone_divisions_and_matches(
-                    input_name,
-                    consumers,
-                    divisions,
-                    prep_cache,
-                    clone_view_failure=functools.partial(
-                        input_clone_view_failure, clone
-                    ),
-                )
-                # No division matched any consumer, or the clone can own none of
-                # the views they accept -> the clone has no valid core
-                # division and could never reside, so don't hand an unplaceable
-                # buffer to the solver (it would trip the >=1-division invariant).
-                # The input simply stays in HBM, as it would uncloned.
-                if not divs:
-                    continue
-                input_clone_matches[input_name] = matches
-                residency_by_buf[input_name] = None
-                # Only the op at the clone's last-use tick both reads the clone and
-                # writes its own output, so only it satisfies the single handoff
-                # tick for reusing the clone's slot in place.
-                last_use = uses_by_buffer[input_name][-1]
-                last_consumer_clones.setdefault(operations[last_use].name, []).append(
-                    input_name
-                )
-                dev_layout = graph.get_buffer(input_name).layout.device_layout
-                size = get_device_size_in_bytes(dev_layout)
-                buffers.append(
-                    InputNode(
-                        input_name,
-                        size,
-                        uses_by_buffer[input_name],
-                        first_use_is_read=True,
-                        core_divisions=divs,
-                        residency_reason=None,
-                        lifetime=live_ranges[input_name],
-                        boundary=BufferType.Input,
-                        served_reads=served_reads.get(input_name, 0),
-                    )
-                )
 
         # Per op output, what joins it into the graph once every box exists:
-        # its reads in order (the drained ones flagged), its in-place parents,
-        # and per parent the division pairs the residency gate admits, the
-        # residency relation, the priced relayouts and the tile reads.
+        # its reads in order (the drained ones flagged), and per parent the
+        # division pairs the residency gate admits, the residency relation, the
+        # priced relayouts and the tile reads.
         reads: dict[
             str,
             tuple[
                 list[str],
                 set[str],
-                list[str],
                 list[str],
                 dict[str, list],
                 dict[str, ResidencyEdge],
@@ -4940,23 +4806,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 dict[str, "TileReads"],
             ],
         ] = {}
-        for output_name, info in mem_usage.items():
-            uses = uses_by_buffer[output_name]
-
+        for output_name, info in build.mem_usage.items():
             op = op_by_name.get(output_name)
-            residency_reason = residency_by_buf[output_name]
-
             buf_divisions = divisions[output_name]
-            # Drain plans can extend a parent's lifetime after the in-place
-            # candidates were computed. Recheck adjacency with the same final
-            # bounds handed to the solver so stale handoffs cannot reach it.
-            parents = [
-                parent
-                for parent in in_place.get(output_name, [])
-                if _handoff_parent_end(parent, live_ranges)
-                == _handoff_child_start(output_name, live_ranges)
-            ]
-            size = info["size"]  # total footprint; solver divides per chosen cd
             parent_proj = [
                 parent
                 for parent in info["op_inputs"]
@@ -5076,7 +4928,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 prep_cache,
                 residency_by_buf,
                 cd_parent_matches,
-                carry_writers=carry_writers,
+                carry_writers=build.carry_writers,
                 pair_costs=relayout_pair_costs,
                 view_groups=relayout_view_groups,
                 program=program,
@@ -5091,68 +4943,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                         output_name
                     ]
 
-            # Reverse-parent edge (#3212): when this op is an input clone's last
-            # reader, let it reuse the clone's LX slot in place. Division-invariant
-            # gate (pointwise child reading the clone + matching device layout;
-            # single tick guaranteed by "last reader"); per-core size and core
-            # division are deferred to the solver, which also gates the merge on the
-            # cd_parent_matches entry set just above. Multi-output ops carry a
-            # MultiOutputLayout with no single device_layout and cannot alias one
-            # clone, so they are skipped.
-            out_layout = graph.get_buffer(output_name).layout
-            for clone_name in last_consumer_clones.get(output_name, []):
-                if clone_name in parents:
-                    continue
-                clone_layout = graph.get_buffer(clone_name).layout
-                if (
-                    op is None
-                    or not hasattr(out_layout, "device_layout")
-                    or not hasattr(clone_layout, "device_layout")
-                ):
-                    continue
-                if self._inplace_edge_ok(
-                    child_pointwise_inputs=self._op_inputs_good_for_lx_inplace(op),
-                    parent_name=clone_name,
-                    child_device_layout=out_layout.device_layout,
-                    parent_device_layout=clone_layout.device_layout,
-                    child_start=_handoff_child_start(output_name, live_ranges),
-                    parent_end=_handoff_parent_end(clone_name, live_ranges),
-                    division_invariant=True,
-                ):
-                    parents.append(clone_name)
-
-            buffer = factory.box_class(graph.get_buffer(output_name))(
-                output_name,
-                size,
-                uses,
-                # An op output is a computed buffer: ``uses[0]`` is the
-                # producing write, as on the placement path above. (Only the
-                # input-clone loop above sets this True.)
-                first_use_is_read=False,
-                core_divisions=buf_divisions,
-                residency_reason=residency_reason,
-                untiled_bar=self._untiled_residency_bar(
-                    output_name,
-                    served_reads=served_reads.get(output_name, 0),
-                    graph_output_names=graph_output_names,
-                )
-                if output_name in tileable
-                else None,
-                lifetime=live_ranges[output_name],
-                op_position=position_by_name.get(output_name),
-                served_reads=served_reads.get(output_name, 0),
-                boundary=BufferType.Output
-                if output_name in graph_output_names
-                else BufferType.Intermediate,
-            )
-            if (
-                op is not None
-                and output_name in division_map.enumerated
-                and self._solver_generates_divisions
-            ):
-                buffer.division_space = self._division_space(
-                    op, readers_by_name.get(output_name, ())
-                )
+            buffer = nodes[output_name]
             if isinstance(op, ComputedBuffer):
                 buffer.tile_sizes = _uneven_tile_sizes(op, buffer)
                 buffer.padded_extents = _uneven_padded_extents(op, buffer)
@@ -5161,7 +4952,6 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 if self._solver_chooses_tilings and isinstance(op, ComputedBuffer)
                 else {}
             )
-            buffers.append(buffer)
             drained = {
                 parent
                 for parent in info["op_inputs"]
@@ -5174,18 +4964,15 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 info["op_inputs"],
                 drained,
                 carry_reads,
-                parents,
                 cd_parent_matches,
                 residency_edges,
                 cd_parent_relayouts,
                 tile_reads,
             )
-        nodes = {b.name: b for b in buffers}
         for output_name, (
             names,
             drained,
             carry_reads,
-            parents,
             pairs,
             relations,
             relayouts,
@@ -5194,7 +4981,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             child = nodes[output_name]
             connect_reads(child, names, nodes, drained=drained)
             connect_reads(child, carry_reads, nodes)
-            set_in_place(child, parents)
+            build._set_in_place(
+                child, op_by_name.get(output_name), in_place.get(output_name, [])
+            )
             set_division_pairs(child, pairs)
             set_residency(child, relations)
             set_relayouts(child, relayouts)

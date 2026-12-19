@@ -8866,6 +8866,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         """A post-loop reader cannot reuse a carry kept live for its drain."""
         from collections import namedtuple
 
+        from torch_spyre._inductor.optimizer import builder as builder_module
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
         from torch_spyre._inductor.scratchpad import utils as utils_module
         from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
@@ -8913,6 +8914,9 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             "carry": SimpleNamespace(storage_name="carry", collective=None)
         }
         divisions = {op.name: [CoreDivisionAndTiling(splits={})] for op in ops}
+        mem_usage = {
+            name: {"size": 128, "op_inputs": reads} for name, reads in inputs.items()
+        }
         with (
             patch.object(utils_module, "op_read_writes", side_effect=read_writes),
             patch.object(allocator_module, "op_read_writes", side_effect=read_writes),
@@ -8924,13 +8928,10 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
                 allocator_module, "clone_at_graph_boundaries", return_value=False
             ),
             patch.object(
-                allocator_module,
-                "mem_usage_by_buf",
-                return_value={
-                    name: {"size": 128, "op_inputs": reads}
-                    for name, reads in inputs.items()
-                },
+                builder_module, "clone_at_graph_boundaries", return_value=False
             ),
+            patch.object(allocator_module, "mem_usage_by_buf", return_value=mem_usage),
+            patch.object(builder_module, "mem_usage_by_buf", return_value=mem_usage),
             patch.object(
                 allocator,
                 "_op_inputs_good_for_lx_inplace",
