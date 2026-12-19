@@ -2715,6 +2715,60 @@ class TestKeepByIndexConstraints(unittest.TestCase):
         self.assertEqual(result.allowed_splits, {batch: frozenset({1})})
 
 
+class TestKeepByIndexSearchAdjacentUnsplit(unittest.TestCase):
+    """A multi-stick search axis blocks the output dim laid out just outside it."""
+
+    def _blocked(self, search_extent, stick_vars):
+        batch, search, k = (_isym(name) for name in ("batch", "search", "k"))
+        op = _computed_buffer(
+            (8, search_extent), name="keep_adjacent", reduction_type="keepbyindex"
+        )
+        output_td = _tensor_dep("keep_adjacent", (8, search_extent), (batch, search))
+        ctx = _make_context(
+            op,
+            output_td,
+            input_tds=[
+                _tensor_dep("values", (8, search_extent), (batch, search)),
+                _tensor_dep("indices", (8, 8), (batch, k)),
+            ],
+            it_space={batch: 8, search: search_extent, k: 8},
+            stick_vars={search: v for v in stick_vars},
+            reduction_vars=(k,),
+        )
+        rw = MagicMock(writes=[output_td.dep])
+        with patch(TestKeepByIndexConstraints._RW_TARGET, return_value=rw):
+            result = _rule_result(Restriction.KEEP_BY_INDEX_ADJACENT_UNSPLIT, ctx)
+        return batch, result.blocked
+
+    def test_the_dim_enclosing_a_multi_stick_search_axis_is_blocked(self):
+        batch, blocked = self._blocked(256, [64])
+        self.assertEqual(blocked, {batch})
+
+    def test_a_single_stick_search_axis_blocks_nothing(self):
+        _, blocked = self._blocked(64, [64])
+        self.assertEqual(blocked, set())
+
+    def test_a_search_axis_that_is_no_stick_dim_blocks_conservatively(self):
+        batch, blocked = self._blocked(256, [])
+        self.assertEqual(blocked, {batch})
+
+    def test_a_plain_reduction_does_not_carry_the_rule(self):
+        m, k = _isym("m"), _isym("k")
+        op = _computed_buffer((8,), name="plain", reduction_type="sum")
+        ctx = _make_context(
+            op,
+            _tensor_dep("plain", (8,), (m,)),
+            input_tds=[
+                _tensor_dep("a", (8, 256), (m, k)),
+                _tensor_dep("b", (8, 8), (m, k)),
+            ],
+            it_space={m: 8, k: 256},
+            reduction_vars=(k,),
+        )
+        result = _rule_result(Restriction.KEEP_BY_INDEX_ADJACENT_UNSPLIT, ctx)
+        self.assertEqual(result.blocked, set())
+
+
 class TestCostModelConstraints(unittest.TestCase):
     def test_restricted_batch_dim_stays_unsplit(self):
         batch, m, n, k = (_isym(name) for name in ("batch", "m", "n", "k"))
