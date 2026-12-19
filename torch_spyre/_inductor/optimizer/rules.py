@@ -53,7 +53,7 @@ from torch_spyre._inductor.optimizer.nodes import (
     known,
 )
 from torch_spyre._inductor.optimizer.steps import Restickify
-from torch_spyre._inductor.pass_utils import concretize_expr
+from torch_spyre._inductor.pass_utils import concretize_expr, is_restickify_coords
 
 if TYPE_CHECKING:
     from torch_spyre._inductor.work_division import TensorDep
@@ -540,6 +540,27 @@ def plain_reduction_k_split_domains(
     return ConstraintResult()
 
 
+def restickify_padding_blocked_vars(
+    node: OpNode | Restickify, frame: DivisionFrame
+) -> ConstraintResult:
+    """Keep an unaligned restickify stick dimension on one core.
+
+    Carried by the elementwise ops and the pre-inserted restickifies, which are
+    elementwise copies too; it applies to a single-input copy that moves the
+    stick to another dim."""
+    if len(frame.input_tds) != 1 or not is_restickify_coords(
+        frame.input_tds[0].device_coords, frame.output_td.device_coords
+    ):
+        return ConstraintResult()
+
+    padded = {
+        dim
+        for dim, stick_size in frame.stick_vars.items()
+        if concretize_expr(frame.it_space[dim]) % stick_size
+    }
+    return ConstraintResult(blocked=padded)
+
+
 SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.PADDED_REDUCTION_UNSPLIT: coordinate_mask_blocked_vars,
     Restriction.ENCODED_K_UNSPLIT: qfp8wt_matmul_k_split_domains,
@@ -557,6 +578,7 @@ SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.REDUCTION_WINDOW_UNSPLIT: reduction_window_blocked_vars,
     Restriction.INDIRECT_ACCESS: indirect_access_split_domains,
     Restriction.MULTI_AXIS_REDUCTION_UNSPLIT: plain_reduction_k_split_domains,
+    Restriction.RESTICKIFY_PADDING_UNSPLIT: restickify_padding_blocked_vars,
 }
 
 

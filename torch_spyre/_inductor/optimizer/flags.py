@@ -46,6 +46,8 @@ class Restriction(Flag):
     # output spatial dims stay unsplit
     MULTI_AXIS_REDUCTION_UNSPLIT = auto()  # a plain reduction over several axes
     # splits none of them; a cross-shard ring reduction only its shard dim
+    RESTICKIFY_PADDING_UNSPLIT = auto()  # an unaligned restickify copy keeps its
+    # source stick dim on one core
     INDIRECT_ACCESS = auto()  # a gather table's or scatter destination's data dims
     # stay unsplit, as does an entry dim whose last index stick is partial
 
