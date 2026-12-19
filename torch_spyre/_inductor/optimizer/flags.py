@@ -30,6 +30,8 @@ class Restriction(Flag):
     TOPK_SPLITS = auto()  # a top-k's search axes stay unsplit, and its K axis splits
     # only to factors that leave a core few enough results
     SCAN_AXIS_UNSPLIT = auto()  # the dim a prefix scan runs along stays unsplit
+    KEEP_BY_INDEX_K_SPLIT = auto()  # an index-only K axis splits to the fewest
+    # cores that leave a core at most four results
     INDIRECT_ACCESS = auto()  # a gather table's or scatter destination's data dims
     # stay unsplit, as does an entry dim whose last index stick is partial
 
