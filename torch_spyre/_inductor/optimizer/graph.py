@@ -29,6 +29,8 @@ if TYPE_CHECKING:
     from torch._inductor.ir import Operation
 
     from torch_spyre._inductor.optimizer.hardware import Hardware
+    from torch_spyre._inductor.optimizer.nodes import ComputeNode
+    from torch_spyre._inductor.optimizer.steps import Restickify
     from torch_spyre._inductor.pass_utils import PerCoreView
     from torch_spyre._inductor.scratchpad.boundary_clones import DrainPlan
     from torch_spyre._inductor.scratchpad.coarse_tiling import TileReads
@@ -449,11 +451,18 @@ class SpyreOptimizationGraph:
     ``boxes`` is in the order the allocator built them, which is the order
     every solver visits them in (CP-SAT creates its variables in it).
     ``capacity`` is the per-core LX budget in bytes.
+
+    ``bundles`` and ``cost_error`` are what the builder priced for the card's
+    cost objective: the kernels the priced nodes are expected to fuse
+    into, in schedule order, or the error that stopped their features being
+    built. ``bundles`` is None where nothing was priced.
     """
 
     boxes: list[Box]
     capacity: int
     hardware: "Hardware"
+    bundles: "tuple[tuple[ComputeNode | Restickify, ...], ...] | None" = None
+    cost_error: Exception | None = None
 
     def excluded(self, box: Box, *, lift_untiled_bar: bool) -> Optional[str]:
         """Why ``box`` may not reside in LX, or ``None`` if it may.

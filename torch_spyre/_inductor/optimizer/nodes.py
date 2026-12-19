@@ -17,7 +17,7 @@
 import dataclasses
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
 
 from sympy import Expr, Symbol
 from torch._inductor.dependencies import MemoryDep
@@ -51,6 +51,7 @@ from torch_spyre._inductor.loop_facts import (
 )
 from torch_spyre._inductor.optimizer.flags import Restriction
 from torch_spyre._inductor.optimizer.graph import Box
+from torch_spyre._inductor.optimizer.tiling import TileSpec
 from torch_spyre._inductor.pass_utils import (
     concretize_expr,
     find_scan_var,
@@ -61,6 +62,9 @@ from torch_spyre._inductor.pass_utils import (
     is_topk,
     op_read_writes,
 )
+
+if TYPE_CHECKING:
+    from torch_spyre._inductor.cost_model import OpFeatures
 
 _T = TypeVar("_T")
 
@@ -276,6 +280,11 @@ class ComputeNode(OpNode):
     coarse_tile_local: CoarseTileLocal | Exception | None = field(
         default=None, kw_only=True
     )
+    # Set by the builder: the tilings the solve picks from for a span-overflow
+    # op, and the op's features over the solver's symbols, which the cost
+    # objective prices. None when there are none.
+    span_overflow_menu: tuple[TileSpec, ...] | None = field(default=None, kw_only=True)
+    features: "OpFeatures | None" = field(default=None, kw_only=True)
 
     @classmethod
     def matches(cls, op: Operation | Buffer) -> bool:

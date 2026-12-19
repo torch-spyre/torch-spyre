@@ -203,14 +203,14 @@ def test_a_bundle_names_its_buffers_after_the_boundary_rewrite(monkeypatch):
     Naming the ops by identity against the caller's features then missed and
     fell back to ``OpFeatures.name`` -- the op KIND ("sub"), not the buffer --
     for exactly the shape the dump exists to explain: several bundles reading
-    one graph input. The prices were right; only the names a reader joins on
-    were not.
+    one graph input. The bundles are named before they are priced
+    (``price_bundles``), so the rewrite cannot rename them.
 
     ``estimate_bundles`` is stubbed because the shape needs TWO bundles sharing
     a graph input, and the real scheduler is what decides that.
     """
     from torch_spyre._inductor import fusion
-    from torch_spyre._inductor.cost_model import ArgTraffic, OpFeatures, predict_bundles
+    from torch_spyre._inductor.cost_model import ArgTraffic, OpFeatures, bundle_members
 
     def reader(out, op_kind):
         return OpFeatures(
@@ -233,8 +233,8 @@ def test_a_bundle_names_its_buffers_after_the_boundary_rewrite(monkeypatch):
     features = {"buf0": reader("buf0", "amax"), "buf1": reader("buf1", "sub")}
     monkeypatch.setattr(fusion, "estimate_bundles", lambda ops: [[o] for o in ops])
 
-    named = [names for names, _ in predict_bundles(operations, features)]
-    assert named == [["buf0"], ["buf1"]], (
+    members = bundle_members(operations, features)
+    assert members == [["buf0"], ["buf1"]], (
         "the second bundle's op was renamed to its op kind by the rewrite"
     )
 

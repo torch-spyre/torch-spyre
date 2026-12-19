@@ -14,7 +14,7 @@ choose between two plans; see
 compiler consumes that report yet.
 
 The `cost_model.py` *module* is a different matter: the co-optimizer builds a symbolic
-`cost_expr` out of `predict_by_bundle`/`predict_bundles` and minimizes it, so the pricing this
+`cost_expr` out of `predict_by_bundle`/`price_bundles` and minimizes it, so the pricing this
 page describes does drive compilation on that path — it is how core divisions and LX residency
 get chosen. See [The co-optimizer](co_optimizer.md#cost-model) for how each
 solver consumes the expression, [Joint core-division + LX placement](sa_co_optimization.md#the-objective)

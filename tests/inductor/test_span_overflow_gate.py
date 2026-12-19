@@ -66,6 +66,7 @@ from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.optimizer.builder import Builder
+from torch_spyre._inductor.optimizer import builder as builder_module
 from torch_spyre._inductor.scratchpad import allocator as allocator_module
 from torch_spyre._inductor.optimizer.solver import ilp_solver_ortools
 from torch_spyre._inductor.scratchpad import coarse_tiling
@@ -923,6 +924,7 @@ def test_plan_allocation_passes_the_menus_to_the_candidates_and_the_solve():
     with (
         mock.patch.object(allocator_module, "validated_drain_plans"),
         mock.patch.object(Builder, "build_pass"),
+        mock.patch.object(builder_module, "price_nodes"),
         mock.patch.multiple(
             allocator,
             _determine_in_place_division_invariant=MagicMock(),
