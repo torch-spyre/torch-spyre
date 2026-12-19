@@ -25,6 +25,8 @@ class Restriction(Flag):
     # core
     ENCODED_K_UNSPLIT = auto()  # K stays unsplit when a port is QFP8WT or
     # STAGGERED_EA
+    QFP8WT_UNSPLIT = auto()  # a QFP8WT port's second stick dim and batch dims stay
+    # unsplit
 
 
 class PortFact(Flag):

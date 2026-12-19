@@ -21,7 +21,9 @@ which names it in the ``Unsupported`` error a conflict raises.
 """
 
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
+from sympy import Expr, Symbol
 from torch._inductor.ir import ComputedBuffer
 
 from torch_spyre._inductor.optimizer.division_frame import (
@@ -34,6 +36,9 @@ from torch_spyre._inductor.optimizer.hardware import SPYRE_V1, OpFactory
 from torch_spyre._inductor.optimizer.nodes import OpNode
 from torch_spyre._inductor.optimizer.steps import Restickify
 from torch_spyre._inductor.pass_utils import concretize_expr
+
+if TYPE_CHECKING:
+    from torch_spyre._inductor.work_division import TensorDep
 
 SplitRule = Callable[[OpNode | Restickify, DivisionFrame], ConstraintResult]
 
@@ -80,9 +85,64 @@ def qfp8wt_matmul_k_split_domains(
     )
 
 
+def _is_qfp8wt(td: "TensorDep") -> bool:
+    """Whether the frame lays ``td`` out as QFP8WT."""
+    return PortFact.QFP8WT in port_facts(td)
+
+
+def _qfp8wt_unsplittable_coords(td: "TensorDep") -> list[Expr]:
+    """The batch dims are returned too. Splitting one gives wrong results on
+    device: with a [2, 12, 128, 128] weight written by qfp8wt in 12 head slices
+    and read by batchmatmulfp8 in 4, only the first head of each read slice is
+    correct, while the same graph on one core is exact.
+
+    TODO: this pin is a workaround. The fix is to adjust the strides to reflect
+    the 2D stick layout, which is not currently represented in the tensor's
+    device_size; that would make the per-core addressing correct and let the
+    pin be dropped.
+    """
+    if len(td.layout.size) <= 2:
+        return [td.device_coords[-2]]
+    return list(td.device_coords)
+
+
+def qfp8wt_split_domains(
+    node: OpNode | Restickify, frame: DivisionFrame
+) -> ConstraintResult:
+    """Restrict QFP8WT tensors' second stick dimension and batch dims to split=1.
+
+    QFP8WT uses a 2D stick layout (2x64 elements, 128 bytes); both stick dims
+    must stay atomic 128-byte units, so any iteration var indexing the second
+    stick coordinate of the matmul kernel tensor (second input) or the output
+    has the singleton legal domain ``{1}``. So does any var indexing one of the
+    tensor's batch dims (see ``_qfp8wt_unsplittable_coords``).
+    """
+    if not any(_is_qfp8wt(td) for td in frame.ports()):
+        return ConstraintResult()
+
+    allowed_splits: dict[Symbol, frozenset[int]] = {}
+
+    if len(frame.input_tds) > 1:
+        kernel_td = frame.input_tds[1]
+        if len(kernel_td.device_coords) > 1 and _is_qfp8wt(kernel_td):
+            for coord in _qfp8wt_unsplittable_coords(kernel_td):
+                for var in coord.free_symbols:
+                    if isinstance(var, Symbol):
+                        allowed_splits[var] = frozenset({1})
+
+    if len(frame.output_td.device_coords) > 1 and _is_qfp8wt(frame.output_td):
+        for coord in _qfp8wt_unsplittable_coords(frame.output_td):
+            for var in coord.free_symbols:
+                if isinstance(var, Symbol):
+                    allowed_splits[var] = frozenset({1})
+
+    return ConstraintResult(allowed_splits=allowed_splits)
+
+
 SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.PADDED_REDUCTION_UNSPLIT: coordinate_mask_blocked_vars,
     Restriction.ENCODED_K_UNSPLIT: qfp8wt_matmul_k_split_domains,
+    Restriction.QFP8WT_UNSPLIT: qfp8wt_split_domains,
 }
 
 

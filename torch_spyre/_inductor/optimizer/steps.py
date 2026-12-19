@@ -42,7 +42,9 @@ class Restickify(Step):
     and divided like a node's. It is a kernel, so the rules every kernel is held
     to hold for it too."""
 
-    RESTRICTIONS: ClassVar[Restriction] = Restriction.PADDED_REDUCTION_UNSPLIT
+    RESTRICTIONS: ClassVar[Restriction] = (
+        Restriction.PADDED_REDUCTION_UNSPLIT | Restriction.QFP8WT_UNSPLIT
+    )
 
 
 class RelayoutCharge(sympy.Function):

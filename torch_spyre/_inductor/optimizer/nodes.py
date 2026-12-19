@@ -44,7 +44,9 @@ class InputNode(OpNode):
 class ComputeNode(OpNode):
     """An op that runs as a Spyre kernel (a ``ComputedBuffer``)."""
 
-    RESTRICTIONS: ClassVar[Restriction] = Restriction.PADDED_REDUCTION_UNSPLIT
+    RESTRICTIONS: ClassVar[Restriction] = (
+        Restriction.PADDED_REDUCTION_UNSPLIT | Restriction.QFP8WT_UNSPLIT
+    )
 
     @classmethod
     def matches(cls, op: Operation | Buffer) -> bool:

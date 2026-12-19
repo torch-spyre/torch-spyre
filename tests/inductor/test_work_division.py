@@ -167,7 +167,6 @@ from torch_spyre._inductor.work_division_constraints import (
     overlapping_window_split_domains,
     padded_conv_spatial_blocked_vars,
     padded_pool_spatial_blocked_vars,
-    qfp8wt_split_domains,
     reduction_window_blocked_vars,
     restickify_padding_blocked_vars,
     topk_split_domains,
@@ -2980,9 +2979,10 @@ class TestCoordinateMaskBlockedVars(unittest.TestCase):
         factory = OpFactory(SPYRE_V1)
         node = factory.make(self._PLACEHOLDER_OP)
         self.assertIs(type(node), ComputeNode)
-        self.assertIn(flag, ComputeNode.RESTRICTIONS)
-        self.assertIn(flag, Restickify.RESTRICTIONS)
-        self.assertNotIn(flag, OpaqueNode.RESTRICTIONS)
+        for flag in (flag, Restriction.QFP8WT_UNSPLIT):
+            self.assertIn(flag, ComputeNode.RESTRICTIONS)
+            self.assertIn(flag, Restickify.RESTRICTIONS)
+            self.assertNotIn(flag, OpaqueNode.RESTRICTIONS)
 
     def test_conflict_names_the_rule_as_before(self):
         """The error a conflict raises names the rule as the old function did."""
@@ -3653,7 +3653,7 @@ class TestQfp8wtConstraints(unittest.TestCase):
             element_arrangement=ElementArrangement.QFP8WT,
         )
         ctx = _make_context(op, output_td, it_space={b: 4, m: 8, n: 128})
-        result = qfp8wt_split_domains(ctx)
+        result = _rule_result(Restriction.QFP8WT_UNSPLIT, ctx)
         restricted_vars = set(output_td.device_coords[-2].free_symbols)
         self.assertTrue(restricted_vars)
         for v in restricted_vars:
@@ -3669,7 +3669,7 @@ class TestQfp8wtConstraints(unittest.TestCase):
             element_arrangement=ElementArrangement.QFP8WT,
         )
         ctx = _make_context(op, output_td, it_space={b: 2, h: 12, k: 128, n: 128})
-        result = qfp8wt_split_domains(ctx)
+        result = _rule_result(Restriction.QFP8WT_UNSPLIT, ctx)
         # A QFP8WT tensor with batch dims is not split along any dim.
         self.assertEqual(
             result.allowed_splits,
@@ -3681,7 +3681,7 @@ class TestQfp8wtConstraints(unittest.TestCase):
         op = _computed_buffer((4, 8, 128), name="std_out")
         output_td = _tensor_dep("std_out", (4, 8, 128), (b, m, n))
         ctx = _make_context(op, output_td, it_space={b: 4, m: 8, n: 128})
-        result = qfp8wt_split_domains(ctx)
+        result = _rule_result(Restriction.QFP8WT_UNSPLIT, ctx)
         self.assertEqual(result.allowed_splits, {})
 
     def test_matmul_k_restricted_for_batchmatmulfp8_with_qfp8wt_kernel(self):
@@ -3776,7 +3776,7 @@ class TestCollectWorkDivisionConstraints(unittest.TestCase):
         rules = (
             Restriction.PADDED_REDUCTION_UNSPLIT,
             "conv_spatial_blocked_vars",
-            "qfp8wt_split_domains",
+            Restriction.QFP8WT_UNSPLIT,
             Restriction.ENCODED_K_UNSPLIT,
             "indirect_access_split_domains",
         )
