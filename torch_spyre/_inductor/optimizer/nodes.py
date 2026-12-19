@@ -237,7 +237,7 @@ def coarse_tile_local_of(op: ComputedBuffer) -> CoarseTileLocal | None:
     )
 
 
-@dataclass
+@dataclass(eq=False)
 class OpNode(Box):
     """A graph input or an op of the program, as the box of its output. Never
     instantiated: every node is a concrete subclass, which
@@ -247,13 +247,13 @@ class OpNode(Box):
     RESTRICTIONS: ClassVar[Restriction] = Restriction(0)
 
 
-@dataclass
+@dataclass(eq=False)
 class InputNode(OpNode):
     """A graph input. As a box it is the input's LX clone, so every use of it is
     a read (``first_use_is_read``)."""
 
 
-@dataclass
+@dataclass(eq=False)
 class ComputeNode(OpNode):
     """An op that runs as a Spyre kernel (a ``ComputedBuffer``)."""
 
@@ -305,7 +305,7 @@ class ComputeNode(OpNode):
         }
 
 
-@dataclass
+@dataclass(eq=False)
 class MatmulNode(ComputeNode):
     """A batched matmul: a reduction over K."""
 
@@ -322,7 +322,7 @@ class MatmulNode(ComputeNode):
         )
 
 
-@dataclass
+@dataclass(eq=False)
 class TopKNode(ComputeNode):
     """A top-k: the search axes stay whole, and the output K axis splits only to
     factors that leave a core few enough results."""
@@ -336,7 +336,7 @@ class TopKNode(ComputeNode):
         return isinstance(op, Operation) and is_topk(op)
 
 
-@dataclass
+@dataclass(eq=False)
 class ScanNode(ComputeNode):
     """A prefix scan (an ``ir.Scan``): it carries state along the dim it scans."""
 
@@ -370,7 +370,7 @@ def _write_index_syms(op: ComputedBuffer) -> frozenset[Symbol] | None:
     )
 
 
-@dataclass
+@dataclass(eq=False)
 class KeepByIndexNode(ComputeNode):
     """A keep_by_index or mask_by_index: it keeps the values at K selected
     indices along a search axis."""
@@ -563,7 +563,7 @@ def _padded_conv_vars(op: ComputedBuffer) -> frozenset[Symbol]:
     )
 
 
-@dataclass
+@dataclass(eq=False)
 class WindowedReductionNode(ComputeNode):
     """A pool or a convolution: a reduction over a kernel window that slides
     across the output's spatial dims."""
@@ -617,7 +617,7 @@ class WindowedReductionNode(ComputeNode):
         }
 
 
-@dataclass
+@dataclass(eq=False)
 class ReductionNode(ComputeNode):
     """A plain reduction: a ``Reduction`` of no kind with rules of its own (a
     matmul, top-k, keep_by_index, pool or conv), whose partial results across
@@ -651,7 +651,7 @@ class ReductionNode(ComputeNode):
         }
 
 
-@dataclass
+@dataclass(eq=False)
 class PointwiseNode(ComputeNode):
     """An elementwise op (an ``ir.Pointwise``), such as a copy between two
     layouts."""
@@ -677,7 +677,7 @@ class PointwiseNode(ComputeNode):
         return {**super().fields_from_ir(op), "direct_read": direct_read_of(op)}
 
 
-@dataclass
+@dataclass(eq=False)
 class OpaqueNode(OpNode):
     """An op that is no ``ComputedBuffer`` (an extern kernel, a fallback): the
     solve has no kernel to divide, and its output has no device size."""

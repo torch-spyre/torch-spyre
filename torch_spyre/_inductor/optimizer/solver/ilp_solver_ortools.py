@@ -27,7 +27,7 @@ constraint model over :class:`Box`es:
   same per-core slicing as *every* consumer's, using the precomputed
   ``division_pairs`` on the ``parents()`` (producer/consumer) edges; a
   buffer with no consumer, or a consumer with no compatible pair, can never
-  reside (``_CoreDivisionBufferWithCpVars.constrain_residency``).
+  reside (``_BoxVars.constrain_residency``).
 * **Placement** is a global ``AddNoOverlap2D`` over optional rectangles
   (``[start_time, end_time) x [offset, offset + eff_size)``, present iff
   resident). In-place reuse (``in_place`` -> per-edge ``merge_vars``) is
@@ -104,16 +104,16 @@ footprint is the buffer's ``size`` and the solve reduces to minimising HBM
 traffic under the 2D no-overlap with in-place reuse. Residency is then gated
 only by capacity and by the allocator's own ``residency_reason`` bars (which
 both paths honour, since that field lives on the base buffer). That
-specialisation lives on the buffer wrappers (``_LifetimeBufferWithCpVars`` and
-its joint subclass ``_CoreDivisionBufferWithCpVars``), so the solver methods
-below are written once against whichever wrapper ``_wrap`` chose.
+specialisation lives on each box's variable record (``_BoxVars``), which
+branches on whether the box carries candidate divisions, so the solver methods
+below are written once against it.
 """
 
 from __future__ import annotations
 
 import logging
 import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import cache
 from typing import (
     TYPE_CHECKING,
@@ -162,6 +162,7 @@ from torch_spyre._inductor.optimizer.solver.plan_solver import (
     _check_in_place_relationships,
 )
 from torch_spyre._inductor.optimizer.steps import Relayout
+from torch_spyre._inductor.optimizer.tiling import TileSpec
 from torch_spyre._inductor import config, timing_recorder
 from torch_spyre._inductor.pass_counters import (
     COUNTERS,
@@ -171,7 +172,6 @@ from torch_spyre._inductor.pass_counters import (
     CPSAT_TABLE_ENTRIES,
     CPSAT_VARIABLES,
 )
-from torch_spyre._inductor.optimizer.tiling import TileSpec
 from torch_spyre._inductor.optimizer.symbols import Sym
 
 __all__ = ["CpSatLayoutSolver"]
@@ -200,7 +200,7 @@ _Bound = Union[int, "cp_model.IntVar"]
 class _PlacementUnit:
     """A connected component of in-place-merged buffers placed as one block."""
 
-    members: list[str]
+    members: list[Box]
     footprint: int
     start_time: int
     end_time: int
@@ -214,50 +214,55 @@ class _TilingGroups:
 
     # Loop group id per tileable op. Two ops share a nest exactly when their
     # ids agree; ids are only comparable within one segment.
-    group: dict[str, "cp_model.IntVar"]
+    group: dict[Box, "cp_model.IntVar"]
     # Segment index per tileable op: a maximal stretch of tileable ops at
     # consecutive positions. Ops in different segments never share a nest, and
     # an op with no entry can never be tiled.
-    segment: dict[str, int]
+    segment: dict[Box, int]
     # Each segment's ops in op order: the longest nest they could form.
-    runs: list[list[str]]
+    runs: list[list[Box]]
     # Per op except a run's first: true iff it shares its predecessor's nest.
-    joined: dict[str, "cp_model.IntVar"]
+    joined: dict[Box, "cp_model.IntVar"]
 
 
-def _tilings(sb: _LifetimeBufferWithCpVars) -> dict[TileSpec, int]:
+# A box's consumers in the residency gate: per parent, each child that reads it
+# with the read's ``division_pairs``.
+_Children = dict[Box, list[tuple[Box, list[tuple[int, int]]]]]
+
+
+def _tilings(sb: "_BoxVars") -> dict[TileSpec, int]:
     """The distinct tilings of ``sb``'s divisions, each to its index in menu
     order."""
-    distinct = dict.fromkeys(cd.tiling for cd in sb.buffer.core_divisions)
+    distinct = dict.fromkeys(cd.tiling for cd in sb.box.core_divisions)
     return {tiling: i for i, tiling in enumerate(distinct)}
 
 
 def _tiling_index(
     model: "cp_model.CpModel",
-    sb: _LifetimeBufferWithCpVars,
+    sb: "_BoxVars",
     tilings: dict[TileSpec, int],
-    cache: dict[str, "cp_model.IntVar"],
+    cache: dict[Box, "cp_model.IntVar"],
 ) -> "cp_model.IntVar":
     """The index in ``tilings`` of the tiling ``sb``'s chosen division carries,
-    made once per buffer and kept in ``cache``."""
-    var = cache.get(sb.name)
+    made once per box and kept in ``cache``."""
+    var = cache.get(sb.box)
     if var is None:
         var = model.new_int_var(0, len(tilings) - 1, f"tiling_{sb.name}")
         model.add_element(
             sb.division,
-            [tilings[cd.tiling] for cd in sb.buffer.core_divisions],
+            [tilings[cd.tiling] for cd in sb.box.core_divisions],
             var,
         )
-        cache[sb.name] = var
+        cache[sb.box] = var
     return var
 
 
 def _misread(
     model: "cp_model.CpModel",
-    producer: _LifetimeBufferWithCpVars,
-    consumer: _LifetimeBufferWithCpVars,
+    producer: "_BoxVars",
+    consumer: "_BoxVars",
     reads: "TileReads",
-    tiling_index: dict[str, "cp_model.IntVar"],
+    tiling_index: dict[Box, "cp_model.IntVar"],
 ) -> Optional[Union["cp_model.IntVar", Literal[True]]]:
     """Whether ``consumer`` reads ``producer`` out of step with its tiles under
     the tilings their divisions choose: ``None`` if never, ``True`` if always,
@@ -302,17 +307,15 @@ def _chose_a_tiling(buffer: Box) -> bool:
 
 
 def _op_readers(
-    children_of: dict[str, list[tuple[str, list[tuple[int, int]]]]],
-    tensors: dict[str, "_LifetimeBufferWithCpVars"],
-    name: str,
-) -> list[tuple[str, list[tuple[int, int]]]]:
-    """``name``'s consumers that are operations. A relayout copy lists the
+    children_of: _Children, box: Box
+) -> list[tuple[Box, list[tuple[int, int]]]]:
+    """``box``'s consumers that are operations. A relayout copy lists the
     buffer it would copy as its parent too, but it is an option the solve may
     leave unused, not a reader the buffer has to serve."""
     return [
         (child, pairs)
-        for child, pairs in children_of.get(name, [])
-        if not isinstance(tensors[child].buffer, Relayout)
+        for child, pairs in children_of.get(box, [])
+        if not isinstance(child, Relayout)
     ]
 
 
@@ -333,7 +336,7 @@ class _Slots:
         return 2 * end_time - 1
 
     @staticmethod
-    def horizon(tensors: dict[str, "_LifetimeBufferWithCpVars"]) -> int:
+    def horizon(tensors: dict[Box, "_BoxVars"]) -> int:
         """A slot no lifetime reaches: past the last buffer's end and one copy."""
         return max(_Slots.end_slot(sb.end_time) for sb in tensors.values()) + 2
 
@@ -365,41 +368,52 @@ def _table_entries(model: "cp_model.CpModel") -> int:
     return entries
 
 
-@dataclass
-class _LifetimeBufferWithCpVars:
-    """A :class:`Box` bundled with the CP-SAT variables the
-    solver creates for it, so one object flows through the solve instead of a
-    buffer list shadowed by a parallel ``name -> {var}`` dict.
+class _BoxVars:
+    """The CP-SAT variables the solve creates for one :class:`Box`, and the
+    pieces of the model that depend on the box alone, so the solver methods
+    take one record per box instead of a box shadowed by a ``name -> {var}``
+    dict.
 
-    This is the *placement-only* wrapper backing :meth:`plan_layout`: the
-    buffer's core division is already fixed upstream, so its footprint is the
-    constant ``size`` (which the 2D no-overlap and capacity constraints accept
-    wherever a var would go) and there is no division to choose. Every
-    division-aware hook below is therefore a no-op or a fixed-size answer;
-    :class:`_CoreDivisionBufferWithCpVars` overrides them to add the joint
-    core-division model. Keeping the hooks on the wrapper is what lets ``_run``
-    and its helpers serve both entry points unchanged.
-
-    The buffer spans ``[buffer.start_time, buffer.end_time)``; the vars encode
+    The box spans ``[box.start_time, box.end_time)``; the variables encode
     where (``offset``) and whether (``in_buffer``) it resides in LX.
-    ``merge_vars`` maps each in-place parent name to the merge bool for that
+    ``merge_vars`` maps each in-place parent to the merge bool for that
     parent->this edge.
 
-    CP-SAT variables must be created against a model, so this wrapper takes the
-    model and the unit capacity ``M`` and creates only the variables here; the
-    constraints tying them together are added by the solver methods."""
+    A box with no candidate divisions is *placement-only*: its core division
+    is fixed upstream, so its footprint is the constant size (which the 2D
+    no-overlap and capacity constraints accept wherever a var would go) and
+    there is no division to choose. Every division-aware piece below is then a
+    no-op or a fixed-size answer. A box with candidate divisions also gets the
+    variables for its chosen division (``division``), the per-core footprint
+    that division implies (``eff_size``) and its total core usage (``cores`` =
+    ``cores_used``, including any reduction-axis split), and with them the
+    slicing-match residency gate, the division gate on an in-place merge and
+    the edge-counted spill cost. Branching here is what lets ``_run`` and its
+    helpers serve both entry points unchanged.
 
-    buffer: Box
-    model: "cp_model.CpModel"
-    capacity_units: int
+    The solve works in alignment-sized units, so every offset it picks is
+    aligned: ``size_units`` is the box's size in them, and every size below is
+    in them but the one :meth:`per_core_size` names.
 
-    def __post_init__(self):
-        b = self.buffer
-        m = self.model
-        M = self.capacity_units
+    CP-SAT variables must be created against a model, so the record takes the
+    model and the unit capacity ``M`` and creates only the variables, in one
+    fixed order per box; the constraints tying them together are added by the
+    solver methods."""
+
+    def __init__(
+        self,
+        box: Box,
+        model: "cp_model.CpModel",
+        capacity_units: int,
+        alignment: int,
+    ) -> None:
+        self.box = b = box
+        self.model = m = model
+        M = capacity_units
         self.name = b.name
         self.start_time = b.start_time
         self.end_time = b.end_time
+        self.size_units = ceil_div(b.size, alignment)
 
         self.in_buffer = m.new_bool_var(f"in_buffer_{b.name}")
         # offset domain [0, M-1]; the resident => offset+eff_size<=M bound is
@@ -407,26 +421,33 @@ class _LifetimeBufferWithCpVars:
         self.offset = m.new_int_var(0, max(0, M - 1), f"off_{b.name}")
         # Fixed footprint -- no division to pick, so a constant stands in for
         # the joint solver's eff_size var.
-        self.eff_size: object = b.size
-        # Bytes a copy of the full buffer moves to HBM, a constant here; the
-        # joint subclass makes it follow the division when an uneven tiling
-        # pads the buffer (``Box.padded_size``).
-        self.copy_size: object = b.size
+        self.eff_size: object = self.size_units
+        # Units a copy of the full buffer moves to HBM, a constant here; the
+        # joint model makes it follow the division when an uneven tiling
+        # pads the buffer (:meth:`padded_size`).
+        self.copy_size: object = self.size_units
         # Nothing to parallelise without candidate divisions; ``_run`` skips
         # the parallelism step when no buffer offers a core-usage term.
-        self.cores = None
+        self.cores: Any = None
         self.merge_vars = {
-            edge.parent.name: m.new_bool_var(f"merge_{edge.parent.name}_{b.name}")
+            edge.parent: m.new_bool_var(f"merge_{edge.parent.name}_{b.name}")
             for edge in b.in_place
         }
-        self.core_cost = None
-        # Relayout state (populated only by the joint subclass; kept here so
+        self.core_cost: Any = None
+        # Relayout state (populated only by the joint model; kept here so
         # every solver method can iterate uniformly). Per parent this buffer
-        # could read through a relayout copy: the (served literal, copy wrapper)
+        # could read through a relayout copy: the (served literal, copy record)
         # pairs minted in constrain_residency. A served literal means "this
         # consumer reads the parent from that copy", which pins the division
         # pair and requires the copy resident.
-        self.relayout_reads: dict[str, list[tuple[Any, Any]]] = {}
+        self.relayout_reads: dict[Box, list[tuple[Any, _BoxVars]]] = {}
+        # For a relayout copy only: the record of the box it copies, when that
+        # box is in this solve (``_relayout_copies``), and the served literals
+        # of the consumer edges it can carry, filled by the sources'
+        # constrain_residency and consumed by _constrain_relayout_copies ("a
+        # resident copy serves someone").
+        self.source: Optional[_BoxVars] = None
+        self.serves: list[Any] = []
         # The (start, end) in slots the placement model gave this buffer's box,
         # set by ``_add_no_overlap_2d``.
         self.slot_span: Optional[tuple[_Bound, _Bound]] = None
@@ -458,7 +479,7 @@ class _LifetimeBufferWithCpVars:
         # Per reader: true iff the reader takes the copied-out full buffer from
         # HBM instead of this buffer's tile. That waives the division match a
         # resident buffer owes the reader and lets it free LX before the read.
-        self.via_full: dict[str, cp_model.IntVar] = {}
+        self.via_full: dict[Box, cp_model.IntVar] = {}
         # Slot at which the buffer frees its LX space, set by
         # ``_add_lifetime_ends`` when a tiling can change its lifetime: a tiled
         # buffer can free early, and one read inside a nest stays to its end.
@@ -467,83 +488,18 @@ class _LifetimeBufferWithCpVars:
         # ``_add_lifetime_ends`` when a tiled op reads it: a clone hoisted to
         # the nest entry is written before the nest's first op.
         self.start: Optional[cp_model.IntVar] = None
+        if b.core_divisions:
+            self._add_division_vars()
 
-    # -- producer/consumer edges (joint model only; none when division-fixed) --
-    @property
-    def parents(self) -> list[DataEdge]:
-        return []
-
-    # ------------------------------ residency ------------------------------
-    def spill_cost(self) -> int:
-        """Differential HBM traffic a spill adds over residency: the reads
-        residency would have served from LX plus the producer's write, which
-        residency turns into a free LX write. A graph input has no producer write
-        to save; a graph output's write-out is unavoidable either way, so it too
-        cancels. Both cases are exactly ``boundary != Intermediate`` -- for a
-        box with no candidate divisions, whose boundary the placement path
-        does not track, ``first_use_is_read`` marks the same distinction for
-        inputs.
-
-        The reads residency serves are ``residency_reads``: each read once per
-        time it is transferred over its loop nest, without an input's clone-in,
-        which pinning cannot avoid."""
-        b = self.buffer
-        is_intermediate = (
-            b.boundary == BufferType.Intermediate
-            if b.core_divisions
-            else not b.first_use_is_read
-        )
-        reads_served = b.residency_reads
-        # TODO(#7242): a spilled K-tiled partial result is written once per
-        # trip, ``T`` times, but this prices one write. So under the ladder a K
-        # tiling looks ``T - 1`` writes cheaper than it is.
-        return (reads_served + (1 if is_intermediate else 0)) * b.size
-
-    def constrain_residency(self, model, kids, bufs, copies) -> None:
-        """Placement-only: any buffer may reside, so there is no slicing gate."""
-
-    def constrain_merge(self, model, parent: "_LifetimeBufferWithCpVars", edge) -> None:
-        """Extra conditions on an active in-place merge. None when the division
-        is fixed: ``_check_in_place_relationships`` already checks the child
-        fits in the parent's slot."""
-
-    # ------------------------------- extract -------------------------------
-    def footprint(self, solver: "cp_model.CpSolver") -> int:
-        return self.buffer.size
-
-    def record_division(self, solver: "cp_model.CpSolver") -> None:
-        """Write the chosen division back onto the buffer (nothing to record
-        when the division is fixed)."""
-
-    def decision_variables(self) -> list:
-        """The CP-SAT variables that define this buffer's plan. The LX offset is
-        left out: no objective prices an address, so every legal shift of a
-        resident buffer would read as a tie."""
-        served = [lit for reads in self.relayout_reads.values() for lit, _ in reads]
-        return [self.in_buffer, *self.merge_vars.values(), *served]
-
-
-@dataclass
-class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars):
-    """The joint-model wrapper: a box with candidate core divisions, plus the
-    vars for its chosen core division (``division``), the per-core footprint that
-    division implies (``eff_size``) and its total core usage (``cores`` =
-    ``cores_used``, including any reduction-axis split).
-
-    On top of the base placement vars it supplies the division-aware pieces of
-    the model: the slicing-match residency gate, the division gate on an
-    in-place merge, and the edge-counted spill cost."""
-
-    def __post_init__(self):
-        super().__post_init__()
-        b = self.buffer
+    def _add_division_vars(self) -> None:
+        b = self.box
         m = self.model
 
         # Per-core LX footprint under each division: the output partition AND any
         # coarse tiling shrink it (a tiled op keeps only one tile resident at a
         # time), mirroring ``Box.min_footprint``. Pricing tiling
         # here is what lets the residency objective prefer a tiled candidate.
-        per_core = [b.per_core_size(i) for i in range(len(b.core_divisions))]
+        per_core = [self.per_core_size(i) for i in range(len(b.core_divisions))]
         # Total cores the op runs on under each division -- includes any
         # reduction-axis split, so a reduction-parallel division counts its full
         # parallelism (``output_partition`` alone would score it as 1 core).
@@ -557,10 +513,6 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars):
         core_cost = [
             sum(split**2 for split in cd.splits.values()) for cd in b.core_divisions
         ]
-        # For a relayout copy only: the served literals of the consumer edges
-        # it can carry, filled by the sources' constrain_residency and consumed
-        # by _constrain_relayout_copies ("a resident copy serves someone").
-        self.serves: list[Any] = []
         self.cores_used = cores_used
         if len(b.core_divisions) == 1:
             # Nothing to choose: bind every division-derived quantity as a
@@ -589,7 +541,7 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars):
                 dim: b.padding(dim, only.tiling) for dim in Sym.paddings(b)
             }
             self.cp_paddings_raw = {dim: [v] for dim, v in self.cp_paddings.items()}
-            self.copy_size = b.padded_size(only.tiling)
+            self.copy_size = self.padded_size(only.tiling)
             true, false = m.new_constant(1), m.new_constant(0)
             self.division_is = lambda i: true if i == 0 else false
             return
@@ -640,9 +592,9 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars):
         self.cp_paddings = cp_paddings
         self.cp_paddings_raw = cp_paddings_raw
 
-        # The full buffer's bytes under each division: an uneven tiling pads it,
+        # The full buffer's units under each division: an uneven tiling pads it,
         # and a copy of it out to HBM moves the padding too (_cut_traffic_terms).
-        sizes = [b.padded_size(cd.tiling) for cd in b.core_divisions]
+        sizes = [self.padded_size(cd.tiling) for cd in b.core_divisions]
         if min(sizes) == max(sizes):
             self.copy_size = sizes[0]
         else:
@@ -666,16 +618,69 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars):
         self.model.add(self.division != i).only_enforce_if(lit.Not())
         return lit
 
+    # ------------------------------- sizes --------------------------------
+    def per_core_size(self, division: int) -> int:
+        """:meth:`Box.per_core_size` as this model has always computed it, which
+        mixes units: ``size_units`` divided down on an evenly tiled division, but
+        the box's ``tile_sizes`` entry, which is in bytes, on an unevenly tiled
+        one. The model has priced an uneven tile's footprint in bytes since
+        uneven tilings were added; it is kept so the solve, and so the plan, do
+        not change while the model moves onto the graph."""
+        cd = self.box.core_divisions[division]
+        if cd.tiling in self.box.tile_sizes:
+            return ceil_div(self.box.tile_sizes[cd.tiling], cd.output_partition)
+        return ceil_div(
+            self.size_units, cd.output_partition * cd.tiling.output_tile_count
+        )
+
+    def padded_size(self, tiling: TileSpec) -> int:
+        """:meth:`Box.padded_size` in units: ``size_units`` grown along each dim
+        ``tiling`` pads, rounded up."""
+        size = self.size_units
+        for dim, (_, device) in self.box.padded_extents.items():
+            padded = self.box.padded_extent(dim, tiling)
+            if padded != device:
+                size = ceil_div(size * padded, device)
+        return size
+
+    # -- producer/consumer edges (none when the division is fixed) --
     @property
     def parents(self) -> list[DataEdge]:
-        return self.buffer.parents()
+        return self.box.parents() if self.box.core_divisions else []
+
+    # ------------------------------ residency ------------------------------
+    def spill_cost(self) -> int:
+        """Differential HBM traffic a spill adds over residency: the reads
+        residency would have served from LX plus the producer's write, which
+        residency turns into a free LX write. A graph input has no producer write
+        to save; a graph output's write-out is unavoidable either way, so it too
+        cancels. Both cases are exactly ``boundary != Intermediate`` -- for a
+        box with no candidate divisions, whose boundary the placement path
+        does not track, ``first_use_is_read`` marks the same distinction for
+        inputs.
+
+        The reads residency serves are ``residency_reads``: each read once per
+        time it is transferred over its loop nest, without an input's clone-in,
+        which pinning cannot avoid."""
+        b = self.box
+        is_intermediate = (
+            b.boundary == BufferType.Intermediate
+            if b.core_divisions
+            else not b.first_use_is_read
+        )
+        reads_served = b.residency_reads
+        # TODO(#7242): a spilled K-tiled partial result is written once per
+        # trip, ``T`` times, but this prices one write. So under the ladder a K
+        # tiling looks ``T - 1`` writes cheaper than it is.
+        return (reads_served + (1 if is_intermediate else 0)) * self.size_units
 
     def constrain_residency(self, model, kids, bufs, copies) -> None:
-        """Slicing-consistency gate: a resident buffer's division must match
+        """Slicing-consistency gate: a resident box's division must match
         *every* consumer's division under the edges' ``division_pairs``, or
-        the consumer must read it through a resident relayout copy.
+        the consumer must read it through a resident relayout copy. A
+        placement-only box may always reside, so it has no gate.
 
-        ``via_full`` exempts a consumer that reads this buffer's copied-out
+        ``via_full`` exempts a consumer that reads this box's copied-out
         full buffer: that buffer is in HBM, so the consumer puts no demand on
         how the tile is sliced.
 
@@ -687,26 +692,28 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars):
         correctly if it slips through: ``_gate_divisions`` forces ``in_buffer``
         false when the pair list is empty.
 
-        ``copies`` maps a relayout group key to the wrapper of its
+        ``copies`` maps a relayout group key to the record of its
         ``Relayout``. For each consumer edge with priced candidates
         on a group that has a copy in this solve, a *served* literal says "the
-        consumer reads this buffer from that copy": it pins the division pair
+        consumer reads this box from that copy": it pins the division pair
         to one the candidates list (``_gate_divisions`` over the group's
         pairs) and requires the copy resident. The gate then relaxes to
         "match or served". The served literals are recorded on the consumer
         (``relayout_reads``) for extraction and on the copy's tally for the
         "a resident copy serves someone" constraint."""
+        if not self.box.core_divisions:
+            return
         for child, compatible in kids:
             child_w = bufs[child]
             served: list = []
             by_group: dict[tuple[str, int], list] = {}
-            read = child_w.buffer.read_of(self.name)
+            read = child.read_of(self.name)
             for candidate in () if read is None else read.relayouts:
                 if candidate.group_key in copies:
                     by_group.setdefault(candidate.group_key, []).append(candidate)
             for key, candidates in sorted(by_group.items()):
                 copy_w = copies[key]
-                lit = model.new_bool_var(f"served_{self.name}__{child}__g{key[1]}")
+                lit = model.new_bool_var(f"served_{self.name}__{child.name}__g{key[1]}")
                 _gate_divisions(
                     model,
                     [(c.source_division, c.consumer_division) for c in candidates],
@@ -716,9 +723,9 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars):
                 )
                 model.add_implication(lit, copy_w.in_buffer)
                 served.append(lit)
-                child_w.relayout_reads.setdefault(self.name, []).append((lit, copy_w))
+                child_w.relayout_reads.setdefault(self.box, []).append((lit, copy_w))
                 copy_w.serves.append(lit)
-            # A consumer outside this tiled buffer's nest reads the copied-out
+            # A consumer outside this tiled box's nest reads the copied-out
             # full buffer in HBM, not the tile, so its edge puts no division
             # demand on the tile (``via_full``; None when it cannot be tiled).
             exempt = self.via_full.get(child)
@@ -727,7 +734,7 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars):
                     model, compatible, self.division, child_w.division, self.in_buffer
                 )
                 continue
-            match_lit = model.new_bool_var(f"match_{self.name}__{child}")
+            match_lit = model.new_bool_var(f"match_{self.name}__{child.name}")
             _gate_divisions(
                 model, compatible, self.division, child_w.division, match_lit
             )
@@ -736,13 +743,18 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars):
                 ways.append(exempt)
             model.add_bool_or(ways).only_enforce_if(self.in_buffer)
 
-    def constrain_merge(self, model, parent, edge) -> None:
+    def constrain_merge(self, model, parent: "_BoxVars", edge) -> None:
         """An active merge means the child reuses the parent's exact per-core
         storage, so their chosen divisions must have equal per-core footprints
         and must induce the same per-core slicing of that storage (the
-        in-place edge's ``division_pairs``; no pairs => merge forbidden)."""
+        in-place edge's ``division_pairs``; no pairs => merge forbidden).
+        Nothing extra when the division is fixed:
+        ``_check_in_place_relationships`` already checks the child fits in the
+        parent's slot."""
+        if not self.box.core_divisions:
+            return
         model.add(self.eff_size == parent.eff_size).OnlyEnforceIf(edge)
-        read = next(e for e in self.buffer.in_place if e.parent.name == parent.name)
+        read = next(e for e in self.box.in_place if e.parent is parent.box)
         _gate_divisions(
             model,
             read.division_pairs or (),
@@ -751,14 +763,29 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars):
             edge,
         )
 
+    # ------------------------------- extract -------------------------------
     def footprint(self, solver: "cp_model.CpSolver") -> int:
-        return self.buffer.per_core_size(solver.Value(self.division))
-
-    def record_division(self, solver: "cp_model.CpSolver") -> None:
-        self.buffer.chosen_division = solver.Value(self.division)
+        if not self.box.core_divisions:
+            return self.size_units
+        return self.per_core_size(solver.Value(self.division))
 
     def decision_variables(self) -> list:
-        return [*super().decision_variables(), self.division]
+        """The CP-SAT variables that define this box's plan. The LX offset is
+        left out: no objective prices an address, so every legal shift of a
+        resident box would read as a tie."""
+        served = [lit for reads in self.relayout_reads.values() for lit, _ in reads]
+        division = [self.division] if self.box.core_divisions else []
+        return [self.in_buffer, *self.merge_vars.values(), *served, *division]
+
+
+@dataclass
+class OrToolsModel:
+    """One solve's CP-SAT model: the model and each box's variable record, in
+    ``graph.boxes`` order, which is the order the records create their
+    variables in."""
+
+    cp: "cp_model.CpModel"
+    vars: dict[Box, _BoxVars]
 
 
 class CpSatLayoutSolver(CoreDivisionLayoutSolver):
@@ -856,29 +883,6 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             )
         return list(self._plan_layout_generic(cost_expr=cost_expr))
 
-    def _wrap(
-        self, model: "cp_model.CpModel", buffer: Box
-    ) -> _LifetimeBufferWithCpVars:
-        """Bundle a *copy* of ``buffer`` with its CP-SAT vars, scaled into the
-        alignment units the solver works in.
-
-        A buffer carrying enumerated core divisions gets the joint wrapper (its
-        ``size`` is the total device footprint, divided down by the chosen
-        division); anything else -- a box with nothing to choose from -- gets
-        the placement-only wrapper, whose footprint is ``size`` as given."""
-        units = ceil_div(buffer.size, self.alignment)
-        if buffer.core_divisions:
-            return _CoreDivisionBufferWithCpVars(
-                buffer=replace(buffer, size=units),
-                capacity_units=self._capacity_units,
-                model=model,
-            )
-        return _LifetimeBufferWithCpVars(
-            buffer=replace(buffer, size=units),
-            capacity_units=self._capacity_units,
-            model=model,
-        )
-
     def _plan_layout_generic(
         self,
         log_lx_usage: bool = False,
@@ -899,31 +903,27 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         # ``partition`` these out -- we still hand the barred buffers to the
         # model (they must stay available for slicing matching and in-place
         # chains) but pin them non-resident below, so we only need the reasons.
-        forced_reasons = dict(self.record_exclusions())
+        self.record_exclusions()
+        forced = {b: b.spill_reason for b in buffers if b.spill_reason is not None}
 
-        model = cp_model.CpModel()
-        # Solve on copies so we never mutate the caller's buffers.
-        working = {b.name: self._wrap(model, b) for b in buffers}
+        cp = cp_model.CpModel()
+        model = OrToolsModel(
+            cp,
+            {b: _BoxVars(b, cp, self._capacity_units, self.alignment) for b in buffers},
+        )
 
-        solved = self._run(model, working, forced_reasons, cost_expr=cost_expr)
+        self._run(model.cp, model.vars, forced, cost_expr=cost_expr)
 
-        # Copy the solved results back onto the caller's buffers. Offsets come
-        # back in alignment units (the solver works in aligned units), so scale
-        # the address to bytes on the way out.
+        # Surface a drop cause for every spilled buffer: the pre-solve forced
+        # reason when we have one, the untiled bar when the op stayed untiled,
+        # otherwise the solver chose to spill it.
         for b in buffers:
-            sb = solved[b.name]
-            b.address = None if sb.address is None else sb.address * self.alignment
-            # Surface a drop cause for every spilled buffer: the pre-solve forced
-            # reason when we have one, the untiled bar when the op stayed
-            # untiled, otherwise the solver chose to spill it.
-            reason = forced_reasons.get(b.name)
-            if reason is None and not _chose_a_tiling(sb):
+            reason = forced.get(b)
+            if reason is None and not _chose_a_tiling(b):
                 reason = b.untiled_bar
             b.spill_reason = (
-                (reason or _SOLVER_CHOSE_SPILL) if sb.address is None else None
+                (reason or _SOLVER_CHOSE_SPILL) if b.address is None else None
             )
-            if b.core_divisions:
-                b.chosen_division = sb.chosen_division
         return list(buffers)
 
     # ------------------------------------------------------------------
@@ -933,7 +933,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         self,
         model: "cp_model.CpModel",
         solver: "cp_model.CpSolver",
-        tensors: dict[str, _LifetimeBufferWithCpVars],
+        tensors: dict[Box, _BoxVars],
     ) -> bool:
         """Whether the optimum ``solver`` holds is the only one over the plan's
         decision variables (residency, merges, served relayouts and division,
@@ -971,7 +971,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         self,
         model: "cp_model.CpModel",
         solver: "cp_model.CpSolver",
-        tensors: dict[str, _LifetimeBufferWithCpVars],
+        tensors: dict[Box, _BoxVars],
         cost_expr: sympy.Expr,
         extra_ns: Optional["cp_model.LinearExprT"] = None,
     ) -> Optional["cp_model.CpSolverStatus"]:
@@ -983,17 +983,17 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         sym_map = {}
         buffer_map = {}
         for t in tensors.values():
-            sym_map[Sym.is_lx(t.buffer.name).name] = t.in_buffer
-            if not isinstance(t, _CoreDivisionBufferWithCpVars):
+            sym_map[Sym.is_lx(t.name).name] = t.in_buffer
+            if not t.box.core_divisions:
                 continue
-            # The division index itself, and the wrapper behind it for the
+            # The division index itself, and the record behind it for the
             # KroneckerDelta lowering (a table over candidates, e.g. the
             # relayout price, selects by identity rather than by split shape).
-            sym_map[Sym.division(t.buffer.name).name] = t.division
-            sym_map[f"_division_of_{Sym.division(t.buffer.name).name}"] = t
+            sym_map[Sym.division(t.name).name] = t.division
+            sym_map[f"_division_of_{Sym.division(t.name).name}"] = t
 
             product = []
-            for key, symbol in Sym.core_divs(t.buffer).items():
+            for key, symbol in Sym.core_divs(t.box).items():
                 assert isinstance(symbol, sympy.Symbol)
                 sym_map[symbol.name] = t.cp_core_divs[key]
                 buffer_map[symbol.name] = (t, t.cp_core_divs_raw[key])
@@ -1003,10 +1003,10 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             sym_map[symbol.name] = t.cores
             buffer_map[symbol.name] = (t, t.cores_used)
 
-            for key, symbol in Sym.tile_counts(t.buffer).items():
+            for key, symbol in Sym.tile_counts(t.box).items():
                 sym_map[symbol.name] = t.cp_tile_counts[key]
                 buffer_map[symbol.name] = (t, t.cp_tile_counts_raw[key])
-            for dim, symbol in Sym.paddings(t.buffer).items():
+            for dim, symbol in Sym.paddings(t.box).items():
                 sym_map[symbol.name] = t.cp_paddings[dim]
                 buffer_map[symbol.name] = (t, t.cp_paddings_raw[dim])
 
@@ -1082,8 +1082,8 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
     def _add_tiling(
         self,
         model: "cp_model.CpModel",
-        tensors: dict[str, _LifetimeBufferWithCpVars],
-        children_of: dict[str, list[tuple[str, list[tuple[int, int]]]]],
+        tensors: dict[Box, _BoxVars],
+        children_of: _Children,
     ) -> None:
         """The loop nests the chosen tilings form, as solver variables on the
         buffers (``loop_id``, ``tiled``, ``cut``, ``via_full``, ``nest_end``).
@@ -1123,43 +1123,43 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         a no-op.
         """
         UNTILED_ID = 0
-        divided = {name: sb for name, sb in tensors.items() if sb.buffer.core_divisions}
+        divided = {box: sb for box, sb in tensors.items() if box.core_divisions}
         # Tiled nests take ids from 1; 0 is the untiled nest.
         nest_ids: dict[tuple[int, ...], int] = {}
         for sb in divided.values():
-            for cd in sb.buffer.core_divisions:
+            for cd in sb.box.core_divisions:
                 if not cd.tiling.is_untiled:
                     nest_ids.setdefault(cd.tiling.level_counts, len(nest_ids) + 1)
         if not nest_ids:
             return
 
         max_id = len(nest_ids)
-        tiled: dict[str, cp_model.IntVar] = {}
-        for name, sb in divided.items():
+        tiled: dict[Box, cp_model.IntVar] = {}
+        for box, sb in divided.items():
             # Map each candidate in the buffer's division menu to its global
             # nest id, so ``loop_id`` follows the division the solve picks.
             ids = [
                 UNTILED_ID if cd.tiling.is_untiled else nest_ids[cd.tiling.level_counts]
-                for cd in sb.buffer.core_divisions
+                for cd in box.core_divisions
             ]
-            sb.loop_id = model.new_int_var(0, max_id, f"loop_id_{name}")
+            sb.loop_id = model.new_int_var(0, max_id, f"loop_id_{sb.name}")
             model.add_element(sb.division, ids, sb.loop_id)
-            is_tiled = model.new_bool_var(f"tiled_{name}")
+            is_tiled = model.new_bool_var(f"tiled_{sb.name}")
             model.add(sb.loop_id != UNTILED_ID).only_enforce_if(is_tiled)
             model.add(sb.loop_id == UNTILED_ID).only_enforce_if(is_tiled.negated())
-            sb.tiled = tiled[name] = is_tiled
+            sb.tiled = tiled[box] = is_tiled
 
         groups = self._add_tiling_groups(model, divided, tiled)
 
-        cuts: dict[str, cp_model.IntVar] = {}
-        for name, is_tiled in tiled.items():
-            sb = divided[name]
+        cuts: dict[Box, cp_model.IntVar] = {}
+        for box, is_tiled in tiled.items():
+            sb = divided[box]
             sb.k_tiled = self._k_tiled_literal(model, sb)
             diffs: list["cp_model.IntVar"] = []
             # A graph output is copied out whatever its consumers do.
-            unshareable = sb.buffer.boundary == BufferType.Output
-            seg = groups.segment.get(name)
-            for child, pairs in _op_readers(children_of, tensors, name):
+            unshareable = box.boundary == BufferType.Output
+            seg = groups.segment.get(box)
+            for child, pairs in _op_readers(children_of, box):
                 # A consumer with no divisions of its own (placement-only), or
                 # one an untileable op separates from this buffer, can never
                 # share its nest, so reading it is always a cut.
@@ -1168,9 +1168,9 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                     if seg is not None:
                         sb.via_full[child] = is_tiled
                     continue
-                d = model.new_bool_var(f"apart_{name}_{child}")
-                model.add(groups.group[name] != groups.group[child]).only_enforce_if(d)
-                model.add(groups.group[name] == groups.group[child]).only_enforce_if(
+                d = model.new_bool_var(f"apart_{sb.name}_{child.name}")
+                model.add(groups.group[box] != groups.group[child]).only_enforce_if(d)
+                model.add(groups.group[box] == groups.group[child]).only_enforce_if(
                     d.negated()
                 )
                 _gate_divisions(
@@ -1182,25 +1182,25 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 # An untiled producer's group id also differs from its
                 # consumer's, but there is no full buffer then: the consumer
                 # reads the producer itself.
-                full = model.new_bool_var(f"via_full_{name}_{child}")
+                full = model.new_bool_var(f"via_full_{sb.name}_{child.name}")
                 model.add_bool_and([is_tiled, d]).only_enforce_if(full)
                 model.add_bool_or([is_tiled.negated(), d.negated()]).only_enforce_if(
                     full.negated()
                 )
                 sb.via_full[child] = full
 
-            cut = model.new_bool_var(f"cut_{name}")
+            cut = model.new_bool_var(f"cut_{sb.name}")
             if unshareable or not diffs:
                 # No modelled consumer that could share the nest: tiled => cut.
                 model.add(cut == is_tiled)
             else:
-                any_diff = model.new_bool_var(f"anydiff_{name}")
+                any_diff = model.new_bool_var(f"anydiff_{sb.name}")
                 model.add_max_equality(any_diff, diffs)
                 model.add_bool_and([is_tiled, any_diff]).only_enforce_if(cut)
                 model.add_bool_or(
                     [is_tiled.negated(), any_diff.negated()]
                 ).only_enforce_if(cut.negated())
-            sb.cut = cuts[name] = cut
+            sb.cut = cuts[box] = cut
             self._add_partial_reduction_cut_guard(model, sb)
 
         self._add_nest_ends(model, divided, groups, cuts)
@@ -1208,11 +1208,11 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
 
     @staticmethod
     def _k_tiled_literal(
-        model: "cp_model.CpModel", sb: _LifetimeBufferWithCpVars
+        model: "cp_model.CpModel", sb: _BoxVars
     ) -> Optional["cp_model.IntVar"]:
         """The literal "the chosen division tiles a reduction (K) axis", or
         ``None`` when no division on the menu does."""
-        flags = [int(not cd.tiling.is_clean) for cd in sb.buffer.core_divisions]
+        flags = [int(not cd.tiling.is_clean) for cd in sb.box.core_divisions]
         if not any(flags):
             return None
         k_tiled = model.new_bool_var(f"k_tiled_{sb.name}")
@@ -1221,7 +1221,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
 
     @staticmethod
     def _add_partial_reduction_cut_guard(
-        model: "cp_model.CpModel", sb: _LifetimeBufferWithCpVars
+        model: "cp_model.CpModel", sb: _BoxVars
     ) -> None:
         """A cut tile resides only under a division with no reduction split.
 
@@ -1230,7 +1230,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         each reduction group. The copy is a pointwise op that reads the tile
         core for core, so no division of its can read that layout.
         """
-        menu = sb.buffer.core_divisions
+        menu = sb.box.core_divisions
         if not any(cd.reduction_splits for cd in menu):
             return
         assert sb.cut is not None, "a tileable op has a cut literal"
@@ -1245,9 +1245,9 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
     @staticmethod
     def _add_nest_ends(
         model: "cp_model.CpModel",
-        divided: dict[str, _LifetimeBufferWithCpVars],
+        divided: dict[Box, _BoxVars],
         groups: _TilingGroups,
-        cuts: dict[str, "cp_model.IntVar"],
+        cuts: dict[Box, "cp_model.IntVar"],
     ) -> None:
         """Set ``nest_end`` on every tileable op: the slot its nest ends, after
         the last op joined to it and after that op's copy when it is cut.
@@ -1256,21 +1256,21 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         when the two are joined.
         """
         for run in groups.runs:
-            last_time = divided[run[-1]].buffer.uses[0]
+            last_time = run[-1].uses[0]
             horizon = _Slots.write_slot(last_time) + 2
-            following: Optional[_LifetimeBufferWithCpVars] = None
-            for name in reversed(run):
-                sb = divided[name]
-                own = _Slots.write_slot(sb.buffer.uses[0]) + 1
-                end = model.new_int_var(own, horizon, f"nest_end_{name}")
+            following: Optional[_BoxVars] = None
+            for box in reversed(run):
+                sb = divided[box]
+                own = _Slots.write_slot(box.uses[0]) + 1
+                end = model.new_int_var(own, horizon, f"nest_end_{sb.name}")
                 if following is None:
-                    model.add(end == own + cuts[name])
+                    model.add(end == own + cuts[box])
                 else:
                     model.add(end == following.nest_end).only_enforce_if(
-                        groups.joined[following.name]
+                        groups.joined[following.box]
                     )
-                    model.add(end == own + cuts[name]).only_enforce_if(
-                        groups.joined[following.name].negated()
+                    model.add(end == own + cuts[box]).only_enforce_if(
+                        groups.joined[following.box].negated()
                     )
                 sb.nest_end = end
                 following = sb
@@ -1278,27 +1278,27 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
     @staticmethod
     def _add_nest_starts(
         model: "cp_model.CpModel",
-        divided: dict[str, _LifetimeBufferWithCpVars],
+        divided: dict[Box, _BoxVars],
         groups: _TilingGroups,
     ) -> None:
         """Set ``nest_start`` on every tileable op: the write slot of the first
         op in its nest. Each run is walked forwards so an op takes its
         predecessor's start exactly when the two are joined."""
         for run in groups.runs:
-            first = _Slots.write_slot(divided[run[0]].buffer.uses[0])
-            previous: Optional[_LifetimeBufferWithCpVars] = None
-            for name in run:
-                sb = divided[name]
-                own = _Slots.write_slot(sb.buffer.uses[0])
-                start = model.new_int_var(first, own, f"nest_start_{name}")
+            first = _Slots.write_slot(run[0].uses[0])
+            previous: Optional[_BoxVars] = None
+            for box in run:
+                sb = divided[box]
+                own = _Slots.write_slot(box.uses[0])
+                start = model.new_int_var(first, own, f"nest_start_{sb.name}")
                 if previous is None:
                     model.add(start == own)
                 else:
                     model.add(start == previous.nest_start).only_enforce_if(
-                        groups.joined[name]
+                        groups.joined[box]
                     )
                     model.add(start == own).only_enforce_if(
-                        groups.joined[name].negated()
+                        groups.joined[box].negated()
                     )
                 sb.nest_start = start
                 previous = sb
@@ -1306,8 +1306,8 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
     @staticmethod
     def _add_tiling_groups(
         model: "cp_model.CpModel",
-        divided: dict[str, _LifetimeBufferWithCpVars],
-        tiled: dict[str, "cp_model.IntVar"],
+        divided: dict[Box, _BoxVars],
+        tiled: dict[Box, "cp_model.IntVar"],
     ) -> _TilingGroups:
         """The loop group each tileable op lands in, as solver variables.
 
@@ -1332,89 +1332,89 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         nest but not its tiles has no plan at all.
         """
         position = {
-            name: sb.buffer.uses[0]
-            for name, sb in divided.items()
-            if sb.buffer.uses
-            and not sb.buffer.first_use_is_read
-            and not isinstance(sb.buffer, Relayout)
-            and any(not cd.tiling.is_untiled for cd in sb.buffer.core_divisions)
+            box: box.uses[0]
+            for box in divided
+            if box.uses
+            and not box.first_use_is_read
+            and not isinstance(box, Relayout)
+            and any(not cd.tiling.is_untiled for cd in box.core_divisions)
         }
-        group: dict[str, "cp_model.IntVar"] = {}
-        segment: dict[str, int] = {}
-        runs: list[list[str]] = []
-        joined_to_prev: dict[str, "cp_model.IntVar"] = {}
+        group: dict[Box, "cp_model.IntVar"] = {}
+        segment: dict[Box, int] = {}
+        runs: list[list[Box]] = []
+        joined_to_prev: dict[Box, "cp_model.IntVar"] = {}
         # Per op except a run's first: true iff it runs its predecessor's nest,
         # tiled or not.
-        same_as_prev: dict[str, "cp_model.IntVar"] = {}
-        tiling_index: dict[str, "cp_model.IntVar"] = {}
+        same_as_prev: dict[Box, "cp_model.IntVar"] = {}
+        tiling_index: dict[Box, "cp_model.IntVar"] = {}
         segments = 0
-        prev: Optional[str] = None
-        for name, pos in sorted(position.items(), key=lambda item: item[1]):
+        prev: Optional[Box] = None
+        for box, pos in sorted(position.items(), key=lambda item: item[1]):
             if prev is None or pos != position[prev] + 1:
-                group[name] = model.new_constant(0)
-                segment[name] = segments
+                group[box] = model.new_constant(0)
+                segment[box] = segments
                 segments += 1
-                runs.append([name])
+                runs.append([box])
             else:
-                same = model.new_bool_var(f"samenest_{prev}_{name}")
-                loop_id, prev_loop_id = divided[name].loop_id, divided[prev].loop_id
-                is_tiled = tiled[name]
+                same = model.new_bool_var(f"samenest_{prev.name}_{box.name}")
+                loop_id, prev_loop_id = divided[box].loop_id, divided[prev].loop_id
+                is_tiled = tiled[box]
                 model.add(prev_loop_id == loop_id).only_enforce_if(same)
                 model.add(prev_loop_id != loop_id).only_enforce_if(same.negated())
-                same_as_prev[name] = same
+                same_as_prev[box] = same
                 breaks = CpSatLayoutSolver._misread_breaks(
-                    model, divided, runs[-1], name, same_as_prev, tiling_index
+                    model, divided, runs[-1], box, same_as_prev, tiling_index
                 )
-                joined = model.new_bool_var(f"joined_{prev}_{name}")
+                joined = model.new_bool_var(f"joined_{prev.name}_{box.name}")
                 lits = [same, is_tiled, *(brk.negated() for brk in breaks)]
                 model.add_bool_and(lits).only_enforce_if(joined)
                 model.add_bool_or([lit.negated() for lit in lits]).only_enforce_if(
                     joined.negated()
                 )
-                var = model.new_int_var(0, len(position), f"tile_group_{name}")
+                var = model.new_int_var(0, len(position), f"tile_group_{box.name}")
                 model.add(var == group[prev] + 1 - joined)
-                group[name] = var
-                segment[name] = segment[prev]
-                runs[-1].append(name)
-                joined_to_prev[name] = joined
-            prev = name
+                group[box] = var
+                segment[box] = segment[prev]
+                runs[-1].append(box)
+                joined_to_prev[box] = joined
+            prev = box
         return _TilingGroups(group, segment, runs, joined_to_prev)
 
     @staticmethod
     def _misread_breaks(
         model: "cp_model.CpModel",
-        divided: dict[str, _LifetimeBufferWithCpVars],
-        run: list[str],
-        name: str,
-        same_as_prev: dict[str, "cp_model.IntVar"],
-        tiling_index: dict[str, "cp_model.IntVar"],
+        divided: dict[Box, _BoxVars],
+        run: list[Box],
+        box: Box,
+        same_as_prev: dict[Box, "cp_model.IntVar"],
+        tiling_index: dict[Box, "cp_model.IntVar"],
     ) -> list["cp_model.IntVar"]:
-        """One literal per producer in ``run`` (the ops of ``name``'s segment
-        before it) that ``name`` may read out of step with its tiles. It is true
-        exactly when the producer is in ``name``'s stretch -- every op from the
-        producer through ``name`` runs one nest -- and the pair of tilings their
+        """One literal per producer in ``run`` (the ops of ``box``'s segment
+        before it) that ``box`` may read out of step with its tiles. It is true
+        exactly when the producer is in ``box``'s stretch -- every op from the
+        producer through ``box`` runs one nest -- and the pair of tilings their
         divisions choose is not read tile by tile (``TileReads``):
-        ``derive_tiling_groups`` starts a group at ``name`` then."""
+        ``derive_tiling_groups`` starts a group at ``box`` then."""
         breaks = []
         # Every read of one parent carries the same ``TileReads``.
         tile_reads = {
-            edge.parent.name: edge.tile_reads
-            for edge in divided[name].buffer.reads()
+            edge.parent: edge.tile_reads
+            for edge in box.reads()
             if edge.tile_reads is not None
         }
         for producer, reads in tile_reads.items():
             if producer not in run:
                 continue
             misread = _misread(
-                model, divided[producer], divided[name], reads, tiling_index
+                model, divided[producer], divided[box], reads, tiling_index
             )
             if misread is None:
                 continue
             stretch = [same_as_prev[op] for op in run[run.index(producer) + 1 :]]
-            lits = [*stretch, same_as_prev[name]]
+            lits = [*stretch, same_as_prev[box]]
             if misread is not True:
                 lits.append(misread)
-            brk = model.new_bool_var(f"misread_{producer}_{name}")
+            brk = model.new_bool_var(f"misread_{producer.name}_{box.name}")
             model.add_bool_and(lits).only_enforce_if(brk)
             model.add_bool_or([lit.negated() for lit in lits]).only_enforce_if(
                 brk.negated()
@@ -1425,7 +1425,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
     def _tile_count_terms(
         self,
         model: "cp_model.CpModel",
-        tensors: dict[str, _LifetimeBufferWithCpVars],
+        tensors: dict[Box, _BoxVars],
     ) -> list["cp_model.IntVar"]:
         """One int per buffer: the tile count of its chosen division's tiling.
 
@@ -1441,14 +1441,14 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         vanishes there.
         """
         terms = []
-        for name, sb in tensors.items():
-            divisions = sb.buffer.core_divisions
+        for sb in tensors.values():
+            divisions = sb.box.core_divisions
             if not divisions:
                 continue
             counts = [cd.tiling.tile_count for cd in divisions]
             if min(counts) == max(counts):
                 continue
-            var = model.new_int_var(min(counts), max(counts), f"tile_count_{name}")
+            var = model.new_int_var(min(counts), max(counts), f"tile_count_{sb.name}")
             model.add_element(sb.division, counts, var)
             terms.append(var)
         return terms
@@ -1456,8 +1456,8 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
     @staticmethod
     def _add_lifetime_ends(
         model: "cp_model.CpModel",
-        tensors: dict[str, _LifetimeBufferWithCpVars],
-        children_of: dict[str, list[tuple[str, list[tuple[int, int]]]]],
+        tensors: dict[Box, _BoxVars],
+        children_of: _Children,
     ) -> None:
         """Set ``end``, the slot a buffer stops holding its LX space, on every
         buffer whose lifetime depends on the tiling chosen.
@@ -1480,10 +1480,8 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         :meth:`_add_inplace_relaxation`).
         """
         horizon = _Slots.horizon(tensors)
-        for name, sb in tensors.items():
-            kids = [
-                tensors[child] for child, _ in _op_readers(children_of, tensors, name)
-            ]
+        for box, sb in tensors.items():
+            kids = [tensors[child] for child, _ in _op_readers(children_of, box)]
             read_by_a_nest = [kid for kid in kids if kid.nest_end is not None]
             if sb.nest_end is None and not read_by_a_nest:
                 # Neither this buffer nor any reader can be tiled, so no tiling
@@ -1492,33 +1490,33 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 continue
             untiled_end = _Slots.end_slot(sb.end_time)
             if sb.nest_end is None:
-                sb.end = model.new_int_var(untiled_end, horizon, f"end_{name}")
+                sb.end = model.new_int_var(untiled_end, horizon, f"end_{sb.name}")
                 for kid in read_by_a_nest:
                     # It is read again on every pass of the kid's nest.
                     model.add(sb.end >= kid.nest_end).only_enforce_if(kid.tiled)
-                if sb.buffer.first_use_is_read:
+                if box.first_use_is_read:
                     # An input clone may be hoisted to the entry of the nest
                     # that reads it, so its slot is held from the nest's start.
                     # Defense in depth: today a resident clone forces its readers
                     # untiled (``_views_for_divs``), so this never binds.
                     untiled_start = _Slots.write_slot(sb.start_time)
-                    sb.start = model.new_int_var(0, untiled_start, f"start_{name}")
+                    sb.start = model.new_int_var(0, untiled_start, f"start_{sb.name}")
                     for kid in read_by_a_nest:
                         model.add(sb.start <= kid.nest_start).only_enforce_if(kid.tiled)
                 continue
             assert sb.tiled is not None, "a tileable op has a tiled literal"
             untiled = sb.tiled.negated()
-            written = _Slots.write_slot(sb.buffer.uses[0])
-            sb.end = model.new_int_var(written + 1, horizon, f"end_{name}")
+            written = _Slots.write_slot(box.uses[0])
+            sb.end = model.new_int_var(written + 1, horizon, f"end_{sb.name}")
             model.add(sb.end >= untiled_end).only_enforce_if(untiled)
             # The copy op runs in the slot right after the write.
             model.add(sb.end >= written + 2).only_enforce_if(sb.cut)
             for kid in kids:
-                if not kid.buffer.uses or kid.buffer.first_use_is_read:
+                if not kid.box.uses or kid.box.first_use_is_read:
                     continue
-                read = _Slots.write_slot(kid.buffer.uses[0]) + 1
+                read = _Slots.write_slot(kid.box.uses[0]) + 1
                 model.add(sb.end >= read).only_enforce_if(
-                    sb.via_full[kid.name].negated()
+                    sb.via_full[kid.box].negated()
                 )
             for kid in read_by_a_nest:
                 model.add(sb.end >= kid.nest_end).only_enforce_if([kid.tiled, untiled])
@@ -1526,8 +1524,8 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
     @staticmethod
     def _cut_traffic_terms(
         model: "cp_model.CpModel",
-        tensors: dict[str, _LifetimeBufferWithCpVars],
-        children_of: dict[str, list[tuple[str, list[tuple[int, int]]]]],
+        tensors: dict[Box, _BoxVars],
+        children_of: _Children,
     ) -> list[cp_model.LinearExprT]:
         """HBM traffic a cut adds on top of each buffer's own spill cost.
 
@@ -1565,14 +1563,14 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             return moved
 
         terms: list[cp_model.LinearExprT] = []
-        for name, sb in tensors.items():
+        for box, sb in tensors.items():
             cut = sb.cut
             if cut is None or sb.nest_end is None:
                 continue  # never tiled, so never cut
-            b = sb.buffer
-            kids = [child for child, _ in _op_readers(children_of, tensors, name)]
-            is_intermediate = b.boundary == BufferType.Intermediate
-            unmodelled = max(0, b.read_count - len(kids))
+            name, size = sb.name, sb.size_units
+            kids = [child for child, _ in _op_readers(children_of, box)]
+            is_intermediate = box.boundary == BufferType.Intermediate
+            unmodelled = max(0, box.read_count - len(kids))
             if sb.k_tiled is not None:
                 # The copy-out terms below are for a cut whose tile a copy op
                 # drains. A K-tiled cut has a combine op instead, priced here.
@@ -1593,36 +1591,36 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             cut_bytes = bytes_if(copied, cut, f"cut_bytes_{name}")
             spilled_cut_bytes = cut_bytes - resident_cut_bytes
             terms.append(2 * spilled_cut_bytes)
-            if not (isinstance(copied, int) and copied == b.size):
+            if not (isinstance(copied, int) and copied == size):
                 # The padding on the copy's write that spill_cost leaves out:
                 # for a spilled intermediate, whose write it charges at
                 # ``size``; and for a graph output, resident or not, whose
                 # write-out it drops as unavoidable, which only the unpadded
                 # part is.
                 if is_intermediate:
-                    terms.append(spilled_cut_bytes - b.size * (cut - resident_cut))
+                    terms.append(spilled_cut_bytes - size * (cut - resident_cut))
                 else:
-                    terms.append(cut_bytes - b.size * cut)
+                    terms.append(cut_bytes - size * cut)
             # Resident: the copy's write, unless it is the graph output's own
             # write-out, and the reads of every consumer the model does not
             # carry (an extern kernel, say), which can only be outside the nest.
             if is_intermediate:
                 terms.append(resident_cut_bytes)
             if unmodelled:
-                terms.append(unmodelled * b.size * resident_cut)
+                terms.append(unmodelled * size * resident_cut)
             for kid in kids:
-                outside = model.new_bool_var(f"reads_full_{name}_{kid}")
+                outside = model.new_bool_var(f"reads_full_{name}_{kid.name}")
                 via_full = sb.via_full[kid]
                 model.add_bool_and([via_full, sb.in_buffer]).only_enforce_if(outside)
                 model.add_bool_or(
                     [via_full.negated(), sb.in_buffer.negated()]
                 ).only_enforce_if(outside.negated())
-                terms.append(b.size * outside)
+                terms.append(size * outside)
         return terms
 
     @staticmethod
     def _k_tile_traffic_terms(
-        model: "cp_model.CpModel", sb: _LifetimeBufferWithCpVars, unmodelled: int
+        model: "cp_model.CpModel", sb: _BoxVars, unmodelled: int
     ) -> list[cp_model.LinearExprT]:
         """HBM traffic of a K tiling, for each division on the menu that has one.
 
@@ -1635,17 +1633,17 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         prices them while the partial result is spilled, and this while it
         resides.
         """
-        b = sb.buffer
+        size = sb.size_units
         terms: list[cp_model.LinearExprT] = []
-        for i, cd in enumerate(b.core_divisions):
+        for i, cd in enumerate(sb.box.core_divisions):
             if cd.tiling.is_clean:
                 continue
             trips, chosen = cd.tiling.tile_count, sb.division_is(i)
             spilled = model.new_bool_var(f"k_spilled_{sb.name}_{i}")
             model.add_multiplication_equality(spilled, [chosen, 1 - sb.in_buffer])
-            terms.append((2 * trips + 1) * b.size * chosen)
-            terms.append(trips * b.size * spilled)
-            terms.append(unmodelled * b.size * (chosen - spilled))
+            terms.append((2 * trips + 1) * size * chosen)
+            terms.append(trips * size * spilled)
+            terms.append(unmodelled * size * (chosen - spilled))
         return terms
 
     def _ns_per_unit(self) -> float:
@@ -1739,10 +1737,10 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
     def _run(
         self,
         model: "cp_model.CpModel",
-        tensors: dict[str, _LifetimeBufferWithCpVars],
-        forced_reasons: dict[str, str],
+        tensors: dict[Box, _BoxVars],
+        forced: dict[Box, str],
         cost_expr: sympy.Expr | None,
-    ) -> dict[str, Box]:
+    ) -> None:
         children_of = self._get_children(tensors)
         # Relayout copies are ordinary buffers to the placement model (the
         # in-place relaxation and its 2D no-overlap need nothing special); the
@@ -1751,8 +1749,8 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         self._add_tiling(model, tensors, children_of)
         self._add_lifetime_ends(model, tensors, children_of)
         self._add_inplace_relaxation(model, tensors)
-        self._add_core_division(model, tensors, children_of, forced_reasons, copies)
-        self._constrain_relayout_copies(model, tensors, copies)
+        self._add_core_division(model, tensors, children_of, forced, copies)
+        self._constrain_relayout_copies(model, copies)
 
         solver = cp_model.CpSolver()
         if self._time_limit_seconds:
@@ -1763,10 +1761,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         # the LNS workers on a priced model can run out of memory. The copy-count
         # threshold remains as an opt-in escape hatch (off by default).
         free_copies = sum(
-            isinstance(
-                tensors.get(copy_w.buffer.relayout_parent),
-                _CoreDivisionBufferWithCpVars,
-            )
+            copy_w.source is not None and bool(copy_w.source.box.core_divisions)
             for copy_w in copies.values()
         )
         max_copies = config.lx_solver_relayout_presolve_max_copies
@@ -1935,12 +1930,12 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                     model.minimize(sum(tile_terms))
                     status = _solve_stage("tile count")
 
-        final_tensors = self._extract(solver, tensors)
+        self._extract(solver, tensors)
 
         if logger.isEnabledFor(logging.DEBUG):
             if status is None:
                 status = cp_model.INFEASIBLE
-            spilled = [n for n, t in final_tensors.items() if t.address is None]
+            spilled = [box for box in tensors if box.address is None]
             # The final solve minimized the tile count when there were tilings
             # to choose, else the balance cost when there were divisions to
             # choose (with occupancy held at ``occupancy``); otherwise only the
@@ -1965,34 +1960,41 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             # Per-buffer drop cause: a pre-solve forced reason when we have one,
             # otherwise the solver chose to spill it (residency gave no benefit,
             # or there was no room once higher-value buffers were placed).
-            for name in sorted(spilled):
+            for box in sorted(spilled, key=lambda box: box.name):
                 logger.debug(
                     "[CP-SAT layout solver]   %s -> HBM: %s",
-                    name,
-                    forced_reasons.get(name, _SOLVER_CHOSE_SPILL),
+                    box.name,
+                    forced.get(box, _SOLVER_CHOSE_SPILL),
                 )
-
-        return final_tensors
 
     @staticmethod
     def _relayout_copies(
-        bufs: dict[str, _LifetimeBufferWithCpVars],
-    ) -> dict[tuple[str, int], _CoreDivisionBufferWithCpVars]:
-        """group key -> wrapper of the group's ``Relayout`` (whose
+        bufs: dict[Box, _BoxVars],
+    ) -> dict[tuple[str, int], _BoxVars]:
+        """group key -> record of the group's ``Relayout`` (whose
         ``serves`` tally the residency gate fills with the served literals of
-        the consumer edges it can carry)."""
-        copies: dict[tuple[str, int], _CoreDivisionBufferWithCpVars] = {}
-        for w in bufs.values():
-            if isinstance(w.buffer, Relayout):
-                assert isinstance(w, _CoreDivisionBufferWithCpVars)
-                copies[w.buffer.group_key] = w
+        the consumer edges it can carry).
+
+        Each copy's ``source`` is the record of the box it copies: the parent
+        of a read whose candidates land on the copy's group, when that parent
+        is in this solve."""
+        copies: dict[tuple[str, int], _BoxVars] = {}
+        for box, w in bufs.items():
+            if isinstance(box, Relayout):
+                assert box.core_divisions
+                copies[box.group_key] = w
+        for box in bufs:
+            for read in box.reads():
+                for candidate in read.relayouts:
+                    copy_w = copies.get(candidate.group_key)
+                    if copy_w is not None:
+                        copy_w.source = bufs.get(read.parent)
         return copies
 
     @staticmethod
     def _constrain_relayout_copies(
         model: "cp_model.CpModel",
-        bufs: dict[str, _LifetimeBufferWithCpVars],
-        copies: dict[tuple[str, int], _CoreDivisionBufferWithCpVars],
+        copies: dict[tuple[str, int], _BoxVars],
     ) -> None:
         """The coupling a ``Relayout`` cannot carry as data: a resident
         copy needs its source resident under one of the divisions it was priced
@@ -2003,14 +2005,14 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         resident -- lives in ``constrain_residency``. A copy whose source is not
         in this solve, or has no division to choose, can never fire."""
         for copy_w in copies.values():
-            source = bufs.get(copy_w.buffer.relayout_parent)
-            if source is None or not isinstance(source, _CoreDivisionBufferWithCpVars):
+            source = copy_w.source
+            if source is None or not source.box.core_divisions:
                 model.add(copy_w.in_buffer == 0)
                 continue
             model.add_implication(copy_w.in_buffer, source.in_buffer)
             priced = [
                 source.division_is(i)
-                for i in sorted(copy_w.buffer.cost_by_source_division)
+                for i in sorted(copy_w.box.cost_by_source_division)
             ]
             model.add_bool_or(priced).only_enforce_if(copy_w.in_buffer)
             if copy_w.serves:
@@ -2021,7 +2023,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
     def _add_inplace_relaxation(
         self,
         model: "cp_model.CpModel",
-        bufs: dict[str, _LifetimeBufferWithCpVars],
+        bufs: dict[Box, _BoxVars],
     ) -> None:
         """In-place reuse as a relaxation of the no-overlap constraint: each
         parent->child edge gets a merge bool that, when active, pins the pair to
@@ -2043,11 +2045,11 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         # A storage slot is handed off linearly, so a buffer reuses at most one
         # parent and is reused by at most one child. ``incoming`` also drives the
         # lifetime shortening in ``_add_no_overlap_2d``.
-        incoming: dict[str, list] = {}
-        outgoing: dict[str, list] = {}
-        for dst, c in bufs.items():
-            for src, edge in c.merge_vars.items():
-                src_v, dst_v = bufs[src], bufs[dst]
+        incoming: dict[Box, list] = {}
+        outgoing: dict[Box, list] = {}
+        for dst, dst_v in bufs.items():
+            for src, edge in dst_v.merge_vars.items():
+                src_v = bufs[src]
                 # active merge => shared base and both endpoints resident
                 model.add(src_v.offset == dst_v.offset).OnlyEnforceIf(edge)
                 model.add_implication(edge, src_v.in_buffer)
@@ -2079,8 +2081,8 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
     def _add_no_overlap_2d(
         self,
         model: "cp_model.CpModel",
-        bufs: dict[str, _LifetimeBufferWithCpVars],
-        incoming: dict[str, list],
+        bufs: dict[Box, _BoxVars],
+        incoming: dict[Box, list],
     ) -> None:
         """Global 2D no-overlap: each resident buffer is an optional rectangle
         ``[start_time, end_time) x [offset, offset + eff_size)`` and no two may
@@ -2117,8 +2119,8 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         stops at that variable instead of its untiled end."""
         x_intervals = []
         y_intervals = []
-        for sb in bufs.values():
-            ins = incoming.get(sb.name, [])
+        for box, sb in bufs.items():
+            ins = incoming.get(box, [])
             assert sb.start is None or not ins, "an input clone has no parent"
             start_time = _Slots.write_slot(sb.start_time)
             end_time: _Bound = (
@@ -2159,7 +2161,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             # which are larger than LX itself
             y_end = model.new_int_var(
                 0,
-                max(0, self._capacity_units - 1) + sb.buffer.size,
+                max(0, self._capacity_units - 1) + sb.size_units,
                 f"top_{sb.name}",
             )
             model.add(y_end == sb.offset + sb.eff_size)
@@ -2174,28 +2176,26 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             )
         model.add_no_overlap_2d(x_intervals, y_intervals)
 
-    def _get_children(
-        self, bufs: dict[str, _LifetimeBufferWithCpVars]
-    ) -> dict[str, list[tuple[str, list[tuple[int, int]]]]]:
-        """parent name -> list of (child name, match_pairs), where ``match_pairs``
-        is the edge's ``division_pairs`` (empty when the edge has no compatible
+    def _get_children(self, bufs: dict[Box, _BoxVars]) -> _Children:
+        """parent -> list of (child, match_pairs), where ``match_pairs`` is the
+        edge's ``division_pairs`` (empty when the edge has no compatible
         division). The child's ``parents`` define the edges; a placement-only
-        buffer declares none, so the map is empty there."""
-        children_of: dict[str, list[tuple[str, list[tuple[int, int]]]]] = {}
-        for sb in bufs.values():
+        box declares none, so the map is empty there."""
+        children_of: _Children = {}
+        for box, sb in bufs.items():
             for edge in sb.parents:
-                children_of.setdefault(edge.parent.name, []).append(
-                    (sb.name, list(edge.division_pairs or ()))
+                children_of.setdefault(edge.parent, []).append(
+                    (box, list(edge.division_pairs or ()))
                 )
         return children_of
 
     def _add_core_division(
         self,
         model: "cp_model.CpModel",
-        bufs: dict[str, _LifetimeBufferWithCpVars],
-        children_of: dict[str, list[tuple[str, list[tuple[int, int]]]]],
-        forced: dict[str, str],
-        copies: dict[tuple[str, int], _CoreDivisionBufferWithCpVars],
+        bufs: dict[Box, _BoxVars],
+        children_of: _Children,
+        forced: dict[Box, str],
+        copies: dict[tuple[str, int], _BoxVars],
     ) -> None:
         """Pin out every buffer ``forced`` non-resident (decided declaratively by
         :meth:`MemoryPlanSolver.partition`) and install the per-buffer residency
@@ -2205,18 +2205,18 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
 
         A buffer with an ``untiled_bar`` resides only tiled; one the model
         cannot tile (no ``nest_end``) stays out."""
-        for name in forced:
-            model.add(bufs[name].in_buffer == 0)
-        for sb in bufs.values():
-            if sb.buffer.untiled_bar is None:
+        for box in forced:
+            model.add(bufs[box].in_buffer == 0)
+        for box, sb in bufs.items():
+            if box.untiled_bar is None:
                 continue
             if sb.nest_end is None:
                 model.add(sb.in_buffer == 0)
             else:
                 assert sb.tiled is not None, "a tileable op has a tiled literal"
                 model.add_implication(sb.in_buffer, sb.tiled)
-        for sb in bufs.values():
-            sb.constrain_residency(model, children_of.get(sb.name, []), bufs, copies)
+        for box, sb in bufs.items():
+            sb.constrain_residency(model, children_of.get(box, []), bufs, copies)
 
     # ------------------------------------------------------------------
     # Extract
@@ -2224,25 +2224,24 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
     def _extract(
         self,
         solver: "cp_model.CpSolver",
-        bufs: dict[str, _LifetimeBufferWithCpVars],
-    ) -> dict[str, Box]:
-        """Read the solution back onto each buffer and return ``name -> buffer``.
+        bufs: dict[Box, _BoxVars],
+    ) -> None:
+        """Read the solution back onto each box.
 
-        Every buffer gets its ``chosen_division`` (a no-op for a placement-only
-        buffer, whose division was fixed upstream) and, when resident, its LX
-        ``address`` (in alignment units, as the solver works them; the caller
-        scales to bytes). A spilled buffer gets ``address = None``. When
-        bottom_justify is set, each in-place-merged placement unit is slid down
-        to the lowest free address (preserving merges); if that squeeze cannot
-        keep every unit inside capacity the solver's own offsets are kept, since
-        those are always legal."""
-        by_name = {name: sb.buffer for name, sb in bufs.items()}
+        A box with core divisions gets its ``chosen_division`` (a box without
+        has its division fixed upstream) and, when resident, its LX
+        ``address`` in bytes (the solve works in alignment units). A spilled
+        box gets ``address = None``. When bottom_justify is set, each
+        in-place-merged placement unit is slid down to the lowest free address
+        (preserving merges); if that squeeze cannot keep every unit inside
+        capacity the solver's own offsets are kept, since those are always
+        legal."""
         spilled = {
-            name for name, sb in bufs.items() if not solver.BooleanValue(sb.in_buffer)
+            box for box, sb in bufs.items() if not solver.BooleanValue(sb.in_buffer)
         }
-        footprint = {name: sb.footprint(solver) for name, sb in bufs.items()}
+        footprint = {box: sb.footprint(solver) for box, sb in bufs.items()}
 
-        offsets: Optional[dict[str, int]] = None
+        offsets: Optional[dict[Box, int]] = None
         # Relayout copies are resident buffers like any other here, so the
         # justify pass slides them with everything else and can never move a
         # buffer into a copy's space.
@@ -2250,11 +2249,11 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             # A placement unit is a connected component of active merge edges: its
             # members share one base (the merge equalities), so the component
             # slides as a single block and in-place reuse is preserved.
-            resident = [n for n in by_name if n not in spilled]
-            parent = {n: n for n in resident}
+            resident = [box for box in bufs if box not in spilled]
+            parent = {box: box for box in resident}
 
-            def find(x: str) -> str:
-                while parent[x] != x:
+            def find(x: Box) -> Box:
+                while parent[x] is not x:
                     parent[x] = parent[parent[x]]
                     x = parent[x]
                 return x
@@ -2264,14 +2263,14 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                     if solver.BooleanValue(edge):
                         parent[find(src)] = find(dst)
 
-            components: dict[str, list[str]] = {}
-            for n in resident:
-                components.setdefault(find(n), []).append(n)
+            components: dict[Box, list[Box]] = {}
+            for box in resident:
+                components.setdefault(find(box), []).append(box)
 
-            def lifetime(name: str) -> tuple[int, int]:
+            def lifetime(box: Box) -> tuple[int, int]:
                 # The slide keeps clear of the lifetime the model placed, which
                 # a tiling can change (``_add_no_overlap_2d``).
-                span = bufs[name].slot_span
+                span = bufs[box].slot_span
                 assert span is not None, "_add_no_overlap_2d sets every span"
                 start, end = (
                     bound if isinstance(bound, int) else solver.Value(bound)
@@ -2279,87 +2278,82 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 )
                 return start, end
 
-            lifetimes = {n: lifetime(n) for n in resident}
+            lifetimes = {box: lifetime(box) for box in resident}
             units = [
                 _PlacementUnit(
-                    members=names,
-                    footprint=max(footprint[n] for n in names),
-                    start_time=min(lifetimes[n][0] for n in names),
-                    end_time=max(lifetimes[n][1] for n in names),
-                    original_offset=solver.Value(bufs[names[0]].offset),
+                    members=members,
+                    footprint=max(footprint[box] for box in members),
+                    start_time=min(lifetimes[box][0] for box in members),
+                    end_time=max(lifetimes[box][1] for box in members),
+                    original_offset=solver.Value(bufs[members[0]].offset),
                 )
-                for names in components.values()
+                for members in components.values()
             ]
             offsets = self._justify(units, self._capacity_units)
 
         if offsets is None:
             offsets = {
-                name: solver.Value(sb.offset)
-                for name, sb in bufs.items()
-                if name not in spilled
+                box: solver.Value(sb.offset)
+                for box, sb in bufs.items()
+                if box not in spilled
             }
 
-        for name, sb in bufs.items():
-            t = sb.buffer
-            sb.record_division(solver)
-            if name in spilled:
-                t.address = None
-            else:
-                t.address = offsets[name]
+        for box, sb in bufs.items():
+            if box.core_divisions:
+                box.chosen_division = solver.Value(sb.division)
+            box.address = None if box in spilled else offsets[box] * self.alignment
 
         # Read back the relayouts: a consumer whose served literal is set reads
         # its parent from that copy, under the division pair the literal
         # pinned. Recorded on the consumer's read of the parent with the copy's
         # FINAL address (after the justify slide), in bytes, for the commit
-        # path. The copies share their edges with the caller's boxes, so the
-        # record lands there; a box with core divisions drops what an earlier
-        # solve recorded.
+        # path. A box with core divisions drops what an earlier solve recorded.
         chosen: list[tuple[DataEdge, ChosenRelayout]] = []
-        for name, sb in bufs.items():
-            for source_name, reads in sb.relayout_reads.items():
+        for box, sb in bufs.items():
+            for source, reads in sb.relayout_reads.items():
                 fired = [copy_w for lit, copy_w in reads if solver.BooleanValue(lit)]
                 if not fired:
                     continue
                 assert len(fired) == 1, (
-                    f"{name} reads {source_name} through {len(fired)} copies at once"
+                    f"{box.name} reads {source.name} through {len(fired)} copies "
+                    "at once"
                 )
                 (copy_w,) = fired
-                assert copy_w.name not in spilled, (
-                    f"{name} reads {source_name} from a spilled copy {copy_w.name}"
+                assert copy_w.box not in spilled, (
+                    f"{box.name} reads {source.name} from a spilled copy {copy_w.name}"
                 )
-                i = solver.Value(bufs[source_name].division)
+                i = solver.Value(bufs[source].division)
                 j = solver.Value(sb.division)
                 (candidate,) = [
                     c
-                    for c in copy_w.buffer.candidates_for(name)
+                    for c in copy_w.box.candidates_for(box.name)
                     if c.source_division == i and c.consumer_division == j
                 ]
-                read = sb.buffer.read_of(source_name)
-                assert read is not None, f"{name} does not read {source_name}"
+                read = box.read_of(source.name)
+                assert read is not None, f"{box.name} does not read {source.name}"
                 chosen.append(
                     (
                         read,
-                        ChosenRelayout(candidate, offsets[copy_w.name]).scaled(
+                        ChosenRelayout(candidate, offsets[copy_w.box]).scaled(
                             self.alignment
                         ),
                     )
                 )
-        for sb in bufs.values():
-            if sb.buffer.core_divisions:
-                for read in sb.buffer.reads():
+        for box in bufs:
+            if box.core_divisions:
+                for read in box.reads():
                     read.chosen_relayout = None
         for read, relayout in chosen:
             read.chosen_relayout = relayout
-        return by_name
 
     @staticmethod
     def _justify(
         units: list[_PlacementUnit], capacity: int
-    ) -> Optional[dict[str, int]]:
+    ) -> Optional[dict[Box, int]]:
         """Slide each placement unit down to the lowest free address. Processing
         in current-base order and giving each the lowest non-conflicting slot
         preserves the relative stacking, so it mostly squeezes out the float gaps
-        the search leaves. Returns a name -> address map, or ``None`` if the
+        the search leaves. Returns a box -> address map, or ``None`` if the
         result would not fit in ``capacity``.
 
         A merged unit is coarsened to one rectangle spanning the union of its
@@ -2371,7 +2365,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         pure optimisation -- it never decides residency, and never hands back an
         address outside the scratchpad."""
         placed: list[_PlacementUnit] = []
-        offsets = {}
+        offsets: dict[Box, int] = {}
         for u in sorted(units, key=lambda u: (u.original_offset, u.start_time)):
             # lowest base whose [base, base+footprint) clears every already-placed
             # unit that overlaps this one in time. We don't need to worry about
@@ -2392,6 +2386,6 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 return None
             u.justified_offset = base
             placed.append(u)
-            for n in u.members:
-                offsets[n] = base
+            for box in u.members:
+                offsets[box] = base
         return offsets

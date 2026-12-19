@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     from torch_spyre._inductor.scratchpad.lx_relayout import RelayoutCandidate
 
 
-@dataclass
+@dataclass(eq=False)
 class Step(Box):
     """A box on the data edge from a producer to the consumers that read it.
     Never instantiated: every step is a concrete subclass."""
@@ -42,7 +42,7 @@ class Step(Box):
     RESTRICTIONS: ClassVar[Restriction] = Restriction(0)
 
 
-@dataclass
+@dataclass(eq=False)
 class Restickify(Step):
     """A restickify the pre-pass inserted (``insert_restickify``). Its
     ``name`` is the op's, for the commit and the logs; as a box it is placed
@@ -145,7 +145,7 @@ class RelayoutCharge(sympy.Function):
         )
 
 
-@dataclass
+@dataclass(eq=False)
 class Relayout(Step):
     """The LX destination of one relayout group, as a step on the source's
     data edge that the solver places.

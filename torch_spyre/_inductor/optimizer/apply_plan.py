@@ -280,8 +280,8 @@ def commit_divisions(graph: SpyreOptimizationGraph, lowering: GraphLowering) -> 
 
     The solver optimizes a core division for all buffers, not just resident
     ones: a resident producer and its consumers are pinned by
-    ``_CoreDivisionBufferWithCpVars.constrain_residency`` to one shared
-    slicing (so those commits are mutually consistent), while a spilled
+    ``_BoxVars.constrain_residency`` to one shared slicing (so those
+    commits are mutually consistent), while a spilled
     buffer is free of that gate -- its accesses round-trip through HBM,
     which re-slices on load -- so it takes its most parallel candidate.
     Committing the spilled buffers' divisions too lets the joint solve

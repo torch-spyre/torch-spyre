@@ -119,7 +119,7 @@ class DataEdge:
         return self.dst.node
 
 
-@dataclass
+@dataclass(eq=False)
 class Box:
     """
     What the solve places: one LX allocation, with its lifetime and residency.
@@ -149,6 +149,9 @@ class Box:
     ``start_time`` and ``end_time`` are convenience properties: the bounds of
     ``lifetime`` when it is set (the buffer's interval, which a loop can widen
     past ``uses``), and otherwise the span of ``uses`` itself.
+
+    A box is a graph object, so it compares and hashes by identity (``eq=False``
+    on it and on every subclass): a solver keys its per-box state by the box.
     """
 
     name: str
@@ -437,7 +440,7 @@ class Box:
         """Smallest LX footprint the buffer can take, for the capacity check:
         the smallest :meth:`per_core_size` any candidate division allows. With
         no candidates there is nothing to divide by, so it falls back to
-        ``size`` (the placement-only case ``_wrap`` also dispatches on)."""
+        ``size`` (the placement-only case the CP-SAT model also dispatches on)."""
         if not self.core_divisions:
             return self.size
         return min(self.per_core_size(i) for i in range(len(self.core_divisions)))
