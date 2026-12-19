@@ -39,6 +39,12 @@ confirm that a launch below the maximum leaves out exactly one copy per
 iteration it does not run, and that a launch at the maximum, a static
 correction and a loop correction above 1 MiB stay whole.
 
+A stream that batches its corrections with the compute launch (a flex VF
+device) uploads every correction whole, because flex accepts a batched
+correction only at the size of its region. The cut is checked on the other
+streams only, and on a batching stream ``TestBatchedCorrectionUploadsWhole``
+checks the same values with every correction whole and batched.
+
 A static loop around the declared loop (heads around pages) uploads whole:
 when the backend keeps it as a loop, one correction holds every head's copies
 with the heads outermost, and its first n copies are not the ones n pages
@@ -397,7 +403,14 @@ def _total(launches):
     return {key: sum(delta[key] for _count, delta in launches) for key in keys}
 
 
-class TestCorrectionUploadFollowsTheCount(unittest.TestCase):
+# A flex VF device batches the corrections with the compute launch.
+BATCHED = os.environ.get("FLEX_DEVICE") == "VF"
+
+
+class _DeclaredLaunches(unittest.TestCase):
+    """Launches of a declared kernel, checked against the static kernel and the
+    CPU. A subclass says what the uploads must be (``_assert_uploads``)."""
+
     def setUp(self):
         torch._dynamo.reset()
         # The static reference kernel recompiles once per distinct size. Patched
@@ -490,25 +503,14 @@ class TestCorrectionUploadFollowsTheCount(unittest.TestCase):
                 msg=f"step {step} at {count} tiles",
             )
         torch.spyre.synchronize()
-        self._assert_cut_to_the_count(launches, MAX_TILES)
+        self._assert_uploads(launches)
         return launches
 
-    def test_a_fresh_kernel_launched_first_below_the_maximum(self):
-        # The other sequences start at the maximum, so a launch below it always
-        # follows one that wrote every copy. Here the first launches leave most
-        # of the region as it was before the kernel ever ran.
-        self._launch(
-            tiled_tanh,
-            static_tanh,
-            lambda host, rows, _w: torch.tanh(host[:rows].float()),
-            with_w=False,
-            tiles=TILES_FIRST_BELOW_MAX,
-        )
-
-    def test_nested_loops_over_one_declared_size(self):
-        # Query and key loops share the one dimension argument, so the gate
-        # cuts the upload to the query iterations that run, each with every key
-        # iteration it holds.
+    def _launch_nested(self):
+        """Launch an attention whose query and key loops are nested over one
+        declared size at each count of ``NESTED_TILES``, check every output
+        against the same function compiled static and against the CPU, and
+        return the launches."""
         compiled = torch.compile(
             tiled_nested_attention, backend="inductor", fullgraph=True
         )
@@ -548,7 +550,31 @@ class TestCorrectionUploadFollowsTheCount(unittest.TestCase):
                 msg=f"step {step} at {count} tiles",
             )
         torch.spyre.synchronize()
-        self._assert_cut_to_the_count(launches, NESTED_MAX_TILES)
+        return launches
+
+
+@unittest.skipIf(BATCHED, "a batched correction uploads whole")
+class TestCorrectionUploadFollowsTheCount(_DeclaredLaunches):
+    def _assert_uploads(self, launches):
+        self._assert_cut_to_the_count(launches, MAX_TILES)
+
+    def test_a_fresh_kernel_launched_first_below_the_maximum(self):
+        # The other sequences start at the maximum, so a launch below it always
+        # follows one that wrote every copy. Here the first launches leave most
+        # of the region as it was before the kernel ever ran.
+        self._launch(
+            tiled_tanh,
+            static_tanh,
+            lambda host, rows, _w: torch.tanh(host[:rows].float()),
+            with_w=False,
+            tiles=TILES_FIRST_BELOW_MAX,
+        )
+
+    def test_nested_loops_over_one_declared_size(self):
+        # Query and key loops share the one dimension argument, so the gate
+        # cuts the upload to the query iterations that run, each with every key
+        # iteration it holds.
+        self._assert_cut_to_the_count(self._launch_nested(), NESTED_MAX_TILES)
 
     def test_a_correction_above_the_bound_uploads_whole(self):
         with spyre_config.patch({"max_buckets": BIG_TILES}):
@@ -759,6 +785,44 @@ class TestCorrectionUploadFollowsTheCount(unittest.TestCase):
             ),
             MAX_TILES,
         )
+
+
+@unittest.skipUnless(BATCHED, "only a batched correction uploads whole")
+class TestBatchedCorrectionUploadsWhole(_DeclaredLaunches):
+    """A stream that batches its corrections with the compute launch uploads
+    every loop correction whole, below the maximum too, and the values are the
+    static kernel's.
+
+    TODO: cut a batched correction once flex accepts a correction
+    shorter than its region (flex#2572). These launches then follow the count,
+    as in ``TestCorrectionUploadFollowsTheCount``.
+    """
+
+    def _assert_uploads(self, launches):
+        for count, delta in launches:
+            self.assertGreater(delta["launches"], 0, f"at {count} tiles")
+            self.assertEqual(delta["batched"], delta["launches"], f"at {count} tiles")
+        self._assert_whole(launches)
+
+    def test_one_op_body(self):
+        self._launch(tiled_gelu, static_gelu, ref_gelu, with_w=False)
+
+    def test_two_op_body(self):
+        self._launch(
+            tiled_gelu_matmul,
+            static_gelu_matmul,
+            ref_gelu_matmul,
+            with_w=True,
+            atol=MATMUL_ATOL,
+        )
+
+    def test_matmul_body(self):
+        self._launch(
+            tiled_matmul, static_matmul, ref_matmul, with_w=True, atol=MATMUL_ATOL
+        )
+
+    def test_nested_loops_over_one_declared_size(self):
+        self._assert_uploads(self._launch_nested())
 
 
 class TestTheGateReadsTheMetadata(unittest.TestCase):
