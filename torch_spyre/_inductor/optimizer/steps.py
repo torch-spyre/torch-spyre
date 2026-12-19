@@ -15,10 +15,11 @@
 """Steps: boxes that sit on a data edge instead of being an op of their own."""
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 import sympy
 
+from torch_spyre._inductor.optimizer.flags import Restriction
 from torch_spyre._inductor.optimizer.graph import Box, division_symbol
 
 if TYPE_CHECKING:
@@ -30,12 +31,18 @@ class Step(Box):
     """A box on the data edge from a producer to the consumers that read it.
     Never instantiated: every step is a concrete subclass."""
 
+    #: The work-division rules of ``optimizer/rules.py`` the step is held to.
+    RESTRICTIONS: ClassVar[Restriction] = Restriction(0)
+
 
 @dataclass
 class Restickify(Step):
     """A restickify the pre-pass inserted (``insert_restickify``). Its
     ``name`` is the op's, for the commit and the logs; as a box it is placed
-    and divided like a node's."""
+    and divided like a node's. It is a kernel, so the rules every kernel is held
+    to hold for it too."""
+
+    RESTRICTIONS: ClassVar[Restriction] = Restriction.PADDED_REDUCTION_UNSPLIT
 
 
 class RelayoutCharge(sympy.Function):
