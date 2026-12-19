@@ -68,6 +68,49 @@ class TestBitwiseOnFloat32Bits:
         assert torch.equal(_run(lambda a: a.view(I32) + 1, x), x.view(I32) + 1)
 
 
+F16, F32 = torch.float16, torch.float32
+
+
+class TestFloat32ViewsOfInt32Bits:
+    """Ops reading int32 data through a float32 view, against the CPU."""
+
+    @pytest.mark.parametrize(
+        "fn",
+        [
+            lambda a, x: a.view(F32).to(F16),
+            lambda a, x: (a & 0x7FFFFFFF).view(F32).to(F16),
+            lambda a, x: ((a & 0x7FFFFFFF).view(F32) * 2.0).to(F16),
+            lambda a, x: (a & 0x7FFFFFFF).view(F32).to(I32),
+            lambda a, x: a.view(F32) > x,
+            lambda a, x: a.view(F32) > 0.5,
+            lambda a, x: torch.where(x > 0, (a & 0x7FFFFFFF).view(F32), x),
+            lambda a, x: (a & 0x7FFFFFFF).view(F32).amax(dim=-1),
+            lambda a, x: (a & 0x7FFFFFFF).view(F32) + x,
+        ],
+        ids=[
+            "to_float16",
+            "masked_to_float16",
+            "mul_to_float16",
+            "to_int32",
+            "gt_tensor",
+            "gt_scalar",
+            "where",
+            "amax",
+            "add",
+        ],
+    )
+    def test_matches_cpu(self, fn):
+        x = _fp32(7)
+        a = _fp32(8).view(I32)
+        got, ref = _run(fn, a, x), fn(a, x)
+        if ref.dtype == F16:
+            # One DLFloat16 rounding of a float32 value.
+            torch.testing.assert_close(got, ref, atol=5e-3, rtol=5e-3)
+        else:
+            # float32 add may differ from the CPU by one ULP.
+            torch.testing.assert_close(got, ref, atol=0, rtol=2**-23)
+
+
 class TestSixteenBitLanesRaise:
     """Bitwise ops and shifts on 16-bit lanes, not supported yet."""
 

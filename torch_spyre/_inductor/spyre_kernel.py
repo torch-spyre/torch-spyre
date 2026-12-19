@@ -48,6 +48,7 @@ from .constants import (
     SPYRE_INT16_OPS,
     SPYRE_I16_TO_FP32_OPS,
     SPYRE_BITWISE_OPS,
+    RAW_BITS_FORMATS,
     check_bit_view,
     SPYRE_INT32_OPS,
     CONV_OPS,
@@ -250,14 +251,6 @@ def _has_int32_operands(*operands: RValue) -> bool:
     return True
 
 
-# Device formats of the dtypes in SPYRE_RAW_BITS_DTYPES, which a same-width view
-# relabels an operand with. _LANE_BITS gives the formats a bitwise op takes.
-_RAW_BITS_FORMATS = {
-    torch.float32: DataFormats.IEEE_FP32,
-    torch.int32: DataFormats.IEEE_INT32,
-    torch.float16: DataFormats.SEN169_FP16,
-    torch.int16: DataFormats.SENINT16,
-}
 # TODO: 16-bit lanes (int16, and fp16 data through an int16 view) need the
 # backend compiler's SENINT16 restickify and identity; until then they raise.
 _LANE_BITS = {
@@ -580,7 +573,7 @@ class SpyreOpFuncs:
         layout.device_layout = SpyreTensorLayout(
             old.device_size,
             old.stride_map,
-            _RAW_BITS_FORMATS[dtype],
+            RAW_BITS_FORMATS[dtype],
             old.valid_elements,
             old.element_arrangement,
         )

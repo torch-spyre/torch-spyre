@@ -85,6 +85,7 @@ from .constants import (
     is_fp32_held_index,
     MASK_BY_INDEX_OP,
     MATMUL_REDUCTION_OPS,
+    RAW_BITS_FORMATS,
     REDUCTIONS_NON_STICK_DIM_ONLY,
     STAGGERED_EAS,
 )
@@ -157,11 +158,97 @@ class PropArg(NamedTuple):
 
     layout is the host FixedLayout (may not be FixedTiledLayout until finalize_layouts).
     layouts is the set of candidate device layouts being propagated.
+    read_format is the device format the op reads the buffer as, when a same-width
+    view(dtype) differs from the format in ``layouts`` (see bitcast_read_formats).
     """
 
     dep: MemoryDep
     layout: FixedLayout
     layouts: list[SpyreTensorLayout]
+    read_format: DataFormats | None = None
+
+    def read_formats(self) -> set[DataFormats]:
+        """The formats the op reads this arg as, one per candidate layout."""
+        if self.read_format is not None:
+            return {self.read_format}
+        return {stl.device_dtype for stl in self.layouts}
+
+
+def bitcast_read_formats(op: Operation) -> dict[str, DataFormats]:
+    """The buffers ``op`` reads only through a same-width view(dtype), by format.
+
+    A view of a realized buffer is a ReinterpretView whose loader wraps the load in
+    ``to_dtype_bitcast``; the view has no buffer or layout of its own. Codegen
+    gives that read the view's format (SpyreOpFuncs.to_dtype_bitcast), so the
+    format decisions here must see it too, while the layouts being matched keep
+    the buffer's stored format. Read from the op's LoopBody, which also holds the
+    bodies of ``masked`` ops.
+    """
+    if not isinstance(op, ComputedBuffer):
+        return {}
+    _, body, _ = op.get_default_sizes_body()
+    # Passes after this one rewrite the op, and codegen reads the cached body.
+    ComputedBuffer.get_default_sizes_body.clear_cache(op)
+    viewed: dict[str, set[torch.dtype]] = {}
+    plain: set[str] = set()
+    for node in body.get_nodes():
+        if node.target != "load":
+            continue
+        name = node.args[1]
+        for user in node.users:
+            if user.target == "to_dtype_bitcast":
+                viewed.setdefault(name, set()).add(user.args[2])
+            else:
+                plain.add(name)
+    mixed = sorted(
+        name for name, dtypes in viewed.items() if name in plain or len(dtypes) > 1
+    )
+    if mixed:
+        # TODO: one op reading a buffer as two dtypes needs a read format per
+        # access, not per buffer.
+        raise Unsupported(
+            f"{op.get_name()} reads {mixed} as more than one dtype through view(dtype)"
+        )
+    return {name: RAW_BITS_FORMATS[dtypes.pop()] for name, dtypes in viewed.items()}
+
+
+def _with_read_formats(op: Operation, args: list[PropArg]) -> list[PropArg]:
+    """``args`` with the read format of each buffer ``op`` reads through a view."""
+    formats = bitcast_read_formats(op)
+    if not formats:
+        return args
+    return [
+        arg._replace(read_format=formats[arg.dep.name])
+        if arg.dep.name in formats
+        else arg
+        for arg in args
+    ]
+
+
+def _as_read(
+    arg: PropArg, stl: SpyreTensorLayout
+) -> tuple[FixedLayout, SpyreTensorLayout]:
+    """``arg``'s host layout and candidate ``stl`` in the dtype the op reads them as.
+
+    A same-width view keeps the stored sticks and relabels their format, so a
+    layout derived from the read (a conversion's output arrangement, a bool's
+    backing format) must start from the viewed dtype, not the stored one.
+    """
+    if arg.read_format is None or arg.read_format == stl.device_dtype:
+        return arg.layout, stl
+    dtype = next(d for d, f in RAW_BITS_FORMATS.items() if f == arg.read_format)
+    layout = arg.layout
+    viewed_layout = FixedLayout(
+        layout.device, dtype, layout.size, layout.stride, layout.offset
+    )
+    viewed_stl = SpyreTensorLayout(
+        list(stl.device_size),
+        list(stl.stride_map),
+        arg.read_format,
+        dict(stl.valid_elements),
+        stl.element_arrangement,
+    )
+    return viewed_layout, viewed_stl
 
 
 def _get_prop_args(reads, strict: bool = True) -> list[PropArg]:
@@ -253,7 +340,7 @@ def infer_bool_device_dtype(args: list[PropArg]) -> DataFormats:
     dtype whatever their format. ``unify_bool_formats`` widens mixed bool operands
     before this runs. Any mix it leaves is rejected here with Unsupported.
     """
-    formats = {stl.device_dtype for arg in args for stl in arg.layouts}
+    formats = {f for arg in args for f in arg.read_formats()}
     if len(formats) != 1 or bool_equivalent_dtype(next(iter(formats))) is None:
         raise Unsupported(
             f"torch.bool result from operands with device format(s) {formats}"
@@ -3214,8 +3301,9 @@ def compute_layouts(
     layouts = []
     cast_target = lone_cast_target(op)
     for stl in args[0].layouts:
+        in_layout, read_stl = _as_read(args[0], stl)
         result = _single_arg_op_layout(
-            op, output, output_dep, args[0].dep, args[0].layout, stl, cast_target
+            op, output, output_dep, args[0].dep, in_layout, read_stl, cast_target
         )
         layouts.extend(result)
     if any(stride == 0 for stride in output.stride):
@@ -4267,7 +4355,7 @@ def _handle_empty_fallback_mutation(
     )
     rw = op_read_writes(op)
     output_dep = next(iter(rw.writes))
-    all_args = _get_prop_args(rw.reads)
+    all_args = _with_read_formats(op, _get_prop_args(rw.reads))
     # Exclude the target read-back (dep.name == target_name) from
     # layout candidate derivation: it IS the output buffer, not an
     # independent input.
@@ -4590,7 +4678,7 @@ def propagate_spyre_tensor_layouts(
                     continue
                 rw = op_read_writes(op)
                 output_dep = next(iter(rw.writes))
-                args = _get_prop_args(rw.reads)
+                args = _with_read_formats(op, _get_prop_args(rw.reads))
                 caller_target_stl = target_stl
 
                 # An unsupported write stick expression (an offset like v+32, or
@@ -4704,7 +4792,7 @@ def propagate_spyre_tensor_layouts(
             op.decide_layout()
             rw = op_read_writes(op)
             output_dep = next(iter(rw.writes))
-            args = _get_prop_args(rw.reads)
+            args = _with_read_formats(op, _get_prop_args(rw.reads))
             output = op.get_layout()
             if not args:
                 mem_reads = [r for r in rw.reads if isinstance(r, MemoryDep)]
@@ -5032,7 +5120,9 @@ def propagate_mutation_layouts(
                 # recovers from ``n.node``.
                 rw = op_read_writes(n.node)
                 output_dep = next(iter(rw.writes))
-                args = _get_prop_args(_resolve_none_layout_reads(rw.reads))
+                args = _with_read_formats(
+                    n.node, _get_prop_args(_resolve_none_layout_reads(rw.reads))
+                )
                 output = _clean_mutation_op_output_layout(n.node)
                 if not args:
                     # No propagatable args -- e.g. a constant_pad_nd fill whose only
