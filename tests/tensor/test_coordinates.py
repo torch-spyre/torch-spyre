@@ -2267,6 +2267,37 @@ class TestTypecastOfUnservableRead(TestCase):
                 self.assertTrue(needed)
                 self.assertIsNotNone(target, "the sparse restickify is infeasible")
 
+    def test_an_fp8_output_takes_the_dense_relocation(self):
+        # Where a dim is left alone, an fp8 (QFP8CH) cast takes the relocation
+        # like any other cast; its values match on the device
+        # (test_qfp8ch_of_a_reshape_that_cuts_the_stick_dim). Only the sparse
+        # layout is kept from it (below).
+        for in_shape, out_shape in [
+            ((2, 8, 40), (2, 320)),
+            ((1, 32, 20, 20), (1, 32, 400)),
+        ]:
+            with self.subTest(in_shape=in_shape, out_shape=out_shape):
+                stl, host, dep, output, output_dep = self._reshape_read(
+                    in_shape, out_shape, torch.float8_e4m3fn
+                )
+                relocated = dense_relocation_serves_read(stl, host, dep)
+                self.assertIsNotNone(relocated)
+                relocated_stick = try_device_coordinates(relocated, dep, None)[-1]
+
+                layouts = _typecast_layouts(output, output_dep, dep, host, stl)
+
+                self.assertTrue(layouts, "no candidate for the fp8 cast")
+                for out_stl in layouts:
+                    out_coords = try_device_coordinates(out_stl, output_dep, None)
+                    self.assertIsNotNone(out_coords)
+                    self.assertEqual(
+                        out_coords[-1].free_symbols, relocated_stick.free_symbols
+                    )
+                    self.assertEqual(
+                        compute_restickify_needed(stl, host, dep, out_stl, output_dep),
+                        (True, relocated),
+                    )
+
     def test_an_fp8_output_does_not_take_the_sparse_layout(self):
         # A sparse layout carries the STANDARD arrangement, not QFP8CH, so an fp8
         # cast of such a read is left without a candidate, as before #6557.
