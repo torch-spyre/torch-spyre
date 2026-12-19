@@ -27,10 +27,8 @@ import pytest
 import sympy
 
 from torch_spyre._inductor import config
-from torch_spyre._inductor.scratchpad.plan_solver import (
-    CoreDivisionBuffer,
-    solved_bindings,
-)
+from torch_spyre._inductor.optimizer.graph import CoreDivisionBuffer
+from torch_spyre._inductor.scratchpad.plan_solver import solved_bindings
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 from inductor.sog_boxes import graph_of
 

@@ -43,10 +43,7 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from torch_spyre._inductor.scratchpad.plan_solver import (
-    BufferType,
-    CoreDivisionBuffer,
-)
+from torch_spyre._inductor.optimizer.graph import BufferType, CoreDivisionBuffer
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 
 DEFAULT_CAPTURE_PATH = Path(__file__).parent / "cooptimization_captures.json"

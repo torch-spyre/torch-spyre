@@ -45,13 +45,11 @@ from torch_spyre._inductor.scratchpad.allocator import (
 from torch_spyre._inductor.loop_node import LoopMember
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.scratchpad.plan_solver import (
-    BufferType,
     CoreDivisionLayoutSolver,
     MemoryPlanSolver,
-    CoreDivisionBuffer,
     solved_bindings,
 )
-from torch_spyre._inductor.optimizer.graph import Box
+from torch_spyre._inductor.optimizer.graph import Box, BufferType, CoreDivisionBuffer
 from torch_spyre._inductor.optimizer.tiling import (
     CoreDivisionAndTiling,
     TileAxis,
