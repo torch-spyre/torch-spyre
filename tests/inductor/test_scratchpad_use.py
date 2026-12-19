@@ -2253,13 +2253,17 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
             for b in bufs:
                 merged = {e.parent.name for e in b.in_place} & input_clones
                 # The CP-SAT merge also needs the division-match gate populated.
-                if merged and any(p in b.cd_parent_matches for p in merged):
+                if any(
+                    e.division_pairs is not None
+                    for e in b.in_place
+                    if e.parent.name in merged
+                ):
                     edge_found = True
                     break
         self.assertTrue(
             edge_found,
             "expected an input clone to be an in-place parent (with a "
-            "cd_parent_matches gate) in the co-optimizing path",
+            "division_pairs gate) in the co-optimizing path",
         )
         self.assertTrue(
             torch.allclose(fn(x.to("cpu")), result, atol=1e-2, rtol=1e-3),
@@ -2942,13 +2946,14 @@ class TestGeneratedCoreDivisions(BaseTestScratchpadUsage):
             # The pair table is a projection of the edges, so the two agree on
             # every row -- and where both ends generate, so does the inverse
             # that replaces the row.
-            self.assertEqual(
-                set(buf.residency_edges) - set(buf.cd_parent_matches),
-                set(),
-                buf.name,
-            )
+            pairs_of = {
+                read.parent.name: read.division_pairs
+                for read in buf.parents()
+                if read.division_pairs is not None
+            }
+            self.assertEqual(set(buf.residency_edges) - set(pairs_of), set(), buf.name)
             for parent, edge in buf.residency_edges.items():
-                pairs = buf.cd_parent_matches[parent]
+                pairs = list(pairs_of[parent])
                 parent_divisions = by_name[parent].core_divisions
                 self.assertEqual(
                     edge.match_pairs(parent_divisions, buf.core_divisions),

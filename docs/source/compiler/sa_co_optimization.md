@@ -15,7 +15,7 @@ allocator and the other solvers, see [Scratchpad Planning](scratchpad_planning.m
 `config.layout_solver = "simulated_annealing"` with `co_optimizing_lx_planning` routes to
 `CoOptimizingAllocator(layout_planning=SaCoOptimizingSolver)`. The allocator builds one
 node per graph buffer — carrying the candidate division menu, the
-`cd_parent_matches` compatibility relation, and, where it could derive them, the per-candidate
+`division_pairs` compatibility relation on its data edges, and, where it could derive them, the per-candidate
 machinery that stands in for both (`division_space` and `residency_edges`) — and hands the list to
 the solver, which mutates it in place with a `chosen_division` and an `address`.
 
@@ -121,7 +121,7 @@ those (`_GeneratedDivisions`); the rest read the enumerated menu (`_MenuDivision
 producer→consumer edge likewise gets an `_EdgeRelation`, which the residency gate and the recolor
 flood ask: computed per candidate off the buffer's geometry where both ends generate
 (`_ViewRelation`, which inverts the per-core view to construct the other end's division), and the
-`cd_parent_matches` table projected onto choices otherwise (`_TableRelation`). Two things are still
+`division_pairs` table projected onto choices otherwise (`_TableRelation`). Two things are still
 keyed by menu position: the `chosen_division` written back, and the relayout candidates and their
 prices (see [LX relayouts](#lx-relayouts)). A generated division finds its position by its key; one
 the menu does not carry is unpriced for a relayout, and is appended to the menu at write-back,

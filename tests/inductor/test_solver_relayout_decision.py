@@ -33,7 +33,7 @@ drive the pieces directly - no graph, no compile:
 - the commit path regroups fired edges by (source, destination view).
 
 The producer P (uses [0, 1]) feeds consumer C (uses [1, 2]). P and C each
-carry one 4-way division; ``cd_parent_matches`` is EMPTY on the edge, so
+carry one 4-way division; ``division_pairs`` is EMPTY on the edge, so
 residency for P is possible only through the relayout copy.
 """
 
@@ -72,7 +72,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import relayout_copy_name
 from torch_spyre._inductor.optimizer.steps import Relayout
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 from test_sa_cooptimizer import _live_state  # noqa: E402
-from sog_boxes import box, graph_of
+from sog_boxes import box, edge, graph_of
 
 _SPILL_NS = 20000.0  # what spilling P charges in the crafted objective
 _CORE = sympy.Symbol("core_id")
@@ -275,16 +275,16 @@ def _producer(uses, divisions=1) -> Box:
     )
 
 
-def _consumer(name, start, end, candidates, *, matches=()) -> Box:
-    return box(
+def _consumer(producer, name, start, end, candidates, *, matches=()) -> Box:
+    consumer = box(
         name,
         64,
         [start, end],
         core_divisions=[CoreDivisionAndTiling(splits={1: 4})],
-        parents=["P"],
-        cd_parent_matches={"P": list(matches)},
         cd_parent_relayouts={"P": list(candidates)} if candidates else {},
     )
+    edge(producer, consumer, pairs=matches)
+    return consumer
 
 
 def _with_copies(*buffers) -> list[Box]:
@@ -335,7 +335,7 @@ def test_relayout_solve_presolves_by_default(monkeypatch, priced):
     from ortools.sat.python import cp_model
 
     p = _producer([0, 1])
-    c = _consumer("C", 1, 2, [_candidate("C", 0, 5000.0)])
+    c = _consumer(p, "C", 1, 2, [_candidate("C", 0, 5000.0)])
     buffers = _with_copies(p, c)
     original = cp_model.CpSolver.Solve
     parameters = []
@@ -363,7 +363,7 @@ def test_relayout_solve_uses_available_parallel_search_workers(
     from ortools.sat.python import cp_model
 
     p = _producer([0, 1])
-    c = _consumer("C", 1, 2, [_candidate("C", 0, 5000.0)])
+    c = _consumer(p, "C", 1, 2, [_candidate("C", 0, 5000.0)])
     buffers = _with_copies(p, c)
     original = cp_model.CpSolver.Solve
     workers = []
@@ -612,8 +612,8 @@ def test_num_cpus_env_accepts_only_positive_integers(monkeypatch, value, expecte
 
 def test_copy_buffer_is_the_destination_the_allocator_would_build():
     p = _producer([0, 3])
-    c1 = _consumer("C1", 1, 2, [_candidate("C1", 0, 5000.0)])
-    c2 = _consumer("C2", 2, 3, [_candidate("C2", 0, 5000.0)])
+    c1 = _consumer(p, "C1", 1, 2, [_candidate("C1", 0, 5000.0)])
+    c2 = _consumer(p, "C2", 2, 3, [_candidate("C2", 0, 5000.0)])
     (copy,) = CoOptimizingAllocator._relayout_copy_buffers([p, c1, c2])
     assert copy.name == relayout_copy_name("P", 0)
     assert copy.name.startswith("__spyre_lx_relayout__:"), (
@@ -625,7 +625,7 @@ def test_copy_buffer_is_the_destination_the_allocator_would_build():
     # is the destination view's measured span, sliced num_cores ways.
     assert (copy.start_time, copy.end_time) == (1, 3)
     assert copy.size == 64 and copy.num_cores == 4 and copy.min_footprint == 16
-    assert copy.parents == [] and copy.cd_parent_matches == {}
+    assert copy.parents() == []
     assert copy.cost_by_source_division == {0: 5000.0}
 
 
@@ -635,15 +635,15 @@ def test_copy_is_sized_by_the_destination_span_not_the_source_share():
     copy must reserve the same, or the solver packs a neighbour into bytes the
     shuffle will write."""
     p = _producer([0, 3])
-    c1 = _consumer("C1", 1, 2, [_candidate("C1", 0, 5000.0, destination_span=48)])
-    c2 = _consumer("C2", 2, 3, [_candidate("C2", 0, 5000.0, destination_span=48)])
+    c1 = _consumer(p, "C1", 1, 2, [_candidate("C1", 0, 5000.0, destination_span=48)])
+    c2 = _consumer(p, "C2", 2, 3, [_candidate("C2", 0, 5000.0, destination_span=48)])
     (copy,) = CoOptimizingAllocator._relayout_copy_buffers([p, c1, c2])
     assert copy.size == 48 * 4 and copy.min_footprint == 48, (
         "per-core footprint must be the destination span, not size / num_cores"
     )
     # Members of one group land on one view, so they were measured alike; a
     # disagreement is an enumeration error, never averaged or maxed away.
-    c3 = _consumer("C3", 2, 3, [_candidate("C3", 0, 5000.0, destination_span=32)])
+    c3 = _consumer(p, "C3", 2, 3, [_candidate("C3", 0, 5000.0, destination_span=32)])
     with pytest.raises(AssertionError, match="mixes destination spans"):
         CoOptimizingAllocator._relayout_copy_buffers([p, c1, c3])
 
@@ -654,6 +654,7 @@ def test_a_broadcast_copy_lives_on_the_destination_cores():
     destination core, while the plan keeps the source's core count."""
     p = _producer([0, 3])
     c = _consumer(
+        p,
         "C",
         1,
         2,
@@ -673,7 +674,7 @@ def test_a_broadcast_copy_lives_on_the_destination_cores():
         RelayoutCandidate("P", "C", 0, 0, 0, _view(0), _view(1, None), 1.0, 16, 16)
     with pytest.raises(AssertionError, match="mixes destination core counts"):
         CoOptimizingAllocator._relayout_copy_buffers(
-            [p, c, _consumer("D", 1, 2, [_candidate("D", 0, 5000.0)])]
+            [p, c, _consumer(p, "D", 1, 2, [_candidate("D", 0, 5000.0)])]
         )
 
 
@@ -684,6 +685,7 @@ def test_one_destination_may_be_fed_from_sources_on_different_core_counts():
     price in the table."""
     p = _producer([0, 3], divisions=2)
     c = _consumer(
+        p,
         "C",
         1,
         2,
@@ -729,7 +731,9 @@ def test_price_term_charges_the_chosen_source_division_while_resident():
     (is_lx, division) values. The term is the solver-agnostic contract, so pin
     it here independently of any engine."""
     p = _producer([0, 2], divisions=2)
-    c = _consumer("C", 1, 2, [_candidate("C", 0, 5000.0), _candidate("C", 1, 3000.0)])
+    c = _consumer(
+        p, "C", 1, 2, [_candidate("C", 0, 5000.0), _candidate("C", 1, 3000.0)]
+    )
     (copy,) = CoOptimizingAllocator._relayout_copy_buffers([p, c])
     term = copy.cost_term()
     assert term.free_symbols == {copy.sym_is_lx, p.sym_division}
@@ -740,15 +744,15 @@ def test_price_term_charges_the_chosen_source_division_while_resident():
 
 def test_price_disagreement_within_a_group_is_an_error():
     p = _producer([0, 2])
-    c1 = _consumer("C1", 1, 2, [_candidate("C1", 0, 5000.0)])
-    c2 = _consumer("C2", 1, 2, [_candidate("C2", 0, 7000.0)])
+    c1 = _consumer(p, "C1", 1, 2, [_candidate("C1", 0, 5000.0)])
+    c2 = _consumer(p, "C2", 1, 2, [_candidate("C2", 0, 7000.0)])
     (copy,) = CoOptimizingAllocator._relayout_copy_buffers([p, c1, c2])
     with pytest.raises(AssertionError, match="disagree on the price"):
         copy.cost_by_source_division
 
 
 def test_group_without_its_source_gets_no_copy():
-    c = _consumer("C", 1, 2, [_candidate("C", 0, 5000.0)])
+    c = _consumer(_producer([0, 2]), "C", 1, 2, [_candidate("C", 0, 5000.0)])
     assert CoOptimizingAllocator._relayout_copy_buffers([c]) == []
 
 
@@ -758,7 +762,7 @@ def test_group_whose_span_exceeds_the_lx_budget_gets_no_copy():
     prove out for nothing. A budget that does fit the same span still gets
     its copy, sized by that span exactly."""
     p = _producer([0, 2])
-    c = _consumer("C", 1, 2, [_candidate("C", 0, 5000.0, destination_span=32)])
+    c = _consumer(p, "C", 1, 2, [_candidate("C", 0, 5000.0, destination_span=32)])
     assert CoOptimizingAllocator._relayout_copy_buffers([p, c], capacity=16) == []
     (copy,) = CoOptimizingAllocator._relayout_copy_buffers([p, c], capacity=32)
     assert copy.per_core_footprint == 32
@@ -770,8 +774,9 @@ def test_group_whose_span_exceeds_the_lx_budget_gets_no_copy():
 
 
 def _pc(relayout_cost_ns):
+    p = _producer([0, 1])
     return _with_copies(
-        _producer([0, 1]), _consumer("C", 1, 2, [_candidate("C", 0, relayout_cost_ns)])
+        p, _consumer(p, "C", 1, 2, [_candidate("C", 0, relayout_cost_ns)])
     )
 
 
@@ -819,7 +824,7 @@ def test_copy_never_resides_without_its_source(engine):
     # resident: it must stay out.
     p = _producer([0, 1])
     p.residency_reason = "barred for the test"
-    bufs = _with_copies(p, _consumer("C", 1, 2, [_candidate("C", 0, 1.0)]))
+    bufs = _with_copies(p, _consumer(p, "C", 1, 2, [_candidate("C", 0, 1.0)]))
     r = _solve(engine, bufs)
     assert r["P"].address is None
     assert _copy(r).address is None and r["C"].chosen_relayouts == {}
@@ -829,7 +834,8 @@ def test_gate_without_a_relayout_table_is_unchanged(engine):
     # No match pairs and no relayout table: in_buffer is forced off exactly
     # as before (regression guard for the constrain_residency rewrite). No
     # copy exists, so no price term either.
-    bufs = _with_copies(_producer([0, 1]), _consumer("C", 1, 2, []))
+    p = _producer([0, 1])
+    bufs = _with_copies(p, _consumer(p, "C", 1, 2, []))
     assert not any(isinstance(b, Relayout) for b in bufs)
     r = _solve(engine, bufs)
     assert r["P"].address is None and r["C"].chosen_relayouts == {}
@@ -840,11 +846,16 @@ def _fanout(relayout_cost_ns, same_view: bool):
     match table and one priced relayout candidate. With ``same_view`` both
     candidates land on the same destination view of P (group 0); otherwise
     they are distinct views (groups 0 and 1)."""
+    p = _producer([0, 3])
     return _with_copies(
-        _producer([0, 3]),
-        _consumer("C1", 1, 2, [_candidate("C1", 0, relayout_cost_ns, 0)]),
+        p,
+        _consumer(p, "C1", 1, 2, [_candidate("C1", 0, relayout_cost_ns, 0)]),
         _consumer(
-            "C2", 2, 3, [_candidate("C2", 0, relayout_cost_ns, 0 if same_view else 1)]
+            p,
+            "C2",
+            2,
+            3,
+            [_candidate("C2", 0, relayout_cost_ns, 0 if same_view else 1)],
         ),
     )
 
@@ -892,10 +903,11 @@ def _distant(relayout_cost_ns, blocker_size):
     ``blocker_size`` bytes of LX in the gap. With a 64-byte LX, P's slice (16)
     plus the held copy (16) leave 32: a 40-byte B fits only if the copy is
     not held."""
+    p = _producer([0, 10])
     return _with_copies(
-        _producer([0, 10]),
-        _consumer("C1", 1, 2, [_candidate("C1", 0, relayout_cost_ns)]),
-        _consumer("C2", 8, 9, [_candidate("C2", 0, relayout_cost_ns)]),
+        p,
+        _consumer(p, "C1", 1, 2, [_candidate("C1", 0, relayout_cost_ns)]),
+        _consumer(p, "C2", 8, 9, [_candidate("C2", 0, relayout_cost_ns)]),
         box(
             "B",
             blocker_size,
@@ -929,11 +941,12 @@ def test_copy_spans_a_consumer_outside_the_group(engine):
     candidate, so it is not a consumer of the copy at all; C1 (tick 1) and C3
     (tick 7) must relayout. One copy spans over C2 in time and serves both,
     while C2 keeps reading the source directly."""
+    p = _producer([0, 9])
     bufs = _with_copies(
-        _producer([0, 9]),
-        _consumer("C1", 1, 2, [_candidate("C1", 0, 5000.0)]),
-        _consumer("C2", 4, 5, [], matches=[(0, 0)]),
-        _consumer("C3", 7, 8, [_candidate("C3", 0, 5000.0)]),
+        p,
+        _consumer(p, "C1", 1, 2, [_candidate("C1", 0, 5000.0)]),
+        _consumer(p, "C2", 4, 5, [], matches=[(0, 0)]),
+        _consumer(p, "C3", 7, 8, [_candidate("C3", 0, 5000.0)]),
     )
     r = _solve(engine, bufs)
     copy = _copy(r)
@@ -952,9 +965,12 @@ def test_charge_follows_the_chosen_source_division(engine):
     price differently (5000 vs 3000 ns). The solver picks the cheaper source
     division, and the RelayoutCharge term charges that price: with the
     spill at 4000 only the cheaper division makes the relayout worth it."""
+    p = _producer([0, 3], divisions=2)
     bufs = _with_copies(
-        _producer([0, 3], divisions=2),
-        _consumer("C", 1, 2, [_candidate("C", 0, 5000.0), _candidate("C", 1, 3000.0)]),
+        p,
+        _consumer(
+            p, "C", 1, 2, [_candidate("C", 0, 5000.0), _candidate("C", 1, 3000.0)]
+        ),
     )
     r = _solve(engine, bufs, P=4000.0)
     assert r["P"].address is not None and r["P"].chosen_division == 1
@@ -968,9 +984,10 @@ def test_a_consumer_reads_the_copy_only_under_a_priced_pair(engine):
     that shuffle (50000) is dearer than the spill. Division 1 is unpriced, so
     the served literal cannot pin it: P must spill rather than read the copy
     under a pair the candidates never listed."""
+    p = _producer([0, 3], divisions=2)
     bufs = _with_copies(
-        _producer([0, 3], divisions=2),
-        _consumer("C", 1, 2, [_candidate("C", 0, 50000.0)]),
+        p,
+        _consumer(p, "C", 1, 2, [_candidate("C", 0, 50000.0)]),
     )
     r = _solve(engine, bufs)
     assert r["P"].address is None and r["C"].chosen_relayouts == {}
@@ -983,22 +1000,20 @@ def _chain(relayout_cost_ns):
     only into M's division 1; M -> C lands on one view of M, priced from either
     of M's divisions. Both links fire only with M at division 1: M is the
     consumer of one copy and the source of the next."""
+    p = _producer([0, 1])
     m = box(
         "M",
         64,
         [1, 2],
         core_divisions=[CoreDivisionAndTiling(splits={1 - d: 4}) for d in range(2)],
-        parents=["P"],
-        cd_parent_matches={"P": []},
         cd_parent_relayouts={"P": [_candidate("M", 0, relayout_cost_ns, j=1)]},
     )
+    edge(p, m, pairs=[])
     c = box(
         "C",
         64,
         [2, 3],
         core_divisions=[CoreDivisionAndTiling(splits={1: 4})],
-        parents=["M"],
-        cd_parent_matches={"M": []},
         cd_parent_relayouts={
             "M": [
                 _candidate("C", 0, relayout_cost_ns, parent="M"),
@@ -1006,7 +1021,8 @@ def _chain(relayout_cost_ns):
             ]
         },
     )
-    return _with_copies(_producer([0, 1]), m, c)
+    edge(m, c, pairs=[])
+    return _with_copies(p, m, c)
 
 
 def test_a_chain_of_relayouts_fires_both_links(engine):
@@ -1175,9 +1191,10 @@ def test_annealer_relayout_move_buys_the_group_with_its_divisions():
     of its candidates' pairs. The move sets them too: P is seeded at division 0
     and only division 1 is priced into C's view, so switching the copy on moves
     P to division 1 and makes both eligible in one step."""
+    p = _producer([0, 3], divisions=2)
     bufs = _with_copies(
-        _producer([0, 3], divisions=2),
-        _consumer("C", 1, 2, [_candidate("C", 1, 3000.0)]),
+        p,
+        _consumer(p, "C", 1, 2, [_candidate("C", 1, 3000.0)]),
     )
     solver = _primed_annealer(bufs)
     p, copy = _index(solver, "P"), _index(solver, relayout_copy_name("P", 0))
@@ -1283,6 +1300,7 @@ def _sibling(relayout_cost_ns):
     """P feeds C1 and C2. C1 has two divisions and both match P; C2 matches
     no division of P and reads it only through a copy priced
     ``relayout_cost_ns``. Moving C1 changes no edge into C2."""
+    p = _producer([0, 3])
     c1 = box(
         "C1",
         64,
@@ -1291,11 +1309,10 @@ def _sibling(relayout_cost_ns):
             CoreDivisionAndTiling(splits={1: 4}),
             CoreDivisionAndTiling(splits={1: 2}),
         ],
-        parents=["P"],
-        cd_parent_matches={"P": [(0, 0), (0, 1)]},
     )
-    c2 = _consumer("C2", 2, 3, [_candidate("C2", 0, relayout_cost_ns)])
-    return _with_copies(_producer([0, 3]), c1, c2)
+    edge(p, c1, pairs=[(0, 0), (0, 1)])
+    c2 = _consumer(p, "C2", 2, 3, [_candidate("C2", 0, relayout_cost_ns)])
+    return _with_copies(p, c1, c2)
 
 
 def test_annealer_sibling_move_keeps_a_switched_off_copy_off():
@@ -1315,6 +1332,7 @@ def test_annealer_sibling_move_keeps_a_switched_off_copy_off():
 def _seam(relayout_cost_ns):
     """P feeds C, which matches P at its division 0 and reads it through a copy
     priced ``relayout_cost_ns`` at its division 1."""
+    p = _producer([0, 3])
     c = box(
         "C",
         64,
@@ -1323,11 +1341,10 @@ def _seam(relayout_cost_ns):
             CoreDivisionAndTiling(splits={1: 4}),
             CoreDivisionAndTiling(splits={0: 4}),
         ],
-        parents=["P"],
-        cd_parent_matches={"P": [(0, 0)]},
         cd_parent_relayouts={"P": [_candidate("C", 0, relayout_cost_ns, j=1)]},
     )
-    return _with_copies(_producer([0, 3]), c)
+    edge(p, c, pairs=[(0, 0)])
+    return _with_copies(p, c)
 
 
 @pytest.mark.parametrize("relayout_cost_ns, kept", [(5000.0, True), (50000.0, False)])
@@ -1386,7 +1403,8 @@ def test_annealer_relayout_move_leaves_a_consumer_the_copy_cannot_serve():
     which is in the solve but does not list P as a parent. The relayout move
     sets the divisions that make the copy serve: P's and C's, never D's, since
     no copy reads for D."""
-    c = _consumer("C", 1, 2, [_candidate("C", 0, 5000.0)])
+    p = _producer([0, 3])
+    c = _consumer(p, "C", 1, 2, [_candidate("C", 0, 5000.0)])
     d = box(
         "D",
         64,
@@ -1394,7 +1412,7 @@ def test_annealer_relayout_move_leaves_a_consumer_the_copy_cannot_serve():
         core_divisions=[CoreDivisionAndTiling(splits={1 - k: 4}) for k in range(2)],
         cd_parent_relayouts={"P": [_candidate("D", 0, 5000.0, j=1)]},
     )
-    s = _primed_annealer(_with_copies(_producer([0, 3]), c, d))
+    s = _primed_annealer(_with_copies(p, c, d))
     copy = _index(s, relayout_copy_name("P", 0))
     assert s._relayout_consumers[copy] == [_index(s, "C")]
     for _ in range(20):
@@ -1431,10 +1449,11 @@ def test_annealer_never_draws_a_copy_no_edge_in_the_solve_reads():
 def _crowded(consumers=3):
     """P feeds C0..C2 one tick each, each through a copy of its own (group k,
     of the three views a 4-core source can move to) and none matching."""
+    p = _producer([0, consumers + 2])
     return _with_copies(
-        _producer([0, consumers + 2]),
+        p,
         *(
-            _consumer(f"C{k}", k + 1, k + 2, [_candidate(f"C{k}", 0, 5000.0, k)])
+            _consumer(p, f"C{k}", k + 1, k + 2, [_candidate(f"C{k}", 0, 5000.0, k)])
             for k in range(consumers)
         ),
     )
@@ -1558,17 +1577,19 @@ def test_annealer_switches_off_a_copy_a_division_change_strands():
     _assert_eligible_count(solver)
 
 
-def _two_way(name, uses, parents=(), matches=None, relayouts=None):
-    """A buffer with two 4-way divisions (0 splits dim 1, 1 dim 0)."""
-    return box(
+def _two_way(name, uses, reads=(), relayouts=None):
+    """A buffer with two 4-way divisions (0 splits dim 1, 1 dim 0) reading
+    each ``(parent, division pairs)`` of ``reads``."""
+    made = box(
         name,
         64,
         list(uses),
         core_divisions=[CoreDivisionAndTiling(splits={1 - d: 4}) for d in range(2)],
-        parents=list(parents),
-        cd_parent_matches=matches or {},
         cd_parent_relayouts=relayouts or {},
     )
+    for parent, pairs in reads:
+        edge(parent, made, pairs=pairs)
+    return made
 
 
 def _mixed():
@@ -1577,20 +1598,15 @@ def _mixed():
     at (0, 0) and relays out cheaply from P's division 1, and P -> C2 matches
     nowhere and relays out dearly. Every buffer has two divisions, so every
     move applies."""
+    p = _two_way("P", [0, 4])
+    m = _two_way("M", [1, 2], [(p, [])], {"P": [_candidate("M", 0, 1000.0, 0, j=1)]})
     return _with_copies(
-        _two_way("P", [0, 4]),
-        _two_way(
-            "M",
-            [1, 2],
-            ["P"],
-            {"P": []},
-            {"P": [_candidate("M", 0, 1000.0, 0, j=1)]},
-        ),
+        p,
+        m,
         _two_way(
             "C",
             [2, 3],
-            ["M"],
-            {"M": []},
+            [(m, [])],
             {
                 "M": [
                     _candidate("C", i, 50000.0, parent="M", j=j)
@@ -1602,15 +1618,13 @@ def _mixed():
         _two_way(
             "C1",
             [1, 2],
-            ["P"],
-            {"P": [(0, 0)]},
+            [(p, [(0, 0)])],
             {"P": [_candidate("C1", 1, 1000.0, 1)]},
         ),
         _two_way(
             "C2",
             [3, 4],
-            ["P"],
-            {"P": []},
+            [(p, [])],
             {
                 "P": [
                     _candidate("C2", i, 50000.0, 2, j=j) for i in (0, 1) for j in (0, 1)

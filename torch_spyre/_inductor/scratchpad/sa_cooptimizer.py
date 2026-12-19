@@ -101,6 +101,7 @@ from torch_spyre._inductor.optimizer.graph import (
     Box,
     BufferType,
     ceil_div,
+    DataEdge,
     SpyreOptimizationGraph,
 )
 from torch_spyre._inductor.scratchpad.plan_solver import CoreDivisionLayoutSolver
@@ -631,7 +632,7 @@ class _EdgeRelation:
 
 @dataclass
 class _TableRelation(_EdgeRelation):
-    """The edge relation as the allocator's ``cd_parent_matches`` pair table,
+    """The edge relation as the allocator's ``division_pairs`` pair table,
     re-keyed by choice.
 
     The table is keyed by menu position and the state is keyed by choice, so it
@@ -676,7 +677,7 @@ def _table_relation(
     Each side is its buffer's menu, which every buffer has whether or not its
     own source generates. The propagation direction keeps the pair table's
     tie-break -- the compatible division at the lowest menu position wins --
-    which is what makes a flood independent of ``cd_parent_matches`` list order.
+    which is what makes a flood independent of ``division_pairs`` order.
     """
     pc, cc = parent_menu.configs, child_menu.configs
     pairs = sorted(
@@ -984,7 +985,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
             and every one must carry candidate divisions -- the engine
             reads each one's ``core_divisions``, its residency relation to each
             parent (``division_space`` and ``residency_edges`` where the
-            allocator built them, ``cd_parent_matches`` otherwise), and its
+            allocator built them, the edges' ``division_pairs`` otherwise), and its
             cost symbols.
 
             **Mutated in place, and their order is an index.** The returned list
@@ -1620,10 +1621,11 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         self._children: list[list[tuple[int, _EdgeRelation]]] = [[] for _ in range(n)]
         foreign_parents = 0
         for c_idx, c in enumerate(bufs):
-            for p_name in c.parents:
+            for edge in c.parents():
+                p_name = edge.parent.name
                 # A parent outside the solver's set is skipped, not asserted:
-                # ``_build_cd_bound_buffers`` assigns ``parents`` unfiltered, so
-                # graph inputs, constants and extern outputs appear here. The edge
+                # ``_build_cd_bound_buffers`` connects every read, so graph
+                # inputs, constants and extern outputs appear here. The edge
                 # only gates a child's division against reading the parent from
                 # LX, and a buffer the solver does not own is never LX-resident.
                 p_idx = self._name_to_idx.get(p_name)
@@ -1632,7 +1634,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
                     continue
                 self._parents_idx[c_idx].add(p_idx)
                 self._children[p_idx].append(
-                    (c_idx, self._edge_relation(p_idx, c_idx, p_name))
+                    (c_idx, self._edge_relation(p_idx, c_idx, edge))
                 )
         if foreign_parents:
             logger.debug(
@@ -1884,7 +1886,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         """The run of :meth:`_runs` holding ``position``."""
         return next(run for run in self._runs(override) if position <= run[1])
 
-    def _edge_relation(self, p_idx: int, c_idx: int, p_name: str) -> _EdgeRelation:
+    def _edge_relation(self, p_idx: int, c_idx: int, read: DataEdge) -> _EdgeRelation:
         """The relation on the edge ``p_idx -> c_idx``.
 
         Computed per candidate off the buffer's geometry where both ends
@@ -1892,6 +1894,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         otherwise the pair table, which is what a clone parent, a
         non-``ComputedBuffer`` op and a division-pinned op still have.
         """
+        p_name = read.parent.name
         parent_source = self._sources[p_idx]
         child_source = self._sources[c_idx]
         edge = self._bufs[c_idx].residency_edges.get(p_name)
@@ -1909,10 +1912,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
 
             return _ViewRelation(edge, parent_source, child_source, carries)
         return _table_relation(
-            (
-                (int(a), int(b))
-                for a, b in self._bufs[c_idx].cd_parent_matches.get(p_name, [])
-            ),
+            ((int(a), int(b)) for a, b in read.division_pairs or ()),
             self._menus[p_idx],
             self._menus[c_idx],
         )

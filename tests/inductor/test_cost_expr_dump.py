@@ -40,7 +40,7 @@ from torch_spyre._inductor.optimizer.tiling import (
 from torch_spyre._inductor.work_division import OpSplitSpace
 from torch_spyre._inductor.wsr.enumerate_tilings import TilingSpace
 
-from sog_boxes import box
+from sog_boxes import box, edge
 
 _CORE = sympy.Symbol("core_id")
 
@@ -64,7 +64,6 @@ def _buffers():
         64,
         [1, 2],
         core_divisions=[CoreDivisionAndTiling(splits={1: 4})],
-        parents=["P"],
         cd_parent_relayouts={
             "P": [
                 RelayoutCandidate(
@@ -82,6 +81,7 @@ def _buffers():
             ]
         },
     )
+    edge(p, c)
     return p, c
 
 
@@ -312,7 +312,7 @@ def test_emit_json_line_appends_one_record_per_call(tmp_path):
 def test_record_carries_the_divisions_the_choice_was_made_over():
     p, c = _buffers()
     # The gate admits only P's axis-1 split as a per-core match for C.
-    c.cd_parent_matches = {"P": [(0, 0)]}
+    c.parents()[0].division_pairs = ((0, 0),)
     (copy,) = CoOptimizingAllocator._relayout_copy_buffers([p, c])
     p.address, p.chosen_division = 0, 1
     c.address, c.chosen_division = 16, 0
@@ -336,14 +336,14 @@ def test_a_parent_the_gate_refused_outright_is_still_listed():
     """The louder of the two silences, and the one issue #4655 turned on.
 
     ``build_residency_edge`` returning None drops the producer from
-    ``cd_parent_matches`` entirely -- not an empty pair list, no key at all --
+    ``cd_parent_matches`` entirely -- no ``division_pairs`` on the edge at all --
     so without ``parents`` the record cannot tell "this edge was weighed and
     admitted nothing" from "this source was refused before any division pair
     was considered". Only the second means a residency reason on the producer
     kept it out of the running.
     """
     p, c = _buffers()
-    c.cd_parent_matches = {}  # the gate built no edge for P at all
+    c.parents()[0].division_pairs = None  # the gate built no edge for P at all
     (copy,) = CoOptimizingAllocator._relayout_copy_buffers([p, c])
     p.address, p.chosen_division = 0, 1
     c.address, c.chosen_division = 16, 0
@@ -354,7 +354,7 @@ def test_a_parent_the_gate_refused_outright_is_still_listed():
     assert divs["C"]["parents"] == ["P"], "the edge exists in the graph"
     assert "P" not in divs["C"]["matches"], "and the gate refused it outright"
     # The weighed-but-empty case is the other one, and must stay distinguishable.
-    c.cd_parent_matches = {"P": []}
+    c.parents()[0].division_pairs = ()
     divs = cost_expr_record(sympy.Integer(0), [], [p, c, copy], CostParams())[
         "divisions"
     ]
