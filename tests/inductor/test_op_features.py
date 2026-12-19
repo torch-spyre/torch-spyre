@@ -356,8 +356,8 @@ class SymbolicTiledFeatureTest(TestCase):
             **{f: getattr(_COST_PARAMS, f) for f in cls._DERATE_FIELDS},
         )
 
-    #: One residency symbol PER BUFFER NAME, matching ``LifetimeBoundBuffer.sym_is_lx``
-    #: (plan_solver.py) and how ``cost_features.extract_op_features`` looks each arg's
+    #: One residency symbol PER BUFFER NAME, matching ``Box.sym_is_lx``
+    #: (optimizer/graph.py) and how ``cost_features.extract_op_features`` looks each arg's
     #: own buffer name up in the co-optimizer's buffer map --
     #: two different buffers get two DIFFERENT symbols, not one shared symbol.
     @staticmethod
