@@ -1,6 +1,6 @@
 # Joint core-division + LX placement (the SA co-optimizer)
 
-`SaCoOptimizingSolver` decides two things at once: how each buffer's work is divided across
+`SAFamily` decides two things at once: how each buffer's work is divided across
 cores, and where the resulting per-core buffers live in the LX scratchpad. The two are coupled —
 a finer division shrinks a buffer's per-core footprint, which changes what fits in LX, which
 changes whether the division was worth taking — so solving them separately leaves the
@@ -13,11 +13,18 @@ allocator and the other solvers, see [Scratchpad Planning](scratchpad_planning.m
 ## Where it sits
 
 `config.layout_solver = "simulated_annealing"` with `co_optimizing_lx_planning` routes to
-`CoOptimizingAllocator(layout_planning=SaCoOptimizingSolver)`. The allocator builds one
+`CoOptimizingAllocator(layout_planning=SAFamily)`. The allocator builds one
 node per graph buffer — carrying the candidate division menu, the
 `division_pairs` compatibility relation on its data edges, and, where it could derive them, the per-candidate
 machinery that stands in for both (`division_space` and each edge's `residency`) — and hands the list to
 the solver, which mutates it in place with a `chosen_division` and an `address`.
+
+The family works in three steps. `encode(graph)` builds an `SAModel`: index arrays over
+`graph.boxes` (parents, children, edge relations, division sources) and the score function compiled
+from the card's cost. `solve(model)` runs the restarts and installs the winner in the model.
+`read_back(model, graph)` writes the winner onto the boxes. The model hands the native packer one
+plain record per box (name, per-core size, uses, lifetime and in-place parents), so neither the
+packer nor a forked restart holds a graph object.
 
 It runs as a **pre-scheduling pass**: `V.graph` is live but
 `V.graph.scheduler` is still `None`, so fusion has not happened yet. Anything the engine wants to

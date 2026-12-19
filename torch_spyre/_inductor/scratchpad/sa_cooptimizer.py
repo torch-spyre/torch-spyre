@@ -14,8 +14,10 @@
 
 """Joint work-division + LX-layout simulated-annealing engine.
 
-``SaCoOptimizingSolver`` is a third co-optimization engine alongside the
-substrate's CP-SAT and DFS solvers. It anneals the joint state ``(pi, W)``:
+``SAFamily`` is a third co-optimization engine alongside the substrate's
+CP-SAT and DFS solvers. :meth:`SAFamily.encode` builds an :class:`SAModel`
+over the graph, :meth:`SAFamily.solve` anneals the model's joint state
+``(pi, W)``, and :meth:`SAFamily.read_back` writes the winner onto the boxes:
 
 * ``pi`` -- the layout permutation, held in a *composed* (not subclassed)
   :class:`NativePermutationLayoutSolver` packer, because this loop mixes move
@@ -93,7 +95,7 @@ from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
     FirstFitLayoutSolver,
 )
 from torch_spyre._inductor.scratchpad.simulated_annealing import (
-    PackerBuffer,
+    PackerRecord,
     SolverToPermutation,
 )
 from torch_spyre._inductor.optimizer.builder import connect
@@ -144,7 +146,7 @@ def _positive_config(name: str) -> int:
 
 
 def _fixed_to_ns(score: int) -> float:
-    """A fixed-point score (see :meth:`SaCoOptimizingSolver._score`) in ns."""
+    """A fixed-point score (see :meth:`SAModel._score`) in ns."""
     return score * 1000.0 / utils.US_FIXED_POINT_SCALE
 
 
@@ -238,7 +240,7 @@ def _split_key(key: tuple) -> tuple:
     is a *cost*, not a compatibility, and is not priced yet.)
 
     Only the tiling is dropped. A key carrying a fourth element is a menu
-    position disambiguated by :meth:`SaCoOptimizingSolver._build_sources`
+    position disambiguated by :meth:`SAModel._build_sources`
     because it repeats an earlier entry's split map, and those two entries are
     physically distinct -- keeping them apart is exactly an edge's job, so the
     disambiguator survives the projection.
@@ -274,7 +276,7 @@ class DivisionConfig:
 
     ``menu_index`` is provenance: the position this config came from in its
     buffer's ``core_divisions``, or ``None`` for a *generated* config. Only the
-    write-back (see :meth:`SaCoOptimizingSolver._write_back`) and the
+    write-back (see :meth:`SAModel._write_back`) and the
     objective's ``Sym.division`` binding read it.
     """
 
@@ -580,7 +582,7 @@ class _GeneratedDivisions(_DivisionSource):
         so undividing a region would vanish exactly as the search gained room to
         over-divide it.
 
-        *Whether* to tile is priced: :meth:`SaCoOptimizingSolver._companion_bytes`
+        *Whether* to tile is priced: :meth:`SAModel._companion_bytes`
         charges the full-extent companion an escaping op needs, so a tiling move
         is no longer accepted unconditionally. *How deep* to tile is priced
         only where the loop re-reads an operand whose index lacks the tiled
@@ -617,7 +619,7 @@ class _EdgeRelation:
     LX, and how a search propagates one across the edge.
 
     The engine asks this in two places: the residency gate
-    (:meth:`SaCoOptimizingSolver._eligible`), which needs the verdict for a
+    (:meth:`SAModel._eligible`), which needs the verdict for a
     pair, and the recolor flood, which needs the division on the other end.
     """
 
@@ -771,7 +773,7 @@ class _ViewRelation(_EdgeRelation):
         return self._up[child.key]
 
 
-# The joint state ``(pi, W)`` as :meth:`SaCoOptimizingSolver._snapshot` takes it:
+# The joint state ``(pi, W)`` as :meth:`SAModel._snapshot` takes it:
 # the packer, the division vector, the eligible count and mask, the relayout copies
 # switched on, and the ones eligible. Only ``_snapshot``, ``_copy_snapshot``,
 # ``_adopt`` and ``_adopt_child_result`` (which builds one by position) look inside.
@@ -790,7 +792,7 @@ class _RestartResult:
     """One anneal's outcome: its best-seen state and that state's score."""
 
     seed: int
-    score: int  # fixed point, as :meth:`SaCoOptimizingSolver._score` returns it
+    score: int  # fixed point, as :meth:`SAModel._score` returns it
     steps: int  # steps run; below the budget when no move applied any more
     snapshot: _Snapshot
 
@@ -810,10 +812,10 @@ class _ChildResult:
     """
 
     seed: int
-    score: int  # fixed point, as :meth:`SaCoOptimizingSolver._score` returns it
+    score: int  # fixed point, as :meth:`SAModel._score` returns it
     steps: int
     permutation: tuple[int, ...]
-    # :meth:`SaCoOptimizingSolver._resident_addresses` of the state.
+    # :meth:`SAModel._resident_addresses` of the state.
     addresses: tuple[Optional[int], ...]
     # Per buffer, ``("menu", menu_index)`` for a config from its menu, else
     # ``("gen", division)`` for one its generated source made.
@@ -968,13 +970,16 @@ def _decode_child(
     return results
 
 
-class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
+class SAFamily(CoreDivisionLayoutSolver):
     """SA joint core-division + LX-placement engine.
 
     Decides LX relayouts: the allocator hands it one ``Relayout`` per
     relayout group, the search switches each on or off, and a consumer reading
     a resident parent through a resident copy records it on that read
     (``DataEdge.chosen_relayout``).
+
+    A solve is :meth:`encode`, :meth:`solve`, then :meth:`read_back`; the
+    annealer's state is the :class:`SAModel` that ``encode`` returns.
 
     The search is fully determined by the module constants above and by
     ``config.sa_coopt_restarts`` and ``config.sa_coopt_steps_per_buffer``: the
@@ -983,20 +988,15 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
     restarts run. There is nothing to configure per call.
 
     Args:
-        graph: what to plan. Its ``boxes`` are in the allocator's order,
-            and every one must carry candidate divisions -- the engine
-            reads each one's ``core_divisions``, its residency relation to each
-            parent (``division_space`` and the edges' ``residency`` where the
-            allocator built them, their ``division_pairs`` otherwise), and its
-            cost symbols.
-
-            **Mutated in place, and their order is an index.** The returned list
-            is these same objects with ``chosen_division`` and ``address``
-            written back, so a caller needing the input preserved must copy
-            first. Position ``i`` is the index used by ``chosen``, by the packer's
-            permutation, and by the cost objective. Solvers are single-use:
-            construct a fresh one per buffer set.
+        graph: what to plan; see :class:`SAModel`. **Mutated in place**: the
+            returned list is its boxes with ``chosen_division`` and
+            ``address`` written back, so a caller needing the input preserved
+            must copy first. Single-use: construct a fresh one per graph.
     """
+
+    #: The model of the last :meth:`plan_layout_and_core_divisions`, which the
+    #: cost dump reads (:meth:`off_expression_ns`, :meth:`score_ns`).
+    model: Optional[SAModel] = None
 
     @classmethod
     def decides_lx_relayouts(cls) -> bool:
@@ -1018,16 +1018,98 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
     def ranks_auto_tilings_by_cost(cls) -> bool:
         return True
 
+    def plan_layout(self, log_lx_usage: bool = False) -> list[Box]:
+        """Not supported: this engine is joint-only. :class:`MemoryPlanSolver`
+        declares it abstract, but placement-only annealing belongs to the
+        standalone layout-only annealer, and ``CoOptimizingAllocator`` only ever
+        calls :meth:`plan_layout_and_core_divisions`."""
+        raise NotImplementedError(
+            "SAFamily is a joint core-division + placement engine; "
+            "use plan_layout_and_core_divisions, or "
+            "SimulatedAnnealingLayoutSolver for placement-only annealing."
+        )
+
+    def plan_layout_and_core_divisions(self) -> list[Box]:
+        """:meth:`encode`, :meth:`solve` and :meth:`read_back` over this
+        solver's graph. Returns its boxes."""
+        self.model = self.encode(self.graph)
+        self.solve(self.model)
+        return self.read_back(self.model, self.graph)
+
+    def encode(self, graph: SpyreOptimizationGraph) -> SAModel:
+        """The annealer over ``graph``, primed to the seed state, with the
+        card's cost of ``graph`` as its objective (kept as ``cost_expr``)."""
+        model = SAModel(graph)
+        self.cost_expr = graph.hardware.cost(graph)
+        model.restarts = _positive_config("sa_coopt_restarts")
+        if model._bufs:
+            model._prepare(self.cost_expr)
+        return model
+
+    def solve(self, model: SAModel) -> None:
+        """Anneal ``model``'s joint ``(pi, W)`` state
+        ``config.sa_coopt_restarts`` times from the same seed state and keep
+        the lowest ``(score, seed)`` as its live state."""
+        if not model._bufs:
+            return
+        start = time.perf_counter()
+        results = model._solve_restarts(range(_SEED, _SEED + model.restarts))
+        wall_s = time.perf_counter() - start
+        results.sort(key=lambda r: (r.score, r.seed))
+        model._install(results[0])
+        model._record_restarts(results, wall_s)
+
+    def read_back(self, model: SAModel, graph: SpyreOptimizationGraph) -> list[Box]:
+        """Write ``model``'s solved ``chosen_division`` / ``address`` /
+        ``spill_reason`` (and fired relayouts) onto ``graph``'s boxes, and
+        return them."""
+        if model._bufs:
+            model._log_tilings()
+            model._write_back()
+        return list(graph.boxes)
+
+    @property
+    def last_solve_stats(self) -> dict:
+        """Per-restart (seed, score, steps), the winner's seed, and timing;
+        the allocator copies it into the cost-expression dump."""
+        return {} if self.model is None else self.model.last_solve_stats
+
+    def off_expression_ns(self) -> dict[str, float]:
+        return {} if self.model is None else self.model.off_expression_ns()
+
+    def score_ns(self) -> Optional[float]:
+        return None if self.model is None else self.model.score_ns()
+
+
+class SAModel:
+    """The annealer's state over one graph: index arrays over its boxes, the
+    packer, the division vector ``W``, and the restarts.
+
+    Args:
+        graph: what to plan. Its ``boxes`` are in the allocator's order,
+            and every one must carry candidate divisions -- the engine
+            reads each one's ``core_divisions``, its residency relation to each
+            parent (``division_space`` and the edges' ``residency`` where the
+            allocator built them, their ``division_pairs`` otherwise), and its
+            cost symbols.
+
+            **Its order is an index.** Position ``i`` is the index used by
+            ``chosen``, by the packer's permutation, and by the cost objective.
+            Nothing here holds a box past the solve: a forked restart sends back
+            plain values (:class:`_ChildResult`), and the packer reads
+            :class:`PackerRecord` values.
+    """
+
     def __init__(
         self,
         graph: SpyreOptimizationGraph,
     ) -> None:
-        super().__init__(graph)
-        # Same objects as the base's ``self.buffers``, so write-back
-        # through either name is visible in both.
+        self.graph = graph
+        self.limit = graph.capacity
+        self.alignment = graph.hardware.alignment
         self._bufs: Sequence[Box] = list(graph.boxes)
-        # Built from ``cost_expr`` once ``plan_layout_and_core_divisions`` has it
-        # (see :meth:`_build_score_fn`); ``None`` until then, which also means
+        # Built from ``cost_expr`` in :meth:`_prepare` (see
+        # :meth:`_build_score_fn`); ``None`` until then, which also means
         # "no usable cost expression" -- the memory-only objective's signal.
         self._score_fn: Any = None
         # The division vector ``W``: one config per buffer, positionally. Set at
@@ -1042,6 +1124,10 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         # _step); declared for the types.
         self._best_score: int
         self._best_snap: _Snapshot
+        # Restarts per solve, from config (set by SAFamily.encode).
+        self.restarts: int
+        # The installed state's score (set in _install).
+        self.best_score: int
         # Per-restart (seed, score, steps), the winner's seed, and timing; the
         # allocator copies it into the cost-expression dump.
         self.last_solve_stats: dict = {}
@@ -1060,43 +1146,6 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         # of re-deriving them, which on a graph with thousands of relayout
         # copies was half of every move's eligibility work.
         self._eligible_mask: bytearray
-
-    # -- public interface ----------------------------------------------------
-
-    def plan_layout(self, log_lx_usage: bool = False) -> list[Box]:
-        """Not supported: this engine is joint-only. :class:`MemoryPlanSolver`
-        declares it abstract, but placement-only annealing belongs to the
-        standalone layout-only annealer, and ``CoOptimizingAllocator`` only ever
-        calls :meth:`plan_layout_and_core_divisions`."""
-        raise NotImplementedError(
-            "SaCoOptimizingSolver is a joint core-division + placement engine; "
-            "use plan_layout_and_core_divisions, or "
-            "SimulatedAnnealingLayoutSolver for placement-only annealing."
-        )
-
-    def plan_layout_and_core_divisions(self) -> list[Box]:
-        """Anneal the joint ``(pi, W)`` state ``config.sa_coopt_restarts``
-        times from the same seed state, keep the lowest ``(score, seed)``, and
-        write its ``chosen_division`` / ``address`` / ``spill_reason`` back to
-        each buffer. Returns the solver's own buffers. Single-use: construct a
-        fresh solver per set.
-        """
-        cost_expr = self._cost()
-        restarts = _positive_config("sa_coopt_restarts")
-        if not self._bufs:
-            return list(self._bufs)
-
-        self._prepare(cost_expr)
-        start = time.perf_counter()
-        results = self._solve_restarts(range(_SEED, _SEED + restarts))
-        wall_s = time.perf_counter() - start
-        results.sort(key=lambda r: (r.score, r.seed))
-        self._install(results[0])
-        self._record_restarts(results, wall_s)
-
-        self._log_tilings()
-        self._write_back()
-        return list(self._bufs)
 
     def _n_decisions(self) -> int:
         """The buffers that carry a division decision, which the step budget
@@ -2265,15 +2314,19 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
 
     # -- seed ----------------------------------------------------------------
 
-    def _packer_buffers(self, sizes: list[int]) -> list[PackerBuffer]:
-        """The packer's records of the buffers; ``sizes`` are the current
-        per-core footprints. A buffer's in-place parents outside the solve are
-        left out."""
+    def _packer_records(self, sizes: list[int]) -> list[PackerRecord]:
+        """The packer's record of every buffer, in index order, at ``sizes``,
+        the per-core footprints. A buffer's in-place parents outside the solve
+        are left out."""
         return [
-            PackerBuffer.of(
-                b,
-                size=sizes[i],
-                in_place_parents=[
+            PackerRecord(
+                b.name,
+                sizes[i],
+                b.uses,
+                b.first_use_is_read,
+                b.start_time,
+                b.end_time,
+                [
                     e.parent.name
                     for e in b.in_place
                     if e.parent.name in self._name_to_idx
@@ -2346,7 +2399,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         ).permutation(ff_bufs)
 
         return NativePermutationLayoutSolver(
-            self._packer_buffers(sizes),
+            self._packer_records(sizes),
             pi,
             self.limit,
             self.alignment,
@@ -3111,7 +3164,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         sizes = [self._per_core_size(i, config) for i, config in enumerate(chosen)]
         eligible_mask = bytearray(result.eligible_mask)
         packer = NativePermutationLayoutSolver(
-            self._packer_buffers(sizes),
+            self._packer_records(sizes),
             list(result.permutation),
             self.limit,
             self.alignment,

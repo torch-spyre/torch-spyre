@@ -98,7 +98,7 @@ from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
 from torch_spyre._inductor.scratchpad.simulated_annealing import (
     SimulatedAnnealingLayoutSolver,
 )
-from torch_spyre._inductor.scratchpad.sa_cooptimizer import SaCoOptimizingSolver
+from torch_spyre._inductor.scratchpad.sa_cooptimizer import SAFamily
 from torch_spyre._inductor.scratchpad.utils import (
     round_up_to_alignment,
     clone_at_graph_boundaries,
@@ -2382,7 +2382,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         Args:
             layout_planning: Class of a core-division-aware solver -- the
                 OR-Tools ``OrToolsFamily`` (ILP) or
-                ``SaCoOptimizingSolver``. This allocator drives the *joint*
+                ``SAFamily``. This allocator drives the *joint*
                 entry point, so it needs the ``CoreDivisionLayoutSolver``
                 interface rather than a plain ``MemoryPlanSolver``. The
                 ortools-missing fallback to first-fit placement lives in
@@ -4074,7 +4074,7 @@ def select_allocator() -> ScratchpadAllocator:
       instance that solves for LX placement only.
     * With ``co_optimizing_lx_planning``, returns a :class:`CoOptimizingAllocator`
       instance. ``"simulated_annealing"`` is served by
-      :class:`SaCoOptimizingSolver`, the joint work-division + LX engine.
+      :class:`SAFamily`, the joint work-division + LX engine.
       Otherwise a core-division-capable factory (currently only ``"cpsat"``, and
       only when ortools is available) is used directly; every other factory is
       placement-only, so co-optimization with it raises ``ValueError``.
@@ -4105,9 +4105,7 @@ def select_allocator() -> ScratchpadAllocator:
 
     if config.co_optimizing_lx_planning:
         if config.layout_solver == "simulated_annealing":
-            return CoOptimizingAllocator(
-                layout_planning=SaCoOptimizingSolver, size=size
-            )
+            return CoOptimizingAllocator(layout_planning=SAFamily, size=size)
         if not solver_cls.chooses_core_divisions():
             raise ValueError(
                 f"co_optimizing_lx_planning=True with layout_solver="

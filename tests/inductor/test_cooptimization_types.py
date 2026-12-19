@@ -40,7 +40,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionLayoutSolver,
     MemoryPlanSolver,
 )
-from torch_spyre._inductor.scratchpad.sa_cooptimizer import SaCoOptimizingSolver
+from torch_spyre._inductor.scratchpad.sa_cooptimizer import SAFamily, SAModel
 
 from sog_boxes import box, graph_of
 from cooptimization_capture_loader import (
@@ -255,8 +255,8 @@ class EngineBindingTest(TestCase):
     """The engine is bound to the real substrate ABC and consumes real buffers."""
 
     def test_engine_is_a_core_division_layout_solver(self):
-        self.assertTrue(issubclass(SaCoOptimizingSolver, CoreDivisionLayoutSolver))
-        self.assertTrue(issubclass(SaCoOptimizingSolver, MemoryPlanSolver))
+        self.assertTrue(issubclass(SAFamily, CoreDivisionLayoutSolver))
+        self.assertTrue(issubclass(SAFamily, MemoryPlanSolver))
 
     def test_engine_accepts_real_core_division_buffers(self):
         """The check whose absence let the protocol drift from the real class.
@@ -267,9 +267,7 @@ class EngineBindingTest(TestCase):
         """
         _, graph = next(_all_captures())
         footprint = sum(max(0, b.size) for b in graph.buffers)
-        solver = SaCoOptimizingSolver(
-            graph_of(graph.buffers, max(1024, footprint // 2))
-        )
+        solver = SAFamily(graph_of(graph.buffers, max(1024, footprint // 2)))
         out = solver.plan_layout_and_core_divisions()
         self.assertEqual(len(out), len(graph.buffers))
         for b in out:
@@ -281,7 +279,7 @@ class EngineBindingTest(TestCase):
 
     def test_placement_only_path_is_refused(self):
         """Joint-only engine: ``plan_layout`` is a loud stub, not a silent no-op."""
-        solver = SaCoOptimizingSolver(graph_of([], 1 << 20))
+        solver = SAFamily(graph_of([], 1 << 20))
         with self.assertRaises(NotImplementedError):
             solver.plan_layout()
 
@@ -296,9 +294,7 @@ class EngineBindingTest(TestCase):
             if not pinned:
                 continue
             footprint = sum(max(0, b.size) for b in g.buffers)
-            solver = SaCoOptimizingSolver(
-                graph_of(g.buffers, max(1024, footprint // 2))
-            )
+            solver = SAFamily(graph_of(g.buffers, max(1024, footprint // 2)))
             out = solver.plan_layout_and_core_divisions()
             by_name = {b.name: b for b in out}
             for name in pinned:
@@ -349,12 +345,12 @@ class SpillCostTest(TestCase):
     def test_intermediate_pays_the_producer_write(self):
         b = self._buf(2048, [0, 1, 2, 3], BufferType.Intermediate)
         # read_count == 3, plus the producer write.
-        self.assertEqual(SaCoOptimizingSolver._spill_cost(b), 4 * 2048)
+        self.assertEqual(SAModel._spill_cost(b), 4 * 2048)
 
     def test_boundary_buffers_do_not_pay_the_write(self):
         for boundary in (BufferType.Input, BufferType.Output):
             b = self._buf(2048, [0, 1, 2, 3], boundary)
-            self.assertEqual(SaCoOptimizingSolver._spill_cost(b), 3 * 2048)
+            self.assertEqual(SAModel._spill_cost(b), 3 * 2048)
 
     def test_matches_the_cpsat_engine_formula(self):
         """Duplicated formula, so pin it against the original it copies."""
@@ -366,7 +362,7 @@ class SpillCostTest(TestCase):
                 for served in (None, 0, 4):
                     b = self._buf(2048, uses, boundary)
                     b.served_reads = served
-                    mine = SaCoOptimizingSolver._spill_cost(b)
+                    mine = SAModel._spill_cost(b)
                     # Alignment 1: the CP-SAT units are bytes.
                     graph = graph_of([b], 4096, alignment=1)
                     theirs = OrToolsFamily(graph).encode().vars[b].spill_cost()
@@ -379,7 +375,7 @@ class SpillCostTest(TestCase):
         # plus the producer write.
         b = self._buf(2048, [0, 1], BufferType.Intermediate)
         b.served_reads = 4
-        self.assertEqual(SaCoOptimizingSolver._spill_cost(b), 5 * 2048)
+        self.assertEqual(SAModel._spill_cost(b), 5 * 2048)
 
 
 if __name__ == "__main__":

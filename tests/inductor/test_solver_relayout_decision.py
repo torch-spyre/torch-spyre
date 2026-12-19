@@ -60,7 +60,7 @@ from torch_spyre._inductor.scratchpad.allocator import (
     _sibling_pinned_divisions,
 )
 from torch_spyre._inductor.scratchpad.ilp_solver_ortools import OrToolsFamily
-from torch_spyre._inductor.scratchpad.sa_cooptimizer import SaCoOptimizingSolver
+from torch_spyre._inductor.scratchpad.sa_cooptimizer import SAFamily, SAModel
 from torch_spyre._inductor.scratchpad.sa_cooptimizer import logger as sa_logger
 from torch_spyre._inductor.scratchpad.lx_relayout import (
     ChosenRelayout,
@@ -313,7 +313,7 @@ def _objective(buffers, spill_ns=None) -> sympy.Expr:
     return expr
 
 
-_ENGINES = {"cpsat": OrToolsFamily, "annealer": SaCoOptimizingSolver}
+_ENGINES = {"cpsat": OrToolsFamily, "annealer": SAFamily}
 
 
 @pytest.fixture(params=sorted(_ENGINES))
@@ -1057,7 +1057,7 @@ def _primed_annealer(buffers, size=64, expr="default"):
     test can drive the relayout machinery directly."""
     if expr == "default":
         expr = _objective(buffers)
-    solver = SaCoOptimizingSolver(graph_of(buffers, size, 1))
+    solver = SAModel(graph_of(buffers, size, 1))
     solver._score_fn = solver._build_score_fn(expr)
     solver._rng = random.Random(0)
     solver._precompute_topology()
@@ -1165,9 +1165,10 @@ def test_annealer_parallel_restarts_carry_the_copies_switched_on():
 
     def solve(parallel):
         buffers = _chain(1000.0)
-        solver = SaCoOptimizingSolver(graph_of(buffers, 64, 1))
+        family = SAFamily(graph_of(buffers, 64, 1))
         with config.patch(sa_coopt_restarts=4, sa_coopt_parallel=parallel, num_cpus=2):
-            out = solve_with_cost(solver, _objective(buffers, {"M": 20000.0}))
+            out = solve_with_cost(family, _objective(buffers, {"M": 20000.0}))
+        solver = family.model
         view = [
             (b.name, b.chosen_division, b.address, b.spill_reason, chosen_relayouts(b))
             for b in out
@@ -1562,9 +1563,9 @@ def test_annealer_state_stays_consistent_through_a_full_anneal(bufs, spill):
     state adopted), the incremental eligible count and the tracked eligible
     copies must still equal a recount."""
     buffers = bufs()
-    solver = SaCoOptimizingSolver(graph_of(buffers, 64, 1))
-    solve_with_cost(solver, _objective(buffers, spill))
-    _assert_eligible_count(solver)
+    family = SAFamily(graph_of(buffers, 64, 1))
+    solve_with_cost(family, _objective(buffers, spill))
+    _assert_eligible_count(family.model)
 
 
 def test_annealer_switches_off_a_copy_a_division_change_strands():

@@ -7123,7 +7123,7 @@ class TestResidencyEdgeInversion(unittest.TestCase):
         kept out of LX, and is the only thing that does. Both ends carry the
         same tiling, so only the splits tell the pairs apart."""
         from torch_spyre._inductor.scratchpad.sa_cooptimizer import (
-            SaCoOptimizingSolver,
+            SAModel,
         )
 
         tiled = TileSpec((TileAxis(host_dim=0, count=2),))
@@ -7155,7 +7155,7 @@ class TestResidencyEdgeInversion(unittest.TestCase):
             )
             edge(parent, consumer, residency=self._edge())
             consumer.division_space = self._tiled_consumer_space({0: [2]})
-            solver = SaCoOptimizingSolver(graph_of([parent, consumer], 1 << 30))
+            solver = SAModel(graph_of([parent, consumer], 1 << 30))
             solver._precompute_topology()
             parent_source, consumer_source = solver._sources
             for parent_splits, consumer_splits, resident in cases:
