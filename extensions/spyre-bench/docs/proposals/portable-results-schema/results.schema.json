@@ -1,0 +1,161 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.bench.invalid/v1alpha1/benchmarkresults.schema.json",
+  "title": "BenchmarkResults",
+  "description": "DRAFT, for review. A portable benchmark results envelope: harness-agnostic cases whose identity dimensions (props) and run context (run_props) are open maps, so a new dimension is a key in a file rather than a code change. Converts to the generic `benchmarks` results shape the ingest already validates.",
+  "type": "object",
+  "required": ["apiVersion", "kind", "cases"],
+  "additionalProperties": false,
+  "properties": {
+    "apiVersion": { "const": "bench/v1alpha1" },
+    "kind": { "const": "BenchmarkResults" },
+    "producer": {
+      "description": "What measured this. Recorded as run context; never identity.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "harness": {
+          "description": "The benchmark client, e.g. vllm, sglang, trt-llm, or a team's wrapper.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "adapter": {
+          "description": "The ResultsAdapter that produced this file, when it was not written directly.",
+          "type": "string",
+          "maxLength": 128
+        },
+        "command": {
+          "description": "The command line, for a reader. Redact secrets and internal hostnames.",
+          "type": "string",
+          "maxLength": 4096
+        }
+      }
+    },
+    "defaults": {
+      "description": "Merged into every case; a case's own key wins. This is where the facts a sweep shares -- the model, the server launch parameters, the dataset, the machine -- are stated once instead of per case or per upload.",
+      "$ref": "#/$defs/caseDefaults"
+    },
+    "fold": {
+      "description": "What to do with cases that resolve to one identity (the same benchmark measured more than once): mean them, keep every value as samples, or leave them as separate rows for the store to merge.",
+      "enum": ["mean", "samples", "separate"],
+      "default": "mean"
+    },
+    "cases": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 10000,
+      "items": { "$ref": "#/$defs/case" }
+    }
+  },
+  "$defs": {
+    "propValue": {
+      "description": "A string or a number; never a boolean (the ingest refuses them) and never null. Integral dimensions must be JSON integers: identity hashes the stringified value, so 4 and \"4\" agree but 4.0 becomes \"4.0\" and is a different benchmark.",
+      "type": ["string", "number"],
+      "not": { "type": "boolean" }
+    },
+    "propName": {
+      "description": "A well-known name from the registry, or any other name (accepted with a warning). A team-private dimension takes an `x-<team>.` prefix so it cannot collide with a future standard name. `run.*` is the engine's namespace and `run.trust` is assigned by the receiving channel, never by an uploader.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^(?!run\\.)[A-Za-z0-9_][A-Za-z0-9_.:@/-]*$"
+    },
+    "props": {
+      "description": "Identity. Two cases differing in any prop are two benchmarks, because the ingest hashes every prop in sorted order. A fact belongs here when two runs differing in it are NOT comparable.",
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/propName" },
+      "additionalProperties": { "$ref": "#/$defs/propValue" },
+      "maxProperties": 64
+    },
+    "runProps": {
+      "description": "Run context. Recorded on the run row and never hashed, so two runs differing in these stay one series. A fact belongs here when two runs differing in it ARE still comparable.",
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/propName" },
+      "additionalProperties": { "$ref": "#/$defs/propValue" },
+      "maxProperties": 64
+    },
+    "caseDefaults": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "backend": {
+          "description": "The stack measured, e.g. spyre, cuda, cpu.",
+          "type": "string",
+          "maxLength": 64
+        },
+        "tags": {
+          "description": "Identity tags, hashed as a deduplicated set. Most producers write none.",
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$" },
+          "maxItems": 32
+        },
+        "props": { "$ref": "#/$defs/props" },
+        "run_props": { "$ref": "#/$defs/runProps" }
+      }
+    },
+    "case": {
+      "type": "object",
+      "required": ["measurements"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "description": "Optional override. Normally derived from the resolved props, so the name can never claim a dimension the props lack or omit one they carry. A name is not identity; the props are.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "backend": { "type": "string", "maxLength": 64 },
+        "tags": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$" },
+          "maxItems": 32
+        },
+        "props": { "$ref": "#/$defs/props" },
+        "run_props": { "$ref": "#/$defs/runProps" },
+        "measurements": {
+          "description": "metric -> samples. A single value is one sample. Aggregates only: the raw per-request arrays a harness emits (latencies, ttfts, itls, generated_texts) are never measurements.",
+          "type": "object",
+          "minProperties": 1,
+          "maxProperties": 256,
+          "propertyNames": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "additionalProperties": {
+            "oneOf": [
+              { "type": "number", "not": { "type": "boolean" } },
+              {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 10000,
+                "items": { "type": "number", "not": { "type": "boolean" } }
+              }
+            ]
+          }
+        },
+        "iterations": {
+          "description": "The n behind the aggregates: requests completed, or latency iterations. Summed when repeats are folded.",
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  },
+  "examples": [
+    {
+      "apiVersion": "bench/v1alpha1",
+      "kind": "BenchmarkResults",
+      "producer": { "harness": "vllm" },
+      "defaults": {
+        "backend": "spyre",
+        "props": { "model": "unsloth/gpt-oss-20b-BF16", "run_mode": "serving", "tensor_parallel": 4 },
+        "run_props": { "arch": "s390x" }
+      },
+      "cases": [
+        {
+          "props": { "concurrency": 5, "num_prompts": 200 },
+          "measurements": { "request_throughput": [0.6075], "mean_ttft_ms": [379.49] },
+          "iterations": 200
+        }
+      ]
+    }
+  ]
+}
