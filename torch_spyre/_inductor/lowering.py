@@ -1804,18 +1804,6 @@ def lower_rotlxori16(x, y, n):
     return _spyre_pointwise(torch.ops.spyre.rotlxori16, x, y, consts=(n,))
 
 
-@register_spyre_lowering(torch.ops.spyre.i16_low24_to_fp32)
-def lower_i16_low24_to_fp32(x):
-    return _spyre_pointwise(torch.ops.spyre.i16_low24_to_fp32, x, dtype=torch.float32)
-
-
-@register_spyre_lowering(torch.ops.spyre.i16_top3_to_fp32)
-def lower_i16_top3_to_fp32(a, b, c):
-    return _spyre_pointwise(
-        torch.ops.spyre.i16_top3_to_fp32, a, b, c, dtype=torch.float32
-    )
-
-
 @register_spyre_lowering(torch.ops.aten.view.dtype, type_promotion_kind=None)
 def lower_view_dtype(x, dtype):
     """``x.view(dtype)`` between dtypes of SPYRE_RAW_BITS_DTYPES (check_bit_view)."""
