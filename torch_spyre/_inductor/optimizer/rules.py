@@ -300,6 +300,45 @@ def keep_by_index_k_split_constraint(
     return ConstraintResult(allowed_splits=allowed_splits)
 
 
+def keep_by_index_search_axis(frame: DivisionFrame) -> Symbol | None:
+    """The iteration symbol of the keep/mask_by_index full-search output axis.
+
+    The search axis is the simplest output device coordinate absent from the
+    semantic indices operand. A broadcast indices input can omit unrelated
+    output/batch axes, so select one simplest such coordinate rather than every
+    absent symbol. ``frame`` is a keep/mask_by_index op's. Returns ``None`` when
+    the op has no indices operand or no such axis exists.
+    """
+    if len(frame.input_tds) < 2:
+        return None
+    index_coords = frame.input_tds[1].device_coords
+    candidates = [
+        coord
+        for coord in frame.output_td.device_coords
+        if coord.free_symbols and not any(coord.equals(index) for index in index_coords)
+    ]
+    if not candidates:
+        return None
+    search_coord = min(
+        candidates, key=lambda coord: (len(coord.free_symbols), str(coord))
+    )
+    return next(
+        (axis for axis in frame.it_space if axis in search_coord.free_symbols), None
+    )
+
+
+def keep_by_index_pinned_search_space_vars(
+    node: KeepByIndexNode, frame: DivisionFrame
+) -> ConstraintResult:
+    """Keep the keep_by_index full-search output axis whole on each core."""
+    search_axis = keep_by_index_search_axis(frame)
+    return (
+        ConstraintResult(allowed_splits={search_axis: frozenset({1})})
+        if search_axis is not None
+        else ConstraintResult()
+    )
+
+
 SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.PADDED_REDUCTION_UNSPLIT: coordinate_mask_blocked_vars,
     Restriction.ENCODED_K_UNSPLIT: qfp8wt_matmul_k_split_domains,
@@ -307,6 +346,7 @@ SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.TOPK_SPLITS: topk_split_domains,
     Restriction.SCAN_AXIS_UNSPLIT: scan_split_domains,
     Restriction.KEEP_BY_INDEX_K_SPLIT: keep_by_index_k_split_constraint,
+    Restriction.KEEP_BY_INDEX_SEARCH_UNSPLIT: keep_by_index_pinned_search_space_vars,
     Restriction.INDIRECT_ACCESS: indirect_access_split_domains,
 }
 
