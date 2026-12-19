@@ -9038,9 +9038,9 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
     def test_missing_drain_anchor_raises_instead_of_falling_back(self):
         """After LX is committed there is no late decline."""
         from torch_spyre._inductor.scratchpad.allocator import (
-            DrainPlan,
             _assert_drain_plan_committed,
         )
+        from torch_spyre._inductor.scratchpad.boundary_clones import DrainPlan
 
         plan = DrainPlan(
             storage_name="buf2",
@@ -9053,7 +9053,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             _assert_drain_plan_committed(graph, None, {}, {}, plan)
 
     def _isolation_plan(self):
-        from torch_spyre._inductor.scratchpad.allocator import DrainPlan
+        from torch_spyre._inductor.scratchpad.boundary_clones import DrainPlan
 
         return DrainPlan(
             storage_name="buf2",
@@ -9272,7 +9272,7 @@ class TestDrainedCollective(unittest.TestCase):
         from torch._inductor.ir import ReinterpretView, StorageBox, TensorBox
 
         from torch_spyre._inductor.ir import AllGatherKernel
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.scratchpad.boundary_clones import (
             _post_loop_collective_accesses,
         )
 
@@ -9825,6 +9825,8 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
         )
         from torch_spyre._inductor.scratchpad.allocator import (
             ScratchpadAllocator,
+        )
+        from torch_spyre._inductor.scratchpad.boundary_clones import (
             _post_loop_collective_accesses,
         )
         from torch_spyre._inductor.scratchpad.graph_editor import (
