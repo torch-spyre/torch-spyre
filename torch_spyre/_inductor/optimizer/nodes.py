@@ -27,6 +27,7 @@ from torch_spyre._inductor.optimizer.graph import Box
 from torch_spyre._inductor.pass_utils import (
     indirect_forbidden_split_syms,
     indirect_index_entry_stick_sizes,
+    is_topk,
 )
 
 _T = TypeVar("_T")
@@ -122,6 +123,20 @@ class MatmulNode(ComputeNode):
 
 
 @dataclass
+class TopKNode(ComputeNode):
+    """A top-k: the search axes stay whole, and the output K axis splits only to
+    factors that leave a core few enough results."""
+
+    RESTRICTIONS: ClassVar[Restriction] = (
+        ComputeNode.RESTRICTIONS | Restriction.TOPK_SPLITS
+    )
+
+    @classmethod
+    def matches(cls, op: Operation | Buffer) -> bool:
+        return isinstance(op, Operation) and is_topk(op)
+
+
+@dataclass
 class OpaqueNode(OpNode):
     """An op that is no ``ComputedBuffer`` (an extern kernel, a fallback): the
     solve has no kernel to divide, and its output has no device size."""
@@ -129,4 +144,4 @@ class OpaqueNode(OpNode):
 
 #: The kinds of compute op with rules of their own, each a ``ComputeNode``
 #: subclass. No op matches two of them.
-COMPUTE_KINDS: tuple[type[ComputeNode], ...] = (MatmulNode,)
+COMPUTE_KINDS: tuple[type[ComputeNode], ...] = (MatmulNode, TopKNode)
