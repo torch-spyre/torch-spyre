@@ -102,6 +102,7 @@ from .loop_node import (
     all_ops,
     flat_view,
     remove_op,
+    retarget_buffer_deps,
 )
 from .padding import carry_input_padding
 from .pass_utils import (
@@ -4033,6 +4034,10 @@ def _resolve_copy_back_candidates(
     graph_inputs = set(V.graph.graph_input_names)
     graph_outputs = set(V.graph.get_output_names())
     removed_ops: list[Operation] = []
+    # What now writes each elided copy-back's destination: its producer. Keyed
+    # by ``id`` because an ``ir_dataclass`` op is unhashable (``eq=True`` with
+    # no ``__hash__``), and the list keeps each op alive for the lookup.
+    elided_to: dict[int, str] = {}
     mutated_inputs: set[str] = set()
 
     for copy_op in operations:
@@ -4104,6 +4109,7 @@ def _resolve_copy_back_candidates(
         setattr(producer, ELIDED_COPY_BACK_ATTR, True)
         mutated_inputs.add(target_name)
         removed_ops.append(copy_op)
+        elided_to[id(copy_op)] = producer.get_name()
         logger.info(
             "removed copy-back %s; %s now writes %s",
             copy_op.get_name(),
@@ -4114,6 +4120,14 @@ def _resolve_copy_back_candidates(
     for op in removed_ops:
         for write in op_read_writes(op).writes:
             V.graph.removed_buffers.add(write.name)
+            # The producer writes the target in place now, so an ordering dep
+            # on the copy-back follows the value to it.
+            retarget_buffer_deps(
+                V.graph,
+                write.name,
+                elided_to[id(op)],
+                removed_operation_name=op.get_operation_name(),
+            )
         remove_op(operations, op)
 
 

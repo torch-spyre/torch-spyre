@@ -26,6 +26,7 @@ from torch._inductor.graph import GraphLowering
 
 from .loop_node import LoopCarryRecord
 from .loop_node import LoopNode, OpsView, all_ops, flat_view, remove_op, top_level
+from .loop_node import rewrite_deps
 from .loop_node import _nodes_in as loop_nodes_in
 
 
@@ -240,8 +241,10 @@ def _prune_dangling_ordering_deps(graph: GraphLowering, deleted: set[str]) -> No
     was deleted. It can only do that because upstream keeps deleted buffers in
     ``name_to_buf``, ours never get there, so we clean the source table ourself.
     Like upstream, only names/deps on what this pass deleted are dropped.
-    ``additional_star_deps`` is left untouched.
+    ``additional_star_deps`` is left untouched, and so is an entry's key.
     """
-    for deps in graph.additional_buffer_deps.values():
-        for name in [name for name in deps if name in deleted]:
-            deps.discard(name)
+    rewrite_deps(
+        graph,
+        dict.fromkeys(deleted),
+        tables=("additional_buffer_deps",),
+    )
