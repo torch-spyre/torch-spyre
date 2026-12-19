@@ -52,7 +52,7 @@ def ceil_div(a: int, b: int) -> int:
 
 def division_symbol(buffer_name: str) -> sympy.Symbol:
     """The objective symbol for ``buffer_name``'s chosen division index (see
-    :attr:`CoreDivisionBuffer.sym_division`). One constructor so a term built
+    :attr:`Box.sym_division`). One constructor so a term built
     from a buffer's *name* (a relayout copy pricing its source) and the
     engine's binding built from the buffer agree on name and assumptions."""
     return sympy.Symbol(f"division_{buffer_name}", integer=True, nonnegative=True)
@@ -122,6 +122,75 @@ class Box:
     # ``None`` (a buffer not built by the allocator) falls back to the flat count;
     # see :attr:`residency_reads`.
     served_reads: Optional[int] = field(default=None, compare=False)
+    # The core divisions the co-optimizing solve chooses among, each with its
+    # tiling. Empty where the division is fixed upstream (the placement path),
+    # and then the footprint is ``size``.
+    core_divisions: list[CoreDivisionAndTiling] = field(default_factory=list)
+    # Producer buffer names; defines the producer->consumer edges for matching.
+    parents: list[str] = field(default_factory=list[str])
+    # parent_buf_name -> (parent_div_idx, this_div_idx) pairs that induce the
+    # *same per-core slicing of the parent*, precomputed by the allocator via
+    # ``_per_core_view_on_buf`` (physical device-dim view equality, correct
+    # across reductions/reshapes). These are the sole slicing-match predicate;
+    # an absent/empty entry means no compatible division, so the gate forbids
+    # the merge/residency across that edge.
+    cd_parent_matches: dict[str, list[tuple[int, int]]] = field(default_factory=dict)
+    # parent_buf_name -> priced ``RelayoutCandidate`` records for the division
+    # pairs where the parent could stay LX-resident by RELAYING OUT to this
+    # consumer's slicing: the two views differ but are relayout-compatible (a
+    # permutation), priced by the fitted relayout law. Sibling of
+    # ``cd_parent_matches`` (which holds the free, equal-view pairs); populated
+    # only for a solver whose ``decides_lx_relayouts()`` holds, for its
+    # relayout decision variables. The record carries the views, core count,
+    # group and price, so the solver and the commit path never re-derive them.
+    cd_parent_relayouts: dict[str, list["RelayoutCandidate"]] = field(
+        default_factory=dict
+    )
+    # The same relation per candidate rather than per pair: one edge per divided
+    # producer this buffer reads, keyed as ``cd_parent_matches`` is. A solver
+    # that generates divisions asks these instead of indexing the table, and
+    # constructs the division on the other end of an edge by inverting the view.
+    # Empty where the allocator has not built them (they need the live ops).
+    residency_edges: dict[str, "ResidencyEdge"] = field(default_factory=dict)
+    # This buffer's producing op's legal divisions as a space to move in --
+    # ``core_divisions`` without materializing it. ``None`` where the allocator
+    # built none (see ``allocator._DivisionMap``).
+    division_space: Optional["OpSplitSpace"] = None
+    # Index of this buffer's producing operation in ``graph.operations``, which
+    # is what a coarse-tiling *run* is measured over: a group has to occupy one
+    # contiguous stretch of that list, and buffer order is not operation order
+    # (input clones are prepended, and an operation producing no solver buffer
+    # has no index at all). ``None`` where there is no producing operation -- an
+    # input clone -- or where the caller does not supply one, which is what a
+    # solver reads as "operation order is unknown here, so no tiling may span
+    # more than nothing".
+    op_position: Optional[int] = None
+    # Parent name -> whether this buffer's op reads that computed parent tile
+    # by tile under a pair of specs; a pair it does not breaks a run there
+    # (``derive_tiling_groups``). Filled only where the solver chooses tilings,
+    # off its split space or off the menu.
+    tile_reads: dict[str, "TileReads"] = field(default_factory=dict)
+    chosen_division: Optional[int] = None
+    # Solver-chosen relayouts feeding this consumer: parent_buf_name -> the
+    # fired candidate with the destination address (bytes) of the group's copy
+    # (:class:`RelayoutCopyBuffer`). Written back by the solver when this
+    # consumer reads the parent through a resident copy. Every consumer served
+    # by one copy carries the same address; the commit path materializes one
+    # plan per fired group (``FiredRelayoutGroup.from_chosen``).
+    chosen_relayouts: dict[str, "ChosenRelayout"] = field(default_factory=dict)
+    boundary: BufferType = BufferType.Intermediate
+    # Tiling -> device bytes of one tile, for each tiling of this buffer's op
+    # whose count does not divide the range it tiles (#741 stage 2): every tile
+    # is ``ceil(extent / count)`` long, so ``size / count`` would understate
+    # it. Filled by the allocator from the predicted tile layout; a tiling it
+    # does not hold divides ``size``.
+    tile_sizes: dict[TileSpec, int] = field(default_factory=dict)
+    # Output range -> (its extent, the device extent of the dim it tiles), for
+    # each output range some tiling of this buffer's op divides unevenly (#741
+    # stage 2). The last tile runs into padding, so the op computes and writes
+    # ``count * ceil(extent / count)`` along that dim, not the device extent
+    # (:meth:`padded_extent`). Filled by the allocator.
+    padded_extents: dict[int, tuple[int, int]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         # Not also asserted non-empty: buffers are sometimes registered before
@@ -195,11 +264,6 @@ class Box:
             return self.lifetime[1]
         return self.uses[-1] + 1
 
-    @property
-    def min_footprint(self) -> int:
-        """Smallest LX footprint the buffer can take, for the capacity check"""
-        return self.size
-
     def overlaps_in_time(self, other: "Box") -> bool:
         """Returns true iff self and other overlap in time."""
         return self.start_time < other.end_time and other.start_time < self.end_time
@@ -207,82 +271,6 @@ class Box:
     @property
     def sym_is_lx(self) -> sympy.Symbol:
         return sympy.Symbol(f"is_lx_{self.name}", integer=True, nonnegative=True)
-
-
-@dataclass
-class CoreDivisionBuffer(Box):
-    """A :class:`Box` carrying the joint core-division metadata
-
-    The placement-only solvers (first-fit/best-fit) never look at these
-    fields, so they stay on this subclass rather than the shared base.
-    """
-
-    core_divisions: list[CoreDivisionAndTiling] = field(default_factory=list)
-    # Producer buffer names; defines the producer->consumer edges for matching.
-    parents: list[str] = field(default_factory=list[str])
-    # parent_buf_name -> (parent_div_idx, this_div_idx) pairs that induce the
-    # *same per-core slicing of the parent*, precomputed by the allocator via
-    # ``_per_core_view_on_buf`` (physical device-dim view equality, correct
-    # across reductions/reshapes). These are the sole slicing-match predicate;
-    # an absent/empty entry means no compatible division, so the gate forbids
-    # the merge/residency across that edge.
-    cd_parent_matches: dict[str, list[tuple[int, int]]] = field(default_factory=dict)
-    # parent_buf_name -> priced ``RelayoutCandidate`` records for the division
-    # pairs where the parent could stay LX-resident by RELAYING OUT to this
-    # consumer's slicing: the two views differ but are relayout-compatible (a
-    # permutation), priced by the fitted relayout law. Sibling of
-    # ``cd_parent_matches`` (which holds the free, equal-view pairs); populated
-    # only for a solver whose ``decides_lx_relayouts()`` holds, for its
-    # relayout decision variables. The record carries the views, core count,
-    # group and price, so the solver and the commit path never re-derive them.
-    cd_parent_relayouts: dict[str, list["RelayoutCandidate"]] = field(
-        default_factory=dict
-    )
-    # The same relation per candidate rather than per pair: one edge per divided
-    # producer this buffer reads, keyed as ``cd_parent_matches`` is. A solver
-    # that generates divisions asks these instead of indexing the table, and
-    # constructs the division on the other end of an edge by inverting the view.
-    # Empty where the allocator has not built them (they need the live ops).
-    residency_edges: dict[str, "ResidencyEdge"] = field(default_factory=dict)
-    # This buffer's producing op's legal divisions as a space to move in --
-    # ``core_divisions`` without materializing it. ``None`` where the allocator
-    # built none (see ``allocator._DivisionMap``).
-    division_space: Optional["OpSplitSpace"] = None
-    # Index of this buffer's producing operation in ``graph.operations``, which
-    # is what a coarse-tiling *run* is measured over: a group has to occupy one
-    # contiguous stretch of that list, and buffer order is not operation order
-    # (input clones are prepended, and an operation producing no solver buffer
-    # has no index at all). ``None`` where there is no producing operation -- an
-    # input clone -- or where the caller does not supply one, which is what a
-    # solver reads as "operation order is unknown here, so no tiling may span
-    # more than nothing".
-    op_position: Optional[int] = None
-    # Parent name -> whether this buffer's op reads that computed parent tile
-    # by tile under a pair of specs; a pair it does not breaks a run there
-    # (``derive_tiling_groups``). Filled only where the solver chooses tilings,
-    # off its split space or off the menu.
-    tile_reads: dict[str, "TileReads"] = field(default_factory=dict)
-    chosen_division: Optional[int] = None
-    # Solver-chosen relayouts feeding this consumer: parent_buf_name -> the
-    # fired candidate with the destination address (bytes) of the group's copy
-    # (:class:`RelayoutCopyBuffer`). Written back by the solver when this
-    # consumer reads the parent through a resident copy. Every consumer served
-    # by one copy carries the same address; the commit path materializes one
-    # plan per fired group (``FiredRelayoutGroup.from_chosen``).
-    chosen_relayouts: dict[str, "ChosenRelayout"] = field(default_factory=dict)
-    boundary: BufferType = BufferType.Intermediate
-    # Tiling -> device bytes of one tile, for each tiling of this buffer's op
-    # whose count does not divide the range it tiles (#741 stage 2): every tile
-    # is ``ceil(extent / count)`` long, so ``size / count`` would understate
-    # it. Filled by the allocator from the predicted tile layout; a tiling it
-    # does not hold divides ``size``.
-    tile_sizes: dict[TileSpec, int] = field(default_factory=dict)
-    # Output range -> (its extent, the device extent of the dim it tiles), for
-    # each output range some tiling of this buffer's op divides unevenly (#741
-    # stage 2). The last tile runs into padding, so the op computes and writes
-    # ``count * ceil(extent / count)`` along that dim, not the device extent
-    # (:meth:`padded_extent`). Filled by the allocator.
-    padded_extents: dict[int, tuple[int, int]] = field(default_factory=dict)
 
     def padded_extent(self, host_dim: int, tiling: TileSpec) -> int:
         """How far ``tiling`` makes this buffer's op run along the device dim
@@ -333,9 +321,10 @@ class CoreDivisionBuffer(Box):
 
     @property
     def min_footprint(self) -> int:
-        """Smallest :meth:`per_core_size` any candidate division allows. With no
-        candidates there is nothing to divide by, so it falls back to ``size``
-        (the placement-only case ``_wrap`` also dispatches on)."""
+        """Smallest LX footprint the buffer can take, for the capacity check:
+        the smallest :meth:`per_core_size` any candidate division allows. With
+        no candidates there is nothing to divide by, so it falls back to
+        ``size`` (the placement-only case ``_wrap`` also dispatches on)."""
         if not self.core_divisions:
             return self.size
         return min(self.per_core_size(i) for i in range(len(self.core_divisions)))

@@ -69,6 +69,7 @@ from torch_spyre._C import (
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor import pass_utils as pass_utils_module
 from torch_spyre._inductor.optimizer import hardware as hardware_module
+from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
 from torch_spyre._inductor import passes, work_division_constraints
 from torch_spyre._inductor import work_division as work_division_module
 from torch_spyre._inductor.loop_carries import apply_loop_carries
@@ -98,8 +99,6 @@ from torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver import (
     FirstFitLayoutSolver,
 )
 from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import CpSatLayoutSolver
-from torch_spyre._inductor.optimizer.graph import CoreDivisionBuffer
-from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
 from torch_spyre._inductor.optimizer.solver.plan_solver import CoreDivisionLayoutSolver
 from torch_spyre._inductor.optimizer.tiling import (
     CoreDivisionAndTiling,
@@ -5162,7 +5161,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
 
         op.iteration_space_ownership = MagicMock()
         allocation = [
-            CoreDivisionBuffer(
+            box(
                 name=op.name,
                 size=128,
                 uses=[0],
@@ -5370,7 +5369,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
     def test_a_tiling_the_applied_graph_outgrew_is_refused(self):
         """A tiled buffer's applied footprint must fit the one it was placed at."""
         spec = TileSpec((TileAxis(0, 4),))
-        buf = CoreDivisionBuffer(
+        buf = box(
             name="buf0",
             size=1024,
             uses=[0, 1],
@@ -5651,7 +5650,7 @@ class TestTiledSplitsAfterAUnitTile(unittest.TestCase):
             before = list(iteration_space_from_op(op))
             graph = MagicMock(operations=[op])
             allocation = [
-                CoreDivisionBuffer(
+                box(
                     name=op.name,
                     size=2 * math.prod(sizes),
                     uses=[0],
@@ -6751,14 +6750,14 @@ class TestResidencyEdgeInversion(unittest.TestCase):
             ({self.x: 2}, {self.r: 4}, False),
         ]
         with self._geometry():
-            parent = CoreDivisionBuffer(
+            parent = box(
                 name="p",
                 size=1024,
                 uses=[0, 1],
                 core_divisions=[CoreDivisionAndTiling()],
             )
             parent.division_space = parent_space
-            consumer = CoreDivisionBuffer(
+            consumer = box(
                 name="cons",
                 size=1024,
                 uses=[1, 2],

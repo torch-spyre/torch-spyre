@@ -72,7 +72,7 @@ from ..wsr.coarse_tile import (
 from ..wsr.coarse_tile_span_overflow import span_overflow_groups
 from ..wsr.loop_tiling_lowering import tile_groups
 from ..wsr.span_overflow_hint_analysis import _layout_has_static_span_metadata
-from ..optimizer.graph import CoreDivisionBuffer
+from ..optimizer.graph import Box
 from ..optimizer.tiling import TileAxis, TileSpec
 from .utils import buffer_not_read_in_full
 
@@ -841,9 +841,7 @@ def apply_tilings(choices: Mapping[str, TileSpec], graph: GraphLowering) -> None
             setattr(op, JOINT_TILING_AND_DIVISION_ATTR, True)
 
 
-def chosen_tilings(
-    graph: GraphLowering, planned: Sequence[CoreDivisionBuffer]
-) -> dict[str, TileSpec]:
+def chosen_tilings(graph: GraphLowering, planned: Sequence[Box]) -> dict[str, TileSpec]:
     """The non-empty tiling the solve's plan carries for each op, keyed by
     operation name (the key :func:`apply_tilings` and
     :func:`derive_tiling_groups` consume)."""
@@ -859,9 +857,7 @@ def chosen_tilings(
     return choices
 
 
-def apply_chosen_tilings(
-    graph: GraphLowering, planned: Sequence[CoreDivisionBuffer]
-) -> bool:
+def apply_chosen_tilings(graph: GraphLowering, planned: Sequence[Box]) -> bool:
     """Apply the coarse tilings ``planned`` carries; whether any was.
 
     A K tiling's fill op runs before the loop, and nothing in the solve's plan
@@ -924,7 +920,7 @@ def splits_on_tile(
 
 
 def planned_splits(
-    graph: GraphLowering, planned: Sequence[CoreDivisionBuffer]
+    graph: GraphLowering, planned: Sequence[Box]
 ) -> tuple[dict[str, dict[sympy.Symbol, int]], list[str]]:
     """The core division each op of ``graph`` takes from the solve's plan, as
     split factors keyed by the symbols the op iterates now, and one line for

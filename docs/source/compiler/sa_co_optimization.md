@@ -14,7 +14,7 @@ allocator and the other solvers, see [Scratchpad Planning](scratchpad_planning.m
 
 `config.layout_solver = "simulated_annealing"` with `co_optimizing_lx_planning` routes to
 `CoOptimizingAllocator(layout_planning=SaCoOptimizingSolver)`. The allocator builds one
-`CoreDivisionBuffer` per graph buffer — carrying the candidate division menu, the
+node per graph buffer — carrying the candidate division menu, the
 `cd_parent_matches` compatibility relation, and, where it could derive them, the per-candidate
 machinery that stands in for both (`division_space` and `residency_edges`) — and hands the list to
 the solver, which mutates it in place with a `chosen_division` and an `address`.
@@ -158,9 +158,9 @@ tiling. What a tiling does is divide `_per_core_size` by `output_tile_count` as 
 `output_partition`, which can bring a buffer under `_eligible`'s capacity gate and be repaid in the
 HBM traffic residency then frees. A count that does not divide its axis (#741) has tiles of
 `ceil(extent / count)`, so its footprint is the tile the allocator predicts
-(`CoreDivisionBuffer.tile_sizes`) over `output_partition`. The padding its last tile computes is
+(`Box.tile_sizes`) over `output_partition`. The padding its last tile computes is
 priced through `sym_paddings`: output traffic always, compute for a pointwise op only. The companion
-charge moves the padded full buffer (`CoreDivisionBuffer.padded_size`), while an outside consumer
+charge moves the padded full buffer (`Box.padded_size`), while an outside consumer
 reads only its own extent of it. Such a count is offered only where every read advancing along the
 axis already holds the padding, never to a matmul (whose MACs the padding does not yet scale), and
 never to relieve a span: the span check judges it by the untiled op.
@@ -182,7 +182,7 @@ Four move types:
   *or* one coarse tile level, never both. A division step is the drawn buffer's alone. A tiling step
   moves a **boundary**: `_retile_boundary` re-specs the drawn op's run from it to one end, truncated
   at the first op that refuses the spec. Runs are the groups `derive_tiling_groups` forms, measured
-  over `CoreDivisionBuffer.op_position`. Tile levels are concatenated onto the neighbour list, not
+  over `Box.op_position`. Tile levels are concatenated onto the neighbour list, not
   weighted against it (`OpSplitSpace.neighbours`).
 
 * **recolor** (weight 0.1) — draw a splitting anchor division, flood the residency relation
@@ -225,7 +225,7 @@ two revisions only once each.
 
 ### What the tiling costs, as an objective symbol
 
-`CoreDivisionBuffer.sym_tile_counts` declares one symbol per tileable axis, keyed
+`Box.sym_tile_counts` declares one symbol per tileable axis, keyed
 `(host_dim, is_reduction)`. This engine's menu lists no tiling, so its keys are every output dim the
 buffer's division space may tile, and the annealer binds each through the chosen config's
 `TileSpec.count_for`, 1 for an axis it leaves untiled. `CoOptimizingAllocator._extract_op_features`

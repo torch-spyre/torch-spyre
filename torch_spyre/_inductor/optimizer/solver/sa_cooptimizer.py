@@ -99,7 +99,6 @@ from torch_spyre._inductor.optimizer.graph import (
     Box,
     BufferType,
     ceil_div,
-    CoreDivisionBuffer,
     SpyreOptimizationGraph,
 )
 from torch_spyre._inductor.optimizer.solver.plan_solver import (
@@ -983,7 +982,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
 
     Args:
         graph: what to plan. Its ``boxes`` are in the allocator's order,
-            and every one must be a :class:`CoreDivisionBuffer` -- the engine
+            and every one must carry candidate divisions -- the engine
             reads each one's ``core_divisions``, its residency relation to each
             parent (``division_space`` and ``residency_edges`` where the
             allocator built them, ``cd_parent_matches`` otherwise), and its
@@ -1022,12 +1021,9 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         graph: SpyreOptimizationGraph,
     ) -> None:
         super().__init__(graph)
-        # Narrowed from ``graph.boxes``' type (see the ``graph`` arg). Same
-        # objects as the base's ``self.buffers``, so write-back
+        # Same objects as the base's ``self.buffers``, so write-back
         # through either name is visible in both.
-        self._bufs: Sequence[CoreDivisionBuffer] = cast(
-            "list[CoreDivisionBuffer]", list(graph.boxes)
-        )
+        self._bufs: Sequence[Box] = list(graph.boxes)
         # Built from ``cost_expr`` once ``plan_layout_and_core_divisions`` has it
         # (see :meth:`_build_score_fn`); ``None`` until then, which also means
         # "no usable cost expression" -- the memory-only objective's signal.
@@ -1078,7 +1074,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
 
     def plan_layout_and_core_divisions(
         self, cost_expr: Optional[sympy.Expr] = None
-    ) -> list[CoreDivisionBuffer]:
+    ) -> list[Box]:
         """Anneal the joint ``(pi, W)`` state ``config.sa_coopt_restarts``
         times from the same seed state, keep the lowest ``(score, seed)``, and
         write its ``chosen_division`` / ``address`` / ``spill_reason`` back to
@@ -1786,7 +1782,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
             )
 
     def _build_operation_positions(self) -> None:
-        """Index the buffers by ``CoreDivisionBuffer.op_position``, both ways.
+        """Index the buffers by ``Box.op_position``, both ways.
 
         A position with no buffer is untiled: nothing can carry a tiling to it.
         A buffer with no position is in no run, so it can hold no tiling:
@@ -1975,8 +1971,8 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         """Per-core footprint of buffer ``idx`` under ``config``:
         ``ceil_div(total_size, output_partition * output_tile_count)``, or the
         predicted tile over ``output_partition`` for an uneven tiling
-        (``CoreDivisionBuffer.tile_sizes``), as
-        :meth:`CoreDivisionBuffer.per_core_size` computes for a menu position.
+        (``Box.tile_sizes``), as
+        :meth:`Box.per_core_size` computes for a menu position.
         It is computed from ``config`` because a generated config has no
         position (``menu_index`` is ``None``).
 
@@ -2347,7 +2343,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
     # -- scoring (lower is better) -------------------------------------------
 
     @staticmethod
-    def _spill_cost(buffer: CoreDivisionBuffer) -> int:
+    def _spill_cost(buffer: Box) -> int:
         """Differential HBM traffic a spill adds over residency, in bytes.
 
         Duplicates :meth:`_LifetimeBufferWithCpVars.spill_cost` in
@@ -2392,7 +2388,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         Per escaping buffer of ``size`` bytes, with ``r`` consumers outside its
         run, the difference between the applied graph and the extracted one is
         as follows, where the copy op's two terms are of the padded size instead
-        under an uneven tiling (``CoreDivisionBuffer.padded_size``, #741):
+        under an uneven tiling (``Box.padded_size``, #741):
 
         * the copy op's read of the per-tile scratch, ``size`` when that scratch
           is in HBM and free when it is resident;
