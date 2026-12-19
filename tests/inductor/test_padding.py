@@ -2405,7 +2405,7 @@ class TestYReadView(unittest.TestCase):
 
     d0, d1 = sympy.symbols("d0 d1", integer=True, nonnegative=True)
 
-    def _view(self, index):
+    def _view(self, index, op=None):
         from torch._inductor.dependencies import MemoryDep
         from torch._inductor.ir import FixedLayout, InputBuffer
 
@@ -2418,7 +2418,7 @@ class TestYReadView(unittest.TestCase):
             ),
         )
         y_dep = MemoryDep("y", index, (self.d0, self.d1), (16, 64))
-        op = type("Op", (), {"get_name": lambda self: "mm"})()
+        op = op or type("Op", (), {"get_name": lambda self: "mm"})()
         return _y_read_view(op, y_buf, y_dep, self.d0, 16)
 
     def test_y_read_view_keeps_a_static_read(self):
@@ -2437,6 +2437,37 @@ class TestYReadView(unittest.TestCase):
         u5 = sympy.Symbol("u5", integer=True, nonnegative=True)
         with self.assertRaisesRegex(Unsupported, "not offset"):
             self._view(1024 * u5 + 64 * self.d0 + self.d1)
+
+    def test_y_read_view_refuses_a_read_its_loop_moves(self):
+        # The padding pass reaches here only for a read no loop moves. Should one
+        # that moves get through, the view would be trip 0's on every trip: refuse.
+        from types import SimpleNamespace
+
+        from torch_spyre._inductor.errors import Unsupported
+        from torch_spyre._inductor.propagate_hints import DimHint
+
+        u0 = sympy.Symbol("u0", integer=True, nonnegative=True)
+        op = SimpleNamespace(
+            get_name=lambda: "mm",
+            get_operation_name=lambda: "mm",
+            dim_hints=[
+                DimHint(
+                    dim_names=["_while_loop"],
+                    split_count=1,
+                    loop_var=u0,
+                    is_reduction=False,
+                    loop_var_range=4,
+                )
+            ],
+            loop_member=SimpleNamespace(
+                loop_group_id=(0,),
+                loop_count=[4],
+                loop_tiled_dims=[[]],
+                loop_tiled_reduction_dims=[[]],
+            ),
+        )
+        with self.assertRaisesRegex(Unsupported, "moves with its loop"):
+            self._view(4096 * u0 + 64 * self.d0 + self.d1, op=op)
 
 
 class TestPaddedLoadHandler(unittest.TestCase):
