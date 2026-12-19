@@ -187,6 +187,8 @@ import torch
 from torch_spyre._inductor.optimizer.tiling import (
     CoreDivisionAndTiling, TileAxis, TileSpec,
 )
+from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
+from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
 from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
 from torch_spyre._inductor.scratchpad.plan_solver import (
     BufferType, CoreDivisionBuffer,
@@ -199,7 +201,7 @@ buffer = CoreDivisionBuffer(
     core_divisions=[CoreDivisionAndTiling(tiling=TileSpec((TileAxis(0, 2),)))],
     op_position=0, boundary=BufferType.Output,
 )
-solver = CpSatLayoutSolver([buffer], 8192)
+solver = CpSatLayoutSolver(SpyreOptimizationGraph([buffer], 8192, SPYRE_V1))
 allocation = solver.plan_layout_and_core_divisions()
 op = SimpleNamespace(
     name="cut_tile", origins=(), data=None,

@@ -47,7 +47,8 @@
 
 import math
 import copy
-from typing import Literal, Optional, Sequence, TypeAlias
+from dataclasses import replace
+from typing import Literal, Optional, TypeAlias
 import random as rnd
 
 from torch_spyre._inductor.scratchpad.cooling_schedules import (
@@ -58,7 +59,7 @@ from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
     BestFitLayoutSolver,
     FirstFitLayoutSolver,
 )
-from torch_spyre._inductor.optimizer.graph import Box
+from torch_spyre._inductor.optimizer.graph import Box, SpyreOptimizationGraph
 from torch_spyre._inductor.scratchpad.plan_solver import (
     MemoryPlanSolver,
 )
@@ -131,16 +132,14 @@ class SimulatedAnnealingLayoutSolver(MemoryPlanSolver):
 
     def __init__(
         self,
-        buffers: Sequence[Box],
-        size: int,
-        alignment: int = 128,
+        graph: SpyreOptimizationGraph,
         *,
         initial: SolverInitialOption = "first_fit",
         schedule: SolverScheduleOption = "auto",
         random: Optional[rnd.Random] = None,
     ):
-        super().__init__(buffers, size, alignment)
-        self.size = size
+        super().__init__(graph)
+        self.size = graph.capacity
 
         # Barred buffers keep address=None and stay out of the permutation
         # entirely, so no annealing move can ever place one. The full buffer
@@ -164,11 +163,11 @@ class SimulatedAnnealingLayoutSolver(MemoryPlanSolver):
         else:
             if initial == "first_fit":
                 initial = FirstFitLayoutSolver(
-                    copy.deepcopy(self.buffers), size, alignment
+                    replace(graph, boxes=copy.deepcopy(self.buffers))
                 )
             elif initial == "best_fit":
                 initial = BestFitLayoutSolver(
-                    copy.deepcopy(self.buffers), size, alignment
+                    replace(graph, boxes=copy.deepcopy(self.buffers))
                 )
 
             assert isinstance(initial, MemoryPlanSolver)
@@ -176,7 +175,7 @@ class SimulatedAnnealingLayoutSolver(MemoryPlanSolver):
             self.initial = convertor.permutation(self.buffers)
 
         self.plan = NativePermutationLayoutSolver(
-            self.buffers, self.initial, size, alignment
+            self.buffers, self.initial, self.size, self.alignment
         )
         self.quality_logs: list[list[float]] = []
         self.temperature_logs: list[list[float]] = []

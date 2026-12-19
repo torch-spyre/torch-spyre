@@ -58,7 +58,7 @@ from torch.testing._internal.common_utils import (
 from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 from torch.utils._ordered_set import OrderedSet
 from utils_inductor import mock_op_split_space
-from sog_boxes import box
+from sog_boxes import box, graph_of
 
 from torch_spyre._C import (
     DataFormats,
@@ -4367,7 +4367,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                 allocator_module._DivisionMap(divisions, set()),
                 program=program,
             )
-            solver = allocator.layout_planning(built, allocator.size)
+            solver = allocator.layout_planning(graph_of(built, allocator.size))
             solved = {b.name: b for b in solver.plan_layout()}
             # commit_divisions would record the committed ownership here.
             for op in graph.operations:
@@ -6767,7 +6767,7 @@ class TestResidencyEdgeInversion(unittest.TestCase):
             )
             consumer.division_space = self._tiled_consumer_space({0: [2]})
             consumer.residency_edges = {"p": self._edge()}
-            solver = SaCoOptimizingSolver([parent, consumer], 1 << 30, 128)
+            solver = SaCoOptimizingSolver(graph_of([parent, consumer], 1 << 30))
             solver._precompute_topology()
             parent_source, consumer_source = solver._sources
             for parent_splits, consumer_splits, resident in cases:

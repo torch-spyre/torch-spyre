@@ -23,6 +23,7 @@ from typing import Optional, TYPE_CHECKING
 import sympy
 
 if TYPE_CHECKING:
+    from torch_spyre._inductor.optimizer.hardware import Hardware
     from torch_spyre._inductor.pass_utils import PerCoreView
 
 
@@ -175,3 +176,32 @@ class Box:
     @property
     def sym_is_lx(self) -> sympy.Symbol:
         return sympy.Symbol(f"is_lx_{self.name}", integer=True, nonnegative=True)
+
+
+@dataclass
+class SpyreOptimizationGraph:
+    """What one solve plans over: its boxes, the LX capacity they share, and
+    the card.
+
+    ``boxes`` is in the order the allocator built them, which is the order
+    every solver visits them in (CP-SAT creates its variables in it).
+    ``capacity`` is the per-core LX budget in bytes.
+    """
+
+    boxes: list[Box]
+    capacity: int
+    hardware: "Hardware"
+
+    def excluded(self, box: Box, *, lift_untiled_bar: bool) -> Optional[str]:
+        """Why ``box`` may not reside in LX, or ``None`` if it may.
+        ``lift_untiled_bar`` is for a solver that chooses among the menu's
+        tilings, the only one that can lift an ``untiled_bar``."""
+        if box.residency_reason is not None:
+            return box.residency_reason
+        if box.untiled_bar is not None and not lift_untiled_bar:
+            return box.untiled_bar
+        if box.min_footprint > self.capacity:
+            return (
+                f"min footprint {box.min_footprint} B > LX capacity {self.capacity} B"
+            )
+        return None

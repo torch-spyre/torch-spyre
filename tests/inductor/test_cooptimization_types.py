@@ -42,6 +42,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
 )
 from torch_spyre._inductor.scratchpad.sa_cooptimizer import SaCoOptimizingSolver
 
+from sog_boxes import graph_of
 from cooptimization_capture_loader import (
     DEFAULT_CAPTURE_PATH,
     LARGE_CAPTURE_PATH,
@@ -267,7 +268,9 @@ class EngineBindingTest(TestCase):
         """
         _, graph = next(_all_captures())
         footprint = sum(max(0, b.size) for b in graph.buffers)
-        solver = SaCoOptimizingSolver(graph.buffers, max(1024, footprint // 2), 128)
+        solver = SaCoOptimizingSolver(
+            graph_of(graph.buffers, max(1024, footprint // 2))
+        )
         out = solver.plan_layout_and_core_divisions()
         self.assertEqual(len(out), len(graph.buffers))
         for b in out:
@@ -279,7 +282,7 @@ class EngineBindingTest(TestCase):
 
     def test_placement_only_path_is_refused(self):
         """Joint-only engine: ``plan_layout`` is a loud stub, not a silent no-op."""
-        solver = SaCoOptimizingSolver([], 1 << 20, 128)
+        solver = SaCoOptimizingSolver(graph_of([], 1 << 20))
         with self.assertRaises(NotImplementedError):
             solver.plan_layout()
 
@@ -294,7 +297,9 @@ class EngineBindingTest(TestCase):
             if not pinned:
                 continue
             footprint = sum(max(0, b.size) for b in g.buffers)
-            solver = SaCoOptimizingSolver(g.buffers, max(1024, footprint // 2), 128)
+            solver = SaCoOptimizingSolver(
+                graph_of(g.buffers, max(1024, footprint // 2))
+            )
             out = solver.plan_layout_and_core_divisions()
             by_name = {b.name: b for b in out}
             for name in pinned:
@@ -313,7 +318,7 @@ class NoOpSolverABCTest(TestCase):
 
     def test_concrete_subclass_solves_and_writes_outputs(self):
         _, graph = next(_all_captures())
-        solver = _NoOpSolver(graph.buffers, size=4096, alignment=128)
+        solver = _NoOpSolver(graph_of(graph.buffers, 4096))
         self.assertEqual(solver.limit, 4096)
         self.assertEqual(solver.alignment, 128)
 
