@@ -8948,11 +8948,16 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
                 graph, program=LoopProgram(graph.operations, input_names=())
             )
             self.assertEqual(in_place["reader"], ["carry"])
-            built = allocator._build_cd_bound_buffers(
-                graph,
-                in_place,
-                allocator_module._DivisionMap(divisions, set()),
-                program=LoopProgram(graph.operations, input_names=()),
+            built = (
+                builder_module.Builder()
+                .build_pass(
+                    graph,
+                    program=LoopProgram(graph.operations, input_names=()),
+                    planner=allocator,
+                    in_place=in_place,
+                    division_map=allocator_module._DivisionMap(divisions, set()),
+                )
+                .boxes
             )
 
         # Before the fix this raises: carry.end_time=4 != reader.start_time+1=3.
@@ -9004,9 +9009,10 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         ):
             allocator._generate_buffers(graph, program=program)
 
-    def test_build_cd_bound_buffers_rejects_a_stale_program(self):
+    def test_build_pass_rejects_a_stale_program(self):
         """The co-opt path's per-plan site checks its program before reading
         uses."""
+        from torch_spyre._inductor.optimizer.builder import Builder
         from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
         from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
             CpSatLayoutSolver,
@@ -9019,13 +9025,14 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         allocator = CoOptimizingAllocator(CpSatLayoutSolver, size=4096)
         with (
             patch.dict(os.environ, {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
-            self.assertRaisesRegex(RuntimeError, "_build_cd_bound_buffers.*stale"),
+            self.assertRaisesRegex(RuntimeError, "Builder.build_pass.*stale"),
         ):
-            allocator._build_cd_bound_buffers(
+            Builder().build_pass(
                 graph,
-                None,
-                SimpleNamespace(divisions={}),
                 program=program,
+                planner=allocator,
+                in_place=None,
+                division_map=SimpleNamespace(divisions={}),
             )
 
     def test_missing_drain_anchor_raises_instead_of_falling_back(self):

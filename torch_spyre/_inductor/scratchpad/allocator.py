@@ -87,15 +87,10 @@ from torch_spyre._inductor.optimizer.graph import (
     SpyreOptimizationGraph,
 )
 from torch_spyre._inductor.optimizer.builder import (
-    BuildPass,
-    add_relayout_copies,
+    Builder,
     connect_reads,
     relayout_copy_name,
-    set_division_pairs,
     set_in_place,
-    set_relayouts,
-    set_residency,
-    set_tile_reads,
 )
 from torch_spyre._inductor.optimizer.hardware import OpFactory, SPYRE_V1
 from torch_spyre._inductor.optimizer.nodes import InputNode
@@ -824,7 +819,7 @@ def _clear_loop_membership_metadata(op: Operation) -> None:
     surviving loop membership would keep the clone in the counted loop at
     scheduling time and give it another op's per-read tile
     advance in codegen (``_index_tile_advance``), and the records would
-    misclassify it in ``_build_cd_bound_buffers``.  Only the two drain branches
+    misclassify it in ``Builder.build``.  Only the two drain branches
     and the hoisted-input branch of ``_push_allocation`` call this; every other
     clone keeps today's metadata-copy behavior.
     """
@@ -1316,12 +1311,10 @@ class ScratchpadAllocator:
         # Staged matmul result -> its collective (first) and every later access.
         self._collective_output_stages: dict[str, tuple[Operation, ...]] = {}
 
-    def _build_solver(self, buffers: Sequence[Any]) -> MemoryPlanSolver:
-        """Build a fresh solver over ``buffers`` from :attr:`layout_planning`."""
+    def _build_solver(self, graph: SpyreOptimizationGraph) -> MemoryPlanSolver:
+        """Build a fresh solver over ``graph`` from :attr:`layout_planning`."""
         assert self.layout_planning is not None
-        return self.layout_planning(
-            SpyreOptimizationGraph(list(buffers), self.size, SPYRE_V1)
-        )
+        return self.layout_planning(graph)
 
     def plan_allocation(
         self,
@@ -1394,8 +1387,8 @@ class ScratchpadAllocator:
         *,
         program: LoopProgram,
         span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
-    ) -> Sequence[Any]:
-        """Buffers to hand the solver. Base: fixed-division boxes.
+    ) -> SpyreOptimizationGraph:
+        """The graph to hand the solver. Base: fixed-division boxes.
 
         ``program`` is ``graph``'s, built by ``plan_allocation``; the base prices
         nothing and passes it to :meth:`_generate_buffers` for the buffers'
@@ -1406,7 +1399,9 @@ class ScratchpadAllocator:
                 "LX relayout is not supported by %s; continuing without relayout",
                 self.layout_planning.__name__,
             )
-        return self._generate_buffers(graph, program=program)
+        return SpyreOptimizationGraph(
+            self._generate_buffers(graph, program=program), self.size, SPYRE_V1
+        )
 
     def _solve(
         self,
@@ -2036,7 +2031,7 @@ class ScratchpadAllocator:
 
         This is the sole definition of a legal in-place edge, shared by
         ``_determine_in_place`` / ``_build_bound_buffers`` (placement path) and
-        ``_determine_in_place_division_invariant`` / ``_build_cd_bound_buffers``
+        ``_determine_in_place_division_invariant`` / ``Builder.build``
         (co-optimizing path), so they cannot drift.
         """
         base_ok = (
@@ -3506,7 +3501,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         *,
         program: LoopProgram,
         span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
-    ) -> Sequence[Any]:
+    ) -> SpyreOptimizationGraph:
         # Validate the post-loop drain plans exactly once, here, before the
         # solver runs: the residency gate, the lifetime extension and the push
         # must all consume this same object.  Re-deriving it after the solve
@@ -3514,63 +3509,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         self._validated_drain_plans = validated_drain_plans(
             graph, division_is_fixed=False, program=program
         )
-        in_place = self._determine_in_place_division_invariant(graph, program=program)
-        division_map = self._division_map(
-            graph,
-            program=program,
-            allow_deferred_read_candidates=True,
-            span_overflow_menus=span_overflow_menus,
+        return Builder(SPYRE_V1).build(
+            graph, program=program, planner=self, menus=span_overflow_menus
         )
-        divisions = division_map.divisions
-        pending = {
-            op.name: op
-            for op in all_ops(graph.operations)
-            if hasattr(op, "_read_copy_elision_record")
-            and is_restickify_op(op, graph)
-            and divisions[op.name] != [_upstream_core_division(graph, op)]
-        }
-        graph_op_by_name = {op.get_name(): op for op in all_ops(graph.operations)}
-        while True:
-            buffers = self._build_cd_bound_buffers(
-                graph, in_place, division_map, program=program
-            )
-            if not pending:
-                return buffers
-            pricing = {
-                op.get_name(): op for op in self._pricing_operations(graph, buffers)
-            }
-            rejected = [
-                name
-                for name, op in pending.items()
-                if pricing.get(name) is None
-                or pricing.get(name) is op
-                # The priced op is the projection's stand-in for ``op``, which is
-                # the one the program holds.
-                or not self._direct_read_candidates_priced(
-                    pricing[name],
-                    divisions[name],
-                    buffers,
-                    program=program,
-                    stands_in_for=_stood_in_for(pricing[name], graph_op_by_name),
-                )
-            ]
-            if not rejected:
-                return buffers
-            for name in rejected:
-                op = pending.pop(name)
-                fixed = _upstream_core_division(graph, op)
-                assert fixed.cores_used <= config.sencores, (
-                    f"{name}: fixed direct-read division over the "
-                    f"{config.sencores}-core budget"
-                )
-                divisions[name] = _legal_fixed_division(
-                    op, [fixed], "unproved or unpriced direct read"
-                )
-                division_map.enumerated.discard(name)
-            # Menus affect input clones and relayouts. Rebuild their actual
-            # allocation context and recheck the remaining expanded reads.
-            # Rejection is monotonic, so this terminates after at most one pin
-            # per deferred read, without changing the graph or the late proof.
 
     @property
     def takes_span_overflow_tilings(self) -> bool:
@@ -4749,247 +4690,6 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             drain_plans=drain_plans,
             tileable=tileable,
         )
-
-    def _build_cd_bound_buffers(
-        self,
-        graph: GraphLowering,
-        in_place: Optional[dict[str, list[str]]],
-        division_map: "_DivisionMap",
-        *,
-        program: LoopProgram,
-    ) -> list[Box]:
-        """Build the boxes handed to the solver (:meth:`BuildPass.add_boxes`)
-        and join them by their reads.
-
-        Every buffer carries its candidate divisions and is sized by its
-        *total* device footprint plus its producer edges (``parent_proj``); the
-        solver picks a division and divides by its ``output_partition``.
-        Counted-loop lifetimes still filter unsafe in-place handoffs before the
-        solver compares those total footprints.
-
-        Each buffer also carries the same two relations *per candidate*, for a
-        solver that generates divisions rather than indexing the list: the
-        residency edge to each divided producer, and -- where
-        :class:`_DivisionMap` allows one and the solver is one that generates
-        (see :attr:`_solver_generates_divisions`) -- its op's split space.
-        """
-        divisions = division_map.divisions
-        # Per-plan interning of relayout destination views, per parent (see
-        # _cd_parent_relayouts): group ids are only meaningful within one plan.
-        relayout_view_groups: dict[str, dict[object, int]] = {}
-        # Relayout prices by geometry, shared by every consumer of this plan
-        # (see _cd_parent_relayouts).
-        relayout_pair_costs: dict[tuple, Optional[RelayoutPrice]] = {}
-        program.check_current(graph, where="_build_cd_bound_buffers")
-        build = BuildPass(SPYRE_V1, graph, program, self, division_map)
-        build.add_boxes()
-        buffers, nodes, op_by_name = build.boxes, build.nodes, build.op_by_name
-        drained_accesses, prep_cache = build.drained_accesses, build.prep_cache
-        residency_by_buf = build.residency_by_buf
-        carry_update_edges = build.carry_update_edges
-        input_clone_matches = build.input_clone_matches
-        in_place = {} if in_place is None else in_place
-
-        # Per op output, what joins it into the graph once every box exists:
-        # its reads in order (the drained ones flagged), and per parent the
-        # division pairs the residency gate admits, the residency relation, the
-        # priced relayouts and the tile reads.
-        reads: dict[
-            str,
-            tuple[
-                list[str],
-                set[str],
-                list[str],
-                dict[str, list],
-                dict[str, ResidencyEdge],
-                dict[str, list[RelayoutCandidate]],
-                dict[str, "TileReads"],
-            ],
-        ] = {}
-        for output_name, info in build.mem_usage.items():
-            op = op_by_name.get(output_name)
-            buf_divisions = divisions[output_name]
-            parent_proj = [
-                parent
-                for parent in info["op_inputs"]
-                if output_name not in drained_accesses.get(parent, ())
-            ]
-            residency_edges = self._parent_residency_edges(
-                op, parent_proj, op_by_name, prep_cache, residency_by_buf, graph=graph
-            )
-            cd_parent_matches = self._cd_parent_matches(
-                residency_edges, buf_divisions, divisions
-            )
-
-            # A for_each_tile update writes through a MutationLayout whose
-            # dependency is named after the update op, even though the bytes
-            # belong to the persistent carry storage.  Model that write as a
-            # producer -> consumer edge so a resident carry is legal only when
-            # the solver chooses identical physical ownership for the initial
-            # storage and every update.  A relayout cannot satisfy an in-place
-            # write, so this edge deliberately has match pairs only.
-            #
-            # Folded into cd_parent_matches BEFORE _cd_parent_relayouts runs
-            # (not after, as a prior version of this did): a sibling parent's
-            # own relayout candidates get capped against cd_parent_matches
-            # inside that call, and a cap that ran before the carry's matches
-            # existed could prune away the one candidate that would have let
-            # that sibling land on a division the carry already occupies for
-            # free (cyang49's PR #5057 review). original_parent_proj (the
-            # pre-carry snapshot) is what every "already a direct read"
-            # membership check below is against, so a storage this same op
-            # also reads directly keeps getting the intersected (update AND
-            # read) match pairs either block alone would have produced,
-            # independent of which block runs first -- and is what
-            # _cd_parent_relayouts is called with: no carry-touched storage
-            # name is ever added to parent_proj before that call, so it is
-            # never offered as a relayout candidate at all (a relayout copy
-            # taken before the update would be stale, whether or not the
-            # storage happens to also be an ordinary read). Carry-touched
-            # names are appended to the real parent_proj only afterward.
-            original_parent_proj = list(parent_proj)
-            carry_storage_names: list[str] = []
-            carry_edge = carry_update_edges.get(output_name)
-            if carry_edge is not None:
-                storage_name = carry_edge.buf_name
-                update_matches = carry_edge.match_pairs(
-                    divisions[storage_name],
-                    buf_divisions,
-                )
-                if storage_name in original_parent_proj:
-                    # If the update also reads the carry directly, both that
-                    # read and the aliased write must agree with its storage.
-                    read_matches = cd_parent_matches.get(storage_name)
-                    if read_matches is None:
-                        update_matches = []
-                    else:
-                        update_set = set(update_matches)
-                        update_matches = [p for p in read_matches if p in update_set]
-                carry_storage_names.append(storage_name)
-                cd_parent_matches[storage_name] = update_matches
-
-            # A read of a carry update reads the storage's bytes, so it must
-            # agree with the storage's ownership too; otherwise a resident
-            # carry reaches a reader that slices it differently, and kernel
-            # preparation demotes it (#4990). A relayout copy taken before the
-            # update would be stale, so this edge also has match pairs only.
-            for storage_name, read_edge in self._loop_carry_read_edges(
-                op, carry_update_edges, prep_cache, graph=graph
-            ).items():
-                read_matches = read_edge.match_pairs(
-                    divisions[storage_name],
-                    buf_divisions,
-                )
-                # Also checks carry_storage_names, not just original_parent_proj:
-                # a storage that is THIS op's own carry-update target (recorded
-                # above) but not a direct read never enters original_parent_proj,
-                # so without this a self-overlap -- two sequential mutations of
-                # one carry, where this op both updates storage S and reads
-                # another update that also writes S -- would overwrite the
-                # update-edge's match_pairs with the unfiltered read-edge ones
-                # instead of intersecting them, same loss of constraint the
-                # direct-read branch above exists to prevent.
-                if storage_name in original_parent_proj or storage_name in (
-                    carry_storage_names
-                ):
-                    known = set(cd_parent_matches.get(storage_name, []))
-                    read_matches = [p for p in read_matches if p in known]
-                if storage_name not in carry_storage_names:
-                    carry_storage_names.append(storage_name)
-                cd_parent_matches[storage_name] = read_matches
-
-            relayout_parent_names = [
-                parent for parent in parent_proj if parent not in carry_storage_names
-            ]
-            # Merge clone-supplied free divisions BEFORE the call: the
-            # cap-and-rank step inside _cd_parent_relayouts pins the candidate
-            # group that would let a parent join a division another parent
-            # already occupies for free, and an input clone's reusable slot
-            # (#3212) is one such free division -- merged only after the call,
-            # a positive lx_solver_relayout_groups_per_edge cap could prune the
-            # one group matching it and silently drop a residency option
-            # (cyang49's PR #5057 review). The carry branch above has already
-            # run, so the intersection it applies to a carry storage's
-            # match_pairs is unaffected by this merge; the re-merge after
-            # the call below stays for carry storages that only join
-            # parent_proj between the two points.
-            for input_name in parent_proj:
-                if input_name in input_clone_matches:
-                    cd_parent_matches[input_name] = input_clone_matches[input_name][
-                        output_name
-                    ]
-            cd_parent_relayouts = self._cd_parent_relayouts(
-                graph,
-                op,
-                buf_divisions,
-                relayout_parent_names,
-                divisions,
-                op_by_name,
-                prep_cache,
-                residency_by_buf,
-                cd_parent_matches,
-                carry_writers=build.carry_writers,
-                pair_costs=relayout_pair_costs,
-                view_groups=relayout_view_groups,
-                program=program,
-            )
-            for storage_name in carry_storage_names:
-                if storage_name not in parent_proj:
-                    parent_proj.append(storage_name)
-
-            for input_name in parent_proj:
-                if input_name in input_clone_matches:
-                    cd_parent_matches[input_name] = input_clone_matches[input_name][
-                        output_name
-                    ]
-
-            buffer = nodes[output_name]
-            if isinstance(op, ComputedBuffer):
-                buffer.tile_sizes = _uneven_tile_sizes(op, buffer)
-                buffer.padded_extents = _uneven_padded_extents(op, buffer)
-            tile_reads = (
-                self._tile_reads(graph, op, op_by_name)
-                if self._solver_chooses_tilings and isinstance(op, ComputedBuffer)
-                else {}
-            )
-            drained = {
-                parent
-                for parent in info["op_inputs"]
-                if output_name in drained_accesses.get(parent, ())
-            }
-            # The carry storages a carry update or read reaches through an
-            # alias are reads too, after the op's own.
-            carry_reads = parent_proj[len(original_parent_proj) :]
-            reads[output_name] = (
-                info["op_inputs"],
-                drained,
-                carry_reads,
-                cd_parent_matches,
-                residency_edges,
-                cd_parent_relayouts,
-                tile_reads,
-            )
-        for output_name, (
-            names,
-            drained,
-            carry_reads,
-            pairs,
-            relations,
-            relayouts,
-            tile_reads,
-        ) in reads.items():
-            child = nodes[output_name]
-            connect_reads(child, names, nodes, drained=drained)
-            connect_reads(child, carry_reads, nodes)
-            build._set_in_place(
-                child, op_by_name.get(output_name), in_place.get(output_name, [])
-            )
-            set_division_pairs(child, pairs)
-            set_residency(child, relations)
-            set_relayouts(child, relayouts)
-            set_tile_reads(child, tile_reads)
-        add_relayout_copies(buffers, self.size)
-        return buffers
 
     @staticmethod
     def _tile_reads(
