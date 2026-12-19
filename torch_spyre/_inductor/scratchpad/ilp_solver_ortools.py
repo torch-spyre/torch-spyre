@@ -80,11 +80,11 @@ conservative enough that the squeeze can occasionally need more room than the
 solver's own answer; when it would not fit, the solver's offsets are kept.
 
 **LX relayouts** ride on the same machinery. The allocator hands the solver one
-``RelayoutCopyBuffer`` per relayout group (a source and one destination per-core
+``Relayout`` per relayout group (a source and one destination per-core
 view, however many consumers read it), live from the group's first consumer to
 its last; the copy's residency IS the decision to shuffle, its rectangle sits in
 the same 2D no-overlap as every other buffer, and its price is an ordinary term
-of the shared objective (``RelayoutCopyBuffer.cost_term``: the fitted shuffle
+of the shared objective (``Relayout.cost_term``: the fitted shuffle
 cost of the source's chosen division, charged while the copy is resident). What
 this module adds is only the coupling the data cannot carry
 (``_constrain_relayout_copies`` and the relaxed gate in
@@ -154,10 +154,10 @@ from torch_spyre._inductor.optimizer.graph import (
 )
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionLayoutSolver,
-    RelayoutCopyBuffer,
     SolveError,
     _check_in_place_relationships,
 )
+from torch_spyre._inductor.optimizer.steps import Relayout
 from torch_spyre._inductor import config, timing_recorder
 from torch_spyre._inductor.pass_counters import (
     COUNTERS,
@@ -237,7 +237,7 @@ def _op_readers(
     return [
         (child, pairs)
         for child, pairs in children_of.get(name, [])
-        if not isinstance(tensors[child].buffer, RelayoutCopyBuffer)
+        if not isinstance(tensors[child].buffer, Relayout)
     ]
 
 
@@ -619,7 +619,7 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars):
         false when the pair list is empty.
 
         ``copies`` maps a relayout group key to the wrapper of its
-        ``RelayoutCopyBuffer``. For each consumer edge with priced candidates
+        ``Relayout``. For each consumer edge with priced candidates
         on a group that has a copy in this solve, a *served* literal says "the
         consumer reads this buffer from that copy": it pins the division pair
         to one the candidates list (``_gate_divisions`` over the group's
@@ -1266,7 +1266,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             for name, sb in divided.items()
             if sb.buffer.uses
             and not sb.buffer.first_use_is_read
-            and not isinstance(sb.buffer, RelayoutCopyBuffer)
+            and not isinstance(sb.buffer, Relayout)
             and any(not cd.tiling.is_untiled for cd in sb.buffer.core_divisions)
         }
         group: dict[str, "cp_model.IntVar"] = {}
@@ -1857,12 +1857,12 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
     def _relayout_copies(
         bufs: dict[str, _LifetimeBufferWithCpVars],
     ) -> dict[tuple[str, int], _CoreDivisionBufferWithCpVars]:
-        """group key -> wrapper of the group's ``RelayoutCopyBuffer`` (whose
+        """group key -> wrapper of the group's ``Relayout`` (whose
         ``serves`` tally the residency gate fills with the served literals of
         the consumer edges it can carry)."""
         copies: dict[tuple[str, int], _CoreDivisionBufferWithCpVars] = {}
         for w in bufs.values():
-            if isinstance(w.buffer, RelayoutCopyBuffer):
+            if isinstance(w.buffer, Relayout):
                 assert isinstance(w, _CoreDivisionBufferWithCpVars)
                 copies[w.buffer.group_key] = w
         return copies
@@ -1873,7 +1873,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         bufs: dict[str, _LifetimeBufferWithCpVars],
         copies: dict[tuple[str, int], _CoreDivisionBufferWithCpVars],
     ) -> None:
-        """The coupling a ``RelayoutCopyBuffer`` cannot carry as data: a resident
+        """The coupling a ``Relayout`` cannot carry as data: a resident
         copy needs its source resident under one of the divisions it was priced
         for (its ``cost_term`` is a table over exactly those), and must serve at
         least one consumer (a copy nobody reads is a shuffle for nothing; the

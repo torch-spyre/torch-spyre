@@ -130,7 +130,7 @@ class RelayoutCandidate:
     ``group`` identifies the DESTINATION per-core view of ``parent``, interned
     per parent by the allocator for one solve: every candidate that lands on
     the same view of the same parent shares one shuffle and one LX destination
-    (``RelayoutCopyBuffer``), so the solver prices and places the group once,
+    (``Relayout``), so the solver prices and places the group once,
     not per edge.
 
     Each view carries the physical core count it was built for (every core's
@@ -236,7 +236,7 @@ class ChosenRelayout:
     """A fired :class:`RelayoutCandidate` with the solved address of its copy.
 
     Every consumer of one (parent, group) the solver served reads the group's
-    single copy (``RelayoutCopyBuffer``), so all of them carry the same
+    single copy (``Relayout``), so all of them carry the same
     address; the commit path folds them into one plan
     (:meth:`FiredRelayoutGroup.from_chosen`).
     """

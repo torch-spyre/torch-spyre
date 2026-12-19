@@ -14,7 +14,7 @@
 
 """The relayout decision, driven without a graph.
 
-A relayout group's destination is a ``RelayoutCopyBuffer``: an ordinary buffer
+A relayout group's destination is a ``Relayout`` step: a box
 whose residency IS the decision to shuffle, placed by the same no-overlap as
 everything else and priced by a plain term of the shared sympy objective
 (``cost_term``, one ``RelayoutCharge`` node per copy). Handcrafted buffers
@@ -68,10 +68,8 @@ from torch_spyre._inductor.scratchpad.lx_relayout import (
     RelayoutCandidate,
 )
 from torch_spyre._inductor.optimizer.graph import Box
-from torch_spyre._inductor.scratchpad.plan_solver import (
-    RelayoutCopyBuffer,
-    relayout_copy_name,
-)
+from torch_spyre._inductor.scratchpad.plan_solver import relayout_copy_name
+from torch_spyre._inductor.optimizer.steps import Relayout
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 from test_sa_cooptimizer import _live_state  # noqa: E402
 from sog_boxes import box, graph_of
@@ -301,7 +299,7 @@ def _objective(buffers, spill_ns=None) -> sympy.Expr:
     spill_ns = {"P": _SPILL_NS, **(spill_ns or {})}
     expr = sympy.Integer(0)
     for b in buffers:
-        if isinstance(b, RelayoutCopyBuffer):
+        if isinstance(b, Relayout):
             expr = expr + b.cost_term()
         elif b.name in spill_ns:
             expr = expr + (1 - b.sym_is_lx) * spill_ns[b.name]
@@ -324,7 +322,7 @@ def _solve(engine, buffers, size=64, expr="default", **spill_ns):
     return {b.name: b for b in solver.plan_layout_and_core_divisions(expr)}
 
 
-def _copy(result, group=0) -> RelayoutCopyBuffer:
+def _copy(result, group=0) -> Relayout:
     return result[relayout_copy_name("P", group)]
 
 
@@ -832,7 +830,7 @@ def test_gate_without_a_relayout_table_is_unchanged(engine):
     # as before (regression guard for the constrain_residency rewrite). No
     # copy exists, so no price term either.
     bufs = _with_copies(_producer([0, 1]), _consumer("C", 1, 2, []))
-    assert not any(isinstance(b, RelayoutCopyBuffer) for b in bufs)
+    assert not any(isinstance(b, Relayout) for b in bufs)
     r = _solve(engine, bufs)
     assert r["P"].address is None and r["C"].chosen_relayouts == {}
 
@@ -857,7 +855,7 @@ def test_two_consumers_on_one_view_share_one_copy_and_one_charge(engine):
     shuffle 12000. Charged per edge it would be 24000 and the solver would
     spill; charged per copy it fires."""
     bufs = _fanout(12000.0, same_view=True)
-    assert sum(isinstance(b, RelayoutCopyBuffer) for b in bufs) == 1
+    assert sum(isinstance(b, Relayout) for b in bufs) == 1
     r = _solve(engine, bufs)
     copy = _copy(r)
     assert r["P"].address is not None, "one shared shuffle beats the spill"
@@ -1443,7 +1441,7 @@ def _crowded(consumers=3):
 
 
 def _copy_indices(solver) -> set[int]:
-    return {i for i, b in enumerate(solver._bufs) if isinstance(b, RelayoutCopyBuffer)}
+    return {i for i, b in enumerate(solver._bufs) if isinstance(b, Relayout)}
 
 
 def test_annealer_seed_pi_puts_every_copy_after_the_buffers():
@@ -1457,7 +1455,7 @@ def test_annealer_seed_pi_puts_every_copy_after_the_buffers():
     head = len(perm) - len(copies)
     assert set(perm[head:]) == copies
     without = _primed_annealer(
-        [b for b in bufs if not isinstance(b, RelayoutCopyBuffer)], size=1024
+        [b for b in bufs if not isinstance(b, Relayout)], size=1024
     )
     assert [solver._bufs[i].name for i in perm[:head]] == [
         without._bufs[i].name for i in without.packer.permutation

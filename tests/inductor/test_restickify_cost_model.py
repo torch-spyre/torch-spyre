@@ -901,9 +901,7 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
         allocator = am.CoOptimizingAllocator(CpSatLayoutSolver, size=2**20)
         if failure in ("source_clone", "relayout"):
             from sog_boxes import box
-            from torch_spyre._inductor.scratchpad.plan_solver import (
-                RelayoutCopyBuffer,
-            )
+            from torch_spyre._inductor.optimizer.steps import Relayout
             from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 
             build = allocator._build_cd_bound_buffers
@@ -917,7 +915,7 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
                         "input", 128, [0, 1], core_divisions=[CoreDivisionAndTiling()]
                     )
                 else:
-                    extra = RelayoutCopyBuffer(
+                    extra = Relayout(
                         "shuffle",
                         128,
                         [0, 1],

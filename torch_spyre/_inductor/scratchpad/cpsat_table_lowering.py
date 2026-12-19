@@ -70,7 +70,7 @@ from sympy.core.function import AppliedUndef
 from sympy.logic.boolalg import Boolean
 from sympy.printing.printer import Printer
 
-from torch_spyre._inductor.scratchpad.plan_solver import RelayoutCharge
+from torch_spyre._inductor.optimizer.steps import RelayoutCharge
 
 if TYPE_CHECKING:
     from ortools.sat.python import cp_model
