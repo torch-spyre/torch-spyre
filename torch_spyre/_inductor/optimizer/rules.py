@@ -403,6 +403,78 @@ def keep_by_index_search_adjacent_blocked_vars(
     return ConstraintResult(blocked=blocked)
 
 
+def conv_spatial_blocked_vars(
+    node: WindowedReductionNode, frame: DivisionFrame
+) -> ConstraintResult:
+    """Block output image dims for strided convolutions and pools.
+
+    Splitting spatial dims produces incorrect per-core DSM addressing. Span-limit
+    commitments win, handled uniformly by ``merge_constraint_results``.
+    """
+    if not config.disable_conv2d_spatial_split:
+        return ConstraintResult()
+    return ConstraintResult(
+        blocked={
+            sym
+            for sym in known(node.strided_spatial_syms)
+            if sym in frame.it_space and concretize_expr(frame.it_space[sym]) > 1
+        }
+    )
+
+
+def padded_pool_spatial_blocked_vars(
+    node: WindowedReductionNode, frame: DivisionFrame
+) -> ConstraintResult:
+    """Keep a padded pool's padded output spatial dims unsplit.
+
+    The pad lanes are filled on chip by the backend, and a core slice that
+    starts after the front pad gets its HBM start address shifted back by the
+    pad.  On the bundle path that address is symbolic, and without backend
+    support for shifting it the backend compiler rejects an undeclared symbol.
+    A pad axis split down to fewer outputs per core than the pad, which the
+    backend's own work division forbids, gives silently wrong results.  Batch
+    and channel splits are unaffected.
+    """
+    padded_vars = known(node.padded_pool_vars)
+    if not padded_vars:
+        return ConstraintResult()
+    if not config.pool_padded_spatial_split:
+        return ConstraintResult(blocked={var for var, _, _ in padded_vars})
+    # With backend support, a split is legal while every core keeps more
+    # outputs than the pad (1 output per core under pad 1 gave wrong results).
+    return ConstraintResult(
+        allowed_splits={
+            var: frozenset(int(d) for d in divisors(size) if size // d > pad)
+            or frozenset({1})
+            for var, size, pad in padded_vars
+        }
+    )
+
+
+def padded_conv_spatial_blocked_vars(
+    node: WindowedReductionNode, frame: DivisionFrame
+) -> ConstraintResult:
+    """Keep a padded depthwise conv's output channel and padded spatial dims unsplit.
+
+    Same ground as ``padded_pool_spatial_blocked_vars`` for the spatial dims:
+    the pad lanes are filled on chip by the backend, and a core slice that
+    starts after the front pad gets its HBM start address shifted back by the
+    pad; a pad axis split down to fewer outputs per core than the pad is wrong
+    (the backend's own work division forbids it).
+
+    The CHANNEL dim is blocked too, but only for a different reason: a
+    channel-split padded depthwise conv reads its input slice from the wrong
+    HBM address on every core past the first (channels after the first
+    per-core block are garbage; verified down to a 2-way split of C=128,
+    K=3, pad=1 -- correct at pad=0 and correct unsplit at any C).  The pool
+    datapath splits channels under padding fine, so the defect is specific to
+    the depthwise conv's per-core input addressing in the backend.  Block the
+    split here until that is fixed; an unpadded conv keeps its full split
+    domain.  Batch splits are unaffected.
+    """
+    return ConstraintResult(blocked=set(known(node.padded_conv_vars)))
+
+
 def reduction_window_blocked_vars(
     node: WindowedReductionNode, frame: DivisionFrame
 ) -> ConstraintResult:
@@ -439,6 +511,9 @@ SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.KEEP_BY_INDEX_ADJACENT_UNSPLIT: (
         keep_by_index_search_adjacent_blocked_vars
     ),
+    Restriction.STRIDED_SPATIAL_UNSPLIT: conv_spatial_blocked_vars,
+    Restriction.PADDED_POOL_SPATIAL: padded_pool_spatial_blocked_vars,
+    Restriction.PADDED_CONV_SPATIAL: padded_conv_spatial_blocked_vars,
     Restriction.REDUCTION_WINDOW_UNSPLIT: reduction_window_blocked_vars,
     Restriction.INDIRECT_ACCESS: indirect_access_split_domains,
 }

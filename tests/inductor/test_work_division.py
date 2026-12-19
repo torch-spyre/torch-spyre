@@ -167,12 +167,9 @@ from torch_spyre._inductor.work_division_constraints import (
     aligned_ownership_split_domains,
     coarse_tile_local_dim_split_domains,
     collect_work_division_constraints,
-    conv_spatial_blocked_vars,
     direct_read_source_stick_split_domains,
     overlapping_coordinate_extents,
     overlapping_window_split_domains,
-    padded_conv_spatial_blocked_vars,
-    padded_pool_spatial_blocked_vars,
     restickify_padding_blocked_vars,
 )
 from torch_spyre._inductor.wsr.enumerate_tilings import (
@@ -3091,12 +3088,15 @@ class TestCoordinateMaskBlockedVars(unittest.TestCase):
 
 
 class TestConvSpatialBlockedVars(unittest.TestCase):
-    _PATCH_TARGET = "torch_spyre._inductor.work_division_constraints.op_read_writes"
+    # A windowed node's strided spatial vars are derived where it is made.
+    _PATCH_TARGET = "torch_spyre._inductor.optimizer.nodes.op_read_writes"
     _PLACEHOLDER_TD = _tensor_dep("conv_placeholder", (128,), (_isym("_conv"),))
 
     def _context(self, stride):
         mb, out, i, j = (_isym(name) for name in ("mb", "out", "i", "j"))
-        op = _computed_buffer((2, 3, 8, 16), name="strided_conv")
+        op = _computed_buffer(
+            (2, 3, 8, 16), name="strided_conv", reduction_type=CONV2D_FWD_OP
+        )
         op.data.op_info = {
             "conv_params": {"stride_i": stride[0], "stride_j": stride[1]}
         }
@@ -3116,7 +3116,7 @@ class TestConvSpatialBlockedVars(unittest.TestCase):
         # Inductor stores ranges in OrderedSet, which does not support slices.
         rw.writes = [MagicMock(ranges=(_isym("mb"), _isym("out"), i, j))]
         with patch(self._PATCH_TARGET, return_value=rw):
-            return conv_spatial_blocked_vars(ctx).blocked
+            return _rule_result(Restriction.STRIDED_SPATIAL_UNSPLIT, ctx).blocked
 
     def test_blocks_spatial_dims_for_strided_conv(self):
         ctx, i, j = self._context((2, 1))
@@ -3128,6 +3128,17 @@ class TestConvSpatialBlockedVars(unittest.TestCase):
         # (see conv_spatial_blocked_vars).
         ctx, i, j = self._context((1, 1))
         self.assertEqual(self._blocked(ctx, i, j), set())
+
+    def test_split_allowed_by_config_reads_no_write(self):
+        # With spatial splits allowed the rule returns before it reads the
+        # write, so a write it could not read raises nothing, as before.
+        ctx, _, _ = self._context((2, 1))
+        with (
+            patch(self._PATCH_TARGET, side_effect=AssertionError("read")),
+            patch.object(rules_module.config, "disable_conv2d_spatial_split", False),
+        ):
+            result = _rule_result(Restriction.STRIDED_SPATIAL_UNSPLIT, ctx)
+        self.assertEqual(result.blocked, set())
 
     def test_span_commit_conflicting_with_spatial_block_raises_unsupported(self):
         ctx, i, j = self._context((2, 1))
@@ -3231,7 +3242,7 @@ class TestPaddedPoolSpatialBlockedVars(unittest.TestCase):
     """padded_pool_spatial_blocked_vars keeps padded output spatial dims whole,
     and fails closed when it cannot tell which write vars those are."""
 
-    _PATCH_TARGET = "torch_spyre._inductor.work_division_constraints.op_read_writes"
+    _PATCH_TARGET = "torch_spyre._inductor.optimizer.nodes.op_read_writes"
     _PLACEHOLDER_TD = _tensor_dep("pool_placeholder", (128,), (_isym("_pool"),))
 
     def _run(self, shape, pads, write_vars=None, writes=None):
@@ -3256,7 +3267,7 @@ class TestPaddedPoolSpatialBlockedVars(unittest.TestCase):
             op, self._PLACEHOLDER_TD, it_space={mb: shape[0], out: shape[1]}
         )
         with patch(self._PATCH_TARGET, return_value=rw):
-            return padded_pool_spatial_blocked_vars(ctx), i, j
+            return _rule_result(Restriction.PADDED_POOL_SPATIAL, ctx), i, j
 
     def test_blocks_only_padded_axes(self):
         result, i, j = self._run((2, 64, 8, 8), (1, 0))
@@ -3267,6 +3278,12 @@ class TestPaddedPoolSpatialBlockedVars(unittest.TestCase):
     def test_unpadded_pool_is_unconstrained(self):
         result, _, _ = self._run((2, 64, 8, 8), (0, 0))
         self.assertEqual(result.blocked, set())
+
+    def test_backend_split_support_keeps_more_outputs_than_the_pad(self):
+        with patch.object(rules_module.config, "pool_padded_spatial_split", True):
+            result, i, _ = self._run((2, 64, 8, 8), (2, 0))
+        self.assertEqual(result.blocked, set())
+        self.assertEqual(result.allowed_splits, {i: frozenset({1, 2})})
 
     def test_size_one_padded_axis_has_nothing_to_block(self):
         # H_out == 1 squeezes its var out; only W is blocked.
@@ -3284,7 +3301,7 @@ class TestPaddedPoolSpatialBlockedVars(unittest.TestCase):
     def test_symbolic_size_fails_closed(self):
         with (
             patch(
-                "torch_spyre._inductor.work_division_constraints.concretize_expr",
+                "torch_spyre._inductor.optimizer.nodes.concretize_expr",
                 side_effect=TypeError("dynamic"),
             ),
             self.assertRaisesRegex(Unsupported, "symbolic output size"),
@@ -3297,7 +3314,7 @@ class TestPaddedConvSpatialBlockedVars(unittest.TestCase):
     and padded spatial dims whole, and fails closed when it cannot tell which
     write vars those are."""
 
-    _PATCH_TARGET = "torch_spyre._inductor.work_division_constraints.op_read_writes"
+    _PATCH_TARGET = "torch_spyre._inductor.optimizer.nodes.op_read_writes"
     _PLACEHOLDER_TD = _tensor_dep("conv_placeholder", (128,), (_isym("_conv"),))
     _NAMES = ("mb", "out", "i", "j")
 
@@ -3320,7 +3337,7 @@ class TestPaddedConvSpatialBlockedVars(unittest.TestCase):
         rw.writes = writes
         ctx = _make_context(conv, self._PLACEHOLDER_TD, it_space={})
         with patch(self._PATCH_TARGET, return_value=rw):
-            return padded_conv_spatial_blocked_vars(ctx), syms
+            return _rule_result(Restriction.PADDED_CONV_SPATIAL, ctx), syms
 
     def test_conv2d_blocks_channel_and_padded_axes(self):
         result, s = self._run((2, 128, 8, 8), (1, 1))
@@ -3356,7 +3373,7 @@ class TestPaddedConvSpatialBlockedVars(unittest.TestCase):
     def test_symbolic_size_fails_closed(self):
         with (
             patch(
-                "torch_spyre._inductor.work_division_constraints.concretize_expr",
+                "torch_spyre._inductor.optimizer.nodes.concretize_expr",
                 side_effect=TypeError("dynamic"),
             ),
             self.assertRaisesRegex(Unsupported, "symbolic output size"),
@@ -3863,7 +3880,7 @@ class TestCollectWorkDivisionConstraints(unittest.TestCase):
     def _collect(self, results, **context_kwargs):
         rules = (
             Restriction.PADDED_REDUCTION_UNSPLIT,
-            "conv_spatial_blocked_vars",
+            Restriction.STRIDED_SPATIAL_UNSPLIT,
             Restriction.QFP8WT_UNSPLIT,
             Restriction.ENCODED_K_UNSPLIT,
             Restriction.INDIRECT_ACCESS,

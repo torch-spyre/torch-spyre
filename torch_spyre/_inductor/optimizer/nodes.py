@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from typing import Any, ClassVar, TypeVar
 
 from sympy import Symbol
+from torch._inductor.dependencies import MemoryDep
 from torch._inductor.ir import Buffer, ComputedBuffer, Operation, Reduction
 
 from torch_spyre._inductor.constants import (
@@ -26,11 +27,14 @@ from torch_spyre._inductor.constants import (
     BATCH_MATMUL_OP,
     CONV2D_FWD_OP,
     CONV_OPS,
+    DEPTHWISE_CONV2D_OP,
     POOL_OPS,
 )
+from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.optimizer.flags import Restriction
 from torch_spyre._inductor.optimizer.graph import Box
 from torch_spyre._inductor.pass_utils import (
+    concretize_expr,
     find_scan_var,
     indirect_forbidden_split_syms,
     indirect_index_entry_stick_sizes,
@@ -221,19 +225,188 @@ def _conv_kernel_dims(op: ComputedBuffer) -> int:
     return sum(int(conv_params.get(name, 1)) > 1 for name in ("kernel_h", "kernel_w"))
 
 
+def _strided_spatial_syms(op: ComputedBuffer) -> tuple[Symbol, ...]:
+    """The output spatial vars of a strided pool or convolution: the last two a
+    convolution writes, the last one a pool writes; none when unstrided."""
+    op_info = getattr(op.data, "op_info", None)
+    if not isinstance(op_info, dict):
+        return ()
+    # Convs record their geometry under conv_params, pools under pool_params; the
+    # same reasoning applies to both: a strided spatial split produces incorrect
+    # per-core addressing.
+    conv_params = op_info.get("conv_params")
+    is_conv_op = isinstance(conv_params, dict)
+    window_params = conv_params if is_conv_op else op_info.get("pool_params")
+    if not isinstance(window_params, dict):
+        return ()
+
+    # Depthwise conv2d (#3510) records stride as stride_i/stride_j; forward
+    # conv2d (#3284) and the pools record it as stride_h/stride_w. Accept either
+    # spelling so the strided-spatial-split block covers every windowed path.
+    stride_i = window_params.get("stride_i", window_params.get("stride_h", 1))
+    stride_j = window_params.get("stride_j", window_params.get("stride_w", 1))
+    if (stride_i or 1) <= 1 and (stride_j or 1) <= 1:
+        return ()
+
+    write = next(iter(op_read_writes(op).writes))
+    # Conv blocks both output spatial dims; a strided pool only needs the
+    # INNERMOST one blocked.
+    ranges = list(write.ranges)
+    spatial = ranges[-2:] if is_conv_op else ranges[-1:]
+    return tuple(sym for sym in spatial if isinstance(sym, Symbol))
+
+
+def _output_dim_vars(
+    op: ComputedBuffer,
+    unidentified: Callable[[str], Unsupported],
+    ranks: tuple[int, ...] = (),
+) -> tuple[list[int], dict[int, Any]]:
+    """``op``'s output sizes, and its write's index var per non-unit output dim.
+
+    The write's index vars follow the output dims with size-1 dims squeezed out,
+    so pairing the surviving dims with the vars in order finds each dim's var
+    without guessing from sizes. Raises ``unidentified(reason)`` when they cannot
+    be paired, or when the output's rank is not one of ``ranks`` (if given)."""
+    assert isinstance(op.data, Reduction)
+    writes = list(op_read_writes(op).writes)
+    if len(writes) != 1 or not isinstance(writes[0], MemoryDep):
+        raise unidentified(f"expected one MemoryDep write, got {writes}")
+    try:
+        out_sizes = [int(concretize_expr(s)) for s in op.data.get_size()]
+    except (TypeError, ValueError) as e:
+        raise unidentified(f"symbolic output size: {e}") from e
+    if ranks and len(out_sizes) not in ranks:
+        expected = " or ".join(f"rank-{rank}" for rank in ranks)
+        raise unidentified(f"expected a {expected} output, got {out_sizes}")
+    surviving = [pos for pos, size in enumerate(out_sizes) if size > 1]
+    write_vars = list(writes[0].ranges)
+    if len(surviving) != len(write_vars):
+        raise unidentified(
+            f"{len(write_vars)} write vars for {len(surviving)} non-unit output "
+            f"dims of {out_sizes}"
+        )
+    return out_sizes, dict(zip(surviving, write_vars))
+
+
+def _dim_var(
+    pos_to_var: dict[int, Any], pos: int, unidentified: Callable[[str], Unsupported]
+) -> Symbol:
+    """The write var of output dim ``pos``, which must be a ``Symbol``."""
+    var = pos_to_var[pos]
+    if not isinstance(var, Symbol):
+        raise unidentified(f"write var {var!r} of output dim {pos} is not a Symbol")
+    return var
+
+
+def _padded_pool_vars(op: ComputedBuffer) -> tuple[tuple[Symbol, int, int], ...]:
+    """Each padded output spatial var of a padded pool, with its extent and pad.
+
+    Fails closed: an unblocked padded split gives wrong results or a backend
+    error, so when the padded vars cannot be identified the op is rejected rather
+    than left unconstrained."""
+    assert isinstance(op.data, Reduction)
+    if op.data.reduction_type not in POOL_OPS:
+        return ()
+    op_info = getattr(op.data, "op_info", None)
+    pool_params = op_info.get("pool_params") if isinstance(op_info, dict) else None
+    if not isinstance(pool_params, dict):
+        return ()
+    pads = (int(pool_params.get("pad_h", 0)), int(pool_params.get("pad_w", 0)))
+    if not any(pad > 0 for pad in pads):
+        return ()
+
+    reduction_type = op.data.reduction_type
+
+    def unidentified(reason: str) -> Unsupported:
+        return Unsupported(
+            f"{op.get_name()}: padded {reduction_type} "
+            f"(pad={pads}): cannot identify its padded output spatial dims to "
+            f"keep them unsplit ({reason})"
+        )
+
+    # The output dims are [N, C, H_out, W_out].
+    out_sizes, pos_to_var = _output_dim_vars(op, unidentified)
+    # A size-1 padded output dim has no var and nothing to split.
+    return tuple(
+        (_dim_var(pos_to_var, pos, unidentified), out_sizes[pos], pad)
+        for pos, pad in zip((2, 3), pads)
+        if pad > 0 and pos in pos_to_var
+    )
+
+
+def _padded_conv_vars(op: ComputedBuffer) -> frozenset[Symbol]:
+    """The channel var and each padded output spatial var of a padded depthwise
+    conv. Fails closed, as ``_padded_pool_vars`` does: an unblocked split of these
+    dims gives wrong results, so when they cannot be identified the op is rejected
+    rather than left unconstrained."""
+    assert isinstance(op.data, Reduction)
+    if op.data.reduction_type != DEPTHWISE_CONV2D_OP:
+        return frozenset()
+    op_info = getattr(op.data, "op_info", None)
+    conv_params = op_info.get("conv_params") if isinstance(op_info, dict) else None
+    if not isinstance(conv_params, dict):
+        return frozenset()
+    pads = (int(conv_params.get("pad_i", 0)), int(conv_params.get("pad_j", 0)))
+    if not any(pads):
+        return frozenset()
+
+    def unidentified(reason: str) -> Unsupported:
+        return Unsupported(
+            f"{op.get_name()}: padded {DEPTHWISE_CONV2D_OP} (pad={pads}): "
+            f"cannot identify its channel and padded spatial dims to keep them "
+            f"unsplit ({reason})"
+        )
+
+    # The output dims are [N, C, H_out, W_out] for a conv2d, [N, C, W_out] for a
+    # conv1d.
+    out_sizes, pos_to_var = _output_dim_vars(op, unidentified, ranks=(3, 4))
+    # The channel dim (position 1) is blocked under any pad, spatial dims only
+    # where that axis carries the pad.  A conv1d has no height axis: its only
+    # spatial output is the width, pad_j, in the last position.
+    if len(out_sizes) == 4:
+        # (position, pad) per spatial axis: H at 2, W at 3.
+        padded_axes: list[tuple[int, int]] = [(2, pads[0]), (3, pads[1])]
+    else:
+        # Rank-3 conv1d output [N, C, W_out]: the width, pad_j, is last.
+        padded_axes = [(2, pads[1])]
+    # A size-1 dim has no var and nothing to split.
+    return frozenset(
+        _dim_var(pos_to_var, pos, unidentified)
+        for pos in [1] + [pos for pos, pad in padded_axes if pad > 0]
+        if pos in pos_to_var
+    )
+
+
 @dataclass
 class WindowedReductionNode(ComputeNode):
     """A pool or a convolution: a reduction over a kernel window that slides
     across the output's spatial dims."""
 
     RESTRICTIONS: ClassVar[Restriction] = (
-        ComputeNode.RESTRICTIONS | Restriction.REDUCTION_WINDOW_UNSPLIT
+        ComputeNode.RESTRICTIONS
+        | Restriction.STRIDED_SPATIAL_UNSPLIT
+        | Restriction.PADDED_POOL_SPATIAL
+        | Restriction.PADDED_CONV_SPATIAL
+        | Restriction.REDUCTION_WINDOW_UNSPLIT
     )
 
     # The op's reduction type (a pool or a conv); empty on a node made with no IR.
     reduction_type: str = field(default="", kw_only=True)
-    # A forward conv's kernel dims wider than one, as ``derived`` returns them.
+    # Each set from the op's IR as ``derived`` returns it, empty on a node made
+    # with no IR. A forward conv's kernel dims wider than one.
     kernel_dims: int | Exception = field(default=0, kw_only=True)
+    # A strided window's output spatial vars.
+    strided_spatial_syms: tuple[Symbol, ...] | Exception = field(
+        default=(), kw_only=True
+    )
+    # A padded pool's padded output spatial vars, each with its extent and pad.
+    padded_pool_vars: tuple[tuple[Symbol, int, int], ...] | Exception = field(
+        default=(), kw_only=True
+    )
+    # A padded depthwise conv's channel and padded output spatial vars.
+    padded_conv_vars: frozenset[Symbol] | Exception = field(
+        default=frozenset(), kw_only=True
+    )
 
     @classmethod
     def matches(cls, op: Operation | Buffer) -> bool:
@@ -250,6 +423,9 @@ class WindowedReductionNode(ComputeNode):
             **super().fields_from_ir(op),
             "reduction_type": op.data.reduction_type,
             "kernel_dims": derived(lambda: _conv_kernel_dims(op)),
+            "strided_spatial_syms": derived(lambda: _strided_spatial_syms(op)),
+            "padded_pool_vars": derived(lambda: _padded_pool_vars(op)),
+            "padded_conv_vars": derived(lambda: _padded_conv_vars(op)),
         }
 
 
