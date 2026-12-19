@@ -60,11 +60,12 @@ class OpFactory:
 
     def make(self, op: Operation | Buffer) -> OpNode | Restickify:
         """The graph object of ``op`` outside any graph, for a caller that asks
-        about the op's kind: it has no size and no uses, and a compute node's
-        fields are set from ``op``'s IR."""
+        about the op's kind: it has no size and no uses, and the fields of a
+        kernel's object (a compute node or a restickify) are set from ``op``'s
+        IR."""
         cls = self.box_class(op)
         fields = {}
-        if issubclass(cls, ComputeNode):
+        if issubclass(cls, (ComputeNode, Restickify)):
             assert isinstance(op, ComputedBuffer)
             fields = cls.fields_from_ir(op)
         return cls(name=op.get_name(), size=0, uses=[], **fields)

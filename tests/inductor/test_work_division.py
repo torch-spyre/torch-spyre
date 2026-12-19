@@ -171,7 +171,6 @@ from torch_spyre._inductor.work_division_constraints import (
     WorkDivConstraintContext,
     coarse_tile_local_dim_split_domains,
     collect_work_division_constraints,
-    direct_read_source_stick_split_domains,
 )
 from torch_spyre._inductor.wsr.enumerate_tilings import (
     TilingSpace,
@@ -1392,11 +1391,10 @@ class TestDirectReadSourceStickSplitDomains(unittest.TestCase):
                     it_space={head: 2, feature: feature_extent, key: 64},
                 )
                 with patch(
-                    "torch_spyre._inductor.work_division_constraints."
-                    "_direct_read_source_dep",
+                    "torch_spyre._inductor.optimizer.nodes.direct_read_source_dep",
                     return_value=(source_dep, source_layout),
                 ):
-                    result = direct_read_source_stick_split_domains(ctx)
+                    result = _rule_result(Restriction.DIRECT_READ_SOURCE_STICKS, ctx)
 
                 self.assertEqual(result.allowed_splits, {feature: expected})
 
@@ -1422,12 +1420,35 @@ class TestDirectReadSourceStickSplitDomains(unittest.TestCase):
             it_space={head: 2, feature: 128, key: 64},
         )
         with patch(
-            "torch_spyre._inductor.work_division_constraints._direct_read_source_dep",
+            "torch_spyre._inductor.optimizer.nodes.direct_read_source_dep",
             return_value=(source_dep, source_layout),
-        ):
-            result = direct_read_source_stick_split_domains(ctx)
+        ) as recover:
+            result = _rule_result(Restriction.DIRECT_READ_SOURCE_STICKS, ctx)
+
+        # The record is looked up only once the trip count passes.
+        recover.assert_not_called()
 
         self.assertEqual(result, ConstraintResult())
+
+    def test_a_restickify_gets_its_direct_read_from_the_ir(self):
+        """insert_restickify can give a restickify a read-copy record, so the
+        step carries the rule and the factory sets its ``direct_read``."""
+        self.assertIn(Restriction.DIRECT_READ_SOURCE_STICKS, Restickify.RESTRICTIONS)
+        op = _computed_buffer((64,), name="restickify_copy")
+        op.loop_member = LoopMember(
+            loop_group_id=(0,), loop_count=[sympy.Integer(4)], loop_tiled_dims=[[]]
+        )
+        found = (MagicMock(), MagicMock())
+        with (
+            patch.object(OpFactory, "box_class", return_value=Restickify),
+            patch(
+                "torch_spyre._inductor.optimizer.nodes.direct_read_source_dep",
+                return_value=found,
+            ),
+        ):
+            step = OpFactory(SPYRE_V1).make(op)
+        self.assertIsInstance(step, Restickify)
+        self.assertIs(step.direct_read, found)
 
 
 class TestMultiDimIterationSpaceSplit(unittest.TestCase):
