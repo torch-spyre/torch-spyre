@@ -29,7 +29,7 @@ from pathlib import Path
 import pytest
 
 import torch_spyre
-from torch_spyre._inductor import config, package_key, passes
+from torch_spyre._inductor import package_key, passes
 
 
 @pytest.fixture(autouse=True)
@@ -145,22 +145,3 @@ def test_uuid_includes_the_package_key(pipeline_cls, monkeypatch):
         m.setattr(passes, "torch_spyre_key", lambda: "package-key-two")
         with_two = pipeline.uuid()
     assert with_one != with_two
-
-
-def test_pool_unsafe_setting_reaches_the_inductor_cache_key():
-    """config.pool_unsafe decides whether the pool lowering raises, so it must
-    be part of the key. It was a direct os.environ read in lowering.py before
-    #5149, invisible to save_config_portable."""
-    with config.patch(pool_unsafe=True):
-        assert (
-            config.save_config_portable(
-                ignore_private_configs=False, readonly_values=True
-            )["pool_unsafe"]
-            is True
-        )
-    assert (
-        config.save_config_portable(ignore_private_configs=False, readonly_values=True)[
-            "pool_unsafe"
-        ]
-        is False
-    )

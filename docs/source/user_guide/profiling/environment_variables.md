@@ -303,6 +303,16 @@ did not move is omitted rather than recorded as zero.
 | `read_writes.extract_ns` | Nanoseconds spent inside those extractions, so a count can be sized rather than guessed |
 | `device_coordinates` | Device-space coordinate constructions |
 | `host_coordinates` | Host-space coordinate constructions |
+| `cpsat.solves` | CP-SAT solves in LX planning: one per graph with the cost objective, one per stage with the ladder objective it falls back to |
+| `cpsat.variables` | Variables of those solves' models, summed |
+| `cpsat.constraints` | Constraints of those solves' models, summed |
+| `cpsat.table_entries` | Entries of those models' look-up constraints, summed: each element constraint's list and each table constraint's rows. `cpsat.constraints` counts each such constraint once, however long its list |
+| `cpsat.division_candidates` | Candidate core divisions the joint solve chooses from, over all its buffers |
+
+The `cpsat.*` counters measure the size of the LX-planning solve rather than
+analysis calls. `tests/inductor/test_solver_size_bounds.py` bounds them per
+graph operation, and bounds how much they grow per operation when the graph
+grows.
 
 `read_writes.extractions` and `read_writes.extract_ns` cover
 `ComputedBuffer.get_read_writes` only. The
@@ -322,6 +332,72 @@ at once (a multi-threaded server such as vLLM, say), each pass's counts include
 the other compile's work, and a negative delta means another compile reset the
 store mid-pass. Profile with a single compiling thread to get per-compile
 figures.
+
+### Timing the backend's passes
+
+`dbo-opt` compiles each kernel in Inductor's compile-pool workers, which the
+PyTorch profiler cannot see: a cold compile's trace shows the process waiting in
+`async_compile.wait`, not what the backend spent that time on. To see it, set
+`SPYRE_BACKEND_PASS_TIMING=1` (`1`/`true`/`yes` or `0`/`false`/`no`; anything
+else is an error): each `dbo-opt` run is then recorded in
+
+```text
+<temp dir>/spyre-pass-timing-<uid>/<pid>-<ns>/<kernel>/<bundle dir name>/
+    dbo-opt.span.rank<RANK>.json      when the dbo-opt process ran
+    dbo-opt.passes.rank<RANK>.json    when each of its passes ran
+```
+
+where `<temp dir>` is Python's `tempfile.gettempdir()` (`$TMPDIR`, usually
+`/tmp`), and `<pid>-<ns>` is one directory per process, the one that compiled:
+its pid and the time of its first backend compile. `spyre-pass-timing-<uid>` is
+made readable by its user only; if another user made it first, the runs go to a
+new `spyre-pass-timing-<pid>-<ns>-*` directory instead, with a warning.
+
+`dbo-opt.span.rank<RANK>.json` is written by torch-spyre for every run,
+whatever its outcome: `start_ns` and `end_ns` in nanoseconds since the epoch
+(wall clock), `duration_ns` (monotonic clock), `returncode` (`null` when
+`dbo-opt` did not finish), `timed_out`, the kernel name, and the pid of the
+process that ran `dbo-opt`. It covers what the pass trace cannot: the start-up
+before the first pass and the exit after the last.
+
+`dbo-opt.passes.rank<RANK>.json` is written by `dbo-opt` itself, through its
+`--dbo-pass-trace-to` option, when it exits. It is Chrome-trace JSON: one event
+per pass execution, with its start in microseconds since the epoch (wall
+clock), its duration in microseconds, and the thread it ran on, including the
+threads the programs of a bundle are compiled on.
+
+Both are on the wall clock a profiler trace is on (`baseTimeNanoseconds`, plus
+each event's `ts` in microseconds), so a trace exported with
+`torch.profiler`'s `export_chrome_trace` (which `tensorboard_trace_handler`
+also uses) gets them added as it is written: every run of this process's rank
+that overlaps the trace becomes a process `dbo-opt: <kernel> (rank N)`, after
+the trace's own, with a `dbo-opt run` row and one row per `dbo-opt` thread
+(`main`, then `worker 1`, `worker 2`, … for the programs compiled in
+parallel). A run that failed or timed out says so in its name. Adding them
+never fails the export; a malformed record is skipped with a warning.
+
+The option is in newer deeptools only. Whether the `dbo-opt` on `PATH` has it
+is checked once per process, from its `--help`; when it does not, a warning is
+logged and only the spans are recorded.
+
+Each compile has its own bundle dir, so every run gets its own record, even
+when ranks race to compile the same kernel or a kernel is compiled again.
+`RANK` is the variable `torchrun` sets (`0` when unset). Records are kept
+outside the Inductor and Spyre kernel caches, so cache entries are never
+changed, and wherever Inductor puts its cache for a compile (with
+`TORCHINDUCTOR_FORCE_DISABLE_CACHES`, a new directory each time). A trace gets
+only the runs of the process that exports it, however many processes share the
+machine (a forked child records apart from its parent). Records are never
+removed: delete a `<pid>-<ns>` directory once its process has exited, or all of
+`<temp dir>/spyre-pass-timing-<uid>` when no process of yours is recording.
+
+A kernel found in the Spyre kernel cache (`SPYRE_KERNEL_CACHE=1`) runs no
+`dbo-opt` and records nothing; an Inductor FX graph cache hit still runs
+`dbo-opt` unless the Spyre kernel cache is on. To measure every kernel with the
+Spyre kernel cache on, point `TORCHINDUCTOR_CACHE_DIR` at a new directory for the
+run. When an exported trace gets no run, a warning, once per process, says where
+the runs are recorded. The setting does not change the compiled code and is not part
+of the cache key.
 
 ## Kernel cost sidecar
 
