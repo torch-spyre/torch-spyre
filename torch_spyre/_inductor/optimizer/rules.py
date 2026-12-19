@@ -27,7 +27,13 @@ from sympy import Expr, Symbol, divisors
 from torch._inductor.ir import ComputedBuffer
 
 from torch_spyre._inductor import config
-from torch_spyre._inductor.constants import _MAX_K_PER_CORE, TOPK_MAX_K_PER_CORE
+from torch_spyre._inductor.constants import (
+    _MAX_K_PER_CORE,
+    CONV2D_FWD_OP,
+    DEPTHWISE_CONV2D_OP,
+    POOL_OPS,
+    TOPK_MAX_K_PER_CORE,
+)
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.optimizer.division_frame import (
     ConstraintResult,
@@ -42,6 +48,7 @@ from torch_spyre._inductor.optimizer.nodes import (
     OpNode,
     ScanNode,
     TopKNode,
+    WindowedReductionNode,
     known,
 )
 from torch_spyre._inductor.optimizer.steps import Restickify
@@ -396,6 +403,31 @@ def keep_by_index_search_adjacent_blocked_vars(
     return ConstraintResult(blocked=blocked)
 
 
+def reduction_window_blocked_vars(
+    node: WindowedReductionNode, frame: DivisionFrame
+) -> ConstraintResult:
+    """Keep pooling and convolution kernel windows local to each core."""
+    if node.reduction_type in POOL_OPS:
+        window_dims = list(frame.reduction_vars)
+    elif node.reduction_type == CONV2D_FWD_OP:
+        kernel_dims = known(node.kernel_dims)
+        window_dims = list(frame.reduction_vars[-kernel_dims:]) if kernel_dims else []
+    elif node.reduction_type == DEPTHWISE_CONV2D_OP:
+        # The kernel window is what depthwise reduces over: the reduction vars
+        # absent from the output index. Position in ``reduction_vars`` cannot
+        # select it -- the output's stick dim (channel) is listed there too,
+        # ahead of kh/kw. SuperDSC rejects a ki/kj split for every conv, and
+        # the scheduler transport cannot carry one (the input read indexes the
+        # output position; window offsets live in conv_params), so an unblocked
+        # window split would be scored here and silently dropped before codegen.
+        write_vars = frame.output_td.dep.index.free_symbols
+        window_dims = [v for v in frame.reduction_vars if v not in write_vars]
+    else:
+        return ConstraintResult()
+
+    return ConstraintResult(blocked=set(window_dims))
+
+
 SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.PADDED_REDUCTION_UNSPLIT: coordinate_mask_blocked_vars,
     Restriction.ENCODED_K_UNSPLIT: qfp8wt_matmul_k_split_domains,
@@ -407,6 +439,7 @@ SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.KEEP_BY_INDEX_ADJACENT_UNSPLIT: (
         keep_by_index_search_adjacent_blocked_vars
     ),
+    Restriction.REDUCTION_WINDOW_UNSPLIT: reduction_window_blocked_vars,
     Restriction.INDIRECT_ACCESS: indirect_access_split_domains,
 }
 

@@ -36,6 +36,8 @@ class Restriction(Flag):
     # unsplit
     KEEP_BY_INDEX_ADJACENT_UNSPLIT = auto()  # the output dim laid out just outside
     # a multi-stick search axis stays unsplit
+    REDUCTION_WINDOW_UNSPLIT = auto()  # a pool's or conv's kernel window stays on
+    # one core
     INDIRECT_ACCESS = auto()  # a gather table's or scatter destination's data dims
     # stay unsplit, as does an entry dim whose last index stick is partial
 
