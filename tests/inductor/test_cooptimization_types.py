@@ -231,7 +231,7 @@ class CaptureAssumptionsTest(TestCase):
         ``read_count`` itself: ``read_count`` counts every read, and for a graph
         input the first one is the clone-in that pinning cannot avoid. Both
         engines discount it -- ``SACoOptimizer.spill_cost`` and
-        ``_LifetimeBufferWithCpVars.spill_cost`` -- so the equivalence this test
+        ``_BoxVars.spill_cost`` -- so the equivalence this test
         protects is against the discounted count.
         """
         for tag, g in _all_captures():
@@ -358,9 +358,9 @@ class SpillCostTest(TestCase):
 
     def test_matches_the_cpsat_engine_formula(self):
         """Duplicated formula, so pin it against the original it copies."""
-        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
-            _LifetimeBufferWithCpVars,
-        )
+        from ortools.sat.python import cp_model
+
+        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import _BoxVars
 
         for boundary in BufferType:
             for uses in ([0, 1], [0, 1, 2, 3], [5]):
@@ -368,9 +368,8 @@ class SpillCostTest(TestCase):
                     b = self._buf(2048, uses, boundary)
                     b.served_reads = served
                     mine = SaCoOptimizingSolver._spill_cost(b)
-                    theirs = _LifetimeBufferWithCpVars.spill_cost(
-                        type("_S", (), {"buffer": b})()
-                    )
+                    # Alignment 1: the CP-SAT units are bytes.
+                    theirs = _BoxVars(b, cp_model.CpModel(), 4096, 1).spill_cost()
                     self.assertEqual(
                         mine, theirs, f"{boundary} uses={uses} served={served}"
                     )

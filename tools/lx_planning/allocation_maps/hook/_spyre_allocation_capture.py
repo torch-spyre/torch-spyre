@@ -62,11 +62,11 @@ def _capture_extract(self, solver, bufs):
     # The model places boxes in slots (2*i is operation i's write, 2*i+1
     # its optional copy), not in the original buffer's operation indices.
     self._capture_slot_spans = {
-        name: tuple(
+        sb.name: tuple(
             bound if isinstance(bound, int) else solver.Value(bound)
             for bound in sb.slot_span
         )
-        for name, sb in bufs.items()
+        for sb in bufs.values()
         if sb.slot_span is not None
     }
     return result

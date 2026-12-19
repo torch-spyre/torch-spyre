@@ -2519,7 +2519,7 @@ class TestCpSatPlacementOnly(BaseLayoutSolverTests, TestCase):
         self.assertEqual(result["parent"].address, result["child"].address)
 
     def test_core_division_buffer_without_divisions_is_placement_only(self):
-        # ``_wrap`` dispatches on *having candidate divisions*:
+        # ``_BoxVars`` dispatches on *having candidate divisions*:
         # a box with an empty candidate list has nothing to
         # choose, so plan_layout treats it as placement-only instead of
         # tripping the joint path's enumeration assert.
