@@ -81,7 +81,13 @@ from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.work_division_constraints import (
     JOINT_TILING_AND_DIVISION_ATTR,
 )
-from torch_spyre._inductor.optimizer.graph import Box, SpyreOptimizationGraph
+from torch_spyre._inductor.optimizer.graph import (
+    Box,
+    BufferType,
+    ceil_div,
+    CoreDivisionBuffer,
+    SpyreOptimizationGraph,
+)
 from torch_spyre._inductor.optimizer.hardware import (
     OpFactory,
     span_limit,
@@ -89,13 +95,10 @@ from torch_spyre._inductor.optimizer.hardware import (
 )
 from torch_spyre._inductor.optimizer.nodes import InputNode
 from torch_spyre._inductor.optimizer.solver.plan_solver import (
-    ceil_div,
     cost_expr_record,
-    CoreDivisionBuffer,
     CoreDivisionLayoutSolver,
     MemoryPlanSolver,
     SolveError,
-    BufferType,
     RelayoutCopyBuffer,
     build_relayout_copy,
     relayout_copy_name,

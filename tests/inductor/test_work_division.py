@@ -69,7 +69,6 @@ from torch_spyre._C import (
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor import pass_utils as pass_utils_module
 from torch_spyre._inductor.optimizer import hardware as hardware_module
-from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
 from torch_spyre._inductor import passes, work_division_constraints
 from torch_spyre._inductor import work_division as work_division_module
 from torch_spyre._inductor.loop_carries import apply_loop_carries
@@ -99,10 +98,9 @@ from torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver import (
     FirstFitLayoutSolver,
 )
 from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import CpSatLayoutSolver
-from torch_spyre._inductor.optimizer.solver.plan_solver import (
-    CoreDivisionBuffer,
-    CoreDivisionLayoutSolver,
-)
+from torch_spyre._inductor.optimizer.graph import CoreDivisionBuffer
+from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
+from torch_spyre._inductor.optimizer.solver.plan_solver import CoreDivisionLayoutSolver
 from torch_spyre._inductor.optimizer.tiling import (
     CoreDivisionAndTiling,
     TileAxis,
