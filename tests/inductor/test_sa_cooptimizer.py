@@ -52,6 +52,7 @@ import sympy
 
 from torch_spyre._inductor import config as ts_config
 from torch_spyre._inductor import logging_utils
+from torch_spyre._inductor.optimizer.cost import idle_core_tiebreak
 from torch_spyre._inductor.scratchpad import allocator as allocator_module
 from torch_spyre._inductor.scratchpad import sa_cooptimizer as sa_module
 from torch_spyre._inductor.scratchpad import utils
@@ -83,7 +84,7 @@ from torch_spyre._inductor.optimizer.tiling import (
 from synthetic_cooptimization_graphs import synthetic_graphs
 from torch_spyre._inductor.optimizer.builder import set_residency, set_tile_reads
 from torch_spyre._inductor.optimizer.symbols import Sym
-from sog_boxes import box, edge, graph_of, in_place, wire
+from sog_boxes import box, edge, graph_of, in_place, solve_with_cost, wire
 from utils_inductor import (
     ir_computed_buffer,
     ir_input_loader,
@@ -608,7 +609,7 @@ def _solve_cost(buffers, cap):
     """Solve a copy of ``buffers`` under :func:`_synth_cost_expr`; returns the
     solver and :func:`_solved_view`."""
     solver = SaCoOptimizingSolver(graph_of(copy.deepcopy(buffers), cap))
-    out = solver.plan_layout_and_core_divisions(_synth_cost_expr(solver._bufs))
+    out = solve_with_cost(solver, _synth_cost_expr(solver._bufs))
     return solver, _solved_view(solver, out)
 
 
@@ -2048,10 +2049,10 @@ class MemoryOnlyFallbackTest(TestCase):
 
 
 class CostExprScoringTest(TestCase):
-    """``plan_layout_and_core_divisions(cost_expr)`` compiles the caller's
+    """``plan_layout_and_core_divisions()`` compiles the graph's
     symbolic cost expression into the per-step scorer (see
     ``SaCoOptimizingSolver._build_score_fn``). ``cost_expr`` is built the same
-    way ``CoOptimizingAllocator._solve`` builds it: a sympy expression over
+    way ``Hardware.cost`` builds it: a sympy expression over
     THESE buffers' own ``Sym.is_lx``/``Sym.core_divs`` -- so these tests build
     small ones by hand rather than needing a live Inductor graph.
     """
@@ -2061,7 +2062,7 @@ class CostExprScoringTest(TestCase):
         wire(buffers, {"B": {"A": [(0, 0)]}})
         solver = SaCoOptimizingSolver(graph_of(buffers, 1 << 30))
         cost_expr = 1000 * (1 - Sym.is_lx(buffers[1].name))
-        solver.plan_layout_and_core_divisions(cost_expr)
+        solve_with_cost(solver, cost_expr)
         self.assertIsNotNone(solver._score_fn)
         self.assertEqual(
             solver._score_fn(solver.chosen, frozenset()), utils.to_fixed_us(1.0)
@@ -2073,7 +2074,7 @@ class CostExprScoringTest(TestCase):
         buffers = [_cdbuf("A")]
         solver = SaCoOptimizingSolver(graph_of(buffers, 1 << 30))
         cost_expr = Sym.cores(buffers[0]) * 10
-        solver.plan_layout_and_core_divisions(cost_expr)
+        solve_with_cost(solver, cost_expr)
         configs = solver._sources[0].configs
         self.assertEqual(
             solver._score_fn([configs[0]], frozenset()), utils.to_fixed_us(10 / 1000)
@@ -2092,7 +2093,7 @@ class CostExprScoringTest(TestCase):
         buffers = [_cdbuf("A", divisions=[CoreDivisionAndTiling(splits={0: 2}), tiled])]
         solver = SaCoOptimizingSolver(graph_of(buffers, 1 << 30))
         (sym,) = Sym.tile_counts(buffers[0]).values()
-        solver.plan_layout_and_core_divisions(sym * 10)
+        solve_with_cost(solver, sym * 10)
         configs = solver._sources[0].configs
         self.assertEqual(
             solver._score_fn([configs[0]], frozenset()), utils.to_fixed_us(10 / 1000)
@@ -2131,7 +2132,7 @@ class CostExprScoringTest(TestCase):
             + syms[2] * 1000
             + 5000 * (1 - Sym.is_lx(buf.name))
         )
-        solver.plan_layout_and_core_divisions(cost_expr)
+        solve_with_cost(solver, cost_expr)
         split_4x2 = [solver._sources[0].configs[2]]
         self.assertEqual(
             solver._score_fn(split_4x2, frozenset()),
@@ -2154,7 +2155,7 @@ class CostExprScoringTest(TestCase):
         # nothing can tile carries no decision to price.
         self.assertEqual(set(syms), {(0, False), (1, False)})
         cost_expr = syms[0, False] * 10 + syms[1, False] * 100
-        solver.plan_layout_and_core_divisions(cost_expr)
+        solve_with_cost(solver, cost_expr)
         self.assertIsNotNone(solver._score_fn)
         untiled = _config(CoreDivisionAndTiling(splits={_AXIS_0: 2}))
         tiled = _config(CoreDivisionAndTiling(splits={_AXIS_0: 2}, tiling=_TILE_4))
@@ -2179,7 +2180,7 @@ class CostExprScoringTest(TestCase):
         prices = [1000 * (position + 1) for position in range(len(_TWO_AXIS_MENU))]
         cost_expr = RelayoutCharge(1, Sym.division(buf.name), *prices)
         solver = SaCoOptimizingSolver(graph_of([buf], 1 << 30))
-        solver.plan_layout_and_core_divisions(cost_expr)
+        solve_with_cost(solver, cost_expr)
         self.assertIsNotNone(solver._score_fn)
         source = solver._sources[0]
         on_menu = source.config_for(_axis_div(d0=4, d1=2))
@@ -2204,7 +2205,7 @@ class CostExprScoringTest(TestCase):
         buf.padded_extents = {0: (10, 10)}
         solver = SaCoOptimizingSolver(graph_of([buf], 1 << 30))
         (sym,) = Sym.paddings(buf).values()
-        solver.plan_layout_and_core_divisions(sym * 10)
+        solve_with_cost(solver, sym * 10)
         self.assertIsNotNone(solver._score_fn)
         expected = {TileSpec(): 0, _tile(2): 0, _tile(3): 2}
         for tiling, extent in expected.items():
@@ -2231,7 +2232,7 @@ class CostExprScoringTest(TestCase):
         buffers = [_cdbuf("A")]
         solver = SaCoOptimizingSolver(graph_of(buffers, 1 << 30))
         cost_expr = sympy.Symbol("mystery_shape_var")
-        solver.plan_layout_and_core_divisions(cost_expr)
+        solve_with_cost(solver, cost_expr)
         self.assertIsNone(solver._score_fn)
 
 
@@ -3327,7 +3328,7 @@ class CostDumpScoreTest(TestCase):
             edge(bufs[0], bufs[-1])
         cost_expr = 1e6 / Sym.tile_counts(bufs[0])[0, False]
         solver = SaCoOptimizingSolver(graph_of(bufs, 1 << 30))
-        result = solver.plan_layout_and_core_divisions(cost_expr)
+        result = solve_with_cost(solver, cost_expr)
         return solver, cost_expr, result
 
     def _record(self, solver, cost_expr, result):
@@ -3379,8 +3380,7 @@ class TestQuench(TestCase):
             )
             for i in range(5)
         ]
-        tiebreak = allocator_module.CoOptimizingAllocator._idle_core_tiebreak
-        return buffers, tiebreak(buffers)
+        return buffers, idle_core_tiebreak(buffers)
 
     def _plan_without_the_cool(self, *, quench):
         """The plan with every cooling step refused, so the search state is
@@ -3401,9 +3401,9 @@ class TestQuench(TestCase):
         with contextlib.ExitStack() as stack:
             for patch in patches:
                 stack.enter_context(patch)
-            planned = SaCoOptimizingSolver(
-                graph_of(buffers, 512, 1)
-            ).plan_layout_and_core_divisions(cost_expr)
+            planned = solve_with_cost(
+                SaCoOptimizingSolver(graph_of(buffers, 512, 1)), cost_expr
+            )
         return [b.core_divisions[b.chosen_division].cores_used for b in planned]
 
     def test_it_climbs_to_the_most_cores_one_flip_at_a_time(self):
@@ -3416,7 +3416,7 @@ class TestQuench(TestCase):
         buffers, cost_expr = self._graph()
         with mock.patch.object(ts_config, "sencores", 32):
             solver = SaCoOptimizingSolver(graph_of(buffers, 512, 1))
-            solver.plan_layout_and_core_divisions(cost_expr)
+            solve_with_cost(solver, cost_expr)
             flips = []
             with mock.patch.object(
                 SaCoOptimizingSolver,

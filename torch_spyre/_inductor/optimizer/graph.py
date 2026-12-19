@@ -453,7 +453,7 @@ class SpyreOptimizationGraph:
     ``capacity`` is the per-core LX budget in bytes.
 
     ``bundles`` and ``cost_error`` are what the builder priced for the card's
-    cost objective: the kernels the priced nodes are expected to fuse
+    cost (``Hardware.cost``): the kernels the priced nodes are expected to fuse
     into, in schedule order, or the error that stopped their features being
     built. ``bundles`` is None where nothing was priced.
     """

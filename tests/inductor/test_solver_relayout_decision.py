@@ -17,7 +17,7 @@
 A relayout group's destination is a ``Relayout`` step: a box
 whose residency IS the decision to shuffle, placed by the same no-overlap as
 everything else and priced by a plain term of the shared sympy objective
-(``cost_term``, one ``RelayoutCharge`` node per copy). Handcrafted buffers
+(``relayout_charge``, one ``RelayoutCharge`` node per copy). Handcrafted buffers
 drive the pieces directly - no graph, no compile:
 
 - the price term is solver-agnostic: evaluated by ``lambdify`` it charges the
@@ -67,6 +67,7 @@ from torch_spyre._inductor.scratchpad.lx_relayout import (
     FiredRelayoutGroup,
     RelayoutCandidate,
 )
+from torch_spyre._inductor.optimizer.cost import relayout_charge
 from torch_spyre._inductor.optimizer.graph import Box
 from torch_spyre._inductor.optimizer.builder import (
     add_relayout_copies,
@@ -77,7 +78,7 @@ from torch_spyre._inductor.optimizer.steps import Relayout
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 from torch_spyre._inductor.optimizer.symbols import Sym
 from test_sa_cooptimizer import _live_state  # noqa: E402
-from sog_boxes import box, chosen_relayouts, edge, graph_of
+from sog_boxes import box, chosen_relayouts, edge, graph_of, solve_with_cost
 
 _SPILL_NS = 20000.0  # what spilling P charges in the crafted objective
 _CORE = sympy.Symbol("core_id")
@@ -306,7 +307,7 @@ def _objective(buffers, spill_ns=None) -> sympy.Expr:
     expr = sympy.Integer(0)
     for b in buffers:
         if isinstance(b, Relayout):
-            expr = expr + b.cost_term()
+            expr = expr + relayout_charge(b)
         elif b.name in spill_ns:
             expr = expr + (1 - Sym.is_lx(b.name)) * spill_ns[b.name]
     return expr
@@ -325,7 +326,7 @@ def _solve(engine, buffers, size=64, expr="default", **spill_ns):
     if expr == "default":
         expr = _objective(buffers, spill_ns)
     solver = _ENGINES[engine](graph_of(buffers, size, 1))
-    return {b.name: b for b in solver.plan_layout_and_core_divisions(expr)}
+    return {b.name: b for b in solve_with_cost(solver, expr)}
 
 
 def _copy(result, group=0) -> Relayout:
@@ -741,7 +742,7 @@ def test_price_term_charges_the_chosen_source_division_while_resident():
         p, "C", 1, 2, [_candidate("C", 0, 5000.0), _candidate("C", 1, 3000.0)]
     )
     (copy,) = add_relayout_copies([p, c])
-    term = copy.cost_term()
+    term = relayout_charge(copy)
     assert term.free_symbols == {Sym.is_lx(copy.name), Sym.division(p.name)}
     f = sympy.lambdify(
         [Sym.is_lx(copy.name), Sym.division(p.name)], term, modules="math"
@@ -1166,9 +1167,7 @@ def test_annealer_parallel_restarts_carry_the_copies_switched_on():
         buffers = _chain(1000.0)
         solver = SaCoOptimizingSolver(graph_of(buffers, 64, 1))
         with config.patch(sa_coopt_restarts=4, sa_coopt_parallel=parallel, num_cpus=2):
-            out = solver.plan_layout_and_core_divisions(
-                _objective(buffers, {"M": 20000.0})
-            )
+            out = solve_with_cost(solver, _objective(buffers, {"M": 20000.0}))
         view = [
             (b.name, b.chosen_division, b.address, b.spill_reason, chosen_relayouts(b))
             for b in out
@@ -1564,7 +1563,7 @@ def test_annealer_state_stays_consistent_through_a_full_anneal(bufs, spill):
     copies must still equal a recount."""
     buffers = bufs()
     solver = SaCoOptimizingSolver(graph_of(buffers, 64, 1))
-    solver.plan_layout_and_core_divisions(_objective(buffers, spill))
+    solve_with_cost(solver, _objective(buffers, spill))
     _assert_eligible_count(solver)
 
 

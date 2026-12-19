@@ -78,14 +78,14 @@ from torch_spyre._inductor.optimizer.builder import (
 )
 from torch_spyre._inductor.optimizer.apply_plan import apply_plan
 from torch_spyre._inductor.optimizer.hardware import OpFactory, SPYRE_V1
-from torch_spyre._inductor.optimizer.nodes import ComputeNode, InputNode
+from torch_spyre._inductor.optimizer.nodes import InputNode
 from torch_spyre._inductor.scratchpad.plan_solver import (
     cost_expr_record,
     CoreDivisionLayoutSolver,
     MemoryPlanSolver,
     SolveError,
 )
-from torch_spyre._inductor.optimizer.steps import Relayout, Restickify
+from torch_spyre._inductor.optimizer.steps import Relayout
 from torch_spyre._inductor.optimizer.tiling import (
     CoreDivisionAndTiling,
     TileSpec,
@@ -214,7 +214,6 @@ _COST_PARAMS = CostParams(
 )
 
 if TYPE_CHECKING:
-    from torch_spyre._inductor.cost_model import OpFeatures
     from torch_spyre._inductor.scratchpad.coarse_tiling import TileReads
 
 logger = get_inductor_logger("scratchpad.allocator")
@@ -701,9 +700,7 @@ class ScratchpadAllocator:
             span_overflow_menus=span_overflow_menus,
         )
         solver = self._build_solver(buffers)
-        self._solve(
-            solver, graph, program=program, span_overflow_menus=span_overflow_menus
-        )
+        self._solve(solver, graph)
         apply_plan(buffers, graph)
         self._run_passes(self.post_optimization_passes, graph)
 
@@ -740,12 +737,8 @@ class ScratchpadAllocator:
         self,
         solver: MemoryPlanSolver,
         graph: GraphLowering,
-        *,
-        program: LoopProgram,
-        span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
     ) -> Sequence[Any]:
-        """Assign LX addresses. Base: placement-only ``plan_layout``; ``program``
-        (``graph``'s) is unused.
+        """Assign LX addresses. Base: placement-only ``plan_layout``.
 
         The ``spill_reason`` the solver left on a buffer is authoritative -- it
         carries the declared verdict (``residency_reason``) or its capacity
@@ -2494,108 +2487,10 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         self,
         solver: MemoryPlanSolver,
         graph: GraphLowering,
-        *,
-        program: LoopProgram,
-        span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
     ) -> Sequence[Any]:
         assert isinstance(solver, CoreDivisionLayoutSolver)
-        priced = solver.graph
-        if priced.bundles is None and priced.cost_error is None:
-            # The builder priced nothing: under auto_coarse_tiling the family
-            # ranks tilings by an objective of its own (``price_nodes``).
-            return solver.plan_layout_and_core_divisions(None)
-        menus = span_overflow_menus or {}
-        bufmap = {buf.name: buf for buf in solver.buffers}
-        operations = flat_view(graph.operations)
-
-        from torch_spyre._inductor.cost_model import price_bundles
-
-        # TypeError is in the set because a cost-model branch over an undecided
-        # `is_lx`/`output_split` raises "cannot determine truth value of Relational"
-        # rather than anything the model raises itself (issue #4233); every tiling
-        # surface that did so now skips a symbolic tile height in `cost_model`, so this
-        # only has to keep a FUTURE symbolic-hostile branch from killing a compile.
-        # Losing the expression costs the objective, not correctness -- but it costs it
-        # in BOTH engines now that #4164 has the annealer consume cost_expr: CP-SAT falls
-        # back to its lexicographic solve and `_build_score_fn` returns None, dropping
-        # the annealer to the memory-only objective. Nothing downstream reports that, so
-        # log it here -- with the traceback, since the message alone ("cannot determine
-        # truth value of Relational") names no op, bundle or term -- and honour
-        # `_cpsat_warn_on_cost_expr` as `ilp_solver_ortools._minimize_cost_expr` does.
-        # Without that escape hatch a TypeError from ordinary drift, say a signature
-        # change or a None in a term, is a silent objective loss no test can fail on.
-        bundle_terms: list = []
-        # The builder's price step (``price_nodes``) reports a failed feature
-        # extraction as ``cost_error``: it costs the objective, not the compile.
-        try:
-            if priced.cost_error is not None:
-                raise priced.cost_error
-            assert priced.bundles is not None
-            # Scored one estimated bundle at a time, not as a single whole-graph
-            # kernel: bundle membership decides input dedup, the arity derate and
-            # the underfill derate, so a graph that fuses into several kernels is
-            # mispriced when scored flat.
-            prices = price_bundles(
-                [
-                    [cast("OpFeatures", node.features) for node in bundle]
-                    for bundle in priced.bundles
-                ],
-                params=_COST_PARAMS,
-            )
-            bundle_terms = [
-                ([node.name for node in bundle], price)
-                for bundle, price in zip(priced.bundles, prices)
-            ]
-            cost_expr = sympy.sympify(sum(term for _, term in bundle_terms))
-        except (ValueError, RuntimeError, TypeError) as e:
-            logger.warning(
-                "cost objective unavailable (%s: %s); the solver falls back to its "
-                "own objective",
-                type(e).__name__,
-                e,
-                exc_info=True,
-            )
-            if not config._cpsat_warn_on_cost_expr:
-                raise
-            # Both the terms and the objective are the failed build's output, so
-            # neither is dumpable. ``cost_expr = None`` already skips the dump;
-            # clearing ``bundle_terms`` keeps that from depending on it.
-            bundle_terms = []
-            cost_expr = None
-
-        # One price term per relayout copy (a source and one destination view,
-        # however many consumers share it): the fitted shuffle cost of the
-        # source's chosen division, charged while the copy is resident. One
-        # RelayoutCharge node per copy, over symbols every engine binds (is_lx,
-        # division), so the objective stays self-describing and the rewrite
-        # passes never expand it. Skipped when the bundle scoring failed: the
-        # solver then runs its fallback objective, under which every copy is
-        # pinned out.
-        if cost_expr is not None:
-            for copy in sorted(
-                (b for b in solver.buffers if isinstance(b, Relayout)),
-                key=lambda b: b.name,
-            ):
-                cost_expr = cost_expr + copy.cost_term()
-            # Last, the tie-break: plans the terms above price equally are
-            # ranked by how many cores their ops use.
-            core_tiebreak = self._idle_core_tiebreak(
-                [
-                    buf
-                    for buf in solver.buffers
-                    if isinstance(buf, (ComputeNode, Restickify))
-                    and buf.features is not None
-                ]
-            )
-            # Then the tilings of the span-overflow menus: among plans priced
-            # equally, an op takes the fewest tiles, then the tiling first on
-            # its menu (the planner's, when the solve did not refuse it).
-            menu_buffers = [bufmap[name] for name in sorted(menus) if name in bufmap]
-            tile_tiebreak = self._extra_tile_tiebreak(
-                menu_buffers
-            ) + self._planner_tiling_tiebreak(menu_buffers, menus)
-            cost_expr = cost_expr + core_tiebreak + tile_tiebreak
-        result = solver.plan_layout_and_core_divisions(cost_expr)
+        result = solver.plan_layout_and_core_divisions()
+        cost_expr = solver.cost_expr
         if config.dump_cost_expr_file and cost_expr is not None:
             # The objective as solved: its terms, the chosen symbol values and
             # the evaluated prices, for the summarize-sdsc skill.
@@ -2613,8 +2508,10 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             # twice: `op_names` matches its block heading and is what a human
             # reads, `op_ids` matches its `output opN` line and is unique, so it
             # is the key that joins the two dumps.
+            from torch_spyre._inductor.optimizer import cost
+
             op_names, op_ids = {}, {}
-            for op in operations or ():
+            for op in flat_view(graph.operations):
                 # All three names or none: a half-written pair would leave the
                 # two maps disagreeing about which ops exist.
                 try:
@@ -2639,96 +2536,17 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 config.dump_cost_expr_file,
                 cost_expr_record(
                     cost_expr,
-                    bundle_terms,
+                    cost.bundle_terms(solver.graph),
                     result,
                     _COST_PARAMS,
                     solver.off_expression_ns(),
                     solver.score_ns(),
                     context=context,
-                    core_tiebreak=core_tiebreak,
-                    tile_tiebreak=tile_tiebreak,
+                    core_tiebreak=cost.core_tiebreak(solver.graph),
+                    tile_tiebreak=cost.tile_tiebreak(solver.graph),
                 ),
             )
         return result
-
-    @staticmethod
-    def _idle_core_tiebreak(buffers: Sequence[Box]):
-        """``CostParams.idle_core_tiebreak_ns`` for every core each of ``buffers``'
-        ops leaves idle, over the same split symbols the cost model prices.
-
-        The cost model has no core-count term for most ops, so plans that differ
-        only in an op's cores tie and the solver could return any of them. This
-        term is too small to outweigh a difference the model does price, so it
-        only orders those ties, toward more cores. An op whose division is
-        already decided contributes a constant, and a buffer with no division
-        to choose contributes nothing."""
-        per_core = _COST_PARAMS.idle_core_tiebreak_ns
-        if per_core <= 0:
-            return sympy.Integer(0)
-        return sympy.sympify(
-            sum(
-                per_core * (config.sencores - Sym.cores(buf))
-                for buf in buffers
-                if buf.core_divisions
-            )
-        )
-
-    @staticmethod
-    def _extra_tile_tiebreak(buffers: Sequence[Box]):
-        """``CostParams.extra_tile_tiebreak_ns`` for every trip past the first of
-        each tiled axis of ``buffers``' ops, over the tile-count symbols the cost
-        model prices.
-
-        The cost model is flat in the tile count where every input follows the
-        tiled dim, so tilings that differ only in their count tie, and the
-        solver could return any of them. This term is too small to outweigh a
-        difference the model does price, or the idle-core term, so it only orders
-        those ties, toward fewer tiles. It is for the span-overflow menus, which
-        never offer untiled: under ``auto_coarse_tiling`` it would also favour
-        leaving an op untiled. A buffer with no tiling to choose contributes a
-        constant, or nothing."""
-        per_trip = _COST_PARAMS.extra_tile_tiebreak_ns
-        if per_trip <= 0:
-            return sympy.Integer(0)
-        return sympy.sympify(
-            sum(
-                per_trip * (count - 1)
-                for buf in buffers
-                for count in Sym.tile_counts(buf).values()
-            )
-        )
-
-    @staticmethod
-    def _planner_tiling_tiebreak(
-        buffers: Sequence[Box],
-        menus: Mapping[str, tuple[TileSpec, ...]],
-    ):
-        """``CostParams.planner_tiling_tiebreak_ns`` for each of ``buffers``' ops
-        that takes a tiling other than the first on its span-overflow menu. It
-        orders the ties the extra-tile term leaves, such as the same count on
-        two dims, which the solver would otherwise break by whichever search
-        worker finishes first.
-
-        The first on the menu is the planner's tiling, unless
-        ``_tiling_refusal`` refused it (an axis that lowers to no loop, or no
-        legal core split per tile). Then it is the first of the other tilings,
-        and the plan is still deterministic."""
-        rate = _COST_PARAMS.planner_tiling_tiebreak_ns
-        return sympy.sympify(
-            sum(
-                rate
-                * (
-                    1
-                    - sum(
-                        sympy.KroneckerDelta(Sym.division(buf.name), i)
-                        for i, division in enumerate(buf.core_divisions)
-                        if division.tiling == menus[buf.name][0]
-                    )
-                )
-                for buf in buffers
-                if buf.core_divisions and len(menus[buf.name]) > 1
-            )
-        )
 
     def _division_map(
         self,

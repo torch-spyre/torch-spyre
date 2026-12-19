@@ -31,7 +31,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import solved_bindings
 from torch_spyre._inductor.optimizer.graph import Box
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 from torch_spyre._inductor.optimizer.symbols import Sym
-from inductor.sog_boxes import box, graph_of
+from inductor.sog_boxes import box, graph_of, solve_with_cost
 
 needs_ortools = pytest.mark.skipif(
     importlib.util.find_spec("ortools") is None,
@@ -71,7 +71,7 @@ def test_the_solve_lowers_its_objective_from_tables_at_its_optimum():
     buffers = _buffers()
     cost = _cost(buffers)
     solver = CpSatLayoutSolver(graph_of(buffers, 1 << 20, 1))
-    result = solver.plan_layout_and_core_divisions(cost)
+    result = solve_with_cost(solver, cost)
     stats = solver.last_solve_stats
     assert (stats["status"], stats["objective_used"]) == ("OPTIMAL", True)
     assert float(cost.xreplace(solved_bindings(result))) == 1000.0
@@ -114,7 +114,7 @@ def test_a_failure_in_the_lowering_leaves_the_solve(failure):
     }
     with config.patch(settings), patch:
         with pytest.raises(cpsat_table_lowering.TableLoweringError):
-            solver.plan_layout_and_core_divisions(cost)
+            solve_with_cost(solver, cost)
     assert solver.last_solve_stats == {}  # no fallback solve followed
 
 
@@ -141,7 +141,7 @@ def test_with_the_fallback_configured_a_refused_cost_is_solved_by_the_ladder(fai
         mock.patch.object(ilp_solver_ortools.logger, "warning") as warned,
         patch,
     ):
-        planned = solver.plan_layout_and_core_divisions(cost)
+        planned = solve_with_cost(solver, cost)
     stats = solver.last_solve_stats
     assert (stats["status"], stats["objective_used"]) == ("OPTIMAL", False)
     assert plan(planned) == expected
@@ -163,7 +163,7 @@ def test_under_auto_coarse_tiling_the_solve_sets_its_cost_aside(auto_coarse_tili
     buffers = _buffers()
     solver = CpSatLayoutSolver(graph_of(buffers, 1 << 20, 1))
     with config.patch({"auto_coarse_tiling": auto_coarse_tiling}):
-        solver.plan_layout_and_core_divisions(_cost(buffers))
+        solve_with_cost(solver, _cost(buffers))
     stats = solver.last_solve_stats
     assert (stats["status"], stats["objective_used"]) == (
         "OPTIMAL",
@@ -180,9 +180,9 @@ def test_the_builder_prices_nothing_for_a_family_that_ranks_auto_tilings_itself(
     auto_coarse_tiling, ranks_by_cost, built
 ):
     """Whether the cost ranks the tilings of auto coarse tiling is the family's to
-    say (ranks_auto_tilings_by_cost). One that says so has the graph priced, an
-    empty graph's no bundles, which is not None. One that does not has nothing
-    priced: the graph's memory usage is not read. With auto coarse tiling off the
+    say (ranks_auto_tilings_by_cost). One that says so gets the cost, an empty
+    graph's 0, which is not None. One that does not gets None, and nothing is priced
+    for it: the graph's memory usage is not read. With auto coarse tiling off the
     answer is not asked, and the graph is priced."""
     from types import SimpleNamespace
 
@@ -209,7 +209,7 @@ def test_the_builder_prices_nothing_for_a_family_that_ranks_auto_tilings_itself(
             program=LoopProgram([], input_names=()),
             planner=planner,
         )
-    assert graph.bundles == (() if built else None)
+    assert graph.hardware.cost(graph) == (0 if built else None)
     assert mem_usage.called == built
 
 

@@ -64,7 +64,6 @@ from torch_spyre._inductor import nonstick_dim_order, work_division
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.optimizer.builder import Builder
-from torch_spyre._inductor.optimizer import builder as builder_module
 from torch_spyre._inductor.scratchpad import allocator as allocator_module
 from torch_spyre._inductor.scratchpad import coarse_tiling, ilp_solver_ortools
 from torch_spyre._inductor.scratchpad.coarse_tiling import MAX_SEARCH_TILE_DEPTH
@@ -450,7 +449,7 @@ def test_a_failed_solve_applies_the_groups_left_to_it():
     them."""
     offered = []
 
-    def fail(solver, cost_expr):
+    def fail(solver):
         offered.append(
             sorted(
                 buf.name
@@ -914,30 +913,27 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
 
 
 @needs_ortools
-def test_plan_allocation_passes_the_menus_to_the_candidates_and_the_solve():
-    """The menus reach ``_division_map``, which builds the candidates, and
-    ``_solve``, which prices them."""
+def test_plan_allocation_passes_the_menus_to_the_candidates_and_the_builder():
+    """The menus reach ``_division_map``, which builds the candidates, and the
+    builder, which sets each op's menu on its node for the cost to price."""
     allocator, calls, menus = _cpsat_allocator(), MagicMock(), {"buf0": (_D0,)}
     calls.divide.return_value = allocator_module._DivisionMap({}, set())
-    calls.solve.side_effect = StopIteration
+    calls.build.side_effect = StopIteration
     with (
         mock.patch.object(allocator_module, "validated_drain_plans"),
-        mock.patch.object(Builder, "build_pass"),
-        mock.patch.object(builder_module, "price_nodes"),
+        mock.patch.object(Builder, "build_pass", calls.build),
         mock.patch.multiple(
             allocator,
             _determine_in_place_division_invariant=MagicMock(),
             _division_map=calls.divide,
-            _build_solver=MagicMock(),
-            _solve=calls.solve,
         ),
         pytest.raises(StopIteration),
     ):
         allocator.plan_allocation(
             SimpleNamespace(operations=[]), span_overflow_menus=menus
         )
-    for call in (calls.divide, calls.solve):
-        assert call.call_args.kwargs["span_overflow_menus"] is menus
+    assert calls.divide.call_args.kwargs["span_overflow_menus"] is menus
+    assert calls.build.call_args.kwargs["menus"] is menus
 
 
 @needs_ortools

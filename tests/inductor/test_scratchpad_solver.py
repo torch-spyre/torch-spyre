@@ -51,6 +51,11 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     solved_bindings,
 )
 from torch_spyre._inductor.optimizer.apply_plan import _spill_reasons
+from torch_spyre._inductor.optimizer.cost import (
+    extra_tile_tiebreak,
+    idle_core_tiebreak,
+    planner_tiling_tiebreak,
+)
 from torch_spyre._inductor.optimizer.graph import Box, BufferType
 from torch_spyre._inductor.optimizer.tiling import (
     CoreDivisionAndTiling,
@@ -58,7 +63,7 @@ from torch_spyre._inductor.optimizer.tiling import (
     TileSpec,
 )
 from utils_inductor import cached_randn, compare_with_cpu
-from sog_boxes import box, edge, graph_of, in_place
+from sog_boxes import box, edge, graph_of, in_place, solve_with_cost
 
 try:
     from ortools.sat.python import cp_model  # noqa: F401
@@ -136,9 +141,7 @@ class TestAllocatorSpillReasons(TestCase):
         # the shorter lifetime, so first-fit's shortest-first order places it
         # and "late" cannot fit.
         solver = self._solver(box("late", 128, [0, 2]))
-        ScratchpadAllocator(FirstFitLayoutSolver, 128)._solve(
-            solver, None, program=None
-        )
+        ScratchpadAllocator(FirstFitLayoutSolver, 128)._solve(solver, None)
         reasons = _spill_reasons(solver.graph, types.SimpleNamespace(operations=[]))
         self.assertEqual(set(reasons), {"barred", "late"})
         self.assertEqual(reasons["barred"], "op not allowed")
@@ -1507,9 +1510,9 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             residency_reason="no consumer reads it from LX",
         )
         cost = sympy.Integer(32_000) / Sym.cores(buf)
-        (result,) = self.solver_class(
-            graph_of([buf], 1 << 20, 1)
-        ).plan_layout_and_core_divisions(cost)
+        (result,) = solve_with_cost(
+            self.solver_class(graph_of([buf], 1 << 20, 1)), cost
+        )
 
         self.assertEqual(result.chosen_division, 1)
         self.assertEqual(float(cost.xreplace(solved_bindings([result]))), 1000.0)
@@ -1905,9 +1908,10 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
                     residency_reason=self._BARRED,
                 )
                 solver = self.solver_class(graph_of([buf], 1 << 20, alignment))
-                (result,) = solver.plan_layout_and_core_divisions(
+                (result,) = solve_with_cost(
+                    solver,
                     sympy.Integer(1000) / Sym.cores(buf)
-                    + sign * CoOptimizingAllocator._extra_tile_tiebreak([buf])
+                    + sign * extra_tile_tiebreak([buf]),
                 )
 
                 self.assertEqual(result.chosen_division, chosen)
@@ -1928,8 +1932,8 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
         )
         tiles = Sym.tile_counts(buf)[(0, False)]
         solver = self.solver_class(graph_of([buf], 1 << 20, 1))
-        (result,) = solver.plan_layout_and_core_divisions(
-            (4 - tiles) / 2 + CoOptimizingAllocator._extra_tile_tiebreak([buf])
+        (result,) = solve_with_cost(
+            solver, (4 - tiles) / 2 + extra_tile_tiebreak([buf])
         )
 
         self.assertEqual(result.chosen_division, 1)
@@ -1962,7 +1966,7 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
         # A spilled cut tile is written to HBM and read back by its copy.
         copy_ns = 2 * 128 * solver._ns_per_unit()
         cost = 10 + sympy.Float(copy_ns / 4) * Sym.tile_counts(c)[(0, False)]
-        result = {buf.name: buf for buf in solver.plan_layout_and_core_divisions(cost)}
+        result = {buf.name: buf for buf in solve_with_cost(solver, cost)}
 
         self.assertEqual(result["c"].chosen_division, 1)
         # Only c is cut then: nothing reads it, so its tile is copied out.
@@ -1991,8 +1995,8 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
                     residency_reason=self._BARRED,
                 )
                 solver = self.solver_class(graph_of([buf], 1 << 20, 1))
-                (result,) = solver.plan_layout_and_core_divisions(
-                    sympy.Integer(1000) / Sym.cores(buf)
+                (result,) = solve_with_cost(
+                    solver, sympy.Integer(1000) / Sym.cores(buf)
                 )
 
                 self.assertEqual(result.chosen_division, 0)
@@ -2030,14 +2034,14 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
                         CoreDivisionAndTiling(tiling=spec) for spec in order
                     ],
                     residency_reason=self._BARRED,
+                    span_overflow_menu=menu,
                 )
                 solver = self.solver_class(graph_of([buf], 1 << 20, alignment))
-                (result,) = solver.plan_layout_and_core_divisions(
+                (result,) = solve_with_cost(
+                    solver,
                     sympy.Integer(1000)
-                    + CoOptimizingAllocator._extra_tile_tiebreak([buf])
-                    + CoOptimizingAllocator._planner_tiling_tiebreak(
-                        [buf], {"out": menu}
-                    )
+                    + extra_tile_tiebreak([buf])
+                    + planner_tiling_tiebreak([buf]),
                 )
 
                 self.assertEqual(
@@ -2076,9 +2080,7 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
                     pairs = [(0, i) for i in range(len(reader.core_divisions))]
                     edge(p, reader, pairs=pairs)
                 solver = self.solver_class(graph_of([p, near, far], 1 << 20, 1))
-                result = {
-                    buf.name: buf for buf in solver.plan_layout_and_core_divisions(None)
-                }
+                result = {buf.name: buf for buf in solve_with_cost(solver, None)}
                 self.assertEqual(result["near"].chosen_division, expected)
 
     def test_a_k_tile_is_priced_by_its_accumulator_traffic(self):
@@ -2094,7 +2096,7 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             residency_reason=self._BARRED,
         )
         solver = self.solver_class(graph_of([buf], 1 << 20, 1))
-        solver.plan_layout_and_core_divisions(sympy.Integer(1000))
+        solve_with_cost(solver, sympy.Integer(1000))
 
         self.assertEqual(
             solver.off_expression_ns(),
@@ -2376,9 +2378,9 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
         cost_expr = 1 / Sym.cores(buf)
         result = {
             b.name: b
-            for b in self.solver_class(
-                graph_of([buf], 1 << 20, 1)
-            ).plan_layout_and_core_divisions(cost_expr)
+            for b in solve_with_cost(
+                self.solver_class(graph_of([buf], 1 << 20, 1)), cost_expr
+            )
         }
         self.assertIsNotNone(result["mm_out"].chosen_division)
 
@@ -2550,9 +2552,7 @@ class SolveStatsTest(TestCase):
 
     def test_an_objective_solve_is_recorded_as_one(self):
         solver = CpSatLayoutSolver(graph_of(self._bufs(), 1 << 20))
-        solver.plan_layout_and_core_divisions(
-            4000 * (1 - Sym.is_lx(solver.buffers[0].name))
-        )
+        solve_with_cost(solver, 4000 * (1 - Sym.is_lx(solver.buffers[0].name)))
         stats = solver.last_solve_stats
         self.assertEqual(stats["status"], "OPTIMAL")
         self.assertTrue(stats["objective_used"])
@@ -2586,7 +2586,7 @@ class SolveStatsTest(TestCase):
                 }
                 with config.patch(settings):
                     with self.assertRaises(TableLoweringError):
-                        solver.plan_layout_and_core_divisions(unlowerable)
+                        solve_with_cost(solver, unlowerable)
                 self.assertEqual(solver.last_solve_stats, {})
 
     def test_with_the_fallback_on_an_unlowerable_objective_is_solved_by_the_ladder(
@@ -2625,7 +2625,7 @@ class SolveStatsTest(TestCase):
                         level="WARNING",
                     ) as logs,
                 ):
-                    planned = solver.plan_layout_and_core_divisions(unlowerable)
+                    planned = solve_with_cost(solver, unlowerable)
                 (warning,) = logs.output
                 self.assertIn("NoSuchNode", warning)
                 self.assertIn("CPSAT_TABLE_LOWERING_FALLBACK", warning)
@@ -2721,9 +2721,7 @@ class SolveSizeCountersTest(TestCase):
     def test_a_cost_objective_solve_is_counted_once(self):
         solver = self._solver()
         with pass_counters.counted_region() as counts:
-            solver.plan_layout_and_core_divisions(
-                4000 * (1 - Sym.is_lx(solver.buffers[0].name))
-            )
+            solve_with_cost(solver, 4000 * (1 - Sym.is_lx(solver.buffers[0].name)))
         stats = solver.last_solve_stats
         self.assertTrue(stats["objective_used"])
         self.assertEqual(counts[CPSAT_SOLVES], 1)
@@ -2806,7 +2804,7 @@ class UniquenessCheckTest(TestCase):
         """Only ``b0`` is priced, so ``b1`` resident or spilled costs the same."""
         solver = self._solver()
         with self.assertLogs(self._LOGGER, level="WARNING") as logs:
-            solver.plan_layout_and_core_divisions(self._spill_cost(solver.buffers[:1]))
+            solve_with_cost(solver, self._spill_cost(solver.buffers[:1]))
         self.assertTrue(
             any("cannot prove uniqueness" in line for line in logs.output),
             logs.output,
@@ -2819,18 +2817,14 @@ class UniquenessCheckTest(TestCase):
         it would spill a buffer here despite the probe returning OPTIMAL."""
         solver = self._solver()
         with self.assertNoLogs(self._LOGGER, level="WARNING"):
-            plan = solver.plan_layout_and_core_divisions(
-                self._spill_cost(solver.buffers)
-            )
+            plan = solve_with_cost(solver, self._spill_cost(solver.buffers))
         self.assertTrue(all(b.address is not None for b in plan))
 
     def test_a_plan_with_no_alternative_is_not_reported(self):
         """Neither buffer fits, force the probe the report INFEASIBLE."""
         solver = self._solver(size=64)
         with self.assertNoLogs(self._LOGGER, level="WARNING"):
-            plan = solver.plan_layout_and_core_divisions(
-                self._spill_cost(solver.buffers)
-            )
+            plan = solve_with_cost(solver, self._spill_cost(solver.buffers))
         self.assertTrue(all(b.address is None for b in plan))
 
 
@@ -3154,10 +3148,10 @@ class TestIdleCoreTiebreak(TestCase):
 
     @staticmethod
     def _plan(solver_class, buffers, priced):
-        cost_expr = priced + CoOptimizingAllocator._idle_core_tiebreak(buffers)
-        return solver_class(
-            graph_of(buffers, LARGE_SIZE, 1)
-        ).plan_layout_and_core_divisions(cost_expr)
+        cost_expr = priced + idle_core_tiebreak(buffers)
+        return solve_with_cost(
+            solver_class(graph_of(buffers, LARGE_SIZE, 1)), cost_expr
+        )
 
     def test_equally_priced_divisions_go_to_the_most_cores(self):
         """A price that ignores the core count left the choice to chance."""
@@ -3229,9 +3223,9 @@ class TestPaddingSymbol(TestCase):
     binding is tested in ``test_sa_cooptimizer.py``.)"""
 
     def _plan(self, buffers, cost_expr):
-        return CpSatLayoutSolver(
-            graph_of(buffers, LARGE_SIZE, 1)
-        ).plan_layout_and_core_divisions(cost_expr)
+        return solve_with_cost(
+            CpSatLayoutSolver(graph_of(buffers, LARGE_SIZE, 1)), cost_expr
+        )
 
     def test_padding_is_bound_per_division(self):
         """More tiles earn 100 each; the padding costs ``weight`` a unit. Count
@@ -3341,7 +3335,7 @@ class TestPaddingSymbol(TestCase):
         )
         solver = CpSatLayoutSolver(graph_of([buffer], 1 << 30, 1))
         with config.patch({"_cpsat_warn_on_cost_expr": False}):
-            solver.plan_layout_and_core_divisions(predict_ops([op], CostParams()))
+            solve_with_cost(solver, predict_ops([op], CostParams()))
         self.assertTrue(solver.last_solve_stats["objective_used"])
         self.assertEqual(solver.last_solve_stats["status"], "OPTIMAL")
 

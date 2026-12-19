@@ -25,8 +25,12 @@ from torch_spyre._inductor import config
 from torch_spyre._inductor.cost_model import CostParams
 from torch_spyre._inductor.dump_common import emit_json_line
 from torch_spyre._inductor.optimizer.builder import add_relayout_copies
+from torch_spyre._inductor.optimizer.cost import (
+    extra_tile_tiebreak,
+    idle_core_tiebreak,
+    relayout_charge,
+)
 from torch_spyre._inductor.pass_utils import PerCoreView
-from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
 from torch_spyre._inductor.scratchpad.lx_relayout import RelayoutCandidate
 from torch_spyre._inductor.scratchpad.plan_solver import (
     cost_expr_record,
@@ -42,7 +46,7 @@ from torch_spyre._inductor.work_division import OpSplitSpace
 from torch_spyre._inductor.wsr.enumerate_tilings import TilingSpace
 from torch_spyre._inductor.optimizer.symbols import Sym
 
-from sog_boxes import box, edge
+from sog_boxes import box, edge, graph_of
 
 _CORE = sympy.Symbol("core_id")
 
@@ -160,7 +164,7 @@ def test_record_evaluates_every_term_under_the_solved_plan():
         (["P"], 4000 * (1 - Sym.is_lx(p.name))),
         (["C"], 2000 * (1 - Sym.is_lx(c.name))),
     ]
-    cost_expr = spill + copy.cost_term()
+    cost_expr = spill + relayout_charge(copy)
     rec = cost_expr_record(cost_expr, bundle_terms, [p, c, copy], CostParams())
     assert rec["buffers"] == ["P", "C"]
     assert [b["value_ns"] for b in rec["bundles"]] == [0.0, 0.0]
@@ -203,14 +207,15 @@ def test_a_bundle_names_its_buffers_after_the_boundary_rewrite(monkeypatch):
     Naming the ops by identity against the caller's features then missed and
     fell back to ``OpFeatures.name`` -- the op KIND ("sub"), not the buffer --
     for exactly the shape the dump exists to explain: several bundles reading
-    one graph input. The bundles are named before they are priced
-    (``price_bundles``), so the rewrite cannot rename them.
+    one graph input. The terms are named by the graph's bundled nodes, so the
+    rewrite cannot rename them.
 
     ``estimate_bundles`` is stubbed because the shape needs TWO bundles sharing
     a graph input, and the real scheduler is what decides that.
     """
     from torch_spyre._inductor import fusion
     from torch_spyre._inductor.cost_model import ArgTraffic, OpFeatures, bundle_members
+    from torch_spyre._inductor.optimizer.cost import bundle_terms
 
     def reader(out, op_kind):
         return OpFeatures(
@@ -234,7 +239,12 @@ def test_a_bundle_names_its_buffers_after_the_boundary_rewrite(monkeypatch):
     monkeypatch.setattr(fusion, "estimate_bundles", lambda ops: [[o] for o in ops])
 
     members = bundle_members(operations, features)
-    assert members == [["buf0"], ["buf1"]], (
+    assert members == [["buf0"], ["buf1"]]
+    nodes = {name: box(name, 64, [0, 1], features=features[name]) for name in features}
+    graph = graph_of(nodes.values(), 1 << 20)
+    graph.bundles = tuple(tuple(nodes[name] for name in bundle) for bundle in members)
+    named = [names for names, _ in bundle_terms(graph)]
+    assert named == [["buf0"], ["buf1"]], (
         "the second bundle's op was renamed to its op kind by the rewrite"
     )
 
@@ -387,7 +397,7 @@ def test_the_tiebreak_charges_each_idle_core(monkeypatch):
     monkeypatch.setattr(config, "sencores", 32)
     p, c = _buffers()
     per_core = CostParams().idle_core_tiebreak_ns
-    term = CoOptimizingAllocator._idle_core_tiebreak([p, c])
+    term = idle_core_tiebreak([p, c])
     p.address, p.chosen_division = 0, 1
     c.address, c.chosen_division = 16, 0
     rec = cost_expr_record(term, [], [p, c], CostParams(), core_tiebreak=term)
@@ -402,7 +412,7 @@ def test_the_tiebreak_charges_each_idle_core(monkeypatch):
 def test_the_tiebreak_stays_below_a_nanosecond_per_op(monkeypatch):
     monkeypatch.setattr(config, "sencores", 32)
     buffer = _tied_buffer()
-    term = CoOptimizingAllocator._idle_core_tiebreak([buffer])
+    term = idle_core_tiebreak([buffer])
     worst = term.xreplace({sym: 1 for sym in term.free_symbols})
     assert 0 < float(worst) < 1.0
 
@@ -413,7 +423,7 @@ def test_no_tiebreak_term_without_a_rate(monkeypatch):
     monkeypatch.setattr(
         allocator, "_COST_PARAMS", CostParams(idle_core_tiebreak_ns=0.0)
     )
-    assert CoOptimizingAllocator._idle_core_tiebreak([_tied_buffer()]) == 0
+    assert idle_core_tiebreak([_tied_buffer()]) == 0
 
 
 def test_a_record_without_a_tiebreak_says_so():
@@ -442,7 +452,7 @@ def _tiled_buffer():
 def test_the_tile_tiebreak_charges_each_extra_trip():
     buffer = _tiled_buffer()
     per_trip = CostParams().extra_tile_tiebreak_ns
-    term = CoOptimizingAllocator._extra_tile_tiebreak([buffer])
+    term = extra_tile_tiebreak([buffer])
     (count,) = Sym.tile_counts(buffer).values()
     assert term.free_symbols == {count}
     assert float(term.xreplace({count: 8})) == pytest.approx(7 * per_trip)
@@ -458,13 +468,13 @@ def test_no_tile_tiebreak_term_without_a_rate(monkeypatch):
     monkeypatch.setattr(
         allocator, "_COST_PARAMS", CostParams(extra_tile_tiebreak_ns=0.0)
     )
-    assert CoOptimizingAllocator._extra_tile_tiebreak([_tiled_buffer()]) == 0
+    assert extra_tile_tiebreak([_tiled_buffer()]) == 0
 
 
 def test_the_record_lists_the_tile_tiebreak_apart():
     buffer = _tiled_buffer()
     buffer.address, buffer.chosen_division = 0, 1
-    term = CoOptimizingAllocator._extra_tile_tiebreak([buffer])
+    term = extra_tile_tiebreak([buffer])
     rec = cost_expr_record(term, [], [buffer], CostParams(), tile_tiebreak=term)
     per_trip = CostParams().extra_tile_tiebreak_ns
     assert rec["tile_tiebreak"]["value_ns"] == pytest.approx(7 * per_trip)

@@ -307,10 +307,10 @@ around.
 
 ## The objective
 
-**`cost_expr`** is `CoOptimizingAllocator._solve`'s symbolic prediction for the whole graph —
-the bundle prices of the features the builder set on each kernel node (`price_bundles`), built from
-every buffer's own `Sym.is_lx`/`Sym.core_divs` (the same symbols the CP-SAT engine's cost
-expression is built from). `plan_layout_and_core_divisions(cost_expr)` compiles it once, per
+**`cost_expr`** is `graph.hardware.cost(graph)` (`spyre_v1_cost` in `optimizer/cost.py`), the
+symbolic prediction for the whole graph: the bundle prices of the features the builder set on each
+kernel node, built from every buffer's own `Sym.is_lx`/`Sym.core_divs` (the same symbols the
+CP-SAT engine's cost expression is built from). `plan_layout_and_core_divisions()` compiles it once, per
 solve, into a fast `(chosen, resident) -> fixed-point ns` callable (`_build_score_fn`): every free
 symbol in the expression maps back to a getter built off THESE buffers — an argument's residency
 from whether its owning buffer's name is in `resident`, a split symbol's value from the config

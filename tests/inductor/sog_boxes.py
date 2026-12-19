@@ -112,3 +112,13 @@ def graph_of(
     on one like it with another ``alignment``."""
     hardware = SPYRE_V1 if alignment is None else replace(SPYRE_V1, alignment=alignment)
     return SpyreOptimizationGraph(list(boxes), size, hardware)
+
+
+def solve_with_cost(solver, cost_expr):
+    """``solver.plan_layout_and_core_divisions()`` under ``cost_expr``: the
+    solver's graph takes a card whose cost is ``cost_expr`` whatever the graph
+    holds, so a test hands the family an objective of its own."""
+    solver.graph.hardware = replace(
+        solver.graph.hardware, cost=lambda _graph: cost_expr
+    )
+    return solver.plan_layout_and_core_divisions()

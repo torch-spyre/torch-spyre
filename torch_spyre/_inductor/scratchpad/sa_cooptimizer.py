@@ -1074,15 +1074,14 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
             "SimulatedAnnealingLayoutSolver for placement-only annealing."
         )
 
-    def plan_layout_and_core_divisions(
-        self, cost_expr: Optional[sympy.Expr] = None
-    ) -> list[Box]:
+    def plan_layout_and_core_divisions(self) -> list[Box]:
         """Anneal the joint ``(pi, W)`` state ``config.sa_coopt_restarts``
         times from the same seed state, keep the lowest ``(score, seed)``, and
         write its ``chosen_division`` / ``address`` / ``spill_reason`` back to
         each buffer. Returns the solver's own buffers. Single-use: construct a
         fresh solver per set.
         """
+        cost_expr = self._cost()
         restarts = _positive_config("sa_coopt_restarts")
         if not self._bufs:
             return list(self._bufs)
@@ -1473,7 +1472,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
                 1 if name in resident else 0
             )
             # The division's identity, for table terms over candidates (the
-            # relayout price is one; see Relayout.cost_term): the menu
+            # relayout price is one; see cost.relayout_charge): the menu
             # position naming the choice, which a generated config finds by its
             # key. One the menu does not carry binds outside every table, which
             # reads as unpriced (RelayoutCharge).

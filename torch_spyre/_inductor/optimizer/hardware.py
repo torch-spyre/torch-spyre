@@ -14,11 +14,15 @@
 
 """The accelerator cards the optimizer plans for."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
+import sympy
 from torch._inductor.ir import Buffer, ComputedBuffer, Operation
 
 from torch_spyre._inductor.constants import SPYRE_LX_ALLOCATION_GRANULARITY_BYTES
+from torch_spyre._inductor.optimizer.cost import spyre_v1_cost
+from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
 from torch_spyre._inductor.optimizer.nodes import (
     COMPUTE_KINDS,
     ComputeNode,
@@ -36,6 +40,9 @@ class Hardware:
     name: str
     #: Byte boundary every LX address is a multiple of.
     alignment: int = SPYRE_LX_ALLOCATION_GRANULARITY_BYTES
+    #: The objective a joint solve minimizes over a graph on this card, or
+    #: None where there is none to solve by.
+    cost: Callable[[SpyreOptimizationGraph], sympy.Expr | None] = spyre_v1_cost
 
 
 SPYRE_V1 = Hardware(name="spyre_v1")

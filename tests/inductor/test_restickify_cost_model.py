@@ -738,7 +738,7 @@ def test_real_allocator_keeps_proven_priced_direct_read_candidates(
     actual = next(buf for buf in buffers if buf.name == consumer.name)
     assert actual.core_divisions == ordinary
     solver = CpSatLayoutSolver(built)
-    result = allocator._solve(solver, graph, program=program)
+    result = allocator._solve(solver, graph)
     selected = next(buf for buf in result if buf.name == consumer.name)
     chosen = selected.core_divisions[selected.chosen_division]
     direct = allocator._pricing_operations(graph, buffers)[0]
@@ -787,7 +787,7 @@ def test_a_projected_direct_read_is_priced_with_its_consumer_s_executions(
     allocator = CoOptimizingAllocator(CpSatLayoutSolver, size=2**20)
     with config.patch({"_cpsat_warn_on_cost_expr": False}):
         built = allocator._prepare_buffers(graph, program=program)
-        allocator._solve(CpSatLayoutSolver(built), graph, program=program)
+        allocator._solve(CpSatLayoutSolver(built), graph)
     stand_ins = [entry for entry in priced if not entry[0]]
     assert stand_ins, "no projected direct read was priced"
     for _is_consumer, stands_in_for, features in stand_ins:

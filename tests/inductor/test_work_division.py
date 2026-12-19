@@ -206,7 +206,7 @@ class _UnbuiltJointSolver(CoreDivisionLayoutSolver):
     def ranks_auto_tilings_by_cost(cls) -> bool:
         return False
 
-    def plan_layout_and_core_divisions(self, cost_expr=None):
+    def plan_layout_and_core_divisions(self):
         raise AssertionError("this solver is never built")
 
 
