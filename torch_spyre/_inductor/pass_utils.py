@@ -4388,6 +4388,25 @@ def compute_restickify_needed(
     # Local import avoids circular dependency (propagate_layouts imports pass_utils).
     from .propagate_layouts import PropArg  # noqa: PLC0415
 
+    if (
+        sparse_target is None
+        and op is not None
+        and isinstance(op.data, Pointwise)
+        and target_stick.free_symbols
+        and not target_stick.free_symbols & in_dep.index.free_symbols
+    ):
+        # The input is broadcast along the output's stick (a[:, None] + b with a
+        # and b 1-D): no dim of the input can take that stick, so move the
+        # input's stick onto a size-1 dim instead. One element per stick then
+        # broadcasts across the output stick, as a [B, 1] input does.
+        size1 = compute_size1_restickify_target(in_stl, in_host, in_dep, op)
+        if size1 is not None:
+            size1_idc = try_device_coordinates(size1, in_dep, ind_sizes, op=op)
+            if size1_idc is not None and stick_compatible(
+                [size1_idc, out_idc], [size1, out_stl]
+            ):
+                return True, size1
+
     arg = PropArg(in_dep, in_host, [in_stl])
     target = compute_restickify_target_layout(
         in_stl, in_host, target_stick, ic, idc, arg=arg
