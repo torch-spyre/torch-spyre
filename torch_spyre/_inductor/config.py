@@ -224,8 +224,8 @@ lx_extended_ownership: bool = os.getenv("SPYRE_LX_EXTENDED_OWNERSHIP", "1").lowe
 # offer it no relayout candidates, so an edge whose views differ spills to HBM, and
 # nothing else about the plan changes; unlike SPYRE_LX_PLANNER_RELAYOUT=0, which
 # also turns off restickify residency and fused-axis views. It does not gate the
-# first-fit fallback after a failed solve, which plans no LX relayouts: no
-# placement-only solver supports paired buffers. For measuring what a relayout is
+# first-fit fallback after a failed solve, which plans no LX relayouts: the
+# placement-only flow decides none. For measuring what a relayout is
 # worth (the cost-model sweep's `relayout` op) and for tests that need the spill
 # side of an edge.
 lx_solver_relayout: bool = os.getenv("SPYRE_LX_SOLVER_RELAYOUT", "1").lower() in (

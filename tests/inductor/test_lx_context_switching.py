@@ -33,6 +33,7 @@ TestMarkLxSafe/TestIsCpuOnlyFallback cover the Layer-1 helpers directly and
 need no compile or device.
 """
 
+import contextlib
 import unittest
 from unittest import mock
 from unittest.mock import patch
@@ -50,6 +51,7 @@ from torch_spyre._inductor.scratchpad.lx_context_switching import (
 from torch_spyre.ops.fallbacks import fallback_ops
 
 
+@contextlib.contextmanager
 def _pr3683_guard_disabled():
     """Force PR3683's blanket "never pin a buffer to LX across an extern
     kernel" guard off, independent of config.enable_lx_context_switching.
@@ -61,15 +63,27 @@ def _pr3683_guard_disabled():
     simultaneously turns LxContextSwitchingPass on (allocator.py's
     select_allocator()).
 
-    Imports scratchpad.allocator lazily so importing this test module (and
+    The guard is patched where it is bound: in the allocator, which calls it in
+    the residency checks, and in boundary_clones, whose input-clone hoist calls
+    it.
+
+    Imports the scratchpad modules lazily so importing this test module (and
     collecting TestMarkLxSafe/TestIsCpuOnlyFallback, which need neither
     allocator nor a device) doesn't require it to succeed.
     """
     from torch_spyre._inductor.scratchpad import allocator as ts_allocator
+    from torch_spyre._inductor.scratchpad import boundary_clones
 
-    return patch.object(
-        ts_allocator, "_extern_kernel_in_live_range", lambda graph, span, **_: False
-    )
+    with contextlib.ExitStack() as stack:
+        for module in (ts_allocator, boundary_clones):
+            stack.enter_context(
+                patch.object(
+                    module,
+                    "_extern_kernel_in_live_range",
+                    lambda graph, span, **_: False,
+                )
+            )
+        yield
 
 
 DEVICE = "spyre"

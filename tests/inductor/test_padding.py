@@ -66,6 +66,7 @@ from torch_spyre._inductor.padding import (
     _restickify_input_required_extent,
 )
 from torch_spyre._inductor.scratchpad import allocator
+from torch_spyre._inductor.scratchpad import boundary_clones
 from torch_spyre._inductor.scratchpad import lx_relayout
 from torch_spyre._inductor.scratchpad import utils as scratchpad_utils
 from utils_inductor import (
@@ -334,12 +335,12 @@ class TestInsertPaddingIR(unittest.TestCase):
         # Clone-at-boundaries runs later in the same pass pipeline and can
         # insert an unrelated aten.clone ComputedBuffer for a graph input read
         # by both the padding copy op and the matmul -- disable it here (in
-        # both the allocator and utils bindings) so the captured ops reflect
-        # only insert_bmm_padding's own output. tearDown's loop restores both
-        # via the same patchers list as everything else here.
+        # the allocator, boundary_clones and utils bindings) so the captured ops
+        # reflect only insert_bmm_padding's own output. tearDown's loop restores
+        # them via the same patchers list as everything else here.
         self.patchers.extend(
             patch.object(mod, "clone_at_graph_boundaries", lambda: False)
-            for mod in (allocator, scratchpad_utils)
+            for mod in (allocator, boundary_clones, scratchpad_utils)
         )
 
         CustomPreSchedulingPassesWithCapture.initialize(self)
@@ -2113,6 +2114,7 @@ class TestPaddedInputCoreDivision(unittest.TestCase):
         with (
             patch.object(passes, "CustomPreSchedulingPasses", _RecordLayouts),
             patch.object(allocator, "clone_at_graph_boundaries", lambda: False),
+            patch.object(boundary_clones, "clone_at_graph_boundaries", lambda: False),
             patch.object(scratchpad_utils, "clone_at_graph_boundaries", lambda: False),
             ts_inductor_config.patch(sencores=sencores, lx_planning=True),
         ):
@@ -2158,6 +2160,7 @@ class TestPaddedInputCoreDivision(unittest.TestCase):
         with (
             patch.object(passes, "CustomPreSchedulingPasses", _RecordLayouts),
             patch.object(allocator, "clone_at_graph_boundaries", lambda: False),
+            patch.object(boundary_clones, "clone_at_graph_boundaries", lambda: False),
             patch.object(scratchpad_utils, "clone_at_graph_boundaries", lambda: False),
             ts_inductor_config.patch(sencores=sencores, lx_planning=True),
         ):

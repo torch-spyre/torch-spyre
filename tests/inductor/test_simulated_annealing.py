@@ -21,9 +21,6 @@ import random as rnd
 import unittest
 from unittest import TestCase
 
-from torch_spyre._inductor.scratchpad.plan_solver import (
-    LifetimeBoundBuffer,
-)
 from torch_spyre._C import NativePermutationLayoutSolver
 from torch_spyre._inductor.scratchpad.cooling_schedules import (
     SelfCalibratingReheatingSchedule,
@@ -32,10 +29,12 @@ from torch_spyre._inductor.scratchpad.cooling_schedules import (
     peak_memory_load,
 )
 from torch_spyre._inductor.scratchpad.simulated_annealing import (
+    PackerBuffer,
     SimulatedAnnealingLayoutSolver,
 )
 
 from tests.inductor.reference_perm_layout import buffer_quality
+from tests.inductor.sog_boxes import box, edge, graph_of
 
 # Heavy randomized anneals over many seeds, larger problems and longer
 # schedules. Skipped by default (slow); opt in with the env var.
@@ -50,7 +49,7 @@ def _random_buffers(rng, n, horizon=12, max_size=200):
         end = rng.randint(start + 1, horizon + 1)
         size = rng.randint(1, max_size)
         uses = [start] if end == start + 1 else [start, end - 1]
-        buffers.append(LifetimeBoundBuffer(f"b{i}", size, uses))
+        buffers.append(box(f"b{i}", size, uses))
     for child_i in range(1, n):
         if rng.random() < 0.25:
             parent = buffers[rng.randrange(child_i)]
@@ -70,7 +69,7 @@ def _random_buffers(rng, n, horizon=12, max_size=200):
             handoff = parent.uses[-1]
             child.uses = [handoff, max(child.uses[-1], handoff + 1)]
             child.size = rng.randint(1, parent.size)
-            child.in_place_parents = [parent.name]
+            edge(parent, child, in_place=True)
     return buffers
 
 
@@ -84,8 +83,8 @@ def _peak600_buffers():
     """Two buffers live at the same time: peak load 600, so a schedule that has
     not yet seen a move scale seeds its temperature at 600 / 300 = 2.0."""
     return [
-        LifetimeBoundBuffer("a", 300, [0, 1]),
-        LifetimeBoundBuffer("b", 300, [0, 1]),
+        box("a", 300, [0, 1]),
+        box("b", 300, [0, 1]),
     ]
 
 
@@ -100,7 +99,9 @@ def _assert_feasible(buffers, capacity):
             u, v = committed[a], committed[c]
             if not u.overlaps_in_time(v):
                 continue
-            if u.name in v.in_place_parents or v.name in u.in_place_parents:
+            if any(e.parent is u for e in v.in_place) or any(
+                e.parent is v for e in u.in_place
+            ):
                 continue  # in-place pair may share an address
             assert u.address + u.size <= v.address or v.address + v.size <= u.address, (
                 f"{u.name}@{u.address}+{u.size} overlaps {v.name}@{v.address}+{v.size}"
@@ -152,7 +153,7 @@ class CoolingScheduleTests(TestCase):
         s = SelfCalibratingReheatingSchedule(
             total_steps=8, cycles=4, accept_hi=math.exp(-1), accept_lo=math.exp(-4)
         )
-        s.set_buffers([LifetimeBoundBuffer("big", 300_000, [0, 1])])  # seed 1000
+        s.set_buffers([box("big", 300_000, [0, 1])])  # seed 1000
         first = s.reset()
         self.assertAlmostEqual(first, 1000.0)  # the (huge) peak-load seed
         # snap_after == 1: the first sample sets center = 8/2 = 4, and at step 1
@@ -204,7 +205,7 @@ class CoolingScheduleTests(TestCase):
 
     def test_reheating_adaptive_budget(self):
         def n_buffers(n):
-            return [LifetimeBoundBuffer(f"b{i}", 1, [0]) for i in range(n)]
+            return [box(f"b{i}", 1, [0]) for i in range(n)]
 
         # n=100 (the random-buffer example size): 30*n = 3000, under the 5000 cap.
         s = SelfCalibratingReheatingSchedule(cycles=4)
@@ -251,8 +252,8 @@ class CoolingScheduleTests(TestCase):
             cap = max(b.size for b in buffers) * rng.randint(2, 4)
             b1, b2 = copy.deepcopy(buffers), copy.deepcopy(buffers)
             # default schedule
-            SimulatedAnnealingLayoutSolver(b1, cap, 128).plan_layout()
-            SimulatedAnnealingLayoutSolver(b2, cap, 128).plan_layout()
+            SimulatedAnnealingLayoutSolver(graph_of(b1, cap)).plan_layout()
+            SimulatedAnnealingLayoutSolver(graph_of(b2, cap)).plan_layout()
             self.assertEqual(
                 [b.address for b in b1], [b.address for b in b2], f"seed={seed}"
             )
@@ -261,9 +262,9 @@ class CoolingScheduleTests(TestCase):
     def test_peak_memory_load(self):
         # a:[0,2) b:[1,3) c:[2,4); peak live set is {b,c} at tick 2 = 50.
         buffers = [
-            LifetimeBoundBuffer("a", 10, [0, 1]),
-            LifetimeBoundBuffer("b", 20, [1, 2]),
-            LifetimeBoundBuffer("c", 30, [2, 3]),
+            box("a", 10, [0, 1]),
+            box("b", 20, [1, 2]),
+            box("c", 30, [2, 3]),
         ]
         self.assertEqual(peak_memory_load(buffers), 50)
         self.assertAlmostEqual(default_initial_temperature(buffers), 50 / 300.0)
@@ -272,9 +273,7 @@ class CoolingScheduleTests(TestCase):
 class SimulatedAnnealingTests(TestCase):
     def _run(self, buffers, capacity, *, initial, seed, alignment=128):
         solver = SimulatedAnnealingLayoutSolver(
-            buffers,
-            capacity,
-            alignment,
+            graph_of(buffers, capacity, alignment),
             initial=initial,
             schedule=_short_schedule(),
             random=rnd.Random(seed),
@@ -286,15 +285,13 @@ class SimulatedAnnealingTests(TestCase):
         # first_fit layout is already globally optimal. solve()'s up-front check
         # must return before calibrating or running a single anneal.
         buffers = [
-            LifetimeBoundBuffer("a", 64, [0, 1]),
-            LifetimeBoundBuffer("b", 64, [0, 1]),
-            LifetimeBoundBuffer("c", 64, [0, 1]),
+            box("a", 64, [0, 1]),
+            box("b", 64, [0, 1]),
+            box("c", 64, [0, 1]),
         ]
         cap = 10_000
         solver = SimulatedAnnealingLayoutSolver(
-            buffers,
-            cap,
-            128,
+            graph_of(buffers, cap),
             initial="first_fit",
             schedule=_short_schedule(),
             random=rnd.Random(0),
@@ -316,18 +313,16 @@ class SimulatedAnnealingTests(TestCase):
         # and the cooling loop must then break immediately rather than run the
         # schedule out.
         buffers = [
-            LifetimeBoundBuffer("a", 64, [0, 1]),
-            LifetimeBoundBuffer("b", 64, [1, 4]),
-            LifetimeBoundBuffer("c", 64, [3, 4]),
+            box("a", 64, [0, 1]),
+            box("b", 64, [1, 4]),
+            box("c", 64, [3, 4]),
         ]
         cap = 128
         schedule = ExponentialCoolingSchedule(
             t_initial=8.0, t_final=1.0, steps_per_epoch=2, epochs=4
         )  # 8 cooling steps if never interrupted
         solver = SimulatedAnnealingLayoutSolver(
-            buffers,
-            cap,
-            1,
+            graph_of(buffers, cap, 1),
             initial=[0, 1, 2],
             schedule=schedule,
             random=rnd.Random(0),
@@ -346,14 +341,12 @@ class SimulatedAnnealingTests(TestCase):
         # is disjoint from both -- so the adjacent pair (b, c) is non-overlapping
         # with an evicted member, exactly the comparison that used to raise.
         buffers = [
-            LifetimeBoundBuffer("a", 90, [0, 1]),  # [0, 2)
-            LifetimeBoundBuffer("b", 90, [0, 1]),  # [0, 2), stacks on a -> evicted
-            LifetimeBoundBuffer("c", 10, [5, 6]),  # [5, 7), disjoint
+            box("a", 90, [0, 1]),  # [0, 2)
+            box("b", 90, [0, 1]),  # [0, 2), stacks on a -> evicted
+            box("c", 10, [5, 6]),  # [5, 7), disjoint
         ]
         solver = SimulatedAnnealingLayoutSolver(
-            buffers,
-            100,
-            1,
+            graph_of(buffers, 100, 1),
             initial=[0, 1, 2],
             schedule=_short_schedule(),
             random=rnd.Random(0),
@@ -383,7 +376,7 @@ class SimulatedAnnealingTests(TestCase):
             initial = list(range(n))
             rng.shuffle(initial)
             initial_quality = NativePermutationLayoutSolver(
-                copy.deepcopy(buffers), list(initial), cap, 128
+                [PackerBuffer.of(b) for b in buffers], list(initial), cap, 128
             ).quality()
 
             self._run(buffers, cap, initial=initial, seed=seed)
@@ -412,16 +405,14 @@ class SimulatedAnnealingTests(TestCase):
             initial = list(range(n))
             rng.shuffle(initial)
             initial_quality = NativePermutationLayoutSolver(
-                copy.deepcopy(buffers), list(initial), cap, 128
+                [PackerBuffer.of(b) for b in buffers], list(initial), cap, 128
             ).quality()
 
             # Exercises the full streaming path: online move scale, snap off the
             # peak-load seed, and reheating cycles.
             schedule = SelfCalibratingReheatingSchedule(total_steps=200, cycles=3)
             solver = SimulatedAnnealingLayoutSolver(
-                buffers,
-                cap,
-                128,
+                graph_of(buffers, cap),
                 initial=initial,
                 schedule=schedule,
                 random=rnd.Random(seed),
@@ -448,16 +439,14 @@ class SimulatedAnnealingStressTests(TestCase):
             initial = list(range(n))
             rng.shuffle(initial)
             initial_quality = NativePermutationLayoutSolver(
-                copy.deepcopy(buffers), list(initial), cap, 128
+                [PackerBuffer.of(b) for b in buffers], list(initial), cap, 128
             ).quality()
 
             schedule = ExponentialCoolingSchedule(
                 t_initial=200.0, t_final=0.5, steps_per_epoch=8, epochs=6
             )
             solver = SimulatedAnnealingLayoutSolver(
-                buffers,
-                cap,
-                128,
+                graph_of(buffers, cap),
                 initial=initial,
                 schedule=schedule,
                 random=rnd.Random(seed * 7 + 1),

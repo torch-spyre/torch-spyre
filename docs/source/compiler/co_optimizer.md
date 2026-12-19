@@ -133,7 +133,7 @@ the same inputs and the same cost model:
   steps per buffer, using three move types — **reorder** (re-place a buffer in `pi`,
   weight 0.5), **flip** (change one buffer's division, or move a coarse-tiling boundary, weight
   0.3), and **recolor** (flood a coordinated division change across a connected region via the
-  `cd_parent_matches` compatibility relation, weight 0.2) — and returns the best state seen, so
+  edges' `division_pairs` compatibility relation, weight 0.2) — and returns the best state seen, so
   the result is never worse than the seed. See [Joint core-division + LX placement](sa_co_optimization.md) for the
   full mechanics.
 
@@ -173,7 +173,7 @@ below the count, which keeps CP-SAT's products over it within the solver's integ
 model scales the op's output traffic by `1 + padding / device extent`, and its compute by the same
 factor for a pointwise op only; matmuls are never offered such a count, since their MACs are not
 scaled yet. The copy of an escaping buffer out to HBM is priced at the padded size too
-(`CoreDivisionBuffer.padded_size`). CP-SAT's tiling ladder, which drops a graph output's write-out
+(`Box.padded_size`). CP-SAT's tiling ladder, which drops a graph output's write-out
 as unavoidable, charges the padding on that write as a cut term, so both solvers price it.
 `predict_ops`'s real model has many more terms (turnaround,
 replicated-read pricing, access-pattern bandwidth overrides, and per-bundle dedup for a
@@ -319,7 +319,7 @@ the graph is physically rewritten to apply it, the divisions the solve chose are
 the tiled graph's ops, and the placement stands.
 
 **Status: landed for both solvers, off by default.** `CoreDivisionAndTiling.tiling`
-/ `min_footprint` in `plan_solver.py` account for a tiling if one is present, and
+(`optimizer/tiling.py`) / `min_footprint` (`plan_solver.py`) account for a tiling if one is present, and
 `scratchpad/coarse_tiling.py`'s `apply_tilings` — taking a `TileSpec` and lowering it to
 `DimHint`s — applies the chosen tilings, both shared by the two solvers:
 

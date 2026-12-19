@@ -112,12 +112,11 @@ from torch_spyre._inductor.scratchpad.coarse_tiling import (
     tile_spec_to_dim_hints,
     try_resolve_tile_axis_loop_vars,
 )
-from torch_spyre._inductor.scratchpad.plan_solver import (
+from torch_spyre._inductor.optimizer.graph import ceil_div
+from torch_spyre._inductor.optimizer.tiling import (
     CoreDivisionAndTiling,
-    CoreDivisionBuffer,
     TileAxis,
     TileSpec,
-    ceil_div,
 )
 from torch_spyre._inductor.op_spec import LoopSpec, OpSpec, TensorArg, UnimplementedOp
 from torch_spyre._inductor.fusion import spyre_fuse_nodes
@@ -131,6 +130,7 @@ from torch_spyre._inductor.wsr.tile import (
     compute_tile_index,
     compute_tile_stride,
 )
+from sog_boxes import box
 from utils_inductor import (
     assert_layout_equal,
     expects_raise,
@@ -141,6 +141,12 @@ from utils_inductor import (
 
 
 _FP16 = DataFormats.SEN169_FP16
+
+
+def _in_place_of(*parents: object) -> tuple[SimpleNamespace, ...]:
+    """Stand-in ``in_place`` edges from ``parents``, for the checks that read
+    each edge's parent."""
+    return tuple(SimpleNamespace(parent=p) for p in parents)
 
 
 # ===========================================================================
@@ -2980,7 +2986,7 @@ class TestCoarseTile(unittest.TestCase):
         """
         from types import SimpleNamespace
 
-        from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
+        from sog_boxes import box
         from torch_spyre._inductor.scratchpad import utils as utils_module
 
         class _Dep:
@@ -3030,12 +3036,11 @@ class TestCoarseTile(unittest.TestCase):
         self.assertEqual(lifetimes["local"], (1, 3))
 
         def interval(name, uses, lifetime=None):
-            buffer = LifetimeBoundBuffer(
+            buffer = box(
                 name=name,
                 size=64,
                 uses=uses,
                 first_use_is_read=True,
-                in_place_parents=[],
                 lifetime=lifetime,
             )
             return buffer.start_time, buffer.end_time
@@ -7061,14 +7066,11 @@ class TestPredictFrame(unittest.TestCase):
             _uneven_padded_extents,
             _uneven_tile_sizes,
         )
-        from torch_spyre._inductor.scratchpad.plan_solver import (
-            CoreDivisionAndTiling,
-            CoreDivisionBuffer,
-        )
+        from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 
         op = self._reading_rows((10, 64), held=12, name="sized")
         even, uneven = (TileSpec((TileAxis(0, count),)) for count in (2, 3))
-        buffer = CoreDivisionBuffer(
+        buffer = box(
             "sized",
             10 * 64 * 2,
             [0, 1],
@@ -7861,7 +7863,7 @@ class TestTileSpecRepresentation(unittest.TestCase):
         self.assertIsNot(CoreDivisionAndTiling().tiling, CoreDivisionAndTiling().tiling)
 
     def test_min_footprint_inert_when_untiled(self):
-        buf = CoreDivisionBuffer(
+        buf = box(
             name="x",
             size=1024,
             uses=[0, 1],
@@ -7871,7 +7873,7 @@ class TestTileSpecRepresentation(unittest.TestCase):
 
     def test_min_footprint_shrinks_by_output_tile_count(self):
         spec = TileSpec((TileAxis(0, 4), TileAxis(1, 2)))  # 8 output tiles
-        buf = CoreDivisionBuffer(
+        buf = box(
             name="y",
             size=1024,
             uses=[0, 1],
@@ -7882,7 +7884,7 @@ class TestTileSpecRepresentation(unittest.TestCase):
     def test_min_footprint_reduction_level_does_not_shrink_accumulator(self):
         # The reduction-tiled op's own buffer is the accumulator: full extent.
         spec = TileSpec((TileAxis(0, 4), TileAxis(1, 3, is_reduction=True)))
-        buf = CoreDivisionBuffer(
+        buf = box(
             name="z",
             size=1024,
             uses=[0, 1],
@@ -8864,13 +8866,14 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         """A post-loop reader cannot reuse a carry kept live for its drain."""
         from collections import namedtuple
 
+        from torch_spyre._inductor.optimizer import builder as builder_module
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
         from torch_spyre._inductor.scratchpad import utils as utils_module
         from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
         from torch_spyre._inductor.scratchpad.plan_solver import (
-            CoreDivisionAndTiling,
             _check_in_place_relationships,
         )
+        from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 
         ops = [
             _LoopOp("carry"),
@@ -8911,6 +8914,9 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             "carry": SimpleNamespace(storage_name="carry", collective=None)
         }
         divisions = {op.name: [CoreDivisionAndTiling(splits={})] for op in ops}
+        mem_usage = {
+            name: {"size": 128, "op_inputs": reads} for name, reads in inputs.items()
+        }
         with (
             patch.object(utils_module, "op_read_writes", side_effect=read_writes),
             patch.object(allocator_module, "op_read_writes", side_effect=read_writes),
@@ -8922,13 +8928,10 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
                 allocator_module, "clone_at_graph_boundaries", return_value=False
             ),
             patch.object(
-                allocator_module,
-                "mem_usage_by_buf",
-                return_value={
-                    name: {"size": 128, "op_inputs": reads}
-                    for name, reads in inputs.items()
-                },
+                builder_module, "clone_at_graph_boundaries", return_value=False
             ),
+            patch.object(allocator_module, "mem_usage_by_buf", return_value=mem_usage),
+            patch.object(builder_module, "mem_usage_by_buf", return_value=mem_usage),
             patch.object(
                 allocator,
                 "_op_inputs_good_for_lx_inplace",
@@ -8945,19 +8948,24 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
                 graph, program=LoopProgram(graph.operations, input_names=())
             )
             self.assertEqual(in_place["reader"], ["carry"])
-            built = allocator._build_cd_bound_buffers(
-                graph,
-                in_place,
-                allocator_module._DivisionMap(divisions, set()),
-                program=LoopProgram(graph.operations, input_names=()),
+            built = (
+                builder_module.Builder()
+                .build_pass(
+                    graph,
+                    program=LoopProgram(graph.operations, input_names=()),
+                    planner=allocator,
+                    in_place=in_place,
+                    division_map=allocator_module._DivisionMap(divisions, set()),
+                )
+                .boxes
             )
 
         # Before the fix this raises: carry.end_time=4 != reader.start_time+1=3.
         _check_in_place_relationships(built)
         buffers = {b.name: b for b in built}
         self.assertEqual(buffers["carry"].end_time, len(ops))
-        self.assertEqual(buffers["reader"].in_place_parents, [])
-        self.assertEqual(buffers["tail"].in_place_parents, ["reader"])
+        self.assertEqual(buffers["reader"].in_place, ())
+        self.assertEqual([e.parent.name for e in buffers["tail"].in_place], ["reader"])
 
     def test_in_place_division_invariant_rejects_a_stale_program(self):
         """The site checks its program: an op inserted after the program was
@@ -9001,9 +9009,10 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         ):
             allocator._generate_buffers(graph, program=program)
 
-    def test_build_cd_bound_buffers_rejects_a_stale_program(self):
+    def test_build_pass_rejects_a_stale_program(self):
         """The co-opt path's per-plan site checks its program before reading
         uses."""
+        from torch_spyre._inductor.optimizer.builder import Builder
         from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
         from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
             CpSatLayoutSolver,
@@ -9016,21 +9025,22 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         allocator = CoOptimizingAllocator(CpSatLayoutSolver, size=4096)
         with (
             patch.dict(os.environ, {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
-            self.assertRaisesRegex(RuntimeError, "_build_cd_bound_buffers.*stale"),
+            self.assertRaisesRegex(RuntimeError, "Builder.build_pass.*stale"),
         ):
-            allocator._build_cd_bound_buffers(
+            Builder().build_pass(
                 graph,
-                None,
-                SimpleNamespace(divisions={}),
                 program=program,
+                planner=allocator,
+                in_place=None,
+                division_map=SimpleNamespace(divisions={}),
             )
 
     def test_missing_drain_anchor_raises_instead_of_falling_back(self):
         """After LX is committed there is no late decline."""
-        from torch_spyre._inductor.scratchpad.allocator import (
-            DrainPlan,
+        from torch_spyre._inductor.optimizer.apply_plan import (
             _assert_drain_plan_committed,
         )
+        from torch_spyre._inductor.scratchpad.boundary_clones import DrainPlan
 
         plan = DrainPlan(
             storage_name="buf2",
@@ -9040,10 +9050,10 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         )
         graph = SimpleNamespace(operations=[], graph=object())
         with self.assertRaisesRegex(AssertionError, "no longer in graph.operations"):
-            _assert_drain_plan_committed(graph, None, {}, {}, plan)
+            _assert_drain_plan_committed(graph, None, plan)
 
     def _isolation_plan(self):
-        from torch_spyre._inductor.scratchpad.allocator import DrainPlan
+        from torch_spyre._inductor.scratchpad.boundary_clones import DrainPlan
 
         return DrainPlan(
             storage_name="buf2",
@@ -9053,13 +9063,8 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         )
 
     def _run_push(self, *, with_plan, address=0x4000):
-        from torch_spyre._inductor.scratchpad import allocator as allocator_module
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-            FirstFitLayoutSolver,
-        )
+        from torch_spyre._inductor.optimizer import apply_plan as apply_plan_module
 
-        allocator = ScratchpadAllocator(FirstFitLayoutSolver, 2**20)
         storage_op = _SentinelOp("buf2")
         update_op = _SentinelOp("buf2_update")
         plan = self._isolation_plan()
@@ -9068,27 +9073,35 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         graph.get_output_names.return_value = ["buf2"]
         graph.graph_input_names = []
         graph.get_buffer.return_value = storage_op
-        buffer = SimpleNamespace(name="buf2", address=address, lx_view=object())
+        buffer = SimpleNamespace(
+            name="buf2",
+            address=address,
+            lx_view=object(),
+            in_place=(),
+            drain=plan if with_plan else None,
+        )
         clone = SimpleNamespace(
             loop_member=object(),
             _loop_carry_record=object(),
         )
-        if with_plan:
-            allocator._validated_drain_plans = {"buf2": plan}
         with (
             patch.object(
-                allocator_module, "get_buffer_users", return_value={"buf2": [update_op]}
+                apply_plan_module,
+                "get_buffer_users",
+                return_value={"buf2": [update_op]},
             ),
-            patch.object(allocator_module, "GraphEditor") as graph_editor_cls,
-            patch.object(allocator_module, "materialize_lx_relayouts"),
+            patch.object(apply_plan_module, "GraphEditor") as graph_editor_cls,
+            patch.object(apply_plan_module, "materialize_lx_relayouts"),
             patch.object(
-                allocator_module, "_assert_drain_plan_committed"
+                apply_plan_module, "_assert_drain_plan_committed"
             ) as check_committed,
-            patch.object(allocator, "_set_one_allocation"),
+            patch.object(apply_plan_module, "_set_one_allocation"),
         ):
             editor = graph_editor_cls.return_value
             editor.push_allocation_with_clone.return_value = clone
-            allocator._push_allocation(graph, [buffer], [])
+            apply_plan_module._push_allocation(
+                SimpleNamespace(boxes=[buffer]), graph, [], {}
+            )
         return SimpleNamespace(
             editor=editor,
             clone=clone,
@@ -9148,17 +9161,9 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         insertion (``operations.index(lower_anchor) + 1``) is exercised on a
         real captured graph in ``test_for_each_tile_lowering.py``.
         """
-        from torch_spyre._inductor.scratchpad import allocator as allocator_module
-        from torch_spyre._inductor.scratchpad.allocator import (
-            ScratchpadAllocator,
-        )
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-            FirstFitLayoutSolver,
-        )
+        from torch_spyre._inductor.optimizer import apply_plan as apply_plan_module
 
-        allocator = ScratchpadAllocator(FirstFitLayoutSolver, 2**20)
         plan = self._isolation_plan()
-        allocator._validated_drain_plans = {"buf2": plan}
         storage_op = _SentinelOp("buf2")
         update_op = _SentinelOp("buf2_update")
         other_op = _SentinelOp("outA")
@@ -9171,11 +9176,15 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             "buf2": storage_op,
             "outA": other_op,
         }.get
-        buffer = SimpleNamespace(name="buf2", address=0x4000, lx_view=object())
+        buffer = SimpleNamespace(
+            name="buf2", address=0x4000, lx_view=object(), in_place=(), drain=plan
+        )
         # Ordinary output clone first, then the drain: the drain's anchor is
         # the same object, whatever the ordinary push did to the list.
         buffers = [
-            SimpleNamespace(name="outA", address=0x2000, lx_view=object()),
+            SimpleNamespace(
+                name="outA", address=0x2000, lx_view=object(), in_place=(), drain=None
+            ),
             buffer,
         ]
         clone = SimpleNamespace(
@@ -9184,18 +9193,20 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         )
         with (
             patch.object(
-                allocator_module,
+                apply_plan_module,
                 "get_buffer_users",
                 return_value={"buf2": [update_op], "outA": [other_consumer]},
             ),
-            patch.object(allocator_module, "GraphEditor") as graph_editor_cls,
-            patch.object(allocator_module, "materialize_lx_relayouts"),
-            patch.object(allocator_module, "_assert_drain_plan_committed"),
-            patch.object(allocator, "_set_one_allocation"),
+            patch.object(apply_plan_module, "GraphEditor") as graph_editor_cls,
+            patch.object(apply_plan_module, "materialize_lx_relayouts"),
+            patch.object(apply_plan_module, "_assert_drain_plan_committed"),
+            patch.object(apply_plan_module, "_set_one_allocation"),
         ):
             editor = graph_editor_cls.return_value
             editor.push_allocation_with_clone.return_value = clone
-            allocator._push_allocation(graph, buffers, [])
+            apply_plan_module._push_allocation(
+                SimpleNamespace(boxes=buffers), graph, [], {}
+            )
         calls = editor.push_allocation_with_clone.call_args_list
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[0].args, (other_op, [other_consumer]))
@@ -9262,7 +9273,7 @@ class TestDrainedCollective(unittest.TestCase):
         from torch._inductor.ir import ReinterpretView, StorageBox, TensorBox
 
         from torch_spyre._inductor.ir import AllGatherKernel
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.scratchpad.boundary_clones import (
             _post_loop_collective_accesses,
         )
 
@@ -9442,7 +9453,7 @@ class TestDrainedCollective(unittest.TestCase):
 
         from torch_spyre._inductor.ir import AllReduceKernel
         from torch_spyre._inductor.pass_utils import op_read_writes
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.scratchpad.boundary_clones import (
             _collective_stage_storage_is_private,
         )
         from torch_spyre._inductor.loop_queries import LoopProgram
@@ -9527,8 +9538,11 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
 
         from torch_spyre._inductor.ir import FixedTiledLayout
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
+        from torch_spyre._inductor.scratchpad import (
+            boundary_clones as boundary_clones_module,
+        )
         from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-        from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
+        from sog_boxes import box
 
         def access(name, reads=(), writes=()):
             deps = inductor_deps.ReadWrites(
@@ -9582,7 +9596,7 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
             else op
             for op in operations
         ]
-        buffer = LifetimeBoundBuffer("result", 64, [0, 1])
+        buffer = box("result", 64, [0, 1])
         allocator = CoOptimizingAllocator.__new__(CoOptimizingAllocator)
         allocator.size = 1024
         gap_solver = MagicMock()
@@ -9612,7 +9626,7 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
                 allocator_module,
                 "_extern_kernel_in_live_range",
                 **(
-                    {"wraps": allocator_module._extern_kernel_in_live_range}
+                    {"wraps": boundary_clones_module._extern_kernel_in_live_range}
                     if extern_after
                     else {"return_value": False}
                 ),
@@ -9656,12 +9670,12 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
     def test_staging_switch_declines_before_placement(self):
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
         from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-        from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
+        from sog_boxes import box
 
         allocator = CoOptimizingAllocator.__new__(CoOptimizingAllocator)
         allocator.size = 1024
         allocator._collective_output_stages = {"stale": object()}
-        held = LifetimeBoundBuffer("held", 128, [0], address=64)
+        held = box("held", 128, [0], address=64)
         with (
             allocator_module.config.patch(lx_collective_output_staging=False),
             patch.object(allocator_module, "liveness", return_value={}) as live,
@@ -9702,7 +9716,7 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
         """The LX value lives only from the producer to the collective: an
         extern kernel after the collective, before a later reader that moves to
         the HBM drain, does not block staging."""
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.scratchpad.boundary_clones import (
             _extern_kernel_in_live_range,
         )
 
@@ -9744,14 +9758,12 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
         views.assert_not_called()
 
     def test_real_gap_solver_keeps_stages_disjoint_or_declines(self):
-        from torch_spyre._inductor.scratchpad.plan_solver import (
-            LifetimeBoundBuffer,
-            RelayoutCopyBuffer,
-        )
+        from sog_boxes import box
+        from torch_spyre._inductor.optimizer.steps import Relayout
 
         out, reduction = sympy.symbols("out reduction", integer=True)
         placed = [
-            CoreDivisionBuffer(
+            box(
                 "split_k",
                 512,
                 [90],
@@ -9764,7 +9776,7 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
                 ],
                 chosen_division=0,
             ),
-            RelayoutCopyBuffer(
+            Relayout(
                 "__spyre_lx_relayout__:copy",
                 128,
                 [91],
@@ -9772,7 +9784,7 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
                 core_divisions=[CoreDivisionAndTiling()],
                 chosen_division=0,
             ),
-            LifetimeBoundBuffer("late", 256, [92], address=768),
+            box("late", 256, [92], address=768),
         ]
         # Reduction cores retain the full output part. Lifetimes do not
         # overlap the candidate, but staging must still avoid every span.
@@ -9815,18 +9827,15 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
             op_read_writes,
             origin_in_graph,
         )
-        from torch_spyre._inductor.scratchpad.allocator import (
-            ScratchpadAllocator,
+        from torch_spyre._inductor.optimizer.apply_plan import _push_allocation
+        from torch_spyre._inductor.scratchpad.boundary_clones import (
             _post_loop_collective_accesses,
         )
         from torch_spyre._inductor.scratchpad.graph_editor import (
             GraphEditor,
             unwrapped_buffer_name,
         )
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-            FirstFitLayoutSolver,
-        )
-        from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
+        from sog_boxes import box
 
         c10d = torch.ops._c10d_functional
 
@@ -9893,21 +9902,22 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
             ]
             kept_users = [user for user in old_users if user not in moved_users]
             self.assertTrue(moved_users)
-            allocator = ScratchpadAllocator(FirstFitLayoutSolver, 4096)
-            allocator._collective_output_stages = {source.get_name(): accesses}
             view = object()
-            allocator._push_allocation(
+            _push_allocation(
+                SimpleNamespace(
+                    boxes=[
+                        box(
+                            source.get_name(),
+                            1024,
+                            [0, 1],
+                            address=128,
+                            lx_view=view,
+                        )
+                    ]
+                ),
                 graph,
-                [
-                    LifetimeBoundBuffer(
-                        source.get_name(),
-                        1024,
-                        [0, 1],
-                        address=128,
-                        lx_view=view,
-                    )
-                ],
                 [],
+                {source.get_name(): accesses},
             )
 
             drain_name = GraphEditor.collective_operand_name(collective)
@@ -10209,7 +10219,7 @@ class TestHoistedInputClone(unittest.TestCase):
         """
         from torch_spyre._inductor.loop_node import LoopNode, OpsView
         from torch_spyre._inductor.scratchpad import utils as utils_module
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.scratchpad.boundary_clones import (
             _hoisted_input_clone_entry,
         )
 
@@ -10259,7 +10269,7 @@ class TestHoistedInputClone(unittest.TestCase):
         reuses x's bytes inside the loop, and the clone runs once before it.
         """
         from torch_spyre._inductor.loop_node import LoopNode, OpsView
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.scratchpad.boundary_clones import (
             _hoisted_input_clone_entry,
         )
 
@@ -10282,7 +10292,7 @@ class TestHoistedInputClone(unittest.TestCase):
         """The solve gave x's address to ``reader``, which runs in the loop: on
         trip 1 it overwrites x, so a once-only clone would leave trip 2 reading
         ``reader``'s bytes."""
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.scratchpad.boundary_clones import (
             _hoisted_input_clone_entry,
         )
 
@@ -10311,7 +10321,7 @@ class TestHoistedInputClone(unittest.TestCase):
         merge it, so the hoist is still declined.
         """
         from torch_spyre._inductor.loop_node import LoopNode, OpsView, insert_after
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.scratchpad.boundary_clones import (
             _hoisted_input_clone_entry,
         )
 
@@ -10342,7 +10352,7 @@ class TestHoistedInputClone(unittest.TestCase):
         """x is read in the loop and last by ``tail`` after it, which takes x's
         address in place.  The overwrite happens after the loop's last trip, so
         the clone still runs once before the loop."""
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.scratchpad.boundary_clones import (
             _hoisted_input_clone_entry,
         )
 
@@ -10365,7 +10375,7 @@ class TestHoistedInputClone(unittest.TestCase):
     def test_no_hoist_when_the_merged_child_is_not_in_the_program(self):
         """A merged child the current program does not hold (a post-solve edit
         replaced its op) declines: whether it runs in the loop is unknown."""
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.scratchpad.boundary_clones import (
             _hoisted_input_clone_entry,
         )
 
@@ -10384,47 +10394,46 @@ class TestHoistedInputClone(unittest.TestCase):
         )
 
     def test_handoff_children_maps_a_parent_to_the_child_at_its_address(self):
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.optimizer.apply_plan import (
             _in_place_handoff_children,
         )
 
-        def buf(name, address, parents=None):
-            b = SimpleNamespace(name=name, address=address, size=0x1000)
-            if parents is not None:
-                b.in_place_parents = list(parents)
-            return b
+        def buf(name, address, *parents):
+            return SimpleNamespace(
+                name=name, address=address, size=0x1000, in_place=_in_place_of(*parents)
+            )
 
-        x = buf("x", 0x4000, [])
+        x = buf("x", 0x4000)
         self.assertEqual(
-            _in_place_handoff_children([x, buf("reader", 0x4000, ["x"])], {"x"}),
+            _in_place_handoff_children([x, buf("reader", 0x4000, x)], {"x"}),
             {"x": "reader"},
         )
         self.assertEqual(
-            _in_place_handoff_children([x, buf("reader", 0x8000, ["x"])], {"x"}), {}
+            _in_place_handoff_children([x, buf("reader", 0x8000, x)], {"x"}), {}
         )
         self.assertEqual(
-            _in_place_handoff_children([x, buf("reader", None, ["x"])], {"x"}), {}
+            _in_place_handoff_children([x, buf("reader", None, x)], {"x"}), {}
         )
+        unplaced = buf("x", None)
         self.assertEqual(
-            _in_place_handoff_children(
-                [buf("x", None, []), buf("r", None, ["x"])], {"x"}
-            ),
+            _in_place_handoff_children([unplaced, buf("r", None, unplaced)], {"x"}),
             {},
         )
         self.assertEqual(_in_place_handoff_children([x, buf("t", 0x4000)], {"x"}), {})
         self.assertEqual(
-            _in_place_handoff_children([x, buf("reader", 0x4000, ["x"])], set()), {}
+            _in_place_handoff_children([x, buf("reader", 0x4000, x)], set()), {}
         )
 
     def test_handoff_children_rejects_two_children_at_one_parent_s_address(self):
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.optimizer.apply_plan import (
             _in_place_handoff_children,
         )
 
+        x = SimpleNamespace(name="x", address=0x4000, in_place=())
         buffers = [
-            SimpleNamespace(name="x", address=0x4000, in_place_parents=[]),
-            SimpleNamespace(name="a", address=0x4000, in_place_parents=["x"]),
-            SimpleNamespace(name="b", address=0x4000, in_place_parents=["x"]),
+            x,
+            SimpleNamespace(name="a", address=0x4000, in_place=_in_place_of(x)),
+            SimpleNamespace(name="b", address=0x4000, in_place=_in_place_of(x)),
         ]
         with self.assertRaisesRegex(RuntimeError, "x"):
             _in_place_handoff_children(buffers, {"x"})
@@ -10433,15 +10442,15 @@ class TestHoistedInputClone(unittest.TestCase):
         """The hoist trusts that a declared child is either merged (same
         address) or in disjoint bytes; a solve that broke that would make a
         hoisted clone read overwritten bytes on trip 2, so it fails loudly."""
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.optimizer.apply_plan import (
             _in_place_handoff_children,
         )
 
-        x = SimpleNamespace(name="x", address=0x4000, size=0x1000, in_place_parents=[])
+        x = SimpleNamespace(name="x", address=0x4000, size=0x1000, in_place=())
 
         def child(address):
             return SimpleNamespace(
-                name="reader", address=address, size=0x1000, in_place_parents=["x"]
+                name="reader", address=address, size=0x1000, in_place=_in_place_of(x)
             )
 
         with self.assertRaisesRegex(RuntimeError, "x.*reader|reader.*x"):
@@ -10453,18 +10462,18 @@ class TestHoistedInputClone(unittest.TestCase):
         self.assertEqual(_in_place_handoff_children([x, child(0x3000)], {"x"}), {})
 
     def test_handoff_children_sizes_a_division_buffer_by_its_chosen_division(self):
-        """A ``CoreDivisionBuffer``'s ``size`` is its total footprint; the bytes
+        """A division box's ``size`` is its total footprint; the bytes
         it holds per core are ``per_core_size(chosen_division)``."""
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.optimizer.apply_plan import (
             _in_place_handoff_children,
         )
 
-        x = SimpleNamespace(name="x", address=0x4000, size=0x1000, in_place_parents=[])
-        reader = CoreDivisionBuffer(
+        x = SimpleNamespace(name="x", address=0x4000, size=0x1000, in_place=())
+        reader = box(
             name="reader",
             size=0x4000,
             uses=[3],
-            in_place_parents=["x"],
+            in_place=_in_place_of(x),
             core_divisions=[CoreDivisionAndTiling(splits={0: 16})],
             address=0x5000,
         )
@@ -10485,7 +10494,7 @@ class TestHoistedInputClone(unittest.TestCase):
         """
         from torch_spyre._inductor.loop_facts import runs_once_outside_loops
         from torch_spyre._inductor.loop_node import LoopNode, OpsView
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.scratchpad.boundary_clones import (
             _hoisted_input_clone_entry,
         )
         from torch_spyre._inductor.scratchpad.utils import loop_entry
@@ -10505,7 +10514,7 @@ class TestHoistedInputClone(unittest.TestCase):
         )
 
     def test_hoist_check_raises_on_a_program_from_before_an_edit(self):
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.scratchpad.boundary_clones import (
             _hoisted_input_clone_entry,
         )
 
@@ -10522,7 +10531,7 @@ class TestHoistedInputClone(unittest.TestCase):
             _hoisted_input_clone_entry(graph, "x", [consumer], program=program)
 
     def test_hoist_entry_for_an_in_loop_first_consumer(self):
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.scratchpad.boundary_clones import (
             _hoisted_input_clone_entry,
         )
 
@@ -10539,7 +10548,7 @@ class TestHoistedInputClone(unittest.TestCase):
         )
 
     def test_no_hoist_when_the_first_consumer_is_outside_any_loop(self):
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.scratchpad.boundary_clones import (
             _hoisted_input_clone_entry,
         )
 
@@ -10553,7 +10562,7 @@ class TestHoistedInputClone(unittest.TestCase):
         self.assertIsNone(_hoisted_input_clone_entry(graph, "x", [], program=program))
 
     def test_no_hoist_when_any_op_mutates_the_input(self):
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.scratchpad.boundary_clones import (
             _hoisted_input_clone_entry,
         )
 
@@ -10567,7 +10576,7 @@ class TestHoistedInputClone(unittest.TestCase):
         )
 
     def test_no_hoist_across_an_extern_kernel_before_the_first_use(self):
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.scratchpad.boundary_clones import (
             _hoisted_input_clone_entry,
         )
 
@@ -10583,7 +10592,7 @@ class TestHoistedInputClone(unittest.TestCase):
 
     def test_no_hoist_across_multi_output_fallback_after_the_last_use(self):
         from torch._inductor.ir import FallbackKernel
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.scratchpad.boundary_clones import (
             _hoisted_input_clone_entry,
         )
 
@@ -10626,14 +10635,11 @@ class TestHoistedInputClone(unittest.TestCase):
             self.assertTrue(hasattr(result.clone, attr), attr)
         result.set_alloc.assert_called_once_with(result.clone, 0x4000, result.lx_view)
 
-    def _run_input_push(self, ops, users, extra_buffers=()):
-        from torch_spyre._inductor.scratchpad import allocator as allocator_module
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-            FirstFitLayoutSolver,
-        )
+    def _run_input_push(self, ops, users, extra_buffers=lambda x: ()):
+        """Push the LX-resident input ``x`` with ``extra_buffers(x)``, the
+        other solved boxes, which may name ``x`` as their in-place parent."""
+        from torch_spyre._inductor.optimizer import apply_plan as apply_plan_module
 
-        allocator = ScratchpadAllocator(FirstFitLayoutSolver, 2**20)
         graph = MagicMock()
         graph.operations = list(ops)
         graph.get_output_names.return_value = []
@@ -10641,22 +10647,26 @@ class TestHoistedInputClone(unittest.TestCase):
         source = _SentinelOp("x")
         graph.get_buffer.return_value = source
         lx_view = object()
-        buffer = SimpleNamespace(name="x", address=0x4000, size=0x1000, lx_view=lx_view)
+        buffer = SimpleNamespace(
+            name="x", address=0x4000, size=0x1000, lx_view=lx_view, in_place=()
+        )
         clone = SimpleNamespace(
             loop_member=object(),
             _loop_carry_record=object(),
         )
         with (
             patch.object(
-                allocator_module, "get_buffer_users", return_value={"x": list(users)}
+                apply_plan_module, "get_buffer_users", return_value={"x": list(users)}
             ),
-            patch.object(allocator_module, "GraphEditor") as graph_editor_cls,
-            patch.object(allocator_module, "materialize_lx_relayouts"),
-            patch.object(allocator, "_set_one_allocation") as set_alloc,
+            patch.object(apply_plan_module, "GraphEditor") as graph_editor_cls,
+            patch.object(apply_plan_module, "materialize_lx_relayouts"),
+            patch.object(apply_plan_module, "_set_one_allocation") as set_alloc,
         ):
             editor = graph_editor_cls.return_value
             editor.push_allocation_with_clone.return_value = clone
-            allocator._push_allocation(graph, [buffer, *extra_buffers], [])
+            apply_plan_module._push_allocation(
+                SimpleNamespace(boxes=[buffer, *extra_buffers(buffer)]), graph, [], {}
+            )
         return SimpleNamespace(
             editor=editor,
             clone=clone,
@@ -10671,13 +10681,11 @@ class TestHoistedInputClone(unittest.TestCase):
         does not edit the graph, so this records the call shape only: each hoist
         decision with the program it got, every ``LoopProgram`` push built, and
         the editor."""
-        from torch_spyre._inductor.scratchpad import allocator as allocator_module
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-            FirstFitLayoutSolver,
+        from torch_spyre._inductor.optimizer import apply_plan as apply_plan_module
+        from torch_spyre._inductor.scratchpad import (
+            boundary_clones as boundary_clones_module,
         )
 
-        allocator = ScratchpadAllocator(FirstFitLayoutSolver, 2**20)
         head = _LoopOp("head", path)
         rx = _LoopOp("rx", path)
         ry = _LoopOp("ry", path)
@@ -10688,14 +10696,16 @@ class TestHoistedInputClone(unittest.TestCase):
         graph.graph_input_names = ["x", "y"]
         graph.get_buffer.side_effect = lambda name: _SentinelOp(name)
         buffers = [
-            SimpleNamespace(name=n, address=a, lx_view=object())
+            SimpleNamespace(
+                name=n, address=a, lx_view=object(), in_place=(), drain=None
+            )
             for n, a in (("x", 0x4000), ("y", 0x8000), ("tmp", 0xC000))
         ]
         users = {"x": [rx], "y": [ry], "tmp": [tail]}
         built = []
         seen = []
-        real_program = allocator_module.LoopProgram
-        real_entry = allocator_module._hoisted_input_clone_entry
+        real_program = apply_plan_module.LoopProgram
+        real_entry = boundary_clones_module._hoisted_input_clone_entry
 
         def counting_program(g):
             program = real_program(g)
@@ -10708,18 +10718,20 @@ class TestHoistedInputClone(unittest.TestCase):
 
         with (
             patch.dict("os.environ", {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
-            patch.object(allocator_module, "get_buffer_users", return_value=users),
-            patch.object(allocator_module, "GraphEditor") as graph_editor_cls,
-            patch.object(allocator_module, "materialize_lx_relayouts"),
-            patch.object(allocator_module, "LoopProgram", counting_program),
+            patch.object(apply_plan_module, "get_buffer_users", return_value=users),
+            patch.object(apply_plan_module, "GraphEditor") as graph_editor_cls,
+            patch.object(apply_plan_module, "materialize_lx_relayouts"),
+            patch.object(apply_plan_module, "LoopProgram", counting_program),
             patch.object(
-                allocator_module, "_hoisted_input_clone_entry", recording_entry
+                apply_plan_module, "_hoisted_input_clone_entry", recording_entry
             ),
-            patch.object(allocator, "_set_one_allocation"),
+            patch.object(apply_plan_module, "_set_one_allocation"),
         ):
             editor = graph_editor_cls.return_value
             editor.push_allocation_with_clone.return_value = SimpleNamespace()
-            allocator._push_allocation(graph, buffers, [])
+            apply_plan_module._push_allocation(
+                SimpleNamespace(boxes=buffers), graph, [], {}
+            )
         return seen, built, editor
 
     def test_push_builds_a_program_per_input_clone(self):
@@ -10771,15 +10783,21 @@ class TestHoistedInputClone(unittest.TestCase):
         as its in-place parent and was placed at ``reader_address``."""
         head = _LoopOp("head", (0,))
         reader = _LoopOp("reader", (0,))
-        child = SimpleNamespace(
-            name="reader",
-            address=reader_address,
-            size=0x1000,
-            lx_view=None,
-            in_place_parents=["x"],
-        )
+
+        def child(x):
+            return [
+                SimpleNamespace(
+                    name="reader",
+                    address=reader_address,
+                    size=0x1000,
+                    lx_view=None,
+                    in_place=_in_place_of(x),
+                    drain=None,
+                )
+            ]
+
         result = self._run_input_push(
-            [_LoopOp("pre"), head, reader], [reader], extra_buffers=[child]
+            [_LoopOp("pre"), head, reader], [reader], extra_buffers=child
         )
         return result, head
 
@@ -10834,6 +10852,8 @@ class TestHoistedInputClone(unittest.TestCase):
             ScratchpadAllocator,
             _handoff_child_start,
             _handoff_parent_end,
+        )
+        from torch_spyre._inductor.scratchpad.boundary_clones import (
             _hoisted_input_clone_entry,
         )
 
