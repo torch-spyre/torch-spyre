@@ -104,9 +104,6 @@ wrapped_solve = inspect.signature(CoOptimizingAllocator._solve)
 assert tuple(original_solve.parameters)[:3] == tuple(wrapped_solve.parameters)[:3]
 assert any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in wrapped_solve.parameters.values())
 assert any(p.kind is inspect.Parameter.VAR_KEYWORD for p in wrapped_solve.parameters.values())
-assert tuple(inspect.signature(hook._ORIGINAL_POST_SOLVE).parameters) == tuple(
-    inspect.signature(CoOptimizingAllocator._post_solve).parameters
-)
 assert tuple(inspect.signature(hook._ORIGINAL_EXTRACT).parameters) == tuple(
     inspect.signature(CpSatLayoutSolver._extract).parameters
 )

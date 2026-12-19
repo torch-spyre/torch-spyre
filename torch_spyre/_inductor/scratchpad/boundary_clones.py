@@ -474,7 +474,7 @@ def _hoisted_input_clone_entry(
     1: a per-trip clone re-copies the input after it, a once-only clone would
     leave trip 2 reading the child's bytes.  This is a question about the
     solve's answer, so it is asked of the allocation, not re-derived from the
-    graph: the co-optimizing ``_post_solve`` inserts ops after the solve, so
+    graph: ``apply_plan`` inserts ops after the solve, before the push, so
     the graph push sees is not the one the solve priced (#7053).
 
     Returns the loop's entry operation (:func:`loop_entry`), or ``None`` (clone

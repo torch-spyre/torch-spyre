@@ -56,6 +56,9 @@ from torch_spyre._inductor.optimizer.tiling import (
     TileAxis,
     TileSpec,
 )
+from torch_spyre._inductor.work_division_constraints import (
+    JOINT_TILING_AND_DIVISION_ATTR,
+)
 from utils_inductor import cached_randn, compare_with_cpu
 from sog_boxes import box, edge, graph_of, in_place
 
@@ -147,6 +150,23 @@ class TestAllocatorSpillReasons(TestCase):
         solver.plan_layout()
         reasons = _spill_reasons(solver.graph, types.SimpleNamespace(operations=[]))
         self.assertEqual(reasons, {"barred": "op not allowed"})
+
+    def test_an_op_the_solve_never_saw_is_named_only_after_a_joint_solve(self):
+        # A tiled op is in the graph and "copy" has no box. Only a solve that
+        # chose divisions can have added it; a placement-only solve plans a
+        # graph tiled before its build, and names nothing it did not plan.
+        tiled = types.SimpleNamespace(name="tiled")
+        setattr(tiled, JOINT_TILING_AND_DIVISION_ATTR, True)
+        lowering = types.SimpleNamespace(
+            operations=[tiled, types.SimpleNamespace(name="copy")]
+        )
+        placed = box("tiled", 64, [0, 1])
+        self.assertEqual(_spill_reasons(graph_of([placed], 128), lowering), {})
+        chosen = box("tiled", 64, [0, 1], core_divisions=[CoreDivisionAndTiling()])
+        self.assertEqual(
+            _spill_reasons(graph_of([chosen], 128), lowering),
+            {"copy": "added by coarse tiling"},
+        )
 
 
 class TestLxPlanningContract(TestCase):

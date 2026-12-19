@@ -47,12 +47,12 @@ from torch._functorch._aot_autograd.logging_utils import (
     get_aot_graph_name,
 )
 
+from torch_spyre._inductor.optimizer.apply_plan import fired_relayout_plans
 from torch_spyre._inductor.pass_utils import op_read_writes, op_short_name
 from torch_spyre._inductor.scratchpad import allocator as allocator_module
 from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
 
 _FRAME_RE = regex.compile(r'File "([^"]+)", line (\d+)')
-_ORIGINAL_POST_SOLVE = allocator_module.CoOptimizingAllocator._post_solve
 _ORIGINAL_SOLVE = allocator_module.CoOptimizingAllocator._solve
 _ORIGINAL_EXTRACT = CpSatLayoutSolver._extract
 
@@ -81,6 +81,23 @@ def _capture_solve(self, solver, graph, *args, **kwargs):
         if isinstance(solver, CpSatLayoutSolver)
         else None
     )
+    # Capture the solve's own result: apply_plan, which runs next, commits it
+    # to the graph.
+    try:
+        _capture_pre_commit(self, graph, allocation, fired_relayout_plans(solver.graph))
+    except Exception:  # noqa: BLE001 - log capture errors; never break compilation
+        # Inspection is best effort, but an omitted record must be visible.
+        with _LOCK, _STATUS_PATH.open("a", encoding="utf-8") as stream:
+            stream.write(
+                json.dumps(
+                    {
+                        "event": "capture_failed",
+                        "pid": os.getpid(),
+                        "traceback": traceback.format_exc(),
+                    }
+                )
+                + "\n"
+            )
     return allocation
 
 
@@ -532,25 +549,3 @@ def _capture_pre_commit(allocator, graph, allocation, accepted_lx_relayouts):
     with _LOCK, path.open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(record, default=str) + "\n")
         stream.flush()
-
-
-def _capture_post_solve(self, graph, allocation, accepted_lx_relayouts):
-    try:
-        _capture_pre_commit(self, graph, allocation, accepted_lx_relayouts)
-    except Exception:  # noqa: BLE001 - log capture errors; never break compilation
-        # Inspection is best effort, but an omitted record must be visible.
-        with _LOCK, _STATUS_PATH.open("a", encoding="utf-8") as stream:
-            stream.write(
-                json.dumps(
-                    {
-                        "event": "capture_failed",
-                        "pid": os.getpid(),
-                        "traceback": traceback.format_exc(),
-                    }
-                )
-                + "\n"
-            )
-    return _ORIGINAL_POST_SOLVE(self, graph, allocation, accepted_lx_relayouts)
-
-
-allocator_module.CoOptimizingAllocator._post_solve = _capture_post_solve

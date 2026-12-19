@@ -295,7 +295,7 @@ Its price term is summed directly over the resident copies rather than compiled 
 
 ## The apply round
 
-`CoOptimizingAllocator._post_solve` runs `apply_chosen_tilings` on the chosen `TileSpec`s
+`apply_plan` (`optimizer/apply_plan.py`) runs `apply_chosen_tilings` on the chosen `TileSpec`s
 before the divisions are committed, so the ownership is built against the already-tiled op, the
 same apply the CP-SAT solve uses. `check_priced_footprints` then checks that each tiled buffer's
 applied per-core footprint is the one it was placed at, and `commit_divisions` restates each
