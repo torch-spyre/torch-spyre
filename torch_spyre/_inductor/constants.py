@@ -247,6 +247,13 @@ SPYRE_BITWISE_OPS: frozenset[str] = frozenset(
 SPYRE_RAW_BITS_DTYPES: frozenset = frozenset(
     {torch.float32, torch.int32, torch.float16, torch.int16}
 )
+# The device format a same-width view reads each of SPYRE_RAW_BITS_DTYPES as.
+RAW_BITS_FORMATS: dict[torch.dtype, DataFormats] = {
+    torch.float32: DataFormats.IEEE_FP32,
+    torch.int32: DataFormats.IEEE_INT32,
+    torch.float16: DataFormats.SEN169_FP16,
+    torch.int16: DataFormats.SENINT16,
+}
 
 
 def check_bit_view(src: torch.dtype, dst: torch.dtype) -> None:
