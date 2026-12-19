@@ -50,11 +50,13 @@ class _Op:
         hints=None,
         strict=False,
         device="cpu",
+        read_index=None,
     ):
         """``advance`` is the loop variable of each level that the write index
         moves with (``{level: step}``); the op then lists a ``DimHint`` per level.
         ``index`` replaces the write index, ``hints`` keeps only that many hints
-        (a variable/depth mismatch), ``strict`` marks the loop-tiling lowering."""
+        (a variable/depth mismatch), ``strict`` marks the loop-tiling lowering.
+        ``read_index`` maps a ``reads`` entry to the index that read uses."""
         self._device = device
         self._name = name
         if gid is not None:
@@ -65,7 +67,12 @@ class _Op:
                 loop_tiled_reduction_dims=[[] for _ in gid],
                 strict_loop_vars=strict,
             )
-        self._reads = [_dep(r) for r in reads]
+        self._reads = [
+            MemoryDep(_dep(r).name, read_index[r], (), ())
+            if read_index and r in read_index
+            else _dep(r)
+            for r in reads
+        ]
         self._writes = [_dep(w) for w in (writes if writes is not None else [name])]
         if gid is not None:
             self.dim_hints = [

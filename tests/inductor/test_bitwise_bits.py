@@ -1,0 +1,110 @@
+# Copyright 2026 The Torch-Spyre Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Bitwise ops and shifts on the bits of float32 data, through int32 views.
+
+float32 is IEEE on the device too, so its results match the CPU bit for bit.
+"""
+
+import pytest
+import torch
+
+from utils_inductor import expects_raise
+
+DEVICE = "spyre"
+I16, I32 = torch.int16, torch.int32
+SHAPE = (64, 256)
+
+
+def _compile(fn):
+    torch._dynamo.reset()
+    return torch.compile(fn, dynamic=False)
+
+
+def _run(fn, *args):
+    out = _compile(fn)(*[a.to(DEVICE) for a in args])
+    return tuple(o.cpu() for o in out) if isinstance(out, tuple) else out.cpu()
+
+
+def _fp32(seed):
+    return torch.randn(SHAPE, generator=torch.Generator().manual_seed(seed))
+
+
+class TestBitwiseOnFloat32Bits:
+    """fp32 data seen as int32, against the CPU."""
+
+    @pytest.mark.parametrize(
+        "name, fn, nargs",
+        [
+            ("and", lambda a, b: a.view(I32) & b.view(I32), 2),
+            ("or", lambda a, b: a.view(I32) | b.view(I32), 2),
+            ("xor", lambda a, b: a.view(I32) ^ b.view(I32), 2),
+            ("not", lambda a: ~a.view(I32), 1),
+            ("abs_mask", lambda a: a.view(I32) & 0x7FFFFFFF, 1),
+            ("mask_then_add", lambda a: (a.view(I32) & 0x7FFFFFFF) + 1, 1),
+            ("two_views_masked", lambda a, b: (a.view(I32) ^ b.view(I32)) & 0xFFFF, 2),
+            ("sign_and_exponent", lambda a: a.view(I32) >> 23, 1),
+            ("mantissa", lambda a: (a.view(I32) << 9) >> 9, 1),
+        ],
+    )
+    def test_matches_cpu(self, name, fn, nargs):
+        args = [_fp32(s) for s in range(nargs)]
+        assert torch.equal(_run(fn, *args), fn(*args))
+
+    def test_view_feeds_an_int32_add(self):
+        # A same-width view in a buffer split_multi_ops splits: the view and a constant.
+        x = _fp32(5)
+        assert torch.equal(_run(lambda a: a.view(I32) + 1, x), x.view(I32) + 1)
+
+
+class TestSixteenBitLanesRaise:
+    """Bitwise ops and shifts on 16-bit lanes, not supported yet."""
+
+    # TODO: 16-bit lanes need the backend compiler's SENINT16 restickify and
+    # identity; when they land these must match the device's own bits.
+    @expects_raise
+    @pytest.mark.parametrize(
+        "fn, match",
+        [
+            (lambda a, b: a.view(I16) ^ b.view(I16), "bitwise_xor on operands"),
+            (lambda a, b: a.view(I16) << 3, "bitwise_left_shift on torch.int16"),
+        ],
+        ids=["xor_of_fp16_bits", "lshift_of_fp16_bits"],
+    )
+    def test_raises(self, fn, match):
+        a = torch.ones(SHAPE, dtype=torch.float16)
+        with pytest.raises(Exception, match=match):
+            _compile(fn)(a.to(DEVICE), a.to(DEVICE))
+
+
+class TestUnsoundViewsRaise:
+    """Views between dtypes the device does not hold at PyTorch's element size,
+    and of bfloat16."""
+
+    @expects_raise
+    @pytest.mark.parametrize(
+        "fn, x",
+        [
+            (lambda t: t.view(I32) + 1, torch.arange(1024, dtype=torch.int64)),
+            (lambda t: t.view(torch.int64) + 1, torch.arange(1024, dtype=I32)),
+            (lambda t: t.view(torch.int8), torch.ones(1024, dtype=torch.bool)),
+            (lambda t: t.view(I16) & 1, torch.ones(1024, dtype=torch.bfloat16)),
+        ],
+        ids=["int64_as_int32", "int32_as_int64", "bool_as_int8", "bfloat16_as_int16"],
+    )
+    def test_raises(self, fn, x):
+        with pytest.raises(
+            Exception, match="same-width view is supported only between"
+        ):
+            _compile(fn)(x.to(DEVICE))

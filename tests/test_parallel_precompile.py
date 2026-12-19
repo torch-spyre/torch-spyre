@@ -24,6 +24,7 @@ import pytest
 import torch
 
 import torch_spyre._inductor as spyre_inductor
+from torch_spyre._inductor import config as spyre_config
 from torch_spyre._inductor import parallel_precompile as pp
 
 
@@ -589,3 +590,154 @@ def test_a_view_placeholder_on_the_device_keeps_its_buffers_default_layout():
     assert repr(placeholder.device_tensor_layout()) != repr(
         fresh.device_tensor_layout()
     )
+
+
+@spyre_config.patch(device_agnostic_cache=True)
+def test_ranks_split_the_graphs_by_key(monkeypatch, tmp_path):
+    """Each rank compiles the graphs whose key hashes to it; with placeholders a graph
+    it leaves still reports its layouts, and the child exits before compiling."""
+
+    def fake_inner(gm, example_inputs, name):
+        pp._report_outputs(None)
+        (tmp_path / name).write_text("")
+
+    monkeypatch.setattr(spyre_inductor, "_spyre_inner_compile", fake_inner)
+    monkeypatch.setattr(pp, "_fx_cache_key", lambda *a, **k: k["name"])
+    monkeypatch.setattr(pp, "_fx_cache_has", lambda key: False)
+    names = [f"g{i}" for i in range(8)]
+    owners = {name: pp._owner(name, 2) for name in names}
+    assert set(owners.values()) == {0, 1}  # both ranks own some of them
+    gm = _graph_with_outputs(((1,), torch.float32))
+    for rank in (0, 1):
+        with pp.fork_inner_compiles(2, placeholders=True, ranks=(rank, 2)) as pool:
+            for name in names:
+                spyre_inductor._spyre_inner_compile(gm, [], name=name)([])
+        mine = [n for n in names if owners[n] == rank]
+        assert (pool.ok, pool.failed, pool.left) == (len(mine), 0, 8 - len(mine))
+        assert sorted(p.name for p in tmp_path.iterdir()) == mine
+        for p in tmp_path.iterdir():
+            p.unlink()
+
+
+@spyre_config.patch(device_agnostic_cache=True)
+def test_ranks_without_placeholders_fork_no_child_for_a_graph_left(monkeypatch):
+    monkeypatch.setattr(spyre_inductor, "_spyre_inner_compile", lambda *a, **k: None)
+    monkeypatch.setattr(pp, "_fx_cache_key", lambda *a, **k: "g")
+    monkeypatch.setattr(pp, "_fx_cache_has", lambda key: False)
+    other = 1 - pp._owner("g", 2)
+    with pp.fork_inner_compiles(1, ranks=(other, 2)) as pool:
+        stand_in = spyre_inductor._spyre_inner_compile("gm", [])
+        with pytest.raises(pp.CompileOnlyAbort):
+            stand_in([])
+    assert (pool.submitted, pool.left) == (0, 1)
+    with pytest.raises(ValueError, match="rank 4"):
+        with pp.fork_inner_compiles(1, ranks=(4, 4)):
+            pass
+
+
+@spyre_config.patch(device_agnostic_cache=True)
+def test_a_graph_left_does_not_count_ok_when_its_child_hits_the_cache(monkeypatch):
+    """A cache hit skips codegen, so the report-only child returns without reporting."""
+    monkeypatch.setattr(spyre_inductor, "_spyre_inner_compile", lambda *a, **k: None)
+    monkeypatch.setattr(pp, "_fx_cache_key", lambda *a, **k: "g")
+    monkeypatch.setattr(pp, "_fx_cache_has", lambda key: False)
+    other = 1 - pp._owner("g", 2)
+    gm = _graph_with_outputs(((1,), torch.float32))
+    with pp.fork_inner_compiles(1, placeholders=True, ranks=(other, 2)) as pool:
+        spyre_inductor._spyre_inner_compile(gm, [])([])
+    assert (pool.submitted, pool.ok, pool.failed, pool.left) == (1, 0, 0, 1)
+
+
+@spyre_config.patch(device_agnostic_cache=False)
+def test_ranks_need_device_agnostic_keys(monkeypatch, caplog):
+    """Keys that hold the device index differ per rank, so no rank would compile a
+    graph the others wait for: the split is dropped."""
+    monkeypatch.setattr(spyre_inductor, "_spyre_inner_compile", lambda *a, **k: None)
+    monkeypatch.setattr(pp, "_fx_cache_holds", lambda *a, **k: False)
+    with pp.fork_inner_compiles(1, ranks=(0, 4)) as pool:
+        for i in range(4):
+            spyre_inductor._spyre_inner_compile(f"g{i}", [])
+    assert (pool.submitted, pool.left) == (4, 0)
+    assert "ranks=(0, 4) ignored" in caplog.text
+
+
+def _graph_with_collective():
+    g = torch.fx.Graph()
+    x = g.placeholder("x")
+    node = g.call_function(
+        torch.ops._c10d_functional.all_reduce.default, (x, "sum", "0")
+    )
+    node.meta["val"] = torch.empty(4)
+    g.output((node,))
+    return torch.fx.GraphModule(torch.nn.Module(), g)
+
+
+def _graph_calling_a_collective_subgraph():
+    g = torch.fx.Graph()
+    x = g.placeholder("x")
+    body = g.get_attr("body")
+    g.output(
+        (g.call_function(torch.ops.higher_order.invoke_subgraph, (body, "body", x)),)
+    )
+    return torch.fx.GraphModule({"body": _graph_with_collective()}, g)
+
+
+@spyre_config.patch(device_agnostic_cache=True)
+@pytest.mark.parametrize("owner", [True, False])
+@pytest.mark.parametrize(
+    "graph", [_graph_with_collective, _graph_calling_a_collective_subgraph]
+)
+def test_ranks_never_run_a_cached_graph_with_a_collective_in_the_pool(
+    monkeypatch, owner, graph
+):
+    """Whether another rank has written the entry yet varies by rank; run on one rank,
+    the graph would run its collective there while the others run stand-ins. Its
+    stand-in needs no child, so a warm start forks nothing."""
+    calls = []
+    monkeypatch.setattr(
+        spyre_inductor, "_spyre_inner_compile", lambda *a, **k: calls.append(1)
+    )
+    monkeypatch.setattr(pp, "_fx_cache_key", lambda *a, **k: "k")
+    monkeypatch.setattr(pp, "_fx_cache_has", lambda key: True)
+    rank = pp._owner("k", 2) if owner else 1 - pp._owner("k", 2)
+    with pp.fork_inner_compiles(1, ranks=(rank, 2)) as pool:
+        out = spyre_inductor._spyre_inner_compile(graph(), [])
+        plain = spyre_inductor._spyre_inner_compile(
+            _graph_with_outputs(((1,), torch.float32)), []
+        )
+    # A graph without a collective is loaded from any entry, as without ranks.
+    assert plain is None and calls == [1]
+    assert isinstance(out, pp._StandIn)
+    assert (pool.submitted, pool.deferred, pool.left) == (0, 1, 0)
+
+
+@pytest.mark.parametrize("agnostic", [True, False])
+def test_without_ranks_shared_keys_compile_a_cached_collective_in_a_child(
+    monkeypatch, agnostic
+):
+    """Device-agnostic keys are shared by the ranks as under ranks; the child shows in
+    pool.submitted, so a caller keeping the graphs of a pool that submitted nothing
+    does not keep this stand-in."""
+    monkeypatch.setattr(spyre_inductor, "_spyre_inner_compile", lambda *a, **k: "real")
+    monkeypatch.setattr(pp, "_fx_cache_holds", lambda *a, **k: True)
+    with spyre_config.patch(device_agnostic_cache=agnostic):
+        with pp.fork_inner_compiles(1) as pool:
+            out = spyre_inductor._spyre_inner_compile(_graph_with_collective(), [])
+    if agnostic:
+        assert isinstance(out, pp._StandIn) and pool.submitted == 1
+    else:
+        assert out == "real" and pool.submitted == 0
+    assert pool.deferred == 0
+
+
+def test_an_in_flight_temp_file_is_not_a_cache_entry(monkeypatch, tmp_path):
+    from torch._inductor.codecache import FxGraphCache
+
+    monkeypatch.setattr(
+        FxGraphCache, "_get_tmp_dir_for_key", lambda key: str(tmp_path / key)
+    )
+    (tmp_path / "k").mkdir()
+    (tmp_path / "k" / ".123.456.tmp").write_text("")
+    assert not pp._fx_cache_has("k")
+    (tmp_path / "k" / "entry").write_text("")
+    assert pp._fx_cache_has("k")
