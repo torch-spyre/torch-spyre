@@ -16,8 +16,8 @@ import heapq
 from dataclasses import dataclass, field, replace
 from typing import Optional, Callable
 
+from torch_spyre._inductor.optimizer.graph import Box
 from torch_spyre._inductor.scratchpad.plan_solver import (
-    LifetimeBoundBuffer,
     MemoryPlanSolver,
     _check_in_place_relationships,
 )
@@ -38,9 +38,9 @@ class Gap:
 
 
 def _topological_sort(
-    buffers: list[LifetimeBoundBuffer],
-    f: Callable[[LifetimeBoundBuffer], float] = lambda b: 0,
-) -> list[LifetimeBoundBuffer]:
+    buffers: list[Box],
+    f: Callable[[Box], float] = lambda b: 0,
+) -> list[Box]:
     """Topological sort via Kahn's algorithm; ties broken by (f, original_index)."""
     name_to_idx = {b.name: i for i, b in enumerate(buffers)}
     in_degree = [0] * len(buffers)
@@ -62,7 +62,7 @@ def _topological_sort(
         if in_degree[i] == 0:
             heapq.heappush(heap, (f(buf), i))
 
-    result: list[LifetimeBoundBuffer] = []
+    result: list[Box] = []
     while heap:
         _, i = heapq.heappop(heap)
         result.append(buffers[i])
@@ -143,8 +143,8 @@ class FirstFitLayoutSolver(MemoryPlanSolver):
 
     def _build_gaps(
         self,
-        buffer: LifetimeBoundBuffer,
-        placed: list[LifetimeBoundBuffer],
+        buffer: Box,
+        placed: list[Box],
         *,
         reuse_in_place_parents: bool = True,
     ) -> list[Gap]:
@@ -202,7 +202,7 @@ class FirstFitLayoutSolver(MemoryPlanSolver):
                 return gap
         return None
 
-    def plan_layout(self, log_lx_usage: bool = False) -> list[LifetimeBoundBuffer]:
+    def plan_layout(self, log_lx_usage: bool = False) -> list[Box]:
         buffers = self.buffers
         if not buffers:
             return []
@@ -219,7 +219,7 @@ class FirstFitLayoutSolver(MemoryPlanSolver):
         ]
         parent_names = {p for b in buffers_filtered for p in b.in_place_parents}
 
-        def _sort_key(b: LifetimeBoundBuffer) -> tuple[float, int]:
+        def _sort_key(b: Box) -> tuple[float, int]:
             span = b.end_time - b.start_time
             discount = 0.25 * bool(b.in_place_parents) + 0.25 * (b.name in parent_names)
             # A buffer whose first use is a write (not first_use_is_read) also

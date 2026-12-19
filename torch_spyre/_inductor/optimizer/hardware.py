@@ -16,6 +16,12 @@
 
 from dataclasses import dataclass
 
+from torch._inductor.ir import Buffer, ComputedBuffer, Operation
+
+from torch_spyre._inductor.optimizer.nodes import ComputeNode, OpaqueNode, OpNode
+from torch_spyre._inductor.optimizer.steps import Restickify
+from torch_spyre._inductor.pass_utils import op_short_name
+
 
 @dataclass(frozen=True)
 class Hardware:
@@ -25,3 +31,18 @@ class Hardware:
 
 
 SPYRE_V1 = Hardware(name="spyre_v1")
+
+
+class OpFactory:
+    """Picks the graph class of each op of the program, by its IR type."""
+
+    def __init__(self, hardware: Hardware) -> None:
+        self.hardware = hardware
+
+    def box_class(self, op: Operation | Buffer) -> type[OpNode | Restickify]:
+        """The class of the box of ``op``'s output."""
+        if not isinstance(op, ComputedBuffer):
+            return OpaqueNode
+        if op_short_name(op) == "restickify":
+            return Restickify
+        return ComputeNode

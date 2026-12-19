@@ -35,7 +35,7 @@ from collections import Counter
 # Importing torch_spyre without torch currently sometimes fails.
 import torch  # noqa: F401
 
-from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
+from torch_spyre._inductor.optimizer.nodes import ComputeNode
 from torch_spyre._inductor.scratchpad.cooling_schedules import (
     ExponentialCoolingSchedule,
 )
@@ -49,24 +49,24 @@ from torch_spyre._inductor.scratchpad.utils import plot_buffers, quality_plot
 # op15 (by P, in-place); P, J, and Q are last read at op17 (by out, in-place onto
 # P), so the output reuses P's slot while its other inputs are still live.
 buffers = [
-    LifetimeBoundBuffer("A", 60, [0, 1, 2]),
-    LifetimeBoundBuffer("B", 30, [1, 3, 4]),
-    LifetimeBoundBuffer("C", 30, [2, 3, 5, 7, 13]),
-    LifetimeBoundBuffer("D", 30, [3, 4]),
-    LifetimeBoundBuffer("E", 30, [4, 5]),
-    LifetimeBoundBuffer("F", 60, [5, 6]),
-    LifetimeBoundBuffer("G", 30, [6, 7, 15]),
-    LifetimeBoundBuffer("H", 30, [7, 8]),
-    LifetimeBoundBuffer("I", 30, [8, 9, 10]),
-    LifetimeBoundBuffer("J", 15, [9, 11, 13, 16, 17]),
-    LifetimeBoundBuffer("K", 15, [10, 11, 12]),
-    LifetimeBoundBuffer("L", 15, [11, 12]),
-    LifetimeBoundBuffer("M", 15, [12, 13]),
-    LifetimeBoundBuffer("N", 30, [13, 14, 15]),
-    LifetimeBoundBuffer("O", 45, [14, 15]),
-    LifetimeBoundBuffer("P", 30, [15, 17], in_place_parents=["G", "N"]),
-    LifetimeBoundBuffer("Q", 75, [16, 17]),
-    LifetimeBoundBuffer("out", 30, [17], in_place_parents=["P"]),
+    ComputeNode("A", 60, [0, 1, 2]),
+    ComputeNode("B", 30, [1, 3, 4]),
+    ComputeNode("C", 30, [2, 3, 5, 7, 13]),
+    ComputeNode("D", 30, [3, 4]),
+    ComputeNode("E", 30, [4, 5]),
+    ComputeNode("F", 60, [5, 6]),
+    ComputeNode("G", 30, [6, 7, 15]),
+    ComputeNode("H", 30, [7, 8]),
+    ComputeNode("I", 30, [8, 9, 10]),
+    ComputeNode("J", 15, [9, 11, 13, 16, 17]),
+    ComputeNode("K", 15, [10, 11, 12]),
+    ComputeNode("L", 15, [11, 12]),
+    ComputeNode("M", 15, [12, 13]),
+    ComputeNode("N", 30, [13, 14, 15]),
+    ComputeNode("O", 45, [14, 15]),
+    ComputeNode("P", 30, [15, 17], in_place_parents=["G", "N"]),
+    ComputeNode("Q", 75, [16, 17]),
+    ComputeNode("out", 30, [17], in_place_parents=["P"]),
 ]
 
 CAPACITY = 120  # peak concurrent load; requires in-place reuse to fit all 17

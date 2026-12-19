@@ -31,8 +31,8 @@ This is test code: nothing under ``torch_spyre/`` may import it.
 from typing import Optional
 import math
 
+from torch_spyre._inductor.optimizer.graph import Box
 from torch_spyre._inductor.scratchpad.plan_solver import (
-    LifetimeBoundBuffer,
     check_in_place_parent_is_read,
 )
 
@@ -41,7 +41,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
 _INT64_MAX = 2**63 - 1
 
 
-def _quality_for(buf: LifetimeBoundBuffer, size: int) -> float:
+def _quality_for(buf: Box, size: int) -> float:
     """The :func:`buffer_quality` value ``buf`` would have at footprint ``size``.
 
     Factored out so a plan can re-score a buffer after :meth:`resize` without
@@ -51,7 +51,7 @@ def _quality_for(buf: LifetimeBoundBuffer, size: int) -> float:
     return (len(buf.uses) + (0.0 if buf.first_use_is_read else 0.5)) * size
 
 
-def buffer_quality(buf: LifetimeBoundBuffer) -> float:
+def buffer_quality(buf: Box) -> float:
     """The contribution buffer ``buf`` makes to a plan's :meth:`quality` when it
     is fully allocated below capacity.
 
@@ -72,7 +72,7 @@ def buffer_quality(buf: LifetimeBoundBuffer) -> float:
 class ReferencePermutationBasedLayoutSolver:
     """Shared state and interface for capacity-bounded allocation plans.
 
-    A plan places a set of :class:`LifetimeBoundBuffer` objects into a
+    A plan places a set of :class:`Box` objects into a
     fixed-capacity scratchpad following a *permutation*: an explicit allocation
     order given as a list of buffer indices. Buffer ``permutation[k]`` is
     allocated on top of every already-placed buffer whose lifetime overlaps it
@@ -114,7 +114,7 @@ class ReferencePermutationBasedLayoutSolver:
 
     def __init__(
         self,
-        buffers: list[LifetimeBoundBuffer],
+        buffers: list[Box],
         permutation: list[int],
         capacity: int,
         alignment: int = 128,
@@ -130,7 +130,7 @@ class ReferencePermutationBasedLayoutSolver:
         for i, buf in enumerate(buffers):
             if buf.size < 0:
                 raise ValueError(f"buffer {i}: size must be non-negative")
-            # LifetimeBoundBuffer deliberately allows empty uses (registration can
+            # Box deliberately allows empty uses (registration can
             # precede them), but a packer reads start_time/end_time off them.
             if not buf.uses:
                 raise ValueError("buffer uses must be non-empty")

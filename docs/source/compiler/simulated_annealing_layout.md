@@ -10,8 +10,8 @@ document exists.
 The solver's code lives in `torch_spyre/_inductor/scratchpad/`,
 which contains the following files.
 
-- **`plan_solver.py`** — the shared `LifetimeBoundBuffer`
-  data type and the `MemoryPlanSolver` ABC.
+- **`plan_solver.py`** — the `MemoryPlanSolver` ABC. The boxes it places
+  (`Box`, `ComputeNode`, `InputNode`) live in `torch_spyre/_inductor/optimizer/`.
 - **`torch_spyre/csrc/perm_layout_native.cpp`** — the core, and the only packer that ships. A
   *permutation* is an allocation order; `NativePermutationLayoutSolver` places each buffer on top of
   the earlier-placed buffers it overlaps in time (with in-place reuse) and re-places under
