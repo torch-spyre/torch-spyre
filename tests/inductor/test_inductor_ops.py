@@ -7713,16 +7713,14 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             },
         },
         # Eager bool bitwise_and_ and bitwise_or_, and the out= overloads, are
-        # what device-side isclose runs through (``test_isclose_eager``). The
-        # in-place target is ``a & a`` rather than ``a.clone()``: an eager
-        # device-to-device copy of a torch.bool tensor is wrong today (#6043).
+        # what device-side isclose runs through (``test_isclose_eager``).
         (
             "test_bitwise_and_eager",
             "test_eager_exact_binary_op_cpu",
         ): {
             "ops_dict": {
                 "out": lambda a, b: torch.bitwise_and(a, b, out=torch.empty_like(a)),
-                "inplace": lambda a, b: torch.bitwise_and(a, a).bitwise_and_(b),
+                "inplace": lambda a, b: a.clone().bitwise_and_(b),
             },
             "param_sets": {
                 "bool_256": (
@@ -7743,7 +7741,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             "ops_dict": {
                 "functional": torch.bitwise_or,
                 "out": lambda a, b: torch.bitwise_or(a, b, out=torch.empty_like(a)),
-                "inplace": lambda a, b: torch.bitwise_and(a, a).bitwise_or_(b),
+                "inplace": lambda a, b: a.clone().bitwise_or_(b),
             },
             "param_sets": {
                 "bool_256": (

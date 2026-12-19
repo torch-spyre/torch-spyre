@@ -77,12 +77,13 @@ test_suite_config:
         # ---------------------------------------------------------------------------
         # aten::index.Tensor — indirect read via tensor index
         # ---------------------------------------------------------------------------
-        # The assertEqual of two empty Spyre tensors runs torch.all on an empty isclose
-        # result; Spyre's all is amin(abs(x)), which raises on a zero-size dimension.
-        # https://github.com/torch-spyre/torch-spyre/issues/7134
+        # The assertEqual of two empty Spyre tensors compiles isclose eagerly, and work
+        # division of its zero-size output divides by a zero stride in
+        # validate_stick_dims. https://github.com/torch-spyre/torch-spyre/issues/7314
+        # Before that it failed later, in torch.all of the empty result (#7134).
         - names:
-            - TestIndexing::test_index  # issue 7134
-          mode: xfail  # xfail: reducing over zero-size dimension for reduction operation without identity
+            - TestIndexing::test_index  # issue 7314
+          mode: xfail  # xfail: ZeroDivisionError: integer modulo by zero
 
         # The indexed reads pass; the indexed write in validate_setting raises.
         # https://github.com/torch-spyre/torch-spyre/issues/692
@@ -254,7 +255,7 @@ test_suite_config:
         # The first error differs per dtype, so each dtype group has its own entry:
         #   float16 / float32 / int64 — index_select of a 0-d source raises "store
         #     value of unexpected type Constant"  (#7258)
-        #   bool — torch.bool from IEEE_INT32  (#4332)
+        #   bool — gather from a bool source, torch.bool from IEEE_INT32  (#7137)
         #   bfloat16 — copy_from_d2d storage_offset 1 in ref_index_select  (#7153)
         # @onlyNativeDeviceTypes: privateuse1 IS treated as native — collected on Spyre.
         # Upstream dtype coverage:
