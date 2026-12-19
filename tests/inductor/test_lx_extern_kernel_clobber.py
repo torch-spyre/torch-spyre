@@ -51,6 +51,7 @@ import torch
 
 import torch_spyre  # noqa: F401
 from torch._inductor.ir import ExternKernel
+from torch._inductor.utils import fresh_cache
 from torch_spyre._inductor.ir import SpyreEmptyFallback
 from torch_spyre._inductor.scratchpad import allocator as allocator_module
 from torch_spyre._inductor.scratchpad.allocator import (
@@ -302,7 +303,10 @@ def test_buffer_stays_in_lx_across_a_dtype_view(view_marked_safe):
     torch._dynamo.reset()
     u = torch.compile(lambda k: stateless_uniform(k, cols), dynamic=False)(keys).cpu()
     view = torch.ops.aten.view.dtype
+    # The mark is not in the cache key, so a cache hit would skip the LX pass. A
+    # fresh cache, not force_disable_caches: CI's environment overrides that.
     with (
+        fresh_cache(),
         patch.object(view, "_spyre_lx_safe", view_marked_safe),
         patch.object(
             lx_context_switching,
