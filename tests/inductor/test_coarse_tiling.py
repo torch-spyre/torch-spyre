@@ -113,11 +113,13 @@ from torch_spyre._inductor.scratchpad.coarse_tiling import (
     try_resolve_tile_axis_loop_vars,
 )
 from torch_spyre._inductor.scratchpad.plan_solver import (
-    CoreDivisionAndTiling,
     CoreDivisionBuffer,
+    ceil_div,
+)
+from torch_spyre._inductor.optimizer.tiling import (
+    CoreDivisionAndTiling,
     TileAxis,
     TileSpec,
-    ceil_div,
 )
 from torch_spyre._inductor.op_spec import LoopSpec, OpSpec, TensorArg, UnimplementedOp
 from torch_spyre._inductor.fusion import spyre_fuse_nodes
@@ -7062,9 +7064,9 @@ class TestPredictFrame(unittest.TestCase):
             _uneven_tile_sizes,
         )
         from torch_spyre._inductor.scratchpad.plan_solver import (
-            CoreDivisionAndTiling,
             CoreDivisionBuffer,
         )
+        from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 
         op = self._reading_rows((10, 64), held=12, name="sized")
         even, uneven = (TileSpec((TileAxis(0, count),)) for count in (2, 3))
@@ -8868,9 +8870,9 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         from torch_spyre._inductor.scratchpad import utils as utils_module
         from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
         from torch_spyre._inductor.scratchpad.plan_solver import (
-            CoreDivisionAndTiling,
             _check_in_place_relationships,
         )
+        from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 
         ops = [
             _LoopOp("carry"),

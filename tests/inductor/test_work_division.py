@@ -89,7 +89,6 @@ from torch_spyre._inductor.scratchpad import coarse_tiling as coarse_tiling_modu
 from torch_spyre._inductor.scratchpad import lx_relayout
 from torch_spyre._inductor.scratchpad.allocator import (
     CoOptimizingAllocator,
-    CoreDivisionAndTiling,
     ScratchpadAllocator,
 )
 from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
@@ -101,6 +100,9 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionBuffer,
     CoreDivisionLayoutSolver,
     LifetimeBoundBuffer,
+)
+from torch_spyre._inductor.optimizer.tiling import (
+    CoreDivisionAndTiling,
     TileAxis,
     TileSpec,
 )

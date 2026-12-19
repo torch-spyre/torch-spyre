@@ -54,9 +54,9 @@ from __future__ import annotations
 from cooptimization_capture_loader import CapturedGraph
 from torch_spyre._inductor.scratchpad.plan_solver import (
     BufferType,
-    CoreDivisionAndTiling,
     CoreDivisionBuffer,
 )
+from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 
 _SIZE = 65536  # bytes; a plausible per-buffer footprint (mirrors capture scale)
 

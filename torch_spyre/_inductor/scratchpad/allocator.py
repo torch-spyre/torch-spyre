@@ -47,6 +47,7 @@ from torch_spyre._inductor.pass_utils import (
     commit_iteration_space_ownership,
     concretize_expr,
     indirect_info_from_op,
+    is_cpu_host_buffer,
     iteration_space_from_op,
     op_read_writes,
     origin_in_graph,
@@ -83,18 +84,20 @@ from torch_spyre._inductor.work_division_constraints import (
 from torch_spyre._inductor.scratchpad.plan_solver import (
     ceil_div,
     cost_expr_record,
-    CoreDivisionAndTiling,
     CoreDivisionBuffer,
     CoreDivisionLayoutSolver,
     LifetimeBoundBuffer,
     MemoryPlanSolver,
     SolveError,
-    TileSpec,
     BufferType,
     RelayoutCopyBuffer,
-    TileAxis,
     build_relayout_copy,
     relayout_copy_name,
+)
+from torch_spyre._inductor.optimizer.tiling import (
+    CoreDivisionAndTiling,
+    TileAxis,
+    TileSpec,
 )
 from torch_spyre._inductor.scratchpad.residency_rules import buffer_residency_reason
 from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
@@ -146,10 +149,11 @@ from torch_spyre._inductor.scratchpad.coarse_tiling import (
 from torch_spyre._inductor.ir import FixedTiledLayout, SpyreEmptyFallback
 from torch_spyre._inductor.constants import (
     BATCH_MATMUL_FP8_OP,
-    DEVICE_NAME,
     KEEP_BY_INDEX_OP,
     MASK_BY_INDEX_OP,
     POOL_OPS,
+    SPYRE_LX_ALLOCATION_GRANULARITY_BYTES,
+    SPYRE_LX_BYTES,
 )
 
 from torch_spyre._inductor import config, timing_recorder
@@ -241,12 +245,12 @@ logger = get_inductor_logger("scratchpad.allocator")
 # reintroducing the ownership mismatch of issue #3222 (Torch would read the new
 # name while the backend kept defaulting the old one).  These constants define
 # the fixed part of that contract.
-_LX_PHYSICAL_CAPACITY_BYTES = 2 << 20
+_LX_PHYSICAL_CAPACITY_BYTES = SPYRE_LX_BYTES
 _LX_PROGRAM_DEBUG_RESERVATION_BYTES = 64 << 10
 _LX_TRACKER_CAPACITY_BYTES = (
     _LX_PHYSICAL_CAPACITY_BYTES - _LX_PROGRAM_DEBUG_RESERVATION_BYTES
 )
-_LX_ALLOCATION_GRANULARITY_BYTES = 128
+_LX_ALLOCATION_GRANULARITY_BYTES = SPYRE_LX_ALLOCATION_GRANULARITY_BYTES
 
 
 def _handoff_child_start(name: str, live_ranges: Mapping[str, tuple[int, int]]) -> int:
@@ -2356,19 +2360,6 @@ def _lx_planning_size() -> int:
     return round_up_to_alignment(frontend_reservation, _LX_ALLOCATION_GRANULARITY_BYTES)
 
 
-def _is_cpu_host_buffer(op: Operation) -> bool:
-    """True for a ComputedBuffer that is not on the Spyre device.
-
-    CPU/host buffers participate in the joint division map (as producers or
-    consumers in the slicing-match) but never reside in LX and are never
-    re-sliced, so they keep their committed division.
-    """
-    if not isinstance(op, ComputedBuffer):
-        return False
-    layout = op.maybe_get_layout()
-    return layout is None or layout.device.type != DEVICE_NAME
-
-
 def _is_windowed_pool(op: Operation) -> bool:
     """True for a windowed pool (avgpoolfwd) reduction op.
 
@@ -2571,7 +2562,7 @@ class _DivisionPins:
         )
 
     def reason(self, op: Operation) -> Optional[str]:
-        if _is_cpu_host_buffer(op):
+        if is_cpu_host_buffer(op):
             return "cpu/host buffer"
         if op.name in self._offset_mutation_ops:
             return "offset mutation forward closure"
