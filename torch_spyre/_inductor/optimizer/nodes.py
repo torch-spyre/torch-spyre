@@ -14,14 +14,39 @@
 
 """The program's ops as graph nodes. Each node is the box of the op's output."""
 
-from dataclasses import dataclass
-from typing import ClassVar
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any, ClassVar, TypeVar
 
+from sympy import Symbol
 from torch._inductor.ir import Buffer, ComputedBuffer, Operation, Reduction
 
 from torch_spyre._inductor.constants import BATCH_MATMUL_FP8_OP, BATCH_MATMUL_OP
 from torch_spyre._inductor.optimizer.flags import Restriction
 from torch_spyre._inductor.optimizer.graph import Box
+from torch_spyre._inductor.pass_utils import (
+    indirect_forbidden_split_syms,
+    indirect_index_entry_stick_sizes,
+)
+
+_T = TypeVar("_T")
+
+
+def derived(derive: Callable[[], _T]) -> _T | Exception:
+    """What ``derive`` finds, or the exception it raises. A rule that reads the
+    field raises it then, when the function the rule replaced did, so making a
+    node never raises where the old order did not."""
+    try:
+        return derive()
+    except Exception as error:  # noqa: BLE001 -- re-raised by the rule
+        return error
+
+
+def known(value: _T | Exception) -> _T:
+    """A ``derived`` field's value; raises the exception deriving it raised."""
+    if isinstance(value, Exception):
+        raise value
+    return value
 
 
 @dataclass
@@ -45,13 +70,38 @@ class ComputeNode(OpNode):
     """An op that runs as a Spyre kernel (a ``ComputedBuffer``)."""
 
     RESTRICTIONS: ClassVar[Restriction] = (
-        Restriction.PADDED_REDUCTION_UNSPLIT | Restriction.QFP8WT_UNSPLIT
+        Restriction.PADDED_REDUCTION_UNSPLIT
+        | Restriction.QFP8WT_UNSPLIT
+        | Restriction.INDIRECT_ACCESS
+    )
+
+    # Set from the op's IR by ``OpFactory.make``, each as ``derived`` returns it.
+    # The iteration vars an indirect access keeps on one core: a shared table's
+    # data dims and a partial index stick's entry dim.
+    indirect_unsplit: frozenset[Symbol] | Exception = field(
+        default=frozenset(), kw_only=True
+    )
+    # Elements per index stick of each index entry dim that divides by entries.
+    index_entry_stick_sizes: dict[Symbol, int] | Exception = field(
+        default_factory=dict, kw_only=True
     )
 
     @classmethod
     def matches(cls, op: Operation | Buffer) -> bool:
         """Whether ``op`` is of this class's kind."""
         return isinstance(op, ComputedBuffer)
+
+    @classmethod
+    def fields_from_ir(cls, op: ComputedBuffer) -> dict[str, Any]:
+        """The fields ``op``'s IR sets, for ``OpFactory.make``."""
+        return {
+            "indirect_unsplit": derived(
+                lambda: frozenset(indirect_forbidden_split_syms(op))
+            ),
+            "index_entry_stick_sizes": derived(
+                lambda: indirect_index_entry_stick_sizes(op)
+            ),
+        }
 
 
 @dataclass
