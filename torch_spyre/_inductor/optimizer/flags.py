@@ -23,3 +23,13 @@ class Restriction(Flag):
 
     PADDED_REDUCTION_UNSPLIT = auto()  # a padded reduction stick var stays on one
     # core
+    ENCODED_K_UNSPLIT = auto()  # K stays unsplit when a port is QFP8WT or
+    # STAGGERED_EA
+
+
+class PortFact(Flag):
+    """What is special about the tensor behind one operand."""
+
+    QFP8WT = auto()  # the tensor is QFP8WT (a 2x64 stick)
+    STAGGERED_EA = auto()  # FP32_TO_DL16 or DL16_TO_FP32: elements reordered in a
+    # stick

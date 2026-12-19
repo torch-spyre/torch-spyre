@@ -27,8 +27,9 @@ from torch._inductor.ir import ComputedBuffer
 from torch_spyre._inductor.optimizer.division_frame import (
     ConstraintResult,
     DivisionFrame,
+    port_facts,
 )
-from torch_spyre._inductor.optimizer.flags import Restriction
+from torch_spyre._inductor.optimizer.flags import PortFact, Restriction
 from torch_spyre._inductor.optimizer.hardware import SPYRE_V1, OpFactory
 from torch_spyre._inductor.optimizer.nodes import OpNode
 from torch_spyre._inductor.optimizer.steps import Restickify
@@ -57,8 +58,31 @@ def coordinate_mask_blocked_vars(
     )
 
 
+def qfp8wt_matmul_k_split_domains(
+    node: OpNode | Restickify, frame: DivisionFrame
+) -> ConstraintResult:
+    """Restrict reduction K to split=1 when a port is QFP8WT or staggered-EA.
+
+    Splitting K would require partial-sum accumulation across cores, which the
+    QFP8WT matmul kernel does not support.
+
+    The same restriction applies when an operand carries a staggered EA
+    (``FP32_TO_DL16`` / ``DL16_TO_FP32``): those layouts reorder elements
+    *within a stick* along the contraction (K) axis, so a K-split hands each
+    core a strided slice of the staggered operand that the matmul's K-fast
+    cohort accumulation mis-addresses -- silent wrong results.
+    """
+    encoded = PortFact.QFP8WT | PortFact.STAGGERED_EA
+    if not any(port_facts(td) & encoded for td in frame.ports()):
+        return ConstraintResult()
+    return ConstraintResult(
+        allowed_splits={v: frozenset({1}) for v in frame.reduction_vars}
+    )
+
+
 SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.PADDED_REDUCTION_UNSPLIT: coordinate_mask_blocked_vars,
+    Restriction.ENCODED_K_UNSPLIT: qfp8wt_matmul_k_split_domains,
 }
 
 

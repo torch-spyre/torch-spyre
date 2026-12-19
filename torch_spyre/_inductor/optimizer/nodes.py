@@ -17,6 +17,9 @@
 from dataclasses import dataclass
 from typing import ClassVar
 
+from torch._inductor.ir import Buffer, ComputedBuffer, Operation, Reduction
+
+from torch_spyre._inductor.constants import BATCH_MATMUL_FP8_OP, BATCH_MATMUL_OP
 from torch_spyre._inductor.optimizer.flags import Restriction
 from torch_spyre._inductor.optimizer.graph import Box
 
@@ -43,8 +46,35 @@ class ComputeNode(OpNode):
 
     RESTRICTIONS: ClassVar[Restriction] = Restriction.PADDED_REDUCTION_UNSPLIT
 
+    @classmethod
+    def matches(cls, op: Operation | Buffer) -> bool:
+        """Whether ``op`` is of this class's kind."""
+        return isinstance(op, ComputedBuffer)
+
+
+@dataclass
+class MatmulNode(ComputeNode):
+    """A batched matmul: a reduction over K."""
+
+    RESTRICTIONS: ClassVar[Restriction] = (
+        ComputeNode.RESTRICTIONS | Restriction.ENCODED_K_UNSPLIT
+    )
+
+    @classmethod
+    def matches(cls, op: Operation | Buffer) -> bool:
+        return (
+            isinstance(op, ComputedBuffer)
+            and isinstance(op.data, Reduction)
+            and op.data.reduction_type in (BATCH_MATMUL_OP, BATCH_MATMUL_FP8_OP)
+        )
+
 
 @dataclass
 class OpaqueNode(OpNode):
     """An op that is no ``ComputedBuffer`` (an extern kernel, a fallback): the
     solve has no kernel to divide, and its output has no device size."""
+
+
+#: The kinds of compute op with rules of their own, each a ``ComputeNode``
+#: subclass. No op matches two of them.
+COMPUTE_KINDS: tuple[type[ComputeNode], ...] = (MatmulNode,)

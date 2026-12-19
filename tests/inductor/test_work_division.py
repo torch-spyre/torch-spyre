@@ -20,8 +20,10 @@ root, include tests/inductor in PYTHONPATH.
 """
 
 import dataclasses
+import functools
 import itertools
 import math
+import operator
 import unittest
 from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
@@ -104,7 +106,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import CoreDivisionLayoutSolve
 from torch_spyre._inductor.optimizer import rules as rules_module
 from torch_spyre._inductor.optimizer.flags import Restriction
 from torch_spyre._inductor.optimizer.hardware import SPYRE_V1, OpFactory
-from torch_spyre._inductor.optimizer.nodes import ComputeNode, OpaqueNode
+from torch_spyre._inductor.optimizer.nodes import ComputeNode, MatmulNode, OpaqueNode
 from torch_spyre._inductor.optimizer.steps import Restickify
 from torch_spyre._inductor.optimizer.tiling import (
     CoreDivisionAndTiling,
@@ -165,7 +167,6 @@ from torch_spyre._inductor.work_division_constraints import (
     overlapping_window_split_domains,
     padded_conv_spatial_blocked_vars,
     padded_pool_spatial_blocked_vars,
-    qfp8wt_matmul_k_split_domains,
     qfp8wt_split_domains,
     reduction_window_blocked_vars,
     restickify_padding_blocked_vars,
@@ -3710,7 +3711,8 @@ class TestQfp8wtConstraints(unittest.TestCase):
             it_space={b: 4, m: 8, n: 128, k: 64},
             reduction_vars=[k],
         )
-        result = qfp8wt_matmul_k_split_domains(ctx)
+        self.assertIsInstance(rules_module.node_for_op(op), MatmulNode)
+        result = _rule_result(Restriction.ENCODED_K_UNSPLIT, ctx)
         self.assertEqual(result.allowed_splits, {k: frozenset({1})})
 
     def test_matmul_k_unrestricted_for_plain_batchmatmul(self):
@@ -3734,7 +3736,32 @@ class TestQfp8wtConstraints(unittest.TestCase):
             it_space={b: 4, m: 8, n: 128, k: 64},
             reduction_vars=[k],
         )
-        result = qfp8wt_matmul_k_split_domains(ctx)
+        result = _rule_result(Restriction.ENCODED_K_UNSPLIT, ctx)
+        self.assertEqual(result.allowed_splits, {})
+
+    def test_matmul_k_unrestricted_for_a_non_matmul_with_a_qfp8wt_port(self):
+        """Only the matmul class carries the rule: a reduction of another kind
+        keeps its K splittable with a QFP8WT operand, as before."""
+        b, m, k = _isym("b"), _isym("m"), _isym("k")
+        op = _computed_buffer(
+            (4, 8), name="sum_out", reduction_type="sum", reduction_ranges=(64,)
+        )
+        ctx = _make_context(
+            op,
+            _tensor_dep("sum_out", (4, 8), (b, m)),
+            input_tds=[
+                _tensor_dep(
+                    "qin",
+                    (4, 8, 64),
+                    (b, m, k),
+                    element_arrangement=ElementArrangement.QFP8WT,
+                )
+            ],
+            it_space={b: 4, m: 8, k: 64},
+            reduction_vars=[k],
+        )
+        self.assertIs(type(rules_module.node_for_op(op)), ComputeNode)
+        result = _rule_result(Restriction.ENCODED_K_UNSPLIT, ctx)
         self.assertEqual(result.allowed_splits, {})
 
 
@@ -3750,10 +3777,16 @@ class TestCollectWorkDivisionConstraints(unittest.TestCase):
             Restriction.PADDED_REDUCTION_UNSPLIT,
             "conv_spatial_blocked_vars",
             "qfp8wt_split_domains",
-            "qfp8wt_matmul_k_split_domains",
+            Restriction.ENCODED_K_UNSPLIT,
             "indirect_access_split_domains",
         )
         with ExitStack() as stack:
+            # The placeholder is a pointwise op: let its class carry the rules
+            # this test stands in for, and no other.
+            every = functools.reduce(
+                operator.or_, (rule for rule in rules if isinstance(rule, Restriction))
+            )
+            stack.enter_context(patch.object(ComputeNode, "RESTRICTIONS", every))
             for rule, result in zip(rules, results):
                 if isinstance(rule, Restriction):
                     stack.enter_context(
