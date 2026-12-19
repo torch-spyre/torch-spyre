@@ -20,6 +20,23 @@ See the [Documentation Contributor Guide](./docs/README.md) for details.
 Building this project currently requires a development build of the IBM Spyre Software Stack.
 Internal build instructions are available to IBM employees through internal documentation channels.
 
+### OR-Tools on s390x and ppc64le
+
+torch-spyre depends on [OR-Tools](https://pypi.org/project/ortools/) (`ortools>=9.0`) on every
+architecture: the default LX layout solver uses its CP-SAT solver, and a default compile fails
+without it. PyPI publishes no OR-Tools wheel for s390x or ppc64le, and no source distribution,
+so on those two architectures it cannot be resolved from PyPI.
+
+Install OR-Tools before torch-spyre, either from a package index that provides a wheel for your
+platform or from a wheel you build following the
+[OR-Tools source build instructions](https://developers.google.com/optimization/install/python/source_linux)
+(s390x support is under review upstream in
+[google/or-tools#5373](https://github.com/google/or-tools/pull/5373)). pip then accepts the
+installed `ortools` for torch-spyre's requirement. `uv sync` from this repository's `uv.lock`
+pins the PyPI release, which has no wheel for these architectures, and by default removes
+packages the lock does not install; add `--inexact --no-install-package ortools` to keep the
+`ortools` you installed.
+
 ## How to Try It Out
 
 Non-interactive, simple script:
