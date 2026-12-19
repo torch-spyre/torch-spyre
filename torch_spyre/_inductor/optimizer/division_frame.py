@@ -88,6 +88,11 @@ def port_facts(td: "TensorDep") -> PortFact:
     return facts
 
 
+def has_qfp8wt_tensor(tds: "list[TensorDep]") -> bool:
+    """True if any tensor carries the QFP8WT (2D stick) element arrangement."""
+    return any(PortFact.QFP8WT in port_facts(td) for td in tds)
+
+
 def merge_constraint_results(
     op_name: str,
     results: Iterable[tuple[str, ConstraintResult]],

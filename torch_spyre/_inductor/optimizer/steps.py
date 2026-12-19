@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from torch._inductor.ir import ComputedBuffer
 
     from torch_spyre._inductor.ir import FixedTiledLayout
+    from torch_spyre._inductor.optimizer.nodes import CoarseTileLocal
     from torch_spyre._inductor.scratchpad.lx_relayout import RelayoutCandidate
 
 
@@ -53,6 +54,7 @@ class Restickify(Step):
         | Restriction.RESTICKIFY_PADDING_UNSPLIT
         | Restriction.OVERLAPPING_WINDOW
         | Restriction.DIRECT_READ_SOURCE_STICKS
+        | Restriction.COARSE_TILE_LOCAL_UNSPLIT
     )
 
     # The graph-input read the restickify may turn into, as on a
@@ -61,13 +63,24 @@ class Restickify(Step):
     direct_read: "tuple[MemoryDep, FixedTiledLayout] | None" = field(
         default=None, kw_only=True
     )
+    # The dims its coarse-tile loops tile, as on a ``ComputeNode``.
+    coarse_tile_local: "CoarseTileLocal | Exception | None" = field(
+        default=None, kw_only=True
+    )
 
     @classmethod
     def fields_from_ir(cls, op: "ComputedBuffer") -> dict[str, Any]:
         """The fields ``op``'s IR sets, for ``OpFactory.make``."""
-        from torch_spyre._inductor.optimizer.nodes import direct_read_of
+        from torch_spyre._inductor.optimizer.nodes import (
+            coarse_tile_local_of,
+            derived,
+            direct_read_of,
+        )
 
-        return {"direct_read": direct_read_of(op)}
+        return {
+            "direct_read": direct_read_of(op),
+            "coarse_tile_local": derived(lambda: coarse_tile_local_of(op)),
+        }
 
 
 class RelayoutCharge(sympy.Function):

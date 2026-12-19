@@ -27,7 +27,7 @@ import operator
 import unittest
 from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
-from typing import NamedTuple
+from typing import Any, NamedTuple
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -105,13 +105,23 @@ from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
 )
 from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
 from torch_spyre._inductor.scratchpad.plan_solver import CoreDivisionLayoutSolver
+from torch_spyre._inductor.loop_facts import JOINT_TILING_AND_DIVISION_ATTR
 from torch_spyre._inductor.optimizer import rules as rules_module
-from torch_spyre._inductor.optimizer.rules import overlapping_coordinate_extents
+from torch_spyre._inductor.optimizer.division_frame import (
+    ConstraintResult,
+    DivisionFrame,
+)
+from torch_spyre._inductor.optimizer.rules import (
+    constraints_for_op,
+    overlapping_coordinate_extents,
+)
 from torch_spyre._inductor.optimizer.flags import Restriction
 from torch_spyre._inductor.optimizer.hardware import SPYRE_V1, OpFactory
 from torch_spyre._inductor.optimizer.nodes import (
     COMPUTE_KINDS,
+    CoarseTileLocal,
     ComputeNode,
+    coarse_tile_local_of,
     KeepByIndexNode,
     MatmulNode,
     OpaqueNode,
@@ -165,13 +175,6 @@ from torch_spyre._inductor.padding import (
     carry_input_padding,
 )
 from torch_spyre._inductor.loop_node import flat_view
-from torch_spyre._inductor.work_division_constraints import (
-    JOINT_TILING_AND_DIVISION_ATTR,
-    ConstraintResult,
-    WorkDivConstraintContext,
-    coarse_tile_local_dim_split_domains,
-    collect_work_division_constraints,
-)
 from torch_spyre._inductor.wsr.enumerate_tilings import (
     TilingSpace,
     build_tiling_space,
@@ -1003,6 +1006,18 @@ class TestServedReadsGate(unittest.TestCase):
         )
 
 
+@dataclasses.dataclass(kw_only=True)
+class _OpFrame(DivisionFrame):
+    """A frame with the op it judges, which the tests pass around together."""
+
+    op: Any
+
+
+def _constraints(ctx):
+    """Every rule of ``ctx.op``'s class in ``ctx``, merged."""
+    return constraints_for_op(ctx.op, ctx)
+
+
 def _make_context(
     op,
     output_td,
@@ -1014,7 +1029,7 @@ def _make_context(
     committed_splits=None,
 ):
     it_space = it_space or {}
-    return WorkDivConstraintContext(
+    return _OpFrame(
         op=op,
         it_space=it_space,
         it_space_adjusted=it_space_adjusted
@@ -1036,9 +1051,7 @@ class TestPlainReductionKSplitDomains(unittest.TestCase):
         for kind in ("sum", "max", "min", "mean", "prod", "exx2"):
             with self.subTest(kind=kind):
                 op = _computed_buffer((128,), name="plain_reduce", reduction_type=kind)
-                result = collect_work_division_constraints(
-                    _make_context(op, output, reduction_vars=(k,))
-                )
+                result = _constraints(_make_context(op, output, reduction_vars=(k,)))
                 self.assertNotIn(k, result.allowed_splits)
 
     def test_structured_reductions_keep_their_own_combine_rules(self):
@@ -1064,7 +1077,7 @@ class TestPlainReductionKSplitDomains(unittest.TestCase):
             with self.subTest(kind=kind):
                 op = _computed_buffer((128,), name="plain_reduce", reduction_type=kind)
                 context = _make_context(op, output, reduction_vars=(k, r))
-                result = collect_work_division_constraints(context)
+                result = _constraints(context)
                 self.assertEqual(
                     result.allowed_splits,
                     {k: frozenset({1}), r: frozenset({1})},
@@ -1073,7 +1086,7 @@ class TestPlainReductionKSplitDomains(unittest.TestCase):
                 # silently re-enable an unsafe partial reduction.
                 context.committed_splits = {k: 2}
                 with self.assertRaisesRegex(Unsupported, "memory-span"):
-                    collect_work_division_constraints(context)
+                    _constraints(context)
 
     def test_ring_reduction_splits_only_its_shard_dim(self):
         m, k, r = (_isym(name) for name in ("m", "k", "r"))
@@ -1289,7 +1302,7 @@ class TestOverlappingWindowSplitDomains(unittest.TestCase):
 
     def test_collected_with_the_other_constraints(self):
         ctx, k = self._unfold_sum_context()
-        result = collect_work_division_constraints(ctx)
+        result = _constraints(ctx)
         self.assertEqual(result.allowed_splits[k], frozenset({2, 4}))
 
     def test_reduced_window_pins_the_outer_window_index(self):
@@ -1346,7 +1359,7 @@ class TestOverlappingWindowSplitDomains(unittest.TestCase):
         self.assertEqual(domains[w], frozenset({8}))
         # Single-axis K-splits are now supported for plain reductions, so
         # both the whole-window and split-K choices remain legal.
-        collected = collect_work_division_constraints(ctx).allowed_splits
+        collected = _constraints(ctx).allowed_splits
         self.assertEqual(collected[k], frozenset({1, 3}))
         self.assertEqual(collected[w], frozenset({8}))
 
@@ -1941,7 +1954,7 @@ class TestWorkDivisionContextPadding(unittest.TestCase):
                 ("collect_tensor_deps", ([x], out)),
                 ("op_read_writes", rw),
                 ("get_mem_deps_from_rw", []),
-                ("collect_work_division_constraints", ConstraintResult()),
+                ("constraints_for_op", ConstraintResult()),
             ]:
                 stack.enter_context(
                     patch(
@@ -2024,7 +2037,7 @@ class TestMatMulCostModelUsesPadding(unittest.TestCase):
                 ("op_read_writes", rw),
                 ("get_mem_deps_from_rw", []),
                 ("_apply_input_layout_overrides", []),
-                ("collect_work_division_constraints", ConstraintResult()),
+                ("constraints_for_op", ConstraintResult()),
                 ("work_division_transport_indexes", None),
             ]:
                 stack.enter_context(
@@ -2079,7 +2092,7 @@ class TestWorkDivisionCandidates(unittest.TestCase):
                 return_value=({x: 8}, {}),
             ),
             patch(
-                "torch_spyre._inductor.work_division.collect_work_division_constraints",
+                "torch_spyre._inductor.work_division.constraints_for_op",
                 return_value=ConstraintResult(allowed_splits={x: frozenset({1, 2, 4})}),
             ),
         ):
@@ -2112,7 +2125,7 @@ class TestWorkDivisionCandidates(unittest.TestCase):
                 return_value=({x: 8}, {}),
             ),
             patch(
-                "torch_spyre._inductor.work_division.collect_work_division_constraints",
+                "torch_spyre._inductor.work_division.constraints_for_op",
                 return_value=ConstraintResult(allowed_splits={x: frozenset({1, 2})}),
             ),
         ):
@@ -2202,7 +2215,7 @@ class _CandidateCase:
                 {"return_value": (self.it_space_adjusted, self.stick_vars)},
             ),
             (
-                "collect_work_division_constraints",
+                "constraints_for_op",
                 {"return_value": self.constraints},
             ),
             ("must_split_vars", {"return_value": self.span_floors}),
@@ -2600,7 +2613,7 @@ class TestWorkDivisionSplitLegality(unittest.TestCase):
                 return_value=({x: 8}, {}),
             ),
             patch(
-                "torch_spyre._inductor.work_division.collect_work_division_constraints",
+                "torch_spyre._inductor.work_division.constraints_for_op",
                 return_value=ConstraintResult(allowed_splits={x: frozenset({2})}),
             ),
         ):
@@ -2633,7 +2646,7 @@ class TestWorkDivisionSplitLegality(unittest.TestCase):
                 return_value=({o: 8, r0: 8, r1: 8}, {}),
             ),
             patch(
-                "torch_spyre._inductor.work_division.collect_work_division_constraints",
+                "torch_spyre._inductor.work_division.constraints_for_op",
                 return_value=ConstraintResult(),
             ),
         ):
@@ -3147,7 +3160,7 @@ class TestCoordinateMaskBlockedVars(unittest.TestCase):
         with self.assertRaisesRegex(
             Unsupported, r"blocked dim.*\(coordinate_mask_blocked_vars\)"
         ):
-            collect_work_division_constraints(ctx)
+            _constraints(ctx)
 
 
 class TestConvSpatialBlockedVars(unittest.TestCase):
@@ -3212,7 +3225,7 @@ class TestConvSpatialBlockedVars(unittest.TestCase):
             patch(self._PATCH_TARGET, return_value=rw),
             self.assertRaisesRegex(Unsupported, "blocked dim"),
         ):
-            collect_work_division_constraints(ctx)
+            _constraints(ctx)
 
     def test_blocked_spatial_dims_are_not_distributed(self):
         mb, out, i, j = (_isym(name) for name in ("mb", "out", "i", "j"))
@@ -3515,7 +3528,7 @@ class TestFinalMappingConstraints(unittest.TestCase):
         rw.writes = [MagicMock(ranges=(mb, out, i, j))]
 
         with patch(TestConvSpatialBlockedVars._PATCH_TARGET, return_value=rw):
-            result = collect_work_division_constraints(ctx)
+            result = _constraints(ctx)
 
         self.assertEqual(result.blocked, {i, j, ki})
 
@@ -3535,7 +3548,7 @@ class TestFinalMappingConstraints(unittest.TestCase):
         )
 
         with self.assertRaisesRegex(Unsupported, "reduction_window_blocked_vars"):
-            collect_work_division_constraints(ctx)
+            _constraints(ctx)
 
     def test_unaligned_restickify_stick_dim_is_unsplit(self):
         old_stick, new_stick = (_isym(name) for name in ("old_stick", "new_stick"))
@@ -3617,16 +3630,16 @@ class TestDepthwiseConvWindowBlocked(unittest.TestCase):
     _WINDOW = Restriction.REDUCTION_WINDOW_UNSPLIT
 
     def _compile_depthwise(self):
-        """Compile and run the depthwise conv, recording each (ctx, result) of
-        the kernel-window rule on it. Returns the device output, the CPU
-        reference, and the recorded pairs."""
+        """Compile and run the depthwise conv, recording each (ctx, result,
+        kernel window) of the kernel-window rule on it. Returns the device
+        output, the CPU reference, and the records."""
         captured = []
         real_window = rules_module.SPLIT_RULES[self._WINDOW]
 
         def window(node, ctx):
             result = real_window(node, ctx)
             if node.reduction_type == DEPTHWISE_CONV2D_OP:
-                captured.append((ctx, result))
+                captured.append((ctx, result, self._kernel_window(node, ctx)))
             return result
 
         x, w, x_dev, w_dev = self._inputs()
@@ -3640,19 +3653,20 @@ class TestDepthwiseConvWindowBlocked(unittest.TestCase):
         return out, self._conv(x, w), captured
 
     @staticmethod
-    def _kernel_window(ctx):
-        """The vars only the weight read indexes: the kernel window."""
-        write_vars = op_read_writes(ctx.op).writes
+    def _kernel_window(node, ctx):
+        """The vars only the weight read indexes: the kernel window, read off
+        the op of ``node`` in the graph being compiled."""
+        op = V.graph.get_buffer(node.name)
+        write_vars = op_read_writes(op).writes
         write_syms = set().union(*(d.index.free_symbols for d in write_vars))
         read_syms = set().union(
-            *(d.index.free_symbols for d in op_read_writes(ctx.op).reads)
+            *(d.index.free_symbols for d in op_read_writes(op).reads)
         )
         return {v for v in read_syms - write_syms if v in ctx.it_space}
 
     def test_blocks_exactly_the_kernel_window(self):
         out, ref, captured = self._compile_depthwise()
-        for ctx, result in captured:
-            window = self._kernel_window(ctx)
+        for ctx, result, window in captured:
             self.assertEqual(sorted(int(ctx.it_space[v]) for v in window), [3, 3])
             self.assertEqual(result.blocked, window)
             # The channel stick dim sits first in reduction_vars (the output
@@ -3676,7 +3690,7 @@ class TestDepthwiseConvWindowBlocked(unittest.TestCase):
         def force_kh_split(node, ctx):
             if node.reduction_type != DEPTHWISE_CONV2D_OP:
                 return real_window(node, ctx)
-            kh = min(self._kernel_window(ctx), key=str)
+            kh = min(self._kernel_window(node, ctx), key=str)
             forced["kh"] = kh
             return ConstraintResult(allowed_splits={kh: frozenset({3})})
 
@@ -3944,8 +3958,7 @@ class TestQfp8wtConstraints(unittest.TestCase):
         self.assertEqual(result.allowed_splits, {})
 
 
-class TestCollectWorkDivisionConstraints(unittest.TestCase):
-    _PATCH_TARGET = "torch_spyre._inductor.work_division_constraints"
+class TestConstraintsForOp(unittest.TestCase):
     _PLACEHOLDER_OP = _computed_buffer((128,), name="constraint_placeholder_buf")
     _PLACEHOLDER_TD = _tensor_dep(
         "constraint_placeholder_buf", (128,), (_isym("_placeholder"),)
@@ -3962,26 +3975,16 @@ class TestCollectWorkDivisionConstraints(unittest.TestCase):
         with ExitStack() as stack:
             # The placeholder is a pointwise op: let its class carry the rules
             # this test stands in for, and no other.
-            every = functools.reduce(
-                operator.or_, (rule for rule in rules if isinstance(rule, Restriction))
-            )
+            every = functools.reduce(operator.or_, rules)
             stack.enter_context(patch.object(PointwiseNode, "RESTRICTIONS", every))
             for rule, result in zip(rules, results):
-                if isinstance(rule, Restriction):
-                    stack.enter_context(
-                        patch.dict(
-                            rules_module.SPLIT_RULES,
-                            {rule: lambda _node, _frame, result=result: result},
-                        )
-                    )
-                    continue
                 stack.enter_context(
-                    patch(
-                        f"{self._PATCH_TARGET}.{rule}",
-                        lambda _ctx, result=result: result,
+                    patch.dict(
+                        rules_module.SPLIT_RULES,
+                        {rule: lambda _node, _frame, result=result: result},
                     )
                 )
-            return collect_work_division_constraints(
+            return _constraints(
                 _make_context(
                     self._PLACEHOLDER_OP, self._PLACEHOLDER_TD, **context_kwargs
                 )
@@ -4101,7 +4104,7 @@ class TestSpanFloors(unittest.TestCase):
                 f"{self._PATCH_TARGET}.must_split_vars", return_value=floors
             ) as must_split,
             patch(
-                f"{self._PATCH_TARGET}.collect_work_division_constraints",
+                f"{self._PATCH_TARGET}.constraints_for_op",
                 return_value=constraints,
             ) as collect,
         ):
@@ -4131,7 +4134,7 @@ class TestSpanFloors(unittest.TestCase):
             op, {x: 8}, output_td, ConstraintResult(), floors={x: 2}
         ) as (_, collect):
             self.assertEqual(span_floors(op), {x: 2})
-        committed = [call.args[0].committed_splits for call in collect.call_args_list]
+        committed = [call.args[1].committed_splits for call in collect.call_args_list]
         self.assertEqual(committed, [{}, {x: 2}])
 
     def test_floors_on_two_reduction_dims_raise(self):
@@ -5541,7 +5544,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
             ),
             patch.object(
                 work_division_module,
-                "collect_work_division_constraints",
+                "constraints_for_op",
                 return_value=ConstraintResult(),
             ),
             patch.object(work_division_module, "_compute_span_floors", return_value={}),
@@ -7338,7 +7341,7 @@ class TestMultiReadEdgeInversion(unittest.TestCase):
 
 
 class TestJointTilingAndDivisionExemption(unittest.TestCase):
-    """``coarse_tile_local_dim_split_domains`` pins a coarse-tile-local dim's
+    """The coarse-tile-local rule pins a coarse-tile-local dim's
     core split to 1 because ``work_distribution`` divides each op
     independently. A solver that chose the tiling and the division together
     is not in that position -- the same ground the user-hint exemption stands on
@@ -7360,13 +7363,19 @@ class TestJointTilingAndDivisionExemption(unittest.TestCase):
         setattr(op, JOINT_TILING_AND_DIVISION_ATTR, marked)
         return op
 
-    def _pins(self, op):
+    def _pins(self, op, node=None):
         ctx = _make_context(
             op,
             output_td=MagicMock(),
             it_space={sympy_index_symbol("d0"): sympy.Integer(8)},
         )
-        return coarse_tile_local_dim_split_domains(ctx).allowed_splits
+        if node is None:
+            node = ComputeNode(
+                name="buf0", size=0, uses=[], coarse_tile_local=coarse_tile_local_of(op)
+            )
+        return rules_module.splits_while_stuck(
+            node, Restriction.COARSE_TILE_LOCAL_UNSPLIT, ctx
+        )[1].allowed_splits
 
     def test_an_unmarked_tiled_op_is_pinned_to_one(self):
         pins = self._pins(self._tiled_op(marked=False))
@@ -7374,6 +7383,35 @@ class TestJointTilingAndDivisionExemption(unittest.TestCase):
 
     def test_a_jointly_chosen_op_is_exempt(self):
         self.assertEqual(self._pins(self._tiled_op(marked=True)), {})
+
+    def test_every_kernel_and_a_restickify_carry_the_rule(self):
+        for cls in (ComputeNode, *COMPUTE_KINDS, Restickify):
+            with self.subTest(cls=cls.__name__):
+                self.assertIn(Restriction.COARSE_TILE_LOCAL_UNSPLIT, cls.RESTRICTIONS)
+
+    def test_a_hinted_dim_is_left_to_the_hint(self):
+        d0 = sympy_index_symbol("d0")
+        local = CoarseTileLocal(
+            tiled=((d0, sympy.Integer(8)),),
+            hinted_dims=("rows",),
+            loop_var_dims={d0: ["rows"]},
+        )
+        node = Restickify(name="buf0", size=0, uses=[], coarse_tile_local=local)
+        self.assertEqual(self._pins(MagicMock(), node), {})
+
+    def test_a_restickify_gets_its_tiled_dims_from_the_ir(self):
+        op = _computed_buffer((64,), name="restickify_copy")
+        found = CoarseTileLocal(tiled=(), hinted_dims=(), loop_var_dims={})
+        with (
+            patch.object(OpFactory, "box_class", return_value=Restickify),
+            patch(
+                "torch_spyre._inductor.optimizer.nodes.coarse_tile_local_of",
+                return_value=found,
+            ),
+        ):
+            step = OpFactory(SPYRE_V1).make(op)
+        self.assertIsInstance(step, Restickify)
+        self.assertIs(step.coarse_tile_local, found)
 
     def test_the_marker_survives_an_op_rebuild(self):
         rebuilt = SimpleNamespace()
