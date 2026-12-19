@@ -16,7 +16,7 @@
 (``config.layout_solver == "cpsat"``).
 
 Selects each buffer's core division and its LX scratchpad placement in one
-constraint model over :class:`CoreDivisionBuffer`s:
+constraint model over :class:`Box`es:
 
 * **Joint core-division.** ``size`` is the *total* device footprint; a ``div``
   var indexes the buffer's candidate divisions (from
@@ -25,12 +25,12 @@ constraint model over :class:`CoreDivisionBuffer`s:
   total core usage (``cores = cores_used``, including any reduction-axis split).
 * **Slicing-match residency gate.** A resident buffer's division must induce the
   same per-core slicing as *every* consumer's, using the precomputed
-  ``cd_parent_matches`` pairs over the ``parents`` (producer/consumer) edges; a
+  ``division_pairs`` on the ``parents()`` (producer/consumer) edges; a
   buffer with no consumer, or a consumer with no compatible pair, can never
   reside (``_CoreDivisionBufferWithCpVars.constrain_residency``).
 * **Placement** is a global ``AddNoOverlap2D`` over optional rectangles
   (``[start_time, end_time) x [offset, offset + eff_size)``, present iff
-  resident). In-place reuse (``in_place_parents`` -> per-edge ``merge_vars``) is
+  resident). In-place reuse (``in_place`` -> per-edge ``merge_vars``) is
   encoded by *shortening the child's lifetime* by the single handoff tick when
   the merge fires, so the parent and its in-place child abut in time and may
   legally share an offset; the single-tick-overlap invariant
@@ -80,11 +80,11 @@ conservative enough that the squeeze can occasionally need more room than the
 solver's own answer; when it would not fit, the solver's offsets are kept.
 
 **LX relayouts** ride on the same machinery. The allocator hands the solver one
-``RelayoutCopyBuffer`` per relayout group (a source and one destination per-core
+``Relayout`` per relayout group (a source and one destination per-core
 view, however many consumers read it), live from the group's first consumer to
 its last; the copy's residency IS the decision to shuffle, its rectangle sits in
 the same 2D no-overlap as every other buffer, and its price is an ordinary term
-of the shared objective (``RelayoutCopyBuffer.cost_term``: the fitted shuffle
+of the shared objective (``Relayout.cost_term``: the fitted shuffle
 cost of the source's chosen division, charged while the copy is resident). What
 this module adds is only the coupling the data cannot carry
 (``_constrain_relayout_copies`` and the relaxed gate in
@@ -95,7 +95,7 @@ gate thus becomes "slicing match, or a resident copy serving this edge". Under
 the fallback objective a shuffle is unpriced and would look free, so every copy
 is pinned out there.
 
-The same model also serves plain :class:`LifetimeBoundBuffer`s via
+The same model also serves plain :class:`Box` objects via
 ``plan_layout`` (the ``MemoryPlanSolver`` contract the placement-only allocator
 calls). Those buffers carry no candidate divisions, so the division-dependent
 pieces -- per-core sizing, the slicing-match gate, the merge division gate and
@@ -113,15 +113,12 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from functools import cache
 from typing import (
     TYPE_CHECKING,
     Any,
-    Generic,
     Optional,
-    TypeVar,
     Union,
     cast,
 )
@@ -149,16 +146,19 @@ from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
     lower_cost_with_tables,
 )
 from torch_spyre._inductor.scratchpad.lx_relayout import ChosenRelayout
-from torch_spyre._inductor.scratchpad.plan_solver import (
-    CoreDivisionBuffer,
-    ceil_div,
-    CoreDivisionLayoutSolver,
-    LifetimeBoundBuffer,
-    RelayoutCopyBuffer,
-    SolveError,
+from torch_spyre._inductor.optimizer.graph import (
+    Box,
     BufferType,
+    ceil_div,
+    DataEdge,
+    SpyreOptimizationGraph,
+)
+from torch_spyre._inductor.scratchpad.plan_solver import (
+    CoreDivisionLayoutSolver,
+    SolveError,
     _check_in_place_relationships,
 )
+from torch_spyre._inductor.optimizer.steps import Relayout
 from torch_spyre._inductor import config, timing_recorder
 from torch_spyre._inductor.pass_counters import (
     COUNTERS,
@@ -186,10 +186,6 @@ _CRASHING_SUBSOLVERS = (
     "variables_shaving_no_lp",
     "variables_shaving_max_lp",
 )
-
-# Buffer type the wrapper carries: the base placement wrapper holds any
-# LifetimeBoundBuffer; the joint subclass binds this to CoreDivisionBuffer.
-_BufT = TypeVar("_BufT", bound=LifetimeBoundBuffer)
 
 # A lifetime bound: fixed by op order, or chosen by the solve.
 _Bound = Union[int, "cp_model.IntVar"]
@@ -224,10 +220,9 @@ class _TilingGroups:
     joined: dict[str, "cp_model.IntVar"]
 
 
-def _chose_a_tiling(buffer: LifetimeBoundBuffer) -> bool:
+def _chose_a_tiling(buffer: Box) -> bool:
     return (
-        isinstance(buffer, CoreDivisionBuffer)
-        and buffer.chosen_division is not None
+        buffer.chosen_division is not None
         and not buffer.core_divisions[buffer.chosen_division].tiling.is_untiled
     )
 
@@ -243,7 +238,7 @@ def _op_readers(
     return [
         (child, pairs)
         for child, pairs in children_of.get(name, [])
-        if not isinstance(tensors[child].buffer, RelayoutCopyBuffer)
+        if not isinstance(tensors[child].buffer, Relayout)
     ]
 
 
@@ -297,8 +292,8 @@ def _table_entries(model: "cp_model.CpModel") -> int:
 
 
 @dataclass
-class _LifetimeBufferWithCpVars(Generic[_BufT]):
-    """A :class:`LifetimeBoundBuffer` bundled with the CP-SAT variables the
+class _LifetimeBufferWithCpVars:
+    """A :class:`Box` bundled with the CP-SAT variables the
     solver creates for it, so one object flows through the solve instead of a
     buffer list shadowed by a parallel ``name -> {var}`` dict.
 
@@ -320,7 +315,7 @@ class _LifetimeBufferWithCpVars(Generic[_BufT]):
     model and the unit capacity ``M`` and creates only the variables here; the
     constraints tying them together are added by the solver methods."""
 
-    buffer: _BufT
+    buffer: Box
     model: "cp_model.CpModel"
     capacity_units: int
 
@@ -341,14 +336,14 @@ class _LifetimeBufferWithCpVars(Generic[_BufT]):
         self.eff_size: object = b.size
         # Bytes a copy of the full buffer moves to HBM, a constant here; the
         # joint subclass makes it follow the division when an uneven tiling
-        # pads the buffer (``CoreDivisionBuffer.padded_size``).
+        # pads the buffer (``Box.padded_size``).
         self.copy_size: object = b.size
         # Nothing to parallelise without candidate divisions; ``_run`` skips
         # the parallelism step when no buffer offers a core-usage term.
         self.cores = None
         self.merge_vars = {
-            parent: m.new_bool_var(f"merge_{parent}_{b.name}")
-            for parent in b.in_place_parents
+            edge.parent.name: m.new_bool_var(f"merge_{edge.parent.name}_{b.name}")
+            for edge in b.in_place
         }
         self.core_cost = None
         # Relayout state (populated only by the joint subclass; kept here so
@@ -401,10 +396,7 @@ class _LifetimeBufferWithCpVars(Generic[_BufT]):
 
     # -- producer/consumer edges (joint model only; none when division-fixed) --
     @property
-    def parents(self) -> list[str]:
-        return []
-
-    def match_pairs(self, parent: str) -> list[tuple[int, int]]:
+    def parents(self) -> list[DataEdge]:
         return []
 
     # ------------------------------ residency ------------------------------
@@ -414,17 +406,17 @@ class _LifetimeBufferWithCpVars(Generic[_BufT]):
         residency turns into a free LX write. A graph input has no producer write
         to save; a graph output's write-out is unavoidable either way, so it too
         cancels. Both cases are exactly ``boundary != Intermediate`` -- for a
-        plain :class:`LifetimeBoundBuffer`, whose boundary is not tracked,
-        ``first_use_is_read`` marks the same distinction for inputs.
+        box with no candidate divisions, whose boundary the placement path
+        does not track, ``first_use_is_read`` marks the same distinction for
+        inputs.
 
         The reads residency serves are ``residency_reads``: each read once per
         time it is transferred over its loop nest, without an input's clone-in,
         which pinning cannot avoid."""
         b = self.buffer
-        boundary = getattr(b, "boundary", None)
         is_intermediate = (
-            boundary == BufferType.Intermediate
-            if boundary is not None
+            b.boundary == BufferType.Intermediate
+            if b.core_divisions
             else not b.first_use_is_read
         )
         reads_served = b.residency_reads
@@ -458,16 +450,15 @@ class _LifetimeBufferWithCpVars(Generic[_BufT]):
 
 
 @dataclass
-class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars[CoreDivisionBuffer]):
-    """The joint-model wrapper: a :class:`CoreDivisionBuffer` plus the vars for
-    its chosen core division (``division``), the per-core footprint that
+class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars):
+    """The joint-model wrapper: a box with candidate core divisions, plus the
+    vars for its chosen core division (``division``), the per-core footprint that
     division implies (``eff_size``) and its total core usage (``cores`` =
     ``cores_used``, including any reduction-axis split).
 
     On top of the base placement vars it supplies the division-aware pieces of
     the model: the slicing-match residency gate, the division gate on an
-    in-place merge, and the edge-counted spill cost. The ``buffer`` field is
-    narrowed to :class:`CoreDivisionBuffer` via the base's type parameter."""
+    in-place merge, and the edge-counted spill cost."""
 
     def __post_init__(self):
         super().__post_init__()
@@ -476,7 +467,7 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars[CoreDivisionBuffer
 
         # Per-core LX footprint under each division: the output partition AND any
         # coarse tiling shrink it (a tiled op keeps only one tile resident at a
-        # time), mirroring ``CoreDivisionBuffer.min_footprint``. Pricing tiling
+        # time), mirroring ``Box.min_footprint``. Pricing tiling
         # here is what lets the residency objective prefer a tiled candidate.
         per_core = [b.per_core_size(i) for i in range(len(b.core_divisions))]
         # Total cores the op runs on under each division -- includes any
@@ -562,7 +553,7 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars[CoreDivisionBuffer
 
         # How far an uneven tiling runs the op past the device extent, tied to
         # the division index the same way. The padding, not the padded extent:
-        # it is what the cost model's term reads (``CoreDivisionBuffer.padding``).
+        # it is what the cost model's term reads (``Box.padding``).
         cp_paddings: dict = {}
         cp_paddings_raw: dict = {}
         for dim, symbol in b.sym_paddings.items():
@@ -602,15 +593,12 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars[CoreDivisionBuffer
         return lit
 
     @property
-    def parents(self) -> list[str]:
-        return self.buffer.parents
-
-    def match_pairs(self, parent: str) -> list[tuple[int, int]]:
-        return self.buffer.cd_parent_matches.get(parent, [])
+    def parents(self) -> list[DataEdge]:
+        return self.buffer.parents()
 
     def constrain_residency(self, model, kids, bufs, copies) -> None:
         """Slicing-consistency gate: a resident buffer's division must match
-        *every* consumer's division under the ``cd_parent_matches`` pairs, or
+        *every* consumer's division under the edges' ``division_pairs``, or
         the consumer must read it through a resident relayout copy.
 
         ``via_full`` exempts a consumer that reads this buffer's copied-out
@@ -626,7 +614,7 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars[CoreDivisionBuffer
         false when the pair list is empty.
 
         ``copies`` maps a relayout group key to the wrapper of its
-        ``RelayoutCopyBuffer``. For each consumer edge with priced candidates
+        ``Relayout``. For each consumer edge with priced candidates
         on a group that has a copy in this solve, a *served* literal says "the
         consumer reads this buffer from that copy": it pins the division pair
         to one the candidates list (``_gate_divisions`` over the group's
@@ -638,7 +626,8 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars[CoreDivisionBuffer
             child_w = bufs[child]
             served: list = []
             by_group: dict[tuple[str, int], list] = {}
-            for candidate in child_w.buffer.cd_parent_relayouts.get(self.name, ()):
+            read = child_w.buffer.read_of(self.name)
+            for candidate in () if read is None else read.relayouts:
                 if candidate.group_key in copies:
                     by_group.setdefault(candidate.group_key, []).append(candidate)
             for key, candidates in sorted(by_group.items()):
@@ -677,11 +666,12 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars[CoreDivisionBuffer
         """An active merge means the child reuses the parent's exact per-core
         storage, so their chosen divisions must have equal per-core footprints
         and must induce the same per-core slicing of that storage (the
-        ``cd_parent_matches`` pairs; no pairs => merge forbidden)."""
+        in-place edge's ``division_pairs``; no pairs => merge forbidden)."""
         model.add(self.eff_size == parent.eff_size).OnlyEnforceIf(edge)
+        read = next(e for e in self.buffer.in_place if e.parent.name == parent.name)
         _gate_divisions(
             model,
-            self.match_pairs(parent.name),
+            read.division_pairs or (),
             parent.division,
             self.division,
             edge,
@@ -706,10 +696,6 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
     """
 
     @classmethod
-    def supports_paired_buffers(cls) -> bool:
-        return False
-
-    @classmethod
     def decides_lx_relayouts(cls) -> bool:
         return True
 
@@ -731,9 +717,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
 
     def __init__(
         self,
-        buffers: Sequence[LifetimeBoundBuffer],
-        size: int,
-        alignment: int = 128,
+        graph: SpyreOptimizationGraph,
         time_limit_seconds: Optional[float] = None,
         bottom_justify: bool = True,
     ) -> None:
@@ -744,7 +728,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 "Install it with 'pip install ortools' "
                 "or select a different layout_solver (e.g. 'firstfit')."
             )
-        super().__init__(buffers, size, alignment)
+        super().__init__(graph)
         # What the last solve cost and returned, for the cost-expression dump.
         # Here rather than on the base class: this is the only solver that
         # reports it, and the allocator reads it with a default, so the base
@@ -769,7 +753,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         ``cost_expr`` for the plan it chose. Empty when it added none."""
         return dict(self._off_expression)
 
-    def plan_layout(self, log_lx_usage: bool = False) -> list[LifetimeBoundBuffer]:
+    def plan_layout(self, log_lx_usage: bool = False) -> list[Box]:
         """Place buffers on their already-fixed core divisions (placement-only).
 
         Same model as :meth:`plan_layout_and_core_divisions` minus the joint
@@ -777,19 +761,19 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         slicing gate on residency and no parallelism step -- the solve reduces
         to minimising HBM traffic under the 2D no-overlap with in-place reuse.
         Dispatch is per buffer and keys on whether it carries candidate
-        divisions, not on its class, so a :class:`CoreDivisionBuffer` with an
-        empty candidate list is placed here rather than divided."""
-        return cast("list[LifetimeBoundBuffer]", list(self._plan_layout_generic()))
+        divisions, so a box with an empty candidate list is placed here rather
+        than divided."""
+        return cast("list[Box]", list(self._plan_layout_generic()))
 
     def plan_layout_and_core_divisions(
         self, cost_expr: sympy.Expr | None = None
-    ) -> list[CoreDivisionBuffer]:
+    ) -> list[Box]:
         """Jointly choose each buffer's core division and its LX placement.
 
         The full model described in the module docstring. Every buffer must
         carry enumerated candidate divisions; the chosen index is written back
         to ``chosen_division`` for the allocator to commit."""
-        buffers = cast("Sequence[CoreDivisionBuffer]", self.buffers)
+        buffers = self.buffers
         assert all(len(b.core_divisions) != 0 for b in buffers), (
             "All buffers must have at least 1 valid core division"
         )
@@ -797,29 +781,22 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             COUNTERS.bump(
                 CPSAT_DIVISION_CANDIDATES, sum(len(b.core_divisions) for b in buffers)
             )
-        return cast(
-            "list[CoreDivisionBuffer]",
-            list(self._plan_layout_generic(cost_expr=cost_expr)),
-        )
+        return list(self._plan_layout_generic(cost_expr=cost_expr))
 
     def _wrap(
-        self, model: "cp_model.CpModel", buffer: LifetimeBoundBuffer
+        self, model: "cp_model.CpModel", buffer: Box
     ) -> _LifetimeBufferWithCpVars:
         """Bundle a *copy* of ``buffer`` with its CP-SAT vars, scaled into the
         alignment units the solver works in.
 
         A buffer carrying enumerated core divisions gets the joint wrapper (its
         ``size`` is the total device footprint, divided down by the chosen
-        division); anything else -- a plain :class:`LifetimeBoundBuffer`, or a
-        :class:`CoreDivisionBuffer` with nothing to choose from -- gets the
-        placement-only wrapper, whose footprint is ``size`` as given."""
+        division); anything else -- a box with nothing to choose from -- gets
+        the placement-only wrapper, whose footprint is ``size`` as given."""
         units = ceil_div(buffer.size, self.alignment)
-        if isinstance(buffer, CoreDivisionBuffer) and buffer.core_divisions:
-            # A fresh ``chosen_relayouts``: a shallow copy would share the
-            # caller's dict, so the solve would write into it and keep entries
-            # from before.
+        if buffer.core_divisions:
             return _CoreDivisionBufferWithCpVars(
-                buffer=replace(buffer, size=units, chosen_relayouts={}),
+                buffer=replace(buffer, size=units),
                 capacity_units=self._capacity_units,
                 model=model,
             )
@@ -833,7 +810,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         self,
         log_lx_usage: bool = False,
         cost_expr: sympy.Expr | None = None,
-    ) -> list[LifetimeBoundBuffer | CoreDivisionBuffer]:
+    ) -> list[Box]:
         buffers = self.buffers
         if not buffers:
             return []
@@ -872,12 +849,8 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             b.spill_reason = (
                 (reason or _SOLVER_CHOSE_SPILL) if sb.address is None else None
             )
-            if isinstance(b, CoreDivisionBuffer) and isinstance(sb, CoreDivisionBuffer):
+            if b.core_divisions:
                 b.chosen_division = sb.chosen_division
-                b.chosen_relayouts = {
-                    parent: chosen.scaled(self.alignment)
-                    for parent, chosen in sb.chosen_relayouts.items()
-                }
         return list(buffers)
 
     # ------------------------------------------------------------------
@@ -1057,7 +1030,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         Which ops share a nest is decided over op order, not the edge alone:
         see :meth:`_add_tiling_groups`. A consumer that shares its producer's
         nest reads it one tile at a time, so their chosen divisions must be a
-        ``cd_parent_matches`` pair, whose views are owned per (tile, core); a
+        ``division_pairs`` pair, whose views are owned per (tile, core); a
         pair that is not must be split by a cut. A tiled graph output, or a
         tiled buffer with no modelled consumer (one read only by an extern
         kernel), is a cut unconditionally, since its value must reach HBM
@@ -1077,11 +1050,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         a no-op.
         """
         UNTILED_ID = 0
-        divided = {
-            name: sb
-            for name, sb in tensors.items()
-            if getattr(sb.buffer, "core_divisions", None)
-        }
+        divided = {name: sb for name, sb in tensors.items() if sb.buffer.core_divisions}
         # Tiled nests take ids from 1; 0 is the untiled nest.
         nest_ids: dict[tuple[int, ...], int] = {}
         for sb in divided.values():
@@ -1115,7 +1084,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             sb.k_tiled = self._k_tiled_literal(model, sb)
             diffs: list["cp_model.IntVar"] = []
             # A graph output is copied out whatever its consumers do.
-            unshareable = getattr(sb.buffer, "boundary", None) == BufferType.Output
+            unshareable = sb.buffer.boundary == BufferType.Output
             seg = groups.segment.get(name)
             for child, pairs in _op_readers(children_of, tensors, name):
                 # A consumer with no divisions of its own (placement-only), or
@@ -1287,7 +1256,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             for name, sb in divided.items()
             if sb.buffer.uses
             and not sb.buffer.first_use_is_read
-            and not isinstance(sb.buffer, RelayoutCopyBuffer)
+            and not isinstance(sb.buffer, Relayout)
             and any(not cd.tiling.is_untiled for cd in sb.buffer.core_divisions)
         }
         group: dict[str, "cp_model.IntVar"] = {}
@@ -1342,7 +1311,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         """
         terms = []
         for name, sb in tensors.items():
-            divisions = getattr(sb.buffer, "core_divisions", None)
+            divisions = sb.buffer.core_divisions
             if not divisions:
                 continue
             counts = [cd.tiling.tile_count for cd in divisions]
@@ -1440,7 +1409,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
 
         An uneven tiling pads the full buffer (#741), so the tile's write and
         the copy op's read and write move ``copy_size``, the buffer's padded
-        size under the chosen division (``CoreDivisionBuffer.padded_size``).
+        size under the chosen division (``Box.padded_size``).
         ``spill_cost`` charges the copy's write of a spilled cut at ``size``,
         and drops a graph output's write-out, so the padding on that write is
         added here. A graph output's write-out is the copy's write, so this
@@ -1471,10 +1440,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 continue  # never tiled, so never cut
             b = sb.buffer
             kids = [child for child, _ in _op_readers(children_of, tensors, name)]
-            is_intermediate = (
-                getattr(b, "boundary", BufferType.Intermediate)
-                == BufferType.Intermediate
-            )
+            is_intermediate = b.boundary == BufferType.Intermediate
             unmodelled = max(0, b.read_count - len(kids))
             if sb.k_tiled is not None:
                 # The copy-out terms below are for a cut whose tile a copy op
@@ -1645,7 +1611,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         tensors: dict[str, _LifetimeBufferWithCpVars],
         forced_reasons: dict[str, str],
         cost_expr: sympy.Expr | None,
-    ) -> dict[str, LifetimeBoundBuffer]:
+    ) -> dict[str, Box]:
         children_of = self._get_children(tensors)
         # Relayout copies are ordinary buffers to the placement model (the
         # in-place relaxation and its 2D no-overlap need nothing special); the
@@ -1881,12 +1847,12 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
     def _relayout_copies(
         bufs: dict[str, _LifetimeBufferWithCpVars],
     ) -> dict[tuple[str, int], _CoreDivisionBufferWithCpVars]:
-        """group key -> wrapper of the group's ``RelayoutCopyBuffer`` (whose
+        """group key -> wrapper of the group's ``Relayout`` (whose
         ``serves`` tally the residency gate fills with the served literals of
         the consumer edges it can carry)."""
         copies: dict[tuple[str, int], _CoreDivisionBufferWithCpVars] = {}
         for w in bufs.values():
-            if isinstance(w.buffer, RelayoutCopyBuffer):
+            if isinstance(w.buffer, Relayout):
                 assert isinstance(w, _CoreDivisionBufferWithCpVars)
                 copies[w.buffer.group_key] = w
         return copies
@@ -1897,7 +1863,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         bufs: dict[str, _LifetimeBufferWithCpVars],
         copies: dict[tuple[str, int], _CoreDivisionBufferWithCpVars],
     ) -> None:
-        """The coupling a ``RelayoutCopyBuffer`` cannot carry as data: a resident
+        """The coupling a ``Relayout`` cannot carry as data: a resident
         copy needs its source resident under one of the divisions it was priced
         for (its ``cost_term`` is a table over exactly those), and must serve at
         least one consumer (a copy nobody reads is a shuffle for nothing; the
@@ -2081,14 +2047,14 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         self, bufs: dict[str, _LifetimeBufferWithCpVars]
     ) -> dict[str, list[tuple[str, list[tuple[int, int]]]]]:
         """parent name -> list of (child name, match_pairs), where ``match_pairs``
-        is the child's ``cd_parent_matches[parent]`` (empty when the edge has no
-        compatible division). The child's ``parents`` define the edges; a
-        placement-only buffer declares none, so the map is empty there."""
+        is the edge's ``division_pairs`` (empty when the edge has no compatible
+        division). The child's ``parents`` define the edges; a placement-only
+        buffer declares none, so the map is empty there."""
         children_of: dict[str, list[tuple[str, list[tuple[int, int]]]]] = {}
         for sb in bufs.values():
-            for parent in sb.parents:
-                children_of.setdefault(parent, []).append(
-                    (sb.name, sb.match_pairs(parent))
+            for edge in sb.parents:
+                children_of.setdefault(edge.parent.name, []).append(
+                    (sb.name, list(edge.division_pairs or ()))
                 )
         return children_of
 
@@ -2103,7 +2069,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         """Pin out every buffer ``forced`` non-resident (decided declaratively by
         :meth:`MemoryPlanSolver.partition`) and install the per-buffer residency
         gate. In the joint model that gate is the slicing match, driven entirely
-        by the precomputed ``cd_parent_matches`` pairs; placement-only buffers
+        by the precomputed ``division_pairs``; placement-only buffers
         have no gate.
 
         A buffer with an ``untiled_bar`` resides only tiled; one the model
@@ -2128,7 +2094,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         self,
         solver: "cp_model.CpSolver",
         bufs: dict[str, _LifetimeBufferWithCpVars],
-    ) -> dict[str, LifetimeBoundBuffer]:
+    ) -> dict[str, Box]:
         """Read the solution back onto each buffer and return ``name -> buffer``.
 
         Every buffer gets its ``chosen_division`` (a no-op for a placement-only
@@ -2212,8 +2178,12 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
 
         # Read back the relayouts: a consumer whose served literal is set reads
         # its parent from that copy, under the division pair the literal
-        # pinned. Recorded on the consumer with the copy's FINAL address (after
-        # the justify slide) for the commit path.
+        # pinned. Recorded on the consumer's read of the parent with the copy's
+        # FINAL address (after the justify slide), in bytes, for the commit
+        # path. The copies share their edges with the caller's boxes, so the
+        # record lands there; a box with core divisions drops what an earlier
+        # solve recorded.
+        chosen: list[tuple[DataEdge, ChosenRelayout]] = []
         for name, sb in bufs.items():
             for source_name, reads in sb.relayout_reads.items():
                 fired = [copy_w for lit, copy_w in reads if solver.BooleanValue(lit)]
@@ -2233,9 +2203,22 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                     for c in copy_w.buffer.candidates_for(name)
                     if c.source_division == i and c.consumer_division == j
                 ]
-                sb.buffer.chosen_relayouts[source_name] = ChosenRelayout(
-                    candidate, offsets[copy_w.name]
+                read = sb.buffer.read_of(source_name)
+                assert read is not None, f"{name} does not read {source_name}"
+                chosen.append(
+                    (
+                        read,
+                        ChosenRelayout(candidate, offsets[copy_w.name]).scaled(
+                            self.alignment
+                        ),
+                    )
                 )
+        for sb in bufs.values():
+            if sb.buffer.core_divisions:
+                for read in sb.buffer.reads():
+                    read.chosen_relayout = None
+        for read, relayout in chosen:
+            read.chosen_relayout = relayout
         return by_name
 
     @staticmethod

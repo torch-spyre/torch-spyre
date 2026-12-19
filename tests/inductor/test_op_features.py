@@ -47,7 +47,7 @@ from torch_spyre._inductor.cost_model import (
     predict_by_bundle,
     predict_ops,
 )
-from torch_spyre._inductor.scratchpad.plan_solver import CoreDivisionAndTiling
+from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 from torch_spyre._inductor.scratchpad.sa_cooptimizer import _work_slices
 
 FIXTURE = os.path.join(os.path.dirname(__file__), "cooptimization_op_features.json")
@@ -144,15 +144,12 @@ class CandidateDivisionTest(TestCase):
         6/5 when the menu holds only that tiling, and ``1 + padding / 10`` over
         the buffer's padding symbol when the solve still chooses."""
         from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-        from torch_spyre._inductor.scratchpad.plan_solver import (
-            CoreDivisionBuffer,
-            TileAxis,
-            TileSpec,
-        )
+        from sog_boxes import box
+        from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
 
         row = sympy.Symbol("row", integer=True, positive=True)
         uneven = TileSpec((TileAxis(0, 3),))
-        buffer = CoreDivisionBuffer(
+        buffer = box(
             "out",
             640,
             [0, 1],
@@ -357,8 +354,8 @@ class SymbolicTiledFeatureTest(TestCase):
             **{f: getattr(_COST_PARAMS, f) for f in cls._DERATE_FIELDS},
         )
 
-    #: One residency symbol PER BUFFER NAME, matching ``LifetimeBoundBuffer.sym_is_lx``
-    #: (plan_solver.py) and how ``cost_features.extract_op_features`` looks each arg's
+    #: One residency symbol PER BUFFER NAME, matching ``Box.sym_is_lx``
+    #: (optimizer/graph.py) and how ``cost_features.extract_op_features`` looks each arg's
     #: own buffer name up in the co-optimizer's buffer map --
     #: two different buffers get two DIFFERENT symbols, not one shared symbol.
     @staticmethod
@@ -636,7 +633,7 @@ class SymbolicMatmulSplitCostTest(TestCase):
     K_SPLIT = sympy.Symbol("split_buf5_r0", integer=True, positive=True)
     IS_LX = sympy.Symbol("is_lx_buf5", integer=True, nonnegative=True)
 
-    #: The candidate splits a ``CoreDivisionBuffer`` would offer: each split's value at
+    #: The candidate splits a division box would offer: each split's value at
     #: each of its division's candidates.
     RAW_SPLITS = (1, 2, 4, 8, 16, 32)
 

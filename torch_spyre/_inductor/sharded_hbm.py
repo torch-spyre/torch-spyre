@@ -463,8 +463,8 @@ def verify_mixed_args(sdsc_spec, shard_kernel_args) -> None:
     ``shard_ring_reduction`` in ``_plan_cross_shard_reduction``) and the
     row-parallel matmuls (``_plan_row_parallel_matmul``,
     ``_plan_row_parallel_with_replica``), which deliberately do NOT set that
-    flag: it is only read by ``plain_reduction_k_split_domains``, which
-    returns early for structured (matmul) reductions, so it would be inert
+    flag: it is only read by ``plain_reduction_k_split_domains``, which a
+    structured (matmul) reduction's node does not carry, so it would be inert
     there. A kernel with no sharded argument at all is not a shape any
     planner path produces, and is rejected here. The planner is the real
     gate; see ``_require_replica_source``, ``_require_replica_read`` and
@@ -829,8 +829,8 @@ def _plan_row_parallel_matmul(
         )
     (contraction_sym,) = contraction_syms
     # No shard_ring_reduction flag here, unlike _plan_cross_shard_reduction:
-    # it is only read by plain_reduction_k_split_domains, which returns
-    # early for structured (matmul) reductions, so it would be inert.
+    # it is only read by plain_reduction_k_split_domains, which a structured
+    # (matmul) reduction's node does not carry, so it would be inert.
     op.shard_pinned_splits = {contraction_sym: n}
     return True
 
@@ -904,8 +904,8 @@ def _plan_row_parallel_with_replica(
     )
     op.shard_pinned_splits = {contraction_sym: placement.num_shards}
     # No shard_ring_reduction flag, as in _plan_row_parallel_matmul:
-    # plain_reduction_k_split_domains returns early for structured
-    # (batchmatmul) reductions, so the flag would be inert here.
+    # plain_reduction_k_split_domains is not carried by a structured
+    # (batchmatmul) reduction's node, so the flag would be inert here.
     return True
 
 

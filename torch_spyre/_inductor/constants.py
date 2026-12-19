@@ -21,6 +21,11 @@ IDENTITY_OP = "identity"
 SHUFFLE_OP = "shuffle"
 RESTICKIFY_OP = "ReStickifyOpHBM"
 
+# The card's physical figures.
+SPYRE_LX_BYTES = 2 << 20  # per core
+SPYRE_LX_ALLOCATION_GRANULARITY_BYTES = 128
+SPYRE_STICK_BYTES = 128  # for every DataFormats
+
 # Relative restickify cost per device byte, by device dtype. The restickify cost
 # is (device size in bytes) x this weight. 32-bit formats take 2 passes per stick,
 # so they are 2x slower than fp16 for the same number of bytes (and therefore 4x
@@ -406,7 +411,7 @@ K_FAST_REDUCTION_OPS = frozenset(
     {"sum", "mean", "max", "min", "prod", "exx2", ABSMAX_OP, QUANTSCALEPERTOKENFP8_OP}
 )
 
-# Ops that split k (work_division_constraints) and get the same order over it.
+# Ops that split k (optimizer/rules.py) and get the same order over it.
 K_FAST_TOPK_OPS = frozenset({*TOPK_OPS, *INDEX_MASKING_OPS})
 
 # Populate more valid labels from deeptools here if needed

@@ -16,8 +16,8 @@ import heapq
 from dataclasses import dataclass, field, replace
 from typing import Optional, Callable
 
+from torch_spyre._inductor.optimizer.graph import Box
 from torch_spyre._inductor.scratchpad.plan_solver import (
-    LifetimeBoundBuffer,
     MemoryPlanSolver,
     _check_in_place_relationships,
 )
@@ -38,16 +38,17 @@ class Gap:
 
 
 def _topological_sort(
-    buffers: list[LifetimeBoundBuffer],
-    f: Callable[[LifetimeBoundBuffer], float] = lambda b: 0,
-) -> list[LifetimeBoundBuffer]:
+    buffers: list[Box],
+    f: Callable[[Box], float] = lambda b: 0,
+) -> list[Box]:
     """Topological sort via Kahn's algorithm; ties broken by (f, original_index)."""
     name_to_idx = {b.name: i for i, b in enumerate(buffers)}
     in_degree = [0] * len(buffers)
     children: list[list[int]] = [[] for _ in buffers]
 
     for i, child in enumerate(buffers):
-        for parent_name in child.in_place_parents:
+        for edge in child.in_place:
+            parent_name = edge.parent.name
             # A parent barred from LX (or otherwise absent from the candidate
             # set) imposes no ordering: there is no slot for the child to
             # inherit, so it is placed on its own like any other buffer.
@@ -62,7 +63,7 @@ def _topological_sort(
         if in_degree[i] == 0:
             heapq.heappush(heap, (f(buf), i))
 
-    result: list[LifetimeBoundBuffer] = []
+    result: list[Box] = []
     while heap:
         _, i = heapq.heappop(heap)
         result.append(buffers[i])
@@ -94,10 +95,6 @@ class FirstFitLayoutSolver(MemoryPlanSolver):
     the child inherits that address.  Buffers that cannot fit within self.limit are evicted
     (address=None).
     """
-
-    @classmethod
-    def supports_paired_buffers(cls) -> bool:
-        return False
 
     @classmethod
     def decides_lx_relayouts(cls) -> bool:
@@ -147,8 +144,8 @@ class FirstFitLayoutSolver(MemoryPlanSolver):
 
     def _build_gaps(
         self,
-        buffer: LifetimeBoundBuffer,
-        placed: list[LifetimeBoundBuffer],
+        buffer: Box,
+        placed: list[Box],
         *,
         reuse_in_place_parents: bool = True,
     ) -> list[Gap]:
@@ -161,7 +158,11 @@ class FirstFitLayoutSolver(MemoryPlanSolver):
         Pass 2: for each remaining gap, record which declared parents fit entirely within it.
         """
         gaps: list[Gap] = [Gap(0, self.limit)]
-        parent_names = set(buffer.in_place_parents) if reuse_in_place_parents else set()
+        parent_names = (
+            {edge.parent.name for edge in buffer.in_place}
+            if reuse_in_place_parents
+            else set()
+        )
 
         for other in placed:
             if other.address is None:
@@ -183,7 +184,8 @@ class FirstFitLayoutSolver(MemoryPlanSolver):
             # Don't use the set for iteration: plan_layout reuses in_place_parents[0], so a
             # hash-ordered append here would pick a different in-place parent (hence
             # a different address) run-to-run under PYTHONHASHSEED.
-            for parent_name in buffer.in_place_parents:
+            for edge in buffer.in_place:
+                parent_name = edge.parent.name
                 parent = placed_by_name.get(parent_name)
                 if parent is None or parent.address is None:
                     continue
@@ -206,7 +208,7 @@ class FirstFitLayoutSolver(MemoryPlanSolver):
                 return gap
         return None
 
-    def plan_layout(self, log_lx_usage: bool = False) -> list[LifetimeBoundBuffer]:
+    def plan_layout(self, log_lx_usage: bool = False) -> list[Box]:
         buffers = self.buffers
         if not buffers:
             return []
@@ -221,11 +223,11 @@ class FirstFitLayoutSolver(MemoryPlanSolver):
         buffers_filtered = [
             buffer for buffer in placeable if buffer.end_time >= buffer.start_time + 1
         ]
-        parent_names = {p for b in buffers_filtered for p in b.in_place_parents}
+        parent_names = {e.parent.name for b in buffers_filtered for e in b.in_place}
 
-        def _sort_key(b: LifetimeBoundBuffer) -> tuple[float, int]:
+        def _sort_key(b: Box) -> tuple[float, int]:
             span = b.end_time - b.start_time
-            discount = 0.25 * bool(b.in_place_parents) + 0.25 * (b.name in parent_names)
+            discount = 0.25 * bool(b.in_place) + 0.25 * (b.name in parent_names)
             # A buffer whose first use is a write (not first_use_is_read) also
             # saves a *write* to HBM on its first step when pinned in LX, on top
             # of the reads saved on later steps. Writes are more expensive than

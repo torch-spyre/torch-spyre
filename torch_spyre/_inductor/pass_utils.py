@@ -89,6 +89,7 @@ from .core_mapping import (
 from .constants import (
     ABSMAX_OP,
     CONV2D_FWD_OP,
+    DEVICE_NAME,
     ELIDED_COPY_BACK_ATTR,
     INDEX_MASKING_OPS,
     INDIRECT_RELAYOUT_ATTR,
@@ -102,6 +103,7 @@ from .constants import (
 from .ir import FixedTiledLayout, SpyreConstantFallback
 from .logging_utils import get_inductor_logger, warn_once
 from .loop_facts import (
+    JOINT_TILING_AND_DIVISION_ATTR,
     access_advance,
     enclosing_loops,
     is_looped,
@@ -159,9 +161,7 @@ _SPYRE_METADATA_ATTRS = (
     # Stamped by lower_active_count_marker; splice_while_loops
     # (_take_active_counts) records it on the loop and removes the marker.
     "active_count_max",
-    # work_division_constraints.JOINT_TILING_AND_DIVISION_ATTR, spelled out
-    # since that module imports this one (through pass_utils).
-    "_work_division_chosen_with_tiling",
+    JOINT_TILING_AND_DIVISION_ATTR,
     # loop_tiling_common.UNDIVIDED_EXTENTS_ATTR, spelled out since that module
     # imports this one. Set by _divide_ranges on an op it tiled unevenly; read
     # by _undivided_ranges, which without it would take tile * count, the
@@ -497,6 +497,19 @@ def op_read_writes(op: Operation) -> ReadWrites:
         rw = op.get_read_writes()
         op.__dict__["_ts_cached_read_writes"] = rw
     return rw
+
+
+def is_cpu_host_buffer(op: Operation) -> bool:
+    """True for a ComputedBuffer that is not on the Spyre device.
+
+    CPU/host buffers participate in the joint division map (as producers or
+    consumers in the slicing-match) but never reside in LX and are never
+    re-sliced, so they keep their committed division.
+    """
+    if not isinstance(op, ComputedBuffer):
+        return False
+    layout = op.maybe_get_layout()
+    return layout is None or layout.device.type != DEVICE_NAME
 
 
 def op_short_name(op: Operation) -> str:
