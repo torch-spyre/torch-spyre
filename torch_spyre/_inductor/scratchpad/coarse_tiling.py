@@ -844,16 +844,15 @@ def apply_tilings(choices: Mapping[str, TileSpec], graph: GraphLowering) -> None
 def chosen_tilings(graph: GraphLowering, planned: Sequence[Box]) -> dict[str, TileSpec]:
     """The non-empty tiling the solve's plan carries for each op, keyed by
     operation name (the key :func:`apply_tilings` and
-    :func:`derive_tiling_groups` consume)."""
-    op_by_name = {op.name: op for op in all_ops(graph.operations)}
+    :func:`derive_tiling_groups` consume). Only an op's box carries a tiling:
+    the division of a graph input's clone or a relayout copy is untiled."""
     choices: dict[str, TileSpec] = {}
     for buf in planned:
-        op = op_by_name.get(buf.name)
-        if op is None or buf.chosen_division is None:
+        if buf.chosen_division is None:
             continue
         cd = buf.core_divisions[buf.chosen_division]
         if not cd.tiling.is_untiled:
-            choices[op.get_operation_name()] = cd.tiling
+            choices[graph.get_buffer(buf.name).get_operation_name()] = cd.tiling
     return choices
 
 
