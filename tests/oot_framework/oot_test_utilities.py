@@ -446,6 +446,22 @@ def _select_entry_for_variant(
     if not entries:
         return None
 
+    # An entry whose edits.ops.include lists ops applies only to variants of
+    # those ops. Without this, a mandatory_success entry limited to e.g.
+    # add/sub/mul also claims clamp_max/clamp_min/bitwise_and variants of the
+    # same test whenever their dtype matches (issue #7146). Entries without
+    # an ops include remain wildcards.
+    def _entry_covers_op(entry: Any) -> bool:
+        try:
+            included = [item.name for item in (entry.edits.ops.include or [])]
+        except AttributeError:
+            return True
+        return not included or any(f"_{name}_" in method_name for name in included)
+
+    op_entries = [e for e in entries if _entry_covers_op(e)]
+    if op_entries:
+        entries = op_entries
+
     if len(entries) == 1:
         return entries[0]
 
