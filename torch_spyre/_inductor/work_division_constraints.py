@@ -76,11 +76,7 @@ from .optimizer.division_frame import (
     port_facts,
 )
 from .optimizer.flags import PortFact, Restriction
-from .optimizer.rules import (
-    keep_by_index_search_axis,
-    node_for_op,
-    splits_while_stuck,
-)
+from .optimizer.rules import node_for_op, splits_while_stuck
 from .propagate_hints import get_op_hints
 from .views import align_tensors_pure
 from .wsr.coarse_tile import _raw_to_squeezed_pos
@@ -162,7 +158,7 @@ def collect_work_division_constraints(
             Restriction.SCAN_AXIS_UNSPLIT,
             Restriction.KEEP_BY_INDEX_K_SPLIT,
             Restriction.KEEP_BY_INDEX_SEARCH_UNSPLIT,
-            keep_by_index_search_adjacent_blocked_vars,
+            Restriction.KEEP_BY_INDEX_ADJACENT_UNSPLIT,
             Restriction.INDIRECT_ACCESS,
             plain_reduction_k_split_domains,
             overlapping_window_split_domains,
@@ -828,74 +824,6 @@ def restickify_padding_blocked_vars(
 def has_qfp8wt_tensor(tds: "list[TensorDep]") -> bool:
     """True if any tensor carries the QFP8WT (2D stick) element arrangement."""
     return any(PortFact.QFP8WT in port_facts(td) for td in tds)
-
-
-def _keep_by_index_search_axis(ctx: WorkDivConstraintContext) -> Symbol | None:
-    """The full-search output axis of a keep/mask_by_index op
-    (``keep_by_index_search_axis``); ``None`` for any other op."""
-    if not (
-        isinstance(ctx.op.data, Reduction)
-        and ctx.op.data.reduction_type in INDEX_MASKING_OPS
-    ):
-        return None
-    return keep_by_index_search_axis(ctx)
-
-
-def keep_by_index_search_adjacent_blocked_vars(
-    ctx: WorkDivConstraintContext,
-) -> ConstraintResult:
-    """Block the output dim that encloses a multi-stick keep_by_index search axis.
-
-    keep_by_index masks each output search position by comparing its search
-    coordinate against the K selected indices, and the datapath sweeps the whole
-    search axis on each core as one unit. When the search axis is wider than one
-    stick, splitting the output dim laid out immediately outside it -- the dim
-    whose sweep the search axis is nested inside -- across cores corrupts that
-    sweep: each core then compares only the first stick's worth of search
-    positions, so kept values beyond the first stick come back as the fill value
-    -- silently wrong (~1.5-2.4% of a 6x17x4x128 dim-3 keep_by_index) and a
-    backend-compiler abort at some core counts. This is independent of
-    co-optimization: the plain work-division pass hits it too whenever it happens
-    to split that dim. The leading and other batch dims split correctly, so only
-    the enclosing dim is blocked, and only when the search axis spans more than
-    one stick (a single-stick search has no second stick to drop). Both split
-    enumerators consume this.
-
-    The enclosing dim is identified by stride rather than device-coordinate
-    adjacency: it is the output-index symbol whose coefficient equals the search
-    axis's coefficient times its extent (the dim one memory level out from
-    search). This is stable across the stickified layout, where a multi-stick
-    search axis itself decomposes into two device coordinates.
-    """
-    search_axis = _keep_by_index_search_axis(ctx)
-    if search_axis is None:
-        return ConstraintResult()
-
-    # A search axis no wider than one stick has no second stick to drop, so the
-    # datapath sweep is split-safe -- leave those parallel. stick_vars maps each
-    # stick dim to its elements-per-stick, so the entry must be looked up by the
-    # search axis: an op can have several stick vars (one per operand stick dim,
-    # two for a QFP8WT 2D stick) inserted in tensor-dep order, and reading an
-    # arbitrary one compares this axis's extent against an unrelated operand's
-    # stick width -- which fails *open* into the wrong-code path above whenever
-    # that operand's stick is wider. When the search axis is not a stick dim at
-    # all, "spans more than one stick" does not apply and we block conservatively.
-    search_extent = concretize_expr(ctx.it_space[search_axis])
-    elems_per_stick = ctx.stick_vars.get(search_axis)
-    if elems_per_stick is not None and search_extent <= elems_per_stick:
-        return ConstraintResult()
-
-    write_index = ctx.output_td.dep.index
-    search_coeff = write_index.coeff(search_axis)
-    if search_coeff == 0:
-        return ConstraintResult()
-    enclosing_coeff = search_coeff * search_extent
-    blocked = {
-        v
-        for v in ctx.it_space
-        if v != search_axis and write_index.coeff(v) == enclosing_coeff
-    }
-    return ConstraintResult(blocked=blocked)
 
 
 _STRUCTURED_REDUCTION_TYPES: frozenset[str] = frozenset(
