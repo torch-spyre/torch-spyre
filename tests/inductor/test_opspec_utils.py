@@ -23,7 +23,7 @@ emission, so this suite runs in CI without ``mlir_ktdp`` installed -- unlike
 import unittest
 
 import sympy
-from torch.utils._sympy.functions import FloorDiv
+from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 
 from torch_spyre._C import DataFormats
 from torch_spyre._inductor.codegen.opspec_utils import (
@@ -38,13 +38,18 @@ from torch_spyre._inductor.codegen.opspec_utils import (
     align_reshape_plan,
     buf_id,
     core_divisions,
+    entries_run_in_order,
+    entry_window,
+    indirect_operand_axes,
     operand_indexing,
     per_core_extent,
     placeholder_axes,
     reduction_indexing,
     row_major_strides,
+    split_entry_axis,
+    window_dims,
 )
-from torch_spyre._inductor.op_spec import OpSpec, TensorArg
+from torch_spyre._inductor.op_spec import IndirectAccess, OpSpec, TensorArg
 
 
 def _arg(name, arg_index=0) -> TensorArg:
@@ -268,6 +273,171 @@ class TestPerCoreExtent(unittest.TestCase):
         with self.assertRaises(NotImplementedError):
             per_core_extent(arg, {d1: 7})
 
+    def test_a_bare_trailing_axis_is_never_divided(self):
+        """The trailing axis keeps its extent whatever its coordinate is."""
+        d0, d1, d2 = sympy.symbols("d0 d1 d2")
+        arg = self._arg([16, 512, 64], [d0, d1, d2])
+        self.assertEqual(
+            per_core_extent(arg, {d2: 2}), ([16, 512, 64], [None, None, None])
+        )
+
+    def test_an_unclassifiable_trailing_coordinate_is_tolerated(self):
+        """The trailing axis is never divided, so a coordinate of no known form
+        there (several symbols, or an offset) neither refuses nor takes part in the
+        counts: the other axes divide as usual."""
+        d0, d1 = sympy.symbols("d0 d1")
+        for trailing in (d0 + d1, 2 * d0 + 1):
+            arg = self._arg([2, 64], [sympy.floor(d0 / 64), trailing])
+            self.assertEqual(per_core_extent(arg, {d0: 2}), ([1, 64], [d0, None]))
+
+    def test_an_unclassifiable_coordinate_off_the_trailing_axis_is_refused(self):
+        d0, d1 = sympy.symbols("d0 d1")
+        arg = self._arg([2, 64], [2 * d0 + 1, sympy.Mod(d1, 64)])
+        with self.assertRaises(NotImplementedError):
+            per_core_extent(arg, {d1: 2})
+
+    def test_a_within_stick_axis_in_the_middle_is_never_divided(self):
+        """An entry axis cut into outer and within-stick axes: the divisor goes to
+        the outer one, the within-stick one keeps its stick."""
+        c0, c1 = sympy.symbols("c0 c1")
+        arg = self._arg(
+            [4, 4, 32, 64],
+            [
+                sympy.floor(c1 / 64),
+                sympy.floor(c0 / 32),
+                sympy.Mod(c0, 32),
+                sympy.Mod(c1, 64),
+            ],
+        )
+        self.assertEqual(
+            per_core_extent(arg, {c0: 2}),
+            ([4, 2, 32, 64], [None, c0, None, None]),
+        )
+
+    def test_a_divisor_the_outer_axis_cannot_absorb_is_refused(self):
+        """It is not passed on to the within-stick axis, which would split a
+        stick."""
+        c0, c1 = sympy.symbols("c0 c1")
+        arg = self._arg(
+            [4, 2, 32, 64],
+            [
+                sympy.floor(c1 / 64),
+                sympy.floor(c0 / 32),
+                sympy.Mod(c0, 32),
+                sympy.Mod(c1, 64),
+            ],
+        )
+        with self.assertRaises(NotImplementedError):
+            per_core_extent(arg, {c0: 4})
+
+    def test_two_within_stick_axes_of_one_symbol_are_refused(self):
+        c0 = sympy.Symbol("c0")
+        arg = self._arg(
+            [2, 32, 32],
+            [sympy.floor(c0 / 32), sympy.Mod(c0, 32), sympy.Mod(c0, 32)],
+        )
+        with self.assertRaises(NotImplementedError) as ctx:
+            per_core_extent(arg, {c0: 2})
+        self.assertIn("within-stick", str(ctx.exception))
+
+    def test_two_outer_stick_axes_of_one_symbol_are_refused(self):
+        c0, c1 = sympy.symbols("c0 c1")
+        arg = self._arg(
+            [4, 2, 64],
+            [sympy.floor(c0 / 32), sympy.floor(c0 / 64), sympy.Mod(c1, 64)],
+        )
+        with self.assertRaises(NotImplementedError) as ctx:
+            per_core_extent(arg, {c0: 2})
+        self.assertIn("outer-stick", str(ctx.exception))
+
+
+class TestWindowDims(unittest.TestCase):
+    def test_drops_unit_dims_and_keeps_order(self):
+        self.assertEqual(window_dims([1, 4, 1, 32]), (4, 32))
+        self.assertEqual(window_dims((1, 1, 32)), (32,))
+        self.assertEqual(window_dims([1, 1]), ())
+
+
+class TestEntryWindow(unittest.TestCase):
+    """One core's tile of an index tensor, and the cut of the entry axis it asks."""
+
+    c0 = sympy.Symbol("c0")
+
+    def _index(self, size, coords=None):
+        c0 = self.c0
+        return TensorArg(
+            is_input=True,
+            arg_index=0,
+            device_dtype=DataFormats.IEEE_INT32,
+            device_size=size,
+            device_coordinates=coords
+            or [sympy.Integer(0), sympy.floor(c0 / 32), sympy.Mod(c0, 32)],
+            allocation={"hbm": None},
+            name="idx",
+        )
+
+    def test_one_stick_is_a_window_of_the_stick(self):
+        self.assertEqual(entry_window(self._index([1, 1, 32]), {}), (32,))
+
+    def test_several_sticks_are_a_window_of_both_axes(self):
+        self.assertEqual(entry_window(self._index([1, 4, 32]), {}), (4, 32))
+
+    def test_a_division_leaves_the_sticks_of_one_core(self):
+        index = self._index([1, 4, 32])
+        self.assertEqual(entry_window(index, {self.c0: 2}), (2, 32))
+        self.assertEqual(entry_window(index, {self.c0: 4}), (32,))
+
+    def test_a_window_of_more_than_two_dims_is_refused(self):
+        c0 = self.c0
+        index = self._index(
+            [2, 3, 32], [sympy.floor(c0 / 96), sympy.floor(c0 / 32), sympy.Mod(c0, 32)]
+        )
+        with self.assertRaises(NotImplementedError) as ctx:
+            entry_window(index, {})
+        self.assertIn("window of 3 dims", str(ctx.exception))
+
+    def test_the_split_cuts_the_bare_axis_into_the_indexs_own_two(self):
+        c0, c1 = self.c0, sympy.Symbol("c1")
+        out = TensorArg(
+            is_input=False,
+            arg_index=2,
+            device_dtype=DataFormats.SEN169_FP16,
+            device_size=[4, 128, 64],
+            device_coordinates=[sympy.floor(c1 / 64), c0, sympy.Mod(c1, 64)],
+            allocation={"hbm": None},
+            name="out",
+        )
+        split = split_entry_axis(out, c0, 32)
+        self.assertEqual(list(split.device_size), [4, 4, 32, 64])
+        self.assertEqual(
+            list(split.device_coordinates),
+            [
+                sympy.floor(c1 / 64),
+                sympy.floor(c0 / 32),
+                sympy.Mod(c0, 32),
+                sympy.Mod(c1, 64),
+            ],
+        )
+        self.assertEqual(buf_id(split), buf_id(out))
+
+    def test_an_arg_without_the_bare_axis_is_returned_as_it_is(self):
+        index = self._index([1, 4, 32])
+        self.assertIs(split_entry_axis(index, self.c0, 32), index)
+
+    def test_an_extent_that_is_not_whole_sticks_is_refused(self):
+        c0 = self.c0
+        arg = self._index([48], [c0])
+        with self.assertRaises(NotImplementedError) as ctx:
+            split_entry_axis(arg, c0, 32)
+        self.assertIn("not a whole number of 32-entry sticks", str(ctx.exception))
+
+    def test_two_bare_axes_of_the_symbol_are_refused(self):
+        c0 = self.c0
+        arg = self._index([32, 32], [c0, c0])
+        with self.assertRaises(NotImplementedError) as ctx:
+            split_entry_axis(arg, c0, 32)
+        self.assertIn("2 device axes that are the bare symbol", str(ctx.exception))
+
 
 class TestPlaceholderAxes(unittest.TestCase):
     """Which output axes stand in for something the op does not write.
@@ -381,6 +551,157 @@ class TestOperandIndexing(unittest.TestCase):
         with self.assertRaises(NotImplementedError) as ctx:
             operand_indexing([d1, d0], [48, 32], [d0, d1], [32, 48])
         self.assertIn("permuted", str(ctx.exception))
+
+
+class TestIndirectOperandAxes(unittest.TestCase):
+    """Which output axis each axis of an indirectly read operand walks."""
+
+    c0, c1 = sympy.symbols("c0 c1")
+
+    def _out(self):
+        c0, c1 = self.c0, self.c1
+        return [sympy.floor(c1 / 64), c0, sympy.Mod(c1, 64)], [4, 32, 64]
+
+    def _table(self, indirect=None):
+        c1 = self.c1
+        return [
+            indirect or IndirectAccess("idx"),
+            sympy.floor(c1 / 64),
+            sympy.Mod(c1, 64),
+        ], [64, 4, 64]
+
+    def test_the_table_dims_are_matched_in_any_order(self):
+        """Entries are the output's second axis and the table's first."""
+        coords, extent = self._table()
+        out_coords, out_extent = self._out()
+        self.assertEqual(
+            indirect_operand_axes(coords, extent, out_coords, out_extent, self.c0),
+            ((1,), (0,), (2,)),
+        )
+
+    def test_the_table_row_count_is_not_compared_with_the_entry_count(self):
+        coords, extent = self._table()
+        out_coords, out_extent = self._out()
+        out_extent = [4, 128, 64]
+        self.assertEqual(
+            indirect_operand_axes(coords, extent, out_coords, out_extent, self.c0),
+            ((1,), (0,), (2,)),
+        )
+
+    def test_a_constant_unit_axis_is_a_constant_subscript(self):
+        c0, c1 = self.c0, self.c1
+        coords = [IndirectAccess("idx"), sympy.Integer(0), sympy.Mod(c1, 64)]
+        out_coords = [c0, sympy.Mod(c1, 64)]
+        self.assertEqual(
+            indirect_operand_axes(coords, [64, 1, 64], out_coords, [32, 64], c0),
+            ((0,), (), (1,)),
+        )
+
+    def test_the_entries_over_two_axes_of_the_index_walk_both(self):
+        """Entries over more than one stick: the output carries the index's own
+        outer-stick and within-stick axes, and the indirect axis walks both."""
+        c0, c1 = self.c0, self.c1
+        coords, extent = self._table()
+        out_coords = [
+            sympy.floor(c1 / 64),
+            sympy.floor(c0 / 32),
+            sympy.Mod(c0, 32),
+            sympy.Mod(c1, 64),
+        ]
+        self.assertEqual(
+            indirect_operand_axes(coords, extent, out_coords, [4, 2, 32, 64], c0),
+            ((1, 2), (0,), (3,)),
+        )
+
+    def test_the_two_axes_in_the_other_order_are_refused(self):
+        c0, c1 = self.c0, self.c1
+        coords, extent = self._table()
+        out_coords = [
+            sympy.floor(c1 / 64),
+            sympy.Mod(c0, 32),
+            sympy.floor(c0 / 32),
+            sympy.Mod(c1, 64),
+        ]
+        with self.assertRaises(NotImplementedError) as ctx:
+            indirect_operand_axes(coords, extent, out_coords, [4, 32, 2, 64], c0)
+        self.assertIn("outer-stick axis followed by a within-stick", str(ctx.exception))
+
+    def test_an_outer_stick_axis_alone_is_refused(self):
+        c0, c1 = self.c0, self.c1
+        coords, extent = self._table()
+        out_coords = [sympy.floor(c1 / 64), sympy.floor(c0 / 32), sympy.Mod(c1, 64)]
+        with self.assertRaises(NotImplementedError):
+            indirect_operand_axes(coords, extent, out_coords, [4, 2, 64], c0)
+
+    def test_an_axis_of_another_extent_is_refused(self):
+        coords, extent = self._table()
+        out_coords, _ = self._out()
+        with self.assertRaises(NotImplementedError):
+            indirect_operand_axes(coords, extent, out_coords, [8, 32, 64], self.c0)
+
+    def test_an_axis_matching_no_output_axis_is_refused(self):
+        coords, extent = self._table()
+        coords[1] = sympy.Symbol("c2")
+        out_coords, out_extent = self._out()
+        with self.assertRaises(NotImplementedError):
+            indirect_operand_axes(coords, extent, out_coords, out_extent, self.c0)
+
+    def test_an_output_axis_nothing_walks_is_refused(self):
+        """The gathered rows would be broadcast along it."""
+        coords, extent = self._table()
+        out_coords, out_extent = self._out()
+        out_coords = [sympy.Symbol("c2"), *out_coords]
+        out_extent = [3, *out_extent]
+        with self.assertRaises(NotImplementedError):
+            indirect_operand_axes(coords, extent, out_coords, out_extent, self.c0)
+
+
+class TestEntriesRunInOrder(unittest.TestCase):
+    """Whether entry ``e`` of a 1-D tensor sits at position ``e`` of its buffer."""
+
+    c0 = sympy.Symbol("c0")
+
+    def _run(self, coords, size):
+        return entries_run_in_order(coords, size, self.c0)
+
+    def test_one_stick_as_the_one_core_capture_has_it(self):
+        c0 = self.c0
+        coords = [sympy.floor(c0 / 32), sympy.Integer(0), sympy.Mod(c0, 32)]
+        self.assertTrue(self._run(coords, [1, 1, 32]))
+
+    def test_sticks_in_order_as_the_many_core_capture_has_them(self):
+        c0 = self.c0
+        coords = [sympy.Integer(0), sympy.floor(c0 / 32), sympy.Mod(c0, 32)]
+        self.assertTrue(self._run(coords, [1, 32, 32]))
+
+    def test_torchs_index_functions_are_put_in_the_same_form(self):
+        c0 = self.c0
+        coords = [
+            sympy.Integer(0),
+            FloorDiv(c0, 32),
+            ModularIndexing(c0, 1, 32),
+        ]
+        self.assertTrue(self._run(coords, [1, 2, 32]))
+
+    def test_sticks_filled_only_in_part_do_not_run_in_order(self):
+        c0 = self.c0
+        coords = [
+            sympy.Integer(0),
+            sympy.floor(c0 / 16),
+            sympy.Mod(c0, 16),
+        ]
+        self.assertFalse(self._run(coords, [1, 2, 32]))
+
+    def test_lanes_before_sticks_do_not_run_in_order(self):
+        c0 = self.c0
+        coords = [sympy.Integer(0), sympy.Mod(c0, 2), sympy.floor(c0 / 2)]
+        self.assertFalse(self._run(coords, [1, 2, 32]))
+
+    def test_an_entry_kept_at_one_lane_is_not_a_run(self):
+        """A coordinate the proof cannot show equal to the entry is refused, even
+        though it is the entry for the entries below one stick."""
+        coords = [sympy.Integer(0), sympy.Integer(0), sympy.Mod(self.c0, 32)]
+        self.assertFalse(self._run(coords, [1, 1, 32]))
 
 
 class TestReductionIndexing(unittest.TestCase):
