@@ -20,7 +20,13 @@ from typing import Any, ClassVar, TypeVar
 
 from sympy import Symbol
 from torch._inductor.dependencies import MemoryDep
-from torch._inductor.ir import Buffer, ComputedBuffer, Operation, Reduction
+from torch._inductor.ir import (
+    Buffer,
+    ComputedBuffer,
+    Operation,
+    Pointwise,
+    Reduction,
+)
 
 from torch_spyre._inductor.constants import (
     BATCH_MATMUL_FP8_OP,
@@ -464,6 +470,20 @@ class ReductionNode(ComputeNode):
 
 
 @dataclass
+class PointwiseNode(ComputeNode):
+    """An elementwise op (an ``ir.Pointwise``), such as a copy between two
+    layouts."""
+
+    RESTRICTIONS: ClassVar[Restriction] = (
+        ComputeNode.RESTRICTIONS | Restriction.RESTICKIFY_PADDING_UNSPLIT
+    )
+
+    @classmethod
+    def matches(cls, op: Operation | Buffer) -> bool:
+        return isinstance(op, ComputedBuffer) and isinstance(op.data, Pointwise)
+
+
+@dataclass
 class OpaqueNode(OpNode):
     """An op that is no ``ComputedBuffer`` (an extern kernel, a fallback): the
     solve has no kernel to divide, and its output has no device size."""
@@ -484,4 +504,5 @@ COMPUTE_KINDS: tuple[type[ComputeNode], ...] = (
     *_STRUCTURED_REDUCTIONS,
     ScanNode,
     ReductionNode,
+    PointwiseNode,
 )
