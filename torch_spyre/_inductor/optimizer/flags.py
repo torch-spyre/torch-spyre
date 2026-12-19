@@ -38,6 +38,12 @@ class Restriction(Flag):
     # a multi-stick search axis stays unsplit
     REDUCTION_WINDOW_UNSPLIT = auto()  # a pool's or conv's kernel window stays on
     # one core
+    STRIDED_SPATIAL_UNSPLIT = auto()  # a strided window's output spatial dims stay
+    # unsplit while the config forbids splitting them
+    PADDED_POOL_SPATIAL = auto()  # a padded pool's padded output spatial dims stay
+    # unsplit, or split only to more outputs per core than the pad
+    PADDED_CONV_SPATIAL = auto()  # a padded depthwise conv's channel and padded
+    # output spatial dims stay unsplit
     INDIRECT_ACCESS = auto()  # a gather table's or scatter destination's data dims
     # stay unsplit, as does an entry dim whose last index stick is partial
 
