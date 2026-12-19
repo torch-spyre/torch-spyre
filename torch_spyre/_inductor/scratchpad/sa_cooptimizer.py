@@ -100,10 +100,9 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     LifetimeBoundBuffer,
     RelayoutCharge,
     RelayoutCopyBuffer,
-    TileAxis,
-    TileSpec,
     ceil_div,
 )
+from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.scratchpad.lx_relayout import ChosenRelayout
 from torch_spyre._C import NativePermutationLayoutSolver
 from torch_spyre._inductor import config as spyre_config
@@ -114,7 +113,7 @@ from torch_spyre._inductor.pass_utils import iteration_space_from_op
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from torch_spyre._inductor.scratchpad.coarse_tiling import TileReads
     from torch_spyre._inductor.scratchpad.lx_relayout import RelayoutCandidate
-    from torch_spyre._inductor.scratchpad.plan_solver import CoreDivisionAndTiling
+    from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 
 logger = get_inductor_logger("scratchpad.sa_cooptimizer")
 

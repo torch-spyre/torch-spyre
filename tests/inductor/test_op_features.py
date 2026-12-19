@@ -47,7 +47,7 @@ from torch_spyre._inductor.cost_model import (
     predict_by_bundle,
     predict_ops,
 )
-from torch_spyre._inductor.scratchpad.plan_solver import CoreDivisionAndTiling
+from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 from torch_spyre._inductor.scratchpad.sa_cooptimizer import _work_slices
 
 FIXTURE = os.path.join(os.path.dirname(__file__), "cooptimization_op_features.json")
@@ -146,9 +146,8 @@ class CandidateDivisionTest(TestCase):
         from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
         from torch_spyre._inductor.scratchpad.plan_solver import (
             CoreDivisionBuffer,
-            TileAxis,
-            TileSpec,
         )
+        from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
 
         row = sympy.Symbol("row", integer=True, positive=True)
         uneven = TileSpec((TileAxis(0, 3),))
