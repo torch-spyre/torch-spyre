@@ -1566,6 +1566,52 @@ def test_h2d_padded_pair_from_strided_host_view(view):
     assert torch.equal(y.cpu(), new_values)
 
 
+# Views of a (4, 16) padded-pair tensor that split its stick dim.
+_PADDED_PAIR_SPLIT_VIEWS = {
+    "outer_piece": lambda y: y.view(4, 2, 8),
+    "inner_piece": lambda y: y.view(4, 8, 2),
+    "permuted": lambda y: y.view(4, 2, 8).permute(1, 0, 2),
+}
+_SPLITS_STICK_DIM = "splits the stick dim of a DL16_TO_FP32"
+
+
+# TODO: copy these once the staging walk can join the pieces.
+@expects_raise
+@pytest.mark.parametrize("direction", ["d2h", "h2d"])
+@pytest.mark.parametrize("view", ["outer_piece", "inner_piece"])
+def test_padded_pair_split_stick_view_with_gapped_host_raises(view, direction):
+    """A copy between a split-stick view and a gapped host view is refused."""
+    y = _padded_pair_float32(_padded_pair_source((4, 16), torch.float16))
+    dev = _PADDED_PAIR_SPLIT_VIEWS[view](y)
+    width = dev.shape[-1]
+    host = torch.zeros(*dev.shape[:-1], width + 4)[..., :width]
+    with pytest.raises(RuntimeError, match=_SPLITS_STICK_DIM):
+        if direction == "d2h":
+            host.copy_(dev)
+        else:
+            dev.copy_(host)
+
+
+# TODO: copy these once the staging walk can join the pieces.
+@expects_raise
+@pytest.mark.parametrize("view", list(_PADDED_PAIR_SPLIT_VIEWS))
+def test_h2d_into_split_stick_view_of_padded_pair_raises(view):
+    """An H2D copy into a split-stick view is refused, host strides alike."""
+    take_view = _PADDED_PAIR_SPLIT_VIEWS[view]
+    y = _padded_pair_float32(_padded_pair_source((4, 16), torch.float16))
+    with pytest.raises(RuntimeError, match=_SPLITS_STICK_DIM):
+        take_view(y).copy_(take_view(torch.zeros(4, 16)))
+
+
+@pytest.mark.parametrize("view", list(_PADDED_PAIR_SPLIT_VIEWS))
+def test_d2h_split_stick_view_of_padded_pair(view):
+    """A D2H copy of a split-stick view to a host with its strides reads back."""
+    take_view = _PADDED_PAIR_SPLIT_VIEWS[view]
+    x = _padded_pair_source((4, 16), torch.float16)
+    y = _padded_pair_float32(x)
+    assert torch.equal(take_view(y).cpu(), take_view(x.float()))
+
+
 # TODO(#6543): copy a stride-0 source into a staggered tensor.
 @expects_raise
 def test_h2d_padded_pair_from_source_expanded_along_rows_raises():

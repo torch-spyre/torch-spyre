@@ -247,6 +247,9 @@ allocated and `dimShape_ = 128`. Host column 96 is in the second pair
   stick dim with another host dim (`y.view(-1)`) raise instead of being read
   or written wrong ([#6705][issue-6705], [#6543][issue-6543],
   [#7094][issue-7094]).
+  A view that splits the stick dim of a padded pair (`y.view(4, 2, 8)` of a
+  `(4, 16)` result) raises for an H2D copy into it and for a D2H copy to a host
+  view with other strides.
 * **Stick dimension:** the stick dim must be identified unambiguously from the
   tile map, otherwise `Unable to determine the stick dimension for
   DL16_TO_FP32` is raised.
