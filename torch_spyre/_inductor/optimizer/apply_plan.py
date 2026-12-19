@@ -14,38 +14,68 @@
 
 """Apply a solved plan to the lowering (:func:`apply_plan`).
 
-The solve leaves its decisions on the graph's boxes: an LX ``address`` and the
-committed ``lx_view`` for each resident box, a ``spill_reason`` for the others,
-and on a loop carry its planned ``drain``. :func:`apply_plan` reads them off
-``graph.boxes`` and their edges and writes them into the lowering: input and
-output clones, post-loop drains, each buffer's LX allocation, then the relayouts
-the solve committed.
+The solve leaves its decisions on the graph's boxes and edges: an LX
+``address`` for each resident box and a ``spill_reason`` for the others, the
+``chosen_division`` of a box with candidate divisions, the ``chosen_relayout``
+of a read served from a relayout copy, and on a loop carry its planned
+``drain``. :func:`apply_plan` reads them off ``graph.boxes`` and their edges
+and writes them into the lowering: the chosen tilings, the core divisions and
+the LX views, then input and output clones, post-loop drains, each buffer's LX
+allocation, and the relayouts the solve committed.
 """
 
 import logging
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from typing import Any, Optional
 
+import sympy
 from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import ComputedBuffer, Operation, TensorBox
 
+from torch_spyre._C import get_device_size_in_bytes
 from torch_spyre._inductor import timing_recorder
+from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.logging_utils import get_inductor_logger
 from torch_spyre._inductor.loop_node import all_ops
 from torch_spyre._inductor.loop_queries import LoopProgram
-from torch_spyre._inductor.optimizer.graph import Box, SpyreOptimizationGraph
-from torch_spyre._inductor.pass_utils import PerCoreView, op_short_name
+from torch_spyre._inductor.optimizer.builder import relayout_copy_name
+from torch_spyre._inductor.optimizer.graph import (
+    Box,
+    CoreDivisionAndTiling,
+    SpyreOptimizationGraph,
+    ceil_div,
+)
+from torch_spyre._inductor.optimizer.steps import Relayout
+from torch_spyre._inductor.pass_utils import (
+    PerCoreView,
+    commit_iteration_space_ownership,
+    op_short_name,
+)
 from torch_spyre._inductor.scratchpad.boundary_clones import (
     DrainPlan,
     _clear_loop_membership_metadata,
+    _drained_accesses,
     _hoisted_input_clone_entry,
+)
+from torch_spyre._inductor.scratchpad.coarse_tiling import (
+    apply_chosen_tilings,
+    planned_splits,
 )
 from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
 from torch_spyre._inductor.scratchpad.lx_relayout import (
+    FiredRelayoutGroup,
     LXRelayoutPlan,
+    check_completed_reduction_plans,
     materialize_lx_relayouts,
 )
-from torch_spyre._inductor.scratchpad.utils import get_buffer_users
+from torch_spyre._inductor.scratchpad.utils import (
+    get_buffer_users,
+    get_ncores_for_buffers,
+)
+from torch_spyre._inductor.work_division import (
+    deferred_work_division,
+    divide_deferred_ops,
+)
 from torch_spyre._inductor.work_division_constraints import (
     JOINT_TILING_AND_DIVISION_ATTR,
 )
@@ -58,16 +88,37 @@ def apply_plan(
     graph: SpyreOptimizationGraph,
     lowering: GraphLowering,
     *,
-    accepted_lx_relayouts: list[LXRelayoutPlan],
-    collective_output_stages: Mapping[str, tuple[Operation, ...]],
+    after_lx_views: Callable[
+        [SpyreOptimizationGraph, GraphLowering, list[LXRelayoutPlan]],
+        Mapping[str, tuple[Operation, ...]],
+    ],
 ) -> None:
-    """Write the solved ``graph`` into ``lowering``: the spill reasons, then the
-    allocation (:func:`_push_allocation`), then the pinning log.
+    """Write the solved ``graph`` into ``lowering``: the relayouts the solve
+    committed, then the tilings, divisions and LX views it chose, then the
+    spill reasons, the allocation (:func:`_push_allocation`) and the pinning
+    log.
 
-    ``accepted_lx_relayouts`` are the relayouts the solve committed, and
-    ``collective_output_stages`` each staged matmul result's collective (first)
-    and every later access.
+    Each step reads only what the solve decided, so on a graph whose divisions
+    were fixed before the solve (a placement-only solve) the commit steps find
+    nothing to do. ``after_lx_views`` runs once the views are committed and
+    returns each staged matmul result's collective (first) and every later
+    access.
     """
+    with timing_recorder.stage("stage:Scratchpad:finalize_relayout"):
+        accepted_lx_relayouts = fired_relayout_plans(graph)
+    with timing_recorder.stage("stage:Scratchpad:post_solve"):
+        apply_chosen_tilings(lowering, graph.boxes)
+        check_priced_footprints(graph, lowering)
+        commit_divisions(graph, lowering)
+        # Work division left to this solve (``defer_work_division``): an op the
+        # solve committed no division to keeps the split the pass would have
+        # given it, exactly as when the pass ran up front.
+        divide_deferred_ops(lowering)
+        check_completed_reduction_plans(lowering, accepted_lx_relayouts)
+        commit_lx_views(graph, lowering, accepted_lx_relayouts)
+        collective_output_stages = after_lx_views(
+            graph, lowering, accepted_lx_relayouts
+        )
     with timing_recorder.stage("stage:Scratchpad:spill_reasons"):
         reasons = _spill_reasons(graph, lowering)
     with timing_recorder.stage("stage:Scratchpad:push_allocation"):
@@ -78,6 +129,263 @@ def apply_plan(
         _log_lx_pinning(lowering, reasons)
 
 
+def fired_relayout_plans(graph: SpyreOptimizationGraph) -> list[LXRelayoutPlan]:
+    """Turn the solver's fired relayouts into materializable plans.
+
+    The solver already guaranteed what the group needs to be sound: the
+    copy's residency IS the decision, the served consumers' division pairs are
+    pinned by the literals that require the copy resident, and the 2D
+    no-overlap kept source and copy disjoint. The ``chosen_relayout`` of each
+    fired read carries the views the enumeration priced, so nothing is
+    re-derived here: the fired reads regroup by (source, destination view),
+    the committed divisions and the copy's address are checked against them,
+    and ``materialize_lx_relayouts`` gets one plan per fired group.
+    """
+    fired = [
+        read
+        for consumer in graph.boxes
+        for read in consumer.parents()
+        if read.chosen_relayout is not None
+    ]
+    plans: list[LXRelayoutPlan] = []
+    for group in FiredRelayoutGroup.from_chosen(
+        read.chosen_relayout for read in fired if read.chosen_relayout is not None
+    ):
+        # In the order of ``group.members``: by consumer.
+        reads = sorted(
+            (
+                read
+                for read in fired
+                if read.chosen_relayout is not None
+                and read.chosen_relayout.candidate.group_key
+                == (group.parent, group.group)
+            ),
+            key=lambda read: read.child.name,
+        )
+        source = reads[0].parent
+        copy_name = relayout_copy_name(group.parent, group.group)
+        copy = next(box for box in graph.boxes if box.name == copy_name)
+        assert source.chosen_division == group.source_division, (
+            f"relayout group {group.parent}/g{group.group} chose source "
+            f"division {group.source_division} but {source.chosen_division} "
+            "was committed"
+        )
+        assert source.address is not None, (
+            f"relayout source {group.parent} has no LX address"
+        )
+        assert copy.address == group.destination_address, (
+            f"relayout group {group.parent}/g{group.group}: consumers read the "
+            f"copy at {group.destination_address} but it was placed at "
+            f"{copy.address}"
+        )
+        for read in reads:
+            consumer = read.child
+            assert read.chosen_relayout is not None
+            candidate = read.chosen_relayout.candidate
+            assert consumer.chosen_division == candidate.consumer_division, (
+                f"relayout pair ({group.source_division}, "
+                f"{candidate.consumer_division}) disagrees with committed "
+                f"division {consumer.chosen_division} on {group.parent} -> "
+                f"{consumer.name}"
+            )
+        plans.append(group.plan(source.address))
+    return plans
+
+
+def check_priced_footprints(
+    graph: SpyreOptimizationGraph, lowering: GraphLowering
+) -> None:
+    """Every tiled box's applied per-core footprint fits the one it was
+    placed at, or this raises.
+
+    The solve divides the buffer's *total* size by
+    ``output_partition * output_tile_count`` -- or, for an uneven tiling, the
+    predicted tile by ``output_partition`` (``tile_sizes``); the apply divides
+    the op's ranges per dim and rebuilds the device layout through
+    ``_resize_device_layout``. Those agree only if resizing divides the
+    device byte size exactly. That is plausible: ``build_tiling_space`` never
+    tiles the stick dim, and the one stick-dim tiling a span-overflow menu
+    holds is the planner's, which ``_post_tile_stick_alignment_error`` keeps to
+    whole sticks. But per-dim device padding could re-round. An
+    applied footprint *larger* than the priced one would overlap whatever
+    was packed above this buffer's LX interval; a smaller one only leaves
+    part of the interval unused, so it is logged rather than refused.
+    """
+    for buffer in graph.boxes:
+        if buffer.chosen_division is None:
+            continue
+        division = buffer.core_divisions[buffer.chosen_division]
+        tiling = division.tiling
+        if tiling.is_untiled:
+            continue
+        layout = lowering.get_buffer(buffer.name).layout
+        device_layout = getattr(layout, "device_layout", None)
+        if device_layout is None:
+            raise Unsupported(
+                f"{buffer.name}: tiled as {tiling.label} but carries no device "
+                "layout to check the applied footprint against"
+            )
+        partition = division.output_partition
+        applied = ceil_div(get_device_size_in_bytes(device_layout), partition)
+        priced = buffer.per_core_size(buffer.chosen_division)
+        if applied < priced:
+            logger.debug(
+                "%s: applied per-core footprint %d bytes under tiling %s is "
+                "below the %d it was placed at",
+                buffer.name,
+                applied,
+                tiling.label,
+                priced,
+            )
+        elif applied > priced:
+            if tiling in buffer.tile_sizes:
+                how = (
+                    f"a predicted tile of {buffer.tile_sizes[tiling]} bytes "
+                    f"over {partition} cores"
+                )
+            else:
+                how = (
+                    f"{buffer.size} bytes over {partition} cores x "
+                    f"{tiling.output_tile_count} tiles"
+                )
+            raise Unsupported(
+                f"{buffer.name}: placed at a per-core footprint of {priced} "
+                f"bytes under tiling {tiling.label} ({how}), but the applied "
+                f"graph gives {applied}; its LX address is spaced for a "
+                "footprint the graph does not have"
+            )
+
+
+def commit_divisions(graph: SpyreOptimizationGraph, lowering: GraphLowering) -> None:
+    """Commit the solver's chosen symbol-keyed division onto every op.
+
+    The solver optimizes a core division for all buffers, not just resident
+    ones: a resident producer and its consumers are pinned by
+    ``_CoreDivisionBufferWithCpVars.constrain_residency`` to one shared
+    slicing (so those commits are mutually consistent), while a spilled
+    buffer is free of that gate -- its accesses round-trip through HBM,
+    which re-slices on load -- so it takes its most parallel candidate.
+    Committing the spilled buffers' divisions too lets the joint solve
+    optimize work division across the whole graph, not only the LX-resident
+    region.
+
+    Runs on the tiled graph, where ``planned_splits`` restates each
+    division. One it cannot restate raises ``Unsupported``, not
+    ``SolveError``: the tilings are already applied, so the placement
+    fallback in ``scratchpad_planning`` would replan a graph it did not
+    see.
+
+    An op whose work division was left to this solve (``defer_work_division``)
+    counts as divided by the work-division pass: committing here decides it.
+    """
+    # The hard-domain checks are the allocator's, shared with its menus.
+    from torch_spyre._inductor.scratchpad import allocator
+
+    splits, violations = planned_splits(lowering, graph.boxes)
+    if violations:
+        raise Unsupported("; ".join(violations))
+    deferred = deferred_work_division(lowering)
+    commits: list[tuple[Operation, dict[sympy.Symbol, int]]] = []
+    for op in all_ops(lowering.operations):
+        op_splits = splits.get(op.name)
+        if op_splits is None:
+            continue
+        if not hasattr(op, "iteration_space_ownership") and op.name not in deferred:
+            # The guard (#4062) means "only refine a division the
+            # work-division pass established", and its real subjects are the
+            # fallback ops (SpyreConstantFallback / SpyreEmptyFallback):
+            # they carry no iteration space to own, and the solver leaves
+            # their splits empty, so both tests below skip them.
+            #
+            # An op ``apply_tilings`` synthesises is a different case. It
+            # is created *after* the work-division pass, so it was never
+            # offered ownership -- not deliberately denied it. A cut's copy
+            # has to read the tile as its producer slices it, so mint
+            # ownership for it and let the division land.
+            if not isinstance(op, ComputedBuffer) or not op_splits:
+                continue
+        # The solve judged a tiled op's division with
+        # WorkDivisionContext.is_legal before choosing it: hard domains and
+        # span floors in the per-tile frame it predicted for the tiling, and
+        # the scheduler transport on the op's full frame. Do not re-check it
+        # on the resized ranges of the op the apply built.
+        if not getattr(
+            op, JOINT_TILING_AND_DIVISION_ATTR, False
+        ) and not allocator._split_option_is_legal(op, op_splits):
+            raise Unsupported(
+                allocator._hard_domain_violation(
+                    op, op_splits, _chosen_division(graph, op.name)
+                )
+            )
+        commits.append((op, op_splits))
+    for op, op_splits in commits:
+        commit_iteration_space_ownership(op, op_splits)
+        deferred.discard(op.name)
+
+
+def _chosen_division(
+    graph: SpyreOptimizationGraph, name: str
+) -> Optional[CoreDivisionAndTiling]:
+    """The division the solve chose for the box named ``name``, if any."""
+    return next(
+        (
+            box.core_divisions[box.chosen_division]
+            for box in graph.boxes
+            if box.name == name and box.chosen_division is not None
+        ),
+        None,
+    )
+
+
+def commit_lx_views(
+    graph: SpyreOptimizationGraph,
+    lowering: GraphLowering,
+    accepted_lx_relayouts: Sequence[LXRelayoutPlan],
+) -> None:
+    """Set ``lx_view``, the per-core view LX holds it under, on every resident
+    box the solve left without one.
+
+    A box whose division was fixed before the solve carries its view from the
+    build, so a placement-only solve leaves nothing to commit.
+    """
+    # A relayout copy is not a graph buffer: materialize_lx_relayouts creates
+    # its destination, carrying the plan's view.
+    pending = [
+        buffer
+        for buffer in graph.boxes
+        if buffer.address is not None
+        and buffer.lx_view is None
+        and not isinstance(buffer, Relayout)
+    ]
+    if not pending:
+        return
+    # A solver-fired relayout source stays resident under ITS committed view
+    # while the consumer it feeds will read the shuffled copy under another.
+    # The judge runs on the pre-materialization graph, where that consumer
+    # still reads the source directly, so it reports the pair as a
+    # mismatch and withholds a view. The plan carries the source view the
+    # enumeration priced and the solver committed, so it is authoritative
+    # here - the same precedence the fixed-division allocator gives
+    # ``plan.source_view`` when it builds its buffers.
+    source_views = {
+        plan.source_name: plan.source_view for plan in accepted_lx_relayouts
+    }
+    # Likewise a drained carry's post-loop accesses still read the carry here;
+    # the push repoints them at the drain, so they do not constrain the carry.
+    drained_readers = _drained_accesses(
+        {box.name: box.drain for box in graph.boxes if box.drain is not None}
+    )
+    _, reasons, views = get_ncores_for_buffers(
+        lowering, drained_readers=drained_readers
+    )
+    for buffer in pending:
+        view = source_views.get(buffer.name) or views.get(buffer.name)
+        if view is None:
+            reason = reasons.get(buffer.name, "physical ownership was not accepted")
+            raise Unsupported(f"{buffer.name}: {reason}")
+        buffer.lx_view = view
+
+
 def _spill_reasons(
     graph: SpyreOptimizationGraph, lowering: GraphLowering
 ) -> dict[str, str]:
@@ -86,11 +394,14 @@ def _spill_reasons(
     The ``spill_reason`` the solve left on a box is authoritative. An op a
     coarse tiling added to the lowering was never in the solve, and the log
     reads an op with no reason as resident, so each one gets a reason here.
+    Only a solve that chooses divisions (its boxes carry candidates) can have
+    tiled the graph after its build. A placement-only solve plans a graph
+    tiled before it, where an op without a box is one with no buffer to place.
     """
     reasons = {
         b.name: b.spill_reason for b in graph.boxes if b.spill_reason is not None
     }
-    if any(
+    if any(b.core_divisions for b in graph.boxes) and any(
         getattr(op, JOINT_TILING_AND_DIVISION_ATTR, False)
         for op in all_ops(lowering.operations)
     ):

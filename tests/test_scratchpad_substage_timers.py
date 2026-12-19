@@ -38,6 +38,7 @@ report charts: that list lives in ``tools/frontend_timing/nightly``, which is no
 in this repository, so a copy of it here would drift with nothing to catch it.
 """
 
+import contextlib
 from unittest import mock
 
 from torch.testing._internal.common_utils import (
@@ -272,21 +273,32 @@ class TestApplyPlanStages(TestCase):
     def test_each_step_records_its_region_in_order(self):
         from torch_spyre._inductor.optimizer import apply_plan as apply_plan_module
 
-        with (
-            config.patch({"timing": True}),
-            mock.patch.object(apply_plan_module, "_spill_reasons", return_value={}),
-            mock.patch.object(apply_plan_module, "_push_allocation"),
-            mock.patch.object(apply_plan_module, "_log_lx_pinning"),
-        ):
+        steps = (
+            "fired_relayout_plans",
+            "apply_chosen_tilings",
+            "check_priced_footprints",
+            "commit_divisions",
+            "divide_deferred_ops",
+            "check_completed_reduction_plans",
+            "commit_lx_views",
+            "_push_allocation",
+            "_log_lx_pinning",
+        )
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(config.patch({"timing": True}))
+            for step in steps:
+                stack.enter_context(mock.patch.object(apply_plan_module, step))
+            stack.enter_context(
+                mock.patch.object(apply_plan_module, "_spill_reasons", return_value={})
+            )
             apply_plan_module.apply_plan(
-                mock.Mock(),
-                mock.Mock(),
-                accepted_lx_relayouts=[],
-                collective_output_stages={},
+                mock.Mock(), mock.Mock(), after_lx_views=mock.Mock(return_value={})
             )
         self.assertEqual(
             regions(RECORDER.events),
             [
+                "stage:Scratchpad:finalize_relayout",
+                "stage:Scratchpad:post_solve",
                 "stage:Scratchpad:spill_reasons",
                 "stage:Scratchpad:push_allocation",
                 "stage:Scratchpad:log_pinning",

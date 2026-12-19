@@ -4971,7 +4971,7 @@ class TestCloneDivisionMatching(unittest.TestCase):
     The sibling of :class:`TestResidencyEdgeMatching` for the one edge with no
     producer: a clone's view *is* its consumer's, so nothing compares two views
     here and the broadcast check in ``_clone_divisions_and_matches`` is the
-    only thing standing between a broadcast read and a plan ``_post_solve`` can
+    only thing standing between a broadcast read and a plan ``apply_plan`` can
     only reject.
     """
 
@@ -5135,13 +5135,15 @@ class TestCoOptimizingAllocator(unittest.TestCase):
             op.iteration_space_ownership = MagicMock()
             with (
                 patch.object(
-                    allocator_module,
+                    apply_plan_module,
                     "planned_splits",
                     return_value=({op.name: splits}, []),
                 ),
                 self.assertRaises(Unsupported) as caught,
             ):
-                allocator_module.commit_divisions(MagicMock(operations=[op]), [])
+                apply_plan_module.commit_divisions(
+                    graph_of([], 0), MagicMock(operations=[op])
+                )
             message = str(caught.exception)
             self.assertIn("chosen split {i0: 4, i1: 1} violates hard domain", message)
             self.assertIn("fails scheduler coefficient-keyed transport", message)
@@ -5221,7 +5223,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
             ),
             self.assertRaises(Unsupported) as caught,
         ):
-            allocator_module.commit_divisions(graph, allocation)
+            apply_plan_module.commit_divisions(graph_of(allocation, 0), graph)
         message = str(caught.exception)
         self.assertIn("chosen split {batch: 4} violates hard domain", message)
         self.assertIn("fails span floors {batch: 8}", message)
@@ -5308,11 +5310,13 @@ class TestCoOptimizingAllocator(unittest.TestCase):
         violation = "buf0: the division d0:4 splits a dim its tile no longer iterates"
         with (
             patch.object(
-                allocator_module, "planned_splits", return_value=({}, [violation])
+                apply_plan_module, "planned_splits", return_value=({}, [violation])
             ),
             self.assertRaisesRegex(Unsupported, violation),
         ):
-            allocator_module.commit_divisions(MagicMock(operations=[]), [])
+            apply_plan_module.commit_divisions(
+                graph_of([], 0), MagicMock(operations=[])
+            )
 
     def test_no_enumerable_candidates_keeps_legal_fixed_division(self):
         op = MagicMock(spec=ComputedBuffer)
@@ -5417,7 +5421,8 @@ class TestCoOptimizingAllocator(unittest.TestCase):
             core_divisions=[CoreDivisionAndTiling(tiling=spec)],
             chosen_division=0,
         )
-        graph = SimpleNamespace(
+        graph = graph_of([buf], 0)
+        lowering = SimpleNamespace(
             get_buffer=lambda name: SimpleNamespace(
                 layout=SimpleNamespace(device_layout=object())
             )
@@ -5426,18 +5431,18 @@ class TestCoOptimizingAllocator(unittest.TestCase):
         # footprint fits the interval.
         for applied in (256, 128):
             with patch.object(
-                allocator_module, "get_device_size_in_bytes", return_value=applied
+                apply_plan_module, "get_device_size_in_bytes", return_value=applied
             ):
-                allocator_module.check_priced_footprints(graph, [buf])
+                apply_plan_module.check_priced_footprints(graph, lowering)
         # The graph kept the full extent: the address is spaced for a quarter of
         # what will be written there.
         with (
             patch.object(
-                allocator_module, "get_device_size_in_bytes", return_value=1024
+                apply_plan_module, "get_device_size_in_bytes", return_value=1024
             ),
             self.assertRaises(Unsupported) as caught,
         ):
-            allocator_module.check_priced_footprints(graph, [buf])
+            apply_plan_module.check_priced_footprints(graph, lowering)
         self.assertIn("buf0", str(caught.exception))
 
 
@@ -5686,7 +5691,7 @@ class TestTiledSplitsAfterAUnitTile(unittest.TestCase):
             op.operation_name = op.name
             op.iteration_space_ownership = None
             before = list(iteration_space_from_op(op))
-            graph = MagicMock(operations=[op])
+            graph = MagicMock(operations=[op], get_buffer={op.name: op}.__getitem__)
             allocation = [
                 box(
                     name=op.name,
@@ -5706,7 +5711,7 @@ class TestTiledSplitsAfterAUnitTile(unittest.TestCase):
             with (
                 patch.object(coarse_tiling, "tile_groups", post_stickify(tiling)),
                 patch.object(
-                    allocator_module, "commit_iteration_space_ownership"
+                    apply_plan_module, "commit_iteration_space_ownership"
                 ) as commit,
             ):
                 coarse_tiling.apply_chosen_tilings(graph, allocation)
@@ -5722,7 +5727,9 @@ class TestTiledSplitsAfterAUnitTile(unittest.TestCase):
         return {int(extents[sym]): factor for sym, factor in splits.items()}
 
     def _committed(self, applied):
-        allocator_module.commit_divisions(applied.graph, applied.allocation)
+        apply_plan_module.commit_divisions(
+            graph_of(applied.allocation, 0), applied.graph
+        )
         return {
             c.args[0].get_name(): self._by_extent(c.args[0], c.args[1])
             for c in applied.commit.call_args_list

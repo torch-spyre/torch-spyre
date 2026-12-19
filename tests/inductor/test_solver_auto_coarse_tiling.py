@@ -58,9 +58,9 @@ from torch_spyre._inductor.scratchpad import sa_cooptimizer as sa
 from torch_spyre._inductor.scratchpad.allocator import (
     CoOptimizingAllocator,
     _spec_within_read_distance,
-    commit_lx_views,
     select_allocator,
 )
+from torch_spyre._inductor.optimizer.apply_plan import commit_lx_views
 from torch_spyre._inductor.scratchpad.coarse_tiling import (
     splits_on_tile,
 )
@@ -77,7 +77,7 @@ from torch_spyre._inductor.wsr import for_each_tile
 from torch_spyre._inductor.loop_node import flat_view, top_level
 
 sys.path.insert(0, os.path.dirname(__file__))
-from sog_boxes import box  # noqa: E402
+from sog_boxes import box, graph_of  # noqa: E402
 from test_scratchpad_use import _ParameterizedScratchpadMeta  # noqa: E402
 
 try:
@@ -1918,7 +1918,7 @@ class CommitLxViewsTests(unittest.TestCase):
 
     def test_a_resident_buffer_takes_the_view_the_judge_accepted(self):
         resident, spilled = self._buf("a", address=0), self._buf("b")
-        commit_lx_views(self.graph, [resident, spilled], [])
+        commit_lx_views(graph_of([resident, spilled], 0), self.graph, [])
         self.assertEqual(resident.lx_view, self.judged["a"])
         self.assertIsNone(spilled.lx_view)
 
@@ -1944,7 +1944,7 @@ class CommitLxViewsTests(unittest.TestCase):
             relayout_parent="a",
             group=0,
         )
-        commit_lx_views(self.graph, [source, copy, consumer], [plan])
+        commit_lx_views(graph_of([source, copy, consumer], 0), self.graph, [plan])
         self.assertIs(source.lx_view, plan.source_view)
         self.assertEqual(consumer.lx_view, self.judged["b"])
         self.assertIsNone(copy.lx_view)

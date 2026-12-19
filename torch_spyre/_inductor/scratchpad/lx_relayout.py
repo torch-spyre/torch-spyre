@@ -2278,15 +2278,14 @@ def check_completed_reduction_plans(
     division is committed. Both must give the same core at the last reduction
     position, or the copy would read a core that holds no finished value.
 
-    ``_finalize_lx_relayout_allocation`` already proves that the committed
-    views equal the priced views. This check adds the part those views do not
-    carry: the reduction positions, which come from the committed ownership.
+    ``fired_relayout_plans`` already proves that the committed views equal the
+    priced views. This check adds the part those views do not carry: the
+    reduction positions, which come from the committed ownership.
     """
-    operations = {op.get_name(): op for op in all_ops(graph.operations)}
     for plan in plans:
         if not plan.completed_producer_cores:
             continue
-        producer = operations[plan.source_name]
+        producer = graph.get_buffer(plan.source_name)
         write = (
             _single_write(producer, plan.source_name)
             if isinstance(producer, ComputedBuffer)

@@ -1068,7 +1068,7 @@ def apply_splits(op: ComputedBuffer, split: CoreDivision) -> None:
     write never goes through that transport, so nothing is checked for it
     here.
 
-    The LX co-optimizer (``scratchpad.allocator.commit_divisions``) does not
+    The LX co-optimizer (``optimizer.apply_plan.commit_divisions``) does not
     go through this gate: it commits its chosen division directly via
     ``commit_iteration_space_ownership``, but its candidates come from
     ``enumerate_work_division_candidates``, which already filters through
