@@ -5040,19 +5040,72 @@ class TestReadCopyElisionProof(unittest.TestCase):
         {(0,): 4, (1,): 128, (2, 3): 128},
     )
 
+    # The fp32 [2, 128, 128, 64] input of test_mm_fp32_matmul_4d_2d_tiled: its
+    # batch is a device dim laid out apart from the rows it is merged with.
+    _MERGED_BATCH = (
+        [128, 128, 2, 2, 32],
+        [8192, 64, 32, 1048576, 1],
+        {(0,): 128, (1,): 128, (2, 4): 64, (3,): 2},
+    )
+
     @staticmethod
-    def _layout(device_size, stride_map, valid):
+    def _layout(device_size, stride_map, valid, dtype=DataFormats.SEN169_FP16):
         from torch_spyre._C import SpyreTensorLayout
 
-        return SpyreTensorLayout(
-            device_size, stride_map, DataFormats.SEN169_FP16, valid
+        return SpyreTensorLayout(device_size, stride_map, dtype, valid)
+
+    def test_loop_advance_overrunning_its_device_dim_is_rejected(self):
+        # 16 trips of 131072 elements walk the merged rows of the fp32 matmul's
+        # input past device dim 0 (128 x 8192) into its batch dim, which codegen
+        # cannot carry into (spyre_kernel._check_tile_advance_is_expressible).
+        from torch_spyre._inductor.read_copy_elision import (
+            _direct_read_advance_refusal,
+        )
+
+        d0, d1, d2 = sympy.symbols("d0 d1 d2", integer=True)
+        op, dep, _ = self._looped_read(
+            lambda u: 131072 * u + 64 * d0 + d2,
+            Integer(16),
+            var_names=(d0, d1, d2),
+            size=(Integer(2048), Integer(64), Integer(64)),
+        )
+        layout = self._layout(*self._MERGED_BATCH, dtype=DataFormats.IEEE_FP32)
+
+        self.assertIsNotNone(_direct_read_advance_refusal(op, dep, layout))
+
+    def test_unpairable_loop_variables_decline_the_direct_read(self):
+        # An op listing more loop variables than it has levels cannot have its
+        # advances read; the proof declines the elision instead of failing the
+        # compile with the pairing error.
+        from torch_spyre._inductor.read_copy_elision import (
+            _direct_read_advance_refusal,
+        )
+
+        d0 = sympy.Symbol("d0", integer=True)
+        op, dep, _ = self._looped_read(
+            lambda u: 4096 * u + d0, Integer(3), var_names=(d0,), size=(Integer(64),)
+        )
+        op.dim_hints.append(
+            DimHint(
+                dim_names=[],
+                split_count=1,
+                loop_var=sympy.Symbol("u1", integer=True, nonnegative=True),
+                is_reduction=False,
+                loop_var_range=Integer(2),
+            )
+        )
+
+        self.assertIsNotNone(
+            _direct_read_advance_refusal(op, dep, self._layout(*self._ROUTE_2D))
         )
 
     def test_sub_stick_loop_advance_is_rejected(self):
         # Each expert trip reads the next column of the route, one element along
         # its stick. Codegen applies a loop advance in whole sticks only (a stick
         # dim is never coarse-tiled), so every trip would read expert 0 (#7339).
-        from torch_spyre._inductor.read_copy_elision import _sub_stick_loop_advance
+        from torch_spyre._inductor.read_copy_elision import (
+            _direct_read_advance_refusal,
+        )
 
         d0 = sympy.Symbol("d0", integer=True)
         op, dep, _ = self._looped_read(
@@ -5060,21 +5113,23 @@ class TestReadCopyElisionProof(unittest.TestCase):
         )
 
         self.assertIsNotNone(
-            _sub_stick_loop_advance(op, dep, self._layout(*self._ROUTE_2D))
+            _direct_read_advance_refusal(op, dep, self._layout(*self._ROUTE_2D))
         )
 
     def test_whole_stick_loop_advances_are_accepted(self):
         # The same host index advances whole sticks when each weight has its own
         # stick, and an expert-pool slice advances whole experts: both stay
         # elidable (the RFC48 sparse-MoE expert weights).
-        from torch_spyre._inductor.read_copy_elision import _sub_stick_loop_advance
+        from torch_spyre._inductor.read_copy_elision import (
+            _direct_read_advance_refusal,
+        )
 
         d0, d1 = sympy.symbols("d0 d1", integer=True)
         op, dep, _ = self._looped_read(
             lambda u: 4 * d0 + u, Integer(4), var_names=(d0,), size=(Integer(128),)
         )
         self.assertIsNone(
-            _sub_stick_loop_advance(op, dep, self._layout(*self._ROUTE_3D))
+            _direct_read_advance_refusal(op, dep, self._layout(*self._ROUTE_3D))
         )
 
         op, dep, _ = self._looped_read(
@@ -5084,7 +5139,7 @@ class TestReadCopyElisionProof(unittest.TestCase):
             size=(Integer(128), Integer(128)),
         )
         self.assertIsNone(
-            _sub_stick_loop_advance(op, dep, self._layout(*self._EXPERT_POOL))
+            _direct_read_advance_refusal(op, dep, self._layout(*self._EXPERT_POOL))
         )
 
     @staticmethod
