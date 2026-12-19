@@ -183,6 +183,7 @@ class KeepByIndexNode(ComputeNode):
         ComputeNode.RESTRICTIONS
         | Restriction.KEEP_BY_INDEX_K_SPLIT
         | Restriction.KEEP_BY_INDEX_SEARCH_UNSPLIT
+        | Restriction.KEEP_BY_INDEX_ADJACENT_UNSPLIT
     )
 
     # The vars of the output's index, as ``derived`` returns them; None when the

@@ -1581,7 +1581,7 @@ def _fused_layout_group_ops(
       the search axis while the reduction keeps it whole drops the second search
       stick's kept values (silently wrong, ~2-3% of a 6x17x4x128 dim-3
       keep_by_index). Its own unsafe splits are separately blocked by
-      ``keep_by_index_search_adjacent_blocked_vars``.
+      ``Restriction.KEEP_BY_INDEX_ADJACENT_UNSPLIT``.
     * ``batchmatmulfp8`` fuses the fp8 quantize of its operands and the
       dequant/bias of its output into one SDSC bundle; leaving the matmul
       single-core-in-LX (``{}``) while its operands split aborts DeepTools L3

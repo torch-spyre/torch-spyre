@@ -34,6 +34,8 @@ class Restriction(Flag):
     # cores that leave a core at most four results
     KEEP_BY_INDEX_SEARCH_UNSPLIT = auto()  # the full-search output axis stays
     # unsplit
+    KEEP_BY_INDEX_ADJACENT_UNSPLIT = auto()  # the output dim laid out just outside
+    # a multi-stick search axis stays unsplit
     INDIRECT_ACCESS = auto()  # a gather table's or scatter destination's data dims
     # stay unsplit, as does an entry dim whose last index stick is partial
 
