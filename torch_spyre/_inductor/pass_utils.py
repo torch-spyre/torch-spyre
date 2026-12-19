@@ -93,6 +93,7 @@ from .constants import (
     INDEX_MASKING_OPS,
     INDIRECT_RELAYOUT_ATTR,
     K_FAST_REDUCTION_OPS,
+    K_FAST_TOPK_OPS,
     MATMUL_REDUCTION_OPS,
     REDUCTIONS_NON_STICK_DIM_ONLY,
     RESTICKIFY_SUPPORTED_DEVICE_DTYPES,
@@ -101,10 +102,12 @@ from .constants import (
 from .ir import FixedTiledLayout, SpyreConstantFallback
 from .logging_utils import get_inductor_logger, warn_once
 from .loop_facts import (
+    access_advance,
     enclosing_loops,
     is_looped,
     loop_term,
     loop_variables,
+    repeating_levels,
     shared_loop_depth,
 )
 from .loop_node import LoopNode, OpsView, all_ops, record_member, replace_op
@@ -168,6 +171,9 @@ _SPYRE_METADATA_ATTRS = (
     # passes find them by this tag, and must still see it after any
     # rebuild of the buffer (e.g. when its input is redirected).
     "ea_shuffle",
+    # Marks a copy of a bool that unify_bool_formats widened to fp32 for a loop carry;
+    # propagate_spyre_tensor_layouts restores its element order.
+    "_bool_carry_widened",
     # Marks the relayout copy that feeds a gather; span-overflow planning finds
     # the copy by this tag, so a rebuild of it must keep the tag.
     INDIRECT_RELAYOUT_ATTR,
@@ -606,6 +612,32 @@ def trip_count_estimate(count) -> int:
             e,
         )
         return 1
+
+
+def estimated_transfers(levels) -> int:
+    """The estimated transfer count of an access re-transferred at each of
+    ``levels`` (``loop_facts.LoopLevel``): the product of each level's
+    :func:`trip_count_estimate`.
+
+    Each level is estimated on its own, then multiplied: an estimate of the
+    exact product (:func:`loop_facts.access_transfers`) is not this, since one
+    unresolved level would make the whole product one trip. The cost model
+    (``cost_features``) and the LX planner (``scratchpad.utils``) both count
+    transfers through here, so they agree on the number."""
+    return math.prod(trip_count_estimate(level.trip_count) for level in levels)
+
+
+def estimated_access_transfers(op: Operation, dep) -> int:
+    """:func:`estimated_transfers` of the levels at which access ``dep`` of
+    ``op`` does not advance (``loop_facts.repeating_levels``); 1 for an op in no
+    loop.
+
+    Raises as ``loop_facts.access_advance`` does (``Unsupported``,
+    ``LoopVariablePairingError``). The caller decides what a refusal counts:
+    the cost model prices every enclosing level, which over-prices; the LX
+    planner counts one read, which under-admits. Each errs on its own safe
+    side."""
+    return estimated_transfers(repeating_levels(op, access_advance(op, dep)))
 
 
 # The dimensions declared with ``tensor.to("spyre", dynamic=...)`` for the compile
@@ -2604,19 +2636,22 @@ def shared_indirect_data_syms(op: "ComputedBuffer") -> set[Symbol]:
 def indirect_forbidden_split_syms(op: "ComputedBuffer") -> set[Symbol]:
     """Iteration dims that must not be core-split for an indirect op.
 
-    1. **Shared-table data dims** — the non-row dims of a shared gather/scatter
+    1. **Shared-table data dims** -- the non-row dims of a shared gather/scatter
        table must not advance per core (all cores share the same base address).
 
-    2. **Partial-last-stick entry dims** — an index-entry dim whose count is not
-       a whole number of index sticks stays on one core, for gathers and
-       scatters alike. Work division splits the entry dim in whole index
-       sticks, so the last core would iterate the padding lanes of the index's
-       last stick and use whatever they hold as rows; an invalid value faults
-       the card.
+    2. **Partial-last-stick entry dims that divide in whole sticks** -- an index
+       entry dim whose count is not a whole number of index sticks stays on one
+       core when work division splits it in sticks: the last core would iterate
+       the padding lanes of the index's last stick and use whatever they hold as
+       rows. An entry dim in ``indirect_index_entry_syms`` divides by entries, so
+       no core reaches a padding lane and it is not restricted. Only an op in a
+       counted loop, where the per-trip index advance must stay stick-aligned,
+       keeps this rule.
     """
     syms = shared_indirect_data_syms(op)  # (1)
 
     # (2) keys off the index's logical entry count (d.ranges[stick_var]).
+    by_entry = indirect_index_entry_syms(op)
     index_names = indirect_info_from_op(op).names
     for d in op_read_writes(op).reads:
         if not (isinstance(d, MemoryDep) and d.name in index_names):
@@ -2626,6 +2661,8 @@ def indirect_forbidden_split_syms(op: "ComputedBuffer") -> set[Symbol]:
         if len(stick_expr.free_symbols) != 1:
             continue
         stick_var = next(iter(stick_expr.free_symbols))
+        if stick_var in by_entry:
+            continue
         eps = layout.device_layout.elems_per_stick()
         partial = (
             stick_var in d.ranges and concretize_expr(d.ranges[stick_var]) % eps != 0
@@ -2634,6 +2671,75 @@ def indirect_forbidden_split_syms(op: "ComputedBuffer") -> set[Symbol]:
             syms.add(stick_var)
 
     return syms
+
+
+def indirect_index_entry_stick_sizes(
+    op: "ComputedBuffer", rw: "ReadWrites | None" = None
+) -> dict[Symbol, int]:
+    """Elements per index stick for each variable of ``indirect_index_entry_syms``.
+
+    The variables are those of ``rw``, the op's own dependencies by default. The
+    scheduler renames an op's loop variables (``d0`` becomes ``c0``), so a caller
+    working on a scheduler node passes ``node.read_writes`` to get the node's.
+
+    Empty for an op in a counted loop: a per-trip index advance must stay
+    stick-aligned (``SpyreKernel._check_indirect_index_step``).
+    """
+    if is_looped(op):
+        return {}
+    info = indirect_info_from_op(op)
+    index_names = info.names
+    if not index_names:
+        return {}
+    sizes: dict[Symbol, int] = {}
+    rw = op_read_writes(op) if rw is None else rw
+    for d in rw.reads:
+        if not (isinstance(d, MemoryDep) and d.name in index_names):
+            continue
+        layout = _fixed_read_layout(V.graph.get_buffer(d.name))
+        stick_expr = device_coordinates(layout.device_layout, d, None)[-1]
+        if len(stick_expr.free_symbols) == 1:
+            # The largest stick wins, as in ``adjust_it_space_for_sticks``.
+            sym = next(iter(stick_expr.free_symbols))
+            sizes[sym] = max(
+                sizes.get(sym, 0), int(layout.device_layout.elems_per_stick())
+            )
+    syms = set(sizes)
+    # A variable that is also the stick of a non-index operand stays in sticks:
+    # that operand cannot split inside a stick.
+    scatter = info.store.present
+    for d in (*rw.reads, *rw.writes):
+        if not isinstance(d, MemoryDep) or d.name in index_names:
+            continue
+        # The shared table's own stick is a data dim, never an entry dim, and its
+        # coordinates need the indirect sizes this check does not build.
+        if d.is_indirect() or (scatter and d in rw.writes):
+            continue
+        layout = V.graph.get_buffer(d.name).get_layout()
+        if isinstance(layout, MutationLayoutSHOULDREMOVE):
+            layout = layout.real_layout()
+        if not isinstance(layout, FixedTiledLayout):
+            # No device layout to read a stick from: keep every dim in sticks.
+            return {}
+        try:
+            last = device_coordinates(layout.device_layout, d, None)[-1]
+        except Unsupported:
+            # An access the stick check rejects: keep every dim in sticks.
+            return {}
+        syms -= last.free_symbols
+    return {sym: sizes[sym] for sym in syms}
+
+
+def indirect_index_entry_syms(
+    op: "ComputedBuffer", rw: "ReadWrites | None" = None
+) -> frozenset[Symbol]:
+    """Stick variables of an op's indirect index operands, split by entry.
+
+    Work division counts such a variable in entries instead of sticks, so a core
+    may own fewer than one stick of an index and a partial last stick needs no
+    padding lanes. Empty for an op in a counted loop.
+    """
+    return frozenset(indirect_index_entry_stick_sizes(op, rw))
 
 
 def indirect_store_entry_syms(
@@ -3140,18 +3246,38 @@ def iteration_space_with_splits(
 # but are here to avoid circular dependences in those files
 
 
-def _zero_outer_dim_for_stick(stl: SpyreTensorLayout, idc: list) -> int | None:
+def _const_outer_dim_for_stick(stl: SpyreTensorLayout, idc: list) -> int | None:
     """Pick the outer device dim a stick variable that is absent from idc occupies.
 
     Prefers a zero-coordinate dim in the stick's own valid_elements group, so the
     restickify rewrites the stick group rather than an unrelated size-1 dim (which
-    would leave one dim in two valid_elements keys).  Falls back to the first
-    zero-coordinate dim.
+    would leave one dim in two valid_elements keys).
+
+    A read of a slice that starts on a stick boundary pins the dim that counts the
+    sticks to the stick the offset names, so its coordinate is a nonzero constant
+    (``x[:, 64:128]`` of an fp16 ``[128, 128]`` reads at ``[1, d0, d1]``).  With no
+    zero coordinate in the stick's group, that dim is the one: it is in the stick's
+    group and steps one stick of the stick's host dim.  A zero elsewhere (a leading
+    ``x[0]`` dim) is not the count dim, so it does not stop that search.
+
+    Only when neither is found does it fall back to the first zero-coordinate dim.
     """
     zeros = [j for j in range(len(idc) - 1) if idc[j] == sympy.S.Zero]
     stick_dim = len(stl.device_size) - 1
     stick_key = next((k for k in stl.valid_elements if stick_dim in k), ())
-    return next((j for j in zeros if j in stick_key), next(iter(zeros), None))
+    in_group = next((j for j in zeros if j in stick_key), None)
+    if in_group is not None:
+        return in_group
+    stick_step = stl.stride_map[stick_dim] * stl.device_size[stick_dim]
+    counted = next(
+        (
+            j
+            for j in range(len(idc) - 1)
+            if j in stick_key and idc[j].is_Integer and stl.stride_map[j] == stick_step
+        ),
+        None,
+    )
+    return counted if counted is not None else next(iter(zeros), None)
 
 
 def restickify_device_size(
@@ -3327,7 +3453,7 @@ def compute_restickify_target_layout(
     old_stride_map = list(stl.stride_map)
     old_sd_outer_dim = next(
         iter(old_var_outer_dims),
-        _zero_outer_dim_for_stick(stl, idc),
+        _const_outer_dim_for_stick(stl, idc),
     )
     if old_sd_outer_dim is None:
         return None
@@ -3431,7 +3557,7 @@ def compute_size1_restickify_layout(
         return None
     old_sd_outer_dim = next(
         iter(old_var_outer_dims),
-        _zero_outer_dim_for_stick(stl, idc),
+        _const_outer_dim_for_stick(stl, idc),
     )
     if old_sd_outer_dim is None:
         return None
@@ -4001,9 +4127,18 @@ def compute_restickify_needed(
     else:
         load = indirect_info_from_op(op).load
         ind_names, ind_sizes = load.names, load.sizes
-    if in_dep.name in ind_names:
-        return False, None
     idc = try_device_coordinates(in_stl, in_dep, ind_sizes, op=op)
+    if in_dep.name in ind_names:
+        if idc is not None:
+            return False, None
+        # An index the read cannot be served from (a flatten of a 2-D index whose
+        # stick is on its outer dim): its entries go on a layout that can, as for
+        # a value operand below. The target needs no pairing with the output, as
+        # an index never joins the output's stick.
+        sparse = sparse_target_for_unservable_read(
+            in_stl, in_host, in_dep, ind_sizes, op=op
+        )
+        return True, sparse
     if idc is None:
         # A read the input cannot serve (flattening [8, 65] into [520] splits a
         # stick) may be served by the input's host shape in a sparse layout.
@@ -5034,6 +5169,7 @@ def is_k_fast_reduction(reduction_type: str) -> bool:
         reduction_type in MATMUL_REDUCTION_OPS
         or (config.k_fast_plain_reductions and reduction_type in K_FAST_REDUCTION_OPS)
         or (config.k_fast_conv2d and reduction_type == CONV2D_FWD_OP)
+        or (config.k_fast_topk and reduction_type in K_FAST_TOPK_OPS)
     )
 
 
@@ -5043,17 +5179,29 @@ def _is_k_fast_op(op: Operation) -> bool:
     return is_k_fast_reduction(op.data.reduction_type)
 
 
-def _k_fast_dim(
-    op: Operation, splits: dict[sympy.Symbol, int]
-) -> Optional[sympy.Symbol]:
-    """The loop whose slices K-fast puts on adjacent cores, if ``op`` has one.
+def _k_fast_indexed(op: Operation) -> Optional[frozenset[sympy.Symbol]]:
+    """Loops that ``split_reduction_dim`` skips to find ``op``'s K-fast loop.
 
-    Codegen (``spyre_kernel._finalize_core_mapping``) uses the same rule.
+    topk splits k, which no input indexes, so these are the loops its inputs
+    index. For the other ops they are the loops the output indexes. None if
+    ``op`` gets no K-fast order. Codegen (``spyre_kernel._finalize_core_mapping``)
+    uses the same rule.
     """
     if not _is_k_fast_op(op):
         return None
-    write = next(iter(op_read_writes(op).writes))
-    return split_reduction_dim(splits, write.index.free_symbols)
+    read_writes = op_read_writes(op)
+    if op.data.reduction_type in TOPK_OPS:
+        reads = [read for read in read_writes.reads if isinstance(read, MemoryDep)]
+        return frozenset().union(*(read.index.free_symbols for read in reads))
+    return frozenset(next(iter(read_writes.writes)).index.free_symbols)
+
+
+def _k_fast_dim(
+    op: Operation, splits: dict[sympy.Symbol, int]
+) -> Optional[sympy.Symbol]:
+    """The loop whose slices K-fast puts on adjacent cores, if ``op`` has one."""
+    indexed = _k_fast_indexed(op)
+    return None if indexed is None else split_reduction_dim(splits, indexed)
 
 
 def is_topk(op: Operation) -> bool:
@@ -5271,7 +5419,8 @@ class _ViewPrep:
     num_stick_dim: Optional[int]
     num_stick: int
     num_stick_stride: int
-    k_fast: bool
+    # _k_fast_indexed(op): None unless the op gets the K-fast order.
+    k_fast_indexed: Optional[frozenset[sympy.Symbol]]
     # Finished views of this ``(op, dep, buf_name)``, keyed by candidate (see
     # ``_per_core_view_from_prep``). Every prep gets its own dict.
     view_cache: dict = field(default_factory=dict, compare=False, repr=False)
@@ -5357,7 +5506,7 @@ def _prepare_per_core_view(
         num_stick_dim=num_stick_dim,
         num_stick=num_stick,
         num_stick_stride=num_stick_stride,
-        k_fast=_is_k_fast_op(op),
+        k_fast_indexed=_k_fast_indexed(op),
     )
 
 
@@ -5404,13 +5553,8 @@ def _default_core_to_slot(
     """
     iter_symbols = tuple(prep.iter_space)
     dim_splits = tuple(int(splits[sym]) for sym in iter_symbols)
-    reduced = (
-        split_reduction_dim(
-            dict(zip(iter_symbols, dim_splits)), prep.write_index.free_symbols
-        )
-        if prep.k_fast
-        else None
-    )
+    indexed, by_dim = prep.k_fast_indexed, dict(zip(iter_symbols, dim_splits))
+    reduced = None if indexed is None else split_reduction_dim(by_dim, indexed)
     contiguous_dim = None if reduced is None else iter_symbols.index(reduced)
     return core_to_slice_mapping(
         iter_symbols, dim_splits, num_cores, contiguous_dim=contiguous_dim

@@ -1003,7 +1003,7 @@ class _ScatterScenarios:
             out.scatter_(0, i, s)
             return out
 
-        # TODO(#6163): the copy-back restickify cannot be padded in place. Once
+        # TODO(#6730): the copy-back restickify cannot be padded in place. Once
         # insert_restickify_padding restickifies into a fresh stick-multiple
         # buffer and copies it into the target, turn this into a positive test
         # that compares with the CPU result via _assert_compiled_matches_cpu.
@@ -2240,8 +2240,9 @@ class _ScatterMulticoreScenarios:
         self._stage_and_e2e(fn, *make(), expect=SCATTER_OP_SPEC)
 
     def test_work_division_entry_split_capped(self):
-        """Entry dim has only 8 sticks (Q=256): when SENCORES exceeds 8 the split
-        caps at 8 and must never spill onto the forbidden dest K dim."""
+        """Entry dim of 256 entries (8 sticks): beyond 8 cores the split follows the
+        per-core entry rule (16 or 32 ways) and must never spill onto the forbidden
+        dest K dim."""
 
         def make():
             # One destination row per entry (see test_work_division_entry_split_full).
