@@ -75,6 +75,7 @@ process tree grew from 16.9 GB to 25.1 GB (about 1 GB per child).
 """
 
 import contextlib
+import hashlib
 import os
 import pickle
 import select
@@ -287,6 +288,7 @@ def _output_specs(graph: Any) -> list:
 
 _report_fd: Optional[int] = None  # in a child: the pipe its output specs go to
 _reported: Optional[list] = None  # in a child: the specs it sent
+_report_only = False  # in a child: exit once the specs are sent (another rank compiles)
 
 
 def _report_outputs(specs: Optional[list]) -> None:
@@ -302,6 +304,8 @@ def _report_outputs(specs: Optional[list]) -> None:
             data = data[os.write(fd, data) :]
     finally:
         os.close(fd)
+    if _report_only:
+        os._exit(_REPORT_ONLY_EXIT)
 
 
 def report_output_layouts(graph: Any) -> None:
@@ -402,6 +406,7 @@ def _solver_cpu_share(workers: int) -> int:
 
 
 _TIME_LIMITED_EXIT = 3  # a child's exit code: compiled, but a solve hit its time limit
+_REPORT_ONLY_EXIT = 4  # a child's exit code: reported its layouts, left the compile
 _time_limited = 0  # in a child: LX planning solves that stopped at their time limit
 _label = ""  # in a child: the graph it compiles, for its log lines
 
@@ -464,6 +469,15 @@ def _graph_label(gm: Any, kwargs: dict) -> str:
     return f"graph {kwargs.get('graph_id', '?')} ({nodes} nodes)"
 
 
+def _has_collective(gm: Any) -> bool:
+    return isinstance(gm, torch.fx.GraphModule) and any(
+        node.op == "call_function" and "_c10d_functional" in str(node.target)
+        for mod in gm.modules()  # with the bodies of invoke_subgraph, while_loop, ...
+        if isinstance(mod, torch.fx.GraphModule)
+        for node in mod.graph.nodes
+    )
+
+
 def _child_setup(workers: int = 1) -> None:
     import torch
 
@@ -488,6 +502,9 @@ class _Pool:
 
     ``submitted``, ``ok`` and ``failed`` count the children; ``time_limited`` the ok
     ones whose LX planning stopped at its time limit (``_count_time_limited_solves``).
+    Under ``fork_inner_compiles(ranks=)``, ``left`` counts the graphs left to the other
+    ranks and ``deferred`` the cached graphs with a collective, whose stand-ins have no
+    child.
     """
 
     def __init__(
@@ -503,6 +520,8 @@ class _Pool:
         self.failed = 0
         self.submitted = 0
         self.time_limited = 0
+        self.left = 0
+        self.deferred = 0
 
     @staticmethod
     def _kill(pid: int) -> None:
@@ -528,18 +547,24 @@ class _Pool:
                 if code in (0, _TIME_LIMITED_EXIT):
                     self.ok += 1
                     self.time_limited += code == _TIME_LIMITED_EXIT
-                else:
+                elif code != _REPORT_ONLY_EXIT:
                     self.failed += 1
         return finished
 
     def submit(
-        self, compile_fn: Callable[[], Any], report: bool = False, label: str = ""
+        self,
+        compile_fn: Callable[[], Any],
+        report: bool = False,
+        label: str = "",
+        report_only: bool = False,
     ) -> int:
         """Fork a child for ``compile_fn``; returns its pid.
 
         With ``report`` the child gets a pipe to send its graph's output specs
-        through (see ``report``). ``label`` names the graph in the child's log lines.
+        through (see ``report``); with ``report_only`` too, it exits as soon as it
+        has sent them. ``label`` names the graph in the child's log lines.
         """
+        assert report or not report_only, "report_only needs report"
         while len(self.running) >= self.workers:
             if not self._reap():
                 time.sleep(0.02)
@@ -554,13 +579,17 @@ class _Pool:
                 global _label
                 _label = label
                 if report:
-                    global _report_fd
+                    global _report_fd, _report_only
                     os.close(read_fd)
                     _report_fd = write_fd
+                    _report_only = report_only
                     _install_output_report()
                 _child_setup(self.workers)
                 compile_fn()
-                code = _TIME_LIMITED_EXIT if _time_limited else 0
+                if report_only:  # a cache hit returns without reaching the report
+                    code = _REPORT_ONLY_EXIT
+                else:
+                    code = _TIME_LIMITED_EXIT if _time_limited else 0
             except BaseException:  # noqa: BLE001 - the caller compiles it again
                 logger.warning("parallel precompile: a compile failed", exc_info=True)
             finally:
@@ -674,20 +703,29 @@ def _fx_cache_key_info(*args: Any, **kwargs: Any) -> Optional[tuple]:
     return key_info
 
 
+def _owner(key: str, world: int) -> int:
+    return int(hashlib.sha256(key.encode()).hexdigest()[:8], 16) % world
+
+
 def _fx_cache_holds(*args: Any, **kwargs: Any) -> bool:
     """Whether the local FX graph cache already holds this inner compile's graph
     (see ``_fx_cache_key``); anything unexpected counts as a miss."""
     return _fx_cache_has(_fx_cache_key(*args, **kwargs))
 
 
+def _fx_cache_entries(key: str) -> list[os.DirEntry]:
+    from torch._inductor.codecache import FxGraphCache
+
+    # Skips another process's in-flight write_atomic temp file, as FxGraphCache does.
+    with os.scandir(FxGraphCache._get_tmp_dir_for_key(key)) as entries:
+        return [entry for entry in entries if not entry.name.startswith(".")]
+
+
 def _fx_cache_has(key: Optional[str]) -> bool:
     if key is None:
         return False
     try:
-        from torch._inductor.codecache import FxGraphCache
-
-        key_dir = FxGraphCache._get_tmp_dir_for_key(key)
-        return os.path.isdir(key_dir) and any(True for _ in os.scandir(key_dir))
+        return bool(_fx_cache_entries(key))
     except Exception:
         return False
 
@@ -852,7 +890,10 @@ def compile_reusing_pool_graph(compile_inner: Callable, *args: Any, **kwargs: An
 
 @contextlib.contextmanager
 def fork_inner_compiles(
-    workers: int, timeout_s: float = 300.0, placeholders: bool = False
+    workers: int,
+    timeout_s: float = 300.0,
+    placeholders: bool = False,
+    ranks: Optional[tuple[int, int]] = None,
 ):
     """Run each Spyre inner compile in a forked child, at most ``workers`` at once.
 
@@ -863,8 +904,35 @@ def fork_inner_compiles(
     to its end: a forward that branches on tensor values traces other graphs than
     the real run (a recompile in the second run, nothing wrong); see the module
     docstring for the contract and the serialization on each child's frontend.
+
+    ``ranks=(rank, world)`` compiles only the graphs whose key hashes to ``rank``. It
+    needs ``config.device_agnostic_cache`` and one FX graph cache directory for all
+    ranks: with a directory per rank (vLLM's, without ``aot_compile``) or ranks on
+    other hosts, each rank's second run compiles the graphs it left, slower than no
+    split, and only ``SecondPassCheck``'s warning shows it. The caller barriers the
+    ranks before the second run.
+
+    The device-agnostic cache shares keys between the ranks, so whether a graph is
+    cached can differ between them. A graph with a collective then never runs in the
+    pool, as a rank running it would wait for ranks that run stand-ins. Under ``ranks``
+    a cached one gets a stand-in without a child (``pool.deferred``); without, it is
+    compiled in a child as on a miss. A caller that keeps the graphs of a pool that
+    submitted nothing must also check ``pool.deferred``.
     """
     import torch_spyre._inductor as spyre_inductor
+    from torch_spyre._inductor import config as spyre_config
+
+    if ranks is not None and ranks[1] > 1 and not spyre_config.device_agnostic_cache:
+        logger.warning(
+            "parallel precompile: ranks=%s ignored: the ranks' FX graph cache keys "
+            "hold their device index (set SPYRE_DEVICE_AGNOSTIC_CACHE=1)",
+            ranks,
+        )
+        ranks = None
+    if ranks is not None and ranks[1] <= 1:
+        ranks = None
+    if ranks is not None and not 0 <= ranks[0] < ranks[1]:
+        raise ValueError(f"fork_inner_compiles: rank {ranks[0]} not in [0, {ranks[1]})")
 
     original = spyre_inductor._spyre_inner_compile
     pool = _Pool(max(1, workers), timeout_s, placeholders)
@@ -879,16 +947,39 @@ def fork_inner_compiles(
                 logger.warning("aot_compile reuse: the pool cannot key a graph: %r", e)
             if key_info:
                 _pool_fx_keys[key_info[0]] = key_info[1]
-            held = _fx_cache_has(key_info[0] if key_info else None)
+            key = key_info[0] if key_info else None
+            held = _fx_cache_has(key)
+        elif ranks is not None:
+            key = _fx_cache_key(*args, **kwargs)
+            held = _fx_cache_has(key)
         else:
-            held = _fx_cache_holds(*args, **kwargs)
+            key, held = None, _fx_cache_holds(*args, **kwargs)
+        gm = kwargs.get("gm", args[0] if args else None)
+        if held and spyre_config.device_agnostic_cache and _has_collective(gm):
+            if ranks is None:
+                held = False  # counted in pool.submitted, which callers already check
+            else:
+                pool.deferred += 1
+                outputs = _output_metadata(gm) if pool.placeholders else None
+                return _StandIn(pool, outputs)
         if held:
             # A graph AOTAutograd would not cache (it bypasses graphs that call
             # torch-spyre's Tensor.to) reaches the inner compile on every start, and
             # the FX graph cache answers it in place faster than a fork.
             return original(*args, **kwargs)
-        gm = kwargs.get("gm", args[0] if args else None)
         label = _graph_label(gm, kwargs)
+        if ranks is not None and key is not None and _owner(key, ranks[1]) != ranks[0]:
+            pool.left += 1
+            if not pool.placeholders:
+                return _StandIn(pool)
+            outputs = _output_metadata(gm)
+            pid = pool.submit(
+                lambda: original(*args, **kwargs),
+                report=True,
+                label=label,
+                report_only=True,
+            )
+            return _StandIn(pool, outputs, pid)
         if not pool.placeholders:
             pool.submit(lambda: original(*args, **kwargs), label=label)
             return _StandIn(pool)
@@ -911,10 +1002,13 @@ def fork_inner_compiles(
         logger.info("aot_compile reuse: the pool noted %d FX keys", len(_pool_fx_keys))
     logger.info(
         "parallel precompile: %d compiles ok (%d with an LX planning solve at its time "
-        "limit), %d failed, %d workers, %.1f s",
+        "limit), %d failed, %d left to the other ranks, %d cached with a collective "
+        "deferred, %d workers, %.1f s",
         pool.ok,
         pool.time_limited,
         pool.failed,
+        pool.left,
+        pool.deferred,
         pool.workers,
         time.time() - started,
     )

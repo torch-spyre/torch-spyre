@@ -1552,6 +1552,7 @@ test_suite_config:
                           init: randperm
                           init_args:
                             high: 1024
+                            numel: 24
                       - tensor:
                           shape: [1, 8, 24, 256]
                           stride: [49152, 256, 2048, 1]
@@ -2412,9 +2413,6 @@ test_suite_config:
                   tags:
                     - torch.int.1
                 - name: torch.histc
-                  mode: xfail_strict
-                  raises: NotImplementedError
-                  reason: the CPU reference cannot run on the int32 input the model uses (#6883)
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -2425,7 +2423,7 @@ test_suite_config:
                           device: cuda:0
                           init: randint
                           init_args:
-                            high: 1000
+                            high: 128
                     kwargs:
                       bins: 128
                       min: 0
@@ -2847,9 +2845,10 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.int64
                           device: cuda:0
-                          init: randint
+                          init: randperm
                           init_args:
                             high: 192
+                            numel: 192
                       - tensor:
                           shape: [192]
                           stride: [1]
@@ -3911,6 +3910,7 @@ test_suite_config:
                           init: randperm
                           init_args:
                             high: 2048
+                            numel: 24
                       - tensor:
                           shape: [1, 2, 24, 512]
                           stride: [24576, 512, 1024, 1]
@@ -7220,6 +7220,7 @@ test_suite_config:
                           init: randperm
                           init_args:
                             high: 1024
+                            numel: 1
                       - tensor:
                           shape: [1, 8, 1, 256]
                           stride: [2048, 256, 2048, 1]
@@ -8915,6 +8916,7 @@ test_suite_config:
                           init: randperm
                           init_args:
                             high: 2048
+                            numel: 1
                       - tensor:
                           shape: [1, 2, 1, 512]
                           stride: [1024, 512, 1024, 1]

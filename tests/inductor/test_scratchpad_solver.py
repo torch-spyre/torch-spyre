@@ -29,7 +29,14 @@ import sympy
 import torch
 from unittest import TestCase, mock
 
-from torch_spyre._inductor import config
+from torch_spyre._inductor import config, pass_counters
+from torch_spyre._inductor.pass_counters import (
+    CPSAT_CONSTRAINTS,
+    CPSAT_DIVISION_CANDIDATES,
+    CPSAT_SOLVES,
+    CPSAT_TABLE_ENTRIES,
+    CPSAT_VARIABLES,
+)
 from torch_spyre._inductor.scratchpad.allocator import (
     CoOptimizingAllocator,
     ScratchpadAllocator,
@@ -41,7 +48,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     BufferType,
     CoreDivisionLayoutSolver,
     MemoryPlanSolver,
-    CoreDivision,
+    CoreDivisionAndTiling,
     CoreDivisionBuffer,
     LifetimeBoundBuffer,
     TileAxis,
@@ -54,7 +61,10 @@ try:
     from ortools.sat.python import cp_model  # noqa: F401
 
     from torch_spyre._inductor.scratchpad.cpsat_table_lowering import TableLoweringError
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
+    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
+        CpSatLayoutSolver,
+        _table_entries,
+    )
 
     _HAS_ORTOOLS = True
 except ImportError:
@@ -80,7 +90,7 @@ SMALL_SIZE = 10
 ALIGNMENT = 128
 
 
-def _signature_key(cd: CoreDivision):
+def _signature_key(cd: CoreDivisionAndTiling):
     """Per-core slicing signature, or ``None`` for a reduction-split division
     (a ``None`` never compares equal, so partial-reduction divisions never
     match). Only used within one operation's symbol namespace."""
@@ -91,10 +101,10 @@ def _signature_key(cd: CoreDivision):
     )
 
 
-class TestCoreDivision(TestCase):
+class TestCoreDivisionAndTiling(TestCase):
     def test_symbol_keys_are_sortable_for_signature_and_label(self):
         x, y, rx, ry = sympy.symbols("x y rx ry")
-        division = CoreDivision(
+        division = CoreDivisionAndTiling(
             splits={y: 2, x: 4, ry: 8, rx: 16}, reduction_syms=frozenset({rx, ry})
         )
 
@@ -104,7 +114,7 @@ class TestCoreDivision(TestCase):
         )
         self.assertIsNone(_signature_key(division))
         self.assertEqual(
-            _signature_key(CoreDivision(splits={y: 2, x: 4})),
+            _signature_key(CoreDivisionAndTiling(splits={y: 2, x: 4})),
             ((x, 4), (y, 2)),
         )
 
@@ -305,7 +315,7 @@ def _relayout_candidate_costs(place_parent_in_body):
         else [parent, LoopNode("loop", [consumer], induction=None, trip_count=4)]
     )
     program = LoopProgram(tree, input_names=())
-    division = CoreDivision(splits={sympy.Symbol("m"): 8})
+    division = CoreDivisionAndTiling(splits={sympy.Symbol("m"): 8})
     allocator = CoOptimizingAllocator(FirstFitLayoutSolver, size=2**20)
     allocator._decides_lx_relayouts = True
     patches = {
@@ -475,8 +485,8 @@ def _divs():
     # Two valid loop divisions: split output stride-256 axis four ways
     # (per-core footprint = total / 4), or keep the buffer whole.
     return [
-        CoreDivision(splits={256: 4}),
-        CoreDivision(),
+        CoreDivisionAndTiling(splits={256: 4}),
+        CoreDivisionAndTiling(),
     ]
 
 
@@ -486,7 +496,7 @@ def _whole():
     # exercised (a /N split would shrink every footprint enough that the
     # merge -- a no-overlap relaxation used only when needed to fit -- would
     # never fire).
-    return [CoreDivision()]
+    return [CoreDivisionAndTiling()]
 
 
 def _lifetimes_overlap(a, b) -> bool:
@@ -1006,6 +1016,17 @@ class BaseLayoutSolverTests:
         # known and filled in afterwards.
         LifetimeBoundBuffer("P", 20, [])
 
+    def test_residency_reads_prefer_the_served_count(self):
+        # served_reads is what residency serves (loop trips included);
+        # read_count stays one per accessing op.
+        b = LifetimeBoundBuffer("I", 20, [3], first_use_is_read=True, served_reads=3)
+        self.assertEqual(b.read_count, 1)
+        self.assertEqual(b.residency_reads, 3)
+        # Without it, the flat count less the first use (the write or clone-in).
+        inp = LifetimeBoundBuffer("I", 20, [3, 5], first_use_is_read=True)
+        self.assertEqual(inp.residency_reads, 1)
+        self.assertEqual(LifetimeBoundBuffer("C", 20, [3, 5, 8]).residency_reads, 2)
+
     def test_read_count_counts_every_use_of_a_read_first_buffer(self):
         # A computed buffer's first use is its producing write, so only the later
         # uses are reads. A graph input (first_use_is_read) is read at every use,
@@ -1479,8 +1500,8 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             128,
             [0, 1],
             core_divisions=[
-                CoreDivision(splits={"b": 1, "h": 4, "q": 2}),
-                CoreDivision(splits={"b": 2, "h": 4, "q": 4}),
+                CoreDivisionAndTiling(splits={"b": 1, "h": 4, "q": 2}),
+                CoreDivisionAndTiling(splits={"b": 2, "h": 4, "q": 4}),
             ],
             residency_reason="no consumer reads it from LX",
         )
@@ -1614,13 +1635,13 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             residency_reason="no consumer reads it from LX",
         )
         big = CoreDivisionBuffer(
-            "big", 1000, [0, 1], core_divisions=[CoreDivision(splits={256: 4})]
+            "big", 1000, [0, 1], core_divisions=[CoreDivisionAndTiling(splits={256: 4})]
         )
         C = CoreDivisionBuffer(
             "C",
             100,
             [1, 2],
-            core_divisions=[CoreDivision(splits={256: 4})],
+            core_divisions=[CoreDivisionAndTiling(splits={256: 4})],
             parents=["big"],
             residency_reason="no consumer reads it from LX",
         )
@@ -1637,8 +1658,8 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
 
     def test_balance_prefers_balanced_division(self):
         # verify the solver prefers the balanced core split
-        unbalanced = CoreDivision(splits={256: 4})  # 4 cores, cost 16
-        balanced = CoreDivision(splits={256: 2, 128: 2})  # 4 cores, cost 8
+        unbalanced = CoreDivisionAndTiling(splits={256: 4})  # 4 cores, cost 16
+        balanced = CoreDivisionAndTiling(splits={256: 2, 128: 2})  # 4 cores, cost 8
         self.assertEqual(unbalanced.cores_used, balanced.cores_used)
         a = CoreDivisionBuffer(
             "a",
@@ -1685,7 +1706,7 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
         # two plans -- all resident, one core each -- and the tile-count stage
         # alone would pick the untiled b.
         spec = TileSpec((TileAxis(host_dim=0, count=2),))
-        tiled, untiled = CoreDivision(tiling=spec), CoreDivision()
+        tiled, untiled = CoreDivisionAndTiling(tiling=spec), CoreDivisionAndTiling()
         a = CoreDivisionBuffer("a", 128, [0, 2], core_divisions=[tiled])
         b = CoreDivisionBuffer("b", 128, [1, 2], core_divisions=[untiled, tiled])
         c = CoreDivisionBuffer(
@@ -1712,19 +1733,19 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
         # the more parallel division, which the parallelism stage would take
         # if the cut went uncounted.
         spec = TileSpec((TileAxis(host_dim=0, count=2),))
-        parallel = CoreDivision(splits={sympy.Symbol("x"): 2}, tiling=spec)
+        parallel = CoreDivisionAndTiling(splits={sympy.Symbol("x"): 2}, tiling=spec)
         out = CoreDivisionBuffer(
             "out",
             128,
             [0, 1],
-            core_divisions=[CoreDivision(), parallel],
+            core_divisions=[CoreDivisionAndTiling(), parallel],
             boundary=BufferType.Output,
         )
         consumer = CoreDivisionBuffer(
             "consumer",
             128,
             [1, 2],
-            core_divisions=[CoreDivision(tiling=spec)],
+            core_divisions=[CoreDivisionAndTiling(tiling=spec)],
             parents=["out"],
             cd_parent_matches={"out": [(0, 0), (1, 0)]},
         )
@@ -1753,7 +1774,7 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             "a",
             128,
             [0, 1],
-            core_divisions=[CoreDivision(tiling=spec)],
+            core_divisions=[CoreDivisionAndTiling(tiling=spec)],
             residency_reason=barred,
         )
         b = CoreDivisionBuffer(
@@ -1761,8 +1782,8 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             128,
             [1, 2],
             core_divisions=[
-                CoreDivision(),
-                CoreDivision(splits={sympy.Symbol("x"): 2}, tiling=spec),
+                CoreDivisionAndTiling(),
+                CoreDivisionAndTiling(splits={sympy.Symbol("x"): 2}, tiling=spec),
             ],
             parents=["a"],
             cd_parent_matches={"a": [(0, 0)]},
@@ -1792,8 +1813,8 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             128,
             [0, 2],
             core_divisions=[
-                CoreDivision(),
-                CoreDivision(splits={sympy.Symbol("x"): 2}, tiling=spec),
+                CoreDivisionAndTiling(),
+                CoreDivisionAndTiling(splits={sympy.Symbol("x"): 2}, tiling=spec),
             ],
             residency_reason=barred,
         )
@@ -1804,7 +1825,7 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             "c",
             128,
             [2, 3],
-            core_divisions=[CoreDivision(tiling=spec)],
+            core_divisions=[CoreDivisionAndTiling(tiling=spec)],
             parents=["a", "b"],
             cd_parent_matches={"a": [(0, 0), (1, 0)], "b": [(0, 0)]},
             residency_reason=barred,
@@ -1831,14 +1852,14 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             "a",
             128,
             [0, 1],
-            core_divisions=[CoreDivision(tiling=d0)],
+            core_divisions=[CoreDivisionAndTiling(tiling=d0)],
             residency_reason=barred,
         )
         b = CoreDivisionBuffer(
             "b",
             128,
             [1, 2],
-            core_divisions=[CoreDivision(), CoreDivision(tiling=d1)],
+            core_divisions=[CoreDivisionAndTiling(), CoreDivisionAndTiling(tiling=d1)],
             parents=["a"],
             cd_parent_matches={"a": [(0, 1)]},
             residency_reason=barred,
@@ -1847,7 +1868,7 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             "c",
             128,
             [2, 3],
-            core_divisions=[CoreDivision(tiling=d0)],
+            core_divisions=[CoreDivisionAndTiling(tiling=d0)],
             parents=["b"],
             cd_parent_matches={"b": [(1, 0)]},
             residency_reason=barred,
@@ -1905,9 +1926,9 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
                     size,
                     [0, 1],
                     core_divisions=[
-                        CoreDivision(splits={x: 2}, tiling=d8),
-                        CoreDivision(splits={x: 2}, tiling=d4),
-                        CoreDivision(splits={x: 1}, tiling=d2),
+                        CoreDivisionAndTiling(splits={x: 2}, tiling=d8),
+                        CoreDivisionAndTiling(splits={x: 2}, tiling=d4),
+                        CoreDivisionAndTiling(splits={x: 1}, tiling=d2),
                     ],
                     residency_reason=self._BARRED,
                 )
@@ -1927,7 +1948,10 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             "out",
             128,
             [0, 1],
-            core_divisions=[CoreDivision(tiling=d2), CoreDivision(tiling=d4)],
+            core_divisions=[
+                CoreDivisionAndTiling(tiling=d2),
+                CoreDivisionAndTiling(tiling=d4),
+            ],
             residency_reason=self._BARRED,
         )
         tiles = buf.sym_tile_counts[(0, False)]
@@ -1948,14 +1972,17 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             "a",
             128,
             [0, 1],
-            core_divisions=[CoreDivision(tiling=d4)],
+            core_divisions=[CoreDivisionAndTiling(tiling=d4)],
             residency_reason=self._BARRED,
         )
         c = CoreDivisionBuffer(
             "c",
             128,
             [1, 2],
-            core_divisions=[CoreDivision(tiling=d2), CoreDivision(tiling=d4)],
+            core_divisions=[
+                CoreDivisionAndTiling(tiling=d2),
+                CoreDivisionAndTiling(tiling=d4),
+            ],
             parents=["a"],
             cd_parent_matches={"a": [(0, 0), (0, 1)]},
             residency_reason=self._BARRED,
@@ -1987,8 +2014,8 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
                     128,
                     [0, 1],
                     core_divisions=[
-                        CoreDivision(splits={x: 2}, tiling=tiling),
-                        CoreDivision(splits={x: 1}, tiling=tiling),
+                        CoreDivisionAndTiling(splits={x: 2}, tiling=tiling),
+                        CoreDivisionAndTiling(splits={x: 1}, tiling=tiling),
                     ],
                     residency_reason=self._BARRED,
                 )
@@ -2028,7 +2055,9 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
                     "out",
                     size,
                     [0, 1],
-                    core_divisions=[CoreDivision(tiling=spec) for spec in order],
+                    core_divisions=[
+                        CoreDivisionAndTiling(tiling=spec) for spec in order
+                    ],
                     residency_reason=self._BARRED,
                 )
                 solver = self.solver_class([buf], size=1 << 20, alignment=alignment)
@@ -2058,14 +2087,16 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
                     "p",
                     128,
                     [0, 1, 2],
-                    core_divisions=[CoreDivision(tiling=producer_tiling)],
+                    core_divisions=[CoreDivisionAndTiling(tiling=producer_tiling)],
                 )
                 near, far = (
                     CoreDivisionBuffer(
                         name,
                         128,
                         [slot, slot + 1],
-                        core_divisions=[CoreDivision(tiling=spec) for spec in menu],
+                        core_divisions=[
+                            CoreDivisionAndTiling(tiling=spec) for spec in menu
+                        ],
                         parents=["p"],
                         cd_parent_matches={"p": [(0, i) for i in range(len(menu))]},
                         residency_reason=self._BARRED,
@@ -2087,7 +2118,7 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             "out",
             128,
             [0, 1],
-            core_divisions=[CoreDivision(tiling=k4)],
+            core_divisions=[CoreDivisionAndTiling(tiling=k4)],
             residency_reason=self._BARRED,
         )
         solver = self.solver_class([buf], size=1 << 20, alignment=1)
@@ -2105,7 +2136,7 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
         # tile is read by its copy op and resides.
         spec = TileSpec((TileAxis(host_dim=0, count=2),))
         p = CoreDivisionBuffer(
-            "p", 128, [0, 1], core_divisions=[CoreDivision(tiling=spec)]
+            "p", 128, [0, 1], core_divisions=[CoreDivisionAndTiling(tiling=spec)]
         )
         c = CoreDivisionBuffer("c", 128, [1, 2], core_divisions=_whole(), parents=["p"])
         res = self._plan([p, c, self._sink("c")], size=1 << 20)
@@ -2119,7 +2150,7 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
         spec = TileSpec((TileAxis(host_dim=0, count=2),))
         q = CoreDivisionBuffer("q", 64, [0, 2], core_divisions=_whole())
         p = CoreDivisionBuffer(
-            "p", 128, [1, 2], core_divisions=[CoreDivision(tiling=spec)]
+            "p", 128, [1, 2], core_divisions=[CoreDivisionAndTiling(tiling=spec)]
         )
         r = CoreDivisionBuffer(
             "r",
@@ -2147,8 +2178,8 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             128,
             [0, 1],
             core_divisions=[
-                CoreDivision(splits={out: 2}, tiling=spec),
-                CoreDivision(
+                CoreDivisionAndTiling(splits={out: 2}, tiling=spec),
+                CoreDivisionAndTiling(
                     splits={out: 2, red: 2},
                     reduction_syms=frozenset({red}),
                     tiling=spec,
@@ -2167,7 +2198,7 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
         # b + c (80) both fit in 100; held to the end of the nest, w + b + c
         # (120) do not, and w is the cheapest of the three to spill.
         spec = TileSpec((TileAxis(host_dim=0, count=2),))
-        tiled = [CoreDivision(tiling=spec)]
+        tiled = [CoreDivisionAndTiling(tiling=spec)]
         w = CoreDivisionBuffer("w", 40, [0, 1], core_divisions=_whole())
         b = CoreDivisionBuffer(
             "b",
@@ -2203,7 +2234,7 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
                     1200,
                     [0, 1],
                     core_divisions=[
-                        CoreDivision(tiling=TileSpec((TileAxis(0, count),)))
+                        CoreDivisionAndTiling(tiling=TileSpec((TileAxis(0, count),)))
                         for count in (5, 6)
                     ],
                 )
@@ -2230,7 +2261,7 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
                     1200,
                     [0, 1],
                     core_divisions=[
-                        CoreDivision(tiling=TileSpec((TileAxis(0, count),)))
+                        CoreDivisionAndTiling(tiling=TileSpec((TileAxis(0, count),)))
                         for count in (5, 6)
                     ],
                     boundary=BufferType.Output,
@@ -2251,7 +2282,7 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             "tiled_out",
             128,
             [0],
-            core_divisions=[CoreDivision(tiling=spec)],
+            core_divisions=[CoreDivisionAndTiling(tiling=spec)],
             boundary=BufferType.Output,
             untiled_bar=reason,
         )
@@ -2285,7 +2316,10 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             "p",
             128,
             [0, 1],
-            core_divisions=[CoreDivision(), CoreDivision(tiling=spec)],
+            core_divisions=[
+                CoreDivisionAndTiling(),
+                CoreDivisionAndTiling(tiling=spec),
+            ],
         )
         c = CoreDivisionBuffer(
             "c",
@@ -2304,7 +2338,7 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
         # p's tile hands its slot to c's in place and both reside; only c's
         # copy and the sink's read reach HBM.
         spec = TileSpec((TileAxis(host_dim=0, count=2),))
-        either = [CoreDivision(), CoreDivision(tiling=spec)]
+        either = [CoreDivisionAndTiling(), CoreDivisionAndTiling(tiling=spec)]
         p = CoreDivisionBuffer("p", 128, [0, 1], core_divisions=list(either))
         c = CoreDivisionBuffer(
             "c",
@@ -2331,7 +2365,7 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
         # c, its last reader in op order.
         spec = TileSpec((TileAxis(host_dim=0, count=2),))
         a = CoreDivisionBuffer(
-            "a", 128, [0, 1, 2], core_divisions=[CoreDivision(tiling=spec)]
+            "a", 128, [0, 1, 2], core_divisions=[CoreDivisionAndTiling(tiling=spec)]
         )
         b = CoreDivisionBuffer(
             "b",
@@ -2345,7 +2379,7 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             "c",
             128,
             [2, 3],
-            core_divisions=[CoreDivision(tiling=spec)],
+            core_divisions=[CoreDivisionAndTiling(tiling=spec)],
             parents=["a", "b"],
             cd_parent_matches={"a": [(0, 0)]},
         )
@@ -2371,8 +2405,8 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             128,
             [0, 1],
             core_divisions=[
-                CoreDivision(splits={"b": 4, "m": 8}),
-                CoreDivision(
+                CoreDivisionAndTiling(splits={"b": 4, "m": 8}),
+                CoreDivisionAndTiling(
                     splits={"b": 4, "m": 4, "k": 2}, reduction_syms=frozenset({"k"})
                 ),
             ],
@@ -2545,8 +2579,12 @@ class SolveStatsTest(TestCase):
     @staticmethod
     def _bufs():
         return [
-            CoreDivisionBuffer("b0", 128, [0, 2], core_divisions=[CoreDivision()]),
-            CoreDivisionBuffer("b1", 128, [1, 3], core_divisions=[CoreDivision()]),
+            CoreDivisionBuffer(
+                "b0", 128, [0, 2], core_divisions=[CoreDivisionAndTiling()]
+            ),
+            CoreDivisionBuffer(
+                "b1", 128, [1, 3], core_divisions=[CoreDivisionAndTiling()]
+            ),
         ]
 
     def test_nothing_is_recorded_before_a_solve(self):
@@ -2696,6 +2734,78 @@ class SolveStatsTest(TestCase):
 
 
 @unittest.skipUnless(_HAS_ORTOOLS, "cpsat placement unit tests need ortools")
+class SolveSizeCountersTest(TestCase):
+    """The ``cpsat.*`` pass counters, which ``test_solver_size_bounds.py``
+    bounds on a real compile."""
+
+    @staticmethod
+    def _solver():
+        # Two candidate divisions for b0 and one for b1: a menu of three.
+        return CpSatLayoutSolver(
+            [
+                CoreDivisionBuffer("b0", 128, [0, 2], core_divisions=_divs()),
+                CoreDivisionBuffer("b1", 128, [1, 3], core_divisions=_whole()),
+            ],
+            1 << 20,
+        )
+
+    def test_a_cost_objective_solve_is_counted_once(self):
+        solver = self._solver()
+        with pass_counters.counted_region() as counts:
+            solver.plan_layout_and_core_divisions(
+                4000 * (1 - solver.buffers[0].sym_is_lx)
+            )
+        stats = solver.last_solve_stats
+        self.assertTrue(stats["objective_used"])
+        self.assertEqual(counts[CPSAT_SOLVES], 1)
+        self.assertEqual(counts[CPSAT_VARIABLES], stats["variables"])
+        self.assertEqual(counts[CPSAT_CONSTRAINTS], stats["constraints"])
+        # Element constraints tie b0's two divisions to its sizes.
+        self.assertGreater(counts[CPSAT_TABLE_ENTRIES], 0)
+        self.assertEqual(counts[CPSAT_DIVISION_CANDIDATES], 3)
+
+    def test_the_ladder_counts_each_stage(self):
+        """Without an objective, the ladder solves once per stage. Each solve
+        adds its own model's size, so the counts are sums over the stages; the
+        menu is counted once."""
+        sizes = []
+        record = CpSatLayoutSolver._solve_and_record
+
+        def spy(self, solver, model, **kwargs):
+            proto = model.proto
+            sizes.append(
+                (len(proto.variables), len(proto.constraints), _table_entries(model))
+            )
+            return record(self, solver, model, **kwargs)
+
+        with (
+            unittest.mock.patch.object(
+                CpSatLayoutSolver, "_solve_and_record", autospec=True, side_effect=spy
+            ),
+            pass_counters.counted_region() as counts,
+        ):
+            self._solver().plan_layout_and_core_divisions()
+        self.assertGreater(len(sizes), 1, "the ladder ran one stage only")
+        variables, constraints, entries = (sum(column) for column in zip(*sizes))
+        self.assertEqual(counts[CPSAT_SOLVES], len(sizes))
+        self.assertEqual(counts[CPSAT_VARIABLES], variables)
+        self.assertEqual(counts[CPSAT_CONSTRAINTS], constraints)
+        self.assertEqual(counts[CPSAT_TABLE_ENTRIES], entries)
+        self.assertEqual(counts[CPSAT_DIVISION_CANDIDATES], 3)
+
+    def test_table_entries_count_each_list_and_each_row(self):
+        """An element constraint adds its list, a table constraint its rows,
+        whatever its number of columns. Other constraints add nothing."""
+        model = cp_model.CpModel()
+        x, y, z = (model.new_int_var(0, 5, name) for name in "xyz")
+        model.add(x + y <= 7)
+        model.add_element(x, [5, 4, 3, 2, 1, 0], y)
+        model.add_allowed_assignments([x, y], [(0, 1), (1, 2), (2, 0)])
+        model.add_allowed_assignments([x, y, z], [(0, 1, 2), (1, 2, 0)])
+        self.assertEqual(_table_entries(model), 6 + 3 + 2)
+
+
+@unittest.skipUnless(_HAS_ORTOOLS, "cpsat placement unit tests need ortools")
 class UniquenessCheckTest(TestCase):
     """The tie probe that follows a priced solve: a second plan at the optimum's
     cost is reported with a warning, and the probe never replaces the plan.
@@ -2711,8 +2821,12 @@ class UniquenessCheckTest(TestCase):
     def _solver(size=1 << 20):
         return CpSatLayoutSolver(
             [
-                CoreDivisionBuffer("b0", 128, [0, 2], core_divisions=[CoreDivision()]),
-                CoreDivisionBuffer("b1", 128, [1, 3], core_divisions=[CoreDivision()]),
+                CoreDivisionBuffer(
+                    "b0", 128, [0, 2], core_divisions=[CoreDivisionAndTiling()]
+                ),
+                CoreDivisionBuffer(
+                    "b1", 128, [1, 3], core_divisions=[CoreDivisionAndTiling()]
+                ),
             ],
             size,
         )
@@ -2758,9 +2872,9 @@ class TestCpSatUnallocatedReads(TestCase):
     placement-only path.
 
     A caller may hand the solver single-fixed-division buffers (the
-    placement-only path: each buffer's only ``CoreDivision`` is the division the
-    upstream passes already committed, so the solver cannot re-divide -- it only
-    places) and record reads by consumers outside the candidate set
+    placement-only path: each buffer's only ``CoreDivisionAndTiling`` is the
+    division the upstream passes already committed, so the solver cannot
+    re-divide -- it only places) and record reads by consumers outside the candidate set
     (filtered-out ops, graph outputs) as ``unallocated_reads``. These check that
     such a read is enough to pin a buffer that has no candidate children, that a
     truly-unread buffer is still forced out, that an ordinary parent edge pins,
@@ -2782,7 +2896,7 @@ class TestCpSatUnallocatedReads(TestCase):
             128,
             list(uses),
             first_use_is_read=False,
-            core_divisions=[CoreDivision()],
+            core_divisions=[CoreDivisionAndTiling()],
             parents=list(parents),
             cd_parent_matches=matches,
             residency_reason="no consumer reads it from LX" if barred else None,
@@ -3055,8 +3169,8 @@ def _core_ladder(name, start):
         name,
         64,
         [start, start + 1],
-        core_divisions=[CoreDivision()]
-        + [CoreDivision(splits={1: cores}) for cores in (2, 4, 8, 16, 32)],
+        core_divisions=[CoreDivisionAndTiling()]
+        + [CoreDivisionAndTiling(splits={1: cores}) for cores in (2, 4, 8, 16, 32)],
         residency_reason="no consumer reads it from LX",
     )
 
@@ -3128,7 +3242,7 @@ def _uneven_menu(name, counts=(1, 2, 3), extent=10):
         64,
         [0, 1],
         core_divisions=[
-            CoreDivision(
+            CoreDivisionAndTiling(
                 tiling=TileSpec((TileAxis(host_dim=0, count=count),))
                 if count > 1
                 else TileSpec()
@@ -3226,7 +3340,7 @@ class TestPaddingSymbol(TestCase):
             extent * cols * 2,
             [0, 1],
             core_divisions=[
-                CoreDivision(
+                CoreDivisionAndTiling(
                     splits={0: split},
                     tiling=TileSpec((TileAxis(host_dim=0, count=count),))
                     if count > 1

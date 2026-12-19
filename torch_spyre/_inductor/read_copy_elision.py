@@ -41,7 +41,7 @@ from .logging_utils import get_inductor_logger
 from .errors import Unsupported
 from .loop_facts import enclosing_loops, read_advance, strict_loop_vars
 from .pass_utils import copy_op_metadata
-from .loop_node import inherit_loop_membership, remove_op
+from .loop_node import all_ops, flat_view, inherit_loop_membership, remove_op
 from .pass_utils import (
     _per_core_view_on_buf,
     commit_iteration_space_ownership,
@@ -180,6 +180,23 @@ def _loop_advance_bound(op: ComputedBuffer, dep: MemoryDep) -> tuple[int, int] |
         lo += min(0, delta)
         hi += max(0, delta)
     return lo, hi
+
+
+def _direct_read_span_limit() -> int:
+    """The per-core span limit work division holds every operand to."""
+    from .work_division import MAX_SPAN_BYTES
+
+    return MAX_SPAN_BYTES
+
+
+def _direct_read_span(dep: MemoryDep, layout, splits, op: ComputedBuffer) -> int:
+    """Per-core span, in bytes, of ``dep`` read through ``layout`` under ``splits``."""
+    from .pass_utils import iteration_space_from_op
+    from .work_division import TensorDep, get_per_core_span
+
+    return get_per_core_span(
+        TensorDep(dep, layout), splits, iteration_space_from_op(op)
+    )
 
 
 def _copy_readers(operations: list[Operation], copy_name: str) -> list[Operation]:
@@ -381,6 +398,36 @@ def _prove_matmul_direct_read(
         if generated_var not in source_stick.free_symbols:
             return None, "source stick dimension is not the matmul output dimension"
 
+    # Work division checked the per-core span limit against the staged copy. The
+    # direct read addresses the source instead, whose layout can make one core's
+    # slice sweep much further: a tile index inside each row, for instance, strides
+    # every row by the whole tensor. Hold the direct read to the same limit, per
+    # invocation (a loop term is the advance across trips, bounded separately).
+    loop_vars = [
+        h.loop_var
+        for h in getattr(direct_op, "dim_hints", None) or ()
+        if h.loop_var is not None and h.loop_var_range is not None
+    ]
+    trip0_dep = MemoryDep(
+        source_dep.name,
+        sympy.expand(source_dep.index).xreplace(
+            {v: sympy.Integer(0) for v in loop_vars}
+        ),
+        source_dep.var_names,
+        source_dep.size,
+    )
+    ownership = getattr(consumer, "iteration_space_ownership", None)
+    splits = dict(getattr(ownership, "work_slices", None) or {})
+    try:
+        span = _direct_read_span(trip0_dep, source_layout, splits, direct_op)
+    except Exception as exc:
+        return None, f"direct-source per-core span is not computable: {exc}"
+    if span > _direct_read_span_limit():
+        return None, (
+            f"direct-source per-core span {span} bytes exceeds the "
+            f"{_direct_read_span_limit()}-byte limit the staged copy respected"
+        )
+
     local_bounds = _affine_bounds(source_dep)
     advance_bounds = _loop_advance_bound(direct_op, source_dep)
     # A non-contiguous graph-input view can address a larger backing span than
@@ -451,7 +498,7 @@ def project_transport_read_copies(graph, division_splits, *, relayout_sources=()
     candidate, declining the projection if any candidate or graph check fails.
     No assumption about a preferred split or final LX placement is needed.
     """
-    operations = list(graph.operations)
+    operations = list(all_ops(graph.operations))
     if not config.read_copy_elision:
         return operations
     graph_output_names = set(graph.get_output_names())
@@ -504,7 +551,7 @@ def elide_proven_read_copies(graph: GraphLowering) -> None:
     if not config.read_copy_elision:
         return
 
-    operations = graph.operations
+    operations = flat_view(graph.operations)
     graph_output_names = set(graph.get_output_names())
     for consumer in list(operations):
         record = getattr(consumer, "_read_copy_elision_record", None)

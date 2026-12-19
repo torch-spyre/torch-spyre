@@ -46,21 +46,15 @@ from batch_dim_module_level_common import (
 # Eager rejections with a stable error: case name -> (exceptions, issue, message regex).
 # Asserted with pytest.raises(match=...) in test_dynamic_batch_modules_rejected_eager,
 # not xfailed. TODO: when the feature lands, the case must become a positive eager test.
-# The conv-containing YOLO modules run in fp32 (the same dtype as the compiled test).
-# The first failing op in every one of them, at every eager size, is the fp32 conv
-# matmul, which lowers to a batchmatmul that Spyre rejects (#5779), before any
-# batch_norm is reached.
-_EAGER_CONV_REJECT = (
-    InductorError,
-    "#5779",
-    r"batchmatmul on DataFormats\.IEEE_FP32",
+_EAGER_MAX_POOL_REJECT = (
+    NotImplementedError,
+    "#6790",
+    r"aten::max_pool2d_with_indices",
 )
 EAGER_REJECT = {
-    "yolo26_MaxPool2d": (
-        NotImplementedError,
-        "#6790",
-        r"aten::max_pool2d_with_indices",
-    ),
+    "yolo26_MaxPool2d": _EAGER_MAX_POOL_REJECT,
+    # SPPF's conv + batch_norm now run eagerly; it fails at its max-pool.
+    "yolo26_SPPF": _EAGER_MAX_POOL_REJECT,
     "yolo26_Upsample": (
         NotImplementedError,
         "#6789",
@@ -73,23 +67,6 @@ EAGER_REJECT = {
         "#1353",
         r"Unsupported modular coordinate expression Mod\(\d+\*c2, 9\)",
     ),
-    "fp8_linear": (
-        InductorError,
-        "#5779",
-        r"batchmatmul on DataFormats\.IEEE_FP32",
-    ),
-    **{
-        name: _EAGER_CONV_REJECT
-        for name in (
-            "yolo26_Conv",
-            "yolo26_Conv2d",
-            "yolo26_Bottleneck",
-            "yolo26_C3k2",
-            "yolo26_C3k",
-            "yolo26_Sequential",
-            "yolo26_SPPF",
-        )
-    },
 }
 
 

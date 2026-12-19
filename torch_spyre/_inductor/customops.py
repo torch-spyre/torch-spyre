@@ -20,10 +20,19 @@ import torch._higher_order_ops.effects
 from torch._inductor.fx_passes.reinplace import InplaceableOp, inplaceable_ops
 from torch._prims_common import canonicalize_dim
 
+from torch_spyre._C import (
+    DataFormats,
+    ElementArrangement,
+    SpyreTensorLayout,
+    empty_with_layout,
+    get_device_dtype,
+)
+from torch_spyre._runtime import ensure_runtime_initialized
 from torch_spyre.ops.eager import compile_once
 from torch_spyre.ops.fallbacks import warn_fallback
 
-from .constants import FP8_E4M3FN_MAX
+from .constants import FLOAT32_EXACT_LIMIT, FP8_E4M3FN_MAX
+from .dtype_ops import DtypeOpTable
 from .errors import Unsupported
 from .linear_attention import (
     DEFAULT_CHUNK_SIZE,
@@ -71,9 +80,15 @@ def addi16(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     pass  # Never runs: Inductor lowers this op (lowering.py); the fake gives shapes.
 
 
+def _int16_words_like(op: str, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    if x.dtype != torch.int16 or y.dtype != torch.int16:
+        raise TypeError(f"spyre::{op} takes int16 words, got {x.dtype} and {y.dtype}")
+    return x.new_empty(torch.broadcast_shapes(x.shape, y.shape))
+
+
 @addi16.register_fake
 def _(x: torch.Tensor, y: torch.Tensor):
-    return x.new_empty(torch.broadcast_shapes(x.shape, y.shape))
+    return _int16_words_like("addi16", x, y)
 
 
 @torch.library.custom_op("spyre::rotlxori16", mutates_args=(), device_types="spyre")
@@ -84,7 +99,7 @@ def rotlxori16(x: torch.Tensor, y: torch.Tensor, n: int) -> torch.Tensor:
 
 @rotlxori16.register_fake
 def _(x: torch.Tensor, y: torch.Tensor, n: int):
-    return x.new_empty(torch.broadcast_shapes(x.shape, y.shape))
+    return _int16_words_like("rotlxori16", x, y)
 
 
 @torch.library.custom_op(
@@ -218,15 +233,30 @@ def _(
 
 
 @torch.library.custom_op("spyre::topkvalue", mutates_args=(), device_types="spyre")
-def topkvalue(x: torch.Tensor, k: int, dim: int) -> torch.Tensor:
+def topkvalue(
+    x: torch.Tensor, k: int, dim: int, host_int32: bool = False
+) -> torch.Tensor:
+    """Values of the ``k`` largest elements of ``x`` along ``dim``, in descending order.
+
+    ``host_int32=True`` (float32 input only) returns them as an index: int32 on
+    the host and fp32 on the device, with no conversion, so they index a scatter
+    or a gather directly. The keys must be integers of magnitude below 2**24, and
+    each of the ``k`` results must be finite. This is not checked: a ``-inf``
+    result (a row with fewer than ``k`` finite keys) is not an index, and it reads
+    back to the host as ``INT32_MIN``, so scattering with it writes a wrong row
+    silently. The caller must guarantee ``k`` finite keys per row.
+    """
     pass  # Never runs: Inductor lowers this op (lowering.py); the fake gives shapes.
 
 
 @topkvalue.register_fake
-def _(x: torch.Tensor, k: int, dim: int) -> torch.Tensor:
+def _(x: torch.Tensor, k: int, dim: int, host_int32: bool = False) -> torch.Tensor:
     norm_dim = dim % len(x.size())
     out_size = list(x.size())
     out_size[norm_dim] = k
+    if host_int32:
+        # Host int32, device fp32: the values index directly.
+        return x.new_empty(out_size, dtype=torch.int32)
     return x.new_empty(out_size)
 
 
@@ -245,6 +275,72 @@ def _(x: torch.Tensor, k: int, dim: int) -> torch.Tensor:
     return x.new_empty(out_size, dtype=x.dtype)
 
 
+@torch.library.custom_op("spyre::topk", mutates_args=(), device_types="spyre")
+def topk(
+    input: torch.Tensor,
+    k: int,
+    dim: Optional[int] = -1,
+    largest: bool = True,
+    sorted: bool = True,
+    dtype: torch.dtype = torch.int64,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``torch.topk`` with the index returned in ``dtype``, as ``spyre::argmax``.
+
+    For decompositions that use the index as a value: the device ranks with a
+    topk whose index is a float, so asking for a float dtype skips the integer
+    conversion that ``torch.topk`` needs, and a conversion back after it.
+
+    dtype is torch.int64 or torch.int32 (the index converted as torch.topk
+    does), torch.float32 (exact for any supported dim), or the input dtype
+    itself for a dim whose index it holds exactly: float16 up to 1024 elements,
+    bfloat16 up to 256. A longer one raises Unsupported rather than rounding
+    the index.
+
+    The implementation is the decomposition in decompositions.py, so this MUST
+    be called under torch.compile; an eager call raises Unsupported.
+    """
+    raise Unsupported("spyre::topk must be called under torch.compile")
+
+
+@topk.register_fake
+def _(
+    input: torch.Tensor,
+    k: int,
+    dim: Optional[int] = -1,
+    largest: bool = True,
+    sorted: bool = True,
+    dtype: torch.dtype = torch.int64,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if dim is None:
+        dim = -1
+    norm_dim = canonicalize_dim(input.dim(), dim)
+    out_size = list(input.size())
+    if out_size:
+        out_size[norm_dim] = k
+    return input.new_empty(out_size), input.new_empty(out_size, dtype=dtype)
+
+
+def non_zero_pos_to_idx_dtype(x_dtype: torch.dtype, padval: torch.types.Number):
+    """Host dtype of the ``non_zero_pos_to_idx`` result.
+
+    An fp32 input whose ``padval`` is an integer of magnitude at most 2**24 gives
+    an index: int32 on the host and fp32 on the device, where the counter and the
+    padval are both exact. Any other ``padval`` (``-inf`` in the RFC's prefill,
+    NaN, a fraction such as 0.5, or a value past 2**24 such as 1e30) cannot be
+    held by int32 without changing it, so the result keeps the input dtype. The
+    fake, the CPU kernel and the lowering all use this, so they agree.
+    """
+    # The magnitude test comes first: it is False for NaN and +-inf, and it keeps
+    # float() from seeing a Python int too large to convert (OverflowError).
+    if (
+        x_dtype == torch.float32
+        and abs(padval) <= FLOAT32_EXACT_LIMIT
+        and float(padval).is_integer()
+    ):
+        return torch.int32
+    return x_dtype
+
+
 @torch.library.custom_op(
     "spyre::non_zero_pos_to_idx", mutates_args=(), device_types="spyre"
 )
@@ -255,8 +351,13 @@ def non_zero_pos_to_idx(
 
     A counter starts at 0 along ``dim``. Each non-zero element gets the counter
     value and advances it; each zero element gets ``padval``. The output has the
-    shape and dtype of ``x``: ``[0, 5, 0, 3]`` along dim 0 with ``padval=-1``
-    gives ``[-1, 0, -1, 1]``.
+    shape of ``x``: ``[0, 5, 0, 3]`` along dim 0 with ``padval=-1`` gives
+    ``[-1, 0, -1, 1]``. For an fp32 ``x`` and an integral ``padval`` of magnitude
+    at most 2**24 the result is an index: int32 on the host and fp32 on the
+    device, so it indexes (scatter, ``index_put``) with no copy or conversion.
+    Any other ``padval`` (``-inf`` in the RFC's prefill, NaN, a fraction, or a
+    magnitude over 2**24) cannot be held by int32 as given, so then, and for any
+    other ``x``, the result keeps the dtype of ``x``.
 
     Compiled (``torch.compile``) only, run as a scan on Spyre. Needs at least 2
     dims, a static ``dim`` extent of 2 to 1024 for fp16 or 2 to 2**24 for fp32
@@ -290,7 +391,7 @@ def count_non_zero_round_up(x: torch.Tensor, roundup: int, dim: int) -> torch.Te
 @non_zero_pos_to_idx.register_fake
 def _(x: torch.Tensor, dim: int, padval: torch.types.Number) -> torch.Tensor:
     # A scan keeps the shape of its input along every dim, including ``dim``.
-    return x.new_empty(x.size())
+    return x.new_empty(x.size(), dtype=non_zero_pos_to_idx_dtype(x.dtype, padval))
 
 
 @torch.library.register_kernel("spyre::non_zero_pos_to_idx", ["cpu"])
@@ -306,7 +407,10 @@ def non_zero_pos_to_idx_cpu(
     dim = dim % x.ndim
     nz = x != 0
     counter = torch.cumsum(nz.to(torch.int64), dim=dim) - 1
-    return torch.where(nz, counter.to(x.dtype), torch.full_like(x, padval))
+    out_dtype = non_zero_pos_to_idx_dtype(x.dtype, padval)
+    return torch.where(
+        nz, counter.to(out_dtype), torch.full_like(x, padval, dtype=out_dtype)
+    )
 
 
 @count_non_zero_round_up.register_fake
@@ -384,8 +488,9 @@ def histc_cpu(input: torch.Tensor, bins: int, min: float, max: float) -> torch.T
     have the input's dtype. Integer and fp16 input is binned in fp32, as on the
     device; CPU histc has no integer kernel.
 
-    Mirrors max_dim_int64_fallback: the Spyre kernel is registered in
-    fallbacks.py, and this body computes the real result for non-Spyre inputs.
+    The Spyre kernel is registered in fallbacks.py, and this body computes the
+    real result for non-Spyre inputs (PT 2.12 routes calls with non-Spyre tensor
+    inputs to it, so it must not raise).
     """
     x = input if input.dtype == torch.float32 else input.to(torch.float32)
     return torch.histc(x, bins=bins, min=min, max=max).to(input.dtype)
@@ -665,6 +770,37 @@ def _(
     return input.new_empty(input.size())
 
 
+@torch.library.custom_op("spyre::shift_left", mutates_args=(), device_types="spyre")
+def shift_left(input: torch.Tensor, amount: int) -> torch.Tensor:
+    """``input << amount`` in each lane of an int32 tensor.
+
+    ``amount`` is a constant below the lane width, 32 bits. It is an
+    instruction immediate on the device, so it is an ``int`` rather than a tensor;
+    the ``aten`` shift decompositions bring other amounts to their torch result
+    before reaching this op.
+    """
+    pass
+
+
+@shift_left.register_fake
+def _(input: torch.Tensor, amount: int):
+    return input.new_empty(input.size())
+
+
+@torch.library.custom_op("spyre::shift_right", mutates_args=(), device_types="spyre")
+def shift_right(input: torch.Tensor, amount: int) -> torch.Tensor:
+    """``input >> amount``, sign-filling, in each lane of an int32 tensor.
+
+    See ``shift_left``.
+    """
+    pass
+
+
+@shift_right.register_fake
+def _(input: torch.Tensor, amount: int):
+    return input.new_empty(input.size())
+
+
 @torch.library.custom_op("spyre::empty", mutates_args=(), device_types="spyre")
 def spyre_empty(
     size: Sequence[int],
@@ -685,6 +821,131 @@ def _(
     dtype: Optional[torch.dtype] = None,
 ):
     return torch.empty(size, dtype=dtype, device="spyre")
+
+
+def _stl_fx_repr(stl):
+    """Source that rebuilds ``stl`` in generated FX code (opaque registration)."""
+    code = (
+        f"SpyreTensorLayout({list(stl.device_size)}, {list(stl.stride_map)}, "
+        f"{stl.device_dtype}, {dict(stl.valid_elements)}, {stl.element_arrangement})"
+    )
+    return code, {
+        "SpyreTensorLayout": SpyreTensorLayout,
+        "DataFormats": DataFormats,
+        "ElementArrangement": ElementArrangement,
+    }
+
+
+def _register_stl_as_constant() -> None:
+    """Let a ``SpyreTensorLayout`` be an argument of a custom op under torch.compile.
+
+    Dynamo cannot hold a pybind11 object in the graph unless torch knows it as an
+    opaque constant, which needs ``__eq__``, ``__hash__`` (both bound in C++) and
+    ``__fx_repr__``.  A layout is immutable, so a constant is safe, and a different
+    layout is a different guard, so it recompiles.
+
+    ``torch._library.opaque_object`` is a private API (torch 2.14); recheck this on a
+    PyTorch upgrade.
+    """
+    from torch._library.opaque_object import register_custom_class
+
+    SpyreTensorLayout.__fx_repr__ = _stl_fx_repr
+    register_custom_class(SpyreTensorLayout, typ="constant")
+
+
+_register_stl_as_constant()
+
+
+# The dtypes torch.full(device_layout=) takes: every dtype the identity op handles.
+FULL_LAYOUT_DTYPES = DtypeOpTable.identity_dtypes()
+
+
+def check_full_dtype(dtype: torch.dtype) -> None:
+    """Reject a dtype that torch.full(device_layout=) does not take."""
+    if dtype not in FULL_LAYOUT_DTYPES:
+        names = ", ".join(sorted(str(d).split(".")[-1] for d in FULL_LAYOUT_DTYPES))
+        raise TypeError(
+            f"spyre::full_with_layout: device_layout= only supports {names}, "
+            f"got {dtype}"
+        )
+
+
+def check_layout_dtype(layout: SpyreTensorLayout, dtype: torch.dtype) -> None:
+    """Reject a layout whose device data format is not the one ``dtype`` uses.
+
+    ``empty_with_layout`` does not compare the two and would allocate with the
+    mismatch, so the mistake would only show as wrong values.
+    """
+    expected = get_device_dtype(dtype)
+    if layout.device_dtype != expected:
+        raise TypeError(
+            f"spyre::full_with_layout: layout device_dtype {layout.device_dtype} "
+            f"does not match dtype {dtype}, which uses {expected}"
+        )
+
+
+def check_layout_size(layout: SpyreTensorLayout, size: Sequence[int]) -> None:
+    """Reject a layout that was built for a different host shape than ``size``.
+
+    ``empty_with_layout`` does not compare them, so a mismatch would only show as a
+    confusing compile failure or wrong values.  ``valid_elements`` holds the host
+    extent of each host dim (1 for a sparse stick), so the check compares the
+    non-unit values of it with the non-unit extents of ``size``.  Size-1 extents are
+    dropped, so a layout for ``[1, 64]`` passes for ``[64]``, and neither the order of
+    the extents nor the strides is compared.
+    """
+    if not all(type(s) is int for s in size):
+        # A symbolic size: int() would specialize it to a constant and hide the
+        # dynamic dim, and lower_full_with_layout rejects it anyway.
+        return
+    want = sorted(s for s in size if s != 1)
+    have = sorted(int(v) for v in dict(layout.valid_elements).values() if v != 1)
+    if want != have:
+        raise TypeError(
+            f"spyre::full_with_layout: layout {layout} was built for host extents "
+            f"{have}, not size {list(size)}"
+        )
+
+
+# No device_types="spyre" here: this op also runs on CPU (the device.type check
+# below is the intentional fallback), so don't add device_types= to it.
+@torch.library.custom_op("spyre::full_with_layout", mutates_args=())
+def spyre_full_with_layout(
+    size: Sequence[int],
+    fill_value: float,
+    device: torch.device,
+    dtype: torch.dtype,
+    layout: SpyreTensorLayout,
+) -> torch.Tensor:
+    check_full_dtype(dtype)
+    check_layout_dtype(layout, dtype)
+    check_layout_size(layout, size)
+    if device.type != "spyre":
+        return torch.full(list(size), fill_value, dtype=dtype, device=device)
+    # empty_with_layout is a direct pybind11 call and this op takes no tensor
+    # argument, so the dispatcher never starts the runtime for it: bring it up here
+    # or a first-op call fails with "RuntimeContext not created" (issue #6129).
+    ensure_runtime_initialized()
+    t = empty_with_layout(tuple(size), layout, dtype, device, False, None)
+    t.fill_(fill_value)
+    return t
+
+
+@spyre_full_with_layout.register_fake
+def _(
+    size: Sequence[int],
+    fill_value: float,
+    device: torch.device,
+    dtype: torch.dtype,
+    layout: SpyreTensorLayout,
+) -> torch.Tensor:
+    check_full_dtype(dtype)
+    check_layout_dtype(layout, dtype)
+    check_layout_size(layout, size)
+    # TODO: empty_with_layout follows the layout's stride_map, so for a non-row-major
+    # map the real strides differ from these contiguous ones (only visible on the
+    # eager and aot_eager backends).
+    return torch.empty(size, dtype=dtype, device=device)
 
 
 @torch.library.custom_op("spyre::logical_not", mutates_args=(), device_types="spyre")
@@ -946,42 +1207,6 @@ def restickify(  # type: ignore[empty-body]
     pass
 
 
-@torch.library.custom_op("spyre::max_dim_int64_fallback", mutates_args=())
-def max_dim_int64_fallback(
-    input: torch.Tensor, dim: int, keepdim: bool = False
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """
-    CPU fallback for torch.max(input, dim) when input is int64.
-
-    The Spyre device kernel (registered in fallbacks.py via
-    register_kernel(op, ["spyre"])) handles spyre-tensor inputs. PT 2.12
-    routes calls with non-spyre tensor inputs (e.g. compare_with_cpu test
-    paths) to this CompositeExplicitAutograd body, so it must compute the
-    real result rather than raise.
-    """
-    return torch.max(input, dim=dim, keepdim=keepdim)
-
-
-@max_dim_int64_fallback.register_fake
-def _(input: torch.Tensor, dim: int, keepdim: bool = False):
-    """
-    Fake implementation for shape inference.
-    Returns the expected output shapes for torch.max(input, dim, keepdim).
-    """
-    # Compute output shape based on dim and keepdim
-    if keepdim:
-        output_shape = list(input.size())
-        output_shape[dim] = 1
-    else:
-        output_shape = list(input.size())
-        output_shape.pop(dim)
-
-    # Return tuple of (values, indices) with the computed shape
-    values = input.new_empty(output_shape)
-    indices = torch.empty(output_shape, dtype=torch.int64, device=input.device)
-    return (values, indices)
-
-
 @torch.library.custom_op("spyre::unfold", mutates_args=(), device_types="spyre")
 def spyre_unfold(
     input: torch.Tensor,
@@ -1086,58 +1311,6 @@ def spyre_cumsum_cpu_fallback(
 @spyre_cumsum_cpu_fallback.register_fake
 def _(input: torch.Tensor, dim: int, dtype: torch.dtype) -> torch.Tensor:
     return input.new_empty(input.shape, dtype=dtype)
-
-
-@torch.library.custom_op("spyre::min_dim_int64_fallback", mutates_args=())
-def min_dim_int64_fallback(
-    input: torch.Tensor, dim: int, keepdim: bool = False
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """
-    CPU fallback for torch.min(input, dim) when input is int64. See
-    max_dim_int64_fallback for the rationale on the body computing the
-    real result instead of raising.
-    """
-    return torch.min(input, dim=dim, keepdim=keepdim)
-
-
-@min_dim_int64_fallback.register_fake
-def _(input: torch.Tensor, dim: int, keepdim: bool = False):
-    """
-    Fake implementation for shape inference.
-    Returns the expected output shapes for torch.min(input, dim, keepdim).
-    """
-    if keepdim:
-        output_shape = list(input.size())
-        output_shape[dim] = 1
-    else:
-        output_shape = list(input.size())
-        output_shape.pop(dim)
-
-    values = input.new_empty(output_shape)
-    indices = torch.empty(output_shape, dtype=torch.int64, device=input.device)
-    return (values, indices)
-
-
-@torch.library.custom_op("spyre::max_default_int64_fallback", mutates_args=())
-def max_default_int64_fallback(input: torch.Tensor) -> torch.Tensor:
-    """
-    CPU fallback for torch.max(input) when input is int64.
-    This custom op will be registered with a CPU fallback in fallbacks.py.
-    Returns a 1D tensor with shape [1] containing the maximum value.
-    """
-    # This should never be called directly; the fallback in fallbacks.py handles it
-    raise RuntimeError(
-        "spyre::max_default_int64_fallback should be handled by CPU fallback registration"
-    )
-
-
-@max_default_int64_fallback.register_fake
-def _(input: torch.Tensor):
-    """
-    Fake implementation for shape inference.
-    Returns a scalar (0D) tensor matching the input dtype.
-    """
-    return input.new_empty([])
 
 
 @torch.library.custom_op("spyre::batched_matmul", mutates_args=(), device_types="spyre")
@@ -1969,8 +2142,3 @@ mark_lx_safe(torch.ops.spyre.to_dtype_cpu.default)
 mark_lx_safe(torch.ops.spyre.unfold.default)
 mark_lx_safe(torch.ops.spyre.causal_mask.default)
 mark_lx_safe(torch.ops.spyre.compute_grouped_mm_routing_tables.default)
-# max_dim_int64_fallback/min_dim_int64_fallback/max_default_int64_fallback are
-# registered via ops/fallbacks.py's register_fallback, which already appends
-# them to fallback_ops -- _is_cpu_only_fallback (lx_context_switching.py)
-# catches them without help. Marking them here too would be redundant, not
-# wrong; leave them off so this list stays a signal for ops that need it.

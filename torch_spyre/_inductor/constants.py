@@ -225,6 +225,48 @@ SPYRE_INT16_OPS: frozenset[str] = frozenset({ROTLXORI16_OP})
 SPYRE_I16_TO_FP32_OPS: frozenset[str] = frozenset(
     {I16_LOW24_TO_FP32_OP, I16_TOP3_TO_FP32_OP}
 )
+# The bitwise ops, constant shifts included, work on the bits of each 32-bit lane:
+# every operand (int32 or fp32) is described as fp32, whatever the data.
+SPYRE_BITWISE_OPS: frozenset[str] = frozenset(
+    {
+        "bitwiseand",
+        "bitwiseor",
+        "bitwisexor",
+        "bitwisenot",
+        "bitwiseleftshift",
+        "bitwiserightshift",
+    }
+)
+# Dtypes a same-width view(dtype) may join. The device holds each at PyTorch's
+# element size, so the view reads the device's bytes unchanged. For float32 and
+# int32 these are PyTorch's bits. float16 is held as DLFloat16, so a view of
+# float16 data sees DLFloat16 bit patterns, not the IEEE fp16 bits a view on
+# the CPU sees; int16 is here for code that works on the device's own words,
+# such as the RNG reading int32 words as int16. int64 (kept in 32 bits), bool
+# (DLFloat16 0.0/1.0) and uint8 (32 bits) are not held at PyTorch's element
+# size, and bfloat16 (held as DLFloat16) is left out.
+SPYRE_RAW_BITS_DTYPES: frozenset = frozenset(
+    {torch.float32, torch.int32, torch.float16, torch.int16}
+)
+
+
+def check_bit_view(src: torch.dtype, dst: torch.dtype) -> None:
+    """Refuse a view(dtype) outside SPYRE_RAW_BITS_DTYPES.
+
+    The view reads the device's bytes: PyTorch's bits for float32 and int32, and
+    DLFloat16 bit patterns for float16 data.
+    """
+    if src == dst:
+        return
+    if src not in SPYRE_RAW_BITS_DTYPES or dst not in SPYRE_RAW_BITS_DTYPES:
+        # TODO: views of int8 may be sound (one byte on both sides) once checked.
+        from .errors import Unsupported
+
+        raise Unsupported(
+            f"view of a {src} tensor as {dst}: a same-width view is supported "
+            "only between float32, int32, float16 and int16"
+        )
+
 
 # DLFloat16's largest finite value (0x7FFE); 0x7FFF is NaN-Infinity.
 DLFLOAT16_MAX = (1.0 + 510.0 / 512.0) * float(2**32)
@@ -300,9 +342,11 @@ CONV2D_LAYOUT_LABELS = ["OUTPUT", "INPUT", "KERNEL", "KERNEL_IDX"]
 
 # Most extreme *finite* fp16 values, used as max/min reduction identities.
 #
-# Used by codegen for reduction padding masks (_get_mask_value) and by the
-# max_pool2d lowering to fill the explicitly-materialized pad halo.
-# See codegen/superdsc.py for more details
+# Finite rather than +/-inf: inf encodes as NaN through these paths, and
+# max(x, NaN) == NaN would poison the whole reduction, not just the padded
+# lanes.  Used by codegen for reduction padding masks (_get_mask_value, see
+# codegen/superdsc.py) and by the max_pool2d lowering as the ``padval`` the
+# backend fills the LX pad lanes with (_MAX_POOL_PAD_VALUE in lowering.py).
 FP16_MAX = 65504.0
 FP16_MIN = -65504.0
 
@@ -363,6 +407,9 @@ K_FAST_REDUCTION_OPS = frozenset(
     {"sum", "mean", "max", "min", "prod", "exx2", ABSMAX_OP, QUANTSCALEPERTOKENFP8_OP}
 )
 
+# Ops that split k (work_division_constraints) and get the same order over it.
+K_FAST_TOPK_OPS = frozenset({*TOPK_OPS, *INDEX_MASKING_OPS})
+
 # Populate more valid labels from deeptools here if needed
 INPUT_DIM_LABELS = ["mb", "x", "y", "i", "j", "ki", "kj"]
 OUTPUT_DIM_LABELS = ["out"]
@@ -385,3 +432,24 @@ POOL_DIM_LABELS = ["mb", "i", "j", "out", "ki", "kj"]
 # for free, so the mapping stays aligned with the surviving iteration-space
 # dims.
 CONV_DIM_LABELS = ["mb", "i", "j", "out", "in", "ki", "kj"]
+
+# Largest magnitude below which float32 holds every integer exactly.
+FLOAT32_EXACT_LIMIT = 1 << 24
+
+
+def is_fp32_held_index(
+    host_dtype: torch.dtype | None, device_dtype: DataFormats
+) -> bool:
+    """True for an fp32-held int32 index: host int32 over an IEEE_FP32 device format.
+
+    ``host_dtype=None`` is for a caller that knows the tensor is an index, hence
+    int32 on the host (PyTorch refuses a float one), and has only its device format.
+
+    ``spyre::non_zero_pos_to_idx`` (fp32 input, integral ``padval``) and
+    ``topkvalue(host_int32=True)`` return one, so it reaches the backend, which
+    reads an fp32 tensor of integers as an index, with no conversion. Every value
+    is an integer of magnitude at most ``FLOAT32_EXACT_LIMIT``. Data movement and
+    a conversion to float32 keep the format; any other conversion would label the
+    fp32 bits as another integer type. Test for it here, not by hand.
+    """
+    return host_dtype in (None, torch.int32) and device_dtype == DataFormats.IEEE_FP32

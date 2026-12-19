@@ -165,6 +165,105 @@ class TestExplicitConversion(unittest.TestCase):
 
         self.compare_with_cpu(fn, x, run_eager=False)
 
+    # A conversion of a slice whose consumer moves the stick (a slice added to the
+    # transpose of another) needs the input restickified before the cast, as the
+    # cast's own output cannot be (#6239). The sums are of fp16 inputs in fp32, so
+    # the tolerance is far tighter than the 0.1 default: a wrong element is off by
+    # a whole input value, not by rounding.
+    _SLICED_RESTICK_TOL = dict(atol=1e-2, rtol=1e-2)
+
+    def _sliced_restickify_case(self, tag, row, col, dtype=torch.float16):
+        """``a[row:row+64, col:col+64].float() + b[...].float().t()`` on [128, 128]."""
+        x = cached_randn((128, 128), differentiation=f"sliced_restick_x_{tag}")
+        y = cached_randn((128, 128), differentiation=f"sliced_restick_y_{tag}")
+        x, y = x.to(dtype), y.to(dtype)
+
+        def fn(a, b):
+            return (
+                a[row : row + 64, col : col + 64].to(torch.float32)
+                + b[row : row + 64, col : col + 64].to(torch.float32).t()
+            )
+
+        self.compare_with_cpu(fn, x, y, run_eager=False, **self._SLICED_RESTICK_TOL)
+
+    def test_to_dtype_sliced_read_restickify_aligned_col_offset(self):
+        """A slice at a stick-aligned column offset: its num-sticks dim holds the
+        constant 1, which the restickify target must still find."""
+        self._sliced_restickify_case("aligned", 64, 64)
+
+    def test_to_dtype_sliced_read_restickify_mid_stick_offset(self):
+        """Both slices start mid-stick on the columns. Neither has a dense layout
+        the other can pair with, so the conversions read their inputs in a sparse
+        layout."""
+        self._sliced_restickify_case("mid_col", 0, 32)
+
+    def test_to_dtype_sliced_read_restickify_mid_stick_row_offset(self):
+        """Both slices start mid-stick on the rows, so the restickified source is
+        the one with the offset stick."""
+        self._sliced_restickify_case("mid_row", 32, 0)
+
+    def test_to_dtype_sliced_read_restickify_mid_stick_both_offsets(self):
+        """Both offsets mid-stick at once, with a row offset on top."""
+        self._sliced_restickify_case("mid_both", 64, 32)
+
+    def test_to_dtype_sliced_read_restickify_bf16(self):
+        """The same pairing for bf16, which shares fp16's device format
+        (SEN169_FP16), so takes the same restickify sources."""
+        self._sliced_restickify_case("bf16", 0, 32, dtype=torch.bfloat16)
+
+    # A reshape together with a slice (#6239): a slice of a reshaped view, and a
+    # reshape around a single sliced operand, so the consumer is not a multi-arg
+    # pointwise with mixed element arrangements.
+    def _sliced_reshape_inputs(self, tag):
+        x = cached_randn((128, 128), differentiation=f"sliced_reshape_x_{tag}")
+        y = cached_randn((128, 128), differentiation=f"sliced_reshape_y_{tag}")
+        return x, y
+
+    def test_to_dtype_sliced_read_restickify_of_reshaped_view_aligned(self):
+        """A slice of a reshaped view, so the host coordinates carry a reshape and
+        an offset (column 64), added to the transpose of another."""
+        x, y = self._sliced_reshape_inputs("view_aligned")
+
+        def fn(a, b):
+            return (
+                a.view(128, 2, 64)[0:64, 1, :].to(torch.float32)
+                + b.view(128, 2, 64)[0:64, 1, :].to(torch.float32).t()
+            )
+
+        self.compare_with_cpu(fn, x, y, run_eager=False, **self._SLICED_RESTICK_TOL)
+
+    def test_to_dtype_sliced_read_restickify_of_reshaped_view_mid_stick(self):
+        """The same with the offset mid-stick (column 32)."""
+        x, y = self._sliced_reshape_inputs("view_mid")
+
+        def fn(a, b):
+            return (
+                a.view(128, 4, 32)[0:32, 1, :].to(torch.float32)
+                + b.view(128, 4, 32)[0:32, 1, :].to(torch.float32).t()
+            )
+
+        self.compare_with_cpu(fn, x, y, run_eager=False, **self._SLICED_RESTICK_TOL)
+
+    def test_to_dtype_sliced_read_reshape_then_cast_reduction(self):
+        """A mid-stick slice reshaped, converted, then reduced over the dim the
+        reshape split off."""
+        x, _ = self._sliced_reshape_inputs("reshape_cast")
+
+        def fn(a):
+            return a[0:64, 32:96].reshape(32, 2, 64).to(torch.float32).sum(1)
+
+        self.compare_with_cpu(fn, x, run_eager=False, **self._SLICED_RESTICK_TOL)
+
+    def test_to_dtype_sliced_read_cast_then_reshape_reduction(self):
+        """A mid-stick slice converted, reshaped, then reduced over the leading
+        dim the reshape split off."""
+        x, _ = self._sliced_reshape_inputs("cast_reshape")
+
+        def fn(a):
+            return a[0:64, 32:96].to(torch.float32).reshape(32, 2, 64).sum(0)
+
+        self.compare_with_cpu(fn, x, run_eager=False, **self._SLICED_RESTICK_TOL)
+
     def test_to_dtype_expanded_view_fp16_to_fp32(self):
         """fp16->fp32 on an expand()ed zero-stride tensor."""
         x = cached_randn((1, 64), differentiation="ncex03_expand")
@@ -557,7 +656,6 @@ class TestImplicitPromotion(unittest.TestCase):
 
         self.compare_with_cpu(fn, x, y, run_eager=False)
 
-    @_rejected("mixed element arrangements", "#2252")
     def test_stack_fp16_fp32_implicit_promotion(self):
         """stack([fp16, fp32]) implicit promotion."""
         x = cached_randn((4, 64), differentiation="tp04_fp16")
@@ -568,7 +666,6 @@ class TestImplicitPromotion(unittest.TestCase):
 
         self.compare_with_cpu(fn, x, y, run_eager=False)
 
-    @_rejected("mixed element arrangements", "#2252")
     def test_cat_fp16_fp32_implicit_promotion(self):
         """cat([fp16, fp32]) implicit promotion."""
         x = cached_randn((4, 64), differentiation="spe06_fp16")

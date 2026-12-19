@@ -39,8 +39,9 @@ from torch._inductor.ir import (
 from ..errors import Unsupported
 from ..logging_utils import get_inductor_logger
 from ..propagate_hints import DimHint
-from ..pass_utils import op_out_coords, host_coordinates, indirect_sizes_from_op
+from ..pass_utils import op_out_coords, host_coordinates, indirect_info_from_op
 from ..ir import FixedTiledLayout
+from ..loop_node import all_ops
 from .coarse_tile import _loop_var_to_reduction_ranges_pos
 from .span_overflow_hint_analysis import (
     SpanOverflowTilePlan,
@@ -158,12 +159,12 @@ def _consumer_shares_group_tiled_dim(
         for dep in op.get_read_writes().reads:
             if isinstance(dep, MemoryDep):
                 reads.setdefault(dep.name, []).append(dep)
-        indirect = indirect_sizes_from_op(op)
+        indirect = indirect_info_from_op(op).layout_side.sizes
     except (AttributeError, TypeError, ValueError, RuntimeError, KeyError, IndexError):
         # op_out_coords internally calls host_coordinates, which can raise the
         # same ValueError/RuntimeError/IndexError as the direct call below, so
         # this list must cover that set too (plus AttributeError for the
-        # get_read_writes()/indirect_sizes_from_op attribute access).
+        # get_read_writes()/indirect_info_from_op attribute access).
         return False
 
     # Collect the tiling symbols *per level*, not unioned across levels.  Levels
@@ -474,7 +475,7 @@ def span_overflow_groups(
     # entry, so both sets guard the same conflict checks below.
     loop_tiled_producers: set[str] = {
         op.get_name()
-        for op in graph.operations
+        for op in all_ops(graph.operations)
         if isinstance(op, ComputedBuffer) and getattr(op, "dim_hints", [])
     }
     _PwDims = tuple[tuple[int, int, bool], ...]
@@ -536,7 +537,7 @@ def span_overflow_groups(
         current_signature = None
         current_root_is_reduction = False
 
-    for op in graph.operations:
+    for op in all_ops(graph.operations):
         if not isinstance(op, ComputedBuffer):
             flush_current_group()
             continue
