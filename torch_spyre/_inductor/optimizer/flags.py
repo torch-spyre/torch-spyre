@@ -53,6 +53,8 @@ class Restriction(Flag):
     # reduced dim
     OVERLAPPING_WINDOW = auto()  # an overlapping (unfold-style) read splits so no
     # core sweeps an overlap
+    DIRECT_READ_SOURCE_STICKS = auto()  # a looped staged copy that may become a
+    # direct graph-input read splits the input's stick dim on whole sticks
     INDIRECT_ACCESS = auto()  # a gather table's or scatter destination's data dims
     # stay unsplit, as does an entry dim whose last index stick is partial
 
