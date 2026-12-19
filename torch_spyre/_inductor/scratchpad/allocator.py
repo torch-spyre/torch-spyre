@@ -42,7 +42,6 @@ from torch_spyre._inductor.pass_utils import (
     is_cpu_host_buffer,
     iteration_space_from_op,
     op_read_writes,
-    origin_in_graph,
     _per_core_view_on_buf,
     _is_matmul_op,
     is_topk,
@@ -131,10 +130,8 @@ from torch_spyre._inductor.scratchpad.graph_editor import (
 from torch_spyre._inductor.scratchpad.boundary_clones import (
     DrainPlan,
     _collective_accesses_buffer,
-    _collective_stage_storage_is_private,
     _extern_kernel_in_live_range,
     _multi_output_extern_kernel_in_live_range,
-    _post_loop_collective_accesses,
     validated_drain_plans,
 )
 from torch_spyre._inductor.scratchpad.coarse_tiling import (
@@ -156,7 +153,6 @@ from torch_spyre._inductor.constants import (
 from torch_spyre._inductor import config, timing_recorder
 from torch_spyre._inductor.logging_utils import get_inductor_logger, warn_once
 from torch_spyre._inductor.loop_facts import (
-    enclosing_loops,
     is_looped,
 )
 from torch_spyre._inductor.loop_node import (
@@ -173,7 +169,6 @@ from torch_spyre._inductor.scratchpad.lx_relayout import (
     core_domain_rejection,
     completed_reduction_pair_price,
     grouped_gather_rejection,
-    LXRelayoutPlan,
     partition_footprint,
     RelayoutCandidate,
     RelayoutPrice,
@@ -654,8 +649,6 @@ class ScratchpadAllocator:
         # each to its storage's box (``Box.drain``) for the push.  The
         # placement path leaves this empty, which is its pre-change behavior.
         self._validated_drain_plans: dict[str, DrainPlan] = {}
-        # Staged matmul result -> its collective (first) and every later access.
-        self._collective_output_stages: dict[str, tuple[Operation, ...]] = {}
 
     def _build_solver(self, graph: SpyreOptimizationGraph) -> MemoryPlanSolver:
         """Build a fresh solver over ``graph`` from :attr:`layout_planning`."""
@@ -711,7 +704,7 @@ class ScratchpadAllocator:
         self._solve(
             solver, graph, program=program, span_overflow_menus=span_overflow_menus
         )
-        apply_plan(buffers, graph, after_lx_views=self._after_lx_views)
+        apply_plan(buffers, graph)
         self._run_passes(self.post_optimization_passes, graph)
 
     @staticmethod
@@ -767,17 +760,6 @@ class ScratchpadAllocator:
                     f" size={b.size // 1024} KB)"
                 )
         return allocation
-
-    def _after_lx_views(
-        self,
-        graph: SpyreOptimizationGraph,
-        lowering: GraphLowering,
-        accepted_lx_relayouts: list[LXRelayoutPlan],
-    ) -> Mapping[str, tuple[Operation, ...]]:
-        """Run by :func:`apply_plan` once the LX views are committed, before
-        the push; returns each staged matmul result's collective (first) and
-        every later access. Base: nothing is staged."""
-        return self._collective_output_stages
 
     def _get_op_name(self, op: Any) -> str:
         return op_short_name(op)
@@ -2377,41 +2359,6 @@ def _uneven_padded_extents(
     return extents
 
 
-def log_solver_decisions(graph: GraphLowering, allocation: Sequence[Any]) -> None:
-    """Dump what the joint solve actually decided, per buffer.
-
-    The solve's own output is otherwise invisible: the spill log reports
-    residency but not the chosen division or tiling, and nothing reports
-    whether that choice survived ``commit_divisions``. Pairing this against the
-    emitted ``OpSpec`` work slices is how a decided-but-discarded division
-    shows up.
-    """
-    if not logger.isEnabledFor(logging.DEBUG):
-        return
-    op_by_name = {op.name: op for op in all_ops(graph.operations)}
-    for buf in allocation:
-        divisions = getattr(buf, "core_divisions", None) or []
-        chosen = getattr(buf, "chosen_division", None)
-        cd = divisions[chosen] if chosen is not None and divisions else None
-        op = op_by_name.get(buf.name)
-        loops = enclosing_loops(op) if op is not None else ()
-        group = loops[-1].group_path if loops else None
-        logger.debug(
-            "solver_out: %s group=%s loop=%s div=%s tiling=%s lx=%s "
-            "size=%s committed=%s",
-            buf.name,
-            group if group is not None else "-",
-            [level.trip_count for level in loops] if loops else "-",
-            cd.label if cd is not None else "-",
-            cd.tiling.label if cd is not None else "-",
-            buf.address,
-            buf.size,
-            "yes"
-            if getattr(op, "iteration_space_ownership", None) is not None
-            else "NO(skipped)",
-        )
-
-
 class _DivisionMap(NamedTuple):
     """Every op's core-division candidates, and which of those lists are the
     whole legal space.
@@ -2919,183 +2866,6 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 _work_slices(op, candidate) for candidate in buffer.core_divisions
             ],
         )
-
-    def _after_lx_views(
-        self,
-        graph: SpyreOptimizationGraph,
-        lowering: GraphLowering,
-        accepted_lx_relayouts: list[LXRelayoutPlan],
-    ) -> Mapping[str, tuple[Operation, ...]]:
-        """Stage the collective outputs, then log the solve's decisions and the
-        carries it spilled."""
-        self._stage_collective_outputs(lowering, graph.boxes, accepted_lx_relayouts)
-        log_solver_decisions(lowering, graph.boxes)
-        self._warn_spilled_carries(graph.boxes)
-        return self._collective_output_stages
-
-    def _warn_spilled_carries(self, allocation: Sequence[Any]) -> None:
-        """Warn for each carry whose extra writers all had an ownership edge
-        but which the solve still left in HBM."""
-        carry_writers = getattr(self, "_carry_writers", {})
-        for buffer in allocation:
-            writers = carry_writers.get(buffer.name)
-            if writers and buffer.address is None:
-                logger.warning(
-                    "loop carry %s with writers %s spilled to HBM: %s",
-                    buffer.name,
-                    ", ".join(writers),
-                    buffer.spill_reason or "not chosen by the solve",
-                )
-
-    def _stage_collective_outputs(
-        self,
-        graph: GraphLowering,
-        allocation: Sequence[Box],
-        relayouts: Sequence[LXRelayoutPlan],
-    ) -> None:
-        """Use otherwise unused frontend LX for a matmul's collective drain.
-
-        A matmul with an LX operand can still need backend scratch for its HBM
-        result. Producing that result in a separate frontend allocation and
-        draining it once gives the backend more room for its streaming inputs,
-        without changing either reservation or the collective's HBM traffic.
-
-        This conservative completion runs after the solve. It moves no chosen
-        allocation and uses only gaps unused for the *entire graph*, including
-        all relayout copies. Stages also have distinct addresses from each
-        other. Thus it needs no lifetime relaxation, in-place alias, synthetic
-        spill saving, or backend reservation hint. No free gap means no change.
-        Only a fresh, untiled matmul result whose first consumer is a bare
-        in-place collective qualifies.  The collective's result lives in its
-        operand, so its wait and every later reader move onto the drain with it
-        (see :func:`_post_loop_collective_accesses`); a reader before the
-        collective, an unrepointable access, an alias or a graph output retains
-        HBM.
-        """
-        self._collective_output_stages = {}
-        if not config.lx_collective_output_staging or not clone_at_graph_boundaries():
-            return
-        # Chosen tilings can insert operations after the solve. Read current
-        # graph positions without changing the solver's lifetime records.
-        # Not the solve's program: the graph has been edited since it was built.
-        program = LoopProgram(graph)
-        current_uses = liveness(program)
-        by_name = {b.name: b for b in allocation}
-        gaps = FirstFitLayoutSolver(SpyreOptimizationGraph([], self.size, SPYRE_V1))
-        placed: list[Box] = []
-        for b in allocation:
-            if b.address is None:
-                continue
-            if b.core_divisions:
-                if b.chosen_division is None:
-                    logger.debug(
-                        "collective output staging stopped: %s has no chosen division",
-                        b.name,
-                    )
-                    return
-                # Use the span actually reserved by the solver, including
-                # integer/index buffers and pending relayout copies. The
-                # relayout-specific size helper only accepts standard sticks.
-                span = b.per_core_size(b.chosen_division)
-            else:
-                span = b.size
-            span = round_up_to_alignment(span, gaps.alignment)
-            placed.append(Box(b.name, span, [0], address=b.address))
-
-        outputs = set(graph.get_output_names())
-        candidates: dict[str, tuple[Operation, ...]] = {}
-        copy_readers = {n for plan in relayouts for n in plan.consumer_names}
-        operations = flat_view(graph.operations)
-        for b in allocation:
-            uses = current_uses.get(b.name, [])
-            if b.address is not None or b.name in outputs or len(uses) < 2:
-                continue
-            op, consumer = (operations[i] for i in uses[:2])
-            accesses = _post_loop_collective_accesses(
-                graph, b.name, [operations[i] for i in uses[1:]], op
-            )
-            if (
-                not accesses
-                # The collective must be the first access after the producer:
-                # an earlier reader would need the un-drained value in LX.
-                or accesses[0] is not consumer
-                or not isinstance(op, ComputedBuffer)
-                or op.get_name() != b.name
-                or not _is_matmul_op(op)
-                or not isinstance(op.layout, FixedTiledLayout)
-            ):
-                continue
-            if (
-                program.loops_of(op)
-                or program.loops_of(consumer)
-                or _is_tiled_advancing(op)
-                or GraphEditor.collective_operand_name(consumer) != b.name
-                or origin_in_graph(op.origins, graph.graph) is None
-                or origin_in_graph(consumer.origins, graph.graph) is None
-            ):
-                continue
-            # The collective and every later access read the HBM drain, so the
-            # LX value lives only from the producer to the collective.
-            lx_uses = uses[:2]
-            # A deliberate position-derived sub-range, not the live interval: the
-            # producer-to-collective stretch, both outside every loop.
-            if _extern_kernel_in_live_range(
-                graph, (lx_uses[0], lx_uses[-1]), excluded_op=consumer
-            ):
-                continue
-            if not _collective_stage_storage_is_private(graph, op, accesses):
-                continue
-            if buffer_not_read_in_full(graph, b.name) or _would_produce_lx_back_gap(
-                graph, b.name, lx_uses
-            ):
-                continue
-            if b.name not in copy_readers and not any(
-                by_name.get(dep.name) is not None
-                and by_name[dep.name].address is not None
-                for dep in op_read_writes(op).reads
-            ):
-                continue
-            candidates[b.name] = accesses
-        if not candidates:
-            return
-        _, _, views = get_ncores_for_buffers(
-            graph,
-            drained_readers={
-                name: {op.get_name() for op in accesses}
-                for name, accesses in candidates.items()
-            },
-        )
-        for name, accesses in candidates.items():
-            collective = accesses[0]
-            view = views.get(name)
-            if view is None:
-                # The ownership judge also rejects K-split writers: only the
-                # last reduction cores hold the complete result.
-                logger.debug(
-                    "collective output staging skipped: %s has no accepted ownership",
-                    name,
-                )
-                continue
-            try:
-                span = partition_footprint(graph.get_buffer(name).layout, view)
-            except (ValueError, TypeError):
-                continue
-            scratch = Box(name, span, [0])
-            gap = gaps._pick_gap(gaps._build_gaps(scratch, placed), span)
-            if gap is None:
-                continue
-            scratch.address = round_up_to_alignment(gap.start, gaps.alignment)
-            placed.append(scratch)
-            b = by_name[name]
-            b.address, b.lx_view, b.spill_reason = scratch.address, view, None
-            self._collective_output_stages[name] = accesses
-            logger.debug(
-                "collective output stage: %s LX [%d, %d), HBM drain before %s",
-                name,
-                b.address,
-                b.address + span,
-                collective.get_name(),
-            )
 
     def _division_map(
         self,
@@ -3630,10 +3400,10 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         all_reduce_ into the loop result, the storage's ownership edge.
 
         A writer without one leaves the storage in HBM and drops every edge
-        on it. Records the writers of each storage in ``_carry_writers`` and
-        returns them.
+        on it. Returns the writers of each storage the edges kept, which the
+        builder hands to the storage's box (``Box.carry_writers``).
         """
-        self._carry_writers: dict[str, list[str]] = {}
+        carry_writers: dict[str, list[str]] = {}
         for writer in all_ops(graph.operations):
             storage_name = _loop_carry_mutation_target(writer, op_by_name)
             if storage_name is None or writer.get_name() in carry_update_edges:
@@ -3645,17 +3415,16 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             )
             if edge is not None:
                 carry_update_edges[writer.get_name()] = edge
-                self._carry_writers.setdefault(storage_name, []).append(
-                    writer.get_name()
-                )
+                carry_writers.setdefault(storage_name, []).append(writer.get_name())
                 continue
             logger.warning(
                 "loop carry %s stays in HBM: its writer %s has no ownership edge",
                 storage_name,
                 writer.get_name(),
             )
-            # Warned here, so _warn_spilled_carries must not warn again.
-            self._carry_writers.pop(storage_name, None)
+            # Warned here, so apply_plan's spilled-carry warning must not warn
+            # again.
+            carry_writers.pop(storage_name, None)
             residency_by_buf[storage_name] = "loop carry writer ownership unavailable"
             for name in [
                 name
@@ -3663,7 +3432,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 if edge.buf_name == storage_name
             ]:
                 del carry_update_edges[name]
-        return self._carry_writers
+        return carry_writers
 
     @staticmethod
     def _carry_writer_edge(

@@ -4392,7 +4392,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             # commit_divisions would record the committed ownership here.
             for op in graph.operations:
                 op.iteration_space_ownership = object()
-            apply_plan_module._push_allocation(built, graph, [], {})
+            apply_plan_module._push_allocation(built, graph, [])
         return plans, {b.name: b for b in built.boxes}, solved, editor_cls
 
     def test_carry_read_gate_decides_whether_the_post_loop_drain_is_emitted(self):
@@ -4845,11 +4845,20 @@ class TestCarryWriterEdges(unittest.TestCase):
             op_by_name["upd"], op_by_name.get, {}, graph=self.graph
         )
         edges = {"upd": update_edge}
-        writers = self.allocator._add_carry_writer_edges(
+        self.writers = self.allocator._add_carry_writer_edges(
             self.graph, op_by_name, {}, self.residency, edges
         )
-        self.assertIs(writers, self.allocator._carry_writers)
         return edges
+
+    def _storage_box(self):
+        """The storage's box as the builder makes it: carrying the writers
+        the carry edges kept."""
+        return box(
+            "storage",
+            2048,
+            [0, 1],
+            carry_writers=tuple(self.writers.get("storage", ())),
+        )
 
     def _divisions(self):
         rows, sticks = sorted(
@@ -4889,17 +4898,15 @@ class TestCarryWriterEdges(unittest.TestCase):
         self._copy_back("copy_back")
         self._copy_back("copy_back_2")
         self._carry_edges()
-        self.assertEqual(
-            self.allocator._carry_writers, {"storage": ["copy_back", "copy_back_2"]}
-        )
-        storage = box("storage", 2048, [0, 1])
-        with self.assertLogs(allocator_module.logger, "WARNING") as logs:
-            self.allocator._warn_spilled_carries([storage])
+        self.assertEqual(self.writers, {"storage": ["copy_back", "copy_back_2"]})
+        storage = self._storage_box()
+        with self.assertLogs(apply_plan_module.logger, "WARNING") as logs:
+            apply_plan_module._warn_spilled_carries(graph_of([storage], 4096))
         self.assertEqual(len(logs.output), 1)
         self.assertIn("copy_back, copy_back_2", logs.output[0])
         storage.address = 0
-        with self.assertNoLogs(allocator_module.logger, "WARNING"):
-            self.allocator._warn_spilled_carries([storage])
+        with self.assertNoLogs(apply_plan_module.logger, "WARNING"):
+            apply_plan_module._warn_spilled_carries(graph_of([storage], 4096))
 
     def test_writer_without_an_edge_keeps_the_storage_in_hbm_and_warns_once(self):
         """A ``Loops`` body records no write, so the second copy-back has no
@@ -4915,15 +4922,17 @@ class TestCarryWriterEdges(unittest.TestCase):
         self.assertEqual(
             self.residency["storage"], "loop carry writer ownership unavailable"
         )
-        with self.assertNoLogs(allocator_module.logger, "WARNING"):
-            self.allocator._warn_spilled_carries([box("storage", 2048, [0, 1])])
+        with self.assertNoLogs(apply_plan_module.logger, "WARNING"):
+            apply_plan_module._warn_spilled_carries(
+                graph_of([self._storage_box()], 4096)
+            )
 
     def _relayout_sources_asked(self):
         """The parents that the relayout enumeration hands to the edge gate
         for a reader of the carry after the loop."""
         reader = self._op("reader", ["storage"])
         self._carry_edges()
-        carry_writers = self.allocator._carry_writers
+        carry_writers = self.writers
         asked = []
         with (
             patch.object(self.allocator, "_decides_lx_relayouts", True),
@@ -4962,7 +4971,7 @@ class TestCarryWriterEdges(unittest.TestCase):
         copy-back could get the values from before it."""
         self._copy_back("copy_back")
         self.assertEqual(self._relayout_sources_asked(), [])
-        self.assertEqual(self.allocator._carry_writers, {"storage": ["copy_back"]})
+        self.assertEqual(self.writers, {"storage": ["copy_back"]})
 
 
 class TestCloneDivisionMatching(unittest.TestCase):
