@@ -39,7 +39,7 @@ from .spyre_kernel import SpyreKernel
 from .ir import FixedTiledLayout
 from .pass_utils import iteration_space, find_scan_var
 from .logging_utils import get_inductor_logger
-from .loop_facts import _loop_coefficient
+from .loop_facts import loop_coefficient
 from .scratchpad.lx_relayout import (
     demote_lx_relayout_group,
     local_lx_emission_contract,
@@ -197,29 +197,21 @@ def _resolve_count_source(loop, source, enclosing: tuple) -> None:
             "not only on enclosing loop variables"
         )
     strides = []
-    coeffs: list[sympy.Expr] = []
     for var in enclosing:
-        # loop_facts' step: Expr.coeff reads floor(u0 / 2) as no u0 term at all.
+        # loop_facts' step, exact for every trip (Expr.coeff reads floor(u0 / 2) as
+        # no u0 term at all).
         try:
-            coeff = sympy.Integer(0) if var is None else _loop_coefficient(index, var)
+            coeff = sympy.Integer(0) if var is None else loop_coefficient(index, var)
         except Unsupported as exc:
             raise Unsupported(
                 f"active_count read {name}[{index}] is not affine"
             ) from exc
         if not coeff.is_Integer:
             raise Unsupported(f"active_count read {name}[{index}] is not affine")
-        coeffs.append(coeff)
         strides.append(int(coeff) * itemsize)
     const = index.subs({var: 0 for var in loop_vars})
     if not const.is_Integer:
         raise Unsupported(f"active_count read {name}[{index}] has no constant base")
-    # _loop_coefficient samples three trips, where floor(u0/3) and Mod(u0, 3) look
-    # affine. The index holds only loop variables, so check it exactly.
-    affine = const + sum(
-        (c * v for c, v in zip(coeffs, enclosing) if v is not None), sympy.S.Zero
-    )
-    if sympy.simplify(index - affine) != 0:
-        raise Unsupported(f"active_count read {name}[{index}] is not affine")
     element = int(const)
     if element % per_stick or any(s % (per_stick * itemsize) for s in strides):
         raise Unsupported(

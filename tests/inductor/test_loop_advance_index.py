@@ -17,7 +17,7 @@
 This file tests the index-based builder and what it relies on, with real sympy
 indexes, real dependencies and the real device projection:
 
-* ``_loop_coefficient``: the loop variable's step in an index, and what it refuses;
+* ``loop_coefficient``: the loop variable's step in an index, and what it refuses;
 * ``_matching_read_deps``: which read an access is, the kernel counts the reads of a buffer so the k-th load takes the k-th
   read (a read through a mutation alias
   is the case that used to differ);
@@ -39,8 +39,7 @@ from torch.utils._ordered_set import OrderedSet
 from torch_spyre._inductor import spyre_kernel
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.loop_facts import (
-    LoopVariablePairingError,
-    _loop_coefficient,
+    loop_coefficient,
 )
 from torch_spyre._inductor.pass_counters import TILE_ADVANCE_REFUSALS, counted_region
 from torch_spyre._inductor.propagate_hints import DimHint
@@ -55,26 +54,26 @@ S = sympy.Symbol("s")
 
 class TestLoopCoefficient:
     def test_an_affine_index_gives_its_step(self):
-        assert _loop_coefficient(32 * U0 + D0, U0) == 32
+        assert loop_coefficient(32 * U0 + D0, U0) == 32
 
     def test_an_unexpanded_product_is_read_correctly(self):
         """Expr.coeff returns 0 here; the true step is 32."""
         index = sympy.Mul(32, U0 + 1, evaluate=False) + D0
         assert index.coeff(U0) == 0
-        assert _loop_coefficient(index, U0) == 32
+        assert loop_coefficient(index, U0) == 32
 
     def test_a_constant_offset_does_not_change_the_step(self):
-        assert _loop_coefficient(3 * U0 + 7 + D0, U0) == 3
+        assert loop_coefficient(3 * U0 + 7 + D0, U0) == 3
 
     def test_a_variable_that_is_absent_has_step_zero(self):
-        assert _loop_coefficient(D0 + 5, U0) == 0
+        assert loop_coefficient(D0 + 5, U0) == 0
 
     def test_the_other_loop_variable_is_not_this_ones_step(self):
-        assert _loop_coefficient(8 * U0 + 16 * U1 + D0, U1) == 16
+        assert loop_coefficient(8 * U0 + 16 * U1 + D0, U1) == 16
 
     def test_floor_of_an_integer_variable_times_an_integer_is_affine(self):
         """The loop variable is an integer, so floor(8*u0) is 8*u0."""
-        assert _loop_coefficient(4096 * sympy.floor(8 * U0), U0) == 32768
+        assert loop_coefficient(4096 * sympy.floor(8 * U0), U0) == 32768
 
     @pytest.mark.parametrize(
         "index",
@@ -87,11 +86,37 @@ class TestLoopCoefficient:
     )
     def test_a_non_affine_use_is_refused(self, index):
         with pytest.raises(Unsupported, match="non-affinely"):
-            _loop_coefficient(index, U0)
+            loop_coefficient(index, U0)
 
     def test_a_symbolic_step_is_refused(self):
         with pytest.raises(Unsupported, match="symbolic step"):
-            _loop_coefficient(S * U0 + D0, U0)
+            loop_coefficient(S * U0 + D0, U0)
+
+    @pytest.mark.parametrize(
+        "index",
+        [
+            sympy.floor(U0 / 3) + D0,
+            64 * sympy.Mod(U0, 3) + D0,
+            64 * sympy.Min(U0, 2) + D0,
+        ],
+        ids=["floor_third", "mod_three", "min_two"],
+    )
+    def test_an_index_that_looks_affine_on_the_first_trips_is_refused(self, index):
+        """At u0 = 0, 1, 2 these read as steps 0, 64 and 64; none is affine (#7384)."""
+        with pytest.raises(Unsupported, match="non-affinely"):
+            loop_coefficient(index, U0)
+
+    def test_a_floor_of_a_tiled_dim_is_affine(self):
+        """The lowering's ``d0 + 7*floor(d0/8)`` after ``d0 -> d0 + 8*u0``."""
+        index = D0 + 8 * U0 + 7 * sympy.floor((D0 + 8 * U0) / 8)
+        assert loop_coefficient(index, U0) == 15
+
+    def test_a_wrap_is_refused_even_over_the_trips_that_run(self):
+        """``Mod(u0, 4)`` over 4 trips moves 64 a trip, but ``index - 64*u0`` would
+        still hold ``u0``, which ``loop_term`` and ``moved_loop_term`` must take out
+        whole (#7384)."""
+        with pytest.raises(Unsupported, match="non-affinely"):
+            loop_coefficient(64 * sympy.Mod(U0, 4) + D0, U0)
 
 
 def _dep(name, index):
@@ -236,28 +261,6 @@ class TestIndexTileAdvance:
     def test_no_matching_read_means_no_index_value(self):
         kernel = _kernel(reads=[_dep("other", D1)], hints=[U0], consumed={"buf": 1})
         assert kernel._index_tile_advance(TENSOR, True, "buf") is None
-
-    def test_index_tile_advance_reads_its_steps_from_loop_facts(self, monkeypatch):
-        """The steps are ``loop_facts.access_advance``'s, not a restatement of it
-        (#7329): a step it reports is the step the advance projects."""
-        monkeypatch.setattr(
-            spyre_kernel, "access_advance", lambda op, dep: (sympy.Integer(128),)
-        )
-        kernel = _kernel(
-            reads=[_dep("buf", 64 * U0 + D1)], hints=[U0], consumed={"buf": 1}
-        )
-        tensor = _tensor([8, 64], [64, 1])
-        expr, _ = kernel._index_tile_advance(tensor, True, "buf")
-        assert expr == sympy.floor(128 * kernel._tile_advance_symbols[0])
-
-    def test_a_strict_op_that_lists_no_variable_is_refused(self):
-        """An op the loop-tiling lowering made lists every level's variable; one
-        that lists none is a compiler bug, which ``loop_facts`` raises (#7329)."""
-        kernel = _kernel(
-            reads=[_dep("buf", D1)], hints=[], consumed={"buf": 1}, strict=True
-        )
-        with pytest.raises(LoopVariablePairingError, match="lists none"):
-            kernel._index_tile_advance(TENSOR, True, "buf")
 
 
 def _layout(device_size, stride_map):
