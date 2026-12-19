@@ -3305,7 +3305,7 @@ def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
             # window's per-core output coordinates do not map to a contiguous
             # input span, so a spatial split shuffles the result. That constraint
             # is enforced during the work-split pass -- conv_spatial_blocked_vars
-            # in work_division_constraints.py, for both the forward (#3284) and
+            # in optimizer/rules.py, for both the forward (#3284) and
             # depthwise (#3510) paths -- so it is NOT overridden here. Span
             # reduction outranks the flag: if the hardware span limit forced a
             # spatial split, work division kept it -- warn if so.

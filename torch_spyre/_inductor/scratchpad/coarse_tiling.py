@@ -50,7 +50,7 @@ from .. import config
 from ..errors import Unsupported
 from ..ir import FixedTiledLayout
 from ..logging_utils import get_inductor_logger
-from ..loop_facts import counted_loop_path, is_looped
+from ..loop_facts import JOINT_TILING_AND_DIVISION_ATTR, counted_loop_path, is_looped
 from ..loop_node import all_ops, flat_view, request_loop_nodes
 from ..loop_queries import LoopProgram
 from ..pass_utils import (
@@ -62,7 +62,6 @@ from ..pass_utils import (
 )
 from ..propagate_hints import DimHint
 from ..views import convert_modular_indexing
-from ..work_division_constraints import JOINT_TILING_AND_DIVISION_ATTR
 from ..wsr.coarse_tile import (
     _loop_var_to_reduction_ranges_pos,
     reduction_loop_vars,

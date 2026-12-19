@@ -2081,7 +2081,7 @@ def embedding_restickify_table_fn(
     copies the embedding consumer's LoopMember onto the copy buffer.
     Before the fix, the consumer's own `loop_tiled_dims` (its per-tile token
     axis) survived that copy onto the table buffer's unrelated row dim;
-    work_division_constraints.py's coarse_tile_local_dim_split_domains then
+    optimizer/rules.py's coarse_tile_local_dim_split_domains then
     read that as "the copy's row dim is loop-tiled" and pinned its core
     split to 1 -- blocking the only split that keeps the 403 MB copy under
     the 256 MB per-core span limit, so this failed with "per-core tensor

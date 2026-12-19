@@ -16,8 +16,9 @@
 
 ``splits_while_stuck`` turns one flag into the split domains it forces on a node
 or step, read from it and from a ``DivisionFrame``: the iteration space and tensor
-deps the caller judges it in. A rule keeps the name of the function it replaced,
-which names it in the ``Unsupported`` error a conflict raises.
+deps the caller judges it in. ``constraints_for_op`` asks every flag of an op's
+class and merges what they force. A rule keeps the name of the function it
+replaced, which names it in the ``Unsupported`` error a conflict raises.
 """
 
 import math
@@ -40,11 +41,13 @@ from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.optimizer.division_frame import (
     ConstraintResult,
     DivisionFrame,
+    merge_constraint_results,
     port_facts,
 )
 from torch_spyre._inductor.optimizer.flags import PortFact, Restriction
 from torch_spyre._inductor.optimizer.hardware import SPYRE_V1, OpFactory
 from torch_spyre._inductor.optimizer.nodes import (
+    CoarseTileLocal,
     ComputeNode,
     KeepByIndexNode,
     OpNode,
@@ -879,10 +882,69 @@ def direct_read_source_stick_split_domains(
     return ConstraintResult(allowed_splits=allowed_splits)
 
 
+def _hinted_work_div_syms(local: CoarseTileLocal, frame: DivisionFrame) -> set[Symbol]:
+    """The vars of ``frame.it_space`` a user ``work_div`` hint names: for each
+    hinted dim, the first var whose loop info carries the name. Mirrors
+    ``_resolve_work_div_hint`` (work_division.py), which validates and applies
+    the split itself."""
+    hinted: set[Symbol] = set()
+    for name in local.hinted_dims:
+        for sym in frame.it_space:
+            if name in local.loop_var_dims.get(sym, []):
+                hinted.add(sym)
+                break
+    return hinted
+
+
+def coarse_tile_local_dim_split_domains(
+    node: ComputeNode | Restickify, frame: DivisionFrame
+) -> ConstraintResult:
+    """Pin every coarse-tile-local dim's split to 1, on every kernel.
+
+    A coarse-tile-local dim's extent is already the per-tile size coarse
+    tiling's loop decided. Work division must not fragment it further across
+    cores, or two ops in the same loop body could disagree about which core
+    owns which slice of it: ownership is keyed by split count, so only the
+    uniform split of 1 keeps them in agreement. Each op is divided on its own
+    (``work_distribution``, the joint solve), so without the pin an op's greedy
+    core search could split such a dim -- a coarse-tiled B+H matmul read stale
+    cross-tile data when it did. ``allowed_splits`` values are core-partition
+    counts, so ``{1}`` leaves the dim whole, walked serially in the op's loop.
+
+    A dim a user ``work_div`` hint names is left to ``_apply_user_hint``
+    (work_division.py), which checks the requested split against every other
+    rule. A tiled dim absent from ``frame`` has nothing to pin; one present must
+    have the extent the op's ranges give it."""
+    local = known(node.coarse_tile_local)
+    if local is None:
+        return ConstraintResult()
+    hinted_syms = _hinted_work_div_syms(local, frame) if local.hinted_dims else set()
+    allowed_splits: dict[Symbol, frozenset[int]] = {}
+    for sym, extent in local.tiled:
+        if sym not in frame.it_space or sym in hinted_syms:
+            continue
+        assert concretize_expr(extent) == concretize_expr(frame.it_space[sym]), (
+            f"{node.name}: tiled-dim extent {extent} for {sym} "
+            f"disagrees with its iteration-space extent {frame.it_space[sym]}."
+        )
+        allowed_splits[sym] = frozenset({1})
+    return ConstraintResult(allowed_splits=allowed_splits)
+
+
+# Every rule, in the order a kernel is asked them. A conflict is named for the
+# first rule that meets it, so the order is part of the error a user sees.
 SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.PADDED_REDUCTION_UNSPLIT: coordinate_mask_blocked_vars,
-    Restriction.ENCODED_K_UNSPLIT: qfp8wt_matmul_k_split_domains,
+    Restriction.STRIDED_SPATIAL_UNSPLIT: conv_spatial_blocked_vars,
+    Restriction.PADDED_POOL_SPATIAL: padded_pool_spatial_blocked_vars,
+    Restriction.PADDED_CONV_SPATIAL: padded_conv_spatial_blocked_vars,
+    Restriction.REDUCTION_WINDOW_UNSPLIT: reduction_window_blocked_vars,
+    Restriction.COARSE_TILE_LOCAL_UNSPLIT: coarse_tile_local_dim_split_domains,
+    Restriction.DIRECT_READ_SOURCE_STICKS: direct_read_source_stick_split_domains,
+    Restriction.ALIGNED_OWNERSHIP: aligned_ownership_split_domains,
+    Restriction.RESTICKIFY_PADDING_UNSPLIT: restickify_padding_blocked_vars,
     Restriction.QFP8WT_UNSPLIT: qfp8wt_split_domains,
+    Restriction.ENCODED_K_UNSPLIT: qfp8wt_matmul_k_split_domains,
     Restriction.TOPK_SPLITS: topk_split_domains,
     Restriction.SCAN_AXIS_UNSPLIT: scan_split_domains,
     Restriction.KEEP_BY_INDEX_K_SPLIT: keep_by_index_k_split_constraint,
@@ -890,16 +952,9 @@ SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.KEEP_BY_INDEX_ADJACENT_UNSPLIT: (
         keep_by_index_search_adjacent_blocked_vars
     ),
-    Restriction.STRIDED_SPATIAL_UNSPLIT: conv_spatial_blocked_vars,
-    Restriction.PADDED_POOL_SPATIAL: padded_pool_spatial_blocked_vars,
-    Restriction.PADDED_CONV_SPATIAL: padded_conv_spatial_blocked_vars,
-    Restriction.REDUCTION_WINDOW_UNSPLIT: reduction_window_blocked_vars,
     Restriction.INDIRECT_ACCESS: indirect_access_split_domains,
     Restriction.MULTI_AXIS_REDUCTION_UNSPLIT: plain_reduction_k_split_domains,
-    Restriction.RESTICKIFY_PADDING_UNSPLIT: restickify_padding_blocked_vars,
-    Restriction.ALIGNED_OWNERSHIP: aligned_ownership_split_domains,
     Restriction.OVERLAPPING_WINDOW: overlapping_window_split_domains,
-    Restriction.DIRECT_READ_SOURCE_STICKS: direct_read_source_stick_split_domains,
 }
 
 
@@ -918,3 +973,17 @@ def splits_while_stuck(
     if flag not in type(node).RESTRICTIONS:
         return rule.__name__, ConstraintResult()
     return rule.__name__, rule(node, frame)
+
+
+def constraints_for_op(op: ComputedBuffer, frame: DivisionFrame) -> ConstraintResult:
+    """Every rule of ``op``'s class in ``frame``, merged in ``SPLIT_RULES`` order.
+
+    Raises ``Unsupported`` if a blocked dim or a hard domain conflicts with
+    ``frame.committed_splits``, or two domains of a dim do not intersect; a rule
+    after the first conflict is not asked."""
+    node = node_for_op(op)
+    return merge_constraint_results(
+        op.get_name(),
+        (splits_while_stuck(node, flag, frame) for flag in SPLIT_RULES),
+        frame.committed_splits,
+    )

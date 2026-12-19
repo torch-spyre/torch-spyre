@@ -42,6 +42,7 @@ from torch_spyre._inductor.scratchpad.allocator import (
     ScratchpadAllocator,
     _lx_planning_size,
 )
+from torch_spyre._inductor.loop_facts import JOINT_TILING_AND_DIVISION_ATTR
 from torch_spyre._inductor.loop_node import LoopMember
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.scratchpad.plan_solver import (
@@ -55,9 +56,6 @@ from torch_spyre._inductor.optimizer.tiling import (
     CoreDivisionAndTiling,
     TileAxis,
     TileSpec,
-)
-from torch_spyre._inductor.work_division_constraints import (
-    JOINT_TILING_AND_DIVISION_ATTR,
 )
 from utils_inductor import cached_randn, compare_with_cpu
 from sog_boxes import box, edge, graph_of, in_place

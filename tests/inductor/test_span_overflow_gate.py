@@ -747,9 +747,7 @@ def test_a_k_tilings_combine_takes_the_split_of_the_op_it_drains():
     split. An added op that reads another planned op too takes none, whether the
     solve divided that op or not (``buf2``)."""
     from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
-    from torch_spyre._inductor.work_division_constraints import (
-        JOINT_TILING_AND_DIVISION_ATTR,
-    )
+    from torch_spyre._inductor.loop_facts import JOINT_TILING_AND_DIVISION_ATTR
 
     x, k = sympy.symbols("x k")
     divisions = {

@@ -93,13 +93,13 @@ from .pass_utils import (
     tile_ownership_view,
 )
 from .propagate_hints import get_op_hints
-from .optimizer.tiling import CoreDivisionAndTiling, TileAxis, TileSpec
-from .work_division_constraints import (
+from .optimizer.division_frame import (
     ConstraintResult,
-    WorkDivConstraintContext,
-    collect_work_division_constraints,
+    DivisionFrame,
     has_qfp8wt_tensor,
 )
+from .optimizer.rules import constraints_for_op
+from .optimizer.tiling import CoreDivisionAndTiling, TileAxis, TileSpec
 
 if TYPE_CHECKING:
     from .wsr.enumerate_tilings import TilingSpace
@@ -524,6 +524,19 @@ class OpIterationSpace:
     @functools.cached_property
     def reduction_vars(self) -> list[Symbol]:
         return [v for v in self.it_space_adjusted if v not in self.coord_vars]
+
+    def division_frame(self, committed_splits: dict[Symbol, int]) -> DivisionFrame:
+        """The frame the op's rules judge it in: these extents (padded, or a
+        tiled frame's), with ``committed_splits`` as the floors to keep."""
+        return DivisionFrame(
+            it_space=self.it_space,
+            it_space_adjusted=self.it_space_adjusted,
+            output_td=self.output_td,
+            input_tds=self.input_tds,
+            stick_vars=self.stick_vars,
+            reduction_vars=self.reduction_vars,
+            committed_splits=committed_splits,
+        )
 
 
 def make_op_iteration_space(
@@ -1146,14 +1159,10 @@ class WorkDivisionContext:
 
         Raises ``Unsupported`` where :func:`_compute_span_floors` does.
         """
-        constraint_ctx = WorkDivConstraintContext.from_op_iteration_space(
-            op, oi_space, committed_splits={}
-        )
-        constraints = collect_work_division_constraints(constraint_ctx)
+        frame = oi_space.division_frame(committed_splits={})
+        constraints = constraints_for_op(op, frame)
         span_min_splits = (
-            _compute_span_floors(constraint_ctx, constraints)
-            if _has_span_floors(op)
-            else {}
+            _compute_span_floors(op, frame, constraints) if _has_span_floors(op) else {}
         )
         indexes = work_division_transport_indexes(
             op, op_read_writes(op), oi_space.it_space
@@ -2267,12 +2276,14 @@ def _commit_user_splits(op: ComputedBuffer, splits: dict[Symbol, int]) -> None:
 
 
 def _compute_span_floors(
-    ctx: WorkDivConstraintContext,
+    op: ComputedBuffer,
+    frame: DivisionFrame,
     constraints: ConstraintResult,
 ) -> dict[Symbol, int]:
-    """Hard minimum splits for MAX_SPAN_BYTES in the frame ``ctx`` describes.
+    """Hard minimum splits for MAX_SPAN_BYTES of ``op`` in ``frame``.
 
-    ``constraints`` is ``ctx``'s constraint result, with nothing committed.
+    ``constraints`` is ``op``'s constraint result in ``frame``, with nothing
+    committed.
     Later planning may choose any legal factor at or above each floor. The
     search runs under the full ``SENCORES`` budget, whatever budget the caller
     proposes splits under.
@@ -2288,10 +2299,10 @@ def _compute_span_floors(
     domain, or when they split more than one reduction dimension.
     """
     min_splits = must_split_vars(
-        ctx.input_tds + [ctx.output_td],
-        ctx.it_space,
-        ctx.it_space_adjusted,
-        ctx.stick_vars,
+        frame.input_tds + [frame.output_td],
+        frame.it_space,
+        frame.it_space_adjusted,
+        frame.stick_vars,
         _validate_max_cores(),
         constraints.allowed_splits,
         constraints.blocked,
@@ -2299,11 +2310,9 @@ def _compute_span_floors(
     if min_splits:
         # The constraints again, now checking the floors against them. With no
         # floors this is the call that produced ``constraints``.
-        collect_work_division_constraints(
-            dataclasses.replace(ctx, committed_splits=min_splits)
-        )
+        constraints_for_op(op, dataclasses.replace(frame, committed_splits=min_splits))
 
-    coord_vars = output_coord_vars(ctx.op, ctx.output_td)
+    coord_vars = output_coord_vars(op, frame.output_td)
     reduction_vars_to_split = {
         v for v, split in min_splits.items() if split > 1 and v not in coord_vars
     }
@@ -2320,9 +2329,9 @@ def _compute_span_floors(
 
     if logger.isEnabledFor(logging.DEBUG) and math.prod(min_splits.values()) > 1:
         logger.debug(
-            f"span floors {ctx.op.get_name()}: cores={math.prod(min_splits.values())}, "
-            f"iteration_space={ctx.it_space}, "
-            f"it_space_adjusted={ctx.it_space_adjusted}, "
+            f"span floors {op.get_name()}: cores={math.prod(min_splits.values())}, "
+            f"iteration_space={frame.it_space}, "
+            f"it_space_adjusted={frame.it_space_adjusted}, "
             f"min_splits={min_splits}"
         )
     return min_splits
@@ -2466,16 +2475,14 @@ def work_distribution_pass(
     """
     oi_space = make_op_iteration_space(op, args)
 
-    constraint_ctx = WorkDivConstraintContext.from_op_iteration_space(
-        op, oi_space, committed_splits={}
-    )
-    constraint_result = collect_work_division_constraints(constraint_ctx)
+    frame = oi_space.division_frame(committed_splits={})
+    constraint_result = constraints_for_op(op, frame)
     blocked = constraint_result.blocked
     allowed_splits = constraint_result.allowed_splits
     # Also checks the floors against the constraints.
     committed_splits = {
         s: v
-        for s, v in _compute_span_floors(constraint_ctx, constraint_result).items()
+        for s, v in _compute_span_floors(op, frame, constraint_result).items()
         if v > 1
     }
 
@@ -3359,9 +3366,9 @@ def _cost_model_divide_op(op: ComputedBuffer, max_cores: int) -> bool:
 
     coord_vars = output_coord_vars(op, output_td)
     reduction_vars = [v for v in it_space_adjusted if v not in coord_vars]
-    constraint_result = collect_work_division_constraints(
-        WorkDivConstraintContext(
-            op=op,
+    constraint_result = constraints_for_op(
+        op,
+        DivisionFrame(
             it_space=it_space,
             it_space_adjusted=it_space_adjusted,
             output_td=output_td,
@@ -3369,7 +3376,7 @@ def _cost_model_divide_op(op: ComputedBuffer, max_cores: int) -> bool:
             stick_vars=stick_vars,
             reduction_vars=reduction_vars,
             committed_splits=committed_splits,
-        )
+        ),
     )
     blocked = constraint_result.blocked
     allowed_splits = constraint_result.allowed_splits

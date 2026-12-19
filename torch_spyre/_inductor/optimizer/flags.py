@@ -55,6 +55,8 @@ class Restriction(Flag):
     # core sweeps an overlap
     DIRECT_READ_SOURCE_STICKS = auto()  # a looped staged copy that may become a
     # direct graph-input read splits the input's stick dim on whole sticks
+    COARSE_TILE_LOCAL_UNSPLIT = auto()  # a dim a coarse-tile loop tiles stays
+    # unsplit, unless a user work_div hint names it
     INDIRECT_ACCESS = auto()  # a gather table's or scatter destination's data dims
     # stay unsplit, as does an entry dim whose last index stick is partial
 

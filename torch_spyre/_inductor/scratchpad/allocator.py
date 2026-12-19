@@ -156,6 +156,7 @@ from torch_spyre._inductor.constants import (
 from torch_spyre._inductor import config, timing_recorder
 from torch_spyre._inductor.logging_utils import get_inductor_logger, warn_once
 from torch_spyre._inductor.loop_facts import (
+    JOINT_TILING_AND_DIVISION_ATTR,
     enclosing_loops,
     is_looped,
 )
