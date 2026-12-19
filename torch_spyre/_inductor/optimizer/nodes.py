@@ -92,6 +92,7 @@ class ComputeNode(OpNode):
 
     RESTRICTIONS: ClassVar[Restriction] = (
         Restriction.PADDED_REDUCTION_UNSPLIT
+        | Restriction.ALIGNED_OWNERSHIP
         | Restriction.QFP8WT_UNSPLIT
         | Restriction.INDIRECT_ACCESS
     )
