@@ -32,6 +32,7 @@ from typing import Optional
 import math
 
 from torch_spyre._inductor.optimizer.graph import Box
+from torch_spyre._inductor.scratchpad.simulated_annealing import PackerBuffer
 from torch_spyre._inductor.scratchpad.plan_solver import (
     check_in_place_parent_is_read,
 )
@@ -72,7 +73,7 @@ def buffer_quality(buf: Box) -> float:
 class ReferencePermutationBasedLayoutSolver:
     """Shared state and interface for capacity-bounded allocation plans.
 
-    A plan places a set of :class:`Box` objects into a
+    A plan places a set of :class:`PackerBuffer` records into a
     fixed-capacity scratchpad following a *permutation*: an explicit allocation
     order given as a list of buffer indices. Buffer ``permutation[k]`` is
     allocated on top of every already-placed buffer whose lifetime overlaps it
@@ -114,7 +115,7 @@ class ReferencePermutationBasedLayoutSolver:
 
     def __init__(
         self,
-        buffers: list[Box],
+        buffers: list[PackerBuffer],
         permutation: list[int],
         capacity: int,
         alignment: int = 128,
@@ -347,7 +348,8 @@ class ReferencePermutationBasedLayoutSolver:
     def _overlaps(self, i: int, j: int) -> bool:
         """:meth:`overlaps` without the bounds check. Same reasoning as
         :meth:`_is_allocated`."""
-        return self.buffers[i].overlaps_in_time(self.buffers[j])
+        bi, bj = self.buffers[i], self.buffers[j]
+        return bi.start_time < bj.end_time and bj.start_time < bi.end_time
 
     def _in_place_pair(self, i: int, j: int) -> Optional[tuple[int, int]]:
         """Return ``(parent_idx, child_idx)`` if ``i`` and ``j`` form an in-place

@@ -30,7 +30,7 @@ constraint model over :class:`Box`es:
   reside (``_CoreDivisionBufferWithCpVars.constrain_residency``).
 * **Placement** is a global ``AddNoOverlap2D`` over optional rectangles
   (``[start_time, end_time) x [offset, offset + eff_size)``, present iff
-  resident). In-place reuse (``in_place_parents`` -> per-edge ``merge_vars``) is
+  resident). In-place reuse (``in_place`` -> per-edge ``merge_vars``) is
   encoded by *shortening the child's lifetime* by the single handoff tick when
   the merge fires, so the parent and its in-place child abut in time and may
   legally share an offset; the single-tick-overlap invariant
@@ -341,8 +341,8 @@ class _LifetimeBufferWithCpVars:
         # the parallelism step when no buffer offers a core-usage term.
         self.cores = None
         self.merge_vars = {
-            parent: m.new_bool_var(f"merge_{parent}_{b.name}")
-            for parent in b.in_place_parents
+            edge.parent.name: m.new_bool_var(f"merge_{edge.parent.name}_{b.name}")
+            for edge in b.in_place
         }
         self.core_cost = None
         # Relayout state (populated only by the joint subclass; kept here so

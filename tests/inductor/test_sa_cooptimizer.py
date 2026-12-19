@@ -81,7 +81,7 @@ from torch_spyre._inductor.optimizer.tiling import (
     TileSpec,
 )
 from synthetic_cooptimization_graphs import synthetic_graphs
-from sog_boxes import box, graph_of
+from sog_boxes import box, graph_of, in_place
 from utils_inductor import (
     ir_computed_buffer,
     ir_input_loader,
@@ -226,8 +226,10 @@ def _geometry_violations(buffers, capacity, alignment):
             lo_j, hi_j = bj.address, bj.address + footprint[bj.name]
             if hi_i <= lo_j or hi_j <= lo_i:
                 continue
-            in_place = bj.name in bi.in_place_parents or bi.name in bj.in_place_parents
-            if in_place and lo_i == lo_j:
+            merged = any(e.parent.name == bj.name for e in bi.in_place) or any(
+                e.parent.name == bi.name for e in bj.in_place
+            )
+            if merged and lo_i == lo_j:
                 continue
             bad.append(
                 f"{bi.name} [{lo_i}, {hi_i}) and {bj.name} [{lo_j}, {hi_j}) are "
@@ -271,7 +273,7 @@ class GeometricValidityTest(TestCase):
     """
 
     @staticmethod
-    def _placed(name, size, uses, address, in_place_parents=()):
+    def _placed(name, size, uses, address):
         """A buffer already carrying a solved division and address, for the
         checks that hand the validator a layout instead of solving one."""
         buf = box(
@@ -279,7 +281,6 @@ class GeometricValidityTest(TestCase):
             size=size,
             uses=list(uses),
             first_use_is_read=False,
-            in_place_parents=list(in_place_parents),
             # The trivial division, so the per-core footprint is ``size``.
             core_divisions=[CoreDivisionAndTiling()],
             boundary=BufferType.Intermediate,
@@ -343,7 +344,7 @@ class GeometricValidityTest(TestCase):
         takes the parent's storage at the handoff tick. It has to land on
         *exactly* the parent's address -- anywhere else is a real overlap."""
         parent = self._placed("p", 256, (0, 2), 0)
-        child = self._placed("c", 128, (2, 3), 0, in_place_parents=["p"])
+        child = in_place(self._placed("c", 128, (2, 3), 0), parent)
         self.assertEqual(_geometry_violations([parent, child], 1024, 128), [])
 
         child.address = 128  # inside the parent, but not its slot
@@ -1364,7 +1365,6 @@ def _cdbuf(name, parents, matches, size=1024, uses=(0, 1), divisions=None):
         size=size,
         uses=list(uses),
         first_use_is_read=False,
-        in_place_parents=[],
         residency_reason=None,
         core_divisions=list(
             [_div(1), _div(2), _div(4)] if divisions is None else divisions
@@ -1896,7 +1896,7 @@ class ReorderSweepTest(TestCase):
                 # from-scratch rebuild on the permutation it ended up with.
                 sizes = [s._per_core_size(i, s.chosen[i]) for i in range(len(s._bufs))]
                 fresh = NativePermutationLayoutSolver(
-                    s._lifetime_buffers(sizes),
+                    s._packer_buffers(sizes),
                     list(s.packer.permutation),
                     s.limit,
                     s.alignment,
@@ -1914,7 +1914,7 @@ class ReorderSweepTest(TestCase):
             b.served_reads = i + 7
         s = _primed(buffers, max(1, _seed_footprint(buffers)))
         sizes = [s._per_core_size(i, s.chosen[i]) for i in range(len(s._bufs))]
-        got = [b.served_reads for b in s._lifetime_buffers(sizes)]
+        got = [b.served_reads for b in s._seed_boxes(sizes)]
         self.assertEqual(got, [b.served_reads for b in s._bufs], f"{case}[{gi}]")
 
     def test_cold_sweep_takes_a_non_worsening_position_when_one_exists(self):
@@ -2122,7 +2122,6 @@ class CostExprScoringTest(TestCase):
             size=1024,
             uses=[0, 1],
             first_use_is_read=False,
-            in_place_parents=[],
             residency_reason=None,
             core_divisions=[
                 CoreDivisionAndTiling(splits={0: 1, 1: 1}),

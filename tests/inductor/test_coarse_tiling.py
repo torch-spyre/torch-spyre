@@ -143,6 +143,12 @@ from utils_inductor import (
 _FP16 = DataFormats.SEN169_FP16
 
 
+def _in_place_of(*names: str) -> tuple[SimpleNamespace, ...]:
+    """Stand-in ``in_place`` edges from parents known only by name, for the
+    checks that read a parent's name off each edge."""
+    return tuple(SimpleNamespace(parent=SimpleNamespace(name=n)) for n in names)
+
+
 # ===========================================================================
 # Shared helpers
 # ===========================================================================
@@ -3035,7 +3041,6 @@ class TestCoarseTile(unittest.TestCase):
                 size=64,
                 uses=uses,
                 first_use_is_read=True,
-                in_place_parents=[],
                 lifetime=lifetime,
             )
             return buffer.start_time, buffer.end_time
@@ -8953,8 +8958,8 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         _check_in_place_relationships(built)
         buffers = {b.name: b for b in built}
         self.assertEqual(buffers["carry"].end_time, len(ops))
-        self.assertEqual(buffers["reader"].in_place_parents, [])
-        self.assertEqual(buffers["tail"].in_place_parents, ["reader"])
+        self.assertEqual(buffers["reader"].in_place, ())
+        self.assertEqual([e.parent.name for e in buffers["tail"].in_place], ["reader"])
 
     def test_in_place_division_invariant_rejects_a_stale_program(self):
         """The site checks its program: an op inserted after the program was
@@ -10386,7 +10391,7 @@ class TestHoistedInputClone(unittest.TestCase):
         def buf(name, address, parents=None):
             b = SimpleNamespace(name=name, address=address, size=0x1000)
             if parents is not None:
-                b.in_place_parents = list(parents)
+                b.in_place = _in_place_of(*parents)
             return b
 
         x = buf("x", 0x4000, [])
@@ -10417,9 +10422,9 @@ class TestHoistedInputClone(unittest.TestCase):
         )
 
         buffers = [
-            SimpleNamespace(name="x", address=0x4000, in_place_parents=[]),
-            SimpleNamespace(name="a", address=0x4000, in_place_parents=["x"]),
-            SimpleNamespace(name="b", address=0x4000, in_place_parents=["x"]),
+            SimpleNamespace(name="x", address=0x4000, in_place=()),
+            SimpleNamespace(name="a", address=0x4000, in_place=_in_place_of("x")),
+            SimpleNamespace(name="b", address=0x4000, in_place=_in_place_of("x")),
         ]
         with self.assertRaisesRegex(RuntimeError, "x"):
             _in_place_handoff_children(buffers, {"x"})
@@ -10432,11 +10437,11 @@ class TestHoistedInputClone(unittest.TestCase):
             _in_place_handoff_children,
         )
 
-        x = SimpleNamespace(name="x", address=0x4000, size=0x1000, in_place_parents=[])
+        x = SimpleNamespace(name="x", address=0x4000, size=0x1000, in_place=())
 
         def child(address):
             return SimpleNamespace(
-                name="reader", address=address, size=0x1000, in_place_parents=["x"]
+                name="reader", address=address, size=0x1000, in_place=_in_place_of("x")
             )
 
         with self.assertRaisesRegex(RuntimeError, "x.*reader|reader.*x"):
@@ -10454,12 +10459,12 @@ class TestHoistedInputClone(unittest.TestCase):
             _in_place_handoff_children,
         )
 
-        x = SimpleNamespace(name="x", address=0x4000, size=0x1000, in_place_parents=[])
+        x = SimpleNamespace(name="x", address=0x4000, size=0x1000, in_place=())
         reader = box(
             name="reader",
             size=0x4000,
             uses=[3],
-            in_place_parents=["x"],
+            in_place=_in_place_of("x"),
             core_divisions=[CoreDivisionAndTiling(splits={0: 16})],
             address=0x5000,
         )
@@ -10771,7 +10776,7 @@ class TestHoistedInputClone(unittest.TestCase):
             address=reader_address,
             size=0x1000,
             lx_view=None,
-            in_place_parents=["x"],
+            in_place=_in_place_of("x"),
         )
         result = self._run_input_push(
             [_LoopOp("pre"), head, reader], [reader], extra_buffers=[child]

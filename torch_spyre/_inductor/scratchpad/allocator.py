@@ -87,6 +87,7 @@ from torch_spyre._inductor.optimizer.graph import (
     ceil_div,
     SpyreOptimizationGraph,
 )
+from torch_spyre._inductor.optimizer.builder import connect_reads, set_in_place
 from torch_spyre._inductor.optimizer.hardware import OpFactory, SPYRE_V1
 from torch_spyre._inductor.optimizer.nodes import InputNode
 from torch_spyre._inductor.scratchpad.plan_solver import (
@@ -292,7 +293,7 @@ def _in_place_handoff_children(
     the same way: the child gets exactly the parent's address.  A declared
     parent and child overlap in time at the handoff tick, so without a merge
     every solver keeps them in disjoint bytes.  A child here therefore has an
-    address, lists the parent in ``in_place_parents`` (a buffer without that
+    address, lists the parent's edge in ``in_place`` (a buffer without that
     attribute lists none), and has the same address as that parent.
 
     The input-clone hoist is only as safe as that premise, so it is checked
@@ -307,14 +308,15 @@ def _in_place_handoff_children(
     the graph's and the addresses are the solve's.  Between the solve and push
     an address is only newly assigned, in bytes disjoint from every placed buffer
     (``_stage_collective_outputs``); nothing renames a buffer or edits
-    ``in_place_parents`` after ``_prepare_buffers``.
+    ``in_place`` after ``_prepare_buffers``.
     """
     by_name = {b.name: b for b in buffers if b.address is not None}
     children: dict[str, str] = {}
     for child in buffers:
         if child.address is None:
             continue
-        for parent_name in getattr(child, "in_place_parents", ()):
+        for edge in getattr(child, "in_place", ()):
+            parent_name = edge.parent.name
             parent = by_name.get(parent_name)
             if parent_name not in parents or parent is None:
                 continue
@@ -1879,11 +1881,6 @@ class ScratchpadAllocator:
                     max(0, info["size_per_core"]),
                     uses,
                     first_use_is_read=False,
-                    # Copy: the reverse-parent block in the input loop below appends
-                    # to a consumer's in_place_parents, which would otherwise mutate
-                    # this list inside the shared ``in_place`` dict (matches the copy
-                    # in ``_build_cd_bound_buffers``).
-                    in_place_parents=list(in_place.get(output_name, [])),
                     residency_reason=reasons.get(output_name),
                     lifetime=live_ranges[output_name],
                     lx_view=lx_views.get(output_name),
@@ -1898,6 +1895,9 @@ class ScratchpadAllocator:
         # parent of its own. The value is letting the consumer that performs that
         # last read reuse the clone's slot for its own output.
         built_by_name = {b.name: b for b in buffers}
+        # Copy: the reverse-parent block below appends to a consumer's list,
+        # which would otherwise mutate the shared ``in_place`` dict.
+        in_place_names = {name: list(in_place.get(name, [])) for name in built_by_name}
         mutated_buffers = _mutation_target_names(graph)
         partial_lx_reads = partial_lx_read_names(graph)
         buffer_users: Optional[dict[str, list[Operation]]] = None
@@ -1938,7 +1938,6 @@ class ScratchpadAllocator:
                     clone_size,
                     uses,
                     first_use_is_read=True,
-                    in_place_parents=[],
                     residency_reason=reason,
                     lifetime=live_ranges[input_name],
                     lx_view=lx_views.get(input_name),
@@ -1959,7 +1958,7 @@ class ScratchpadAllocator:
                 continue
             consumer_op = operations[uses[-1]]
             consumer = built_by_name.get(consumer_op.name)
-            if consumer is None or input_name in consumer.in_place_parents:
+            if consumer is None or input_name in in_place_names[consumer.name]:
                 continue
             # A multi-output op (e.g. max/aminmax) carries a MultiOutputLayout with
             # no single ``device_layout``, so it cannot alias one input clone in
@@ -1984,8 +1983,13 @@ class ScratchpadAllocator:
                     "core_div_mismatch"
                 ],
             ):
-                consumer.in_place_parents.append(input_name)
+                in_place_names[consumer.name].append(input_name)
 
+        nodes = {b.name: b for b in buffers}
+        for output_name in built_by_name:
+            box = nodes[output_name]
+            connect_reads(box, mem_usage[output_name]["op_inputs"], nodes)
+            set_in_place(box, in_place_names[output_name])
         return buffers
 
     @staticmethod
@@ -4903,7 +4907,6 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                         size,
                         uses_by_buffer[input_name],
                         first_use_is_read=True,
-                        in_place_parents=[],
                         core_divisions=divs,
                         parents=[],
                         cd_parent_matches={},
@@ -4914,6 +4917,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                     )
                 )
 
+        # Per op output, what joins it into the graph once every box exists:
+        # its reads in order (the drained ones flagged) and its in-place parents.
+        reads: dict[str, tuple[list[str], set[str], list[str], list[str]]] = {}
         for output_name, info in mem_usage.items():
             uses = uses_by_buffer[output_name]
 
@@ -5103,7 +5109,6 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 # producing write, as on the placement path above. (Only the
                 # input-clone loop above sets this True.)
                 first_use_is_read=False,
-                in_place_parents=parents,
                 core_divisions=buf_divisions,
                 parents=parent_proj,
                 cd_parent_matches=cd_parent_matches,
@@ -5138,6 +5143,20 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             if self._solver_chooses_tilings and isinstance(op, ComputedBuffer):
                 buffer.tile_reads = self._tile_reads(graph, op, op_by_name)
             buffers.append(buffer)
+            drained = {
+                parent
+                for parent in info["op_inputs"]
+                if output_name in drained_accesses.get(parent, ())
+            }
+            # The carry storages a carry update or read reaches through an
+            # alias are reads too, after the op's own.
+            carry_reads = parent_proj[len(original_parent_proj) :]
+            reads[output_name] = (info["op_inputs"], drained, carry_reads, parents)
+        nodes = {b.name: b for b in buffers}
+        for output_name, (names, drained, carry_reads, parents) in reads.items():
+            connect_reads(nodes[output_name], names, nodes, drained=drained)
+            connect_reads(nodes[output_name], carry_reads, nodes)
+            set_in_place(nodes[output_name], parents)
         buffers.extend(self._relayout_copy_buffers(buffers, self.size))
         return buffers
 

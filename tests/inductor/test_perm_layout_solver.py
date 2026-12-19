@@ -34,9 +34,16 @@ from torch_spyre._C import NativePermutationLayoutSolver
 from tests.inductor.reference_perm_layout import (
     ReferencePermutationBasedLayoutSolver,
 )
-from tests.inductor.sog_boxes import box
+from torch_spyre._inductor.scratchpad.simulated_annealing import PackerBuffer
+from tests.inductor.sog_boxes import box as sog_box
 
 ALIGNMENT = 128
+
+
+def box(*args, in_place_parents=(), **fields) -> PackerBuffer:
+    """The packer's record of a fresh box, naming ``in_place_parents``."""
+    return PackerBuffer.of(sog_box(*args, **fields), in_place_parents=in_place_parents)
+
 
 # Exhaustive randomized differential runs: thousands of seeds, larger problems,
 # dense in-place wiring. Skipped by default (slow); opt in with the env var.
@@ -62,7 +69,7 @@ def _random_buffers(rng, n, horizon=12, max_size=200, inplace_prob=0.25):
             parent_i = rng.randrange(child_i)
             parent = buffers[parent_i]
             child = buffers[child_i]
-            if parent.read_count == 0:
+            if parent.box.read_count == 0:
                 # A write-only parent has nothing to hand over, so the pair is
                 # not expressible at all (see ``check_in_place_parent_is_read``).
                 # Drawing one is possible because a base buffer may land on a
@@ -75,7 +82,7 @@ def _random_buffers(rng, n, horizon=12, max_size=200, inplace_prob=0.25):
             # and so that the child can itself act as an in-place parent; extend
             # by a tick when the child's own end is too early to supply one.
             handoff = parent.end_time - 1
-            child.uses = [handoff, max(child.end_time - 1, handoff + 1)]
+            child.box.uses = [handoff, max(child.end_time - 1, handoff + 1)]
             child.size = rng.randint(1, parent.size)
             child.in_place_parents = [parent.name]
     return buffers

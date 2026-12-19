@@ -37,7 +37,7 @@ from torch_spyre._inductor.scratchpad.simulated_annealing import (
 from torch_spyre._inductor.scratchpad.plan_solver import (
     MemoryPlanSolver,
 )
-from sog_boxes import box, graph_of
+from sog_boxes import box, edge, graph_of
 
 AVAILABLE_LX_SIZE = _lx_planning_size()
 
@@ -136,6 +136,10 @@ def make_general_allocation_result(lists: list[list[Allocation]]) -> AllocationR
     return [{alloc.buffer: alloc for alloc in lst} for lst in lists]
 
 
+def _in_place_names(buffer: Box) -> list[str]:
+    return [e.parent.name for e in buffer.in_place]
+
+
 @dataclass
 class Pattern:
     buffers: dict[str, Box]
@@ -168,7 +172,7 @@ class Pattern:
                     and buffer.uses[-1] == i
                     and buffer.size == output_buffer.size
                 ):
-                    output_buffer.in_place_parents.append(buffer_name)
+                    edge(buffer, output_buffer, in_place=True)
 
     def determine_inputs_outputs(self) -> tuple[list[str], list[str]]:
         # A buffer is an input if it is read before it is written. A buffer is an output if it is
@@ -405,9 +409,9 @@ class PatternTests:
                     if addr == other_addr:
                         self.assertTrue(
                             other_buffer_name
-                            in planned_buffers[buffer_name].in_place_parents
+                            in _in_place_names(planned_buffers[buffer_name])
                             or buffer_name
-                            in planned_buffers[other_buffer_name].in_place_parents,
+                            in _in_place_names(planned_buffers[other_buffer_name]),
                             f"Buffers {buffer_name} and {other_buffer_name} overlap during operation {op.name}",
                         )
                     elif addr <= other_addr:

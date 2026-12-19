@@ -5372,7 +5372,6 @@ class TestCoOptimizingAllocator(unittest.TestCase):
             size=1024,
             uses=[0, 1],
             first_use_is_read=False,
-            in_place_parents=[],
             residency_reason=None,
             core_divisions=[CoreDivisionAndTiling(tiling=spec)],
             chosen_division=0,

@@ -17,11 +17,12 @@
 Plain data types. This module imports no solver.
 """
 
+import copy
 from dataclasses import dataclass, field
 from enum import Enum
 import itertools
 import math
-from typing import Optional, TYPE_CHECKING
+from typing import Any, Optional, TYPE_CHECKING
 
 import sympy
 
@@ -56,6 +57,43 @@ def division_symbol(buffer_name: str) -> sympy.Symbol:
     from a buffer's *name* (a relayout copy pricing its source) and the
     engine's binding built from the buffer agree on name and assumptions."""
     return sympy.Symbol(f"division_{buffer_name}", integer=True, nonnegative=True)
+
+
+@dataclass(eq=False)
+class OutPort:
+    """A box's output: one edge per read of it."""
+
+    node: "Box" = field(repr=False)
+    edges: list["DataEdge"] = field(default_factory=list, repr=False)
+
+
+@dataclass(eq=False)
+class InPort:
+    """One read a box's op makes, joined to the output it reads by ``edge``."""
+
+    node: "Box" = field(repr=False)
+    edge: Optional["DataEdge"] = field(default=None, repr=False)
+
+
+@dataclass(eq=False)
+class DataEdge:
+    """A value passing from one box's output to a read of another's.
+
+    ``drained`` marks a read that happens after the source's post-loop drain,
+    from HBM: it is no parent edge (:meth:`Box.parents`).
+    """
+
+    src: OutPort = field(repr=False)
+    dst: InPort = field(repr=False)
+    drained: bool = False
+
+    @property
+    def parent(self) -> "Box":
+        return self.src.node
+
+    @property
+    def child(self) -> "Box":
+        return self.dst.node
 
 
 @dataclass
@@ -95,7 +133,10 @@ class Box:
     uses: list[int]
     first_use_is_read: bool = False
     address: Optional[int] = None
-    in_place_parents: list[str] = field(default_factory=list)
+    # The in-edges whose parent's LX slot this box may take in place, in the
+    # order the allocator found them (CP-SAT creates its ``merge_*`` variables
+    # in it, and first-fit reuses the first parent that fits).
+    in_place: tuple[DataEdge, ...] = field(default=(), repr=False, compare=False)
     # define the reason for excluding the buffer based on allocator
     # or solver logic paths.
     residency_reason: Optional[str] = None
@@ -190,8 +231,16 @@ class Box:
     # ``count * ceil(extent / count)`` along that dim, not the device extent
     # (:meth:`padded_extent`). Filled by the allocator.
     padded_extents: dict[int, tuple[int, int]] = field(default_factory=dict)
+    # The box's output and its reads, joined by ``builder.connect``. A copy
+    # made by ``dataclasses.replace`` shares them.
+    out: OutPort = field(  # type: ignore[assignment]
+        default=None, repr=False, compare=False
+    )
+    in_ports: list[InPort] = field(default_factory=list, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        if self.out is None:
+            self.out = OutPort(self)
         # Not also asserted non-empty: buffers are sometimes registered before
         # their uses are known and filled in afterwards (see
         # ``make_buffer_registry`` in tests/inductor/test_scratchpad_patterns.py),
@@ -215,6 +264,51 @@ class Box:
                 f"buffer {self.name} has lifetime={self.lifetime}, which ends "
                 f"before nominal exclusive end {self.uses[-1] + 1}"
             )
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "Box":
+        """Copy this box with every box its edges reach, joined as they are.
+
+        Edges point both ways, so the default copy would recurse once per box
+        along a chain of them and overflow the stack on a long one.  This finds
+        the boxes first, copies each without its ports, then joins the copies
+        by copies of the edges, keeping every port and ``in_place`` order.
+        """
+        found = {id(self): self}
+        stack = [self]
+        while stack:
+            box = stack.pop()
+            for edge in (*box.out.edges, *(p.edge for p in box.in_ports if p.edge)):
+                for node in (edge.parent, edge.child):
+                    if id(node) not in found:
+                        found[id(node)] = node
+                        stack.append(node)
+        ports = ("out", "in_ports", "in_place")
+        for box in found.values():
+            memo[id(box)] = object.__new__(type(box))
+        for box in found.values():
+            state = {k: v for k, v in vars(box).items() if k not in ports}
+            new = memo[id(box)]
+            vars(new).update(copy.deepcopy(state, memo))
+            new.out = OutPort(new)
+            new.in_ports = [InPort(new) for _ in box.in_ports]
+        edges: dict[int, DataEdge] = {}
+        for box in found.values():
+            for i, port in enumerate(box.in_ports):
+                if port.edge is None:
+                    continue
+                edge = port.edge
+                state = {k: v for k, v in vars(edge).items() if k not in ("src", "dst")}
+                new_edge = object.__new__(DataEdge)
+                vars(new_edge).update(copy.deepcopy(state, memo))
+                new_edge.src = memo[id(edge.parent)].out
+                new_edge.dst = memo[id(box)].in_ports[i]
+                new_edge.dst.edge = new_edge
+                edges[id(edge)] = new_edge
+        for box in found.values():
+            new = memo[id(box)]
+            new.out.edges = [edges[id(e)] for e in box.out.edges]
+            new.in_place = tuple(edges[id(e)] for e in box.in_place)
+        return memo[id(self)]
 
     @property
     def read_count(self) -> int:
