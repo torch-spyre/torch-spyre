@@ -14,8 +14,8 @@
 
 """Steps: boxes that sit on a data edge instead of being an op of their own."""
 
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, ClassVar
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import sympy
 
@@ -23,6 +23,10 @@ from torch_spyre._inductor.optimizer.flags import Restriction
 from torch_spyre._inductor.optimizer.graph import Box, division_symbol
 
 if TYPE_CHECKING:
+    from torch._inductor.dependencies import MemoryDep
+    from torch._inductor.ir import ComputedBuffer
+
+    from torch_spyre._inductor.ir import FixedTiledLayout
     from torch_spyre._inductor.scratchpad.lx_relayout import RelayoutCandidate
 
 
@@ -48,7 +52,22 @@ class Restickify(Step):
         | Restriction.QFP8WT_UNSPLIT
         | Restriction.RESTICKIFY_PADDING_UNSPLIT
         | Restriction.OVERLAPPING_WINDOW
+        | Restriction.DIRECT_READ_SOURCE_STICKS
     )
+
+    # The graph-input read the restickify may turn into, as on a
+    # ``PointwiseNode``: insert_restickify can give a restickify a read-copy
+    # record. None on a step made with no IR.
+    direct_read: "tuple[MemoryDep, FixedTiledLayout] | None" = field(
+        default=None, kw_only=True
+    )
+
+    @classmethod
+    def fields_from_ir(cls, op: "ComputedBuffer") -> dict[str, Any]:
+        """The fields ``op``'s IR sets, for ``OpFactory.make``."""
+        from torch_spyre._inductor.optimizer.nodes import direct_read_of
+
+        return {"direct_read": direct_read_of(op)}
 
 
 class RelayoutCharge(sympy.Function):

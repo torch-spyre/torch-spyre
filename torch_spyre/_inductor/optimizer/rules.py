@@ -24,6 +24,7 @@ import math
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
+import sympy
 from sympy import Expr, Symbol, divisors
 from torch._inductor.ir import ComputedBuffer
 
@@ -47,6 +48,7 @@ from torch_spyre._inductor.optimizer.nodes import (
     ComputeNode,
     KeepByIndexNode,
     OpNode,
+    PointwiseNode,
     ReductionNode,
     ScanNode,
     TopKNode,
@@ -62,7 +64,9 @@ from torch_spyre._inductor.pass_utils import (
     AlignmentAccess,
     build_operation_alignment_inputs,
     concretize_expr,
+    device_coordinates,
     is_restickify_coords,
+    stick_dims,
 )
 from torch_spyre._inductor.views import align_tensors_pure
 
@@ -818,6 +822,63 @@ def overlapping_window_split_domains(
     return ConstraintResult(allowed_splits=allowed)
 
 
+def direct_read_source_stick_split_domains(
+    node: PointwiseNode | Restickify, frame: DivisionFrame
+) -> ConstraintResult:
+    """Keep a prospective direct HBM read on whole-stick core boundaries.
+
+    Coarse tiling deliberately retains a staged copy through layout and work-
+    division planning.  The staged layout can make an iteration dimension look
+    freely splittable even when that same dimension is the physical stick of
+    the original graph input.  Choosing such a split prevents the later,
+    correctness-checked direct-read rewrite: a core cannot own four elements
+    out of a 64-element stick.
+
+    For the canonical ``(floor(v / eps), Mod(v, eps))`` representation, limit
+    the saved direct-read candidate (the node's ``direct_read``, set only for a
+    copy that runs often enough) to factors that leave every core an integral
+    number of complete sticks.  The post-allocation proof still checks full
+    physical/logical ownership equivalence; this rule only keeps the work-
+    division search from choosing a candidate that is known to be impossible.
+    """
+    if node.direct_read is None:
+        return ConstraintResult()
+    source_dep, source_layout = node.direct_read
+
+    try:
+        coordinates = device_coordinates(source_layout.device_layout, source_dep, None)
+        eps = int(source_layout.device_layout.elems_per_stick())
+    except Exception:
+        return ConstraintResult()
+    if not coordinates or eps <= 0:
+        return ConstraintResult()
+
+    # Only a single-dim stick has the canonical Mod(v, eps) coordinate; a multi-dim
+    # stick (such as ``[.., 64, 2]``) splits across several coordinates and is left
+    # to adjust_it_space_for_sticks, which keeps each stick variable whole.
+    sticks = stick_dims(source_layout.device_layout)
+    if len(sticks) != 1:
+        return ConstraintResult()
+    stick_coord = sympy.expand(coordinates[sticks[0]])
+    allowed_splits: dict[Symbol, frozenset[int]] = {}
+    for symbol, extent_expr in frame.it_space.items():
+        if sympy.simplify(stick_coord - sympy.Mod(symbol, eps)) != 0:
+            continue
+        try:
+            extent = concretize_expr(extent_expr)
+        except Exception:
+            continue
+        if extent < 1:
+            continue
+        allowed_splits[symbol] = frozenset(
+            factor
+            for factor in divisors(extent)
+            if factor == 1 or (extent // factor) % eps == 0
+        )
+
+    return ConstraintResult(allowed_splits=allowed_splits)
+
+
 SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.PADDED_REDUCTION_UNSPLIT: coordinate_mask_blocked_vars,
     Restriction.ENCODED_K_UNSPLIT: qfp8wt_matmul_k_split_domains,
@@ -838,6 +899,7 @@ SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.RESTICKIFY_PADDING_UNSPLIT: restickify_padding_blocked_vars,
     Restriction.ALIGNED_OWNERSHIP: aligned_ownership_split_domains,
     Restriction.OVERLAPPING_WINDOW: overlapping_window_split_domains,
+    Restriction.DIRECT_READ_SOURCE_STICKS: direct_read_source_stick_split_domains,
 }
 
 

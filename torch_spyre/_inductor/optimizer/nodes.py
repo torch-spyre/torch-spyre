@@ -14,6 +14,7 @@
 
 """The program's ops as graph nodes. Each node is the box of the op's output."""
 
+import dataclasses
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, TypeVar
@@ -23,10 +24,14 @@ from torch._inductor.dependencies import MemoryDep
 from torch._inductor.ir import (
     Buffer,
     ComputedBuffer,
+    InputBuffer,
     Operation,
     Pointwise,
     Reduction,
+    StorageBox,
+    TensorBox,
 )
+from torch._inductor.virtualized import V
 
 from torch_spyre._inductor.constants import (
     BATCH_MATMUL_FP8_OP,
@@ -37,6 +42,8 @@ from torch_spyre._inductor.constants import (
     POOL_OPS,
 )
 from torch_spyre._inductor.errors import Unsupported
+from torch_spyre._inductor.ir import FixedTiledLayout
+from torch_spyre._inductor.loop_facts import enclosing_loops
 from torch_spyre._inductor.optimizer.flags import Restriction
 from torch_spyre._inductor.optimizer.graph import Box
 from torch_spyre._inductor.pass_utils import (
@@ -68,6 +75,80 @@ def known(value: _T | Exception) -> _T:
     if isinstance(value, Exception):
         raise value
     return value
+
+
+# A direct-read source shapes the division only of a copy that runs at least
+# this many times: below it the staged copy costs little.
+_MIN_SOURCE_AWARE_DIRECT_READ_TRIPS = 3
+
+
+def _enclosing_loop_trips(op: ComputedBuffer) -> int | None:
+    """How many times ``op`` runs in its enclosing loops; None when a trip count
+    does not concretize."""
+    try:
+        loop_trips = 1
+        for level in enclosing_loops(op):
+            loop_trips *= concretize_expr(level.trip_count)
+    except Exception:
+        return None
+    return loop_trips
+
+
+def direct_read_source_dep(
+    op: ComputedBuffer,
+) -> tuple[MemoryDep, FixedTiledLayout] | None:
+    """Recover a saved direct-read dependency without mutating the graph."""
+    record = getattr(op, "_read_copy_elision_record", None)
+    if record is None or not isinstance(op.data, Pointwise):
+        return None
+
+    try:
+        direct_data = dataclasses.replace(op.data, inner_fn=record.direct_inner_fn)
+        direct_op = ComputedBuffer(
+            name=op.get_name(),
+            layout=op.layout,
+            data=direct_data,
+            _split_size=op._split_size,
+            _original_inner_fn=op._original_inner_fn,
+            _original_ranges=op._original_ranges,
+            _original_reduction_ranges=op._original_reduction_ranges,
+        )
+        source_deps = [
+            dep
+            for dep in op_read_writes(direct_op).reads
+            if isinstance(dep, MemoryDep) and dep.name == record.source_name
+        ]
+        if len(source_deps) != 1:
+            return None
+
+        source = V.graph.get_buffer(record.source_name)
+        if isinstance(source, TensorBox):
+            source = source.data
+        if isinstance(source, StorageBox):
+            source = source.data
+        if not isinstance(source, InputBuffer):
+            return None
+        layout = source.get_layout()
+        if not isinstance(layout, FixedTiledLayout):
+            return None
+        return source_deps[0], layout
+    except Exception:
+        # This is an optional optimization constraint.  The final read-copy
+        # elision proof remains authoritative when the saved direct form can no
+        # longer be reconstructed after another IR rewrite.
+        return None
+
+
+def direct_read_of(op: ComputedBuffer) -> tuple[MemoryDep, FixedTiledLayout] | None:
+    """The graph-input read a looped staged copy may turn into, for its node's
+    ``direct_read``: None when the copy runs fewer than
+    ``_MIN_SOURCE_AWARE_DIRECT_READ_TRIPS`` times, the trip count is unknown,
+    or no saved direct read can be recovered. The record is looked up only once
+    the trip count passes."""
+    loop_trips = _enclosing_loop_trips(op)
+    if loop_trips is None or loop_trips < _MIN_SOURCE_AWARE_DIRECT_READ_TRIPS:
+        return None
+    return direct_read_source_dep(op)
 
 
 @dataclass
@@ -479,12 +560,24 @@ class PointwiseNode(ComputeNode):
     layouts."""
 
     RESTRICTIONS: ClassVar[Restriction] = (
-        ComputeNode.RESTRICTIONS | Restriction.RESTICKIFY_PADDING_UNSPLIT
+        ComputeNode.RESTRICTIONS
+        | Restriction.RESTICKIFY_PADDING_UNSPLIT
+        | Restriction.DIRECT_READ_SOURCE_STICKS
+    )
+
+    # The graph-input read a looped staged copy may turn into (``direct_read_of``);
+    # None for any other op, or on a node made with no IR.
+    direct_read: tuple[MemoryDep, FixedTiledLayout] | None = field(
+        default=None, kw_only=True
     )
 
     @classmethod
     def matches(cls, op: Operation | Buffer) -> bool:
         return isinstance(op, ComputedBuffer) and isinstance(op.data, Pointwise)
+
+    @classmethod
+    def fields_from_ir(cls, op: ComputedBuffer) -> dict[str, Any]:
+        return {**super().fields_from_ir(op), "direct_read": direct_read_of(op)}
 
 
 @dataclass
