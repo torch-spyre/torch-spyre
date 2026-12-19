@@ -530,7 +530,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             with self.subTest(reader=cls.__name__):
                 graph.operations[1] = MagicMock(spec=cls)
                 self.assertTrue(
-                    allocator_module._collective_accesses_buffer(graph, [0, 1])
+                    boundary_clones_module._collective_accesses_buffer(graph, [0, 1])
                 )
         with ExitStack() as stack:
             stack.enter_context(

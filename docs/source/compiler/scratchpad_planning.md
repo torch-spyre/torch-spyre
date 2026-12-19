@@ -787,9 +787,9 @@ op0 (write r -> LX)  ...  FallbackKernel (opaque)  ...  op1 (read r <- LX)
 ```
 
 An earlier fix (PR3683) closed this by refusing LX residency outright to any buffer live
-across such a call (`_extern_kernel_in_live_range` in `allocator.py`), correct, but every
-access to that buffer then pays a full HBM round trip, not just the one crossing: cost scales
-as `(1 + read_count)·size/BW`, growing with reuse.
+across such a call (`_extern_kernel_in_live_range` in `boundary_clones.py`), correct, but
+every access to that buffer then pays a full HBM round trip, not just the one crossing: cost
+scales as `(1 + read_count)·size/BW`, growing with reuse.
 
 `LxContextSwitchingPass`
 (`torch_spyre/_inductor/scratchpad/lx_context_switching.py`) protects the residency directly
