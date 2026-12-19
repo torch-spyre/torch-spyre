@@ -2951,8 +2951,13 @@ class TestGeneratedCoreDivisions(BaseTestScratchpadUsage):
                 for read in buf.parents()
                 if read.division_pairs is not None
             }
-            self.assertEqual(set(buf.residency_edges) - set(pairs_of), set(), buf.name)
-            for parent, edge in buf.residency_edges.items():
+            residency = {
+                read.parent.name: read.residency
+                for read in buf.parents()
+                if read.residency is not None
+            }
+            self.assertEqual(set(residency) - set(pairs_of), set(), buf.name)
+            for parent, edge in residency.items():
                 pairs = list(pairs_of[parent])
                 parent_divisions = by_name[parent].core_divisions
                 self.assertEqual(

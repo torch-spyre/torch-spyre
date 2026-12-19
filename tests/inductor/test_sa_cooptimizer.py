@@ -81,6 +81,7 @@ from torch_spyre._inductor.optimizer.tiling import (
     TileSpec,
 )
 from synthetic_cooptimization_graphs import synthetic_graphs
+from torch_spyre._inductor.optimizer.builder import set_residency, set_tile_reads
 from sog_boxes import box, edge, graph_of, in_place, wire
 from utils_inductor import (
     ir_computed_buffer,
@@ -2674,7 +2675,7 @@ class EdgeRelationTest(TestCase):
             parent.division_space = _two_axis_space()
             child.division_space = _two_axis_space()
         if edge is not None:
-            child.residency_edges = {"P": edge}
+            set_residency(child, {"P": edge})
         return _primed([parent, child], 1 << 30)
 
     def test_a_pair_does_not_spread_across_a_repeated_split_map(self):
@@ -3048,13 +3049,21 @@ class ApplyGroupAgreementTest(TestCase):
 
         op_by_name = {op.get_name(): op for op in operations}
         bufs = []
+        tile_reads = {}
         for at, op in enumerate(operations):
             buf = _run_buffer(
                 op.get_name(), at, _two_axis_space(tiling=_tiling_space())
             )
-            buf.tile_reads = CoOptimizingAllocator._tile_reads(V.graph, op, op_by_name)
+            tile_reads[buf.name] = CoOptimizingAllocator._tile_reads(
+                V.graph, op, op_by_name
+            )
             bufs.append(buf)
-        wire(bufs, {buf.name: dict.fromkeys(sorted(buf.tile_reads)) for buf in bufs})
+        wire(
+            bufs,
+            {name: dict.fromkeys(sorted(reads)) for name, reads in tile_reads.items()},
+        )
+        for buf in bufs:
+            set_tile_reads(buf, tile_reads[buf.name])
         solver = _primed(bufs, 1 << 30)
         for idx in range(len(bufs)):
             solver.chosen[idx] = _config(
@@ -3144,13 +3153,11 @@ class ApplyGroupAgreementTest(TestCase):
     def test_the_edge_relation_takes_the_readers_alignment(self):
         parent = _run_buffer("P", 0, _two_axis_space(tiling=_tiling_space()))
         child = _run_buffer("C", 1, _two_axis_space(tiling=_tiling_space()))
-        edge(parent, child)
-        child.residency_edges = {"P": mock.MagicMock()}
         reads = mock.MagicMock()
         reads.aligned.side_effect = lambda parent_spec, child_spec: all(
             axis.host_dim == 1 for axis in child_spec.axes
         )
-        child.tile_reads = {"P": reads}
+        edge(parent, child, residency=mock.MagicMock(), tile_reads=reads)
         relation = _primed([parent, child], 1 << 30)._relations[(0, 1)]
         self.assertFalse(relation.carries(_TILE_2))
         self.assertTrue(relation.carries(TileSpec((TileAxis(host_dim=1, count=2),))))
@@ -3201,8 +3208,7 @@ class CompanionBufferPricingTest(TestCase):
         # 13 of 20 seeds with 80, so a retune that cuts a two-buffer budget may
         # need to touch this test.
         bufs = [self._sized_run_buffer("A", 0), self._sized_run_buffer("B", 1)]
-        edge(bufs[0], bufs[1])
-        bufs[1].residency_edges = {"A": self._identity_edge()}
+        edge(bufs[0], bufs[1], residency=self._identity_edge())
         solver = SaCoOptimizingSolver(graph_of(bufs, 512))
         with self.assertLogs(sa_module.logger, level="DEBUG") as logs:
             solver.plan_layout_and_core_divisions()

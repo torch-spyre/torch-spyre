@@ -69,7 +69,7 @@ def _no_matches(self, edges, *args, **kwargs):
     which is what the annealer reads instead where both ends generate their
     divisions (``SaCoOptimizingSolver._edge_relation``) -- without them it
     falls back to the empty table. ``edges`` is the very dict the allocator
-    then hands the buffer as ``residency_edges``."""
+    then puts on the buffer's reads as their ``residency``."""
     matches = {parent: [] for parent in edges}
     edges.clear()
     return matches
