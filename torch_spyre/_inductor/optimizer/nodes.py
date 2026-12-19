@@ -95,6 +95,7 @@ class ComputeNode(OpNode):
         | Restriction.ALIGNED_OWNERSHIP
         | Restriction.QFP8WT_UNSPLIT
         | Restriction.INDIRECT_ACCESS
+        | Restriction.OVERLAPPING_WINDOW
     )
 
     # Set from the op's IR by ``OpFactory.make``, each as ``derived`` returns it.
@@ -389,8 +390,10 @@ class WindowedReductionNode(ComputeNode):
     """A pool or a convolution: a reduction over a kernel window that slides
     across the output's spatial dims."""
 
+    # A pool's or a conv's window is read through SuperDSC's own window fields,
+    # not ordinary coordinates, so it needs no overlapping-window split.
     RESTRICTIONS: ClassVar[Restriction] = (
-        ComputeNode.RESTRICTIONS
+        ComputeNode.RESTRICTIONS & ~Restriction.OVERLAPPING_WINDOW
         | Restriction.STRIDED_SPATIAL_UNSPLIT
         | Restriction.PADDED_POOL_SPATIAL
         | Restriction.PADDED_CONV_SPATIAL

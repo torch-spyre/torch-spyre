@@ -47,6 +47,7 @@ class Restickify(Step):
         | Restriction.ALIGNED_OWNERSHIP
         | Restriction.QFP8WT_UNSPLIT
         | Restriction.RESTICKIFY_PADDING_UNSPLIT
+        | Restriction.OVERLAPPING_WINDOW
     )
 
 
