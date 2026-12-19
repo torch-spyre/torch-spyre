@@ -9910,7 +9910,7 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
 
     def test_real_gap_solver_keeps_stages_disjoint_or_declines(self):
         from sog_boxes import box
-        from torch_spyre._inductor.scratchpad.plan_solver import RelayoutCopyBuffer
+        from torch_spyre._inductor.optimizer.steps import Relayout
 
         out, reduction = sympy.symbols("out reduction", integer=True)
         placed = [
@@ -9927,7 +9927,7 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
                 ],
                 chosen_division=0,
             ),
-            RelayoutCopyBuffer(
+            Relayout(
                 "__spyre_lx_relayout__:copy",
                 128,
                 [91],

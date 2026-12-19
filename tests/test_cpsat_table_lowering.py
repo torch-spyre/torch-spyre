@@ -67,7 +67,7 @@ from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
 from torch_spyre._inductor.cost_model import ArgTraffic, OpFeatures, predict_ops
 from torch_spyre._inductor.scratchpad import cpsat_table_lowering as lowering
 from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
-from torch_spyre._inductor.scratchpad.plan_solver import RelayoutCharge
+from torch_spyre._inductor.optimizer.steps import RelayoutCharge
 
 CAP = 8192
 
