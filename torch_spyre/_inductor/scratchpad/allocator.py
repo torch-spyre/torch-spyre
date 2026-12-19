@@ -18,7 +18,7 @@ import math
 import time
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass, replace
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, Callable, cast, NamedTuple, Optional
@@ -111,11 +111,14 @@ from torch_spyre._inductor.scratchpad.utils import (
     clone_at_graph_boundaries,
     mem_usage_by_buf,
     liveness,
+    served_reads_by_buffer,
     get_buffer_users,
     ops_in_offset_mutation_component,
     dep_has_constant_offset,
     get_op_pointwise_inputs,
     buffer_not_read_in_full,
+    flat_served_reads,
+    partial_lx_read_names,
     is_empty_tiled_layout,
     get_ncores_for_buffers,
     _is_tiled_advancing,
@@ -1077,6 +1080,8 @@ class _BufferResidencyChecks:
     lx_relayout_plans: Sequence[LXRelayoutPlan]
     drain_plans: Collection[str]
     tileable: bool
+    # The reads residency would serve (``served_reads_by_buffer``).
+    served_reads: int
     _loop_carry: bool = False
 
     def op_allowed(self) -> Optional[str]:
@@ -1213,7 +1218,9 @@ class _BufferResidencyChecks:
     def untiled(self) -> Optional[str]:
         if not self.tileable:
             return self.allocator._untiled_residency_bar(
-                self.name, self.uses, self.graph_output_names
+                self.name,
+                served_reads=self.served_reads,
+                graph_output_names=self.graph_output_names,
             )
         return None
 
@@ -1574,17 +1581,6 @@ class ScratchpadAllocator:
         )
 
     @staticmethod
-    def _read_count(uses: list[int]) -> int:
-        """Reads residency would serve from LX. The first use is never one of
-        them: it is either the producer's write (an intermediate) or the clone-in
-        read a graph input cannot avoid.
-
-        Deliberately not ``LifetimeBoundBuffer.read_count``, which counts the
-        buffer's reads and so includes an input's clone-in; this is the savings,
-        which discounts it in both cases (as ``spill_cost`` does)."""
-        return max(0, len(uses) - 1)
-
-    @staticmethod
     def _is_index_or_indirectly_accessed(
         graph: GraphLowering,
         name: str,
@@ -1638,6 +1634,7 @@ class ScratchpadAllocator:
         lx_relayout_plans: Sequence[LXRelayoutPlan] = (),
         drain_plans: Collection[str] = (),
         tileable: bool = False,
+        served_reads: int,
     ) -> Optional[str]:
         """The first check ``name`` fails, or ``None`` if it clears them all.
 
@@ -1664,6 +1661,8 @@ class ScratchpadAllocator:
                 :func:`_get_buffer_user_deps`, for the read-side advancing check.
             tileable: the solve may tile ``name``'s op, which skips the
                 :meth:`_untiled_residency_bar` checks; the solver applies them.
+            served_reads: the reads residency would serve ``name``
+                (:func:`served_reads_by_buffer`).
         """
         return buffer_residency_reason(
             _BufferResidencyChecks(
@@ -1684,11 +1683,12 @@ class ScratchpadAllocator:
                 lx_relayout_plans,
                 drain_plans,
                 tileable,
+                served_reads,
             )
         )
 
     def _untiled_residency_bar(
-        self, name: str, uses: list[int], graph_output_names: set[str]
+        self, name: str, *, served_reads: int, graph_output_names: set[str]
     ) -> Optional[str]:
         """Why ``name`` cannot reside while its op is untiled, among the reasons
         a tiling removes: a tiled op is always read from LX (by a consumer in
@@ -1697,7 +1697,7 @@ class ScratchpadAllocator:
         if name in graph_output_names and not clone_at_graph_boundaries():
             # The value must land back in HBM.
             return "graph output (no clone)"
-        if self._read_count(uses) == 0:
+        if served_reads == 0:
             # Only the producer's write touches it, so residency saves nothing.
             return "no consumer reads it from LX"
         return None
@@ -1708,6 +1708,8 @@ class ScratchpadAllocator:
         name: str,
         uses: list[int],
         *,
+        served_reads: int,
+        partial_lx_reads: AbstractSet[str],
         span: tuple[int, int] | None,
         mutated_buffers: Collection[str],
         ncores: Optional[dict[str, int]] = None,
@@ -1721,8 +1723,9 @@ class ScratchpadAllocator:
         does apply is that the clone must be substitutable at every use, and that
         residency has to beat the clone-in transfer it costs. An input read only
         once is already in HBM and would need one transfer to clone, so pinning
-        it saves nothing -- which ``_read_count`` (first use excluded) states
-        directly.
+        it saves nothing -- which ``served_reads`` (:func:`served_reads_by_buffer`,
+        clone-in excluded) states directly. A read inside a loop that re-reads
+        the same data every trip is served on every trip.
 
         An input the graph writes in place is refused: the write lands in HBM, so
         the clone would be stale for every later read.
@@ -1738,7 +1741,7 @@ class ScratchpadAllocator:
             return "mutation target"
         if is_empty_tiled_layout(getattr(graph.try_get_buffer(name), "layout", None)):
             return "empty tensor"
-        if self._read_count(uses) == 0:
+        if served_reads == 0:
             return "no consumer reads it from LX"
         if self._is_index_or_indirectly_accessed(graph, name, uses, None):
             return "index tensor or indirectly accessed"
@@ -1753,6 +1756,15 @@ class ScratchpadAllocator:
         if not GraphEditor.all_uses_are_rewritable(graph, uses):
             return "use is not rewritable to the clone"
         if buffer_not_read_in_full(graph, name):
+            return "partial/offset read"
+        # TODO(#7370): one full-read rule for the gate and the post-solve judge.
+        # Until then the judge's rule (``partial_lx_reads``) also refuses an
+        # input that only the served count admits; an input the flat count
+        # admits is judged as before, so the co-optimizing path, which counts
+        # flat (#7373), is unchanged.
+        # The flat count serves no read (one use) here, so only the served
+        # count, which passed above, admits this input.
+        if name in partial_lx_reads and len(uses) <= 1:
             return "partial/offset read"
         if _read_after_mutation(graph, name, uses):
             return "read after in-place mutation"
@@ -1777,6 +1789,7 @@ class ScratchpadAllocator:
         *,
         division_is_fixed: bool,
         uses_by_buffer: dict[str, list[int]],
+        served_reads: Mapping[str, int],
         program: LoopProgram,
         ncores: Optional[dict[str, int]] = None,
         ncores_reasons: Optional[dict[str, str]] = None,
@@ -1794,8 +1807,10 @@ class ScratchpadAllocator:
         is built only on the placement path, since the joint path's slicing gate
         decides core division and ``_buffer_residency_reason`` skips that check
         when ``division_is_fixed`` is False.  The flat uses (``uses_by_buffer``)
-        feed the read-count, indirect-access and back-gap checks; each buffer's
-        span for the extern-kernel checks is ``program.live_interval(name)``.
+        feed the indirect-access and back-gap checks, ``served_reads``
+        (:func:`served_reads_by_buffer` of the same program) the read count; each
+        buffer's span for the extern-kernel checks is
+        ``program.live_interval(name)``.
         """
         op_by_name = {op.name: op for op in all_ops(graph.operations)}
         mutated_buffers = _mutation_target_names(graph)
@@ -1829,6 +1844,7 @@ class ScratchpadAllocator:
                 lx_relayout_plans=lx_relayout_plans,
                 drain_plans=drain_plans,
                 tileable=name in tileable,
+                served_reads=served_reads.get(name, 0),
             )
             for name in names
         }
@@ -1961,6 +1977,7 @@ class ScratchpadAllocator:
         reasons: dict[str, Optional[str]],
         *,
         uses_by_buffer: dict[str, list[int]],
+        served_reads: Mapping[str, int],
         program: LoopProgram,
         ncores: dict[str, int],
         ncores_reasons: dict[str, str],
@@ -2005,6 +2022,7 @@ class ScratchpadAllocator:
                     residency_reason=reasons.get(output_name),
                     lifetime=live_ranges[output_name],
                     lx_view=lx_views.get(output_name),
+                    served_reads=served_reads.get(output_name, 0),
                 )
             )
 
@@ -2016,6 +2034,7 @@ class ScratchpadAllocator:
         # last read reuse the clone's slot for its own output.
         built_by_name = {b.name: b for b in buffers}
         mutated_buffers = _mutation_target_names(graph)
+        partial_lx_reads = partial_lx_read_names(graph)
         buffer_users: Optional[dict[str, list[Operation]]] = None
         operations = flat_view(graph.operations)
         for input_name in graph.graph_input_names:
@@ -2026,6 +2045,8 @@ class ScratchpadAllocator:
                 graph,
                 input_name,
                 uses,
+                served_reads=served_reads.get(input_name, 0),
+                partial_lx_reads=partial_lx_reads,
                 span=program.live_interval(input_name),
                 mutated_buffers=mutated_buffers,
                 ncores=ncores,
@@ -2056,6 +2077,7 @@ class ScratchpadAllocator:
                     residency_reason=reason,
                     lifetime=live_ranges[input_name],
                     lx_view=lx_views.get(input_name),
+                    served_reads=served_reads.get(input_name, 0),
                 )
             )
 
@@ -2234,6 +2256,7 @@ class ScratchpadAllocator:
         t0 = time.perf_counter()
         program.check_current(graph, where="_generate_buffers")
         uses_by_buffer = liveness(program)
+        served_reads = served_reads_by_buffer(program)
         live_ranges = buffer_lifetimes(program)
         ncores, ncores_reasons, lx_views = get_ncores_for_buffers(graph)
         t1 = time.perf_counter()
@@ -2266,6 +2289,7 @@ class ScratchpadAllocator:
             list(mem_usage),
             division_is_fixed=True,
             uses_by_buffer=uses_by_buffer,
+            served_reads=served_reads,
             program=program,
             ncores=ncores,
             ncores_reasons=ncores_reasons,
@@ -2285,6 +2309,7 @@ class ScratchpadAllocator:
             mem_usage,
             reasons,
             uses_by_buffer=uses_by_buffer,
+            served_reads=served_reads,
             program=program,
             ncores=ncores,
             ncores_reasons=ncores_reasons,
@@ -2352,6 +2377,9 @@ class ScratchpadAllocator:
                 consumer_ticks = [2 * tick + 1 for tick in original_ticks]
                 transfer_tick = consumer_ticks[0] - 1
                 transfer_ticks.append(transfer_tick)
+                # TODO(#7152): the source keeps its served_reads after its
+                # consumer reads move to the destinations, and the destination
+                # prices them flat. This path is unreachable until #7152.
                 source.uses = sorted(
                     {use for use in source.uses if use not in consumer_ticks}
                     | {transfer_tick}
@@ -5031,6 +5059,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         drain_plans: Collection[str] = (),
         tileable: Collection[str] = (),
         *,
+        served_reads: Mapping[str, int],
         program: LoopProgram,
     ) -> dict[str, Optional[str]]:
         """Per-buffer residency verdict: ``None`` if the buffer may be pinned in
@@ -5050,6 +5079,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             list(mem_usage),
             division_is_fixed=False,
             uses_by_buffer=uses_by_buffer,
+            served_reads=served_reads,
             program=program,
             drain_plans=drain_plans,
             tileable=tileable,
@@ -5086,6 +5116,10 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         relayout_pair_costs: dict[tuple, Optional[RelayoutPrice]] = {}
         program.check_current(graph, where="_build_cd_bound_buffers")
         uses_by_buffer = liveness(program)
+        # The flat count, not served_reads_by_buffer: this planner trades core
+        # divisions for residency, and prices that trade wrong for a read
+        # repeated across a loop's trips (#7373).
+        served_reads = flat_served_reads(uses_by_buffer)
         live_ranges = buffer_lifetimes(program)
         # A planned drain is a new post-solve op that reads the carry storage
         # after the loop, so a graph-output storage must stay live to the graph
@@ -5122,7 +5156,13 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             if any(not cd.tiling.is_untiled for cd in divs)
         }
         residency_by_buf = self._residency_by_buf(
-            graph, mem_usage, uses_by_buffer, drain_plans, tileable, program=program
+            graph,
+            mem_usage,
+            uses_by_buffer,
+            drain_plans,
+            tileable,
+            served_reads=served_reads,
+            program=program,
         )
 
         # Resolve every compiler-tagged carry before constructing any buffer.
@@ -5161,7 +5201,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         if clone_at_graph_boundaries():
             buffer_users = get_buffer_users(graph)
             for input_name in self._eligible_clone_inputs(
-                graph, uses_by_buffer, program=program
+                graph, uses_by_buffer, served_reads=served_reads, program=program
             ):
                 consumers = [op for op in buffer_users.get(input_name, [])]
                 # The preview takes its loop metadata from the first consumer,
@@ -5213,6 +5253,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                         residency_reason=None,
                         lifetime=live_ranges[input_name],
                         boundary=BufferType.Input,
+                        served_reads=served_reads.get(input_name, 0),
                     )
                 )
 
@@ -5413,12 +5454,15 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 residency_edges=residency_edges,
                 residency_reason=residency_reason,
                 untiled_bar=self._untiled_residency_bar(
-                    output_name, uses, graph_output_names
+                    output_name,
+                    served_reads=served_reads.get(output_name, 0),
+                    graph_output_names=graph_output_names,
                 )
                 if output_name in tileable
                 else None,
                 lifetime=live_ranges[output_name],
                 op_position=position_by_name.get(output_name),
+                served_reads=served_reads.get(output_name, 0),
                 boundary=BufferType.Output
                 if output_name in graph_output_names
                 else BufferType.Intermediate,
@@ -5723,6 +5767,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         graph: GraphLowering,
         uses_by_buffer: dict[str, list[int]],
         *,
+        served_reads: Mapping[str, int],
         program: LoopProgram,
     ) -> list[str]:
         """Graph inputs eligible to be cloned into LX.
@@ -5734,6 +5779,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         each child to match the parent, not by pre-rejecting here.
         """
         mutated_buffers = _mutation_target_names(graph)
+        partial_lx_reads = partial_lx_read_names(graph)
         return [
             name
             for name in graph.graph_input_names
@@ -5741,6 +5787,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 graph,
                 name,
                 uses_by_buffer.get(name, []),
+                served_reads=served_reads.get(name, 0),
+                partial_lx_reads=partial_lx_reads,
                 span=program.live_interval(name),
                 mutated_buffers=mutated_buffers,
                 division_is_fixed=False,

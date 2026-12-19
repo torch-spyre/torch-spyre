@@ -957,6 +957,120 @@ class TestForEachTileE2E(_DynamoResetTestCase):
             rtol=0,
         )
 
+    def _plan_a_loop_invariant_gather(self, *, co_optimizing):
+        """Compile ``gather_by_loop_invariant_index_tiled_fn`` with LX planning
+        and return, for each graph input, the input gate's reasons, the
+        ``served_reads`` of the buffer the planner built for it, and whether the
+        solve placed it in LX. ``pool`` (``arg1_1``) is read at the same
+        addresses on each of the loop's 4 trips."""
+        from torch_spyre._inductor.scratchpad.allocator import (
+            CoOptimizingAllocator,
+            ScratchpadAllocator,
+        )
+
+        tokens, k, experts = 4, 8, 16
+        idx = torch.randint(
+            0, experts, (k,), generator=torch.Generator().manual_seed(0)
+        ).int()
+        pool = (torch.arange(experts * STICK_COLS) % 257 / 64).to(torch.float16)
+        pool = pool.reshape(experts, STICK_COLS)
+        x = (torch.arange(tokens * k * STICK_COLS) % 101 / 64).to(torch.float16)
+        x = x.reshape(tokens, k, STICK_COLS)
+
+        reasons: dict[str, set] = {}
+        built: dict[str, int | None] = {}
+        placed: set[str] = set()
+        orig_reason = ScratchpadAllocator._input_residency_reason
+        orig_cd_build = CoOptimizingAllocator._build_cd_bound_buffers
+        orig_build = ScratchpadAllocator._build_bound_buffers
+        orig_push = ScratchpadAllocator._push_allocation
+
+        def record_reason(self, graph, name, uses, **kwargs):
+            reason = orig_reason(self, graph, name, uses, **kwargs)
+            reasons.setdefault(name, set()).add(reason)
+            return reason
+
+        def recorder(orig):
+            def record_build(self, *args, **kwargs):
+                buffers = orig(self, *args, **kwargs)
+                built.update(
+                    {b.name: getattr(b, "served_reads", None) for b in buffers}
+                )
+                return buffers
+
+            return record_build
+
+        def record_push(self, graph, buffers, *args, **kwargs):
+            placed.update(b.name for b in buffers if b.address is not None)
+            return orig_push(self, graph, buffers, *args, **kwargs)
+
+        torch._dynamo.reset()
+        with (
+            config.patch(lx_planning=True, co_optimizing_lx_planning=co_optimizing),
+            # A cache hit would skip the planner this test inspects.
+            torch._inductor.config.patch(force_disable_caches=True),
+            patch.object(ScratchpadAllocator, "_input_residency_reason", record_reason),
+            # The joint planner builds its buffers here, the placement-only
+            # ladder in _build_bound_buffers.
+            patch.object(
+                CoOptimizingAllocator,
+                "_build_cd_bound_buffers",
+                recorder(orig_cd_build),
+            ),
+            patch.object(
+                ScratchpadAllocator, "_build_bound_buffers", recorder(orig_build)
+            ),
+            patch.object(ScratchpadAllocator, "_push_allocation", record_push),
+        ):
+            compiled = torch.compile(
+                gather_by_loop_invariant_index_tiled_fn,
+                backend="inductor",
+                fullgraph=True,
+                dynamic=False,
+            )
+            out = compiled(x.to(DEVICE_NAME), pool.to(DEVICE_NAME), idx.to(DEVICE_NAME))
+
+        torch.testing.assert_close(
+            out.cpu(),
+            gather_by_loop_invariant_index_tiled_reference(x, pool, idx),
+            atol=0,
+            rtol=0,
+        )
+        # arg1_1 is pool (inputs in call order).
+        self.assertIn("arg1_1", reasons, "the planner never judged pool")
+        return reasons["arg1_1"], built.get("arg1_1"), "arg1_1" in placed
+
+    def test_an_input_read_every_trip_can_reside_in_lx(self):
+        """Where the core division is fixed before LX planning (the placement
+        path), cloning ``pool`` into LX serves a read on every trip after the
+        first. The count gate counts those reads (``served_reads_by_buffer``),
+        not the one flat use, so it no longer refuses ``pool`` as "no consumer
+        reads it from LX"; the buffer the planner builds carries them, and the
+        solve places it in LX (issue #6905)."""
+        reasons, served, placed = self._plan_a_loop_invariant_gather(
+            co_optimizing=False
+        )
+        self.assertNotIn("no consumer reads it from LX", reasons)
+        # One flat use, read on each of the loop's 4 trips, less the clone-in.
+        self.assertEqual(served, 3)
+        self.assertTrue(placed, "pool was admitted but not placed in LX")
+
+    def test_the_co_optimizer_counts_an_input_read_every_trip_flat(self):
+        """The co-optimizing planner chooses each op's core division together
+        with residency, and its cost model under-prices the cores residency can
+        cost (on the device, a loop-invariant matmul weight in LX took the
+        matmul from 32 cores to 8, and ran 82% slower). Until that is fixed it
+        keeps the flat count, so ``pool``'s one use serves no read and stays in
+        HBM. When issue #7373 is fixed, this becomes the placement path's
+        test."""
+        # TODO(#7373): once the co-optimizer prices lost cores, it uses the
+        # served count, and this asserts what the placement test does.
+        reasons, served, placed = self._plan_a_loop_invariant_gather(co_optimizing=True)
+        self.assertIn("no consumer reads it from LX", reasons)
+        # A refused input gets no clone, so the planner builds no buffer for it.
+        self.assertIsNone(served)
+        self.assertFalse(placed)
+
     def test_cat_in_body_read_through_restickify(self):
         """A cat inside the body whose output a later pass reads in another
         layout (here transposed, for the matmul) must read the slices the cat
