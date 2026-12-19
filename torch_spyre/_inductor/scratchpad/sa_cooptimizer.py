@@ -1625,7 +1625,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
             for edge in c.parents():
                 p_name = edge.parent.name
                 # A parent outside the solver's set is skipped, not asserted:
-                # ``_build_cd_bound_buffers`` connects every read, so graph
+                # ``Builder.build`` connects every read, so graph
                 # inputs, constants and extern outputs appear here. The edge
                 # only gates a child's division against reading the parent from
                 # LX, and a buffer the solver does not own is never LX-resident.

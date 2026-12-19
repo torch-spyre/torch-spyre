@@ -85,6 +85,7 @@ from torch_spyre._inductor.loop_node import LoopMember
 from torch_spyre._inductor.loop_node import LoopCarryRecord
 from torch_spyre._inductor.pass_utils import copy_op_metadata, device_coordinates
 from torch_spyre._inductor.pass_utils import PerCoreView, SchedNodeArg, op_read_writes
+from torch_spyre._inductor.optimizer.builder import Builder
 from torch_spyre._inductor.scratchpad import allocator as allocator_module
 from torch_spyre._inductor.scratchpad import coarse_tiling as coarse_tiling_module
 from torch_spyre._inductor.scratchpad import lx_relayout
@@ -4366,19 +4367,20 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                 graph, division_is_fixed=False, program=program
             )
             allocator._validated_drain_plans = plans
-            built = allocator._build_cd_bound_buffers(
+            built = Builder().build_pass(
                 graph,
-                {},
-                allocator_module._DivisionMap(divisions, set()),
                 program=program,
+                planner=allocator,
+                in_place={},
+                division_map=allocator_module._DivisionMap(divisions, set()),
             )
-            solver = allocator.layout_planning(graph_of(built, allocator.size))
+            solver = allocator.layout_planning(built)
             solved = {b.name: b for b in solver.plan_layout()}
             # commit_divisions would record the committed ownership here.
             for op in graph.operations:
                 op.iteration_space_ownership = object()
             allocator._push_allocation(graph, list(solved.values()), [])
-        return plans, {b.name: b for b in built}, solved, editor_cls
+        return plans, {b.name: b for b in built.boxes}, solved, editor_cls
 
     def test_carry_read_gate_decides_whether_the_post_loop_drain_is_emitted(self):
         """A drained carry under the carry-read gate: resident only if readers agree.
@@ -4819,7 +4821,7 @@ class TestCarryWriterEdges(unittest.TestCase):
         return op
 
     def _carry_edges(self):
-        """The carry edges ``_build_cd_bound_buffers`` would build."""
+        """The carry edges ``Builder.build`` would build."""
         apply_loop_carries(self.graph)
         op_by_name = {op.get_name(): op for op in self.graph.operations}
         update_edge = self.allocator._loop_carry_update_edge(

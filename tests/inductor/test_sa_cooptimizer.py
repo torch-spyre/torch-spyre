@@ -1983,7 +1983,7 @@ class ReorderSweepTest(TestCase):
 class ForeignParentTest(TestCase):
     """``parents`` naming buffers the solver does not own.
 
-    ``_build_cd_bound_buffers`` connects ``info["op_inputs"]`` without
+    ``Builder.build`` connects ``info["op_inputs"]`` without
     intersecting the solver's buffer set, so graph inputs, constants and extern
     outputs land there on a real compile. This used to assert, which made the
     joint path unusable on 10 of the 11 corpus graphs.
