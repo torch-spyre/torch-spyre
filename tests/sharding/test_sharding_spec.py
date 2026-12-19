@@ -490,9 +490,48 @@ def test_wrapper_unusable_mode_skips_only_when_not_promoted(
             wrapper(mode="EMUL1p5", shards=16, tmp_path=tmp_path)
 
 
+@pytest.mark.parametrize(
+    ("promoted", "outcomes", "probes", "want"),
+    [
+        (True, [(False, "busy"), (True, "")], 2, (True, "")),
+        (True, [(False, "busy"), (False, "still busy")], 2, (False, "still busy")),
+        (True, [(True, "")], 1, (True, "")),
+        (
+            True,
+            [(False, "device probe timed out")],
+            1,
+            (False, "device probe timed out"),
+        ),
+        (False, [(False, "busy")], 1, (False, "busy")),
+    ],
+)
+def test_mode_usable_retries_only_a_promoted_session(
+    monkeypatch, promoted, outcomes, probes, want
+):
+    """A failed probe is retried once, in a promoted session, unless a timeout."""
+    import device_env
+
+    monkeypatch.setattr(device_env, "_probe_cache", {})
+    monkeypatch.setattr(device_env, "_PROBE_RETRY_PAUSE_SECONDS", 0)
+    monkeypatch.setattr(device_env, "_promoted_to_emulation", promoted)
+    pending = list(outcomes)
+    calls = []
+
+    def _probe(mode_env, shards):
+        calls.append(shards)
+        return pending.pop(0)
+
+    monkeypatch.setattr(device_env, "_run_probe", _probe)
+    mode_env = {"FLEX_DEVICE": "EMUL1p5"}
+    assert device_env.mode_usable(mode_env, 8) == want
+    assert len(calls) == probes
+    assert device_env.mode_usable(mode_env, 8) == want
+    assert len(calls) == probes
+
+
 @pytest.mark.parametrize("promoted", [False, True])
 def test_collection_finish_sorts_wrappers_first_only_when_promoted(
-    monkeypatch, promoted
+    monkeypatch, promoted, request
 ):
     """The wrapper-first ordering must survive collection-time reordering.
 
@@ -504,7 +543,14 @@ def test_collection_finish_sorts_wrappers_first_only_when_promoted(
     (the file's own collection order already puts the wrapper first, so
     a real collection cannot show the sort working).
     """
-    import conftest as sharding_conftest
+    # Not `import conftest`: pytest removes sys.modules["conftest"] before
+    # loading each non-package conftest, so the name resolves to whichever
+    # conftest was imported last — this directory's only while nothing
+    # else has loaded one. The plugin manager holds the module under its
+    # own path key, which is this exact file.
+    sharding_conftest = request.config.pluginmanager.get_plugin(
+        str(Path(__file__).with_name("conftest.py"))
+    )
     import device_env
 
     class _Item:
@@ -531,6 +577,87 @@ def test_collection_finish_sorts_wrappers_first_only_when_promoted(
         assert session.items == [wrapper, device]
     else:
         assert session.items == [device, wrapper]
+
+
+@pytest.mark.parametrize(
+    "early",
+    [
+        "shouldfail",
+        "shouldstop",
+        "interrupted",
+    ],
+)
+def test_sessionfinish_returns_before_the_verdict_on_early_stop(
+    monkeypatch, request, early
+):
+    """An early-stopped session is not judged at all (PR #7120).
+
+    A Ctrl-C during the first owed child of a promoted run leaves no
+    call-phase report, so the base coverage verdict would look like
+    "nothing executed": it would run the lazy vf_capable probe (up to
+    180 s, possibly against the card the run was interrupted over) and
+    could fail the session — turning pytest's interrupted exit code
+    into TESTS_FAILED. The hook therefore returns before the verdict,
+    whatever the promoted state.
+    """
+    import types
+
+    sharding_conftest = request.config.pluginmanager.get_plugin(
+        str(Path(__file__).with_name("conftest.py"))
+    )
+
+    def _must_not_run(**kwargs):
+        raise AssertionError("device_coverage_verdict must not run on early stop")
+
+    monkeypatch.setattr(sharding_conftest, "device_coverage_verdict", _must_not_run)
+
+    session = types.SimpleNamespace(
+        config=types.SimpleNamespace(
+            option=types.SimpleNamespace(collectonly=False),
+            pluginmanager=None,
+        ),
+        shouldfail=None,
+        shouldstop=None,
+    )
+    exitstatus = pytest.ExitCode.TESTS_FAILED
+    if early == "shouldfail":
+        session.shouldfail = "1 failure"
+    elif early == "shouldstop":
+        session.shouldstop = "interrupted"
+    else:
+        exitstatus = pytest.ExitCode.INTERRUPTED
+
+    # Returns (no verdict, no banner, no exit-status rewrite); a raise or
+    # an exitstatus assignment would fail the test.
+    sharding_conftest.pytest_sessionfinish(session, exitstatus)
+    assert not hasattr(session, "exitstatus")
+
+
+def test_sessionfinish_reaches_the_verdict_without_an_early_stop(monkeypatch, request):
+    """The early return is conditional: a normal session is judged."""
+    import types
+
+    sharding_conftest = request.config.pluginmanager.get_plugin(
+        str(Path(__file__).with_name("conftest.py"))
+    )
+    calls = []
+
+    def _record(**kwargs):
+        calls.append(kwargs)
+        return "pass", None
+
+    monkeypatch.setattr(sharding_conftest, "device_coverage_verdict", _record)
+
+    session = types.SimpleNamespace(
+        config=types.SimpleNamespace(
+            option=types.SimpleNamespace(collectonly=False),
+            pluginmanager=None,
+        ),
+        shouldfail=None,
+        shouldstop=None,
+    )
+    sharding_conftest.pytest_sessionfinish(session, pytest.ExitCode.OK)
+    assert calls
 
 
 def test_session_is_sharding_only():
