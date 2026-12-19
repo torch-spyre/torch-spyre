@@ -72,9 +72,8 @@ from torch_spyre._C import NativePermutationLayoutSolver
 from torch_spyre._inductor.wsr.enumerate_tilings import TilingSpace
 
 from cooptimization_capture_loader import load_captures
+from torch_spyre._inductor.optimizer.graph import BufferType, CoreDivisionBuffer
 from torch_spyre._inductor.scratchpad.plan_solver import (
-    BufferType,
-    CoreDivisionBuffer,
     RelayoutCharge,
     cost_expr_record,
 )

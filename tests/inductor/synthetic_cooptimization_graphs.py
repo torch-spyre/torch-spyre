@@ -52,10 +52,7 @@ structure the captures under-cover:
 from __future__ import annotations
 
 from cooptimization_capture_loader import CapturedGraph
-from torch_spyre._inductor.scratchpad.plan_solver import (
-    BufferType,
-    CoreDivisionBuffer,
-)
+from torch_spyre._inductor.optimizer.graph import BufferType, CoreDivisionBuffer
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 
 _SIZE = 65536  # bytes; a plausible per-buffer footprint (mirrors capture scale)

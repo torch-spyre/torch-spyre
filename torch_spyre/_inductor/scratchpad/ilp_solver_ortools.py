@@ -149,14 +149,17 @@ from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
     lower_cost_with_tables,
 )
 from torch_spyre._inductor.scratchpad.lx_relayout import ChosenRelayout
-from torch_spyre._inductor.optimizer.graph import Box, SpyreOptimizationGraph
-from torch_spyre._inductor.scratchpad.plan_solver import (
-    CoreDivisionBuffer,
+from torch_spyre._inductor.optimizer.graph import (
+    Box,
+    BufferType,
     ceil_div,
+    CoreDivisionBuffer,
+    SpyreOptimizationGraph,
+)
+from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionLayoutSolver,
     RelayoutCopyBuffer,
     SolveError,
-    BufferType,
     _check_in_place_relationships,
 )
 from torch_spyre._inductor import config, timing_recorder

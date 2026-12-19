@@ -65,8 +65,8 @@ from torch_spyre._inductor.scratchpad.coarse_tiling import (
     splits_on_tile,
 )
 from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
+from torch_spyre._inductor.optimizer.graph import CoreDivisionBuffer
 from torch_spyre._inductor.scratchpad.plan_solver import (
-    CoreDivisionBuffer,
     RelayoutCopyBuffer,
     relayout_copy_name,
 )

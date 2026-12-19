@@ -144,9 +144,7 @@ class CandidateDivisionTest(TestCase):
         6/5 when the menu holds only that tiling, and ``1 + padding / 10`` over
         the buffer's padding symbol when the solve still chooses."""
         from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-        from torch_spyre._inductor.scratchpad.plan_solver import (
-            CoreDivisionBuffer,
-        )
+        from torch_spyre._inductor.optimizer.graph import CoreDivisionBuffer
         from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
 
         row = sympy.Symbol("row", integer=True, positive=True)

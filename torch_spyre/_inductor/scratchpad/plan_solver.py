@@ -14,265 +14,27 @@
 
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Optional, TYPE_CHECKING
 from abc import ABC, abstractmethod
-import itertools
-import math
 import sympy
 from torch_spyre._inductor.logging_utils import get_inductor_logger
-from torch_spyre._inductor.optimizer.graph import Box, SpyreOptimizationGraph
-from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling, TileSpec
-
-from enum import Enum
+from torch_spyre._inductor.optimizer.graph import (
+    Box,
+    CoreDivisionBuffer,
+    division_symbol,
+    SpyreOptimizationGraph,
+)
+from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 
 if TYPE_CHECKING:
-    from torch_spyre._inductor.scratchpad.coarse_tiling import TileReads
-    from torch_spyre._inductor.work_division import (
-        OpSplitSpace,
-        ResidencyEdge,
-    )
-    from torch_spyre._inductor.scratchpad.lx_relayout import (
-        ChosenRelayout,
-        RelayoutCandidate,
-    )
+    from torch_spyre._inductor.scratchpad.lx_relayout import RelayoutCandidate
 
 logger = get_inductor_logger("scratchpad.plan_solver")
 
 
 class SolveError(Exception):
     """Raised when a solver is unable to find a solution"""
-
-
-class BufferType(Enum):
-    Intermediate = 0
-    Input = 1
-    Output = 2
-
-
-def ceil_div(a: int, b: int) -> int:
-    """Integer ceiling division. Used wherever a footprint is divided down by a
-    core count, so every such site rounds identically (no float intermediate)."""
-    return -(-a // b)
-
-
-@dataclass
-class CoreDivisionBuffer(Box):
-    """A :class:`Box` carrying the joint core-division metadata
-
-    The placement-only solvers (first-fit/best-fit) never look at these
-    fields, so they stay on this subclass rather than the shared base.
-    """
-
-    core_divisions: list[CoreDivisionAndTiling] = field(default_factory=list)
-    # Producer buffer names; defines the producer->consumer edges for matching.
-    parents: list[str] = field(default_factory=list[str])
-    # parent_buf_name -> (parent_div_idx, this_div_idx) pairs that induce the
-    # *same per-core slicing of the parent*, precomputed by the allocator via
-    # ``_per_core_view_on_buf`` (physical device-dim view equality, correct
-    # across reductions/reshapes). These are the sole slicing-match predicate;
-    # an absent/empty entry means no compatible division, so the gate forbids
-    # the merge/residency across that edge.
-    cd_parent_matches: dict[str, list[tuple[int, int]]] = field(default_factory=dict)
-    # parent_buf_name -> priced ``RelayoutCandidate`` records for the division
-    # pairs where the parent could stay LX-resident by RELAYING OUT to this
-    # consumer's slicing: the two views differ but are relayout-compatible (a
-    # permutation), priced by the fitted relayout law. Sibling of
-    # ``cd_parent_matches`` (which holds the free, equal-view pairs); populated
-    # only for a solver whose ``decides_lx_relayouts()`` holds, for its
-    # relayout decision variables. The record carries the views, core count,
-    # group and price, so the solver and the commit path never re-derive them.
-    cd_parent_relayouts: dict[str, list["RelayoutCandidate"]] = field(
-        default_factory=dict
-    )
-    # The same relation per candidate rather than per pair: one edge per divided
-    # producer this buffer reads, keyed as ``cd_parent_matches`` is. A solver
-    # that generates divisions asks these instead of indexing the table, and
-    # constructs the division on the other end of an edge by inverting the view.
-    # Empty where the allocator has not built them (they need the live ops).
-    residency_edges: dict[str, "ResidencyEdge"] = field(default_factory=dict)
-    # This buffer's producing op's legal divisions as a space to move in --
-    # ``core_divisions`` without materializing it. ``None`` where the allocator
-    # built none (see ``allocator._DivisionMap``).
-    division_space: Optional["OpSplitSpace"] = None
-    # Index of this buffer's producing operation in ``graph.operations``, which
-    # is what a coarse-tiling *run* is measured over: a group has to occupy one
-    # contiguous stretch of that list, and buffer order is not operation order
-    # (input clones are prepended, and an operation producing no solver buffer
-    # has no index at all). ``None`` where there is no producing operation -- an
-    # input clone -- or where the caller does not supply one, which is what a
-    # solver reads as "operation order is unknown here, so no tiling may span
-    # more than nothing".
-    op_position: Optional[int] = None
-    # Parent name -> whether this buffer's op reads that computed parent tile
-    # by tile under a pair of specs; a pair it does not breaks a run there
-    # (``derive_tiling_groups``). Filled only where the solver chooses tilings.
-    tile_reads: dict[str, "TileReads"] = field(default_factory=dict)
-    chosen_division: Optional[int] = None
-    # Solver-chosen relayouts feeding this consumer: parent_buf_name -> the
-    # fired candidate with the destination address (bytes) of the group's copy
-    # (:class:`RelayoutCopyBuffer`). Written back by the solver when this
-    # consumer reads the parent through a resident copy. Every consumer served
-    # by one copy carries the same address; the commit path materializes one
-    # plan per fired group (``FiredRelayoutGroup.from_chosen``).
-    chosen_relayouts: dict[str, "ChosenRelayout"] = field(default_factory=dict)
-    boundary: BufferType = BufferType.Intermediate
-    # Tiling -> device bytes of one tile, for each tiling of this buffer's op
-    # whose count does not divide the range it tiles (#741 stage 2): every tile
-    # is ``ceil(extent / count)`` long, so ``size / count`` would understate
-    # it. Filled by the allocator from the predicted tile layout; a tiling it
-    # does not hold divides ``size``.
-    tile_sizes: dict[TileSpec, int] = field(default_factory=dict)
-    # Output range -> (its extent, the device extent of the dim it tiles), for
-    # each output range some tiling of this buffer's op divides unevenly (#741
-    # stage 2). The last tile runs into padding, so the op computes and writes
-    # ``count * ceil(extent / count)`` along that dim, not the device extent
-    # (:meth:`padded_extent`). Filled by the allocator.
-    padded_extents: dict[int, tuple[int, int]] = field(default_factory=dict)
-
-    def padded_extent(self, host_dim: int, tiling: TileSpec) -> int:
-        """How far ``tiling`` makes this buffer's op run along the device dim
-        that output range ``host_dim`` tiles: the device extent, or the
-        padded one when ``tiling`` divides the range unevenly into more. An
-        untiled or evenly tiled range stays inside the device extent, which
-        already holds the range."""
-        extent, device = self.padded_extents[host_dim]
-        count = tiling.count_for((host_dim, False))
-        return max(device, count * ceil_div(extent, count))
-
-    def padding(self, host_dim: int, tiling: TileSpec) -> int:
-        """How far :meth:`padded_extent` runs past the device extent: 0 unless
-        ``tiling`` divides output range ``host_dim`` unevenly, and then less
-        than the tile count, since ``count * ceil(extent / count) < extent +
-        count`` and the device extent holds the range. The cost model's symbol
-        (:attr:`sym_paddings`) is this rather than the padded extent. That was
-        chosen for the bound, when CP-SAT multiplied solver variables and a
-        product over the padded extent of a long dim passed its integer bound;
-        the table lowering computes the term in floating point before the
-        solve and needs no such bound."""
-        _, device = self.padded_extents[host_dim]
-        return self.padded_extent(host_dim, tiling) - device
-
-    def padded_size(self, tiling: TileSpec) -> int:
-        """Bytes of this buffer once ``tiling`` has run its op: :attr:`size`
-        grown along each dim the tiling pads (:meth:`padded_extent` over the
-        device extent), rounded up. An uneven tiling pads the full buffer
-        (``padded_full_device_layout``), so the copy op that fills it from the
-        tiles moves this many bytes; a consumer that reads it reads only its
-        own extent, :attr:`size`."""
-        size = self.size
-        for dim, (_, device) in self.padded_extents.items():
-            padded = self.padded_extent(dim, tiling)
-            if padded != device:
-                size = ceil_div(size * padded, device)
-        return size
-
-    def per_core_size(self, division: int) -> int:
-        """Bytes per core after output partitioning and output tiling.
-
-        Reduction splits retain a full output part.
-        """
-        cd = self.core_divisions[division]
-        if cd.tiling in self.tile_sizes:
-            return ceil_div(self.tile_sizes[cd.tiling], cd.output_partition)
-        return ceil_div(self.size, cd.output_partition * cd.tiling.output_tile_count)
-
-    @property
-    def min_footprint(self) -> int:
-        """Smallest :meth:`per_core_size` any candidate division allows. With no
-        candidates there is nothing to divide by, so it falls back to ``size``
-        (the placement-only case ``_wrap`` also dispatches on)."""
-        if not self.core_divisions:
-            return self.size
-        return min(self.per_core_size(i) for i in range(len(self.core_divisions)))
-
-    @property
-    def sym_cores(self) -> sympy.Symbol:
-        return math.prod(self.sym_core_divs.values())
-
-    @property
-    def sym_division(self) -> sympy.Symbol:
-        """The chosen index into ``core_divisions`` as an objective unknown.
-
-        The per-axis split symbols (:attr:`sym_core_divs`) carry the division's
-        *shape* into the cost model; this carries its *identity*, for terms that
-        are tables over candidates rather than functions of the splits - the
-        relayout price (:meth:`RelayoutCopyBuffer.cost_term`) is one. Engines
-        bind it to their division variable (CP-SAT) or to the chosen index (the
-        annealer's ``chosen``)."""
-        return division_symbol(self.name)
-
-    @property
-    def sym_core_divs(self) -> dict[sympy.Symbol, sympy.Symbol]:
-        """Symbolic stand-in for a chosen ``op_it_space_splits``: one symbol per
-        stride coefficient seen across this buffer's candidate divisions, so the
-        cost model can carry an undecided split as an unknown rather than a
-        concrete value."""
-        core_divs = self.core_divisions
-
-        def unique(args):
-            d = dict.fromkeys(args)
-            return list(d)
-
-        keys = unique(itertools.chain.from_iterable(cd.splits for cd in core_divs))
-
-        return {
-            key: sympy.Symbol(f"split_{self.name}_{key}", integer=True, positive=True)
-            for key in keys
-        }
-
-    @property
-    def sym_tile_counts(self) -> dict[tuple[int, bool], sympy.Symbol]:
-        """Symbolic stand-in for a chosen ``tiling``, the coarse-tiling sibling
-        of :attr:`sym_core_divs`: one symbol per tiled axis (a
-        ``(host_dim, is_reduction)`` pair) seen across this buffer's candidate
-        divisions, bound to that candidate's count on the axis, 1 where it
-        leaves the axis untiled. Keyed on the axis rather than the nesting level, so the
-        symbols do not depend on how a candidate orders its levels -- the cost
-        of a nest (a product of per-level trip counts) does not either. Empty
-        while no candidate is tiled.
-
-        The SA co-optimizer generates its tilings from :attr:`division_space`
-        instead of listing them as candidates, so every output dim that space
-        may tile is declared too."""
-        keys = dict.fromkeys(
-            (axis.host_dim, axis.is_reduction)
-            for cd in self.core_divisions
-            for axis in cd.tiling.axes
-        )
-        space = self.division_space
-        if space is not None and space.tiling is not None:
-            keys.update(dict.fromkeys((dim, False) for dim in space.tiling.output_dims))
-        return {
-            (dim, is_red): sympy.Symbol(
-                f"tile_{self.name}_{'r' if is_red else 'o'}{dim}",
-                integer=True,
-                positive=True,
-            )
-            # keys is an ordered set of (dim, is_red) tuples (dict.fromkeys).
-            for (dim, is_red) in keys  # NOSONAR
-        }
-
-    @property
-    def sym_paddings(self) -> dict[int, sympy.Symbol]:
-        """Symbolic stand-in for :meth:`padding` under the chosen division: one
-        symbol per output range in :attr:`padded_extents`, bound like the tile
-        counts (:attr:`sym_tile_counts`) are. The cost model scales the op's
-        output work by ``1 + padding / device extent``."""
-        return {
-            dim: sympy.Symbol(
-                f"padding_{self.name}_o{dim}", integer=True, nonnegative=True
-            )
-            for dim in self.padded_extents
-        }
-
-
-def division_symbol(buffer_name: str) -> sympy.Symbol:
-    """The objective symbol for ``buffer_name``'s chosen division index (see
-    :attr:`CoreDivisionBuffer.sym_division`). One constructor so a term built
-    from a buffer's *name* (a relayout copy pricing its source) and the
-    engine's binding built from the buffer agree on name and assumptions."""
-    return sympy.Symbol(f"division_{buffer_name}", integer=True, nonnegative=True)
 
 
 class RelayoutCharge(sympy.Function):

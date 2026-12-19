@@ -97,10 +97,8 @@ from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
     FirstFitLayoutSolver,
 )
 from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
-from torch_spyre._inductor.scratchpad.plan_solver import (
-    CoreDivisionBuffer,
-    CoreDivisionLayoutSolver,
-)
+from torch_spyre._inductor.optimizer.graph import CoreDivisionBuffer
+from torch_spyre._inductor.scratchpad.plan_solver import CoreDivisionLayoutSolver
 from torch_spyre._inductor.optimizer.tiling import (
     CoreDivisionAndTiling,
     TileAxis,

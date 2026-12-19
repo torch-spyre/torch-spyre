@@ -27,8 +27,8 @@ from torch_spyre._inductor.dump_common import emit_json_line
 from torch_spyre._inductor.pass_utils import PerCoreView
 from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
 from torch_spyre._inductor.scratchpad.lx_relayout import RelayoutCandidate
+from torch_spyre._inductor.optimizer.graph import CoreDivisionBuffer
 from torch_spyre._inductor.scratchpad.plan_solver import (
-    CoreDivisionBuffer,
     RelayoutCharge,
     cost_expr_record,
     solved_bindings,

@@ -93,14 +93,17 @@ from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
     FirstFitLayoutSolver,
 )
 from torch_spyre._inductor.scratchpad.simulated_annealing import SolverToPermutation
-from torch_spyre._inductor.optimizer.graph import Box, SpyreOptimizationGraph
-from torch_spyre._inductor.scratchpad.plan_solver import (
+from torch_spyre._inductor.optimizer.graph import (
+    Box,
     BufferType,
+    ceil_div,
     CoreDivisionBuffer,
+    SpyreOptimizationGraph,
+)
+from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionLayoutSolver,
     RelayoutCharge,
     RelayoutCopyBuffer,
-    ceil_div,
 )
 from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.scratchpad.lx_relayout import ChosenRelayout

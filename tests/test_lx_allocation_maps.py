@@ -187,12 +187,11 @@ import torch
 from torch_spyre._inductor.optimizer.tiling import (
     CoreDivisionAndTiling, TileAxis, TileSpec,
 )
-from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
+from torch_spyre._inductor.optimizer.graph import (
+    BufferType, CoreDivisionBuffer, SpyreOptimizationGraph,
+)
 from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
 from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
-from torch_spyre._inductor.scratchpad.plan_solver import (
-    BufferType, CoreDivisionBuffer,
-)
 
 import sitecustomize
 import _spyre_allocation_capture as hook

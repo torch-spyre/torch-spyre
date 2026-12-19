@@ -2220,7 +2220,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         consumer name it as an in-place parent, with the merge gate populated
         (issue #3212). Mirrors the placement-path test above on the joint builder."""
         from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-        from torch_spyre._inductor.scratchpad.plan_solver import BufferType
+        from torch_spyre._inductor.optimizer.graph import BufferType
 
         x = self.rand_device((64, 1024))
 

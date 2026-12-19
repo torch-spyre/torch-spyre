@@ -112,10 +112,7 @@ from torch_spyre._inductor.scratchpad.coarse_tiling import (
     tile_spec_to_dim_hints,
     try_resolve_tile_axis_loop_vars,
 )
-from torch_spyre._inductor.scratchpad.plan_solver import (
-    CoreDivisionBuffer,
-    ceil_div,
-)
+from torch_spyre._inductor.optimizer.graph import ceil_div, CoreDivisionBuffer
 from torch_spyre._inductor.optimizer.tiling import (
     CoreDivisionAndTiling,
     TileAxis,
@@ -7063,9 +7060,7 @@ class TestPredictFrame(unittest.TestCase):
             _uneven_padded_extents,
             _uneven_tile_sizes,
         )
-        from torch_spyre._inductor.scratchpad.plan_solver import (
-            CoreDivisionBuffer,
-        )
+        from torch_spyre._inductor.optimizer.graph import CoreDivisionBuffer
         from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 
         op = self._reading_rows((10, 64), held=12, name="sized")
