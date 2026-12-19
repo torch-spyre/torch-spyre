@@ -26,6 +26,9 @@ from typing import TYPE_CHECKING, Any
 from sympy import Expr, Symbol, divisors
 from torch._inductor.ir import ComputedBuffer
 
+from torch_spyre._inductor import config
+from torch_spyre._inductor.constants import TOPK_MAX_K_PER_CORE
+from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.optimizer.division_frame import (
     ConstraintResult,
     DivisionFrame,
@@ -33,7 +36,7 @@ from torch_spyre._inductor.optimizer.division_frame import (
 )
 from torch_spyre._inductor.optimizer.flags import PortFact, Restriction
 from torch_spyre._inductor.optimizer.hardware import SPYRE_V1, OpFactory
-from torch_spyre._inductor.optimizer.nodes import ComputeNode, OpNode, known
+from torch_spyre._inductor.optimizer.nodes import ComputeNode, OpNode, TopKNode, known
 from torch_spyre._inductor.optimizer.steps import Restickify
 from torch_spyre._inductor.pass_utils import concretize_expr
 
@@ -172,10 +175,62 @@ def indirect_access_split_domains(
     return ConstraintResult(allowed_splits=allowed)
 
 
+def legal_topk_k_splits(k: int) -> frozenset[int]:
+    """Core counts that split ``k`` topk results with at most four per core.
+
+    Shared by the topk and keep_by_index constraints and by ``spyre_topk``,
+    which pads an unsplittable search dim up to a size this accepts.
+    """
+    return frozenset(
+        split
+        for split in divisors(k)
+        if split <= config.sencores and k // split <= TOPK_MAX_K_PER_CORE
+    )
+
+
+def _topk_output_k_var(frame: DivisionFrame) -> Symbol | None:
+    """Return TopK k var, absent from every input index expression."""
+    input_vars = {
+        var
+        for td in frame.input_tds
+        for var in td.dep.index.free_symbols
+        if isinstance(var, Symbol)
+    }
+    output_vars = {
+        var for var in frame.output_td.dep.index.free_symbols if isinstance(var, Symbol)
+    }
+    candidates = output_vars - input_vars
+    return next(iter(candidates)) if len(candidates) == 1 else None
+
+
+def topk_split_domains(node: TopKNode, frame: DivisionFrame) -> ConstraintResult:
+    """Restrict TopK K-splits to factors within the per-core result limit.
+
+    The reduction/search axes stay unsplit. Expose every divisor of the output
+    K axis that fits within ``SENCORES`` and leaves at most
+    ``TOPK_MAX_K_PER_CORE`` results per core.
+    """
+    allowed_splits = {var: frozenset({1}) for var in frame.reduction_vars}
+    k_var = _topk_output_k_var(frame)
+    if k_var is None:
+        return ConstraintResult(allowed_splits=allowed_splits)
+
+    k_size = concretize_expr(frame.it_space[k_var])
+    legal_k_splits = legal_topk_k_splits(k_size)
+    if not legal_k_splits:
+        raise Unsupported(
+            f"topk(k={k_size}): no divisor within {config.sencores} cores gives "
+            f"k_per_core <= {TOPK_MAX_K_PER_CORE}."
+        )
+    allowed_splits[k_var] = legal_k_splits
+    return ConstraintResult(allowed_splits=allowed_splits)
+
+
 SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.PADDED_REDUCTION_UNSPLIT: coordinate_mask_blocked_vars,
     Restriction.ENCODED_K_UNSPLIT: qfp8wt_matmul_k_split_domains,
     Restriction.QFP8WT_UNSPLIT: qfp8wt_split_domains,
+    Restriction.TOPK_SPLITS: topk_split_domains,
     Restriction.INDIRECT_ACCESS: indirect_access_split_domains,
 }
 

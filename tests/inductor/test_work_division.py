@@ -106,7 +106,12 @@ from torch_spyre._inductor.scratchpad.plan_solver import CoreDivisionLayoutSolve
 from torch_spyre._inductor.optimizer import rules as rules_module
 from torch_spyre._inductor.optimizer.flags import Restriction
 from torch_spyre._inductor.optimizer.hardware import SPYRE_V1, OpFactory
-from torch_spyre._inductor.optimizer.nodes import ComputeNode, MatmulNode, OpaqueNode
+from torch_spyre._inductor.optimizer.nodes import (
+    ComputeNode,
+    MatmulNode,
+    OpaqueNode,
+    TopKNode,
+)
 from torch_spyre._inductor.optimizer.steps import Restickify
 from torch_spyre._inductor.optimizer.tiling import (
     CoreDivisionAndTiling,
@@ -168,7 +173,6 @@ from torch_spyre._inductor.work_division_constraints import (
     padded_pool_spatial_blocked_vars,
     reduction_window_blocked_vars,
     restickify_padding_blocked_vars,
-    topk_split_domains,
 )
 from torch_spyre._inductor.wsr.enumerate_tilings import (
     TilingSpace,
@@ -6103,17 +6107,42 @@ class TestTopKConstraints(unittest.TestCase):
         )
         input_td = _tensor_dep("input", (16,), (search,))
         output_td = _tensor_dep("output", (8,), (k,))
-        result = topk_split_domains(
-            _make_context(
-                op,
-                output_td,
-                input_tds=[input_td],
-                it_space={k: 8, search: 16},
-                reduction_vars=[search],
-            )
+        ctx = _make_context(
+            op,
+            output_td,
+            input_tds=[input_td],
+            it_space={k: 8, search: 16},
+            reduction_vars=[search],
         )
+        self.assertIs(type(rules_module.node_for_op(op)), TopKNode)
+        result = _rule_result(Restriction.TOPK_SPLITS, ctx)
         self.assertEqual(result.allowed_splits[search], frozenset({1}))
         self.assertEqual(result.allowed_splits[k], frozenset({2, 4, 8}))
+
+    def test_topk_with_no_legal_k_split_raises_as_before(self):
+        k, search = _isym("k"), _isym("search")
+        op = _computed_buffer(
+            (37, 16),
+            reduction_type="topkindex",
+            reduction_ranges=(search,),
+        )
+        ctx = _make_context(
+            op,
+            _tensor_dep("output", (37,), (k,)),
+            input_tds=[_tensor_dep("input", (16,), (search,))],
+            it_space={k: 37, search: 16},
+            reduction_vars=[search],
+        )
+        with self.assertRaisesRegex(Unsupported, r"topk\(k=37\): no divisor within"):
+            _rule_result(Restriction.TOPK_SPLITS, ctx)
+
+    def test_other_reductions_carry_no_topk_rule(self):
+        search = _isym("search")
+        op = _computed_buffer((8, 16), reduction_type="sum", reduction_ranges=(search,))
+        node = rules_module.node_for_op(op)
+        self.assertIs(type(node), ComputeNode)
+        self.assertNotIn(Restriction.TOPK_SPLITS, type(node).RESTRICTIONS)
+        self.assertIn(Restriction.TOPK_SPLITS, TopKNode.RESTRICTIONS)
 
     def test_default_planner_uses_largest_allowed_k_split(self):
         k, search = _isym("k"), _isym("search")
