@@ -36,7 +36,13 @@ from torch_spyre._inductor.optimizer.division_frame import (
 )
 from torch_spyre._inductor.optimizer.flags import PortFact, Restriction
 from torch_spyre._inductor.optimizer.hardware import SPYRE_V1, OpFactory
-from torch_spyre._inductor.optimizer.nodes import ComputeNode, OpNode, TopKNode, known
+from torch_spyre._inductor.optimizer.nodes import (
+    ComputeNode,
+    OpNode,
+    ScanNode,
+    TopKNode,
+    known,
+)
 from torch_spyre._inductor.optimizer.steps import Restickify
 from torch_spyre._inductor.pass_utils import concretize_expr
 
@@ -226,11 +232,31 @@ def topk_split_domains(node: TopKNode, frame: DivisionFrame) -> ConstraintResult
     return ConstraintResult(allowed_splits=allowed_splits)
 
 
+def scan_split_domains(node: ScanNode, frame: DivisionFrame) -> ConstraintResult:
+    """Keep the scanned dim of an ``ir.Scan`` whole on one core.
+
+    A prefix scan carries state along its dim, and the backend does not combine
+    partial scans across cores. The scan var is present in the output index, so
+    it is not in ``frame.reduction_vars`` (the set ``topk_split_domains`` pins);
+    ``find_scan_var`` names it directly, when the node is made.
+    """
+    sym = known(node.scan_var)
+    if sym is None:
+        return ConstraintResult()
+    if sym not in frame.it_space:
+        raise Unsupported(
+            f"{node.name} (scan): scan symbol {sym} is not in the "
+            f"iteration space {list(frame.it_space)}"
+        )
+    return ConstraintResult(allowed_splits={sym: frozenset({1})})
+
+
 SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.PADDED_REDUCTION_UNSPLIT: coordinate_mask_blocked_vars,
     Restriction.ENCODED_K_UNSPLIT: qfp8wt_matmul_k_split_domains,
     Restriction.QFP8WT_UNSPLIT: qfp8wt_split_domains,
     Restriction.TOPK_SPLITS: topk_split_domains,
+    Restriction.SCAN_AXIS_UNSPLIT: scan_split_domains,
     Restriction.INDIRECT_ACCESS: indirect_access_split_domains,
 }
 

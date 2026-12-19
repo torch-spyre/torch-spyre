@@ -25,8 +25,10 @@ from torch_spyre._inductor.constants import BATCH_MATMUL_FP8_OP, BATCH_MATMUL_OP
 from torch_spyre._inductor.optimizer.flags import Restriction
 from torch_spyre._inductor.optimizer.graph import Box
 from torch_spyre._inductor.pass_utils import (
+    find_scan_var,
     indirect_forbidden_split_syms,
     indirect_index_entry_stick_sizes,
+    is_scan,
     is_topk,
 )
 
@@ -137,6 +139,30 @@ class TopKNode(ComputeNode):
 
 
 @dataclass
+class ScanNode(ComputeNode):
+    """A prefix scan (an ``ir.Scan``): it carries state along the dim it scans."""
+
+    RESTRICTIONS: ClassVar[Restriction] = (
+        ComputeNode.RESTRICTIONS | Restriction.SCAN_AXIS_UNSPLIT
+    )
+
+    # The iteration var of the scanned dim, as ``derived`` returns it; None on a
+    # node made with no IR.
+    scan_var: Symbol | Exception | None = field(default=None, kw_only=True)
+
+    @classmethod
+    def matches(cls, op: Operation | Buffer) -> bool:
+        return isinstance(op, Operation) and is_scan(op)
+
+    @classmethod
+    def fields_from_ir(cls, op: ComputedBuffer) -> dict[str, Any]:
+        return {
+            **super().fields_from_ir(op),
+            "scan_var": derived(lambda: find_scan_var(op)),
+        }
+
+
+@dataclass
 class OpaqueNode(OpNode):
     """An op that is no ``ComputedBuffer`` (an extern kernel, a fallback): the
     solve has no kernel to divide, and its output has no device size."""
@@ -144,4 +170,4 @@ class OpaqueNode(OpNode):
 
 #: The kinds of compute op with rules of their own, each a ``ComputeNode``
 #: subclass. No op matches two of them.
-COMPUTE_KINDS: tuple[type[ComputeNode], ...] = (MatmulNode, TopKNode)
+COMPUTE_KINDS: tuple[type[ComputeNode], ...] = (MatmulNode, TopKNode, ScanNode)
