@@ -68,6 +68,26 @@ from torch_spyre._C import NativePermutationLayoutSolver
 
 
 @dataclass(eq=False)
+class PackerRecord:
+    """One buffer as :class:`NativePermutationLayoutSolver` reads it: its
+    footprint, its lifetime and its in-place parents (by name), and the
+    ``address`` its ``finalize`` writes back.
+
+    Plain values, no graph object: the SA family builds these from its boxes
+    at the sizes it chooses, so a packer never holds a box.
+    """
+
+    name: str
+    size: int
+    uses: list[int]
+    first_use_is_read: bool
+    start_time: int
+    end_time: int
+    in_place_parents: list[str]
+    address: Optional[int] = None
+
+
+@dataclass(eq=False)
 class PackerBuffer:
     """What :class:`NativePermutationLayoutSolver` reads of one box, and the
     ``address`` its ``finalize`` writes back.

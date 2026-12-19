@@ -125,7 +125,7 @@ the same inputs and the same cost model:
   traffic alone — and falls back to a lexicographic traffic-first ladder when no usable
   expression reaches it (see
   [OrToolsFamily](scratchpad_planning.md#ortoolsfamily) for both objectives).
-- **`SaCoOptimizingSolver`** (`config.layout_solver = "simulated_annealing"` with
+- **`SAFamily`** (`config.layout_solver = "simulated_annealing"` with
   `co_optimizing_lx_planning`) anneals a single joint state heuristically. The state is the pair
   `(pi, W)`: the LX layout permutation `pi` (held in a composed `PermutationBasedLayoutSolver`)
   and the division vector `W`, one candidate-menu index per buffer. It seeds every buffer at
@@ -250,7 +250,7 @@ The term charges `CostParams.idle_core_tiebreak_ns` (1/32 ns) for every core an 
 It is never part of `predict_ops` or the `SPYRE_DUMP_COST` report, and the `SPYRE_DUMP_COST_EXPR_FILE` record lists it apart from the bundles as `core_tiebreak`.
 CP-SAT resolves it exactly when it proves its plan optimal.
 Simulated annealing scores the same term, but its coldest temperature is still far above it, so the cool alone leaves a tied op on whatever core count the walk passed through.
-Its final greedy descent (`SaCoOptimizingSolver._quench`) takes every single-op step that lowers the score, which settles each tie that one op's own division can break.
+Its final greedy descent (`SAModel._quench`) takes every single-op step that lowers the score, which settles each tie that one op's own division can break.
 
 A second tie-break term orders the tilings of the span-overflow menus (`extra_tile_tiebreak`).
 The model is flat in the tile count where every input follows the tiled dim, so 2 and 64 tiles of such an op are priced equally.
