@@ -1858,23 +1858,25 @@ class TestSpyre(TestCase):
         view's width must write each row at its own host offset: the D2H
         mirror of the H2D gapped-view tests. A DMA that describes the
         destination with the device allocation's packed strides writes rows
-        back-to-back and spills device data into the gap columns."""
+        back-to-back and spills device data into the gap columns. The host
+        starts at -1, which no copied value equals, so the check also sees a
+        copy that zeroes host elements outside the view (#7325)."""
         # Row stride 192 is not a multiple of width 128; both are
-        # stick-aligned. Integers below 251 differ between rows and are
-        # exact in fp16.
-        ref = (torch.arange(4 * 128) % 251).to(torch.float16).reshape(4, 128)
+        # stick-aligned. Integers 1..251 differ between rows, are exact in
+        # fp16, and are never 0 or -1.
+        ref = (torch.arange(4 * 128) % 251 + 1).to(torch.float16).reshape(4, 128)
         dev = ref.to("spyre")[dev_rows]
 
-        host_base = torch.zeros(4, 192, dtype=torch.float16)
+        host_base = torch.full((4, 192), -1, dtype=torch.float16)
         host_base[host_rows, :128].copy_(dev)
 
-        expected = torch.zeros(4, 192, dtype=torch.float16)
+        expected = torch.full((4, 192), -1, dtype=torch.float16)
         expected[host_rows, :128] = ref[dev_rows]
         torch.testing.assert_close(host_base, expected, rtol=0, atol=0)
-        # Gap invariant, checked separately so a failure names the packed-
-        # stride spill: the gap columns must stay zero.
-        gap_nonzero = int(host_base[:, 128:].ne(0).sum())
-        self.assertEqual(gap_nonzero, 0, "device data spilled into the gap columns")
+        # Gap invariant, checked separately so a failure names it: the gap
+        # columns must keep the -1 they held (no spill, no zero fill).
+        gap_changed = int(host_base[:, 128:].ne(-1).sum())
+        self.assertEqual(gap_changed, 0, "the copy wrote into the gap columns")
 
     @parametrize(
         "alloc_shape, host_kind",
@@ -1903,41 +1905,78 @@ class TestSpyre(TestCase):
         whose strides differ from the device view's. The DMA must address
         the host view with its own strides: describing the destination as
         the dense device allocation writes the allocation's order into the
-        host view's geometry. Integers
-        below 251 differ between rows and are exact in fp16."""
+        host view's geometry. Integers 1..251 differ between rows, are exact
+        in fp16, and are never 0 or -1; the host starts at -1, so the check
+        also sees a copy that zeroes host elements outside the view (#7325)."""
         alloc_rows, alloc_cols = alloc_shape
-        ref = (torch.arange(alloc_rows * alloc_cols) % 251).to(torch.float16)
+        ref = (torch.arange(alloc_rows * alloc_cols) % 251 + 1).to(torch.float16)
         ref = ref.reshape(alloc_rows, alloc_cols)
         dev = ref.to("spyre").t()
         dev_rows, dev_cols = dev.shape
 
         if host_kind == "gapped":
             # Row stride dev_cols + 64 is not a multiple of the width.
-            host_base = torch.zeros(dev_rows, dev_cols + 64, dtype=torch.float16)
+            host_base = torch.full((dev_rows, dev_cols + 64), -1, dtype=torch.float16)
             host_view = host_base[:, :dev_cols]
             gap = host_base[:, dev_cols:]
         elif host_kind == "transposed":
             # Column-major destination: host_base[:, :dev_rows].t().
-            host_base = torch.zeros(dev_cols, dev_cols, dtype=torch.float16)
+            host_base = torch.full((dev_cols, dev_cols), -1, dtype=torch.float16)
             host_view = host_base[:, :dev_rows].t()
             gap = host_base[:, dev_rows:]
         else:  # contiguous: the whole base is the destination.
-            host_base = torch.zeros(dev_rows, dev_cols, dtype=torch.float16)
+            host_base = torch.full((dev_rows, dev_cols), -1, dtype=torch.float16)
             host_view = host_base
             gap = None
         host_view.copy_(dev)
 
-        expected = torch.zeros_like(host_base)
+        expected = torch.full_like(host_base, -1)
         if host_kind == "transposed":
             expected[:, :dev_rows].t().copy_(ref.t())
         else:
             expected[:, :dev_cols].copy_(ref.t())
         torch.testing.assert_close(host_base, expected, rtol=0, atol=0)
         if gap is not None:
-            # Gap invariant, checked separately so a failure names the
-            # packed-stride spill: the gap columns must stay zero.
-            gap_nonzero = int(gap.ne(0).sum())
-            self.assertEqual(gap_nonzero, 0, "device data spilled into the gap columns")
+            # Gap invariant, checked separately so a failure names it: the
+            # gap must keep the -1 it held (no spill, no zero fill).
+            gap_changed = int(gap.ne(-1).sum())
+            self.assertEqual(gap_changed, 0, "the copy wrote into the gap columns")
+
+    @parametrize("dtype", [torch.float16, torch.float32])
+    @parametrize(
+        "pinned", [False, True], name_fn=lambda p: "pinned" if p else "pageable"
+    )
+    @parametrize(
+        "host_shape, view_index",
+        [
+            # Row gaps after each row (columns 128..191), at storage offset 0.
+            subtest(((4, 192), (slice(None), slice(None, 128))), name="gaps_after"),
+            # Row gaps before each row (columns 0..63), at storage offset 64.
+            subtest(((4, 192), (slice(None), slice(64, None))), name="gaps_before"),
+            # A dense view at storage offset 512, after 4 untouched rows.
+            subtest(((8, 128), (slice(4, None), slice(None))), name="dense_at_offset"),
+        ],
+    )
+    def test_d2h_copy_leaves_host_outside_the_view(
+        self, host_shape, view_index, pinned, dtype
+    ):
+        """D2H into a host view writes the view's elements and nothing else.
+
+        The host starts at -1, which no copied value equals. A conversion that
+        zero-fills the copy's element count from the start of the host storage
+        zeroes host elements outside the view (#7325).
+        """
+        ref = (torch.arange(4 * 128) % 251 + 1).reshape(4, 128).to(dtype)
+        dev = ref.to("spyre")
+        host_base = torch.full(host_shape, -1, dtype=dtype)
+        if pinned:
+            host_base = host_base.pin_memory()
+        expected = host_base.clone()
+        expected[view_index] = ref
+
+        host_base[view_index].copy_(dev)
+
+        torch.testing.assert_close(host_base, expected, rtol=0, atol=0)
 
     def test_scalar_tensor(self):
         """Test to ensure we have scalar tensor on Spyre"""
