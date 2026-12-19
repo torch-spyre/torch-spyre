@@ -9063,13 +9063,8 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         )
 
     def _run_push(self, *, with_plan, address=0x4000):
-        from torch_spyre._inductor.scratchpad import allocator as allocator_module
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-            FirstFitLayoutSolver,
-        )
+        from torch_spyre._inductor.optimizer import apply_plan as apply_plan_module
 
-        allocator = ScratchpadAllocator(FirstFitLayoutSolver, 2**20)
         storage_op = _SentinelOp("buf2")
         update_op = _SentinelOp("buf2_update")
         plan = self._isolation_plan()
@@ -9091,18 +9086,22 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         )
         with (
             patch.object(
-                allocator_module, "get_buffer_users", return_value={"buf2": [update_op]}
+                apply_plan_module,
+                "get_buffer_users",
+                return_value={"buf2": [update_op]},
             ),
-            patch.object(allocator_module, "GraphEditor") as graph_editor_cls,
-            patch.object(allocator_module, "materialize_lx_relayouts"),
+            patch.object(apply_plan_module, "GraphEditor") as graph_editor_cls,
+            patch.object(apply_plan_module, "materialize_lx_relayouts"),
             patch.object(
-                allocator_module, "_assert_drain_plan_committed"
+                apply_plan_module, "_assert_drain_plan_committed"
             ) as check_committed,
-            patch.object(allocator, "_set_one_allocation"),
+            patch.object(apply_plan_module, "_set_one_allocation"),
         ):
             editor = graph_editor_cls.return_value
             editor.push_allocation_with_clone.return_value = clone
-            allocator._push_allocation(graph, [buffer], [])
+            apply_plan_module._push_allocation(
+                SimpleNamespace(boxes=[buffer]), graph, [], {}
+            )
         return SimpleNamespace(
             editor=editor,
             clone=clone,
@@ -9162,15 +9161,8 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         insertion (``operations.index(lower_anchor) + 1``) is exercised on a
         real captured graph in ``test_for_each_tile_lowering.py``.
         """
-        from torch_spyre._inductor.scratchpad import allocator as allocator_module
-        from torch_spyre._inductor.scratchpad.allocator import (
-            ScratchpadAllocator,
-        )
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-            FirstFitLayoutSolver,
-        )
+        from torch_spyre._inductor.optimizer import apply_plan as apply_plan_module
 
-        allocator = ScratchpadAllocator(FirstFitLayoutSolver, 2**20)
         plan = self._isolation_plan()
         storage_op = _SentinelOp("buf2")
         update_op = _SentinelOp("buf2_update")
@@ -9201,18 +9193,20 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         )
         with (
             patch.object(
-                allocator_module,
+                apply_plan_module,
                 "get_buffer_users",
                 return_value={"buf2": [update_op], "outA": [other_consumer]},
             ),
-            patch.object(allocator_module, "GraphEditor") as graph_editor_cls,
-            patch.object(allocator_module, "materialize_lx_relayouts"),
-            patch.object(allocator_module, "_assert_drain_plan_committed"),
-            patch.object(allocator, "_set_one_allocation"),
+            patch.object(apply_plan_module, "GraphEditor") as graph_editor_cls,
+            patch.object(apply_plan_module, "materialize_lx_relayouts"),
+            patch.object(apply_plan_module, "_assert_drain_plan_committed"),
+            patch.object(apply_plan_module, "_set_one_allocation"),
         ):
             editor = graph_editor_cls.return_value
             editor.push_allocation_with_clone.return_value = clone
-            allocator._push_allocation(graph, buffers, [])
+            apply_plan_module._push_allocation(
+                SimpleNamespace(boxes=buffers), graph, [], {}
+            )
         calls = editor.push_allocation_with_clone.call_args_list
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[0].args, (other_op, [other_consumer]))
@@ -9833,18 +9827,13 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
             op_read_writes,
             origin_in_graph,
         )
-        from torch_spyre._inductor.scratchpad.allocator import (
-            ScratchpadAllocator,
-        )
+        from torch_spyre._inductor.optimizer.apply_plan import _push_allocation
         from torch_spyre._inductor.scratchpad.boundary_clones import (
             _post_loop_collective_accesses,
         )
         from torch_spyre._inductor.scratchpad.graph_editor import (
             GraphEditor,
             unwrapped_buffer_name,
-        )
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-            FirstFitLayoutSolver,
         )
         from sog_boxes import box
 
@@ -9913,21 +9902,22 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
             ]
             kept_users = [user for user in old_users if user not in moved_users]
             self.assertTrue(moved_users)
-            allocator = ScratchpadAllocator(FirstFitLayoutSolver, 4096)
-            allocator._collective_output_stages = {source.get_name(): accesses}
             view = object()
-            allocator._push_allocation(
+            _push_allocation(
+                SimpleNamespace(
+                    boxes=[
+                        box(
+                            source.get_name(),
+                            1024,
+                            [0, 1],
+                            address=128,
+                            lx_view=view,
+                        )
+                    ]
+                ),
                 graph,
-                [
-                    box(
-                        source.get_name(),
-                        1024,
-                        [0, 1],
-                        address=128,
-                        lx_view=view,
-                    )
-                ],
                 [],
+                {source.get_name(): accesses},
             )
 
             drain_name = GraphEditor.collective_operand_name(collective)
@@ -10648,13 +10638,8 @@ class TestHoistedInputClone(unittest.TestCase):
     def _run_input_push(self, ops, users, extra_buffers=lambda x: ()):
         """Push the LX-resident input ``x`` with ``extra_buffers(x)``, the
         other solved boxes, which may name ``x`` as their in-place parent."""
-        from torch_spyre._inductor.scratchpad import allocator as allocator_module
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-            FirstFitLayoutSolver,
-        )
+        from torch_spyre._inductor.optimizer import apply_plan as apply_plan_module
 
-        allocator = ScratchpadAllocator(FirstFitLayoutSolver, 2**20)
         graph = MagicMock()
         graph.operations = list(ops)
         graph.get_output_names.return_value = []
@@ -10671,15 +10656,17 @@ class TestHoistedInputClone(unittest.TestCase):
         )
         with (
             patch.object(
-                allocator_module, "get_buffer_users", return_value={"x": list(users)}
+                apply_plan_module, "get_buffer_users", return_value={"x": list(users)}
             ),
-            patch.object(allocator_module, "GraphEditor") as graph_editor_cls,
-            patch.object(allocator_module, "materialize_lx_relayouts"),
-            patch.object(allocator, "_set_one_allocation") as set_alloc,
+            patch.object(apply_plan_module, "GraphEditor") as graph_editor_cls,
+            patch.object(apply_plan_module, "materialize_lx_relayouts"),
+            patch.object(apply_plan_module, "_set_one_allocation") as set_alloc,
         ):
             editor = graph_editor_cls.return_value
             editor.push_allocation_with_clone.return_value = clone
-            allocator._push_allocation(graph, [buffer, *extra_buffers(buffer)], [])
+            apply_plan_module._push_allocation(
+                SimpleNamespace(boxes=[buffer, *extra_buffers(buffer)]), graph, [], {}
+            )
         return SimpleNamespace(
             editor=editor,
             clone=clone,
@@ -10694,16 +10681,11 @@ class TestHoistedInputClone(unittest.TestCase):
         does not edit the graph, so this records the call shape only: each hoist
         decision with the program it got, every ``LoopProgram`` push built, and
         the editor."""
-        from torch_spyre._inductor.scratchpad import allocator as allocator_module
+        from torch_spyre._inductor.optimizer import apply_plan as apply_plan_module
         from torch_spyre._inductor.scratchpad import (
             boundary_clones as boundary_clones_module,
         )
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-            FirstFitLayoutSolver,
-        )
 
-        allocator = ScratchpadAllocator(FirstFitLayoutSolver, 2**20)
         head = _LoopOp("head", path)
         rx = _LoopOp("rx", path)
         ry = _LoopOp("ry", path)
@@ -10722,7 +10704,7 @@ class TestHoistedInputClone(unittest.TestCase):
         users = {"x": [rx], "y": [ry], "tmp": [tail]}
         built = []
         seen = []
-        real_program = allocator_module.LoopProgram
+        real_program = apply_plan_module.LoopProgram
         real_entry = boundary_clones_module._hoisted_input_clone_entry
 
         def counting_program(g):
@@ -10736,18 +10718,20 @@ class TestHoistedInputClone(unittest.TestCase):
 
         with (
             patch.dict("os.environ", {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
-            patch.object(allocator_module, "get_buffer_users", return_value=users),
-            patch.object(allocator_module, "GraphEditor") as graph_editor_cls,
-            patch.object(allocator_module, "materialize_lx_relayouts"),
-            patch.object(allocator_module, "LoopProgram", counting_program),
+            patch.object(apply_plan_module, "get_buffer_users", return_value=users),
+            patch.object(apply_plan_module, "GraphEditor") as graph_editor_cls,
+            patch.object(apply_plan_module, "materialize_lx_relayouts"),
+            patch.object(apply_plan_module, "LoopProgram", counting_program),
             patch.object(
-                allocator_module, "_hoisted_input_clone_entry", recording_entry
+                apply_plan_module, "_hoisted_input_clone_entry", recording_entry
             ),
-            patch.object(allocator, "_set_one_allocation"),
+            patch.object(apply_plan_module, "_set_one_allocation"),
         ):
             editor = graph_editor_cls.return_value
             editor.push_allocation_with_clone.return_value = SimpleNamespace()
-            allocator._push_allocation(graph, buffers, [])
+            apply_plan_module._push_allocation(
+                SimpleNamespace(boxes=buffers), graph, [], {}
+            )
         return seen, built, editor
 
     def test_push_builds_a_program_per_input_clone(self):

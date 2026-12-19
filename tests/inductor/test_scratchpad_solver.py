@@ -49,6 +49,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     MemoryPlanSolver,
     solved_bindings,
 )
+from torch_spyre._inductor.optimizer.apply_plan import _spill_reasons
 from torch_spyre._inductor.optimizer.graph import Box, BufferType
 from torch_spyre._inductor.optimizer.tiling import (
     CoreDivisionAndTiling,
@@ -121,34 +122,30 @@ class TestCoreDivisionAndTiling(TestCase):
 
 
 class TestAllocatorSpillReasons(TestCase):
-    """The allocator reports spill reasons from the solved buffers alone."""
+    """The allocator reports spill reasons from the solved boxes alone."""
 
-    def _solve(self, *extra):
+    def _solver(self, *extra):
         barred = box("barred", 64, [0, 1], residency_reason="op not allowed")
         first = box("first", 128, [0, 1])
-        return FirstFitLayoutSolver(
-            graph_of([barred, first, *extra], 128, 1)
-        ).plan_layout()
+        return FirstFitLayoutSolver(graph_of([barred, first, *extra], 128, 1))
 
     def test_placement_allocator(self):
         # "first" and "late" contend for the one 128-byte slot. "first" has
         # the shorter lifetime, so first-fit's shortest-first order places it
         # and "late" cannot fit.
-        allocation = self._solve(box("late", 128, [0, 2]))
-        graph = types.SimpleNamespace(operations=[])
-        reasons = ScratchpadAllocator(FirstFitLayoutSolver, 128)._get_spill_reasons(
-            graph, allocation
+        solver = self._solver(box("late", 128, [0, 2]))
+        ScratchpadAllocator(FirstFitLayoutSolver, 128)._solve(
+            solver, None, program=None
         )
+        reasons = _spill_reasons(solver.graph, types.SimpleNamespace(operations=[]))
         self.assertEqual(set(reasons), {"barred", "late"})
         self.assertEqual(reasons["barred"], "op not allowed")
         self.assertIn("no room on scratchpad", reasons["late"])
 
     def test_joint_allocator_reports_only_what_the_solver_said(self):
-        allocation = self._solve(box("late", 128, [0, 2]))
-        graph = types.SimpleNamespace(operations=[])
-        reasons = CoOptimizingAllocator(FirstFitLayoutSolver, 128)._get_spill_reasons(
-            graph, allocation
-        )
+        solver = self._solver(box("late", 128, [0, 2]))
+        solver.plan_layout()
+        reasons = _spill_reasons(solver.graph, types.SimpleNamespace(operations=[]))
         self.assertEqual(reasons, {"barred": "op not allowed"})
 
 

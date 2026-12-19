@@ -85,6 +85,7 @@ from torch_spyre._inductor.loop_node import LoopMember
 from torch_spyre._inductor.loop_node import LoopCarryRecord
 from torch_spyre._inductor.pass_utils import copy_op_metadata, device_coordinates
 from torch_spyre._inductor.pass_utils import PerCoreView, SchedNodeArg, op_read_writes
+from torch_spyre._inductor.optimizer import apply_plan as apply_plan_module
 from torch_spyre._inductor.optimizer.builder import Builder
 from torch_spyre._inductor.scratchpad import allocator as allocator_module
 from torch_spyre._inductor.scratchpad import boundary_clones as boundary_clones_module
@@ -4325,11 +4326,13 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                 ("allocator.clone_at_graph_boundaries", {"return_value": True}),
                 ("boundary_clones.clone_at_graph_boundaries", {"return_value": True}),
                 ("allocator.mem_usage_by_buf", {"return_value": mem_usage}),
-                ("allocator.materialize_lx_relayouts", {}),
             ):
                 stack.enter_context(
                     patch(f"torch_spyre._inductor.scratchpad.{target}", **kwargs)
                 )
+            stack.enter_context(
+                patch.object(apply_plan_module, "materialize_lx_relayouts")
+            )
             # The builder reads them through its own imports.
             for target, kwargs in (
                 ("clone_at_graph_boundaries", {"return_value": True}),
@@ -4357,9 +4360,12 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                     allocator, "_cd_parent_relayouts", side_effect=lambda *a, **k: {}
                 )
             )
-            stack.enter_context(patch.object(allocator, "_set_one_allocation"))
+            stack.enter_context(patch.object(apply_plan_module, "_set_one_allocation"))
             editor_cls = stack.enter_context(
-                patch.object(allocator_module, "GraphEditor")
+                patch.object(apply_plan_module, "GraphEditor")
+            )
+            stack.enter_context(
+                patch.object(allocator_module, "GraphEditor", editor_cls)
             )
             # The validator asks the real editor which accesses it rewrites.
             editor_cls.collective_operand_name.side_effect = (
@@ -4386,7 +4392,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             # commit_divisions would record the committed ownership here.
             for op in graph.operations:
                 op.iteration_space_ownership = object()
-            allocator._push_allocation(graph, list(solved.values()), [])
+            apply_plan_module._push_allocation(built, graph, [], {})
         return plans, {b.name: b for b in built.boxes}, solved, editor_cls
 
     def test_carry_read_gate_decides_whether_the_post_loop_drain_is_emitted(self):

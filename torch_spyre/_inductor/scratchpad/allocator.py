@@ -24,7 +24,6 @@ from typing import TYPE_CHECKING, Any, Callable, cast, NamedTuple, Optional
 
 import sympy
 from torch._inductor.ir import (
-    TensorBox,
     ComputedBuffer,
     MutationLayoutSHOULDREMOVE,
     Operation,
@@ -86,10 +85,7 @@ from torch_spyre._inductor.optimizer.builder import (
     relayout_copy_name,
     set_in_place,
 )
-from torch_spyre._inductor.optimizer.apply_plan import (
-    _assert_drain_plan_committed,
-    _in_place_handoff_children,
-)
+from torch_spyre._inductor.optimizer.apply_plan import apply_plan
 from torch_spyre._inductor.optimizer.hardware import OpFactory, SPYRE_V1
 from torch_spyre._inductor.optimizer.nodes import InputNode
 from torch_spyre._inductor.scratchpad.plan_solver import (
@@ -141,12 +137,10 @@ from torch_spyre._inductor.scratchpad.graph_editor import (
 )
 from torch_spyre._inductor.scratchpad.boundary_clones import (
     DrainPlan,
-    _clear_loop_membership_metadata,
     _collective_accesses_buffer,
     _collective_stage_storage_is_private,
     _drained_accesses,
     _extern_kernel_in_live_range,
-    _hoisted_input_clone_entry,
     _multi_output_extern_kernel_in_live_range,
     _post_loop_collective_accesses,
     validated_drain_plans,
@@ -192,7 +186,6 @@ from torch_spyre._inductor.scratchpad.lx_relayout import (
     completed_reduction_pair_price,
     grouped_gather_rejection,
     LXRelayoutPlan,
-    materialize_lx_relayouts,
     partition_footprint,
     RelayoutCandidate,
     RelayoutPrice,
@@ -585,9 +578,6 @@ _TIMED_HOOKS = {
     "_solve": "solve",
     "_finalize_lx_relayout_allocation": "finalize_relayout",
     "_post_solve": "post_solve",
-    "_get_spill_reasons": "spill_reasons",
-    "_push_allocation": "push_allocation",
-    "_log_lx_pinning": "log_pinning",
 }
 
 
@@ -668,10 +658,6 @@ class ScratchpadAllocator:
         if post_optimization_passes is None:
             post_optimization_passes = []
 
-        # Populated during plan_allocation: maps buffer/op name → reason string.
-        # Stamped by _record_spill_reasons from the solver's own spill_reasons
-        # (the declared residency verdict, or its capacity check)
-        # (for the solver decision). Reset at the start of each plan_allocation.
         self.pre_optimization_passes = pre_optimization_passes
         self.post_optimization_passes = post_optimization_passes
         self.layout_planning: Optional[type[MemoryPlanSolver]] = layout_planning
@@ -699,12 +685,11 @@ class ScratchpadAllocator:
         """Run pre-passes, assign LX addresses to eligible buffers, then run post-passes.
 
         This is a template method: the skeleton (pre-passes ->
-        generate buffers -> solve -> commit -> record reasons ->
-        push -> log -> post-passes) is fixed, while subclasses override the
-        ``_prepare_buffers`` / ``_solve`` / ``_post_solve`` /
-        ``_record_spill_reasons`` hooks to swap in their buffer type, solver
-        call, and post-solve commit. The base hooks implement the
-        fixed-division, placement-only flow.
+        generate buffers -> solve -> commit -> :func:`apply_plan` ->
+        post-passes) is fixed, while subclasses override the
+        ``_prepare_buffers`` / ``_solve`` / ``_post_solve`` hooks to swap in
+        their buffer type, solver call, and post-solve commit. The base hooks
+        implement the fixed-division, placement-only flow.
 
         Subclasses override hooks, never this body. A solve that must act on its
         own result -- coarse tiling applies the tilings it selected -- does so
@@ -743,9 +728,12 @@ class ScratchpadAllocator:
         )
         accepted_lx_relayouts = self._finalize_lx_relayout_allocation(allocation, graph)
         self._post_solve(graph, allocation, accepted_lx_relayouts)
-        reasons = self._get_spill_reasons(graph, allocation)
-        self._push_allocation(graph, allocation, accepted_lx_relayouts)
-        self._log_lx_pinning(graph, reasons)
+        apply_plan(
+            buffers,
+            graph,
+            accepted_lx_relayouts=accepted_lx_relayouts,
+            collective_output_stages=self._collective_output_stages,
+        )
         self._run_passes(self.post_optimization_passes, graph)
 
     @staticmethod
@@ -786,8 +774,21 @@ class ScratchpadAllocator:
         span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
     ) -> Sequence[Any]:
         """Assign LX addresses. Base: placement-only ``plan_layout``; ``program``
-        (``graph``'s) is unused."""
-        return solver.plan_layout(log_lx_usage=True)
+        (``graph``'s) is unused.
+
+        The ``spill_reason`` the solver left on a buffer is authoritative -- it
+        carries the declared verdict (``residency_reason``) or its capacity
+        check. Anything spilled without one simply did not fit once the
+        higher-value buffers were placed, and is given that reason here.
+        """
+        allocation = solver.plan_layout(log_lx_usage=True)
+        for b in allocation:
+            if b.address is None and not b.spill_reason:
+                b.spill_reason = (
+                    f"no room on scratchpad (t={b.start_time}-{b.end_time},"
+                    f" size={b.size // 1024} KB)"
+                )
+        return allocation
 
     def _finalize_lx_relayout_allocation(
         self,
@@ -806,27 +807,6 @@ class ScratchpadAllocator:
     ) -> None:
         """Hook run after the solve and the relayout finalization, before
         reasons/push. Base: nothing to commit."""
-
-    def _get_spill_reasons(
-        self,
-        graph: GraphLowering,
-        allocation: Sequence[Box],
-    ) -> dict:
-        """Get spill reasons for every buffer that did not land in LX.
-
-        The ``spill_reason`` the solver left on a buffer is authoritative -- it
-        carries the declared verdict (``residency_reason``) or its capacity
-        check. Anything spilled without one simply did not fit once the
-        higher-value buffers were placed.
-        """
-        reasons: dict[str, str] = {}
-        for b in allocation:
-            if b.address is None:
-                reasons[b.name] = b.spill_reason or (
-                    f"no room on scratchpad (t={b.start_time}-{b.end_time},"
-                    f" size={b.size // 1024} KB)"
-                )
-        return reasons
 
     def _get_op_name(self, op: Any) -> str:
         return op_short_name(op)
@@ -1542,179 +1522,6 @@ class ScratchpadAllocator:
             live_ranges=live_ranges,
         )
         return buffers
-
-    def _log_lx_pinning(self, graph: GraphLowering, reasons: dict) -> None:
-        """Log the final LX pinning decision for every op in the graph."""
-        # Skip the per-op getattr walk unless DEBUG is on.
-        if not logger.isEnabledFor(logging.DEBUG):
-            return
-        for op in all_ops(graph.operations):
-            reason = reasons.get(op.name, "lx")
-            logger.debug(
-                "lx_pinning: %s (%s) → %s",
-                op.name,
-                self._get_op_name(op),
-                reason,
-            )
-
-    def _push_allocation(
-        self,
-        graph: GraphLowering,
-        buffers: Sequence[Box],
-        accepted_lx_relayouts: list[LXRelayoutPlan],
-    ):
-        """Push the allocation into the code generation. This includes cloning graph inputs and
-        graph outputs:
-
-        - A graph input B that is allocated into LX means that it is cloned; call the clone C. The
-        downstream users of B are now made to use C. The LX allocation is effectuated by assigning
-        it to C.
-
-        - A graph output B that is allocated into LX means that it is cloned; call the clone C.
-        Nothing changes for the downstream users. The LX allocation is effectuated by assigning it
-        to B itself. The graph is made to have C as its output.
-
-        - A buffer that is neither a graph input nor a graph output gets the LX allocation assigned
-        to itself.  If it is a loop carry whose drain plan names a collective, a post-loop clone C
-        is also inserted and the collective is made to read C."""
-        outputs = set(graph.get_output_names())
-        inputs = set(graph.graph_input_names)
-
-        buffer_users = get_buffer_users(graph)
-        graph_editor = GraphEditor(graph)
-        # Whether any input clone may be hoisted. Push inserts clones and rewires
-        # their readers; it never adds a loop, so a graph with no loop here has
-        # none later and no clone can be hoisted.
-        graph_has_loops = False
-        if any(
-            b.address is not None and b.name in inputs and buffer_users[b.name]
-            for b in buffers
-        ):
-            first = LoopProgram(graph)
-            graph_has_loops = any(first.loops_of(op) for op in first.ops())
-        # The solved buffer that took each input's LX address in place: the
-        # hoist asks the allocation, not the graph (#7053).
-        handoff = _in_place_handoff_children(buffers, inputs)
-
-        for b in buffers:
-            if b.address is None or b.name.startswith("__spyre_lx_relayout__:"):
-                continue
-
-            buf = graph.get_buffer(b.name)
-            if b.name in inputs:
-                # A loop-invariant input clone runs once, before the counted
-                # loop its consumers run in, instead of on every trip.
-                # A fresh program per clone: the previous clone's push edited
-                # the graph.
-                hoist_before = None
-                users = buffer_users[b.name]
-                if users and graph_has_loops:
-                    hoist_before = _hoisted_input_clone_entry(
-                        graph,
-                        b.name,
-                        users,
-                        program=LoopProgram(graph),
-                        handoff_child=handoff.get(b.name),
-                    )
-                new_buffer = graph_editor.push_allocation_with_clone(
-                    buf,
-                    buffer_users[b.name],
-                    input=True,
-                    lx_view=b.lx_view,
-                    lower_before=hoist_before,
-                )
-                if hoist_before is not None:
-                    _clear_loop_membership_metadata(new_buffer)
-                self._set_one_allocation(new_buffer, b.address, b.lx_view)
-
-            elif b.name in outputs:
-                if b.drain is not None:
-                    # Post-loop materialization of a resident carry that is
-                    # also the graph output.  The plan was validated before the
-                    # solve and the solver committed this buffer to LX, so
-                    # every fact it relies on must still hold here: a missing
-                    # anchor or ownership is an internal error, never a late
-                    # fallback that would return the pre-loop value.
-                    _assert_drain_plan_committed(graph, b, b.drain)
-                    new_buffer = graph_editor.push_allocation_with_clone(
-                        buf,
-                        [],
-                        input=False,
-                        private=True,
-                        after_fx=b.drain.loop_origin,
-                        lower_anchor=b.drain.anchor_op,
-                    )
-                    # Drain-only metadata hygiene: the clone copied the
-                    # storage's attributes, but it is neither a loop member nor
-                    # a carry.  That the drain's scheduler node is in no loop is
-                    # asserted by the captured-order test; here the op-level
-                    # absence is exact.
-                    _clear_loop_membership_metadata(new_buffer)
-                    if b.drain.collective is not None:
-                        # An in-place collective's result is the output: it and
-                        # every later access move onto the drain with it.
-                        graph_editor.replace_post_loop_accesses(
-                            b.drain.post_loop_accesses, b.name, new_buffer
-                        )
-                else:
-                    new_buffer = graph_editor.push_allocation_with_clone(
-                        buf, buffer_users[b.name], input=False
-                    )
-                self._set_one_allocation(buf, b.address, b.lx_view)
-                graph_editor.change_graph_output(buf, new_buffer)
-
-            else:
-                accesses = self._collective_output_stages.get(b.name)
-                if accesses is not None:
-                    # The result has private, disjoint frontend storage. Keep
-                    # the collective's required HBM operand and its mutation
-                    # on a separate ordinary clone with identical addressing.
-                    # The in-place result lives in that operand, so the wait
-                    # and every later reader move onto the clone too.
-                    drained = graph_editor.push_allocation_with_clone(
-                        buf,
-                        list(accesses),
-                        input=False,
-                        private=True,
-                        lower_anchor=buf,
-                    )
-                    graph_editor.replace_post_loop_accesses(accesses, b.name, drained)
-                if b.drain is not None and b.drain.collective is not None:
-                    # The collective needs an HBM operand: give it a post-loop
-                    # copy of the resident carry, exactly like the graph-output
-                    # drain above, and leave the carry itself in LX.
-                    _assert_drain_plan_committed(graph, b, b.drain)
-                    drained = graph_editor.push_allocation_with_clone(
-                        buf,
-                        [],
-                        input=False,
-                        private=True,
-                        after_fx=b.drain.loop_origin,
-                        lower_anchor=b.drain.anchor_op,
-                    )
-                    _clear_loop_membership_metadata(drained)
-                    graph_editor.replace_post_loop_accesses(
-                        b.drain.post_loop_accesses, b.name, drained
-                    )
-                self._set_one_allocation(buf, b.address, b.lx_view)
-
-        # Keep graph mutation last and in pre-scheduling: solver retries require
-        # the original graph, and post-grad no-op elimination has already run.
-        materialize_lx_relayouts(graph, accepted_lx_relayouts)
-
-    def _set_one_allocation(
-        self,
-        buf: TensorBox | ComputedBuffer,
-        address: int,
-        lx_view: PerCoreView | None,
-    ) -> None:
-        if lx_view is None:
-            raise RuntimeError(
-                f"LX placement for {buf.get_name()} has no accepted physical ownership"
-            )
-        layout = buf.get_layout()
-        layout.allocation["lx"] = address
-        layout.lx_view = lx_view
 
 
 def _lx_planning_size() -> int:
@@ -3551,29 +3358,6 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 b.address + span,
                 collective.get_name(),
             )
-
-    def _get_spill_reasons(
-        self,
-        graph: GraphLowering,
-        allocation: Sequence[Box],
-    ) -> dict:
-        # Surface the solver's per-buffer spill causes so the LX-pinning debug
-        # log reports why each buffer landed in HBM, on par with the other
-        # allocators.
-        reasons = {
-            b.name: b.spill_reason for b in allocation if b.spill_reason is not None
-        }
-        if any(
-            getattr(op, JOINT_TILING_AND_DIVISION_ATTR, False)
-            for op in all_ops(graph.operations)
-        ):
-            # The ops a tiling added to the graph were never in the solve, and
-            # the log reads an op with no reason as resident.
-            planned = {buffer.name for buffer in allocation}
-            for op in all_ops(graph.operations):
-                if op.name not in planned:
-                    reasons.setdefault(op.name, "added by coarse tiling")
-        return reasons
 
     def _division_map(
         self,
