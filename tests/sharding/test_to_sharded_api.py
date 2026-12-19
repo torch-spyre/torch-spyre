@@ -227,17 +227,31 @@ def test_num_shards_is_keyword_only(no_runtime):
     assert no_runtime == []
 
 
-@pytest.mark.parametrize(
-    "num_shards,cores", [(8, 16), (16, 8), (8, 32), (16, 32), (8, 1)]
-)
-def test_shard_count_must_equal_active_cores(
+@pytest.mark.parametrize("num_shards,cores", [(16, 8), (8, 12), (16, 4), (8, 1)])
+def test_shard_count_must_divide_active_cores(
     no_runtime, active_cores, num_shards, cores
 ):
+    # A shard count that does not divide SENCORES has no subcore group size
+    # (#7159), so it is rejected before the runtime is touched.
     active_cores["cores"] = cores
 
     with pytest.raises(ValueError, match=f"SENCORES={cores}"):
         to_sharded(_source((32,)), Shard(0), num_shards=num_shards)
     assert no_runtime == []
+
+
+@pytest.mark.parametrize("num_shards,cores", [(8, 16), (16, 32), (8, 32)])
+def test_shard_count_may_divide_active_cores(
+    no_runtime, active_cores, num_shards, cores
+):
+    # A divisor of SENCORES is admitted: each shard is then worked by a
+    # group of cores / num_shards subcores (#7159). Validation lets the
+    # request through to the runtime, which the fake runtime marks.
+    active_cores["cores"] = cores
+
+    with pytest.raises(_NativeCalled):
+        to_sharded(_source((32,)), Shard(0), num_shards=num_shards)
+    assert no_runtime == ["init"]
 
 
 @spyre_config.patch(sencores=16)

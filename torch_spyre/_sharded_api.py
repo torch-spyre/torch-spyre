@@ -103,14 +103,24 @@ def _active_core_count() -> int:
 
 
 def _validate_core_match(num_shards: int) -> None:
-    """Enforce the sharding rule: one placement slot per active compute core."""
+    """Enforce the sharding rule: shard count divides the active core count.
+
+    The storage side is unchanged from the one-core-per-shard model: shard
+    ``i`` stays the unit of storage, in its own chunk. What the divisibility
+    rule admits (#7159) is a *group* of ``SENCORES // num_shards`` subcores
+    cooperating on one shard: the compiled kernel partitions the
+    within-shard work across the group (see ``sharded_hbm``'s compound
+    work-division pin). ``num_shards == SENCORES`` is the group-size-1
+    special case this rule generalizes.
+    """
 
     active_cores = _active_core_count()
-    if num_shards != active_cores:
+    if active_cores % num_shards:
         raise ValueError(
-            f"to_sharded(num_shards={num_shards}) requires {num_shards} "
-            f"active cores (one core per shard), but SENCORES={active_cores}; "
-            f"set SENCORES={num_shards}"
+            f"to_sharded(num_shards={num_shards}) requires {num_shards} to "
+            f"divide SENCORES={active_cores} (each shard is then worked by a "
+            f"group of {active_cores} / {num_shards} subcores); set "
+            f"SENCORES={num_shards} or another multiple of {num_shards}"
         )
 
 
