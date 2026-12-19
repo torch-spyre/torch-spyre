@@ -9621,7 +9621,7 @@ class TestDrainedCollective(unittest.TestCase):
 
         from torch_spyre._inductor.ir import AllReduceKernel
         from torch_spyre._inductor.pass_utils import op_read_writes
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.scratchpad.boundary_clones import (
             _collective_stage_storage_is_private,
         )
         from torch_spyre._inductor.loop_queries import LoopProgram
@@ -9706,6 +9706,9 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
 
         from torch_spyre._inductor.ir import FixedTiledLayout
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
+        from torch_spyre._inductor.scratchpad import (
+            boundary_clones as boundary_clones_module,
+        )
         from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
         from sog_boxes import box
 
@@ -9791,7 +9794,7 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
                 allocator_module,
                 "_extern_kernel_in_live_range",
                 **(
-                    {"wraps": allocator_module._extern_kernel_in_live_range}
+                    {"wraps": boundary_clones_module._extern_kernel_in_live_range}
                     if extern_after
                     else {"return_value": False}
                 ),
@@ -9881,7 +9884,7 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
         """The LX value lives only from the producer to the collective: an
         extern kernel after the collective, before a later reader that moves to
         the HBM drain, does not block staging."""
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.scratchpad.boundary_clones import (
             _extern_kernel_in_live_range,
         )
 
@@ -10388,7 +10391,7 @@ class TestHoistedInputClone(unittest.TestCase):
         """
         from torch_spyre._inductor.loop_node import LoopNode, OpsView
         from torch_spyre._inductor.scratchpad import utils as utils_module
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.scratchpad.boundary_clones import (
             _hoisted_input_clone_entry,
         )
 
@@ -10438,7 +10441,7 @@ class TestHoistedInputClone(unittest.TestCase):
         reuses x's bytes inside the loop, and the clone runs once before it.
         """
         from torch_spyre._inductor.loop_node import LoopNode, OpsView
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.scratchpad.boundary_clones import (
             _hoisted_input_clone_entry,
         )
 
@@ -10461,7 +10464,7 @@ class TestHoistedInputClone(unittest.TestCase):
         """The solve gave x's address to ``reader``, which runs in the loop: on
         trip 1 it overwrites x, so a once-only clone would leave trip 2 reading
         ``reader``'s bytes."""
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.scratchpad.boundary_clones import (
             _hoisted_input_clone_entry,
         )
 
@@ -10490,7 +10493,7 @@ class TestHoistedInputClone(unittest.TestCase):
         merge it, so the hoist is still declined.
         """
         from torch_spyre._inductor.loop_node import LoopNode, OpsView, insert_after
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.scratchpad.boundary_clones import (
             _hoisted_input_clone_entry,
         )
 
@@ -10521,7 +10524,7 @@ class TestHoistedInputClone(unittest.TestCase):
         """x is read in the loop and last by ``tail`` after it, which takes x's
         address in place.  The overwrite happens after the loop's last trip, so
         the clone still runs once before the loop."""
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.scratchpad.boundary_clones import (
             _hoisted_input_clone_entry,
         )
 
@@ -10544,7 +10547,7 @@ class TestHoistedInputClone(unittest.TestCase):
     def test_no_hoist_when_the_merged_child_is_not_in_the_program(self):
         """A merged child the current program does not hold (a post-solve edit
         replaced its op) declines: whether it runs in the loop is unknown."""
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.scratchpad.boundary_clones import (
             _hoisted_input_clone_entry,
         )
 
@@ -10664,7 +10667,7 @@ class TestHoistedInputClone(unittest.TestCase):
         """
         from torch_spyre._inductor.loop_facts import runs_once_outside_loops
         from torch_spyre._inductor.loop_node import LoopNode, OpsView
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.scratchpad.boundary_clones import (
             _hoisted_input_clone_entry,
         )
         from torch_spyre._inductor.scratchpad.utils import loop_entry
@@ -10684,7 +10687,7 @@ class TestHoistedInputClone(unittest.TestCase):
         )
 
     def test_hoist_check_raises_on_a_program_from_before_an_edit(self):
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.scratchpad.boundary_clones import (
             _hoisted_input_clone_entry,
         )
 
@@ -10701,7 +10704,7 @@ class TestHoistedInputClone(unittest.TestCase):
             _hoisted_input_clone_entry(graph, "x", [consumer], program=program)
 
     def test_hoist_entry_for_an_in_loop_first_consumer(self):
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.scratchpad.boundary_clones import (
             _hoisted_input_clone_entry,
         )
 
@@ -10718,7 +10721,7 @@ class TestHoistedInputClone(unittest.TestCase):
         )
 
     def test_no_hoist_when_the_first_consumer_is_outside_any_loop(self):
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.scratchpad.boundary_clones import (
             _hoisted_input_clone_entry,
         )
 
@@ -10732,7 +10735,7 @@ class TestHoistedInputClone(unittest.TestCase):
         self.assertIsNone(_hoisted_input_clone_entry(graph, "x", [], program=program))
 
     def test_no_hoist_when_any_op_mutates_the_input(self):
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.scratchpad.boundary_clones import (
             _hoisted_input_clone_entry,
         )
 
@@ -10746,7 +10749,7 @@ class TestHoistedInputClone(unittest.TestCase):
         )
 
     def test_no_hoist_across_an_extern_kernel_before_the_first_use(self):
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.scratchpad.boundary_clones import (
             _hoisted_input_clone_entry,
         )
 
@@ -10762,7 +10765,7 @@ class TestHoistedInputClone(unittest.TestCase):
 
     def test_no_hoist_across_multi_output_fallback_after_the_last_use(self):
         from torch._inductor.ir import FallbackKernel
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.scratchpad.boundary_clones import (
             _hoisted_input_clone_entry,
         )
 
@@ -10851,6 +10854,9 @@ class TestHoistedInputClone(unittest.TestCase):
         decision with the program it got, every ``LoopProgram`` push built, and
         the editor."""
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
+        from torch_spyre._inductor.scratchpad import (
+            boundary_clones as boundary_clones_module,
+        )
         from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
         from torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver import (
             FirstFitLayoutSolver,
@@ -10874,7 +10880,7 @@ class TestHoistedInputClone(unittest.TestCase):
         built = []
         seen = []
         real_program = allocator_module.LoopProgram
-        real_entry = allocator_module._hoisted_input_clone_entry
+        real_entry = boundary_clones_module._hoisted_input_clone_entry
 
         def counting_program(g):
             program = real_program(g)
@@ -11013,6 +11019,8 @@ class TestHoistedInputClone(unittest.TestCase):
             ScratchpadAllocator,
             _handoff_child_start,
             _handoff_parent_end,
+        )
+        from torch_spyre._inductor.scratchpad.boundary_clones import (
             _hoisted_input_clone_entry,
         )
 
