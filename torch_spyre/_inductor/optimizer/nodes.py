@@ -180,7 +180,9 @@ class KeepByIndexNode(ComputeNode):
     indices along a search axis."""
 
     RESTRICTIONS: ClassVar[Restriction] = (
-        ComputeNode.RESTRICTIONS | Restriction.KEEP_BY_INDEX_K_SPLIT
+        ComputeNode.RESTRICTIONS
+        | Restriction.KEEP_BY_INDEX_K_SPLIT
+        | Restriction.KEEP_BY_INDEX_SEARCH_UNSPLIT
     )
 
     # The vars of the output's index, as ``derived`` returns them; None when the

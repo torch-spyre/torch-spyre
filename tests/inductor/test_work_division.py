@@ -168,7 +168,6 @@ from torch_spyre._inductor.work_division_constraints import (
     collect_work_division_constraints,
     conv_spatial_blocked_vars,
     direct_read_source_stick_split_domains,
-    keep_by_index_pinned_search_space_vars,
     overlapping_coordinate_extents,
     overlapping_window_split_domains,
     padded_conv_spatial_blocked_vars,
@@ -2654,7 +2653,7 @@ class TestKeepByIndexConstraints(unittest.TestCase):
         with patch(self._RW_TARGET, return_value=rw):
             self.assertIs(type(rules_module.node_for_op(op)), KeepByIndexNode)
             k_result = _rule_result(Restriction.KEEP_BY_INDEX_K_SPLIT, ctx)
-        search_result = keep_by_index_pinned_search_space_vars(ctx)
+            search_result = _rule_result(Restriction.KEEP_BY_INDEX_SEARCH_UNSPLIT, ctx)
 
         self.assertEqual(k_result.allowed_splits, {k: frozenset({2})})
         self.assertEqual(search_result.allowed_splits, {search: frozenset({1})})
@@ -2710,11 +2709,8 @@ class TestKeepByIndexConstraints(unittest.TestCase):
         )
         rw = MagicMock(writes=[output_td.dep])
 
-        with patch(
-            "torch_spyre._inductor.work_division_constraints.op_read_writes",
-            return_value=rw,
-        ):
-            result = keep_by_index_pinned_search_space_vars(ctx)
+        with patch(self._RW_TARGET, return_value=rw):
+            result = _rule_result(Restriction.KEEP_BY_INDEX_SEARCH_UNSPLIT, ctx)
 
         self.assertEqual(result.allowed_splits, {batch: frozenset({1})})
 
