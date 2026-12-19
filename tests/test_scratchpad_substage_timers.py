@@ -260,5 +260,39 @@ class TestCpSatSolveStage(TestCase):
         self.assertEqual(meta["buffers"], 0)
 
 
+class TestApplyPlanStages(TestCase):
+    """``apply_plan`` times its own steps under the regions the allocator hooks
+    it replaced recorded, so the nightly series keeps its names."""
+
+    def setUp(self):
+        super().setUp()
+        RECORDER._reset()
+        self.addCleanup(RECORDER._reset)
+
+    def test_each_step_records_its_region_in_order(self):
+        from torch_spyre._inductor.optimizer import apply_plan as apply_plan_module
+
+        with (
+            config.patch({"timing": True}),
+            mock.patch.object(apply_plan_module, "_spill_reasons", return_value={}),
+            mock.patch.object(apply_plan_module, "_push_allocation"),
+            mock.patch.object(apply_plan_module, "_log_lx_pinning"),
+        ):
+            apply_plan_module.apply_plan(
+                mock.Mock(),
+                mock.Mock(),
+                accepted_lx_relayouts=[],
+                collective_output_stages={},
+            )
+        self.assertEqual(
+            regions(RECORDER.events),
+            [
+                "stage:Scratchpad:spill_reasons",
+                "stage:Scratchpad:push_allocation",
+                "stage:Scratchpad:log_pinning",
+            ],
+        )
+
+
 if __name__ == "__main__":
     run_tests()

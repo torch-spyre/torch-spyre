@@ -433,7 +433,7 @@ def _clear_loop_membership_metadata(op: Operation) -> None:
     scheduling time and give it another op's per-read tile
     advance in codegen (``_index_tile_advance``), and the records would
     misclassify it in ``Builder.build``.  Only the two drain branches
-    and the hoisted-input branch of ``_push_allocation`` call this; every other
+    and the hoisted-input branch of ``apply_plan`` call this; every other
     clone keeps today's metadata-copy behavior.
     """
 
