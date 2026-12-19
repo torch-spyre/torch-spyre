@@ -43,7 +43,9 @@ class Restickify(Step):
     to hold for it too."""
 
     RESTRICTIONS: ClassVar[Restriction] = (
-        Restriction.PADDED_REDUCTION_UNSPLIT | Restriction.QFP8WT_UNSPLIT
+        Restriction.PADDED_REDUCTION_UNSPLIT
+        | Restriction.QFP8WT_UNSPLIT
+        | Restriction.RESTICKIFY_PADDING_UNSPLIT
     )
 
 

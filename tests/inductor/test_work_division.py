@@ -112,6 +112,7 @@ from torch_spyre._inductor.optimizer.nodes import (
     KeepByIndexNode,
     MatmulNode,
     OpaqueNode,
+    PointwiseNode,
     ReductionNode,
     ScanNode,
     TopKNode,
@@ -171,7 +172,6 @@ from torch_spyre._inductor.work_division_constraints import (
     direct_read_source_stick_split_domains,
     overlapping_coordinate_extents,
     overlapping_window_split_domains,
-    restickify_padding_blocked_vars,
 )
 from torch_spyre._inductor.wsr.enumerate_tilings import (
     TilingSpace,
@@ -3080,7 +3080,7 @@ class TestCoordinateMaskBlockedVars(unittest.TestCase):
         flag = Restriction.PADDED_REDUCTION_UNSPLIT
         factory = OpFactory(SPYRE_V1)
         node = factory.make(self._PLACEHOLDER_OP)
-        self.assertIs(type(node), ComputeNode)
+        self.assertIs(type(node), PointwiseNode)
         for flag in (flag, Restriction.QFP8WT_UNSPLIT):
             self.assertIn(flag, ComputeNode.RESTRICTIONS)
             self.assertIn(flag, Restickify.RESTRICTIONS)
@@ -3503,17 +3503,28 @@ class TestFinalMappingConstraints(unittest.TestCase):
             sympy.floor(new_stick / 64),
             sympy.Mod(new_stick, 64),
         ]
-        result = restickify_padding_blocked_vars(
+        self.assertIs(type(rules_module.node_for_op(op)), PointwiseNode)
+        result = _rule_result(
+            Restriction.RESTICKIFY_PADDING_UNSPLIT,
             _make_context(
                 op,
                 output_td,
                 input_tds=[input_td],
                 it_space={old_stick: 96, new_stick: 128},
                 stick_vars={old_stick: 64, new_stick: 64},
-            )
+            ),
         )
 
         self.assertEqual(result.blocked, {old_stick})
+
+    def test_a_pinned_restickify_and_no_reduction_carry_the_padding_rule(self):
+        """The old function judged every ir.Pointwise op, which a pre-inserted
+        restickify is; a reduction or a scan never reached it."""
+        flag = Restriction.RESTICKIFY_PADDING_UNSPLIT
+        self.assertIn(flag, Restickify.RESTRICTIONS)
+        self.assertIn(flag, PointwiseNode.RESTRICTIONS)
+        for kind in (ScanNode, ReductionNode, MatmulNode, WindowedReductionNode):
+            self.assertNotIn(flag, kind.RESTRICTIONS)
 
 
 class TestDepthwiseConvWindowBlocked(unittest.TestCase):
@@ -3907,7 +3918,7 @@ class TestCollectWorkDivisionConstraints(unittest.TestCase):
             every = functools.reduce(
                 operator.or_, (rule for rule in rules if isinstance(rule, Restriction))
             )
-            stack.enter_context(patch.object(ComputeNode, "RESTRICTIONS", every))
+            stack.enter_context(patch.object(PointwiseNode, "RESTRICTIONS", every))
             for rule, result in zip(rules, results):
                 if isinstance(rule, Restriction):
                     stack.enter_context(
