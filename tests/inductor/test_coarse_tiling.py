@@ -143,10 +143,10 @@ from utils_inductor import (
 _FP16 = DataFormats.SEN169_FP16
 
 
-def _in_place_of(*names: str) -> tuple[SimpleNamespace, ...]:
-    """Stand-in ``in_place`` edges from parents known only by name, for the
-    checks that read a parent's name off each edge."""
-    return tuple(SimpleNamespace(parent=SimpleNamespace(name=n)) for n in names)
+def _in_place_of(*parents: object) -> tuple[SimpleNamespace, ...]:
+    """Stand-in ``in_place`` edges from ``parents``, for the checks that read
+    each edge's parent."""
+    return tuple(SimpleNamespace(parent=p) for p in parents)
 
 
 # ===========================================================================
@@ -9037,7 +9037,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
 
     def test_missing_drain_anchor_raises_instead_of_falling_back(self):
         """After LX is committed there is no late decline."""
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.optimizer.apply_plan import (
             _assert_drain_plan_committed,
         )
         from torch_spyre._inductor.scratchpad.boundary_clones import DrainPlan
@@ -9050,7 +9050,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         )
         graph = SimpleNamespace(operations=[], graph=object())
         with self.assertRaisesRegex(AssertionError, "no longer in graph.operations"):
-            _assert_drain_plan_committed(graph, None, {}, {}, plan)
+            _assert_drain_plan_committed(graph, None, plan)
 
     def _isolation_plan(self):
         from torch_spyre._inductor.scratchpad.boundary_clones import DrainPlan
@@ -9078,13 +9078,17 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         graph.get_output_names.return_value = ["buf2"]
         graph.graph_input_names = []
         graph.get_buffer.return_value = storage_op
-        buffer = SimpleNamespace(name="buf2", address=address, lx_view=object())
+        buffer = SimpleNamespace(
+            name="buf2",
+            address=address,
+            lx_view=object(),
+            in_place=(),
+            drain=plan if with_plan else None,
+        )
         clone = SimpleNamespace(
             loop_member=object(),
             _loop_carry_record=object(),
         )
-        if with_plan:
-            allocator._validated_drain_plans = {"buf2": plan}
         with (
             patch.object(
                 allocator_module, "get_buffer_users", return_value={"buf2": [update_op]}
@@ -9168,7 +9172,6 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
 
         allocator = ScratchpadAllocator(FirstFitLayoutSolver, 2**20)
         plan = self._isolation_plan()
-        allocator._validated_drain_plans = {"buf2": plan}
         storage_op = _SentinelOp("buf2")
         update_op = _SentinelOp("buf2_update")
         other_op = _SentinelOp("outA")
@@ -9181,11 +9184,15 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             "buf2": storage_op,
             "outA": other_op,
         }.get
-        buffer = SimpleNamespace(name="buf2", address=0x4000, lx_view=object())
+        buffer = SimpleNamespace(
+            name="buf2", address=0x4000, lx_view=object(), in_place=(), drain=plan
+        )
         # Ordinary output clone first, then the drain: the drain's anchor is
         # the same object, whatever the ordinary push did to the list.
         buffers = [
-            SimpleNamespace(name="outA", address=0x2000, lx_view=object()),
+            SimpleNamespace(
+                name="outA", address=0x2000, lx_view=object(), in_place=(), drain=None
+            ),
             buffer,
         ]
         clone = SimpleNamespace(
@@ -10397,47 +10404,46 @@ class TestHoistedInputClone(unittest.TestCase):
         )
 
     def test_handoff_children_maps_a_parent_to_the_child_at_its_address(self):
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.optimizer.apply_plan import (
             _in_place_handoff_children,
         )
 
-        def buf(name, address, parents=None):
-            b = SimpleNamespace(name=name, address=address, size=0x1000)
-            if parents is not None:
-                b.in_place = _in_place_of(*parents)
-            return b
+        def buf(name, address, *parents):
+            return SimpleNamespace(
+                name=name, address=address, size=0x1000, in_place=_in_place_of(*parents)
+            )
 
-        x = buf("x", 0x4000, [])
+        x = buf("x", 0x4000)
         self.assertEqual(
-            _in_place_handoff_children([x, buf("reader", 0x4000, ["x"])], {"x"}),
+            _in_place_handoff_children([x, buf("reader", 0x4000, x)], {"x"}),
             {"x": "reader"},
         )
         self.assertEqual(
-            _in_place_handoff_children([x, buf("reader", 0x8000, ["x"])], {"x"}), {}
+            _in_place_handoff_children([x, buf("reader", 0x8000, x)], {"x"}), {}
         )
         self.assertEqual(
-            _in_place_handoff_children([x, buf("reader", None, ["x"])], {"x"}), {}
+            _in_place_handoff_children([x, buf("reader", None, x)], {"x"}), {}
         )
+        unplaced = buf("x", None)
         self.assertEqual(
-            _in_place_handoff_children(
-                [buf("x", None, []), buf("r", None, ["x"])], {"x"}
-            ),
+            _in_place_handoff_children([unplaced, buf("r", None, unplaced)], {"x"}),
             {},
         )
         self.assertEqual(_in_place_handoff_children([x, buf("t", 0x4000)], {"x"}), {})
         self.assertEqual(
-            _in_place_handoff_children([x, buf("reader", 0x4000, ["x"])], set()), {}
+            _in_place_handoff_children([x, buf("reader", 0x4000, x)], set()), {}
         )
 
     def test_handoff_children_rejects_two_children_at_one_parent_s_address(self):
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.optimizer.apply_plan import (
             _in_place_handoff_children,
         )
 
+        x = SimpleNamespace(name="x", address=0x4000, in_place=())
         buffers = [
-            SimpleNamespace(name="x", address=0x4000, in_place=()),
-            SimpleNamespace(name="a", address=0x4000, in_place=_in_place_of("x")),
-            SimpleNamespace(name="b", address=0x4000, in_place=_in_place_of("x")),
+            x,
+            SimpleNamespace(name="a", address=0x4000, in_place=_in_place_of(x)),
+            SimpleNamespace(name="b", address=0x4000, in_place=_in_place_of(x)),
         ]
         with self.assertRaisesRegex(RuntimeError, "x"):
             _in_place_handoff_children(buffers, {"x"})
@@ -10446,7 +10452,7 @@ class TestHoistedInputClone(unittest.TestCase):
         """The hoist trusts that a declared child is either merged (same
         address) or in disjoint bytes; a solve that broke that would make a
         hoisted clone read overwritten bytes on trip 2, so it fails loudly."""
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.optimizer.apply_plan import (
             _in_place_handoff_children,
         )
 
@@ -10454,7 +10460,7 @@ class TestHoistedInputClone(unittest.TestCase):
 
         def child(address):
             return SimpleNamespace(
-                name="reader", address=address, size=0x1000, in_place=_in_place_of("x")
+                name="reader", address=address, size=0x1000, in_place=_in_place_of(x)
             )
 
         with self.assertRaisesRegex(RuntimeError, "x.*reader|reader.*x"):
@@ -10468,7 +10474,7 @@ class TestHoistedInputClone(unittest.TestCase):
     def test_handoff_children_sizes_a_division_buffer_by_its_chosen_division(self):
         """A division box's ``size`` is its total footprint; the bytes
         it holds per core are ``per_core_size(chosen_division)``."""
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.optimizer.apply_plan import (
             _in_place_handoff_children,
         )
 
@@ -10477,7 +10483,7 @@ class TestHoistedInputClone(unittest.TestCase):
             name="reader",
             size=0x4000,
             uses=[3],
-            in_place=_in_place_of("x"),
+            in_place=_in_place_of(x),
             core_divisions=[CoreDivisionAndTiling(splits={0: 16})],
             address=0x5000,
         )
@@ -10639,7 +10645,9 @@ class TestHoistedInputClone(unittest.TestCase):
             self.assertTrue(hasattr(result.clone, attr), attr)
         result.set_alloc.assert_called_once_with(result.clone, 0x4000, result.lx_view)
 
-    def _run_input_push(self, ops, users, extra_buffers=()):
+    def _run_input_push(self, ops, users, extra_buffers=lambda x: ()):
+        """Push the LX-resident input ``x`` with ``extra_buffers(x)``, the
+        other solved boxes, which may name ``x`` as their in-place parent."""
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
         from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
         from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
@@ -10654,7 +10662,9 @@ class TestHoistedInputClone(unittest.TestCase):
         source = _SentinelOp("x")
         graph.get_buffer.return_value = source
         lx_view = object()
-        buffer = SimpleNamespace(name="x", address=0x4000, size=0x1000, lx_view=lx_view)
+        buffer = SimpleNamespace(
+            name="x", address=0x4000, size=0x1000, lx_view=lx_view, in_place=()
+        )
         clone = SimpleNamespace(
             loop_member=object(),
             _loop_carry_record=object(),
@@ -10669,7 +10679,7 @@ class TestHoistedInputClone(unittest.TestCase):
         ):
             editor = graph_editor_cls.return_value
             editor.push_allocation_with_clone.return_value = clone
-            allocator._push_allocation(graph, [buffer, *extra_buffers], [])
+            allocator._push_allocation(graph, [buffer, *extra_buffers(buffer)], [])
         return SimpleNamespace(
             editor=editor,
             clone=clone,
@@ -10704,7 +10714,9 @@ class TestHoistedInputClone(unittest.TestCase):
         graph.graph_input_names = ["x", "y"]
         graph.get_buffer.side_effect = lambda name: _SentinelOp(name)
         buffers = [
-            SimpleNamespace(name=n, address=a, lx_view=object())
+            SimpleNamespace(
+                name=n, address=a, lx_view=object(), in_place=(), drain=None
+            )
             for n, a in (("x", 0x4000), ("y", 0x8000), ("tmp", 0xC000))
         ]
         users = {"x": [rx], "y": [ry], "tmp": [tail]}
@@ -10787,15 +10799,21 @@ class TestHoistedInputClone(unittest.TestCase):
         as its in-place parent and was placed at ``reader_address``."""
         head = _LoopOp("head", (0,))
         reader = _LoopOp("reader", (0,))
-        child = SimpleNamespace(
-            name="reader",
-            address=reader_address,
-            size=0x1000,
-            lx_view=None,
-            in_place=_in_place_of("x"),
-        )
+
+        def child(x):
+            return [
+                SimpleNamespace(
+                    name="reader",
+                    address=reader_address,
+                    size=0x1000,
+                    lx_view=None,
+                    in_place=_in_place_of(x),
+                    drain=None,
+                )
+            ]
+
         result = self._run_input_push(
-            [_LoopOp("pre"), head, reader], [reader], extra_buffers=[child]
+            [_LoopOp("pre"), head, reader], [reader], extra_buffers=child
         )
         return result, head
 

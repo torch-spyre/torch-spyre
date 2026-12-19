@@ -31,6 +31,7 @@ from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling, TileSp
 if TYPE_CHECKING:
     from torch_spyre._inductor.optimizer.hardware import Hardware
     from torch_spyre._inductor.pass_utils import PerCoreView
+    from torch_spyre._inductor.scratchpad.boundary_clones import DrainPlan
     from torch_spyre._inductor.scratchpad.coarse_tiling import TileReads
     from torch_spyre._inductor.scratchpad.lx_relayout import (
         ChosenRelayout,
@@ -186,6 +187,10 @@ class Box:
     lx_view: Optional["PerCoreView"] = field(default=None, repr=False, compare=False)
     # Written by the solver: why it left the buffer out of LX, when it says.
     spill_reason: Optional[str] = field(default=None, compare=False)
+    # The post-loop drain of a loop carry, when one was planned before the
+    # solve: the one field that holds IR objects, which ``apply_plan`` needs to
+    # insert the drain. A copy of the box shares it.
+    drain: Optional["DrainPlan"] = field(default=None, repr=False, compare=False)
     # The reads residency would serve, loop trips included
     # (``scratchpad.utils.served_reads_by_buffer``): what the spill costs price.
     # ``None`` (a buffer not built by the allocator) falls back to the flat count;
@@ -276,6 +281,8 @@ class Box:
         ports = ("out", "in_ports", "in_place")
         for box in found.values():
             memo[id(box)] = object.__new__(type(box))
+            # The drain holds IR objects: the copy shares them.
+            memo[id(box.drain)] = box.drain
         for box in found.values():
             state = {k: v for k, v in vars(box).items() if k not in ports}
             new = memo[id(box)]

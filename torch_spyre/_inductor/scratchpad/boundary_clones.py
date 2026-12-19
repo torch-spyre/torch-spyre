@@ -468,7 +468,7 @@ def _hoisted_input_clone_entry(
     are on.
 
     ``handoff_child`` is the solved buffer that took the input's LX address in
-    place (:func:`_in_place_handoff_children`), or ``None``.  The input's
+    place (``apply_plan._in_place_handoff_children``), or ``None``.  The input's
     lifetime covers its loop, so only such a child can reuse its bytes while
     the loop runs.  A merged child that runs in a loop overwrites them on trip
     1: a per-trip clone re-copies the input after it, a once-only clone would
