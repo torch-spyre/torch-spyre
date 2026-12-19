@@ -26,7 +26,10 @@ from typing import TYPE_CHECKING
 
 from sympy import Expr, Symbol
 
+from torch_spyre._C import ElementArrangement
+from torch_spyre._inductor.constants import STAGGERED_EAS
 from torch_spyre._inductor.errors import Unsupported
+from torch_spyre._inductor.optimizer.flags import PortFact
 
 if TYPE_CHECKING:
     from torch_spyre._inductor.work_division import TensorDep
@@ -65,6 +68,24 @@ class DivisionFrame:
     stick_vars: dict[Symbol, int]
     reduction_vars: list[Symbol]
     committed_splits: dict[Symbol, int]
+
+    def ports(self) -> "list[TensorDep]":
+        """The op's operands as the frame lays them out: the inputs, then the
+        output."""
+        return [*self.input_tds, self.output_td]
+
+
+def port_facts(td: "TensorDep") -> PortFact:
+    """What is special about the tensor behind ``td``, read from the device layout
+    the frame gives it. A layout without an ``element_arrangement`` (the plain,
+    non-EA case) has no fact."""
+    arrangement = getattr(td.layout.device_layout, "element_arrangement", None)
+    facts = PortFact(0)
+    if arrangement == ElementArrangement.QFP8WT:
+        facts |= PortFact.QFP8WT
+    if arrangement in STAGGERED_EAS:
+        facts |= PortFact.STAGGERED_EA
+    return facts
 
 
 def merge_constraint_results(
