@@ -24,8 +24,9 @@ Two op kinds are admitted:
 - pointwise ops whose sharded operands have the op's shape, or broadcast to
   it along non-shard dims (each core's shard broadcasts locally), or differ
   from it only by size-1 dims (an in-graph ``unsqueeze``/``squeeze`` of a
-  non-shard dim): the result is sharded on the op dim the operands' shard
-  dim lands on.
+  non-shard dim), or are a box of a larger operand (an in-graph slice of
+  non-shard dims in whole sticks, ``x[:, 64:128]``): the result is sharded
+  on the op dim the operands' shard dim lands on.
   Such an op may also read *unsharded* operands, which act as read-only
   replicas: a scalar constant, or a plain unified graph input (a bias, or a
   full-size tensor), or one tagged ``Replicate()`` (``to_sharded``): the
@@ -84,6 +85,8 @@ from .errors import Unsupported
 from .ir import SpyreConstantFallback
 from .loop_node import all_ops
 from .pass_utils import op_read_writes
+from .views import compute_coordinates
+from .work_division import _STICK_BYTES
 from torch_spyre.sharding import _require_exact_int, _require_int_list
 
 
@@ -257,6 +260,91 @@ def _shard_device_bytes(
     )
 
 
+def shard_box_offset_bytes(
+    name: str,
+    size: list[int],
+    dtype: torch.dtype,
+    placement: ShardedPlacement,
+    index: sympy.Expr,
+) -> int:
+    """Device bytes from the start of a shard to the start of a box read of it.
+
+    A box read of a sharded operand (``_box_pointwise_index``) has a constant
+    term in its index: the box's start, in the global tensor's contiguous
+    strides. Each core reads the box from its own chunk, which holds its
+    shard in the default layout of the shard-local shape, so the offset is
+    taken there: split the constant into per-dim starts with the global
+    strides, recombine them with the shard's strides (the start on the
+    shard dim is 0; the planner admits boxes on non-shard dims only), and
+    map that element to device coordinates with ``compute_coordinates`` on
+    the shard's layout, as ``alignment_coordinates`` does for ordinary
+    tensors (it skips the stride-0, extent-1 device axes such layouts have
+    for size-1 dims).
+
+    Why not the offsets the ordinary path derives: a sharded arg's SDSC keeps
+    the global layout (DeepTools walks each core's tile with the shard-local
+    strides itself), so the constant terms of its device coordinates, which
+    SDSC turns into ``offsets``, give the box's start in the global layout.
+    A core's start address is the one thing given per core, so its offset
+    into the chunk is computed here; codegen uses this value instead of
+    ``offsets`` for non-unified args, so the start is counted once. The
+    global offset is wrong whenever a sliced dim lies outside the shard dim
+    in device order (measured: a ``[:, 64:]`` box of a Shard(0) ``[16, 256]``
+    tensor starts 256 bytes into each 8-way shard, not the 2048 the global
+    layout gives). Nor can the index itself be mapped on the shard's layout:
+    its coefficients are global strides, which differ from the shard's on
+    dims outside the shard dim (``[1:3]`` of a Shard(1) ``[4, 512]``: 1024
+    bytes instead of 128).
+
+    0 for a read without a constant term (every whole-operand read).
+    """
+    symbols = sorted(index.free_symbols, key=str)
+    const = sympy.expand(index - sum(index.coeff(sym) * sym for sym in symbols))
+    if not const.is_Integer or const.free_symbols:
+        raise Unsupported(
+            f"{name}: non-unified kernels need an affine read of sharded "
+            f"storage; got {index}"
+        )
+    if const == 0:
+        return 0
+    strides = [math.prod(size[d + 1 :]) for d in range(len(size))]
+    starts: list[int] = []
+    rem = int(const)
+    for stride in strides:
+        starts.append(rem // stride)
+        rem %= stride
+    if int(const) < 0 or any(st >= n for st, n in zip(starts, size)):
+        raise Unsupported(
+            f"{name}: read of sharded storage {size} starts outside it ({index})"
+        )
+    if starts[placement.shard_dim] != 0:
+        raise Unsupported(
+            f"{name}: read of sharded storage {size} starts at "
+            f"{starts[placement.shard_dim]} on shard dim "
+            f"{placement.shard_dim}; only boxes on non-shard dims are chunk-local"
+        )
+    stl = _local_layout(size, dtype, placement)
+    local = list(size)
+    local[placement.shard_dim] //= placement.num_shards
+    local_strides = [math.prod(local[d + 1 :]) for d in range(len(local))]
+    element = sum(st * ls for st, ls in zip(starts, local_strides))
+    device_size = [int(n) for n in stl.device_size]
+    coords = [
+        int(c)
+        for c in compute_coordinates(
+            device_size, list(stl.stride_map), {}, sympy.Integer(element)
+        )
+    ]
+    elems_per_stick = device_size[-1]
+    if coords[-1] != 0:
+        raise Unsupported(
+            f"{name}: read of sharded storage {size} starts inside a stick ({index})"
+        )
+    elems = sum(c * math.prod(device_size[i + 1 :]) for i, c in enumerate(coords))
+    # Exact only because coords[-1] == 0 (checked above): elems is whole sticks.
+    return elems // elems_per_stick * _STICK_BYTES
+
+
 def _check_core_match(placement: ShardedPlacement) -> None:
     """Non-unified kernels need one core per shard.
 
@@ -355,31 +443,40 @@ def verify_mixed_args(sdsc_spec, shard_kernel_args) -> None:
 
     - a cross-shard (ring) reduction reads sharded storage (non-unified, one
       start per core) and writes an ordinary tensor that the ring chain's end
-      core fills: the one ordinary argument is the output;
+      core fills;
     - a pointwise op, or a mixed-operand matmul (row-sharded mm with a
       plain weight #6177, column-parallel mm with a plain input #6176), writes
       a sharded output and may also read ordinary inputs (a scalar constant
       or a unified tensor, see ``plan_sharded_hbm``). Those are addressed as
-      in any unified kernel, so only the output is constrained.
+      in any unified kernel, so only the output is constrained;
+    - a ring reduction with a replicated operand (the MoE routing-matrix
+      combine/dispatch): like the first shape, but it also reads ordinary
+      (replicated) inputs, each core slicing the one unified copy by its
+      work slice through the unified address model.
 
     A tensor kept in the bundle (HBM pool or LX) is unified storage, sharded
     or not, and is not an ordinary argument here.
 
     This is only a backstop: any ordinary input is accepted when the output is
-    sharded. The planner is the real gate; see ``_require_replica_source``,
-    ``_require_replica_read`` and the reduction planner's unsharded-read
-    checks.
+    sharded, and every plain-output shape the planner admits still reads
+    sharded storage or a sharded operand -- the ring reduction (gated by
+    ``shard_ring_reduction`` in ``_plan_cross_shard_reduction``) and the
+    row-parallel matmuls (``_plan_row_parallel_matmul``,
+    ``_plan_row_parallel_with_replica``), which deliberately do NOT set that
+    flag: it is only read by ``plain_reduction_k_split_domains``, which
+    returns early for structured (matmul) reductions, so it would be inert
+    there. A kernel with no sharded argument at all is not a shape any
+    planner path produces, and is rejected here. The planner is the real
+    gate; see ``_require_replica_source``, ``_require_replica_read`` and
+    the reduction planner's unsharded-read checks.
     """
-    # SDSC args list inputs first and the output last. (For a reduction,
-    # ``num_inputs`` counts the output too, because it is also the
-    # accumulator, so position is the reliable test.)
-    output = len(sdsc_spec.args) - 1
-    plain = [
-        i
-        for i, t in enumerate(sdsc_spec.args)
-        if not t.non_unified and not t.bundle_local
-    ]
-    if not shard_kernel_args or (output in plain and plain != [output]):
+    # Ordinary inputs are addressing-safe in every admitted shape (one
+    # unified copy, sliced per core by the work division), so with the
+    # shapes above only "no sharded argument at all" is left to reject
+    # here -- no planner path produces that shape (see the docstring), so
+    # the blanket rejection stays a safe backstop rather than being
+    # narrowed to permit, say, replica-only kernels.
+    if not shard_kernel_args:
         raise Unsupported(
             "non-unified kernels need a sharded output, or sharded inputs and "
             "one ordinary output (a cross-shard ring reduction); other "
@@ -738,6 +835,80 @@ def _plan_row_parallel_matmul(
     return True
 
 
+def _plan_row_parallel_with_replica(
+    graph: GraphLowering,
+    op: ComputedBuffer,
+    name: str,
+    reads: list[MemoryDep],
+    unsharded_reads: list[MemoryDep],
+    per_read: list[tuple],
+    placement: ShardedPlacement,
+    s: int,
+) -> bool:
+    """Admit a row-parallel matmul whose other operand is a Replicate()d
+    graph input. Returns False for a shape this rule does not cover (the
+    caller then rejects it with its own message); the inner checks below
+    raise directly for the shapes documented as failing closed.
+
+    The MoE combine/dispatch formulation: a 0/1 routing matrix ``A``
+    (Replicate()d, host-built) against an activation sharded on the
+    contraction dim -- ``A @ y_e`` with ``y_e`` [F, d] Shard(0), the
+    expert-major GEMM output whose shard dim IS the matmul's contraction
+    dim. Each core multiplies its K slice of the sharded operand against
+    its K slice of the routing matrix -- a slice of the ONE unified copy a
+    replica is, read through ordinary unified addressing, so the
+    "must not walk the shard dim" rule for plain unified operands does not
+    apply (there are no per-core shard boundaries in a replica to misread)
+    -- and the ring combines the partials, exactly like the both-sharded
+    row-parallel shape (#6175). The result is ordinary.
+
+    Fail-closed shape family, each with its own message:
+    - exactly one sharded read and exactly one unsharded read;
+    - the unsharded read's buffer carries the ``Replicate()`` tag (a plain
+      unsharded operand keeps the row-parallel rejection: its layout must
+      not be sliced per core);
+    - the sharded read's only reduced dim is its shard dim (the
+      contraction), like the matched-pair rule;
+    - the replica's read walks the sharded side's contraction symbol (a
+      matmul against anything else is not this shape).
+    """
+    if len(reads) != 1 or len(unsharded_reads) != 1:
+        return False
+    replica = unsharded_reads[0]
+    if replica.name not in graph_replicas(graph):
+        return False
+    read, in_size, reduced, _, dim_symbol = per_read[0]
+    if reduced != [s]:
+        raise Unsupported(
+            f"{name}: a replicated operand is admitted only opposite an "
+            f"operand sharded on its contraction dim; {read.name} is sharded "
+            f"on dim {s} while reducing dims {reduced}"
+        )
+    contraction_sym = dim_symbol.get(s)
+    if contraction_sym is None:
+        raise Unsupported(
+            f"{name}: cannot find the contraction dim {s} of {read.name} in "
+            f"its read index"
+        )
+    if contraction_sym not in replica.index.free_symbols:
+        raise Unsupported(
+            f"{name}: a replicated operand must contract against the sharded "
+            f"operand's shard dim; {replica.name}'s read does not walk the "
+            f"contraction symbol {contraction_sym}"
+        )
+    # The same stick rule the both-sharded row-parallel shape enforces: the
+    # contraction dim may be an innermost dim only if the shard boundary
+    # falls on whole sticks.
+    _check_shard_layout(
+        f"{name} (operand {read.name})", in_size, op.get_dtype(), placement
+    )
+    op.shard_pinned_splits = {contraction_sym: placement.num_shards}
+    # No shard_ring_reduction flag, as in _plan_row_parallel_matmul:
+    # plain_reduction_k_split_domains returns early for structured
+    # (batchmatmul) reductions, so the flag would be inert here.
+    return True
+
+
 def _plan_shard_local_reduction(
     graph: GraphLowering,
     op: ComputedBuffer,
@@ -825,12 +996,17 @@ def _plan_shard_local_reduction(
         )
     if any(s not in kept for _, _, _, kept, _ in per_read):
         if unsharded_reads and _mm_family(op.data):
+            if _plan_row_parallel_with_replica(
+                graph, op, name, reads, unsharded_reads, per_read, placement, s
+            ):
+                return None
             raise Unsupported(
                 f"{name}: a matmul with an operand sharded on its contraction "
                 f"dim needs the other operand sharded on the contraction dim "
-                f"too (the row-parallel shape); {unsharded_reads[0].name} is "
-                "unsharded, and an unsharded operand is admitted only "
-                "opposite an input sharded on its leading dim"
+                f"too (the row-parallel shape), or a Replicate()d operand "
+                f"opposite it; {unsharded_reads[0].name} is unsharded, and an "
+                "unsharded operand is admitted only opposite an input "
+                "sharded on its leading dim"
             )
         if len(reads) > 1 or unsharded_reads:
             raise Unsupported(
@@ -870,11 +1046,33 @@ def _plan_shard_local_reduction(
     # _require_replica_source in plan_sharded_hbm).
     for dep in unsharded_reads:
         if shard_sym in dep.index.free_symbols:
-            raise Unsupported(
-                f"{name}: non-unified reductions read an unsharded operand "
-                f"({dep.name}) only whole; its index walks the shard dim, so "
-                "cores would need different slices of it"
-            )
+            # A REPLICATED operand may walk the shard dim in a matmul whose
+            # shard dim is kept: a batch-sharded bmm with a Replicate()d
+            # batched operand -- the MoE combine's bmm(A_b, y_e) with the
+            # per-expert token masks [E, T, W] Replicate()d against the
+            # batch-sharded y_e (test_moe_block_with_device_combine_
+            # matches_cpu; traced with fresh caches: the combine's bmm
+            # takes this branch, and its .sum(0) is the cross-shard ring
+            # on top, not a substitute for it), and the standalone 3-D
+            # dispatch form, a batched routing matrix [E, T, F] against
+            # expert-major activations [E, F, d] Shard(0)
+            # (test_batch_sharded_bmm_admits_a_replica_walking_the_shard_
+            # dim). A replica is ONE unified copy, and each core reading
+            # its own slice of it through the unified address model is
+            # ordinary addressing -- there are no per-core shard
+            # boundaries in it to misread, which is what this check
+            # guards for plain unified operands. A plain operand keeps
+            # the rejection.
+            # (This check runs only with the shard dim KEPT in every read:
+            # the reduced case returned or raised above, so the split
+            # divides a batch dim here, not a contraction.)
+            if not (_mm_family(op.data) and dep.name in graph_replicas(graph)):
+                raise Unsupported(
+                    f"{name}: non-unified reductions read an unsharded operand "
+                    f"({dep.name}) only whole; its index walks the shard dim, so "
+                    "cores would need different slices of it (a Replicate()d "
+                    "operand of a matmul whose shard dim it walks is admitted)"
+                )
         # Defense in depth (no known failing case): an indirect read's
         # index can carry symbols from outside the iteration space; the
         # pointwise path's replica check rejects those, so does this.
@@ -1061,6 +1259,95 @@ def _plain_pointwise_index(
     return dim_symbol
 
 
+def _box_pointwise_index(
+    name: str,
+    index: sympy.Expr,
+    ranges: dict,
+    size: list[int],
+    box: list[int],
+    what: str,
+) -> tuple[dict[int, sympy.Symbol], list[int]]:
+    """Dim -> symbol map and per-dim starts when ``index`` walks a box of ``size``.
+
+    The box has extent ``box[d]`` on dim ``d`` (at most ``size[d]``) and
+    starts at some offset: the index is ``_plain_pointwise_index``'s walk,
+    each dim of box extent > 1 identified by the one symbol whose
+    coefficient is the dim's stride in ``size`` and whose range is the box's
+    extent, plus a constant. The constant splits uniquely into per-dim
+    starts (the strides are those of a contiguous ``size``); the box must
+    lie inside ``size``. With ``box == size`` every start is 0 and this is
+    exactly the plain walk; an in-graph slice ``x[:, a:b]`` is a box.
+    """
+    strides = [math.prod(size[d + 1 :]) for d in range(len(size))]
+    dim_symbol: dict[int, sympy.Symbol] = {}
+    for d, extent in enumerate(box):
+        if extent == 1:
+            continue
+        matches = [
+            sym
+            for sym, rng in ranges.items()
+            if index.coeff(sym) == strides[d] and int(rng) == extent
+        ]
+        if len(matches) != 1:
+            raise Unsupported(
+                f"{name}: non-unified kernels need a plain contiguous "
+                f"{what}; cannot find dim {d} of size {size} (box {box}) in "
+                f"{index} (ranges {ranges})"
+            )
+        dim_symbol[d] = matches[0]
+    walk = sympy.Integer(0)
+    for d, sym in dim_symbol.items():
+        walk = walk + strides[d] * sym
+    offset = sympy.expand(index - walk)
+    starts: list[int] = []
+    if offset.is_Integer and int(offset) >= 0:
+        rem = int(offset)
+        for stride in strides:
+            starts.append(rem // stride)
+            rem %= stride
+    if (
+        not starts
+        or index.free_symbols != set(dim_symbol.values())
+        or any(st + e > n for st, e, n in zip(starts, box, size))
+    ):
+        raise Unsupported(
+            f"{name}: non-unified kernels need the {what} of a pointwise op "
+            f"to be the plain contiguous walk of its own shape {size} or of a "
+            f"box {box} inside it, not a relayout or reindexing; got {index}, "
+            f"expected {walk} plus a constant offset into the box"
+        )
+    return dim_symbol, starts
+
+
+def _require_whole_stick_box(
+    name: str,
+    operand: str,
+    size: list[int],
+    dtype: torch.dtype,
+    box: list[int],
+    starts: list[int],
+) -> None:
+    """A box cut on the stick dim (the last) must be whole sticks.
+
+    Each core reads its box from its own chunk at a constant device offset
+    (``shard_box_offset_bytes``), so the box must start on a stick and cover
+    whole sticks; a box that cuts a stick would need each stick repacked.
+    """
+    from torch_spyre._C import SpyreTensorLayout
+
+    last = len(size) - 1
+    if box[last] == size[last]:
+        return
+    elems_per_stick = SpyreTensorLayout(size, dtype).device_size[-1]
+    if starts[last] % elems_per_stick or box[last] % elems_per_stick:
+        raise Unsupported(
+            f"{name}: non-unified kernels read a box of a sharded operand only "
+            f"in whole sticks of its last dim; {operand} {size} is read at "
+            f"[{starts[last]}, {starts[last] + box[last]}) of dim {last}, which "
+            f"cuts its {elems_per_stick}-element sticks"
+        )
+
+
 def _pointwise_shard_dim(
     name: str,
     operand: str,
@@ -1153,22 +1440,29 @@ def _require_sharded_pointwise_read(
     shard_sym: sympy.Symbol,
     op_shard_dim: int | None = None,
 ) -> None:
-    """A sharded pointwise operand: the op's shape, or broadcast to it.
+    """A sharded pointwise operand: the op's shape, broadcast to it, or a box.
 
-    What is admitted: an operand of the op's rank whose every dim either
-    equals the op's or is 1, with the 1s on non-shard dims only and the
-    shard dim's extent equal to the op's, read with a plain contiguous
-    index (``_plain_pointwise_index``) whose shard-dim symbol is the write's
-    own shard symbol. Each core's shard then broadcasts locally -- core c's
-    slice of the iteration space covers exactly its shard of the operand on
-    the shard dim and the operand's own extent on every other dim, so no
-    data crosses chunks.
+    What is admitted: an operand of the op's rank whose every dim equals
+    the op's, is 1 (a broadcast), or is larger (a box: an in-graph slice
+    ``x[:, a:b]``), with the 1s and the boxes on non-shard dims only and the
+    shard dim's extent equal to the op's, read with a contiguous index of
+    the box (``_box_pointwise_index``; for no box, the plain walk) whose
+    shard-dim symbol is the write's own shard symbol. Each core's shard
+    then broadcasts or is sliced locally -- core c's slice of the iteration
+    space covers exactly its shard of the operand on the shard dim and the
+    operand's own extent, or the box's, on every other dim, so no data
+    crosses chunks. A box on the last dim must be whole sticks; codegen
+    starts each core's read at the box's offset into its own chunk
+    (``shard_box_offset_bytes``).
 
     What fails closed, each with its own message:
 
     - a 1 on the shard dim: every core would need all of the operand; that
       operand belongs in ``to_sharded(x, Replicate())`` (#6658), which is
       read as a replica, not in ``Shard``;
+    - a box on the shard dim (a slice of it): core c's part of the box
+      would come from other cores' chunks;
+    - a box that cuts sticks of the last dim;
     - a read whose index is not the plain contiguous walk of the operand's
       own shape: a flipped, permuted or otherwise reindexed read can send a
       core outside its shard even though its symbols are the write's own;
@@ -1198,12 +1492,13 @@ def _require_sharded_pointwise_read(
     elif (
         in_size is None
         or len(in_size) != len(size)
-        or any(got not in (1, want) for got, want in zip(in_size, size))
+        or any(got != 1 and got < want for got, want in zip(in_size, size))
     ):
         raise Unsupported(
             f"{name}: non-unified kernels need every sharded operand to have "
-            f"the op's shape or broadcast to it (operand {dep.name} has shape "
-            f"{in_size}, the op's is {size}; no views of sharded tensors)"
+            f"the op's shape or broadcast to it, or to be read as a box inside "
+            f"its own shape (operand {dep.name} has shape {in_size}, the op's "
+            f"is {size})"
         )
     else:
         op_s = s
@@ -1212,8 +1507,15 @@ def _require_sharded_pointwise_read(
                 f"{name}: sharded operand {dep.name} is sharded on dim {s}, "
                 f"but the op is sharded on {op_shard_dim}"
             )
+    if in_size[s] > size[op_s]:
+        raise Unsupported(
+            f"{name}: non-unified kernels read a box of a sharded operand only "
+            f"on non-shard dims; {dep.name} {in_size} is read with extent "
+            f"{size[op_s]} on shard dim {s}, which would move data between "
+            "cores"
+        )
     if in_size[s] != size[op_s]:
-        # The broadcast matcher above leaves only extent 1 here.
+        # The checks above leave only extent 1 here.
         raise Unsupported(
             f"{name}: non-unified kernels do not broadcast a sharded operand "
             f"along the shard dim ({dep.name} has extent 1 on shard dim {s}; "
@@ -1221,9 +1523,15 @@ def _require_sharded_pointwise_read(
             "to_sharded(x, Replicate()) instead, which every core reads as "
             "a replica)"
         )
-    dim_symbol = _plain_pointwise_index(
-        name, dep.index, dep.ranges, in_size, f"read of sharded {dep.name}"
-    )
+    what = f"read of sharded {dep.name}"
+    if len(in_size) == len(size):
+        box = [1 if got == 1 else want for got, want in zip(in_size, size)]
+        dim_symbol, starts = _box_pointwise_index(
+            name, dep.index, dep.ranges, in_size, box, what
+        )
+        _require_whole_stick_box(name, dep.name, in_size, buf.get_dtype(), box, starts)
+    else:
+        dim_symbol = _plain_pointwise_index(name, dep.index, dep.ranges, in_size, what)
     if not set(dim_symbol.values()) <= set(write.index.free_symbols):
         raise Unsupported(
             f"{name}: non-unified kernels need sharded operands read with "
@@ -1247,14 +1555,14 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
     Admits two kinds of op whose sharded reads all have one placement (no
     redistribution between placements):
 
-    - pointwise ops that read each sharded operand element for element or
-      broadcast to the op's shape along non-shard dims (see
-      ``_require_sharded_pointwise_read``), or differ from it only by
-      size-1 dims (``_pointwise_shard_dim``); the output is sharded on the
-      op dim the operands' shard dim lands on. They may also read unsharded
-      operands as read-only replicas (see ``_require_replica_source`` and
-      ``_require_replica_read``): a scalar constant, or a graph input of the
-      op's shape or broadcast to it;
+    - pointwise ops that read each sharded operand element for element,
+      broadcast to the op's shape, or read a box of it (an in-graph slice),
+      along non-shard dims (see ``_require_sharded_pointwise_read``), or
+      differ from it only by size-1 dims (``_pointwise_shard_dim``); the
+      output is sharded on the op dim the operands' shard dim lands on.
+      They may also read unsharded operands as read-only replicas (see
+      ``_require_replica_source`` and ``_require_replica_read``): a scalar
+      constant, or a graph input of the op's shape or broadcast to it;
     - shard-local reductions (see ``_plan_shard_local_reduction``) of sharded
       operands; the output gets the remapped placement. The matmul family
       may read several sharded operands (batch-sharded bmm) and unsharded

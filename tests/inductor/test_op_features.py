@@ -47,7 +47,7 @@ from torch_spyre._inductor.cost_model import (
     predict_by_bundle,
     predict_ops,
 )
-from torch_spyre._inductor.scratchpad.plan_solver import CoreDivision
+from torch_spyre._inductor.scratchpad.plan_solver import CoreDivisionAndTiling
 from torch_spyre._inductor.scratchpad.sa_cooptimizer import _work_slices
 
 FIXTURE = os.path.join(os.path.dirname(__file__), "cooptimization_op_features.json")
@@ -70,7 +70,9 @@ class CandidateDivisionTest(TestCase):
         """SA feature extraction neither encodes nor mutates Scheduler transport."""
         m, n, kk = sympy.symbols("m n kk")
         op = object()
-        division = CoreDivision(splits={m: 8, kk: 2}, reduction_syms=frozenset({kk}))
+        division = CoreDivisionAndTiling(
+            splits={m: 8, kk: 2}, reduction_syms=frozenset({kk})
+        )
         expected = {m: 8, n: 1, kk: 2}
         with patch(
             "torch_spyre._inductor.scratchpad.sa_cooptimizer.iteration_space_from_op",
@@ -83,7 +85,10 @@ class CandidateDivisionTest(TestCase):
 
         m, n, k, split = sympy.symbols("m n k split", integer=True, positive=True)
         op = SimpleNamespace(get_name=lambda: "out")
-        divisions = [CoreDivision(splits={m: 16}), CoreDivision(splits={m: 8, n: 2})]
+        divisions = [
+            CoreDivisionAndTiling(splits={m: 16}),
+            CoreDivisionAndTiling(splits={m: 8, n: 2}),
+        ]
         expected = [{m: 16, n: 1, k: 1}, {m: 8, n: 2, k: 1}]
         buffers = {
             "out": SimpleNamespace(sym_core_divs={m: split}, core_divisions=divisions)
@@ -151,7 +156,10 @@ class CandidateDivisionTest(TestCase):
             "out",
             640,
             [0, 1],
-            core_divisions=[CoreDivision(), CoreDivision(tiling=uneven)],
+            core_divisions=[
+                CoreDivisionAndTiling(),
+                CoreDivisionAndTiling(tiling=uneven),
+            ],
         )
         buffer.padded_extents = {0: (10, 10)}
         (padding,) = buffer.sym_paddings.values()

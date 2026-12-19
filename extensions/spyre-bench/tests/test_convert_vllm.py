@@ -52,7 +52,8 @@ def args(**over):
     base = {"model": None, "run_mode": None, "backend": "spyre", "arch": None, "name": None,
             "tensor_parallel": None, "max_model_len": None, "max_num_seqs": None,
             "input_len": None, "output_len": None, "dataset": None, "machine": None,
-            "machine_config": None, "machine_notes": None}  # fmt: skip
+            "machine_config": None, "machine_notes": None, "repeats": False,
+            "repeat_metrics": None}  # fmt: skip
     return SimpleNamespace(**{**base, **over})
 
 
@@ -305,6 +306,90 @@ def test_two_models_under_one_reused_name_are_two_benchmarks():
     assert len(ids) == 2
 
 
+# -- repeats of one run ---------------------------------------------------------------------------
+
+
+def repeats(*throughputs, **over):
+    """Rows of the same configuration measured once per `throughputs` value."""
+    return [row(record={**SERVE, "request_throughput": t}, **over) for t in throughputs]
+
+
+def test_repeats_of_one_run_are_one_identity():
+    """What makes three files repeats: not their name (the engine's own repeats and the dashboard's
+    renamed uploads share none), but converting to the same benchmark."""
+    a, b = repeats(1.0, 2.0)
+    assert convert_vllm.identity(a) == convert_vllm.identity(b)
+
+
+def test_runs_differing_in_any_dimension_are_not_repeats():
+    a = row(record={**SERVE, "max_concurrency": 5})
+    b = row(record={**SERVE, "max_concurrency": 16})
+    assert convert_vllm.identity(a) != convert_vllm.identity(b)
+    assert convert_vllm.group_repeats([(["a.json"], [a]), (["b.json"], [b])]) == [
+        (["a.json"], [a]), (["b.json"], [b]),
+    ]  # fmt: skip
+
+
+def test_folding_means_the_metrics_and_sums_the_iterations():
+    got = convert_vllm.fold_repeats(repeats(1.0, 2.0, 6.0))
+    assert got["measurements"]["request_throughput"] == [3.0]
+    assert got["iterations"] == 600  # three runs of 200 completed requests
+    assert got["run_props"][convert_vllm.REPEAT_COUNT_PROP] == "3"
+
+
+def test_folding_keeps_every_repeats_value_as_samples():
+    got = convert_vllm.fold_repeats(repeats(1.0, 2.0, 6.0), "samples")
+    assert got["measurements"]["request_throughput"] == [1.0, 2.0, 6.0]
+    assert got["iterations"] == 600
+
+
+def test_a_lone_run_is_not_folded_and_claims_no_repeat_count():
+    (one,) = repeats(1.0)
+    assert convert_vllm.fold_repeats([one]) is one
+    assert convert_vllm.REPEAT_COUNT_PROP not in one["run_props"]
+
+
+def test_the_repeat_count_is_run_context_so_it_never_splits_a_series():
+    """Three repeats today and four next week are one trend line: the count rides in run_props,
+    which `generic_entries` does not hash, so it stays out of disc_keys."""
+    bundle = pytest.importorskip("spyre_clickhouse_ingest.bundle")
+    three = convert_vllm.fold_repeats(repeats(1.0, 2.0, 3.0))
+    four = convert_vllm.fold_repeats(repeats(1.0, 2.0, 3.0, 4.0))
+    assert convert_vllm.REPEAT_COUNT_PROP not in three["props"]
+    ea, eb = bundle.generic_entries([three, four])
+    assert ea["disc_keys"] == eb["disc_keys"]
+    assert convert_vllm.REPEAT_COUNT_PROP not in ea["disc_keys"]
+    assert ea["disc"] == eb["disc"]
+
+
+def test_a_metric_only_some_repeats_measured_says_so():
+    """A run's --metric-percentiles decide which percentiles it has, so a mean over 2 of 3 repeats
+    is not the mean the metric name suggests. It is still folded, but never silently."""
+    batch = repeats(1.0, 2.0)
+    del batch[1]["measurements"]["p99_ttft_ms"]
+    warn = []
+    got = convert_vllm.fold_repeats(batch, "mean", warn)
+    assert got["measurements"]["p99_ttft_ms"] == [SERVE["p99_ttft_ms"]]
+    assert any("p99_ttft_ms was measured by 1 of 2 repeats" in w for w in warn)
+
+
+def test_folding_carries_the_identity_fields_through_unchanged():
+    batch = repeats(1.0, 2.0, 3.0, dataset="trace-aiops", machine_config="spyre-4card",
+                    tensor_parallel=4, arch="s390x")  # fmt: skip
+    got = convert_vllm.fold_repeats(batch)
+    assert got["name"] == batch[0]["name"] and got["props"] == batch[0]["props"]
+    assert got["backend"] == "spyre" and got["run_props"]["arch"] == "s390x"
+
+
+def test_the_ingest_validator_accepts_a_folded_row(tmp_path):
+    offline = pytest.importorskip("spyre_clickhouse_ingest.offline")
+    out = tmp_path / "results.json"
+    out.write_text(json.dumps({"benchmarks": [convert_vllm.fold_repeats(repeats(1.0, 2.0, 3.0), "samples")]}))
+    (entry,) = offline.benchmark_entries(out)
+    assert entry["measurements"]["request_throughput"] == [1.0, 2.0, 3.0]
+    assert entry["run_props"][convert_vllm.REPEAT_COUNT_PROP] == "3"
+
+
 # -- the command ----------------------------------------------------------------------------------
 
 
@@ -369,6 +454,67 @@ def test_two_inputs_converging_on_one_filename_are_refused(tmp_path):
     inputs = [str(write(tmp_path, SERVE, "a.json")), str(write(tmp_path, SERVE, "b.json"))]
     code, _, err = run_cli(*inputs, "--out", str(tmp_path / "out") + "/")
     assert code == 2 and "both convert to" in err
+
+
+def test_repeats_fold_identical_filenames_into_one_averaged_row(tmp_path):
+    """The reported case: one script run three times writes bench_all_seq_c5.json three times, so
+    the three uploads differ in nothing but their directory."""
+    inputs = []
+    for i, throughput in enumerate((0.6, 0.7, 0.8), 1):
+        run = tmp_path / f"run{i}"
+        run.mkdir()
+        inputs.append(str(write(run, {**SERVE, "request_throughput": throughput}, "bench_all_seq_c5.json")))
+    out = tmp_path / "results.json"
+    code, _, _ = run_cli(*inputs, "--repeats", "--tensor-parallel", "4", "--arch", "s390x", "--out", str(out))
+    assert code == 0
+    (got,) = json.loads(out.read_text())["benchmarks"]
+    assert got["measurements"]["request_throughput"] == [pytest.approx(0.7)]
+    assert got["iterations"] == 600
+    assert got["run_props"] == {"arch": "s390x", convert_vllm.REPEAT_COUNT_PROP: "3"}
+    assert got["props"]["tensor_parallel"] == 4
+
+
+def test_repeats_fan_out_to_one_results_file_not_three(tmp_path):
+    inputs = [str(write(tmp_path, SERVE, f"r{i}.json")) for i in (1, 2, 3)]
+    code, _, err = run_cli(*inputs, "--repeats", "--out", str(tmp_path / "out") + "/")
+    assert code == 0 and err.count("wrote") == 1
+    assert [p.name for p in (tmp_path / "out").glob("*.json")] == ["serving_gpt-oss-20b-bf16_c5_n200.json"]
+
+
+def test_repeats_print_to_stdout_since_they_are_one_row(tmp_path):
+    inputs = [str(write(tmp_path, SERVE, f"r{i}.json")) for i in (1, 2, 3)]
+    code, out, _ = run_cli(*inputs, "--repeats")
+    assert code == 0
+    (got,) = json.loads(out)["benchmarks"]
+    assert got["run_props"][convert_vllm.REPEAT_COUNT_PROP] == "3"
+
+
+def test_the_same_benchmark_converted_twice_is_refused_without_repeats(tmp_path):
+    """Written as two rows the store would merge them with their samples concatenated and say
+    nothing, which is --repeats without the arithmetic."""
+    inputs = [str(write(tmp_path, SERVE, f"r{i}.json")) for i in (1, 2)]
+    code, _, err = run_cli(*inputs, "--out", str(tmp_path / "merged.json"))
+    assert code == 2 and "converted more than once" in err and "--repeats" in err
+
+
+def test_a_metric_missing_from_some_repeats_is_reported_on_stderr(tmp_path):
+    thin = {k: v for k, v in SERVE.items() if k != "p99_ttft_ms"}
+    inputs = [str(write(tmp_path, SERVE, "a.json")), str(write(tmp_path, thin, "b.json"))]
+    code, _, err = run_cli(*inputs, "--repeats", "--out", str(tmp_path / "r.json"))
+    assert code == 0 and "p99_ttft_ms was measured by 1 of 2 repeats" in err
+
+
+def test_repeat_metrics_without_repeats_is_refused(tmp_path):
+    code, _, err = run_cli(str(write(tmp_path, SERVE)), "--repeat-metrics", "mean")
+    assert code == 2 and "needs --repeats" in err
+
+
+def test_repeats_let_name_rename_the_one_folded_row(tmp_path):
+    inputs = [str(write(tmp_path, SERVE, f"r{i}.json")) for i in (1, 2, 3)]
+    code, out, _ = run_cli(*inputs, "--repeats", "--name", "serving_mycase")
+    assert code == 0
+    (got,) = json.loads(out)["benchmarks"]
+    assert got["name"] == "serving_mycase" and got["run_props"][convert_vllm.REPEAT_COUNT_PROP] == "3"
 
 
 def test_a_file_that_is_not_json_says_so(tmp_path):

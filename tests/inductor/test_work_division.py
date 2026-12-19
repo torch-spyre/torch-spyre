@@ -82,14 +82,14 @@ from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.ir import FixedTiledLayout
 from torch_spyre._inductor.loop_node import LoopMember
 from torch_spyre._inductor.loop_node import LoopCarryRecord
-from torch_spyre._inductor.pass_utils import copy_op_metadata
+from torch_spyre._inductor.pass_utils import copy_op_metadata, device_coordinates
 from torch_spyre._inductor.pass_utils import PerCoreView, SchedNodeArg, op_read_writes
 from torch_spyre._inductor.scratchpad import allocator as allocator_module
 from torch_spyre._inductor.scratchpad import coarse_tiling as coarse_tiling_module
 from torch_spyre._inductor.scratchpad import lx_relayout
 from torch_spyre._inductor.scratchpad.allocator import (
     CoOptimizingAllocator,
-    CoreDivision,
+    CoreDivisionAndTiling,
     ScratchpadAllocator,
 )
 from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
@@ -119,6 +119,7 @@ from torch_spyre._inductor.work_division import (
     _matmul_hbm_us,
     _matmul_multicast_penalty,
     _matmul_split_cost,
+    _pool_batch_first_planner,
     _work_distribution_op,
     adjust_it_space_for_padding,
     adjust_it_space_for_sticks,
@@ -127,12 +128,20 @@ from torch_spyre._inductor.work_division import (
     deferred_work_division,
     enumerate_work_division_candidates,
     multi_dim_iteration_space_split,
+    Axis,
+    CoreDivision,
+    op_axes,
+    op_core_division,
     span_floors,
     work_division_context_for_op,
     work_division_splits_are_legal,
 )
 from torch_spyre._inductor.op_spec import IndirectAccess
-from torch_spyre._inductor.padding import _pad_iteration_space
+from torch_spyre._inductor.padding import (
+    _pad_iteration_space,
+    carry_input_padding,
+)
+from torch_spyre._inductor.loop_node import flat_view
 from torch_spyre._inductor.work_division_constraints import (
     JOINT_TILING_AND_DIVISION_ATTR,
     ConstraintResult,
@@ -148,6 +157,8 @@ from torch_spyre._inductor.work_division_constraints import (
     keep_by_index_pinned_search_space_vars,
     overlapping_coordinate_extents,
     overlapping_window_split_domains,
+    padded_conv_spatial_blocked_vars,
+    padded_pool_spatial_blocked_vars,
     qfp8wt_matmul_k_split_domains,
     qfp8wt_split_domains,
     reduction_window_blocked_vars,
@@ -281,6 +292,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             lx_relayout_plans=(),
             drain_plans=(),
             tileable=False,
+            served_reads=1,
         )
         with (
             allocator_module.config.patch(lx_planner_relayout=True, ktir_emitter=False),
@@ -340,6 +352,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                 lx_relayout_plans=(),
                 drain_plans=(),
                 tileable=False,
+                served_reads=1,
             )
             with (
                 self.subTest(lx_solver_relayout=enabled),
@@ -400,6 +413,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                     "graph": _residency_graph(op),
                     "name": "buf",
                     "uses": [0, 1],
+                    "served_reads": 1,
                     "span": (0, 1),
                     "op": op,
                     "mutated_buffers": set(),
@@ -474,6 +488,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                         )
                     else:
                         common["uses"] = [0]
+                        common["served_reads"] = 0
                 elif rule == "sized":
                     op.layout = FixedLayout(
                         torch.device("cpu"), torch.float16, [64, 64]
@@ -507,6 +522,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             "graph": graph,
             "name": "buf",
             "uses": [0, 1],
+            "served_reads": 1,
             "op": op,
             "span": (0, 1),
             "mutated_buffers": set(),
@@ -585,6 +601,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             "graph": graph,
             "name": "carry",
             "uses": [0, 1],
+            "served_reads": 1,
             "span": (0, 1),
             "mutated_buffers": {"carry"},
             "graph_output_names": set(),
@@ -646,6 +663,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             "graph": graph,
             "name": "carry",
             "uses": [0, 1],
+            "served_reads": 1,
             "span": (0, 1),
             "mutated_buffers": {"carry"},
             "graph_output_names": {"carry"},
@@ -718,6 +736,7 @@ class TestRestickifyBarrierDeferredOnJointPath(unittest.TestCase):
             "graph": _residency_graph(self.op),
             "name": "buf",
             "uses": [0, 1],
+            "served_reads": 1,
             "span": (0, 1),
             "op": self.op,
             "mutated_buffers": set(),
@@ -813,6 +832,8 @@ class TestEmptyLxEligibility(unittest.TestCase):
                 graph,
                 "value",
                 [0, 1],
+                served_reads=1,
+                partial_lx_reads=frozenset(),
                 span=(0, 1),
                 mutated_buffers=set(),
                 division_is_fixed=False,
@@ -832,6 +853,7 @@ class TestEmptyLxEligibility(unittest.TestCase):
                 ncores_reasons={},
                 division_is_fixed=False,
                 buf_user_deps={},
+                served_reads=1,
             )
         self.assertEqual(reason, "empty tensor")
 
@@ -860,6 +882,8 @@ class TestMutatedInputLxEligibility(unittest.TestCase):
                             nonempty,
                             "value",
                             [0, 1],
+                            served_reads=1,
+                            partial_lx_reads=frozenset(),
                             span=(0, 1),
                             mutated_buffers={"value"},
                             division_is_fixed=division_is_fixed,
@@ -872,12 +896,112 @@ class TestMutatedInputLxEligibility(unittest.TestCase):
                     empty,
                     "value",
                     [0, 1],
+                    served_reads=1,
+                    partial_lx_reads=frozenset(),
                     span=(0, 1),
                     mutated_buffers={"other"},
                     division_is_fixed=False,
                 ),
                 "empty tensor",
             )
+
+
+class TestServedReadsGate(unittest.TestCase):
+    """The count gate reads the reads residency serves, not the flat uses: one
+    flat use inside a loop can be served on every trip (issue #6905)."""
+
+    _GATE = "no consumer reads it from LX"
+
+    def test_an_input_read_every_trip_passes_the_count_gate(self):
+        allocator = ScratchpadAllocator(FirstFitLayoutSolver, 2**20)
+        graph = SimpleNamespace(
+            try_get_buffer=lambda _name: SimpleNamespace(
+                layout=_fixed_tiled_layout((64, 64))
+            )
+        )
+
+        def reason(served_reads):
+            return allocator._input_residency_reason(
+                graph,
+                "value",
+                [0],  # one flat use: the reader inside the loop
+                served_reads=served_reads,
+                partial_lx_reads=frozenset(),
+                span=(0, 1),
+                mutated_buffers=set(),
+                division_is_fixed=False,
+            )
+
+        # The check after the count gate answers, so the count gate passed.
+        with (
+            patch.object(
+                allocator_module, "clone_at_graph_boundaries", return_value=True
+            ),
+            patch.object(
+                allocator, "_is_index_or_indirectly_accessed", return_value=True
+            ),
+        ):
+            self.assertEqual(reason(3), "index tensor or indirectly accessed")
+            self.assertEqual(reason(0), self._GATE)
+
+    def test_a_partial_lx_read_refuses_only_what_the_served_count_admits(self):
+        """``partial_lx_reads`` (the judge's rule, until #7370) refuses an input
+        only when the served count admits it and the flat count would not, so
+        every input the flat count already admitted is judged as on main."""
+        allocator = ScratchpadAllocator(FirstFitLayoutSolver, 2**20)
+        graph = SimpleNamespace(
+            try_get_buffer=lambda _name: SimpleNamespace(
+                layout=_fixed_tiled_layout((64, 64))
+            )
+        )
+
+        def reason(uses, served_reads):
+            return allocator._input_residency_reason(
+                graph,
+                "value",
+                uses,
+                served_reads=served_reads,
+                partial_lx_reads={"value"},
+                span=(0, 1),
+                mutated_buffers=set(),
+                division_is_fixed=False,
+            )
+
+        # The check after the partial-read check answers, so it passed.
+        after = "read after in-place mutation"
+        with (
+            patch.object(
+                allocator_module, "clone_at_graph_boundaries", return_value=True
+            ),
+            patch.object(
+                allocator, "_is_index_or_indirectly_accessed", return_value=False
+            ),
+            patch.object(
+                allocator_module, "_extern_kernel_in_live_range", return_value=False
+            ),
+            patch.object(
+                allocator_module.GraphEditor,
+                "all_uses_are_rewritable",
+                return_value=True,
+            ),
+            patch.object(
+                allocator_module, "buffer_not_read_in_full", return_value=False
+            ),
+            patch.object(allocator_module, "_read_after_mutation", return_value=True),
+        ):
+            # One flat use, read on 4 trips: admitted by the served count only.
+            self.assertEqual(reason([0], 3), "partial/offset read")
+            # Two flat uses: the flat count already admits it.
+            self.assertEqual(reason([0, 1], 1), after)
+            self.assertEqual(reason([0, 1], 5), after)
+
+    def test_an_intermediate_read_every_trip_passes_the_untiled_bar(self):
+        allocator = ScratchpadAllocator(FirstFitLayoutSolver, 2**20)
+        bar = allocator._untiled_residency_bar
+        self.assertIsNone(bar("buf", served_reads=3, graph_output_names=set()))
+        self.assertEqual(
+            bar("buf", served_reads=0, graph_output_names=set()), self._GATE
+        )
 
 
 def _make_context(
@@ -985,6 +1109,39 @@ class TestAlignedOwnershipSplitDomains(unittest.TestCase):
         ctx, rows = self._context((6, 128), lambda d0, d1: 128 * d0 + d1)
         result = aligned_ownership_split_domains(ctx)
         self.assertNotIn(rows, result.allowed_splits)
+
+    def test_reduced_loop_splits_one_aligned_segment_at_most(self):
+        # x.reshape(16, 128).sum(0) over x of shape (4, 4, 128): the reduced
+        # loop reads x at r // 4 and Mod(r, 4), so alignment cuts it into two
+        # segments of extent 4, each a reduction dim of the kernel. The backend
+        # splits one reduction dim at most (issue #6938).
+        r, cols = _isym("r"), _isym("d0")
+        source = TensorDep(
+            dep=MemoryDep("x", 128 * r + cols, (r, cols), (16, 128)),
+            layout=_fixed_tiled_layout((4, 4, 128)),
+        )
+        ctx = _make_context(
+            _computed_buffer((128,), name="sum", reduction_type="sum"),
+            _tensor_dep("sum", (128,), (cols,)),
+            [source],
+            it_space={cols: 128, r: 16},
+            it_space_adjusted={cols: 2, r: 16},
+            stick_vars={cols: 64},
+            reduction_vars=[r],
+        )
+        self.assertEqual(
+            aligned_ownership_split_domains(ctx).allowed_splits[r],
+            frozenset({1, 2, 4}),
+        )
+        # A loop the output ranges over is no reduction dim: every split that
+        # keeps whole blocks stays legal.
+        ctx.op = _computed_buffer((16, 128), name="pointwise")
+        ctx.output_td = _tensor_dep("pointwise", (16, 128), (r, cols))
+        ctx.reduction_vars = []
+        self.assertEqual(
+            aligned_ownership_split_domains(ctx).allowed_splits[r],
+            frozenset({1, 2, 4, 8, 16}),
+        )
 
 
 class TestOverlappingWindowSplitDomains(unittest.TestCase):
@@ -1517,6 +1674,184 @@ class TestPadIterationSpaceIndirect(unittest.TestCase):
         self.assertEqual(self._pad(sympy.Symbol("tmp0")), self.it_space)
 
 
+class TestCarryInputPadding(unittest.TestCase):
+    """``carry_input_padding`` grows a fresh output STL's non-stick dim to the
+    padded extent its reads agree on, so that ``pad_iteration_space`` can then
+    grow the op (#741 stage 1 item 1).
+
+    The op is a sum over ``k`` of ``x[rows, k, cols]`` into ``out[rows, cols]``,
+    ``rows`` 7 and ``x``'s rows padded to 8 unless a test says otherwise. No op
+    is passed unless a test says otherwise, which skips the checks on the op.
+    """
+
+    def setUp(self):
+        self.rows, self.k, self.cols = _isym("d0"), _isym("d1"), _isym("d2")
+        self.out = _tensor_dep("out", (7, 64), (self.rows, self.cols))
+
+    def _x(self, padded_rows=8):
+        x = _tensor_dep("x", (7, 3, 64), (self.rows, self.k, self.cols))
+        return x if padded_rows is None else _with_padded_dim(x, self.rows, padded_rows)
+
+    def _carry(self, reads, out=None, op=None):
+        out = self.out if out is None else out
+        return carry_input_padding(
+            op,
+            out.layout.device_layout,
+            out.dep,
+            [(r.layout.device_layout, r.dep) for r in reads],
+        )
+
+    def test_padded_input_pads_the_output(self):
+        carried = self._carry([self._x()])
+        # Device dims are [sticks, rows, 64]: only the rows grow, and
+        # valid_elements keeps the 7 real ones.
+        self.assertEqual(list(carried.device_size), [1, 8, 64])
+        self.assertEqual(dict(carried.valid_elements), {(0, 2): 64, (1,): 7})
+        fresh = self.out.layout.device_layout
+        self.assertEqual(list(carried.stride_map), list(fresh.stride_map))
+
+    def test_the_carried_output_lets_the_op_grow(self):
+        """The point of carrying: ``_pad_iteration_space`` grows the rows over
+        the input and the carried output, as it does not over the fresh one."""
+        x = self._x()
+        it_space = {
+            self.rows: sympy.Integer(7),
+            self.k: sympy.Integer(3),
+            self.cols: sympy.Integer(64),
+        }
+
+        def pad(out_stl):
+            out_coords = device_coordinates(out_stl, self.out.dep)
+            accesses = [
+                (x.device_coords, list(x.layout.device_layout.device_size)),
+                (out_coords, list(out_stl.device_size)),
+            ]
+            return _pad_iteration_space(
+                it_space, out_coords, out_stl.valid_elements, accesses
+            )
+
+        self.assertEqual(pad(self.out.layout.device_layout), it_space)
+        self.assertEqual(pad(self._carry([x]))[self.rows], 8)
+
+    def test_unpadded_input_leaves_the_output(self):
+        fresh = self.out.layout.device_layout
+        self.assertIs(self._carry([self._x(None)]), fresh)
+
+    def test_candidates_that_disagree_leave_the_output(self):
+        # One candidate of x is padded, the other not: the solver may pick
+        # either, so the output cannot assume the padding.
+        fresh = self.out.layout.device_layout
+        self.assertIs(self._carry([self._x(), self._x(None)]), fresh)
+        self.assertIs(self._carry([self._x(8), self._x(16)]), fresh)
+
+    def test_a_slice_of_live_rows_leaves_the_output(self):
+        # x's 8 device rows are all live; the op reads the first 7. Row 7 is
+        # not padding, so there is nothing to carry (CD13's ``t[:61] * 2``).
+        live = {(0,): 3, (1, 3): 64, (2,): 8}
+        x = _with_padded_dim(self._x(None), self.rows, 8, valid_elements=live)
+        self.assertIs(self._carry([x]), self.out.layout.device_layout)
+
+    def test_broadcast_operand_does_not_constrain(self):
+        bias = _tensor_dep("bias", (64,), (self.cols,))
+        carried = self._carry([self._x(), bias])
+        self.assertEqual(list(carried.device_size), [1, 8, 64])
+
+    def test_a_var_no_read_mentions_is_not_grown(self):
+        bias = _tensor_dep("bias", (64,), (self.cols,))
+        fresh = self.out.layout.device_layout
+        self.assertIs(self._carry([bias]), fresh)
+
+    def test_an_already_padded_output_is_left_alone(self):
+        # Its device extent is not the host extent: it is padded already, or
+        # holds a slice of a larger buffer.
+        out = _with_padded_dim(self.out, self.rows, 16)
+        self.assertIs(self._carry([self._x()], out), out.layout.device_layout)
+
+    def test_a_var_on_the_output_stick_is_not_grown(self):
+        # out[cols, rows] = x[rows, cols]: rows is the output's stick dim.
+        x = _with_padded_dim(
+            _tensor_dep("x", (7, 64), (self.rows, self.cols)), self.rows, 8
+        )
+        out = _tensor_dep("out", (64, 7), (self.cols, self.rows))
+        self.assertIs(self._carry([x], out), out.layout.device_layout)
+
+    def test_a_transposed_read_pads_the_output(self):
+        # out[cols, rows] = x[rows, cols], the output's stick on cols as x's is:
+        # device dims [sticks, rows, 64], rows a non-stick dim of both.
+        x = _with_padded_dim(
+            _tensor_dep("x", (7, 64), (self.rows, self.cols)), self.rows, 8
+        )
+        stl = SpyreTensorLayout([64, 7], [7, 1], torch.float16, [1, 0])
+        dep = MemoryDep(
+            "out", 7 * self.cols + self.rows, (self.cols, self.rows), (64, 7)
+        )
+        carried = carry_input_padding(None, stl, dep, [(x.layout.device_layout, x.dep)])
+        self.assertEqual(list(carried.device_size), [1, 8, 64])
+        self.assertEqual(dict(carried.valid_elements), {(0, 2): 64, (1,): 7})
+
+    def test_an_indirect_read_leaves_the_output(self):
+        # out[rows, cols] = x[idx[rows], cols]: the gather's source coordinate
+        # is not an iteration var, as for _pad_iteration_space.
+        idx = _isym("tmp0")
+        source = TensorDep(
+            dep=MemoryDep("src", 64 * idx + self.cols, (self.rows, self.cols), (7, 64)),
+            layout=_fixed_tiled_layout((100, 64)),
+        )
+        fresh = self.out.layout.device_layout
+        self.assertIs(self._carry([self._x(), source]), fresh)
+
+    def _operand(self, name, padded_rows):
+        """``name[rows, cols]``, its rows padded to ``padded_rows``."""
+        td = _tensor_dep(name, (7, 64), (self.rows, self.cols))
+        return _with_padded_dim(td, self.rows, padded_rows)
+
+    def test_two_padded_operands_that_agree_pad_the_output(self):
+        # out[rows, cols] = x[rows, cols] + y[rows, cols], both padded to 8.
+        carried = self._carry([self._operand("x", 8), self._operand("y", 8)])
+        self.assertEqual(list(carried.device_size), [1, 8, 64])
+        self.assertEqual(dict(carried.valid_elements), {(0, 2): 64, (1,): 7})
+
+    def test_two_padded_operands_that_disagree_leave_the_output(self):
+        reads = [self._operand("x", 8), self._operand("y", 16)]
+        self.assertIs(self._carry(reads), self.out.layout.device_layout)
+
+    def _op(self):
+        return _computed_buffer((7, 64), name="out")
+
+    def test_an_op_outside_any_loop_pads_the_output(self):
+        carried = self._carry([self._x()], op=self._op())
+        self.assertEqual(list(carried.device_size), [1, 8, 64])
+
+    def test_an_op_in_a_loop_leaves_the_output(self):
+        # pad_iteration_space keeps a looped op at its valid extent, so a padded
+        # output would hold rows the op never writes.
+        op = self._op()
+        op.loop_member = LoopMember(
+            loop_group_id=(0,),
+            loop_count=[2],
+            loop_tiled_dims=[[]],
+            loop_tiled_reduction_dims=[[]],
+        )
+        fresh = self.out.layout.device_layout
+        self.assertIs(self._carry([self._x()], op=op), fresh)
+
+    def test_a_mutation_leaves_the_output(self):
+        # Every op that writes a buffer in place commits the same layout, and
+        # each sees different reads, so none of them carries.
+        op = self._op()
+        op.layout = MagicMock(spec=MutationLayoutSHOULDREMOVE)
+        fresh = self.out.layout.device_layout
+        self.assertIs(self._carry([self._x()], op=op), fresh)
+
+    def test_a_loop_carry_storage_leaves_the_output(self):
+        # The loop body writes the storage in place, at the storage's layout, and
+        # does not grow inside the loop.
+        op = self._op()
+        op._loop_carry_record = LoopCarryRecord(storage_name="out", update_name="upd")
+        fresh = self.out.layout.device_layout
+        self.assertIs(self._carry([self._x()], op=op), fresh)
+
+
 class TestWorkDivisionContextPadding(unittest.TestCase):
     """``work_division_context_for_op`` offers splits of the padded extent, but
     a tiled frame keeps its per-tile extents.
@@ -1643,13 +1978,13 @@ class TestMatMulCostModelUsesPadding(unittest.TestCase):
             stack.enter_context(
                 patch(
                     "torch_spyre._inductor.work_division.apply_splits",
-                    side_effect=lambda o, s: committed.update(s),
+                    side_effect=lambda o, s: committed.update(s.by_symbol()),
                 )
             )
             took = _cost_model_divide_op(op, cores)
 
         self.assertTrue(took, "the cost model should re-split this matmul")
-        self.assertEqual(padded_rows % committed[m], 0, f"split {committed}")
+        self.assertEqual(padded_rows % committed.get(m, 1), 0, f"split {committed}")
         self.assertEqual(math.prod(committed.values()), cores, f"split {committed}")
 
 
@@ -2715,6 +3050,212 @@ class TestConvSpatialBlockedVars(unittest.TestCase):
         self.assertEqual(splits[j], 1)
 
 
+class TestPoolBatchFirstPlanner(unittest.TestCase):
+    """_pool_batch_first_planner post-mutates the default split of a pool."""
+
+    _PATCH_TARGET = "torch_spyre._inductor.work_division.op_read_writes"
+
+    def _plan(self, shape, splits, output_dims, reduction_type=AVGPOOL2D_OP):
+        mb, out, i, j = (_isym(name) for name in ("mb", "out", "i", "j"))
+        dims = {"mb": mb, "out": out, "i": i, "j": j}
+        op = _computed_buffer(
+            shape, name="pool", reduction_type=reduction_type, reduction_ranges=(8, 8)
+        )
+        write = MagicMock(spec=MemoryDep)
+        write.ranges = {mb: shape[0], out: shape[1], i: shape[2], j: shape[3]}
+        rw = MagicMock()
+        rw.writes = [write]
+        it_space = {mb: shape[0], out: shape[1], i: shape[2], j: shape[3]}
+        splits = {dims[k]: v for k, v in splits.items()}
+        output_dims = [dims[k] for k in output_dims]
+        with patch(self._PATCH_TARGET, return_value=rw):
+            got_splits, got_dims = _pool_batch_first_planner(
+                op, splits, output_dims, [], it_space, {}, 32, {}
+            )
+        return got_splits, got_dims, dims
+
+    def test_batch_moves_first_when_it_uses_as_many_cores(self):
+        # 8x64x128x128 k8s8: output 16x16. The default spent the cores on rows
+        # (i 16 x mb 2); batch-first keeps one image per core.
+        splits, dims, d = self._plan(
+            (8, 64, 16, 16), {"i": 16, "mb": 2}, ["i", "j", "mb"]
+        )
+        self.assertIs(dims[0], d["mb"])
+        self.assertEqual(splits[d["mb"]], 8)
+        self.assertEqual(math.prod(splits.values()), 32)
+
+    def test_batch_already_first_is_unchanged(self):
+        default = {"mb": 8, "i": 4}
+        splits, dims, d = self._plan((8, 64, 16, 16), default, ["mb", "i", "j"])
+        self.assertEqual(dims, [d["mb"], d["i"], d["j"]])
+        self.assertEqual(splits, {d["mb"]: 8, d["i"]: 4})
+
+    def test_batch_of_one_is_unchanged(self):
+        splits, dims, d = self._plan(
+            (1, 64, 16, 16), {"i": 16, "j": 2}, ["i", "j", "mb"]
+        )
+        self.assertEqual(dims, [d["i"], d["j"], d["mb"]])
+        self.assertEqual(splits, {d["i"]: 16, d["j"]: 2})
+
+    def test_unconcretizable_batch_is_unchanged(self):
+        with patch(
+            "torch_spyre._inductor.work_division.concretize_expr",
+            side_effect=TypeError("dynamic"),
+        ):
+            splits, dims, d = self._plan(
+                (8, 64, 16, 16), {"i": 16, "mb": 2}, ["i", "j", "mb"]
+            )
+        self.assertEqual(dims, [d["i"], d["j"], d["mb"]])
+        self.assertEqual(splits, {d["i"]: 16, d["mb"]: 2})
+
+    def test_non_pool_is_unchanged(self):
+        splits, dims, d = self._plan(
+            (8, 64, 16, 16),
+            {"i": 16, "mb": 2},
+            ["i", "j", "mb"],
+            reduction_type=BATCH_MATMUL_OP,
+        )
+        self.assertEqual(dims, [d["i"], d["j"], d["mb"]])
+        self.assertEqual(splits, {d["i"]: 16, d["mb"]: 2})
+
+
+class TestPaddedPoolSpatialBlockedVars(unittest.TestCase):
+    """padded_pool_spatial_blocked_vars keeps padded output spatial dims whole,
+    and fails closed when it cannot tell which write vars those are."""
+
+    _PATCH_TARGET = "torch_spyre._inductor.work_division_constraints.op_read_writes"
+    _PLACEHOLDER_TD = _tensor_dep("pool_placeholder", (128,), (_isym("_pool"),))
+
+    def _run(self, shape, pads, write_vars=None, writes=None):
+        mb, out, i, j = (_isym(name) for name in ("mb", "out", "i", "j"))
+        op = _computed_buffer(
+            shape, name="pool", reduction_type=AVGPOOL2D_OP, reduction_ranges=(4, 4)
+        )
+        op.data.get_size.return_value = list(shape)
+        op.data.op_info = {"pool_params": {"pad_h": pads[0], "pad_w": pads[1]}}
+        if writes is None:
+            write = MagicMock(spec=MemoryDep)
+            names = dict(zip(("mb", "out", "i", "j"), (mb, out, i, j)))
+            write.ranges = {
+                names[n]: size
+                for n, size in zip(("mb", "out", "i", "j"), shape)
+                if write_vars is None and size > 1 or write_vars and n in write_vars
+            }
+            writes = [write]
+        rw = MagicMock()
+        rw.writes = writes
+        ctx = _make_context(
+            op, self._PLACEHOLDER_TD, it_space={mb: shape[0], out: shape[1]}
+        )
+        with patch(self._PATCH_TARGET, return_value=rw):
+            return padded_pool_spatial_blocked_vars(ctx), i, j
+
+    def test_blocks_only_padded_axes(self):
+        result, i, j = self._run((2, 64, 8, 8), (1, 0))
+        self.assertEqual(result.blocked, {i})
+        result, i, j = self._run((2, 64, 8, 8), (1, 1))
+        self.assertEqual(result.blocked, {i, j})
+
+    def test_unpadded_pool_is_unconstrained(self):
+        result, _, _ = self._run((2, 64, 8, 8), (0, 0))
+        self.assertEqual(result.blocked, set())
+
+    def test_size_one_padded_axis_has_nothing_to_block(self):
+        # H_out == 1 squeezes its var out; only W is blocked.
+        result, i, j = self._run((2, 64, 1, 8), (1, 1))
+        self.assertEqual(result.blocked, {j})
+
+    def test_non_memorydep_write_fails_closed(self):
+        with self.assertRaisesRegex(Unsupported, "cannot identify"):
+            self._run((2, 64, 8, 8), (1, 1), writes=[MagicMock()])
+
+    def test_var_count_mismatch_fails_closed(self):
+        with self.assertRaisesRegex(Unsupported, "cannot identify"):
+            self._run((2, 64, 8, 8), (1, 1), write_vars=("mb", "out", "i"))
+
+    def test_symbolic_size_fails_closed(self):
+        with (
+            patch(
+                "torch_spyre._inductor.work_division_constraints.concretize_expr",
+                side_effect=TypeError("dynamic"),
+            ),
+            self.assertRaisesRegex(Unsupported, "symbolic output size"),
+        ):
+            self._run((2, 64, 8, 8), (1, 1))
+
+
+class TestPaddedConvSpatialBlockedVars(unittest.TestCase):
+    """padded_conv_spatial_blocked_vars keeps a padded depthwise conv's channel
+    and padded spatial dims whole, and fails closed when it cannot tell which
+    write vars those are."""
+
+    _PATCH_TARGET = "torch_spyre._inductor.work_division_constraints.op_read_writes"
+    _PLACEHOLDER_TD = _tensor_dep("conv_placeholder", (128,), (_isym("_conv"),))
+    _NAMES = ("mb", "out", "i", "j")
+
+    def _run(self, shape, pads, write_vars=None, writes=None, op=DEPTHWISE_CONV2D_OP):
+        # A rank-3 (conv1d) output is [N, C, W_out]: its last var is the width.
+        names = self._NAMES if len(shape) == 4 else ("mb", "out", "j")
+        syms = {n: _isym(n) for n in names}
+        conv = _computed_buffer(
+            shape, name="dwconv", reduction_type=op, reduction_ranges=(3, 3)
+        )
+        conv.data.get_size.return_value = list(shape)
+        conv.data.op_info = {"conv_params": {"pad_i": pads[0], "pad_j": pads[1]}}
+        if writes is None:
+            write = MagicMock(spec=MemoryDep)
+            if write_vars is None:
+                write_vars = [n for n, size in zip(names, shape) if size > 1]
+            write.ranges = {syms[n]: dict(zip(names, shape))[n] for n in write_vars}
+            writes = [write]
+        rw = MagicMock()
+        rw.writes = writes
+        ctx = _make_context(conv, self._PLACEHOLDER_TD, it_space={})
+        with patch(self._PATCH_TARGET, return_value=rw):
+            return padded_conv_spatial_blocked_vars(ctx), syms
+
+    def test_conv2d_blocks_channel_and_padded_axes(self):
+        result, s = self._run((2, 128, 8, 8), (1, 1))
+        self.assertEqual(result.blocked, {s["out"], s["i"], s["j"]})
+        result, s = self._run((2, 128, 8, 8), (0, 1))
+        self.assertEqual(result.blocked, {s["out"], s["j"]})
+
+    def test_conv1d_blocks_channel_and_width(self):
+        result, s = self._run((1, 128, 128), (0, 1))
+        self.assertEqual(result.blocked, {s["out"], s["j"]})
+
+    def test_unpadded_conv_is_unconstrained(self):
+        result, _ = self._run((2, 128, 8, 8), (0, 0))
+        self.assertEqual(result.blocked, set())
+
+    def test_non_depthwise_op_is_unconstrained(self):
+        result, _ = self._run((2, 128, 8, 8), (1, 1), op=CONV2D_FWD_OP)
+        self.assertEqual(result.blocked, set())
+
+    def test_size_one_dims_have_nothing_to_block(self):
+        # One channel and H_out == 1 squeeze their vars out; only W is blocked.
+        result, s = self._run((2, 1, 1, 8), (1, 1))
+        self.assertEqual(result.blocked, {s["j"]})
+
+    def test_non_memorydep_write_fails_closed(self):
+        with self.assertRaisesRegex(Unsupported, "cannot identify"):
+            self._run((2, 128, 8, 8), (1, 1), writes=[MagicMock()])
+
+    def test_var_count_mismatch_fails_closed(self):
+        with self.assertRaisesRegex(Unsupported, "cannot identify"):
+            self._run((2, 128, 8, 8), (1, 1), write_vars=("mb", "out", "i"))
+
+    def test_symbolic_size_fails_closed(self):
+        with (
+            patch(
+                "torch_spyre._inductor.work_division_constraints.concretize_expr",
+                side_effect=TypeError("dynamic"),
+            ),
+            self.assertRaisesRegex(Unsupported, "symbolic output size"),
+        ):
+            self._run((2, 128, 8, 8), (1, 1))
+
+
 class TestFinalMappingConstraints(unittest.TestCase):
     _PLACEHOLDER_TD = _tensor_dep("mapping_placeholder", (128,), (_isym("_mapping"),))
 
@@ -2994,7 +3535,7 @@ class TestApplySplitsRepresentabilityGate(unittest.TestCase):
             Unsupported,
             "cannot be represented by the scheduler's coefficient-keyed transport",
         ):
-            apply_splits(op, {i0: 2, i1: 4})
+            apply_splits(op, op_core_division(op, {i0: 2, i1: 4}))
         self.assertFalse(hasattr(op, "iteration_space_ownership"))
 
     def test_split_axis_colliding_with_an_unsplit_axis_is_rejected(self):
@@ -3008,7 +3549,7 @@ class TestApplySplitsRepresentabilityGate(unittest.TestCase):
             Unsupported,
             "cannot be represented by the scheduler's coefficient-keyed transport",
         ):
-            apply_splits(op, {i0: 4, i1: 1, i2: 1})
+            apply_splits(op, op_core_division(op, {i0: 4, i1: 1, i2: 1}))
         self.assertFalse(hasattr(op, "iteration_space_ownership"))
 
     def test_split_colliding_only_with_a_size1_axis_still_commits(self):
@@ -3017,7 +3558,7 @@ class TestApplySplitsRepresentabilityGate(unittest.TestCase):
         coefficient is not a real hazard and this split must still commit."""
         i0, i1, i2 = _isym("i0"), _isym("i1"), _isym("i2")
         op = self._Op(8 * i0 + 8 * i1 + i2, (i0, i1, i2), (8, 1, 64))
-        apply_splits(op, {i0: 4, i1: 1, i2: 1})
+        apply_splits(op, op_core_division(op, {i0: 4, i1: 1, i2: 1}))
         self.assertEqual(
             op.iteration_space_ownership.work_slices, {i0: 4, i1: 1, i2: 1}
         )
@@ -3025,8 +3566,61 @@ class TestApplySplitsRepresentabilityGate(unittest.TestCase):
     def test_representable_split_still_commits(self):
         i0, i1 = _isym("i0"), _isym("i1")
         op = self._Op(64 * i0 + i1, (i0, i1), (8, 64))
-        apply_splits(op, {i0: 4, i1: 1})
+        apply_splits(op, op_core_division(op, {i0: 4, i1: 1}))
         self.assertEqual(op.iteration_space_ownership.work_slices, {i0: 4, i1: 1})
+
+
+class TestOpCoreDivision(unittest.TestCase):
+    """The split the work-division pass commits is a CoreDivision over the op's axes."""
+
+    def test_a_split_over_axes_keeps_the_factors_above_one_in_axis_order(self):
+        rows = Axis(sympy.Symbol("d0"), sympy.Integer(64))
+        cols = Axis(sympy.Symbol("d1"), sympy.Integer(128))
+        depth = Axis(sympy.Symbol("d2"), sympy.Integer(32), reduction=True)
+        factors = {
+            depth.symbol: 2,
+            cols.symbol: 1,
+            rows.symbol: 4,
+            sympy.Symbol("x"): 1,
+        }
+        split = CoreDivision.over((rows, cols, depth), factors)
+        self.assertEqual(split, CoreDivision(((rows, 4), (depth, 2))))
+        self.assertEqual(split.by_symbol(), {rows.symbol: 4, depth.symbol: 2})
+        self.assertEqual(CoreDivision.over((rows,), {}), CoreDivision())
+
+    def test_a_factor_on_a_symbol_that_is_not_an_axis_is_rejected(self):
+        rows = Axis(sympy.Symbol("d0"), sympy.Integer(64))
+        with self.assertRaisesRegex(ValueError, r"unknown axes: \['x'\]"):
+            CoreDivision.over((rows,), {sympy.Symbol("x"): 8})
+
+    class _Reduction:
+        """A reduction stand-in: the write ranges over i0, the read over i0 and r0."""
+
+        def __init__(self):
+            i0, r0 = _isym("i0"), _isym("r0")
+            self.data = MagicMock(spec=Reduction)
+            write = MemoryDep("op_under_test", 64 * i0, (i0,), (8,))
+            read = MemoryDep("input", 64 * i0 + r0, (i0, r0), (8, 64))
+            self._rw = type("ReadWrites", (), {"writes": [write], "reads": [read]})()
+
+        def get_name(self):
+            return "op_under_test"
+
+        def get_read_writes(self):
+            return self._rw
+
+    def test_a_reduction_axis_is_one_absent_from_the_write_index(self):
+        i0, r0 = _isym("i0"), _isym("r0")
+        self.assertEqual(
+            op_axes(self._Reduction()),
+            (Axis(i0, sympy.Integer(8)), Axis(r0, sympy.Integer(64), reduction=True)),
+        )
+
+    def test_the_committed_ownership_reads_the_split(self):
+        i0, r0 = _isym("i0"), _isym("r0")
+        op = self._Reduction()
+        apply_splits(op, op_core_division(op, {i0: 2, r0: 4}))
+        self.assertEqual(op.iteration_space_ownership.work_slices, {i0: 2, r0: 4})
 
 
 class TestQfp8wtConstraints(unittest.TestCase):
@@ -3387,7 +3981,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
         def _div(splits, reduction=None):
             output = dict(splits)
             reduction = dict(reduction or {})
-            return CoreDivision(
+            return CoreDivisionAndTiling(
                 splits={**output, **reduction}, reduction_syms=frozenset(reduction)
             )
 
@@ -3945,8 +4539,8 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             "plain": self.parent_divs,
             "update": self.parent_divs,
             "consumer": self.consumer_divs[:2],
-            "all_reduce": [CoreDivision(splits={})],
-            "wait": [CoreDivision(splits={})],
+            "all_reduce": [CoreDivisionAndTiling(splits={})],
+            "wait": [CoreDivisionAndTiling(splits={})],
             "tail": self.parent_divs[:1],
             "out": self.parent_divs[:1],
         }
@@ -4231,10 +4825,10 @@ class TestCarryWriterEdges(unittest.TestCase):
             key=str,
         )
         return [
-            CoreDivision(),
-            CoreDivision(splits={rows: 4}),
-            CoreDivision(splits={sticks: 2}),
-            CoreDivision(splits={rows: 2}),
+            CoreDivisionAndTiling(),
+            CoreDivisionAndTiling(splits={rows: 4}),
+            CoreDivisionAndTiling(splits={sticks: 2}),
+            CoreDivisionAndTiling(splits={rows: 2}),
         ]
 
     def test_copy_back_owns_the_storage_like_its_producer(self):
@@ -4315,9 +4909,9 @@ class TestCarryWriterEdges(unittest.TestCase):
             relayouts = self.allocator._cd_parent_relayouts(
                 self.graph,
                 reader,
-                [CoreDivision()],
+                [CoreDivisionAndTiling()],
                 ["storage"],
-                {"storage": [CoreDivision()]},
+                {"storage": [CoreDivisionAndTiling()]},
                 {op.get_name(): op for op in self.graph.operations},
                 {},
                 self.residency,
@@ -4357,9 +4951,9 @@ class TestCloneDivisionMatching(unittest.TestCase):
         # the input does not carry, so the split contracts out of the view and
         # all four cores read the whole buffer.
         self.consumer_divs = [
-            CoreDivision(splits={x: 4}),
-            CoreDivision(splits={y: 4}),
-            CoreDivision(splits={x: 2}),
+            CoreDivisionAndTiling(splits={x: 4}),
+            CoreDivisionAndTiling(splits={y: 4}),
+            CoreDivisionAndTiling(splits={x: 2}),
         ]
         self.views = [
             _physical_view((0, 4)),
@@ -4377,7 +4971,7 @@ class TestCloneDivisionMatching(unittest.TestCase):
         index = [cd.splits for cd in self.consumer_divs].index(division.splits)
         return (self.views[index], False, True)
 
-    def _menu(self):
+    def _menu(self, **menu_kwargs):
         allocator = CoOptimizingAllocator(_UNBUILT_SOLVER, size=1)
         with ExitStack() as stack:
             for target, kwargs in [
@@ -4391,7 +4985,11 @@ class TestCloneDivisionMatching(unittest.TestCase):
                     )
                 )
             return allocator._clone_divisions_and_matches(
-                "inp", [self.consumer], {"consumer": self.consumer_divs}, {}
+                "inp",
+                [self.consumer],
+                {"consumer": self.consumer_divs},
+                {},
+                **menu_kwargs,
             )
 
     def test_broadcast_read_reaches_neither_the_menu_nor_the_table(self):
@@ -4401,6 +4999,26 @@ class TestCloneDivisionMatching(unittest.TestCase):
         )
         self.assertEqual(matches, {"consumer": [(0, 0), (1, 2)]})
 
+    def test_view_the_clone_cannot_own_reaches_neither_the_menu_nor_the_table(self):
+        """The clone writes each view through its own loop, not the consumer's.
+        A view it cannot own there is offered to no consumer (issue #7013)."""
+        asked = []
+
+        def clone_view_failure(view):
+            asked.append(view)
+            return "proof limit" if view == self.views[0] else None
+
+        divs, matches = self._menu(clone_view_failure=clone_view_failure)
+        self.assertEqual([cd.splits for cd in divs], [{_isym("x"): 2}])
+        self.assertEqual(matches, {"consumer": [(0, 2)]})
+        # The broadcast view is dropped before the clone is asked about it.
+        self.assertEqual(asked, [self.views[0], self.views[2]])
+
+    def test_no_view_the_clone_can_own_leaves_an_empty_menu(self):
+        divs, matches = self._menu(clone_view_failure=lambda view: "proof limit")
+        self.assertEqual(divs, [])
+        self.assertEqual(matches, {"consumer": []})
+
 
 class TestCoOptimizingAllocator(unittest.TestCase):
     def test_deferred_direct_read_restickify_keeps_committed_division(self):
@@ -4409,7 +5027,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
         op._read_copy_elision_record = MagicMock()
         graph = MagicMock(operations=[op])
         allocator = CoOptimizingAllocator(_UNBUILT_SOLVER, size=1)
-        fixed = CoreDivision(splits={head: 2, sequence: 16})
+        fixed = CoreDivisionAndTiling(splits={head: 2, sequence: 16})
 
         with (
             patch(
@@ -4475,7 +5093,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
         ):
             with self.assertRaises(Unsupported) as caught:
                 allocator_module._legal_fixed_division(
-                    op, [CoreDivision(splits=splits)], "pinned"
+                    op, [CoreDivisionAndTiling(splits=splits)], "pinned"
                 )
             message = str(caught.exception)
             self.assertIn("fixed split {i0: 4, i1: 1} violates hard domain", message)
@@ -4546,7 +5164,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
             division_map = allocator._division_map(graph, program=LoopProgram(graph))
             divisions = division_map.divisions[op.name]
 
-        self.assertEqual(divisions, [CoreDivision(splits={m: 8})])
+        self.assertEqual(divisions, [CoreDivisionAndTiling(splits={m: 8})])
         self.assertEqual(is_legal.call_args_list[0].args[1], safe)
         self.assertEqual(is_legal.call_args_list[1].args[1], unsafe)
 
@@ -4556,7 +5174,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
                 name=op.name,
                 size=128,
                 uses=[0],
-                core_divisions=[CoreDivision(splits={batch: 4})],
+                core_divisions=[CoreDivisionAndTiling(splits={batch: 4})],
                 chosen_division=0,
             )
         ]
@@ -4651,7 +5269,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
 
         self.assertEqual(
             division_map.divisions[op.name],
-            [CoreDivision(splits={i2: 4})],
+            [CoreDivisionAndTiling(splits={i2: 4})],
         )
 
     def test_a_division_the_tiled_graph_cannot_state_is_unsupported(self):
@@ -4675,7 +5293,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
         rw.reads = []
         allocator = CoOptimizingAllocator(_UNBUILT_SOLVER, size=1)
 
-        fixed = CoreDivision(splits={1: 2})
+        fixed = CoreDivisionAndTiling(splits={1: 2})
         with (
             patch(
                 "torch_spyre._inductor.scratchpad.allocator.op_read_writes",
@@ -4767,7 +5385,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
             first_use_is_read=False,
             in_place_parents=[],
             residency_reason=None,
-            core_divisions=[CoreDivision(tiling=spec)],
+            core_divisions=[CoreDivisionAndTiling(tiling=spec)],
             chosen_division=0,
         )
         graph = SimpleNamespace(
@@ -4894,7 +5512,7 @@ class TestDeferredWorkDivision(unittest.TestCase):
                 real_divide(graph, op)
 
             def finalize(graph):
-                for op in graph.operations:
+                for op in flat_view(graph.operations):
                     ownership = getattr(op, "iteration_space_ownership", None)
                     if ownership is not None:
                         splits[op.get_name()] = {
@@ -5046,7 +5664,7 @@ class TestTiledSplitsAfterAUnitTile(unittest.TestCase):
                     size=2 * math.prod(sizes),
                     uses=[0],
                     core_divisions=[
-                        CoreDivision(
+                        CoreDivisionAndTiling(
                             splits={
                                 before[p]: f for p, f in splits_by_position.items()
                             },
@@ -5217,7 +5835,7 @@ class TestFp8MatmulConsumerAlignment(unittest.TestCase):
             patch.multiple(
                 allocator_module,
                 op_read_writes=lambda op: rw[op.name],
-                _fixed_core_division=lambda op: CoreDivision(fixed[op.name]),
+                _fixed_core_division=lambda op: CoreDivisionAndTiling(fixed[op.name]),
                 _split_option_is_legal=lambda _, splits: splits != {n: 7},
             ),
             # The edge (build_residency_edge, match_pairs) is in work_division.
@@ -5229,7 +5847,7 @@ class TestFp8MatmulConsumerAlignment(unittest.TestCase):
             patch.object(
                 self.allocator,
                 "_enumerate_core_divisions",
-                return_value=([CoreDivision(s) for s in menu], True),
+                return_value=([CoreDivisionAndTiling(s) for s in menu], True),
             ),
         ):
             consumer = _computed_buffer((4, 4096), "mul")
@@ -5262,7 +5880,10 @@ class TestFp8MatmulConsumerAlignment(unittest.TestCase):
         """Only fp8-group consumers are offered alignment; ops pinned for another
         reason keep their pin."""
         ops = {k: _computed_buffer((1, 4096), k) for k in ("mm", "mul", "mul2", "kbi")}
-        fixed, aligned = CoreDivision({self.n: 32}), CoreDivision({self.n: 28})
+        fixed, aligned = (
+            CoreDivisionAndTiling({self.n: 32}),
+            CoreDivisionAndTiling({self.n: 28}),
+        )
         group = dict.fromkeys(("mm", "mul", "mul2"), "fp8 matmul layout group")
         group["kbi"] = "keep_by_index layout group"  # reads mm too, keeps its pin
         with (
@@ -5582,6 +6203,23 @@ class TestOpSplitSpace(unittest.TestCase):
                     self.assertEqual(_division_key(actual), _division_key(expected))
                     reductions += bool(expected.reduction_splits)
         self.assertGreater(reductions, 0, "no case splits a reduction axis")
+
+    def test_op_axes_agree_with_the_classifier(self):
+        """:func:`op_axes`, the space and the classifier name the same reduction
+        axes, over the same corpus."""
+        reductions = 0
+        for case in _candidate_cases():
+            with self.subTest(case.name), _space_for(case) as space:
+                axes = op_axes(case.op)
+                self.assertEqual([a.symbol for a in axes], list(case.it_space))
+                marked = {a.symbol for a in axes if a.reduction}
+                expected = work_division_module._core_division(
+                    case.op, {a.symbol: 2 for a in axes}
+                ).reduction_syms
+                self.assertEqual(marked, expected)
+                self.assertEqual(marked, set(space.axes) - space.output_axes)
+                reductions += len(marked)
+        self.assertGreater(reductions, 0, "no case has a reduction axis")
 
     def test_neighbours_are_the_one_axis_moves_inside_the_space(self):
         local = []
@@ -5929,7 +6567,7 @@ class TestResidencyEdgeInversion(unittest.TestCase):
         consumer_space = self._tiled_consumer_space({0: [2]})
         with self._geometry():
             division = self._edge().consumer_division_for(
-                CoreDivision({self.x: 4}, tiling=tiled), consumer_space
+                CoreDivisionAndTiling({self.x: 4}, tiling=tiled), consumer_space
             )
         self.assertIsNotNone(division)
         self.assertEqual(division.tiling, tiled)
@@ -5943,7 +6581,7 @@ class TestResidencyEdgeInversion(unittest.TestCase):
         self.assertFalse(consumer_space.admits_tiling(tiled))  # non-vacuity
         with self._geometry():
             division = self._edge().consumer_division_for(
-                CoreDivision({self.x: 4}, tiling=tiled), consumer_space
+                CoreDivisionAndTiling({self.x: 4}, tiling=tiled), consumer_space
             )
         self.assertIsNotNone(division)
         self.assertTrue(division.tiling.is_untiled)
@@ -5981,9 +6619,9 @@ class TestResidencyEdgeInversion(unittest.TestCase):
 
     def test_inverse_builds_the_other_end_of_the_edge(self):
         cases = [
-            (CoreDivision({self.x: 4}), {"r": 4}),
-            (CoreDivision({self.x: 4, self.y: 2}), {"r": 4, "c": 2}),
-            (CoreDivision(), {}),
+            (CoreDivisionAndTiling({self.x: 4}), {"r": 4}),
+            (CoreDivisionAndTiling({self.x: 4, self.y: 2}), {"r": 4, "c": 2}),
+            (CoreDivisionAndTiling(), {}),
         ]
         with self._geometry():
             edge = self._edge()
@@ -6011,7 +6649,7 @@ class TestResidencyEdgeInversion(unittest.TestCase):
         with self._geometry():
             self.assertIsNone(
                 self._edge().consumer_division_for(
-                    CoreDivision(
+                    CoreDivisionAndTiling(
                         splits={self.x: 4, self.k: 2},
                         reduction_syms=frozenset({self.k}),
                     ),
@@ -6024,8 +6662,8 @@ class TestResidencyEdgeInversion(unittest.TestCase):
         slicing -- so the edge asks ``same_partition``, not ``==``. Here the
         consumer's view is restated with its dims in the other order, which
         ``==`` calls a mismatch and the buffer's geometry does not."""
-        parent_division = CoreDivision({self.x: 4, self.y: 2})
-        consumer_division = CoreDivision({self.r: 4, self.c: 2})
+        parent_division = CoreDivisionAndTiling({self.x: 4, self.y: 2})
+        consumer_division = CoreDivisionAndTiling({self.r: 4, self.c: 2})
         with self._geometry():
             edge = self._edge()
             view = edge.consumer_view(consumer_division)
@@ -6067,9 +6705,13 @@ class TestResidencyEdgeInversion(unittest.TestCase):
             patch.object(work_division_module, "invert_per_core_view", spy),
         ):
             edge = self._edge()
-            edge.parent_division_for(CoreDivision({self.r: 4}), self.parent_space)
+            edge.parent_division_for(
+                CoreDivisionAndTiling({self.r: 4}), self.parent_space
+            )
             up = captured.pop()
-            edge.consumer_division_for(CoreDivision({self.x: 4}), self.consumer_space)
+            edge.consumer_division_for(
+                CoreDivisionAndTiling({self.x: 4}), self.consumer_space
+            )
             down = captured.pop()
             self.assertTrue(up({self.x: 4, self.y: 1, self.k: 1}))
             self.assertFalse(up({self.x: 4, self.y: 1, self.k: 2}))
@@ -6088,10 +6730,10 @@ class TestResidencyEdgeInversion(unittest.TestCase):
         with self._geometry():
             edge = self._edge()
             self.assertIsNone(
-                edge.consumer_division_for(CoreDivision({self.x: 4}), space)
+                edge.consumer_division_for(CoreDivisionAndTiling({self.x: 4}), space)
             )
             self.assertIsNotNone(
-                edge.consumer_division_for(CoreDivision({self.x: 2}), space)
+                edge.consumer_division_for(CoreDivisionAndTiling({self.x: 2}), space)
             )
 
     def test_a_tiled_pair_split_apart_on_its_tiled_axis_shares_no_residency(self):
@@ -6118,14 +6760,17 @@ class TestResidencyEdgeInversion(unittest.TestCase):
         ]
         with self._geometry():
             parent = CoreDivisionBuffer(
-                name="p", size=1024, uses=[0, 1], core_divisions=[CoreDivision()]
+                name="p",
+                size=1024,
+                uses=[0, 1],
+                core_divisions=[CoreDivisionAndTiling()],
             )
             parent.division_space = parent_space
             consumer = CoreDivisionBuffer(
                 name="cons",
                 size=1024,
                 uses=[1, 2],
-                core_divisions=[CoreDivision()],
+                core_divisions=[CoreDivisionAndTiling()],
                 parents=["p"],
             )
             consumer.division_space = self._tiled_consumer_space({0: [2]})
@@ -6135,9 +6780,11 @@ class TestResidencyEdgeInversion(unittest.TestCase):
             parent_source, consumer_source = solver._sources
             for parent_splits, consumer_splits, resident in cases:
                 solver.chosen = [
-                    parent_source.config_for(CoreDivision(parent_splits, tiling=tiled)),
+                    parent_source.config_for(
+                        CoreDivisionAndTiling(parent_splits, tiling=tiled)
+                    ),
                     consumer_source.config_for(
-                        CoreDivision(consumer_splits, tiling=tiled)
+                        CoreDivisionAndTiling(consumer_splits, tiling=tiled)
                     ),
                 ]
                 self.assertEqual(

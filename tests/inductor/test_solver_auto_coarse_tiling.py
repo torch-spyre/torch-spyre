@@ -66,7 +66,7 @@ from torch_spyre._inductor.scratchpad.coarse_tiling import (
 )
 from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
 from torch_spyre._inductor.scratchpad.plan_solver import (
-    CoreDivision,
+    CoreDivisionAndTiling,
     CoreDivisionBuffer,
     RelayoutCopyBuffer,
     TileAxis,
@@ -75,6 +75,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
 )
 from torch_spyre._inductor.scratchpad.utils import get_ncores_for_buffers
 from torch_spyre._inductor.wsr import for_each_tile
+from torch_spyre._inductor.loop_node import flat_view, top_level
 
 sys.path.insert(0, os.path.dirname(__file__))
 from test_scratchpad_use import _ParameterizedScratchpadMeta  # noqa: E402
@@ -690,7 +691,7 @@ class AutomatedCoarseTilingTests(
 
     def test_sa_parallel_restarts_send_back_a_generated_tiled_division(self):
         """A forked restart sends its divisions back pickled, and a generated
-        tiled ``CoreDivision`` carries Inductor index symbols; the card-free
+        tiled ``CoreDivisionAndTiling`` carries Inductor index symbols; the card-free
         corpus has no generated divisions at all. Parallel and sequential
         restarts must give the same plan, tiling and kernel results."""
         case = self._mlp_case()
@@ -1073,7 +1074,7 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         def chosen(graph, allocation):
             return {
                 op.get_operation_name(): _D0_BY_4
-                for op in graph.operations
+                for op in flat_view(graph.operations)
                 if isinstance(op, ComputedBuffer)
             }
 
@@ -1115,7 +1116,9 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         original = ts_passes._hand_off_loop_nodes
 
         def spy(graph):
-            nodes = [op for op in graph.operations if isinstance(op, LoopNode)]
+            nodes = [
+                op for op in top_level(graph.operations) if isinstance(op, LoopNode)
+            ]
             seen["nodes"] = [
                 (
                     n.get_name(),
@@ -1124,7 +1127,7 @@ class TileOwnershipGroupingTests(unittest.TestCase):
                 )
                 for n in nodes
             ]
-            seen["violations"] = find_violations(list(graph.operations))
+            seen["violations"] = find_violations(list(top_level(graph.operations)))
             return original(graph)
 
         with patch.object(ts_passes, "_hand_off_loop_nodes", spy):
@@ -1151,7 +1154,7 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         def chosen(graph, allocation):
             return {
                 op.get_operation_name(): _D1_BY_4
-                for op in graph.operations
+                for op in flat_view(graph.operations)
                 if isinstance(op, ComputedBuffer) and not _reads_graph_inputs_only(op)
             }
 
@@ -1179,7 +1182,7 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         def chosen(graph, allocation):
             return {
                 op.get_operation_name(): nested
-                for op in graph.operations
+                for op in flat_view(graph.operations)
                 if isinstance(op, ComputedBuffer)
             }
 
@@ -1642,7 +1645,7 @@ class PaddedBufferTilingTests(unittest.TestCase):
         def chosen(graph, allocation):
             return {
                 op.get_operation_name(): spec
-                for op in graph.operations
+                for op in flat_view(graph.operations)
                 if isinstance(op, ComputedBuffer)
             }
 
@@ -1910,7 +1913,7 @@ class CommitLxViewsTests(unittest.TestCase):
     @staticmethod
     def _buf(name, address=None):
         return CoreDivisionBuffer(
-            name, 128, [0, 1], core_divisions=[CoreDivision()], address=address
+            name, 128, [0, 1], core_divisions=[CoreDivisionAndTiling()], address=address
         )
 
     def test_a_resident_buffer_takes_the_view_the_judge_accepted(self):
@@ -1936,7 +1939,7 @@ class CommitLxViewsTests(unittest.TestCase):
             relayout_copy_name("a", 0),
             128,
             [1, 2],
-            core_divisions=[CoreDivision()],
+            core_divisions=[CoreDivisionAndTiling()],
             address=256,
             relayout_parent="a",
             group=0,

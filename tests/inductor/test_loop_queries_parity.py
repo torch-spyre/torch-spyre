@@ -16,7 +16,7 @@
 
 Each case of ``test_loop_scheduler_review`` (plus two more, below) is compiled on
 the device exactly as that file compiles it. At the hand-off
-(``passes._hand_off_loop_nodes``, where ``graph.operations`` is the real nested
+(``passes._hand_off_loop_nodes``, where ``graph.operations`` holds the nested
 list) a program is built over every graph, and for every buffer:
 
 - ``uses`` is the slots of the ops whose reads or writes name it, found by a
@@ -50,7 +50,7 @@ from torch._inductor.ir import MutationLayoutSHOULDREMOVE
 from torch_spyre._inductor import config
 from torch_spyre._inductor import passes as ts_passes
 from torch_spyre._inductor.loop_facts import _index_advance, is_looped
-from torch_spyre._inductor.loop_node import LoopNode
+from torch_spyre._inductor.loop_node import LoopNode, top_level
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.pass_utils import op_read_writes
 from torch_spyre._inductor.scratchpad.lx_context_switching import _is_lx_resident
@@ -153,7 +153,7 @@ def _answers(graph) -> dict:
     by_name = {op.get_name(): op for op in program.ops()}
     carry_must: dict[str, list] = {}
     carry_may: dict[str, list] = {}
-    for node in _nodes(graph.operations):
+    for node in _nodes(top_level(graph.operations)):
         for carry in node.carries:
             carry_may.setdefault(carry.storage_name, []).append(program.span(node))
             update = by_name.get(carry.update_name)

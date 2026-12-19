@@ -2001,16 +2001,16 @@ def _reused_operand_stream_terms(ops, p, gbps, unicast, multicast, burst):
             yield arg, (1 - arg.is_lx) * max(0.0, t - nbytes / p.bw_peak_gbps)
 
 
-def _loop_reread_bytes(ops: list) -> float:
-    """HBM bytes re-read because an operand is LOOP-INVARIANT under coarse tiling.
+def _loop_reread_bytes(ops: list) -> "int | sympy.Expr":
+    """HBM bytes re-read because an operand is LOOP-INVARIANT in a loop.
 
-    A coarse-tiled kernel is one op containing an L-iteration loop. An operand whose
-    index expression does not involve the tiled loop symbol is re-entered at the SAME
-    address every iteration -- so it is transferred L times, not once. The extractor
-    marks this per arg as ``loop_factor > 1``; this returns only the EXCESS over the
-    first pass, i.e. ``elems * (loop_factor - 1) * dtype``.
+    An L-iteration loop re-enters an operand it does not advance at the SAME address
+    every iteration -- so it is transferred L times, not once. The extractor marks
+    this per arg as ``loop_factor > 1``; this returns only the EXCESS over the first
+    pass, i.e. ``elems * (loop_factor - 1) * dtype``.
 
-    Established for ``matmul_row_tiling`` (tiles M) two independent ways:
+    Established for ``matmul_row_tiling`` (tiles M), in its coarse-tiling form, two
+    independent ways:
 
     * IR: ``inner_fn`` loads A at ``r0_0 + 2048*i0`` (contains the tiled symbol ``i0``)
       and B at ``i1 + 2048*r0_0`` (does not), with ``loop_tiled_dims=[[0]]`` and
@@ -2028,43 +2028,172 @@ def _loop_reread_bytes(ops: list) -> float:
     not apply here.
 
     SCOPE -- deliberately narrow. Counts only an **input** of a **matmul** whose loop
-    tiles an **output** dim. That is exactly the case established above, and the gate
-    matters: ``loop_factor > 1`` ALREADY occurs today on the REDUCTION-tiled ops
+    tiles an **output** dim, the case established above. On the REDUCTION-tiled ops
     (``matmul_k_tiling``, ``bmm_k_tiling``, ``bmm_3d2d_k_tiling``, ``ctsum``/``ctamax``/
-    ``ctamin``), where it is set on the output accumulator AND the inputs alike. Those
-    factors mean something different -- under K-tiling each iteration consumes a fresh
-    K-slice, so the inputs ADVANCE and only the accumulator is re-touched -- and they are
-    part of the known per-iteration-vs-per-loop inconsistency in the extractor, not a
-    verified quantity. Charging them here made ``matmul_k`` 7.9 -> 32.4 % and
-    ``bmm_3d2d`` 18.0 -> 38.8 %, so they are excluded until that inconsistency is fixed.
+    ``ctamin``) ``loop_factor > 1`` sits on the output accumulator and the accumulate
+    op's reads; a matmul input that walks K has factor 1. Charging those factors made
+    ``matmul_k`` 7.9 -> 32.4 % and ``bmm_3d2d`` 18.0 -> 38.8 %.
 
-    0.0 for every op the extractor emits today (output-dim-tiled matmuls carry
-    ``loop_factor = 1`` on all args), so this term is INERT until the extractor sets the
-    invariant input's factor -- verified by the gold gate.
+    LIVE: the extractor gives an output-tiled matmul's B ``loop_factor = L``
+    (``cost_features._committed_access``, from ``loop_facts.access_transfers``, in a
+    committed loop; ``_candidate_loop_factor`` under a candidate tiling), so ``R``
+    already holds all ``L`` passes; ``predict_ops`` moves this excess out of ``R``
+    into the fitted term.
+
+    It never exceeds what ``R`` holds for the arg:
+
+    * a per-core replica operand has no repeats here: ``_replicated_operand_reads``
+      already moves all its loads out of ``R``;
+    * a graph input read by several ops counts the repeats of the use
+      ``_fused_hbm_bytes`` keeps, capped at what is left after another reader's
+      replica loads. Internal buffers are summed per read, as there.
     """
-    extra = 0.0
+    extra = 0  # int: sympy Integer sizes stay whole
+    kept: dict = {}  # graph input -> (bytes R keeps, their repeats)
+    replicas: dict = {}  # graph input -> its replica bytes (dedup as there)
     for o in ops:
-        if not getattr(o, "is_matmul", False):
-            continue
         for a in o.args:
             if a.role != "input":
                 continue
-            lf = getattr(a, "loop_factor", 1) or 1
-            # `!= 1`, not `> 1`: under a candidate tiling `lf` may be a tile-count
-            # symbol, whose comparison cannot be decided.
-            if lf != 1:
-                # `(1 - is_lx)` rather than `a.mem != "hbm"`: same value for a
-                # concrete bool, but `mem` REJECTS a symbolic `is_lx` and this term
-                # is reached unconditionally, so the co-optimizing path lost its
-                # whole cost objective on any output-tiled matmul bundle (flash
-                # attention). Same idiom as `OpFeatures.read_bytes`, and linear in
-                # the symbol.
-                extra += _select(
-                    o.tiles_output_dim,
-                    a.elems * (lf - 1) * o.dtype_bytes * (1 - a.is_lx),
-                    0,
+            repeats = _arg_loop_repeat_bytes(o, a)
+            if not a.is_graph_boundary:
+                extra += repeats
+                continue
+            b = a.hbm_elems() * o.dtype_bytes
+            kept[a.name] = (
+                _larger_use(kept[a.name], (b, repeats))
+                if a.name in kept
+                else (b, repeats)
+            )
+            rep = a.replicated_hbm_elems() * o.dtype_bytes
+            if not (isinstance(rep, int) and rep == 0):
+                replicas[a.name] = (
+                    _lazy_max(replicas[a.name], rep) if a.name in replicas else rep
                 )
+    for name, (b, repeats) in kept.items():
+        if name in replicas:
+            repeats = _lazy_min(repeats, _lazy_max(0, b - replicas[name]))
+        extra += repeats
     return extra
+
+
+def _larger_use(kept, new):
+    """``(bytes, repeats)`` of the use ``_fused_hbm_bytes``'s ``max`` keeps. Equal
+    uses keep the larger repeats, so op order does not matter; over solver symbols
+    the choice is a ``Piecewise`` on the same comparisons. Nothing here compares
+    symbolic values eagerly: undecided orders stay unevaluated ``Max``/``Piecewise``."""
+    (b_kept, r_kept), (b_new, r_new) = kept, new
+    if isinstance(b_kept, sympy.Basic) or isinstance(b_new, sympy.Basic):
+        if sympy.expand(b_new - b_kept) == 0:
+            return b_kept, _lazy_max(r_kept, r_new)
+        larger = sympy.StrictGreaterThan(b_new, b_kept)
+        if larger == sympy.true:
+            return new
+        if larger == sympy.false and sympy.Eq(b_new, b_kept) == sympy.false:
+            return kept
+        return _lazy_max(b_kept, b_new), sympy.Piecewise(
+            (r_new, larger),
+            (_lazy_max(r_kept, r_new), sympy.Eq(b_new, b_kept)),
+            (r_kept, True),
+        )
+    if b_new == b_kept:
+        return b_kept, _lazy_max(r_kept, r_new)
+    return new if b_new > b_kept else kept
+
+
+def _arg_loop_repeat_bytes(o, a):
+    """One read's repeats: an HBM, non-replica input of an output-tiled matmul.
+
+    ``loop_factor`` is ``cost_features._committed_access`` (from
+    ``loop_facts.access_transfers``) in a committed loop and
+    ``cost_features._candidate_loop_factor`` under a candidate tiling."""
+    if not getattr(o, "is_matmul", False):
+        return 0
+    lf = getattr(a, "loop_factor", 1) or 1
+    # `!= 1`, not `> 1`: under a candidate tiling `lf` may be a tile-count symbol,
+    # whose comparison cannot be decided.
+    if lf == 1:
+        return 0
+    # `(1 - is_lx)` rather than `a.mem != "hbm"`: same value for a concrete bool, but
+    # `mem` REJECTS a symbolic `is_lx` and this term is reached unconditionally, so the
+    # co-optimizing path lost its whole cost objective on any output-tiled matmul
+    # bundle (flash attention). Same idiom as `OpFeatures.read_bytes`, and linear in
+    # the symbol.
+    return _select(
+        o.tiles_output_dim,
+        a.elems * (lf - 1) * o.dtype_bytes * (1 - a.is_lx) * _shared_load_flag(a),
+        0,
+    )
+
+
+def _shared_load_flag(a):
+    """0 for a per-core replica operand, else 1 (``replicated_hbm_elems``' cases)."""
+    if a.broadcast or a.replication == 1:
+        return 1
+    if isinstance(a.replication, sympy.Basic):
+        return sympy.Piecewise((1, sympy.Eq(a.replication, 1)), (0, True))
+    return 0
+
+
+def _loop_reread_base_bytes(ops: list, p: "CostParams"):
+    """Repeat bytes to move out of ``R`` when the fitted term prices them.
+
+    ``R`` scales each arg by its ``loop_factor``, so it holds every pass. With
+    ``loop_reread_scale`` set, the repeats leave ``R`` here and are charged once by
+    the fitted term; at 0 (the scratchpad allocator) ``R`` keeps them.
+
+    Non-matmul repeats (``_loop_repeated_read_excess_ns``) stay in ``R`` and add
+    only an excess over peak. Matmul repeats leave ``R`` because
+    ``loop_reread_scale`` was fitted as a full per-byte price, with the repeats
+    kept out of ``R`` (the form before #3810).
+    """
+    if not p.loop_reread_scale:
+        return 0
+    extra = _loop_reread_bytes(ops)
+    # Whole bytes, so the report prints ``R=75497472B``.
+    if isinstance(extra, sympy.Integer) or (
+        isinstance(extra, float) and extra.is_integer()
+    ):
+        return int(extra)
+    return extra
+
+
+def _per_op_read(o, p: "CostParams") -> tuple:
+    """``(read bytes at the base rate, repeat bytes)`` for one op on the per-op
+    effective-bandwidth path: its own read, less its own replica loads and its own
+    loop-invariant repeats, which the fitted re-read term prices instead."""
+    loop_o = _loop_reread_base_bytes([o], p)
+    replica = sum(a.replicated_hbm_elems() for a in o.args if a.role == "input")
+    return o.read_bytes() - replica * o.dtype_bytes - loop_o, loop_o
+
+
+def _priced_reads(ops: list, p: "CostParams") -> tuple:
+    """``(path, read bytes at the base rate, repeat bytes)`` as ``predict_ops`` prices
+    them: ``"per-op"`` when a per-op effective bandwidth always applies (each op's own
+    reads, a shared graph input read by each reader), else ``"bundle"`` (a shared graph
+    input read once). Replica loads are excluded from the read on both. A residency-
+    dependent override is reported as the bundle view."""
+    if any(cond == sympy.true for o in ops for bw, cond in _eff_bw_cases(o, p) if bw):
+        reads = [_per_op_read(o, p) for o in ops]
+        return "per-op", sum(r for r, _ in reads), sum(loop for _, loop in reads)
+    r, _ = _fused_hbm_bytes(ops)
+    loop = _loop_reread_base_bytes(ops, p)
+    return "bundle", r - _replicated_operand_reads(ops, p)[0] - loop, loop
+
+
+def _explain_priced_reads(ops: list, p: "CostParams", bundle_loop_bytes) -> tuple:
+    """``(label for the bundle R line, line naming the priced path or None, repeat
+    bytes priced)`` for explain. On the per-op path the bundle R is labelled as the
+    bundle view, the extra line gives the read and repeat bytes that path prices, and
+    those repeats drive the loop_reread line; on the bundle path, the bundle's."""
+    path, read, loop = _priced_reads(ops, p)
+    if path == "per-op":
+        line = (
+            f"     priced on the per-op effective-BW path: R={read}B (read)"
+            f"   loop_reread bytes={loop}B  (each op's own reads)"
+        )
+        return " (read, bundle view)", line, loop
+    return " (read)", None, bundle_loop_bytes
 
 
 def _loop_repeated_read_excess_ns(ops: list, p: "CostParams"):
@@ -2581,6 +2710,16 @@ def _matmul_ns_bundled(ops: list, p: CostParams) -> float:
             )
             split_ns += split_us * 1000.0  # us -> ns
     return compute + split_ns
+
+
+def _lazy_max(a, b):
+    """``max`` counterpart of :func:`_lazy_min`: unevaluated ``sympy.Max`` over solver
+    symbols, so no comparison is attempted; plain ``max`` for numbers."""
+    if isinstance(a, sympy.Basic) or isinstance(b, sympy.Basic):
+        if getattr(a, "free_symbols", None) or getattr(b, "free_symbols", None):
+            return sympy.Max(a, b, evaluate=False)
+        return sympy.Max(a, b)
+    return max(a, b)
 
 
 def _lazy_min(r, w):
@@ -3151,6 +3290,11 @@ def predict_ops(ops: list, params: CostParams | None = None) -> float:
     # at the per-core ceiling (CostParams.mm_replicated_read_gbps_per_core).
     rep_bytes, rep_ns = _replicated_operand_reads(ops, p)
     r = r - rep_bytes
+    # The loop-invariant repeats are charged by the separate re-read term below;
+    # keep them out of R so they are not also charged at the base rate. Each memory
+    # path prices the repeats it removed (`loop_bytes`, used at the re-read term).
+    loop_bytes = _loop_reread_base_bytes(ops, p)
+    r = r - loop_bytes
     # HBM. Pointwise/reduction/transport keep the single-BW turnaround model.
     # Each op's effective-BW override as (bw or None, condition) cases; one case
     # with condition True unless the override depends on an undecided residency.
@@ -3160,15 +3304,15 @@ def predict_ops(ops: list, params: CostParams | None = None) -> float:
     if override:
         # Per-op effective BW (access-pattern transports OR a broadcast operand); these
         # fold turnaround into the rate. Ops without an override keep the default
-        # single-BW + turnaround.
+        # single-BW + turnaround. This path reads each input per op (a graph input
+        # shared by several ops is read by each), so it removes, and the re-read term
+        # then prices, each op's own repeats.
         per_op_mem = 0.0
+        per_op_loop_bytes = 0
         for o, cases in zip(ops, bw_cases):
-            ro, wo = o.read_bytes(), o.write_bytes()
-            ro = (
-                ro
-                - sum(a.replicated_hbm_elems() for a in o.args if a.role == "input")
-                * o.dtype_bytes
-            )
+            ro, loop_o = _per_op_read(o, p)
+            wo = o.write_bytes()
+            per_op_loop_bytes += loop_o
             priced = [
                 ((ro + wo) / bw if bw else _peak_mem_ns(ro, wo, p), cond)
                 for bw, cond in cases
@@ -3181,6 +3325,7 @@ def predict_ops(ops: list, params: CostParams | None = None) -> float:
     # so the `max()` at `mem_t` is a no-op for them.
     if override_always:
         mem = per_op_mem
+        loop_bytes = per_op_loop_bytes
     elif (
         len(ops) == 1
         and ops[0].is_reduction
@@ -3233,6 +3378,10 @@ def predict_ops(ops: list, params: CostParams | None = None) -> float:
         mem = _peak_mem_ns(r, w, p)
     if override and not override_always:
         mem = sympy.Piecewise((per_op_mem, sympy.Or(*override)), (mem, True))
+        if p.loop_reread_scale:
+            loop_bytes = sympy.Piecewise(
+                (per_op_loop_bytes, sympy.Or(*override)), (loop_bytes, True)
+            )
     # Replace the stores' peak-rate charge with the writing cores' limited rate.
     mem = mem + _store_core_excess_ns(ops, p)
     # Sharing slows delivery of these same reads; it does not add HBM bytes.
@@ -3293,8 +3442,11 @@ def predict_ops(ops: list, params: CostParams | None = None) -> float:
     # inside `mem`). Measured: at cores=32 each extra iteration costs 0.90-1.24x a full
     # HBM pass over B at 150 GB/s (B = 2/4/8/16 MB -> 1.24/0.99/0.97/0.90), while the
     # marginal cost itself spans 5.8x -- so it scales with the operand, and is not a
-    # fixed per-iteration overhead. 0 until the extractor sets per-arg `loop_factor`.
-    mem_t += p.loop_reread_scale * _loop_reread_bytes(ops) / p.mm_bw_read_gbps
+    # fixed per-iteration overhead. `loop_bytes` is exactly what the selected memory
+    # path moved out of its reads. Skipped at scale 0 (the scratchpad allocator):
+    # nothing was moved, and nothing is evaluated.
+    if p.loop_reread_scale:
+        mem_t += p.loop_reread_scale * loop_bytes / p.mm_bw_read_gbps
 
     if p.use_bundled_cost_model:
         compute = _matmul_ns_bundled(ops, p)
@@ -3379,7 +3531,9 @@ def _explain_matmul_bundled(lines: list, ops: list, p: CostParams) -> str:
     """
     R, W = _fused_hbm_bytes(ops)  # external input counted once (fused kernel)
     rep_bytes, rep_ns = _replicated_operand_reads(ops, p)
-    R = R - rep_bytes
+    loop_bytes = _loop_reread_base_bytes(ops, p)
+    R = R - rep_bytes - loop_bytes
+    r_label, priced_line, loop_priced = _explain_priced_reads(ops, p, loop_bytes)
     base = R / p.mm_bw_read_gbps + W / p.mm_bw_write_gbps
     turn = p.rw_turnaround_ns_per_byte * min(R, W)
     # Underfill derate (output-dim tiling): smallest per-core tile governs.
@@ -3424,8 +3578,12 @@ def _explain_matmul_bundled(lines: list, ops: list, p: CostParams) -> str:
         parts = (
             f"{parts} + replicated_bytes/cores/{p.mm_replicated_read_gbps_per_core:g}"
         )
+    if loop_priced:
+        parts = f"{parts} + loop_reread"
     lines.append(f"  -- prediction (turnaround, bundled matmul model): T = {parts} --")
-    lines.append(f"     R={R}B (read)   W={W}B (write)")
+    lines.append(f"     R={R}B{r_label}   W={W}B (write)")
+    if priced_line:
+        lines.append(priced_line)
     lines.extend(mm_lines)
     blab = f"R/{p.mm_bw_read_gbps:.0f} + W/{p.mm_bw_write_gbps:.0f}"
     lines.append(f"     base = {blab} = {base / 1000:.2f} us")
@@ -3473,6 +3631,14 @@ def _explain_matmul_bundled(lines: list, ops: list, p: CostParams) -> str:
             f"     split_reread = max(0,area-{p.mm_split_area0:.0f})*"
             f"[cL*log2(fan_long/{p.mm_split_long_knee:.0f}) + "
             f"cS*log2(fan_short/{p.mm_split_short_knee:.0f})] = {split_us:.2f} us"
+        )
+    loop_bytes = loop_priced
+    if loop_bytes:
+        loop_ns = p.loop_reread_scale * loop_bytes / p.mm_bw_read_gbps
+        lines.append(
+            f"     loop_reread = {p.loop_reread_scale:g}*{loop_bytes:.0f}B/"
+            f"{p.mm_bw_read_gbps:.0f} = {loop_ns / 1000:.2f} us"
+            "  (loop-invariant repeats, not in R)"
         )
     lines.append(f"     => T_model = {t / 1000:.2f} us")
     return "\n".join(lines)
@@ -3732,9 +3898,29 @@ def explain(ops: list, params: CostParams | None = None) -> str:
             )
             compute_ns += us * passes * 1000.0
         R, W = _fused_hbm_bytes(ops)  # external input counted once (fused kernel)
+        # The bundle path's R: replica loads and loop repeats are priced below.
+        rep_bytes, rep_ns = _replicated_operand_reads(ops, p)
+        loop_bytes = _loop_reread_base_bytes(ops, p)
+        R = R - rep_bytes - loop_bytes
+        r_label, priced_line, loop_bytes = _explain_priced_reads(ops, p, loop_bytes)
         lines.append(
-            f"     compute = {compute_ns / 1000:.2f} us   R={R}B (read) W={W}B (write)"
+            f"     compute = {compute_ns / 1000:.2f} us   R={R}B{r_label} W={W}B (write)"
         )
+        if priced_line:
+            lines.append(priced_line)
+        if rep_bytes:
+            lines.append(
+                f"     replicated operand reads = {rep_bytes} B / cores / "
+                f"{p.mm_replicated_read_gbps_per_core:g} GB/s per core = "
+                f"{rep_ns / 1000:.2f} us  (not in R)"
+            )
+        if loop_bytes:
+            loop_ns = p.loop_reread_scale * loop_bytes / p.mm_bw_read_gbps
+            lines.append(
+                f"     loop_reread = {p.loop_reread_scale:g}*{loop_bytes:.0f}B/"
+                f"{p.mm_bw_read_gbps:.0f} = {loop_ns / 1000:.2f} us"
+                "  (loop-invariant repeats, not in R)"
+            )
         lines.append(f"     => T_model = {predict_ops(ops, p) / 1000:.2f} us")
         return "\n".join(lines)
     # Prediction with the rough calculation spelled out, so SPYRE_DUMP_COST shows the
