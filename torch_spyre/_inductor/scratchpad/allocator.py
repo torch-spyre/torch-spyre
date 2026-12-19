@@ -85,7 +85,6 @@ from torch_spyre._inductor.optimizer.graph import (
     Box,
     BufferType,
     ceil_div,
-    CoreDivisionBuffer,
     SpyreOptimizationGraph,
 )
 from torch_spyre._inductor.optimizer.hardware import OpFactory, SPYRE_V1
@@ -273,10 +272,10 @@ def _handoff_parent_end(name: str, live_ranges: Mapping[str, tuple[int, int]]) -
 
 def _lx_span(buffer: Any) -> Optional[int]:
     """Bytes ``buffer`` holds at its LX address: its chosen division's per-core
-    footprint for a :class:`CoreDivisionBuffer` (whose ``size`` is the total),
-    else ``size``; ``None`` when no division was chosen.  The span
+    footprint for a buffer with candidate divisions (whose ``size`` is the
+    total), else ``size``; ``None`` when no division was chosen.  The span
     ``_stage_collective_outputs`` reserves for a placed buffer."""
-    if isinstance(buffer, CoreDivisionBuffer):
+    if getattr(buffer, "core_divisions", None):
         if buffer.chosen_division is None:
             return None
         return buffer.per_core_size(buffer.chosen_division)
@@ -979,8 +978,10 @@ def _assert_drain_plan_committed(
             "ownership is missing on the storage or its update"
         )
     update_buffer = buffers_by_name.get(plan.update_name)
-    if not isinstance(storage_buffer, CoreDivisionBuffer) or not isinstance(
-        update_buffer, CoreDivisionBuffer
+    if (
+        update_buffer is None
+        or not storage_buffer.core_divisions
+        or not update_buffer.core_divisions
     ):
         raise AssertionError(
             f"drain plan for {plan.storage_name}: storage or update is not a "
@@ -3167,7 +3168,7 @@ def _intern_view_group(groups: dict[object, int], view: PerCoreView) -> int:
 
 def commit_divisions(
     graph: GraphLowering,
-    allocation: Sequence[CoreDivisionBuffer],
+    allocation: Sequence[Box],
 ) -> None:
     """Commit the solver's chosen symbol-keyed division onto every op.
 
@@ -3235,10 +3236,8 @@ def commit_divisions(
         deferred.discard(op.name)
 
 
-def _uneven_tile_sizes(
-    op: ComputedBuffer, buffer: CoreDivisionBuffer
-) -> dict[TileSpec, int]:
-    """``CoreDivisionBuffer.tile_sizes`` for ``op``'s output: the device bytes
+def _uneven_tile_sizes(op: ComputedBuffer, buffer: Box) -> dict[TileSpec, int]:
+    """``Box.tile_sizes`` for ``op``'s output: the device bytes
     of one tile under each tiling the solve may choose -- one on the menu, or
     one the SA co-optimizer may generate from the division space -- whose count
     does not divide the output range it tiles (#741 stage 2). Each tile is
@@ -3260,7 +3259,7 @@ def _uneven_tile_sizes(
     return sizes
 
 
-def _solvable_tilings(buffer: CoreDivisionBuffer) -> list[TileSpec]:
+def _solvable_tilings(buffer: Box) -> list[TileSpec]:
     """Every tiling the solve may choose for ``buffer``: one on its menu, or
     one the SA co-optimizer may generate from its division space (every spec
     the space admits, nested ones included)."""
@@ -3272,9 +3271,9 @@ def _solvable_tilings(buffer: CoreDivisionBuffer) -> list[TileSpec]:
 
 
 def _uneven_padded_extents(
-    op: ComputedBuffer, buffer: CoreDivisionBuffer
+    op: ComputedBuffer, buffer: Box
 ) -> dict[int, tuple[int, int]]:
-    """``CoreDivisionBuffer.padded_extents`` for ``op``'s output: for each
+    """``Box.padded_extents`` for ``op``'s output: for each
     output range a tiling the solve may choose divides unevenly (#741 stage 2),
     the range's extent and the device extent of the dim it tiles. That dim is
     the one ``padded_full_device_layout`` grows (``_uneven_output_dim``); a
@@ -3302,9 +3301,7 @@ def _uneven_padded_extents(
     return extents
 
 
-def check_priced_footprints(
-    graph: GraphLowering, allocation: Sequence[CoreDivisionBuffer]
-) -> None:
+def check_priced_footprints(graph: GraphLowering, allocation: Sequence[Box]) -> None:
     """Every tiled buffer's applied per-core footprint fits the one it was
     placed at, or this raises.
 
@@ -3849,7 +3846,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             sum(
                 per_core * (config.sencores - buf.sym_cores)
                 for buf in buffers
-                if isinstance(buf, CoreDivisionBuffer)
+                if buf.core_divisions
             )
         )
 
@@ -3874,7 +3871,6 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             sum(
                 per_trip * (count - 1)
                 for buf in buffers
-                if isinstance(buf, CoreDivisionBuffer)
                 for count in buf.sym_tile_counts.values()
             )
         )
@@ -3907,7 +3903,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                     )
                 )
                 for buf in buffers
-                if isinstance(buf, CoreDivisionBuffer) and len(menus[buf.name]) > 1
+                if buf.core_divisions and len(menus[buf.name]) > 1
             )
         )
 
@@ -4132,7 +4128,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         for b in allocation:
             if b.address is None:
                 continue
-            if isinstance(b, CoreDivisionBuffer):
+            if b.core_divisions:
                 if b.chosen_division is None:
                     logger.debug(
                         "collective output staging stopped: %s has no chosen division",
@@ -4752,8 +4748,10 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         division_map: "_DivisionMap",
         *,
         program: LoopProgram,
-    ) -> list[CoreDivisionBuffer]:
-        """Build the ``CoreDivisionBuffer``s handed to the solver.
+    ) -> list[Box]:
+        """Build the boxes handed to the solver: an :class:`InputNode` per
+        cloned graph input, and per op output the class :class:`OpFactory`
+        picks.
 
         Every buffer carries its candidate divisions and is sized by its
         *total* device footprint plus its producer edges (``parent_proj``); the
@@ -4807,7 +4805,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                         readers_by_name.setdefault(name, []).append(reader)
 
         prep_cache: dict = {}
-        buffers: list[CoreDivisionBuffer] = []
+        factory = OpFactory(SPYRE_V1)
+        buffers: list[Box] = []
         # Ops whose menu offers a tiling: the solve decides their untiled-only
         # bars (``untiled_bar``) instead of the allocator.
         tileable = {
@@ -4901,7 +4900,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 dev_layout = graph.get_buffer(input_name).layout.device_layout
                 size = get_device_size_in_bytes(dev_layout)
                 buffers.append(
-                    CoreDivisionBuffer(
+                    InputNode(
                         input_name,
                         size,
                         uses_by_buffer[input_name],
@@ -5098,7 +5097,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 ):
                     parents.append(clone_name)
 
-            buffer = CoreDivisionBuffer(
+            buffer = factory.box_class(graph.get_buffer(output_name))(
                 output_name,
                 size,
                 uses,
@@ -5152,7 +5151,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
     def _tile_reads(
         graph: GraphLowering, op: ComputedBuffer, op_by_name: dict[str, Operation]
     ) -> dict[str, "TileReads"]:
-        """``CoreDivisionBuffer.tile_reads`` for ``op``: one per computed
+        """``Box.tile_reads`` for ``op``: one per computed
         buffer it reads."""
         # Local import: ``coarse_tiling`` imports this module.
         from torch_spyre._inductor.scratchpad.coarse_tiling import TileReads
@@ -5329,7 +5328,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
 
     @staticmethod
     def _relayout_copy_buffers(
-        buffers: Sequence[CoreDivisionBuffer],
+        buffers: Sequence[Box],
         capacity: int | None = None,
     ) -> list[RelayoutCopyBuffer]:
         """One :class:`RelayoutCopyBuffer` per relayout group enumerated across

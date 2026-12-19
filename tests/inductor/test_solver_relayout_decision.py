@@ -67,14 +67,14 @@ from torch_spyre._inductor.scratchpad.lx_relayout import (
     FiredRelayoutGroup,
     RelayoutCandidate,
 )
-from torch_spyre._inductor.optimizer.graph import CoreDivisionBuffer
+from torch_spyre._inductor.optimizer.graph import Box
 from torch_spyre._inductor.scratchpad.plan_solver import (
     RelayoutCopyBuffer,
     relayout_copy_name,
 )
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 from test_sa_cooptimizer import _live_state  # noqa: E402
-from sog_boxes import graph_of
+from sog_boxes import box, graph_of
 
 _SPILL_NS = 20000.0  # what spilling P charges in the crafted objective
 _CORE = sympy.Symbol("core_id")
@@ -265,9 +265,9 @@ def _candidate(
     )
 
 
-def _producer(uses, divisions=1) -> CoreDivisionBuffer:
+def _producer(uses, divisions=1) -> Box:
     """P with ``divisions`` 4-way divisions (index 0 splits dim 1, index 1 dim 0)."""
-    return CoreDivisionBuffer(
+    return box(
         "P",
         64,
         uses,
@@ -277,8 +277,8 @@ def _producer(uses, divisions=1) -> CoreDivisionBuffer:
     )
 
 
-def _consumer(name, start, end, candidates, *, matches=()) -> CoreDivisionBuffer:
-    return CoreDivisionBuffer(
+def _consumer(name, start, end, candidates, *, matches=()) -> Box:
+    return box(
         name,
         64,
         [start, end],
@@ -289,7 +289,7 @@ def _consumer(name, start, end, candidates, *, matches=()) -> CoreDivisionBuffer
     )
 
 
-def _with_copies(*buffers) -> list[CoreDivisionBuffer]:
+def _with_copies(*buffers) -> list[Box]:
     """The buffer set the allocator hands the solver: the graph buffers plus
     one copy per relayout group, built by the allocator's own builder."""
     return [*buffers, *CoOptimizingAllocator._relayout_copy_buffers(list(buffers))]
@@ -898,7 +898,7 @@ def _distant(relayout_cost_ns, blocker_size):
         _producer([0, 10]),
         _consumer("C1", 1, 2, [_candidate("C1", 0, relayout_cost_ns)]),
         _consumer("C2", 8, 9, [_candidate("C2", 0, relayout_cost_ns)]),
-        CoreDivisionBuffer(
+        box(
             "B",
             blocker_size,
             [3, 7],
@@ -985,7 +985,7 @@ def _chain(relayout_cost_ns):
     only into M's division 1; M -> C lands on one view of M, priced from either
     of M's divisions. Both links fire only with M at division 1: M is the
     consumer of one copy and the source of the next."""
-    m = CoreDivisionBuffer(
+    m = box(
         "M",
         64,
         [1, 2],
@@ -994,7 +994,7 @@ def _chain(relayout_cost_ns):
         cd_parent_matches={"P": []},
         cd_parent_relayouts={"P": [_candidate("M", 0, relayout_cost_ns, j=1)]},
     )
-    c = CoreDivisionBuffer(
+    c = box(
         "C",
         64,
         [2, 3],
@@ -1285,7 +1285,7 @@ def _sibling(relayout_cost_ns):
     """P feeds C1 and C2. C1 has two divisions and both match P; C2 matches
     no division of P and reads it only through a copy priced
     ``relayout_cost_ns``. Moving C1 changes no edge into C2."""
-    c1 = CoreDivisionBuffer(
+    c1 = box(
         "C1",
         64,
         [1, 2],
@@ -1317,7 +1317,7 @@ def test_annealer_sibling_move_keeps_a_switched_off_copy_off():
 def _seam(relayout_cost_ns):
     """P feeds C, which matches P at its division 0 and reads it through a copy
     priced ``relayout_cost_ns`` at its division 1."""
-    c = CoreDivisionBuffer(
+    c = box(
         "C",
         64,
         [1, 2],
@@ -1389,7 +1389,7 @@ def test_annealer_relayout_move_leaves_a_consumer_the_copy_cannot_serve():
     sets the divisions that make the copy serve: P's and C's, never D's, since
     no copy reads for D."""
     c = _consumer("C", 1, 2, [_candidate("C", 0, 5000.0)])
-    d = CoreDivisionBuffer(
+    d = box(
         "D",
         64,
         [2, 3],
@@ -1406,7 +1406,7 @@ def test_annealer_relayout_move_leaves_a_consumer_the_copy_cannot_serve():
 def _unread_copy():
     """P and C with one copy whose only candidate names the edge P -> C, which
     the solve does not carry: C does not list P as a parent."""
-    reader = CoreDivisionBuffer(
+    reader = box(
         "C",
         64,
         [1, 2],
@@ -1562,7 +1562,7 @@ def test_annealer_switches_off_a_copy_a_division_change_strands():
 
 def _two_way(name, uses, parents=(), matches=None, relayouts=None):
     """A buffer with two 4-way divisions (0 splits dim 1, 1 dim 0)."""
-    return CoreDivisionBuffer(
+    return box(
         name,
         64,
         list(uses),

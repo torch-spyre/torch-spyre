@@ -43,8 +43,9 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from torch_spyre._inductor.optimizer.graph import BufferType, CoreDivisionBuffer
+from torch_spyre._inductor.optimizer.graph import Box, BufferType
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
+from sog_boxes import box
 
 DEFAULT_CAPTURE_PATH = Path(__file__).parent / "cooptimization_captures.json"
 LARGE_CAPTURE_PATH = Path(__file__).parent / "cooptimization_captures_large.json"
@@ -54,11 +55,11 @@ LARGE_CAPTURE_PATH = Path(__file__).parent / "cooptimization_captures_large.json
 class CapturedGraph:
     """One captured graph: the solver INPUT (buffers) + the SOLVED reference."""
 
-    buffers: list[CoreDivisionBuffer]
+    buffers: list[Box]
     # name -> {"chosen_division": int|None, "address": int|None, "resident": bool}
     solved: dict[str, dict] = field(default_factory=dict)
 
-    def by_name(self) -> dict[str, CoreDivisionBuffer]:
+    def by_name(self) -> dict[str, Box]:
         return {b.name: b for b in self.buffers}
 
 
@@ -71,13 +72,13 @@ def _cd(d: dict) -> CoreDivisionAndTiling:
     )
 
 
-def _buf(d: dict) -> CoreDivisionBuffer:
+def _buf(d: dict) -> Box:
     # A nonzero boundary_cost marks the graph output, whose write-out happens
     # whether or not it is resident; everything else is an intermediate whose
     # producer write residency turns into a free LX write. That distinction is
     # exactly what ``BufferType`` encodes for the landed spill-cost formula.
     boundary = BufferType.Output if d["boundary_cost"] else BufferType.Intermediate
-    return CoreDivisionBuffer(
+    return box(
         name=d["name"],
         size=d["size"],
         uses=list(d["uses"]),

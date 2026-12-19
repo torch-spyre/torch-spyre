@@ -27,7 +27,6 @@ from torch_spyre._inductor.dump_common import emit_json_line
 from torch_spyre._inductor.pass_utils import PerCoreView
 from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
 from torch_spyre._inductor.scratchpad.lx_relayout import RelayoutCandidate
-from torch_spyre._inductor.optimizer.graph import CoreDivisionBuffer
 from torch_spyre._inductor.scratchpad.plan_solver import (
     RelayoutCharge,
     cost_expr_record,
@@ -41,6 +40,8 @@ from torch_spyre._inductor.optimizer.tiling import (
 from torch_spyre._inductor.work_division import OpSplitSpace
 from torch_spyre._inductor.wsr.enumerate_tilings import TilingSpace
 
+from sog_boxes import box
+
 _CORE = sympy.Symbol("core_id")
 
 
@@ -49,7 +50,7 @@ def _view(slot: int) -> PerCoreView:
 
 
 def _buffers():
-    p = CoreDivisionBuffer(
+    p = box(
         "P",
         64,
         [0, 2],
@@ -58,7 +59,7 @@ def _buffers():
             CoreDivisionAndTiling(splits={0: 4}),
         ],
     )
-    c = CoreDivisionBuffer(
+    c = box(
         "C",
         64,
         [1, 2],
@@ -106,7 +107,7 @@ def test_solved_bindings_bind_the_chosen_tiling_per_axis():
         tiling=TilingSpace(max_dims=2, output_counts={0: [4], 1: [2]}),
     )
     tiling = TileSpec((TileAxis(host_dim=0, count=4),))
-    t = CoreDivisionBuffer(
+    t = box(
         "T",
         64,
         [0, 1],
@@ -126,7 +127,7 @@ def test_solved_bindings_bind_the_padding_of_the_chosen_tiling():
     # tiles of 4 over a range of 10 make 12, 2 past it, which the replay binds,
     # and the footprint is the predicted tile, not size / count.
     tiling = TileSpec((TileAxis(host_dim=0, count=3),))
-    t = CoreDivisionBuffer(
+    t = box(
         "T",
         640,
         [0, 1],
@@ -365,7 +366,7 @@ def test_a_parent_the_gate_refused_outright_is_still_listed():
 
 def _tied_buffer(name="T"):
     """A buffer no residency can help, with divisions of 1, 2, 4 and 4 cores."""
-    return CoreDivisionBuffer(
+    return box(
         name,
         64,
         [0, 1],
@@ -423,7 +424,7 @@ def test_a_record_without_a_tiebreak_says_so():
 
 def _tiled_buffer():
     """A buffer offered 2 or 8 tiles on dim 0, as a span-overflow menu is."""
-    return CoreDivisionBuffer(
+    return box(
         "tiled",
         64,
         [0, 1],

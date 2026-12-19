@@ -346,12 +346,12 @@ def test_cpsat_lowers_a_burst_price_over_the_op_divisions_exactly():
     from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
         _CoreDivisionBufferWithCpVars,
     )
-    from torch_spyre._inductor.optimizer.graph import CoreDivisionBuffer
+    from sog_boxes import box
     from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 
     d0, d1 = sympy.symbols("d0 d1")
     shapes = ((1, 1), (2, 1), (8, 1), (1, 8), (8, 4), (32, 1))
-    buffer = CoreDivisionBuffer(
+    buffer = box(
         "buf1",
         ELEMS,
         [0, 1],
@@ -742,7 +742,7 @@ def test_cpsat_composes_shared_stream_splits_and_residency(boundary, runs):
     from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
         _CoreDivisionBufferWithCpVars,
     )
-    from torch_spyre._inductor.optimizer.graph import CoreDivisionBuffer
+    from sog_boxes import box
     from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 
     p = CostParams()
@@ -754,7 +754,7 @@ def test_cpsat_composes_shared_stream_splits_and_residency(boundary, runs):
     sym_map = {r.name: model.new_bool_var(r.name) for r in residents}
     buffer_map, wrappers, splits = {}, [], []
     for i in range(2):
-        buffer = CoreDivisionBuffer(
+        buffer = box(
             f"reader{i}",
             ELEMS,
             [0, 1],
@@ -841,12 +841,12 @@ def test_cpsat_lowers_the_reused_stream_price_over_the_op_divisions_exactly():
     from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
         _CoreDivisionBufferWithCpVars,
     )
-    from torch_spyre._inductor.optimizer.graph import CoreDivisionBuffer
+    from sog_boxes import box
     from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 
     d0, d1 = sympy.symbols("d0 d1")
     shapes = ((1, 1), (2, 1), (8, 1), (1, 8), (8, 4), (32, 1))
-    buffer = CoreDivisionBuffer(
+    buffer = box(
         "buf42",
         ELEMS,
         [0, 1],
