@@ -258,11 +258,11 @@ _RAW_BITS_FORMATS = {
     torch.float16: DataFormats.SEN169_FP16,
     torch.int16: DataFormats.SENINT16,
 }
-# TODO: 16-bit lanes (int16, and fp16 data through an int16 view) need the
-# backend compiler's SENINT16 restickify and identity; until then they raise.
 _LANE_BITS = {
     DataFormats.IEEE_FP32: 32,
     DataFormats.IEEE_INT32: 32,
+    DataFormats.SEN169_FP16: 16,
+    DataFormats.SENINT16: 16,
 }
 
 
@@ -272,10 +272,12 @@ def _i16_to_fp32_format(is_input: bool) -> DataFormats:
 
 
 def _require_bitwise_operands(op: str, *operands: RValue) -> None:
-    """Refuse a bitwise op unless its operands are 32-bit tensors.
+    """Refuse a bitwise op unless its operands are tensors of one lane width.
 
-    A bitwise op only sees bits, so int32 and fp32 operands (through an int32
-    view) mix freely. bool takes the logical ops in the decompositions.
+    A bitwise op only sees bits, so operands of one width mix freely: int32 with
+    fp32, int16 with fp16. An int16 view of fp16 data works on DLFloat16 bit
+    patterns, which differ from the IEEE fp16 bits a host view would see. bool
+    takes the logical ops in the decompositions.
     """
     # A Python scalar operand (x & 0x7FFFFFFF) arrives as a TensorAccess too:
     # split_multi_ops materializes the constant as a 0-dim buffer before codegen.
@@ -285,8 +287,7 @@ def _require_bitwise_operands(op: str, *operands: RValue) -> None:
     ]
     widths = {_LANE_BITS.get(k) if k is not None else None for k in kinds}
     if None in widths or len(widths) != 1:
-        # TODO: 8-bit integers and mixed formats have no device bitwise op;
-        # 16-bit lanes wait on SENINT16 support (see _LANE_BITS).
+        # TODO: 8-bit integers and mixed formats have no device bitwise op.
         raise Unsupported(f"{op} on operands of formats {[str(k) for k in kinds]}")
 
 
