@@ -4192,7 +4192,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
         with self._patches():
             edge = allocator._loop_carry_update_edge(
                 self.consumer_op,
-                self.op_by_name,
+                self.op_by_name.get,
                 {},
             )
             self.assertIsNotNone(edge)
@@ -4233,7 +4233,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
         with self._patches():
             carry_edges = {
                 "update": allocator._loop_carry_update_edge(
-                    update_op, self.op_by_name, {}
+                    update_op, self.op_by_name.get, {}
                 )
             }
             edges = allocator._loop_carry_read_edges(self.consumer_op, carry_edges, {})
@@ -4282,6 +4282,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
         graph.graph_outputs = list(outputs)
         graph.get_output_names.return_value = [op.get_name() for op in outputs]
         graph.get_buffer.side_effect = op_by_name.get
+        graph.try_get_buffer.side_effect = op_by_name.get
         # The drain's FX clone reads the storage's own FX node.
         graph.graph = torch.fx.Graph()
         storage_op.origins = OrderedSet([graph.graph.placeholder("plain")])
@@ -4835,7 +4836,7 @@ class TestCarryWriterEdges(unittest.TestCase):
         apply_loop_carries(self.graph)
         op_by_name = {op.get_name(): op for op in self.graph.operations}
         update_edge = self.allocator._loop_carry_update_edge(
-            op_by_name["upd"], op_by_name, {}, graph=self.graph
+            op_by_name["upd"], op_by_name.get, {}, graph=self.graph
         )
         edges = {"upd": update_edge}
         writers = self.allocator._add_carry_writer_edges(

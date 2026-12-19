@@ -563,7 +563,7 @@ class BuildPass:
             if record.update_name != update_op.get_name():
                 continue
             edge = planner._loop_carry_update_edge(
-                update_op, self.op_by_name, self.prep_cache, graph=lowering
+                update_op, self.op_by_name.get, self.prep_cache, graph=lowering
             )
             if edge is None:
                 if self.residency_by_buf.get(record.storage_name) is None:
@@ -674,6 +674,7 @@ class BuildPass:
                 boundary=BufferType.Output
                 if name in outputs
                 else BufferType.Intermediate,
+                drain=self.drain_plans.get(name),
             )
             self._set_division_menus(
                 box, self.op_by_name.get(name), readers_by_name.get(name, ())

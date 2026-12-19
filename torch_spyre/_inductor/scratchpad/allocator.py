@@ -86,6 +86,10 @@ from torch_spyre._inductor.optimizer.builder import (
     relayout_copy_name,
     set_in_place,
 )
+from torch_spyre._inductor.optimizer.apply_plan import (
+    _assert_drain_plan_committed,
+    _in_place_handoff_children,
+)
 from torch_spyre._inductor.optimizer.hardware import OpFactory, SPYRE_V1
 from torch_spyre._inductor.optimizer.nodes import InputNode
 from torch_spyre._inductor.scratchpad.plan_solver import (
@@ -275,81 +279,6 @@ def _handoff_parent_end(name: str, live_ranges: Mapping[str, tuple[int, int]]) -
     return live_ranges[name][1] - 1
 
 
-def _lx_span(buffer: Any) -> Optional[int]:
-    """Bytes ``buffer`` holds at its LX address: its chosen division's per-core
-    footprint for a buffer with candidate divisions (whose ``size`` is the
-    total), else ``size``; ``None`` when no division was chosen.  The span
-    ``_stage_collective_outputs`` reserves for a placed buffer."""
-    if getattr(buffer, "core_divisions", None):
-        if buffer.chosen_division is None:
-            return None
-        return buffer.per_core_size(buffer.chosen_division)
-    return buffer.size
-
-
-def _in_place_handoff_children(
-    buffers: Iterable[Any], parents: Collection[str]
-) -> dict[str, str]:
-    """Map each parent in ``parents`` to the solved buffer that took its LX
-    address in place.
-
-    No solver records the in-place merges it made, but every solver shows one
-    the same way: the child gets exactly the parent's address.  A declared
-    parent and child overlap in time at the handoff tick, so without a merge
-    every solver keeps them in disjoint bytes.  A child here therefore has an
-    address, lists the parent's edge in ``in_place`` (a buffer without that
-    attribute lists none), and has the same address as that parent.
-
-    The input-clone hoist is only as safe as that premise, so it is checked
-    here rather than trusted: a declared child at another address whose bytes
-    overlap its parent's raises ``RuntimeError``, as do two children at one
-    input's address (an input has at most one declared child, the op of its
-    last read).  A new or changed solver that broke the premise would
-    otherwise make a hoisted clone read overwritten bytes on trip 2.
-
-    Push passes the graph inputs as ``parents``: only an input clone can be
-    hoisted.  ``buffers`` are the objects the solve placed, so the names match
-    the graph's and the addresses are the solve's.  Between the solve and push
-    an address is only newly assigned, in bytes disjoint from every placed buffer
-    (``_stage_collective_outputs``); nothing renames a buffer or edits
-    ``in_place`` after ``_prepare_buffers``.
-    """
-    by_name = {b.name: b for b in buffers if b.address is not None}
-    children: dict[str, str] = {}
-    for child in buffers:
-        if child.address is None:
-            continue
-        for edge in getattr(child, "in_place", ()):
-            parent_name = edge.parent.name
-            parent = by_name.get(parent_name)
-            if parent_name not in parents or parent is None:
-                continue
-            if parent.address != child.address:
-                parent_span, child_span = _lx_span(parent), _lx_span(child)
-                if (
-                    parent_span is not None
-                    and child_span is not None
-                    and child.address < parent.address + parent_span
-                    and parent.address < child.address + child_span
-                ):
-                    raise RuntimeError(
-                        f"in-place child {child.name} at "
-                        f"[{child.address:#x}, +{child_span:#x}) partly overlaps "
-                        f"its parent {parent_name} at "
-                        f"[{parent.address:#x}, +{parent_span:#x}): a solve "
-                        "either merges a declared pair at one address or keeps "
-                        "it in disjoint bytes"
-                    )
-                continue
-            if parent_name in children:
-                raise RuntimeError(
-                    f"in-place parent {parent_name} has two children at its "
-                    f"address: {children[parent_name]} and {child.name}"
-                )
-            children[parent_name] = child.name
-    return children
-
-
 def _mutation_target_names(graph: GraphLowering) -> set[str]:
     return {
         op.layout.target.get_name()
@@ -456,86 +385,6 @@ def _read_after_mutation(graph: GraphLowering, name: str, uses: list[int]) -> bo
         except (AttributeError, NotImplementedError):
             continue
     return bool(mutators) and any(u > mutators[0] and u not in mutators for u in uses)
-
-
-def _assert_drain_plan_committed(
-    graph: GraphLowering,
-    storage_buffer: Box,
-    buffers_by_name: Mapping[str, Box],
-    op_by_name: dict[str, Operation],
-    plan: DrainPlan,
-) -> None:
-    """Fail-fast checks for a planned drain the solver committed to LX.
-
-    Reaching this function means the pre-solve plan was accepted and the
-    solver chose the storage resident, so every fact below must hold; a
-    failure is an internal error, not a decline (all refusal happens before
-    the solve, in :func:`validated_drain_plans`, and the HBM fallback simply
-    never gets here).  The ownership check recomputes the carry edge's
-    admitted ``(storage, update)`` division pairs from the chosen divisions --
-    the same geometry ``constrain_residency`` gated on -- so a resident
-    storage whose update does not actually match its slicing can never emit a
-    drain.
-    """
-
-    if plan.anchor_op not in graph.operations:
-        raise AssertionError(
-            f"drain plan for {plan.storage_name}: lowered anchor "
-            f"{plan.anchor_op.get_name()} is no longer in graph.operations; "
-            "the plan was validated pre-solve, so this is an internal error"
-        )
-    if getattr(plan.loop_origin, "graph", None) is not graph.graph:
-        raise AssertionError(
-            f"drain plan for {plan.storage_name}: retained FX loop origin "
-            f"{plan.loop_origin} is not in the current lowering graph"
-        )
-    storage_op = graph.get_buffer(plan.storage_name)
-    update_op = op_by_name.get(plan.update_name)
-    if update_op is None:
-        raise AssertionError(
-            f"drain plan for {plan.storage_name}: tagged update "
-            f"{plan.update_name} is missing from graph.operations"
-        )
-    if (
-        getattr(storage_op, "iteration_space_ownership", None) is None
-        or getattr(update_op, "iteration_space_ownership", None) is None
-    ):
-        raise AssertionError(
-            f"drain plan for {plan.storage_name}: committed physical "
-            "ownership is missing on the storage or its update"
-        )
-    update_buffer = buffers_by_name.get(plan.update_name)
-    if (
-        update_buffer is None
-        or not storage_buffer.core_divisions
-        or not update_buffer.core_divisions
-    ):
-        raise AssertionError(
-            f"drain plan for {plan.storage_name}: storage or update is not a "
-            "core-division solver buffer"
-        )
-    if storage_buffer.chosen_division is None or update_buffer.chosen_division is None:
-        raise AssertionError(
-            f"drain plan for {plan.storage_name}: solver left the storage or "
-            "update division unchosen"
-        )
-    edge = CoOptimizingAllocator._loop_carry_update_edge(
-        update_op, op_by_name, {}, graph=graph
-    )
-    pairs = (
-        edge.match_pairs(
-            storage_buffer.core_divisions,
-            update_buffer.core_divisions,
-        )
-        if edge is not None
-        else []
-    )
-    if (storage_buffer.chosen_division, update_buffer.chosen_division) not in pairs:
-        raise AssertionError(
-            f"drain plan for {plan.storage_name}: committed divisions "
-            f"({storage_buffer.chosen_division}, "
-            f"{update_buffer.chosen_division}) are not an admitted carry pair"
-        )
 
 
 class ScratchpadOptimizationPass(ABC):
@@ -829,7 +678,8 @@ class ScratchpadAllocator:
         self.size = size
         # Validated post-loop materialization plans, computed once per solve by
         # the joint allocator's _prepare_buffers and retained through the
-        # residency gate, the lifetime extension and the post-solve push.  The
+        # residency gate, the lifetime extension and the builder, which hands
+        # each to its storage's box (``Box.drain``) for the push.  The
         # placement path leaves this empty, which is its pre-change behavior.
         self._validated_drain_plans: dict[str, DrainPlan] = {}
         # Staged matmul result -> its collective (first) and every later access.
@@ -1732,11 +1582,6 @@ class ScratchpadAllocator:
 
         buffer_users = get_buffer_users(graph)
         graph_editor = GraphEditor(graph)
-        drain_plans = self._validated_drain_plans
-        op_by_name = (
-            {op.name: op for op in all_ops(graph.operations)} if drain_plans else {}
-        )
-        buffers_by_name = {buf.name: buf for buf in buffers} if drain_plans else {}
         # Whether any input clone may be hoisted. Push inserts clones and rewires
         # their readers; it never adds a loop, so a graph with no loop here has
         # none later and no clone can be hoisted.
@@ -1783,24 +1628,21 @@ class ScratchpadAllocator:
                 self._set_one_allocation(new_buffer, b.address, b.lx_view)
 
             elif b.name in outputs:
-                drain_plan = drain_plans.get(b.name)
-                if drain_plan is not None:
+                if b.drain is not None:
                     # Post-loop materialization of a resident carry that is
                     # also the graph output.  The plan was validated before the
                     # solve and the solver committed this buffer to LX, so
                     # every fact it relies on must still hold here: a missing
                     # anchor or ownership is an internal error, never a late
                     # fallback that would return the pre-loop value.
-                    _assert_drain_plan_committed(
-                        graph, b, buffers_by_name, op_by_name, drain_plan
-                    )
+                    _assert_drain_plan_committed(graph, b, b.drain)
                     new_buffer = graph_editor.push_allocation_with_clone(
                         buf,
                         [],
                         input=False,
                         private=True,
-                        after_fx=drain_plan.loop_origin,
-                        lower_anchor=drain_plan.anchor_op,
+                        after_fx=b.drain.loop_origin,
+                        lower_anchor=b.drain.anchor_op,
                     )
                     # Drain-only metadata hygiene: the clone copied the
                     # storage's attributes, but it is neither a loop member nor
@@ -1808,11 +1650,11 @@ class ScratchpadAllocator:
                     # asserted by the captured-order test; here the op-level
                     # absence is exact.
                     _clear_loop_membership_metadata(new_buffer)
-                    if drain_plan.collective is not None:
+                    if b.drain.collective is not None:
                         # An in-place collective's result is the output: it and
                         # every later access move onto the drain with it.
                         graph_editor.replace_post_loop_accesses(
-                            drain_plan.post_loop_accesses, b.name, new_buffer
+                            b.drain.post_loop_accesses, b.name, new_buffer
                         )
                 else:
                     new_buffer = graph_editor.push_allocation_with_clone(
@@ -1837,25 +1679,22 @@ class ScratchpadAllocator:
                         lower_anchor=buf,
                     )
                     graph_editor.replace_post_loop_accesses(accesses, b.name, drained)
-                drain_plan = drain_plans.get(b.name)
-                if drain_plan is not None and drain_plan.collective is not None:
+                if b.drain is not None and b.drain.collective is not None:
                     # The collective needs an HBM operand: give it a post-loop
                     # copy of the resident carry, exactly like the graph-output
                     # drain above, and leave the carry itself in LX.
-                    _assert_drain_plan_committed(
-                        graph, b, buffers_by_name, op_by_name, drain_plan
-                    )
+                    _assert_drain_plan_committed(graph, b, b.drain)
                     drained = graph_editor.push_allocation_with_clone(
                         buf,
                         [],
                         input=False,
                         private=True,
-                        after_fx=drain_plan.loop_origin,
-                        lower_anchor=drain_plan.anchor_op,
+                        after_fx=b.drain.loop_origin,
+                        lower_anchor=b.drain.anchor_op,
                     )
                     _clear_loop_membership_metadata(drained)
                     graph_editor.replace_post_loop_accesses(
-                        drain_plan.post_loop_accesses, b.name, drained
+                        b.drain.post_loop_accesses, b.name, drained
                     )
                 self._set_one_allocation(buf, b.address, b.lx_view)
 
@@ -4233,7 +4072,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
     @staticmethod
     def _loop_carry_update_edge(
         update_op: Optional[Operation],
-        op_by_name: dict[str, Operation],
+        op_named: Callable[[str], Any],
         prep_cache: dict,
         *,
         graph: GraphLowering | None = None,
@@ -4243,7 +4082,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         Inductor names the mutation write after ``update_op`` rather than the
         storage it aliases.  Renaming that dependency lets the ordinary
         :class:`ResidencyEdge` machinery interpret its index against the carry
-        storage's device layout.
+        storage's device layout.  ``op_named`` finds the storage's op by name,
+        ``None`` when there is none.
         """
         if update_op is None:
             return None
@@ -4253,7 +4093,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         if record.update_name != update_op.get_name():
             return None
         return CoOptimizingAllocator._carry_writer_edge(
-            update_op, record.storage_name, op_by_name, prep_cache, graph=graph
+            update_op, record.storage_name, op_named, prep_cache, graph=graph
         )
 
     def _add_carry_writer_edges(
@@ -4279,7 +4119,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             if residency_by_buf.get(storage_name) is not None:
                 continue
             edge = self._carry_writer_edge(
-                writer, storage_name, op_by_name, prep_cache, graph=graph
+                writer, storage_name, op_by_name.get, prep_cache, graph=graph
             )
             if edge is not None:
                 carry_update_edges[writer.get_name()] = edge
@@ -4307,13 +4147,14 @@ class CoOptimizingAllocator(ScratchpadAllocator):
     def _carry_writer_edge(
         writer: Operation,
         storage_name: str,
-        op_by_name: dict[str, Operation],
+        op_named: Callable[[str], Any],
         prep_cache: dict,
         *,
         graph: GraphLowering | None = None,
     ) -> Optional[ResidencyEdge]:
-        """The ownership edge for ``writer``'s write through carry ``storage_name``."""
-        storage_op = op_by_name.get(storage_name)
+        """The ownership edge for ``writer``'s write through carry ``storage_name``,
+        whose op ``op_named`` finds."""
+        storage_op = op_named(storage_name)
         if storage_op is None:
             return None
         storage_write = next(
