@@ -93,11 +93,11 @@ from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
     FirstFitLayoutSolver,
 )
 from torch_spyre._inductor.scratchpad.simulated_annealing import SolverToPermutation
+from torch_spyre._inductor.optimizer.graph import Box
 from torch_spyre._inductor.scratchpad.plan_solver import (
     BufferType,
     CoreDivisionBuffer,
     CoreDivisionLayoutSolver,
-    LifetimeBoundBuffer,
     RelayoutCharge,
     RelayoutCopyBuffer,
     ceil_div,
@@ -978,7 +978,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
 
     Args:
         buffers: the buffers to plan, in the allocator's order. Declared as
-            ``Sequence[LifetimeBoundBuffer]`` to match the base constructor the
+            ``Sequence[Box]`` to match the base constructor the
             allocator calls, but every buffer passed must be a
             :class:`CoreDivisionBuffer` -- the engine reads each one's
             ``core_divisions``, its residency relation to each parent
@@ -1017,7 +1017,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
 
     def __init__(
         self,
-        buffers: Sequence[LifetimeBoundBuffer],
+        buffers: Sequence[Box],
         size: int,
         alignment: int = 128,
     ) -> None:
@@ -1065,7 +1065,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
 
     # -- public interface ----------------------------------------------------
 
-    def plan_layout(self, log_lx_usage: bool = False) -> list[LifetimeBoundBuffer]:
+    def plan_layout(self, log_lx_usage: bool = False) -> list[Box]:
         """Not supported: this engine is joint-only. :class:`MemoryPlanSolver`
         declares it abstract, but placement-only annealing belongs to the
         standalone layout-only annealer, and ``CoOptimizingAllocator`` only ever
@@ -2266,7 +2266,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
 
     # -- seed ----------------------------------------------------------------
 
-    def _lifetime_buffers(self, sizes: list[int]) -> list[LifetimeBoundBuffer]:
+    def _lifetime_buffers(self, sizes: list[int]) -> list[Box]:
         """Plain lifetime buffers the packer and FirstFit consume; ``sizes`` are
         the current per-core footprints.
 
@@ -2277,7 +2277,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         out = []
         for i, b in enumerate(self._bufs):
             out.append(
-                LifetimeBoundBuffer(
+                Box(
                     name=b.name,
                     size=sizes[i],
                     uses=list(b.uses),

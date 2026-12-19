@@ -28,7 +28,7 @@ Writes ``toy_layout.png`` to the current directory.  Requires matplotlib.
 # Importing torch_spyre without torch currently sometimes fails.
 import torch  # noqa: F401
 
-from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
+from torch_spyre._inductor.optimizer.nodes import ComputeNode
 from torch_spyre._inductor.scratchpad.cooling_schedules import (
     ExponentialCoolingSchedule,
 )
@@ -38,10 +38,10 @@ from torch_spyre._inductor.scratchpad.simulated_annealing import (
 from torch_spyre._inductor.scratchpad.utils import plot_buffers
 
 buffers = [
-    LifetimeBoundBuffer("B0", 8, [0, 1]),
-    LifetimeBoundBuffer("B1", 4, [1, 4]),
-    LifetimeBoundBuffer("B2", 2, [2, 5]),
-    LifetimeBoundBuffer("B3", 8, [3, 5]),
+    ComputeNode("B0", 8, [0, 1]),
+    ComputeNode("B1", 4, [1, 4]),
+    ComputeNode("B2", 2, [2, 5]),
+    ComputeNode("B3", 8, [3, 5]),
 ]
 
 solver = SimulatedAnnealingLayoutSolver(

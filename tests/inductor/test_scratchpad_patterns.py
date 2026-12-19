@@ -23,8 +23,8 @@ import os
 
 import torch
 
+from torch_spyre._inductor.optimizer.graph import Box
 from torch_spyre._inductor.scratchpad.allocator import (
-    LifetimeBoundBuffer,
     _lx_planning_size,
 )
 from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
@@ -36,18 +36,17 @@ from torch_spyre._inductor.scratchpad.simulated_annealing import (
 )
 from torch_spyre._inductor.scratchpad.plan_solver import (
     MemoryPlanSolver,
-    LifetimeBoundBuffer as Buffer,
 )
+from sog_boxes import box
 
 AVAILABLE_LX_SIZE = _lx_planning_size()
 
 BYPASS_XFAIL = os.environ.get("SCRATCHPAD_PATTERN_BYPASS_XFAIL", "0") == "1"
 
 
-def make_buffer_registry(names_sizes: dict[str, int]) -> dict[str, Buffer]:
+def make_buffer_registry(names_sizes: dict[str, int]) -> dict[str, Box]:
     return {
-        name: Buffer(name=name, size=size, uses=[])
-        for (name, size) in names_sizes.items()
+        name: box(name=name, size=size, uses=[]) for (name, size) in names_sizes.items()
     }
 
 
@@ -56,7 +55,7 @@ class Operation:
     name: str
     inputs: list[str]
     output: str
-    _buffer_registry: dict[str, Buffer]
+    _buffer_registry: dict[str, Box]
 
     @property
     def outputs(self):
@@ -65,7 +64,7 @@ class Operation:
 
 def make_operations(
     names_inputs_outputs: Iterable[tuple[str, str | list[str], str]],
-    buffers: dict[str, Buffer],
+    buffers: dict[str, Box],
 ) -> list[Operation]:
     result = []
     for name, ins, out in names_inputs_outputs:
@@ -98,7 +97,7 @@ AllocationResult = list[dict[str, Allocation]]
 
 
 def make_nonevicting_allocation_result(
-    buffers: dict[str, Buffer], addresses: dict[str, int], ops: list[Operation]
+    buffers: dict[str, Box], addresses: dict[str, int], ops: list[Operation]
 ) -> AllocationResult:
     """Simple way to create an allocation result if buffers don't move around and stay in memory
     from their first to their last op."""
@@ -139,7 +138,7 @@ def make_general_allocation_result(lists: list[list[Allocation]]) -> AllocationR
 
 @dataclass
 class Pattern:
-    buffers: dict[str, Buffer]
+    buffers: dict[str, Box]
     operations: list[Operation]
     # A "good" allocation pattern that we want to compare to. The test verifies that this pattern
     # is valid and that the current result is at least as good -- that is, the HBM usage of the
@@ -353,9 +352,7 @@ class PatternTests:
                     f"operation {op.name}",
                 )
 
-    def verify_actual_run(
-        self, pattern: Pattern, planned_buffers: dict[str, LifetimeBoundBuffer]
-    ):
+    def verify_actual_run(self, pattern: Pattern, planned_buffers: dict[str, Box]):
         # Verify that the actual run's allocation is valid. We assume that any allocation is "live"
         # during the entire liveness of the corresponding buffer.
         liveness_start = {}
@@ -430,7 +427,7 @@ class PatternTests:
             live_buffers.difference_update(deallocate_at[i + 1])
 
     def hbm_usage_for_good_allocation(
-        self, pattern: Pattern, planned_buffers: dict[str, LifetimeBoundBuffer]
+        self, pattern: Pattern, planned_buffers: dict[str, Box]
     ) -> int:
         hbm_usage = 0
         allocation = pattern.good_allocation
@@ -443,7 +440,7 @@ class PatternTests:
         return hbm_usage
 
     def hbm_usage_for_actual_run(
-        self, pattern: Pattern, planned_buffers: dict[str, LifetimeBoundBuffer]
+        self, pattern: Pattern, planned_buffers: dict[str, Box]
     ) -> int:
         hbm_usage = 0
 

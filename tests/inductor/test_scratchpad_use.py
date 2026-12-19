@@ -1200,7 +1200,7 @@ class TestLivenessIndicesAreDistinct(BaseTestScratchpadUsage):
     ``start_time``/``end_time``, inflates ``read_count``, and would let a buffer
     written and read by the same op pass as an in-place parent -- so
     ``liveness`` collapses it and
-    :class:`LifetimeBoundBuffer` asserts the result is strictly increasing.
+    :class:`Box` asserts the result is strictly increasing.
 
     That assertion is exercised elsewhere over hand-built lists, which proves it
     fires but not that the producer satisfies it. Only a real lowering can show
@@ -1242,7 +1242,7 @@ class TestLivenessIndicesAreDistinct(BaseTestScratchpadUsage):
         )
         for name, uses in seen.items():
             # Distinct *and* ascending in one assertion: exactly what
-            # LifetimeBoundBuffer requires of ``uses``.
+            # Box requires of ``uses``.
             self.assertEqual(uses, sorted(set(uses)), name)
         # No loops here, so each use is an accessing op's position.
         self.assertEqual({n: u for n, u in seen.items() if u}, oracle)
