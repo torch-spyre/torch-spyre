@@ -58,6 +58,7 @@ from torch.testing._internal.common_utils import (
 from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 from torch.utils._ordered_set import OrderedSet
 from utils_inductor import mock_op_split_space
+from sog_boxes import box, edge, graph_of
 
 from torch_spyre._C import (
     DataFormats,
@@ -84,12 +85,14 @@ from torch_spyre._inductor.loop_node import LoopMember
 from torch_spyre._inductor.loop_node import LoopCarryRecord
 from torch_spyre._inductor.pass_utils import copy_op_metadata, device_coordinates
 from torch_spyre._inductor.pass_utils import PerCoreView, SchedNodeArg, op_read_writes
+from torch_spyre._inductor.optimizer import apply_plan as apply_plan_module
+from torch_spyre._inductor.optimizer.builder import Builder
 from torch_spyre._inductor.scratchpad import allocator as allocator_module
+from torch_spyre._inductor.scratchpad import boundary_clones as boundary_clones_module
 from torch_spyre._inductor.scratchpad import coarse_tiling as coarse_tiling_module
 from torch_spyre._inductor.scratchpad import lx_relayout
 from torch_spyre._inductor.scratchpad.allocator import (
     CoOptimizingAllocator,
-    CoreDivisionAndTiling,
     ScratchpadAllocator,
 )
 from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
@@ -97,10 +100,9 @@ from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
     FirstFitLayoutSolver,
 )
 from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
-from torch_spyre._inductor.scratchpad.plan_solver import (
-    CoreDivisionBuffer,
-    CoreDivisionLayoutSolver,
-    LifetimeBoundBuffer,
+from torch_spyre._inductor.scratchpad.plan_solver import CoreDivisionLayoutSolver
+from torch_spyre._inductor.optimizer.tiling import (
+    CoreDivisionAndTiling,
     TileAxis,
     TileSpec,
 )
@@ -176,10 +178,6 @@ from torch_spyre._inductor.wsr.enumerate_tilings import (
 # for its capabilities. Answers the joint minimum -- it chooses core divisions
 # and nothing else.
 class _UnbuiltJointSolver(CoreDivisionLayoutSolver):
-    @classmethod
-    def supports_paired_buffers(cls) -> bool:
-        return False
-
     @classmethod
     def decides_lx_relayouts(cls) -> bool:
         return False
@@ -288,8 +286,6 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             ncores_reasons={},
             division_is_fixed=False,
             buf_user_deps={},
-            planned_lx_buffers=frozenset(),
-            lx_relayout_plans=(),
             drain_plans=(),
             tileable=False,
             served_reads=1,
@@ -348,8 +344,6 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                 ncores_reasons={},
                 division_is_fixed=False,
                 buf_user_deps={},
-                planned_lx_buffers=frozenset(),
-                lx_relayout_plans=(),
                 drain_plans=(),
                 tileable=False,
                 served_reads=1,
@@ -537,7 +531,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             with self.subTest(reader=cls.__name__):
                 graph.operations[1] = MagicMock(spec=cls)
                 self.assertTrue(
-                    allocator_module._collective_accesses_buffer(graph, [0, 1])
+                    boundary_clones_module._collective_accesses_buffer(graph, [0, 1])
                 )
         with ExitStack() as stack:
             stack.enter_context(
@@ -723,7 +717,7 @@ class TestRestickifyBarrierDeferredOnJointPath(unittest.TestCase):
     happened to leave on the op, not any division the joint solver could
     actually pick. On the joint path (``division_is_fixed=False``) that
     committed division may disagree with a perfectly compatible candidate the
-    solver's own ``cd_parent_matches``/``constrain_residency`` gate would
+    solver's own ``division_pairs``/``constrain_residency`` gate would
     later select, permanently barring a buffer the solver would otherwise
     place. The fixed-division (placement) path has no such downstream gate,
     so it must still apply the barrier up front.
@@ -4109,7 +4103,11 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                 {"side_effect": lambda op: op.get_name() == "matmul"},
             ),
         ]:
-            for module in (allocator_module, work_division_module):
+            for module in (
+                allocator_module,
+                boundary_clones_module,
+                work_division_module,
+            ):
                 if hasattr(module, target):
                     stack.enter_context(patch.object(module, target, **kwargs))
         return stack
@@ -4195,7 +4193,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
         with self._patches():
             edge = allocator._loop_carry_update_edge(
                 self.consumer_op,
-                self.op_by_name,
+                self.op_by_name.get,
                 {},
             )
             self.assertIsNotNone(edge)
@@ -4236,7 +4234,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
         with self._patches():
             carry_edges = {
                 "update": allocator._loop_carry_update_edge(
-                    update_op, self.op_by_name, {}
+                    update_op, self.op_by_name.get, {}
                 )
             }
             edges = allocator._loop_carry_read_edges(self.consumer_op, carry_edges, {})
@@ -4285,6 +4283,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
         graph.graph_outputs = list(outputs)
         graph.get_output_names.return_value = [op.get_name() for op in outputs]
         graph.get_buffer.side_effect = op_by_name.get
+        graph.try_get_buffer.side_effect = op_by_name.get
         # The drain's FX clone reads the storage's own FX node.
         graph.graph = torch.fx.Graph()
         storage_op.origins = OrderedSet([graph.graph.placeholder("plain")])
@@ -4325,11 +4324,22 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             for target, kwargs in (
                 ("utils.op_read_writes", {"side_effect": lambda op: self.rw[op]}),
                 ("allocator.clone_at_graph_boundaries", {"return_value": True}),
+                ("boundary_clones.clone_at_graph_boundaries", {"return_value": True}),
                 ("allocator.mem_usage_by_buf", {"return_value": mem_usage}),
-                ("allocator.materialize_lx_relayouts", {}),
             ):
                 stack.enter_context(
                     patch(f"torch_spyre._inductor.scratchpad.{target}", **kwargs)
+                )
+            stack.enter_context(
+                patch.object(apply_plan_module, "materialize_lx_relayouts")
+            )
+            # The builder reads them through its own imports.
+            for target, kwargs in (
+                ("clone_at_graph_boundaries", {"return_value": True}),
+                ("mem_usage_by_buf", {"return_value": mem_usage}),
+            ):
+                stack.enter_context(
+                    patch(f"torch_spyre._inductor.optimizer.builder.{target}", **kwargs)
                 )
             # The program reads each op's accesses through its own import.
             stack.enter_context(
@@ -4350,9 +4360,12 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                     allocator, "_cd_parent_relayouts", side_effect=lambda *a, **k: {}
                 )
             )
-            stack.enter_context(patch.object(allocator, "_set_one_allocation"))
+            stack.enter_context(patch.object(apply_plan_module, "_set_one_allocation"))
             editor_cls = stack.enter_context(
-                patch.object(allocator_module, "GraphEditor")
+                patch.object(apply_plan_module, "GraphEditor")
+            )
+            stack.enter_context(
+                patch.object(allocator_module, "GraphEditor", editor_cls)
             )
             # The validator asks the real editor which accesses it rewrites.
             editor_cls.collective_operand_name.side_effect = (
@@ -4363,23 +4376,24 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             )
 
             program = LoopProgram(graph)
-            plans = allocator_module.validated_drain_plans(
+            plans = boundary_clones_module.validated_drain_plans(
                 graph, division_is_fixed=False, program=program
             )
             allocator._validated_drain_plans = plans
-            built = allocator._build_cd_bound_buffers(
+            built = Builder().build_pass(
                 graph,
-                {},
-                allocator_module._DivisionMap(divisions, set()),
                 program=program,
+                planner=allocator,
+                in_place={},
+                division_map=allocator_module._DivisionMap(divisions, set()),
             )
-            solver = allocator.layout_planning(built, allocator.size)
+            solver = allocator.layout_planning(built)
             solved = {b.name: b for b in solver.plan_layout()}
             # commit_divisions would record the committed ownership here.
             for op in graph.operations:
                 op.iteration_space_ownership = object()
-            allocator._push_allocation(graph, list(solved.values()), [])
-        return plans, {b.name: b for b in built}, solved, editor_cls
+            apply_plan_module._push_allocation(built, graph, [], {})
+        return plans, {b.name: b for b in built.boxes}, solved, editor_cls
 
     def test_carry_read_gate_decides_whether_the_post_loop_drain_is_emitted(self):
         """A drained carry under the carry-read gate: resident only if readers agree.
@@ -4456,8 +4470,12 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             editor.change_graph_output.assert_called_once_with(storage_op, drain)
             # Why: the reader's edge on the storage admits the identical
             # slicings, and the solver committed one of them.
-            matches = built["consumer"].cd_parent_matches.get("plain")
-            self.assertEqual(matches, [(0, 0), (1, 1)])
+            (matches,) = [
+                edge.division_pairs
+                for edge in built["consumer"].parents()
+                if edge.parent.name == "plain"
+            ]
+            self.assertEqual(matches, ((0, 0), (1, 1)))
             self.assertIn(
                 (storage.chosen_division, solved["consumer"].chosen_division), matches
             )
@@ -4472,7 +4490,12 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             editor.push_allocation_with_clone.assert_not_called()
             editor.change_graph_output.assert_not_called()
             # Why: the reader's edge on the storage exists but admits no pair.
-            self.assertEqual(built["consumer"].cd_parent_matches.get("plain"), [])
+            (matches,) = [
+                edge.division_pairs
+                for edge in built["consumer"].parents()
+                if edge.parent.name == "plain"
+            ]
+            self.assertEqual(matches, ())
 
     def test_post_loop_all_reduce_reads_a_drain_of_the_resident_carry(self):
         """A carry reduced in place after its loop stays in LX.
@@ -4548,9 +4571,11 @@ class TestResidencyEdgeMatching(unittest.TestCase):
         self.divisions.update(tail=divisions["tail"], out=divisions["out"])
 
         def run(with_plan):
-            real_plans = allocator_module.validated_drain_plans
+            real_plans = boundary_clones_module.validated_drain_plans
             plans_fn = real_plans if with_plan else (lambda *a, **k: {})
-            with patch.object(allocator_module, "validated_drain_plans", plans_fn):
+            with patch.object(
+                boundary_clones_module, "validated_drain_plans", plans_fn
+            ):
                 return self._plan_solve_push(graph, divisions, mem_usage, residency)
 
         with self.subTest("the collective and its followers are drained"):
@@ -4561,7 +4586,8 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             self.assertEqual(plan.post_loop_accesses, (all_reduce, wait, tail_op))
             self.assertIsNotNone(solved["plain"].address)
             for name in ("all_reduce", "wait", "tail"):
-                self.assertNotIn("plain", built[name].parents)
+                read = [edge.parent.name for edge in built[name].parents()]
+                self.assertNotIn("plain", read)
             # Live to its last access (tail), not to the graph exit.
             self.assertEqual(built["plain"].end_time, ops.index(tail_op) + 1)
             self.assertLess(built["plain"].end_time, len(ops))
@@ -4583,8 +4609,12 @@ class TestResidencyEdgeMatching(unittest.TestCase):
         with self.subTest("without a plan the all_reduce edge keeps it in HBM"):
             _plans, built, solved, editor_cls = run(with_plan=False)
             self.assertIsNone(solved["plain"].address)
-            self.assertIn("plain", built["all_reduce"].parents)
-            self.assertNotIn("plain", built["all_reduce"].cd_parent_matches)
+            pairs = {
+                edge.parent.name: edge.division_pairs
+                for edge in built["all_reduce"].parents()
+            }
+            self.assertIn("plain", pairs)
+            self.assertIsNone(pairs["plain"])
             editor_cls.return_value.replace_post_loop_accesses.assert_not_called()
 
     def test_a_returned_carry_reduced_in_place_drains_with_its_collective(self):
@@ -4619,10 +4649,12 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             with (
                 self._patches(),
                 patch.object(
-                    allocator_module, "clone_at_graph_boundaries", return_value=True
+                    boundary_clones_module,
+                    "clone_at_graph_boundaries",
+                    return_value=True,
                 ),
             ):
-                return allocator_module.validated_drain_plans(
+                return boundary_clones_module.validated_drain_plans(
                     graph,
                     division_is_fixed=False,
                     program=LoopProgram(graph),
@@ -4806,11 +4838,11 @@ class TestCarryWriterEdges(unittest.TestCase):
         return op
 
     def _carry_edges(self):
-        """The carry edges ``_build_cd_bound_buffers`` would build."""
+        """The carry edges ``Builder.build`` would build."""
         apply_loop_carries(self.graph)
         op_by_name = {op.get_name(): op for op in self.graph.operations}
         update_edge = self.allocator._loop_carry_update_edge(
-            op_by_name["upd"], op_by_name, {}, graph=self.graph
+            op_by_name["upd"], op_by_name.get, {}, graph=self.graph
         )
         edges = {"upd": update_edge}
         writers = self.allocator._add_carry_writer_edges(
@@ -4860,7 +4892,7 @@ class TestCarryWriterEdges(unittest.TestCase):
         self.assertEqual(
             self.allocator._carry_writers, {"storage": ["copy_back", "copy_back_2"]}
         )
-        storage = LifetimeBoundBuffer("storage", 2048, [0, 1])
+        storage = box("storage", 2048, [0, 1])
         with self.assertLogs(allocator_module.logger, "WARNING") as logs:
             self.allocator._warn_spilled_carries([storage])
         self.assertEqual(len(logs.output), 1)
@@ -4884,9 +4916,7 @@ class TestCarryWriterEdges(unittest.TestCase):
             self.residency["storage"], "loop carry writer ownership unavailable"
         )
         with self.assertNoLogs(allocator_module.logger, "WARNING"):
-            self.allocator._warn_spilled_carries(
-                [LifetimeBoundBuffer("storage", 2048, [0, 1])]
-            )
+            self.allocator._warn_spilled_carries([box("storage", 2048, [0, 1])])
 
     def _relayout_sources_asked(self):
         """The parents that the relayout enumeration hands to the edge gate
@@ -4941,7 +4971,7 @@ class TestCloneDivisionMatching(unittest.TestCase):
     The sibling of :class:`TestResidencyEdgeMatching` for the one edge with no
     producer: a clone's view *is* its consumer's, so nothing compares two views
     here and the broadcast check in ``_clone_divisions_and_matches`` is the
-    only thing standing between a broadcast read and a plan ``_post_solve`` can
+    only thing standing between a broadcast read and a plan ``apply_plan`` can
     only reject.
     """
 
@@ -5105,13 +5135,15 @@ class TestCoOptimizingAllocator(unittest.TestCase):
             op.iteration_space_ownership = MagicMock()
             with (
                 patch.object(
-                    allocator_module,
+                    apply_plan_module,
                     "planned_splits",
                     return_value=({op.name: splits}, []),
                 ),
                 self.assertRaises(Unsupported) as caught,
             ):
-                allocator_module.commit_divisions(MagicMock(operations=[op]), [])
+                apply_plan_module.commit_divisions(
+                    graph_of([], 0), MagicMock(operations=[op])
+                )
             message = str(caught.exception)
             self.assertIn("chosen split {i0: 4, i1: 1} violates hard domain", message)
             self.assertIn("fails scheduler coefficient-keyed transport", message)
@@ -5170,7 +5202,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
 
         op.iteration_space_ownership = MagicMock()
         allocation = [
-            CoreDivisionBuffer(
+            box(
                 name=op.name,
                 size=128,
                 uses=[0],
@@ -5191,7 +5223,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
             ),
             self.assertRaises(Unsupported) as caught,
         ):
-            allocator_module.commit_divisions(graph, allocation)
+            apply_plan_module.commit_divisions(graph_of(allocation, 0), graph)
         message = str(caught.exception)
         self.assertIn("chosen split {batch: 4} violates hard domain", message)
         self.assertIn("fails span floors {batch: 8}", message)
@@ -5278,11 +5310,13 @@ class TestCoOptimizingAllocator(unittest.TestCase):
         violation = "buf0: the division d0:4 splits a dim its tile no longer iterates"
         with (
             patch.object(
-                allocator_module, "planned_splits", return_value=({}, [violation])
+                apply_plan_module, "planned_splits", return_value=({}, [violation])
             ),
             self.assertRaisesRegex(Unsupported, violation),
         ):
-            allocator_module.commit_divisions(MagicMock(operations=[]), [])
+            apply_plan_module.commit_divisions(
+                graph_of([], 0), MagicMock(operations=[])
+            )
 
     def test_no_enumerable_candidates_keeps_legal_fixed_division(self):
         op = MagicMock(spec=ComputedBuffer)
@@ -5378,17 +5412,17 @@ class TestCoOptimizingAllocator(unittest.TestCase):
     def test_a_tiling_the_applied_graph_outgrew_is_refused(self):
         """A tiled buffer's applied footprint must fit the one it was placed at."""
         spec = TileSpec((TileAxis(0, 4),))
-        buf = CoreDivisionBuffer(
+        buf = box(
             name="buf0",
             size=1024,
             uses=[0, 1],
             first_use_is_read=False,
-            in_place_parents=[],
             residency_reason=None,
             core_divisions=[CoreDivisionAndTiling(tiling=spec)],
             chosen_division=0,
         )
-        graph = SimpleNamespace(
+        graph = graph_of([buf], 0)
+        lowering = SimpleNamespace(
             get_buffer=lambda name: SimpleNamespace(
                 layout=SimpleNamespace(device_layout=object())
             )
@@ -5397,18 +5431,18 @@ class TestCoOptimizingAllocator(unittest.TestCase):
         # footprint fits the interval.
         for applied in (256, 128):
             with patch.object(
-                allocator_module, "get_device_size_in_bytes", return_value=applied
+                apply_plan_module, "get_device_size_in_bytes", return_value=applied
             ):
-                allocator_module.check_priced_footprints(graph, [buf])
+                apply_plan_module.check_priced_footprints(graph, lowering)
         # The graph kept the full extent: the address is spaced for a quarter of
         # what will be written there.
         with (
             patch.object(
-                allocator_module, "get_device_size_in_bytes", return_value=1024
+                apply_plan_module, "get_device_size_in_bytes", return_value=1024
             ),
             self.assertRaises(Unsupported) as caught,
         ):
-            allocator_module.check_priced_footprints(graph, [buf])
+            apply_plan_module.check_priced_footprints(graph, lowering)
         self.assertIn("buf0", str(caught.exception))
 
 
@@ -5657,9 +5691,9 @@ class TestTiledSplitsAfterAUnitTile(unittest.TestCase):
             op.operation_name = op.name
             op.iteration_space_ownership = None
             before = list(iteration_space_from_op(op))
-            graph = MagicMock(operations=[op])
+            graph = MagicMock(operations=[op], get_buffer={op.name: op}.__getitem__)
             allocation = [
-                CoreDivisionBuffer(
+                box(
                     name=op.name,
                     size=2 * math.prod(sizes),
                     uses=[0],
@@ -5677,7 +5711,7 @@ class TestTiledSplitsAfterAUnitTile(unittest.TestCase):
             with (
                 patch.object(coarse_tiling, "tile_groups", post_stickify(tiling)),
                 patch.object(
-                    allocator_module, "commit_iteration_space_ownership"
+                    apply_plan_module, "commit_iteration_space_ownership"
                 ) as commit,
             ):
                 coarse_tiling.apply_chosen_tilings(graph, allocation)
@@ -5693,7 +5727,9 @@ class TestTiledSplitsAfterAUnitTile(unittest.TestCase):
         return {int(extents[sym]): factor for sym, factor in splits.items()}
 
     def _committed(self, applied):
-        allocator_module.commit_divisions(applied.graph, applied.allocation)
+        apply_plan_module.commit_divisions(
+            graph_of(applied.allocation, 0), applied.graph
+        )
         return {
             c.args[0].get_name(): self._by_extent(c.args[0], c.args[1])
             for c in applied.commit.call_args_list
@@ -6759,23 +6795,22 @@ class TestResidencyEdgeInversion(unittest.TestCase):
             ({self.x: 2}, {self.r: 4}, False),
         ]
         with self._geometry():
-            parent = CoreDivisionBuffer(
+            parent = box(
                 name="p",
                 size=1024,
                 uses=[0, 1],
                 core_divisions=[CoreDivisionAndTiling()],
             )
             parent.division_space = parent_space
-            consumer = CoreDivisionBuffer(
+            consumer = box(
                 name="cons",
                 size=1024,
                 uses=[1, 2],
                 core_divisions=[CoreDivisionAndTiling()],
-                parents=["p"],
             )
+            edge(parent, consumer, residency=self._edge())
             consumer.division_space = self._tiled_consumer_space({0: [2]})
-            consumer.residency_edges = {"p": self._edge()}
-            solver = SaCoOptimizingSolver([parent, consumer], 1 << 30, 128)
+            solver = SaCoOptimizingSolver(graph_of([parent, consumer], 1 << 30))
             solver._precompute_topology()
             parent_source, consumer_source = solver._sources
             for parent_splits, consumer_splits, resident in cases:

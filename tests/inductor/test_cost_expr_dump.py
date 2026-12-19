@@ -24,20 +24,24 @@ import sympy
 from torch_spyre._inductor import config
 from torch_spyre._inductor.cost_model import CostParams
 from torch_spyre._inductor.dump_common import emit_json_line
+from torch_spyre._inductor.optimizer.builder import add_relayout_copies
 from torch_spyre._inductor.pass_utils import PerCoreView
 from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
 from torch_spyre._inductor.scratchpad.lx_relayout import RelayoutCandidate
 from torch_spyre._inductor.scratchpad.plan_solver import (
-    CoreDivisionAndTiling,
-    CoreDivisionBuffer,
-    RelayoutCharge,
-    TileAxis,
-    TileSpec,
     cost_expr_record,
     solved_bindings,
 )
+from torch_spyre._inductor.optimizer.steps import RelayoutCharge
+from torch_spyre._inductor.optimizer.tiling import (
+    CoreDivisionAndTiling,
+    TileAxis,
+    TileSpec,
+)
 from torch_spyre._inductor.work_division import OpSplitSpace
 from torch_spyre._inductor.wsr.enumerate_tilings import TilingSpace
+
+from sog_boxes import box, edge
 
 _CORE = sympy.Symbol("core_id")
 
@@ -47,7 +51,7 @@ def _view(slot: int) -> PerCoreView:
 
 
 def _buffers():
-    p = CoreDivisionBuffer(
+    p = box(
         "P",
         64,
         [0, 2],
@@ -56,28 +60,29 @@ def _buffers():
             CoreDivisionAndTiling(splits={0: 4}),
         ],
     )
-    c = CoreDivisionBuffer(
+    c = box(
         "C",
         64,
         [1, 2],
         core_divisions=[CoreDivisionAndTiling(splits={1: 4})],
-        parents=["P"],
-        cd_parent_relayouts={
-            "P": [
-                RelayoutCandidate(
-                    parent="P",
-                    consumer="C",
-                    source_division=1,
-                    consumer_division=0,
-                    group=0,
-                    source_view=_view(0),
-                    destination_view=_view(1),
-                    cost_ns=3000.0,
-                    source_footprint_bytes=16,
-                    destination_footprint_bytes=16,
-                )
-            ]
-        },
+    )
+    edge(
+        p,
+        c,
+        relayouts=[
+            RelayoutCandidate(
+                parent="P",
+                consumer="C",
+                source_division=1,
+                consumer_division=0,
+                group=0,
+                source_view=_view(0),
+                destination_view=_view(1),
+                cost_ns=3000.0,
+                source_footprint_bytes=16,
+                destination_footprint_bytes=16,
+            )
+        ],
     )
     return p, c
 
@@ -104,7 +109,7 @@ def test_solved_bindings_bind_the_chosen_tiling_per_axis():
         tiling=TilingSpace(max_dims=2, output_counts={0: [4], 1: [2]}),
     )
     tiling = TileSpec((TileAxis(host_dim=0, count=4),))
-    t = CoreDivisionBuffer(
+    t = box(
         "T",
         64,
         [0, 1],
@@ -124,7 +129,7 @@ def test_solved_bindings_bind_the_padding_of_the_chosen_tiling():
     # tiles of 4 over a range of 10 make 12, 2 past it, which the replay binds,
     # and the footprint is the predicted tile, not size / count.
     tiling = TileSpec((TileAxis(host_dim=0, count=3),))
-    t = CoreDivisionBuffer(
+    t = box(
         "T",
         640,
         [0, 1],
@@ -145,7 +150,7 @@ def test_solved_bindings_bind_the_padding_of_the_chosen_tiling():
 
 def test_record_evaluates_every_term_under_the_solved_plan():
     p, c = _buffers()
-    (copy,) = CoOptimizingAllocator._relayout_copy_buffers([p, c])
+    (copy,) = add_relayout_copies([p, c])
     p.address, p.chosen_division = 0, 1
     c.address, c.chosen_division = 16, 0
     copy.address = 32
@@ -309,8 +314,8 @@ def test_emit_json_line_appends_one_record_per_call(tmp_path):
 def test_record_carries_the_divisions_the_choice_was_made_over():
     p, c = _buffers()
     # The gate admits only P's axis-1 split as a per-core match for C.
-    c.cd_parent_matches = {"P": [(0, 0)]}
-    (copy,) = CoOptimizingAllocator._relayout_copy_buffers([p, c])
+    c.parents()[0].division_pairs = ((0, 0),)
+    (copy,) = add_relayout_copies([p, c])
     p.address, p.chosen_division = 0, 1
     c.address, c.chosen_division = 16, 0
     copy.address = 32
@@ -333,15 +338,15 @@ def test_a_parent_the_gate_refused_outright_is_still_listed():
     """The louder of the two silences, and the one issue #4655 turned on.
 
     ``build_residency_edge`` returning None drops the producer from
-    ``cd_parent_matches`` entirely -- not an empty pair list, no key at all --
+    ``cd_parent_matches`` entirely -- no ``division_pairs`` on the edge at all --
     so without ``parents`` the record cannot tell "this edge was weighed and
     admitted nothing" from "this source was refused before any division pair
     was considered". Only the second means a residency reason on the producer
     kept it out of the running.
     """
     p, c = _buffers()
-    c.cd_parent_matches = {}  # the gate built no edge for P at all
-    (copy,) = CoOptimizingAllocator._relayout_copy_buffers([p, c])
+    c.parents()[0].division_pairs = None  # the gate built no edge for P at all
+    (copy,) = add_relayout_copies([p, c])
     p.address, p.chosen_division = 0, 1
     c.address, c.chosen_division = 16, 0
     copy.address = 32
@@ -351,7 +356,7 @@ def test_a_parent_the_gate_refused_outright_is_still_listed():
     assert divs["C"]["parents"] == ["P"], "the edge exists in the graph"
     assert "P" not in divs["C"]["matches"], "and the gate refused it outright"
     # The weighed-but-empty case is the other one, and must stay distinguishable.
-    c.cd_parent_matches = {"P": []}
+    c.parents()[0].division_pairs = ()
     divs = cost_expr_record(sympy.Integer(0), [], [p, c, copy], CostParams())[
         "divisions"
     ]
@@ -363,7 +368,7 @@ def test_a_parent_the_gate_refused_outright_is_still_listed():
 
 def _tied_buffer(name="T"):
     """A buffer no residency can help, with divisions of 1, 2, 4 and 4 cores."""
-    return CoreDivisionBuffer(
+    return box(
         name,
         64,
         [0, 1],
@@ -421,7 +426,7 @@ def test_a_record_without_a_tiebreak_says_so():
 
 def _tiled_buffer():
     """A buffer offered 2 or 8 tiles on dim 0, as a span-overflow menu is."""
-    return CoreDivisionBuffer(
+    return box(
         "tiled",
         64,
         [0, 1],

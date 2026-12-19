@@ -38,6 +38,7 @@ report charts: that list lives in ``tools/frontend_timing/nightly``, which is no
 in this repository, so a copy of it here would drift with nothing to catch it.
 """
 
+import contextlib
 from unittest import mock
 
 from torch.testing._internal.common_utils import (
@@ -258,6 +259,51 @@ class TestCpSatSolveStage(TestCase):
         self.assertEqual(meta["variables"], 3)
         # A measured zero, not a gap -- the summarizer keeps it.
         self.assertEqual(meta["buffers"], 0)
+
+
+class TestApplyPlanStages(TestCase):
+    """``apply_plan`` times its own steps under the regions the allocator hooks
+    it replaced recorded, so the nightly series keeps its names."""
+
+    def setUp(self):
+        super().setUp()
+        RECORDER._reset()
+        self.addCleanup(RECORDER._reset)
+
+    def test_each_step_records_its_region_in_order(self):
+        from torch_spyre._inductor.optimizer import apply_plan as apply_plan_module
+
+        steps = (
+            "fired_relayout_plans",
+            "apply_chosen_tilings",
+            "check_priced_footprints",
+            "commit_divisions",
+            "divide_deferred_ops",
+            "check_completed_reduction_plans",
+            "commit_lx_views",
+            "_push_allocation",
+            "_log_lx_pinning",
+        )
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(config.patch({"timing": True}))
+            for step in steps:
+                stack.enter_context(mock.patch.object(apply_plan_module, step))
+            stack.enter_context(
+                mock.patch.object(apply_plan_module, "_spill_reasons", return_value={})
+            )
+            apply_plan_module.apply_plan(
+                mock.Mock(), mock.Mock(), after_lx_views=mock.Mock(return_value={})
+            )
+        self.assertEqual(
+            regions(RECORDER.events),
+            [
+                "stage:Scratchpad:finalize_relayout",
+                "stage:Scratchpad:post_solve",
+                "stage:Scratchpad:spill_reasons",
+                "stage:Scratchpad:push_allocation",
+                "stage:Scratchpad:log_pinning",
+            ],
+        )
 
 
 if __name__ == "__main__":

@@ -72,7 +72,8 @@ from ..wsr.coarse_tile import (
 from ..wsr.coarse_tile_span_overflow import span_overflow_groups
 from ..wsr.loop_tiling_lowering import tile_groups
 from ..wsr.span_overflow_hint_analysis import _layout_has_static_span_metadata
-from .plan_solver import CoreDivisionBuffer, TileAxis, TileSpec
+from ..optimizer.graph import Box
+from ..optimizer.tiling import TileAxis, TileSpec
 from .utils import buffer_not_read_in_full
 
 # The deepest nest the allocator's search may propose. The lowering builds one
@@ -840,27 +841,22 @@ def apply_tilings(choices: Mapping[str, TileSpec], graph: GraphLowering) -> None
             setattr(op, JOINT_TILING_AND_DIVISION_ATTR, True)
 
 
-def chosen_tilings(
-    graph: GraphLowering, planned: Sequence[CoreDivisionBuffer]
-) -> dict[str, TileSpec]:
+def chosen_tilings(graph: GraphLowering, planned: Sequence[Box]) -> dict[str, TileSpec]:
     """The non-empty tiling the solve's plan carries for each op, keyed by
     operation name (the key :func:`apply_tilings` and
-    :func:`derive_tiling_groups` consume)."""
-    op_by_name = {op.name: op for op in all_ops(graph.operations)}
+    :func:`derive_tiling_groups` consume). Only an op's box carries a tiling:
+    the division of a graph input's clone or a relayout copy is untiled."""
     choices: dict[str, TileSpec] = {}
     for buf in planned:
-        op = op_by_name.get(buf.name)
-        if op is None or buf.chosen_division is None:
+        if buf.chosen_division is None:
             continue
         cd = buf.core_divisions[buf.chosen_division]
         if not cd.tiling.is_untiled:
-            choices[op.get_operation_name()] = cd.tiling
+            choices[graph.get_buffer(buf.name).get_operation_name()] = cd.tiling
     return choices
 
 
-def apply_chosen_tilings(
-    graph: GraphLowering, planned: Sequence[CoreDivisionBuffer]
-) -> bool:
+def apply_chosen_tilings(graph: GraphLowering, planned: Sequence[Box]) -> bool:
     """Apply the coarse tilings ``planned`` carries; whether any was.
 
     A K tiling's fill op runs before the loop, and nothing in the solve's plan
@@ -923,7 +919,7 @@ def splits_on_tile(
 
 
 def planned_splits(
-    graph: GraphLowering, planned: Sequence[CoreDivisionBuffer]
+    graph: GraphLowering, planned: Sequence[Box]
 ) -> tuple[dict[str, dict[sympy.Symbol, int]], list[str]]:
     """The core division each op of ``graph`` takes from the solve's plan, as
     split factors keyed by the symbols the op iterates now, and one line for

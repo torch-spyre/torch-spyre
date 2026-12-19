@@ -21,7 +21,7 @@ from types import SimpleNamespace
 from typing import Callable, TypeVarTuple, Unpack, Optional, override
 
 import unittest
-from unittest.mock import create_autospec, patch
+from unittest.mock import patch
 import torch
 
 from torch._inductor import config as t_inductor_config
@@ -187,32 +187,6 @@ def test_nested_spyre_context_runs_pre_scheduling_once():
         GraphLowering._update_scheduler(graph)
 
     assert calls == [graph]
-
-
-def test_cooptimizing_allocator_rejects_relayout_results_without_asserts():
-    """Unsupported paired plans remain fail-closed under ``python -O``."""
-
-    import torch_spyre._inductor.scratchpad.allocator as allocator_module
-
-    solver = create_autospec(allocator_module.CoreDivisionLayoutSolver, instance=True)
-    solver.buffers = []
-    solver.plan_layout_and_core_divisions.return_value = [
-        SimpleNamespace(lx_relayout_plans=[object()])
-    ]
-    allocator = allocator_module.CoOptimizingAllocator(
-        # Never built: the test hands _solve the mock directly.
-        layout_planning=allocator_module.SaCoOptimizingSolver,
-        size=0,
-    )
-    graph = SimpleNamespace(operations=[], get_output_names=lambda: [])
-    with (
-        patch.object(allocator_module, "mem_usage_by_buf", return_value={}),
-        unittest.TestCase().assertRaisesRegex(
-            AssertionError, "CoOptimizingAllocator does not support LX relayout"
-        ),
-    ):
-        allocator._solve(solver, graph, program=LoopProgram([], input_names=()))
-    solver.plan_layout_and_core_divisions.assert_called_once()
 
 
 class CustomPreSchedulingPassesWithOurPasses(CustomPreSchedulingPasses):
@@ -1226,7 +1200,7 @@ class TestLivenessIndicesAreDistinct(BaseTestScratchpadUsage):
     ``start_time``/``end_time``, inflates ``read_count``, and would let a buffer
     written and read by the same op pass as an in-place parent -- so
     ``liveness`` collapses it and
-    :class:`LifetimeBoundBuffer` asserts the result is strictly increasing.
+    :class:`Box` asserts the result is strictly increasing.
 
     That assertion is exercised elsewhere over hand-built lists, which proves it
     fires but not that the producer satisfies it. Only a real lowering can show
@@ -1268,7 +1242,7 @@ class TestLivenessIndicesAreDistinct(BaseTestScratchpadUsage):
         )
         for name, uses in seen.items():
             # Distinct *and* ascending in one assertion: exactly what
-            # LifetimeBoundBuffer requires of ``uses``.
+            # Box requires of ``uses``.
             self.assertEqual(uses, sorted(set(uses)), name)
         # No loops here, so each use is an accessing op's position.
         self.assertEqual({n: u for n, u in seen.items() if u}, oracle)
@@ -1503,13 +1477,9 @@ class TestSolveErrorFallback(unittest.TestCase):
                 ) as fallback,
                 self.assertLogs(allocator_module.logger, level="INFO") as logs,
             ):
-                allocator_module.scratchpad_planning(
-                    graph, failing, lx_relayout_plans=[]
-                )
+                allocator_module.scratchpad_planning(graph, failing)
 
-        failed.assert_called_once_with(
-            graph, lx_relayout_plans=[], span_overflow_menus={}
-        )
+        failed.assert_called_once_with(graph, span_overflow_menus={})
         fallback.assert_called_once()
         fallback_alloc, replanned = fallback.call_args.args
         self.assertIs(type(fallback_alloc), allocator_module.ScratchpadAllocator)
@@ -1710,7 +1680,6 @@ class TestSolverCapabilities(unittest.TestCase):
 
     _NAMES = (
         "chooses_core_divisions",
-        "supports_paired_buffers",
         "decides_lx_relayouts",
         "generates_divisions",
         "chooses_tilings",
@@ -2220,7 +2189,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
             # This test targets the base placement allocator's
             # ``_build_bound_buffers``; with co-optimization now the default,
             # pin the joint path off so ``select_allocator`` does not route to
-            # ``CoOptimizingAllocator`` (whose builder is ``_build_cd_bound_buffers``).
+            # ``CoOptimizingAllocator`` (whose builder is ``Builder.build``).
             with ts_inductor_config.patch(
                 lx_planning=True, co_optimizing_lx_planning=False
             ):
@@ -2232,7 +2201,9 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         for bufs in captured:
             # Input clones are exactly the buffers whose first access is a read.
             input_clone_names = {b.name for b in bufs if b.first_use_is_read}
-            if any(set(b.in_place_parents) & input_clone_names for b in bufs):
+            if any(
+                {e.parent.name for e in b.in_place} & input_clone_names for b in bufs
+            ):
                 edge_found = True
                 break
         self.assertTrue(
@@ -2250,8 +2221,8 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         """The co-optimizing (joint CP-SAT) path also lets an input clone's last
         consumer name it as an in-place parent, with the merge gate populated
         (issue #3212). Mirrors the placement-path test above on the joint builder."""
-        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-        from torch_spyre._inductor.scratchpad.plan_solver import BufferType
+        from torch_spyre._inductor.optimizer.builder import Builder
+        from torch_spyre._inductor.optimizer.graph import BufferType
 
         x = self.rand_device((64, 1024))
 
@@ -2259,14 +2230,14 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
             return x * 2.0 + x * 3.0
 
         captured: list[list] = []
-        orig = CoOptimizingAllocator._build_cd_bound_buffers
+        orig = Builder.build_pass
 
         def spy(self, *a, **k):
-            bufs = orig(self, *a, **k)
-            captured.append(list(bufs))
-            return bufs
+            graph = orig(self, *a, **k)
+            captured.append(list(graph.boxes))
+            return graph
 
-        with patch.object(CoOptimizingAllocator, "_build_cd_bound_buffers", spy):
+        with patch.object(Builder, "build_pass", spy):
             with ts_inductor_config.patch(
                 lx_planning=True,
                 layout_solver="cpsat",
@@ -2275,20 +2246,24 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
             ):
                 result = torch.compile(fn, fullgraph=True)(x).to("cpu")
 
-        self.assertTrue(captured, "_build_cd_bound_buffers was not called")
+        self.assertTrue(captured, "Builder.build_pass was not called")
         edge_found = False
         for bufs in captured:
             input_clones = {b.name for b in bufs if b.boundary == BufferType.Input}
             for b in bufs:
-                merged = set(b.in_place_parents) & input_clones
+                merged = {e.parent.name for e in b.in_place} & input_clones
                 # The CP-SAT merge also needs the division-match gate populated.
-                if merged and any(p in b.cd_parent_matches for p in merged):
+                if any(
+                    e.division_pairs is not None
+                    for e in b.in_place
+                    if e.parent.name in merged
+                ):
                     edge_found = True
                     break
         self.assertTrue(
             edge_found,
             "expected an input clone to be an in-place parent (with a "
-            "cd_parent_matches gate) in the co-optimizing path",
+            "division_pairs gate) in the co-optimizing path",
         )
         self.assertTrue(
             torch.allclose(fn(x.to("cpu")), result, atol=1e-2, rtol=1e-3),
@@ -2520,9 +2495,9 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         for bufs in captured:
             for b in bufs:
                 # An output-feeding buffer is used as an in-place *parent*: some
-                # consumer names it in its in_place_parents (matches the docstring;
+                # consumer names it in its in_place (matches the docstring;
                 # the sibling aliasing test uses the same tighter check).
-                if set(b.in_place_parents) & output_feeders:
+                if {e.parent.name for e in b.in_place} & output_feeders:
                     merged = True
                     break
         self.assertTrue(
@@ -2596,7 +2571,9 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         # The hazard is real only if a returned (output-feeding) buffer is actually
         # named as an in-place parent by some consumer.
         reused = any(
-            set(b.in_place_parents) & output_feeders for bufs in captured for b in bufs
+            {e.parent.name for e in b.in_place} & output_feeders
+            for bufs in captured
+            for b in bufs
         )
         self.assertTrue(
             reused,
@@ -2617,8 +2594,8 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         """Same aliasing hazard as the sibling test, exercised on the co-optimizing
         (joint CP-SAT) path: a returned buffer whose LX slot is reused in place must
         still be handed back to the caller intact (#3212)."""
+        from torch_spyre._inductor.optimizer.builder import Builder
         from torch_spyre._inductor.pass_utils import op_short_name
-        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
 
         x = self.rand_device((64, 1024))
 
@@ -2632,12 +2609,12 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
 
         output_feeders: set[str] = set()
         captured: list[list] = []
-        orig = CoOptimizingAllocator._build_cd_bound_buffers
+        orig = Builder.build_pass
 
         def spy(self, *a, **k):
-            bufs = orig(self, *a, **k)
-            captured.append(list(bufs))
-            return bufs
+            graph = orig(self, *a, **k)
+            captured.append(list(graph.boxes))
+            return graph
 
         def collect_feeders(graph: GraphLowering) -> None:
             by_name = {op.name: op for op in graph.operations}
@@ -2648,7 +2625,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
                     output_feeders.update(d.name for d in op.get_read_writes().reads)
 
         with self.pre_scheduling_iterating_pass(collect_feeders):
-            with patch.object(CoOptimizingAllocator, "_build_cd_bound_buffers", spy):
+            with patch.object(Builder, "build_pass", spy):
                 with ts_inductor_config.patch(
                     lx_planning=True,
                     layout_solver="cpsat",
@@ -2660,7 +2637,9 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
                     ry, ru = ry.to("cpu"), ru.to("cpu")
 
         reused = any(
-            set(b.in_place_parents) & output_feeders for bufs in captured for b in bufs
+            {e.parent.name for e in b.in_place} & output_feeders
+            for bufs in captured
+            for b in bufs
         )
         self.assertTrue(
             reused,
@@ -2753,7 +2732,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         that may reside may name the clone as an in-place parent. Values must be
         unchanged.
 
-        The barred output can still list the clone in ``in_place_parents``:
+        The barred output can still list the clone in ``in_place``:
         the input-clone edge in ``_build_bound_buffers`` checks that the clone
         may reside, not the consumer. That entry is inert, since a barred buffer
         is never placed and so never takes the clone's slot, hence the check on
@@ -2777,7 +2756,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
             # As in the positive sibling: this targets the base placement
             # allocator's ``_build_bound_buffers``, so pin the co-optimizing
             # path off; otherwise ``select_allocator`` routes to
-            # ``CoOptimizingAllocator`` (builder ``_build_cd_bound_buffers``)
+            # ``CoOptimizingAllocator`` (builder ``Builder.build``)
             # and nothing is captured.
             with ts_inductor_config.patch(
                 lx_planning=True, co_optimizing_lx_planning=False
@@ -2805,7 +2784,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
             b.name
             for b in bound
             if b.residency_reason is None
-            and set(b.in_place_parents) & input_clone_names
+            and {e.parent.name for e in b.in_place} & input_clone_names
         }
         self.assertEqual(
             resident_children,
@@ -2926,17 +2905,17 @@ class TestGeneratedCoreDivisions(BaseTestScratchpadUsage):
         The assertions run inside the spy: the split space and the residency
         edges hold live Inductor IR, which needs the virtualized compile context
         that ``torch.compile`` tears down on exit."""
-        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+        from torch_spyre._inductor.optimizer.builder import Builder
 
         checked: set[str] = set()
-        orig = CoOptimizingAllocator._build_cd_bound_buffers
+        orig = Builder.build_pass
 
         def spy(inner_self, *args, **kwargs):
-            buffers = orig(inner_self, *args, **kwargs)
-            self._check_buffers(buffers, checked)
-            return buffers
+            graph = orig(inner_self, *args, **kwargs)
+            self._check_buffers(graph.boxes, checked)
+            return graph
 
-        with patch.object(CoOptimizingAllocator, "_build_cd_bound_buffers", spy):
+        with patch.object(Builder, "build_pass", spy):
             with ts_inductor_config.patch(
                 lx_planning=True,
                 layout_solver="simulated_annealing",
@@ -2967,13 +2946,19 @@ class TestGeneratedCoreDivisions(BaseTestScratchpadUsage):
             # The pair table is a projection of the edges, so the two agree on
             # every row -- and where both ends generate, so does the inverse
             # that replaces the row.
-            self.assertEqual(
-                set(buf.residency_edges) - set(buf.cd_parent_matches),
-                set(),
-                buf.name,
-            )
-            for parent, edge in buf.residency_edges.items():
-                pairs = buf.cd_parent_matches[parent]
+            pairs_of = {
+                read.parent.name: read.division_pairs
+                for read in buf.parents()
+                if read.division_pairs is not None
+            }
+            residency = {
+                read.parent.name: read.residency
+                for read in buf.parents()
+                if read.residency is not None
+            }
+            self.assertEqual(set(residency) - set(pairs_of), set(), buf.name)
+            for parent, edge in residency.items():
+                pairs = list(pairs_of[parent])
                 parent_divisions = by_name[parent].core_divisions
                 self.assertEqual(
                     edge.match_pairs(parent_divisions, buf.core_divisions),

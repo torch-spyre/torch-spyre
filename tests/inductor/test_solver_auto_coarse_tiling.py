@@ -58,26 +58,26 @@ from torch_spyre._inductor.scratchpad import sa_cooptimizer as sa
 from torch_spyre._inductor.scratchpad.allocator import (
     CoOptimizingAllocator,
     _spec_within_read_distance,
-    commit_lx_views,
     select_allocator,
 )
+from torch_spyre._inductor.optimizer.apply_plan import commit_lx_views
 from torch_spyre._inductor.scratchpad.coarse_tiling import (
     splits_on_tile,
 )
 from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
-from torch_spyre._inductor.scratchpad.plan_solver import (
+from torch_spyre._inductor.optimizer.builder import relayout_copy_name
+from torch_spyre._inductor.optimizer.steps import Relayout
+from torch_spyre._inductor.optimizer.tiling import (
     CoreDivisionAndTiling,
-    CoreDivisionBuffer,
-    RelayoutCopyBuffer,
     TileAxis,
     TileSpec,
-    relayout_copy_name,
 )
 from torch_spyre._inductor.scratchpad.utils import get_ncores_for_buffers
 from torch_spyre._inductor.wsr import for_each_tile
 from torch_spyre._inductor.loop_node import flat_view, top_level
 
 sys.path.insert(0, os.path.dirname(__file__))
+from sog_boxes import box, graph_of  # noqa: E402
 from test_scratchpad_use import _ParameterizedScratchpadMeta  # noqa: E402
 
 try:
@@ -1912,13 +1912,13 @@ class CommitLxViewsTests(unittest.TestCase):
 
     @staticmethod
     def _buf(name, address=None):
-        return CoreDivisionBuffer(
+        return box(
             name, 128, [0, 1], core_divisions=[CoreDivisionAndTiling()], address=address
         )
 
     def test_a_resident_buffer_takes_the_view_the_judge_accepted(self):
         resident, spilled = self._buf("a", address=0), self._buf("b")
-        commit_lx_views(self.graph, [resident, spilled], [])
+        commit_lx_views(graph_of([resident, spilled], 0), self.graph, [])
         self.assertEqual(resident.lx_view, self.judged["a"])
         self.assertIsNone(spilled.lx_view)
 
@@ -1935,7 +1935,7 @@ class CommitLxViewsTests(unittest.TestCase):
         source, consumer = self._buf("a", address=0), self._buf("b", address=128)
         # The copy is in the allocation but is not a buffer of the graph:
         # materialize_lx_relayouts gives its destination the plan's view.
-        copy = RelayoutCopyBuffer(
+        copy = Relayout(
             relayout_copy_name("a", 0),
             128,
             [1, 2],
@@ -1944,7 +1944,7 @@ class CommitLxViewsTests(unittest.TestCase):
             relayout_parent="a",
             group=0,
         )
-        commit_lx_views(self.graph, [source, copy, consumer], [plan])
+        commit_lx_views(graph_of([source, copy, consumer], 0), self.graph, [plan])
         self.assertIs(source.lx_view, plan.source_view)
         self.assertEqual(consumer.lx_view, self.judged["b"])
         self.assertIsNone(copy.lx_view)
