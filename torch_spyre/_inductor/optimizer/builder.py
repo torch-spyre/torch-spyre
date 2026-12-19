@@ -42,6 +42,7 @@ from torch_spyre._inductor.optimizer.nodes import InputNode
 from torch_spyre._inductor.optimizer.steps import Relayout
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
 from torch_spyre._inductor.padding import is_restickify_op
+from torch_spyre._inductor.scratchpad.boundary_clones import _drained_accesses
 from torch_spyre._inductor.scratchpad.graph_editor import (
     input_clone_view_failure,
     preview_input_clone,
@@ -502,7 +503,6 @@ class BuildPass:
         reads that come after a post-loop drain."""
         # Local import: the allocator imports this module.
         from torch_spyre._inductor.scratchpad.allocator import (
-            _drained_accesses,
             _extend_drained_lifetimes,
         )
 

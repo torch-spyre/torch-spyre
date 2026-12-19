@@ -3014,13 +3014,15 @@ class TestDrainMaterialization(unittest.TestCase):
 
     @classmethod
     def _validate(cls, graph, program=None):
-        from torch_spyre._inductor.scratchpad import allocator as allocator_module
+        from torch_spyre._inductor.scratchpad import (
+            boundary_clones as boundary_clones_module,
+        )
 
         # The validator reads op read/writes, which need an active graph
         # handler (op.get_read_writes -> V.graph.sizevars), exactly as in the
         # production call site inside _prepare_buffers.
         with V.set_graph_handler(graph):
-            return allocator_module.validated_drain_plans(
+            return boundary_clones_module.validated_drain_plans(
                 graph,
                 division_is_fixed=False,
                 program=cls._program(graph) if program is None else program,
@@ -3160,7 +3162,9 @@ class TestDrainMaterialization(unittest.TestCase):
     # ------------------------------------------------------------------
 
     def test_plan_accepts_the_real_carry_graph(self):
-        from torch_spyre._inductor.scratchpad.allocator import DrainPlan
+        from torch_spyre._inductor.scratchpad.boundary_clones import (
+            DrainPlan,
+        )
 
         graph = self._spliced_graph()
         storage, update, record = self._carry_parts(graph)
@@ -3237,7 +3241,9 @@ class TestDrainMaterialization(unittest.TestCase):
         from torch._inductor.dependencies import MemoryDep, ReadWrites
         from torch.utils._ordered_set import OrderedSet
 
-        from torch_spyre._inductor.scratchpad import allocator as allocator_module
+        from torch_spyre._inductor.scratchpad import (
+            boundary_clones as boundary_clones_module,
+        )
 
         graph = self._spliced_graph()
         storage, update, record = self._carry_parts(graph)
@@ -3302,17 +3308,19 @@ class TestDrainMaterialization(unittest.TestCase):
                 graph.graph_outputs.pop()
         with self.subTest("reinterpret output entry"):
             with mock.patch.object(
-                allocator_module, "_is_reinterpret_output_entry", return_value=True
+                boundary_clones_module,
+                "_is_reinterpret_output_entry",
+                return_value=True,
             ):
                 self.assertEqual(self._validate(graph), {})
         with self.subTest("boundary cloning off"):
             with mock.patch.object(
-                allocator_module, "clone_at_graph_boundaries", return_value=False
+                boundary_clones_module, "clone_at_graph_boundaries", return_value=False
             ):
                 self.assertEqual(self._validate(graph), {})
         with self.subTest("fixed division"):
             self.assertEqual(
-                allocator_module.validated_drain_plans(
+                boundary_clones_module.validated_drain_plans(
                     graph, division_is_fixed=True, program=self._program(graph)
                 ),
                 {},
@@ -3325,7 +3333,7 @@ class TestDrainMaterialization(unittest.TestCase):
                 and op is not update
                 and getattr(loop_member_view(op), "loop_group_id", None)
             )
-            real_read_writes = allocator_module.op_read_writes
+            real_read_writes = boundary_clones_module.op_read_writes
             injected = MemoryDep(storage.get_name(), sympy.Integer(0), (), ())
 
             def _forged(op):
@@ -3339,7 +3347,7 @@ class TestDrainMaterialization(unittest.TestCase):
                 return rw
 
             with mock.patch.object(
-                allocator_module, "op_read_writes", side_effect=_forged
+                boundary_clones_module, "op_read_writes", side_effect=_forged
             ):
                 self.assertEqual(self._validate(graph), {})
         with self.subTest("storage has no FX origin in this graph"):
