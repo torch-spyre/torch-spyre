@@ -727,16 +727,18 @@ def generate_sdsc(
 ):
     """Generate SDSC JSON for one OpSpec.
 
-    Returns a 4-tuple ``(sdsc_json, base_symbol_values, affine_strides, symbol_kinds)``:
+    Returns a 4-tuple ``(sdsc_json, symbol_keys, affine_strides, symbol_kinds)``:
     - ``sdsc_json``: the JSON dict to write to ``sdsc_N.json``
-    - ``base_symbol_values``: list of HBM byte offsets registered in ``symbols``
+    - ``symbol_keys``: the dedup key (a tuple, see ``local_symbols``) of each
+      address symbol this SDSC registered, in registration order; its length is
+      the number of values appended to ``symbols``
     - ``affine_strides``: list (parallel to ``sdsc_spec.args``) of per-level
       stride lists.  Each element is a list of dicts, one per loop-nesting level
       (outermost first), where each dict maps ``tiled_sym -> stride_bytes`` for
       that level's tiled symbols.  Used by ``bundle.py`` to emit ``affine.apply``
       ops inside ``scf.for`` loops, with one stride per level mapped to the
       correct loop variable.
-    - ``symbol_kinds``: list of ``SymbolKind`` parallel to ``base_symbol_values``.
+    - ``symbol_kinds``: list of ``SymbolKind`` parallel to ``symbol_keys``.
       Classifies each symbol as a kernel base address, per-core derived
       address, or pool-allocated address.
 
@@ -780,20 +782,22 @@ def generate_sdsc(
     # Keys use explicit namespacing to prevent any possibility of collision:
     #   ("kernel", arg_index)       — raw HBM base for kernel tensor arg_index
     #   ("kernel_slice", arg_index) — sliced base (raw + compile-time offset)
-    #   int addr                    — per-core derived address (c>0 kernel tensors,
-    #                                 always large HBM byte addresses)
+    #   ("kernel_derived", arg_index, addr)
+    #                               — per-core derived address (c>0 kernel tensors)
     #   ("pool", int offset)        — pool-allocated tensor compile-time offset
     #
-    # On the symbolic path, kernel sentinels are arg_index integers (0, 1, 2...).
-    # Keying by ("kernel", arg_index) rather than the sentinel value itself ensures
-    # no collision with pool offset 0 or any future sentinel scheme.
+    # On the symbolic path, kernel sentinels are arg_index integers (0, 1, 2...),
+    # so a per-core address is arg_index + byte offset and two tensors can share
+    # the same integer (e.g. 0 + 1024 == 128 + 896).  Every kernel key therefore
+    # carries arg_index; keying by the bare value would bind one tensor's cores to
+    # another tensor's buffer.
     #
     # NOTE: no cross-SDSC deduplication — each call to offset_as_symbol within
     # this SDSC gets its own sequential ID and appends to symbols.  Two SDSCs
     # that happen to share a base address will emit two separate arith.constant
     # declarations in bundle.mlir.  This keeps symbol IDs contiguous with the
     # symbols list indices: symbols[abs(id)-1] is always the value for id.
-    local_symbols: dict[tuple | int, int] = {}
+    local_symbols: dict[tuple, int] = {}
     # Parallel to local_symbols (insertion order): one SymbolKind per registered symbol.
     local_symbol_kind: list[SymbolKind] = []
 
@@ -815,7 +819,7 @@ def generate_sdsc(
             arg_index=arg_index,
         )
 
-    def offset_as_symbol(s, kind: SymbolKind, key: tuple | int | None = None):
+    def offset_as_symbol(s, kind: SymbolKind, key: tuple | None = None):
         # ``key`` overrides the default lookup key: a derived symbol whose
         # value ``s`` is a placeholder, not an address (a shard box address).
         if key is None:
@@ -828,9 +832,7 @@ def generate_sdsc(
             elif kind.is_shard_kernel:
                 key = ("shard_kernel", kind.arg_index, kind.core_idx)
             else:
-                # kernel_derived: s is a large per-core HBM byte address,
-                # distinct from pool offsets and sentinel values.
-                key = s
+                key = ("kernel_derived", kind.arg_index, s)
         if key not in local_symbols:
             local_symbols[key] = -(symbol_id_offset + len(local_symbols) + 1)
             symbols.append(s)
@@ -1104,7 +1106,7 @@ def generate_sdsc(
             slice_offset_bytes = sum(tensor.offsets.values()) * nb
             tile_offset_bytes = tensor.start_address - tensor.arg_index
             total_slice_offset = tile_offset_bytes + slice_offset_bytes
-            c0_slice_key: tuple | int = (
+            c0_slice_key: tuple = (
                 ("kernel_slice", tensor.arg_index, total_slice_offset)
                 if total_slice_offset > 0
                 else ("kernel", tensor.arg_index)
@@ -1126,7 +1128,7 @@ def generate_sdsc(
                 * nb
             )
             if is_pool_tensor:
-                key: tuple | int = ("pool", addr)
+                key: tuple = ("pool", addr)
             elif c == 0:
                 key = c0_slice_key
             elif addr == core0_addr_lookup:
@@ -1134,8 +1136,7 @@ def generate_sdsc(
                 # derived symbol was registered, reuse the sliced-base key.
                 key = c0_slice_key
             else:
-                # c>0 concrete per-core derived address (bare int key).
-                key = addr
+                key = ("kernel_derived", tensor.arg_index, addr)
             result[f"[{c}, 0, 0]"] = str(local_symbols[key])
         return result
 

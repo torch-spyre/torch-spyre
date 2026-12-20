@@ -147,6 +147,7 @@ them with `PARAMS`, and `pr-review` checks them.
 | `TORCH_SPYRE_TIMING_TRACE=1` | Frontend timing regions as spans in a `torch.profiler` trace |
 | `TORCH_SPYRE_KERNEL_COST_DIR` | Per-kernel cost sidecar: `kernel_cost.<pid>.jsonl`; also runs the cost model quietly |
 | `SPYRE_BACKEND_COMPILE_TIMEOUT_SECONDS` | Seconds allowed for each `dbo-opt` invocation (default 60; non-positive disables) |
+| `SPYRE_BACKEND_PASS_TIMING=1` | Record each `dbo-opt` run and its passes (`--dbo-pass-trace-to`) under `<temp dir>/spyre-pass-timing-<uid>/<pid>-<ns>/` (one dir per process), and add them to the profiler traces that process exports |
 | `TORCH_SPYRE_FRONTEND_ONLY=1` | Stop each compile before the backend compiler; no runnable kernel, measurement only |
 | `TORCH_SPYRE_FFT_DIRECT_MAX` | Largest FFT length run as one direct `(2n, 2n)` matmul (`torch_spyre.ops.fft`); longer lengths use the four-step factorization (default 32768) |
 | `TORCH_SPYRE_FFT_W_CACHE_BYTES` | Byte budget for the cached fp16 DFT matrices (`torch_spyre.ops.fft`); LRU-evicted when exceeded (default: forward+inverse at the direct ceiling) |
@@ -182,8 +183,16 @@ causing silent wrong-code bugs (see issue #2797). Canonical examples of the
 correct pattern: `NameSwapHandler` in `insert_restickify.py`,
 `_SplitOpsHandler`/`_IntermediateOpHandler` in `split_multi_ops.py`.
 
+**Reading `graph.operations`: name the read.**
+During the pre-scheduling pipeline `graph.operations` cannot be iterated or
+indexed. Name the read with a `loop_node` accessor: `flat_view` (leaf ops in
+program order, live), `walk_ops` (each op with its enclosing loops), `all_ops` (a
+generator over the leaves) or `top_level` (the real top-level entries, for code
+that reads the nesting). Edit through the `loop_node` helpers. `len`, `in`,
+`append` and a slice from a `len()` mark still work, for Inductor.
+
 **Loop questions: ask the program model, not positions.**
-The flat order (`graph.operations` in a pass, `all_ops`) is program order, which is
+The flat order (`flat_view`, `all_ops`) is program order, which is
 fine for "does A come before B". It is not execution count or time: do not derive
 how often an op runs, which loops two ops share, or when a buffer is live from
 positions in it. Ask `LoopProgram` in `torch_spyre/_inductor/loop_queries.py`

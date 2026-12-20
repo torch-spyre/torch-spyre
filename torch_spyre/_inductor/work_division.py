@@ -66,6 +66,7 @@ from .pass_utils import (
     SchedNodeArg,
     concretize_expr,
     device_coordinates,
+    indirect_index_entry_syms,
     get_mem_deps_from_rw,
     indirect_store_entry_syms,
     input_layout_for_operation,
@@ -366,6 +367,7 @@ def _qfp8wt_stick_coords(td: TensorDep) -> list[Expr]:
 def adjust_it_space_for_sticks(
     it_space: dict[Symbol, Expr],
     tensor_deps: list[TensorDep],
+    entry_vars: frozenset[Symbol] = frozenset(),
 ) -> tuple[dict[Symbol, Expr], dict[Symbol, int]]:
     """
     Return a copy of it_space with stick variables converted from elements to
@@ -389,6 +391,10 @@ def adjust_it_space_for_sticks(
     ``elems_per_stick`` for the stick-count conversion to stay coherent; that
     is out of scope here. Raises ``Unsupported`` if any tensor's stick dim
     maps to a symbolic iteration variable.
+
+    ``entry_vars`` are an indirect index's stick variables (see
+    :func:`indirect_index_entry_syms`). They keep their element count: each entry
+    is an atomic unit, so a core may own fewer than one stick of the index.
 
     The original it_space is not mutated.
     """
@@ -448,7 +454,10 @@ def adjust_it_space_for_sticks(
             max_elems[stick_var] = elems_per_stick
 
     # Pass 2: adjust each variable once using the maximum.
-    for stick_var, elems_per_stick in max_elems.items():
+    for stick_var, elems_per_stick in list(max_elems.items()):
+        if stick_var in entry_vars:
+            max_elems[stick_var] = 1
+            continue
         # FIXME: here we assume padding to a full stick. It may not always be
         #        the case and we should use a more robust way of computing the
         #        number of sticks
@@ -534,8 +543,11 @@ def make_op_iteration_space(
         # Unlike the stick adjustment below, nothing needs the unpadded extents.
         it_space = adjust_it_space_for_padding(it_space, input_tds, output_td)
 
+    entry_vars = indirect_index_entry_syms(op)
     it_space_adjusted, stick_vars = adjust_it_space_for_sticks(
-        it_space, input_tds + [output_td]
+        it_space,
+        input_tds + [output_td],
+        entry_vars=entry_vars,
     )
 
     return OpIterationSpace(
@@ -1024,18 +1036,13 @@ class CoreDivision:
 def op_axes(op: ComputedBuffer) -> tuple[Axis, ...]:
     """``op``'s iteration variables as axes, in iteration-space order.
 
-    A reduction axis is one that the write of a reduction does not range over.
-    :func:`iteration_space_from_op` builds a reduction's space that way, as the
-    write's ranges followed by the symbols only the reads add, so no device
-    layout is needed to tell the two apart.
+    The reduction axes are those :func:`_reduction_syms` names, as in the solver's
+    :class:`CoreDivisionAndTiling`.
     """
     space = iteration_space_from_op(op)
-    if not isinstance(op.data, Reduction):
-        return tuple(Axis(sym, extent) for sym, extent in space.items())
-    (write,) = op_read_writes(op).writes
+    reductions = _reduction_syms(op, space)
     return tuple(
-        Axis(sym, extent, reduction=sym not in write.ranges)
-        for sym, extent in space.items()
+        Axis(sym, extent, reduction=sym in reductions) for sym, extent in space.items()
     )
 
 
@@ -1380,15 +1387,24 @@ UNTILED = TileSpec()
 
 
 def _reduction_syms(
-    op: Operation, splits: dict[sympy.Symbol, int]
+    op: Operation, syms: Iterable[sympy.Symbol]
 ) -> frozenset[sympy.Symbol]:
-    """Get reduction symbols for an operation."""
+    """Those of ``syms`` that are reduction axes of ``op``: the ones absent from its
+    write index, so that a split on them does not slice the output.
+
+    This is the one rule for a reduction axis. :func:`op_axes`,
+    :func:`_core_division` and :class:`OpSplitSpace` all ask it, and
+    ``splits_by_index_coeff`` divides the scheduler transport the same way. It
+    reads the index, not the op type or the write's ranges: a scatter's entry dim,
+    hidden by its indirect store, is a reduction axis here, and so is an output
+    symbol the write ranges over but whose stride is 0. An op with no indexed write
+    has none.
+    """
     rw = op_read_writes(op)
     write = next((d for d in rw.writes if isinstance(d, MemoryDep)), None)
     if write is None:
         return frozenset()
-    index_syms = write.index.free_symbols
-    return frozenset(set(splits) - index_syms)
+    return frozenset(set(syms) - write.index.free_symbols)
 
 
 def _core_division(
@@ -1687,9 +1703,8 @@ def build_op_split_space(
         context = work_division_context_for_op(op, max_cores)
     except Unsupported:
         return None
-    rw = op_read_writes(op)
-    write = next((d for d in rw.writes if isinstance(d, MemoryDep)), None)
-    if write is None or context is None:
+    has_indexed_write = any(isinstance(d, MemoryDep) for d in op_read_writes(op).writes)
+    if not has_indexed_write or context is None:
         return None
     axes = context.axes
     if tiling is not None:
@@ -1704,7 +1719,7 @@ def build_op_split_space(
     return OpSplitSpace(
         op=op,
         context=context,
-        output_axes=frozenset(a for a in axes if a in write.index.free_symbols),
+        output_axes=frozenset(axes) - _reduction_syms(op, axes),
         factor_domains={axis: context.factor_domain(axis) for axis in axes},
         tiling=tiling,
     )
@@ -3327,7 +3342,10 @@ def _cost_model_divide_op(op: ComputedBuffer, max_cores: int) -> bool:
     it_space = iteration_space_from_op(op)
     it_space = adjust_it_space_for_padding(it_space, input_tds, output_td)
 
-    it_space_adjusted, stick_vars = adjust_it_space_for_sticks(it_space, all_tds)
+    entry_vars = indirect_index_entry_syms(op)
+    it_space_adjusted, stick_vars = adjust_it_space_for_sticks(
+        it_space, all_tds, entry_vars=entry_vars
+    )
 
     # The floors come from the op's own context: unlike the tensor deps above,
     # they see the input layout overrides.

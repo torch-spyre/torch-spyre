@@ -25,6 +25,7 @@ from torch._inductor.virtualized import V
 from torch_spyre._C import DataFormats, ElementArrangement
 from torch_spyre._inductor import config as _spyre_config
 from torch_spyre._inductor.constants import (
+    is_fp32_held_index,
     BATCH_MATMUL_OP,
     CONV2D_DIM_LABELS,
     CONV2D_FWD_OP,
@@ -51,6 +52,7 @@ from torch_spyre._inductor.constants import (
     RESTICKIFY_OP,
     SCAN_OPS,
     SHUFFLE_OP,
+    SPYRE_BITWISE_OPS,
     SPYRE_INT32_OPS,
     SPYRE_I16_TO_FP32_OPS,
     TOPK_OPS,
@@ -1535,6 +1537,12 @@ def _get_data_format(op, device_dtype):
     Native integer add/mul (``addi32toi32`` / ``muli32toi32``) use SENUINT32
     tensor descriptors in the SDSC DDL.
     """
+    # A bitwise op reads raw bits: every 32-bit operand is described as fp32, so
+    # int32 and fp32 inputs and outputs share a binding.
+    if op in SPYRE_BITWISE_OPS:
+        if device_dtype == DataFormats.IEEE_INT32:
+            return DataFormats.IEEE_FP32
+        return device_dtype
     if device_dtype == DataFormats.IEEE_INT32 and op in SPYRE_INT32_OPS:
         return DataFormats.SENUINT32
     return device_dtype
@@ -1543,11 +1551,14 @@ def _get_data_format(op, device_dtype):
 def _get_sdsc_spec_data_format(op, arg_data_format):
     """Return the SDSC compute format for an operation.
 
-    dtype-conversion ops (fp32↔int32), native int32 ops (addi32toi32,
-    muli32toi32) and the int16-word-to-fp32 ops (i16_low24_to_fp32,
-    i16_top3_to_fp32) are bound to IEEE_FP32.  All other ops pass the tensor
-    format through unchanged.
+    Bitwise ops compute in IEEE_FP32, as their tensors are described (see
+    ``_get_data_format``). dtype-conversion ops (fp32↔int32),
+    native int32 ops (addi32toi32, muli32toi32) and the int16-word-to-fp32 ops
+    (i16_low24_to_fp32, i16_top3_to_fp32) are bound to IEEE_FP32.  All other ops
+    pass the tensor format through unchanged.
     """
+    if op in SPYRE_BITWISE_OPS:
+        return _get_data_format(op, arg_data_format)
     if op in (
         FP32TOINT32_OP,
         INT32TOFP32_OP,
@@ -2304,13 +2315,18 @@ def _create_sdsc_tensors(
                 layout_labels,
             )
 
-        # Index tensors carry 32-bit integer indices; re-label as SENUINT32 since
-        # the backend's gather index conversion requires SENUINT32.
-        arg_data_format = (
-            DataFormats.SENUINT32
-            if (has_indirect_access and i in index_tensor_indices)
-            else _get_data_format(op_spec.op, arg.device_dtype)
-        )
+        # Index tensors carry 32-bit integer indices; the backend's index
+        # conversion reads SENUINT32 or IEEE_FP32 (integers held in a float).
+        # Keep fp32 as it is: relabelling it would read the float bits as
+        # integers. An index is int32 on the host (PyTorch refuses a float
+        # one), so its device format alone tells an fp32-held one apart.
+        if has_indirect_access and i in index_tensor_indices:
+            if is_fp32_held_index(None, arg.device_dtype):
+                arg_data_format = DataFormats.IEEE_FP32
+            else:
+                arg_data_format = DataFormats.SENUINT32
+        else:
+            arg_data_format = _get_data_format(op_spec.op, arg.device_dtype)
 
         # allocation keys are mutually exclusive (see TensorArg.allocation
         # docstring in op_spec.py); this chain just reads whichever one is
@@ -3438,7 +3454,7 @@ def compile_op_spec(
     op_spec: OpSpec,
     symbols: list[int],
     symbol_id_offset: int = 0,
-) -> tuple[Any, list[int], list[list[dict]], list[SymbolKind]]:
+) -> tuple[Any, list[tuple], list[list[dict]], list[SymbolKind]]:
     sdsc_spec, symbol_mapping = parse_op_spec(op_spec)
     logger.debug("%s", sdsc_spec)
     # Translate tiled_symbols from OpSpec's per-level inductor symbols (innermost-

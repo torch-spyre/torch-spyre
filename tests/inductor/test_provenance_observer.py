@@ -38,6 +38,7 @@ from torch_spyre._inductor.provenance import (
     reset_provenance_warnings,
 )
 from torch_spyre._inductor.split_multi_ops import _make_intermediate_bufs
+from torch_spyre._inductor.loop_node import flat_view
 
 
 @pytest.fixture
@@ -636,7 +637,7 @@ class TestPipelineWrapping:
                 self.operations = ops
 
         def dropping_gl_pass(graph):
-            for op in graph.operations:
+            for op in flat_view(graph.operations):
                 op.origins = set()
 
         monkeypatch.setattr(

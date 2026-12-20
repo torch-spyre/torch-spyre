@@ -15,6 +15,7 @@
 """Report extracted cost features and keep the latest diagnostic totals."""
 
 import os
+from collections.abc import Sequence
 
 from .cost_model import explain
 from .loop_node import all_ops
@@ -32,11 +33,9 @@ from .cost_features import (
     _device_dims as _device_dims,
     _input_traffic as _input_traffic,
     _loop_features as _loop_features,
-    _tiled_symbols_per_level as _tiled_symbols_per_level,
     _dep_index as _dep_index,
-    _level_loop_vars as _level_loop_vars,
-    _loop_var_advances as _loop_var_advances,
-    _loop_factor_for_index as _loop_factor_for_index,
+    _committed_access as _committed_access,
+    _candidate_loop_factor as _candidate_loop_factor,
     _tiled_flag as _tiled_flag,
     _candidate_tiling as _candidate_tiling,
     _tile_count as _tile_count,
@@ -121,7 +120,7 @@ def _record_last_io(feats: list) -> None:
     }
 
 
-def dump_cost_model(operations: list) -> None:
+def dump_cost_model(operations: Sequence) -> None:
     """Print per-op cost features + predicted latency; no-op unless SPYRE_DUMP_COST.
 
     Treats the whole op list as one bundle (matching full fusion, e.g. softmax);
