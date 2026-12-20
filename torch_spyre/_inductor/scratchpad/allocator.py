@@ -4029,7 +4029,6 @@ class CoOptimizingAllocator(ScratchpadAllocator):
 _PLACEMENT_SOLVERS: dict[str, type[MemoryPlanSolver]] = {
     "bestfit": BestFitLayoutSolver,
     "firstfit": FirstFitLayoutSolver,
-    "simulated_annealing": SimulatedAnnealingLayoutSolver,
 }
 
 
@@ -4038,19 +4037,23 @@ def family_for(solver: str, hardware: Hardware) -> type[MemoryPlanSolver]:
     on ``hardware``. Every family plans for any card today.
 
     ``"cpsat"`` is :class:`OrToolsFamily`, or ``FirstFitLayoutSolver`` when
-    ortools is unavailable; the other names keep their solver classes. Resolved
-    to a class once, when the allocator is selected, so the capabilities the
-    allocator asks of it are the chosen family's. ``ilp_solver_ortools``
-    imports without ortools and leaves ``cp_model`` ``None``; it is imported
-    lazily so every non-cpsat path skips it.
+    ortools is unavailable; ``"simulated_annealing"`` is :class:`SAFamily`; the
+    other names keep their solver classes. Resolved to a class once, when the
+    allocator is selected, so the capabilities the allocator asks of it are the
+    chosen family's. ``ilp_solver_ortools`` imports without ortools and leaves
+    ``cp_model`` ``None``; it is imported lazily so every non-cpsat path skips
+    it.
     """
+    if solver == "simulated_annealing":
+        return SAFamily
     if solver != "cpsat":
         try:
             return _PLACEMENT_SOLVERS[solver]
         except KeyError:
             raise ValueError(
                 f"Invalid layout_solver config option '{solver}'. "
-                f"Valid options are: {', '.join(['cpsat', *_PLACEMENT_SOLVERS])}."
+                "Valid options are: "
+                f"{', '.join(['cpsat', *_PLACEMENT_SOLVERS, 'simulated_annealing'])}."
             )
     from torch_spyre._inductor.optimizer.solver import ilp_solver_ortools
 
@@ -4076,11 +4079,10 @@ def select_allocator() -> ScratchpadAllocator:
     * Without ``co_optimizing_lx_planning``, returns a :class:`ScratchpadAllocator`
       instance that solves for LX placement only.
     * With ``co_optimizing_lx_planning``, returns a :class:`CoOptimizingAllocator`
-      instance. ``"simulated_annealing"`` is served by
-      :class:`SAFamily`, the joint work-division + LX engine.
-      Otherwise a core-division-capable factory (currently only ``"cpsat"``, and
-      only when ortools is available) is used directly; every other factory is
-      placement-only, so co-optimization with it raises ``ValueError``.
+      instance over the core-division-capable family :func:`family_for`
+      resolves (:class:`SAFamily`, or :class:`OrToolsFamily` when ortools is
+      available); every other family is placement-only, so co-optimization
+      with it raises ``ValueError``.
 
     The annealer is deliberately its own engine rather than one class in two
     modes (unlike the cpsat pair, where the same solver simply does less work):
@@ -4107,8 +4109,6 @@ def select_allocator() -> ScratchpadAllocator:
     )
 
     if config.co_optimizing_lx_planning:
-        if config.layout_solver == "simulated_annealing":
-            return CoOptimizingAllocator(layout_planning=SAFamily, size=size)
         if not solver_cls.chooses_core_divisions():
             raise ValueError(
                 f"co_optimizing_lx_planning=True with layout_solver="
@@ -4124,11 +4124,17 @@ def select_allocator() -> ScratchpadAllocator:
         return CoOptimizingAllocator(
             layout_planning=cast(type[CoreDivisionLayoutSolver], solver_cls),
             size=size,
-            post_optimization_passes=post_optimization_passes,
+            # As on main, the annealer's joint solve runs no post passes.
+            post_optimization_passes=(
+                [] if solver_cls is SAFamily else post_optimization_passes
+            ),
         )
 
     return ScratchpadAllocator(
-        layout_planning=solver_cls,
+        # Placement-only annealing keeps its own engine until stage 9.
+        layout_planning=(
+            SimulatedAnnealingLayoutSolver if solver_cls is SAFamily else solver_cls
+        ),
         size=size,
         post_optimization_passes=post_optimization_passes,
     )
@@ -4145,13 +4151,13 @@ def solve_decides_work_division() -> bool:
     """
     if not (config.lx_planning and config.co_optimizing_lx_planning):
         return False
-    if config.layout_solver == "simulated_annealing":
-        return True
-    if config.layout_solver == "cpsat":
-        return family_for("cpsat", target_hardware()).chooses_core_divisions()
-    solver_cls = _PLACEMENT_SOLVERS.get(config.layout_solver)
-    # An unknown solver is select_allocator's error to raise, not this one's.
-    return solver_cls is not None and solver_cls.chooses_core_divisions()
+    try:
+        return family_for(
+            config.layout_solver, target_hardware()
+        ).chooses_core_divisions()
+    except ValueError:
+        # An unknown solver is select_allocator's error to raise, not this one's.
+        return False
 
 
 def allocator_plans_span_overflow(
