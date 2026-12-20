@@ -155,8 +155,9 @@ _SIGLIP_ENCODER_REJECT = (
     "#6556",
     r"Unexpected stick expression",
 )
-_YOLO_BN_FAIL = (
-    "LoopStructureError after insert_restickify_padding: the loop structure is inconsistent, #6487",
+_YOLO_HOISTED_CLONE_FAIL = (
+    "Unsupported identity outside any for_each_tile loop: insert_restickify_padding "
+    "hoists a whole copy of the tiled input out of the loop, #7405",
     InductorError,
 )
 _YOLO_MAXPOOL_FAIL = (
@@ -2218,7 +2219,7 @@ CASES: tuple[Case, ...] = (
         ),
         op="conv",
         dtype=torch.float32,
-        xfail_reason=_YOLO_BN_FAIL,
+        xfail_reason=_YOLO_HOISTED_CLONE_FAIL,
     ),
     Case(
         "yolo26_SPPF",
