@@ -496,20 +496,17 @@ def test_a_resident_intermediate_is_still_free():
 # --------------------------------------------------------------- plumbing
 
 
-def test_predict_by_bundle_applies_the_once_rule(monkeypatch):
+def test_price_bundles_applies_the_once_rule():
     """The graph-level rule has to be reached through the real entry point."""
     bundles = [
         [_reader("C", "buf1", resident={"arg0_1"})],
         [_reader("D", "buf2", resident={"arg0_1"})],
     ]
-    monkeypatch.setattr(
-        cost_model, "group_features_by_bundle", lambda ops, feats: bundles
-    )
     charged_once = sum(
         cost_model.predict_ops(b) for b in charge_boundary_reads_once(bundles)
     )
     charged_twice = sum(cost_model.predict_ops(b) for b in bundles)
-    assert cost_model.predict_by_bundle([], {}) == pytest.approx(charged_once)
+    assert sum(cost_model.price_bundles(bundles)) == pytest.approx(charged_once)
     assert charged_once < charged_twice
 
 
@@ -1032,15 +1029,14 @@ def test_store_symbolic_cost_matches_concrete():
         )
 
 
-def test_store_cost_composes_with_bundle_and_is_reported(monkeypatch):
+def test_store_cost_composes_with_bundle_and_is_reported():
     store = _indirect_store()
     # Store and reduction may coexist in a bundle; only the store is adjusted.
     reduction = _writer("buf9", is_boundary=False, resident=True)
     reduction.is_reduction = True
     bundles = [[store, reduction]]
-    monkeypatch.setattr(cost_model, "group_features_by_bundle", lambda *_: bundles)
-    before = cost_model.predict_by_bundle([], {}, CostParams(store_gbps_per_core=0))
-    after = cost_model.predict_by_bundle([], {}, CostParams())
+    before = sum(cost_model.price_bundles(bundles, CostParams(store_gbps_per_core=0)))
+    after = sum(cost_model.price_bundles(bundles, CostParams()))
     extra = cost_model._store_core_excess_ns([store], CostParams())
     assert after - before == pytest.approx(extra)
     assert f"indirect-store core limit: +{extra / 1000:.2f} us" in cost_model.explain(

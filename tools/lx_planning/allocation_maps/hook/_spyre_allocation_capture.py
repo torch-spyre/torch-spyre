@@ -76,8 +76,8 @@ def _capture_solve(self, solver, graph, *args, **kwargs):
     # Forward every other argument unchanged: the allocator's _solve signature
     # gains keyword-only inputs over time, and this wrapper must not pin it.
     allocation = _ORIGINAL_SOLVE(self, solver, graph, *args, **kwargs)
-    if not self.joint:
-        # Only the co-optimizing (joint) solve is captured.
+    if not graph.divides_later:
+        # Only the co-optimizing solve, which chooses divisions, is captured.
         return allocation
     self._capture_slot_spans = (
         getattr(solver, "_capture_slot_spans", {} if not allocation else None)

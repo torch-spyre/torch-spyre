@@ -191,7 +191,7 @@ import builtins
 import dataclasses
 import itertools
 import math
-from collections.abc import Container, Mapping, Sequence
+from collections.abc import Container, Sequence
 
 import regex
 import sympy
@@ -3664,16 +3664,6 @@ def bundle_members(operations: Sequence, names: Container[str]) -> list[list[str
     return bundles
 
 
-def group_features_by_bundle(
-    operations: Sequence, features_by_buffer: Mapping[str, OpFeatures]
-) -> list[list[OpFeatures]]:
-    """Group caller-supplied per-op features into the bundles ``operations`` will become."""
-    return [
-        [features_by_buffer[name] for name in members]
-        for members in bundle_members(operations, features_by_buffer)
-    ]
-
-
 def charge_boundary_reads_once(bundles: list) -> list:
     """Charge each graph input's clone-in load to the FIRST bundle that reads it.
 
@@ -3733,17 +3723,6 @@ def price_bundles(
         predict_ops(bundle, params)
         for bundle in charge_boundary_reads_once([list(b) for b in bundles])
     ]
-
-
-def predict_by_bundle(
-    operations: Sequence,
-    features_by_buffer: Mapping[str, OpFeatures],
-    params: CostParams | None = None,
-) -> float:
-    """Predicted latency (ns) for ``operations``, scored one bundle at a time."""
-    return sum(
-        price_bundles(group_features_by_bundle(operations, features_by_buffer), params)
-    )
 
 
 def explain(ops: list, params: CostParams | None = None) -> str:

@@ -44,7 +44,7 @@ from torch_spyre._inductor.cost_model import (
     _loop_reread_bytes,
     _op_cols,
     op_from_dict,
-    predict_by_bundle,
+    price_bundles,
     predict_ops,
 )
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
@@ -565,14 +565,11 @@ class SymbolicTiledFeatureTest(TestCase):
             expr.free_symbols, f"the dynamic-shape symbol leaked into the cost: {expr}"
         )
 
-    def test_predict_by_bundle_handles_a_mixed_symbolic_and_concrete_bundle(self):
-        """``predict_by_bundle`` -- the grouping and pricing ``spyre_v1_cost``
-        prices the builder's bundles by -- groups ``operations`` via
-        ``fusion.estimate_bundles`` before any op reaches ``predict_ops``. Real IR
-        operations aren't available from this JSON fixture, so the grouping is
-        stubbed to put one symbolic-tiled op and one concrete op in the SAME
-        bundle -- e.g. an output-tiled matmul fused beside an untiled epilogue --
-        checking the bundle-level dedup/derate logic tolerates the mix.
+    def test_price_bundles_handles_a_mixed_symbolic_and_concrete_bundle(self):
+        """``price_bundles`` -- how ``spyre_v1_cost`` prices the builder's
+        bundles -- given one symbolic-tiled op and one concrete op in the SAME
+        bundle (e.g. an output-tiled matmul fused beside an untiled epilogue)
+        tolerates the mix in its bundle-level dedup/derate logic.
         """
         raw = next(
             (f for _, _, b in _entries() for f in b["features"] if f is not None), None
@@ -590,14 +587,7 @@ class SymbolicTiledFeatureTest(TestCase):
             # not about.
             args=[dataclasses.replace(a, name=f"sym_{a.name}") for a in symbolic.args],
         )
-        features_by_buffer = {concrete.name: concrete, symbolic.name: symbolic}
-        fake_ops = [concrete, symbolic]  # group_features_by_bundle only reads `.name`
-        with patch(
-            "torch_spyre._inductor.fusion.estimate_bundles", return_value=[fake_ops]
-        ):
-            expr = sympy.sympify(
-                predict_by_bundle(fake_ops, features_by_buffer, self._params())
-            )
+        expr = sympy.sympify(sum(price_bundles([[concrete, symbolic]], self._params())))
         self.assertFalse(
             self._leaked_symbols(expr),
             "a non-residency symbol leaked into the bundle-level cost",
@@ -793,7 +783,7 @@ class SymbolicMatmulSplitCostTest(TestCase):
         """The counterfactual that makes the two tests above load-bearing.
 
         This is the state a failed extraction leaves behind -- ``is_matmul`` with no
-        operand bytes. ``_matmul_ns_upstream`` raises, and since ``predict_by_bundle``
+        operand bytes. ``_matmul_ns_upstream`` raises, and since the objective
         sums over every bundle, ONE such op drops the objective for the whole graph.
         """
         lost = dataclasses.replace(
