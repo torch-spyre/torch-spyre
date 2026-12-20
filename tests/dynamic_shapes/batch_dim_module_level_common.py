@@ -2150,7 +2150,6 @@ CASES: tuple[Case, ...] = (
         ),
         op="norm",
         dtype=torch.float32,
-        xfail_reason=_YOLO_BN_FAIL,
     ),
     Case(
         "yolo26_SiLU",
