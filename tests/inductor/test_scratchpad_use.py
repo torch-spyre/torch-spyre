@@ -1741,79 +1741,70 @@ class TestCpsatFallbackWarning(unittest.TestCase):
 
 
 class TestInplaceEdgeGate(unittest.TestCase):
-    """Unit tests for ``ScratchpadAllocator._inplace_edge_ok``, the sole predicate
-    defining a legal in-place edge (shared by the normal producer path and the
-    graph-input clone reverse-parent path, issue #3212)."""
+    """Unit tests for ``BuildPass._in_place_edge_ok``, the predicate behind every
+    in-place edge the build adds (an op output's and the graph-input clone's
+    reverse-parent edge, issue #3212)."""
 
-    def _base_kwargs(self) -> dict:
-        layout = ("device-layout-sentinel",)
-        return dict(
-            child_pointwise_inputs=["p"],
-            parent_name="p",
-            child_size_per_core=128,
-            parent_size_per_core=128,
-            child_device_layout=layout,
-            parent_device_layout=layout,
-            child_start=5,
-            parent_end=5,
-            child_core_div_mismatch=False,
-        )
+    @staticmethod
+    def _ok(
+        *,
+        reads=("p",),
+        parent_size=128,
+        parent_layout="layout",
+        mismatch=False,
+        fixed=True,
+        ranges=None,
+        live_ranges=None,
+    ) -> bool:
+        """Whether child ``c`` (128 bytes per core, born at tick 5) may take
+        ``p``'s slot; ``p`` dies at tick 5 unless ``ranges`` says otherwise."""
+        from torch_spyre._inductor.optimizer.builder import BuildPass
 
-    def test_all_conditions_met(self):
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-
-        self.assertTrue(ScratchpadAllocator._inplace_edge_ok(**self._base_kwargs()))
-
-    def test_each_condition_blocks_edge(self):
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-
-        # Each entry flips exactly one of the five conditions to failing.
-        for label, overrides in {
-            "parent not a pointwise input": {"child_pointwise_inputs": []},
-            "per-core size mismatch": {"parent_size_per_core": 127},
-            "device-layout mismatch": {"parent_device_layout": ("other",)},
-            "not single handoff tick": {"parent_end": 4},
-            "child core-division mismatch": {"child_core_div_mismatch": True},
-        }.items():
-            with self.subTest(label):
-                kwargs = self._base_kwargs()
-                kwargs.update(overrides)
-                self.assertFalse(
-                    ScratchpadAllocator._inplace_edge_ok(**kwargs),
-                    f"edge should be forbidden when: {label}",
-                )
-
-    def test_division_invariant_defers_size_and_core_div(self):
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-
-        # Under division_invariant (the co-optimizing path), the per-core size match
-        # and core-division check are deferred to the solver, so a mismatch there is
-        # ignored -- but the division-invariant preconditions still gate.
-        self.assertTrue(
-            ScratchpadAllocator._inplace_edge_ok(
-                **{
-                    **self._base_kwargs(),
-                    "parent_size_per_core": 999,
-                    "child_core_div_mismatch": True,
-                    "division_invariant": True,
-                }
+        layouts = {"c": "layout", "p": parent_layout}
+        ranges = ranges or {"p": (2, 6), "c": (5, 8)}
+        build = object.__new__(BuildPass)
+        build.fixed = fixed
+        build.lowering = SimpleNamespace(
+            get_buffer=lambda name: SimpleNamespace(
+                layout=SimpleNamespace(device_layout=layouts[name])
             )
         )
+        build.handoff_ranges = ranges
+        build.live_ranges = live_ranges or ranges
+        build.nodes = {"p": SimpleNamespace(size=parent_size)}
+        build.mem_usage = {"c": {"core_div_mismatch": mismatch}}
+        child = SimpleNamespace(name="c", size=128)
+        return build._in_place_edge_ok(child, list(reads), "p")
+
+    def test_all_conditions_met(self):
+        self.assertTrue(self._ok())
+
+    def test_each_condition_blocks_edge(self):
+        # Each entry flips exactly one of the five conditions to failing.
+        for label, overrides in {
+            "parent not a pointwise input": {"reads": ()},
+            "per-core size mismatch": {"parent_size": 127},
+            "device-layout mismatch": {"parent_layout": "other"},
+            "not single handoff tick": {"ranges": {"p": (2, 5), "c": (5, 8)}},
+            "child core-division mismatch": {"mismatch": True},
+        }.items():
+            with self.subTest(label):
+                self.assertFalse(
+                    self._ok(**overrides), f"edge should be forbidden when: {label}"
+                )
+
+    def test_joint_build_defers_size_and_core_div(self):
+        # The joint planner checks the per-core size match and the core-division
+        # gate against the division it chooses, so a mismatch there is ignored
+        # -- but the division-invariant preconditions still gate.
+        self.assertTrue(self._ok(parent_size=999, mismatch=True, fixed=False))
         for overrides in (
-            {"child_pointwise_inputs": []},
-            {"parent_device_layout": ("other",)},
-            {"parent_end": 4},
+            {"reads": ()},
+            {"parent_layout": "other"},
+            {"ranges": {"p": (2, 5), "c": (5, 8)}},
         ):
             with self.subTest(str(overrides)):
-                self.assertFalse(
-                    ScratchpadAllocator._inplace_edge_ok(
-                        **{
-                            **self._base_kwargs(),
-                            **overrides,
-                            "division_invariant": True,
-                        }
-                    )
-                )
+                self.assertFalse(self._ok(**overrides, fixed=False))
 
     def test_counted_loop_lifetimes_block_handoff(self):
         """A buffer kept live across a counted loop cannot hand off in place.
@@ -1821,25 +1812,19 @@ class TestInplaceEdgeGate(unittest.TestCase):
         The parent's last use and the child's first use abut at tick 5, but a
         loop-widened parent end or child start moves one of them off that tick.
         """
-        from torch_spyre._inductor.scratchpad.allocator import (
-            ScratchpadAllocator,
-            _handoff_child_start,
-            _handoff_parent_end,
-        )
-
         # Parent uses [2, 5], child uses [5, 7]: (start, exclusive end) pairs.
-        for label, live_ranges, expected in (
+        for label, ranges, expected in (
             ("not widened", {"p": (2, 6), "c": (5, 8)}, True),
             ("parent live through the loop", {"p": (2, 9), "c": (5, 8)}, False),
             ("child widened to the loop start", {"p": (2, 6), "c": (0, 8)}, False),
         ):
             with self.subTest(label):
-                kwargs = {
-                    **self._base_kwargs(),
-                    "child_start": _handoff_child_start("c", live_ranges),
-                    "parent_end": _handoff_parent_end("p", live_ranges),
-                }
-                self.assertIs(ScratchpadAllocator._inplace_edge_ok(**kwargs), expected)
+                self.assertIs(self._ok(ranges=ranges), expected)
+
+    def test_drain_extension_blocks_handoff(self):
+        """A parent whose drain keeps it live to the graph exit hands off nothing,
+        though its accesses abut the child's."""
+        self.assertFalse(self._ok(live_ranges={"p": (2, 12), "c": (5, 8)}))
 
 
 class TestInPlaceMutationCoOptimizing(BaseTestScratchpadUsage):
@@ -2009,10 +1994,10 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
 
     @unittest.skipUnless(_HAS_ORTOOLS, "co-optimizing path needs ortools")
     def test_division_invariant_edges_respect_per_input_pointwise(self):
-        """The joint build's ``_in_place_candidates`` routes through
-        ``_inplace_edge_ok(division_invariant=True)``, so every in-place parent it
-        returns is a pointwise-eligible read of the child's op -- the per-input
-        check the loop previously omitted (#3212 follow-up).
+        """The joint build's ``_in_place_parents`` gates every parent by
+        ``_in_place_edge_ok``, so each in-place parent it returns is a
+        pointwise-eligible read of the child's op -- the per-input check the
+        loop previously omitted (#3212 follow-up).
 
         Invariant guard: an input read at a different index than the output write
         must never be offered as an in-place parent pre-solver. The assertion locks
@@ -2033,24 +2018,21 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         violations: list[str] = []
         edge_count = [0]
         called = [False]
-        orig = BuildPass._in_place_candidates
+        orig = BuildPass._in_place_parents
 
-        def spy(self):
-            result = orig(self)
+        def spy(self, box, op, op_inputs):
+            parents = orig(self, box, op, op_inputs)
             called[0] = True
-            op_by_name = {op.name: op for op in flat_view(self.lowering.operations)}
-            for buf_name, parents in result.items():
-                op = op_by_name.get(buf_name)
-                if op is None:
-                    continue
-                eligible = self.planner._op_inputs_good_for_lx_inplace(op)
-                for parent in parents:
-                    edge_count[0] += 1
-                    if parent not in eligible:
-                        violations.append(f"{buf_name} -> {parent}")
-            return result
+            eligible = (
+                [] if op is None else self.planner._op_inputs_good_for_lx_inplace(op)
+            )
+            for parent in parents:
+                edge_count[0] += 1
+                if parent not in eligible:
+                    violations.append(f"{box.name} -> {parent}")
+            return parents
 
-        with patch.object(BuildPass, "_in_place_candidates", spy):
+        with patch.object(BuildPass, "_in_place_parents", spy):
             with ts_inductor_config.patch(
                 lx_planning=True,
                 layout_solver="cpsat",
@@ -2059,7 +2041,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
             ):
                 torch.compile(fn, fullgraph=True)(x)
 
-        self.assertTrue(called[0], "BuildPass._in_place_candidates was not called")
+        self.assertTrue(called[0], "BuildPass._in_place_parents was not called")
         self.assertFalse(
             violations,
             f"in-place parents that are not pointwise-eligible reads: {violations}",

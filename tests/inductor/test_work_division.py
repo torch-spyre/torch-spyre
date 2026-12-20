@@ -4600,6 +4600,13 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                     allocator, "_cd_parent_relayouts", side_effect=lambda *a, **k: {}
                 )
             )
+            # The gate under test is the carry read's, so no op reuses a slot in
+            # place.
+            stack.enter_context(
+                patch.object(
+                    allocator, "_op_inputs_good_for_lx_inplace", return_value=[]
+                )
+            )
             stack.enter_context(patch.object(apply_plan_module, "_set_one_allocation"))
             editor_cls = stack.enter_context(
                 patch.object(apply_plan_module, "GraphEditor")
@@ -4624,7 +4631,6 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                 graph,
                 program=program,
                 planner=allocator,
-                in_place={},
                 division_map=allocator_module._DivisionMap(divisions, set()),
             )
             solver = allocator.layout_planning(built)

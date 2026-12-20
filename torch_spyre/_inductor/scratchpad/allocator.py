@@ -239,19 +239,6 @@ _LX_TRACKER_CAPACITY_BYTES = (
 _LX_ALLOCATION_GRANULARITY_BYTES = SPYRE_LX_ALLOCATION_GRANULARITY_BYTES
 
 
-def _handoff_child_start(name: str, live_ranges: Mapping[str, tuple[int, int]]) -> int:
-    """The tick ``name`` is born at as an in-place child: the first tick of its
-    lifetime ``live_ranges[name]``, a loop's start when a loop widens it."""
-    return live_ranges[name][0]
-
-
-def _handoff_parent_end(name: str, live_ranges: Mapping[str, tuple[int, int]]) -> int:
-    """The tick ``name`` dies at as an in-place parent: the inclusive last tick of
-    its lifetime ``live_ranges[name]`` (whose end is exclusive), a loop's end when
-    a loop widens it."""
-    return live_ranges[name][1] - 1
-
-
 def _mutation_target_names(graph: GraphLowering) -> set[str]:
     return {
         op.layout.target.get_name()
@@ -1755,59 +1742,6 @@ class ScratchpadAllocator:
             not write_partial
             and write_representable
             and write_view.same_partition(read_view)
-        )
-
-    @staticmethod
-    def _inplace_edge_ok(
-        *,
-        child_pointwise_inputs: list[str],
-        parent_name: str,
-        child_device_layout: Any,
-        parent_device_layout: Any,
-        child_start: int,
-        parent_end: int,
-        child_size_per_core: Optional[int] = None,
-        parent_size_per_core: Optional[int] = None,
-        child_core_div_mismatch: bool = False,
-        division_invariant: bool = False,
-    ) -> bool:
-        """Whether ``parent_name`` may be reused in place by the child buffer.
-
-        The child (which writes at ``child_start``) reuses the parent's storage,
-        so the parent must die exactly as the child is born. The conditions:
-
-        - the parent is a pointwise-eligible read input of the child;
-        - matching device layout (so the storage can alias);
-        - single handoff tick (``parent_end == child_start``: the same op that reads
-          the parent as its last use writes the child), the invariant the solvers'
-          in-place relaxation relies on (see ``_check_in_place_relationships``).
-          Callers pass the ticks of each buffer's lifetime, loops included
-          (``_handoff_child_start`` / ``_handoff_parent_end`` over
-          :func:`buffer_lifetimes`), so a buffer kept live across a loop never
-          qualifies;
-        - matching per-core footprint and no core-division mismatch on the child.
-
-        With ``division_invariant`` the last condition (per-core size + core-div) is
-        skipped: those depend on a core division the joint solver has not chosen
-        yet, so it enforces them itself (``eff_size`` equality + the
-        ``division_pairs`` gate). Only the first three (division-invariant)
-        preconditions are checked.
-
-        This is the sole definition of a legal in-place edge, for both paths of
-        :class:`BuildPass` (``_in_place_candidates`` and the input clone's
-        reverse-parent edge), so they cannot drift.
-        """
-        base_ok = (
-            parent_name in child_pointwise_inputs
-            and child_device_layout == parent_device_layout
-            and parent_end == child_start
-        )
-        if division_invariant:
-            return base_ok
-        return (
-            base_ok
-            and child_size_per_core == parent_size_per_core
-            and not child_core_div_mismatch
         )
 
     @property

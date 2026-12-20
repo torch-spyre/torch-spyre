@@ -393,7 +393,7 @@ class ReferencePermutationBasedLayoutSolver:
                     # Single-tick handoff: a valid in-place pair overlaps at
                     # exactly one tick, the child's first. The in-place
                     # candidates upstream enforce it
-                    # (``BuildPass._in_place_candidates``), and
+                    # (``BuildPass._in_place_edge_ok``), and
                     # ``_check_in_place_relationships`` re-checks it. The
                     # native packer relies on it and rejects a violation here,
                     # so the oracle must reject the same plans.

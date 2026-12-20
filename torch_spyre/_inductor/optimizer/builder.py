@@ -610,13 +610,11 @@ class Builder:
         planner: "ScratchpadAllocator",
         division_map: "_DivisionMap | None" = None,
         menus: Mapping[str, tuple["TileSpec", ...]] | None = None,
-        in_place: Mapping[str, list[str]] | None = None,
     ) -> SpyreOptimizationGraph:
         """One build of :meth:`build` over fixed menus: ``division_map`` each
         op's division menu (none on the placement path, whose divisions are
-        committed), ``menus`` the span-overflow tilings of the ops that have
-        them, and ``in_place``, when given, the in-place candidates of each op
-        output in place of the ones the build finds.
+        committed), and ``menus`` the span-overflow tilings of the ops that
+        have them.
 
         ``planner`` supplies the solver family's choices, the validated drain
         plans and the per-core LX budget.
@@ -625,7 +623,7 @@ class Builder:
         build = BuildPass(
             self.hardware, lowering, program, planner, division_map, menus or {}
         )
-        return build.run(in_place)
+        return build.run()
 
 
 class BuildPass:
@@ -678,20 +676,14 @@ class BuildPass:
         # Only a clone that may reside is listed.
         self.last_consumer_clones: dict[str, list[str]] = {}
 
-    def run(
-        self, in_place: Mapping[str, list[str]] | None = None
-    ) -> SpyreOptimizationGraph:
-        """The lowering's optimization graph, holding every box joined by its
-        reads, then the relayout copies the solve may fire. ``in_place``
-        replaces the in-place candidates the build finds
-        (:meth:`_in_place_candidates`)."""
+    def run(self) -> SpyreOptimizationGraph:
+        """The graph: every box, joined by its reads, then the relayout copies
+        the solve may fire."""
         self.add_boxes()
-        if in_place is None:
-            in_place = self._in_place_candidates()
         built = {box.name for box in self.boxes}
         for name, info in self.mem_usage.items():
             if name in built:
-                self._connect(name, info["op_inputs"], in_place.get(name, []))
+                self._connect(name, info["op_inputs"])
         add_relayout_copies(self.boxes, self.planner.size)
         graph = self.graph
         graph.boxes, graph.capacity = self.boxes, self.planner.size
@@ -744,8 +736,8 @@ class BuildPass:
             if self.fixed
             else flat_served_reads(self.uses_by_buffer)
         )
-        # The in-place candidates' handoff ticks: before any drain extension,
-        # which _set_in_place rechecks against.
+        # The handoff ticks before any drain extension: an in-place edge must
+        # abut over these and over the extended ones (_in_place_edge_ok).
         self.handoff_ranges = buffer_lifetimes(self.program)
         self.live_ranges = dict(self.handoff_ranges)
         # A planned drain is a new post-solve op that reads the carry storage
@@ -1050,9 +1042,7 @@ class BuildPass:
         ):
             box.division_space = self.planner._division_space(op, readers)
 
-    def _connect(
-        self, name: str, op_inputs: list[str], in_place_candidates: list[str]
-    ) -> None:
+    def _connect(self, name: str, op_inputs: list[str]) -> None:
         """Join ``name``'s box to the boxes it reads: its reads in order (the
         drained ones flagged), then the carry storages a carry update or read
         reaches through an alias; per read the division pairs the residency gate
@@ -1061,7 +1051,7 @@ class BuildPass:
         box, op = self.nodes[name], self.op_by_name.get(name)
         if self.fixed:
             connect_reads(box, op_inputs, self.nodes)
-            self._set_in_place(box, op, in_place_candidates)
+            set_in_place(box, self._in_place_parents(box, op, op_inputs))
             return
         drained = {
             parent
@@ -1077,7 +1067,7 @@ class BuildPass:
         set_division_pairs(box, pairs)
         set_residency(box, relations)
         self._set_relayouts(box, op, parent_proj, carry_storages, pairs)
-        self._set_in_place(box, op, in_place_candidates)
+        set_in_place(box, self._in_place_parents(box, op, op_inputs))
         self._set_tile_facts(box, op)
 
     def _division_pairs(
@@ -1218,126 +1208,77 @@ class BuildPass:
             ),
         )
 
-    def _set_in_place(self, box: Box, op: Any, candidates: list[str]) -> None:
-        """The parents whose LX slot ``box`` may take in place, in order."""
-        # Local import: the allocator imports this module.
-        from torch_spyre._inductor.scratchpad.allocator import (
-            _handoff_child_start,
-            _handoff_parent_end,
-        )
+    def _in_place_parents(self, box: Box, op: Any, op_inputs: list[str]) -> list[str]:
+        """The parents whose LX slot ``box`` may take in place, in order: the op
+        outputs among ``op_inputs``, then each input clone ``box``'s op is the
+        last reader of (the reverse-parent edge, #3212), each kept when
+        :meth:`_in_place_edge_ok`. The one in-place decision, for both planners.
 
-        name, live_ranges, lowering = box.name, self.live_ranges, self.lowering
-        # Drain plans can extend a parent's lifetime after the in-place
-        # candidates were computed. Recheck adjacency with the same final
-        # bounds handed to the solver so stale handoffs cannot reach it.
-        parents = [
-            parent
-            for parent in candidates
-            if _handoff_parent_end(parent, live_ranges)
-            == _handoff_child_start(name, live_ranges)
-        ]
-        # Reverse-parent edge (#3212): when this op is an input clone's last
-        # reader, let it reuse the clone's LX slot in place. The gate is
-        # _inplace_edge_ok's: pointwise child reading the clone, matching
-        # device layout, single tick (guaranteed by "last reader"), and on the
-        # placement path matching per-core size and no core-division mismatch.
-        # The joint solver enforces those two itself and also gates the merge
-        # on the read's division pairs. Multi-output ops carry a
-        # MultiOutputLayout with no single device_layout and cannot alias one
-        # clone, so they are skipped.
-        out_layout = lowering.get_buffer(name).layout
-        for clone_name in self.last_consumer_clones.get(name, []):
-            if clone_name in parents:
-                continue
-            clone_layout = lowering.get_buffer(clone_name).layout
-            if (
-                op is None
-                or not hasattr(out_layout, "device_layout")
-                or not hasattr(clone_layout, "device_layout")
-            ):
-                continue
-            if self.planner._inplace_edge_ok(
-                child_pointwise_inputs=self.planner._op_inputs_good_for_lx_inplace(op),
-                parent_name=clone_name,
-                child_device_layout=out_layout.device_layout,
-                parent_device_layout=clone_layout.device_layout,
-                child_start=_handoff_child_start(name, live_ranges),
-                parent_end=_handoff_parent_end(clone_name, live_ranges),
-                child_size_per_core=box.size,
-                parent_size_per_core=self.nodes[clone_name].size,
-                child_core_div_mismatch=self.mem_usage[name].get(
-                    "core_div_mismatch", False
-                ),
-                division_invariant=not self.fixed,
-            ):
-                parents.append(clone_name)
-        set_in_place(box, parents)
-
-    def _in_place_candidates(self) -> dict[str, list[str]]:
-        """In-place reuse candidates: ``buf -> [inputs whose slot it may take]``,
-        by :meth:`ScratchpadAllocator._inplace_edge_ok` over the handoff ticks
-        before any drain extension.
-
-        The joint planner keeps only the *division-invariant* preconditions
-        here: the per-core size match and core-division compatibility depend
-        on the division the solver has not yet chosen, so it enforces them
-        itself (``eff_size`` equality + the ``division_pairs`` gate). On the
-        placement path only buffers that may actually reside are considered on
-        either side of the pair: a barred buffer has no LX slot to hand over or
-        inherit, and two unsized (-1) sentinels would match each other on size.
+        On the placement path an op-output pair needs both ends allowed to
+        reside: a barred buffer has no LX slot to hand over or inherit. Only a
+        clone that may reside is listed (``last_consumer_clones``).
         """
-        # Local import: the allocator imports this module.
-        from torch_spyre._inductor.scratchpad.allocator import (
-            _handoff_child_start,
-            _handoff_parent_end,
+        if op is None:
+            return []
+        # For a non-tagged Pointwise op these drop a read at a different index
+        # than the output write, which must not be aliased over the output.
+        reads = self.planner._op_inputs_good_for_lx_inplace(op)
+        if not reads:
+            return []
+        reasons = self.residency_by_buf
+        outputs = (
+            []
+            if self.fixed and reasons.get(box.name) is not None
+            else [
+                parent
+                for parent in op_inputs
+                # Graph inputs and constants are no op output.
+                if parent in self.mem_usage
+                and self.uses_by_buffer.get(parent)
+                and not (self.fixed and reasons.get(parent) is not None)
+            ]
         )
+        return [
+            parent
+            for parent in (*outputs, *self.last_consumer_clones.get(box.name, ()))
+            if self._in_place_edge_ok(box, reads, parent)
+        ]
 
-        planner, lowering, ranges = self.planner, self.lowering, self.handoff_ranges
-        uses, reasons = self.uses_by_buffer, self.residency_by_buf
-        pointwise = {
-            op.name: planner._op_inputs_good_for_lx_inplace(op) for op in self.flat_ops
-        }
-        candidates: dict[str, list[str]] = {}
-        for name, info in self.mem_usage.items():
-            candidates[name] = []
-            if not pointwise.get(name):
-                continue
-            if self.fixed and (reasons.get(name) is not None or not uses.get(name)):
-                continue
-            # Unplaceable producers (e.g. a ``MultiOutputLayout`` tuple op like
-            # max-with-indices) carry no ``device_layout``: their storage cannot
-            # alias an input.
-            out_layout = lowering.get_buffer(name).layout
-            if not hasattr(out_layout, "device_layout"):
-                continue
-            for parent in info["op_inputs"]:
-                # Graph inputs and constants are not op outputs, so they are no
-                # candidate here; an input clone's reuse is _set_in_place's
-                # reverse-parent edge.
-                if parent not in self.mem_usage or not uses[parent]:
-                    continue
-                if self.fixed and reasons.get(parent) is not None:
-                    continue
-                in_layout = lowering.get_buffer(parent).layout
-                if not hasattr(in_layout, "device_layout"):
-                    continue
-                # For a non-tagged Pointwise op the pointwise inputs drop a
-                # read at a different index than the output write, which must
-                # not be aliased over the output.
-                if planner._inplace_edge_ok(
-                    child_pointwise_inputs=pointwise[name],
-                    parent_name=parent,
-                    child_device_layout=out_layout.device_layout,
-                    parent_device_layout=in_layout.device_layout,
-                    child_start=_handoff_child_start(name, ranges),
-                    parent_end=_handoff_parent_end(parent, ranges),
-                    child_size_per_core=info.get("size_per_core"),
-                    parent_size_per_core=self.mem_usage[parent].get("size_per_core"),
-                    child_core_div_mismatch=info.get("core_div_mismatch", False),
-                    division_invariant=not self.fixed,
-                ):
-                    candidates[name].append(parent)
-        return candidates
+    def _in_place_edge_ok(self, box: Box, reads: list[str], parent: str) -> bool:
+        """Whether ``box`` may reuse ``parent``'s storage in place:
+
+        - ``parent`` is one of ``reads``, its op's in-place-eligible reads;
+        - both have a device layout, the same one, so the storage can alias;
+        - the parent dies on the tick ``box`` is born, over each buffer's
+          lifetime loops included (so a buffer kept live across a loop never
+          qualifies), both before and after the drain extension: the single
+          handoff tick the solvers' in-place relaxation relies on (see
+          ``_check_in_place_relationships``);
+        - on the placement path, the same per-core footprint and no
+          core-division mismatch on ``box``. The joint solver checks those
+          against the division it chooses (``eff_size`` equality and the
+          ``division_pairs`` gate).
+        """
+        # Multi-output ops carry a MultiOutputLayout with no device_layout.
+        out_layout = self.lowering.get_buffer(box.name).layout
+        in_layout = self.lowering.get_buffer(parent).layout
+        if not (
+            parent in reads
+            and hasattr(out_layout, "device_layout")
+            and hasattr(in_layout, "device_layout")
+            and out_layout.device_layout == in_layout.device_layout
+        ):
+            return False
+        # A lifetime's end is exclusive: the parent's last tick is end - 1.
+        if any(
+            ranges[parent][1] - 1 != ranges[box.name][0]
+            for ranges in (self.handoff_ranges, self.live_ranges)
+        ):
+            return False
+        return not self.fixed or (
+            box.size == self.nodes[parent].size
+            and not self.mem_usage[box.name].get("core_div_mismatch", False)
+        )
 
     def _set_tile_facts(self, box: Box, op: Any) -> None:
         """An uneven tiling's per-tile bytes and padded extents, and the tile

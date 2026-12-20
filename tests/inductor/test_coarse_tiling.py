@@ -9125,7 +9125,10 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
                 {},
             )
             built = build.run().boxes
-            self.assertEqual(build._in_place_candidates()["reader"], ["carry"])
+        # Before the drain extension the carry dies as the reader is born.
+        self.assertEqual(
+            build.handoff_ranges["carry"][1] - 1, build.handoff_ranges["reader"][0]
+        )
 
         # Before the fix this raises: carry.end_time=4 != reader.start_time+1=3.
         _check_in_place_relationships(built)
@@ -9175,7 +9178,6 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
                 graph,
                 program=program,
                 planner=allocator,
-                in_place=None,
                 division_map=SimpleNamespace(divisions={}),
             )
 
@@ -10293,6 +10295,24 @@ class TestHoistedInputClone(unittest.TestCase):
     the decline cases and the push call shape.
     """
 
+    @staticmethod
+    def _reverse_parent_edge(live_ranges, reader):
+        """Whether ``reader`` may take input clone ``x``'s slot in place: the
+        build's edge gate, with matching layouts and per-core sizes."""
+        from torch_spyre._inductor.optimizer.builder import BuildPass
+
+        layout = SimpleNamespace(device_layout=object())
+        build = object.__new__(BuildPass)
+        build.fixed = True
+        build.lowering = SimpleNamespace(
+            get_buffer=lambda name: SimpleNamespace(layout=layout)
+        )
+        build.handoff_ranges = build.live_ranges = live_ranges
+        build.nodes = {"x": SimpleNamespace(size=2048)}
+        build.mem_usage = {reader: {}}
+        child = SimpleNamespace(name=reader, size=2048)
+        return build._in_place_edge_ok(child, ["x"], "x")
+
     def _graph(self, ops):
         return SimpleNamespace(operations=list(ops))
 
@@ -10989,11 +11009,6 @@ class TestHoistedInputClone(unittest.TestCase):
         from torch_spyre._inductor import loop_queries as loop_queries_module
         from torch_spyre._inductor.loop_queries import LoopProgram
         from torch_spyre._inductor.scratchpad import utils as utils_module
-        from torch_spyre._inductor.scratchpad.allocator import (
-            ScratchpadAllocator,
-            _handoff_child_start,
-            _handoff_parent_end,
-        )
         from torch_spyre._inductor.scratchpad.boundary_clones import (
             _hoisted_input_clone_entry,
         )
@@ -11003,7 +11018,6 @@ class TestHoistedInputClone(unittest.TestCase):
         def ns(*names):  # dep sets, unioned by the program's read_writes
             return {dep(n) for n in names}
 
-        layout = object()
         for shape, tail_reads_x in (
             ("x read by the loop's last op", True),
             ("MoE F1: loop ends with the acc add", False),
@@ -11040,16 +11054,7 @@ class TestHoistedInputClone(unittest.TestCase):
                     uses = program.uses("x")
                     live_ranges = utils_module.buffer_lifetimes(program)
                 last_reader = ops[uses[-1]]
-                edge = ScratchpadAllocator._inplace_edge_ok(
-                    child_pointwise_inputs=["x"],
-                    parent_name="x",
-                    child_device_layout=layout,
-                    parent_device_layout=layout,
-                    child_start=_handoff_child_start(last_reader.name, live_ranges),
-                    parent_end=_handoff_parent_end("x", live_ranges),
-                    child_size_per_core=2048,
-                    parent_size_per_core=2048,
-                )
+                edge = self._reverse_parent_edge(live_ranges, last_reader.name)
                 users = [gate, tail] if tail_reads_x else [gate]
                 self.assertEqual(edge, tail_reads_x)
                 # Only a legal edge can be merged by a solve.
@@ -11087,18 +11092,12 @@ class TestHoistedInputClone(unittest.TestCase):
         from torch_spyre._inductor import loop_queries as loop_queries_module
         from torch_spyre._inductor.loop_queries import LoopProgram
         from torch_spyre._inductor.scratchpad import utils as utils_module
-        from torch_spyre._inductor.scratchpad.allocator import (
-            ScratchpadAllocator,
-            _handoff_child_start,
-            _handoff_parent_end,
-        )
 
         dep = namedtuple("dep", ["name"])
 
         def ns(*names):
             return {dep(n) for n in names}
 
-        layout = object()
         for shape, tail_reads_x, reader, want_edge in (
             ("x read by the loop's last op", True, "tail", True),
             ("x's range reaches past its last read", False, "gate", False),
@@ -11137,20 +11136,10 @@ class TestHoistedInputClone(unittest.TestCase):
                     live_ranges = utils_module.buffer_lifetimes(program)
                 self.assertEqual(ops[uses[-1]].name, reader)
                 self.assertEqual(live_ranges["x"], (1, 4))
-                parent_end = _handoff_parent_end("x", live_ranges)
-                child_start = _handoff_child_start(reader, live_ranges)
-                self.assertEqual(parent_end, 3)
-                self.assertEqual(child_start, uses[-1])
-                edge = ScratchpadAllocator._inplace_edge_ok(
-                    child_pointwise_inputs=["x"],
-                    parent_name="x",
-                    child_device_layout=layout,
-                    parent_device_layout=layout,
-                    child_start=child_start,
-                    parent_end=parent_end,
-                    child_size_per_core=2048,
-                    parent_size_per_core=2048,
-                )
+                # The handoff ticks: x's inclusive last tick, the reader's first.
+                self.assertEqual(live_ranges["x"][1] - 1, 3)
+                self.assertEqual(live_ranges[reader][0], uses[-1])
+                edge = self._reverse_parent_edge(live_ranges, reader)
                 self.assertEqual(edge, want_edge)
                 # The range reaches past the last read exactly when no edge.
                 self.assertEqual(live_ranges["x"][1] > uses[-1] + 1, not want_edge)
