@@ -2671,6 +2671,31 @@ class TestSpyre(TestCase):
         view(expected).copy_(new)
         self.assertTrue(torch.equal(d.cpu(), expected))
 
+    @parametrize(
+        "strides,view",
+        [
+            subtest(((128, 1), lambda t: t[5:9, :64]), name="padded_box"),
+            subtest(((128, 1), lambda t: t[1:2, :64]), name="padded_box_row_1"),
+            subtest(((128, 1), lambda t: t[:, 60:70]), name="padded_cols_cross_stick"),
+            subtest(((128, 1), lambda t: t[:, ::2]), name="padded_cols_step_2"),
+            subtest(((128, 1), lambda t: t[:, ::64]), name="padded_cols_step_64"),
+            subtest(((128, 1), lambda t: t[::2]), name="padded_rows_step_2"),
+            subtest(((128, 1), lambda t: t[::32]), name="padded_rows_step_32"),
+            subtest(((1, 64), lambda t: t[:, ::2]), name="col_major_cols_step_2"),
+            subtest(((1, 64), lambda t: t[::2]), name="col_major_rows_step_2"),
+        ],
+    )
+    def test_copy_of_view_of_non_dense_allocation_to_cpu(self, strides, view):
+        # Views of an allocation that is not dense (a gap after each row, or
+        # column-major) that take the staging path. It copied the allocation
+        # into a contiguous buffer and read that with the allocation's strides,
+        # so these returned wrong values or raised (#7378). The boxes also no
+        # longer stage: the pre-check finds their start from the strides.
+        base = self._flattened_source((64, 100), torch.float16)
+        d = torch.empty_strided((64, 100), strides, dtype=torch.float16, device="spyre")
+        d.copy_(base)
+        self.assertTrue(torch.equal(view(d).cpu(), view(base)))
+
     def test_copy_of_permuted_view_with_contiguous_host(self):
         # A permuted view whose host tensor is contiguous: within a dim of the
         # allocation the host strides do not follow the device's, and a direct
