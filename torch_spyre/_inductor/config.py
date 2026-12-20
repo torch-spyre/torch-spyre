@@ -222,11 +222,10 @@ lx_extended_ownership: bool = os.getenv("SPYRE_LX_EXTENDED_OWNERSHIP", "1").lowe
 # Let the co-optimizing solver choose LX relayouts. Set SPYRE_LX_SOLVER_RELAYOUT=0 to
 # offer it no relayout candidates, so an edge whose views differ spills to HBM, and
 # nothing else about the plan changes; unlike SPYRE_LX_PLANNER_RELAYOUT=0, which
-# also turns off restickify residency and fused-axis views. It does not gate the
-# first-fit fallback after a failed solve, which plans no LX relayouts: the
-# placement-only flow decides none. For measuring what a relayout is
-# worth (the cost-model sweep's `relayout` op) and for tests that need the spill
-# side of an edge.
+# also turns off restickify residency and fused-axis views. It gates the
+# simulated annealing solve that replaces a failed one as well. For measuring
+# what a relayout is worth (the cost-model sweep's `relayout` op) and for tests
+# that need the spill side of an edge.
 lx_solver_relayout: bool = os.getenv("SPYRE_LX_SOLVER_RELAYOUT", "1").lower() in (
     "1",
     "true",
@@ -540,8 +539,9 @@ layout_solver: Literal["bestfit", "firstfit", "cpsat", "simulated_annealing"] = 
 # stage takes a multiple of it.
 # A solve that times out with an incumbent returns that feasible but unproven
 # plan and logs a warning; one without an incumbent raises SolveError, and
-# plan_allocation falls back to first-fit placement. Raise it for graphs
-# that warn or fall back; 0 disables it.
+# plan_allocation plans the graph with the simulated annealing solver instead.
+# A solve that proves no plan exists raises InfeasiblePlan and the compile
+# fails. Raise it for graphs that warn or fall back; 0 disables it.
 cpsat_time_limit_seconds: float = float(
     os.environ.get("CPSAT_TIME_LIMIT_SECONDS", "60")
 )

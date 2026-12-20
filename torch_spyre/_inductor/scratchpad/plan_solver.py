@@ -28,6 +28,16 @@ class SolveError(Exception):
     """Raised when a solver is unable to find a solution"""
 
 
+class InfeasiblePlan(SolveError):
+    """Raised when the solve proved that no plan meets the constraints.
+
+    Keeping every buffer in HBM is always a legal choice, so the proof never comes
+    from LX capacity: a decision pinned before the solve breaks a rule that holds
+    wherever the data lives. No plan, one that keeps every buffer in HBM included,
+    can meet the constraints, so the compile fails.
+    """
+
+
 def solved_bindings(buffers: Sequence[Box]) -> dict:
     """The objective's symbols as the solved plan fixes them: ``is_lx`` is 1
     for a placed buffer and 0 for a spilled one; a core-division buffer with a

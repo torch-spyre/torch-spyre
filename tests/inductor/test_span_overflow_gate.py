@@ -447,9 +447,9 @@ def test_the_solve_takes_the_groups_it_can_and_builds_the_same_loops(case, in_so
 
 @needs_ortools
 def test_a_failed_solve_applies_the_groups_left_to_it():
-    """When the solve fails, the groups left to it are applied before
-    first-fit placement, by the pass's own apply, so the compile still tiles
-    them."""
+    """When the solve fails, the groups left to it are applied before the
+    simulated annealing solve that replaces it, by the pass's own apply, so the
+    compile still tiles them."""
     offered = []
 
     def fail(solver):
@@ -914,8 +914,8 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
     """Under CP-SAT ``plan_allocation`` runs the span-overflow planner. It
     tiles the kept groups with the planner's tilings and passes the menus of the
     others to the solve. If the solve fails, it tiles those groups too, then
-    divides what the solve left, then runs first-fit placement. The allocator
-    stores none of it: the same one then plans a graph without menus."""
+    plans the graph with the simulated annealing solver. The allocator stores
+    none of it: the same one then plans a graph without menus."""
     allocator, graph = _cpsat_allocator(), object()
     stored = dict(vars(allocator))
     tilings = coarse_tiling.SpanOverflowTilings(
@@ -935,7 +935,6 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
                 allocator_plans_span_overflow=lambda a, g: not planner_in_pass,
                 span_overflow_tilings=lambda g: tilings,
                 apply_pinned_tilings=calls.tile,
-                decide_left_divisions=calls.divide,
             ),
             mock.patch.object(allocator, "plan", calls.solve),
             mock.patch.object(fallback, "plan", calls.fallback),
@@ -953,7 +952,6 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
         tile_kept,
         solve(tilings.menus),
         tile_left,
-        mock.call.divide(graph),
         mock.call.fallback(graph),
     ]
     assert steps(planner_in_pass=True) == [solve({})]

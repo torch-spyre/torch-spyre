@@ -177,8 +177,7 @@ class DataEdge:
     ``residency`` is the view relation a solver that generates divisions asks
     instead of ``division_pairs``, and ``tile_reads`` says whether the child
     reads the parent tile by tile under a pair of specs (filled only where the
-    solver picks tilings, off its split space or off the menu). Each is on every
-    read of the parent it was built
+    solver picks tilings, off its split space or off the menu). Each is on every read of the parent it was built
     for; ``None`` where the allocator built none.
 
     ``dep`` is the read of the child's op this edge stands for, on an edge of

@@ -61,6 +61,7 @@ from torch_spyre._inductor.work_division import (
     build_residency_edge,
     enumerate_work_division_candidates,
     has_resolved_work_div_hint,
+    has_work_div_hint,
     work_division_context_for_op,
     work_division_splits_are_legal,
     _core_division,
@@ -80,10 +81,10 @@ from torch_spyre._inductor.optimizer.hardware import Hardware, SPYRE_V1
 from torch_spyre._inductor.optimizer.pins import (
     built_graph,
     decide_division,
-    decide_left_divisions,
 )
 from torch_spyre._inductor.scratchpad.plan_solver import (
     cost_expr_record,
+    InfeasiblePlan,
     SolveError,
 )
 from torch_spyre._inductor.optimizer.steps import Relayout
@@ -1888,8 +1889,8 @@ class ScratchpadAllocator:
                 # solve with the planner's tilings.
                 logger.warning(
                     "%s: core-division candidates off its span-overflow menu; "
-                    "falling back to the planner's tilings and first-fit "
-                    "placement",
+                    "falling back to the planner's tilings and the simulated "
+                    "annealing solver",
                     op.name,
                 )
                 raise SolveError(f"{op.name}: candidates off its span-overflow menu")
@@ -3309,39 +3310,62 @@ def plan_allocation(lowering: GraphLowering) -> None:
 
 
 def _plan_with(graph: GraphLowering, allocator: ScratchpadAllocator) -> None:
-    """Plan ``graph`` with ``allocator``; on a :class:`SolveError`, re-plan it
-    with first-fit placement."""
+    """Plan ``graph`` with ``allocator``. A solve that proved no plan exists
+    fails the compile (:class:`InfeasiblePlan`); one that ended without a plan
+    and without that proof (a :class:`SolveError`) is solved again with the
+    simulated annealing family."""
     span_overflow = _plan_span_overflow(allocator, graph)
     try:
         allocator.plan(graph, span_overflow_menus=span_overflow.menus)
+    except InfeasiblePlan as error:
+        raise InfeasiblePlan(_infeasible_message(error, graph)) from error
     except SolveError as error:
         # Strong exception guarantee: SolveError comes from the solve, or from the
         # span-overflow menu check before it (``_division_map``), before the
         # allocator commits divisions, relayouts or addresses, and allocator_for
-        # configures no pre-passes. The one change to the graph before it is
-        # _plan_span_overflow's: the span-overflow groups the solve cannot take,
-        # tiled with the planner's tilings, which the fallback keeps. So the
-        # first-fit fallback replans the graph with the work divisions already
-        # committed and plans no LX relayouts: the placement-only flow
-        # decides none.
+        # configures no pre-passes. So the annealer plans the graph from the
+        # start, jointly when the failed solve was joint.
         # Keep the failed allocator's post-allocation passes: allocator_for
         # adds LxContextSwitchingPass under the same flag that lets residency skip
         # the extern-kernel liveness guard, so dropping it would leave LX buffers
         # unprotected across FallbackKernel calls.
-        logger.info(
-            "LX layout solve failed with layout_solver=%s (%s); falling back to "
-            "first-fit LX placement with the committed work divisions, without "
-            "LX relayouts",
+        logger.warning(
+            "LX layout solve failed with layout_solver=%s (%s); planning with the "
+            "simulated annealing solver instead",
             config.layout_solver,
             error,
         )
-        # Tile and divide what was left to the failed solve, in that order, so
-        # first-fit placement plans the graph the passes would have built.
+        # Tile what was left to the failed solve, as the pass would have; the
+        # annealer divides what was left, and apply_plan anything it leaves.
         apply_pinned_tilings(graph, solve_failed=True)
-        decide_left_divisions(graph)
         ScratchpadAllocator(
-            None,
-            size=_lx_planning_size(),
+            SAFamily,
+            size=allocator.size,
             post_optimization_passes=allocator.post_optimization_passes,
-            pin=first_fit,
+            joint=allocator.joint,
         ).plan(graph)
+
+
+def _infeasible_message(error: InfeasiblePlan, graph: GraphLowering) -> str:
+    """The message of a compile that fails because no plan can meet the
+    constraints: the reason, and the ops whose user hints may be what made it so."""
+    hinted = (
+        []
+        if config.ignore_work_division_hints
+        else [
+            op.get_name()
+            for op in all_ops(graph.operations)
+            if isinstance(op, ComputedBuffer) and has_work_div_hint(op)
+        ]
+    )
+    if hinted:
+        cause = (
+            "Ops with user work_div hints, which the card may not be able to meet "
+            f"together: {', '.join(hinted)}."
+        )
+    else:
+        cause = (
+            "No op has a user work_div hint, so a decision a compiler pass pinned "
+            "breaks a rule; this is a compiler bug."
+        )
+    return f"LX planning proved that no plan meets the constraints. {cause} {error}"

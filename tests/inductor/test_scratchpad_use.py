@@ -21,7 +21,7 @@ from types import SimpleNamespace
 from typing import Callable, TypeVarTuple, Unpack, Optional, override
 
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import torch
 
 from torch._inductor import config as t_inductor_config
@@ -1344,14 +1344,14 @@ class TestCpSatAllocatorFallback(
     _HAS_ORTOOLS, "forcing a CP-SAT timeout requires the real ortools solver"
 )
 class TestCpSatTimeoutFallback(BaseTestScratchpadUsage):
-    """CP-SAT gracefully degrades to first-fit placement when the solve times
-    out."""
+    """A CP-SAT solve that times out without a plan is solved again with the
+    simulated annealing family."""
 
     @contextmanager
     def _zero_solver_timeout(self):
         """Force every CP-SAT solve to run with a 0-second budget so it returns
         ``UNKNOWN`` and ``OrToolsFamily`` raises ``SolveError`` -- the timeout
-        condition that must drive ``plan_allocation``'s first-fit fallback.
+        condition that must drive ``plan_allocation``'s annealing fallback.
         """
         from torch_spyre._inductor.scratchpad import ilp_solver_ortools
 
@@ -1365,32 +1365,17 @@ class TestCpSatTimeoutFallback(BaseTestScratchpadUsage):
         with patch.object(cp_model.CpSolver, "Solve", zero_timeout_solve):
             yield
 
-    @contextmanager
-    def _count_firstfit_plan_layouts(self):
-        """Count the allocator's ``first_fit`` pins while still running the
-        real routine.
-        """
-        from torch_spyre._inductor.scratchpad import allocator as allocator_module
-
-        original_first_fit = allocator_module.first_fit
-        calls = {"count": 0}
-
-        def counting_first_fit(graph):
-            calls["count"] += 1
-            return original_first_fit(graph)
-
-        with patch.object(allocator_module, "first_fit", counting_first_fit):
-            yield calls
-
-    def _assert_timeout_falls_back_to_firstfit(
+    def _assert_timeout_falls_back_to_annealing(
         self,
         model: Callable[[Unpack[Ts]], torch.Tensor],
         args: tuple[Unpack[Ts]],
         **kwargs,
     ) -> None:
         """Compile ``model`` on the CP-SAT solver with the solve forced to time
-        out, and assert the first-fit fallback fires and still yields a correct,
+        out, and assert the annealing fallback fires and still yields a correct,
         HBM-reducing LX plan."""
+        from torch_spyre._inductor.scratchpad import allocator as allocator_module
+
         with ts_inductor_config.patch(
             layout_solver="cpsat",
             sencores=32,
@@ -1405,21 +1390,20 @@ class TestCpSatTimeoutFallback(BaseTestScratchpadUsage):
             torch.compiler.reset()
             with (
                 self._zero_solver_timeout(),
-                self._count_firstfit_plan_layouts() as firstfit_calls,
+                self.assertLogs(allocator_module.logger, level="WARNING") as logs,
                 ts_inductor_config.patch(lx_planning=True),
             ):
                 result_with_lx, hbm_with_lx = self.measure_hbm_transfers(model, args)
 
-        self.assertGreater(
-            firstfit_calls["count"],
-            0,
-            "Expected the CP-SAT timeout to trigger the first-fit fallback, "
-            "but first_fit was never called",
+        self.assertIn(
+            "planning with the simulated annealing solver instead",
+            "\n".join(logs.output),
+            "Expected the CP-SAT timeout to trigger the annealing fallback",
         )
         self.assertLess(
             hbm_with_lx,
             hbm_without_lx,
-            f"Expected the first-fit fallback to still reduce HBM transfers, "
+            f"Expected the annealing fallback to still reduce HBM transfers, "
             f"but it did not ({hbm_with_lx} vs {hbm_without_lx} bytes)",
         )
         # LX placement only moves buffers, so on/off should match within fp16
@@ -1431,11 +1415,11 @@ class TestCpSatTimeoutFallback(BaseTestScratchpadUsage):
             "Results do not match between LX planning on and off",
         )
 
-    def test_softmax_timeout_falls_back_to_firstfit(self):
+    def test_softmax_timeout_falls_back_to_annealing(self):
         """A reduction chain (softmax(dim=0)) falls back cleanly on timeout."""
         f = functools.partial(torch.softmax, dim=0)
         x = self.rand_device((512, 1024))
-        self._assert_timeout_falls_back_to_firstfit(f, (x,))
+        self._assert_timeout_falls_back_to_annealing(f, (x,))
 
 
 def _configured_allocator():
@@ -1447,52 +1431,152 @@ def _configured_allocator():
 
 
 class TestSolveErrorFallback(unittest.TestCase):
-    """The first-fit fallback after a SolveError keeps the failed allocator's
-    post-allocation passes. Pure dispatch, no device needed."""
+    """A solve that ends without a plan: a proof of infeasibility fails the
+    compile, any other ending is solved again with the simulated annealing
+    family, which keeps the failed allocator's post-allocation passes. Pure
+    dispatch, no device needed."""
 
-    def test_fallback_keeps_lx_context_switching(self):
+    def _plan_failing(self, error, *, co_optimizing):
+        """Run ``plan_allocation`` on a stand-in graph with the configured
+        CP-SAT allocator raising ``error``; return the failed allocator, the
+        mock that stands in for every other allocator's ``plan``, and the logs.
+        """
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import first_fit
-        from torch_spyre._inductor.scratchpad.lx_context_switching import (
-            LxContextSwitchingPass,
-        )
-        from torch_spyre._inductor.scratchpad.plan_solver import SolveError
 
-        graph = object()
+        graph = SimpleNamespace(operations=[])
         with ts_inductor_config.patch(
             layout_solver="cpsat",
-            co_optimizing_lx_planning=True,
+            co_optimizing_lx_planning=co_optimizing,
             enable_lx_context_switching=True,
+            ignore_work_division_hints=False,
             _cpsat_warn_on_cost_expr=False,
         ):
             failing = _configured_allocator()
-            post_passes = failing.post_optimization_passes
-            self.assertTrue(
-                any(isinstance(p, LxContextSwitchingPass) for p in post_passes)
-            )
             with (
                 patch.object(allocator_module, "allocator_for", return_value=failing),
                 patch.object(allocator_module, "anchor_lx_relayout_ownership"),
-                patch.object(
-                    failing, "plan", side_effect=SolveError("forced")
-                ) as failed,
+                patch.object(failing, "plan", side_effect=error) as failed,
                 patch.object(
                     allocator_module.ScratchpadAllocator, "plan", autospec=True
                 ) as fallback,
                 self.assertLogs(allocator_module.logger, level="INFO") as logs,
             ):
+                # assertLogs needs one record; the fallback's warning is it, and
+                # an InfeasiblePlan raises before logging anything else.
+                allocator_module.logger.info("planning")
                 allocator_module.plan_allocation(graph)
-
         failed.assert_called_once_with(graph, span_overflow_menus={})
+        return failing, graph, fallback, logs
+
+    def test_fallback_keeps_lx_context_switching(self):
+        from torch_spyre._inductor.scratchpad.allocator import SAFamily
+        from torch_spyre._inductor.scratchpad.lx_context_switching import (
+            LxContextSwitchingPass,
+        )
+        from torch_spyre._inductor.scratchpad.plan_solver import SolveError
+
+        failing, graph, fallback, logs = self._plan_failing(
+            SolveError("forced"), co_optimizing=True
+        )
+        post_passes = failing.post_optimization_passes
+        self.assertTrue(any(isinstance(p, LxContextSwitchingPass) for p in post_passes))
         fallback.assert_called_once()
         fallback_alloc, replanned = fallback.call_args.args
-        self.assertIs(type(fallback_alloc), allocator_module.ScratchpadAllocator)
-        self.assertIsNone(fallback_alloc.layout_planning)
-        self.assertIs(fallback_alloc.pin, first_fit)
+        self.assertIs(fallback_alloc.layout_planning, SAFamily)
+        self.assertTrue(fallback_alloc.joint)
+        self.assertIsNone(fallback_alloc.pin)
         self.assertIs(fallback_alloc.post_optimization_passes, post_passes)
         self.assertIs(replanned, graph)
-        self.assertEqual([record.levelname for record in logs.records], ["INFO"])
-        self.assertIn("falling back to first-fit", "\n".join(logs.output))
+        self.assertEqual(
+            [record.levelname for record in logs.records], ["INFO", "WARNING"]
+        )
+        self.assertIn(
+            "planning with the simulated annealing solver instead",
+            "\n".join(logs.output),
+        )
+
+    def test_placement_only_fallback_anneals_placement_only(self):
+        """A placement-only solve with no plan falls back to the placement
+        annealer, on the committed divisions."""
+        from torch_spyre._inductor.scratchpad.allocator import SAFamily
+        from torch_spyre._inductor.scratchpad.plan_solver import SolveError
+
+        _, _, fallback, _ = self._plan_failing(
+            SolveError("forced"), co_optimizing=False
+        )
+        fallback_alloc, _ = fallback.call_args.args
+        self.assertIs(fallback_alloc.layout_planning, SAFamily)
+        self.assertFalse(fallback_alloc.joint)
+
+    def _assert_infeasible(self, ops, expected):
+        from torch_spyre._inductor.scratchpad import allocator as allocator_module
+        from torch_spyre._inductor.scratchpad.plan_solver import InfeasiblePlan
+
+        def hinted(op):
+            return op.get_name() in {"buf1", "buf3"}
+
+        with (
+            patch.object(allocator_module, "all_ops", return_value=ops),
+            patch.object(allocator_module, "has_work_div_hint", hinted),
+            self.assertRaises(InfeasiblePlan) as raised,
+        ):
+            self._plan_failing(
+                InfeasiblePlan("CP-SAT returned INFEASIBLE"), co_optimizing=True
+            )
+        message = str(raised.exception)
+        self.assertTrue(
+            message.startswith(
+                "LX planning proved that no plan meets the constraints. "
+            ),
+            message,
+        )
+        self.assertIn(expected, message)
+        self.assertTrue(message.endswith("CP-SAT returned INFEASIBLE"), message)
+
+    @staticmethod
+    def _ops(*names):
+        ops = []
+        for name in names:
+            op = Mock(spec=ComputedBuffer)
+            op.get_name.return_value = name
+            ops.append(op)
+        return ops
+
+    def test_infeasible_names_the_hinted_ops(self):
+        """A proof of infeasibility fails the compile instead of falling back,
+        naming the ops with user work_div hints."""
+        ops = self._ops("buf0", "buf1", "buf2", "buf3")
+        self._assert_infeasible(ops, "together: buf1, buf3.")
+
+    def test_infeasible_without_hints_is_a_compiler_bug(self):
+        self._assert_infeasible(self._ops("buf0"), "this is a compiler bug.")
+
+
+@unittest.skipUnless(_HAS_ORTOOLS, "the CP-SAT statuses need ortools")
+class TestNoPlanStatus(unittest.TestCase):
+    """Only a CP-SAT proof of infeasibility is an :class:`InfeasiblePlan`;
+    every other status without a plan is a plain :class:`SolveError`."""
+
+    def test_status_maps_to_error(self):
+        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
+            _no_plan,
+            cp_model,
+        )
+        from torch_spyre._inductor.scratchpad.plan_solver import (
+            InfeasiblePlan,
+            SolveError,
+        )
+
+        solver = cp_model.CpSolver()
+        # The message reads the wall time, which needs a response.
+        solver.Solve(cp_model.CpModel())
+        infeasible = _no_plan(solver, cp_model.INFEASIBLE, " (stage)")
+        self.assertIsInstance(infeasible, InfeasiblePlan)
+        self.assertIn("CP-SAT returned INFEASIBLE without a plan", str(infeasible))
+        self.assertTrue(str(infeasible).endswith(" (stage)"))
+        for status in (cp_model.UNKNOWN, cp_model.MODEL_INVALID):
+            error = _no_plan(solver, status)
+            self.assertIs(type(error), SolveError)
 
 
 class TestSelectAllocator(unittest.TestCase):
@@ -2717,19 +2801,13 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
                 }
 
         # The joint solve is what this test is about, but ``plan_allocation``
-        # silently retries with first-fit placement on SolveError -- and firstfit
-        # also fires the merge (that is the sibling test), so without this the
-        # whole test would pass on the fallback path.
-        firstfit_calls = {"count": 0}
-        original_firstfit = alloc_mod.first_fit
-
-        def counting_firstfit(graph):
-            firstfit_calls["count"] += 1
-            return original_firstfit(graph)
-
+        # retries with the simulated annealing solver on SolveError, so without
+        # this the whole test could pass on the fallback path.
         with self.pre_scheduling_iterating_pass(visit):
             with patch.object(alloc_mod, "_lx_planning_size", lambda: lx_budget):
-                with patch.object(alloc_mod, "first_fit", counting_firstfit):
+                with patch.object(
+                    alloc_mod.logger, "warning", wraps=alloc_mod.logger.warning
+                ) as warnings:
                     with ts_inductor_config.patch(
                         lx_planning=True,
                         layout_solver="cpsat",
@@ -2738,11 +2816,13 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
                     ):
                         result = torch.compile(fn, fullgraph=True)(x).to("cpu")
 
-        self.assertEqual(
-            firstfit_calls["count"],
-            0,
-            "CP-SAT fell back to first-fit placement, so this test did not "
-            "exercise the joint co-optimizer",
+        self.assertFalse(
+            any(
+                "simulated annealing solver instead" in call.args[0]
+                for call in warnings.call_args_list
+            ),
+            "CP-SAT fell back to the simulated annealing solver, so this test did "
+            "not exercise the joint co-optimizer",
         )
 
         # Group LX-resident buffers by address; a shared address == in-place reuse.

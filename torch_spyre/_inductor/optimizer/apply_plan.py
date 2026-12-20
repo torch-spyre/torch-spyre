@@ -292,9 +292,9 @@ def commit_divisions(graph: SpyreOptimizationGraph, lowering: GraphLowering) -> 
 
     Runs on the tiled graph, where ``planned_splits`` restates each
     division. One it cannot restate raises ``Unsupported``, not
-    ``SolveError``: the tilings are already applied, so the placement
-    fallback in ``plan_allocation`` would replan a graph it did not
-    see.
+    ``SolveError``: the tilings are already applied, so the annealer
+    ``plan_allocation`` runs after a failed solve would replan a graph it
+    did not see.
 
     An op whose work division was left to this solve (``divide_later``)
     counts as divided by the work-division pass: committing here decides it,

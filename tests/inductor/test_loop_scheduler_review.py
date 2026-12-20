@@ -21,7 +21,7 @@ reference:
 
 * work division left to the LX solve (#5695, ``divide_later``) and
   committed up front, on seven for_each_tile graphs, and divided by the
-  first-fit fallback when the solve fails;
+  simulated annealing solve that replaces a failed one;
 * a scheduler-time reader of ``graph.operations`` (the LX local-read contract
   at kernel preparation) in a graph that also holds a loop;
 * a dead op inside a live loop, under numerics;
@@ -411,51 +411,36 @@ def test_work_division_with_and_without_deferral(case, solve_decides):
 
 @pytest.mark.parametrize("case", ["split_k", "nested_online_softmax"])
 def test_deferred_division_when_the_solve_fails(case):
-    """On these graphs the solve commits every deferred op, so
-    ``decide_left_divisions`` divides nothing.  When the solve fails, the
-    first-fit fallback calls it with every op still deferred, loop bodies
-    included: each body op must be divided, as when the pass runs up
-    front."""
+    """When the CP-SAT solve fails, the simulated annealing solve that replaces
+    it starts with every op still deferred, loop bodies included, and must
+    divide the loop body, as the CP-SAT solve does."""
     fn, make_args, extra_patch = _CASES[case]
     left: list = []
-    real_divide_all = allocator_module.decide_left_divisions
-
-    def divide_all(graph):
-        left.append(_left_to_the_solve(graph))
-        real_divide_all(graph)
-        # Nothing the pass recorded is left undecided.
-        assert not _left_to_the_solve(graph)
+    real_solve = allocator_module.ScratchpadAllocator._solve
 
     def fail(self, solver, graph, **kwargs):
-        raise allocator_module.SolveError("forced by the test")
+        if self.layout_planning is not allocator_module.SAFamily:
+            raise allocator_module.SolveError("forced by the test")
+        left.append(_left_to_the_solve(graph))
+        return real_solve(self, solver, graph, **kwargs)
 
     @contextlib.contextmanager
     def patch():
-        with (
-            mock.patch.object(allocator_module, "decide_left_divisions", divide_all),
-            mock.patch.object(allocator_module.ScratchpadAllocator, "_solve", fail),
-        ):
+        with mock.patch.object(allocator_module.ScratchpadAllocator, "_solve", fail):
             yield
-
-    def upfront():
-        return config.patch({"co_optimizing_lx_planning": False})
 
     args = make_args()
     nodes = _compile(fn, args, patch)
-    # The fallback really divided body ops (everything was still deferred).
+    # The fallback really planned body ops (everything was still deferred).
     assert left and all(any("while_loop_body" in n for n in names) for names in left)
     _assert_compiled_with_nodes(nodes)
-    # And each op got the split the pass gives it when it runs up front.
-    # (The first-fit fallback may add ops of its own, so compare the ops the
-    # two compiles share; every body op is among them.)
-    reference = _compile(fn, args, upfront)
-    shared = nodes["splits"].keys() & reference["splits"].keys()
-    assert {n for n in nodes["splits"] if "while_loop_body" in n} <= shared
-    assert {n: nodes["splits"][n] for n in shared} == {
-        n: reference["splits"][n] for n in shared
+    # And it divided the loop body.
+    body = {n for n in nodes["looped"] if "while_loop_body" in n}
+    assert any(nodes["splits"].get(n, "None") != "None" for n in body), {
+        n: nodes["splits"].get(n) for n in body
     }
     # The answer.  Greedy placement used to give a wrong one on
-    # nested_online_softmax (#6633); the first-fit fallback does not.
+    # nested_online_softmax (#6633).
     _assert_matches_cpu(fn, args, nodes["out"])
 
 

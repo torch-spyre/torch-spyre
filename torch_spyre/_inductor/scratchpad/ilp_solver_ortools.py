@@ -156,6 +156,7 @@ from torch_spyre._inductor.optimizer.graph import (
     SpyreOptimizationGraph,
 )
 from torch_spyre._inductor.scratchpad.plan_solver import (
+    InfeasiblePlan,
     SolveError,
     _check_in_place_relationships,
 )
@@ -170,7 +171,6 @@ from torch_spyre._inductor.pass_counters import (
     CPSAT_TABLE_ENTRIES,
     CPSAT_VARIABLES,
 )
-from torch_spyre._inductor.optimizer.tiling import TileSpec
 from torch_spyre._inductor.optimizer.symbols import Sym
 
 __all__ = ["OrToolsFamily", "OrToolsModel"]
@@ -195,6 +195,20 @@ _CRASHING_SUBSOLVERS = (
 _Bound = Union[int, "cp_model.IntVar"]
 
 
+def _no_plan(solver: "cp_model.CpSolver", status: int, stage: str = "") -> SolveError:
+    """The error for a solve that ended without a plan. ``INFEASIBLE`` is a proof
+    that none exists (:class:`InfeasiblePlan`); any other status, ``UNKNOWN`` when
+    the time ran out first, proves nothing, and LX planning solves again with the
+    simulated annealing family."""
+    message = (
+        f"CP-SAT returned {solver.StatusName(status)} without a plan "
+        f"after {solver.WallTime():.2f}s{stage}"
+    )
+    if status == cp_model.INFEASIBLE:
+        return InfeasiblePlan(message)
+    return SolveError(message)
+
+
 @dataclass
 class _PlacementUnit:
     """A connected component of in-place-merged buffers placed as one block."""
@@ -205,6 +219,54 @@ class _PlacementUnit:
     end_time: int
     original_offset: int  # offset the solver chose, before bottom-justify
     justified_offset: int = 0  # final justified offset
+
+
+def _tiling_index(
+    model: "cp_model.CpModel", sb: "_BoxVars", tilings: list[TileSpec]
+) -> "cp_model.IntVar":
+    """The index in ``tilings`` of the tiling ``sb``'s division carries."""
+    var = model.new_int_var(0, len(tilings) - 1, f"tiling_{sb.name}")
+    index = [tilings.index(cd.tiling) for cd in sb.box.core_divisions]
+    model.add_element(sb.division, index, var)
+    return var
+
+
+def _misread(
+    model: "cp_model.CpModel",
+    producer: "_BoxVars",
+    consumer: "_BoxVars",
+    reads: "TileReads",
+) -> "cp_model.IntVar | Literal[True] | None":
+    """Whether ``consumer`` reads ``producer`` out of step with its tiles, when
+    both are tiled: ``None`` if never, ``True`` under every pair of their
+    tilings, else a literal tied to the pair their divisions choose."""
+    p_tilings = list(dict.fromkeys(cd.tiling for cd in producer.box.core_divisions))
+    c_tilings = list(dict.fromkeys(cd.tiling for cd in consumer.box.core_divisions))
+    tiled = {
+        (i, j)
+        for i, a in enumerate(p_tilings)
+        for j, b in enumerate(c_tilings)
+        if not a.is_untiled and not b.is_untiled
+    }
+    bad = {(i, j) for i, j in tiled if not reads.aligned(p_tilings[i], c_tilings[j])}
+    if not bad:
+        return None
+    if bad == tiled:
+        return True
+    lit = model.new_bool_var(f"misaligned_{producer.name}_{consumer.name}")
+    model.add_allowed_assignments(
+        [
+            _tiling_index(model, producer, p_tilings),
+            _tiling_index(model, consumer, c_tilings),
+            lit,
+        ],
+        [
+            (i, j, int((i, j) in bad))
+            for i in range(len(p_tilings))
+            for j in range(len(c_tilings))
+        ],
+    )
+    return lit
 
 
 @dataclass(frozen=True)
@@ -227,75 +289,6 @@ class _TilingGroups:
 # A box's consumers in the residency gate: per parent, each child that reads it
 # with the read's ``division_pairs``.
 _Children = dict[Box, list[tuple[Box, list[tuple[int, int]]]]]
-
-
-def _tilings(sb: "_BoxVars") -> dict[TileSpec, int]:
-    """The distinct tilings of ``sb``'s divisions, each to its index in menu
-    order."""
-    distinct = dict.fromkeys(cd.tiling for cd in sb.box.core_divisions)
-    return {tiling: i for i, tiling in enumerate(distinct)}
-
-
-def _tiling_index(
-    model: "cp_model.CpModel",
-    sb: "_BoxVars",
-    tilings: dict[TileSpec, int],
-    cache: dict[Box, "cp_model.IntVar"],
-) -> "cp_model.IntVar":
-    """The index in ``tilings`` of the tiling ``sb``'s chosen division carries,
-    made once per box and kept in ``cache``."""
-    var = cache.get(sb.box)
-    if var is None:
-        var = model.new_int_var(0, len(tilings) - 1, f"tiling_{sb.name}")
-        model.add_element(
-            sb.division,
-            [tilings[cd.tiling] for cd in sb.box.core_divisions],
-            var,
-        )
-        cache[sb.box] = var
-    return var
-
-
-def _misread(
-    model: "cp_model.CpModel",
-    producer: "_BoxVars",
-    consumer: "_BoxVars",
-    reads: "TileReads",
-    tiling_index: dict[Box, "cp_model.IntVar"],
-) -> Optional[Union["cp_model.IntVar", Literal[True]]]:
-    """Whether ``consumer`` reads ``producer`` out of step with its tiles under
-    the tilings their divisions choose: ``None`` if never, ``True`` if always,
-    else a literal tied to the pair.
-
-    Only a pair of tilings on one nest is asked, since only such a pair can
-    share a stretch; any other pair counts as in step.
-    """
-    p_tilings, c_tilings = _tilings(producer), _tilings(consumer)
-    one_nest = [
-        (a, b)
-        for a in p_tilings
-        for b in c_tilings
-        if not a.is_untiled and not b.is_untiled and a.level_counts == b.level_counts
-    ]
-    bad = {(a, b) for a, b in one_nest if not reads.aligned(a, b)}
-    if not bad:
-        return None
-    if len(bad) == len(one_nest):
-        return True
-    lit = model.new_bool_var(f"misread_tiles_{producer.name}_{consumer.name}")
-    model.add_allowed_assignments(
-        [
-            _tiling_index(model, producer, p_tilings, tiling_index),
-            _tiling_index(model, consumer, c_tilings, tiling_index),
-            lit,
-        ],
-        [
-            (i, j, int((a, b) in bad))
-            for a, i in p_tilings.items()
-            for b, j in c_tilings.items()
-        ],
-    )
-    return lit
 
 
 def _chose_a_tiling(buffer: Box) -> bool:
@@ -1061,10 +1054,7 @@ class OrToolsFamily:
                 model.minimize(cp_cost)
             status = self._solve_and_record(solver, model, objective=True)
             if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-                raise SolveError(
-                    f"CP-SAT returned {solver.StatusName(status)} without a plan "
-                    f"after {solver.WallTime():.2f}s"
-                )
+                raise _no_plan(solver, status)
             if (
                 config.enable_uniqueness_check
                 and status == cp_model.OPTIMAL
@@ -1362,12 +1352,11 @@ class OrToolsFamily:
         no op-output buffer in the solve at all -- always breaks the run, so it
         starts a new *segment* instead of a literal.
 
-        ``derive_tiling_groups`` also starts a group at an op that does not read
-        some producer of its *stretch* tile by tile (``TileReads``), where the
-        stretch is every op since the nest last changed. ``joined`` is false
-        there too, although the nest is the same (see :meth:`_misread_breaks`).
-        Without that break, a consumer whose only tilings share its producer's
-        nest but not its tiles has no plan at all.
+        A run also breaks, as ``derive_tiling_groups`` breaks it, at an op that
+        does not read some op of its stretch tile by tile (``TileReads``): the
+        stretch is every op since the nest last changed, so ``joined`` is false
+        there although the nest is the same. Without that break, two ops whose
+        only tilings share a nest but not their tiles have no plan at all.
         """
         position = {
             box: box.uses[0]
@@ -1381,10 +1370,7 @@ class OrToolsFamily:
         segment: dict[Box, int] = {}
         runs: list[list[Box]] = []
         joined_to_prev: dict[Box, "cp_model.IntVar"] = {}
-        # Per op except a run's first: true iff it runs its predecessor's nest,
-        # tiled or not.
         same_as_prev: dict[Box, "cp_model.IntVar"] = {}
-        tiling_index: dict[Box, "cp_model.IntVar"] = {}
         segments = 0
         prev: Optional[Box] = None
         for box, pos in sorted(position.items(), key=lambda item: item[1]):
@@ -1400,9 +1386,32 @@ class OrToolsFamily:
                 model.add(prev_loop_id == loop_id).only_enforce_if(same)
                 model.add(prev_loop_id != loop_id).only_enforce_if(same.negated())
                 same_as_prev[box] = same
-                breaks = OrToolsFamily._misread_breaks(
-                    model, divided, runs[-1], box, same_as_prev, tiling_index
-                )
+                # A break for each producer of the stretch that ``box`` reads
+                # out of step with its tiles.
+                breaks = []
+                run = runs[-1]
+                # Every read of one parent carries the same ``TileReads``.
+                tile_reads = {
+                    edge.parent: edge.tile_reads
+                    for edge in box.reads()
+                    if edge.tile_reads is not None
+                }
+                for producer, reads in tile_reads.items():
+                    if producer not in run:
+                        continue
+                    misread = _misread(model, divided[producer], divided[box], reads)
+                    if misread is None:
+                        continue
+                    after = run[run.index(producer) + 1 :]
+                    lits = [*(same_as_prev[b] for b in after), same]
+                    if misread is not True:
+                        lits.append(misread)
+                    brk = model.new_bool_var(f"misread_{producer.name}_{box.name}")
+                    model.add_bool_and(lits).only_enforce_if(brk)
+                    model.add_bool_or([lit.negated() for lit in lits]).only_enforce_if(
+                        brk.negated()
+                    )
+                    breaks.append(brk)
                 joined = model.new_bool_var(f"joined_{prev.name}_{box.name}")
                 lits = [same, is_tiled, *(brk.negated() for brk in breaks)]
                 model.add_bool_and(lits).only_enforce_if(joined)
@@ -1417,48 +1426,6 @@ class OrToolsFamily:
                 joined_to_prev[box] = joined
             prev = box
         return _TilingGroups(group, segment, runs, joined_to_prev)
-
-    @staticmethod
-    def _misread_breaks(
-        model: "cp_model.CpModel",
-        divided: dict[Box, _BoxVars],
-        run: list[Box],
-        box: Box,
-        same_as_prev: dict[Box, "cp_model.IntVar"],
-        tiling_index: dict[Box, "cp_model.IntVar"],
-    ) -> list["cp_model.IntVar"]:
-        """One literal per producer in ``run`` (the ops of ``box``'s segment
-        before it) that ``box`` may read out of step with its tiles. It is true
-        exactly when the producer is in ``box``'s stretch -- every op from the
-        producer through ``box`` runs one nest -- and the pair of tilings their
-        divisions choose is not read tile by tile (``TileReads``):
-        ``derive_tiling_groups`` starts a group at ``box`` then."""
-        breaks = []
-        # Every read of one parent carries the same ``TileReads``.
-        tile_reads = {
-            edge.parent: edge.tile_reads
-            for edge in box.reads()
-            if edge.tile_reads is not None
-        }
-        for producer, reads in tile_reads.items():
-            if producer not in run:
-                continue
-            misread = _misread(
-                model, divided[producer], divided[box], reads, tiling_index
-            )
-            if misread is None:
-                continue
-            stretch = [same_as_prev[op] for op in run[run.index(producer) + 1 :]]
-            lits = [*stretch, same_as_prev[box]]
-            if misread is not True:
-                lits.append(misread)
-            brk = model.new_bool_var(f"misread_{producer.name}_{box.name}")
-            model.add_bool_and(lits).only_enforce_if(brk)
-            model.add_bool_or([lit.negated() for lit in lits]).only_enforce_if(
-                brk.negated()
-            )
-            breaks.append(brk)
-        return breaks
 
     def _tile_count_terms(
         self,
@@ -1775,7 +1742,7 @@ class OrToolsFamily:
     def solve(self, encoded: OrToolsModel) -> None:
         """Solve ``encoded`` in its stages and keep the solver holding the plan
         as its ``solution``. Raises :class:`SolveError` when a stage finds no
-        plan."""
+        plan, :class:`InfeasiblePlan` when it proves there is none."""
         model, tensors, copies = encoded.cp, encoded.vars, encoded.copies
         children_of, cost_expr = encoded.children, encoded.cost
         solver = cp_model.CpSolver()
@@ -1839,10 +1806,7 @@ class OrToolsFamily:
         def _solve_stage(stage: str) -> int:
             result = self._solve_and_record(solver, model, stage=stage)
             if result not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-                raise SolveError(
-                    f"CP-SAT returned {solver.StatusName(result)} without a plan "
-                    f"after {solver.WallTime():.2f}s ({stage})"
-                )
+                raise _no_plan(solver, result, f" ({stage})")
             return result
 
         if cost_expr is not None and config.auto_coarse_tiling:

@@ -327,10 +327,8 @@ the tiled graph's ops, and the placement stands.
   output-axis tilings, each with its own division menu; a producer/consumer pair is only
   compatible if they agree on which slice of the shared buffer each tile and core owns.
   Consecutive ops sharing a loop nest form a loop group, and every producer/consumer edge
-  inside one must be compatible. As in `derive_tiling_groups`, a group also ends before an
-  op that does not read some earlier op on the same nest tile by tile
-  (`coarse_tiling.TileReads`), so such an op starts a group of its own. The solve ranks
-  plans with the lexicographic ladder described
+  inside one must be compatible. As in `derive_tiling_groups`, a group also ends before an op
+  that does not read some op of its stretch tile by tile (`TileReads`). The solve ranks plans with the lexicographic ladder described
   above, not `cost_expr`. It places the graph its tilings produce: a *cut* (a tiled op whose
   value must leave its nest) gets a copy op that drains each tile into a full-sized HBM
   buffer, and the first ladder stage charges that copy's traffic. The tile itself stays an LX
@@ -339,8 +337,8 @@ the tiled graph's ops, and the placement stands.
   reads is held from the nest's start. Once it picks a tiling, `apply_chosen_tilings`
   applies it and each op takes the division the solve chose for it, a cut's copy op that of
   the op it drains. A division that splits a dim its tile no longer iterates raises
-  `Unsupported`: the tilings are already applied by then, so the first-fit fallback, which
-  catches only `SolveError`, cannot replan the graph.
+  `Unsupported`: the tilings are already applied by then, so the simulated annealing solve
+  that replaces a failed one, which catches only `SolveError`, cannot replan the graph.
 
 - **Simulated annealing**: landed via `#4456` through `#4894`. `OpSplitSpace`'s `TilingSpace`
   half offers each op its tilings; the **flip** move shifts a tiled run's boundary, and the
