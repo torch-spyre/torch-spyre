@@ -191,7 +191,6 @@ def test_the_builder_prices_nothing_for_a_family_that_ranks_auto_tilings_itself(
 
     family = SimpleNamespace(
         __name__="Family",
-        chooses_tilings=lambda: True,
         ranks_auto_tilings_by_cost=lambda: ranks_by_cost,
     )
     planner = SimpleNamespace(

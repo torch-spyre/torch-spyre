@@ -483,7 +483,6 @@ class _BufferResidencyChecks:
             and not config.ktir_emitter
             and prefix_lx_gather_source(self.graph, self.name, self.uses)
             and not self.division_is_fixed
-            and self.allocator._decides_lx_relayouts
             and config.lx_solver_relayout
         )
 
@@ -1151,7 +1150,6 @@ class ScratchpadAllocator:
     or (``joint``) placement and the work division together."""
 
     joint: bool = False
-    _decides_lx_relayouts: bool = False
     _tilings_from_menu: bool = False
 
     def __init__(
@@ -1191,13 +1189,7 @@ class ScratchpadAllocator:
         self.joint = joint
         if joint:
             assert layout_planning is not None, "a joint plan needs a family"
-            self._decides_lx_relayouts = layout_planning.decides_lx_relayouts()
             self._tilings_from_menu = layout_planning.tilings_from_menu()
-            if config.lx_planner_relayout and not self._decides_lx_relayouts:
-                logger.debug(
-                    "%s does not decide LX relayouts; continuing without relayout",
-                    layout_planning.__name__,
-                )
         # Validated post-loop materialization plans, computed once per solve by
         # the joint allocator's _prepare_buffers and retained through the
         # residency gate, the lifetime extension and the builder, which hands
@@ -2354,11 +2346,7 @@ class ScratchpadAllocator:
         (``tilings_from_menu()``); ``apply_chosen_tilings`` applies either.
         """
         assert self.layout_planning is not None
-        return (
-            config.auto_coarse_tiling
-            and self.layout_planning.chooses_tilings()
-            and self.layout_planning.generates_divisions()
-        )
+        return config.auto_coarse_tiling and self.layout_planning.generates_divisions()
 
     def _division_space(
         self, op: Operation, readers: Sequence[ComputedBuffer] = ()
@@ -2742,8 +2730,7 @@ class ScratchpadAllocator:
         writers are recorded before any candidate is built. The per-pair gates
         (permutation compatibility, projectable ownership on both frames, the
         law's fitted split range) live in ``solver_relayout_pair_price``. Gated
-        on the solver's ``decides_lx_relayouts``, ``config.lx_planner_relayout``
-        and ``config.lx_solver_relayout``.
+        on ``config.lx_planner_relayout`` and ``config.lx_solver_relayout``.
 
         ``cd_parent_matches`` (the caller's own ``_cd_parent_matches`` result)
         gives a coarse-tiled parent's cap-and-rank step the other parents'
@@ -2763,8 +2750,7 @@ class ScratchpadAllocator:
         often the parent runs.
         """
         if (
-            not self._decides_lx_relayouts
-            or not config.lx_planner_relayout
+            not config.lx_planner_relayout
             or not config.lx_solver_relayout
             or config.ktir_emitter
         ):

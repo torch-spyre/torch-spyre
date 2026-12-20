@@ -173,8 +173,8 @@ axis already holds the padding, never to a matmul (whose MACs the padding does n
 never to relieve a span: the span check judges it by the untiled op.
 
 The tiling half is attached only where `ScratchpadAllocator._solver_chooses_tilings` holds: a
-solver that both `generates_divisions()` and `chooses_tilings()` (this engine), and
-`config.auto_coarse_tiling` (off by default; see its comment).
+solver that `generates_divisions()` (this engine), and `config.auto_coarse_tiling` (off by
+default; see its comment).
 
 Four move types:
 

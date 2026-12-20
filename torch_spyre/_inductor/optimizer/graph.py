@@ -170,8 +170,7 @@ class DataEdge:
     LX-resident by RELAYING OUT to this read's slicing: division pairs whose
     views differ but are relayout-compatible (a permutation), priced by the
     fitted relayout law. They sit on the parent's first undrained read
-    (:meth:`Box.read_of`), only for a solver whose ``decides_lx_relayouts()``
-    holds. ``chosen_relayout`` is the one the solve fired, with the address of
+    (:meth:`Box.read_of`), only on the co-optimizing graph. ``chosen_relayout`` is the one the solve fired, with the address of
     its group's copy (:class:`Relayout`), written back on that same read;
     every consumer one copy serves carries the same address.
 

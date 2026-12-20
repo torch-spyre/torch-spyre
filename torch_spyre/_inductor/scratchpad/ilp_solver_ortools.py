@@ -816,16 +816,8 @@ class OrToolsFamily:
     cost_expr: sympy.Expr | None = None
 
     @classmethod
-    def decides_lx_relayouts(cls) -> bool:
-        return True
-
-    @classmethod
     def generates_divisions(cls) -> bool:
         return False
-
-    @classmethod
-    def chooses_tilings(cls) -> bool:
-        return True
 
     @classmethod
     def tilings_from_menu(cls) -> bool:

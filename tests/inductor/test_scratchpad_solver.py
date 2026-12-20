@@ -333,7 +333,6 @@ def _relayout_candidate_costs(place_parent_in_body):
     program = LoopProgram(tree, input_names=())
     division = CoreDivisionAndTiling(splits={sympy.Symbol("m"): 8})
     allocator = ScratchpadAllocator(SAFamily, size=2**20, joint=True)
-    allocator._decides_lx_relayouts = True
     patches = {
         "solver_relayout_edge_context": lambda *a, **kw: (None,) * 6,
         "prefix_lx_contraction_axis": lambda *a: None,

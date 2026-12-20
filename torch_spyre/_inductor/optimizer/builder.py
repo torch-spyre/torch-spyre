@@ -420,11 +420,7 @@ def price_nodes(
 
     family = planner.layout_planning
     assert family is not None
-    if (
-        config.auto_coarse_tiling
-        and family.chooses_tilings()
-        and not family.ranks_auto_tilings_by_cost()
-    ):
+    if config.auto_coarse_tiling and not family.ranks_auto_tilings_by_cost():
         cost_logger.debug(
             "cost objective not built: under auto_coarse_tiling %s ranks "
             "tilings by its own objective",

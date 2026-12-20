@@ -179,19 +179,11 @@ from torch_spyre._inductor.wsr.enumerate_tilings import (
 
 
 # A family for allocator tests that never solve: never built, only asked for
-# its capabilities. Answers the joint minimum -- it chooses core divisions and
-# nothing else.
+# its capabilities. Answers the joint minimum -- it generates no divisions and
+# takes no tilings.
 class _UnbuiltJointSolver:
     @classmethod
-    def decides_lx_relayouts(cls) -> bool:
-        return False
-
-    @classmethod
     def generates_divisions(cls) -> bool:
-        return False
-
-    @classmethod
-    def chooses_tilings(cls) -> bool:
         return False
 
     @classmethod
@@ -275,7 +267,6 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
         from torch_spyre._inductor.scratchpad.allocator import _BufferResidencyChecks
 
         op = _computed_buffer((64, 64), name="buf")
-        self.allocator._decides_lx_relayouts = True
         checks = _BufferResidencyChecks(
             allocator=self.allocator,
             graph=_residency_graph(op),
@@ -332,7 +323,6 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
         from torch_spyre._inductor.scratchpad.allocator import _BufferResidencyChecks
 
         op = _computed_buffer((64, 64), name="buf")
-        self.allocator._decides_lx_relayouts = True
         for enabled in (True, False):
             checks = _BufferResidencyChecks(
                 allocator=self.allocator,
@@ -5181,7 +5171,6 @@ class TestCarryWriterEdges(unittest.TestCase):
         carry_writers = self.writers
         asked = []
         with (
-            patch.object(self.allocator, "_decides_lx_relayouts", True),
             allocator_module.config.patch(lx_solver_relayout=True, ktir_emitter=False),
             patch.object(
                 allocator_module,

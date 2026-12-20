@@ -40,7 +40,6 @@ import torch_spyre  # noqa: F401
 from torch_spyre._inductor import config
 from torch_spyre._inductor.optimizer import apply_plan as apply_plan_mod
 from torch_spyre._inductor.scratchpad import allocator as alloc_mod
-from torch_spyre._inductor.scratchpad.ilp_solver_ortools import OrToolsFamily
 
 
 _COOPT = {"co_optimizing_lx_planning": True, "layout_solver": "cpsat"}
@@ -328,33 +327,6 @@ def test_solver_relayout_materializes_and_runs(monkeypatch, coopt):
     # are 1-ULP by design, so compare with tolerance, never bit-exact).
     ref = torch.relu(torch.neg(host.float())).to(torch.float16)
     torch.testing.assert_close(out.cpu(), ref, rtol=1e-3, atol=1e-3)
-
-
-def test_an_unsupporting_solver_materializes_nothing(monkeypatch):
-    """The solver's ``decides_lx_relayouts()`` says whether it decides
-    relayouts; when it does not, no candidate is enumerated and the
-    co-optimizing solve is exactly what it was before this feature."""
-    observed = _arm_forced(monkeypatch)
-    monkeypatch.setattr(
-        OrToolsFamily, "decides_lx_relayouts", classmethod(lambda cls: False)
-    )
-
-    def fn(t):
-        return torch.relu(torch.neg(t)) + 1.0
-
-    torch.manual_seed(0)
-    host = torch.randn(8, 256, 512, dtype=torch.float16)
-    x = host.to("spyre")
-    with config.patch(_COOPT):
-        out = torch.compile(fn, dynamic=False)(x)
-
-    observed.assert_nothing_emitted()
-    # The +1.0 makes this graph distinct from the first test's; it also makes
-    # the device round an intermediate in SEN169 fp16 (1-6-9: 9 mantissa bits)
-    # where the fp32 reference does not, so the comparison must allow 1 ULP:
-    # 2**-9 relative, and 2**-7 absolute for values in [4, 8).
-    ref = (torch.relu(torch.neg(host.float())) + 1.0).to(torch.float16)
-    torch.testing.assert_close(out.cpu(), ref, rtol=2**-8, atol=2**-6)
 
 
 def test_relayout_fires_naturally_on_a_hinted_graph(monkeypatch, coopt):

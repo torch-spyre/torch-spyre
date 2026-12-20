@@ -901,10 +901,11 @@ def _relayout_workload():
             "relayout needs LX_PLANNING=1 and CO_OPTIMIZING_LX_PLANNING=1: only a "
             "co-optimizing allocator offers its solver relayouts"
         )
-    # Ask the family the compile will use, so a solver that does not decide
-    # relayouts stops here with its name rather than as a FAILED run per config.
+    # Ask the family the compile will use, so a placement routine (no family),
+    # which decides no relayouts, stops here with its name rather than as a FAILED
+    # run per config.
     family = family_for(config.layout_solver, SPYRE_V1)
-    if family is None or not family.decides_lx_relayouts():
+    if family is None:
         raise SystemExit(
             f"relayout needs a layout solver that decides LX relayouts; "
             f"LAYOUT_SOLVER={config.layout_solver!r} does not (use cpsat)"

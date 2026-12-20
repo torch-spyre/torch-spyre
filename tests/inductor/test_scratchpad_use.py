@@ -1671,9 +1671,7 @@ class TestSolverCapabilities(unittest.TestCase):
     """The capability class methods each family answers."""
 
     _NAMES = (
-        "decides_lx_relayouts",
         "generates_divisions",
-        "chooses_tilings",
         "tilings_from_menu",
         "ranks_auto_tilings_by_cost",
     )
@@ -1693,15 +1691,11 @@ class TestSolverCapabilities(unittest.TestCase):
         expected = {
             SAFamily: {
                 **none,
-                "decides_lx_relayouts": True,
                 "generates_divisions": True,
-                "chooses_tilings": True,
                 "ranks_auto_tilings_by_cost": True,
             },
             OrToolsFamily: {
                 **none,
-                "decides_lx_relayouts": True,
-                "chooses_tilings": True,
                 "tilings_from_menu": True,
             },
         }
