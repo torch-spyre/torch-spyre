@@ -48,6 +48,7 @@ from .padding import (
     insert_restickify_padding,
     insert_staggered_ea_padding,
 )
+from .glu_split import split_glu_mm_into_weight_slices
 from .reserved_dims_contract import apply_reserved_dims_contract
 from .temp_passes import (
     bmm_unflatten_pass,
@@ -341,6 +342,9 @@ class CustomPostPasses(_SpyreGraphPassPipeline):
                 decompose_addmm,
                 # x[..., k::s] on the stick dim has no device coordinate; gather it.
                 strided_stick_slice_to_index_select,
+                # Before mm_to_bmm: it matches the mm (and the batch-restoring
+                # view) that mm_to_bmm would turn into a bmm.
+                split_glu_mm_into_weight_slices,
                 mm_to_bmm_pass.apply,
                 bmm_unflatten_pass.apply,
                 # Last, so it also clears marks that an earlier post-grad pass
