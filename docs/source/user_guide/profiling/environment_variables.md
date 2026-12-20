@@ -185,6 +185,11 @@ The `stage:` regions are:
 | `stage:CustomPreSchedulingPasses:log_before` / `:log_after` | The IR dumps, only when INFO logging is on |
 | `validate:CustomPreSchedulingPasses:<pass>` | The operation-order check after one pass, only with `SPYRE_VALIDATE_EVERY_PASS=1` |
 | `stage:CoOptimizingAllocator:span_overflow_tilings` | Under CP-SAT with span-overflow tiling on: the span-overflow planner and the menus it gives the solve, before the allocator reads the graph (`meta` counts the ops with a menu and the groups left to the solve or kept from it) |
+| `stage:Scratchpad:run_passes` | LX planning's pre- or post-passes, once per run of them |
+| `stage:Scratchpad:prepare_buffers` | The drain plans and the allocator's boxes, built over the optimization graph |
+| `stage:Scratchpad:build_solver` / `:solve` | Building the solver family and its solve; absent when a greedy routine pinned every address and nothing was left to solve |
+| `stage:Scratchpad:cpsat_solve` | The CP-SAT engine's own search, inside `:solve`, without the Python that builds the model |
+| `stage:Scratchpad:finalize_relayout` / `:post_solve` / `:spill_reasons` / `:push_allocation` / `:log_pinning` | The steps of `apply_plan`, which writes the plan to the graph |
 | `stage:GraphLowering:update_scheduler` | Upstream scheduler construction |
 | `stage:SpyreAsyncCompile:generate_bundle` / `:generate_ktir` | Backend-input generation, per kernel |
 | `stage:SpyreAsyncCompile:kernel_provenance` | Kernel provenance descriptor, per kernel |

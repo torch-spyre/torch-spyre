@@ -201,7 +201,8 @@ tile
   is built from one or more {term}`stick`s.
 
 work distribution
-  The default work division (`default_division()`, pinned by `pin_work_divisions()`). Starting from
+  The default work division (`default_division()`, pinned by `pin_work_divisions()`, or by
+  LX planning for an op the co-optimizing solve leaves undivided). Starting from
   the op's {term}`span floors`, assigns its iteration dimensions to the
   32 cores. Enforces equal stick counts per core (no load imbalance) and
   per-core addressable device memory limits. See

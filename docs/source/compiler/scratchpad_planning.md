@@ -1,27 +1,26 @@
 # Scratchpad (LX) optimization
 
-Where LX scratchpad planning sits in torch-spyre today, and what we are
-working on next.
+Where LX scratchpad planning sits in the torch-spyre compiler, how it
+decides, and what is left to build.
 
 :::{admonition} Status
 :class: note
 
 Scratchpad planning runs by default. The pass is gated by `lx_planning`,
-which has defaulted to `1` since [#2459](https://github.com/torch-spyre/torch-spyre/pull/2459).
-The OR-Tools CP-SAT solver (`config.layout_solver = "cpsat"`) is the
-default. First-fit and best-fit are available as opt-ins;
-`layout_solver` can also be set from the `LAYOUT_SOLVER` environment
-variable.
+which defaults to `1`. The OR-Tools CP-SAT solver
+(`config.layout_solver = "cpsat"`) is the default; simulated annealing and
+the greedy first-fit and best-fit routines are opt-ins, the greedy routines
+with `CO_OPTIMIZING_LX_PLANNING=0`. `layout_solver` can also be set from the
+`LAYOUT_SOLVER` environment variable.
 
 Co-optimization with work distribution is on by default.
-`config.co_optimizing_lx_planning` (`CO_OPTIMIZING_LX_PLANNING=0` to opt
-out) enlarges each op's set of candidate splits (pointwise
-dim-flips, the matmuls' tilings offered to neighbours, cross-matmul split
-transfer, a shared batch-major `B/M` tiling for matmuls and reductions),
-then searches the cross-product for the assignment that minimizes HBM
-traffic. Every candidate, including work division's seed, must satisfy hard
-work-division constraints; generated alternatives also pass stick validation.
-An op with no legal candidate raises `Unsupported`.
+Under `config.co_optimizing_lx_planning` (`CO_OPTIMIZING_LX_PLANNING=0` to opt
+out) work division leaves each op's split to the LX solve, which picks it
+from the op's menu of legal work divisions within the core budget
+(`enumerate_work_division_candidates`), jointly with residency and LX
+addresses, to minimize the predicted runtime. Every candidate meets the
+op's hard work-division constraints and span floors; an op with no legal
+candidate raises `Unsupported`.
 :::
 
 **Quick navigation:**
@@ -92,7 +91,8 @@ measured result is fixed per-bundle overhead.
 The four stages map onto code under `torch_spyre/_inductor/scratchpad/`:
 LX-eligible op outputs (stage 2), in-place reuse (stage 3), and
 input-boundary cloning (stage 4), which the graph builder
-(`optimizer/builder.py`) performs inline, gated by `clone_at_graph_boundaries()`.
+(`optimizer/builder.py`) plans and `apply_plan` inserts, gated by
+`clone_at_graph_boundaries()`.
 
 ## Assumptions
 
@@ -132,37 +132,54 @@ extra HBM round-trips.
 
 ## Pipeline position
 
-Scratchpad planning runs at the end of `CustomPreSchedulingPasses`,
-after the work-division passes:
+Scratchpad planning runs near the end of `CustomPreSchedulingPasses`, after
+work division. The pipeline from layout propagation on
+(`PreSchedulingPasses` in `passes.py`; the passes before it are listed in
+[Inductor Front-End](inductor_frontend.md)):
 
 ```
-deadcode_elimination
-propagate_named_dims                  # named-dimension metadata (pre-stickification)
-assign_dim_hints
-insert_bmm_padding                    # pad matmul y's K (pre-stickification)
-split_multi_ops
 propagate_spyre_tensor_layouts        # assign FixedTiledLayout
 validate_ops
 optimize_restickify_locations
 reorder_nonstick_dims                 # reorder matmul non-stick dims for work division
 finalize_layouts
 insert_restickify
+insert_ea_shuffle
 enforce_indirect_access_layout
 reorder_nonstick_dims_mutation        # execute deferred reorders after insert_restickify
 insert_post_mutation_restickify
 insert_restickify_padding
+insert_staggered_ea_padding
 dedup_and_promote_constants
 build_optimization_graph              # the optimization graph the passes below pin on
 _maybe_coarse_tile_span_overflow      # span-overflow coarse tiling (post-stickification)
-plan_sharded_hbm                      # the shard plan's splits
-_distribute_work                      # work division: matmul cost model, default (*)
+plan_sharded_hbm                      # pin the shard plan's splits
+_distribute_work                      # work division: pin each split, or divide_later (*)
 report_output_layouts
 plan_allocation                       # ← THIS PASS, gated by config.lx_planning
+elide_proven_read_copies
 ```
 
 (*) `_distribute_work` pins each op's division on its node of the
-optimization graph (`optimizer/pins.py`), or leaves it to the LX solve when
-it chooses the splits itself (see below).
+optimization graph (`pin_work_divisions`, through `optimizer/pins.py`), or
+marks the ops for the LX solve to divide (`divide_later`) when the solve
+chooses the splits itself (see below).
+
+The optimization graph (`SpyreOptimizationGraph`, `optimizer/graph.py`) is
+built once, by `build_optimization_graph`, and kept on the lowering. It has a
+node per op in program order, each joined to the buffers it reads by data
+edges. The passes from layout propagation to LX planning record their
+decisions on it as pins (`Pins`, `optimizer/graph.py`; the helpers are in
+`optimizer/pins.py`), each tagged with the pass that decided it
+(`PinSource`). Layout propagation pins a slice write it moves onto its
+target's alternate layout, the restickify beam search and
+`reorder_nonstick_dims` pin each op's device layout, `insert_restickify` and
+`enforce_indirect_access_layout` pin a `Restickify` step on each read that
+needs one, the span-overflow pass pins tilings, `plan_sharded_hbm` pins the
+shard plan's splits and work division pins core divisions
+(`pin_division`). A pass that edits the program syncs the graph to its ops
+(`synced_graph`), and existing nodes keep their pins. LX planning reads the
+same graph.
 
 Every candidate split the planner considers must keep each op's per-core
 span under 256 MB. Those minimum splits, the
@@ -203,7 +220,7 @@ Two ordering constraints fix this slot:
 
 Under CP-SAT with ortools, the span-overflow pass does nothing.
 `plan_allocation` runs the planner instead (`_plan_span_overflow`), before
-the joint allocator reads the graph. The pass and `plan_allocation`
+the allocator builds its boxes. The pass and `plan_allocation`
 ask one switch, `allocator_plans_span_overflow`, so they agree on who runs it.
 One function in `coarse_tiling.py`, `span_overflow_tilings(graph)`, does the
 work. It runs the planner, which decides which ops tile and groups them into
@@ -265,10 +282,10 @@ built for those groups. If the solve ends without a plan, `plan_allocation`
 tiles the groups left to it with the planner's tilings before the simulated
 annealing solver plans the graph (see [A solve with no plan](#a-solve-with-no-plan)).
 
-The tiling of a group the solve cannot take now runs after `plan_sharded_hbm`,
-work division and `report_output_layouts`, not before them. Under CP-SAT work
-division only records the ops to divide later, and the ops tiling adds join
-that record.
+The tiling of a group the solve cannot take runs inside `plan_allocation`,
+after `plan_sharded_hbm`, work division and `report_output_layouts`. Under
+CP-SAT work division only marks the ops to divide later (`divide_later`), and
+the ops a tiling adds are marked too.
 
 A graph with sharded placements is planned the same way. The shard plan
 (`plan_sharded_hbm`) runs before any tiling and checks every reader of sharded
@@ -315,10 +332,11 @@ the graph input and graph output, for `3MN` bytes total, a 62% reduction.
 
 **Stage 4, clone the input to LX.** The graph input is read by several
 ops. Without a clone each reader would re-fetch from HBM.
-The graph builder (`BuildPass`) detects multi-use inputs that
-fit in LX and inserts a `clone` op at the front of the graph, gated by
-`clone_at_graph_boundaries()`. The clone reads HBM once and
-writes LX; every subsequent op reads from LX. After stage 4 total HBM is
+The graph builder (`BuildPass`, gated by `clone_at_graph_boundaries()`) gives
+each graph input that more than one read would be served from LX a box for its
+clone. When the plan places that box, `apply_plan` inserts a `clone` op
+before the input's first reader. The clone reads HBM once and writes LX;
+every subsequent op reads from LX. After stage 4 total HBM is
 `2MN`, the input read plus the output write, which is the theoretical
 minimum for this graph.
 
@@ -360,33 +378,56 @@ stuck on HBM. That mismatch is what motivates co-optimization (below).
 
 ### Architecture
 
-Scratchpad planning has three layers with separate concerns:
+Scratchpad planning has three layers with separate concerns: the
+optimization graph and the passes that pin decisions on it, the allocator
+that builds the graph's boxes and decides what is left, and the solver
+family that does the deciding when a solve is needed.
 
 :::{figure} ../_static/images/lx/allocator-architecture.svg
-:alt: ScratchpadAllocator builds the graph, pins placements, hands what is left to a solver family, and runs optional graph passes around it
-:width: 480px
+:alt: plan_allocation builds the boxes, pins every address with a greedy routine or solves what is left with a solver family, applies the plan once, and falls back to simulated annealing when a solve fails
+:width: 640px
 :align: center
 
-`ScratchpadAllocator` runs pre-passes, builds the graph of `Box`es with
-`Builder.build` (`optimizer/builder.py`), pins what a placement routine decides,
-hands anything left open to a solver family, then writes the chosen LX addresses
-onto buffer layouts. When work division is left to the solve (co-optimization),
-the allocator adds a split-search step before the solver runs.
+`plan_allocation` runs `ScratchpadAllocator.plan` over the optimization graph:
+pre-passes, `Builder.build`, a greedy routine that pins every address
+(`first_fit`, `best_fit`), a solver family's solve while the graph is still
+`under_constrained`, then one `apply_plan` and the post-passes. A failed
+solve is planned again with simulated annealing; an infeasible one fails
+the compile.
 :::
 
-The relevant code lives under `torch_spyre/_inductor/scratchpad/`:
+The optimization graph lives in `torch_spyre/_inductor/optimizer/`:
 
 | File | Responsibility |
 |---|---|
-| `passes.py` | `ScratchpadOptimizationPass` ABC, `_NameSwapHandler` |
-| `plan_solver.py` | `SolveError` and the shared solve checks |
-| `firstfit_bestfit_solver.py` | the `first_fit` and `best_fit` gap engine the greedy routines (`optimizer/greedy.py`) and the SA seed pack with |
+| `graph.py` | `SpyreOptimizationGraph` (nodes, data edges, `Box`, `under_constrained`), `Pins`, `Pin`, `PinSource` |
+| `pins.py` | `build_optimization_graph` (the pass), `synced_graph`, `optimization_graph`, `pin_division`, `divide_later`, `decide_division`, `decide_left_divisions` |
+| `builder.py` | `Builder`, `BuildPass`: the boxes of one solve, their candidates and menus; `price_nodes` |
+| `greedy.py` | the greedy routines `first_fit` and `best_fit`, which decide every box |
+| `apply_plan.py` | `apply_plan`, which writes a decided graph into the lowering |
+| `cost.py`, `hardware.py` | `spyre_v1_cost` and its tie-break terms; `Hardware`, `SPYRE_V1` |
+| `division_frame.py`, `rules.py`, `tiling.py` | division frames, the work-division rules each candidate meets, tilings |
+| `steps.py`, `symbols.py`, `flags.py`, `nodes.py` | `Restickify` and `Relayout` steps, `Sym`, `Restriction`, node types |
+
+The allocator and the solver families live under
+`torch_spyre/_inductor/scratchpad/`:
+
+| File | Responsibility |
+|---|---|
+| `allocator.py` | `plan_allocation` (the pass), `family_for`, `allocator_for`, `ScratchpadAllocator`, `ScratchpadOptimizationPass`, and the single LX-eligibility predicate (`_residency_reasons`, one reason per buffer) |
+| `residency_rules.py` | `BUFFER_RESIDENCY_RULES`, `buffer_residency_reason`, `TransferCertificate` |
+| `boundary_clones.py` | loop-carry drain plans (`validated_drain_plans`) and clone helpers |
+| `coarse_tiling.py` | span-overflow menus and tilings (`span_overflow_tilings`, `apply_pinned_tilings`, `apply_chosen_tilings`) |
+| `lx_relayout.py` | relayout plans and `anchor_lx_relayout_ownership` |
+| `plan_solver.py` | `SolveError`, `InfeasiblePlan` and the shared solve checks |
+| `firstfit_bestfit_solver.py` | the gap engine (`free_gaps`, `first_gap`, `tightest_gap`) the greedy routines and the SA seed pack with |
 | `ilp_solver_ortools.py` | `OrToolsFamily` (OR-Tools CP-SAT) |
 | `cpsat_table_lowering.py` | `lower_cost_with_tables`, the sympy cost expression as the CP-SAT objective: exact element tables, linear sums and `lin_min`/`lin_max` |
+| `sa_cooptimizer.py` | `SAFamily`, the simulated annealing co-optimizer |
 | `simulated_annealing.py` | `PackerRecord`, the packer's view of a buffer |
 | `torch_spyre/csrc/perm_layout_native.cpp` | `NativePermutationLayoutSolver`, the C++ permutation packer |
 | `graph_editor.py` | `GraphEditor`, the clone/rewrite helper used by input- and output-boundary cloning |
-| `allocator.py` | `plan_allocation` (the pass), `family_for`, `ScratchpadAllocator`, and the single LX-eligibility predicate (`_residency_reasons`, one reason per buffer) |
+| `lx_context_switching.py` | `LxContextSwitchingPass`, the post-pass that saves and restores LX around extern kernels |
 | `utils.py` | liveness, mem usage, op-name/eligibility helpers |
 
 ### Entry point
@@ -395,41 +436,69 @@ The relevant code lives under `torch_spyre/_inductor/scratchpad/`:
 plan_allocation(graph)
 ```
 
-`plan_allocation` asks `family_for(config.layout_solver, SPYRE_V1)` for the
-family that solves, builds the `ScratchpadAllocator` config asks for over it
-(`allocator_for`), and runs its `plan`, which is the following pipeline:
+`plan_allocation` anchors relayout ownership (`anchor_lx_relayout_ownership`),
+asks `family_for(config.layout_solver, SPYRE_V1)` for the family that solves,
+and builds the allocator over it (`allocator_for`):
 
-1. **Input-boundary cloning.** When `clone_at_graph_boundaries()` is set,
-   the graph builder walks graph inputs and inserts a `clone` for any
-   HBM input that is read more than once *and* fits on LX. The clone output
-   becomes a fresh LX-eligible buffer. An input the graph writes in place is
-   never cloned: the write lands in HBM, so the clone would go stale for every
-   later read.
-2. **Buffer analysis.** `Builder.build` (`optimizer/builder.py`) makes one
-   `Box` per buffer, *including* the ones that may not
-   reside, out of the buffer's node of the optimization graph, whose reads it
-   keeps. Nothing is filtered out; `ScratchpadAllocator._residency_reasons`
-   (in `allocator.py`) decides eligibility and the verdict rides along as
-   `residency_reason` (see
-   [Declarative exclusion](#declarative-exclusion) below).
-3. **Layout planning.** A greedy routine (`first_fit`, `best_fit`, in
-   `optimizer/greedy.py`) or a family assigns an `address` to each box it can
-   fit and a `spill_reason` to each other one; a box left without an address
-   stays on HBM. A family solves only while the graph is `under_constrained`,
-   so nothing is solved after a greedy routine has pinned every box.
-4. **Apply the plan.** `apply_plan` (in `optimizer/apply_plan.py`) first
-   commits what the solve chose: the relayouts it fired, the tilings, the core
-   divisions and each resident buffer's LX view. When the divisions were
-   committed before the solve there are none to commit, and a greedy routine
-   fires no relayout and chooses no tiling. It then writes each
-   successful placement to `layout.allocation["lx"] = addr` on the buffer's
-   `FixedTiledLayout`.
-5. **Post-passes.** Reserved for solver-driven graph mutations such as op
-   re-ordering. Output-boundary cloning already runs as part of push
-   allocation: `apply_plan` calls
-   `graph_editor.push_allocation_with_clone(..., input=False)` and
-   `change_graph_output` to promote a producer to LX and clone the value
-   back to a graph output.
+- `cpsat` gives `OrToolsFamily`, or no family when OR-Tools is not
+  installed (with a warning; placement falls back to first-fit);
+  `simulated_annealing` gives `SAFamily`; `firstfit` and `bestfit` give no
+  family. Any other name raises `ValueError`.
+- With no family, the allocator pins with the greedy routine the name
+  selects (`best_fit` for `bestfit`, `first_fit` otherwise). With a family it
+  pins nothing.
+- Under `co_optimizing_lx_planning` a family is required. The post-pass is
+  `LxContextSwitchingPass` when `enable_lx_context_switching` is set, except
+  under `SAFamily`'s co-optimizing solve, which runs none.
+
+When the solve plans span-overflow tilings (`allocator_plans_span_overflow`),
+`plan_allocation` first computes their menus (see above). It then runs
+`ScratchpadAllocator.plan`:
+
+1. **Pre-passes.** The `pre_optimization_passes`, if any.
+2. **Build.** `_prepare_buffers` validates the loop-carry drain plans
+   (`validated_drain_plans`), then `Builder.build` (`optimizer/builder.py`)
+   makes a `Box` for each op output and each cloned graph input, out of its
+   node of the optimization graph, whose reads it keeps. Each box carries its
+   liveness, its candidate core divisions, tilings and relayouts, and its
+   `residency_reason`: nothing is filtered out, and
+   `ScratchpadAllocator._residency_reasons` (in `allocator.py`) decides
+   eligibility (see [Declarative exclusion](#declarative-exclusion) below).
+   `price_nodes` prices each node for the family's cost model (no node, for
+   a greedy routine).
+3. **Pin.** With no family, the greedy routine decides every box: under
+   each op's committed division it gives each box that may reside an LX
+   address, and each other box a `spill_reason`. Nothing is left open.
+4. **Solve.** `if graph.under_constrained`, the family solves the graph
+   (`plan_layout_and_core_divisions`): it chooses each open box's address or
+   spill, and, where work division was left to it, each op's division and
+   tiling. With `config.dump_cost_expr_file` set, each solve appends one
+   record of its objective to that file. A graph with nothing open is not
+   solved.
+5. **Apply.** `apply_plan` (`optimizer/apply_plan.py`) writes the decided
+   graph into the lowering once, in this order: the chosen tilings, the core
+   divisions the solve chose, the division work division gives every op the
+   solve left undivided (`decide_left_divisions`), each resident buffer's LX
+   view, the matmul outputs staged before a collective, then
+   (`_push_allocation`) input and output clones, post-loop drains of loop
+   carries, each buffer's LX allocation (`layout.allocation["lx"] = addr` on
+   its `FixedTiledLayout`) and the relayout copies the solve fired, and last
+   the pinning log. A greedy routine fires no relayout and chooses no tiling
+   or division.
+6. **Post-passes.** The `post_optimization_passes`, such as
+   `LxContextSwitchingPass`.
+
+`plan_allocation` handles the two ways a solve can fail differently
+(`_plan_with`):
+
+- `InfeasiblePlan` means no plan meets the graph's hard constraints. The
+  compile fails; the message names the ops with a `work_div` hint, or calls
+  the failure a compiler bug when there are none.
+- Any other `SolveError` means the solver gave up (see
+  [A solve with no plan](#a-solve-with-no-plan)). `plan_allocation` logs a
+  warning, tiles the span-overflow groups left to the solve with the
+  planner's tilings (`apply_pinned_tilings`), and plans the graph again with
+  `SAFamily`, keeping the post-passes.
 
 ### Matmul output staging before a collective
 
@@ -473,15 +542,15 @@ solver so it keeps participating in slicing matching and in-place chains: a
 forced-out consumer keeps its producers' residency viable instead of
 orphaning them, and an in-place parent reference always resolves. Honouring
 the verdict is therefore each solver's responsibility, via
-`SpyreOptimizationGraph.excluded`, and every solver (first-fit, best-fit,
-simulated annealing, CP-SAT) routes its exclusions through it.
+`SpyreOptimizationGraph.excluded`, and every greedy routine (first-fit,
+best-fit) and solver family (simulated annealing, CP-SAT) routes its
+exclusions through it.
 
 **Where a check belongs.** Precomputable from the graph ⇒ it lives in
 `_residency_reasons` as a reason string. Depends on the solver's free variables ⇒
-it stays a constraint in the solver: today that is only CP-SAT's per-edge
+it stays a constraint in the solver: that is only CP-SAT's per-edge
 slicing match over the division variables and its in-place merge gate.
-Capacity is the exception that belongs to neither allocator: it is the
-graph's, so it lives on `SpyreOptimizationGraph.excluded` alongside the tag.
+Capacity is the exception that belongs to neither: it is the graph's, so it lives on `SpyreOptimizationGraph.excluded` alongside the tag.
 
 The checks, in evaluation order (the first failure is the reason reported):
 
@@ -535,8 +604,9 @@ the joint solver must guarantee the copy through its relayout decision.
 
 This untiled exception does not require same-tile-group relayout search.
 
-That last distinction is the only difference between the two allocators,
-and it is a parameter (`division_is_fixed`) rather than a second predicate.
+That last distinction is the only difference between the two planning modes
+(divisions committed before planning, or chosen by the solve), and it is a
+parameter (`division_is_fixed`) rather than a second predicate.
 
 With `auto_coarse_tiling` on, the joint path does not bar an op whose menu
 offers a tiling for `graph output (no clone)` or `no consumer reads it from
@@ -553,8 +623,8 @@ full physical extent and stride. Its consumers keep valid reads from that clone.
 Preparation discards the rejected kernels and builds kernels for the HBM path.
 Unrelated LX allocations stay unchanged.
 
-This is an amendment to D6-2 in the merge plan. It does not remove the clone or
-restore the original graph topology. It is not plan-exact rollback. The focused
+Demotion does not remove the clone or restore the original graph topology,
+and it is not a plan-exact rollback. The focused
 test checks finite and NaN unused tails against the existing exact reference.
 A bitwise HBM-placement comparison requires a matched same-division control;
 this test does not force an allocator result to create one.
@@ -610,11 +680,11 @@ performance guarantee.
 <!-- END GENERATED TRANSFER CERTIFICATES -->
 
 `SPYRE_LX_EXTENDED_OWNERSHIP=0` disables the additional ownership proofs while
-retaining the earlier prefix-copy rules. Its default is ON. The flag does not
+keeping the base prefix-copy rules. Its default is ON. The flag does not
 disable storage, alias, lifetime or capacity validation. Compare successive
 revisions with this flag OFF in both; do not compare a later OFF result with
-the preceding revision's ON result. Default ON is intentional: the contained
-multi-loop affine path is enabled when this change lands.
+the preceding revision's ON result. The default is ON so that the contained
+multi-loop affine path is enabled.
 
 ### Per-core size and core-division mismatch
 
@@ -627,14 +697,14 @@ each buffer and is the gate for whether a buffer is even eligible.
   determines how the data is physically spread across cores, so the
   divisor is the writer's core count, not the maximum over all users. A
   reader on more cores only touches its own (smaller) slice of that
-  residency. (Earlier code used `max()` over users, which under-sized a
-  buffer whose writer ran on fewer cores than a consumer (e.g. a 1-core
-  producer feeding a 32-core matmul) and wrongly pinned an over-large
-  buffer to a single core's LX.) Graph inputs have no in-graph writer and
-  fall back to the readers' (matching) count.
+  residency. Taking the maximum over users would under-size a buffer whose
+  writer runs on fewer cores than a consumer (a 1-core producer feeding a
+  32-core matmul, say) and pin an over-large buffer to a single core's LX.
+  Graph inputs have no in-graph writer and fall back to the readers'
+  (matching) count.
 - **Mismatch detection compares per-core views.** Two ops agree on a
-  buffer only if their `PerCoreView` (`_per_core_view_on_buf` in
-  `pass_utils.py`), which device dim each core's slice occupies, and the
+  buffer only if their `PerCoreView` (`core_mapping.py`, built by
+  `_per_core_view_on_buf` in `pass_utils.py`), which device dim each core's slice occupies, and the
   core→slice mapping, matches. A genuine single-core "owns the whole
   buffer" access is encoded distinctly from a multi-core broadcast that
   accident. Without a planned copy, a writer/reader core-count disagreement,
@@ -668,8 +738,11 @@ Once `layout.allocation["lx"]` is set:
 
 `config.layout_solver`
 (`"firstfit" | "bestfit" | "cpsat" | "simulated_annealing"`)
-picks the solver; it defaults from the `LAYOUT_SOLVER` environment
-variable (falling back to `"cpsat"`).
+picks the greedy routine or solver family; it defaults from the
+`LAYOUT_SOLVER` environment variable (falling back to `"cpsat"`). The greedy
+routines place over committed divisions only, so `firstfit` and `bestfit`
+need `CO_OPTIMIZING_LX_PLANNING=0`; with co-optimization on they raise
+`ValueError`.
 
 ### first_fit and best_fit
 
@@ -678,20 +751,26 @@ divisions are committed: its residency, under the rules for a committed
 division, and its address, so nothing is left to solve. They pack with the
 gap engine in `scratchpad/firstfit_bestfit_solver.py`.
 
-Both routines see *all* buffers up front, sort them topologically with
-ties broken by ascending lifetime, and place them shortest-life-first
-into the free address space.
+Both routines see *all* boxes up front and place them in priority order:
+topologically (an in-place parent before its child), with ties broken by
+the ascending score `(span - discount) / (uses + write_bonus)`. A short-lived
+buffer that is read often comes first. `discount` is 0.25 for each in-place
+relationship the box takes part in, and `write_bonus` is 0.5 when its first
+use is a write, which residency also keeps off HBM. A box barred from LX is
+never placed.
 
-For each buffer, free gaps during its lifetime are computed by
-subtracting the address intervals of every overlapping placed buffer.
-In-place parent addresses are kept as candidate gaps so the child can
-land on top of them.
+For each box, `free_gaps` computes the free address gaps during its
+lifetime by subtracting the address intervals of every overlapping placed
+box. A placed in-place parent's address is tried first, so the child can
+land on top of it; when a third live box blocks that slot, the parent counts
+as a conflict and the ordinary gaps are tried. A box that fits in no gap
+stays in HBM with the reason `no room on scratchpad` (`note_no_room`).
 
 The two routines differ only in the gap-selection policy:
 
-- `first_fit` picks the first gap large enough.
+- `first_fit` picks the first gap large enough (`first_gap`).
 - `best_fit` picks the gap that leaves the smallest remainder
-  after placement.
+  after placement (`tightest_gap`).
 
 Both naturally avoid the "buffer at address 0 blocks everything else"
 failure mode of a single-pass, no-lookahead allocator.
@@ -705,15 +784,13 @@ reuse is encoded by shortening a parent's lifetime by the single handoff
 tick, letting the in-place child legally share its slot.
 
 It requires the optional `ortools` package
-(`pip install torch-spyre[cpsat]`); when it is missing, the allocator logs
-a warning and falls back to first-fit placement, so a `"cpsat"` request
-without co-optimization always degrades to a correct plan. Without
+(`pip install torch-spyre[cpsat]`); when it is missing, `family_for` logs
+a warning once and returns no family, so a `"cpsat"` request without
+co-optimization falls back to first-fit placement. Without
 co-optimization the CP-SAT solver only *places* buffers on each op's
-pre-determined core division; with `co_optimizing_lx_planning` it is driven
-by the joint allocator (below), which additionally chooses
-each op's core division -- see [The co-optimizer](co_optimizer.md) for what
-happens to that fallback when `ortools` is missing *and* co-optimization is
-requested.
+pre-determined core division; with `co_optimizing_lx_planning` it also
+chooses each op's core division (below), and a missing `ortools` raises
+`ValueError` instead -- see [The co-optimizer](co_optimizer.md).
 
 Those two modes minimize two different objectives:
 
@@ -773,8 +850,8 @@ differently.
   conflict among hints is a request the card cannot meet, and with no hinted op
   it is a compiler bug.
 - **Anything else** (the time limit passed before any plan was found, the model
-  was invalid, or an op's candidates left its span-overflow menu). The allocator
-  logs a warning and `plan_allocation` plans the graph again with `SAFamily`:
+  was invalid, or an op's candidates left its span-overflow menu).
+  `plan_allocation` logs a warning and plans the graph again with `SAFamily`:
   jointly, choosing the divisions left to the failed solve, when that solve was
   joint, and on the committed divisions otherwise. The groups the solve was to
   tile are tiled with the planner's tilings first. A solve that ends at the time
@@ -819,8 +896,8 @@ reuse its address for its own scratch:
 op0 (write r -> LX)  ...  FallbackKernel (opaque)  ...  op1 (read r <- LX)
 ```
 
-An earlier fix (PR3683) closed this by refusing LX residency outright to any buffer live
-across such a call (`_extern_kernel_in_live_range` in `boundary_clones.py`), correct, but
+The extern-kernel guard (added in PR #3683) closes this by refusing LX residency outright to
+any buffer live across such a call (`_extern_kernel_in_live_range` in `boundary_clones.py`), correct, but
 every access to that buffer then pays a full HBM round trip, not just the one crossing: cost
 scales as `(1 + read_count)·size/BW`, growing with reuse.
 
@@ -849,7 +926,7 @@ Measured on an 8-layer, 512×512 fp16 repro (`read_count = 1` per bracketed buff
 |---|---|---|---|
 | No fix | ❌ (`diff > 0`) | 0.313 | 0 (fully LX, but corrupted) |
 | Context switching (default) | ✅ | 0.386 to 0.388 | 2: fixed dump + restore |
-| PR3683 guard alone | ✅ | 0.395 to 0.396 | 2: this buffer's own write + read, both via HBM |
+| Extern-kernel guard alone | ✅ | 0.395 to 0.396 | 2: this buffer's own write + read, both via HBM |
 
 These costs are equal in bytes moved at `read_count = 1`, yet the guard still measures
 consistently slower: HBM reads/writes actually happen in small chunks, so an op processing data
@@ -860,41 +937,30 @@ switching only pays it for the dump/restore pair.
 
 Both mechanisms are gated by one flag, `config.enable_lx_context_switching`
 (`ENABLE_LX_CONTEXT_SWITCHING`, default on): **on**, `_extern_kernel_in_live_range` is skipped
-and `LxContextSwitchingPass` is registered as a `post_optimization_pass` instead; **off**, the
-guard runs exactly as PR3683 shipped it and the new pass is never registered. It is a real
-either/or, not a partial toggle, so old and new behavior stay directly comparable while the new
-mechanism earns trust in production; removing the guard entirely is a follow-up once it does.
+and `LxContextSwitchingPass` is registered as a `post_optimization_pass` instead (`allocator_for`);
+**off**, the guard refuses residency and the pass is never registered. It is a real either/or,
+not a partial toggle, so the two mechanisms stay directly comparable.
 
 ## Current limitations
 
 ### No defragmentation
 
-`_find_free_block` can locate holes between allocations but cannot
-compact the address space. Allocate/deallocate cycles fragment LX.
+The greedy routines place each box once, in the gaps `free_gaps` finds
+between boxes already placed; they cannot compact the address space, so
+placement order can fragment LX. The CP-SAT and annealing families search
+the placement globally.
 
 ### Co-optimization is still limited
 
-The joint allocator implements the joint
-work-division + LX planning idea. It searches pointwise dim-flips, the
-matmuls' tilings offered to neighbours, cross-matmul split transfer, and a
-shared batch-major `B/M` split for matmuls and reductions. It still never
-flips a matmul's split onto a single dim (to protect compute
-utilization). Remaining gaps:
+The co-optimizing solve chooses each op's split from every legal work
+division within the core budget, jointly with residency, tiling and LX
+addresses, scored by the analytical cost model. Remaining gaps:
 
-- **Not every producer reconciles.** A matmul input whose producer is a
-  plain pointwise op (e.g. an attention `Q·scale` multiply) is not yet
-  offered a split matching how the matmul reads it, so that producer can
-  stay in HBM where the sendnn reference keeps it on LX.
-- **No performance model.** The "honor compute-bound ops, search the
-  rest" rule is still a heuristic; the trade between compute throughput
-  and memory traffic is not scored.
-- **Coarse-tiling integration**: landed for CP-SAT (`#4768`) and simulated annealing
-  (`#4456`-`#4894`) — see [The co-optimizer](co_optimizer.md#b-lx-placement-work-division-and-coarse-tiling)
-  for current status.
-
-The factored-`B/M` and cross-matmul transfer code is marked TEMP/TODO:
-the intent is for work division to assign consistent splits directly, at
-which point these compensating options can be removed.
+- **Compute-bound seeds.** The menu is the legal cross product of each
+  axis's factor domain; it does not single out the splits a compute-bound
+  op would prefer (the TODO in `enumerate_work_division_candidates`).
+- **Placement-only greedy routines.** `firstfit` and `bestfit` place over
+  committed divisions and cannot co-optimize.
 
 ### No cross-core ring utilization
 
@@ -933,25 +999,12 @@ be added without disturbing the rest of the planner.
 
 ### Richer co-optimization
 
-Current state: pointwise dim-flips, matmul-tiling seeding, cross-matmul
-split transfer, and a shared batch-major `B/M` split offered to matmuls
-and softmax reductions. Planned extensions:
-
-- **Offer matmul-input producers a matching split.** A plain pointwise
-  producer feeding a matmul should be able to adopt the split the matmul
-  reads it with, so that producer pins to LX (closing the gap with the
-  sendnn reference, which keeps both attention pre-multiplies on LX).
-- **Replace the "honor compute-bound ops, search the rest" heuristic**
-  with a performance model that scores compute throughput against memory
-  traffic, so matmul (and other compute-bound) splits can be searched too
-  when the trade actually pays off.
-- **Remove the compensating options** once work division assigns
-  consistent splits directly (the factored-`B/M` and cross-matmul
-  transfer code is marked TEMP/TODO for exactly this).
-- **Joint operation with the `coarse_tiling` pass**: landed for CP-SAT (`#4768`) and simulated
-  annealing (`#4456`-`#4894`) — see
-  [The co-optimizer](co_optimizer.md#b-lx-placement-work-division-and-coarse-tiling) for
-  current status.
+- **Compute-aware candidates.** Offer compute-bound ops the splits that
+  saturate compute, and let the cost model weigh them against memory
+  traffic.
+- **Placement-only greedy routines for co-optimization.** A greedy routine
+  that also picks a division from each op's menu would give a fast,
+  solver-free co-optimizing mode.
 
 ### Solver-driven graph mutations
 
@@ -963,10 +1016,9 @@ Candidates under evaluation:
   and is only worthwhile when liveness shows it pays off.
 - **Operation re-ordering.** Re-order independent ops to extend or
   shorten lifetimes for better packing.
-- **Driving cloning from the solver.** Input-boundary cloning currently
-  runs inline in `ScratchpadAllocator` with a heuristic. The longer-term
-  plan is for the solver to decide which clones pay off based on the
-  global layout.
+- **Driving cloning from the solver.** The graph builder decides which
+  graph inputs get a clone box from a heuristic (`_input_residency_reason`);
+  the solver could decide which clones pay off based on the global layout.
 
 ### Cross-core ring transfers
 
@@ -989,11 +1041,11 @@ boundaries.
 
 ## Testing
 
-Three suites cover the planner:
+Four suites cover the planner:
 
 - `tests/inductor/test_scratchpad_solver.py`: solver-level unit tests.
   Boxes are built directly (`box()` in `tests/inductor/sog_boxes.py`)
-  and fed to each solver.
+  and fed to each greedy routine and solver family.
 - `tests/inductor/test_scratchpad_use.py`: end-to-end op-level checks
   that LX is actually used for representative graphs.
 - `tests/inductor/test_scratchpad_patterns.py`: the `@expectedFailure`
@@ -1025,7 +1077,7 @@ bugs that the hand-written cases miss.
 `core_mapping.py` owns immutable `PerCoreView` values and physical owner
 interpretation. Symbolic projections stay in `slice_ownership.py`. A caller
 passes its rollout choice explicitly. Geometry cannot grant storage permission.
-The old `pass_utils.PerCoreView` name remains an import alias.
+`pass_utils.PerCoreView` is an import alias of the same class.
 
 The dense subrange certificate records physical domains, byte offsets, strides
 and fragment coverage. It does not allocate storage, approve a reader or emit a
@@ -1050,8 +1102,8 @@ allocation. It checks addresses and overlap before rebasing the read. A missing
 provider fails closed. A preparation retry creates a fresh provider and facts;
 no local-read certificate is reused across demotion.
 
-The earlier materialized-relayout registry still certifies copy identities.
-This interface does not alter that contract or add a new attention operation.
+The materialized-relayout registry certifies copy identities. This interface
+does not alter that contract or add a new attention operation.
 
 ### Matched OFF-plan comparison
 
@@ -1072,9 +1124,8 @@ Buffer names and program order remain significant; differences require review.
 
 Compare the two saved records with `tools/lx_planning/lx_semantic_plan.py`. Repeat the
 adjacent OFF/OFF comparison through the final stack, then compare its OFF plan
-with the matched #5160 OFF plan. Numerical checks remain separate. No recorded
-native OFF/OFF result is included in this PR. Separate historical receipts cover
-finite fixtures at pinned source revisions; they do not establish whole-model
+with the matched #5160 OFF plan. Numerical checks remain separate. Receipts
+for finite fixtures at pinned source revisions do not establish whole-model
 equality or plan equality after later upstream changes. Host tests of the
 recorder do not establish that native comparisons have passed.
 

@@ -13,11 +13,15 @@ For the surrounding allocator and the other solvers, see
 ## Where it sits
 
 `config.layout_solver = "simulated_annealing"` with `co_optimizing_lx_planning` routes to
-`ScratchpadAllocator(layout_planning=SAFamily)`. The allocator builds one
-node per graph buffer — carrying the candidate division menu, the
-`division_pairs` compatibility relation on its data edges, and, where it could derive them, the per-candidate
-machinery that stands in for both (`division_space` and each edge's `residency`) — and hands the list to
-the solver, which mutates it in place with a `chosen_division` and an `address`.
+`ScratchpadAllocator(layout_planning=SAFamily)`. It is also the family `plan_allocation` plans
+with again when a CP-SAT solve fails without a plan. Work division has left each op's split to
+the solve (`divide_later`), so the allocator's build (`Builder.build`) gives each box of the
+optimization graph its candidate division menu, the `division_pairs` compatibility relation on
+its data edges, and, where it could derive them, the per-candidate machinery that stands in for
+both (`division_space` and each edge's `residency`). The graph is then `under_constrained`, and
+the allocator calls the family's `plan_layout_and_core_divisions()`, which decides each box's
+`chosen_division` and `address` on the graph in place; `apply_plan` then writes them into the
+lowering.
 
 The family works in three steps. `encode(graph)` builds an `SAModel`: index arrays over
 `graph.boxes` (parents, children, edge relations, division sources) and the score function compiled
@@ -37,11 +41,11 @@ parameters are config knobs, `sa_coopt_restarts` and `sa_coopt_steps_per_buffer`
 
 ## The search
 
-The state is the pair `(pi, W)`: the layout permutation `pi`, held in a composed
+The state is the pair `(pi, W)`: the layout permutation `pi`, held in a
 `NativePermutationLayoutSolver` packer, and the division vector `W`, one `DivisionConfig` per
 buffer. A config is a division as a *value* — the `CoreDivisionAndTiling` itself, a canonical
 hashable key identifying the choice it makes, and the menu position it came from, if any. The
-seed is every buffer at its first candidate with `pi` from a FirstFit pass. One geometric cool runs
+seed is every buffer at its first candidate with `pi` from a first-fit pass (`first_fit`). One geometric cool runs
 `min(sn, 50000)` steps at fixed proposal weights, where `n` counts the buffers that carry a division
 decision and `s` is `config.sa_coopt_steps_per_buffer` (default 100, env
 `SPYRE_SA_COOPT_STEPS_PER_BUFFER`).
@@ -295,7 +299,7 @@ The memory-only fallback has no price for a shuffle, so under it every copy stay
 A relayout copy carries no division decision, so it buys the search no steps.
 Nor does a copy that is off take layout moves, or a place in the seed order.
 It is transparent to the packer, so no address depends on where it sits in `pi`, and a graph has many times more copies than buffers.
-So the seed's FirstFit pass treats every copy as pinned, which sorts the copies after the buffers and orders the buffers as the solve without copies does.
+So the seed's first-fit pass treats every copy as pinned, which sorts the copies after the buffers and orders the buffers as the solve without copies does.
 The rotate and reinsertion moves draw over the buffers and the eligible copies only (`_draw_layout_buffer`), the native packer giving a buffer's position in O(1), and the reinsertion sweep stops after the last such occupant.
 Drawn over every occupant, most layout moves went to copies that were off, and on the decode attention graphs with relayout prices raised tenfold the search ended 1-7% worse than the solve without relayouts, with no copy fired.
 Its price term is summed directly over the resident copies rather than compiled into the score function, since a graph can carry thousands of copies and each is zero while the copy is off.
@@ -321,9 +325,9 @@ CP-SAT engine's cost expression is built from). `plan_layout_and_core_divisions(
 solve, into a fast `(chosen, resident) -> fixed-point ns` callable (`_build_score_fn`): every free
 symbol in the expression maps back to a getter built off THESE buffers — an argument's residency
 from whether its owning buffer's name is in `resident`, a split symbol's value from the config
-`chosen[idx]` itself. The compiled formula is evaluated fresh every step; unlike the
-`BundleCostObjective` it replaced, there is no incremental per-bundle memoization or dirty
-tracking, and so nothing to invalidate on a rejected move.
+`chosen[idx]` itself. The compiled formula is evaluated fresh every step; there is no
+incremental per-bundle memoization or dirty tracking, and so nothing to invalidate on a
+rejected move.
 
 **Memory-only** is the fallback, taken when `cost_expr` is `None` (the normal case for anything
 driving serialized captures, including the tests) or when it can't be compiled here — an
@@ -331,7 +335,7 @@ unrecognized free symbol (e.g. a dynamic-shape symbol the allocator's build left
 construction error `_build_score_fn` catches. It counts the HBM traffic a spill adds over
 residency, converted once to fixed-point microseconds. Being *differential*, a resident buffer
 contributes exactly zero and only spilled buffers are summed. Its weakness is why the cost model
-replaced it: a core division only matters through what it lets fit, so on a graph where
+is the primary objective: a core division only matters through what it lets fit, so on a graph where
 everything fits, every division scores the same and the search has nothing to optimize. The
 engine logs which objective it took.
 
@@ -341,8 +345,8 @@ code paths (`_is_broadcast_op`, `_transport_kind`, and the standalone-reduction/
 decide their branch by reading `ArgTraffic.mem`, which raises on a symbolic `is_lx` — so any op
 whose special bandwidth rate depends on residency (a broadcast, `cat0`/`cat1`, `transpose_outer`,
 or a `sumcol`-style reduction) either drops that rate silently or, if the read raises, sinks the
-whole expression back to the memory-only fallback. There is no per-bundle escape hatch for this
-the way `BundleCostObjective`'s concrete `predict_ops` calls had.
+whole expression back to the memory-only fallback. There is no per-bundle escape hatch: the
+expression is priced for the whole graph or not at all.
 :::
 
 **Companion traffic** is added to whichever of the two runs, at the HBM rate: the HBM reads and
@@ -387,7 +391,7 @@ same compile: every Inductor graph names its buffers `buf0..`, so names collide 
 graphs without lining up. Regenerating it requires a Spyre machine, since the feature extractor
 reads live Inductor IR.
 
-One contract is worth stating because it was wrong for a while. A box's reads are the
+One contract is worth stating explicitly. A box's reads are the
 optimization graph's, which do not stop at the solver's buffer set, so an op's graph inputs and
 extern outputs appear among its parents. The solver **skips** parents it does not own
 rather than asserting on them — a buffer the solver does not own is never LX-resident, so the

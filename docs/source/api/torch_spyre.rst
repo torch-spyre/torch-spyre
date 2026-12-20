@@ -727,7 +727,9 @@ Environment Variables
        selection and the LX budget are unchanged. Unsupported ownership or
        insufficient space still uses HBM.
    * - ``CO_OPTIMIZING_LX_PLANNING``
-     - Use the co-optimizing LX allocator strategy (default ``1``)
+     - Let the LX planning solve choose core divisions together with LX
+       placement (default ``1``). Needs a solver family: ``cpsat`` with
+       ortools installed, or ``simulated_annealing``
    * - ``CPSAT_TIME_LIMIT_SECONDS``
      - Wall-clock budget for one CP-SAT solve (default ``60``; ``0``
        disables the limit). Applies to the cost-objective solve, or to each
@@ -781,8 +783,10 @@ Environment Variables
      - Emit LPDDR5 tensor addresses as runtime symbols rather than baked
        integers (default ``1``)
    * - ``LAYOUT_SOLVER``
-     - LX scratchpad layout solver strategy: ``cpsat`` (default),
-       ``bestfit``, ``firstfit``, ``simulated_annealing``.
+     - How LX planning places buffers: the solver families ``cpsat``
+       (default) and ``simulated_annealing``, or the greedy placement
+       routines ``firstfit`` and ``bestfit``, which need
+       ``CO_OPTIMIZING_LX_PLANNING=0``.
        See :doc:`/compiler/scratchpad_planning`
    * - ``SPYRE_INDUCTOR_ENABLE_REDUCTION_TILING``
      - Enable reduction tiling in the pre-scheduling pipeline (default

@@ -205,7 +205,10 @@ receive a safe default tiled layout.
 cooperate, both in `pin_work_divisions()`. The first picks the split of matmuls from a cost model, and
 the second assigns the iteration dimensions of every other op to the 32 cores. Both
 start from the op's span floors, the minimum splits that keep each core's memory span within
-the hardware limit, and embed the plan into the IR for codegen to consume.
+the hardware limit, and embed the plan into the IR for codegen to consume. With
+co-optimizing LX planning on (the default), the passes do not run up front: the LX planning
+solve chooses each op's split together with its scratchpad placement, and the two passes
+divide only the ops the solve leaves undivided.
 
 One caveat is worth mentioning. The scheduler pass hooks are underscore-prefixed private APIs.
 They have been stable for us, but they can change between PyTorch releases without notice. We
@@ -326,6 +329,8 @@ differs most from a GPU. That decision is the static partitioning of work across
 at compile time. `pin_work_divisions()` prices matmul splits with a cost model, then
 assigns the iteration dimensions of every other op to cores. Both start
 from the op's span floors (`span_floors()`), which they compute when they choose the split.
+Under co-optimizing LX planning (the default) the LX planning solve chooses the splits
+instead, and these passes divide only the ops it leaves undivided.
 
 The algorithm does four things. It identifies which iteration dimensions can be parallelized
 across cores. It uses a two-pass approach that first satisfies the minimum splits required per
@@ -792,7 +797,7 @@ module. `flex::RuntimeContext::create()` starts only on the first device use.
 |---|---|---|---|
 | `FixedTiledLayout` | `inductor.ir.FixedLayout` (subclass) | Bridges the PyTorch stride model and Spyre tiled memory | Carries a `SpyreTensorLayout` descriptor with tiled device shape, dimension mapping (stick dims appear twice, once as tile index and once as intra-stick offset), stride mapping, and 128-byte padding |
 | `propagate_spyre_tensor_layouts()` | `CustomPreSchedulingPasses` (runs before `Scheduler` construction through a `GraphLowering._update_scheduler` monkey-patch) | Converts `FixedLayout` to `FixedTiledLayout` across the operation graph | Topological traversal of IR operations. Pointwise ops inherit the input layout. Matmul and reduction require special handling for the contracted output dimension. External kernels use a generic stick format. |
-| `pin_work_divisions()` | `CustomPreSchedulingPasses` (run after `propagate_spyre_tensor_layouts` in the same pre-scheduling pass) | Partitions iteration dimensions across 32 cores at compile time | Constrained by `SENCORES=32`. Every split meets the op's span floors (`span_floors()`), computed when the split is chosen. The cost model picks matmul splits, and the default distribution assigns the rest. Each core receives an equal number of sticks. Enforces the per-core addressable device memory limit (a hardware constraint that is distinct from the 2 MB LX SRAM scratchpad). Two-pass algorithm: minimum splits first, then remaining cores by priority. |
+| `pin_work_divisions()` | `CustomPreSchedulingPasses` (run after `propagate_spyre_tensor_layouts` in the same pre-scheduling pass; under co-optimizing LX planning the LX planning solve chooses the divisions instead) | Partitions iteration dimensions across 32 cores at compile time | Constrained by `SENCORES=32`. Every split meets the op's span floors (`span_floors()`), computed when the split is chosen. The cost model picks matmul splits, and the default distribution assigns the rest. Each core receives an equal number of sticks. Enforces the per-core addressable device memory limit (a hardware constraint that is distinct from the 2 MB LX SRAM scratchpad). Two-pass algorithm: minimum splits first, then remaining cores by priority. |
 
 *Why the scheduler phase.* Tiled layouts must be resolved before codegen because they are
 needed for memory planning and core work division. Propagating through Dynamo and FakeTensor

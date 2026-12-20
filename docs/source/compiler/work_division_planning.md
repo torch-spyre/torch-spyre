@@ -200,10 +200,10 @@ wherever an op's split is chosen, from the op as it is at that point:
 
 - the co-optimizing solve's split menus (`work_division_context_for_op`),
   in each candidate's own frame;
-- Pass 1 and Pass 2, which start from them;
-- user work-division hints, which are checked against them;
-- the LX planner's starting split for an op the solve has not divided
-  yet (`_seed_splits` in `scratchpad/allocator.py`).
+- Pass 1 and Pass 2, which start from them, including when they divide an
+  op whose division was left to the solve (`decide_division` in
+  `optimizer/pins.py`, for a pinned op or one the solve left undivided);
+- user work-division hints, which are checked against them.
 
 So the floors always describe the op's current layouts, and a pass that
 rebuilds an op has no floors to carry over. A coarse tiling shrinks each
@@ -774,7 +774,8 @@ annotations and use the automatic work-distribution planner.
 :::{note}
 Work-division hints also hold under co-optimization, which is on by default. An
 op whose hint resolves onto its own dimensions is pinned to the division this
-pass committed, so the joint solver cannot re-slice it. The pin covers the whole
+pass gives it (the LX planner divides it first, `decide_division`, when work
+division was left to the solve), so the joint solver cannot re-slice it. The pin covers the whole
 op: dimensions the hint does not name stay unsplit even when that leaves cores
 idle, and a neighbouring buffer whose division no longer matches the hinted op
 may be kept out of LX. Ops in the hint scope that have none of the hinted
