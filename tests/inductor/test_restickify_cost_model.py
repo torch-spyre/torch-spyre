@@ -718,7 +718,7 @@ def test_real_allocator_keeps_proven_priced_direct_read_candidates(
         commit_iteration_space_ownership,
         iteration_space_from_op,
     )
-    from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+    from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
     from torch_spyre._inductor.scratchpad.ilp_solver_ortools import OrToolsFamily
 
     graph, stage, consumer = staged_transport_graph
@@ -727,7 +727,7 @@ def test_real_allocator_keeps_proven_priced_direct_read_candidates(
     commit_iteration_space_ownership(consumer, committed)
     original_body = consumer.data
     original_ownership = consumer.iteration_space_ownership
-    allocator = CoOptimizingAllocator(OrToolsFamily, size=2**20)
+    allocator = ScratchpadAllocator(OrToolsFamily, size=2**20, joint=True)
     ordinary, _ = allocator._enumerate_core_divisions(consumer, config.sencores)
     assert len(ordinary) > 1
     # No hand-built menu: go through the same candidate, clone and relayout
@@ -766,7 +766,7 @@ def test_a_projected_direct_read_is_priced_with_its_consumer_s_executions(
         commit_iteration_space_ownership,
         iteration_space_from_op,
     )
-    from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+    from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
     from torch_spyre._inductor.scratchpad.ilp_solver_ortools import OrToolsFamily
 
     graph, stage, consumer = staged_transport_graph
@@ -784,7 +784,7 @@ def test_a_projected_direct_read_is_priced_with_its_consumer_s_executions(
         return features
 
     monkeypatch.setattr(cost_features, "extract_op_features", spy)
-    allocator = CoOptimizingAllocator(OrToolsFamily, size=2**20)
+    allocator = ScratchpadAllocator(OrToolsFamily, size=2**20, joint=True)
     with config.patch({"_cpsat_warn_on_cost_expr": False}):
         built = allocator._prepare_buffers(graph, program=program)
         allocator._solve(OrToolsFamily(built), graph)
@@ -876,7 +876,7 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
             monkeypatch.setattr(
                 am, "has_resolved_work_div_hint", lambda op: op is consumer
             )
-        allocator = am.CoOptimizingAllocator(OrToolsFamily, size=2**20)
+        allocator = am.ScratchpadAllocator(OrToolsFamily, size=2**20, joint=True)
         if failure in ("source_clone", "relayout"):
             from sog_boxes import box
             from torch_spyre._inductor.optimizer.builder import Builder

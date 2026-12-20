@@ -292,7 +292,7 @@ def commit_divisions(graph: SpyreOptimizationGraph, lowering: GraphLowering) -> 
     Runs on the tiled graph, where ``planned_splits`` restates each
     division. One it cannot restate raises ``Unsupported``, not
     ``SolveError``: the tilings are already applied, so the placement
-    fallback in ``scratchpad_planning`` would replan a graph it did not
+    fallback in ``plan_allocation`` would replan a graph it did not
     see.
 
     An op whose work division was left to this solve (``defer_work_division``)
@@ -892,7 +892,7 @@ def _assert_drain_plan_committed(
     drain.
     """
     # Local import: the allocator imports this module.
-    from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+    from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
 
     if plan.anchor_op not in lowering.operations:
         raise AssertionError(
@@ -934,7 +934,7 @@ def _assert_drain_plan_committed(
             f"drain plan for {plan.storage_name}: solver left the storage or "
             "update division unchosen"
         )
-    edge = CoOptimizingAllocator._loop_carry_update_edge(
+    edge = ScratchpadAllocator._loop_carry_update_edge(
         update_op, lowering.try_get_buffer, {}, graph=lowering
     )
     pairs = (

@@ -15,7 +15,7 @@
 """The allocator's substage timers: what ``_time_hooks`` wraps, and what it does not.
 
 ``_time_hooks`` names the hooks it wraps rather than wrapping them at their call
-sites, so that main can reshape ``plan_allocation``'s skeleton without conflicting
+sites, so that main can reshape ``ScratchpadAllocator.plan`` without conflicting
 here. The cost of that choice is silence: a hook that upstream renames or removes
 is simply skipped, and the metric disappears from the nightly sweep with nothing
 raised and no test failing.
@@ -52,12 +52,11 @@ from torch_spyre._inductor import config
 from torch_spyre._inductor.timing_recorder import RECORDER
 from torch_spyre._inductor.scratchpad.allocator import (
     _TIMED_HOOKS,
-    CoOptimizingAllocator,
     ScratchpadAllocator,
     _time_hooks,
 )
 
-TIMED_CLASSES = (ScratchpadAllocator, CoOptimizingAllocator)
+TIMED_CLASSES = (ScratchpadAllocator,)
 
 
 def regions(events):
@@ -83,7 +82,7 @@ class TestHookCoverage(TestCase):
         """Strict on purpose: an entry that times nothing is a lost metric.
 
         The decorator skips a hook the class does not define, which is what lets
-        this branch survive main reshaping ``plan_allocation``. That tolerance
+        this branch survive main reshaping ``ScratchpadAllocator.plan``. That tolerance
         belongs there and not here: skipping keeps the merge clean and the
         compile working, while this test fails CI on the change that renamed the
         hook, for the author who still remembers why.

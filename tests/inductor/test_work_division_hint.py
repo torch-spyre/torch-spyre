@@ -865,18 +865,17 @@ def _allocation_graph(*operation_names):
 
 @pytest.mark.parametrize("enabled", [False, True])
 def test_lx_anchor_pass_respects_planning_switch(enabled):
-    from torch_spyre._inductor import passes
-
     graph = SimpleNamespace()
     with (
         config.patch({"lx_planning": enabled}),
-        mock_patch.object(passes, "anchor_lx_relayout_ownership") as anchor,
-        mock_patch.object(passes, "scratchpad_planning") as allocate,
+        mock_patch.object(allocator_module, "anchor_lx_relayout_ownership") as anchor,
+        mock_patch.object(allocator_module, "_plan_with") as allocate,
+        mock_patch.object(allocator_module, "allocator_for") as build,
     ):
-        passes._maybe_scratchpad_planning(graph)
+        allocator_module.plan_allocation(graph)
     if enabled:
         anchor.assert_called_once_with(graph)
-        allocate.assert_called_once_with(graph)
+        allocate.assert_called_once_with(graph, build.return_value)
     else:
         anchor.assert_not_called()
         allocate.assert_not_called()
@@ -1059,7 +1058,7 @@ def test_restickify_lx_read_requires_the_same_physical_owners():
         "lx_planner_relayout": True,
         "layout_solver": "firstfit",
         # co_optimizing_lx_planning defaults on; firstfit has no
-        # core-division-capable solver to co-optimize with (select_allocator).
+        # core-division-capable solver to co-optimize with (allocator_for).
         "co_optimizing_lx_planning": False,
     }
 )
@@ -1312,7 +1311,7 @@ def test_work_division_from_view_examples(
         # pin firstfit so the test doesn't also depend on ortools being
         # installed for the unrelated default cpsat layout_solver, and turn
         # the co-optimizing path off: firstfit has no core-division-capable
-        # solver to co-optimize with (select_allocator refuses the pair).
+        # solver to co-optimize with (allocator_for refuses the pair).
         "layout_solver": "firstfit",
         "co_optimizing_lx_planning": False,
     }
@@ -2055,7 +2054,7 @@ def test_lx_relayout_normalizes_ownership_and_lowers_only_in_superdsc():
         "allow_all_ops_in_lx_planning": True,
         "layout_solver": "firstfit",
         # firstfit has no core-division-capable solver to co-optimize with
-        # (select_allocator).
+        # (allocator_for).
         "co_optimizing_lx_planning": False,
     }
 )

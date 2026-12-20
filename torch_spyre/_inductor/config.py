@@ -526,7 +526,7 @@ layout_solver: Literal["bestfit", "firstfit", "cpsat", "simulated_annealing"] = 
 # co_optimizing_lx_planning requires a layout_solver whose solver is natively
 # core-division-capable ("cpsat" with ortools installed, or
 # "simulated_annealing"). Every other combination -- "bestfit"/"firstfit", or
-# "cpsat" without ortools -- raises ValueError in select_allocator(); set
+# "cpsat" without ortools -- raises ValueError in plan_allocation(); set
 # co_optimizing_lx_planning=False to use placement-only solving.
 
 # Wall-clock budget for one CP-SAT solve, in seconds, not for the whole pass.
@@ -541,7 +541,7 @@ layout_solver: Literal["bestfit", "firstfit", "cpsat", "simulated_annealing"] = 
 # stage takes a multiple of it.
 # A solve that times out with an incumbent returns that feasible but unproven
 # plan and logs a warning; one without an incumbent raises SolveError, and
-# scratchpad_planning falls back to first-fit placement. Raise it for graphs
+# plan_allocation falls back to first-fit placement. Raise it for graphs
 # that warn or fall back; 0 disables it.
 cpsat_time_limit_seconds: float = float(
     os.environ.get("CPSAT_TIME_LIMIT_SECONDS", "60")

@@ -66,7 +66,7 @@ if TYPE_CHECKING:
 
     from torch_spyre._inductor.loop_queries import LoopProgram
     from torch_spyre._inductor.scratchpad.allocator import (
-        CoOptimizingAllocator,
+        ScratchpadAllocator,
         _DivisionMap,
     )
     from torch_spyre._inductor.scratchpad.coarse_tiling import TileReads
@@ -407,7 +407,7 @@ def price_nodes(
     lowering: "GraphLowering",
     *,
     program: "LoopProgram",
-    planner: "CoOptimizingAllocator",
+    planner: "ScratchpadAllocator",
 ) -> None:
     """Set the features of each of ``graph``'s nodes the cost prices, and the
     bundles they are expected to fuse into (``graph.bundles``), or the error
@@ -521,7 +521,7 @@ class Builder:
         lowering: "GraphLowering",
         *,
         program: "LoopProgram",
-        planner: "CoOptimizingAllocator",
+        planner: "ScratchpadAllocator",
         menus: Mapping[str, tuple["TileSpec", ...]] | None = None,
     ) -> SpyreOptimizationGraph:
         """The graph of ``lowering``, whose loops ``program`` describes, over
@@ -613,7 +613,7 @@ class Builder:
         lowering: "GraphLowering",
         *,
         program: "LoopProgram",
-        planner: "CoOptimizingAllocator",
+        planner: "ScratchpadAllocator",
         in_place: Mapping[str, list[str]] | None,
         division_map: "_DivisionMap",
         menus: Mapping[str, tuple["TileSpec", ...]] | None = None,
@@ -646,7 +646,7 @@ class BuildPass:
         hardware: Hardware,
         lowering: "GraphLowering",
         program: "LoopProgram",
-        planner: "CoOptimizingAllocator",
+        planner: "ScratchpadAllocator",
         division_map: "_DivisionMap",
         menus: Mapping[str, tuple["TileSpec", ...]],
     ) -> None:

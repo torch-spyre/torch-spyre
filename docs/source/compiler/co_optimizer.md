@@ -94,20 +94,20 @@ different solver backends can drive this search; the sections below cover each i
 [Cost model](#cost-model) covers the model itself — how it plugs into the solvers, how to
 inspect it, and how to recalibrate it.
 
-The co-optimizer is reached through `CoOptimizingAllocator`
-(`torch_spyre/_inductor/scratchpad/allocator.py`), gated by `config.co_optimizing_lx_planning`
+The co-optimizer is reached through the joint `ScratchpadAllocator` (`joint=True`, built by
+`plan_allocation` in `torch_spyre/_inductor/scratchpad/allocator.py`), gated by `config.co_optimizing_lx_planning`
 (env `CO_OPTIMIZING_LX_PLANNING`, **on by default**) and selected via `config.layout_solver`. It
 runs as a pre-scheduling pass: `V.graph` is live but `V.graph.scheduler` is still `None`, so
 fusion hasn't happened yet. The cost model therefore can't read a kernel's real fused grouping
 off the scheduler — it has to *estimate* one from the flat, ordered operation list instead.
 Without `co_optimizing_lx_planning`, each solver can still be selected on its own, but then it
 only *places* buffers against divisions some earlier pass already fixed — it never searches
-divisions itself. The joint behavior is what `CoOptimizingAllocator` adds on top.
+divisions itself. The joint behavior is what `joint=True` adds on top.
 
 `layout_solver`'s options are `"cpsat"`, `"simulated_annealing"`, `"firstfit"`, and
 `"bestfit"`, but only `"simulated_annealing"`, and `"cpsat"` *with `ortools` installed*, are
 natively core-division-capable and reach a purpose-built joint solver directly.
-`select_allocator()` rejects every other combination with a `ValueError` naming the
+`plan_allocation` rejects every other combination with a `ValueError` naming the
 supported solvers; set `co_optimizing_lx_planning=False` to use placement-only solving
 instead.
 
@@ -265,7 +265,7 @@ Like the idle-core term, neither is part of `predict_ops`, and the `SPYRE_DUMP_C
 
 **Controlling it**: `config.co_optimizing_lx_planning` and `config.layout_solver` gate both
 subsections below — see [How it works in general](#how-it-works-in-general) for their options
-and the combinations `select_allocator()` refuses. Those two are all (a) needs; (b) adds one more on top,
+and the combinations `plan_allocation` refuses. Those two are all (a) needs; (b) adds one more on top,
 `config.auto_coarse_tiling` (env `AUTO_COARSE_TILING`, off by default) — the dedicated switch
 for adding coarse tiling to the pair in (a), inert unless `layout_solver` is `"cpsat"` or
 `"simulated_annealing"`. The search offers one loop level only (a nested tiling is refused when
@@ -353,7 +353,7 @@ the tiled graph's ops, and the placement stands.
   falling back, since `OpSplitSpace.admits` is meant to offer only tilings the apply can build.
   See [The apply round](sa_co_optimization.md#the-apply-round) for the mechanics.
 
-- **Span-overflow tilings (CP-SAT)**: `scratchpad_planning` runs the span-overflow planner
+- **Span-overflow tilings (CP-SAT)**: `plan_allocation` runs the span-overflow planner
   before the solve. Each op it tiles is offered the planner's tiling and the other tilings auto
   tiling offers, K tilings included, less those the solve cannot take, and the solve picks one
   with the split. `cost_expr` stays the objective, with the cut copies' and K accumulators' HBM
@@ -600,7 +600,7 @@ Open items from drafting this page that are worth resolving before calling it do
 ### Solver performance:
 
 - Nothing memoizes a co-optimizer solve across compiles. Every `torch.compile` that reaches
-  `CoOptimizingAllocator` runs a full CP-SAT solve or SA anneal from scratch, even for a graph
+  the joint allocator runs a full CP-SAT solve or SA anneal from scratch, even for a graph
   shape the search has already solved before. The caching that does exist
   (`torch_spyre/execution/kernel_cache.py`) is a different thing: its hash
   (`compute_specs_hash`) covers the *already-resolved* `OpSpec`/`LoopSpec` tree — the solver's

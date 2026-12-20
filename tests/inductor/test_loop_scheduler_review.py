@@ -424,7 +424,7 @@ def test_deferred_division_when_the_solve_fails(case):
     def patch():
         with (
             mock.patch.object(allocator_module, "divide_deferred_ops", divide_all),
-            mock.patch.object(allocator_module.CoOptimizingAllocator, "_solve", fail),
+            mock.patch.object(allocator_module.ScratchpadAllocator, "_solve", fail),
         ):
             yield
 

@@ -38,7 +38,7 @@ from torch_spyre._inductor.pass_counters import (
     CPSAT_VARIABLES,
 )
 from torch_spyre._inductor.scratchpad.allocator import (
-    CoOptimizingAllocator,
+    ScratchpadAllocator,
     _lx_planning_size,
 )
 from torch_spyre._inductor.loop_facts import JOINT_TILING_AND_DIVISION_ATTR
@@ -332,7 +332,7 @@ def _relayout_candidate_costs(place_parent_in_body):
     )
     program = LoopProgram(tree, input_names=())
     division = CoreDivisionAndTiling(splits={sympy.Symbol("m"): 8})
-    allocator = CoOptimizingAllocator(SAFamily, size=2**20)
+    allocator = ScratchpadAllocator(SAFamily, size=2**20, joint=True)
     allocator._decides_lx_relayouts = True
     patches = {
         "solver_relayout_edge_context": lambda *a, **kw: (None,) * 6,

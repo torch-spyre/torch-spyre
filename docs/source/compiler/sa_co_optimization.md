@@ -13,7 +13,7 @@ allocator and the other solvers, see [Scratchpad Planning](scratchpad_planning.m
 ## Where it sits
 
 `config.layout_solver = "simulated_annealing"` with `co_optimizing_lx_planning` routes to
-`CoOptimizingAllocator(layout_planning=SAFamily)`. The allocator builds one
+`ScratchpadAllocator(layout_planning=SAFamily, joint=True)`. The allocator builds one
 node per graph buffer — carrying the candidate division menu, the
 `division_pairs` compatibility relation on its data edges, and, where it could derive them, the per-candidate
 machinery that stands in for both (`division_space` and each edge's `residency`) — and hands the list to
@@ -172,7 +172,7 @@ reads only its own extent of it. Such a count is offered only where every read a
 axis already holds the padding, never to a matmul (whose MACs the padding does not yet scale), and
 never to relieve a span: the span check judges it by the untiled op.
 
-The tiling half is attached only where `CoOptimizingAllocator._solver_chooses_tilings` holds: a
+The tiling half is attached only where `ScratchpadAllocator._solver_chooses_tilings` holds: a
 solver that both `generates_divisions()` and `chooses_tilings()` (this engine), and
 `config.auto_coarse_tiling` (off by default; see its comment).
 

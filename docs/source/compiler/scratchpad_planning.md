@@ -155,7 +155,7 @@ dedup_and_promote_constants
 _maybe_coarse_tile_span_overflow      # span-overflow coarse tiling (post-stickification)
 cost_model_matmul_division            # work-division: matmul cost model (*)
 work_distribution                     # work-division: default distributor (*)
-_maybe_scratchpad_planning            # ← THIS PASS, gated by config.lx_planning
+plan_allocation                       # ← THIS PASS, gated by config.lx_planning
 ```
 
 (*) Run by `_distribute_work`, which leaves them to the LX solve when it
@@ -199,8 +199,8 @@ Two ordering constraints fix this slot:
 ### Span-overflow tiling in the solve
 
 Under CP-SAT with ortools, the span-overflow pass does nothing.
-`scratchpad_planning` runs the planner instead (`_plan_span_overflow`), before
-the co-optimizing allocator reads the graph. The pass and `scratchpad_planning`
+`plan_allocation` runs the planner instead (`_plan_span_overflow`), before
+the joint allocator reads the graph. The pass and `plan_allocation`
 ask one switch, `allocator_plans_span_overflow`, so they agree on who runs it.
 One function in `coarse_tiling.py`, `span_overflow_tilings(graph)`, does the
 work. It runs the planner, which decides which ops tile and groups them into
@@ -228,7 +228,7 @@ the copy op writes back.
 
 A group whose every op has a non-empty menu is left to the solve. The menus, a
 dict from op name to tilings, are passed to the allocator
-(`plan_allocation(span_overflow_menus=...)`), which does not store them.
+(`plan(graph, span_overflow_menus=...)`), which does not store them.
 `_enumerate_core_divisions` offers an op its menu in place of auto tiling's
 options. Each op's candidates are the divisions of each menu tiling's per-tile
 frame, so the solve picks a tiling with the split, and `apply_chosen_tilings`
@@ -258,7 +258,7 @@ fill is left to work division (`apply_chosen_tilings`).
 
 Every other group is tiled with the planner's tilings right away
 (`apply_planner_tilings`), so the solve plans the graph the pass would have
-built for those groups. If the solve fails, `scratchpad_planning` tiles the
+built for those groups. If the solve fails, `plan_allocation` tiles the
 groups left to it with the planner's tilings before first-fit placement.
 
 The tiling of a group the solve cannot take now runs after `plan_sharded_hbm`,
@@ -366,8 +366,8 @@ Scratchpad planning has three layers with separate concerns:
 `ScratchpadAllocator` runs pre-passes (clone insertion), gathers
 `Box`es (`optimizer/graph.py`), pins what a placement routine decides, hands
 anything left open to a solver family, then writes the
-chosen LX addresses onto buffer layouts. `CoOptimizingAllocator`
-extends this flow with a split-search step before the solver runs.
+chosen LX addresses onto buffer layouts. A joint allocator
+(`joint=True`) adds a split-search step before the solver runs.
 :::
 
 The relevant code lives under `torch_spyre/_inductor/scratchpad/`:
@@ -383,16 +383,18 @@ The relevant code lives under `torch_spyre/_inductor/scratchpad/`:
 | `cooling_schedules.py` | cooling schedules for the annealing search |
 | `torch_spyre/csrc/perm_layout_native.cpp` | `NativePermutationLayoutSolver`, the C++ permutation packer |
 | `graph_editor.py` | `GraphEditor`, the clone/rewrite helper used by input- and output-boundary cloning |
-| `allocator.py` | `ScratchpadAllocator`, `CoOptimizingAllocator`, and the single LX-eligibility predicate (`_residency_reasons`, one reason per buffer) |
+| `allocator.py` | `plan_allocation` (the pass), `family_for`, `ScratchpadAllocator`, and the single LX-eligibility predicate (`_residency_reasons`, one reason per buffer) |
 | `utils.py` | liveness, mem usage, op-name/eligibility helpers |
 
 ### Entry point
 
 ```python
-scratchpad_planning(graph, allocator=ScratchpadAllocator())
+plan_allocation(graph)
 ```
 
-`ScratchpadAllocator` runs the following pipeline:
+`plan_allocation` asks `family_for(config.layout_solver, SPYRE_V1)` for the
+family that solves, builds the `ScratchpadAllocator` config asks for over it
+(`allocator_for`), and runs its `plan`, which is the following pipeline:
 
 1. **Input-boundary cloning.** When `clone_at_graph_boundaries()` is set,
    `_eligible_clone_inputs` walks graph inputs and inserts a `clone` for any
@@ -590,7 +592,7 @@ performance guarantee.
 | Certificate | Function | Requires | Predicate tests | Integration tests |
 |---|---|---|---|---|
 | Full-replica gather | `torch_spyre._inductor.scratchpad.lx_relayout._movement_supported` | ownership flag ON; complete source partition; one destination slice; uniform fan-in/out; all source fragments; shuffle fan-in budget | `test_work_division_hint.py::test_full_replica_movement_tracks_ownership_flag`; `test_work_division_hint.py::test_movement_rule_reads_the_owner_maps` | `test_solver_relayout_e2e.py::test_attention_cache_transpose_handoff` |
-| Full-replica shortlist reservation | `torch_spyre._inductor.scratchpad.allocator.CoOptimizingAllocator._cap_relayout_groups` | ownership flag ON; cheapest priced full replica; an existing unpinned slot; sibling pins, prices and cap preserved; solver may decline the copy | `test_solver_relayout_decision.py::test_relayout_full_replica_preserves_sibling_pins` | `test_solver_relayout_e2e.py::test_attention_cache_transpose_handoff` |
+| Full-replica shortlist reservation | `torch_spyre._inductor.scratchpad.allocator.ScratchpadAllocator._cap_relayout_groups` | ownership flag ON; cheapest priced full replica; an existing unpinned slot; sibling pins, prices and cap preserved; solver may decline the copy | `test_solver_relayout_decision.py::test_relayout_full_replica_preserves_sibling_pins` | `test_solver_relayout_e2e.py::test_attention_cache_transpose_handoff` |
 | Updated-input cache snapshot | `torch_spyre._inductor.scratchpad.lx_relayout._is_activation_source` | earlier direct cache mutation; immutable restickified snapshot; original cache load and dependencies preserved | `test_work_division_hint.py::test_lx_relayout_activation_policy_is_source_wide` | `test_solver_relayout_e2e.py::test_attention_cache_transpose_handoff` |
 | Fewer-core complete partitions | `torch_spyre._inductor.scratchpad.lx_relayout.core_domain_rejection` | integral core ratio; complete disjoint partitions; larger domain uses every compute core; physical spans stay separate | `test_solver_relayout_candidates.py::test_consumer_rules_are_shared_with_the_committed_collector` | `test_solver_relayout_e2e.py::test_k_projection_rope_complete_contraction` |
 | Completed-reduction transfer routes | `torch_spyre._inductor.scratchpad.lx_relayout.derive_completed_reduction_routes` | one supported split reduction; every output group has each reduction position once; the last-position cores alone supply finished values; complete destination coverage and an integral core-count ratio; the committed plan retains the candidate's finishing cores | `test_work_division_hint.py::test_completed_reduction_finisher_is_the_last_position_not_the_last_core`; `test_work_division_hint.py::test_completed_reduction_serves_any_destination_that_divides_the_source`; `test_work_division_hint.py::test_completed_reduction_serves_uneven_fan_in_and_fan_out` | `test_work_division_hint.py::test_split_k_result_reaches_a_consumer_on_other_cores`; `test_work_division_hint.py::test_split_reduction_result_reaches_a_consumer_with_the_same_ownership`; `test_work_division_hint.py::test_completed_result_serves_two_pointwise_consumers` |
@@ -699,7 +701,7 @@ a warning and falls back to first-fit placement, so a `"cpsat"` request
 without co-optimization always degrades to a correct plan. Without
 co-optimization the CP-SAT solver only *places* buffers on each op's
 pre-determined core division; with `co_optimizing_lx_planning` it is driven
-by the joint `CoOptimizingAllocator` (below), which additionally chooses
+by the joint allocator (below), which additionally chooses
 each op's core division -- see [The co-optimizer](co_optimizer.md) for what
 happens to that fallback when `ortools` is missing *and* co-optimization is
 requested.
@@ -771,7 +773,7 @@ Work division optimizes each op independently for parallelism. Adjacent
 ops sharing a buffer can get different splits (different shapes mean
 different optimal decompositions), which triggers `core_div_mismatch`
 and disqualifies the shared buffer from LX even when it would have fit.
-`CoOptimizingAllocator` (the default; gated by
+The joint allocator, `ScratchpadAllocator(..., joint=True)` (the default; gated by
 `config.co_optimizing_lx_planning`, env var `CO_OPTIMIZING_LX_PLANNING`)
 treats split choices and LX placement jointly instead of leaving this
 interaction to two independent passes. See [The co-optimizer](co_optimizer.md)
@@ -849,7 +851,7 @@ compact the address space. Allocate/deallocate cycles fragment LX.
 
 ### Co-optimization is still limited
 
-`CoOptimizingAllocator` implements the joint
+The joint allocator implements the joint
 work-division + LX planning idea. It searches pointwise dim-flips, the
 matmuls' tilings offered to neighbours, cross-matmul split transfer, and a
 shared batch-major `B/M` split for matmuls and reductions. It still never

@@ -195,7 +195,7 @@ class _Observed:
         monkeypatch.setattr(sk_mod, "is_lx_relayout_identity", spy_identity_kernel)
         if force:
             monkeypatch.setattr(
-                alloc_mod.CoOptimizingAllocator, "_cd_parent_matches", _no_matches
+                alloc_mod.ScratchpadAllocator, "_cd_parent_matches", _no_matches
             )
         torch._inductor.codecache.FxGraphCache.clear()
         torch._dynamo.reset()
@@ -887,7 +887,7 @@ def test_cross_group_coarse_tiled_edges_are_never_offered(monkeypatch, coopt):
             f"{cons_info.loop_group_id}"
         )
 
-    orig_tables = alloc_mod.CoOptimizingAllocator._cd_parent_relayouts
+    orig_tables = alloc_mod.ScratchpadAllocator._cd_parent_relayouts
 
     def spy_tables(
         self,
@@ -921,7 +921,7 @@ def test_cross_group_coarse_tiled_edges_are_never_offered(monkeypatch, coopt):
         return out
 
     monkeypatch.setattr(
-        alloc_mod.CoOptimizingAllocator, "_cd_parent_relayouts", spy_tables
+        alloc_mod.ScratchpadAllocator, "_cd_parent_relayouts", spy_tables
     )
 
     real_materialize = apply_plan_mod.materialize_lx_relayouts
@@ -1018,7 +1018,7 @@ def test_same_group_coarse_tiled_edge_is_offered_and_priced_per_trip(monkeypatch
 
     def run_and_collect_candidates(parents_run_once=False):
         tables = []
-        orig_tables = alloc_mod.CoOptimizingAllocator._cd_parent_relayouts
+        orig_tables = alloc_mod.ScratchpadAllocator._cd_parent_relayouts
 
         def spy_tables(self, *args, **kwargs):
             if parents_run_once:
@@ -1030,9 +1030,7 @@ def test_same_group_coarse_tiled_edge_is_offered_and_priced_per_trip(monkeypatch
             return out
 
         with monkeypatch.context() as m:
-            m.setattr(
-                alloc_mod.CoOptimizingAllocator, "_cd_parent_relayouts", spy_tables
-            )
+            m.setattr(alloc_mod.ScratchpadAllocator, "_cd_parent_relayouts", spy_tables)
             torch._inductor.codecache.FxGraphCache.clear()
             torch._dynamo.reset()
             a = ha.to("spyre")
@@ -1086,7 +1084,7 @@ def test_sibling_pins_leave_an_untiled_edge_capped(monkeypatch):
     sum's other parent matches most of each add's divisions, so pinning them
     would leave most edges uncapped."""
     kept_per_edge = []
-    orig_cap = alloc_mod.CoOptimizingAllocator._cap_relayout_groups
+    orig_cap = alloc_mod.ScratchpadAllocator._cap_relayout_groups
 
     def spy_cap(*args):
         out = orig_cap(*args)
@@ -1094,7 +1092,7 @@ def test_sibling_pins_leave_an_untiled_edge_capped(monkeypatch):
         return out
 
     monkeypatch.setattr(
-        alloc_mod.CoOptimizingAllocator, "_cap_relayout_groups", staticmethod(spy_cap)
+        alloc_mod.ScratchpadAllocator, "_cap_relayout_groups", staticmethod(spy_cap)
     )
 
     def fn(x):
@@ -2103,7 +2101,7 @@ def _run_prefix_linear_case(monkeypatch, *, mode):
 
     observed = _Observed(monkeypatch, force=False)
     prefix_sources, removed_candidates, source_residency = set(), [], []
-    real_tables = alloc_mod.CoOptimizingAllocator._cd_parent_relayouts
+    real_tables = alloc_mod.ScratchpadAllocator._cd_parent_relayouts
 
     def tables(
         allocator,
@@ -2139,7 +2137,7 @@ def _run_prefix_linear_case(monkeypatch, *, mode):
                 removed_candidates.extend(result.pop(parent, []))
         return result
 
-    real_solve = alloc_mod.CoOptimizingAllocator._solve
+    real_solve = alloc_mod.ScratchpadAllocator._solve
 
     def solve(allocator, *args, **kwargs):
         allocation = real_solve(allocator, *args, **kwargs)
@@ -2150,8 +2148,8 @@ def _run_prefix_linear_case(monkeypatch, *, mode):
         )
         return allocation
 
-    monkeypatch.setattr(alloc_mod.CoOptimizingAllocator, "_cd_parent_relayouts", tables)
-    monkeypatch.setattr(alloc_mod.CoOptimizingAllocator, "_solve", solve)
+    monkeypatch.setattr(alloc_mod.ScratchpadAllocator, "_cd_parent_relayouts", tables)
+    monkeypatch.setattr(alloc_mod.ScratchpadAllocator, "_solve", solve)
 
     rejected, restored, final_kernels = [], [], []
     if mode == "demoted":
@@ -2348,7 +2346,7 @@ def test_shortlist_prices_a_consumer_with_dynamic_rows(monkeypatch, coopt):
     Symbol, which once failed to multiply (TypeError), so the allocator fell
     back to the copy cost alone on every such edge."""
     calls, errors = [], []
-    price = alloc_mod.CoOptimizingAllocator._relayout_consumer_costs
+    price = alloc_mod.ScratchpadAllocator._relayout_consumer_costs
 
     def spy(*args, **kwargs):
         try:
@@ -2360,7 +2358,7 @@ def test_shortlist_prices_a_consumer_with_dynamic_rows(monkeypatch, coopt):
         return result
 
     monkeypatch.setattr(
-        alloc_mod.CoOptimizingAllocator,
+        alloc_mod.ScratchpadAllocator,
         "_relayout_consumer_costs",
         staticmethod(spy),
     )

@@ -61,7 +61,7 @@ def _pr3683_guard_disabled():
     active. Production code never runs with the guard forced off this way --
     the guard is otherwise only skipped via the config flag, which
     simultaneously turns LxContextSwitchingPass on (allocator.py's
-    select_allocator()).
+    allocator_for()).
 
     The guard is patched where it is bound: in the allocator, which calls it in
     the residency checks, and in boundary_clones, whose input-clone hoist calls

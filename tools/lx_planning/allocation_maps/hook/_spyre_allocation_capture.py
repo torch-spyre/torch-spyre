@@ -53,7 +53,7 @@ from torch_spyre._inductor.scratchpad import allocator as allocator_module
 from torch_spyre._inductor.scratchpad.ilp_solver_ortools import OrToolsFamily
 
 _FRAME_RE = regex.compile(r'File "([^"]+)", line (\d+)')
-_ORIGINAL_SOLVE = allocator_module.CoOptimizingAllocator._solve
+_ORIGINAL_SOLVE = allocator_module.ScratchpadAllocator._solve
 _ORIGINAL_EXTRACT = OrToolsFamily._extract
 
 
@@ -76,6 +76,9 @@ def _capture_solve(self, solver, graph, *args, **kwargs):
     # Forward every other argument unchanged: the allocator's _solve signature
     # gains keyword-only inputs over time, and this wrapper must not pin it.
     allocation = _ORIGINAL_SOLVE(self, solver, graph, *args, **kwargs)
+    if not self.joint:
+        # Only the co-optimizing (joint) solve is captured.
+        return allocation
     self._capture_slot_spans = (
         getattr(solver, "_capture_slot_spans", {} if not allocation else None)
         if isinstance(solver, OrToolsFamily)
@@ -102,7 +105,7 @@ def _capture_solve(self, solver, graph, *args, **kwargs):
 
 
 OrToolsFamily._extract = _capture_extract
-allocator_module.CoOptimizingAllocator._solve = _capture_solve
+allocator_module.ScratchpadAllocator._solve = _capture_solve
 
 
 def _node_record(node: torch.fx.Node) -> dict:

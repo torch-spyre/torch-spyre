@@ -9037,7 +9037,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         from torch_spyre._inductor.optimizer import builder as builder_module
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
         from torch_spyre._inductor.scratchpad import utils as utils_module
-        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
         from torch_spyre._inductor.scratchpad.plan_solver import (
             _check_in_place_relationships,
         )
@@ -9077,7 +9077,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             OrToolsFamily,
         )
 
-        allocator = CoOptimizingAllocator(OrToolsFamily, size=4096)
+        allocator = ScratchpadAllocator(OrToolsFamily, size=4096, joint=True)
         allocator._validated_drain_plans = {
             "carry": SimpleNamespace(storage_name="carry", collective=None)
         }
@@ -9139,7 +9139,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         """The site checks its program: an op inserted after the program was
         built raises, naming the site, instead of pricing the old graph."""
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
-        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
         from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
             OrToolsFamily,
         )
@@ -9148,7 +9148,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         graph = SimpleNamespace(operations=ops, graph_input_names=[])
         program = LoopProgram(graph.operations, input_names=())
         ops.insert(1, _LoopOp("x"))
-        allocator = CoOptimizingAllocator(OrToolsFamily, size=4096)
+        allocator = ScratchpadAllocator(OrToolsFamily, size=4096, joint=True)
         with (
             patch.dict(os.environ, {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
             patch.object(allocator_module, "mem_usage_by_buf", return_value={}),
@@ -9181,7 +9181,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         """The co-opt path's per-plan site checks its program before reading
         uses."""
         from torch_spyre._inductor.optimizer.builder import Builder
-        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
         from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
             OrToolsFamily,
         )
@@ -9190,7 +9190,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         graph = SimpleNamespace(operations=ops, graph_input_names=[])
         program = LoopProgram(graph.operations, input_names=())
         ops[0], ops[1] = ops[1], ops[0]
-        allocator = CoOptimizingAllocator(OrToolsFamily, size=4096)
+        allocator = ScratchpadAllocator(OrToolsFamily, size=4096, joint=True)
         with (
             patch.dict(os.environ, {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
             self.assertRaisesRegex(RuntimeError, "Builder.build_pass.*stale"),

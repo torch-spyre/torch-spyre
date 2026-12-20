@@ -64,6 +64,7 @@ from torch_spyre._inductor import nonstick_dim_order, work_division
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.optimizer.builder import Builder
+from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
 from torch_spyre._inductor.scratchpad import allocator as allocator_module
 from torch_spyre._inductor.scratchpad import coarse_tiling, ilp_solver_ortools
 from torch_spyre._inductor.scratchpad.coarse_tiling import MAX_SEARCH_TILE_DEPTH
@@ -479,7 +480,7 @@ def test_a_failed_solve_applies_the_groups_left_to_it():
 
 @needs_ortools
 def test_only_cpsat_with_ortools_takes_span_overflow_tilings():
-    """The predicate asks ``select_allocator``, so this states the outcome
+    """The predicate asks ``allocator_for``, so this states the outcome
     independently: only CP-SAT with ortools takes the menus, and only with
     span-overflow tiling and LX planning on, whether or not the graph has
     sharded placements."""
@@ -861,12 +862,14 @@ def test_the_solve_tiles_a_restickify_unless_its_direct_read_is_open():
 
 def _cpsat_allocator():
     with config.patch(_CPSAT):
-        return allocator_module.select_allocator()
+        return allocator_module.allocator_for(
+            allocator_module.family_for("cpsat", SPYRE_V1)
+        )
 
 
 @needs_ortools
 def test_lx_planning_runs_the_span_overflow_steps_in_order():
-    """Under CP-SAT ``scratchpad_planning`` runs the span-overflow planner. It
+    """Under CP-SAT ``plan_allocation`` runs the span-overflow planner. It
     tiles the kept groups with the planner's tilings and passes the menus of the
     others to the solve. If the solve fails, it tiles those groups too, then
     divides what the solve left, then runs first-fit placement. The allocator
@@ -882,17 +885,20 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
         calls.solve.side_effect = error
         fallback = allocator_module.ScratchpadAllocator
         with (
+            config.patch(_CPSAT),
             mock.patch.multiple(
                 allocator_module,
+                allocator_for=lambda family: allocator,
+                anchor_lx_relayout_ownership=MagicMock(),
                 allocator_plans_span_overflow=lambda a, g: not planner_in_pass,
                 span_overflow_tilings=lambda g: tilings,
                 apply_planner_tilings=calls.tile,
                 divide_deferred_ops=calls.divide,
             ),
-            mock.patch.object(allocator, "plan_allocation", calls.solve),
-            mock.patch.object(fallback, "plan_allocation", calls.fallback),
+            mock.patch.object(allocator, "plan", calls.solve),
+            mock.patch.object(fallback, "plan", calls.fallback),
         ):
-            allocator_module.scratchpad_planning(graph, allocator)
+            allocator_module.plan_allocation(graph)
         return calls.mock_calls
 
     def solve(menus):
@@ -913,7 +919,7 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
 
 
 @needs_ortools
-def test_plan_allocation_passes_the_menus_to_the_candidates_and_the_builder():
+def test_plan_passes_the_menus_to_the_candidates_and_the_builder():
     """The menus reach ``_division_map``, which builds the candidates, and the
     builder, which sets each op's menu on its node for the cost to price."""
     allocator, calls, menus = _cpsat_allocator(), MagicMock(), {"buf0": (_D0,)}
@@ -929,9 +935,7 @@ def test_plan_allocation_passes_the_menus_to_the_candidates_and_the_builder():
         ),
         pytest.raises(StopIteration),
     ):
-        allocator.plan_allocation(
-            SimpleNamespace(operations=[]), span_overflow_menus=menus
-        )
+        allocator.plan(SimpleNamespace(operations=[]), span_overflow_menus=menus)
     assert calls.divide.call_args.kwargs["span_overflow_menus"] is menus
     assert calls.build.call_args.kwargs["menus"] is menus
 
@@ -969,7 +973,7 @@ def test_an_op_with_a_menu_is_offered_its_menu(auto):
     from torch._inductor.ir import ComputedBuffer, Pointwise
 
     op = MagicMock(spec=ComputedBuffer, data=MagicMock(spec=Pointwise))
-    allocator_class = allocator_module.CoOptimizingAllocator
+    allocator_class = allocator_module.ScratchpadAllocator
     owner = MagicMock(spec=allocator_class)
     enumerate_splits = MagicMock(return_value=[{}])
     with (
@@ -1121,7 +1125,7 @@ def test_the_allocator_asks_the_enumerator_for_one_level_only():
             build_tiling_space=calls.space,
         ),
     ):
-        allocator_class = allocator_module.CoOptimizingAllocator
+        allocator_class = allocator_module.ScratchpadAllocator
         allocator_class._tiling_candidates(allocator, op, 4)
         allocator_class._division_space(allocator, op)
 

@@ -2009,7 +2009,7 @@ class ForeignParentTest(TestCase):
 
 class MemoryOnlyFallbackTest(TestCase):
     """With no ``cost_expr`` -- built by the caller from a live ``V.graph``,
-    see ``CoOptimizingAllocator._solve`` -- the engine falls back to the
+    see ``ScratchpadAllocator._solve`` -- the engine falls back to the
     memory-only spill-traffic objective.
 
     That is the path the whole capture-driven suite above runs on, so it has to be
@@ -2848,8 +2848,8 @@ class TestCoarseTilingIsGatedOnTheFlag(TestCase):
 
     @staticmethod
     def _allocator(layout_planning):
-        return allocator_module.CoOptimizingAllocator(
-            layout_planning=layout_planning, size=1
+        return allocator_module.ScratchpadAllocator(
+            layout_planning=layout_planning, size=1, joint=True
         )
 
     def test_only_the_annealer_is_offered_them_and_only_with_the_flag_on(self):
@@ -3040,7 +3040,7 @@ class ApplyGroupAgreementTest(TestCase):
         self.enterContext(patch_row_major_out_coords())
 
     def _solver(self, operations):
-        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
 
         from torch._inductor.virtualized import V
 
@@ -3051,7 +3051,7 @@ class ApplyGroupAgreementTest(TestCase):
             buf = _run_buffer(
                 op.get_name(), at, _two_axis_space(tiling=_tiling_space())
             )
-            tile_reads[buf.name] = CoOptimizingAllocator._tile_reads(
+            tile_reads[buf.name] = ScratchpadAllocator._tile_reads(
                 V.graph, op, op_by_name
             )
             bufs.append(buf)

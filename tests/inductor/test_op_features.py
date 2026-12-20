@@ -83,7 +83,7 @@ class CandidateDivisionTest(TestCase):
 
     def test_symbolic_and_concrete_prices_receive_the_whole_legal_menu(self):
         from torch_spyre._inductor.optimizer.builder import node_features
-        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
 
         m, n, k = sympy.symbols("m n k", integer=True, positive=True)
         op = SimpleNamespace(get_name=lambda: "out")
@@ -127,7 +127,7 @@ class CandidateDivisionTest(TestCase):
 
             # Shortlisting prices only candidate 0, but applicability must still
             # see candidate 1. Otherwise symbolic and concrete prices disagree.
-            CoOptimizingAllocator._relayout_consumer_costs(
+            ScratchpadAllocator._relayout_consumer_costs(
                 op,
                 divisions,
                 "weight",
@@ -318,7 +318,7 @@ class SymbolicTiledFeatureTest(TestCase):
     ``explain()`` (the ``SPYRE_DUMP_COST`` report path) is deliberately NOT
     covered here: it is reached only from ``dump_cost_model``'s dump hook on the
     deterministic pre-scheduling extraction, never from
-    ``CoOptimizingAllocator``'s symbolic path -- so it never sees a symbolic
+    ``ScratchpadAllocator``'s symbolic path -- so it never sees a symbolic
     feature and there is no regression surface to test.
 
     Tests that model the co-optimizer's objective take its derate settings from

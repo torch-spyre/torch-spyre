@@ -93,14 +93,14 @@ def test_capture_hook_patch_points_match_original_signatures(tmp_path):
 import inspect
 from pathlib import Path
 import torch
-from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
 from torch_spyre._inductor.scratchpad.ilp_solver_ortools import OrToolsFamily
 import sitecustomize
 import _spyre_allocation_capture as hook
 assert Path(sitecustomize.__file__).parent == Path(hook.__file__).parent
 
 original_solve = inspect.signature(hook._ORIGINAL_SOLVE)
-wrapped_solve = inspect.signature(CoOptimizingAllocator._solve)
+wrapped_solve = inspect.signature(ScratchpadAllocator._solve)
 assert tuple(original_solve.parameters)[:3] == tuple(wrapped_solve.parameters)[:3]
 assert any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in wrapped_solve.parameters.values())
 assert any(p.kind is inspect.Parameter.VAR_KEYWORD for p in wrapped_solve.parameters.values())
