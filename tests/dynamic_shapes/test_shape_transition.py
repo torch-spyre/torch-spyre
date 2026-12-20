@@ -240,8 +240,8 @@ def ds4_eager(x):
 def ds4_compile(x):
     """Compute X^T @ X by accumulating one row tile at a time.
 
-    Pass the same input as two explicit operands so each matmul operand has
-    its own for_each_tile marker and is consumed once in the body.
+    The same input is passed as both operands. for_each_tile tiles it once and
+    gives the body that tile at both positions.
     """
     acc0 = x.new_zeros((COLS, COLS))
 
@@ -405,10 +405,6 @@ DS_CASES = (
 )
 
 
-# Compile-mode cases the Spyre backend rejects with a stable error; they are
-# asserted in test_dynamic_input_static_intermediate_rejections.
-DS_COMPILE_REJECTED_IDS = ("S-DS4",)
-
 COMPILE_XFAILS = {
     "S-DS8": pytest.mark.xfail(
         strict=True,
@@ -434,7 +430,6 @@ COMPILE_XFAILS = {
         )
         for case_id, eager_fn, compile_fn in DS_CASES
         for mode in ("eager", "compile")
-        if not (mode == "compile" and case_id in DS_COMPILE_REJECTED_IDS)
     ],
 )
 def test_dynamic_input_static_intermediate(
@@ -470,43 +465,6 @@ def test_dynamic_input_static_intermediate(
 
     if execution_mode == "compile":
         _assert_unique_graphs(1, f"{case_id}: declared sizes")
-
-
-# TODO(#6745): support the for_each_tile Gram matrix over a declared dim
-#              (identity iteration space sized by the trip count); when it
-#              lands this becomes a positive test.
-DS_REJECTION_CASES = (
-    pytest.param(
-        "S-DS4",
-        ds4_compile,
-        InductorError,
-        r"Spyre backend does not support: identity",
-        id="compile-S-DS4",
-    ),
-)
-
-
-@pytest.mark.parametrize(
-    "case_id,compile_fn,exception_type,message_fragment",
-    DS_REJECTION_CASES,
-)
-@expects_raise
-def test_dynamic_input_static_intermediate_rejections(
-    case_id, compile_fn, exception_type, message_fragment
-):
-    """Assert the stable Spyre rejection for a compiled declared-dynamic case."""
-    torch.manual_seed(0xAFFE)
-    cpu_x = torch.randn(MAX_ROWS, COLS, dtype=torch.float16)
-    device_x = _declared_device_input(cpu_x)
-
-    def declared_case(x):
-        _check_row_bounds(x)
-        return compile_fn(x)
-
-    run_fn = _compile(declared_case)
-
-    with pytest.raises(exception_type, match=message_fragment):
-        run_fn(device_x)
 
 
 # ---------------------------------------------------------------------------

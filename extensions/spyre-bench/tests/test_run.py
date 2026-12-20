@@ -1729,13 +1729,15 @@ class VerdictTests(unittest.TestCase):
                 "suspected": 1,
                 "no_baseline": 1,
                 "worst": "regressed",
+                "reasons": {"single_run": 1},
             },
         )
         self.assertEqual(
             [v["status"] for v in doc["verdicts"]], ["pass", "regressed", "improved", "suspected", "no_baseline"]
         )
         self.assertEqual({b["name"]: b["status"] for b in doc["benchmarks"]}["op_b"], "regressed")
-        self.assertEqual(set(doc["verdicts"][0]), set(verdict_cmd.FIELDS) | {"anchored"})
+        # view_status is always present; the evidence fields only when the store reported any (it has none here).
+        self.assertEqual(set(doc["verdicts"][0]), set(verdict_cmd.FIELDS) | {"anchored", "view_status"})
 
     def test_per_benchmark_status_is_the_worst_metric(self):
         rows = [verdict_row(metric="m1"), verdict_row(metric="m2", status="suspected")]

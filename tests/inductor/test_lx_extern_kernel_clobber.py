@@ -154,6 +154,7 @@ def test_extern_check_uses_the_live_interval():
                 ["x"],
                 division_is_fixed=False,
                 uses_by_buffer={"x": [0]},
+                served_reads={"x": 0},
                 program=_StubProgram({"x": interval}),
             )["x"]
 

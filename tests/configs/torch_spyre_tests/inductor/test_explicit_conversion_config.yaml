@@ -40,6 +40,15 @@ test_suite_config:
             - TestExplicitConversion::test_eager_cast_of_a_stick_slice_of_a_view_that_cuts_the_stick_dim
             - TestExplicitConversion::test_eager_cast_of_a_stick_aligned_reshape_with_a_size1_dim
             - TestExplicitConversion::test_to_dtype_strided_slice_fp16_to_fp32
+            - TestExplicitConversion::test_to_dtype_sliced_read_restickify_aligned_col_offset
+            - TestExplicitConversion::test_to_dtype_sliced_read_restickify_mid_stick_offset
+            - TestExplicitConversion::test_to_dtype_sliced_read_restickify_mid_stick_row_offset
+            - TestExplicitConversion::test_to_dtype_sliced_read_restickify_mid_stick_both_offsets
+            - TestExplicitConversion::test_to_dtype_sliced_read_restickify_bf16
+            - TestExplicitConversion::test_to_dtype_sliced_read_restickify_of_reshaped_view_aligned
+            - TestExplicitConversion::test_to_dtype_sliced_read_restickify_of_reshaped_view_mid_stick
+            - TestExplicitConversion::test_to_dtype_sliced_read_reshape_then_cast_reduction
+            - TestExplicitConversion::test_to_dtype_sliced_read_cast_then_reshape_reduction
           mode: mandatory_success
 
         - names:

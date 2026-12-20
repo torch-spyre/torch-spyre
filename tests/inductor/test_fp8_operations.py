@@ -874,6 +874,81 @@ class TestFP8Operations:
         ):
             _compile_and_run(fn, (x,), DEVICE)
 
+    # Sliced FP16 -> FP8 reads (#6239). qfp8ch writes sticks of 128 elements, so a
+    # slice's output stick pairs two FP16 sticks.
+    @staticmethod
+    def _sliced_qfp8ch(row, col):
+        """``dq(qfp8ch(a[slice])) + dq(qfp8ch(b[slice])).t()`` and its CPU reference.
+
+        The transpose makes the consumer want the other operand's stick on another
+        dim, so the FP16 input has to be restickified before the conversion.
+        """
+        x = cached_randn((128, 128), differentiation=f"qfp8ch_slice_x_{row}_{col}")
+        y = cached_randn((128, 128), differentiation=f"qfp8ch_slice_y_{row}_{col}")
+        scale = torch.ones((64, 1), dtype=torch.float16)
+
+        def window(t):
+            return t[row : row + 64, col : col + 64]
+
+        def spyre_fn(a, b, scale):
+            qa = torch.ops.spyre.qfp8ch(window(a))
+            qb = torch.ops.spyre.qfp8ch(window(b))
+            return (
+                torch.ops.spyre.dequantize_fp8_with_scale(qa, scale)
+                + torch.ops.spyre.dequantize_fp8_with_scale(qb, scale).t()
+            )
+
+        def pytorch_fn(a, b, scale):
+            return (
+                _fp8_reference_quantize_dequantize(window(a), scale)
+                + _fp8_reference_quantize_dequantize(window(b), scale).t()
+            )
+
+        return spyre_fn, pytorch_fn, (x, y, scale)
+
+    def test_qfp8ch_sliced_mid_stick_offset(self):
+        """Both slices start mid-stick on the columns and one is transposed.
+
+        Slicing must not change the answer, so the result is compared exactly with
+        the same window copied into a tensor of its own. The CPU reference only
+        bounds it: the device rounds the input to DLFloat16 before FP8, so a value
+        next to a midpoint can land one E4M3 step off, and the sum of two such
+        values can be off by a step of either (0.25 for |v| in [2, 4))."""
+        spyre_fn, pytorch_fn, args = self._sliced_qfp8ch(0, 32)
+        x, y, scale = args
+        sliced = _compile_and_run(spyre_fn, args, DEVICE)
+
+        def whole_fn(a, b, scale):
+            qa = torch.ops.spyre.qfp8ch(a)
+            qb = torch.ops.spyre.qfp8ch(b)
+            return (
+                torch.ops.spyre.dequantize_fp8_with_scale(qa, scale)
+                + torch.ops.spyre.dequantize_fp8_with_scale(qb, scale).t()
+            )
+
+        whole = _compile_and_run(
+            whole_fn,
+            (x[:64, 32:96].contiguous(), y[:64, 32:96].contiguous(), scale),
+            DEVICE,
+        )
+        assert torch.equal(sliced, whole), "slicing changed the converted values"
+        compare_with_pytorch(
+            spyre_fn, pytorch_fn, *args, atol=0.5, rtol=0.125, target=sliced
+        )
+
+    @expects_raise
+    def test_qfp8ch_sliced_stick_aligned_offset_rejected(self):
+        """A slice that starts on the second stick of a pair is rejected, with or
+        without a consumer that moves the stick: the FP8 stick pair cannot start
+        inside a stick pair of the input.
+
+        See #7299. When this is supported the test must become a positive one,
+        like test_qfp8ch_sliced_mid_stick_offset.
+        """
+        spyre_fn, _, args = self._sliced_qfp8ch(0, 64)
+        with pytest.raises(InductorError, match="staggered read starting at stick"):
+            _compile_and_run(spyre_fn, args, DEVICE)
+
 
 # Test utilities for FP8 operations
 def verify_fp8_dtype(tensor):

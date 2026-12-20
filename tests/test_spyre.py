@@ -1381,6 +1381,33 @@ class TestSpyre(TestCase):
         dst.copy_(src.to("spyre"))
         torch.testing.assert_close(dst.cpu(), src.to(dst_dtype), atol=0, rtol=0)
 
+    # A float conversion that changes the elements per stick staggers its output on
+    # the device. The cast in copy_from_d2d's lowering must be laid out as a
+    # conversion, tagged with that arrangement, so that the copy into dst restores
+    # the order. Laid out as a plain pointwise op it was tagged STANDARD, and dst
+    # read back permuted: 192 of 256 wrong for fp16 -> fp32 at (4, 64) (#7288).
+    # The values are small integers, exact in every dtype, so only the order is
+    # tested. The shapes cover a sub-stick row, one fp16 stick per row, whole
+    # stick pairs, a row that ends inside a stick pair, and a 1-d tensor.
+    @parametrize("shape", [(4, 8), (4, 64), (2, 128), (3, 96), (256,)])
+    @parametrize(
+        "src_dtype,dst_dtype",
+        [
+            (torch.float16, torch.float32),
+            (torch.bfloat16, torch.float32),
+            (torch.float32, torch.float16),
+            (torch.float32, torch.bfloat16),
+            (torch.int32, torch.float16),
+            (torch.int32, torch.bfloat16),
+        ],
+    )
+    def test_d2d_copy_converts_dtype_in_order(self, shape, src_dtype, dst_dtype):
+        values = (torch.arange(math.prod(shape)) % 7 + 1).reshape(shape)
+        src = values.to(src_dtype)
+        dst = torch.full(shape, 77, dtype=dst_dtype).to("spyre")
+        dst.copy_(src.to("spyre"))
+        torch.testing.assert_close(dst.cpu(), src.to(dst_dtype), atol=0, rtol=0)
+
     # A compiled copy_ into a graph input is functionalized into aten.copy, which
     # converts the dtype, and a same-dtype copy_ write-back. Upstream's aten.copy
     # lowering emitted one conversion op, which the device lacks for the pairs that

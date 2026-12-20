@@ -1115,8 +1115,68 @@ def normalize_coordinates(
             cum_size *= dim_terms[i].dim_size
             # append corrected term
             split_dim_terms.append(dim_terms[i])
-        # set last dim_size to residual size and append
-        dim_terms[-1].dim_size = dim_size // cum_size
+        # Set last dim_size to the residual size and append.
+        #
+        # The residual is a FLOOR, so when ``cum_size`` does not divide the axis
+        # extent it can land BELOW the range of the variable this term carries --
+        # and that range must be representable in the device dim, or the outermost
+        # loop positions have no slot at all.
+        #
+        # A windowed read with stride > kernel is where this is problematic.  A pool
+        # over a 128-wide axis at ``k=5 s=10`` has the coordinate ``10*c0 + c3`` with
+        # ``c0`` over 13 output positions: the inner term takes ``dim_size`` 10 (the
+        # stride), leaving a residual of ``128 // 10 == 12`` for ``c0``.  Output
+        # position 12 -- reading columns 120..124, which fit inside the axis --
+        # then has nowhere to live, the input device_size becomes
+        # ``[1, 12, 10, 12, 10, 64]`` covering only 120 of 128 columns, and the
+        # emitted per-core addresses advance 1181 pixels per output row instead of
+        # 1280 (issue: gapped pools wrong when ``W_in % stride >= kernel``).
+        # ``s=9`` escapes only by luck: ``128 // 9 == 14`` already equals c0's range.
+        #
+        # The clamp below raises the residual only up to the number of positions
+        # the term actually carries, so the floor stands wherever it is already
+        # sufficient (every exactly-tiling and every ``s <= k`` geometry is
+        # untouched: ``s=9`` keeps 14, ``s=5`` keeps 25) and the extent never falls
+        # below the loop range it must hold.  Deliberately NOT a plain
+        # ``ceil(dim_size / cum_size)``: that inflates the extent past the range
+        # whenever the axis does not divide evenly (``ceil(128/9) == 15`` against a
+        # range of 14), re-introducing the spurious-backGap class of bug the
+        # comment above warns about.
+        # Pairs with _pool_spatial_pitch_scale in codegen/superdsc.py: this
+        # clamp raises the split residual so the loop range fits; that function
+        # scales the strides spanning the (outer, window) pair.
+        residual = dim_size // cum_size
+        last = dim_terms[-1]
+        # Only a dim that was actually SPLIT can have a floored residual.  With a
+        # single term ``cum_size`` is 1, so ``residual`` is the declared size
+        # itself -- authoritative by construction, and legitimately SMALLER than
+        # the coordinate span when the layout has a gap (a 3-wide dim addressed by
+        # ``floor(Mod(c1,256)/64)``, whose span is 4: 3*64 < 256).  Clamping there
+        # would destroy the gap; see test_fusion_declined_when_pair_is_not_dense.
+        if len(dim_terms) > 1 and last.mod is not None and last.den is not None:
+            try:
+                # Positions this term carries is ``ceil(mod / den)``, NOT ``mod``:
+                # with a divisor present (a mixed-radix digit such as
+                # ``floor(c1/128)`` over a 2048-range var) ``mod`` is the whole
+                # variable range and only ``mod // den`` of it lands on this dim.
+                # Clamping to ``mod`` there inflated a 16-wide dim to 2048 and
+                # broke five coordinate fusion tests.
+                # A Mod digit's ``mod`` is its radix, which can exceed the
+                # variable's range (``Mod(c0, 16)`` over 13 positions); the term
+                # then carries only ``ceil(range / den)`` positions, so cap at
+                # the range or the clamp would over-declare the extent.
+                carried = int(last.mod)
+                var_range = var_ranges.get(last.var)
+                if var_range is not None:
+                    carried = min(carried, int(var_range))
+                span = -(-carried // int(last.den))
+                if int(residual) < span:
+                    residual = sympy.Integer(span)
+            except (TypeError, ValueError):
+                # Symbolic residual, range or divisor (dynamic shapes): leave the
+                # floor alone rather than emit an unresolvable Max().
+                pass
+        dim_terms[-1].dim_size = residual
         split_dim_terms.append(dim_terms[-1])
 
         # accumulate terms in reverse order to ensure non-increasing device strides
@@ -1272,6 +1332,9 @@ class AlignmentInputs:
     repeat_info: dict[sympy.Symbol, dict]
     concrete_ranges: dict[sympy.Symbol, int | float]
     restored_ranges: dict[sympy.Symbol, sympy.Expr | int | float]
+    # Stick variables of an indirect index operand whose work division counts
+    # entries, not sticks: each core may own fewer entries than one stick.
+    entry_vars: frozenset[sympy.Symbol] = frozenset()
 
 
 class UnalignedStickSplit(Unsupported):
@@ -1308,6 +1371,7 @@ def build_alignment_inputs(
     tensors: list[Dict[str, Any]],
     indirect_sizes: "dict[sympy.Symbol, int] | None" = None,
     repeat_info: "dict[sympy.Symbol, dict] | None" = None,
+    entry_vars: "frozenset[sympy.Symbol] | None" = None,
 ) -> AlignmentInputs:
     """Snapshot explicit inputs for a repeatable, side-effect-free alignment."""
 
@@ -1343,6 +1407,7 @@ def build_alignment_inputs(
         },
         concrete_ranges=concrete_ranges,
         restored_ranges=restored_ranges,
+        entry_vars=frozenset(entry_vars or ()),
     )
 
 
@@ -1685,7 +1750,11 @@ def align_tensors_pure(
             for v in reversed(remap[var]):
                 # Re-intersect the committed split against the basis work
                 # division used for this var.
-                if v == var and v in stick_dim:
+                if v == var and v in inputs.entry_vars:
+                    # An indirect index's entry dim divides by entries: a core
+                    # may own fewer than one stick of them.
+                    basis = new_var_ranges[v]
+                elif v == var and v in stick_dim:
                     # Stick var: stick count. The element range would drop a
                     # legal split when the size is not a multiple of it
                     # (e.g. gcd(2, 67) == 1).
@@ -1863,6 +1932,7 @@ def align_tensors(
     tensors: list[Dict[str, Any]],
     indirect_sizes: "dict[sympy.Symbol, int] | None" = None,
     repeat_info: "dict[sympy.Symbol, dict] | None" = None,
+    entry_vars: "frozenset[sympy.Symbol] | None" = None,
 ) -> tuple[
     dict[sympy.Symbol, tuple[sympy.Expr, int]],
     list[dict[str, list]],
@@ -1871,7 +1941,9 @@ def align_tensors(
     """Build explicit alignment inputs, then run the pure implementation."""
 
     return align_tensors_pure(
-        build_alignment_inputs(iteration_space, tensors, indirect_sizes, repeat_info)
+        build_alignment_inputs(
+            iteration_space, tensors, indirect_sizes, repeat_info, entry_vars
+        )
     )
 
 
@@ -1915,13 +1987,30 @@ def tiling_expr_to_device_expr(
             step = own_term.args[0].coeff(var)
         else:
             step = own_term.coeff(var)
-        j = -1  # device dimension for var
-        for i in range(n):
-            if (
-                device_size[i] > 1
-                and stride_map[i] > (stride_map[j] if j != -1 else 0)
-                and stride_map[i] <= step
-            ):
-                j = i
+        j = tile_step_device_dim(device_size, stride_map, step)
         out += var * math.prod(device_size[j + 1 : n]) * step // stride_map[j]
     return out
+
+
+def tile_step_device_dim(
+    device_size: Sequence[sympy.Expr],
+    stride_map: Sequence[sympy.Expr],
+    step: sympy.Expr,
+) -> int:
+    """The device dim one tile step of ``step`` host elements advances.
+
+    The dim with the largest stride not above ``step``, among dims of more than
+    one element; ``-1`` (the stick) when none qualifies. The whole step lands on
+    this one dim, so a loop whose trips together advance past its extent
+    (``step * trips > stride_map[j] * device_size[j]``) would need to carry into
+    an outer device dim, which one per-trip coefficient cannot express.
+    """
+    j = -1
+    for i in range(len(stride_map)):
+        if (
+            device_size[i] > 1
+            and stride_map[i] > (stride_map[j] if j != -1 else 0)
+            and stride_map[i] <= step
+        ):
+            j = i
+    return j
