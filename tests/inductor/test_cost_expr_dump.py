@@ -13,7 +13,7 @@
 # limitations under the License.
 """The cost-expression dump (``SPYRE_DUMP_COST_EXPR_FILE``): the objective's
 per-bundle terms, the solved symbol bindings and the evaluated prices, written
-as one JSON record per co-optimized graph. No device, no graph: the record is
+as one JSON record per solve. No device, no graph: the record is
 built from handcrafted buffers and terms."""
 
 import json

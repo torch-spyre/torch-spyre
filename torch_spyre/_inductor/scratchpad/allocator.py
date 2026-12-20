@@ -1239,12 +1239,7 @@ class ScratchpadAllocator:
         )
         if self.pin is not None:
             self.pin(buffers, graph, program, self)
-        # A family solve also runs when nothing is left open, if the cost is
-        # being dumped: the dump has one record per family solve, an empty
-        # graph's included, and its reader pairs records to kernels by position.
-        if buffers.under_constrained or (
-            self.layout_planning is not None and config.dump_cost_expr_file
-        ):
+        if buffers.under_constrained:
             self._solve(self._build_solver(buffers), graph)
         apply_plan(buffers, graph)
         self._run_passes(self.post_optimization_passes, graph)

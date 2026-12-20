@@ -896,7 +896,8 @@ Environment Variables
        nested ``for_each_tile``'s per-trip tile copy of a graph input; a failed
        proof leaves the graph unchanged (default ``1``; set ``0`` to disable)
    * - ``SPYRE_DUMP_COST_EXPR_FILE``
-     - Append one JSON record per co-optimized graph with the symbolic cost
+     - Append one JSON record per solve (none for a graph with nothing left
+       to solve) with the symbolic cost
        objective, the chosen symbol values, each term evaluated under them,
        the terms the solver adds outside the expression, and the total it
        minimized (default empty)
