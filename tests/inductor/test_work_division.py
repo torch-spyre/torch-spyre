@@ -104,7 +104,7 @@ from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
 from torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver import (
     FirstFitLayoutSolver,
 )
-from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import CpSatLayoutSolver
+from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import OrToolsFamily
 from torch_spyre._inductor.optimizer.solver.plan_solver import CoreDivisionLayoutSolver
 from torch_spyre._inductor.loop_facts import JOINT_TILING_AND_DIVISION_ATTR
 from torch_spyre._inductor.optimizer import rules as rules_module
@@ -4566,7 +4566,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
 
         Returns ``(plans, built, solved, editor_cls)``, with buffers by name.
         """
-        allocator = CoOptimizingAllocator(CpSatLayoutSolver, size=4096)
+        allocator = CoOptimizingAllocator(OrToolsFamily, size=4096)
         with ExitStack() as stack:
             stack.enter_context(self._patches())
             for target, kwargs in (

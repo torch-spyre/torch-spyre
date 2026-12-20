@@ -51,7 +51,7 @@ def _validate_record(record: dict) -> list[str]:
     operations = record.get("operations") or []
     buffers = record.get("buffers") or []
     resident = [buffer for buffer in buffers if buffer.get("address_bytes") is not None]
-    if record.get("solver") != "CpSatLayoutSolver":
+    if record.get("solver") != "OrToolsFamily":
         problems.append(f"solver={record.get('solver')!r}")
     if record.get("operation_count") != len(operations):
         problems.append("operation_count does not match operations array")

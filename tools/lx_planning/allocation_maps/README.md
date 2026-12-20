@@ -83,6 +83,6 @@ block escaping.
 
 ## Capture hook maintenance
 
-The hook depends on private methods in `CoOptimizingAllocator` and `CpSatLayoutSolver`. The test suite checks the wrapped method signatures and the real CP-SAT slot-span path. Recheck these patch points when `allocator.py` or `ilp_solver_ortools.py` changes. Capture exceptions are recorded in `processes.<pid>.jsonl` and do not interrupt compilation.
+The hook depends on private methods in `CoOptimizingAllocator` and `OrToolsFamily`. The test suite checks the wrapped method signatures and the real CP-SAT slot-span path. Recheck these patch points when `allocator.py` or `ilp_solver_ortools.py` changes. Capture exceptions are recorded in `processes.<pid>.jsonl` and do not interrupt compilation.
 
 Review raw captures before sharing. They can include source paths, graph names, tensor shapes and layout metadata.

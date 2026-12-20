@@ -512,7 +512,7 @@ sdsc_cache: bool = os.environ.get("SPYRE_INDUCTOR_SDSC_CACHE", "1") == "1"
 #              ``co_optimizing_lx_planning`` is set -- SaCoOptimizingSolver, the
 #              joint work-division + LX-placement annealer. Two different
 #              solvers sharing one config value, not one solver in two modes.
-#  "cpsat":    CpSatLayoutSolver (OR-Tools CP-SAT joint core-division +
+#  "cpsat":    OrToolsFamily (OR-Tools CP-SAT joint core-division +
 #              LX placement, minimizing HBM transfer traffic) (default).
 #
 # For "cpsat" and "simulated_annealing" the value names a solver *family* whose
@@ -533,10 +533,10 @@ layout_solver: Literal["bestfit", "firstfit", "cpsat", "simulated_annealing"] = 
 
 # Wall-clock budget for one CP-SAT solve, in seconds, not for the whole pass.
 # The co-optimizing allocator normally passes a cost expression, which is
-# minimized in a single solve (CpSatLayoutSolver._minimize_cost_expr). Automatic
+# minimized in a single solve (OrToolsFamily._minimize_cost_expr). Automatic
 # coarse-tiling discovery can omit it when the solver chooses tilings using a
 # linear cost. Without an expression, or when the table lowering refuses it
-# and cpsat_table_lowering_fallback is on, CpSatLayoutSolver._run solves a
+# and cpsat_table_lowering_fallback is on, OrToolsFamily.solve solves a
 # lexicographic ladder instead, in stages named as the time-limit warning names
 # them: residency, cut tiebreak, parallelism, division shape, tile count. Each
 # stage that runs gets the full budget, so a graph that times out in every

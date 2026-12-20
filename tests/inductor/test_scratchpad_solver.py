@@ -72,7 +72,7 @@ try:
         TableLoweringError,
     )
     from torch_spyre._inductor.optimizer.solver.ilp_solver_ortools import (
-        CpSatLayoutSolver,
+        OrToolsFamily,
         _table_entries,
     )
 
@@ -80,9 +80,9 @@ try:
 except ImportError:
     # Bound so class bodies below can reference it; Python evaluates a class body
     # before skipUnless can suppress the class.
-    CpSatLayoutSolver = None  # type: ignore[assignment,misc]
+    OrToolsFamily = None  # type: ignore[assignment,misc]
     _HAS_ORTOOLS = False
-    CpSatLayoutSolver = None  # type: ignore[assignment,misc]
+    OrToolsFamily = None  # type: ignore[assignment,misc]
 
 from torch_spyre._inductor.optimizer.solver.firstfit_bestfit_solver import (
     BestFitLayoutSolver,
@@ -1498,7 +1498,7 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
     global ``AddNoOverlap2D``, so they pin down chain-sharing and the degenerate
     single-use (zero-width) parent."""
 
-    solver_class = CpSatLayoutSolver
+    solver_class = OrToolsFamily
 
     def test_symbolic_reciprocal_core_count_selects_the_faster_candidate(self):
         buf = box(
@@ -2453,7 +2453,7 @@ class TestCpSatPlacementOnly(BaseLayoutSolverTests, TestCase):
     valid packing rather than the gap heuristics' exact addresses.
     """
 
-    solver_class = CpSatLayoutSolver
+    solver_class = OrToolsFamily
 
     def solve(self, buffers, size=LARGE_SIZE, alignment=1):
         if not buffers:
@@ -2530,10 +2530,30 @@ class TestCpSatPlacementOnly(BaseLayoutSolverTests, TestCase):
         (buf,) = self.solve([box("x", 40, [0, 1])], size=256)
         self.assertIsNotNone(buf.address)
 
+    def test_encode_mints_the_variables_box_by_box_in_graph_order(self):
+        # CP-SAT's search follows the model's variable order, so the model
+        # keeps the order the solver has always minted: box by box in graph
+        # order, each its residency, its offset, then its in-place merges.
+        parent = box("parent", 100, [0, 1])
+        child = in_place(box("child", 100, [1, 2]), parent)
+        encoded = OrToolsFamily(graph_of([parent, child], 150, 1)).encode()
+        names = [v.name for v in encoded.cp.Proto().variables]
+        self.assertEqual(
+            names[:5],
+            [
+                "in_buffer_parent",
+                "off_parent",
+                "in_buffer_child",
+                "off_child",
+                "merge_parent_child",
+            ],
+        )
+        self.assertEqual(list(encoded.vars), [parent, child])
+
 
 @unittest.skipUnless(_HAS_ORTOOLS, "cpsat placement unit tests need ortools")
 class SolveStatsTest(TestCase):
-    """``CpSatLayoutSolver.last_solve_stats``: what the solve cost and returned.
+    """``OrToolsFamily.last_solve_stats``: what the solve cost and returned.
 
     Nothing else in the pipeline records this, and the cost-expression dump
     reports it as the provenance of the plan it describes -- so a reader can
@@ -2551,11 +2571,11 @@ class SolveStatsTest(TestCase):
     def test_nothing_is_recorded_before_a_solve(self):
         """Empty, so a reader distinguishes "not recorded" from "no solve"."""
         self.assertEqual(
-            CpSatLayoutSolver(graph_of(self._bufs(), 1 << 20)).last_solve_stats, {}
+            OrToolsFamily(graph_of(self._bufs(), 1 << 20)).last_solve_stats, {}
         )
 
     def test_an_objective_solve_is_recorded_as_one(self):
-        solver = CpSatLayoutSolver(graph_of(self._bufs(), 1 << 20))
+        solver = OrToolsFamily(graph_of(self._bufs(), 1 << 20))
         solve_with_cost(solver, 4000 * (1 - Sym.is_lx(solver.buffers[0].name)))
         stats = solver.last_solve_stats
         self.assertEqual(stats["status"], "OPTIMAL")
@@ -2567,7 +2587,7 @@ class SolveStatsTest(TestCase):
         """``_run`` solves in its own occupancy passes when no objective status
         comes back. Recording only the objective solve would leave those plans
         described by an earlier call's numbers."""
-        solver = CpSatLayoutSolver(graph_of(self._bufs(), 1 << 20))
+        solver = OrToolsFamily(graph_of(self._bufs(), 1 << 20))
         solver.plan_layout_and_core_divisions()
         stats = solver.last_solve_stats
         self.assertEqual(stats["status"], "OPTIMAL")
@@ -2580,7 +2600,7 @@ class SolveStatsTest(TestCase):
         recorded, so no plan claims either objective."""
         for warn in (True, False):
             with self.subTest(_cpsat_warn_on_cost_expr=warn):
-                solver = CpSatLayoutSolver(graph_of(self._bufs(), 1 << 20))
+                solver = OrToolsFamily(graph_of(self._bufs(), 1 << 20))
                 unlowerable = sympy.Function("NoSuchNode")(
                     Sym.is_lx(solver.buffers[0].name)
                 )
@@ -2607,13 +2627,13 @@ class SolveStatsTest(TestCase):
             return [(b.name, b.address is not None, b.chosen_division) for b in planned]
 
         ladder = plan(
-            CpSatLayoutSolver(
+            OrToolsFamily(
                 graph_of(self._bufs(), 1 << 20)
             ).plan_layout_and_core_divisions()
         )
         for warn in (True, False):
             with self.subTest(_cpsat_warn_on_cost_expr=warn):
-                solver = CpSatLayoutSolver(graph_of(self._bufs(), 1 << 20))
+                solver = OrToolsFamily(graph_of(self._bufs(), 1 << 20))
                 unlowerable = sympy.Function("NoSuchNode")(
                     Sym.is_lx(solver.buffers[0].name)
                 )
@@ -2653,7 +2673,7 @@ class SolveStatsTest(TestCase):
         """FEASIBLE under a limit means the search stopped before proving the
         optimum. Each stage gets the whole budget, so without the warning a
         slow compile gives no hint that raising the limit may help."""
-        solver = CpSatLayoutSolver(graph_of(self._bufs(), 1 << 20))
+        solver = OrToolsFamily(graph_of(self._bufs(), 1 << 20))
         stub = self._stopped_solver(cp_model.FEASIBLE, 2.0)
         with self.assertLogs(
             "torch_spyre._inductor.optimizer.solver.ilp_solver_ortools", "WARNING"
@@ -2665,7 +2685,7 @@ class SolveStatsTest(TestCase):
         self.assertEqual(solver.last_solve_stats["status"], "FEASIBLE")
 
     def test_an_unlimited_or_proven_solve_does_not_warn(self):
-        solver = CpSatLayoutSolver(graph_of(self._bufs(), 1 << 20))
+        solver = OrToolsFamily(graph_of(self._bufs(), 1 << 20))
         # With the limit disabled, _run leaves CP-SAT's default, inf; 0.0 is
         # kept as a second disabled value.
         cases = [
@@ -2689,16 +2709,16 @@ class SolveStatsTest(TestCase):
         """Each ladder stage passes its name to ``_solve_and_record``, so the
         time-limit warning says which stage stopped."""
         stages = []
-        record = CpSatLayoutSolver._solve_and_record
+        record = OrToolsFamily._solve_and_record
 
         def spy(self, solver, model, **kwargs):
             stages.append(kwargs.get("stage"))
             return record(self, solver, model, **kwargs)
 
         with unittest.mock.patch.object(
-            CpSatLayoutSolver, "_solve_and_record", autospec=True, side_effect=spy
+            OrToolsFamily, "_solve_and_record", autospec=True, side_effect=spy
         ):
-            CpSatLayoutSolver(
+            OrToolsFamily(
                 graph_of(self._bufs(), 1 << 20)
             ).plan_layout_and_core_divisions()
         # These buffers have no cut or tile terms, so those stages do not run.
@@ -2713,7 +2733,7 @@ class SolveSizeCountersTest(TestCase):
     @staticmethod
     def _solver():
         # Two candidate divisions for b0 and one for b1: a menu of three.
-        return CpSatLayoutSolver(
+        return OrToolsFamily(
             graph_of(
                 [
                     box("b0", 128, [0, 2], core_divisions=_divs()),
@@ -2741,7 +2761,7 @@ class SolveSizeCountersTest(TestCase):
         adds its own model's size, so the counts are sums over the stages; the
         menu is counted once."""
         sizes = []
-        record = CpSatLayoutSolver._solve_and_record
+        record = OrToolsFamily._solve_and_record
 
         def spy(self, solver, model, **kwargs):
             proto = model.proto
@@ -2752,7 +2772,7 @@ class SolveSizeCountersTest(TestCase):
 
         with (
             unittest.mock.patch.object(
-                CpSatLayoutSolver, "_solve_and_record", autospec=True, side_effect=spy
+                OrToolsFamily, "_solve_and_record", autospec=True, side_effect=spy
             ),
             pass_counters.counted_region() as counts,
         ):
@@ -2791,7 +2811,7 @@ class UniquenessCheckTest(TestCase):
 
     @staticmethod
     def _solver(size=1 << 20):
-        return CpSatLayoutSolver(
+        return OrToolsFamily(
             graph_of(
                 [
                     box("b0", 128, [0, 2], core_divisions=[CoreDivisionAndTiling()]),
@@ -2868,9 +2888,7 @@ class TestCpSatUnallocatedReads(TestCase):
         return made
 
     def _pinned(self, bufs):
-        out = CpSatLayoutSolver(
-            graph_of(bufs, 1 << 20)
-        ).plan_layout_and_core_divisions()
+        out = OrToolsFamily(graph_of(bufs, 1 << 20)).plan_layout_and_core_divisions()
         return {b.name for b in out if b.address is not None}
 
     def test_only_non_candidate_reads_is_pinned(self):
@@ -3149,7 +3167,7 @@ class TestIdleCoreTiebreak(TestCase):
     """Plans the cost model prices equally go to the one with more cores, in
     both co-optimizing engines (issues #6330 and #6753)."""
 
-    SOLVERS = (CpSatLayoutSolver, SaCoOptimizingSolver)
+    SOLVERS = (OrToolsFamily, SaCoOptimizingSolver)
 
     @staticmethod
     def _plan(solver_class, buffers, priced):
@@ -3229,7 +3247,7 @@ class TestPaddingSymbol(TestCase):
 
     def _plan(self, buffers, cost_expr):
         return solve_with_cost(
-            CpSatLayoutSolver(graph_of(buffers, LARGE_SIZE, 1)), cost_expr
+            OrToolsFamily(graph_of(buffers, LARGE_SIZE, 1)), cost_expr
         )
 
     def test_padding_is_bound_per_division(self):
@@ -3338,7 +3356,7 @@ class TestPaddingSymbol(TestCase):
             tiles_output_dim=sympy.Gt(count, 1),
             loop_trip=count,
         )
-        solver = CpSatLayoutSolver(graph_of([buffer], 1 << 30, 1))
+        solver = OrToolsFamily(graph_of([buffer], 1 << 30, 1))
         with config.patch({"_cpsat_warn_on_cost_expr": False}):
             solve_with_cost(solver, predict_ops([op], CostParams()))
         self.assertTrue(solver.last_solve_stats["objective_used"])

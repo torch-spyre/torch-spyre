@@ -78,7 +78,7 @@ else:
     try:
         from ortools.sat.python import cp_model
     except ImportError:  # pragma: no cover - only where ortools is not installed
-        cp_model = None  # the solver never lowers then: CpSatLayoutSolver refuses
+        cp_model = None  # the solver never lowers then: OrToolsFamily refuses
 
 # One cost unit is COST_SCALE objective units: a table entry is
 # rint(COST_SCALE * value).
@@ -1391,7 +1391,7 @@ def inputs_from_maps(
     sym_map: Mapping[str, Any], buffer_map: Mapping[str, Any], *, cap: int
 ) -> dict[str, tuple[cp_model.IntVar, list[float]]]:
     """Each symbol of the CP-SAT solver's two maps
-    (``CpSatLayoutSolver._minimize_cost_expr``), by name, as its variable and its
+    (``OrToolsFamily._minimize_cost_expr``), by name, as its variable and its
     values: a buffer's symbol its value at each of its buffer's divisions
     (buffer_map), and any other integer variable its domain's values, a domain past
     cap no input."""
@@ -1418,7 +1418,7 @@ def lower_cost_with_tables(
 ) -> CpExpr:
     """cost_expr as a CP-SAT objective in model, in COST_SCALE units, an int where it
     is constant. sym_map and buffer_map are the CP-SAT solver's
-    (``CpSatLayoutSolver._minimize_cost_expr``): a number in sym_map is its symbol's
+    (``OrToolsFamily._minimize_cost_expr``): a number in sym_map is its symbol's
     value, and a relayout charge on a division with no input, a source this solve
     does not divide, and an implemented function of a symbol with no input, are 0.
     On any failure the model is as it was, a copy swapped back, and
