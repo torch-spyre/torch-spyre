@@ -1933,13 +1933,11 @@ class TestInPlaceMutationCoOptimizing(BaseTestScratchpadUsage):
     (issue #3940).
 
     With ``co_optimizing_lx_planning=True`` and the joint simulated-annealing
-    solver, candidate enumeration calls ``_output_stride_to_device_size`` on
-    every op. An op whose buffer is mutated in place carries
-    ``MutationLayoutSHOULDREMOVE``, which has no ``device_layout`` -- the
-    helper must unwrap it via ``real_layout()``. Sliced mutations
-    (``x[:, 32:96] = ...``) never reach the helper because the
-    offset-mutation component routes them to a fixed division first, which is
-    exactly what masked this; hence the plain-mutation cases here."""
+    solver, candidate enumeration reads every op's device layout. An op whose
+    buffer is mutated in place carries ``MutationLayoutSHOULDREMOVE``, which has
+    no ``device_layout`` and must be unwrapped via ``real_layout()``. Sliced
+    mutations (``x[:, 32:96] = ...``) route to a fixed division first, which is
+    what masked this; hence the plain-mutation cases here."""
 
     def _compile_and_compare(self, fn, args, cpu_args=None):
         if cpu_args is None:
