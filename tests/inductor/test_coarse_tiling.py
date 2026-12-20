@@ -9098,7 +9098,6 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             patch.object(
                 builder_module, "clone_at_graph_boundaries", return_value=False
             ),
-            patch.object(allocator_module, "mem_usage_by_buf", return_value=mem_usage),
             patch.object(builder_module, "mem_usage_by_buf", return_value=mem_usage),
             patch.object(
                 allocator,
@@ -9106,27 +9105,22 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
                 side_effect=lambda op: inputs[op.name],
             ),
             patch.object(
-                allocator, "_residency_by_buf", return_value=dict.fromkeys(by_name)
+                allocator, "_residency_reasons", return_value=dict.fromkeys(by_name)
             ),
             patch.object(allocator, "_parent_residency_edges", return_value={}),
             patch.object(allocator, "_cd_parent_matches", return_value={}),
             patch.object(allocator, "_cd_parent_relayouts", return_value={}),
         ):
-            in_place = allocator._determine_in_place_division_invariant(
-                graph, program=LoopProgram(graph.operations, input_names=())
+            build = builder_module.BuildPass(
+                builder_module.SPYRE_V1,
+                graph,
+                LoopProgram(graph.operations, input_names=()),
+                allocator,
+                allocator_module._DivisionMap(divisions, set()),
+                {},
             )
-            self.assertEqual(in_place["reader"], ["carry"])
-            built = (
-                builder_module.Builder()
-                .build_pass(
-                    graph,
-                    program=LoopProgram(graph.operations, input_names=()),
-                    planner=allocator,
-                    in_place=in_place,
-                    division_map=allocator_module._DivisionMap(divisions, set()),
-                )
-                .boxes
-            )
+            built = build.run().boxes
+            self.assertEqual(build._in_place_candidates()["reader"], ["carry"])
 
         # Before the fix this raises: carry.end_time=4 != reader.start_time+1=3.
         _check_in_place_relationships(built)
@@ -9135,32 +9129,9 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         self.assertEqual(buffers["reader"].in_place, ())
         self.assertEqual([e.parent.name for e in buffers["tail"].in_place], ["reader"])
 
-    def test_in_place_division_invariant_rejects_a_stale_program(self):
-        """The site checks its program: an op inserted after the program was
-        built raises, naming the site, instead of pricing the old graph."""
-        from torch_spyre._inductor.scratchpad import allocator as allocator_module
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
-            OrToolsFamily,
-        )
-
-        ops = [_LoopOp("a"), _LoopOp("b")]
-        graph = SimpleNamespace(operations=ops, graph_input_names=[])
-        program = LoopProgram(graph.operations, input_names=())
-        ops.insert(1, _LoopOp("x"))
-        allocator = ScratchpadAllocator(OrToolsFamily, size=4096, joint=True)
-        with (
-            patch.dict(os.environ, {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
-            patch.object(allocator_module, "mem_usage_by_buf", return_value={}),
-            patch.object(allocator, "_op_inputs_good_for_lx_inplace", return_value=[]),
-            self.assertRaisesRegex(
-                RuntimeError, "_determine_in_place_division_invariant.*stale"
-            ),
-        ):
-            allocator._determine_in_place_division_invariant(graph, program=program)
-
-    def test_generate_buffers_rejects_a_stale_program(self):
-        """The placement path's site checks its program before reading uses."""
+    def test_placement_build_rejects_a_stale_program(self):
+        """The placement path's build checks its program before reading uses."""
+        from torch_spyre._inductor.optimizer.builder import Builder
         from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
         from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
             first_fit,
@@ -9173,9 +9144,9 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         allocator = ScratchpadAllocator(None, size=4096, pin=first_fit)
         with (
             patch.dict(os.environ, {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
-            self.assertRaisesRegex(RuntimeError, "_generate_buffers.*stale"),
+            self.assertRaisesRegex(RuntimeError, "Builder.build_pass.*stale"),
         ):
-            allocator._generate_buffers(graph, program=program)
+            Builder().build(graph, program=program, planner=allocator)
 
     def test_build_pass_rejects_a_stale_program(self):
         """The co-opt path's per-plan site checks its program before reading

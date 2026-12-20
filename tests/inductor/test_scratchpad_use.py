@@ -2009,7 +2009,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
 
     @unittest.skipUnless(_HAS_ORTOOLS, "co-optimizing path needs ortools")
     def test_division_invariant_edges_respect_per_input_pointwise(self):
-        """``_determine_in_place_division_invariant`` routes through
+        """The joint build's ``_in_place_candidates`` routes through
         ``_inplace_edge_ok(division_invariant=True)``, so every in-place parent it
         returns is a pointwise-eligible read of the child's op -- the per-input
         check the loop previously omitted (#3212 follow-up).
@@ -2018,7 +2018,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         must never be offered as an in-place parent pre-solver. The assertion locks
         the shared gate into this path; index-specific eligibility is covered by
         PointwiseInPlaceInputsTest."""
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
+        from torch_spyre._inductor.optimizer.builder import BuildPass
 
         x = self.rand_device((64, 1024))
 
@@ -2033,28 +2033,24 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         violations: list[str] = []
         edge_count = [0]
         called = [False]
-        orig = ScratchpadAllocator._determine_in_place_division_invariant
+        orig = BuildPass._in_place_candidates
 
-        def spy(self, graph, **kwargs):
-            result = orig(self, graph, **kwargs)
+        def spy(self):
+            result = orig(self)
             called[0] = True
-            op_by_name = {op.name: op for op in flat_view(graph.operations)}
+            op_by_name = {op.name: op for op in flat_view(self.lowering.operations)}
             for buf_name, parents in result.items():
                 op = op_by_name.get(buf_name)
                 if op is None:
                     continue
-                eligible = self._op_inputs_good_for_lx_inplace(op)
+                eligible = self.planner._op_inputs_good_for_lx_inplace(op)
                 for parent in parents:
                     edge_count[0] += 1
                     if parent not in eligible:
                         violations.append(f"{buf_name} -> {parent}")
             return result
 
-        with patch.object(
-            ScratchpadAllocator,
-            "_determine_in_place_division_invariant",
-            spy,
-        ):
+        with patch.object(BuildPass, "_in_place_candidates", spy):
             with ts_inductor_config.patch(
                 lx_planning=True,
                 layout_solver="cpsat",
@@ -2063,9 +2059,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
             ):
                 torch.compile(fn, fullgraph=True)(x)
 
-        self.assertTrue(
-            called[0], "_determine_in_place_division_invariant was not called"
-        )
+        self.assertTrue(called[0], "BuildPass._in_place_candidates was not called")
         self.assertFalse(
             violations,
             f"in-place parents that are not pointwise-eligible reads: {violations}",
@@ -2079,7 +2073,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         The clone (buffer named after the graph input) is pinned to LX and dies at
         its last read; when that last reader is pointwise and writes a same-shape
         buffer that is itself read again (a realized candidate),
-        ``_build_bound_buffers`` marks the clone as that consumer's in-place parent.
+        the placement build marks the clone as that consumer's in-place parent.
         We capture the buffers the allocator builds and assert the reverse-parent
         edge is present. Values must be unchanged.
 
@@ -2088,7 +2082,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         candidate that names the input clone as parent. (A shape like
         ``torch.abs(x) + x`` would instead have x's last reader be the graph output
         itself -- single-use, never a candidate -- so no edge, correctly.)"""
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
+        from torch_spyre._inductor.optimizer.builder import Builder
 
         x = self.rand_device((64, 1024))
 
@@ -2096,25 +2090,24 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
             return x * 2.0 + x * 3.0
 
         captured: list[list] = []
-        orig = ScratchpadAllocator._build_bound_buffers
+        orig = Builder.build_pass
 
         def spy(self, *a, **k):
-            bufs = orig(self, *a, **k)
-            captured.append(list(bufs))
-            return bufs
+            graph = orig(self, *a, **k)
+            captured.append(list(graph.boxes))
+            return graph
 
-        with patch.object(ScratchpadAllocator, "_build_bound_buffers", spy):
-            # This test targets the base placement allocator's
-            # ``_build_bound_buffers``; with co-optimization now the default,
-            # pin the joint path off so LX planning does not route to
-            # the joint allocator (whose builder is ``Builder.build``).
+        with patch.object(Builder, "build_pass", spy):
+            # This test targets the placement build; with co-optimization now
+            # the default, pin the joint path off so LX planning does not route
+            # to the joint allocator.
             with ts_inductor_config.patch(
                 lx_planning=True, co_optimizing_lx_planning=False
             ):
                 compiled = torch.compile(fn, fullgraph=True)
                 result = compiled(x).to("cpu")
 
-        self.assertTrue(captured, "allocator._build_bound_buffers was not called")
+        self.assertTrue(captured, "Builder.build_pass was not called")
         edge_found = False
         for bufs in captured:
             # Input clones are exactly the buffers whose first access is a read.
@@ -2359,14 +2352,14 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         metadata (unlike the input side).
 
         An LX-pinned buffer that is (or is cloned into) a graph output is a normal
-        op-backed ComputedBuffer, so ``_determine_in_place`` already gives it in-place
-        parents (as a child of its producer's input) and lets consumers name it as a
-        parent. Here ``y`` is a graph output also read internally; its pointwise
+        op-backed ComputedBuffer, so the build's in-place candidates already give
+        it in-place parents (as a child of its producer's input) and let consumers
+        name it as a parent. Here ``y`` is a graph output also read internally; its pointwise
         consumer ``p`` (whose result is itself read, so it is a realized candidate)
         reuses ``y``'s slot -- i.e. the output-feeding buffer is an in-place parent.
         This is a regression guard: if output in-place ever breaks, it fails here."""
         from torch_spyre._inductor.pass_utils import op_short_name
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
+        from torch_spyre._inductor.optimizer.builder import Builder
 
         x = self.rand_device((64, 1024))
 
@@ -2378,12 +2371,12 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
 
         output_feeders: set[str] = set()
         captured: list[list] = []
-        orig = ScratchpadAllocator._build_bound_buffers
+        orig = Builder.build_pass
 
         def spy(self, *a, **k):
-            bufs = orig(self, *a, **k)
-            captured.append(list(bufs))
-            return bufs
+            graph = orig(self, *a, **k)
+            captured.append(list(graph.boxes))
+            return graph
 
         def collect_feeders(graph: GraphLowering) -> None:
             by_name = {op.name: op for op in graph.operations}
@@ -2395,7 +2388,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
                     output_feeders.update(d.name for d in op.get_read_writes().reads)
 
         with self.pre_scheduling_iterating_pass(collect_feeders):
-            with patch.object(ScratchpadAllocator, "_build_bound_buffers", spy):
+            with patch.object(Builder, "build_pass", spy):
                 # Base placement path targeted (see the input-clone test above);
                 # pin the joint path off so the default co-optimization flip does
                 # not route to the joint allocator.
@@ -2406,7 +2399,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
                     ry, rq = compiled(x)
                     ry, rq = ry.to("cpu"), rq.to("cpu")
 
-        self.assertTrue(captured, "allocator._build_bound_buffers was not called")
+        self.assertTrue(captured, "Builder.build_pass was not called")
         merged = False
         for bufs in captured:
             for b in bufs:
@@ -2443,7 +2436,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         reuse edge is actually offered (the hazard is exercised, not vacuous) and
         that both returned values are correct."""
         from torch_spyre._inductor.pass_utils import op_short_name
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
+        from torch_spyre._inductor.optimizer.builder import Builder
 
         x = self.rand_device((64, 1024))
 
@@ -2457,12 +2450,12 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
 
         output_feeders: set[str] = set()
         captured: list[list] = []
-        orig = ScratchpadAllocator._build_bound_buffers
+        orig = Builder.build_pass
 
         def spy(self, *a, **k):
-            bufs = orig(self, *a, **k)
-            captured.append(list(bufs))
-            return bufs
+            graph = orig(self, *a, **k)
+            captured.append(list(graph.boxes))
+            return graph
 
         def collect_feeders(graph: GraphLowering) -> None:
             by_name = {op.name: op for op in graph.operations}
@@ -2473,7 +2466,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
                     output_feeders.update(d.name for d in op.get_read_writes().reads)
 
         with self.pre_scheduling_iterating_pass(collect_feeders):
-            with patch.object(ScratchpadAllocator, "_build_bound_buffers", spy):
+            with patch.object(Builder, "build_pass", spy):
                 # Base placement path targeted (see the input-clone test above);
                 # pin the joint path off so the default co-optimization flip does
                 # not route to the joint allocator.
@@ -2649,11 +2642,11 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         unchanged.
 
         The barred output can still list the clone in ``in_place``:
-        the input-clone edge in ``_build_bound_buffers`` checks that the clone
+        the placement build's input-clone edge checks that the clone
         may reside, not the consumer. That entry is inert, since a barred buffer
         is never placed and so never takes the clone's slot, hence the check on
         buffers whose ``residency_reason`` is None."""
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
+        from torch_spyre._inductor.optimizer.builder import Builder
 
         x = self.rand_device((64, 1024))
 
@@ -2661,26 +2654,24 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
             return torch.abs(x) + x
 
         captured: list[list] = []
-        orig = ScratchpadAllocator._build_bound_buffers
+        orig = Builder.build_pass
 
         def spy(self, *a, **k):
-            bufs = orig(self, *a, **k)
-            captured.append(list(bufs))
-            return bufs
+            graph = orig(self, *a, **k)
+            captured.append(list(graph.boxes))
+            return graph
 
-        with patch.object(ScratchpadAllocator, "_build_bound_buffers", spy):
-            # As in the positive sibling: this targets the base placement
-            # allocator's ``_build_bound_buffers``, so pin the co-optimizing
-            # path off; otherwise LX planning routes to
-            # the joint allocator (builder ``Builder.build``)
-            # and nothing is captured.
+        with patch.object(Builder, "build_pass", spy):
+            # As in the positive sibling: this targets the placement build, so
+            # pin the co-optimizing path off; otherwise LX planning routes to
+            # the joint allocator.
             with ts_inductor_config.patch(
                 lx_planning=True, co_optimizing_lx_planning=False
             ):
                 compiled = torch.compile(fn, fullgraph=True)
                 result = compiled(x).to("cpu")
 
-        self.assertTrue(captured, "allocator._build_bound_buffers was not called")
+        self.assertTrue(captured, "Builder.build_pass was not called")
         bound = [b for bufs in captured for b in bufs]
         # Input clones are exactly the buffers whose first access is a read.
         input_clones = [b for b in bound if b.first_use_is_read]

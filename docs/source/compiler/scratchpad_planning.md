@@ -91,8 +91,8 @@ measured result is fixed per-bundle overhead.
 
 The four stages map onto code under `torch_spyre/_inductor/scratchpad/`:
 LX-eligible op outputs (stage 2), in-place reuse (stage 3), and
-input-boundary cloning (stage 4), which `ScratchpadAllocator` performs
-inline via `_eligible_clone_inputs`, gated by `clone_at_graph_boundaries()`.
+input-boundary cloning (stage 4), which the graph builder
+(`optimizer/builder.py`) performs inline, gated by `clone_at_graph_boundaries()`.
 
 ## Assumptions
 
@@ -311,7 +311,7 @@ the graph input and graph output, for `3MN` bytes total, a 62% reduction.
 
 **Stage 4, clone the input to LX.** The graph input is read by several
 ops. Without a clone each reader would re-fetch from HBM.
-`ScratchpadAllocator._eligible_clone_inputs` detects multi-use inputs that
+The graph builder (`BuildPass`) detects multi-use inputs that
 fit in LX and inserts a `clone` op at the front of the graph, gated by
 `clone_at_graph_boundaries()`. The clone reads HBM once and
 writes LX; every subsequent op reads from LX. After stage 4 total HBM is
@@ -359,14 +359,14 @@ stuck on HBM. That mismatch is what motivates co-optimization (below).
 Scratchpad planning has three layers with separate concerns:
 
 :::{figure} ../_static/images/lx/allocator-architecture.svg
-:alt: ScratchpadAllocator pins placements, hands what is left to a solver family, and runs optional graph passes around it
+:alt: ScratchpadAllocator builds the graph, pins placements, hands what is left to a solver family, and runs optional graph passes around it
 :width: 480px
 :align: center
 
-`ScratchpadAllocator` runs pre-passes (clone insertion), gathers
-`Box`es (`optimizer/graph.py`), pins what a placement routine decides, hands
-anything left open to a solver family, then writes the
-chosen LX addresses onto buffer layouts. A joint allocator
+`ScratchpadAllocator` runs pre-passes, builds the graph of `Box`es with
+`Builder.build` (`optimizer/builder.py`), pins what a placement routine decides,
+hands anything left open to a solver family, then writes the chosen LX addresses
+onto buffer layouts. A joint allocator
 (`joint=True`) adds a split-search step before the solver runs.
 :::
 
@@ -397,12 +397,12 @@ family that solves, builds the `ScratchpadAllocator` config asks for over it
 (`allocator_for`), and runs its `plan`, which is the following pipeline:
 
 1. **Input-boundary cloning.** When `clone_at_graph_boundaries()` is set,
-   `_eligible_clone_inputs` walks graph inputs and inserts a `clone` for any
+   the graph builder walks graph inputs and inserts a `clone` for any
    HBM input that is read more than once *and* fits on LX. The clone output
    becomes a fresh LX-eligible buffer. An input the graph writes in place is
    never cloned: the write lands in HBM, so the clone would go stale for every
    later read.
-2. **Buffer analysis.** `_generate_buffers` produces one
+2. **Buffer analysis.** `Builder.build` (`optimizer/builder.py`) produces one
    `Box` per buffer, *including* the ones that may not
    reside. Nothing is filtered out; `ScratchpadAllocator._residency_reasons`
    (in `allocator.py`) decides eligibility and the verdict rides along as

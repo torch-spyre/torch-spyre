@@ -4566,7 +4566,6 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                 ("utils.op_read_writes", {"side_effect": lambda op: self.rw[op]}),
                 ("allocator.clone_at_graph_boundaries", {"return_value": True}),
                 ("boundary_clones.clone_at_graph_boundaries", {"return_value": True}),
-                ("allocator.mem_usage_by_buf", {"return_value": mem_usage}),
             ):
                 stack.enter_context(
                     patch(f"torch_spyre._inductor.scratchpad.{target}", **kwargs)
@@ -4592,8 +4591,8 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             stack.enter_context(
                 patch.object(
                     allocator,
-                    "_residency_by_buf",
-                    side_effect=lambda *a, **k: residency,
+                    "_residency_reasons",
+                    side_effect=lambda *a, **k: dict(residency),
                 )
             )
             stack.enter_context(
@@ -4668,7 +4667,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             "consumer": {"size": 256, "op_inputs": ["update"]},
             "tail": {"size": 256, "op_inputs": []},
         }
-        # The verdicts _residency_by_buf gives these ops: the plan clears the
+        # The verdicts _residency_reasons gives these ops: the plan clears the
         # storage's "graph output mutated after production" refusal
         # (TestLoopCarryLxEligibility covers that branch); the update is a
         # mutation alias, never an LX buffer itself.
@@ -5300,7 +5299,7 @@ class TestCloneDivisionMatching(unittest.TestCase):
         self.assertEqual(matches, {"consumer": []})
 
 
-class TestCoOptimizingAllocator(unittest.TestCase):
+class TestJointScratchpadAllocator(unittest.TestCase):
     def test_deferred_direct_read_restickify_keeps_committed_division(self):
         head, sequence = _isym("head"), _isym("sequence")
         op = _computed_buffer((2, 128, 1024), name="direct_read_restickify")

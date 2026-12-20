@@ -928,11 +928,7 @@ def test_plan_passes_the_menus_to_the_candidates_and_the_builder():
     with (
         mock.patch.object(allocator_module, "validated_drain_plans"),
         mock.patch.object(Builder, "build_pass", calls.build),
-        mock.patch.multiple(
-            allocator,
-            _determine_in_place_division_invariant=MagicMock(),
-            _division_map=calls.divide,
-        ),
+        mock.patch.object(allocator, "_division_map", calls.divide),
         pytest.raises(StopIteration),
     ):
         allocator.plan(SimpleNamespace(operations=[]), span_overflow_menus=menus)

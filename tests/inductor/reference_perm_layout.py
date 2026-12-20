@@ -391,10 +391,9 @@ class ReferencePermutationBasedLayoutSolver:
                     # solver handles.
                     check_in_place_parent_is_read(self.buffers[parent], buf.name)
                     # Single-tick handoff: a valid in-place pair overlaps at
-                    # exactly one tick, the child's first. Both in-place
-                    # candidate generators upstream enforce it
-                    # (``allocator._determine_in_place`` and
-                    # ``_determine_in_place_division_invariant``), and
+                    # exactly one tick, the child's first. The in-place
+                    # candidates upstream enforce it
+                    # (``BuildPass._in_place_candidates``), and
                     # ``_check_in_place_relationships`` re-checks it. The
                     # native packer relies on it and rejects a violation here,
                     # so the oracle must reject the same plans.

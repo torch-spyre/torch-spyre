@@ -985,8 +985,7 @@ class TestForEachTileE2E(_DynamoResetTestCase):
         built: dict[str, int | None] = {}
         placed: set[str] = set()
         orig_reason = ScratchpadAllocator._input_residency_reason
-        orig_cd_build = Builder.build_pass
-        orig_build = ScratchpadAllocator._build_bound_buffers
+        orig_build = Builder.build_pass
         orig_push = apply_plan_module._push_allocation
 
         def record_reason(self, graph, name, uses, **kwargs):
@@ -994,15 +993,10 @@ class TestForEachTileE2E(_DynamoResetTestCase):
             reasons.setdefault(name, set()).add(reason)
             return reason
 
-        def recorder(orig, boxes=lambda buffers: buffers):
-            def record_build(self, *args, **kwargs):
-                buffers = orig(self, *args, **kwargs)
-                built.update(
-                    {b.name: getattr(b, "served_reads", None) for b in boxes(buffers)}
-                )
-                return buffers
-
-            return record_build
+        def record_build(self, *args, **kwargs):
+            graph = orig_build(self, *args, **kwargs)
+            built.update({b.name: b.served_reads for b in graph.boxes})
+            return graph
 
         def record_push(graph, *args, **kwargs):
             placed.update(b.name for b in graph.boxes if b.address is not None)
@@ -1014,14 +1008,8 @@ class TestForEachTileE2E(_DynamoResetTestCase):
             # A cache hit would skip the planner this test inspects.
             torch._inductor.config.patch(force_disable_caches=True),
             patch.object(ScratchpadAllocator, "_input_residency_reason", record_reason),
-            # The joint planner builds its graph here, the placement-only
-            # ladder in _build_bound_buffers.
-            patch.object(
-                Builder, "build_pass", recorder(orig_cd_build, lambda g: g.boxes)
-            ),
-            patch.object(
-                ScratchpadAllocator, "_build_bound_buffers", recorder(orig_build)
-            ),
+            # Both planners build their graph here.
+            patch.object(Builder, "build_pass", record_build),
             patch.object(apply_plan_module, "_push_allocation", record_push),
         ):
             compiled = torch.compile(
