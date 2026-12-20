@@ -12237,6 +12237,22 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     cached_randn((1, 128, 32)),
                     cached_randn((64, 1, 3)),
                 ),
+                # H <-> W permute of a square input: the view has its base's
+                # shape, so the channel/rank checks pass, and reading the base
+                # gave silently wrong (untransposed) results.
+                "square_permute": (
+                    "square_permute",
+                    cached_randn((1, 64, 16, 16)),
+                    cached_randn((64, 1, 3, 3)),
+                ),
+                # A [B, T, C] activation transposed to [B, C, T] for a depthwise
+                # conv1d (the Conformer convolution module's layout); the base
+                # read gave T as the channel count.
+                "conv1d_transpose": (
+                    "conv1d_transpose",
+                    cached_randn((1, 40, 64)),
+                    cached_randn((64, 1, 3)),
+                ),
             },
         },
         ("test_dwise_conv1d", "test_dwise_conv1d_cpu"): {
@@ -20020,13 +20036,30 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 return torch.conv2d(x.unsqueeze(2), w.unsqueeze(2), groups=c).squeeze(2)
 
             x_order, w_order = [0, 2, 1], [1, 2, 0]
-        else:  # conv1d_channel_slice
+        elif case == "conv1d_channel_slice":
             c = weight.shape[0]
 
             def fn(x, w):
                 return torch.conv1d(x[:, :c], w, groups=c)
 
             x_order, w_order = [0, 2, 1], [1, 2, 0]
+        elif case == "square_permute":
+            c = weight.shape[0]
+
+            def fn(x, w):
+                return torch.conv2d(x.permute(0, 1, 3, 2), w, groups=c)
+
+            x_order, w_order = [0, 2, 3, 1], [1, 2, 3, 0]
+        elif case == "conv1d_transpose":
+            c = weight.shape[0]
+
+            def fn(x, w):
+                return torch.conv1d(x.transpose(1, 2), w, groups=c)
+
+            # [B, T, C] is stored with C, its last dim, on the stick.
+            x_order, w_order = [0, 1, 2], [1, 2, 0]
+        else:
+            raise ValueError(f"unknown view-input case {case!r}")
 
         x, weight = x.half(), weight.half()
         cpu_result = fn(x.float(), weight.float())
