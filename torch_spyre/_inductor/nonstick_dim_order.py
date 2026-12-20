@@ -124,7 +124,6 @@ from .enforce_indirect_access_layout import (
     _insert_relayout_copy,
     _real_layout,
     _resolve_mutation_target,
-    _scatter_access_subs_and_sizes,
 )
 
 logger = get_inductor_logger("nonstick_dim_order")
@@ -154,6 +153,30 @@ class _DeferredReorder(NamedTuple):
     buf_name: str  # name of buffer that needs reordering
     required_stl: SpyreTensorLayout
     kind: Literal["copy", "producer_rewrite"]
+
+
+def redirect_deferred_reorders(
+    graph: GraphLowering,
+    op: ComputedBuffer,
+    new_op: ComputedBuffer,
+    shuffled: dict[str, tuple[str, ElementArrangement]],
+) -> None:
+    """Point the reorders deferred for ``op`` at the ``new_op`` that replaced it.
+
+    ``shuffled`` maps each shuffled operand to its copy and the copy's EA.
+    """
+    deferred = getattr(graph, "nonstick_deferred", [])
+    for i, entry in enumerate(deferred):
+        if entry.op is not op:
+            continue
+        entry = entry._replace(op=new_op)
+        if entry.kind == "copy" and entry.buf_name in shuffled:
+            name, ea = shuffled[entry.buf_name]
+            entry = entry._replace(
+                buf_name=name,
+                required_stl=entry.required_stl.with_element_arrangement(ea),
+            )
+        deferred[i] = entry
 
 
 def _is_dense_contiguous(size: list[int], stride: list[int]) -> bool:
@@ -571,15 +594,13 @@ def _retile_entry_per_stick(
     the indexed coordinate becomes an outer device dim. This is the layout a
     host ``[N, 1]`` input already receives.
     """
-    retiled_stl = compute_size1_restickify_target(
-        value_stl, host_layout, dep, op, indirect_sizes=sizes
-    )
+    retiled_stl = compute_size1_restickify_target(value_stl, host_layout, dep, op)
     if retiled_stl is None:
         raise Unsupported(
             f"cannot re-tile {dep.name}: no size-1 stick target for {value_stl}"
         )
     stride_idx = _indirect_stride_idx(
-        device_coordinates(retiled_stl, dep, sizes), access_subs
+        device_coordinates(retiled_stl, dep, sizes, op=op), access_subs
     )
     if stride_idx is None or stride_idx == 0:
         raise Unsupported(
@@ -700,10 +721,10 @@ def _try_scatter_ia_constraint(
 
     buf is the scatter destination buffer (ComputedBuffer or InputBuffer); op is
     the scatter op. Uses buf.get_layout() (not _real_layout) because at phase 1
-    time buf may still have FlexibleLayout or FixedLayout — both have concrete
-    .size and .stride sufficient to extract scatter symbol sizes via
-    _scatter_access_subs_and_sizes. Returns (new_stl, pinned_positions) if a
-    shift is needed, None if already compliant or not applicable.
+    time buf may still have FlexibleLayout or FixedLayout — both have the
+    concrete .size and .stride the re-tile needs. Returns (new_stl,
+    pinned_positions) if a shift is needed, None if already compliant or not
+    applicable.
     """
     stl = _buf_stl(buf)
     if stl is None:
@@ -714,18 +735,19 @@ def _try_scatter_ia_constraint(
     write_dep = write_deps[0]
     # Use get_layout() rather than _real_layout() because at phase 1 time
     # (before finalize_layouts) dest_buf has FlexibleLayout, not FixedTiledLayout.
-    # FlexibleLayout has concrete .size and .stride, which is all we need to
-    # extract scatter symbol sizes from write_dep.index coefficients.
+    # FlexibleLayout has concrete .size and .stride, which is all the re-tile in
+    # _ia_required_stl needs.
     buf_layout = buf.get_layout()
     if buf_layout is None or not (
         getattr(buf_layout, "size", None) and getattr(buf_layout, "stride", None)
     ):
         return None
-    try:
-        access_subs, sizes = _scatter_access_subs_and_sizes(op, buf_layout, write_dep)
-    except Unsupported:
+    store = indirect_info_from_op(op).store
+    if not store.present:
         return None
-    if not access_subs:
+    try:
+        access_subs, sizes = store.markers, store.sizes
+    except Unsupported:
         return None
     try:
         write_coords = device_coordinates(stl, write_dep, sizes)
@@ -1041,11 +1063,18 @@ def _apply_correctness_constraints(
         if not hasattr(op, "data"):
             continue
 
-        indirect_dep_names, access_subs, sizes = indirect_info_from_op(op)
-        if indirect_dep_names and not isinstance(op.data, Scatter):
-            _apply_gather_ia_constraints(
-                op, indirect_dep_names, access_subs, sizes, seen, pinned_dims, log
-            )
+        if not isinstance(op.data, Scatter):
+            load = indirect_info_from_op(op).load
+            if load.names:
+                _apply_gather_ia_constraints(
+                    op,
+                    set(load.names),
+                    load.markers,
+                    load.sizes,
+                    seen,
+                    pinned_dims,
+                    log,
+                )
         if isinstance(op.data, Scatter) and isinstance(
             op.layout, MutationLayoutSHOULDREMOVE
         ):
@@ -1320,8 +1349,12 @@ def reorder_nonstick_dims_mutation(graph: GraphLowering) -> None:
     """
     for entry in getattr(V.graph, "nonstick_deferred", []):
         buf = graph.try_get_buffer(entry.buf_name)
-        if buf is None:
+        # insert_restickify also rebuilds ops between the two phases, without
+        # redirect_deferred_reorders, so take the instance the graph holds now.
+        op = graph.try_get_buffer(entry.op.get_name())
+        if buf is None or op is None:
             continue
+        entry = entry._replace(op=op)
         if entry.kind == "producer_rewrite":
             _rewrite_producer_layout(buf, entry.required_stl)
         elif entry.kind == "copy":

@@ -27,6 +27,8 @@ producer's output layout in place (if the producer is a ComputedBuffer and not a
 graph output) or inserts a spyre.restickify copy in the required layout.
 """
 
+from typing import AbstractSet
+
 import sympy
 import torch
 from torch._inductor.virtualized import V
@@ -56,16 +58,13 @@ from .ir import FixedTiledLayout
 from .logging_utils import get_inductor_logger
 from .loop_node import all_ops, flat_view
 from .loop_facts import is_looped, loop_depth, read_advances_anywhere, shared_loop_depth
-from .op_spec import IndirectAccess
 from .pass_utils import (
     AlignmentAccess,
-    _build_indirect_store_subs,
-    _find_scatter_index_buf_names,
     _fixed_read_layout,
     build_operation_alignment_inputs,
     concretize_expr,
     device_coordinates,
-    indirect_access_subs_from_op,
+    IndirectSide,
     indirect_info_from_op,
     iteration_space_from_op,
     iteration_space_with_splits,
@@ -75,70 +74,6 @@ from .pass_utils import (
 from .views import AlignmentInputs, UnalignedStickSplit, align_tensors_pure
 
 logger = get_inductor_logger("enforce_indirect_access_layout")
-
-
-def _scatter_access_subs_and_sizes(
-    scatter_op: ComputedBuffer, coord_layout, write_dep: MemoryDep
-) -> tuple[dict, dict]:
-    """Build access substitutions and sizes for scatter op index symbols.
-
-    _build_indirect_store_subs keys its result by the scatter index symbol
-    itself (e.g. tmp0 in `d1 + 1024*tmp0`), mapping it to the index buffer's
-    IndexedBase access. Extract the actual scatter index symbols from
-    write_dep.index (symbols that appear in the write but NOT in write_dep's
-    loop ranges) and build IndirectAccess mappings for each one.
-
-    ``coord_layout`` must be the layout that write_dep's coordinates will
-    actually be computed against (the scatter's output when checking the
-    op's own device layout; the mutation target's layout when checking
-    destination compliance against a possibly-different target layout) --
-    sizing against a different buffer's strides can silently mismatch or
-    misresolve a symbol's size.
-
-    For each scatter symbol, compute its device dimension via device_coordinates
-    to find the corresponding size in coord_layout.device_size.
-    Returns ({sym: IndirectAccess(...)}, {sym: size}).
-    """
-
-    store_subs, _ = _build_indirect_store_subs(scatter_op)
-
-    # Extract the actual scatter index symbols from write_dep.index.
-    # These are symbols that appear in the write but NOT in write_dep.ranges.
-    all_syms = write_dep.index.free_symbols
-    loop_syms = set(write_dep.ranges.keys())
-    scatter_syms = all_syms - loop_syms
-
-    access_subs: dict = {
-        sym: IndirectAccess(sympy.Symbol(store_subs[sym].base.name))
-        for sym in scatter_syms
-        if sym in store_subs and hasattr(store_subs[sym], "base")
-    }
-
-    # Compute device coordinates to find the actual device dimension for each
-    # scatter symbol, then look up its size from coord_layout.device_size.
-    # Symbol sizes come from the layout the write index was built against: for
-    # a mutation through a view, that is the view's layout, not the allocation.
-    op_layout = getattr(scatter_op, "layout", None)
-    size_layout = coord_layout
-    if isinstance(op_layout, MutationLayoutSHOULDREMOVE):
-        size_layout = op_layout.target.get_layout()
-
-    sizes: dict[sympy.Symbol, int] = {}
-    if size_layout.size and size_layout.stride:
-        # For each scatter symbol, find which host dimension it multiplies
-        # (by matching the stride of that dimension in size_layout.stride).
-        for sym in access_subs:
-            # Extract the coefficient of this symbol in write_dep.index
-            coeff = write_dep.index.coeff(sym)
-            if coeff is not None:
-                # Find which host dimension has this stride
-                for dim_idx, stride in enumerate(size_layout.stride):
-                    if stride == coeff:
-                        if 0 <= dim_idx < len(size_layout.size):
-                            sizes[sym] = size_layout.size[dim_idx]
-                        break
-
-    return access_subs, sizes
 
 
 def _real_layout(buf) -> FixedTiledLayout:
@@ -247,7 +182,7 @@ def _scatter_alignment_inputs(
     output_layout = _output_real_layout(op)
     if not isinstance(output_layout, FixedTiledLayout):
         return None
-    _, indirect_sizes = _scatter_access_subs_and_sizes(op, output_layout, write_dep)
+    indirect_sizes = indirect_info_from_op(op).store.sizes
 
     accesses: list[AlignmentAccess] = []
     for dep in read_writes.reads:
@@ -280,7 +215,7 @@ def _scatter_alignment_inputs(
 def _materialize_unaligned_scatter_source(
     graph: GraphLowering,
     op: ComputedBuffer,
-    index_names: set[str],
+    index_names: AbstractSet[str],
 ) -> ComputedBuffer:
     """Densify the direct source when it cuts through an index stick.
 
@@ -305,11 +240,6 @@ def _materialize_unaligned_scatter_source(
         alignment_error = error
 
     target_name, _ = _resolve_mutation_target(op)
-    # ``indirect_info_from_op`` can expose placeholder names when it cannot
-    # pair a scatter symbol with its real index buffer.  Also exclude index
-    # tensors recovered directly from the Scatter closure so they are never
-    # mistaken for a source candidate.
-    index_names = index_names | _find_scatter_index_buf_names(op)
     # A fused Scatter retains no distinguished source edge.  Its remaining
     # direct reads are therefore candidates, not assumptions: accept one only
     # when substituting its dense layout makes the complete alignment valid.
@@ -431,20 +361,22 @@ def _resolve_mutation_target(op: ComputedBuffer) -> tuple[str, object]:
 
 def _get_indirect_access_dim_order_requirements(
     op: ComputedBuffer,
-) -> tuple[set[str], dict, dict[sympy.Symbol, int] | None] | None:
+) -> IndirectSide | None:
     """Extract non-stick dimension ordering requirements from an indirect-access op.
 
-    Returns (dep_names, access_subs, sizes) if the op has requirements, else None.
+    The side is the scatter write of a Scatter and the indirect reads of any
+    other op. Returns it if it names index buffers, else None.
     """
-    dep_names, access_subs, sizes = indirect_info_from_op(op)
-    if dep_names:
+    info = indirect_info_from_op(op)
+    side = info.store if isinstance(op.data, Scatter) else info.load
+    if side.names:
         logger.debug(
             "enforce_indirect_access_layout: op %s has dim-order requirements "
             "from %d deps",
             op.get_name(),
-            len(dep_names),
+            len(side.names),
         )
-        return dep_names, access_subs, sizes
+        return side
     return None
 
 
@@ -520,6 +452,12 @@ def _spread_small_gather_index(
     lanes padding the gather never reads) lets the entry dim split per entry, at the
     cost of moving the index's few sticks.
 
+    Runs only for an op in a counted loop. Outside a loop work division already
+    counts the entry dim in entries (``indirect_index_entry_syms``), so the packed
+    index splits per entry and needs no copy. Inside a loop the per-trip index
+    advance must stay stick-aligned, which rules out entry splits, so the padded
+    copy is the only way to spread the entries.
+
     Applied only where the per-entry split uses more cores than the packed one
     (``_spread_index_layout``). Every index of the gather whose entries share
     sticks is spread, or none is: one left packed would still cap the entry dim.
@@ -535,9 +473,11 @@ def _spread_small_gather_index(
     from . import config
 
     looped = is_looped(op)
-    index_names = {
-        e.args[0].name for e in indirect_access_subs_from_op(op).values() if e.args
-    }
+    if not looped:
+        # Outside a counted loop the entry dim divides by entries
+        # (``indirect_index_entry_syms``), so no padded copy is needed.
+        return op
+    index_names = indirect_info_from_op(op).load.names
     spreads: dict[str, FixedTiledLayout] = {}
     for dep in op_read_writes(op).reads:
         if not isinstance(dep, MemoryDep) or dep.name not in index_names:
@@ -586,9 +526,9 @@ def enforce_indirect_access_layout(graph: GraphLowering) -> None:
         is_scatter = isinstance(original_op.data, Scatter)
 
         requirement = _get_indirect_access_dim_order_requirements(original_op)
-        if not requirement:
+        if requirement is None:
             continue
-        dep_names = requirement[0]
+        dep_names = requirement.names
 
         op = original_op
         if not is_scatter:

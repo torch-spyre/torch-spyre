@@ -378,6 +378,101 @@ def _contiguity_stride_first():
         prims_common.check_contiguous_sizes_strides = original
 
 
+def _read_only_carries(num_carried: int) -> set[int]:
+    """The carried inputs the ``while_loop`` being lowered returns unchanged.
+
+    Read from the body's FX graph: carry ``i`` is read-only when output ``i`` is
+    placeholder ``i``. ``scan`` carries its ``xs`` this way. Empty, which keeps
+    upstream's copies, when the node being lowered is not a ``while_loop``: only
+    that node has the body as its second argument.
+    """
+    from torch.utils._pytree import tree_leaves
+
+    node = V.graph.current_node
+    higher_order = torch.ops.higher_order
+    if getattr(node, "target", None) not in (
+        higher_order.while_loop,
+        higher_order.while_loop_stack_output,
+    ):
+        return set()
+    body_fn = node.args[1]
+    body = getattr(V.graph.module, str(body_fn.target), None)
+    graph = getattr(body, "graph", None)
+    if graph is None:
+        return set()
+    placeholders = [n for n in graph.nodes if n.op == "placeholder"]
+    output = next((n for n in graph.nodes if n.op == "output"), None)
+    if output is None or not output.args:
+        return set()
+    outputs = tree_leaves(output.args[0])
+    count = min(num_carried, len(placeholders), len(outputs))
+    return {i for i in range(count) if outputs[i] is placeholders[i]}
+
+
+def _view_key(node):
+    """What part of its buffer a realized loop input reads, and in what order."""
+    layout = node.get_layout()
+    return tuple(layout.size), tuple(layout.stride), layout.offset
+
+
+@contextmanager
+def _share_read_only_loop_inputs():
+    """Do not copy a loop input that the loop only reads (#7198).
+
+    ``WhileLoop.create`` copies, in full and before the loop, every carried input
+    whose buffer an earlier carried input already uses, because a carry is
+    replaced on every trip. ``scan`` also carries its ``xs``, which the body
+    returns unchanged, so two sliced operands of ``for_each_tile`` on one buffer
+    (two halves of one tensor, the q, k and v chunks of one projection) cost a
+    copy nothing needs. Under a trip count declared with ``dynamic=`` that copy
+    runs over the declared size outside any loop.
+
+    Sharing the buffer is safe because a carry the body returns unchanged is
+    never written back. ``splice_while_loop`` (``wsr/while_loop_bridge.py``)
+    finds such a carry the same way (``_body_fx_carry_is_passthrough``), reads it
+    straight from the loop input and declares an in-place write only for a carry
+    the body replaces. Upstream's host loop rebinds a name to the body's output
+    and writes no buffer. So two read-only carries on one buffer are two reads.
+
+    Upstream's copies are kept in two cases. A buffer that also holds a carry
+    the body replaces keeps all of them. And a read-only input that is the same
+    view as an earlier one keeps its copy: without it one body op would read one
+    buffer at one position through two tile markers, which the marker pass does
+    not resolve. ``for_each_tile`` passes the same tensor to the loop once, so
+    that case does not reach here from it.
+    """
+    from torch._inductor import ir
+
+    original = ir.WhileLoop._clone_aliased_inputs
+
+    def _clone_aliased_inputs(carried_inputs):
+        read_only = _read_only_carries(len(carried_inputs))
+        if not read_only:
+            return original(carried_inputs)
+        buffers = [
+            b.unwrap_view() if isinstance(b, ir.ReinterpretView) else b
+            for b in carried_inputs
+        ]
+        replaced = {id(b) for i, b in enumerate(buffers) if i not in read_only}
+        views_seen: dict[int, list] = {}
+        result = []
+        for carried, buffer in zip(carried_inputs, buffers):
+            seen = views_seen.setdefault(id(buffer), [])
+            key = _view_key(carried)
+            if seen and (id(buffer) in replaced or key in seen):
+                result.append(ir.ExternKernel.copy_input(carried))
+            else:
+                result.append(carried)
+            seen.append(key)
+        return result
+
+    ir.WhileLoop._clone_aliased_inputs = staticmethod(_clone_aliased_inputs)  # type: ignore[method-assign]
+    try:
+        yield
+    finally:
+        ir.WhileLoop._clone_aliased_inputs = staticmethod(original)  # type: ignore[method-assign]
+
+
 @contextmanager
 def enable_spyre_context(
     example_inputs: list[InputType],
@@ -545,6 +640,7 @@ def enable_spyre_context(
         _resolve_scan_shapes_by_expression(),
         _clear_scan_scalar_output_error(),
         _contiguity_stride_first(),
+        _share_read_only_loop_inputs(),
         enable_spyre_lowerings(),
         # Analysis-call counters ride the timing gate: they exist to annotate
         # timing records, and a second knob would let the two disagree.
@@ -565,8 +661,61 @@ def enable_spyre_context(
 OBSERVER_HOOKS_KEY = "__spyre_hooks_meta"
 
 
+def _attention_fusion_disabled() -> bool:
+    from torch_spyre._inductor import in_spyre_compile
+
+    return in_spyre_compile()
+
+
+def _gate_attention_fusion() -> None:
+    """Make every registered attention fusion refuse its match in a Spyre compile."""
+    from torch._inductor.fx_passes import joint_graph
+
+    for entries in joint_graph.patterns.patterns.values():
+        for entry in entries:
+            name = getattr(entry, "pattern_name", None) or ""
+            check = entry.extra_check
+            if not name.startswith("_sfdp_pattern_") or hasattr(check, "_spyre_gated"):
+                continue
+
+            def gated(match, check=check):
+                return not _attention_fusion_disabled() and check(match)
+
+            gated._spyre_gated = True  # type: ignore[attr-defined]
+            entry.extra_check = gated
+
+
+def _patch_attention_fusion() -> None:
+    """Turn upstream's attention fusion off in Spyre compiles (#7185).
+
+    ``fuse_attention`` rewrites matmul/softmax/matmul into
+    ``_scaled_dot_product_fused_attention_overrideable`` after the decomposition
+    table has been applied, so the op lowers to a ``FallbackKernel``: a host-driven
+    eager call, which is slower than the ops it replaces and cannot run in a
+    counted loop. Unfused, the ops stay in the compiled graph.
+
+    The entries are gated as they are registered, not once: upstream registers them
+    lazily, and again for each new input device (``lazy_init`` is cached per
+    argument). Compiles for other devices keep the fusion.
+    """
+    from torch._inductor.fx_passes import fuse_attention
+
+    original = fuse_attention._sfdp_init
+
+    @wraps(original)
+    def _sfdp_init(input_device=None):
+        original(input_device)
+        _gate_attention_fusion()
+
+    fuse_attention._sfdp_init = _sfdp_init
+    # A compile before this patch may already have registered them.
+    _gate_attention_fusion()
+
+
 def patch_inductor_fusions():
     import torch._inductor.fx_passes.post_grad
+
+    _patch_attention_fusion()
 
     # disable addmm fusion. The fusion will be undone by the decomposition that is
     # registered in torch-spyre, but the hints are lost in the process
