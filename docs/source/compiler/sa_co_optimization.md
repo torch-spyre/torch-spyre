@@ -387,9 +387,9 @@ same compile: every Inductor graph names its buffers `buf0..`, so names collide 
 graphs without lining up. Regenerating it requires a Spyre machine, since the feature extractor
 reads live Inductor IR.
 
-One contract is worth stating because it was wrong for a while. The allocator sets
-`parents = info["op_inputs"]` without intersecting the solver's buffer set, so an op's graph
-inputs, constants and extern outputs appear there. The solver **skips** parents it does not own
+One contract is worth stating because it was wrong for a while. A box's reads are the
+optimization graph's, which do not stop at the solver's buffer set, so an op's graph inputs and
+extern outputs appear among its parents. The solver **skips** parents it does not own
 rather than asserting on them — a buffer the solver does not own is never LX-resident, so the
 edge has nothing to gate. Clone-eligible graph inputs are unaffected: those *are* solver buffers
 and resolve normally.

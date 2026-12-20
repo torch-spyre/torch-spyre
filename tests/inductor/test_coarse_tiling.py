@@ -10308,7 +10308,7 @@ class TestHoistedInputClone(unittest.TestCase):
             get_buffer=lambda name: SimpleNamespace(layout=layout)
         )
         build.handoff_ranges = build.live_ranges = live_ranges
-        build.nodes = {"x": SimpleNamespace(size=2048)}
+        build.graph = SimpleNamespace(node=lambda op: SimpleNamespace(size=2048))
         build.mem_usage = {reader: {}}
         child = SimpleNamespace(name=reader, size=2048)
         return build._in_place_edge_ok(child, ["x"], "x")

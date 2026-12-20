@@ -13,15 +13,15 @@
 # limitations under the License.
 
 
-"""How the co-optimizing planner's graph is built (:class:`Builder`): a box per
-cloned graph input and per op output, then reads as data edges, which carry the
-division pairs the residency gate admits, the residency relations, tile reads
-and priced relayouts built for them, and in-place permissions name those edges.
-The relayout copies the solve may fire are added last, as :class:`Relayout`
-steps."""
+"""How the planner's graph is built (:class:`Builder`): the lowering's
+optimization graph, with a box per cloned graph input and per op output. Its
+reads are the graph's data edges, which the build gives the division pairs the
+residency gate admits, the residency relations, tile reads and priced relayouts
+built for them, and in-place permissions name those edges. The relayout copies
+the solve may fire are added last, as :class:`Relayout` steps."""
 
 import functools
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from torch._inductor.ir import ComputedBuffer
@@ -39,7 +39,10 @@ from torch_spyre._inductor.optimizer.graph import (
 )
 from torch_spyre._inductor.optimizer.hardware import Hardware, OpFactory, SPYRE_V1
 from torch_spyre._inductor.optimizer.nodes import ComputeNode, InputNode
-from torch_spyre._inductor.optimizer.pins import optimization_graph
+from torch_spyre._inductor.optimizer.pins import (
+    build_optimization_graph,
+    optimization_graph,
+)
 from torch_spyre._inductor.optimizer.steps import Relayout, Restickify
 from torch_spyre._inductor.optimizer.symbols import Sym
 from torch_spyre._inductor.optimizer.tiling import (
@@ -85,25 +88,6 @@ logger = get_inductor_logger("optimizer.builder")
 # The allocator's: the cost objective was built there, and its debug lines keep
 # the logger they were written under.
 cost_logger = get_inductor_logger("scratchpad.allocator")
-
-
-def connect_reads(
-    child: Box,
-    names: Iterable[str],
-    nodes: dict[str, Box],
-    *,
-    drained: Collection[str] = (),
-) -> None:
-    """Connect a read of each of ``names`` to ``child``, in order: one edge per
-    name, a repeated name included. ``nodes`` holds the graph's nodes by name; a
-    read of one it lacks (an uncloned graph input, a constant) gets an
-    :class:`InputNode` there that is no box, since the solve places nothing for
-    it. A name in ``drained`` is read after its post-loop drain."""
-    for name in names:
-        parent = nodes.get(name)
-        if parent is None:
-            parent = nodes[name] = InputNode(name, 0, [], first_use_is_read=True)
-        connect(parent, child, drained=name in drained)
 
 
 def set_in_place(child: Box, parents: Iterable[str]) -> None:
@@ -625,7 +609,8 @@ class Builder:
 class BuildPass:
     """One build of the planner's graph over a lowering: the facts its steps
     share. The boxes of an op output or a graph input are the nodes of the
-    lowering's optimization graph, built anew for the solve.
+    lowering's optimization graph, built anew for the solve, and their reads
+    are the graph's.
 
     ``planner`` supplies the solver family's choices, the validated drain plans
     and the per-core LX budget; ``division_map`` each op's division menu. A
@@ -654,7 +639,6 @@ class BuildPass:
         self.factory = OpFactory(hardware)
         self.graph = optimization_graph(lowering)
         self.boxes: list[Box] = []
-        self.nodes: dict[str, Box] = {}
         self.prep_cache: dict = {}
         # Per-plan interning of relayout destination views, per parent (see
         # _cd_parent_relayouts): group ids are only meaningful within one plan.
@@ -673,28 +657,33 @@ class BuildPass:
         self.last_consumer_clones: dict[str, list[str]] = {}
 
     def run(self) -> SpyreOptimizationGraph:
-        """The graph: every box, joined by its reads, then the relayout copies
-        the solve may fire."""
-        self.add_boxes()
-        built = {box.name for box in self.boxes}
-        for name, info in self.mem_usage.items():
-            if name in built:
-                self._connect(name, info["op_inputs"])
-        add_relayout_copies(self.boxes, self.planner.size)
+        """The graph: every box, with the facts of its reads, then the
+        relayout copies the solve may fire."""
         graph = self.graph
+        graph.clear_solve()
+        build_optimization_graph(self.lowering)
+        self.add_boxes()
+        boxes = {box.name: box for box in self.boxes}
+        for name in self.mem_usage:
+            if name in boxes:
+                self._connect(boxes[name])
+        add_relayout_copies(self.boxes, self.planner.size)
         graph.boxes, graph.capacity = self.boxes, self.planner.size
         graph.hardware, graph.bundles, graph.cost_error = self.hardware, None, None
         return graph
 
     def _node(self, cls: type[Box], name: str, *args: Any, **fields: Any) -> Box:
         """The optimization graph's node of buffer ``name``, of ``cls``, built
-        for this solve from ``args`` and ``fields``; it keeps its op and pins.
-        A name with no buffer of its own gets a box outside the graph."""
-        buffer = self.lowering.get_buffer(name)
-        if buffer is None or buffer.get_name() != name:
-            return cls(name, *args, **fields)
-        node = self.graph.node(buffer, cls)
-        fields.update(op=buffer, pins=node.pins, divisible=node.divisible)
+        for this solve from ``args`` and ``fields``; it keeps its op, pins and
+        edges."""
+        node = self.graph.node(self.lowering.get_buffer(name), cls)
+        fields.update(
+            op=node.op,
+            pins=node.pins,
+            divisible=node.divisible,
+            out=node.out,
+            in_ports=node.in_ports,
+        )
         cls.__init__(node, name, *args, **fields)
         return node
 
@@ -713,7 +702,6 @@ class BuildPass:
             if clone_at_graph_boundaries():
                 self._add_clones()
             self._add_nodes()
-        self.nodes = {box.name: box for box in self.boxes}
 
     def _set_lifetimes(self) -> None:
         """Each buffer's access ticks, served reads and live interval, and the
@@ -1038,28 +1026,24 @@ class BuildPass:
         ):
             box.division_space = self.planner._division_space(op, readers)
 
-    def _connect(self, name: str, op_inputs: list[str]) -> None:
-        """Join ``name``'s box to the boxes it reads: its reads in order (the
-        drained ones flagged), then the carry storages a carry update or read
-        reaches through an alias; per read the division pairs the residency gate
+    def _connect(self, box: Box) -> None:
+        """The facts of the reads of op output ``box``: which come after a
+        drain, and a read of each carry storage a carry update or read reaches
+        through an alias; per read the division pairs the residency gate
         admits, the residency relation and the priced relayouts; its in-place
         parents; and its tile facts."""
-        box, op = self.nodes[name], self.op_by_name.get(name)
+        name, op = box.name, self.op_by_name.get(box.name)
+        op_inputs = [read.parent.name for read in box.reads()]
         if self.fixed:
-            connect_reads(box, op_inputs, self.nodes)
             set_in_place(box, self._in_place_parents(box, op, op_inputs))
             return
-        drained = {
-            parent
-            for parent in op_inputs
-            if name in self.drained_accesses.get(parent, ())
-        }
-        parent_proj = [parent for parent in op_inputs if parent not in drained]
+        for read in box.reads():
+            read.drained = name in self.drained_accesses.get(read.parent.name, ())
+        parent_proj = [read.parent.name for read in box.parents()]
         relations, pairs, carry_storages = self._division_pairs(name, op, parent_proj)
-        connect_reads(box, op_inputs, self.nodes, drained=drained)
-        connect_reads(
-            box, [s for s in carry_storages if s not in parent_proj], self.nodes
-        )
+        for storage in carry_storages:
+            if storage not in parent_proj:
+                connect(self.graph.node(self.lowering.get_buffer(storage)), box)
         set_division_pairs(box, pairs)
         set_residency(box, relations)
         self._set_relayouts(box, op, parent_proj, carry_storages, pairs)
@@ -1256,8 +1240,8 @@ class BuildPass:
           ``division_pairs`` gate).
         """
         # Multi-output ops carry a MultiOutputLayout with no device_layout.
-        out_layout = self.lowering.get_buffer(box.name).layout
-        in_layout = self.lowering.get_buffer(parent).layout
+        source = self.lowering.get_buffer(parent)
+        out_layout, in_layout = self.lowering.get_buffer(box.name).layout, source.layout
         if not (
             parent in reads
             and hasattr(out_layout, "device_layout")
@@ -1272,7 +1256,7 @@ class BuildPass:
         ):
             return False
         return not self.fixed or (
-            box.size == self.nodes[parent].size
+            box.size == self.graph.node(source).size
             and not self.mem_usage[box.name].get("core_div_mismatch", False)
         )
 

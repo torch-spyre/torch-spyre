@@ -1838,18 +1838,18 @@ class TestInplaceEdgeGate(unittest.TestCase):
         ``p``'s slot; ``p`` dies at tick 5 unless ``ranges`` says otherwise."""
         from torch_spyre._inductor.optimizer.builder import BuildPass
 
-        layouts = {"c": "layout", "p": parent_layout}
+        buffers = {
+            name: SimpleNamespace(layout=SimpleNamespace(device_layout=layout))
+            for name, layout in {"c": "layout", "p": parent_layout}.items()
+        }
         ranges = ranges or {"p": (2, 6), "c": (5, 8)}
         build = object.__new__(BuildPass)
         build.fixed = fixed
-        build.lowering = SimpleNamespace(
-            get_buffer=lambda name: SimpleNamespace(
-                layout=SimpleNamespace(device_layout=layouts[name])
-            )
-        )
+        build.lowering = SimpleNamespace(get_buffer=buffers.__getitem__)
         build.handoff_ranges = ranges
         build.live_ranges = live_ranges or ranges
-        build.nodes = {"p": SimpleNamespace(size=parent_size)}
+        nodes = {id(buffers["p"]): SimpleNamespace(size=parent_size)}
+        build.graph = SimpleNamespace(node=lambda op: nodes[id(op)])
         build.mem_usage = {"c": {"core_div_mismatch": mismatch}}
         child = SimpleNamespace(name="c", size=128)
         return build._in_place_edge_ok(child, list(reads), "p")

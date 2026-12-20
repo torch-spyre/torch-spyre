@@ -4515,6 +4515,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
         graph.get_output_names.return_value = [op.get_name() for op in outputs]
         graph.get_buffer.side_effect = op_by_name.get
         graph.try_get_buffer.side_effect = op_by_name.get
+        graph.name_to_buffer, graph.graph_inputs = op_by_name, {}
         # The drain's FX clone reads the storage's own FX node.
         graph.graph = torch.fx.Graph()
         storage_op.origins = OrderedSet([graph.graph.placeholder("plain")])
@@ -4576,6 +4577,16 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                 patch(
                     "torch_spyre._inductor.loop_queries.op_read_writes",
                     side_effect=lambda op: self.rw[op],
+                )
+            )
+            # So does the optimization graph's build, which also reads the ops
+            # the apply adds.
+            real = pass_utils_module.op_read_writes
+            stack.enter_context(
+                patch.object(
+                    pass_utils_module,
+                    "op_read_writes",
+                    side_effect=lambda op: self.rw[op] if op in self.rw else real(op),
                 )
             )
             stack.enter_context(

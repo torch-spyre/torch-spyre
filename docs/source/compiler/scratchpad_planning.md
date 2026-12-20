@@ -406,9 +406,10 @@ family that solves, builds the `ScratchpadAllocator` config asks for over it
    becomes a fresh LX-eligible buffer. An input the graph writes in place is
    never cloned: the write lands in HBM, so the clone would go stale for every
    later read.
-2. **Buffer analysis.** `Builder.build` (`optimizer/builder.py`) produces one
+2. **Buffer analysis.** `Builder.build` (`optimizer/builder.py`) makes one
    `Box` per buffer, *including* the ones that may not
-   reside. Nothing is filtered out; `ScratchpadAllocator._residency_reasons`
+   reside, out of the buffer's node of the optimization graph, whose reads it
+   keeps. Nothing is filtered out; `ScratchpadAllocator._residency_reasons`
    (in `allocator.py`) decides eligibility and the verdict rides along as
    `residency_reason` (see
    [Declarative exclusion](#declarative-exclusion) below).

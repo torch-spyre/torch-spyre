@@ -59,7 +59,8 @@ def build_optimization_graph(lowering: "GraphLowering") -> list[Box]:
     added = [graph.node(op) for op in graph._ops if id(op) not in known]
     for node in added:
         node.divisible = divisible(node.op)
-    # Until a solve's builder gives the boxes reads of their own.
+    # A solve's build keeps the reads it gave its boxes until the next one
+    # clears it.
     if not graph.boxes:
         live = {id(op) for op in graph._ops}
         for node in list(graph._nodes.values()):

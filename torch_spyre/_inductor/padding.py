@@ -1342,7 +1342,7 @@ def is_restickify_op(op: Operation, graph: GraphLowering) -> bool:
         return False
 
     # Read from the op, not the optimization graph: the LX passes ask too, and
-    # their graph's reads carry no dependency.
+    # a solve's build adds reads of a loop carry's storage with no dependency.
     reads = list(op_read_writes(op).reads)
     if len(reads) != 1:
         return False

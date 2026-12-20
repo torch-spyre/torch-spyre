@@ -36,7 +36,7 @@ from collections import Counter
 # Importing torch_spyre without torch currently sometimes fails.
 import torch  # noqa: F401
 
-from torch_spyre._inductor.optimizer.builder import connect_reads, set_in_place
+from torch_spyre._inductor.optimizer.builder import connect, set_in_place
 from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
 from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
 from torch_spyre._inductor.optimizer.nodes import ComputeNode
@@ -74,7 +74,8 @@ buffers = [
 ]
 by_name = {b.name: b for b in buffers}
 for child, parents in {"P": ["G", "N"], "out": ["P"]}.items():
-    connect_reads(by_name[child], parents, by_name)
+    for parent in parents:
+        connect(by_name[parent], by_name[child])
     set_in_place(by_name[child], parents)
 
 CAPACITY = 120  # peak concurrent load; requires in-place reuse to fit all 17

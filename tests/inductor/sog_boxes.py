@@ -18,11 +18,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
 from typing import Optional, TYPE_CHECKING
 
-from torch_spyre._inductor.optimizer.builder import (
-    connect,
-    connect_reads,
-    set_division_pairs,
-)
+from torch_spyre._inductor.optimizer.builder import connect, set_division_pairs
 from torch_spyre._inductor.optimizer.graph import Box, DataEdge, SpyreOptimizationGraph
 from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
 from torch_spyre._inductor.optimizer.nodes import ComputeNode, InputNode
@@ -44,6 +40,25 @@ def box(*args, **fields) -> Box:
 
 
 Pairs = Sequence[tuple[int, int]]
+
+
+def connect_names(
+    child: Box,
+    names: Iterable[str],
+    nodes: dict[str, Box],
+    *,
+    drained: Iterable[str] = (),
+) -> None:
+    """Connect a read of each of ``names`` to ``child``, in order. ``nodes``
+    holds the boxes by name; a read of one it lacks gets an :class:`InputNode`
+    there that is no box, as a graph input the solve does not place. A name in
+    ``drained`` is read after its post-loop drain."""
+    drained = set(drained)
+    for name in names:
+        parent = nodes.get(name)
+        if parent is None:
+            parent = nodes[name] = InputNode(name, 0, [], first_use_is_read=True)
+        connect(parent, child, drained=name in drained)
 
 
 def edge(
@@ -81,7 +96,7 @@ def wire(
     input outside the solve."""
     nodes = {b.name: b for b in boxes}
     for child, by_parent in reads.items():
-        connect_reads(nodes[child], by_parent, nodes)
+        connect_names(nodes[child], by_parent, nodes)
         set_division_pairs(
             nodes[child],
             {name: pairs for name, pairs in by_parent.items() if pairs is not None},

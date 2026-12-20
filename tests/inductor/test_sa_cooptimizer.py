@@ -1983,9 +1983,9 @@ class ReorderSweepTest(TestCase):
 class ForeignParentTest(TestCase):
     """``parents`` naming buffers the solver does not own.
 
-    ``Builder.build`` connects ``info["op_inputs"]`` without
-    intersecting the solver's buffer set, so graph inputs, constants and extern
-    outputs land there on a real compile. This used to assert, which made the
+    A box's reads are the optimization graph's, which do not stop at the
+    solver's buffer set, so graph inputs and extern outputs land there on a
+    real compile. This used to assert, which made the
     joint path unusable on 10 of the 11 corpus graphs.
     """
 

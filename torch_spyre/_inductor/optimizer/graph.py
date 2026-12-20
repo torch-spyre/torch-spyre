@@ -180,10 +180,12 @@ class DataEdge:
     solver picks tilings, off its split space or off the menu). Each is on every read of the parent it was built
     for; ``None`` where the allocator built none.
 
-    ``dep`` is the read of the child's op this edge stands for, on an edge of
-    the graph build (:func:`~.pins.build_optimization_graph`), and ``steps``
-    the boxes the value passes through on it, such as a pinned
-    :class:`Restickify`.
+    ``dep`` is the read of the child's op this edge stands for, as the graph
+    build (:func:`~.pins.build_optimization_graph`) joined it; ``None`` on a
+    read a solve's build adds, of a loop carry's storage through an alias.
+    ``steps`` are the boxes the value passes through on it, such as a pinned
+    :class:`Restickify`. A solve's build sets the other fields, and
+    :meth:`SpyreOptimizationGraph.clear_solve` clears them.
     """
 
     src: OutPort = field(repr=False)
@@ -590,7 +592,8 @@ class SpyreOptimizationGraph:
     def node(self, op: Any, cls: "type[Box] | None" = None) -> Box:
         """``op``'s node, made when it has none (of ``cls``, by default the
         class the card's factory gives ``op``). Asked for another ``cls``, a
-        node of it replaces the one there, keeping its pins and facts."""
+        node of it replaces the one there, keeping its pins, facts and
+        edges."""
         from torch_spyre._inductor.optimizer.hardware import OpFactory
 
         node = self._nodes.get(id(op))
@@ -600,8 +603,41 @@ class SpyreOptimizationGraph:
         new = cls(op.get_name(), 0, [], pins=Pins(), op=op)
         if node is not None:
             new.pins, new.divisible = node.pins, node.divisible
+            new.out, new.in_ports = node.out, node.in_ports
+            new.out.node = new
+            for port in new.in_ports:
+                port.node = new
         self._nodes[id(op)] = new
         return new
+
+    def clear_solve(self) -> None:
+        """Take the last solve's build off the graph: no boxes, and each node
+        and read as the graph build made it, with its op, pins, edges and
+        steps, and no read of a loop carry's storage."""
+        self.boxes = []
+        for node in self._nodes.values():
+            for edge in node.reads():
+                if edge.dep is None:
+                    edge.parent.out.edges.remove(edge)
+            type(node).__init__(
+                node,
+                node.name,
+                0,
+                [],
+                out=node.out,
+                in_ports=[
+                    port
+                    for port in node.in_ports
+                    if port.edge is not None and port.edge.dep is not None
+                ],
+                op=node.op,
+                pins=node.pins,
+                divisible=node.divisible,
+            )
+            for edge in node.reads():
+                DataEdge.__init__(
+                    edge, edge.src, edge.dst, dep=edge.dep, steps=edge.steps
+                )
 
     def find(self, op: Any) -> Optional[Box]:
         """``op``'s node, ``None`` while it has none."""

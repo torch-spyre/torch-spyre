@@ -43,14 +43,10 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from torch_spyre._inductor.optimizer.builder import (
-    connect_reads,
-    set_division_pairs,
-    set_in_place,
-)
+from torch_spyre._inductor.optimizer.builder import set_division_pairs, set_in_place
 from torch_spyre._inductor.optimizer.graph import Box, BufferType
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling
-from sog_boxes import box
+from sog_boxes import box, connect_names
 
 DEFAULT_CAPTURE_PATH = Path(__file__).parent / "cooptimization_captures.json"
 LARGE_CAPTURE_PATH = Path(__file__).parent / "cooptimization_captures_large.json"
@@ -103,8 +99,8 @@ def _bufs(ds: list[dict]) -> list[Box]:
     nodes: dict[str, Box] = {b.name: b for b in buffers}
     for b, d in zip(buffers, ds):
         drained = [p for p in d["in_place_parents"] if p not in d["parents"]]
-        connect_reads(b, d["parents"], nodes)
-        connect_reads(b, drained, nodes, drained=drained)
+        connect_names(b, d["parents"], nodes)
+        connect_names(b, drained, nodes, drained=drained)
         set_in_place(b, d["in_place_parents"])
         set_division_pairs(
             b,

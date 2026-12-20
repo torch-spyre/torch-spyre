@@ -1091,7 +1091,7 @@ import json
 from dataclasses import replace
 from torch_spyre._inductor.optimizer.graph import SpyreOptimizationGraph
 from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
-from torch_spyre._inductor.optimizer.builder import connect_reads, set_in_place
+from torch_spyre._inductor.optimizer.builder import connect, set_in_place
 from torch_spyre._inductor.optimizer.nodes import ComputeNode
 from {solver_module} import {solver_class} as placement
 def b(n, s, st, en):
@@ -1100,7 +1100,8 @@ def b(n, s, st, en):
 # c has two in-place parents at distinct addresses, both in-place candidates for
 # its gap -> _build_gaps' iteration order decides in_place_parents[0].
 bufs = [b("pA", 100, 0, 3), b("pB", 80, 1, 3), b("c", 50, 2, 5)]
-connect_reads(bufs[2], ["pA", "pB"], {{x.name: x for x in bufs}})
+connect(bufs[0], bufs[2])
+connect(bufs[1], bufs[2])
 set_in_place(bufs[2], ["pA", "pB"])
 graph = SpyreOptimizationGraph(bufs, 10_000, replace(SPYRE_V1, alignment=1))
 placed = placement(graph)
