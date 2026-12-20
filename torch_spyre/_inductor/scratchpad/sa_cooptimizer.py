@@ -99,11 +99,11 @@ from torch_spyre._inductor.scratchpad.simulated_annealing import (
     PackerRecord,
     PlacementAnnealer,
 )
-from torch_spyre._inductor.optimizer.builder import connect
 from torch_spyre._inductor.optimizer.graph import (
     Box,
     BufferType,
     ceil_div,
+    connect,
     DataEdge,
     SpyreOptimizationGraph,
 )

@@ -9035,6 +9035,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         from collections import namedtuple
 
         from torch_spyre._inductor.optimizer import builder as builder_module
+        from torch_spyre._inductor import pass_utils as pass_utils_module
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
         from torch_spyre._inductor.scratchpad import utils as utils_module
         from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
@@ -9062,6 +9063,8 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         graph = SimpleNamespace(
             operations=ops,
             graph_input_names=[],
+            graph_inputs={},
+            name_to_buffer=by_name,
             get_buffer=by_name.get,
             get_output_names=lambda: ["carry", "tail"],
         )
@@ -9088,6 +9091,8 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         with (
             patch.object(utils_module, "op_read_writes", side_effect=read_writes),
             patch.object(allocator_module, "op_read_writes", side_effect=read_writes),
+            # The optimization graph's build joins each op to what it reads.
+            patch.object(pass_utils_module, "op_read_writes", side_effect=read_writes),
             # The program reads each op's accesses through its own import.
             patch.object(
                 loop_queries_module, "op_read_writes", side_effect=read_writes

@@ -81,7 +81,6 @@ from .insert_restickify import (
     finalize_layouts,
     insert_post_mutation_restickify,
     insert_restickify,
-    validate_no_restickify_on_mutation_targets,
 )
 from .enforce_indirect_access_layout import enforce_indirect_access_layout
 from .fold_shared_indirect_dims import fold_shared_indirect_dims
@@ -622,7 +621,6 @@ class CustomPreSchedulingPasses:
             insert_restickify,
             # Insert shuffle nodes to apply or restore element arrangement.
             insert_ea_shuffle,
-            validate_no_restickify_on_mutation_targets,
             enforce_indirect_access_layout,
             reorder_nonstick_dims_mutation,
             insert_post_mutation_restickify,

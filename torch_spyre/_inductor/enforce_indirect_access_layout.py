@@ -52,12 +52,13 @@ from .errors import Unsupported
 from .insert_restickify import (
     _fixed_tiled,
     insert_restickify_on_node_inputs,
-    RestickifyArgInfo,
 )
 from .ir import FixedTiledLayout
 from .logging_utils import get_inductor_logger
 from .loop_node import all_ops, flat_view
 from .loop_facts import is_looped, loop_depth, read_advances_anywhere, shared_loop_depth
+from .optimizer.graph import PinSource
+from .optimizer.pins import pin_restickify, synced_graph
 from .pass_utils import (
     AlignmentAccess,
     _fixed_read_layout,
@@ -103,18 +104,10 @@ def _insert_relayout_copy(
     arg_name = value_buf.get_name()
     consumer_name = consumer_op.get_name()
     before = {o.get_name() for o in operations}
-    insert_restickify_on_node_inputs(
-        consumer_op,
-        [
-            RestickifyArgInfo(
-                arg_name=arg_name,
-                dep_index=None,
-                occurrence=0,
-                target_layout=required_layout,
-            )
-        ],
-        operations,
-    )
+    reads = synced_graph(graph).node(consumer_op).reads()
+    read = next(read for read in reads if read.dep and read.dep.name == arg_name)
+    step = pin_restickify(read, required_layout, PinSource.INDIRECT_ACCESS)
+    insert_restickify_on_node_inputs(consumer_op, [(read, step)], operations)
     # Nothing about a restickify copy says it feeds an indirect access, so mark
     # what this call inserted. The consumer keeps its name, so only the copy is
     # new here.

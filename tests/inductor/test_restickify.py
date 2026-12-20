@@ -36,6 +36,7 @@ from torch.spyre import SpyreTensorLayout
 import torch_spyre._inductor.optimize_restickify as _optimize_restickify
 from torch_spyre._inductor import config
 from torch_spyre._inductor.loop_node import flat_view
+from torch_spyre._inductor.optimizer.pins import optimization_graph
 from torch._inductor.exc import InductorError
 from utils_inductor import _compile_and_run, compare_with_cpu, expects_raise
 
@@ -56,13 +57,19 @@ def _seed_rng():
 
 
 # -------- Helpers ---------- #
-def _compute_cost(restickify_plan):
-    assert restickify_plan is not None, "restickify_plan should not be None"
-    return sum(
-        math.prod(int(s) for s in entry.target_layout.size)
-        for entries in restickify_plan.values()
-        for entry in entries
-    )
+def _compute_cost(restickifies):
+    return sum(math.prod(int(s) for s in target.size) for _, target in restickifies)
+
+
+def _pinned_restickifies():
+    """``(source name, target layout)`` of each restickify finalize_layouts pinned
+    on the graph being compiled."""
+    return [
+        (read.dep.name, step.target)
+        for node in optimization_graph(V.graph).nodes
+        for read in node.reads()
+        for step in read.steps
+    ]
 
 
 def _compile_and_run_plan_capture(fn, *args):
@@ -73,12 +80,12 @@ def _compile_and_run_plan_capture(fn, *args):
 
     def capturing_finalize_layouts(graph):
         finalize_layouts(graph)
-        captured["plan"] = dict(V.graph.restickify_plan)
+        captured["plan"] = _pinned_restickifies()
 
     with patch.object(_passes, "finalize_layouts", capturing_finalize_layouts):
         spyre_result = _compile_and_run(fn, args, DEVICE)
 
-    return spyre_result, captured.get("plan", {})
+    return spyre_result, captured.get("plan", [])
 
 
 def _compile_and_run_nonstick_capture(fn, *args):
@@ -89,13 +96,13 @@ def _compile_and_run_nonstick_capture(fn, *args):
 
     def capturing_finalize_layouts(graph):
         finalize_layouts(graph)
-        captured["plan"] = dict(V.graph.restickify_plan)
+        captured["plan"] = _pinned_restickifies()
         captured["nonstick_log"] = dict(getattr(V.graph, "nonstick_reorder_log", {}))
 
     with patch.object(_passes, "finalize_layouts", capturing_finalize_layouts):
         spyre_result = _compile_and_run(fn, args, DEVICE)
 
-    return spyre_result, captured.get("plan", {}), captured.get("nonstick_log", {})
+    return spyre_result, captured.get("plan", []), captured.get("nonstick_log", {})
 
 
 def _strict_size1_input_arm(fn, x, expected_arm):
@@ -711,8 +718,8 @@ def test_mutation_target_multi_candidate_layout():
 def test_mutation_target_restick_on_src_not_target():
     # d is (N, M) so d.t() is (M, N) col-major — a different layout than c = a+b
     # (row-major).  The restickify must land on d.t() (src), not on c (the mutation
-    # target).  validate_no_restickify_on_mutation_targets is wired into passes.py by
-    # this PR and fires during compilation if the target is incorrectly restickified.
+    # target).  finalize_layouts raises during compilation if the target is
+    # incorrectly restickified.
     M, N = 128, 256
     a = torch.randn((M, N), dtype=torch.float16) * 0.01
     b = torch.randn((M, N), dtype=torch.float16) * 0.01
@@ -3143,9 +3150,8 @@ def test_broadcast_new_stick_plan():
 
     spyre, plan = _compile_and_run_plan_capture(fn, x)
     assert torch.equal(spyre.cpu(), fn(x))
-    entries = [e for es in plan.values() for e in es]
-    assert len(entries) == 1, f"expected one restickify, got {plan}"
-    dl = entries[0].target_layout.device_layout
+    assert len(plan) == 1, f"expected one restickify, got {plan}"
+    dl = plan[0][1].device_layout
     sm_last = int(list(dl.stride_map)[-1])
     assert sm_last == 0, (
         f"expected a size-1 target stick, got stride_map={list(dl.stride_map)} "
@@ -3873,7 +3879,7 @@ def test_nonstick_flat_dense_projection_collapses_outer_dims():
     A fused attention producer retains a higher-rank host view [B, H, L, D]
     that the downstream dense projection reads as the flat 2-D matrix [M, K]
     where M=B*L and K=H*D. Without the flat-M transform, the backend encodes
-    this as a BMM. NDO must detect the pattern and collapse committed_stl to
+    this as a BMM. NDO must detect the pattern and collapse the pinned layout to
     the canonical flat-M shape.
     """
     import torch.nn.functional as F
@@ -4297,17 +4303,16 @@ def test_several_dims_pointwise_matches_cpu(
     result, plan = _compile_and_run_plan_capture(fn, x_dev, y_dev)
     compare_with_cpu(fn, x, y, target=result, run_eager=False)
 
-    entries = [entry for entries in plan.values() for entry in entries]
-    for entry in entries:
+    for arg_name, target in plan:
         # Every shape here is whole sticks, so a restickify target needs no
         # padding: more device slots than elements means a layout like the old one.
         # A sliced read keeps x's full size, so compare against that.
-        numel = math.prod(int(s) for s in entry.target_layout.size)
-        slots = math.prod(entry.target_layout.device_layout.device_size)
-        assert slots == numel, f"oversized restickify target: {entry}"
+        numel = math.prod(int(s) for s in target.size)
+        slots = math.prod(target.device_layout.device_size)
+        assert slots == numel, f"oversized restickify target: {arg_name} {target}"
     x_name = "arg0_1"
-    assert any(entry.arg_name == x_name for entry in entries) == x_restickified, (
-        f"restickify plan: {[(e.arg_name, e.target_layout.device_layout) for e in entries]}"
+    assert any(arg_name == x_name for arg_name, _ in plan) == x_restickified, (
+        f"restickify plan: {[(a, t.device_layout) for a, t in plan]}"
     )
 
 

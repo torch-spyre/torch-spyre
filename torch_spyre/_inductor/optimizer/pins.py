@@ -13,8 +13,10 @@
 # limitations under the License.
 
 """The optimization graph of one compile, kept on the lowering: the passes
-before LX planning pin their decisions on its nodes (``Box.pins``) and apply
-them to the lowering where main applied them.
+before LX planning pin their decisions on its nodes (``Box.pins``) and on its
+reads (a :class:`~.steps.Restickify` step on a :class:`~.graph.DataEdge`), and
+apply them to the lowering where main applied them. A pin replaces the one
+before it.
 """
 
 from __future__ import annotations
@@ -22,12 +24,24 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Iterable, Optional
 
 from torch_spyre._inductor.loop_node import all_ops
-from torch_spyre._inductor.optimizer.graph import Box, SpyreOptimizationGraph
+from torch_spyre._inductor.optimizer.graph import (
+    Box,
+    connect,
+    DataEdge,
+    Pin,
+    PinSource,
+    SpyreOptimizationGraph,
+)
 from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
 
 if TYPE_CHECKING:
     import sympy
+    from torch._inductor.dependencies import Dep
     from torch._inductor.graph import GraphLowering
+
+    from torch_spyre._C import SpyreTensorLayout
+    from torch_spyre._inductor.ir import FixedTiledLayout
+    from torch_spyre._inductor.optimizer.steps import Restickify
 
 _GRAPH_ATTR = "_spyre_optimization_graph"
 
@@ -35,19 +49,103 @@ _GRAPH_ATTR = "_spyre_optimization_graph"
 def build_optimization_graph(lowering: "GraphLowering") -> list[Box]:
     """Pre-scheduling pass, and the step after each change to the program's
     ops: ``lowering``'s optimization graph, a node per op in program order,
-    each with its facts. Returns the nodes this build added."""
+    each with its facts and joined to what it reads. Returns the nodes this
+    build added."""
     from torch_spyre._inductor.work_division import divisible
 
-    graph = built_graph(lowering)
-    if graph is None:
-        graph = SpyreOptimizationGraph([], 0, SPYRE_V1)
-        setattr(lowering, _GRAPH_ATTR, graph)
+    graph = _graph(lowering)
     known = {id(op) for op in graph._ops}
     graph._ops = list(all_ops(lowering.operations))
     added = [graph.node(op) for op in graph._ops if id(op) not in known]
     for node in added:
         node.divisible = divisible(node.op)
+    # Until a solve's builder gives the boxes reads of their own.
+    if not graph.boxes:
+        live = {id(op) for op in graph._ops}
+        for node in list(graph._nodes.values()):
+            if id(node.op) not in live:
+                _join(node, [])
+        for node in graph.nodes:
+            _join(node, _reads(lowering, graph, node))
     return added
+
+
+def _reads(
+    lowering: "GraphLowering", graph: SpyreOptimizationGraph, node: Box
+) -> list[tuple[Box, "Dep"]]:
+    """Each read of ``node``'s op of a buffer or graph input, in read order,
+    with the node it reads."""
+    from torch_spyre._inductor.pass_utils import op_read_writes
+
+    reads = []
+    for dep in op_read_writes(node.op).reads:
+        source = lowering.name_to_buffer.get(dep.name)
+        if source is None:
+            source = lowering.graph_inputs.get(dep.name)
+        if source is not None:
+            reads.append((graph.node(source), dep))
+    return reads
+
+
+def _join(node: Box, reads: list[tuple[Box, "Dep"]]) -> None:
+    """Make ``reads`` ``node``'s reads; a read it keeps keeps its steps."""
+    if [(edge.parent, edge.dep) for edge in node.reads()] == reads:
+        return
+    for edge in node.reads():
+        edge.parent.out.edges.remove(edge)
+    node.in_ports = []
+    for parent, dep in reads:
+        connect(parent, node).dep = dep
+
+
+def pinned_layout(
+    lowering: "GraphLowering", op: object
+) -> Optional["SpyreTensorLayout"]:
+    """The device layout pinned for ``op``'s output (an op, or a graph input's
+    ``TensorBox``), ``None`` while there is none."""
+    node = _graph(lowering).find(op)
+    pin = None if node is None else node.pins.layout
+    return None if pin is None else pin.value
+
+
+def pin_restickify(
+    read: DataEdge,
+    target: "FixedTiledLayout",
+    source: PinSource,
+    *,
+    index: "Optional[sympy.Expr]" = None,
+    occurrence: int = 0,
+) -> "Restickify":
+    """Pin on ``read`` a restickify of its parent into ``target``, for the
+    ``occurrence``-th load at ``index``, or for every load when that is
+    ``None``; return the step."""
+    from torch_spyre._inductor.optimizer.steps import Restickify
+
+    step = Restickify(
+        read.parent.name, 0, [], target=target, index=index, occurrence=occurrence
+    )
+    step.pins.layout = Pin(target.device_layout, source)
+    read.steps.append(step)
+    return step
+
+
+def _graph(lowering: "GraphLowering") -> SpyreOptimizationGraph:
+    graph = built_graph(lowering)
+    if graph is None:
+        graph = SpyreOptimizationGraph([], 0, SPYRE_V1)
+        setattr(lowering, _GRAPH_ATTR, graph)
+    return graph
+
+
+def synced_graph(lowering: "GraphLowering") -> SpyreOptimizationGraph:
+    """``lowering``'s optimization graph, built for its ops as they are now."""
+    build_optimization_graph(lowering)
+    return _graph(lowering)
+
+
+def node_of(lowering: "GraphLowering", op: object) -> Box:
+    """``op``'s node (an op, or a graph input's ``TensorBox``), made on first use."""
+    return _graph(lowering).node(op)
 
 
 def built_graph(lowering: object) -> Optional[SpyreOptimizationGraph]:
@@ -60,7 +158,7 @@ def optimization_graph(lowering: "GraphLowering") -> SpyreOptimizationGraph:
     """``lowering``'s optimization graph, built here for a caller that runs a
     pass on its own."""
     graph = built_graph(lowering)
-    if graph is None:
+    if graph is None or not graph._ops:
         build_optimization_graph(lowering)
         graph = built_graph(lowering)
         assert graph is not None

@@ -34,8 +34,8 @@ from torch_spyre._inductor.optimizer.graph import (
     Box,
     BufferType,
     DataEdge,
-    InPort,
     SpyreOptimizationGraph,
+    connect,
 )
 from torch_spyre._inductor.optimizer.hardware import Hardware, OpFactory, SPYRE_V1
 from torch_spyre._inductor.optimizer.nodes import ComputeNode, InputNode
@@ -85,16 +85,6 @@ logger = get_inductor_logger("optimizer.builder")
 # The allocator's: the cost objective was built there, and its debug lines keep
 # the logger they were written under.
 cost_logger = get_inductor_logger("scratchpad.allocator")
-
-
-def connect(parent: Box, child: Box, *, drained: bool = False) -> DataEdge:
-    """Add a read of ``parent``'s output to ``child``'s reads."""
-    port = InPort(child)
-    edge = DataEdge(parent.out, port, drained)
-    port.edge = edge
-    child.in_ports.append(port)
-    parent.out.edges.append(edge)
-    return edge
 
 
 def connect_reads(

@@ -47,7 +47,14 @@ class Restickify(Step):
     """A restickify the pre-pass inserted (``insert_restickify``). Its
     ``name`` is the op's, for the commit and the logs; as a box it is placed
     and divided like a node's. It is a kernel, so the rules every kernel is held
-    to hold for it too."""
+    to hold for it too.
+
+    Before it is inserted it is a step pinned on the read it serves
+    (``DataEdge.steps``): ``target`` is the layout it writes, and its pinned
+    layout names who decided it. It serves the ``occurrence``-th load of the
+    read's parent at ``index``, or every load when ``index`` is ``None``.
+    ``insert_restickify`` gives it the op's name.
+    """
 
     RESTRICTIONS: ClassVar[Restriction] = (
         Restriction.PADDED_REDUCTION_UNSPLIT
@@ -74,6 +81,9 @@ class Restickify(Step):
         default=None, kw_only=True
     )
     features: "OpFeatures | None" = field(default=None, kw_only=True)
+    target: "FixedTiledLayout | None" = field(default=None, kw_only=True)
+    index: "sympy.Expr | None" = field(default=None, kw_only=True)
+    occurrence: int = field(default=0, kw_only=True)
 
     @classmethod
     def fields_from_ir(cls, op: "ComputedBuffer") -> dict[str, Any]:

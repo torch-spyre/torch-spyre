@@ -136,6 +136,8 @@ from .pass_utils import (
     sparse_target_for_unservable_read,
 )
 from .optimize_restickify import AllSameNode, AnyInNode, FixedInOutNode
+from .optimizer.graph import Pin, PinSource, RelocatedWrite
+from .optimizer.pins import node_of
 from .split_multi_ops import lone_cast_target
 from .views import compute_coordinates, matching_dim
 
@@ -3353,7 +3355,7 @@ def _target_device_layout(target, name: str):
 
     # This runs after input layout propagation but before restickify
     # optimization/finalization, so graph inputs still carry propagated
-    # candidate layouts on the TensorBox rather than a finalized committed_stl.
+    # candidate layouts on the TensorBox rather than a pinned layout.
     graph_input = V.graph.graph_inputs.get(name)
     layouts = getattr(graph_input, "layouts", None)
     if not layouts:
@@ -4100,7 +4102,6 @@ def _resolve_copy_back_candidates(
         # memoized op_read_writes stays valid.
         producer.layout = copy_op.layout
         producer.layouts = [target_stl]
-        producer.committed_stl = target_stl
         setattr(producer, ELIDED_COPY_BACK_ATTR, True)
         mutated_inputs.add(target_name)
         removed_ops.append(copy_op)
@@ -4635,7 +4636,10 @@ def propagate_spyre_tensor_layouts(
                         _align_single_source_producer(
                             target_buf, alt_stl, mutation_consumer_counts
                         )
-                    op._restickify_plan = (target_name, target_stl, alt_stl)
+                    node_of(V.graph, op).pins.relocated_write = Pin(
+                        RelocatedWrite(target_name, target_stl, alt_stl),
+                        PinSource.LAYOUT_PROPAGATION,
+                    )
                     target_stl = alt_stl
 
                 # When the scatter source carries QFP8WT EA (i.e. the value

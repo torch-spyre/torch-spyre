@@ -281,7 +281,8 @@ def _real_sum_op(reduction_ranges, name="buf0"):
 
 
 def _graph(operations):
-    return SimpleNamespace(operations=operations)
+    # No buffers or inputs to resolve: the graph build joins no reads.
+    return SimpleNamespace(operations=operations, name_to_buffer={}, graph_inputs={})
 
 
 def _out_coords_for_bhld(_op):

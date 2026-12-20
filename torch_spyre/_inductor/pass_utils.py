@@ -134,7 +134,6 @@ _SPYRE_METADATA_ATTRS = (
     "work_div_loop_info",
     "iteration_space_ownership",
     "loop_member",
-    "_restickify_plan",
     "_input_layout_overrides",
     "_emit_set_layout",
     # Links a tiled reduction op to its accumulation buffer; set by
@@ -188,7 +187,6 @@ _SPYRE_METADATA_ATTRS = (
 _SPYRE_LAYOUT_STATE_ATTRS = (
     "layouts",
     "restick_cost_fn",
-    "committed_stl",
 )
 
 
@@ -215,6 +213,17 @@ def copy_op_metadata(
     for attr in attrs:
         if hasattr(src, attr):
             setattr(dst, attr, getattr(src, attr))
+    # The stick pins of src's node go with them: a relocated write always, the
+    # pinned layout with the layout state.
+    from .optimizer.pins import built_graph
+
+    sog = built_graph(V.graph)
+    node = None if sog is None else sog.find(src)
+    if sog is not None and node is not None:
+        if node.pins.relocated_write is not None:
+            sog.node(dst).pins.relocated_write = node.pins.relocated_write
+        if layout_state and node.pins.layout is not None:
+            sog.node(dst).pins.layout = node.pins.layout
     if getattr(src, "_loop_chain", ()):
         # ``src`` is a member of built loop nodes (they, not an attribute, hold
         # that). ``dst`` is a copy of it: when a loop_node helper places ``dst``
@@ -4627,10 +4636,10 @@ def _invalidate_body_caches(data: Loops) -> None:
 def _register_replacement(old: ComputedBuffer, new: ComputedBuffer) -> None:
     """Point the graph's name registries at ``new`` wherever they held ``old``.
 
-    Passes that look an op up by name (``V.graph.get_buffer`` in the layout
-    optimizer's commit step, ``name_to_op`` in scheduling) must see the object
+    Passes that look an op up by name (``V.graph.get_buffer`` in
+    ``finalize_layouts``, ``name_to_op`` in scheduling) must see the object
     that lives in ``operations``; otherwise attributes they set (such as
-    ``committed_stl``) land on the discarded instance.
+    ``layout``) land on the discarded instance.
     """
     graph = V.graph
     graph.name_to_buffer[new.get_name()] = new

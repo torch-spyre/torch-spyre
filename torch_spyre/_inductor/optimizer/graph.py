@@ -20,18 +20,20 @@ Plain data types. This module imports no solver.
 import copy
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Optional, TYPE_CHECKING
+from typing import Any, Generic, Optional, TYPE_CHECKING, TypeVar
 
 
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling, TileSpec
 
 if TYPE_CHECKING:
     import sympy
+    from torch._inductor.dependencies import Dep
     from torch._inductor.ir import Operation
 
+    from torch_spyre._C import SpyreTensorLayout
     from torch_spyre._inductor.optimizer.hardware import Hardware
     from torch_spyre._inductor.optimizer.nodes import ComputeNode
-    from torch_spyre._inductor.optimizer.steps import Restickify
+    from torch_spyre._inductor.optimizer.steps import Restickify, Step
     from torch_spyre._inductor.pass_utils import PerCoreView
     from torch_spyre._inductor.scratchpad.boundary_clones import DrainPlan
     from torch_spyre._inductor.scratchpad.coarse_tiling import TileReads
@@ -40,6 +42,36 @@ if TYPE_CHECKING:
         RelayoutCandidate,
     )
     from torch_spyre._inductor.work_division import OpSplitSpace, ResidencyEdge
+
+
+class PinSource(Enum):
+    """Who decided a pinned choice. The solve takes a pin as a constant."""
+
+    BEAM_SEARCH = "beam search"
+    LAYOUT_PROPAGATION = "layout propagation"
+    NONSTICK_DIM_ORDER = "nonstick dim order"
+    INDIRECT_ACCESS = "indirect access layout"
+
+
+_V = TypeVar("_V")
+
+
+@dataclass(frozen=True)
+class Pin(Generic[_V]):
+    """A choice fixed before the solve: ``value``, decided by ``source``."""
+
+    value: _V
+    source: PinSource
+
+
+@dataclass(frozen=True)
+class RelocatedWrite:
+    """A slice mutation of ``target`` that its layout ``original`` cannot express,
+    moved onto the alternate layout ``alternate`` (``propagate_layouts``)."""
+
+    target: str
+    original: "SpyreTensorLayout"
+    alternate: "SpyreTensorLayout"
 
 
 @dataclass
@@ -72,8 +104,10 @@ class TilingPin:
 
 @dataclass
 class Pins:
-    """What the optimizer decided for one op before the solve: the shard plan's
-    split, the planner's tiling, and the op's work division.
+    """What the optimizer decided for one op before the solve: the device
+    layout of its output (``layout``), a slice write it moves onto its target's
+    alternate layout (``relocated_write``), the shard plan's split, the
+    planner's tiling, and the op's work division.
 
     ``divide_later`` marks a division left to the joint solve and still
     undecided: the solve may choose it, and :func:`~.pins.decide_division`
@@ -81,6 +115,8 @@ class Pins:
     ``division`` is the split decided for the op, ``None`` while there is none.
     """
 
+    layout: Optional[Pin["SpyreTensorLayout"]] = None
+    relocated_write: Optional[Pin[RelocatedWrite]] = None
     shard: Optional[ShardPin] = None
     tiling: Optional[TilingPin] = None
     division: Optional[dict["sympy.Symbol", int]] = None
@@ -145,6 +181,11 @@ class DataEdge:
     solver picks tilings, off its split space or off the menu). Each is on every
     read of the parent it was built
     for; ``None`` where the allocator built none.
+
+    ``dep`` is the read of the child's op this edge stands for, on an edge of
+    the graph build (:func:`~.pins.build_optimization_graph`), and ``steps``
+    the boxes the value passes through on it, such as a pinned
+    :class:`Restickify`.
     """
 
     src: OutPort = field(repr=False)
@@ -155,6 +196,8 @@ class DataEdge:
     residency: Optional["ResidencyEdge"] = None
     tile_reads: Optional["TileReads"] = None
     chosen_relayout: Optional["ChosenRelayout"] = None
+    dep: Optional["Dep"] = None
+    steps: list["Step"] = field(default_factory=list, repr=False)
 
     @property
     def parent(self) -> "Box":
@@ -163,6 +206,16 @@ class DataEdge:
     @property
     def child(self) -> "Box":
         return self.dst.node
+
+
+def connect(parent: "Box", child: "Box", *, drained: bool = False) -> DataEdge:
+    """Add a read of ``parent``'s output to ``child``'s reads."""
+    port = InPort(child)
+    edge = DataEdge(parent.out, port, drained)
+    port.edge = edge
+    child.in_ports.append(port)
+    parent.out.edges.append(edge)
+    return edge
 
 
 @dataclass(eq=False)
@@ -280,7 +333,7 @@ class Box:
     # ``count * ceil(extent / count)`` along that dim, not the device extent
     # (:meth:`padded_extent`). Filled by the allocator.
     padded_extents: dict[int, tuple[int, int]] = field(default_factory=dict)
-    # The box's output and its reads, joined by ``builder.connect``. A copy
+    # The box's output and its reads, joined by ``connect``. A copy
     # made by ``dataclasses.replace`` shares them.
     out: OutPort = field(  # type: ignore[assignment]
         default=None, repr=False, compare=False
@@ -551,6 +604,10 @@ class SpyreOptimizationGraph:
             new.pins, new.divisible = node.pins, node.divisible
         self._nodes[id(op)] = new
         return new
+
+    def find(self, op: Any) -> Optional[Box]:
+        """``op``'s node, ``None`` while it has none."""
+        return self._nodes.get(id(op))
 
     def excluded(self, box: Box, *, lift_untiled_bar: bool) -> Optional[str]:
         """Why ``box`` may not reside in LX, or ``None`` if it may.

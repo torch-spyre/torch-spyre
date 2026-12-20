@@ -238,15 +238,12 @@ def _stub_input_buffers(graph, operations):
         ftl, stl = make_stub(ptl)
         ib.layout = ftl
         tb.layouts = [stl]
-        ib.committed_stl = stl
-        tb.committed_stl = stl
     for op in operations:
         if isinstance(op, (ir.ExternKernelOut, ir.MultiOutput)):
             if not isinstance(op.layout, FixedTiledLayout):
                 ftl, stl = make_stub(op.layout)
                 op.layout = ftl
                 op.layouts = [stl]
-                op.committed_stl = stl
 
 
 def _propagate_layouts(graph, operations):
