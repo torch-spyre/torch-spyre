@@ -273,14 +273,10 @@ struct EaPairBoundary {
  * strided, and the staging side with the dense padded strides. Any
  * non-overlapping host view of the right shape with positive strides
  * therefore transfers correctly, provided the host dim holds the whole stick
- * dim: generate_dci refuses a boundary for a piece of it. Outside that envelope
- * the copy is not correct and not always rejected: a negative-stride view maps
- * to no device dimension in get_dim_map and is silently ignored, an H2D copy
- * from an expanded (stride-0) source is not supported (#6543) and PyTorch
- * itself refuses D2H into one, and overlapping as_strided views are
- * undefined. The stick host dim is copied at its
- * valid width and the pad region of each staging row is left to the
- * caller's zero fill.
+ * dim: generate_dci refuses a boundary for a piece of it. An H2D copy from an
+ * expanded (stride-0) source is not supported (#6543). The stick host dim is
+ * copied at its valid width and the pad region of each staging row is left to
+ * the caller's zero fill.
  *
  * @param host_sizes: dimension sizes of the host view (PyTorch order),
  *                   borrowed (c10::IntArrayRef)
@@ -1470,11 +1466,15 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
       // modified.
       stl.stride_map =
           to_host_stride_map(stl, dev_sizes, dev_strides, cpu_strides);
-    } else if (!host2device) {
+    } else if (!host2device ||
+               stl.element_arrangement == ElementArrangement::DL16_TO_FP32) {
       // The host tensor has the same strides as the device view (a fresh
       // .cpu() buffer, or .cpu() of a view whose strides PyTorch preserves),
       // so the DMA moves the whole allocation in dense order using the
-      // original dma_sizes and dma_strides.
+      // original dma_sizes and dma_strides. An H2D copy into a DL16_TO_FP32
+      // tensor needs this too: its EA shuffle and stick-pair padding are only
+      // right when one host dim holds the whole stick dim, which a view such as
+      // y.view(4, 2, 32) or y.view(-1) changes.
       cpu_sizes = dma_sizes;
       cpu_strides = dma_strides;
     }
@@ -1641,15 +1641,25 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
     // keeps only a piece of it on the host dim that is padded to whole stick
     // pairs. Each piece would get a padded row of its own in the staging
     // buffer, while the main walk reads the whole stick dim as one row.
-    // Refused until the staging walk can join the pieces.
+    // Refused until the staging walk can join the pieces (#7406).
     TORCH_CHECK(!ea_boundary.needed || dev_sliced || !stick_width.has_value() ||
                     ea_boundary.valid_width == *stick_width,
                 "Copies of a view that splits the stick dim of a DL16_TO_FP32 "
-                "tensor are not supported yet: the stick dim has ",
+                "tensor are not supported yet (#7406): the stick dim has ",
                 stick_width.value_or(0), " elements, its host dim ",
                 ea_boundary.valid_width,
                 ". Copy the whole tensor and take the view on the host "
                 "instead.");
+    // The data conversion fails its index check when the pair boundary reads an
+    // expanded source (#6543), so refuse it before any device work.
+    bool expanded_source = false;
+    for (int64_t d = 0; d < cpu_tensor->dim(); d++) {
+      expanded_source |= cpu_tensor->size(d) > 1 && cpu_tensor->stride(d) == 0;
+    }
+    TORCH_CHECK(!ea_boundary.needed || !expanded_source,
+                "Copying an expanded (stride-0) host tensor into a "
+                "DL16_TO_FP32 tensor with an odd number of sticks is not "
+                "supported yet (#6543). Copy a .contiguous() tensor instead.");
     // A D2H copy of a slice can build dimwise_ea entries whose device offsets
     // reach past the coordinate space they describe (a host dim of the slice
     // that no longer maps to its device dim, e.g. y[1] of a 3D tensor). The

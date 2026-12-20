@@ -242,14 +242,15 @@ allocated and `dimShape_ = 128`. Host column 96 is in the second pair
   whole tensor. The host side may be a view with gaps between rows or a
   transposed view, which the copy walks at its own strides. A D2H copy of a
   slice therefore copies the whole tensor and takes the slice on the CPU (see
-  *Known limitations*). An H2D copy into a slice, an H2D copy from an
-  expanded (stride-0) source, and an H2D copy into a view that merges the
-  stick dim with another host dim (`y.view(-1)`) raise instead of being read
-  or written wrong ([#6705][issue-6705], [#6543][issue-6543],
-  [#7094][issue-7094]).
-  A view that splits the stick dim of a padded pair (`y.view(4, 2, 8)` of a
-  `(4, 16)` result) raises for an H2D copy into it and for a D2H copy to a host
-  view with other strides.
+  *Known limitations*). An H2D copy into a slice and an H2D copy from an
+  expanded (stride-0) source raise instead of being written wrong
+  ([#6705][issue-6705], [#6543][issue-6543]).
+* **Views that merge or split the stick dim:** a copy between a view such as
+  `y.view(-1)` or `y.view(4, 2, 32)` and a host tensor with the same strides
+  moves the whole tensor in its original shape. With other host strides (gaps,
+  transposed), a view that merges the stick dim of a padded pair raises
+  ([#7094][issue-7094]), and so does one that splits a stick dim of at most 64
+  elements ([#7406][issue-7406]).
 * **Stick dimension:** the stick dim must be identified unambiguously from the
   tile map, otherwise `Unable to determine the stick dimension for
   DL16_TO_FP32` is raised.
@@ -451,3 +452,4 @@ STANDARD, even when the op has a single operand.
 [issue-6543]: https://github.com/torch-spyre/torch-spyre/issues/6543
 [issue-6705]: https://github.com/torch-spyre/torch-spyre/issues/6705
 [issue-7094]: https://github.com/torch-spyre/torch-spyre/issues/7094
+[issue-7406]: https://github.com/torch-spyre/torch-spyre/issues/7406

@@ -1411,6 +1411,17 @@ def _padded_pair_float32(x):
     return y
 
 
+def _assert_device_values(y, expected):
+    """Check `y` by D2H and through a compiled op.
+
+    A D2H copy alone would undo an H2D order that is wrong in the same way.
+    """
+    assert torch.equal(y.cpu(), expected)
+    torch._dynamo.reset()
+    out = torch.compile(lambda t: t + 1, dynamic=False)(y)
+    assert torch.equal(out.cpu(), expected + 1)
+
+
 def _padded_pair_source(shape, src_dtype):
     return _small_int_fp16(shape, 7, base=1).to(src_dtype)
 
@@ -1479,7 +1490,7 @@ def test_h2d_whole_view_of_padded_pair(view):
     y = _padded_pair_float32(_padded_pair_source(shape, torch.float16))
     new = _small_int_fp16(shape, 251, base=11).float()
     take_view(y).copy_(take_view(new))
-    assert torch.equal(y.cpu(), new)
+    _assert_device_values(y, new)
 
 
 # Views of a padded-pair tensor that merge its stick dim with another host dim:
@@ -1491,20 +1502,29 @@ _PADDED_PAIR_MERGED_VIEWS = {
 }
 
 
-# TODO(#7094): write into these views once the EA shuffle can follow the merged
-# dims.
-@expects_raise
 @pytest.mark.parametrize("view", list(_PADDED_PAIR_MERGED_VIEWS))
-def test_h2d_into_merged_view_of_padded_pair_raises(view):
-    """A H2D copy into a view that merges the stick dim of a padded pair is refused.
+def test_h2d_into_merged_view_of_padded_pair(view):
+    """An H2D copy from a packed host into a view that merges the stick dim."""
+    shape, take_view = _PADDED_PAIR_MERGED_VIEWS[view]
+    y = _padded_pair_float32(_padded_pair_source(shape, torch.float16))
+    new = _small_int_fp16(shape, 251, base=11).float()
+    take_view(y).copy_(take_view(new))
+    _assert_device_values(y, new)
+
+
+# TODO(#7094): copy from such a host once the EA shuffle can follow the merged dims.
+@expects_raise
+def test_h2d_into_merged_view_of_padded_pair_from_gapped_host_raises():
+    """An H2D copy into a merged view from a host with other strides is refused.
 
     The merged host dim also tiles the row dim, which would read as the stick
     count and pair rows with each other instead of each row with its pad stick.
     """
-    shape, take_view = _PADDED_PAIR_MERGED_VIEWS[view]
-    dst = take_view(_padded_pair_float32(_padded_pair_source(shape, torch.float16)))
+    x = _padded_pair_source((4, 16), torch.float16)
+    y = _padded_pair_float32(x)
     with pytest.raises(RuntimeError, match="merges its stick dim"):
-        dst.copy_(torch.ones(dst.shape, dtype=torch.float32))
+        y.view(2, 32).copy_(torch.zeros(2, 40)[:, :32])
+    assert torch.equal(y.cpu(), x.float())
 
 
 @pytest.mark.parametrize("rows", [1, 128])
@@ -1563,26 +1583,31 @@ def test_h2d_padded_pair_from_strided_host_view(view):
     src = take_view(torch.full(base_shape, -7.0))
     src.copy_(new_values)
     y.copy_(src)
-    assert torch.equal(y.cpu(), new_values)
+    _assert_device_values(y, new_values)
 
 
-# Views of a (4, 16) padded-pair tensor that split its stick dim.
-_PADDED_PAIR_SPLIT_VIEWS = {
-    "outer_piece": lambda y: y.view(4, 2, 8),
-    "inner_piece": lambda y: y.view(4, 8, 2),
-    "permuted": lambda y: y.view(4, 2, 8).permute(1, 0, 2),
+# Views that split the stick dim of a DL16_TO_FP32 tensor: (base shape, view).
+# 16 wide is a padded pair; 64 and 96 wide fill 2 and 3 fp32 sticks.
+_SPLIT_STICK_VIEWS = {
+    "outer_piece": ((4, 16), lambda y: y.view(4, 2, 8)),
+    "inner_piece": ((4, 16), lambda y: y.view(4, 8, 2)),
+    "permuted": ((4, 16), lambda y: y.view(4, 2, 8).permute(1, 0, 2)),
+    "w64_halves": ((4, 64), lambda y: y.view(4, 2, 32)),
+    "w96_thirds": ((4, 96), lambda y: y.view(4, 3, 32)),
 }
 _SPLITS_STICK_DIM = "splits the stick dim of a DL16_TO_FP32"
 
 
-# TODO: copy these once the staging walk can join the pieces.
+# TODO(#7406): copy these once the staging walk can join the pieces.
 @expects_raise
 @pytest.mark.parametrize("direction", ["d2h", "h2d"])
-@pytest.mark.parametrize("view", ["outer_piece", "inner_piece"])
-def test_padded_pair_split_stick_view_with_gapped_host_raises(view, direction):
+@pytest.mark.parametrize("view", ["outer_piece", "inner_piece", "w64_halves"])
+def test_split_stick_view_with_gapped_host_raises(view, direction):
     """A copy between a split-stick view and a gapped host view is refused."""
-    y = _padded_pair_float32(_padded_pair_source((4, 16), torch.float16))
-    dev = _PADDED_PAIR_SPLIT_VIEWS[view](y)
+    shape, take_view = _SPLIT_STICK_VIEWS[view]
+    x = _padded_pair_source(shape, torch.float16)
+    y = _convert_one_row_per_core(x, torch.float32)
+    dev = take_view(y)
     width = dev.shape[-1]
     host = torch.zeros(*dev.shape[:-1], width + 4)[..., :width]
     with pytest.raises(RuntimeError, match=_SPLITS_STICK_DIM):
@@ -1590,26 +1615,43 @@ def test_padded_pair_split_stick_view_with_gapped_host_raises(view, direction):
             host.copy_(dev)
         else:
             dev.copy_(host)
+    assert torch.equal(y.cpu(), x.float())
 
 
-# TODO: copy these once the staging walk can join the pieces.
-@expects_raise
-@pytest.mark.parametrize("view", list(_PADDED_PAIR_SPLIT_VIEWS))
-def test_h2d_into_split_stick_view_of_padded_pair_raises(view):
-    """An H2D copy into a split-stick view is refused, host strides alike."""
-    take_view = _PADDED_PAIR_SPLIT_VIEWS[view]
-    y = _padded_pair_float32(_padded_pair_source((4, 16), torch.float16))
-    with pytest.raises(RuntimeError, match=_SPLITS_STICK_DIM):
-        take_view(y).copy_(take_view(torch.zeros(4, 16)))
+@pytest.mark.parametrize("view", list(_SPLIT_STICK_VIEWS))
+def test_h2d_into_split_stick_view(view):
+    """An H2D copy into a split-stick view from a host with its strides."""
+    shape, take_view = _SPLIT_STICK_VIEWS[view]
+    y = _convert_one_row_per_core(
+        _padded_pair_source(shape, torch.float16), torch.float32
+    )
+    assert_ea(y, ElementArrangement.DL16_TO_FP32)
+    new = _small_int_fp16(shape, 251, base=11).float()
+    take_view(y).copy_(take_view(new))
+    _assert_device_values(y, new)
 
 
-@pytest.mark.parametrize("view", list(_PADDED_PAIR_SPLIT_VIEWS))
-def test_d2h_split_stick_view_of_padded_pair(view):
+@pytest.mark.parametrize("view", list(_SPLIT_STICK_VIEWS))
+def test_d2h_split_stick_view(view):
     """A D2H copy of a split-stick view to a host with its strides reads back."""
-    take_view = _PADDED_PAIR_SPLIT_VIEWS[view]
-    x = _padded_pair_source((4, 16), torch.float16)
-    y = _padded_pair_float32(x)
+    shape, take_view = _SPLIT_STICK_VIEWS[view]
+    x = _padded_pair_source(shape, torch.float16)
+    y = _convert_one_row_per_core(x, torch.float32)
+    assert_ea(y, ElementArrangement.DL16_TO_FP32)
     assert torch.equal(take_view(y).cpu(), take_view(x.float()))
+
+
+# TODO(#6543): copy a stride-0 source into a staggered tensor.
+@expects_raise
+@pytest.mark.parametrize("width", [68, 96])
+def test_h2d_odd_stick_count_from_source_expanded_along_rows_raises(width):
+    """An H2D copy from an expanded row into 3 fp32 sticks is refused."""
+    x = _padded_pair_source((4, width), torch.float16)
+    y = _convert_one_row_per_core(x, torch.float32)
+    assert_ea(y, ElementArrangement.DL16_TO_FP32)
+    with pytest.raises(RuntimeError, match=r"expanded \(stride-0\) host tensor"):
+        y.copy_(torch.arange(1.0, width + 1).expand(4, width))
+    assert torch.equal(y.cpu(), x.float())
 
 
 # TODO(#6543): copy a stride-0 source into a staggered tensor.
@@ -2799,7 +2841,7 @@ def test_ea_d2h_transposed_host_view_odd_stick_count():
     assert torch.equal(storage.t(), x.to(torch.float32))
 
 
-# Rank-3 and rank-4 gapped host views (PR review item 1): the base keeps
+# Rank-3 and rank-4 gapped host views: the base keeps
 # 200 columns per innermost row and the view takes the leading 68 (3
 # sticks, odd), so every dim outside the stick dim strides over gaps.
 _HIGH_RANK_GAPPED_SHAPES = [(2, 4, 68), (2, 2, 4, 68)]
