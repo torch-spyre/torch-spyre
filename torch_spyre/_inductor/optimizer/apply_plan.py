@@ -21,9 +21,10 @@ of a read served from a relayout copy, and on a loop carry its planned
 ``drain``. :func:`apply_plan` reads them off ``graph.boxes`` and their edges
 and writes them into the lowering: the chosen tilings, the core divisions and
 the LX views, then input and output clones, post-loop drains, each buffer's LX
-allocation, and the relayouts the solve committed. After a joint solve it may
-also stage a spilled matmul result for its collective in LX the solve left
-unused, and it logs the decisions and the loop carries left in HBM.
+allocation, and the relayouts the solve committed. Where work division was
+left to the solve (``divides_later``) it may also stage a spilled matmul result
+for its collective in LX the solve left unused, and it logs the decisions and
+the loop carries left in HBM.
 """
 
 import logging
@@ -112,19 +113,20 @@ def apply_plan(graph: SpyreOptimizationGraph, lowering: GraphLowering) -> None:
     spill reasons, the allocation (:func:`_push_allocation`) and the pinning
     log.
 
-    Each step reads only what the solve decided, so on a graph whose divisions
-    were fixed before the solve (a placement-only solve) the commit steps find
-    nothing to do. After a joint solve, once the views are committed, spilled
-    matmul results may be staged for their collectives
-    (:func:`_stage_collective_outputs`), and the decisions and the loop carries
-    left in HBM are logged.
+    Each step reads only what was decided. Divisions are committed only where
+    work division was left to the solve (``divides_later``); elsewhere every
+    division was committed before planning. Where it was left to the solve,
+    once the views are committed, spilled matmul results may be staged for
+    their collectives (:func:`_stage_collective_outputs`), and the decisions
+    and the loop carries left in HBM are logged.
     """
     with timing_recorder.stage("stage:Scratchpad:finalize_relayout"):
         accepted_lx_relayouts = fired_relayout_plans(graph)
     with timing_recorder.stage("stage:Scratchpad:post_solve"):
         apply_chosen_tilings(lowering, graph.boxes)
         check_priced_footprints(graph, lowering)
-        commit_divisions(graph, lowering)
+        if _chose_divisions(graph):
+            commit_divisions(graph, lowering)
         # Work division left to this solve (``divide_later``): an op the
         # solve committed no division to keeps the split the pass would have
         # given it, exactly as when the pass ran up front.
@@ -144,10 +146,10 @@ def apply_plan(graph: SpyreOptimizationGraph, lowering: GraphLowering) -> None:
 
 
 def _chose_divisions(graph: SpyreOptimizationGraph) -> bool:
-    """Whether the solve chose the divisions (a joint solve): its boxes carry
-    candidate divisions. A placement-only solve plans boxes whose division was
-    fixed before it."""
-    return any(b.core_divisions for b in graph.boxes)
+    """Whether the solve chose the divisions: work division was left to it
+    (``divides_later``). Otherwise every division was committed before
+    planning."""
+    return graph.divides_later
 
 
 def fired_relayout_plans(graph: SpyreOptimizationGraph) -> list[LXRelayoutPlan]:
@@ -369,8 +371,8 @@ def commit_lx_views(
     """Set ``lx_view``, the per-core view LX holds it under, on every resident
     box the solve left without one.
 
-    A box whose division was fixed before the solve carries its view from the
-    build, so a placement-only solve leaves nothing to commit.
+    Every placed box gets its view here: the one its committed division
+    gives it, where every division was committed before planning.
     """
     # A relayout copy is not a graph buffer: materialize_lx_relayouts creates
     # its destination, carrying the plan's view.
@@ -615,9 +617,9 @@ def _spill_reasons(
     The ``spill_reason`` the solve left on a box is authoritative. An op a
     coarse tiling added to the lowering was never in the solve, and the log
     reads an op with no reason as resident, so each one gets a reason here.
-    Only a solve that chooses divisions (its boxes carry candidates) can have
-    tiled the graph after its build. A placement-only solve plans a graph
-    tiled before it, where an op without a box is one with no buffer to place.
+    Only a solve that chooses divisions can have tiled the graph after its
+    build. Where every division was committed before planning, the graph was
+    tiled before it, and an op without a box is one with no buffer to place.
     """
     reasons = {
         b.name: b.spill_reason for b in graph.boxes if b.spill_reason is not None

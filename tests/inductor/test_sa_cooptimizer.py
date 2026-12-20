@@ -57,7 +57,6 @@ from torch_spyre._inductor.scratchpad import allocator as allocator_module
 from torch_spyre._inductor.scratchpad import sa_cooptimizer as sa_module
 from torch_spyre._inductor.scratchpad import utils
 from torch_spyre._inductor.scratchpad.sa_cooptimizer import (
-    _MAX_STEPS,
     DivisionConfig,
     SAFamily,
     SAModel,
@@ -1569,16 +1568,6 @@ class StepBudgetTest(TestCase):
             _step_budget(501)
         self.assertIn("clamped to 50000", "\n".join(logs.output))
 
-    def test_ceiling_is_higher_than_the_layout_only_annealer(self):
-        """The joint engine searches divisions too, so it wants a larger budget
-        at the same buffer count (and must not silently inherit the smaller one).
-        """
-        from torch_spyre._inductor.scratchpad.cooling_schedules import (
-            SelfCalibratingReheatingSchedule,
-        )
-
-        self.assertGreater(_MAX_STEPS, SelfCalibratingReheatingSchedule().max_steps)
-
 
 def _n_eligible_recomputed(solver):
     """``_n_eligible`` from scratch -- the ground truth the incrementally tracked
@@ -1865,8 +1854,8 @@ def _score_after_rotate(s, i, j):
 
 
 class ReorderSweepTest(TestCase):
-    """The layout-only annealer's best-first reinsertion move, ported to the joint
-    objective."""
+    """The paper's best-first reinsertion move (Imanishi & Xu, ISMM 2024,
+    Algorithm 4), under the joint objective."""
 
     def test_probe_walk_leaves_the_packer_consistent(self):
         """The sweep walks the *live* packer and restores from the step snapshot,
@@ -1946,7 +1935,7 @@ class ReorderSweepTest(TestCase):
                     self.assertEqual(cur, before, tag)
 
     def test_monotonicity_bound_hides_no_better_position(self):
-        """The sweep inherits the layout-only annealer's bound: an unallocated
+        """The sweep's monotonicity bound: an unallocated
         buffer is only probed up to the last allocated position + 1. Check on real
         graphs that nothing past the bound would have scored better."""
         for case, gi, buffers in _all_cases():
@@ -2849,7 +2838,7 @@ class TestCoarseTilingIsGatedOnTheFlag(TestCase):
     @staticmethod
     def _allocator(layout_planning):
         return allocator_module.ScratchpadAllocator(
-            layout_planning=layout_planning, size=1, joint=True
+            layout_planning=layout_planning, size=1
         )
 
     def test_only_the_annealer_is_offered_them_and_only_with_the_flag_on(self):

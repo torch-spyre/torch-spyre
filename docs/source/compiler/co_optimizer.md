@@ -94,7 +94,7 @@ different solver backends can drive this search; the sections below cover each i
 [Cost model](#cost-model) covers the model itself — how it plugs into the solvers, how to
 inspect it, and how to recalibrate it.
 
-The co-optimizer is reached through the joint `ScratchpadAllocator` (`joint=True`, built by
+The co-optimizer is reached through the `ScratchpadAllocator` (built by
 `plan_allocation` in `torch_spyre/_inductor/scratchpad/allocator.py`), gated by `config.co_optimizing_lx_planning`
 (env `CO_OPTIMIZING_LX_PLANNING`, **on by default**) and selected via `config.layout_solver`. It
 runs as a pre-scheduling pass: `V.graph` is live but `V.graph.scheduler` is still `None`, so
@@ -102,7 +102,10 @@ fusion hasn't happened yet. The cost model therefore can't read a kernel's real 
 off the scheduler — it has to *estimate* one from the flat, ordered operation list instead.
 Without `co_optimizing_lx_planning`, each solver can still be selected on its own, but then it
 only *places* buffers against divisions some earlier pass already fixed — it never searches
-divisions itself. The joint behavior is what `joint=True` adds on top.
+divisions itself. `"cpsat"` and `"simulated_annealing"` then solve the same graph with a
+one-entry division menu per buffer; `"firstfit"` and `"bestfit"` are greedy routines
+(`torch_spyre/_inductor/optimizer/greedy.py`) that pin every buffer's residency and address,
+so nothing is left to solve.
 
 `layout_solver`'s options are `"cpsat"`, `"simulated_annealing"`, `"firstfit"`, and
 `"bestfit"`, but only `"simulated_annealing"`, and `"cpsat"` *with `ortools` installed*, are
@@ -622,7 +625,7 @@ Open items from drafting this page that are worth resolving before calling it do
   and the candidate space the co-optimizer searches
 - [Joint core-division + LX placement](sa_co_optimization.md) — the SA co-optimizer's search,
   objective, and test fixtures in full detail
-- [Simulated Annealing Layout Planner](simulated_annealing_layout.md) — the placement-only
-  annealer, a different class from the joint SA co-optimizer
+- [The permutation layout packer](permutation_packer.md) — the packer the SA co-optimizer
+  drives
 - [Counted Loops in the Spyre Compiler](loop_nodes.md) — how a tiled run is
   represented and survives scheduling and codegen, independent of who chooses the tiling

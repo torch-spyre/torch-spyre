@@ -509,6 +509,7 @@ def staged_transport_graph():
     from torch._inductor.virtualized import ops
     from torch_spyre._inductor.ir import FixedTiledLayout
     from torch_spyre._inductor.loop_node import LoopMember
+    from torch_spyre._inductor.optimizer.pins import divide_later, optimization_graph
     from torch_spyre._inductor.read_copy_elision import ReadCopyElisionRecord
     from torch_spyre._inductor.pass_utils import commit_iteration_space_ownership
     from torch_spyre._inductor.propagate_hints import DimHint
@@ -608,6 +609,8 @@ def staged_transport_graph():
                 "input", 1024 * i[2] + 128 * i[0] + i[1] + 1048576 * u0
             ),
         )
+        # Work division is left to the solve, as under co-optimization.
+        divide_later(optimization_graph(graph), [])
         yield graph, stage, consumer
 
 
@@ -727,7 +730,7 @@ def test_real_allocator_keeps_proven_priced_direct_read_candidates(
     commit_iteration_space_ownership(consumer, committed)
     original_body = consumer.data
     original_ownership = consumer.iteration_space_ownership
-    allocator = ScratchpadAllocator(OrToolsFamily, size=2**20, joint=True)
+    allocator = ScratchpadAllocator(OrToolsFamily, size=2**20)
     ordinary, _ = allocator._enumerate_core_divisions(consumer, config.sencores)
     assert len(ordinary) > 1
     # No hand-built menu: go through the same candidate, clone and relayout
@@ -784,7 +787,7 @@ def test_a_projected_direct_read_is_priced_with_its_consumer_s_executions(
         return features
 
     monkeypatch.setattr(cost_features, "extract_op_features", spy)
-    allocator = ScratchpadAllocator(OrToolsFamily, size=2**20, joint=True)
+    allocator = ScratchpadAllocator(OrToolsFamily, size=2**20)
     with config.patch({"_cpsat_warn_on_cost_expr": False}):
         built = allocator._prepare_buffers(graph, program=program)
         allocator._solve(OrToolsFamily(built), graph)
@@ -876,7 +879,7 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
             monkeypatch.setattr(
                 am, "has_resolved_work_div_hint", lambda op: op is consumer
             )
-        allocator = am.ScratchpadAllocator(OrToolsFamily, size=2**20, joint=True)
+        allocator = am.ScratchpadAllocator(OrToolsFamily, size=2**20)
         if failure in ("source_clone", "relayout"):
             from sog_boxes import box
             from torch_spyre._inductor.optimizer.builder import Builder

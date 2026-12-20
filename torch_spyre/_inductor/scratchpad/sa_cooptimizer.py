@@ -95,10 +95,7 @@ from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
     first_fit,
     fit_permutation,
 )
-from torch_spyre._inductor.scratchpad.simulated_annealing import (
-    PackerRecord,
-    PlacementAnnealer,
-)
+from torch_spyre._inductor.scratchpad.simulated_annealing import PackerRecord
 from torch_spyre._inductor.optimizer.graph import (
     Box,
     BufferType,
@@ -128,10 +125,9 @@ logger = get_inductor_logger("scratchpad.sa_cooptimizer")
 # (deterministic) set of trajectories. See ``config.sa_coopt_restarts``.
 _SEED = 0
 
-# Ceiling on the per-restart step budget, see _step_budget. It sits above the
-# layout-only annealer's clamp (``SelfCalibratingReheatingSchedule.max_steps``,
-# 5_000) since this engine searches divisions too, and binds only well past the
-# validated corpus. It bounds *steps*, not wall-clock.
+# Ceiling on the per-restart step budget, see _step_budget. It is generous since
+# this engine searches divisions as well as the layout, and binds only well past
+# the validated corpus. It bounds *steps*, not wall-clock.
 _MAX_STEPS = 50_000
 
 
@@ -1009,11 +1005,6 @@ class SAFamily:
         """Generates each box's divisions (and, under auto coarse tiling, its
         tilings, ranked by the cost) from its split space."""
         return True
-
-    def plan_layout(self) -> list[Box]:
-        """Placement mode, every division fixed: anneal the order of the
-        graph's boxes (:class:`PlacementAnnealer`). Returns its boxes."""
-        return PlacementAnnealer(self.graph).plan_layout()
 
     def plan_layout_and_core_divisions(self) -> list[Box]:
         """:meth:`encode`, :meth:`solve` and :meth:`read_back` over this
@@ -3254,7 +3245,7 @@ class SAModel:
 
     def _choose_reinsertion_source(self, allocated: list[bool]) -> int:
         """Pick the permutation *position* to lift out for a sweep reorder, using
-        the layout-only annealer's bias (weight ``n`` for a fully-allocated buffer,
+        the paper's bias (weight ``n`` for a fully-allocated buffer,
         ``n_allocated + 1`` otherwise), which oversamples the buffers that miss LX
         -- the ones the objective prices. Over the positions a layout move
         draws (:meth:`_layout_positions`): a copy that is off is never
@@ -3269,7 +3260,7 @@ class SAModel:
 
     def _sweep_upper_bound(self, i: int, allocated: list[bool]) -> int:
         """Highest reinsertion position worth probing for the buffer at position
-        ``i`` -- the layout-only annealer's monotonicity bound.
+        ``i`` -- the paper's monotonicity bound.
 
         A buffer's address is non-decreasing in its position, so one that is *not*
         legally allocated can only be made to fit by moving earlier: past the last
@@ -3292,9 +3283,10 @@ class SAModel:
         return upper
 
     def _step_reorder(self, temperature: float, cur: int) -> int:
-        """One best-first reinsertion reorder, the layout-only annealer's move
-        (:meth:`PlacementAnnealer.annealing_step_rotate`) ported to
-        the joint objective. Returns the objective after the step.
+        """One best-first reinsertion reorder (Imanishi and Xu, "A heuristic
+        for periodic memory allocation with little fragmentation to train
+        neural networks", ISMM 2024, Algorithm 4) on the joint objective.
+        Returns the objective after the step.
 
         Lift the buffer at position ``i`` out, probe every reinsertion position by
         rotating it to 0 and bubbling it forward one adjacent swap at a time, then

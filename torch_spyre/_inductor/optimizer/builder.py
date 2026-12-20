@@ -61,7 +61,6 @@ from torch_spyre._inductor.scratchpad.utils import (
     clone_at_graph_boundaries,
     flat_served_reads,
     get_buffer_users,
-    get_ncores_for_buffers,
     liveness,
     mem_usage_by_buf,
     partial_lx_read_names,
@@ -393,7 +392,8 @@ def price_nodes(
 
     A node is priced when its op is a computed buffer of ``lowering`` and its
     pricing view (``_pricing_operations``) holds it. Nothing is priced for a
-    family that ranks the tilings of the ``auto_coarse_tiling`` search by an
+    greedy placement routine, which plans without a family, or for a family
+    that ranks the tilings of the ``auto_coarse_tiling`` search by an
     objective of its own and would set the cost aside (CP-SAT, by its ladder):
     pricing extracts features over every tiled candidate, and a candidate that
     raises would log "cost objective unavailable" for an objective nothing
@@ -403,7 +403,8 @@ def price_nodes(
     from torch_spyre._inductor.scratchpad.allocator import _stood_in_for
 
     family = planner.layout_planning
-    assert family is not None
+    if family is None:
+        return
     if config.auto_coarse_tiling and not family.generates_divisions():
         cost_logger.debug(
             "cost objective not built: under auto_coarse_tiling %s ranks "
@@ -473,14 +474,15 @@ def price_nodes(
 
 
 class Builder:
-    """Builds the :class:`SpyreOptimizationGraph` the planner (placement or
-    joint) solves over a lowering.
+    """Builds the :class:`SpyreOptimizationGraph` the planner solves over a
+    lowering.
 
-    On a joint solve every box carries its candidate divisions and is sized by
-    its *total* device footprint plus its producer edges; the solver picks a
-    division and divides by its ``output_partition``. Counted-loop lifetimes
-    still filter unsafe in-place handoffs before the solver compares those
-    total footprints.
+    Every box carries its candidate divisions and is sized by its *total*
+    device footprint plus its producer edges; the solver picks a division and
+    divides by its ``output_partition``. Where work division was not left to
+    the solve (``divides_later``), each op's one candidate is the division it
+    committed. Counted-loop lifetimes still filter unsafe in-place handoffs
+    before the solver compares those total footprints.
 
     Each read also carries the same two relations *per candidate*, for a solver
     that generates divisions rather than indexing the list: the residency edge
@@ -503,27 +505,37 @@ class Builder:
         the division menus ``planner`` offers (``menus`` adds span-overflow
         tilings).
 
+        Where work division was not left to the solve (``divides_later``),
+        each op's menu is the division it committed.
+
         A restickify whose read-copy elision offers direct-read divisions keeps
         them only if the built graph prices each of them; one it does not is
         pinned to its upstream division and the graph is built again.
         """
-        if not planner.joint:
-            # Placement: every division is already committed, so one build
-            # has nothing to price and no menu to pin.
-            return self.build_pass(lowering, program=program, planner=planner)
         # Local import: the allocator imports this module.
         from torch_spyre._inductor.scratchpad.allocator import (
+            _DivisionMap,
+            _fixed_core_division,
             _legal_fixed_division,
             _stood_in_for,
             _upstream_core_division,
         )
 
-        division_map = planner._division_map(
-            lowering,
-            program=program,
-            allow_deferred_read_candidates=True,
-            span_overflow_menus=menus,
-        )
+        if optimization_graph(lowering).divides_later:
+            division_map = planner._division_map(
+                lowering,
+                program=program,
+                allow_deferred_read_candidates=True,
+                span_overflow_menus=menus,
+            )
+        else:
+            division_map = _DivisionMap(
+                {
+                    op.name: [_fixed_core_division(op)]
+                    for op in all_ops(lowering.operations)
+                },
+                set(),
+            )
         divisions = division_map.divisions
         pending = {
             op.name: op
@@ -589,13 +601,12 @@ class Builder:
         *,
         program: "LoopProgram",
         planner: "ScratchpadAllocator",
-        division_map: "_DivisionMap | None" = None,
+        division_map: "_DivisionMap",
         menus: Mapping[str, tuple["TileSpec", ...]] | None = None,
     ) -> SpyreOptimizationGraph:
         """One build of :meth:`build` over fixed menus: ``division_map`` each
-        op's division menu (none on the placement path, whose divisions are
-        committed), and ``menus`` the span-overflow tilings of the ops that
-        have them.
+        op's division menu, and ``menus`` the span-overflow tilings of the ops
+        that have them.
 
         ``planner`` supplies the solver family's choices, the validated drain
         plans and the per-core LX budget.
@@ -614,10 +625,7 @@ class BuildPass:
     are the graph's.
 
     ``planner`` supplies the solver family's choices, the validated drain plans
-    and the per-core LX budget; ``division_map`` each op's division menu. A
-    placement planner (not ``joint``) has every division committed: its boxes
-    are per-core sized with no menu, and the build adds no loop-carry edges,
-    division pairs, relayouts or prices.
+    and the per-core LX budget; ``division_map`` each op's division menu.
     """
 
     def __init__(
@@ -626,7 +634,7 @@ class BuildPass:
         lowering: "GraphLowering",
         program: "LoopProgram",
         planner: "ScratchpadAllocator",
-        division_map: "_DivisionMap | None",
+        division_map: "_DivisionMap",
         menus: Mapping[str, tuple["TileSpec", ...]],
     ) -> None:
         self.hardware = hardware
@@ -634,9 +642,8 @@ class BuildPass:
         self.lowering = lowering
         self.program = program
         self.planner = planner
-        self.fixed = not planner.joint
-        self.divisions = {} if division_map is None else division_map.divisions
-        self.enumerated = set() if division_map is None else division_map.enumerated
+        self.divisions = division_map.divisions
+        self.enumerated = division_map.enumerated
         self.factory = OpFactory(hardware)
         self.graph = optimization_graph(lowering)
         self.boxes: list[Box] = []
@@ -689,20 +696,14 @@ class BuildPass:
         return node
 
     def add_boxes(self) -> None:
-        """Every box. Joint: an :class:`InputNode` per cloned graph input, then
-        per op output the class :class:`OpFactory` picks. Placement: the op
-        outputs something uses, then every graph input something reads, barred
-        or not."""
+        """Every box: an :class:`InputNode` per cloned graph input, then per op
+        output the class :class:`OpFactory` picks."""
         self._set_lifetimes()
         self._set_residency()
-        if self.fixed:
-            self._add_nodes()
-            self._add_inputs()
-        else:
-            self._add_carry_edges()
-            if clone_at_graph_boundaries():
-                self._add_clones()
-            self._add_nodes()
+        self._add_carry_edges()
+        if clone_at_graph_boundaries():
+            self._add_clones()
+        self._add_nodes()
 
     def _set_lifetimes(self) -> None:
         """Each buffer's access ticks, served reads and live interval, and the
@@ -713,13 +714,15 @@ class BuildPass:
         )
 
         self.uses_by_buffer = liveness(self.program)
-        # The joint planner counts flat, not served_reads_by_buffer: it trades
-        # core divisions for residency, and prices that trade wrong for a read
-        # repeated across a loop's trips (#7373).
+        # A solve that chooses the work division counts flat, not
+        # served_reads_by_buffer: it trades core divisions for residency, and
+        # prices that trade wrong for a read repeated across a loop's trips
+        # (#7373). With every division committed there is no such trade, and a
+        # read repeated each trip is served each trip.
         self.served_reads = (
-            served_reads_by_buffer(self.program)
-            if self.fixed
-            else flat_served_reads(self.uses_by_buffer)
+            flat_served_reads(self.uses_by_buffer)
+            if self.graph.divides_later
+            else served_reads_by_buffer(self.program)
         )
         # The handoff ticks before any drain extension: an in-place edge must
         # abut over these and over the extended ones (_in_place_edge_ok).
@@ -744,21 +747,12 @@ class BuildPass:
         """Why each buffer may not reside, if it may not.
 
         Every buffer is handed to the solver so it participates in the slicing
-        match, but participation is not residency. The joint planner *chooses*
-        each op's core division (``division_is_fixed=False``), so pre-rejecting
-        a buffer whose users disagree under the upstream-committed division
-        would be premature: the solver's ``division_pairs`` slicing gate
-        decides that instead. On the placement path the divisions are
-        committed, so a core-division mismatch between a buffer's users is
-        fatal and is checked here.
+        match, but participation is not residency. The solve weighs each op's
+        core divisions (``division_is_fixed=False``), so pre-rejecting a buffer
+        whose users disagree under the upstream-committed division would be
+        premature: the solver's ``division_pairs`` slicing gate decides that
+        instead, over the menu.
         """
-        self.ncores: dict[str, int] = {}
-        self.ncores_reasons: dict[str, str] = {}
-        self.lx_views: dict[str, Any] = {}
-        if self.fixed:
-            self.ncores, self.ncores_reasons, self.lx_views = get_ncores_for_buffers(
-                self.lowering
-            )
         # Ops whose menu offers a tiling: the solve decides their untiled-only
         # bars (``untiled_bar``) instead of the allocator.
         self.tileable = {
@@ -769,12 +763,10 @@ class BuildPass:
         self.residency_by_buf = self.planner._residency_reasons(
             self.lowering,
             list(self.mem_usage),
-            division_is_fixed=self.fixed,
+            division_is_fixed=False,
             uses_by_buffer=self.uses_by_buffer,
             served_reads=self.served_reads,
             program=self.program,
-            ncores=self.ncores if self.fixed else None,
-            ncores_reasons=self.ncores_reasons if self.fixed else None,
             drain_plans=self.drain_plans,
             tileable=self.tileable,
         )
@@ -816,11 +808,9 @@ class BuildPass:
 
     def _input_reasons(self) -> dict[str, str | None]:
         """Why each graph input something reads may not be cloned into LX, if
-        it may not: :meth:`ScratchpadAllocator._input_residency_reason`, and on
-        the placement path whether the clone can own the view its readers
-        accepted. The joint planner defers the core division to the solver,
-        since a clone can take any division for which some valid choice
-        satisfies all its children."""
+        it may not (:meth:`ScratchpadAllocator._input_residency_reason`). The
+        core division is left to the solve, since a clone can take any
+        division for which some valid choice satisfies all its children."""
         # Local import: the allocator imports this module.
         from torch_spyre._inductor.scratchpad.allocator import _mutation_target_names
 
@@ -833,7 +823,7 @@ class BuildPass:
             uses = self.uses_by_buffer.get(name, [])
             if not uses:
                 continue
-            reason = planner._input_residency_reason(
+            reasons[name] = planner._input_residency_reason(
                 lowering,
                 name,
                 uses,
@@ -841,51 +831,9 @@ class BuildPass:
                 partial_lx_reads=partial_lx_reads,
                 span=self.program.live_interval(name),
                 mutated_buffers=mutated_buffers,
-                ncores=self.ncores,
-                ncores_reasons=self.ncores_reasons,
-                division_is_fixed=self.fixed,
+                division_is_fixed=False,
             )
-            if reason is None and self.fixed:
-                # The readers accepted this view through their own loops; the
-                # clone writes it through a loop over the input's own shape.
-                failure = input_clone_view_failure(
-                    preview_input_clone(
-                        lowering,
-                        lowering.get_buffer(name),
-                        self.buffer_users[name],
-                    ),
-                    self.lx_views[name],
-                )
-                if failure is not None:
-                    reason = f"clone ownership: {failure}"
-            reasons[name] = reason
         return reasons
-
-    def _add_inputs(self) -> None:
-        """Placement: an :class:`InputNode` box per graph input something reads,
-        sized by its per-core footprint (0 when it has none, in which case its
-        reason already bars it)."""
-        for name, reason in self._input_reasons().items():
-            layout = getattr(self.lowering.get_buffer(name), "layout", None)
-            dev_layout = getattr(layout, "device_layout", None)
-            num_cores = self.ncores.get(name, -1)
-            self.boxes.append(
-                self._node(
-                    InputNode,
-                    name,
-                    0
-                    if dev_layout is None or num_cores < 1
-                    else get_device_size_in_bytes(dev_layout) // num_cores,
-                    self.uses_by_buffer[name],
-                    first_use_is_read=True,
-                    residency_reason=reason,
-                    lifetime=self.live_ranges[name],
-                    lx_view=self.lx_views.get(name),
-                    served_reads=self.served_reads.get(name, 0),
-                )
-            )
-            if reason is None:
-                self._note_last_consumer(name)
 
     def _note_last_consumer(self, input_name: str) -> None:
         # Only the op at the clone's last-use tick both reads the clone and
@@ -947,13 +895,6 @@ class BuildPass:
 
     def _add_nodes(self) -> None:
         """A box per op output, of the class :class:`OpFactory` picks."""
-        if self.fixed:
-            self.boxes.extend(
-                self._placed_node(name, info)
-                for name, info in self.mem_usage.items()
-                if self.uses_by_buffer.get(name)
-            )
-            return
         position_by_name = {op.name: index for index, op in enumerate(self.flat_ops)}
         served_reads, outputs = self.served_reads, self.graph_output_names
         readers_by_name: dict[str, list[ComputedBuffer]] = {}
@@ -969,8 +910,7 @@ class BuildPass:
                 info["size"],  # total footprint; solver divides per chosen cd
                 self.uses_by_buffer[name],
                 # An op output is a computed buffer: ``uses[0]`` is the
-                # producing write, as on the placement path. (Only an input
-                # clone sets this True.)
+                # producing write. (Only an input clone sets this True.)
                 first_use_is_read=False,
                 core_divisions=self.divisions[name],
                 residency_reason=self.residency_by_buf[name],
@@ -998,23 +938,6 @@ class BuildPass:
                 box.span_overflow_menu = self.menus[name]
             self.boxes.append(box)
 
-    def _placed_node(self, name: str, info: Mapping[str, Any]) -> Box:
-        """Placement: the box of op output ``name``, sized per core."""
-        return self._node(
-            self.factory.box_class(self.lowering.get_buffer(name)),
-            name,
-            # An unsized (-1) or core-div-mismatched (negative) entry is
-            # always barred, so its footprint is never used; clamp it so a
-            # nonsense size can never look placeable.
-            max(0, info["size_per_core"]),
-            self.uses_by_buffer[name],
-            first_use_is_read=False,
-            residency_reason=self.residency_by_buf.get(name),
-            lifetime=self.live_ranges[name],
-            lx_view=self.lx_views.get(name),
-            served_reads=self.served_reads.get(name, 0),
-        )
-
     def _set_division_menus(
         self, box: Box, op: Any, readers: Sequence[ComputedBuffer]
     ) -> None:
@@ -1035,9 +958,6 @@ class BuildPass:
         parents; and its tile facts."""
         name, op = box.name, self.op_by_name.get(box.name)
         op_inputs = [read.parent.name for read in box.reads()]
-        if self.fixed:
-            set_in_place(box, self._in_place_parents(box, op, op_inputs))
-            return
         for read in box.reads():
             read.drained = name in self.drained_accesses.get(read.parent.name, ())
         parent_proj = [read.parent.name for read in box.parents()]
@@ -1193,11 +1113,8 @@ class BuildPass:
         """The parents whose LX slot ``box`` may take in place, in order: the op
         outputs among ``op_inputs``, then each input clone ``box``'s op is the
         last reader of (the reverse-parent edge, #3212), each kept when
-        :meth:`_in_place_edge_ok`. The one in-place decision, for both planners.
-
-        On the placement path an op-output pair needs both ends allowed to
-        reside: a barred buffer has no LX slot to hand over or inherit. Only a
-        clone that may reside is listed (``last_consumer_clones``).
+        :meth:`_in_place_edge_ok`. Only a clone that may reside is listed
+        (``last_consumer_clones``).
         """
         if op is None:
             return []
@@ -1206,19 +1123,12 @@ class BuildPass:
         reads = self.planner._op_inputs_good_for_lx_inplace(op)
         if not reads:
             return []
-        reasons = self.residency_by_buf
-        outputs = (
-            []
-            if self.fixed and reasons.get(box.name) is not None
-            else [
-                parent
-                for parent in op_inputs
-                # Graph inputs and constants are no op output.
-                if parent in self.mem_usage
-                and self.uses_by_buffer.get(parent)
-                and not (self.fixed and reasons.get(parent) is not None)
-            ]
-        )
+        outputs = [
+            parent
+            for parent in op_inputs
+            # Graph inputs and constants are no op output.
+            if parent in self.mem_usage and self.uses_by_buffer.get(parent)
+        ]
         return [
             parent
             for parent in (*outputs, *self.last_consumer_clones.get(box.name, ()))
@@ -1234,11 +1144,11 @@ class BuildPass:
           lifetime loops included (so a buffer kept live across a loop never
           qualifies), both before and after the drain extension: the single
           handoff tick the solvers' in-place relaxation relies on (see
-          ``_check_in_place_relationships``);
-        - on the placement path, the same per-core footprint and no
-          core-division mismatch on ``box``. The joint solver checks those
-          against the division it chooses (``eff_size`` equality and the
-          ``division_pairs`` gate).
+          ``_check_in_place_relationships``).
+
+        The solver checks the per-core footprints and the slicing against the
+        division it chooses (``eff_size`` equality and the ``division_pairs``
+        gate).
         """
         # Multi-output ops carry a MultiOutputLayout with no device_layout.
         source = self.lowering.get_buffer(parent)
@@ -1251,14 +1161,9 @@ class BuildPass:
         ):
             return False
         # A lifetime's end is exclusive: the parent's last tick is end - 1.
-        if any(
-            ranges[parent][1] - 1 != ranges[box.name][0]
+        return all(
+            ranges[parent][1] - 1 == ranges[box.name][0]
             for ranges in (self.handoff_ranges, self.live_ranges)
-        ):
-            return False
-        return not self.fixed or (
-            box.size == self.graph.node(source).size
-            and not self.mem_usage[box.name].get("core_div_mismatch", False)
         )
 
     def _set_tile_facts(self, box: Box, op: Any) -> None:

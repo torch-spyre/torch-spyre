@@ -6,14 +6,14 @@ a finer division shrinks a buffer's per-core footprint, which changes what fits 
 changes whether the division was worth taking — so solving them separately leaves the
 interaction on the table.
 
-For the placement-only annealer (a *different* class, with its own schedule) see
-[Simulated Annealing Layout Planner](simulated_annealing_layout.md). For the surrounding
-allocator and the other solvers, see [Scratchpad Planning](scratchpad_planning.md).
+For the packer it drives see [The permutation layout packer](permutation_packer.md).
+For the surrounding allocator and the other solvers, see
+[Scratchpad Planning](scratchpad_planning.md).
 
 ## Where it sits
 
 `config.layout_solver = "simulated_annealing"` with `co_optimizing_lx_planning` routes to
-`ScratchpadAllocator(layout_planning=SAFamily, joint=True)`. The allocator builds one
+`ScratchpadAllocator(layout_planning=SAFamily)`. The allocator builds one
 node per graph buffer — carrying the candidate division menu, the
 `division_pairs` compatibility relation on its data edges, and, where it could derive them, the per-candidate
 machinery that stands in for both (`division_space` and each edge's `residency`) — and hands the list to
@@ -403,7 +403,6 @@ and resolve normally.
 
 * [Scratchpad Planning](scratchpad_planning.md) — the allocator, the other solvers, and the
   co-optimization concept
-* [Simulated Annealing Layout Planner](simulated_annealing_layout.md) — the placement-only
-  annealer and its schedule
+* [The permutation layout packer](permutation_packer.md) — the packer the annealer drives
 * [Work Division Planning](work_division_planning.md) — where the candidate core divisions come
   from

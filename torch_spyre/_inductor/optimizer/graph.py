@@ -302,9 +302,9 @@ class Box:
     # ``None`` (a buffer not built by the allocator) falls back to the flat count;
     # see :attr:`residency_reads`.
     served_reads: Optional[int] = field(default=None, compare=False)
-    # The core divisions the co-optimizing solve chooses among, each with its
-    # tiling. Empty where the division is fixed upstream (the placement path),
-    # and then the footprint is ``size``.
+    # The core divisions the solve chooses among, each with its tiling: one,
+    # the committed division, where work division was not left to the solve.
+    # Empty on a scratch footprint, whose footprint is then ``size``.
     core_divisions: list[CoreDivisionAndTiling] = field(default_factory=list)
     # This buffer's producing op's legal divisions as a space to move in --
     # ``core_divisions`` without materializing it. ``None`` where the allocator
@@ -548,7 +548,7 @@ class Box:
         """Smallest LX footprint the buffer can take, for the capacity check:
         the smallest :meth:`per_core_size` any candidate division allows. With
         no candidates there is nothing to divide by, so it falls back to
-        ``size`` (the placement-only case the CP-SAT model also dispatches on)."""
+        ``size`` (a scratch footprint, sized per core)."""
         if not self.core_divisions:
             return self.size
         return min(self.per_core_size(i) for i in range(len(self.core_divisions)))
@@ -670,10 +670,15 @@ class SpyreOptimizationGraph:
     @property
     def under_constrained(self) -> bool:
         """Whether a decision is still open, so a solve has work to do: a box
-        that has to choose among several divisions and has not, or a box that
-        nothing has placed or given a ``spill_reason`` yet."""
+        that nothing has placed or given a ``spill_reason`` yet, or, where work
+        division was left to the solve (``divides_later``), a box that has to
+        choose among several divisions and has not."""
         return any(
-            (b.chosen_division is None and len(b.core_divisions) > 1)
-            or (b.address is None and b.spill_reason is None)
+            (b.address is None and b.spill_reason is None)
+            or (
+                self.divides_later
+                and b.chosen_division is None
+                and len(b.core_divisions) > 1
+            )
             for b in self.boxes
         )

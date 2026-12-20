@@ -234,17 +234,6 @@ class EngineBindingTest(TestCase):
             if b.address is None:
                 self.assertIsNotNone(b.spill_reason)
 
-    def test_placement_mode_places_a_fixed_division_graph(self):
-        """``plan_layout`` is the family's placement mode: it places boxes whose
-        divisions are fixed and leaves a barred one out."""
-        free = box("free", 64, [0, 1])
-        barred = box("barred", 64, [0, 1], residency_reason="op not allowed")
-        out = SAFamily(graph_of([free, barred], 1 << 20)).plan_layout()
-        by_name = {b.name: b for b in out}
-        self.assertEqual(by_name["free"].address, 0)
-        self.assertIsNone(by_name["barred"].address)
-        self.assertEqual(by_name["barred"].spill_reason, "op not allowed")
-
     def test_pinned_buffers_are_never_resident(self):
         """The fixed pin gate, asserted on the returned layout.
 

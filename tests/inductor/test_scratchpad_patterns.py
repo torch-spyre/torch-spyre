@@ -31,7 +31,6 @@ from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
     best_fit,
     first_fit,
 )
-from torch_spyre._inductor.scratchpad.simulated_annealing import PlacementAnnealer
 from sog_boxes import box, edge, graph_of
 
 AVAILABLE_LX_SIZE = _lx_planning_size()
@@ -1072,18 +1071,6 @@ class TestBestFitPatterns(PatternTests, TestCase, role="solver"):
 
 class TestFirstFitPatterns(PatternTests, TestCase, role="solver"):
     place = staticmethod(first_fit)
-    expected_failures: ClassVar[frozenset[str]] = frozenset(
-        {"eviction_reallocation", "simple_eviction"}
-    )
-
-
-class TestSimulatedAnnealingPatterns(PatternTests, TestCase, role="solver"):
-    place = staticmethod(lambda graph: PlacementAnnealer(graph).plan_layout())
-    # Simulated annealing places by permutation: it assigns each buffer a
-    # single fixed address for its whole lifetime and never evicts or reallocates.
-    # The two eviction patterns require moving a buffer to HBM and back (possibly
-    # at a different address), which this abstraction cannot express -- the same
-    # limitation shared by best-fit and first-fit.
     expected_failures: ClassVar[frozenset[str]] = frozenset(
         {"eviction_reallocation", "simple_eviction"}
     )

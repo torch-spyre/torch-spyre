@@ -9080,7 +9080,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             OrToolsFamily,
         )
 
-        allocator = ScratchpadAllocator(OrToolsFamily, size=4096, joint=True)
+        allocator = ScratchpadAllocator(OrToolsFamily, size=4096)
         allocator._validated_drain_plans = {
             "carry": SimpleNamespace(storage_name="carry", collective=None)
         }
@@ -9137,28 +9137,8 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         self.assertEqual(buffers["reader"].in_place, ())
         self.assertEqual([e.parent.name for e in buffers["tail"].in_place], ["reader"])
 
-    def test_placement_build_rejects_a_stale_program(self):
-        """The placement path's build checks its program before reading uses."""
-        from torch_spyre._inductor.optimizer.builder import Builder
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-            first_fit,
-        )
-
-        ops = [_LoopOp("a"), _LoopOp("b")]
-        graph = SimpleNamespace(operations=ops, graph_input_names=[])
-        program = LoopProgram(graph.operations, input_names=())
-        ops.insert(1, _LoopOp("x"))
-        allocator = ScratchpadAllocator(None, size=4096, pin=first_fit)
-        with (
-            patch.dict(os.environ, {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
-            self.assertRaisesRegex(RuntimeError, "Builder.build_pass.*stale"),
-        ):
-            Builder().build(graph, program=program, planner=allocator)
-
     def test_build_pass_rejects_a_stale_program(self):
-        """The co-opt path's per-plan site checks its program before reading
-        uses."""
+        """The build checks its program before reading uses."""
         from torch_spyre._inductor.optimizer.builder import Builder
         from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
         from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
@@ -9169,7 +9149,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         graph = SimpleNamespace(operations=ops, graph_input_names=[])
         program = LoopProgram(graph.operations, input_names=())
         ops[0], ops[1] = ops[1], ops[0]
-        allocator = ScratchpadAllocator(OrToolsFamily, size=4096, joint=True)
+        allocator = ScratchpadAllocator(OrToolsFamily, size=4096)
         with (
             patch.dict(os.environ, {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
             self.assertRaisesRegex(RuntimeError, "Builder.build_pass.*stale"),
@@ -10298,18 +10278,15 @@ class TestHoistedInputClone(unittest.TestCase):
     @staticmethod
     def _reverse_parent_edge(live_ranges, reader):
         """Whether ``reader`` may take input clone ``x``'s slot in place: the
-        build's edge gate, with matching layouts and per-core sizes."""
+        build's edge gate, with matching layouts."""
         from torch_spyre._inductor.optimizer.builder import BuildPass
 
         layout = SimpleNamespace(device_layout=object())
         build = object.__new__(BuildPass)
-        build.fixed = True
         build.lowering = SimpleNamespace(
             get_buffer=lambda name: SimpleNamespace(layout=layout)
         )
         build.handoff_ranges = build.live_ranges = live_ranges
-        build.graph = SimpleNamespace(node=lambda op: SimpleNamespace(size=2048))
-        build.mem_usage = {reader: {}}
         child = SimpleNamespace(name=reader, size=2048)
         return build._in_place_edge_ok(child, ["x"], "x")
 

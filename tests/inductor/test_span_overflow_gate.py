@@ -971,7 +971,10 @@ def test_plan_passes_the_menus_to_the_candidates_and_the_builder():
         mock.patch.object(allocator, "_division_map", calls.divide),
         pytest.raises(StopIteration),
     ):
-        allocator.plan(SimpleNamespace(operations=[]), span_overflow_menus=menus)
+        graph = SimpleNamespace(operations=[])
+        # Work division is left to the solve, which builds the candidates.
+        pins.divide_later(pins.optimization_graph(graph), [])
+        allocator.plan(graph, span_overflow_menus=menus)
     assert calls.divide.call_args.kwargs["span_overflow_menus"] is menus
     assert calls.build.call_args.kwargs["menus"] is menus
 

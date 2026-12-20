@@ -95,18 +95,10 @@ gate thus becomes "slicing match, or a resident copy serving this edge". Under
 the fallback objective a shuffle is unpriced and would look free, so every copy
 is pinned out there.
 
-The same model also serves plain :class:`Box` objects via
-``plan_layout``, the placement mode the planner runs when every division is
-fixed. Those buffers carry no candidate divisions, so the division-dependent
-pieces -- per-core sizing, the slicing-match gate, the merge division gate and
-the parallelism and balance objectives -- simply drop out: the
-footprint is the buffer's ``size`` and the solve reduces to minimising HBM
-traffic under the 2D no-overlap with in-place reuse. Residency is then gated
-only by capacity and by the allocator's own ``residency_reason`` bars (which
-both paths honour, since that field lives on the base buffer). That
-specialisation lives on each box's variable record (``_BoxVars``), which
-branches on whether the box carries candidate divisions, so the solver methods
-below are written once against it.
+Every box carries at least one candidate division: where work division was
+not left to the solve, the one its op committed. Each box's variable record
+(``_BoxVars``) binds a one-entry menu as constants, so the solver methods below
+are written once against it.
 """
 
 from __future__ import annotations
@@ -371,17 +363,12 @@ class _BoxVars:
     ``merge_vars`` maps each in-place parent to the merge bool for that
     parent->this edge.
 
-    A box with no candidate divisions is *placement-only*: its core division
-    is fixed upstream, so its footprint is the constant size (which the 2D
-    no-overlap and capacity constraints accept wherever a var would go) and
-    there is no division to choose. Every division-aware piece below is then a
-    no-op or a fixed-size answer. A box with candidate divisions also gets the
-    variables for its chosen division (``division``), the per-core footprint
-    that division implies (``eff_size``) and its total core usage (``cores`` =
+    Every box carries candidate divisions, and gets the variables for its
+    chosen division (``division``), the per-core footprint that division
+    implies (``eff_size``) and its total core usage (``cores`` =
     ``cores_used``, including any reduction-axis split), and with them the
     slicing-match residency gate, the division gate on an in-place merge and
-    the edge-counted spill cost. Branching here is what lets ``solve`` and its
-    helpers serve both entry points unchanged.
+    the edge-counted spill cost. A one-entry menu binds them as constants.
 
     The solve works in alignment-sized units, so every offset it picks is
     aligned: ``size_units`` is the box's size in them, and every size below is
@@ -411,23 +398,20 @@ class _BoxVars:
         # offset domain [0, M-1]; the resident => offset+eff_size<=M bound is
         # added in the in-place relaxation pass.
         self.offset = m.new_int_var(0, max(0, M - 1), f"off_{b.name}")
-        # Fixed footprint -- no division to pick, so a constant stands in for
-        # the joint solver's eff_size var.
-        self.eff_size: object = self.size_units
-        # Units a copy of the full buffer moves to HBM, a constant here; the
-        # joint model makes it follow the division when an uneven tiling
-        # pads the buffer (:meth:`padded_size`).
-        self.copy_size: object = self.size_units
-        # Nothing to parallelise without candidate divisions; ``solve`` skips
-        # the parallelism step when no buffer offers a core-usage term.
+        # The per-core footprint under the chosen division: a constant or a
+        # variable, set by ``_add_division_vars``.
+        self.eff_size: object = None
+        # Units a copy of the full buffer moves to HBM: it follows the division
+        # when an uneven tiling pads the buffer (:meth:`padded_size`).
+        self.copy_size: object = None
+        # Total cores under the chosen division, set by ``_add_division_vars``.
         self.cores: Any = None
         self.merge_vars = {
             edge.parent: m.new_bool_var(f"merge_{edge.parent.name}_{b.name}")
             for edge in b.in_place
         }
         self.core_cost: Any = None
-        # Relayout state (populated only by the joint model; kept here so
-        # every solver method can iterate uniformly). Per parent this buffer
+        # Relayout state. Per parent this buffer
         # could read through a relayout copy: the (served literal, copy record)
         # pairs minted in constrain_residency. A served literal means "this
         # consumer reads the parent from that copy", which pins the division
@@ -480,8 +464,7 @@ class _BoxVars:
         # ``_add_lifetime_ends`` when a tiled op reads it: a clone hoisted to
         # the nest entry is written before the nest's first op.
         self.start: Optional[cp_model.IntVar] = None
-        if b.core_divisions:
-            self._add_division_vars()
+        self._add_division_vars()
 
     def _add_division_vars(self) -> None:
         b = self.box
@@ -635,10 +618,10 @@ class _BoxVars:
                 size = ceil_div(size * padded, device)
         return size
 
-    # -- producer/consumer edges (none when the division is fixed) --
+    # -- producer/consumer edges --
     @property
     def parents(self) -> list[DataEdge]:
-        return self.box.parents() if self.box.core_divisions else []
+        return self.box.parents()
 
     # ------------------------------ residency ------------------------------
     def spill_cost(self) -> int:
@@ -646,20 +629,13 @@ class _BoxVars:
         residency would have served from LX plus the producer's write, which
         residency turns into a free LX write. A graph input has no producer write
         to save; a graph output's write-out is unavoidable either way, so it too
-        cancels. Both cases are exactly ``boundary != Intermediate`` -- for a
-        box with no candidate divisions, whose boundary the placement path
-        does not track, ``first_use_is_read`` marks the same distinction for
-        inputs.
+        cancels. Both cases are exactly ``boundary != Intermediate``.
 
         The reads residency serves are ``residency_reads``: each read once per
         time it is transferred over its loop nest, without an input's clone-in,
         which pinning cannot avoid."""
         b = self.box
-        is_intermediate = (
-            b.boundary == BufferType.Intermediate
-            if b.core_divisions
-            else not b.first_use_is_read
-        )
+        is_intermediate = b.boundary == BufferType.Intermediate
         reads_served = b.residency_reads
         # TODO(#7242): a spilled K-tiled partial result is written once per
         # trip, ``T`` times, but this prices one write. So under the ladder a K
@@ -669,8 +645,7 @@ class _BoxVars:
     def constrain_residency(self, model, kids, bufs, copies) -> None:
         """Slicing-consistency gate: a resident box's division must match
         *every* consumer's division under the edges' ``division_pairs``, or
-        the consumer must read it through a resident relayout copy. A
-        placement-only box may always reside, so it has no gate.
+        the consumer must read it through a resident relayout copy.
 
         ``via_full`` exempts a consumer that reads this box's copied-out
         full buffer: that buffer is in HBM, so the consumer puts no demand on
@@ -693,8 +668,6 @@ class _BoxVars:
         "match or served". The served literals are recorded on the consumer
         (``relayout_reads``) for extraction and on the copy's tally for the
         "a resident copy serves someone" constraint."""
-        if not self.box.core_divisions:
-            return
         for child, compatible in kids:
             child_w = bufs[child]
             served: list = []
@@ -739,12 +712,7 @@ class _BoxVars:
         """An active merge means the child reuses the parent's exact per-core
         storage, so their chosen divisions must have equal per-core footprints
         and must induce the same per-core slicing of that storage (the
-        in-place edge's ``division_pairs``; no pairs => merge forbidden).
-        Nothing extra when the division is fixed:
-        ``_check_in_place_relationships`` already checks the child fits in the
-        parent's slot."""
-        if not self.box.core_divisions:
-            return
+        in-place edge's ``division_pairs``; no pairs => merge forbidden)."""
         model.add(self.eff_size == parent.eff_size).OnlyEnforceIf(edge)
         read = next(e for e in self.box.in_place if e.parent is parent.box)
         _gate_divisions(
@@ -757,8 +725,6 @@ class _BoxVars:
 
     # ------------------------------- extract -------------------------------
     def footprint(self, solver: "cp_model.CpSolver") -> int:
-        if not self.box.core_divisions:
-            return self.size_units
         return self.per_core_size(solver.Value(self.division))
 
     def decision_variables(self) -> list:
@@ -766,8 +732,7 @@ class _BoxVars:
         left out: no objective prices an address, so every legal shift of a
         resident box would read as a tie."""
         served = [lit for reads in self.relayout_reads.values() for lit, _ in reads]
-        division = [self.division] if self.box.core_divisions else []
-        return [self.in_buffer, *self.merge_vars.values(), *served, *division]
+        return [self.in_buffer, *self.merge_vars.values(), *served, self.division]
 
 
 @dataclass
@@ -841,7 +806,7 @@ class OrToolsFamily:
         # ``off_expression_ns``).
         self._off_expression: dict[str, float] = {}
         # The solver works in alignment-sized units so every offset it picks is
-        # automatically aligned; plan_layout scales sizes/offsets in and out.
+        # automatically aligned; the solve scales sizes/offsets in and out.
         self._capacity_units = self.limit // self.alignment
         self._time_limit_seconds = (
             config.cpsat_time_limit_seconds
@@ -858,18 +823,6 @@ class OrToolsFamily:
     def score_ns(self) -> Optional[float]:
         """None: this engine minimizes ``cost_expr`` itself."""
         return None
-
-    def plan_layout(self) -> list[Box]:
-        """Place buffers on their already-fixed core divisions (placement-only).
-
-        Same model as :meth:`plan_layout_and_core_divisions` minus the joint
-        division choice: each buffer's footprint is its ``size``, so there is no
-        slicing gate on residency and no parallelism step -- the solve reduces
-        to minimising HBM traffic under the 2D no-overlap with in-place reuse.
-        Dispatch is per buffer and keys on whether it carries candidate
-        divisions, so a box with an empty candidate list is placed here rather
-        than divided."""
-        return self._plan(None)
 
     def plan_layout_and_core_divisions(self) -> list[Box]:
         """Jointly choose each buffer's core division and its LX placement.
@@ -1009,8 +962,6 @@ class OrToolsFamily:
         buffer_map = {}
         for t in tensors.values():
             sym_map[Sym.is_lx(t.name).name] = t.in_buffer
-            if not t.box.core_divisions:
-                continue
             # The division index itself, and the record behind it for the
             # KroneckerDelta lowering (a table over candidates, e.g. the
             # relayout price, selects by identity rather than by split shape).
@@ -1145,7 +1096,7 @@ class OrToolsFamily:
         a no-op.
         """
         UNTILED_ID = 0
-        divided = {box: sb for box, sb in tensors.items() if box.core_divisions}
+        divided = dict(tensors)
         # Tiled nests take ids from 1; 0 is the untiled nest.
         nest_ids: dict[tuple[int, ...], int] = {}
         for sb in divided.values():
@@ -1182,9 +1133,8 @@ class OrToolsFamily:
             unshareable = box.boundary == BufferType.Output
             seg = groups.segment.get(box)
             for child, pairs in _op_readers(children_of, box):
-                # A consumer with no divisions of its own (placement-only), or
-                # one an untileable op separates from this buffer, can never
-                # share its nest, so reading it is always a cut.
+                # A consumer an untileable op separates from this buffer can
+                # never share its nest, so reading it is always a cut.
                 if seg is None or groups.segment.get(child) != seg:
                     unshareable = True
                     if seg is not None:
@@ -1747,10 +1697,7 @@ class OrToolsFamily:
         # subset-sum domain work that let it consume the budget, and without it
         # the LNS workers on a priced model can run out of memory. The copy-count
         # threshold remains as an opt-in escape hatch (off by default).
-        free_copies = sum(
-            copy_w.source is not None and bool(copy_w.source.box.core_divisions)
-            for copy_w in copies.values()
-        )
+        free_copies = sum(copy_w.source is not None for copy_w in copies.values())
         max_copies = config.lx_solver_relayout_presolve_max_copies
         if max_copies > 0 and free_copies > max_copies:
             solver.parameters.cp_model_presolve = False
@@ -1859,7 +1806,7 @@ class OrToolsFamily:
                 # count) so no later stage can trade a spill for its own metric.
                 # Rounding avoids loss of precision as the objective is a
                 # sum/product of ints.
-                if cut_terms or any(sb.cores is not None for sb in tensors.values()):
+                if cut_terms or tensors:
                     model.add(sum(hbm_terms) <= round(solver.ObjectiveValue()))
 
             # -- 2. cut count ---------------------------------------------------
@@ -1874,17 +1821,11 @@ class OrToolsFamily:
                 )
 
             # -- 3. parallelism, then 4. division shape -------------------------
-            # Placement-only buffers have no division to choose and so contribute
-            # no term; with none at all there is nothing to rank, so we skip the
-            # re-solve and the extract below reads the assignment the last solve
-            # still holds.
-            core_terms = [sb.cores for sb in tensors.values() if sb.cores is not None]
-            # A core_cost term exists for exactly the same buffers as a core term
-            # (both are set only on division-carrying buffers), so stage 4 runs
-            # whenever stage 3 does.
-            core_cost_terms = [
-                sb.core_cost for sb in tensors.values() if sb.core_cost is not None
-            ]
+            # Every buffer contributes a term; with none at all there is
+            # nothing to rank, so we skip the re-solve and the extract below
+            # reads the assignment the last solve still holds.
+            core_terms = [sb.cores for sb in tensors.values()]
+            core_cost_terms = [sb.core_cost for sb in tensors.values()]
             if core_terms:
                 if cut_terms:
                     model.add(sum(cut_terms) <= cuts)
@@ -1991,10 +1932,10 @@ class OrToolsFamily:
         price already discourages it, this makes it infeasible). The consumer
         side -- reading the copy pins the division pair and requires the copy
         resident -- lives in ``constrain_residency``. A copy whose source is not
-        in this solve, or has no division to choose, can never fire."""
+        in this solve can never fire."""
         for copy_w in copies.values():
             source = copy_w.source
-            if source is None or not source.box.core_divisions:
+            if source is None:
                 model.add(copy_w.in_buffer == 0)
                 continue
             model.add_implication(copy_w.in_buffer, source.in_buffer)
@@ -2087,10 +2028,8 @@ class OrToolsFamily:
         placement is correctly forbidden, exactly as the pairwise encoding did.
 
         It is the *child* that gives up the tick, never the parent: the parent's
-        rectangle has to keep covering the handoff tick at full footprint. The
-        child may be smaller than its parent (the placement-only model only
-        requires ``child.size <= parent.size``), and the bytes above the child
-        are still holding parent data that is read on that tick, so they are not
+        rectangle has to keep covering the handoff tick at full footprint: its
+        bytes still hold parent data that is read on that tick, so they are not
         free for a third buffer. Shortening the parent instead would expose them
         -- and a parent whose whole lifetime is that one tick would drop out of
         the propagator entirely, exposing its full slot.
@@ -2167,8 +2106,7 @@ class OrToolsFamily:
     def _get_children(self, bufs: dict[Box, _BoxVars]) -> _Children:
         """parent -> list of (child, match_pairs), where ``match_pairs`` is the
         edge's ``division_pairs`` (empty when the edge has no compatible
-        division). The child's ``parents`` define the edges; a placement-only
-        box declares none, so the map is empty there."""
+        division). The child's ``parents`` define the edges."""
         children_of: _Children = {}
         for box, sb in bufs.items():
             for edge in sb.parents:
@@ -2187,9 +2125,8 @@ class OrToolsFamily:
     ) -> None:
         """Pin out every buffer ``forced`` non-resident (decided declaratively by
         ``SpyreOptimizationGraph.record_exclusions``) and install the per-buffer residency
-        gate. In the joint model that gate is the slicing match, driven entirely
-        by the precomputed ``division_pairs``; placement-only buffers
-        have no gate.
+        gate. That gate is the slicing match, driven entirely by the
+        precomputed ``division_pairs``.
 
         A buffer with an ``untiled_bar`` resides only tiled; one the model
         cannot tile (no ``nest_end``) stays out."""
@@ -2287,15 +2224,14 @@ class OrToolsFamily:
             }
 
         for box, sb in bufs.items():
-            if box.core_divisions:
-                box.chosen_division = solver.Value(sb.division)
+            box.chosen_division = solver.Value(sb.division)
             box.address = None if box in spilled else offsets[box] * self.alignment
 
         # Read back the relayouts: a consumer whose served literal is set reads
         # its parent from that copy, under the division pair the literal
         # pinned. Recorded on the consumer's read of the parent with the copy's
         # FINAL address (after the justify slide), in bytes, for the commit
-        # path. A box with core divisions drops what an earlier solve recorded.
+        # path. Each box drops what an earlier solve recorded.
         chosen: list[tuple[DataEdge, ChosenRelayout]] = []
         for box, sb in bufs.items():
             for source, reads in sb.relayout_reads.items():
@@ -2328,9 +2264,8 @@ class OrToolsFamily:
                     )
                 )
         for box in bufs:
-            if box.core_divisions:
-                for read in box.reads():
-                    read.chosen_relayout = None
+            for read in box.reads():
+                read.chosen_relayout = None
         for read, relayout in chosen:
             read.chosen_relayout = relayout
 

@@ -128,12 +128,12 @@ def validated_drain_plans(
 ) -> dict[str, DrainPlan]:
     """The validated post-loop materialization plan for every eligible carry.
 
-    Returns ``{}`` unless boundary cloning is on and the joint path (which can
-    choose the update's division) is running; the placement path keeps today's
-    refusal.  A storage is planned only if every predicate holds, and any
-    failure means that storage is simply absent from the plan -- every consumer
-    then keeps today's behavior (the carry stays in HBM and no clone is ever
-    created):
+    Returns ``{}`` unless boundary cloning is on and work division was left to
+    the solve (which can choose the update's division); where every division is
+    committed (``division_is_fixed``) the carry keeps today's refusal.  A
+    storage is planned only if every predicate holds, and any failure means
+    that storage is simply absent from the plan -- every consumer then keeps
+    today's behavior (the carry stays in HBM and no clone is ever created):
 
     P1  boundary cloning is enabled;
     P2a (graph output) exactly one ``graph.graph_outputs`` entry names the

@@ -503,19 +503,18 @@ bundle_symbolic_args: bool = os.environ.get("BUNDLE_SYMBOLIC_ARGS", "1") == "1"
 sdsc_cache: bool = os.environ.get("SPYRE_INDUCTOR_SDSC_CACHE", "1") == "1"
 
 # How LX planning (scratchpad.allocator) decides placement. Options:
-#  "bestfit":      the best_fit placement routine,
-#  "firstfit":     the first_fit placement routine,
-#  "simulated_annealing":  SAFamily, the work-division + LX-placement annealer
-#              (placement-only, it anneals the order of the fixed-division
-#              boxes),
+#  "bestfit":      the best_fit greedy placement routine (optimizer.greedy),
+#  "firstfit":     the first_fit greedy placement routine,
+#  "simulated_annealing":  SAFamily, the work-division + LX-placement annealer,
 #  "cpsat":    OrToolsFamily (OR-Tools CP-SAT joint core-division +
 #              LX placement, minimizing HBM transfer traffic) (default).
 #
-# For "cpsat" and "simulated_annealing" the value names a solver *family* whose
-# joint-ness is selected by ``co_optimizing_lx_planning``; the placement
-# routines cannot co-optimize (see ``co_optimizing_lx_planning`` below). The
-# joint "simulated_annealing" solver's search effort is set by
-# ``sa_coopt_restarts`` and ``sa_coopt_steps_per_buffer`` below.
+# For "cpsat" and "simulated_annealing" the value names a solver *family*; with
+# ``co_optimizing_lx_planning`` off it solves over the divisions committed
+# before planning. The greedy routines cannot co-optimize (see
+# ``co_optimizing_lx_planning`` below). The "simulated_annealing" solver's
+# search effort is set by ``sa_coopt_restarts`` and
+# ``sa_coopt_steps_per_buffer`` below.
 
 layout_solver: Literal["bestfit", "firstfit", "cpsat", "simulated_annealing"] = (
     os.environ.get("LAYOUT_SOLVER", "cpsat")  # type: ignore[assignment]

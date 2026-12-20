@@ -293,7 +293,8 @@ class TestApplyPlanStages(TestCase):
             stack.enter_context(
                 mock.patch.object(apply_plan_module, "_spill_reasons", return_value={})
             )
-            # A joint solve, so the post-solve region runs every step.
+            # A solve that chose the divisions, so the post-solve region runs
+            # every step.
             stack.enter_context(
                 mock.patch.object(
                     apply_plan_module, "_chose_divisions", return_value=True

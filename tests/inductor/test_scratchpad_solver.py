@@ -52,6 +52,7 @@ from torch_spyre._inductor.optimizer.cost import (
     planner_tiling_tiebreak,
 )
 from torch_spyre._inductor.optimizer.graph import Box, BufferType
+from torch_spyre._inductor.optimizer.pins import divide_later
 from torch_spyre._inductor.optimizer.tiling import (
     CoreDivisionAndTiling,
     TileAxis,
@@ -83,7 +84,6 @@ from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
     best_fit,
     first_fit,
 )
-from torch_spyre._inductor.scratchpad.simulated_annealing import PlacementAnnealer
 from torch_spyre._inductor.scratchpad.sa_cooptimizer import SAFamily
 from torch_spyre._inductor.optimizer.symbols import Sym
 
@@ -151,18 +151,20 @@ class TestAllocatorSpillReasons(TestCase):
 
     def test_an_op_the_solve_never_saw_is_named_only_after_a_joint_solve(self):
         # A tiled op is in the graph and "copy" has no box. Only a solve that
-        # chose divisions can have added it; a placement-only solve plans a
-        # graph tiled before its build, and names nothing it did not plan.
+        # chose divisions can have added it; a graph whose divisions were all
+        # committed was tiled before its build, and names nothing it did not
+        # plan.
         tiled = types.SimpleNamespace(name="tiled")
         setattr(tiled, JOINT_TILING_AND_DIVISION_ATTR, True)
         lowering = types.SimpleNamespace(
             operations=[tiled, types.SimpleNamespace(name="copy")]
         )
-        placed = box("tiled", 64, [0, 1])
-        self.assertEqual(_spill_reasons(graph_of([placed], 128), lowering), {})
-        chosen = box("tiled", 64, [0, 1], core_divisions=[CoreDivisionAndTiling()])
+        committed = graph_of([box("tiled", 64, [0, 1])], 128)
+        self.assertEqual(_spill_reasons(committed, lowering), {})
+        chosen = graph_of([box("tiled", 64, [0, 1])], 128)
+        divide_later(chosen, [])
         self.assertEqual(
-            _spill_reasons(graph_of([chosen], 128), lowering),
+            _spill_reasons(chosen, lowering),
             {"copy": "added by coarse tiling"},
         )
 
@@ -332,7 +334,7 @@ def _relayout_candidate_costs(place_parent_in_body):
     )
     program = LoopProgram(tree, input_names=())
     division = CoreDivisionAndTiling(splits={sympy.Symbol("m"): 8})
-    allocator = ScratchpadAllocator(SAFamily, size=2**20, joint=True)
+    allocator = ScratchpadAllocator(SAFamily, size=2**20)
     patches = {
         "solver_relayout_edge_context": lambda *a, **kw: (None,) * 6,
         "prefix_lx_contraction_axis": lambda *a: None,
@@ -591,24 +593,19 @@ def _assert_legal_layout(test, result, size, alignment):
 
 
 class BaseLayoutSolverTests:
-    #: The family whose placement mode the suite drives (:meth:`place`).
-    solver_class: type = None  # type: ignore[assignment]
-    #: A placement routine (``first_fit``, ``best_fit``) driven instead.
+    #: The fit routine (``first_fit``, ``best_fit``) the suite drives.
     routine = None
 
     def place(self, graph):
         """Place ``graph``'s boxes, every division fixed; return them."""
-        if self.routine is not None:
-            return self.routine(graph)
-        return self.solver_class(graph).plan_layout()
+        return self.routine(graph)
 
     def make_buffer(self, name, size, uses, in_place_of=(), **kwargs):
         """Build the buffer flavour the solver under test consumes, allowed to
         take each of ``in_place_of``'s slots in place.
 
-        The placement-only solvers (first-fit/best-fit) read only the
-        fields on :class:`Box`, so the base suite constructs
-        those. :class:`JointDivisionSolverTests` overrides this to emit
+        The fit routines (first-fit/best-fit) read only the fields on
+        :class:`Box`, so the base suite constructs those. :class:`JointDivisionSolverTests` overrides this to emit
         boxes carrying whole-buffer divisions, since the
         joint solver requires enumerated core divisions on every buffer.
         """
@@ -1104,9 +1101,7 @@ connect(bufs[0], bufs[2])
 connect(bufs[1], bufs[2])
 set_in_place(bufs[2], ["pA", "pB"])
 graph = SpyreOptimizationGraph(bufs, 10_000, replace(SPYRE_V1, alignment=1))
-placed = placement(graph)
-if hasattr(placed, "plan_layout"):
-    placed.plan_layout()
+placement(graph)
 print("RESULT " + json.dumps({{x.name: x.address for x in bufs}}))
 """
 
@@ -1229,7 +1224,7 @@ class ScoreOrderingTests:
 
     def test_inplace_parent_choice_is_hashseed_independent(self):
         """Placement must not depend on PYTHONHASHSEED (set-iteration order)."""
-        placement = self.routine or self.solver_class
+        placement = self.routine
         results = _run_determinism_snippets(placement.__name__, placement.__module__)
         base = results[0]
         for hashseed, result in zip(_DETERMINISM_HASHSEEDS, results):
@@ -1259,11 +1254,10 @@ def _assert_legal_packing(test, result, expected_addresses, size, alignment):
     the gap heuristics' answer.
 
     The solver is a satisfiability search, so it returns some legal packing, not
-    the specific addresses first-fit/best-fit pick. Shared by both CP-SAT entry
-    points: the joint suite and the placement-only suite check the same
-    invariants (aligned, within capacity, no overlap between live buffers) plus
-    "places at least as many buffers as the heuristic", which holds because the
-    solver minimises HBM traffic.
+    the specific addresses first-fit/best-fit pick. It checks the invariants
+    (aligned, within capacity, no overlap between live buffers) plus "places at
+    least as many buffers as the heuristic", which holds because the solver
+    minimises HBM traffic.
     """
     placed = [b for b in result if b.address is not None]
     # Aligned, within capacity, and no address shared between buffers live at a
@@ -1300,7 +1294,7 @@ class JointDivisionSolverTests(BaseLayoutSolverTests):
     heuristic rather than asserting exact addresses.
     """
 
-    # Narrower than the base suite's: these tests drive the joint entry point.
+    #: The family whose entry point the suite drives.
     solver_class: type = None  # type: ignore[assignment]
 
     def make_buffer(self, name, size, uses, in_place_of=(), **kwargs):
@@ -2441,119 +2435,6 @@ class TestCpSatDivisionGate(TestCase):
 
 
 @unittest.skipUnless(_HAS_ORTOOLS, "cpsat placement unit tests need ortools")
-class TestCpSatPlacementOnly(BaseLayoutSolverTests, TestCase):
-    """CP-SAT driven through ``plan_layout`` on plain boxes.
-
-    This is the placement-only contract: the core division is already fixed
-    upstream, so the footprint is just ``size`` and the division-dependent parts
-    of the model drop out. Unlike the joint path there is no *slicing* gate --
-    a buffer needs no consumer edge to reside -- so the base suite's buffers
-    need no synthetic sink; the allocator's ``residency_reason`` bars still
-    apply on both paths. ``make_buffer`` is inherited from
-    :class:`BaseLayoutSolverTests`, so every shared test below runs against
-    plain buffers; only ``check_result`` is relaxed, because CP-SAT returns a
-    valid packing rather than the gap heuristics' exact addresses.
-    """
-
-    solver_class = OrToolsFamily
-
-    def solve(self, buffers, size=LARGE_SIZE, alignment=1):
-        if not buffers:
-            return []
-        if size // alignment < 1:
-            # Below one alignment unit the unit-scaled capacity rounds to zero
-            # and the solver cannot represent any placement.
-            return buffers
-        self.last_solver = self.solver_class(graph_of(buffers, size, alignment))
-        result = self.last_solver.plan_layout()
-        _assert_legal_layout(self, result, size, alignment)
-        return result
-
-    def check_result(self, result, expected_addresses, size, alignment):
-        _assert_legal_packing(self, result, expected_addresses, size, alignment)
-
-    def test_consumerless_buffer_still_resides(self):
-        # The joint path force-spills a buffer no one reads from LX (the slicing
-        # gate needs a consumer to match against). Placement-only has no such
-        # gate, so the same buffer resides. This is the behavioural difference
-        # between the two entry points.
-        solver = self.solver_class(graph_of([box("solo", 40, [0, 1])], 256, 1))
-        (buf,) = solver.plan_layout()
-        self.assertIsNotNone(buf.address)
-        self.assertIsNone(buf.spill_reason)
-
-    def test_spilled_buffer_records_reason(self):
-        # A buffer larger than capacity is pinned out up front and carries the
-        # capacity cause; the one that fits resides with no reason.
-        small = box("small", 40, [0, 1])
-        huge = box("huge", 4000, [0, 1])
-        solver = self.solver_class(graph_of([small, huge], 256, 1))
-        result = {b.name: b for b in solver.plan_layout()}
-        self.assertIsNone(result["huge"].address)
-        self.assertIn("capacity", result["huge"].spill_reason)
-        self.assertIsNotNone(result["small"].address)
-        self.assertIsNone(result["small"].spill_reason)
-
-    def test_allocator_residency_reason_is_honoured(self):
-        # The allocator's hard bars (e.g. the restickify cross-frame barrier)
-        # ride on the buffer itself, so the placement-only path force-spills the
-        # buffer up front and surfaces the allocator's reason verbatim -- the
-        # same treatment the joint path gives it.
-        barred = box(
-            "barred",
-            40,
-            [0, 1],
-            residency_reason="read by restickify (cross-frame barrier)",
-        )
-        free = box("free", 40, [0, 1])
-        solver = self.solver_class(graph_of([barred, free], 256, 1))
-        result = {b.name: b for b in solver.plan_layout()}
-        self.assertIsNone(result["barred"].address)
-        self.assertEqual(
-            result["barred"].spill_reason, "read by restickify (cross-frame barrier)"
-        )
-        self.assertIsNotNone(result["free"].address)
-
-    def test_inplace_child_shares_parent_address(self):
-        # In-place reuse is a placement-model feature (the merge relaxation of
-        # no-overlap), not a division feature, so it must still fire when there
-        # is no division to choose. Capacity fits only one of the two.
-        parent = box("parent", 100, [0, 1])
-        child = in_place(box("child", 100, [1, 2]), parent)
-        result = {b.name: b for b in self.solve([parent, child], size=150)}
-        self.assertIsNotNone(result["parent"].address)
-        self.assertEqual(result["parent"].address, result["child"].address)
-
-    def test_core_division_buffer_without_divisions_is_placement_only(self):
-        # ``_BoxVars`` dispatches on *having candidate divisions*:
-        # a box with an empty candidate list has nothing to
-        # choose, so plan_layout treats it as placement-only instead of
-        # tripping the joint path's enumeration assert.
-        (buf,) = self.solve([box("x", 40, [0, 1])], size=256)
-        self.assertIsNotNone(buf.address)
-
-    def test_encode_mints_the_variables_box_by_box_in_graph_order(self):
-        # CP-SAT's search follows the model's variable order, so the model
-        # keeps the order the solver has always minted: box by box in graph
-        # order, each its residency, its offset, then its in-place merges.
-        parent = box("parent", 100, [0, 1])
-        child = in_place(box("child", 100, [1, 2]), parent)
-        encoded = OrToolsFamily(graph_of([parent, child], 150, 1)).encode()
-        names = [v.name for v in encoded.cp.Proto().variables]
-        self.assertEqual(
-            names[:5],
-            [
-                "in_buffer_parent",
-                "off_parent",
-                "in_buffer_child",
-                "off_child",
-                "merge_parent_child",
-            ],
-        )
-        self.assertEqual(list(encoded.vars), [parent, child])
-
-
-@unittest.skipUnless(_HAS_ORTOOLS, "cpsat placement unit tests need ortools")
 class SolveStatsTest(TestCase):
     """``OrToolsFamily.last_solve_stats``: what the solve cost and returned.
 
@@ -2855,14 +2736,14 @@ class UniquenessCheckTest(TestCase):
 
 
 class TestCpSatUnallocatedReads(TestCase):
-    """Device-free coverage of the CP-SAT objective/residency gate for the
-    placement-only path.
+    """Device-free coverage of the CP-SAT objective/residency gate for
+    committed divisions.
 
-    A caller may hand the solver single-fixed-division buffers (the
-    placement-only path: each buffer's only ``CoreDivisionAndTiling`` is the
-    division the upstream passes already committed, so the solver cannot
-    re-divide -- it only places) and record reads by consumers outside the candidate set
-    (filtered-out ops, graph outputs) as ``unallocated_reads``. These check that
+    A caller may hand the solver single-fixed-division buffers (each buffer's
+    only ``CoreDivisionAndTiling`` is the division the upstream passes already
+    committed, so the solver cannot re-divide -- it only places) and record
+    reads by consumers outside the candidate set (filtered-out ops, graph
+    outputs) as ``unallocated_reads``. These check that
     such a read is enough to pin a buffer that has no candidate children, that a
     truly-unread buffer is still forced out, that an ordinary parent edge pins,
     and -- when each edge's match is derived from the two ops' fixed divisions
@@ -2920,22 +2801,6 @@ class TestCpSatUnallocatedReads(TestCase):
             [b0, self._mk("b1", [1, 2], parents=[b0], matches={"b0": []})]
         )
         self.assertNotIn("b0", pinned)
-
-
-class TestPlacementAnnealer(ScoreOrderingTests, BaseLayoutSolverTests, TestCase):
-    solver_class = PlacementAnnealer
-
-    def test_largest_buffer_evicted_when_full(self):
-        # unlike other solvers, simulated annealing finds the optimal solution
-        self.verify_layout(
-            [
-                box("a", 10, [0, 3]),
-                box("b", 20, [0, 3]),
-                box("c", 30, [0, 3]),
-            ],
-            [None, 0, 20],
-            size=50,
-        )
 
 
 class TestTopologicalSort(TestCase):

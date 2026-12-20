@@ -81,23 +81,20 @@ from torch_spyre._inductor.optimizer.hardware import Hardware, SPYRE_V1
 from torch_spyre._inductor.optimizer.pins import (
     built_graph,
     decide_division,
+    optimization_graph,
 )
 from torch_spyre._inductor.scratchpad.plan_solver import (
     cost_expr_record,
     InfeasiblePlan,
     SolveError,
 )
+from torch_spyre._inductor.optimizer.greedy import best_fit, first_fit
 from torch_spyre._inductor.optimizer.steps import Relayout
 from torch_spyre._inductor.optimizer.tiling import (
     CoreDivisionAndTiling,
     TileSpec,
 )
 from torch_spyre._inductor.scratchpad.residency_rules import buffer_residency_reason
-from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-    best_fit,
-    first_fit,
-    note_no_room,
-)
 from torch_spyre._inductor.scratchpad.sa_cooptimizer import SAFamily
 from torch_spyre._inductor.scratchpad.utils import (
     round_up_to_alignment,
@@ -212,8 +209,13 @@ if TYPE_CHECKING:
 
 #: A solver family: the engine that solves what the pins leave open.
 Family: TypeAlias = "type[OrToolsFamily] | type[SAFamily]"
-#: A placement routine that pins every address it can on the graph.
-Pin = Callable[[SpyreOptimizationGraph], list[Box]]
+#: A greedy placement routine (:mod:`torch_spyre._inductor.optimizer.greedy`):
+#: it decides every box of the graph of a lowering, whose loops the program
+#: describes, for the allocator, leaving nothing to a family.
+Pin = Callable[
+    [SpyreOptimizationGraph, GraphLowering, LoopProgram, "ScratchpadAllocator"],
+    None,
+]
 
 logger = get_inductor_logger("scratchpad.allocator")
 
@@ -1147,11 +1149,8 @@ def _is_long_topk(op: Any) -> bool:
 
 @_time_hooks
 class ScratchpadAllocator:
-    """Plans LX scratchpad residency: placement with every work division fixed,
-    or (``joint``) placement and the work division together."""
-
-    joint: bool = False
-    _tilings_from_menu: bool = False
+    """Plans LX scratchpad residency, and the work division left to the solve:
+    a greedy placement routine decides every box, or a family solves."""
 
     def __init__(
         self,
@@ -1161,7 +1160,6 @@ class ScratchpadAllocator:
         post_optimization_passes: list[ScratchpadOptimizationPass] | None = None,
         *,
         pin: Optional[Pin] = None,
-        joint: bool = False,
     ):
         """Configure the allocator with a solver family, a pin and graph passes.
 
@@ -1176,26 +1174,22 @@ class ScratchpadAllocator:
                 Defaults to no passes.
             post_optimization_passes: Graph passes applied after layout planning.
                 Defaults to no passes.
-            pin: Placement routine (:func:`first_fit`, :func:`best_fit`) that
-                pins every address it can before any solve.
-            joint: Plan the work division with the placement: the family's
-                joint entry point, ``plan_layout_and_core_divisions``, over the
-                co-optimization graph (:class:`Builder`). Needs a family.
+            pin: Greedy placement routine (:func:`first_fit`,
+                :func:`best_fit`) that decides every box before any solve.
         """
         self.pre_optimization_passes = pre_optimization_passes or []
         self.post_optimization_passes = post_optimization_passes or []
         self.layout_planning = layout_planning
         self.pin = pin
         self.size = size
-        self.joint = joint
-        if joint:
-            assert layout_planning is not None, "a joint plan needs a family"
-            self._tilings_from_menu = not layout_planning.generates_divisions()
+        self._tilings_from_menu = (
+            layout_planning is not None and not layout_planning.generates_divisions()
+        )
         # Validated post-loop materialization plans, computed once per solve by
-        # the joint allocator's _prepare_buffers and retained through the
-        # residency gate, the lifetime extension and the builder, which hands
-        # each to its storage's box (``Box.drain``) for the push.  The
-        # placement path leaves this empty, which is its pre-change behavior.
+        # _prepare_buffers and retained through the residency gate, the
+        # lifetime extension and the builder, which hands each to its
+        # storage's box (``Box.drain``) for the push.  Empty where every work
+        # division is committed.
         self._validated_drain_plans: dict[str, DrainPlan] = {}
 
     def _build_solver(self, graph: SpyreOptimizationGraph) -> Any:
@@ -1212,11 +1206,11 @@ class ScratchpadAllocator:
         """Run pre-passes, assign LX addresses to eligible buffers, then run post-passes.
 
         The skeleton is pre-passes -> build the graph -> pin -> solve what is
-        left open -> :func:`apply_plan` -> post-passes. ``_prepare_buffers`` and
-        ``_solve`` build the placement or the joint graph and call the family's
-        matching entry point. :func:`apply_plan` writes whatever the solve
-        decided -- tilings, divisions, relayouts, LX views and addresses -- into
-        the graph.
+        left open -> :func:`apply_plan` -> post-passes. ``_prepare_buffers``
+        builds the graph; a greedy placement routine (``pin``) decides every
+        box of it, or ``_solve`` runs the family. :func:`apply_plan` writes
+        whatever was decided -- tilings, divisions, relayouts, LX views and
+        addresses -- into the graph.
 
         Args:
             graph: Lowered graph whose buffers will be assigned LX scratchpad
@@ -1244,11 +1238,13 @@ class ScratchpadAllocator:
             span_overflow_menus=span_overflow_menus,
         )
         if self.pin is not None:
-            self.pin(buffers)
-        # A joint solve also runs when the pin left nothing open, if the cost
-        # is being dumped: the dump has one record per joint solve, an empty
+            self.pin(buffers, graph, program, self)
+        # A family solve also runs when nothing is left open, if the cost is
+        # being dumped: the dump has one record per family solve, an empty
         # graph's included, and its reader pairs records to kernels by position.
-        if buffers.under_constrained or (self.joint and config.dump_cost_expr_file):
+        if buffers.under_constrained or (
+            self.layout_planning is not None and config.dump_cost_expr_file
+        ):
             self._solve(self._build_solver(buffers), graph)
         apply_plan(buffers, graph)
         self._run_passes(self.post_optimization_passes, graph)
@@ -1267,19 +1263,19 @@ class ScratchpadAllocator:
         program: LoopProgram,
         span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
     ) -> SpyreOptimizationGraph:
-        """The graph to hand the solver (:class:`Builder`): the
-        co-optimization graph when ``joint``, else per-core boxes with every
-        division committed. ``program`` is ``graph``'s, built by :meth:`plan`.
+        """The graph to plan (:class:`Builder`). ``program`` is ``graph``'s,
+        built by :meth:`plan`.
         """
-        if self.joint:
-            # Validate the post-loop drain plans exactly once, here, before the
-            # solver runs: the residency gate, the lifetime extension and the
-            # push must all consume this same object.  Re-deriving it after the
-            # solve could disagree with what residency actually admitted.
-            self._validated_drain_plans = validated_drain_plans(
-                graph, division_is_fixed=False, program=program
-            )
-        elif config.lx_planner_relayout:
+        # Validate the post-loop drain plans exactly once, here, before the
+        # solver runs: the residency gate, the lifetime extension and the push
+        # must all consume this same object.  Re-deriving it after the solve
+        # could disagree with what residency actually admitted.
+        self._validated_drain_plans = validated_drain_plans(
+            graph,
+            division_is_fixed=not optimization_graph(graph).divides_later,
+            program=program,
+        )
+        if self.pin is not None and config.lx_planner_relayout:
             logger.debug(
                 "LX relayout is not supported by %s; continuing without relayout",
                 _planner_name(self),
@@ -1289,12 +1285,7 @@ class ScratchpadAllocator:
         )
 
     def _solve(self, solver: Any, graph: GraphLowering) -> Sequence[Any]:
-        """Run the family: its placement mode (``plan_layout``, every division
-        fixed; see :func:`note_no_room`), or its joint entry point."""
-        if not self.joint:
-            allocation = solver.plan_layout()
-            note_no_room(allocation)
-            return allocation
+        """Run the family's entry point, ``plan_layout_and_core_divisions``."""
         result = solver.plan_layout_and_core_divisions()
         cost_expr = solver.cost_expr
         if config.dump_cost_expr_file and cost_expr is not None:
@@ -1448,10 +1439,10 @@ class ScratchpadAllocator:
             op: ``name``'s producing op, or ``None`` if it has none.
             span: ``name``'s :meth:`LoopProgram.live_interval`, which the
                 extern-kernel checks span.
-            division_is_fixed: True on the placement path, where each op's core
-                division was committed upstream and a mismatch between a buffer's
-                users is fatal. False on the joint path, where the solver chooses
-                the division and its slicing gate decides instead.
+            division_is_fixed: True for a greedy placement routine, which
+                places each op's committed core division, so a mismatch between
+                a buffer's users is fatal. False for the graph build, where the
+                solver chooses the division and its slicing gate decides instead.
             buf_user_deps: every buffer's ``(op, dep)`` users, from
                 :func:`_get_buffer_user_deps`, for the read-side advancing check.
             tileable: the solve may tile ``name``'s op, which skips the
@@ -1523,9 +1514,9 @@ class ScratchpadAllocator:
         An input the graph writes in place is refused: the write lands in HBM, so
         the clone would be stale for every later read.
 
-        ``ncores``/``ncores_reasons`` are consulted only on the placement path
-        (``division_is_fixed``); the joint path defers the core division to the
-        solver and passes neither.  ``span`` is the input's
+        ``ncores``/``ncores_reasons`` are consulted only for a greedy placement
+        routine (``division_is_fixed``); the graph build defers the core
+        division to the solver and passes neither.  ``span`` is the input's
         :meth:`LoopProgram.live_interval`, which the extern-kernel check spans.
         """
         if not clone_at_graph_boundaries():
@@ -1562,8 +1553,8 @@ class ScratchpadAllocator:
         if _read_after_mutation(graph, name, uses):
             return "read after in-place mutation"
         if division_is_fixed:
-            # See the matching comment in _buffer_residency_reason: on the
-            # joint path this is redundant with (and less accurate than) the
+            # See the matching comment in _buffer_residency_reason: in the
+            # graph build this is redundant with (and less accurate than) the
             # solver's own per-candidate residency gate.
             restickify = self._restickify_barrier(graph, name, uses)
             if restickify is not None:
@@ -1595,7 +1586,7 @@ class ScratchpadAllocator:
         passes them down -- there is no shared context object.
         ``uses_by_buffer`` is the caller's (both callers have it) and ``ncores``
         is accepted so a caller that already has it skips recomputing; ``ncores``
-        is built only on the placement path, since the joint path's slicing gate
+        is built only for a greedy placement routine, since the solver's slicing gate
         decides core division and ``_buffer_residency_reason`` skips that check
         when ``division_is_fixed`` is False.  The flat uses (``uses_by_buffer``)
         feed the indirect-access and back-gap checks, ``served_reads``
@@ -1666,9 +1657,9 @@ class ScratchpadAllocator:
         predicate used by codegen, so residency never depends on an operation's
         display name.
 
-        Only the placement path (``division_is_fixed=True``) calls this: it
-        has one committed division per op and no other mechanism to catch a
-        cross-core restickify read. The joint path skips it -- the solver's
+        Only a greedy placement routine (``division_is_fixed=True``) calls
+        this: it has one committed division per op and no other mechanism to
+        catch a cross-core restickify read. The graph build skips it -- the solver's
         own per-candidate residency gate (``_cd_parent_matches`` /
         ``constrain_residency``) subsumes it there, correctly, over every
         division the solver could actually choose (see the call sites for
@@ -2334,20 +2325,23 @@ class ScratchpadAllocator:
         The others read ``core_divisions`` and ``division_pairs`` exactly as
         before and would never look at a space. Building one is not free -- a
         ``WorkDivisionContext`` and a factor domain per axis, per buffer -- so an
-        engine that would ignore the answer does not pay for it.
+        engine that would ignore the answer does not pay for it. A greedy
+        placement routine generates none.
         """
-        assert self.layout_planning is not None
-        return self.layout_planning.generates_divisions()
+        return (
+            self.layout_planning is not None
+            and self.layout_planning.generates_divisions()
+        )
 
     @property
     def _solver_chooses_tilings(self) -> bool:
         """Whether the solver this allocator feeds picks coarse tilings that
         this allocator applies: off the split space of a solver that generates
         its divisions. CP-SAT takes its tilings off the menu instead;
-        ``apply_chosen_tilings`` applies either.
+        ``apply_chosen_tilings`` applies either. A greedy placement routine
+        picks none.
         """
-        assert self.layout_planning is not None
-        return config.auto_coarse_tiling and self.layout_planning.generates_divisions()
+        return config.auto_coarse_tiling and self._solver_generates_divisions
 
     def _division_space(
         self, op: Operation, readers: Sequence[ComputedBuffer] = ()
@@ -3102,8 +3096,8 @@ class ScratchpadAllocator:
         ]
 
 
-#: The placement routines, by ``config.layout_solver`` name: they decide every
-#: address themselves and leave nothing to a family.
+#: The greedy placement routines, by ``config.layout_solver`` name: they decide
+#: every box themselves and leave nothing to a family.
 _PINS: dict[str, Pin] = {"bestfit": best_fit, "firstfit": first_fit}
 
 
@@ -3153,13 +3147,13 @@ def allocator_for(family: Optional[Family]) -> ScratchpadAllocator:
     """The allocator settings config asks for, over ``family``
     (:func:`family_for`'s answer). The allocator itself never inspects config:
 
-    * Without ``co_optimizing_lx_planning`` it plans LX placement only: the
-      configured placement routine pins every address, or else the family
-      solves in placement mode.
-    * With ``co_optimizing_lx_planning`` it plans jointly over ``family``
-      (:class:`SAFamily`, or :class:`OrToolsFamily` when ortools is available);
-      a placement routine cannot co-optimize, so asking it to raises
-      ``ValueError``.
+    * Without ``co_optimizing_lx_planning`` every work division is committed
+      before planning: the configured greedy placement routine decides every
+      box, or else the family solves over the committed divisions.
+    * With ``co_optimizing_lx_planning`` the family also chooses the work
+      division left to it (:class:`SAFamily`, or :class:`OrToolsFamily` when
+      ortools is available); a greedy placement routine cannot co-optimize, so
+      asking it to raises ``ValueError``.
     """
     size = _lx_planning_size()
 
@@ -3192,11 +3186,11 @@ def allocator_for(family: Optional[Family]) -> ScratchpadAllocator:
         return ScratchpadAllocator(
             layout_planning=family,
             size=size,
-            # As on main, the annealer's joint solve runs no post passes.
+            # As on main, the annealer's co-optimizing solve runs no post
+            # passes.
             post_optimization_passes=(
                 [] if family is SAFamily else post_optimization_passes
             ),
-            joint=True,
         )
 
     return ScratchpadAllocator(
@@ -3211,9 +3205,9 @@ def solve_decides_work_division() -> bool:
     """Whether the LX planning solve chooses the split of every op it can
     enumerate, so work division can be left to it (``divide_later``).
 
-    True exactly when :func:`allocator_for` plans jointly, which needs a family:
+    True exactly when :func:`allocator_for` co-optimizes, which needs a family:
     simulated annealing, or CP-SAT with ortools. Keep the two in step. Every
-    placement-only allocator keeps the committed split as it is.
+    other allocator keeps the committed split as it is.
     """
     if not (config.lx_planning and config.co_optimizing_lx_planning):
         return False
@@ -3236,8 +3230,8 @@ def allocator_plans_span_overflow(
     (:func:`solve_decides_span_overflow_tiling`), so a patch here switches both.
 
     Span-overflow tiling must be on, and the allocator must take span-overflow
-    menus. That is CP-SAT with ortools. The annealer and the placement-only
-    allocators keep the pass. Work division must
+    menus. That is CP-SAT with ortools. The annealer and the greedy placement
+    routines keep the pass. Work division must
     be left to the solve as well (:func:`solve_decides_work_division`), because
     the planner's tilings are then applied after work division.
 
@@ -3247,7 +3241,7 @@ def allocator_plans_span_overflow(
     del graph
     if config.ignore_span_overflow_hints or not solve_decides_work_division():
         return False
-    return allocator.joint and allocator.takes_span_overflow_tilings
+    return allocator.takes_span_overflow_tilings
 
 
 def solve_decides_span_overflow_tiling(graph: GraphLowering) -> bool:
@@ -3324,7 +3318,7 @@ def _plan_with(graph: GraphLowering, allocator: ScratchpadAllocator) -> None:
         # span-overflow menu check before it (``_division_map``), before the
         # allocator commits divisions, relayouts or addresses, and allocator_for
         # configures no pre-passes. So the annealer plans the graph from the
-        # start, jointly when the failed solve was joint.
+        # start, choosing the work division the failed solve was left.
         # Keep the failed allocator's post-allocation passes: allocator_for
         # adds LxContextSwitchingPass under the same flag that lets residency skip
         # the extern-kernel liveness guard, so dropping it would leave LX buffers
@@ -3342,7 +3336,6 @@ def _plan_with(graph: GraphLowering, allocator: ScratchpadAllocator) -> None:
             SAFamily,
             size=allocator.size,
             post_optimization_passes=allocator.post_optimization_passes,
-            joint=allocator.joint,
         ).plan(graph)
 
 

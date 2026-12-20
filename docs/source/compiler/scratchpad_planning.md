@@ -370,8 +370,8 @@ Scratchpad planning has three layers with separate concerns:
 `ScratchpadAllocator` runs pre-passes, builds the graph of `Box`es with
 `Builder.build` (`optimizer/builder.py`), pins what a placement routine decides,
 hands anything left open to a solver family, then writes the chosen LX addresses
-onto buffer layouts. A joint allocator
-(`joint=True`) adds a split-search step before the solver runs.
+onto buffer layouts. When work division is left to the solve (co-optimization),
+the allocator adds a split-search step before the solver runs.
 :::
 
 The relevant code lives under `torch_spyre/_inductor/scratchpad/`:
@@ -380,11 +380,10 @@ The relevant code lives under `torch_spyre/_inductor/scratchpad/`:
 |---|---|
 | `passes.py` | `ScratchpadOptimizationPass` ABC, `_NameSwapHandler` |
 | `plan_solver.py` | `SolveError` and the shared solve checks |
-| `firstfit_bestfit_solver.py` | the `first_fit` and `best_fit` placement routines |
+| `firstfit_bestfit_solver.py` | the `first_fit` and `best_fit` gap engine the greedy routines (`optimizer/greedy.py`) and the SA seed pack with |
 | `ilp_solver_ortools.py` | `OrToolsFamily` (OR-Tools CP-SAT) |
 | `cpsat_table_lowering.py` | `lower_cost_with_tables`, the sympy cost expression as the CP-SAT objective: exact element tables, linear sums and `lin_min`/`lin_max` |
-| `simulated_annealing.py` | `PlacementAnnealer`, the SA family's placement mode |
-| `cooling_schedules.py` | cooling schedules for the annealing search |
+| `simulated_annealing.py` | `PackerRecord`, the packer's view of a buffer |
 | `torch_spyre/csrc/perm_layout_native.cpp` | `NativePermutationLayoutSolver`, the C++ permutation packer |
 | `graph_editor.py` | `GraphEditor`, the clone/rewrite helper used by input- and output-boundary cloning |
 | `allocator.py` | `plan_allocation` (the pass), `family_for`, `ScratchpadAllocator`, and the single LX-eligibility predicate (`_residency_reasons`, one reason per buffer) |
@@ -413,16 +412,16 @@ family that solves, builds the `ScratchpadAllocator` config asks for over it
    (in `allocator.py`) decides eligibility and the verdict rides along as
    `residency_reason` (see
    [Declarative exclusion](#declarative-exclusion) below).
-3. **Layout planning.** A placement routine (`first_fit`, `best_fit`) or a
-   family's placement mode records every barred buffer's reason
-   (`SpyreOptimizationGraph.record_exclusions`), then assigns an `address` to
-   each of the rest it can fit; whatever is left gets `address=None` and stays
-   on HBM. A family solves only while the graph is `under_constrained`, so
-   nothing is solved again after a placement routine has pinned every box.
+3. **Layout planning.** A greedy routine (`first_fit`, `best_fit`, in
+   `optimizer/greedy.py`) or a family assigns an `address` to each box it can
+   fit and a `spill_reason` to each other one; a box left without an address
+   stays on HBM. A family solves only while the graph is `under_constrained`,
+   so nothing is solved after a greedy routine has pinned every box.
 4. **Apply the plan.** `apply_plan` (in `optimizer/apply_plan.py`) first
    commits what the solve chose: the relayouts it fired, the tilings, the core
-   divisions and each resident buffer's LX view. A placement-only solve chose
-   none of these, so those steps find nothing to do. It then writes each
+   divisions and each resident buffer's LX view. When the divisions were
+   committed before the solve there are none to commit, and a greedy routine
+   fires no relayout and chooses no tiling. It then writes each
    successful placement to `layout.allocation["lx"] = addr` on the buffer's
    `FixedTiledLayout`.
 5. **Post-passes.** Reserved for solver-driven graph mutations such as op
@@ -674,7 +673,12 @@ variable (falling back to `"cpsat"`).
 
 ### first_fit and best_fit
 
-Both placement routines see *all* buffers up front, sort them topologically with
+The greedy routines (`optimizer/greedy.py`) decide every box of a graph whose
+divisions are committed: its residency, under the rules for a committed
+division, and its address, so nothing is left to solve. They pack with the
+gap engine in `scratchpad/firstfit_bestfit_solver.py`.
+
+Both routines see *all* buffers up front, sort them topologically with
 ties broken by ascending lifetime, and place them shortest-life-first
 into the free address space.
 
@@ -776,22 +780,15 @@ differently.
   tile are tiled with the planner's tilings first. A solve that ends at the time
   limit with a plan keeps it.
 
-### SAFamily placement mode
+### SAFamily
 
-`config.layout_solver = "simulated_annealing"` selects `SAFamily`. Without
-`co_optimizing_lx_planning` it runs its placement mode, `PlacementAnnealer`,
-which takes a first-fit or best-fit
-placement as the initial layout and then runs a simulated-annealing
-search over buffer orderings to reduce fragmentation. Each step reinserts a
-buffer and keeps or rejects the new ordering according to a cooling
-schedule, so the search can escape the local minima that trap the
-single-pass solvers. See
-[Simulated Annealing Layout Planner](simulated_annealing_layout.md) for the
-algorithm and the tunable schedule parameters.
-
-With `co_optimizing_lx_planning` the family instead anneals the core
-divisions and the placement jointly, with its own engine. See
-[Joint core-division + LX placement](sa_co_optimization.md).
+`config.layout_solver = "simulated_annealing"` selects `SAFamily`, which
+anneals the core divisions and the placement jointly. Without
+`co_optimizing_lx_planning` every buffer's division menu holds only its
+committed division, so the search only reorders the placement. See
+[Joint core-division + LX placement](sa_co_optimization.md), and
+[The permutation layout packer](permutation_packer.md) for the packer it
+drives.
 
 ## Co-optimization with work-distribution
 
@@ -799,7 +796,7 @@ Work division optimizes each op independently for parallelism. Adjacent
 ops sharing a buffer can get different splits (different shapes mean
 different optimal decompositions), which triggers `core_div_mismatch`
 and disqualifies the shared buffer from LX even when it would have fit.
-The joint allocator, `ScratchpadAllocator(..., joint=True)` (the default; gated by
+Co-optimization (the default; gated by
 `config.co_optimizing_lx_planning`, env var `CO_OPTIMIZING_LX_PLANNING`)
 treats split choices and LX placement jointly instead of leaving this
 interaction to two independent passes. See [The co-optimizer](co_optimizer.md)
