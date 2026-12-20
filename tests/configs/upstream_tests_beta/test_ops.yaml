@@ -21,14 +21,6 @@ test_suite_config:
             - TestCommon::test_errors_sparse # excludes not working
             - TestTags::test_tags # excludes not working 
           mode: xfail
-        - names: 
-            - TestCommon::test_python_ref_errors
-          mode: xfail
-          edits:
-            ops:
-              exclude: 
-                - name: _refs_amax
-                - name: _refs_amin
         # These tests exercise operations like `add`, `addmm`, `bmm`, and `clamp` with various dtypes including `bool`, `int64`, and `float16`.
         # They are classified as `mandatory_success` because the Spyre backend must support these operations for full compatibility.
         # The most relevant Spyre limitations are the lack of support for `requires_grad=True` with boolean and integral dtypes, and errors related to missing files or unsupported operators.
@@ -243,10 +235,7 @@ test_suite_config:
           edits:
             ops:
               exclude: 
-                - name: _refs_view_as_complex_executor_aten
-                  dtype:
-                    - name: float16
-                    - name: float32
+                - name: _refs_view_as_complex_executor_aten # skip: float16 SIGABRT issue (#7141)
         - names:
             - TestCommon::test_complex_half_reference_testing
             - TestCommon::test_python_ref_torch_fallback
