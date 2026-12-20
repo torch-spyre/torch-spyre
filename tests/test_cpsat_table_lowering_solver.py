@@ -66,11 +66,11 @@ def _cost(buffers: list[Box]) -> sympy.Expr:
 def test_the_solve_lowers_its_objective_from_tables_at_its_optimum():
     """OPTIMAL with the objective used: 32 cores for the reduction and the second
     buffer resident, the plan of least exact cost."""
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
+    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import OrToolsFamily
 
     buffers = _buffers()
     cost = _cost(buffers)
-    solver = CpSatLayoutSolver(graph_of(buffers, 1 << 20, 1))
+    solver = OrToolsFamily(graph_of(buffers, 1 << 20, 1))
     result = solve_with_cost(solver, cost)
     stats = solver.last_solve_stats
     assert (stats["status"], stats["objective_used"]) == ("OPTIMAL", True)
@@ -101,13 +101,13 @@ def test_a_failure_in_the_lowering_leaves_the_solve(failure):
     off, and _cpsat_warn_on_cost_expr, which lets another failure of the cost solve
     fall back, does not apply to it."""
     from torch_spyre._inductor.scratchpad import cpsat_table_lowering
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
+    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import OrToolsFamily
 
     if "CPSAT_TABLE_LOWERING_FALLBACK" not in os.environ:
         assert config.cpsat_table_lowering_fallback is False  # off unless asked for
     buffers = _buffers()
     cost, patch = _failing(failure, buffers)
-    solver = CpSatLayoutSolver(graph_of(buffers, 1 << 20, 1))
+    solver = OrToolsFamily(graph_of(buffers, 1 << 20, 1))
     settings = {
         "_cpsat_warn_on_cost_expr": True,
         "cpsat_table_lowering_fallback": False,
@@ -125,17 +125,17 @@ def test_with_the_fallback_configured_a_refused_cost_is_solved_by_the_ladder(fai
     names the reason and the variable, and the solve completes by the ladder: no
     objective used, and the plan of a solve handed no cost."""
     from torch_spyre._inductor.scratchpad import ilp_solver_ortools
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
+    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import OrToolsFamily
 
     def plan(planned):
         # Residency, not the address: two workers may place equal plans apart.
         return [(b.name, b.address is not None, b.chosen_division) for b in planned]
 
-    ladder = CpSatLayoutSolver(graph_of(_buffers(), 1 << 20, 1))
+    ladder = OrToolsFamily(graph_of(_buffers(), 1 << 20, 1))
     expected = plan(ladder.plan_layout_and_core_divisions())
     buffers = _buffers()
     cost, patch = _failing(failure, buffers)
-    solver = CpSatLayoutSolver(graph_of(buffers, 1 << 20, 1))
+    solver = OrToolsFamily(graph_of(buffers, 1 << 20, 1))
     with (
         config.patch({"cpsat_table_lowering_fallback": True}),
         mock.patch.object(ilp_solver_ortools.logger, "warning") as warned,
@@ -158,10 +158,10 @@ def test_under_auto_coarse_tiling_the_solve_sets_its_cost_aside(auto_coarse_tili
     """With auto coarse tiling on, the solve ranks by its ladder and does not use the
     cost it is handed: a cost solve would skip the ladder, and the cost model ranks
     tilings unlike it. Off, the cost is the objective."""
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
+    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import OrToolsFamily
 
     buffers = _buffers()
-    solver = CpSatLayoutSolver(graph_of(buffers, 1 << 20, 1))
+    solver = OrToolsFamily(graph_of(buffers, 1 << 20, 1))
     with config.patch({"auto_coarse_tiling": auto_coarse_tiling}):
         solve_with_cost(solver, _cost(buffers))
     stats = solver.last_solve_stats

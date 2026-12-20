@@ -358,9 +358,8 @@ class SpillCostTest(TestCase):
 
     def test_matches_the_cpsat_engine_formula(self):
         """Duplicated formula, so pin it against the original it copies."""
-        from ortools.sat.python import cp_model
 
-        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import _BoxVars
+        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import OrToolsFamily
 
         for boundary in BufferType:
             for uses in ([0, 1], [0, 1, 2, 3], [5]):
@@ -369,7 +368,8 @@ class SpillCostTest(TestCase):
                     b.served_reads = served
                     mine = SaCoOptimizingSolver._spill_cost(b)
                     # Alignment 1: the CP-SAT units are bytes.
-                    theirs = _BoxVars(b, cp_model.CpModel(), 4096, 1).spill_cost()
+                    graph = graph_of([b], 4096, alignment=1)
+                    theirs = OrToolsFamily(graph).encode().vars[b].spill_cost()
                     self.assertEqual(
                         mine, theirs, f"{boundary} uses={uses} served={served}"
                     )

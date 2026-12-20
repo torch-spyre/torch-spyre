@@ -299,7 +299,7 @@ def _check_in_place_relationships(
                 check_in_place_parent_is_read(parent, child.name)
                 # With core_divisions ``size`` is the *total* footprint, so a static
                 # size check doesn't apply; the per-core match is enforced against the
-                # chosen division in ``CpSatLayoutSolver._add_inplace_relaxation``. Only
+                # chosen division in ``OrToolsFamily._add_inplace_relaxation``. Only
                 # the division-fixed case (plain ``Box``, no
                 # ``core_divisions``) keeps the static check.
                 if not (parent.core_divisions or child.core_divisions):

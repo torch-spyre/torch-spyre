@@ -22,7 +22,7 @@ drive the pieces directly - no graph, no compile:
 
 - the price term is solver-agnostic: evaluated by ``lambdify`` it charges the
   source's chosen division exactly when the copy is resident;
-- under ``CpSatLayoutSolver`` a relayout fires when its fitted cost beats the
+- under ``OrToolsFamily`` a relayout fires when its fitted cost beats the
   spill it avoids, and only then; the copy occupies real LX (capacity can
   veto); no relayout is decided under the fallback objective; the gate's old
   behavior (no match, no table -> spilled) survives;
@@ -59,7 +59,7 @@ from torch_spyre._inductor.scratchpad.allocator import (
     CoOptimizingAllocator,
     _sibling_pinned_divisions,
 )
-from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
+from torch_spyre._inductor.scratchpad.ilp_solver_ortools import OrToolsFamily
 from torch_spyre._inductor.scratchpad.sa_cooptimizer import SaCoOptimizingSolver
 from torch_spyre._inductor.scratchpad.sa_cooptimizer import logger as sa_logger
 from torch_spyre._inductor.scratchpad.lx_relayout import (
@@ -313,7 +313,7 @@ def _objective(buffers, spill_ns=None) -> sympy.Expr:
     return expr
 
 
-_ENGINES = {"cpsat": CpSatLayoutSolver, "annealer": SaCoOptimizingSolver}
+_ENGINES = {"cpsat": OrToolsFamily, "annealer": SaCoOptimizingSolver}
 
 
 @pytest.fixture(params=sorted(_ENGINES))

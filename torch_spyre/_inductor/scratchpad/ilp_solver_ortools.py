@@ -37,7 +37,7 @@ constraint model over :class:`Box`es:
   (``_check_in_place_relationships``) makes this exact. The parent keeps its
   full lifetime, so the footprint above a smaller child stays protected on the
   handoff tick (``_add_no_overlap_2d``).
-* **Objective** (lexicographic, in ``_run``; each level locks the prior
+* **Objective** (lexicographic, in ``solve``; each level locks the prior
   level's optimum as a constraint before optimizing the next). *Residency
   is the hard priority.* It first minimizes total **HBM transfer traffic** via
   ``spill_cost(b) * (1 - in_buffer)`` -- the *differential* traffic a spill adds
@@ -121,7 +121,6 @@ from typing import (
     Literal,
     Optional,
     Union,
-    cast,
 )
 import sympy
 import torch
@@ -175,7 +174,7 @@ from torch_spyre._inductor.pass_counters import (
 from torch_spyre._inductor.optimizer.tiling import TileSpec
 from torch_spyre._inductor.optimizer.symbols import Sym
 
-__all__ = ["CpSatLayoutSolver"]
+__all__ = ["OrToolsFamily", "OrToolsModel"]
 
 logger = logging.getLogger(__name__)
 
@@ -389,7 +388,7 @@ class _BoxVars:
     that division implies (``eff_size``) and its total core usage (``cores`` =
     ``cores_used``, including any reduction-axis split), and with them the
     slicing-match residency gate, the division gate on an in-place merge and
-    the edge-counted spill cost. Branching here is what lets ``_run`` and its
+    the edge-counted spill cost. Branching here is what lets ``solve`` and its
     helpers serve both entry points unchanged.
 
     The solve works in alignment-sized units, so every offset it picks is
@@ -427,7 +426,7 @@ class _BoxVars:
         # joint model makes it follow the division when an uneven tiling
         # pads the buffer (:meth:`padded_size`).
         self.copy_size: object = self.size_units
-        # Nothing to parallelise without candidate divisions; ``_run`` skips
+        # Nothing to parallelise without candidate divisions; ``solve`` skips
         # the parallelism step when no buffer offers a core-usage term.
         self.cores: Any = None
         self.merge_vars = {
@@ -781,20 +780,36 @@ class _BoxVars:
 
 @dataclass
 class OrToolsModel:
-    """One solve's CP-SAT model: the model and each box's variable record, in
-    ``graph.boxes`` order, which is the order the records create their
-    variables in."""
+    """One graph's CP-SAT model (:meth:`OrToolsFamily.encode`): the model and
+    each box's variable record, in ``graph.boxes`` order, which is the order
+    the records create their variables in, with what the solve stages read."""
 
     cp: "cp_model.CpModel"
     vars: dict[Box, _BoxVars]
+    # The boxes barred from LX before the solve, with why: pinned non-resident.
+    forced: dict[Box, str]
+    children: _Children
+    # Group key -> the record of that group's relayout copy.
+    copies: dict[tuple[str, int], _BoxVars]
+    # Tile counts, so the last stage can prefer the coarsest tiling.
+    tile_terms: list
+    # The card's cost of the graph, for a joint solve; None to rank by HBM
+    # traffic (the ladder).
+    cost: sympy.Expr | None
+    # The solver holding the plan, set by :meth:`OrToolsFamily.solve`.
+    solution: Optional["cp_model.CpSolver"] = None
 
 
-class CpSatLayoutSolver(CoreDivisionLayoutSolver):
+class OrToolsFamily(CoreDivisionLayoutSolver):
     """Joint core-division + LX placement via an OR-Tools CP-SAT search
     (``config.layout_solver == "cpsat"``). See the module docstring for the
     model (joint division, slicing-match residency gate, 2D no-overlap with
     in-place lifetime shortening) and the lexicographic objective
     (residency, then parallelism, then division balance).
+
+    A plan is three steps over the family's graph: :meth:`encode` builds the
+    model, :meth:`solve` runs its stages, and :meth:`read_back` writes the
+    plan onto the boxes.
     """
 
     @classmethod
@@ -865,7 +880,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         Dispatch is per buffer and keys on whether it carries candidate
         divisions, so a box with an empty candidate list is placed here rather
         than divided."""
-        return cast("list[Box]", list(self._plan_layout_generic()))
+        return self._plan(None)
 
     def plan_layout_and_core_divisions(self) -> list[Box]:
         """Jointly choose each buffer's core division and its LX placement.
@@ -882,16 +897,20 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             COUNTERS.bump(
                 CPSAT_DIVISION_CANDIDATES, sum(len(b.core_divisions) for b in buffers)
             )
-        return list(self._plan_layout_generic(cost_expr=cost_expr))
+        return self._plan(cost_expr)
 
-    def _plan_layout_generic(
-        self,
-        log_lx_usage: bool = False,
-        cost_expr: sympy.Expr | None = None,
-    ) -> list[Box]:
-        buffers = self.buffers
-        if not buffers:
+    def _plan(self, cost_expr: sympy.Expr | None) -> list[Box]:
+        if not self.buffers:
             return []
+        model = self.encode(cost_expr)
+        self.solve(model)
+        self.read_back(model)
+        return list(self.buffers)
+
+    def encode(self, cost_expr: sympy.Expr | None = None) -> OrToolsModel:
+        """Build the CP-SAT model of the graph's boxes, ranked by ``cost_expr``
+        when one is given and by HBM traffic otherwise."""
+        buffers = self.buffers
         assert all(b.address is None for b in buffers), (
             "Buffers cannot be previously or partially planned"
         )
@@ -907,25 +926,41 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         self.record_exclusions()
         forced = {b: b.spill_reason for b in buffers if b.spill_reason is not None}
 
-        cp = cp_model.CpModel()
-        model = OrToolsModel(
-            cp,
-            {b: _BoxVars(b, cp, self._capacity_units, self.alignment) for b in buffers},
+        model = cp_model.CpModel()
+        tensors = {
+            b: _BoxVars(b, model, self._capacity_units, self.alignment) for b in buffers
+        }
+        children_of = self._get_children(tensors)
+        # Relayout copies are ordinary buffers to the placement model (the
+        # in-place relaxation and its 2D no-overlap need nothing special); the
+        # residency gate and the coupling below reference them by group.
+        copies = self._relayout_copies(tensors)
+        self._add_tiling(model, tensors, children_of)
+        self._add_lifetime_ends(model, tensors, children_of)
+        self._add_inplace_relaxation(model, tensors)
+        self._add_core_division(model, tensors, children_of, forced, copies)
+        self._constrain_relayout_copies(model, copies)
+        tile_terms = self._tile_count_terms(model, tensors)
+        return OrToolsModel(
+            model, tensors, forced, children_of, copies, tile_terms, cost_expr
         )
 
-        self._run(model.cp, model.vars, forced, cost_expr=cost_expr)
+    def read_back(self, model: OrToolsModel) -> None:
+        """Write the plan :meth:`solve` found onto the boxes: each decision
+        still ``None`` (``_extract``), and every box's ``spill_reason``."""
+        assert model.solution is not None, "read_back before solve"
+        self._extract(model.solution, model.vars)
 
         # Surface a drop cause for every spilled buffer: the pre-solve forced
         # reason when we have one, the untiled bar when the op stayed untiled,
         # otherwise the solver chose to spill it.
-        for b in buffers:
-            reason = forced.get(b)
+        for b in model.vars:
+            reason = model.forced.get(b)
             if reason is None and not _chose_a_tiling(b):
                 reason = b.untiled_bar
             b.spill_reason = (
                 (reason or _SOLVER_CHOSE_SPILL) if b.address is None else None
             )
-        return list(buffers)
 
     # ------------------------------------------------------------------
     # Model build + solve
@@ -1363,7 +1398,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 model.add(prev_loop_id == loop_id).only_enforce_if(same)
                 model.add(prev_loop_id != loop_id).only_enforce_if(same.negated())
                 same_as_prev[box] = same
-                breaks = CpSatLayoutSolver._misread_breaks(
+                breaks = OrToolsFamily._misread_breaks(
                     model, divided, runs[-1], box, same_as_prev, tiling_index
                 )
                 joined = model.new_bool_var(f"joined_{prev.name}_{box.name}")
@@ -1575,7 +1610,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             if sb.k_tiled is not None:
                 # The copy-out terms below are for a cut whose tile a copy op
                 # drains. A K-tiled cut has a combine op instead, priced here.
-                terms += CpSatLayoutSolver._k_tile_traffic_terms(model, sb, unmodelled)
+                terms += OrToolsFamily._k_tile_traffic_terms(model, sb, unmodelled)
                 cut = model.new_bool_var(f"copy_cut_{name}")
                 model.add(cut == sb.cut - sb.k_tiled)  # k_tiled implies cut
             resident_cut = model.new_bool_var(f"resident_cut_{name}")
@@ -1671,7 +1706,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         give no hint that raising ``CPSAT_TIME_LIMIT_SECONDS`` may help.
 
         Recording is bound to solving rather than left to each call site:
-        ``_run`` solves in its own occupancy passes when
+        ``solve`` solves in its own occupancy passes when
         ``_minimize_cost_expr`` returns no status, and a site that solved
         without recording would leave its plan described by an earlier call's
         numbers -- silently wrong data rather than an error. The two paths are
@@ -1699,7 +1734,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             status = solver.Solve(model)
         event.meta["status"] = solver.StatusName(status)
         event.meta["solver_wall_s"] = round(solver.WallTime(), 3)
-        # With the limit disabled, _run leaves max_time_in_seconds at CP-SAT's
+        # With the limit disabled, solve leaves max_time_in_seconds at CP-SAT's
         # default, inf: only a finite, positive value is a limit.
         limit_s = solver.parameters.max_time_in_seconds
         limited = math.isfinite(limit_s) and limit_s > 0
@@ -1735,24 +1770,12 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             COUNTERS.bump(CPSAT_TABLE_ENTRIES, _table_entries(model))
         return status
 
-    def _run(
-        self,
-        model: "cp_model.CpModel",
-        tensors: dict[Box, _BoxVars],
-        forced: dict[Box, str],
-        cost_expr: sympy.Expr | None,
-    ) -> None:
-        children_of = self._get_children(tensors)
-        # Relayout copies are ordinary buffers to the placement model (the
-        # in-place relaxation and its 2D no-overlap need nothing special); the
-        # residency gate and the coupling below reference them by group.
-        copies = self._relayout_copies(tensors)
-        self._add_tiling(model, tensors, children_of)
-        self._add_lifetime_ends(model, tensors, children_of)
-        self._add_inplace_relaxation(model, tensors)
-        self._add_core_division(model, tensors, children_of, forced, copies)
-        self._constrain_relayout_copies(model, copies)
-
+    def solve(self, encoded: OrToolsModel) -> None:
+        """Solve ``encoded`` in its stages and keep the solver holding the plan
+        as its ``solution``. Raises :class:`SolveError` when a stage finds no
+        plan."""
+        model, tensors, copies = encoded.cp, encoded.vars, encoded.copies
+        children_of, cost_expr = encoded.children, encoded.cost
         solver = cp_model.CpSolver()
         if self._time_limit_seconds:
             solver.parameters.max_time_in_seconds = float(self._time_limit_seconds)
@@ -1802,7 +1825,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             )
         # Tile counts, so the last stage can prefer the coarsest tiling. Empty
         # unless the joint solve is choosing tilings, like ``cut_terms``.
-        tile_terms = self._tile_count_terms(model, tensors)
+        tile_terms = encoded.tile_terms
 
         status = None
         core_terms = None
@@ -1931,12 +1954,16 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                     model.minimize(sum(tile_terms))
                     status = _solve_stage("tile count")
 
-        self._extract(solver, tensors)
+        encoded.solution = solver
 
         if logger.isEnabledFor(logging.DEBUG):
             if status is None:
                 status = cp_model.INFEASIBLE
-            spilled = [box for box in tensors if box.address is None]
+            spilled = [
+                box
+                for box, sb in tensors.items()
+                if not solver.BooleanValue(sb.in_buffer)
+            ]
             # The final solve minimized the tile count when there were tilings
             # to choose, else the balance cost when there were divisions to
             # choose (with occupancy held at ``occupancy``); otherwise only the
@@ -1965,7 +1992,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 logger.debug(
                     "[CP-SAT layout solver]   %s -> HBM: %s",
                     box.name,
-                    forced.get(box, _SOLVER_CHOSE_SPILL),
+                    encoded.forced.get(box, _SOLVER_CHOSE_SPILL),
                 )
 
     @staticmethod

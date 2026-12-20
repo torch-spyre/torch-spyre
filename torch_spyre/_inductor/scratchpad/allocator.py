@@ -77,7 +77,7 @@ from torch_spyre._inductor.optimizer.builder import (
     set_in_place,
 )
 from torch_spyre._inductor.optimizer.apply_plan import apply_plan
-from torch_spyre._inductor.optimizer.hardware import OpFactory, SPYRE_V1
+from torch_spyre._inductor.optimizer.hardware import Hardware, OpFactory, SPYRE_V1
 from torch_spyre._inductor.optimizer.nodes import InputNode
 from torch_spyre._inductor.scratchpad.plan_solver import (
     cost_expr_record,
@@ -2381,7 +2381,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
 
         Args:
             layout_planning: Class of a core-division-aware solver -- the
-                OR-Tools ``CpSatLayoutSolver`` (ILP) or
+                OR-Tools ``OrToolsFamily`` (ILP) or
                 ``SaCoOptimizingSolver``. This allocator drives the *joint*
                 entry point, so it needs the ``CoreDivisionLayoutSolver``
                 interface rather than a plain ``MemoryPlanSolver``. The
@@ -4023,19 +4023,36 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         ]
 
 
-def _cpsat_solver_class() -> type[MemoryPlanSolver]:
-    """``CpSatLayoutSolver``, or ``FirstFitLayoutSolver`` when ortools is
-    unavailable.
+_PLACEMENT_SOLVERS: dict[str, type[MemoryPlanSolver]] = {
+    "bestfit": BestFitLayoutSolver,
+    "firstfit": FirstFitLayoutSolver,
+    "simulated_annealing": SimulatedAnnealingLayoutSolver,
+}
 
-    Resolved to a class once, when the allocator is selected, so the
-    capabilities the allocator asks of it are the chosen solver's.
-    ``ilp_solver_ortools`` imports without ortools and leaves ``cp_model``
-    ``None``; it is imported lazily so every non-cpsat path skips it.
+
+def family_for(solver: str, hardware: Hardware) -> type[MemoryPlanSolver]:
+    """The family that plans with ``solver`` (a ``config.layout_solver`` name)
+    on ``hardware``. Every family plans for any card today.
+
+    ``"cpsat"`` is :class:`OrToolsFamily`, or ``FirstFitLayoutSolver`` when
+    ortools is unavailable; the other names keep their solver classes. Resolved
+    to a class once, when the allocator is selected, so the capabilities the
+    allocator asks of it are the chosen family's. ``ilp_solver_ortools``
+    imports without ortools and leaves ``cp_model`` ``None``; it is imported
+    lazily so every non-cpsat path skips it.
     """
+    if solver != "cpsat":
+        try:
+            return _PLACEMENT_SOLVERS[solver]
+        except KeyError:
+            raise ValueError(
+                f"Invalid layout_solver config option '{solver}'. "
+                f"Valid options are: {', '.join(['cpsat', *_PLACEMENT_SOLVERS])}."
+            )
     from torch_spyre._inductor.scratchpad import ilp_solver_ortools
 
     if ilp_solver_ortools.cp_model is not None:
-        return ilp_solver_ortools.CpSatLayoutSolver
+        return ilp_solver_ortools.OrToolsFamily
     # Once per process: this runs for every compile.
     warn_once(
         logger,
@@ -4044,13 +4061,6 @@ def _cpsat_solver_class() -> type[MemoryPlanSolver]:
         ilp_solver_ortools._CP_MODEL_IMPORT_ERROR or "ortools is not installed",
     )
     return FirstFitLayoutSolver
-
-
-_PLACEMENT_SOLVERS: dict[str, type[MemoryPlanSolver]] = {
-    "bestfit": BestFitLayoutSolver,
-    "firstfit": FirstFitLayoutSolver,
-    "simulated_annealing": SimulatedAnnealingLayoutSolver,
-}
 
 
 def select_allocator() -> ScratchpadAllocator:
@@ -4076,17 +4086,7 @@ def select_allocator() -> ScratchpadAllocator:
     merge them.
     """
     size = _lx_planning_size()
-
-    if config.layout_solver == "cpsat":
-        solver_cls = _cpsat_solver_class()
-    else:
-        try:
-            solver_cls = _PLACEMENT_SOLVERS[config.layout_solver]
-        except KeyError:
-            raise ValueError(
-                f"Invalid layout_solver config option '{config.layout_solver}'. "
-                f"Valid options are: {', '.join(['cpsat', *_PLACEMENT_SOLVERS])}."
-            )
+    solver_cls = family_for(config.layout_solver, SPYRE_V1)
 
     # LxContextSwitchingPass replaces PR3683's blanket "never pin a buffer to
     # LX across an extern kernel" guard with a real fix (bracket the risky
@@ -4147,7 +4147,7 @@ def solve_decides_work_division() -> bool:
     if config.layout_solver == "simulated_annealing":
         return True
     if config.layout_solver == "cpsat":
-        return _cpsat_solver_class().chooses_core_divisions()
+        return family_for("cpsat", SPYRE_V1).chooses_core_divisions()
     solver_cls = _PLACEMENT_SOLVERS.get(config.layout_solver)
     # An unknown solver is select_allocator's error to raise, not this one's.
     return solver_cls is not None and solver_cls.chooses_core_divisions()

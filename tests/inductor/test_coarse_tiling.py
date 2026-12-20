@@ -9074,10 +9074,10 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             )
 
         from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
-            CpSatLayoutSolver,
+            OrToolsFamily,
         )
 
-        allocator = CoOptimizingAllocator(CpSatLayoutSolver, size=4096)
+        allocator = CoOptimizingAllocator(OrToolsFamily, size=4096)
         allocator._validated_drain_plans = {
             "carry": SimpleNamespace(storage_name="carry", collective=None)
         }
@@ -9141,14 +9141,14 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
         from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
         from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
-            CpSatLayoutSolver,
+            OrToolsFamily,
         )
 
         ops = [_LoopOp("a"), _LoopOp("b")]
         graph = SimpleNamespace(operations=ops, graph_input_names=[])
         program = LoopProgram(graph.operations, input_names=())
         ops.insert(1, _LoopOp("x"))
-        allocator = CoOptimizingAllocator(CpSatLayoutSolver, size=4096)
+        allocator = CoOptimizingAllocator(OrToolsFamily, size=4096)
         with (
             patch.dict(os.environ, {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
             patch.object(allocator_module, "mem_usage_by_buf", return_value={}),
@@ -9183,14 +9183,14 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         from torch_spyre._inductor.optimizer.builder import Builder
         from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
         from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
-            CpSatLayoutSolver,
+            OrToolsFamily,
         )
 
         ops = [_LoopOp("a"), _LoopOp("b")]
         graph = SimpleNamespace(operations=ops, graph_input_names=[])
         program = LoopProgram(graph.operations, input_names=())
         ops[0], ops[1] = ops[1], ops[0]
-        allocator = CoOptimizingAllocator(CpSatLayoutSolver, size=4096)
+        allocator = CoOptimizingAllocator(OrToolsFamily, size=4096)
         with (
             patch.dict(os.environ, {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
             self.assertRaisesRegex(RuntimeError, "Builder.build_pass.*stale"),

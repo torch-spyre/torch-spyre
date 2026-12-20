@@ -465,7 +465,7 @@ def test_a_failed_solve_applies_the_groups_left_to_it():
     with (
         config.patch(_CPSAT),
         mock.patch.object(
-            ilp_solver_ortools.CpSatLayoutSolver,
+            ilp_solver_ortools.OrToolsFamily,
             "plan_layout_and_core_divisions",
             fail,
         ),

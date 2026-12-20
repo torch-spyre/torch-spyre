@@ -169,7 +169,7 @@ class Relayout(Step):
     What an engine must add itself is the coupling this buffer cannot express as
     data: a resident copy needs its source resident under a priced division, a
     consumer reads the copy only under a division pair its candidates list, and
-    a resident copy must serve at least one consumer (``CpSatLayoutSolver``
+    a resident copy must serve at least one consumer (``OrToolsFamily``
     carries the CP-SAT encoding; ``SaCoOptimizingSolver`` keeps the division
     half as eligibility and the placement half after packing).
 

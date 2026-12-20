@@ -116,7 +116,7 @@ instead.
 Two solver backends implement the joint search at scale, differing in paradigm but sharing
 the same inputs and the same cost model:
 
-- **`CpSatLayoutSolver`** (`config.layout_solver = "cpsat"`, the default) models the problem as
+- **`OrToolsFamily`** (`config.layout_solver = "cpsat"`, the default) models the problem as
   one global constraint-satisfaction model via Google OR-Tools CP-SAT. Core-division candidates
   (and, where landed, tiling candidates) are decision variables, placement is a 2D no-overlap
   packing — each resident buffer an optional `[lifetime] × [address, address+size)` rectangle —
@@ -124,7 +124,7 @@ the same inputs and the same cost model:
   searches exactly, minimizing the symbolic `cost_expr` below — predicted runtime, not HBM
   traffic alone — and falls back to a lexicographic traffic-first ladder when no usable
   expression reaches it (see
-  [CpSatLayoutSolver](scratchpad_planning.md#cpsatlayoutsolver) for both objectives).
+  [OrToolsFamily](scratchpad_planning.md#ortoolsfamily) for both objectives).
 - **`SaCoOptimizingSolver`** (`config.layout_solver = "simulated_annealing"` with
   `co_optimizing_lx_planning`) anneals a single joint state heuristically. The state is the pair
   `(pi, W)`: the LX layout permutation `pi` (held in a composed `PermutationBasedLayoutSolver`)
@@ -215,7 +215,7 @@ traffic, where a resident buffer costs zero and only spills are summed — the c
 term drops out entirely. This fallback is weaker — on a graph where everything already fits,
 every division scores identically and the search has nothing left to optimize on. On the CP-SAT
 side that traffic term is the first level of the lexicographic ladder in
-[CpSatLayoutSolver](scratchpad_planning.md#cpsatlayoutsolver), whose later levels break the
+[OrToolsFamily](scratchpad_planning.md#ortoolsfamily), whose later levels break the
 remaining ties by cut count, parallelism, division balance and tile count; CP-SAT also takes
 that ladder whenever `auto_coarse_tiling` is on, since it then ranks tilings by the ladder and
 the allocator builds it no expression (the model ranks tilings unlike the ladder, unmeasured

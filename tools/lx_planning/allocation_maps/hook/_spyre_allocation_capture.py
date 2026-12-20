@@ -50,11 +50,11 @@ from torch._functorch._aot_autograd.logging_utils import (
 from torch_spyre._inductor.optimizer.apply_plan import fired_relayout_plans
 from torch_spyre._inductor.pass_utils import op_read_writes, op_short_name
 from torch_spyre._inductor.scratchpad import allocator as allocator_module
-from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
+from torch_spyre._inductor.scratchpad.ilp_solver_ortools import OrToolsFamily
 
 _FRAME_RE = regex.compile(r'File "([^"]+)", line (\d+)')
 _ORIGINAL_SOLVE = allocator_module.CoOptimizingAllocator._solve
-_ORIGINAL_EXTRACT = CpSatLayoutSolver._extract
+_ORIGINAL_EXTRACT = OrToolsFamily._extract
 
 
 def _capture_extract(self, solver, bufs):
@@ -78,7 +78,7 @@ def _capture_solve(self, solver, graph, *args, **kwargs):
     allocation = _ORIGINAL_SOLVE(self, solver, graph, *args, **kwargs)
     self._capture_slot_spans = (
         getattr(solver, "_capture_slot_spans", {} if not allocation else None)
-        if isinstance(solver, CpSatLayoutSolver)
+        if isinstance(solver, OrToolsFamily)
         else None
     )
     # Capture the solve's own result: apply_plan, which runs next, commits it
@@ -101,7 +101,7 @@ def _capture_solve(self, solver, graph, *args, **kwargs):
     return allocation
 
 
-CpSatLayoutSolver._extract = _capture_extract
+OrToolsFamily._extract = _capture_extract
 allocator_module.CoOptimizingAllocator._solve = _capture_solve
 
 

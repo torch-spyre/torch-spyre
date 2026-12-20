@@ -252,7 +252,7 @@ loop would read a partial result. The lowering adds an accumulator the size of
 the output, a fill op that writes the reduction's identity into it once before
 the loop, and a combine op in the loop that adds each trip's partial result to
 it. The solver prices that traffic per trip
-(`CpSatLayoutSolver._k_tile_traffic_terms`). After the solve, the combine takes
+(`OrToolsFamily._k_tile_traffic_terms`). After the solve, the combine takes
 the split of the op it drains, as a copy op does (`planned_splits`), and the
 fill is left to work division (`apply_chosen_tilings`).
 
@@ -376,7 +376,7 @@ The relevant code lives under `torch_spyre/_inductor/scratchpad/`:
 | `passes.py` | `ScratchpadOptimizationPass` ABC, `_NameSwapHandler` |
 | `plan_solver.py` | `MemoryPlanSolver` ABC (declarative exclusion via `partition`) |
 | `firstfit_bestfit_solver.py` | `FirstFitLayoutSolver`, `BestFitLayoutSolver` |
-| `ilp_solver_ortools.py` | `CpSatLayoutSolver` (OR-Tools CP-SAT) |
+| `ilp_solver_ortools.py` | `OrToolsFamily` (OR-Tools CP-SAT) |
 | `cpsat_table_lowering.py` | `lower_cost_with_tables`, the sympy cost expression as the CP-SAT objective: exact element tables, linear sums and `lin_min`/`lin_max` |
 | `simulated_annealing.py` | `SimulatedAnnealingLayoutSolver` |
 | `cooling_schedules.py` | cooling schedules for the annealing search |
@@ -681,7 +681,7 @@ The two solvers differ only in the gap-selection policy:
 Both naturally avoid the "buffer at address 0 blocks everything else"
 failure mode of a single-pass, no-lookahead allocator.
 
-### CpSatLayoutSolver
+### OrToolsFamily
 
 `config.layout_solver = "cpsat"` selects an OR-Tools CP-SAT solver that
 models placement as a global 2D no-overlap (each resident buffer is an
@@ -703,7 +703,7 @@ requested.
 Those two modes minimize two different objectives:
 
 - **Placement-only** (no `co_optimizing_lx_planning`): a lexicographic
-  ladder in `_run`, each level pinning the previous level's optimum as a
+  ladder in `solve`, each level pinning the previous level's optimum as a
   constraint before optimizing the next -- (1) minimize total HBM transfer
   traffic, (2) fewest coarse-tiling loop-group cuts, (3) maximize total
   core usage, (4) prefer a balanced division (minimize the summed squared

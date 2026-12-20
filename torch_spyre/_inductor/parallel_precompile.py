@@ -466,14 +466,14 @@ def _count_time_limited_solves() -> None:
     """
     from torch_spyre._inductor.scratchpad import allocator
 
-    original = allocator._cpsat_solver_class
+    original = allocator.family_for
 
-    def solver_class() -> type:
-        cls = original()
+    def family_for(solver: str, hardware: Any) -> type:
+        cls = original(solver, hardware)
         _hook_time_limited_solves(cls)
         return cls
 
-    allocator._cpsat_solver_class = solver_class
+    allocator.family_for = family_for
 
 
 def _hook_time_limited_solves(cls: type) -> None:
