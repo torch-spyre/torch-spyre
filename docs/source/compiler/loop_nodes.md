@@ -255,7 +255,7 @@ The loop-tiling lowering (`wsr/loop_tiling_lowering.py`) tiles ops that a pass
 decided to tile, without a user-written loop. It has two entry points, both
 through `tile_groups(graph, groups, group_idx_offset)`:
 
-- the **span-overflow planner's tilings** (`apply_planner_tilings` in
+- the **span-overflow planner's tilings** (`apply_pinned_tilings` in
   `scratchpad/coarse_tiling.py`), for ops whose per-core span would exceed the
   hardware limit. It is opt-in (`config.ignore_span_overflow_hints = False`)
   for every op except one taking part in an indirect access, which is always

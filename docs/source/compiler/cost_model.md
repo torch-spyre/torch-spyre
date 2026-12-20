@@ -21,7 +21,7 @@ solver consumes the expression, [Joint core-division + LX placement](sa_co_optim
 for the simulated-annealing path, and
 [OrToolsFamily](scratchpad_planning.md#ortoolsfamily) for the CP-SAT one.
 
-> **Not to be confused with** `work_division.cost_model_matmul_division`, an unrelated
+> **Not to be confused with** `work_division.cost_model_division`, an unrelated
 > model that chooses a matmul work division. This page describes the whole-program
 > runtime model in `cost_model.py` and the reporting pass in `cost_model_pass.py`.
 

@@ -26,6 +26,7 @@ from typing import Any, Optional, TYPE_CHECKING
 from torch_spyre._inductor.optimizer.tiling import CoreDivisionAndTiling, TileSpec
 
 if TYPE_CHECKING:
+    import sympy
     from torch._inductor.ir import Operation
 
     from torch_spyre._inductor.optimizer.hardware import Hardware
@@ -39,6 +40,51 @@ if TYPE_CHECKING:
         RelayoutCandidate,
     )
     from torch_spyre._inductor.work_division import OpSplitSpace, ResidencyEdge
+
+
+@dataclass
+class ShardPin:
+    """The work split an op's shard plan fixes (``plan_sharded_hbm``):
+    ``{iteration symbol: cores}``; ``ring`` marks a cross-shard reduction whose
+    partials are combined over the core ring, and ``placement`` is the
+    ``ShardedPlacement`` of a sharded result (None for an unsharded one)."""
+
+    splits: dict["sympy.Symbol", int]
+    ring: bool = False
+    placement: Any = None
+
+
+@dataclass
+class TilingPin:
+    """The span-overflow planner's tiling of an op (``span_overflow_groups``):
+    the op is member ``position`` of the planner's group ``group``, one loop
+    nest of ``levels``, and is tiled by ``dim_hints``. ``solve`` marks a group
+    left to the joint solve to tile; ``applied`` a tiling on the lowering
+    (``coarse_tiling.apply_pinned_tilings``)."""
+
+    group: int
+    position: int
+    levels: Any
+    dim_hints: Any
+    solve: bool = False
+    applied: bool = False
+
+
+@dataclass
+class Pins:
+    """What the optimizer decided for one op before the solve: the shard plan's
+    split, the planner's tiling, and the op's work division.
+
+    ``divide_later`` marks a division left to the joint solve and still
+    undecided: the solve may choose it, and :func:`~.pins.decide_division`
+    gives it the split work division would have given it otherwise.
+    ``division`` is the split decided for the op, ``None`` while there is none.
+    """
+
+    shard: Optional[ShardPin] = None
+    tiling: Optional[TilingPin] = None
+    division: Optional[dict["sympy.Symbol", int]] = None
+    divide_later: bool = False
 
 
 class BufferType(Enum):
@@ -240,6 +286,14 @@ class Box:
         default=None, repr=False, compare=False
     )
     in_ports: list[InPort] = field(default_factory=list, repr=False, compare=False)
+    # The op (or graph input) the node stands for, and what the optimizer
+    # decided for it before the solve (``SpyreOptimizationGraph.node``). A copy
+    # of the box shares both.
+    op: Any = field(default=None, repr=False, compare=False)
+    pins: Pins = field(default_factory=Pins, repr=False, compare=False)
+    # Set by the graph build (``pins.build_optimization_graph``): the op is a
+    # device kernel work division divides (``work_division.divisible``).
+    divisible: bool = field(default=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.out is None:
@@ -288,9 +342,10 @@ class Box:
         ports = ("out", "in_ports", "in_place")
         for box in found.values():
             memo[id(box)] = object.__new__(type(box))
-            # The drain and the stage hold IR objects: the copy shares them.
-            memo[id(box.drain)] = box.drain
-            memo[id(box.collective_stage)] = box.collective_stage
+            # The drain, the stage and the op hold IR objects: the copy shares
+            # them, and the pins.
+            for shared in (box.drain, box.collective_stage, box.op, box.pins):
+                memo[id(shared)] = shared
         for box in found.values():
             state = {k: v for k, v in vars(box).items() if k not in ports}
             new = memo[id(box)]
@@ -448,12 +503,15 @@ class Box:
 
 @dataclass
 class SpyreOptimizationGraph:
-    """What one solve plans over: its boxes, the LX capacity they share, and
-    the card.
+    """The optimization graph of one compile (:mod:`.pins`): a node per op,
+    given by :meth:`node` (:attr:`nodes` in program order), and what one solve
+    plans over. ``divides_later`` is set once work division is left to the
+    joint solve; ``tiling_groups`` counts the planner groups pinned.
 
-    ``boxes`` is in the order the allocator built them, which is the order
-    every solver visits them in (CP-SAT creates its variables in it).
-    ``capacity`` is the per-core LX budget in bytes.
+    ``boxes`` are the nodes a solve plans over, plus the relayout copies it may
+    fire, in the order the builder made them, which is the order every solver
+    visits them in (CP-SAT creates its variables in it). ``capacity`` is the
+    per-core LX budget in bytes.
 
     ``bundles`` and ``cost_error`` are what the builder priced for the card's
     cost (``Hardware.cost``): the kernels the priced nodes are expected to fuse
@@ -466,6 +524,33 @@ class SpyreOptimizationGraph:
     hardware: "Hardware"
     bundles: "tuple[tuple[ComputeNode | Restickify, ...], ...] | None" = None
     cost_error: Exception | None = None
+    divides_later: bool = False
+    tiling_groups: int = 0
+    # Each node by ``id`` of its op, which the node holds and so keeps alive.
+    _nodes: dict[int, Box] = field(default_factory=dict, repr=False)
+    # The ops in program order, as the graph build last found them.
+    _ops: list[Any] = field(default_factory=list, repr=False)
+
+    @property
+    def nodes(self) -> list[Box]:
+        """The op nodes in program order, as the graph build last found them."""
+        return [self.node(op) for op in self._ops]
+
+    def node(self, op: Any, cls: "type[Box] | None" = None) -> Box:
+        """``op``'s node, made when it has none (of ``cls``, by default the
+        class the card's factory gives ``op``). Asked for another ``cls``, a
+        node of it replaces the one there, keeping its pins and facts."""
+        from torch_spyre._inductor.optimizer.hardware import OpFactory
+
+        node = self._nodes.get(id(op))
+        if node is not None and cls in (None, type(node)):
+            return node
+        cls = cls or OpFactory(self.hardware).box_class(op)
+        new = cls(op.get_name(), 0, [], pins=Pins(), op=op)
+        if node is not None:
+            new.pins, new.divisible = node.pins, node.divisible
+        self._nodes[id(op)] = new
+        return new
 
     def excluded(self, box: Box, *, lift_untiled_bar: bool) -> Optional[str]:
         """Why ``box`` may not reside in LX, or ``None`` if it may.

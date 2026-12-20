@@ -56,7 +56,6 @@ from torch_spyre._inductor.optimizer.steps import Relayout
 from torch_spyre._inductor.pass_utils import (
     PerCoreView,
     _is_matmul_op,
-    commit_iteration_space_ownership,
     op_read_writes,
     op_short_name,
     origin_in_graph,
@@ -96,9 +95,11 @@ from torch_spyre._inductor.scratchpad.utils import (
     liveness,
     round_up_to_alignment,
 )
-from torch_spyre._inductor.work_division import (
-    deferred_work_division,
-    divide_deferred_ops,
+from torch_spyre._inductor.optimizer.pins import (
+    build_optimization_graph,
+    decide_left_divisions,
+    optimization_graph,
+    pin_division,
 )
 
 # The allocator's logger: the logs keep the name they are filtered by.
@@ -124,10 +125,10 @@ def apply_plan(graph: SpyreOptimizationGraph, lowering: GraphLowering) -> None:
         apply_chosen_tilings(lowering, graph.boxes)
         check_priced_footprints(graph, lowering)
         commit_divisions(graph, lowering)
-        # Work division left to this solve (``defer_work_division``): an op the
+        # Work division left to this solve (``divide_later``): an op the
         # solve committed no division to keeps the split the pass would have
         # given it, exactly as when the pass ran up front.
-        divide_deferred_ops(lowering)
+        decide_left_divisions(lowering)
         check_completed_reduction_plans(lowering, accepted_lx_relayouts)
         commit_lx_views(graph, lowering, accepted_lx_relayouts)
         if _chose_divisions(graph):
@@ -295,8 +296,9 @@ def commit_divisions(graph: SpyreOptimizationGraph, lowering: GraphLowering) -> 
     fallback in ``plan_allocation`` would replan a graph it did not
     see.
 
-    An op whose work division was left to this solve (``defer_work_division``)
-    counts as divided by the work-division pass: committing here decides it.
+    An op whose work division was left to this solve (``divide_later``)
+    counts as divided by the work-division pass: committing here decides it,
+    and pins the division on its node.
     """
     # The hard-domain checks are the allocator's, shared with its menus.
     from torch_spyre._inductor.scratchpad import allocator
@@ -304,13 +306,16 @@ def commit_divisions(graph: SpyreOptimizationGraph, lowering: GraphLowering) -> 
     splits, violations = planned_splits(lowering, graph.boxes)
     if violations:
         raise Unsupported("; ".join(violations))
-    deferred = deferred_work_division(lowering)
-    commits: list[tuple[Operation, dict[sympy.Symbol, int]]] = []
-    for op in all_ops(lowering.operations):
+    commits: list[tuple[Box, dict[sympy.Symbol, int]]] = []
+    build_optimization_graph(lowering)
+    for node in optimization_graph(lowering).nodes:
+        op = node.op
         op_splits = splits.get(op.name)
         if op_splits is None:
             continue
-        if not hasattr(op, "iteration_space_ownership") and op.name not in deferred:
+        if not hasattr(op, "iteration_space_ownership") and not (
+            node.pins.divide_later
+        ):
             # The guard (#4062) means "only refine a division the
             # work-division pass established", and its real subjects are the
             # fallback ops (SpyreConstantFallback / SpyreEmptyFallback):
@@ -337,10 +342,9 @@ def commit_divisions(graph: SpyreOptimizationGraph, lowering: GraphLowering) -> 
                     op, op_splits, _chosen_division(graph, op.name)
                 )
             )
-        commits.append((op, op_splits))
-    for op, op_splits in commits:
-        commit_iteration_space_ownership(op, op_splits)
-        deferred.discard(op.name)
+        commits.append((node, op_splits))
+    for node, op_splits in commits:
+        pin_division(node, op_splits)
 
 
 def _chosen_division(

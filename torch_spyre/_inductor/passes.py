@@ -87,10 +87,11 @@ from .enforce_indirect_access_layout import enforce_indirect_access_layout
 from .fold_shared_indirect_dims import fold_shared_indirect_dims
 from .hbm_pool_planning import hbm_pool_planning
 from .sharded_hbm import plan_sharded_hbm
-from .work_division import (
-    work_distribution,
-    cost_model_matmul_division,
-    defer_work_division,
+from .work_division import pin_work_divisions
+from .optimizer.pins import (
+    build_optimization_graph,
+    divide_later,
+    optimization_graph,
 )
 from .pass_utils import format_operations, finalize_work_division_for_scheduler
 from .scratchpad.allocator import (
@@ -98,7 +99,7 @@ from .scratchpad.allocator import (
     solve_decides_span_overflow_tiling,
     solve_decides_work_division,
 )
-from .scratchpad.coarse_tiling import apply_planner_tilings
+from .scratchpad.coarse_tiling import apply_pinned_tilings
 from .fusion import sink_collective_waits, spyre_fuse_nodes
 from .scheduler import (
     prepare_spyre_kernels,
@@ -411,7 +412,7 @@ def _runs(*passes: Callable) -> Callable[[Callable], Callable]:
     span_overflow_groups,
     validate_coarse_tile_groups,
     tile_groups,
-    apply_planner_tilings,
+    apply_pinned_tilings,
 )
 def _maybe_coarse_tile_span_overflow(graph: GraphLowering) -> None:
     """Span-overflow coarse tiling only.  Runs POST-stickification.
@@ -436,22 +437,20 @@ def _maybe_coarse_tile_span_overflow(graph: GraphLowering) -> None:
     """
     if solve_decides_span_overflow_tiling(graph):
         return
-    groups, dim_hint_assignments = span_overflow_groups(graph)
-    apply_planner_tilings(graph, groups, dim_hint_assignments)
+    span_overflow_groups(optimization_graph(graph))
+    apply_pinned_tilings(graph)
 
 
-@_runs(cost_model_matmul_division, work_distribution)
+@_runs(pin_work_divisions, divide_later)
 def _distribute_work(graph: GraphLowering) -> None:
     if solve_decides_work_division():
         # The co-optimizing LX solve re-chooses every split it can enumerate, so
         # a split committed here would be overwritten. The allocator divides the
         # ops it pins, and whatever the solve leaves, on demand.
-        defer_work_division(graph)
+        sog = optimization_graph(graph)
+        divide_later(sog, [node for node in sog.nodes if node.divisible])
         return
-    # cost_model_matmul_division claims a subset of ops; work_distribution skips
-    # those so every op is divided by exactly one of the two passes.
-    preassigned_ops = cost_model_matmul_division(graph)
-    work_distribution(graph, preassigned_ops)
+    pin_work_divisions(optimization_graph(graph))
 
 
 def _log_after_pass(graph: GraphLowering, pass_name: str) -> None:
@@ -636,6 +635,10 @@ class CustomPreSchedulingPasses:
             # These passes require FixedTiledLayout.device_layout (device_size,
             # stride_map, elems_per_stick) for physical span arithmetic. Under
             # CP-SAT the planner runs in LX planning instead (see the pass).
+            #
+            # The optimization graph: the passes from here to LX planning decide
+            # on it and pin their decisions on its nodes (optimizer/pins.py).
+            build_optimization_graph,
             _maybe_coarse_tile_span_overflow,
             #
             # Core Division

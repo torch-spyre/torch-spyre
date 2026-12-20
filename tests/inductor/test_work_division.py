@@ -87,7 +87,11 @@ from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.ir import FixedTiledLayout
 from torch_spyre._inductor.loop_node import LoopMember
 from torch_spyre._inductor.loop_node import LoopCarryRecord
-from torch_spyre._inductor.pass_utils import copy_op_metadata, device_coordinates
+from torch_spyre._inductor.pass_utils import (
+    commit_iteration_space_ownership,
+    copy_op_metadata,
+    device_coordinates,
+)
 from torch_spyre._inductor.pass_utils import PerCoreView, SchedNodeArg, op_read_writes
 from torch_spyre._inductor.optimizer import apply_plan as apply_plan_module
 from torch_spyre._inductor.optimizer.builder import Builder
@@ -110,6 +114,7 @@ from torch_spyre._inductor.optimizer.rules import (
     overlapping_coordinate_extents,
 )
 from torch_spyre._inductor.optimizer.flags import Restriction
+from torch_spyre._inductor.optimizer.pins import divide_later, optimization_graph
 from torch_spyre._inductor.optimizer.hardware import SPYRE_V1, OpFactory
 from torch_spyre._inductor.optimizer.nodes import (
     COMPUTE_KINDS,
@@ -138,7 +143,6 @@ from torch_spyre._inductor.work_division import (
     _HBM_BW_GBS,
     TensorDep,
     WorkDivisionContext,
-    _cost_model_divide_op,
     _cost_model_matmul_planner,
     _decode_weight_delivery_us,
     _default_split,
@@ -147,18 +151,16 @@ from torch_spyre._inductor.work_division import (
     _matmul_multicast_penalty,
     _matmul_split_cost,
     _pool_batch_first_planner,
-    _work_distribution_op,
+    cost_model_division,
+    default_division,
     adjust_it_space_for_padding,
     adjust_it_space_for_sticks,
-    apply_splits,
-    defer_work_division,
-    deferred_work_division,
+    gated_splits,
     enumerate_work_division_candidates,
     multi_dim_iteration_space_split,
     Axis,
     CoreDivision,
     op_axes,
-    op_core_division,
     span_floors,
     work_division_context_for_op,
     work_division_splits_are_legal,
@@ -2040,17 +2042,9 @@ class TestMatMulCostModelUsesPadding(unittest.TestCase):
                         return_value=value,
                     )
                 )
+            committed = cost_model_division(graph_of([], 0).node(op, MatmulNode), cores)
 
-            committed = {}
-            stack.enter_context(
-                patch(
-                    "torch_spyre._inductor.work_division.apply_splits",
-                    side_effect=lambda o, s: committed.update(s.by_symbol()),
-                )
-            )
-            took = _cost_model_divide_op(op, cores)
-
-        self.assertTrue(took, "the cost model should re-split this matmul")
+        self.assertIsNotNone(committed, "the cost model should re-split this matmul")
         self.assertEqual(padded_rows % committed.get(m, 1), 0, f"split {committed}")
         self.assertEqual(math.prod(committed.values()), cores, f"split {committed}")
 
@@ -3705,13 +3699,18 @@ class TestDepthwiseConvWindowBlocked(unittest.TestCase):
         self.assertIn("kh", forced)
 
 
+def _commit_split(op, splits):
+    """Pass ``splits`` through the gate and commit them, as a pinned division is."""
+    commit_iteration_space_ownership(op, gated_splits(op, splits))
+
+
 class TestApplySplitsRepresentabilityGate(unittest.TestCase):
-    """apply_splits() is the gate the default greedy distributor, the
-    cost-model matmul re-pricer, and user hints all commit a split through.
+    """gated_splits() is the gate the default greedy distributor, the
+    cost-model matmul re-pricer, and user hints all pass a split through.
     Unlike WorkDivisionContext.is_legal / _apply_user_hint,
     the default distributor and the cost-model re-pricer never ask those
     checks (see TestDepthwiseConvWindowBlocked for the real-compile
-    instance), so apply_splits must itself reject a split the scheduler's
+    instance), so gated_splits must itself reject a split the scheduler's
     coefficient-keyed transport cannot carry losslessly, before ever
     committing it."""
 
@@ -3720,7 +3719,7 @@ class TestApplySplitsRepresentabilityGate(unittest.TestCase):
         Inductor IR lowering needed. Mirrors
         test_it_space_splits.py::test_scheduler_transport_raises_on_collision's
         Op, extended with a Pointwise ``data`` so iteration_space_from_op (used
-        by both apply_splits and commit_iteration_space_ownership) resolves on
+        by both gated_splits and commit_iteration_space_ownership) resolves on
         the real, unpatched code path."""
 
         def __init__(self, write_index, symbols, sizes):
@@ -3741,7 +3740,7 @@ class TestApplySplitsRepresentabilityGate(unittest.TestCase):
             Unsupported,
             "cannot be represented by the scheduler's coefficient-keyed transport",
         ):
-            apply_splits(op, op_core_division(op, {i0: 2, i1: 4}))
+            _commit_split(op, {i0: 2, i1: 4})
         self.assertFalse(hasattr(op, "iteration_space_ownership"))
 
     def test_split_axis_colliding_with_an_unsplit_axis_is_rejected(self):
@@ -3755,7 +3754,7 @@ class TestApplySplitsRepresentabilityGate(unittest.TestCase):
             Unsupported,
             "cannot be represented by the scheduler's coefficient-keyed transport",
         ):
-            apply_splits(op, op_core_division(op, {i0: 4, i1: 1, i2: 1}))
+            _commit_split(op, {i0: 4, i1: 1, i2: 1})
         self.assertFalse(hasattr(op, "iteration_space_ownership"))
 
     def test_split_colliding_only_with_a_size1_axis_still_commits(self):
@@ -3764,7 +3763,7 @@ class TestApplySplitsRepresentabilityGate(unittest.TestCase):
         coefficient is not a real hazard and this split must still commit."""
         i0, i1, i2 = _isym("i0"), _isym("i1"), _isym("i2")
         op = self._Op(8 * i0 + 8 * i1 + i2, (i0, i1, i2), (8, 1, 64))
-        apply_splits(op, op_core_division(op, {i0: 4, i1: 1, i2: 1}))
+        _commit_split(op, {i0: 4, i1: 1, i2: 1})
         self.assertEqual(
             op.iteration_space_ownership.work_slices, {i0: 4, i1: 1, i2: 1}
         )
@@ -3772,7 +3771,7 @@ class TestApplySplitsRepresentabilityGate(unittest.TestCase):
     def test_representable_split_still_commits(self):
         i0, i1 = _isym("i0"), _isym("i1")
         op = self._Op(64 * i0 + i1, (i0, i1), (8, 64))
-        apply_splits(op, op_core_division(op, {i0: 4, i1: 1}))
+        _commit_split(op, {i0: 4, i1: 1})
         self.assertEqual(op.iteration_space_ownership.work_slices, {i0: 4, i1: 1})
 
 
@@ -3825,7 +3824,7 @@ class TestOpCoreDivision(unittest.TestCase):
     def test_the_committed_ownership_reads_the_split(self):
         i0, r0 = _isym("i0"), _isym("r0")
         op = self._Reduction()
-        apply_splits(op, op_core_division(op, {i0: 2, r0: 4}))
+        _commit_split(op, {i0: 2, r0: 4})
         self.assertEqual(op.iteration_space_ownership.work_slices, {i0: 2, r0: 4})
 
 
@@ -4156,6 +4155,7 @@ class TestSpanFloors(unittest.TestCase):
         op = _computed_buffer((8,), name="infeasible_floors")
         output_td = _tensor_dep("infeasible_floors", (8,), (o,))
         graph = MagicMock(operations=[op])
+        sog = optimization_graph(graph)
         allocator = ScratchpadAllocator(_UNBUILT_SOLVER, size=1, joint=True)
         with self._context_inputs(
             op,
@@ -4165,14 +4165,14 @@ class TestSpanFloors(unittest.TestCase):
             floors={r0: 2, r1: 2},
         ):
             with self.assertRaisesRegex(Unsupported, "at most 1") as no_solve:
-                _work_distribution_op(op, max_cores=32)
-            defer_work_division(graph)
+                default_division(sog.node(op), max_cores=32)
+            divide_later(sog, [sog.node(op)])
             with self.assertRaises(Unsupported) as solve:
                 allocator._enumerate_core_divisions(op, 32, graph)
         self.assertEqual(str(solve.exception), str(no_solve.exception))
-        # Raised by the fallback, not by the menu alone: dividing the deferred
-        # op took it off the deferred set.
-        self.assertEqual(deferred_work_division(graph), set())
+        # Raised by the fallback, not by the menu alone: dividing the op left
+        # to the solve took its pin off.
+        self.assertFalse(sog.node(op).pins.divide_later)
 
     def test_ops_that_are_not_divided_have_no_floors(self):
         """No context is built for them, so nothing about them is asked."""
@@ -5552,7 +5552,7 @@ class TestJointScratchpadAllocator(unittest.TestCase):
 
 
 class TestDeferredWorkDivision(unittest.TestCase):
-    """Work division left to the co-optimizing LX solve (``defer_work_division``)."""
+    """Work division left to the co-optimizing LX solve (``divide_later``)."""
 
     def test_solve_decides_work_division_matches_allocator_for(self):
         """The predicate holds exactly where ``allocator_for`` builds a joint
@@ -5636,17 +5636,17 @@ class TestDeferredWorkDivision(unittest.TestCase):
             divided_by_pin: set[str] = set()
             splits: dict[str, dict[str, int]] = {}
             real_legal_fixed = allocator_module._legal_fixed_division
-            real_divide = allocator_module.divide_deferred_op
+            real_divide = allocator_module.decide_division
             real_finalize = passes.finalize_work_division_for_scheduler
 
             def legal_fixed(op, fixed, reason):
                 pins[op.get_name()] = reason
                 return real_legal_fixed(op, fixed, reason)
 
-            def divide(graph, op):
-                if op.get_name() in work_division_module.deferred_work_division(graph):
-                    divided_by_pin.add(op.get_name())
-                real_divide(graph, op)
+            def divide(node):
+                if node.pins.divide_later:
+                    divided_by_pin.add(node.name)
+                real_divide(node)
 
             def finalize(graph):
                 for op in flat_view(graph.operations):
@@ -5668,7 +5668,7 @@ class TestDeferredWorkDivision(unittest.TestCase):
                     patch.object(allocator_module, "_legal_fixed_division", legal_fixed)
                 )
                 stack.enter_context(
-                    patch.object(allocator_module, "divide_deferred_op", divide)
+                    patch.object(allocator_module, "decide_division", divide)
                 )
                 stack.enter_context(
                     patch.object(
@@ -5813,8 +5813,8 @@ class TestTiledSplitsAfterAUnitTile(unittest.TestCase):
             ]
             with (
                 patch.object(coarse_tiling, "tile_groups", post_stickify(tiling)),
-                patch.object(
-                    apply_plan_module, "commit_iteration_space_ownership"
+                patch(
+                    "torch_spyre._inductor.pass_utils.commit_iteration_space_ownership"
                 ) as commit,
             ):
                 coarse_tiling.apply_chosen_tilings(graph, allocation)
@@ -7188,7 +7188,7 @@ class TestMultiReadEdgeInversion(unittest.TestCase):
 
 class TestJointTilingAndDivisionExemption(unittest.TestCase):
     """The coarse-tile-local rule pins a coarse-tile-local dim's
-    core split to 1 because ``work_distribution`` divides each op
+    core split to 1 because ``pin_work_divisions`` divides each op
     independently. A solver that chose the tiling and the division together
     is not in that position -- the same ground the user-hint exemption stands on
     -- so it is exempt, and only it."""

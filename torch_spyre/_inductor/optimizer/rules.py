@@ -906,7 +906,7 @@ def coarse_tile_local_dim_split_domains(
     cores, or two ops in the same loop body could disagree about which core
     owns which slice of it: ownership is keyed by split count, so only the
     uniform split of 1 keeps them in agreement. Each op is divided on its own
-    (``work_distribution``, the joint solve), so without the pin an op's greedy
+    (``pin_work_divisions``, the joint solve), so without the pin an op's greedy
     core search could split such a dim -- a coarse-tiled B+H matmul read stale
     cross-tile data when it did. ``allowed_splits`` values are core-partition
     counts, so ``{1}`` leaves the dim whole, walked serially in the op's loop.

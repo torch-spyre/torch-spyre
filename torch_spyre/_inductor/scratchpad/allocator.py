@@ -59,8 +59,6 @@ from torch_spyre._inductor.work_division import (
     ResidencyEdge,
     build_op_split_space,
     build_residency_edge,
-    divide_deferred_op,
-    divide_deferred_ops,
     enumerate_work_division_candidates,
     has_resolved_work_div_hint,
     work_division_context_for_op,
@@ -79,6 +77,11 @@ from torch_spyre._inductor.optimizer.builder import (
 )
 from torch_spyre._inductor.optimizer.apply_plan import apply_plan
 from torch_spyre._inductor.optimizer.hardware import Hardware, SPYRE_V1
+from torch_spyre._inductor.optimizer.pins import (
+    built_graph,
+    decide_division,
+    decide_left_divisions,
+)
 from torch_spyre._inductor.scratchpad.plan_solver import (
     cost_expr_record,
     SolveError,
@@ -123,7 +126,7 @@ from torch_spyre._inductor.scratchpad.boundary_clones import (
 from torch_spyre._inductor.scratchpad.coarse_tiling import (
     MAX_SEARCH_TILE_DEPTH,
     SpanOverflowTilings,
-    apply_planner_tilings,
+    apply_pinned_tilings,
     span_overflow_tilings,
 )
 from torch_spyre._inductor.ir import FixedTiledLayout
@@ -858,13 +861,14 @@ def _upstream_core_division(
 ) -> CoreDivisionAndTiling:
     """:func:`_fixed_core_division`, for a pin.
 
-    When work division was left to the joint solve (``defer_work_division``),
+    When work division was left to the joint solve (``divide_later``),
     ``op`` has no split from it yet, so divide it first: a pinned op keeps the
-    split work division would have committed. Without ``graph``, nothing is
-    divided.
+    split work division would have committed. Without ``graph`` or its
+    optimization graph, nothing is divided.
     """
-    if graph is not None:
-        divide_deferred_op(graph, op)
+    sog = built_graph(graph)
+    if sog is not None:
+        decide_division(sog.node(op))
     return _fixed_core_division(op)
 
 
@@ -3284,7 +3288,7 @@ def allocator_for(family: Optional[Family]) -> ScratchpadAllocator:
 
 def solve_decides_work_division() -> bool:
     """Whether the LX planning solve chooses the split of every op it can
-    enumerate, so work division can be left to it (``defer_work_division``).
+    enumerate, so work division can be left to it (``divide_later``).
 
     True exactly when :func:`allocator_for` plans jointly, which needs a family:
     simulated annealing, or CP-SAT with ortools. Keep the two in step. Every
@@ -3357,7 +3361,7 @@ def _plan_span_overflow(
     (``left``) itself if the solve fails.
     """
     if not allocator_plans_span_overflow(allocator, graph):
-        return SpanOverflowTilings({}, [], [], [])
+        return SpanOverflowTilings({}, [], [])
     with timing_recorder.stage(
         "stage:CoOptimizingAllocator:span_overflow_tilings"
     ) as event:
@@ -3365,7 +3369,7 @@ def _plan_span_overflow(
     event.meta["menu_ops"] = len(tilings.menus)
     event.meta["left_groups"] = len(tilings.left)
     event.meta["kept_groups"] = len(tilings.kept)
-    apply_planner_tilings(graph, tilings.kept, tilings.dim_hint_assignments)
+    apply_pinned_tilings(graph)
     return tilings
 
 
@@ -3413,10 +3417,8 @@ def _plan_with(graph: GraphLowering, allocator: ScratchpadAllocator) -> None:
         )
         # Tile and divide what was left to the failed solve, in that order, so
         # first-fit placement plans the graph the passes would have built.
-        apply_planner_tilings(
-            graph, span_overflow.left, span_overflow.dim_hint_assignments
-        )
-        divide_deferred_ops(graph)
+        apply_pinned_tilings(graph, solve_failed=True)
+        decide_left_divisions(graph)
         ScratchpadAllocator(
             None,
             size=_lx_planning_size(),

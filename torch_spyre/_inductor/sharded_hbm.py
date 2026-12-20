@@ -83,8 +83,8 @@ from . import config
 from .constants import BATCH_MATMUL_OP
 from .errors import Unsupported
 from .ir import SpyreConstantFallback
-from .loop_node import all_ops
 from .pass_utils import op_read_writes
+from .optimizer.graph import Box, ShardPin
 from .views import compute_coordinates
 from .work_division import _STICK_BYTES
 from torch_spyre.sharding import _require_exact_int, _require_int_list
@@ -716,14 +716,27 @@ def _check_reduction_family(
         )
 
 
+def _apply_shard(graph: GraphLowering, node: Box) -> None:
+    """Apply ``node``'s shard pin to its op and to the graph's shard plan:
+    the op's work split (``shard_pinned_splits``, and ``shard_ring_reduction``
+    for a cross-shard ring reduction), where work division and its rules read
+    it, and the placement of a sharded result, which the ops after it read."""
+    pin = node.pins.shard
+    assert pin is not None
+    node.op.shard_pinned_splits = pin.splits
+    if pin.ring:
+        node.op.shard_ring_reduction = True
+    if pin.placement is not None:
+        graph_placements(graph)[node.name] = pin.placement
+
+
 def _plan_cross_shard_reduction(
-    op: ComputedBuffer,
-    name: str,
+    node: Box,
     in_size: list[int],
     reduced: list[int],
     dim_symbol: dict[int, sympy.Symbol],
     placement: ShardedPlacement,
-) -> None:
+) -> ShardPin:
     """Admit a reduction over the shard dim as one ring-combined program.
 
     The reduced shard dim is split across cores along the shard boundaries,
@@ -743,6 +756,7 @@ def _plan_cross_shard_reduction(
     shard-local reduction over the stick dim). The shard dim itself must not
     be the stick dim.
     """
+    op, name = node.op, node.name
     s = placement.shard_dim
     # mean is admitted: the ring templates divide once by the product of
     # ALL reduced extents -- the global reduced-element count, which
@@ -756,18 +770,16 @@ def _plan_cross_shard_reduction(
             f"{name}: cross-shard reductions over the stick dim are not supported"
         )
     _check_shard_layout(name, in_size, op.get_dtype(), placement)
-    op.shard_pinned_splits = {dim_symbol[s]: placement.num_shards}
-    op.shard_ring_reduction = True
+    return ShardPin({dim_symbol[s]: placement.num_shards}, ring=True)
 
 
 def _plan_row_parallel_matmul(
     graph: GraphLowering,
-    op: ComputedBuffer,
-    name: str,
+    node: Box,
     reads: list[MemoryDep],
     placements: list[ShardedPlacement],
     write: MemoryDep,
-) -> bool:
+) -> ShardPin | None:
     """Admit a row-parallel matmul (#6175): both operands sharded on K.
 
     The matched-contraction pair rule is structural, not numeric: every
@@ -776,8 +788,8 @@ def _plan_row_parallel_matmul(
     dims may then differ numerically (``x`` [M, K] ``Shard(1)`` with ``W``
     [K, N] ``Shard(0)``) or coincide (the ``nn.Linear`` form, ``x`` [M, K]
     ``Shard(1)`` with the weight stored [N, K] ``Shard(1)``, read through
-    its transpose). Returns whether the rule held; a pair that does not
-    match falls back to the ordinary shard-local path, whose placement
+    its transpose). Returns the pin when the rule held, else None; a pair
+    that does not match falls back to the ordinary shard-local path, whose placement
     agreement and messages govern.
 
     On a match, the contraction symbol is pinned to ``num_shards`` on the
@@ -787,8 +799,9 @@ def _plan_row_parallel_matmul(
     cross-shard reduction. The result is an ordinary (unsharded) tensor;
     nothing is recorded for the output in the shard plan.
     """
+    op, name = node.op, node.name
     if len(reads) != len(placements) or len(reads) < 2:
-        return False
+        return None
     n = placements[0].num_shards
     per_read = []
     contraction_syms: set[sympy.Symbol] = set()
@@ -798,17 +811,17 @@ def _plan_row_parallel_matmul(
         s = placement.shard_dim
         reduced, _, dim_symbol = _reduced_input_dims(name, read, write, in_size, True)
         if reduced != [s]:
-            return False
+            return None
         contraction_syms.add(dim_symbol[s])
         contraction_extents.add(in_size[s])
         per_read.append((read, in_size, placement))
     # Defense in depth on the extents, currently unreachable through the
     # symbols check: the symbol match requires each contraction symbol's
     # RANGE to equal its dim's extent, so one shared symbol already implies
-    # equal extents; unequal extents produce two symbols and return False
+    # equal extents; unequal extents produce two symbols and return None
     # above first.
     if len(contraction_syms) != 1 or len(contraction_extents) != 1:
-        return False
+        return None
     for read, in_size, placement in per_read:
         if graph.get_buffer(read.name).get_dtype() != op.get_dtype():
             raise Unsupported(
@@ -831,22 +844,20 @@ def _plan_row_parallel_matmul(
     # No shard_ring_reduction flag here, unlike _plan_cross_shard_reduction:
     # it is only read by plain_reduction_k_split_domains, which a structured
     # (matmul) reduction's node does not carry, so it would be inert.
-    op.shard_pinned_splits = {contraction_sym: n}
-    return True
+    return ShardPin({contraction_sym: n})
 
 
 def _plan_row_parallel_with_replica(
     graph: GraphLowering,
-    op: ComputedBuffer,
-    name: str,
+    node: Box,
     reads: list[MemoryDep],
     unsharded_reads: list[MemoryDep],
     per_read: list[tuple],
     placement: ShardedPlacement,
     s: int,
-) -> bool:
+) -> ShardPin | None:
     """Admit a row-parallel matmul whose other operand is a Replicate()d
-    graph input. Returns False for a shape this rule does not cover (the
+    graph input. Returns the pin, or None for a shape this rule does not cover (the
     caller then rejects it with its own message); the inner checks below
     raise directly for the shapes documented as failing closed.
 
@@ -872,11 +883,12 @@ def _plan_row_parallel_with_replica(
     - the replica's read walks the sharded side's contraction symbol (a
       matmul against anything else is not this shape).
     """
+    op, name = node.op, node.name
     if len(reads) != 1 or len(unsharded_reads) != 1:
-        return False
+        return None
     replica = unsharded_reads[0]
     if replica.name not in graph_replicas(graph):
-        return False
+        return None
     read, in_size, reduced, _, dim_symbol = per_read[0]
     if reduced != [s]:
         raise Unsupported(
@@ -902,22 +914,22 @@ def _plan_row_parallel_with_replica(
     _check_shard_layout(
         f"{name} (operand {read.name})", in_size, op.get_dtype(), placement
     )
-    op.shard_pinned_splits = {contraction_sym: placement.num_shards}
     # No shard_ring_reduction flag, as in _plan_row_parallel_matmul:
     # plain_reduction_k_split_domains is not carried by a structured
     # (batchmatmul) reduction's node, so the flag would be inert here.
-    return True
+    return ShardPin({contraction_sym: placement.num_shards})
 
 
 def _plan_shard_local_reduction(
     graph: GraphLowering,
-    op: ComputedBuffer,
+    node: Box,
     reads: list[MemoryDep],
     unsharded_reads: list[MemoryDep],
     write: MemoryDep,
     placement: ShardedPlacement,
-) -> ShardedPlacement | None:
-    """Admit a reduction of sharded operands; return the result placement.
+) -> ShardPin:
+    """Admit a reduction of sharded operands; return its pin, which carries
+    the result placement.
 
     One sharded read and nothing else is the Phase-2 case
     (``sum``/``mean``/``max``/``min`` of one sharded operand). More reads
@@ -940,11 +952,11 @@ def _plan_shard_local_reduction(
 
     If the shard dim is reduced, the reduction is cross-shard and is planned
     for the ring (``_plan_cross_shard_reduction``); the result is unsharded
-    and None is returned. Only the single-read case is planned for the ring;
+    and the pin carries no placement. Only the single-read case is planned for the ring;
     a multi-read cross-shard reduction (e.g. summing a batch-sharded matmul
     result over the batch) stays rejected.
     """
-    name = op.get_name()
+    op, name = node.op, node.name
     _check_reduction_family(name, op.data, len(reads), unsharded_reads)
     s = placement.shard_dim
     out_size = [int(s) for s in op.get_size()]
@@ -996,10 +1008,11 @@ def _plan_shard_local_reduction(
         )
     if any(s not in kept for _, _, _, kept, _ in per_read):
         if unsharded_reads and _mm_family(op.data):
-            if _plan_row_parallel_with_replica(
-                graph, op, name, reads, unsharded_reads, per_read, placement, s
-            ):
-                return None
+            pin = _plan_row_parallel_with_replica(
+                graph, node, reads, unsharded_reads, per_read, placement, s
+            )
+            if pin is not None:
+                return pin
             raise Unsupported(
                 f"{name}: a matmul with an operand sharded on its contraction "
                 f"dim needs the other operand sharded on the contraction dim "
@@ -1015,8 +1028,9 @@ def _plan_shard_local_reduction(
                 "across the ring)"
             )
         _, in_size, reduced, _, dim_symbol = per_read[0]
-        _plan_cross_shard_reduction(op, name, in_size, reduced, dim_symbol, placement)
-        return None
+        return _plan_cross_shard_reduction(
+            node, in_size, reduced, dim_symbol, placement
+        )
     if len(reads) == 1 and not unsharded_reads:
         _, in_size, reduced, _, _ = per_read[0]
         stick_dim = len(in_size) - 1
@@ -1133,8 +1147,7 @@ def _plan_shard_local_reduction(
             f"{name} (operand {read.name})", in_size, op.get_dtype(), placement
         )
     _check_shard_layout(name, out_size, op.get_dtype(), out_placement)
-    op.shard_pinned_splits = {shard_sym: placement.num_shards}
-    return out_placement
+    return ShardPin({shard_sym: placement.num_shards}, placement=out_placement)
 
 
 def _describe_placements(placements: set[ShardedPlacement]) -> str:
@@ -1571,17 +1584,18 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
       reductions keep rejecting unsharded reads.
 
     The output is allocated sharded. The split is ``{shard_dim: num_shards}``;
-    ``work_distribution`` commits it instead of choosing one, and LX planning
+    ``pin_work_divisions`` commits it instead of choosing one, and LX planning
     keeps it fixed.
     """
     placements = graph_placements(graph)
     if not placements:
         return
+    from .optimizer.pins import optimization_graph
+
     replicas = graph_replicas(graph)
-    # Cross-shard reductions planned for the ring: they read sharded storage
-    # but produce an ordinary (unsharded) result.
-    ring_reductions: set[str] = set()
-    for op in all_ops(graph.operations):
+    sog = optimization_graph(graph)
+    for node in sog.nodes:
+        op = node.op
         if not isinstance(op, ComputedBuffer):
             continue
         target = _mutation_target(op)
@@ -1696,19 +1710,18 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
             # epilogue fused into the reduction (a bias) would be added to
             # every core's partial and summed n times by the combine, so it
             # fails closed here and the ordinary path's messages govern.
-            if (
-                row_parallel_candidate
-                and not unsharded
-                and _plan_row_parallel_matmul(
+            pin = None
+            if row_parallel_candidate and not unsharded:
+                pin = _plan_row_parallel_matmul(
                     graph,
-                    op,
-                    name,
+                    node,
                     sharded_reads,
                     [placements[d.name] for d in sharded_reads],
                     write,
                 )
-            ):
-                ring_reductions.add(name)
+            if pin is not None:
+                node.pins.shard = pin
+                _apply_shard(graph, node)
                 continue
             if row_parallel_candidate:
                 # Not a matched contraction pair: the ordinary path decides,
@@ -1720,13 +1733,10 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
                     raise Unsupported(
                         f"{name}: non-unified reductions need a sharded operand"
                     )
-            out_placement = _plan_shard_local_reduction(
-                graph, op, sharded_reads, unsharded, write, placement
+            node.pins.shard = _plan_shard_local_reduction(
+                graph, node, sharded_reads, unsharded, write, placement
             )
-            if out_placement is not None:
-                placements[name] = out_placement
-            else:
-                ring_reductions.add(name)
+            _apply_shard(graph, node)
             continue
         sharded_reads = [dep for dep in reads if dep.name in placements]
         size = [int(s) for s in op.get_size()]
@@ -1785,15 +1795,16 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
         _check_shard_layout(name, size, op.get_dtype(), out_placement)
         for dep in unsharded:
             _require_replica_read(graph, name, dep, write, size)
-        op.shard_pinned_splits = {sym: placement.num_shards}
-        placements[name] = out_placement
+        node.pins.shard = ShardPin({sym: placement.num_shards}, placement=out_placement)
+        _apply_shard(graph, node)
     # Only pinned non-unified ops may read sharded storage. Any other
     # consumer (a fallback op, an unshaped buffer) would compile as a unified
     # kernel over sharded storage and fail only at launch, with an error that
     # names neither the op nor the sharding: reject it here instead.
-    for op in all_ops(graph.operations):
-        if op.get_name() in placements or op.get_name() in ring_reductions:
+    for node in sog.nodes:
+        if node.pins.shard is not None:
             continue
+        op = node.op
         rw = op_read_writes(op)
         if any(dep.name in placements for dep in rw.reads):
             raise Unsupported(

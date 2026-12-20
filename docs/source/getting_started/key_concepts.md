@@ -232,8 +232,7 @@ to enable a new one.
 
 The compiled path runs the standard PyTorch pipeline (FX capture,
 AOTAutograd, Inductor scheduler) and inserts three Spyre-specific
-passes: layout propagation, work division (`cost_model_matmul_division`
-and `work_distribution`), and scratchpad / LX planning. The output is
+passes: layout propagation, work division (`pin_work_divisions`), and scratchpad / LX planning. The output is
 a SuperDSC JSON artifact that the Deeptools backend (a proprietary
 compiler) turns into a device binary.
 

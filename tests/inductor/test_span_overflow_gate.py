@@ -61,9 +61,11 @@ from torch._inductor.utils import run_and_get_code
 import torch_spyre  # noqa: F401  registers the "spyre" device
 from torch_spyre._inductor import config
 from torch_spyre._inductor import nonstick_dim_order, work_division
+from torch_spyre._inductor.optimizer import pins
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.optimizer.builder import Builder
+from torch_spyre._inductor.optimizer.graph import Box, TilingPin
 from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
 from torch_spyre._inductor.scratchpad import allocator as allocator_module
 from torch_spyre._inductor.scratchpad import coarse_tiling, ilp_solver_ortools
@@ -155,10 +157,10 @@ def compile_span_overflow(fn, args, limit_bytes, *, in_solve=True):
         finally:
             in_solve_apply[0] = False
 
-    def record_kept(op, hints, ctx):
-        menu, refused = menu_of(op, hints, ctx)
+    def record_kept(node, ctx):
+        menu, refused = menu_of(node, ctx)
         if not menu:
-            kept.append((op.get_name(), refused))
+            kept.append((node.name, refused))
         return menu, refused
 
     def spy(graph, groups, group_idx_offset=0):
@@ -516,7 +518,24 @@ def _stand_in(name):
         get_name=lambda: name,
         get_operation_name=lambda: name,
         get_read_writes=lambda: reads,
+        is_no_op=lambda: True,
     )
+
+
+def _pin_groups(graph, groups, *, solve=False):
+    """Pin the planner tiling of each op of ``groups`` (``(ops, levels)``) on
+    its node of ``graph``'s optimization graph, as ``span_overflow_groups``
+    does, with the op's name as its hints; return the groups of nodes."""
+    sog = pins.optimization_graph(graph)
+    pinned = []
+    for ops, levels in groups:
+        for position, op in enumerate(ops):
+            sog.node(op).pins.tiling = TilingPin(
+                sog.tiling_groups, position, levels, [op.get_name()], solve=solve
+            )
+        sog.tiling_groups += 1
+        pinned.append([sog.node(op) for op in ops])
+    return pinned
 
 
 def test_a_group_is_left_to_the_solve_only_whole():
@@ -524,25 +543,31 @@ def test_a_group_is_left_to_the_solve_only_whole():
     tiled with the planner's tilings. The other groups' ops get their menus."""
     spec = TileSpec((TileAxis(host_dim=0, count=2),))
     ops = [_stand_in(name) for name in ("buf0", "buf1", "buf2")]
-    groups = [(ops[:2], [(10000, 2)]), (ops[2:], [(10001, 2)])]
-    hints = [(op, [object()]) for op in ops]
+    graph = SimpleNamespace(operations=ops)
+    groups = _pin_groups(graph, [(ops[:2], [(10000, 2)]), (ops[2:], [(10001, 2)])])
 
-    def menu(op, hints, ctx):
+    def menu(node, ctx):
+        assert node.pins.tiling.dim_hints == [node.name]
         refused = ([], ["the op: inside a for_each_tile region"])
-        return refused if op.get_name() == "buf1" else ([spec], [])
+        return refused if node.name == "buf1" else ([spec], [])
 
     with mock.patch.multiple(
         coarse_tiling,
-        span_overflow_groups=lambda graph: (groups, hints),
+        span_overflow_groups=lambda sog: groups,
         _SolveTilingContext=lambda graph: None,
         _span_overflow_menu=menu,
     ):
-        tilings = coarse_tiling.span_overflow_tilings(SimpleNamespace(operations=ops))
+        tilings = coarse_tiling.span_overflow_tilings(graph)
 
     assert tilings.kept == groups[:1]
     assert tilings.left == groups[1:]
     assert tilings.menus == {"buf2": (spec,)}
-    assert tilings.dim_hint_assignments == hints
+    # The pins of the group left to the solve say so.
+    assert [node.pins.tiling.solve for nodes in groups for node in nodes] == [
+        False,
+        False,
+        True,
+    ]
 
 
 _D0, _D1 = (TileSpec((TileAxis(host_dim=dim, count=2),)) for dim in (0, 1))
@@ -566,7 +591,9 @@ def _menu_of(candidates, *, op_refusal=None, tiling_refusals=None):
             lambda op, spec, ctx, *, planned: tiling_refusals.get(spec),
         ),
     ):
-        return coarse_tiling._span_overflow_menu(_stand_in("buf0"), [], None)
+        node = Box("buf0", 0, [], op=_stand_in("buf0"))
+        node.pins.tiling = TilingPin(0, 0, [], [])
+        return coarse_tiling._span_overflow_menu(node, None)
 
 
 def test_the_menu_keeps_each_candidate_the_solve_can_take():
@@ -707,33 +734,48 @@ def test_the_planners_and_k_tilings_skip_the_solvers_tiling_space():
     assert _refusal(_K, splits=()) == "no legal core split per tile"
 
 
-def test_tiling_with_the_planner_defers_the_ops_it_adds():
-    """``apply_planner_tilings`` tiles the groups with the planner's hints. When
-    it runs after work division was deferred, the ops the tiling adds join the
-    deferred set, as they would have when the pass tiled before work division.
-    With no groups it does nothing."""
+def test_tiling_with_the_planner_applies_its_pinned_tilings():
+    """``apply_pinned_tilings`` tiles the lowering from the planner's pins, with
+    the planner's hints set, once. A group left to the solve is tiled only once
+    the solve failed. When it runs after work division was left to the solve,
+    the ops the tiling adds are left to it too, as they would have been when
+    the pass tiled before work division."""
     from torch._inductor.ir import ComputedBuffer, Pointwise
 
     added = MagicMock(spec=ComputedBuffer, data=MagicMock(spec=Pointwise))
     added.get_name.return_value = "coarse_tile_copy_buf2"
-    a, b = _stand_in("buf1"), _stand_in("buf2")
-    graph = SimpleNamespace(operations=[a, b])
-    setattr(graph, work_division._DEFERRED_WORK_DIVISION, {"buf1", "buf2"})
-    group = ([a, b], [(10001, 2)])
-    hints = [(a, ["buf1"]), (b, ["buf2"])]
+    a, b, c = _stand_in("buf1"), _stand_in("buf2"), _stand_in("buf3")
+    graph = SimpleNamespace(operations=[a, b, c])
+    sog = pins.optimization_graph(graph)
+    pins.divide_later(sog, [sog.node(op) for op in (a, b, c)])
+    levels, solve_levels = [(10001, 2)], [(10002, 2)]
+    _pin_groups(graph, [([a, b], levels)])
+    _pin_groups(graph, [([c], solve_levels)], solve=True)
     tiled = []
 
-    def tile(graph, groups, hints):
-        tiled.append((groups, hints))
-        graph.operations.append(added)
+    def tile(graph, groups):
+        tiled.append([(list(ops), levels) for ops, levels in groups])
+        if added not in graph.operations:
+            graph.operations.append(added)
 
     with mock.patch.object(coarse_tiling, "_tile_planner_groups", tile):
-        coarse_tiling.apply_planner_tilings(graph, [group], hints)
-        coarse_tiling.apply_planner_tilings(graph, [], hints)
+        coarse_tiling.apply_pinned_tilings(graph)
+        # Every pinned tiling not left to the solve is applied.
+        coarse_tiling.apply_pinned_tilings(graph)
+        assert tiled == [[([a, b], levels)]]
+        assert not hasattr(c, "dim_hints")
+        coarse_tiling.apply_pinned_tilings(graph, solve_failed=True)
 
-    assert tiled == [([group], hints)]
-    deferred = work_division.deferred_work_division(graph)
-    assert deferred == {"buf1", "buf2", "coarse_tile_copy_buf2"}
+    assert tiled == [[([a, b], levels)], [([c], solve_levels)]]
+    assert (a.dim_hints, b.dim_hints, c.dim_hints) == (["buf1"], ["buf2"], ["buf3"])
+    tilings = [sog.node(op).pins.tiling for op in (a, b, c)]
+    assert [(t.group, t.position, t.applied) for t in tilings] == [
+        (0, 0, True),
+        (0, 1, True),
+        (1, 0, True),
+    ]
+    left = {op.get_name() for op in graph.operations if sog.node(op).pins.divide_later}
+    assert left == {"buf1", "buf2", "buf3", "coarse_tile_copy_buf2"}
 
 
 def _reads(*names):
@@ -800,7 +842,8 @@ def test_a_k_tilings_fill_is_left_to_work_division():
         return op
 
     graph = SimpleNamespace(operations=[_stand_in("buf0")])
-    setattr(graph, work_division._DEFERRED_WORK_DIVISION, set())
+    sog = pins.optimization_graph(graph)
+    pins.divide_later(sog, [])
     new_ops = [added("coarse_tile_fill_buf0"), added("coarse_tile_combine_buf0")]
 
     def apply(choices, graph):
@@ -817,7 +860,8 @@ def test_a_k_tilings_fill_is_left_to_work_division():
     ):
         assert coarse_tiling.apply_chosen_tilings(graph, [])
 
-    assert work_division.deferred_work_division(graph) == {"coarse_tile_fill_buf0"}
+    left = {op.get_name() for op in graph.operations if sog.node(op).pins.divide_later}
+    assert left == {"coarse_tile_fill_buf0"}
 
 
 def test_span_overflow_tiling_refuses_ops_on_sharded_storage():
@@ -826,13 +870,11 @@ def test_span_overflow_tiling_refuses_ops_on_sharded_storage():
     from torch_spyre._inductor import sharded_hbm
 
     ops = [_stand_in("buf0"), _stand_in("buf1")]
-    groups = [(ops, [(10000, 2)])]
     graph = SimpleNamespace(operations=ops, _spyre_sharded_placements={"x": object()})
+    groups = _pin_groups(graph, [(ops, [(10000, 2)])])
     reads = {"buf0": _reads("x"), "buf1": _reads("buf0")}
     with (
-        mock.patch.object(
-            coarse_tiling, "span_overflow_groups", lambda graph: (groups, [])
-        ),
+        mock.patch.object(coarse_tiling, "span_overflow_groups", lambda sog: groups),
         mock.patch.object(
             sharded_hbm, "op_read_writes", lambda op: reads[op.get_name()]
         ),
@@ -874,10 +916,10 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
     others to the solve. If the solve fails, it tiles those groups too, then
     divides what the solve left, then runs first-fit placement. The allocator
     stores none of it: the same one then plans a graph without menus."""
-    allocator, graph, hints = _cpsat_allocator(), object(), [("op", [])]
+    allocator, graph = _cpsat_allocator(), object()
     stored = dict(vars(allocator))
     tilings = coarse_tiling.SpanOverflowTilings(
-        {"buf0": (_D0,)}, left=["left"], kept=["kept"], dim_hint_assignments=hints
+        {"buf0": (_D0,)}, left=["left"], kept=["kept"]
     )
 
     def steps(*, planner_in_pass=False, error=None):
@@ -892,8 +934,8 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
                 anchor_lx_relayout_ownership=MagicMock(),
                 allocator_plans_span_overflow=lambda a, g: not planner_in_pass,
                 span_overflow_tilings=lambda g: tilings,
-                apply_planner_tilings=calls.tile,
-                divide_deferred_ops=calls.divide,
+                apply_pinned_tilings=calls.tile,
+                decide_left_divisions=calls.divide,
             ),
             mock.patch.object(allocator, "plan", calls.solve),
             mock.patch.object(fallback, "plan", calls.fallback),
@@ -904,8 +946,8 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
     def solve(menus):
         return mock.call.solve(graph, span_overflow_menus=menus)
 
-    tile_kept = mock.call.tile(graph, ["kept"], hints)
-    tile_left = mock.call.tile(graph, ["left"], hints)
+    tile_kept = mock.call.tile(graph)
+    tile_left = mock.call.tile(graph, solve_failed=True)
     assert steps() == [tile_kept, solve(tilings.menus)]
     assert steps(error=SolveError("failed by the test")) == [
         tile_kept,

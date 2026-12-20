@@ -277,7 +277,7 @@ class TestApplyPlanStages(TestCase):
             "apply_chosen_tilings",
             "check_priced_footprints",
             "commit_divisions",
-            "divide_deferred_ops",
+            "decide_left_divisions",
             "check_completed_reduction_plans",
             "commit_lx_views",
             "_stage_collective_outputs",

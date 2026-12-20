@@ -31,7 +31,7 @@ The DMA requests of a looped matmul's operand reads need no menu; with the deliv
 estimate omitted, the report charges their whole excess over the byte time, where
 the allocator charges only the part beyond that estimate.
 
-NOT related to ``work_division.cost_model_matmul_division``, which is a separate model
+NOT related to ``work_division.cost_model_division``, which is a separate model
 used to choose a matmul work division. This module is the analytical whole-program
 runtime model documented in ``docs/source/compiler/cost_model.md``.
 

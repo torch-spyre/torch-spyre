@@ -434,7 +434,7 @@ frontend_only: bool = os.getenv("TORCH_SPYRE_FRONTEND_ONLY", "0").lower() in (
 )
 
 # Predicted-runtime reporting from the analytical cost model (cost_model.py,
-# cost_model_pass.py).  NOT related to work_division.cost_model_matmul_division,
+# cost_model_pass.py).  NOT related to work_division.cost_model_division,
 # which is a separate model used to choose a matmul work division.
 #   ""/"0"/"false"  disabled -- the pass returns before touching the graph, so
 #                   leaving it off costs one attribute read per compilation

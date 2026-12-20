@@ -673,7 +673,7 @@ class TestMeasureHBMUsageCoOptimizing(BaseTestScratchpadUsage):
 
     Co-optimization should be ≤ default on every shape, and strictly better
     where adjacent ops disagree on which iteration-space dim to split. The
-    canonical case is softmax(dim=0): work_distribution picks rows for the
+    canonical case is softmax(dim=0): work division picks rows for the
     pointwise ops and cols for the reductions, forcing 3 of 4 shared buffers to
     HBM by default — co-optimization reconciles them and pins all 4.
     """

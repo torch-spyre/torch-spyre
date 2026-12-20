@@ -152,14 +152,17 @@ reorder_nonstick_dims_mutation        # execute deferred reorders after insert_r
 insert_post_mutation_restickify
 insert_restickify_padding
 dedup_and_promote_constants
+build_optimization_graph              # the optimization graph the passes below pin on
 _maybe_coarse_tile_span_overflow      # span-overflow coarse tiling (post-stickification)
-cost_model_matmul_division            # work-division: matmul cost model (*)
-work_distribution                     # work-division: default distributor (*)
+plan_sharded_hbm                      # the shard plan's splits
+_distribute_work                      # work division: matmul cost model, default (*)
+report_output_layouts
 plan_allocation                       # ← THIS PASS, gated by config.lx_planning
 ```
 
-(*) Run by `_distribute_work`, which leaves them to the LX solve when it
-chooses the splits itself (see below).
+(*) `_distribute_work` pins each op's division on its node of the
+optimization graph (`optimizer/pins.py`), or leaves it to the LX solve when
+it chooses the splits itself (see below).
 
 Every candidate split the planner considers must keep each op's per-core
 span under 256 MB. Those minimum splits, the
@@ -176,14 +179,13 @@ Two ordering constraints fix this slot:
   whether adjacent ops have compatible core splits. Incompatible splits
   trigger `core_div_mismatch` and disqualify shared buffers from LX (see
   [Current limitations](#current-limitations)). So without
-  co-optimization, `cost_model_matmul_division` and
-  `work_distribution` run first.
+  co-optimization, `_distribute_work` divides every op first.
 
   The co-optimizing solve (CP-SAT with ortools, or simulated annealing)
   chooses the split of every op it can enumerate, and would overwrite a
   split committed up front. When `solve_decides_work_division()` holds,
-  `_distribute_work` only records the ops it would have divided
-  (`defer_work_division`). The allocator commits the pass's split for one
+  `_distribute_work` only marks the ops it would have divided
+  (`divide_later`). The allocator commits the pass's split for one
   of those ops only where it still reads it:
 
   - when it pins the op to a fixed division (a hint, indirect access, a
@@ -257,7 +259,7 @@ the split of the op it drains, as a copy op does (`planned_splits`), and the
 fill is left to work division (`apply_chosen_tilings`).
 
 Every other group is tiled with the planner's tilings right away
-(`apply_planner_tilings`), so the solve plans the graph the pass would have
+(`apply_pinned_tilings`), so the solve plans the graph the pass would have
 built for those groups. If the solve fails, `plan_allocation` tiles the
 groups left to it with the planner's tilings before first-fit placement.
 

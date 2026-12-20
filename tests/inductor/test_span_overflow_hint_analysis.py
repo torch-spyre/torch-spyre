@@ -78,6 +78,10 @@ from torch_spyre._inductor.wsr.loop_tiling_lowering import (
     build_loop_tiling_plan,
     tile_groups,
 )
+from torch_spyre._inductor.optimizer.pins import (
+    build_optimization_graph,
+    optimization_graph,
+)
 from torch_spyre._inductor.wsr.coarse_tile_span_overflow import (
     _SPAN_OVERFLOW_HINT_ID,
     _dims_to_hints,
@@ -134,6 +138,10 @@ def rejects_nested_loops(test):
     return wrapper
 
 
+# A torch.device, as on a real layout: the graph build reads its type.
+_SPYRE = torch.device("spyre", 0)
+
+
 def _fixed_tiled_layout(shape, dtype=torch.float16):
     """Build the same kind of physical layout used by real Spyre lowering."""
     size = list(shape)
@@ -142,13 +150,13 @@ def _fixed_tiled_layout(shape, dtype=torch.float16):
     size_ints = [int(s) for s in size]
     if not size_ints:
         device_layout = SpyreTensorLayout([], dtype)
-        return FixedTiledLayout("spyre:0", dtype, size, stride, device_layout)
+        return FixedTiledLayout(_SPYRE, dtype, size, stride, device_layout)
 
     within_stick_dim = len(size_ints) - 1
     dim_order = [i for i in range(len(size_ints)) if i != within_stick_dim]
     dim_order.append(within_stick_dim)
     device_layout = SpyreTensorLayout(size_ints, stride_ints, dtype, dim_order)
-    return FixedTiledLayout("spyre:0", dtype, size, stride, device_layout)
+    return FixedTiledLayout(_SPYRE, dtype, size, stride, device_layout)
 
 
 def _output_symbols_for_shape(shape):
@@ -183,6 +191,7 @@ def _pointwise_op(shape, name="buf0"):
     """Return a real ComputedBuffer with a lightweight Pointwise mock."""
     data = MagicMock(spec=Pointwise)
     data.ranges = list(shape)
+    data.is_zero_elements.return_value = False
     layout = _fixed_tiled_layout(shape)
     op = ComputedBuffer(
         name=name,
@@ -219,6 +228,7 @@ def _reduction_op(shape, reduction_ranges=(64,), name="buf0", reduction_type="su
     data.ranges = list(shape)
     data.reduction_ranges = list(reduction_ranges)
     data.reduction_type = reduction_type
+    data.is_zero_elements.return_value = False
     layout = _fixed_tiled_layout(shape)
     op = ComputedBuffer(
         name=name,
@@ -321,19 +331,23 @@ def _out_coords_distinct_producer_consumer(op):
 
 
 def _apply_span_overflow(graph):
-    """Run span_overflow_groups and apply its dim_hints assignments.
+    """Run span_overflow_groups over ``graph``'s optimization graph and set
+    each grouped op's dim_hints from its pin; return the groups as
+    ``(ops, levels)``.
 
-    span_overflow_groups is a pure planning step: it returns
-    (groups, dim_hint_assignments) without mutating any op.  Real callers
-    (_maybe_coarse_tile_span_overflow in passes.py) apply the assignments
-    themselves before coarse_tile()/validate_coarse_tile_groups run; tests
-    that inspect op.dim_hints after calling span_overflow_groups need to do
-    the same, so this helper mirrors that call site.
+    The planner only pins its tilings.  The apply (apply_pinned_tilings) sets
+    the hints from the pins before validate_coarse_tile_groups and the tiling
+    run; tests that inspect op.dim_hints after the planner do the same, so this
+    helper mirrors that step.
     """
-    groups, dim_hint_assignments = span_overflow_groups(graph)
-    for op, dim_hints in dim_hint_assignments:
-        op.dim_hints = dim_hints
-    return groups
+    build_optimization_graph(graph)
+    groups = span_overflow_groups(optimization_graph(graph))
+    for nodes in groups:
+        for node in nodes:
+            node.op.dim_hints = node.pins.tiling.dim_hints
+    return [
+        ([node.op for node in nodes], nodes[0].pins.tiling.levels) for nodes in groups
+    ]
 
 
 def _run_span_overflow_groups(op):

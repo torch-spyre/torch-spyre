@@ -39,6 +39,7 @@ from torch_spyre._inductor.optimizer.graph import (
 )
 from torch_spyre._inductor.optimizer.hardware import Hardware, OpFactory, SPYRE_V1
 from torch_spyre._inductor.optimizer.nodes import ComputeNode, InputNode
+from torch_spyre._inductor.optimizer.pins import optimization_graph
 from torch_spyre._inductor.optimizer.steps import Relayout, Restickify
 from torch_spyre._inductor.optimizer.symbols import Sym
 from torch_spyre._inductor.optimizer.tiling import (
@@ -639,7 +640,8 @@ class Builder:
 
 class BuildPass:
     """One build of the planner's graph over a lowering: the facts its steps
-    share.
+    share. The boxes of an op output or a graph input are the nodes of the
+    lowering's optimization graph, built anew for the solve.
 
     ``planner`` supplies the solver family's choices, the validated drain plans
     and the per-core LX budget; ``division_map`` each op's division menu. A
@@ -666,6 +668,7 @@ class BuildPass:
         self.divisions = {} if division_map is None else division_map.divisions
         self.enumerated = set() if division_map is None else division_map.enumerated
         self.factory = OpFactory(hardware)
+        self.graph = optimization_graph(lowering)
         self.boxes: list[Box] = []
         self.nodes: dict[str, Box] = {}
         self.prep_cache: dict = {}
@@ -688,9 +691,10 @@ class BuildPass:
     def run(
         self, in_place: Mapping[str, list[str]] | None = None
     ) -> SpyreOptimizationGraph:
-        """The graph: every box, joined by its reads, then the relayout copies
-        the solve may fire. ``in_place`` replaces the in-place candidates the
-        build finds (:meth:`_in_place_candidates`)."""
+        """The lowering's optimization graph, holding every box joined by its
+        reads, then the relayout copies the solve may fire. ``in_place``
+        replaces the in-place candidates the build finds
+        (:meth:`_in_place_candidates`)."""
         self.add_boxes()
         if in_place is None:
             in_place = self._in_place_candidates()
@@ -699,7 +703,22 @@ class BuildPass:
             if name in built:
                 self._connect(name, info["op_inputs"], in_place.get(name, []))
         add_relayout_copies(self.boxes, self.planner.size)
-        return SpyreOptimizationGraph(self.boxes, self.planner.size, self.hardware)
+        graph = self.graph
+        graph.boxes, graph.capacity = self.boxes, self.planner.size
+        graph.hardware, graph.bundles, graph.cost_error = self.hardware, None, None
+        return graph
+
+    def _node(self, cls: type[Box], name: str, *args: Any, **fields: Any) -> Box:
+        """The optimization graph's node of buffer ``name``, of ``cls``, built
+        for this solve from ``args`` and ``fields``; it keeps its op and pins.
+        A name with no buffer of its own gets a box outside the graph."""
+        buffer = self.lowering.get_buffer(name)
+        if buffer is None or buffer.get_name() != name:
+            return cls(name, *args, **fields)
+        node = self.graph.node(buffer, cls)
+        fields.update(op=buffer, pins=node.pins, divisible=node.divisible)
+        cls.__init__(node, name, *args, **fields)
+        return node
 
     def add_boxes(self) -> None:
         """Every box. Joint: an :class:`InputNode` per cloned graph input, then
@@ -884,7 +903,8 @@ class BuildPass:
             dev_layout = getattr(layout, "device_layout", None)
             num_cores = self.ncores.get(name, -1)
             self.boxes.append(
-                InputNode(
+                self._node(
+                    InputNode,
                     name,
                     0
                     if dev_layout is None or num_cores < 1
@@ -944,7 +964,8 @@ class BuildPass:
         self._note_last_consumer(input_name)
         dev_layout = lowering.get_buffer(input_name).layout.device_layout
         self.boxes.append(
-            InputNode(
+            self._node(
+                InputNode,
                 input_name,
                 get_device_size_in_bytes(dev_layout),
                 self.uses_by_buffer[input_name],
@@ -975,7 +996,8 @@ class BuildPass:
                     for read in {r.name for r in reader.get_read_writes().reads}:
                         readers_by_name.setdefault(read, []).append(reader)
         for name, info in self.mem_usage.items():
-            box = self.factory.box_class(self.lowering.get_buffer(name))(
+            box = self._node(
+                self.factory.box_class(self.lowering.get_buffer(name)),
                 name,
                 info["size"],  # total footprint; solver divides per chosen cd
                 self.uses_by_buffer[name],
@@ -1011,7 +1033,8 @@ class BuildPass:
 
     def _placed_node(self, name: str, info: Mapping[str, Any]) -> Box:
         """Placement: the box of op output ``name``, sized per core."""
-        return self.factory.box_class(self.lowering.get_buffer(name))(
+        return self._node(
+            self.factory.box_class(self.lowering.get_buffer(name)),
             name,
             # An unsized (-1) or core-div-mismatched (negative) entry is
             # always barred, so its footprint is never used; clamp it so a

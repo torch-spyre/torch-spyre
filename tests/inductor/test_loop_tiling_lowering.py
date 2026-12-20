@@ -675,7 +675,7 @@ def test_a_loop_member_may_not_read_a_reductions_partial_result():
 
 
 def test_both_callers_tile_through_tile_groups():
-    """The planner's tilings (``apply_planner_tilings``) and the allocator's
+    """The planner's tilings (``apply_pinned_tilings``) and the allocator's
     ``apply_tilings`` reach the lowering through one entry point, ``tile_groups``,
     and both pass it the groups they built."""
     from torch_spyre._inductor.wsr import loop_tiling_lowering as lowering

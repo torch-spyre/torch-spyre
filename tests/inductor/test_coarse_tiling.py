@@ -10250,6 +10250,10 @@ class _LoopOp:
     def get_mutation_names(self):
         return list(self._mutates)
 
+    def is_no_op(self):
+        # No kernel: work division has nothing to divide.
+        return True
+
     def __repr__(self):
         return f"_LoopOp({self.name!r})"
 

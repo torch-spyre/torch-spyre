@@ -1063,7 +1063,7 @@ def make_workload():
     if OP == "relayout":  # one LX relayout between two hinted ops (RL_* knobs)
         return _relayout_workload()
     if OP == "mm":  # matmul [M=ROWS, K=COLS] @ [K=COLS, N=BENCH_N]: a Reduction over K
-        # -> work-division Pass 2 (cost_model_matmul_division) picks the (m,n,k) split.
+        # -> work division's cost model (cost_model_division) picks the (m,n,k) split.
         mm = lambda a, b: a @ b  # noqa: E731
         return torch.compile(mm), (_rand(ROWS, COLS), _rand(COLS, NCOLS))
     if OP == "mmwd":  # matmul with a FORCED (m,n,k) split via WD_M/WD_N/WD_K

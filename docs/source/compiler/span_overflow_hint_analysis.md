@@ -879,15 +879,16 @@ scheduler/codegen lower the resulting nested `LoopNode`s as nested counted loops
    distinct "multi-consumer not yet supported" message;
 7. creates synthetic `DimHint`s with ids starting at
    `_SPAN_OVERFLOW_HINT_ID = 10000`, shared across every op in a fused group;
-8. returns `(groups, dim_hint_assignments)` — coarse-tile groups in the same
-   format as `for_each_tile` loops, plus the `(op, dim_hints)` pairs decided in step 7.
-   `span_overflow_groups` itself never assigns `op.dim_hints`: it is a pure
-   planning step, and its caller applies the assignments
-   (`apply_planner_tilings` in `scratchpad/coarse_tiling.py`) immediately before
-   `validate_coarse_tile_groups` and `tile_groups` run. The caller is
-   `_maybe_coarse_tile_span_overflow` in `passes.py`, or under CP-SAT
-   `plan_allocation`, and an op whose tiling the solve picks gets no
-   hints (see
+8. pins each member's tiling on its node of the optimization graph
+   (`TilingPin`: its group, its position in it, the group's levels and its
+   `dim_hints`) and returns the groups, in the same format as `for_each_tile`
+   loops. `span_overflow_groups` walks the graph's nodes and never assigns
+   `op.dim_hints`: the pins are the only thing it writes. The apply
+   (`apply_pinned_tilings` in `scratchpad/coarse_tiling.py`) sets them from the
+   pins immediately before `validate_coarse_tile_groups` and `tile_groups`
+   run. It runs from `_maybe_coarse_tile_span_overflow` in `passes.py`, or
+   under CP-SAT from `plan_allocation`, where a group whose tiling the solve
+   picks is applied only if the solve fails (see
    [Span-overflow tiling in the solve](scratchpad_planning.md#span-overflow-tiling-in-the-solve)).
 
 From the lowering onward, automatic span-overflow groups and `for_each_tile` loops share the same path:

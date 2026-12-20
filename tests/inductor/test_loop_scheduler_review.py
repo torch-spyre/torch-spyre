@@ -19,7 +19,7 @@ Each test compiles on the device and checks the structure the scheduler was
 handed (loops, once-run nodes, work division) and the answer against an fp32 CPU
 reference:
 
-* work division left to the LX solve (#5695, ``defer_work_division``) and
+* work division left to the LX solve (#5695, ``divide_later``) and
   committed up front, on seven for_each_tile graphs, and divided by the
   first-fit fallback when the solve fails;
 * a scheduler-time reader of ``graph.operations`` (the LX local-read contract
@@ -57,7 +57,7 @@ import torch_spyre  # noqa: F401  registers the "spyre" device
 from torch_spyre.constants import DEVICE_NAME
 from torch_spyre._inductor import config
 from torch_spyre._inductor import passes as ts_passes
-from torch_spyre._inductor import work_division
+from torch_spyre._inductor.optimizer import pins
 from torch_spyre._inductor.ir import SpyreConstantFallback
 from torch_spyre._inductor.loop_facts import (
     counted_loop_path,
@@ -344,20 +344,29 @@ def _split_k_reference(X, Y):
 # ---------------------------------------------------------------------------
 
 
+def _left_to_the_solve(graph) -> set[str]:
+    """The ops whose division is left to the solve and still undecided (the
+    ``divide_later`` pins of the graph's optimization graph)."""
+    sog = pins.optimization_graph(graph)
+    return {
+        op.get_name()
+        for op in all_ops(graph.operations)
+        if sog.node(op).pins.divide_later
+    }
+
+
 @contextlib.contextmanager
 def _recording_deferral(record: dict):
     """Record whether ``_distribute_work`` deferred, and which ops it left
-    to the solve (the set ``defer_work_division`` stores on the graph)."""
-    real = ts_passes.defer_work_division
+    to the solve (the ``divide_later`` pins on the optimization graph)."""
+    real = ts_passes.divide_later
 
-    def defer(graph):
-        real(graph)
-        record["deferred"] = set(work_division.deferred_work_division(graph))
-        record["body_ops"] = {
-            op.get_name() for op in all_ops(graph.operations) if is_looped(op)
-        }
+    def defer(graph, nodes):
+        real(graph, nodes)
+        record["deferred"] = {node.name for node in nodes if node.pins.divide_later}
+        record["body_ops"] = {node.name for node in nodes if is_looped(node.op)}
 
-    with mock.patch.object(ts_passes, "defer_work_division", defer):
+    with mock.patch.object(ts_passes, "divide_later", defer):
         yield
 
 
@@ -403,19 +412,19 @@ def test_work_division_with_and_without_deferral(case, solve_decides):
 @pytest.mark.parametrize("case", ["split_k", "nested_online_softmax"])
 def test_deferred_division_when_the_solve_fails(case):
     """On these graphs the solve commits every deferred op, so
-    ``divide_deferred_ops`` divides nothing.  When the solve fails, the
+    ``decide_left_divisions`` divides nothing.  When the solve fails, the
     first-fit fallback calls it with every op still deferred, loop bodies
     included: each body op must be divided, as when the pass runs up
     front."""
     fn, make_args, extra_patch = _CASES[case]
     left: list = []
-    real_divide_all = allocator_module.divide_deferred_ops
+    real_divide_all = allocator_module.decide_left_divisions
 
     def divide_all(graph):
-        left.append(set(work_division.deferred_work_division(graph)))
+        left.append(_left_to_the_solve(graph))
         real_divide_all(graph)
         # Nothing the pass recorded is left undecided.
-        assert not work_division.deferred_work_division(graph)
+        assert not _left_to_the_solve(graph)
 
     def fail(self, solver, graph, **kwargs):
         raise allocator_module.SolveError("forced by the test")
@@ -423,7 +432,7 @@ def test_deferred_division_when_the_solve_fails(case):
     @contextlib.contextmanager
     def patch():
         with (
-            mock.patch.object(allocator_module, "divide_deferred_ops", divide_all),
+            mock.patch.object(allocator_module, "decide_left_divisions", divide_all),
             mock.patch.object(allocator_module.ScratchpadAllocator, "_solve", fail),
         ):
             yield
