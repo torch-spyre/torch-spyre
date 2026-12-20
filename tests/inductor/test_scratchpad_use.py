@@ -2825,7 +2825,7 @@ class TestGeneratedCoreDivisions(BaseTestScratchpadUsage):
     answers agree on *live* ops, which is what a generated division rests on."""
 
     def _captured_buffers(self, fn, x):
-        """The buffer list the joint allocator built, plus the result.
+        """The buffer list the co-optimizing allocator built, plus the result.
 
         The assertions run inside the spy: the split space and the residency
         edges hold live Inductor IR, which needs the virtualized compile context

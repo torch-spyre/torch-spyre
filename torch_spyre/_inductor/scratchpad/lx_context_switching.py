@@ -374,7 +374,7 @@ class LxContextSwitchingPass(ScratchpadOptimizationPass):
     """Bracket risky FallbackKernel calls with per-buffer LX dump/restore.
 
     Registered as a ScratchpadAllocator post_optimization_pass by
-    plan_allocation() (allocator.py), gated on
+    allocator_for() (allocator.py), gated on
     config.enable_lx_context_switching -- see the matching comments on
     PR3683's _extern_kernel_in_live_range residency guard, which this pass is
     the intended long-term replacement for.

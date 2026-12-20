@@ -3548,7 +3548,7 @@ class SAModel:
         for i, b in enumerate(self._bufs):
             addr = addresses[i]
             b.chosen_division = self._menu_position(i, self.chosen[i])
-            # Replaced, not merged, as ``CpSatLayoutSolver`` does: only this
+            # Replaced, not merged, as ``OrToolsFamily`` does: only this
             # solve's reads are recorded below.
             for read_edge in b.reads():
                 read_edge.chosen_relayout = None

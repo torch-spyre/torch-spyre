@@ -391,7 +391,7 @@ class TestInGraphCpuComputedBuffers(unittest.TestCase):
     is "CPU pointwise ComputedBuffer in a Spyre graph".
 
     Both allocator modes are covered: placement (which filters ops through
-    `_op_output_good_for_lx_reuse` -> the gate fix) and the joint allocator
+    `_op_output_good_for_lx_reuse` -> the gate fix) and the co-optimizing allocator
     (`co_optimizing_lx_planning`), whose `_search`
     footprint accounting reads `.device_layout` over every buffer -> the
     `buf_total_bytes` guard.
@@ -433,7 +433,7 @@ class TestInGraphCpuComputedBuffers(unittest.TestCase):
         {"co_optimizing_lx_planning": True, "layout_solver": "simulated_annealing"}
     )
     def test_cpu_pointwise_chain_compiles_co_optimizing_sa(self):
-        """The joint allocator over `SAFamily`, which reaches
+        """The co-optimizing allocator over `SAFamily`, which reaches
         the footprint accounting by a different route than the placement
         path."""
         self._run_and_check(self)

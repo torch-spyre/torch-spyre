@@ -527,7 +527,7 @@ layout_solver: Literal["bestfit", "firstfit", "cpsat", "simulated_annealing"] = 
 # co_optimizing_lx_planning=False to use placement-only solving.
 
 # Wall-clock budget for one CP-SAT solve, in seconds, not for the whole pass.
-# The joint allocator normally passes a cost expression, which is
+# The co-optimizing solve normally passes a cost expression, which is
 # minimized in a single solve (OrToolsFamily._minimize_cost_expr). Automatic
 # coarse-tiling discovery can omit it when the solver chooses tilings using a
 # linear cost. Without an expression, or when the table lowering refuses it

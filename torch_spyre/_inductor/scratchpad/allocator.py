@@ -3181,8 +3181,7 @@ def allocator_for(family: Optional[Family]) -> ScratchpadAllocator:
         return ScratchpadAllocator(
             layout_planning=family,
             size=size,
-            # As on main, the annealer's co-optimizing solve runs no post
-            # passes.
+            # The annealer's co-optimizing solve runs no post passes.
             post_optimization_passes=(
                 [] if family is SAFamily else post_optimization_passes
             ),

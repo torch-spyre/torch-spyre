@@ -3370,8 +3370,8 @@ def division(node: Box) -> Optional[dict[Symbol, int]]:
 
 
 def pin_work_divisions(graph: SpyreOptimizationGraph) -> None:
-    """Divide each op of ``graph`` in two walks over its nodes, as work division
-    always has: first the matmuls the cost model re-prices, then the default
+    """Divide each op of ``graph`` in two walks over its nodes:
+    first the matmuls the cost model re-prices, then the default
     division of every other op. Each division is pinned on the node and
     applied to its op as it is made."""
     from .optimizer.pins import pin_division
