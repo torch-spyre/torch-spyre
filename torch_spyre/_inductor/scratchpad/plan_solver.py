@@ -417,7 +417,8 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
     op_position: Optional[int] = None
     # Parent name -> whether this buffer's op reads that computed parent tile
     # by tile under a pair of specs; a pair it does not breaks a run there
-    # (``derive_tiling_groups``). Filled only where the solver chooses tilings.
+    # (``derive_tiling_groups``). Filled only where the solver chooses tilings,
+    # off its split space or off the menu.
     tile_reads: dict[str, "TileReads"] = field(default_factory=dict)
     chosen_division: Optional[int] = None
     # Solver-chosen relayouts feeding this consumer: parent_buf_name -> the
