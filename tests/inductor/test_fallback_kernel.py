@@ -390,9 +390,9 @@ class TestInGraphCpuComputedBuffers(unittest.TestCase):
     ops (no dtype change / no scalar-int constants) so the ONLY thing under test
     is "CPU pointwise ComputedBuffer in a Spyre graph".
 
-    Both scratchpad allocators are covered: the default allocator (which
-    filters ops through `_op_output_good_for_lx_reuse` -> the gate fix) and the
-    co-optimizing allocator (`co_optimizing_lx_planning`), whose `_search`
+    Both allocator modes are covered: placement (which filters ops through
+    `_op_output_good_for_lx_reuse` -> the gate fix) and the joint allocator
+    (`co_optimizing_lx_planning`), whose `_search`
     footprint accounting reads `.device_layout` over every buffer -> the
     `buf_total_bytes` guard.
     """
@@ -433,7 +433,7 @@ class TestInGraphCpuComputedBuffers(unittest.TestCase):
         {"co_optimizing_lx_planning": True, "layout_solver": "simulated_annealing"}
     )
     def test_cpu_pointwise_chain_compiles_co_optimizing_sa(self):
-        """Co-optimizing allocator over `SAFamily`, which reaches
+        """The joint allocator over `SAFamily`, which reaches
         the footprint accounting by a different route than the placement
         path."""
         self._run_and_check(self)

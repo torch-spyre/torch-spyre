@@ -304,7 +304,7 @@ At a high level: both solvers decide tiling jointly with LX placement and work d
 rank it differently. CP-SAT does so in the *same* constraint model, just ranked by a different
 objective. When `auto_coarse_tiling` is on, CP-SAT uses no `cost_expr`: a cost solve would
 replace the ladder below, so the solver says it ranks these tilings itself
-(`ranks_auto_tilings_by_cost()` is False), the allocator builds it no expression, and one
+(`generates_divisions()` is False), the allocator builds it no expression, and one
 handed in anyway is set aside. The model does price a tiling, through the underfill
 of a smaller tile and the re-reads of an operand the loop does not advance, but it ranks
 tilings unlike the ladder, and no device measurement yet says which is right; it has no fixed

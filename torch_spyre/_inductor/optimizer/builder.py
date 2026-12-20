@@ -404,7 +404,7 @@ def price_nodes(
 
     family = planner.layout_planning
     assert family is not None
-    if config.auto_coarse_tiling and not family.ranks_auto_tilings_by_cost():
+    if config.auto_coarse_tiling and not family.generates_divisions():
         cost_logger.debug(
             "cost objective not built: under auto_coarse_tiling %s ranks "
             "tilings by its own objective",
@@ -473,13 +473,14 @@ def price_nodes(
 
 
 class Builder:
-    """Builds the :class:`SpyreOptimizationGraph` the co-optimizing planner
-    solves over a lowering.
+    """Builds the :class:`SpyreOptimizationGraph` the planner (placement or
+    joint) solves over a lowering.
 
-    Every box carries its candidate divisions and is sized by its *total*
-    device footprint plus its producer edges; the solver picks a division and
-    divides by its ``output_partition``. Counted-loop lifetimes still filter
-    unsafe in-place handoffs before the solver compares those total footprints.
+    On a joint solve every box carries its candidate divisions and is sized by
+    its *total* device footprint plus its producer edges; the solver picks a
+    division and divides by its ``output_partition``. Counted-loop lifetimes
+    still filter unsafe in-place handoffs before the solver compares those
+    total footprints.
 
     Each read also carries the same two relations *per candidate*, for a solver
     that generates divisions rather than indexing the list: the residency edge

@@ -1059,7 +1059,7 @@ class CostParams:
     # NOT a latency either: the solver's tie-break among tilings the model prices
     # equally. The model is flat in the tile count where every input follows the
     # tiled dim (2 and 64 tiles move the same bytes), so the solver would land on
-    # any count. The co-optimizing allocator adds this many ns to its objective
+    # any count. The joint allocator adds this many ns to its objective
     # for every trip past the first of each tiled axis of an op on a span-overflow
     # menu, so the tie goes to the fewest tiles: under 1 ns per op at 64 tiles,
     # and one idle core still outweighs one trip. Never part of ``predict_ops``;
@@ -3728,7 +3728,7 @@ def price_bundles(
     """The latency of each of ``bundles``, in order, with each graph input's
     clone-in load charged once (:func:`charge_boundary_reads_once`). A number
     for concrete features, and a sympy expression over the solver's residency
-    and split symbols for the co-optimizing allocator's symbolic features."""
+    and split symbols for the joint allocator's symbolic features."""
     return [
         predict_ops(bundle, params)
         for bundle in charge_boundary_reads_once([list(b) for b in bundles])

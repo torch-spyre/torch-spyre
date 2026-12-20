@@ -1006,14 +1006,8 @@ class SAFamily:
 
     @classmethod
     def generates_divisions(cls) -> bool:
-        return True
-
-    @classmethod
-    def tilings_from_menu(cls) -> bool:
-        return False
-
-    @classmethod
-    def ranks_auto_tilings_by_cost(cls) -> bool:
+        """Generates each box's divisions (and, under auto coarse tiling, its
+        tilings, ranked by the cost) from its split space."""
         return True
 
     def plan_layout(self) -> list[Box]:
@@ -2044,8 +2038,7 @@ class SAModel:
 
     def _eligible(self, idx: int) -> bool:
         """Whether buffer ``idx`` may be LX-resident under the current ``W``
-        (the three division-dependent gates, mirroring
-        ``DfsLayoutSolver._evaluate``): the fixed residency pin, a per-core
+        (the three division-dependent gates): the fixed residency pin, a per-core
         footprint that fits at all, and a division every child edge's
         :class:`_EdgeRelation` calls compatible.
 
@@ -3534,7 +3527,7 @@ class SAModel:
         A consumer reading a resident parent it does not match reads it through
         the relayout copy its division pair names, which is resident too
         (:meth:`_resident_addresses`); that read is recorded on the consumer
-        with the copy's address, as ``CpSatLayoutSolver`` records it, for the
+        with the copy's address, as ``OrToolsFamily`` records it, for the
         commit path to materialize.
 
         Both checks run before any buffer is touched, and raise rather than

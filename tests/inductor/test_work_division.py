@@ -179,19 +179,10 @@ from torch_spyre._inductor.wsr.enumerate_tilings import (
 
 
 # A family for allocator tests that never solve: never built, only asked for
-# its capabilities. Answers the joint minimum -- it generates no divisions and
-# takes no tilings.
+# its capability. It generates no divisions: it takes them off the menu.
 class _UnbuiltJointSolver:
     @classmethod
     def generates_divisions(cls) -> bool:
-        return False
-
-    @classmethod
-    def tilings_from_menu(cls) -> bool:
-        return False
-
-    @classmethod
-    def ranks_auto_tilings_by_cost(cls) -> bool:
         return False
 
     def plan_layout_and_core_divisions(self):

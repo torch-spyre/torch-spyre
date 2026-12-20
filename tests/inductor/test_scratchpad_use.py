@@ -1752,16 +1752,8 @@ class TestSelectAllocator(unittest.TestCase):
 
 
 class TestSolverCapabilities(unittest.TestCase):
-    """The capability class methods each family answers."""
-
-    _NAMES = (
-        "generates_divisions",
-        "tilings_from_menu",
-        "ranks_auto_tilings_by_cost",
-    )
-
-    def _answers(self, cls) -> dict[str, bool]:
-        return {name: getattr(cls, name)() for name in self._NAMES}
+    """The capability each family answers: whether it generates its divisions
+    (and ranks auto coarse tilings by the cost) or takes them off the menu."""
 
     def test_production_families(self):
         from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
@@ -1771,21 +1763,8 @@ class TestSolverCapabilities(unittest.TestCase):
             SAFamily,
         )
 
-        none = dict.fromkeys(self._NAMES, False)
-        expected = {
-            SAFamily: {
-                **none,
-                "generates_divisions": True,
-                "ranks_auto_tilings_by_cost": True,
-            },
-            OrToolsFamily: {
-                **none,
-                "tilings_from_menu": True,
-            },
-        }
-        for cls, answers in expected.items():
-            with self.subTest(solver=cls.__name__):
-                self.assertEqual(self._answers(cls), answers)
+        self.assertTrue(SAFamily.generates_divisions())
+        self.assertFalse(OrToolsFamily.generates_divisions())
 
 
 class TestCpsatFallbackWarning(unittest.TestCase):
@@ -2858,7 +2837,7 @@ class TestGeneratedCoreDivisions(BaseTestScratchpadUsage):
     answers agree on *live* ops, which is what a generated division rests on."""
 
     def _captured_buffers(self, fn, x):
-        """The buffer list the co-optimizing allocator built, plus the result.
+        """The buffer list the joint allocator built, plus the result.
 
         The assertions run inside the spy: the split space and the residency
         edges hold live Inductor IR, which needs the virtualized compile context

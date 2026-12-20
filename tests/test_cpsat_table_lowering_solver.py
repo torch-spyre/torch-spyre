@@ -180,10 +180,10 @@ def test_the_builder_prices_nothing_for_a_family_that_ranks_auto_tilings_itself(
     auto_coarse_tiling, ranks_by_cost, built
 ):
     """Whether the cost ranks the tilings of auto coarse tiling is the family's to
-    say (ranks_auto_tilings_by_cost). One that says so gets the cost, an empty
-    graph's 0, which is not None. One that does not gets None, and nothing is priced
-    for it: the graph's memory usage is not read. With auto coarse tiling off the
-    answer is not asked, and the graph is priced."""
+    say: one that generates its divisions (generates_divisions) ranks them by the
+    cost, and gets it, an empty graph's 0, which is not None. One that does not gets
+    None, and nothing is priced for it: the graph's memory usage is not read. With
+    auto coarse tiling off the answer is not asked, and the graph is priced."""
     from types import SimpleNamespace
 
     from torch_spyre._inductor.loop_queries import LoopProgram
@@ -191,7 +191,7 @@ def test_the_builder_prices_nothing_for_a_family_that_ranks_auto_tilings_itself(
 
     family = SimpleNamespace(
         __name__="Family",
-        ranks_auto_tilings_by_cost=lambda: ranks_by_cost,
+        generates_divisions=lambda: ranks_by_cost,
     )
     planner = SimpleNamespace(
         layout_planning=family, _pricing_operations=lambda lowering, boxes: []

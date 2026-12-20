@@ -1190,7 +1190,7 @@ class ScratchpadAllocator:
         self.joint = joint
         if joint:
             assert layout_planning is not None, "a joint plan needs a family"
-            self._tilings_from_menu = layout_planning.tilings_from_menu()
+            self._tilings_from_menu = not layout_planning.generates_divisions()
         # Validated post-loop materialization plans, computed once per solve by
         # the joint allocator's _prepare_buffers and retained through the
         # residency gate, the lifetime extension and the builder, which hands
@@ -2074,9 +2074,9 @@ class ScratchpadAllocator:
         """Coarse-tiling options to pair with ``op``'s divisions.
 
         Unless ``auto_coarse_tiling`` is on and the solver takes its tilings off
-        this menu (``tilings_from_menu()``) the only option is the untiled
-        ``TileSpec``, so enumeration and every downstream plan stay
-        bit-identical to today. When it does, the op is offered the
+        this menu (a joint family that does not generate its divisions) the
+        only option is the untiled ``TileSpec``, so enumeration and every
+        downstream plan stay bit-identical to today. When it does, the op is offered the
         output-axis tilings it could take, minus any whose per-core read span
         would still exceed the read-distance limit (``MAX_SPAN_BYTES``); the
         untiled option is dropped too when the op's own full-size read
@@ -2343,8 +2343,8 @@ class ScratchpadAllocator:
     def _solver_chooses_tilings(self) -> bool:
         """Whether the solver this allocator feeds picks coarse tilings that
         this allocator applies: off the split space of a solver that generates
-        its divisions. CP-SAT takes its tilings off the menu instead
-        (``tilings_from_menu()``); ``apply_chosen_tilings`` applies either.
+        its divisions. CP-SAT takes its tilings off the menu instead;
+        ``apply_chosen_tilings`` applies either.
         """
         assert self.layout_planning is not None
         return config.auto_coarse_tiling and self.layout_planning.generates_divisions()

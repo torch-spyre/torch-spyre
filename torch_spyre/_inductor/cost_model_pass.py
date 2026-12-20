@@ -366,7 +366,7 @@ def _price(feats, index, params) -> GroupCost | None:
         # sympy numbers out of them. Those neither format against the aligned specs
         # format() uses (`Zero.__format__` rejects ">13.1f") nor serialize to JSON, so
         # no sympy may reach a report field. A genuinely SYMBOLIC price does not
-        # convert -- the co-optimizing allocator builds symbolic features on purpose,
+        # convert -- the joint allocator builds symbolic features on purpose,
         # this path does not -- and raising here drops the kernel like any other one
         # the model cannot price.
         predicted_us = float(predict_ops(feats, params)) / 1000.0

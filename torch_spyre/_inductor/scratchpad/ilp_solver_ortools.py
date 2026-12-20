@@ -810,14 +810,8 @@ class OrToolsFamily:
 
     @classmethod
     def generates_divisions(cls) -> bool:
-        return False
-
-    @classmethod
-    def tilings_from_menu(cls) -> bool:
-        return True
-
-    @classmethod
-    def ranks_auto_tilings_by_cost(cls) -> bool:
+        """Takes each box's divisions and tilings off its menu, and ranks
+        auto coarse tilings by its own ladder, not the cost."""
         return False
 
     def __init__(
@@ -918,7 +912,7 @@ class OrToolsFamily:
         # ``partition`` these out -- we still hand the barred buffers to the
         # model (they must stay available for slicing matching and in-place
         # chains) but pin them non-resident below, so we only need the reasons.
-        self.graph.record_exclusions(lift_untiled_bar=self.tilings_from_menu())
+        self.graph.record_exclusions(lift_untiled_bar=not self.generates_divisions())
         forced = {b: b.spill_reason for b in buffers if b.spill_reason is not None}
 
         model = cp_model.CpModel()
@@ -1811,7 +1805,7 @@ class OrToolsFamily:
 
         if cost_expr is not None and config.auto_coarse_tiling:
             # Under auto coarse tiling this solver ranks tilings by the ladder
-            # below (``ranks_auto_tilings_by_cost`` is False, so the allocator
+            # below (``generates_divisions`` is False, so the allocator
             # builds it no cost). One handed in all the same is set aside: a
             # cost solve that succeeds skips the ladder. The cost model does
             # price a tiling (the underfill of a smaller tile, the re-reads of
