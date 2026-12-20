@@ -250,7 +250,9 @@ allocated and `dimShape_ = 128`. Host column 96 is in the second pair
   moves the whole tensor in its original shape. With other host strides (gaps,
   transposed), a view that merges the stick dim of a padded pair raises
   ([#7094][issue-7094]), and so does one that splits a stick dim of at most 64
-  elements ([#7406][issue-7406]).
+  elements ([#7406][issue-7406]). Wider split views are not supported with such
+  hosts either: some raise an internal padding error, others return wrong values
+  without an error.
 * **Stick dimension:** the stick dim must be identified unambiguously from the
   tile map, otherwise `Unable to determine the stick dimension for
   DL16_TO_FP32` is raised.
