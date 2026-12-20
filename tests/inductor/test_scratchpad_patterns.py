@@ -23,20 +23,15 @@ import os
 
 import torch
 
-from torch_spyre._inductor.optimizer.graph import Box
+from torch_spyre._inductor.optimizer.graph import Box, SpyreOptimizationGraph
 from torch_spyre._inductor.scratchpad.allocator import (
     _lx_planning_size,
 )
 from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-    BestFitLayoutSolver,
-    FirstFitLayoutSolver,
+    best_fit,
+    first_fit,
 )
-from torch_spyre._inductor.scratchpad.simulated_annealing import (
-    SimulatedAnnealingLayoutSolver,
-)
-from torch_spyre._inductor.scratchpad.plan_solver import (
-    MemoryPlanSolver,
-)
+from torch_spyre._inductor.scratchpad.simulated_annealing import PlacementAnnealer
 from sog_boxes import box, edge, graph_of
 
 AVAILABLE_LX_SIZE = _lx_planning_size()
@@ -229,9 +224,7 @@ class PatternTests:
             for name in PatternTests.PATTERNS:
 
                 def _test_solve(self, _n: str = name) -> None:
-                    self.run_pattern(
-                        self.solver_type, getattr(self, f"make_{_n}_pattern")()
-                    )
+                    self.run_pattern(self.place, getattr(self, f"make_{_n}_pattern")())
 
                 if name in xfails and not BYPASS_XFAIL:
                     _test_solve = expectedFailure(_test_solve)
@@ -461,14 +454,17 @@ class PatternTests:
 
         return hbm_usage
 
-    def run_pattern(self, solver_type: type[MemoryPlanSolver], pattern: Pattern):
+    def run_pattern(
+        self,
+        place: Callable[[SpyreOptimizationGraph], list[Box]],
+        pattern: Pattern,
+    ):
         buffers_to_plan = [
             copy.deepcopy(buf)
             for buf in pattern.buffers.values()
             if buf.name not in pattern.inputs + pattern.outputs
         ]
-        solver = solver_type(graph_of(buffers_to_plan, AVAILABLE_LX_SIZE))
-        planned_buffers = solver.plan_layout()
+        planned_buffers = place(graph_of(buffers_to_plan, AVAILABLE_LX_SIZE))
         planned_buffers = {buf.name: buf for buf in planned_buffers}
         # Verify that the currently implemented allocation is indeed valid
         self.verify_actual_run(pattern, planned_buffers)
@@ -1068,22 +1064,22 @@ class TestVerifyPatterns(PatternTests, TestCase, role="verify"):
 
 
 class TestBestFitPatterns(PatternTests, TestCase, role="solver"):
-    solver_type = BestFitLayoutSolver
+    place = staticmethod(best_fit)
     expected_failures: ClassVar[frozenset[str]] = frozenset(
         {"eviction_reallocation", "simple_eviction"}
     )
 
 
 class TestFirstFitPatterns(PatternTests, TestCase, role="solver"):
-    solver_type = FirstFitLayoutSolver
+    place = staticmethod(first_fit)
     expected_failures: ClassVar[frozenset[str]] = frozenset(
         {"eviction_reallocation", "simple_eviction"}
     )
 
 
 class TestSimulatedAnnealingPatterns(PatternTests, TestCase, role="solver"):
-    solver_type = SimulatedAnnealingLayoutSolver
-    # Simulated annealing is a permutation-based layout solver: it assigns each buffer a
+    place = staticmethod(lambda graph: PlacementAnnealer(graph).plan_layout())
+    # Simulated annealing places by permutation: it assigns each buffer a
     # single fixed address for its whole lifetime and never evicts or reallocates.
     # The two eviction patterns require moving a buffer to HBM and back (possibly
     # at a different address), which this abstraction cannot express -- the same

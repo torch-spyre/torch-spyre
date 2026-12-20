@@ -42,11 +42,9 @@ from torch_spyre._inductor.scratchpad.cooling_schedules import (
     ExponentialCoolingSchedule,
 )
 from torch_spyre._inductor.scratchpad.simulated_annealing import (
-    SimulatedAnnealingLayoutSolver,
+    PlacementAnnealer,
 )
-from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-    FirstFitLayoutSolver,
-)
+from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import first_fit
 from torch_spyre._inductor.scratchpad.utils import plot_buffers, quality_plot
 
 
@@ -81,14 +79,12 @@ print(
 
 # First-fit baseline on a deep copy so buffer.address fields stay clean.
 ff_buffers = copy.deepcopy(buffers)
-FirstFitLayoutSolver(
-    SpyreOptimizationGraph(ff_buffers, capacity, SPYRE_V1)
-).plan_layout()
+first_fit(SpyreOptimizationGraph(ff_buffers, capacity, SPYRE_V1))
 ff_quality = sum(b.size for b in ff_buffers if b.address is not None)
 print(f"First-fit quality: {ff_quality}/{total_size}")
 
 # Simulated annealing, seeded from the first-fit ordering.
-solver = SimulatedAnnealingLayoutSolver(
+solver = PlacementAnnealer(
     SpyreOptimizationGraph(buffers, capacity, replace(SPYRE_V1, alignment=1)),
     initial="first_fit",
     random=random,

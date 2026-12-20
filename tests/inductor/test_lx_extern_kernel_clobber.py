@@ -57,9 +57,7 @@ from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
 from torch_spyre._inductor.scratchpad.boundary_clones import (
     _extern_kernel_in_live_range,
 )
-from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-    FirstFitLayoutSolver,
-)
+from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import first_fit
 
 
 DEVICE = "spyre"
@@ -133,7 +131,7 @@ def test_extern_check_uses_the_live_interval():
         get_output_names=lambda: [],
         graph_outputs=[],
     )
-    allocator = ScratchpadAllocator(FirstFitLayoutSolver, 2**20)
+    allocator = ScratchpadAllocator(None, 2**20, pin=first_fit)
     with (
         allocator_module.config.patch(enable_lx_context_switching=False),
         patch.object(allocator, "_op_output_good_for_lx_reuse", return_value=True),

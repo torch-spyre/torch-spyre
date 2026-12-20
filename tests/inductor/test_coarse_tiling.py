@@ -9163,14 +9163,14 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         """The placement path's site checks its program before reading uses."""
         from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
         from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-            FirstFitLayoutSolver,
+            first_fit,
         )
 
         ops = [_LoopOp("a"), _LoopOp("b")]
         graph = SimpleNamespace(operations=ops, graph_input_names=[])
         program = LoopProgram(graph.operations, input_names=())
         ops.insert(1, _LoopOp("x"))
-        allocator = ScratchpadAllocator(FirstFitLayoutSolver, size=4096)
+        allocator = ScratchpadAllocator(None, size=4096, pin=first_fit)
         with (
             patch.dict(os.environ, {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
             self.assertRaisesRegex(RuntimeError, "_generate_buffers.*stale"),
@@ -9767,9 +9767,6 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
         # The result reads a relayout copy the solve fired: an LX operand.
         source = box("weight", 64, [0])
         edge(source, buffer).chosen_relayout = SimpleNamespace()
-        gap_solver = MagicMock()
-        gap_solver.alignment = 64
-        gap_solver._pick_gap.return_value = SimpleNamespace(start=0)
         with (
             apply_plan_module.config.patch(lx_collective_output_staging=True),
             patch.object(
@@ -9828,7 +9825,7 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
             nullcontext()
             if real_gaps
             else patch.object(
-                apply_plan_module, "FirstFitLayoutSolver", return_value=gap_solver
+                apply_plan_module, "first_gap", return_value=SimpleNamespace(start=0)
             ),
         ):
             apply_plan_module._stage_collective_outputs(
@@ -9845,7 +9842,7 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
         with (
             apply_plan_module.config.patch(lx_collective_output_staging=False),
             patch.object(apply_plan_module, "liveness", return_value={}) as live,
-            patch.object(apply_plan_module, "FirstFitLayoutSolver") as gaps,
+            patch.object(apply_plan_module, "free_gaps") as gaps,
             patch.object(
                 apply_plan_module, "clone_at_graph_boundaries", return_value=True
             ) as clone,

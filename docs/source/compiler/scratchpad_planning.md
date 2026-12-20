@@ -359,12 +359,13 @@ stuck on HBM. That mismatch is what motivates co-optimization (below).
 Scratchpad planning has three layers with separate concerns:
 
 :::{figure} ../_static/images/lx/allocator-architecture.svg
-:alt: ScratchpadAllocator delegates to a pluggable MemoryPlanSolver and runs optional graph passes around it
+:alt: ScratchpadAllocator pins placements, hands what is left to a solver family, and runs optional graph passes around it
 :width: 480px
 :align: center
 
 `ScratchpadAllocator` runs pre-passes (clone insertion), gathers
-`Box`es (`optimizer/graph.py`), hands them to a pluggable solver, then writes the
+`Box`es (`optimizer/graph.py`), pins what a placement routine decides, hands
+anything left open to a solver family, then writes the
 chosen LX addresses onto buffer layouts. `CoOptimizingAllocator`
 extends this flow with a split-search step before the solver runs.
 :::
@@ -374,11 +375,11 @@ The relevant code lives under `torch_spyre/_inductor/scratchpad/`:
 | File | Responsibility |
 |---|---|
 | `passes.py` | `ScratchpadOptimizationPass` ABC, `_NameSwapHandler` |
-| `plan_solver.py` | `MemoryPlanSolver` ABC (declarative exclusion via `partition`) |
-| `firstfit_bestfit_solver.py` | `FirstFitLayoutSolver`, `BestFitLayoutSolver` |
+| `plan_solver.py` | `SolveError` and the shared solve checks |
+| `firstfit_bestfit_solver.py` | the `first_fit` and `best_fit` placement routines |
 | `ilp_solver_ortools.py` | `OrToolsFamily` (OR-Tools CP-SAT) |
 | `cpsat_table_lowering.py` | `lower_cost_with_tables`, the sympy cost expression as the CP-SAT objective: exact element tables, linear sums and `lin_min`/`lin_max` |
-| `simulated_annealing.py` | `SimulatedAnnealingLayoutSolver` |
+| `simulated_annealing.py` | `PlacementAnnealer`, the SA family's placement mode |
 | `cooling_schedules.py` | cooling schedules for the annealing search |
 | `torch_spyre/csrc/perm_layout_native.cpp` | `NativePermutationLayoutSolver`, the C++ permutation packer |
 | `graph_editor.py` | `GraphEditor`, the clone/rewrite helper used by input- and output-boundary cloning |
@@ -405,9 +406,12 @@ scratchpad_planning(graph, allocator=ScratchpadAllocator())
    (in `allocator.py`) decides eligibility and the verdict rides along as
    `residency_reason` (see
    [Declarative exclusion](#declarative-exclusion) below).
-3. **Layout planning.** The solver partitions off every barred buffer
-   (`MemoryPlanSolver.partition`), then assigns an `address` to each of the
-   rest it can fit; whatever is left gets `address=None` and stays on HBM.
+3. **Layout planning.** A placement routine (`first_fit`, `best_fit`) or a
+   family's placement mode records every barred buffer's reason
+   (`SpyreOptimizationGraph.record_exclusions`), then assigns an `address` to
+   each of the rest it can fit; whatever is left gets `address=None` and stays
+   on HBM. A family solves only while the graph is `under_constrained`, so
+   nothing is solved again after a placement routine has pinned every box.
 4. **Apply the plan.** `apply_plan` (in `optimizer/apply_plan.py`) first
    commits what the solve chose: the relayouts it fired, the tilings, the core
    divisions and each resident buffer's LX view. A placement-only solve chose
@@ -661,9 +665,9 @@ Once `layout.allocation["lx"]` is set:
 picks the solver; it defaults from the `LAYOUT_SOLVER` environment
 variable (falling back to `"cpsat"`).
 
-### FirstFitLayoutSolver and BestFitLayoutSolver
+### first_fit and best_fit
 
-Both solvers see *all* buffers up front, sort them topologically with
+Both placement routines see *all* buffers up front, sort them topologically with
 ties broken by ascending lifetime, and place them shortest-life-first
 into the free address space.
 
@@ -672,10 +676,10 @@ subtracting the address intervals of every overlapping placed buffer.
 In-place parent addresses are kept as candidate gaps so the child can
 land on top of them.
 
-The two solvers differ only in the gap-selection policy:
+The two routines differ only in the gap-selection policy:
 
-- `FirstFitLayoutSolver` picks the first gap large enough.
-- `BestFitLayoutSolver` picks the gap that leaves the smallest remainder
+- `first_fit` picks the first gap large enough.
+- `best_fit` picks the gap that leaves the smallest remainder
   after placement.
 
 Both naturally avoid the "buffer at address 0 blocks everything else"
@@ -744,10 +748,11 @@ Those two modes minimize two different objectives:
   solvers consume the same expression, and
   [Analytical Cost Model](cost_model.md) for the pricing itself.
 
-### SimulatedAnnealingLayoutSolver
+### SAFamily placement mode
 
-`config.layout_solver = "simulated_annealing"` selects
-`SimulatedAnnealingLayoutSolver`, which takes a first-fit or best-fit
+`config.layout_solver = "simulated_annealing"` selects `SAFamily`. Without
+`co_optimizing_lx_planning` it runs its placement mode, `PlacementAnnealer`,
+which takes a first-fit or best-fit
 placement as the initial layout and then runs a simulated-annealing
 search over buffer orderings to reduce fragmentation. Each step reinserts a
 buffer and keeps or rejects the new ordering according to a cooling
@@ -756,9 +761,8 @@ single-pass solvers. See
 [Simulated Annealing Layout Planner](simulated_annealing_layout.md) for the
 algorithm and the tunable schedule parameters.
 
-Note this is placement-only. With `co_optimizing_lx_planning` the same config
-value instead selects `SAFamily`, a *different* class that anneals
-the core divisions and the placement jointly. See
+With `co_optimizing_lx_planning` the family instead anneals the core
+divisions and the placement jointly, with its own engine. See
 [Joint core-division + LX placement](sa_co_optimization.md).
 
 ## Co-optimization with work-distribution
@@ -899,7 +903,7 @@ Best-fit and first-fit pass several of these patterns. The remaining
 ## Future work
 
 The extensions below build on the current co-optimization flow through the
-`MemoryPlanSolver` and `ScratchpadOptimizationPass` interfaces, so they can
+solver families and the `ScratchpadOptimizationPass` interface, so they can
 be added without disturbing the rest of the planner.
 
 ### Richer co-optimization

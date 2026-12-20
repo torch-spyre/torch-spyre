@@ -92,11 +92,12 @@ from torch_spyre._inductor.work_division import (
     ResidencyEdge,
 )
 from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-    FirstFitLayoutSolver,
+    first_fit,
+    fit_permutation,
 )
 from torch_spyre._inductor.scratchpad.simulated_annealing import (
     PackerRecord,
-    SolverToPermutation,
+    PlacementAnnealer,
 )
 from torch_spyre._inductor.optimizer.builder import connect
 from torch_spyre._inductor.optimizer.graph import (
@@ -106,7 +107,6 @@ from torch_spyre._inductor.optimizer.graph import (
     DataEdge,
     SpyreOptimizationGraph,
 )
-from torch_spyre._inductor.scratchpad.plan_solver import CoreDivisionLayoutSolver
 from torch_spyre._inductor.optimizer.steps import Relayout, RelayoutCharge
 from torch_spyre._inductor.optimizer.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.scratchpad.lx_relayout import ChosenRelayout
@@ -970,8 +970,9 @@ def _decode_child(
     return results
 
 
-class SAFamily(CoreDivisionLayoutSolver):
-    """SA joint core-division + LX-placement engine.
+class SAFamily:
+    """SA joint core-division + LX-placement engine
+    (``config.layout_solver == "simulated_annealing"``).
 
     Decides LX relayouts: the allocator hands it one ``Relayout`` per
     relayout group, the search switches each on or off, and a consumer reading
@@ -997,6 +998,11 @@ class SAFamily(CoreDivisionLayoutSolver):
     #: The model of the last :meth:`plan_layout_and_core_divisions`, which the
     #: cost dump reads (:meth:`off_expression_ns`, :meth:`score_ns`).
     model: Optional[SAModel] = None
+    #: The objective the last joint solve minimized, for the cost dump.
+    cost_expr: sympy.Expr | None = None
+
+    def __init__(self, graph: SpyreOptimizationGraph) -> None:
+        self.graph = graph
 
     @classmethod
     def decides_lx_relayouts(cls) -> bool:
@@ -1018,16 +1024,10 @@ class SAFamily(CoreDivisionLayoutSolver):
     def ranks_auto_tilings_by_cost(cls) -> bool:
         return True
 
-    def plan_layout(self, log_lx_usage: bool = False) -> list[Box]:
-        """Not supported: this engine is joint-only. :class:`MemoryPlanSolver`
-        declares it abstract, but placement-only annealing belongs to the
-        standalone layout-only annealer, and ``CoOptimizingAllocator`` only ever
-        calls :meth:`plan_layout_and_core_divisions`."""
-        raise NotImplementedError(
-            "SAFamily is a joint core-division + placement engine; "
-            "use plan_layout_and_core_divisions, or "
-            "SimulatedAnnealingLayoutSolver for placement-only annealing."
-        )
+    def plan_layout(self) -> list[Box]:
+        """Placement mode, every division fixed: anneal the order of the
+        graph's boxes (:class:`PlacementAnnealer`). Returns its boxes."""
+        return PlacementAnnealer(self.graph).plan_layout()
 
     def plan_layout_and_core_divisions(self) -> list[Box]:
         """:meth:`encode`, :meth:`solve` and :meth:`read_back` over this
@@ -2373,7 +2373,7 @@ class SAModel:
         self._note_eligibility(dict(enumerate(eligible)))
 
         # pi from a FirstFit pass over the per-core sizes. FirstFit leaves the
-        # fixed pins unplaced and ``SolverToPermutation`` sorts them after every
+        # fixed pins unplaced and ``fit_permutation`` sorts them after every
         # placed buffer, so they stop displacing eligible buffers upward. They keep
         # a slot, so pi stays a permutation of all n indices and lines up
         # index-for-index with the packer's ``eligible`` mask. Transient,
@@ -2389,10 +2389,10 @@ class SAModel:
             if isinstance(self._bufs[idx], Relayout):
                 ff_bufs[idx].residency_reason = "relayout copy (off in the seed)"
         # Deep-copied so FirstFit lays out its own objects, never the ones the
-        # solver mutates; SolverToPermutation reads addresses back by name.
-        pi = SolverToPermutation(
-            FirstFitLayoutSolver(replace(self.graph, boxes=copy.deepcopy(ff_bufs)))
-        ).permutation(ff_bufs)
+        # solver mutates; fit_permutation reads addresses back by name.
+        pi = fit_permutation(
+            first_fit, replace(self.graph, boxes=copy.deepcopy(ff_bufs)), ff_bufs
+        )
 
         return NativePermutationLayoutSolver(
             self._packer_records(sizes),
@@ -3308,7 +3308,7 @@ class SAModel:
 
     def _step_reorder(self, temperature: float, cur: int) -> int:
         """One best-first reinsertion reorder, the layout-only annealer's move
-        (:meth:`SimulatedAnnealingLayoutSolver.annealing_step_rotate`) ported to
+        (:meth:`PlacementAnnealer.annealing_step_rotate`) ported to
         the joint objective. Returns the objective after the step.
 
         Lift the buffer at position ``i`` out, probe every reinsertion position by

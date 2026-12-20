@@ -1367,21 +1367,19 @@ class TestCpSatTimeoutFallback(BaseTestScratchpadUsage):
 
     @contextmanager
     def _count_firstfit_plan_layouts(self):
-        """Count ``FirstFitLayoutSolver.plan_layout`` invocations while still
-        running the real method.
+        """Count the allocator's ``first_fit`` pins while still running the
+        real routine.
         """
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-            FirstFitLayoutSolver,
-        )
+        from torch_spyre._inductor.scratchpad import allocator as allocator_module
 
-        original_plan_layout = FirstFitLayoutSolver.plan_layout
+        original_first_fit = allocator_module.first_fit
         calls = {"count": 0}
 
-        def counting_plan_layout(solver_self, *args, **kwargs):
+        def counting_first_fit(graph):
             calls["count"] += 1
-            return original_plan_layout(solver_self, *args, **kwargs)
+            return original_first_fit(graph)
 
-        with patch.object(FirstFitLayoutSolver, "plan_layout", counting_plan_layout):
+        with patch.object(allocator_module, "first_fit", counting_first_fit):
             yield calls
 
     def _assert_timeout_falls_back_to_firstfit(
@@ -1416,7 +1414,7 @@ class TestCpSatTimeoutFallback(BaseTestScratchpadUsage):
             firstfit_calls["count"],
             0,
             "Expected the CP-SAT timeout to trigger the first-fit fallback, "
-            "but FirstFitLayoutSolver.plan_layout was never called",
+            "but first_fit was never called",
         )
         self.assertLess(
             hbm_with_lx,
@@ -1446,9 +1444,7 @@ class TestSolveErrorFallback(unittest.TestCase):
 
     def test_fallback_keeps_lx_context_switching(self):
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-            FirstFitLayoutSolver,
-        )
+        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import first_fit
         from torch_spyre._inductor.scratchpad.lx_context_switching import (
             LxContextSwitchingPass,
         )
@@ -1483,7 +1479,8 @@ class TestSolveErrorFallback(unittest.TestCase):
         fallback.assert_called_once()
         fallback_alloc, replanned = fallback.call_args.args
         self.assertIs(type(fallback_alloc), allocator_module.ScratchpadAllocator)
-        self.assertIs(fallback_alloc.layout_planning, FirstFitLayoutSolver)
+        self.assertIsNone(fallback_alloc.layout_planning)
+        self.assertIs(fallback_alloc.pin, first_fit)
         self.assertIs(fallback_alloc.post_optimization_passes, post_passes)
         self.assertIs(replanned, graph)
         self.assertEqual([record.levelname for record in logs.records], ["INFO"])
@@ -1501,26 +1498,21 @@ class TestSelectAllocator(unittest.TestCase):
             select_allocator,
         )
         from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-            BestFitLayoutSolver,
-            FirstFitLayoutSolver,
+            best_fit,
+            first_fit,
         )
         from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
             OrToolsFamily,
         )
 
-        with ts_inductor_config.patch(
-            layout_solver="bestfit", co_optimizing_lx_planning=False
-        ):
-            a = select_allocator()
-            self.assertIs(type(a), ScratchpadAllocator)
-            self.assertEqual(a.layout_planning, BestFitLayoutSolver)
-
-        with ts_inductor_config.patch(
-            layout_solver="firstfit", co_optimizing_lx_planning=False
-        ):
-            a = select_allocator()
-            self.assertIs(type(a), ScratchpadAllocator)
-            self.assertEqual(a.layout_planning, FirstFitLayoutSolver)
+        for name, pin in (("bestfit", best_fit), ("firstfit", first_fit)):
+            with ts_inductor_config.patch(
+                layout_solver=name, co_optimizing_lx_planning=False
+            ):
+                a = select_allocator()
+                self.assertIs(type(a), ScratchpadAllocator)
+                self.assertIsNone(a.layout_planning)
+                self.assertIs(a.pin, pin)
 
         # bestfit/firstfit + co-optimization have no core-division-capable
         # solver to co-optimize with, so the combination is refused. Both go
@@ -1553,26 +1545,21 @@ class TestSelectAllocator(unittest.TestCase):
                     select_allocator()
 
         # cpsat without co-optimization is placement-only: a ScratchpadAllocator
-        # driven by OrToolsFamily (FirstFitLayoutSolver when ortools is
-        # absent) on the pre-determined core divisions.
+        # that pins nothing and solves with OrToolsFamily's placement mode (or
+        # pins with first_fit when ortools is absent) on the pre-determined
+        # core divisions.
         with ts_inductor_config.patch(
             layout_solver="cpsat", co_optimizing_lx_planning=False
         ):
             a = select_allocator()
             self.assertIs(type(a), ScratchpadAllocator)
-            self.assertIs(
-                a.layout_planning,
-                OrToolsFamily if _HAS_ORTOOLS else FirstFitLayoutSolver,
-            )
+            self.assertIs(a.layout_planning, OrToolsFamily if _HAS_ORTOOLS else None)
+            self.assertIs(a.pin, None if _HAS_ORTOOLS else first_fit)
 
         # simulated_annealing + co-optimization routes to the joint allocator
-        # driven by the SA co-optimizer. This is a *different class* from the
-        # placement-only annealer below, not the same solver doing less work.
+        # driven by the SA family's joint solve.
         from torch_spyre._inductor.scratchpad.sa_cooptimizer import (
             SAFamily,
-        )
-        from torch_spyre._inductor.scratchpad.simulated_annealing import (
-            SimulatedAnnealingLayoutSolver,
         )
 
         with ts_inductor_config.patch(
@@ -1587,15 +1574,14 @@ class TestSelectAllocator(unittest.TestCase):
 
         self.assertIs(family_for("simulated_annealing", SPYRE_V1), SAFamily)
 
-        # Without co-optimization the same config value selects the layout-only
-        # annealer, placement-only.
+        # Without co-optimization the same family solves in placement mode.
         with ts_inductor_config.patch(
             layout_solver="simulated_annealing", co_optimizing_lx_planning=False
         ):
             a = select_allocator()
             self.assertIs(type(a), ScratchpadAllocator)
-            self.assertEqual(a.layout_planning, SimulatedAnnealingLayoutSolver)
-            self.assertNotEqual(a.layout_planning, SAFamily)
+            self.assertIs(a.layout_planning, SAFamily)
+            self.assertIsNone(a.pin)
 
         with ts_inductor_config.patch(
             layout_solver="bogus", co_optimizing_lx_planning=False
@@ -1649,16 +1635,13 @@ class TestSelectAllocator(unittest.TestCase):
         finally:
             ilp_solver_ortools.cp_model = saved
 
-    def test_cpsat_without_ortools_is_firstfit_with_its_capabilities(self):
-        """Without ortools, placement-only ``cpsat`` is resolved to the firstfit
-        class at selection, so the allocator asks firstfit about its
-        capabilities."""
+    def test_cpsat_without_ortools_is_firstfit(self):
+        """Without ortools, placement-only ``cpsat`` resolves to no family at
+        selection, so the allocator pins with first_fit."""
         from torch_spyre._inductor import logging_utils
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
         from torch_spyre._inductor.scratchpad import ilp_solver_ortools
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-            FirstFitLayoutSolver,
-        )
+        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import first_fit
 
         logging_utils._warned_once.discard(
             (allocator_module.logger.name, "cpsat_unavailable")
@@ -1675,16 +1658,15 @@ class TestSelectAllocator(unittest.TestCase):
                 a = allocator_module.select_allocator()
         finally:
             ilp_solver_ortools.cp_model = saved
-        self.assertIs(a.layout_planning, FirstFitLayoutSolver)
+        self.assertIsNone(a.layout_planning)
+        self.assertIs(a.pin, first_fit)
         self.assertIn("falling back to first-fit placement", "\n".join(logs.output))
 
 
 class TestSolverCapabilities(unittest.TestCase):
-    """The capability class methods every concrete solver answers, and the
-    definition-time checks ``MemoryPlanSolver.__init_subclass__`` makes."""
+    """The capability class methods each family answers."""
 
     _NAMES = (
-        "chooses_core_divisions",
         "decides_lx_relayouts",
         "generates_divisions",
         "chooses_tilings",
@@ -1695,36 +1677,25 @@ class TestSolverCapabilities(unittest.TestCase):
     def _answers(self, cls) -> dict[str, bool]:
         return {name: getattr(cls, name)() for name in self._NAMES}
 
-    def test_production_solvers(self):
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-            BestFitLayoutSolver,
-            FirstFitLayoutSolver,
-        )
+    def test_production_families(self):
         from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
             OrToolsFamily,
         )
         from torch_spyre._inductor.scratchpad.sa_cooptimizer import (
             SAFamily,
         )
-        from torch_spyre._inductor.scratchpad.simulated_annealing import (
-            SimulatedAnnealingLayoutSolver,
-        )
 
         none = dict.fromkeys(self._NAMES, False)
-        joint = {**none, "chooses_core_divisions": True}
         expected = {
-            FirstFitLayoutSolver: none,
-            BestFitLayoutSolver: none,
-            SimulatedAnnealingLayoutSolver: none,
             SAFamily: {
-                **joint,
+                **none,
                 "decides_lx_relayouts": True,
                 "generates_divisions": True,
                 "chooses_tilings": True,
                 "ranks_auto_tilings_by_cost": True,
             },
             OrToolsFamily: {
-                **joint,
+                **none,
                 "decides_lx_relayouts": True,
                 "chooses_tilings": True,
                 "tilings_from_menu": True,
@@ -1733,66 +1704,6 @@ class TestSolverCapabilities(unittest.TestCase):
         for cls, answers in expected.items():
             with self.subTest(solver=cls.__name__):
                 self.assertEqual(self._answers(cls), answers)
-
-    def test_definition_time_checks(self):
-        from torch_spyre._inductor.scratchpad.plan_solver import (
-            CoreDivisionLayoutSolver,
-            MemoryPlanSolver,
-        )
-
-        def placement(**answers):
-            return {
-                "plan_layout": lambda self, log_lx_usage=False: [],
-                **{
-                    name: classmethod(lambda cls, v=value: v)
-                    for name, value in answers.items()
-                },
-            }
-
-        all_false = dict.fromkeys(self._NAMES[1:], False)
-        # An abstract intermediate class answers nothing and is not checked.
-        type("StillAbstract", (MemoryPlanSolver,), {})
-        type("Placement", (MemoryPlanSolver,), placement(**all_false))
-
-        missing = placement(**all_false)
-        del missing["ranks_auto_tilings_by_cost"]
-        with self.assertRaisesRegex(
-            TypeError, "must answer ranks_auto_tilings_by_cost"
-        ):
-            type("Missing", (MemoryPlanSolver,), missing)
-        for implied in ("decides_lx_relayouts", "generates_divisions"):
-            with (
-                self.subTest(implied=implied),
-                self.assertRaisesRegex(
-                    TypeError, f"{implied}\\(\\) requires chooses_core_divisions"
-                ),
-            ):
-                type(
-                    "WithoutDivisions",
-                    (MemoryPlanSolver,),
-                    placement(**{**all_false, implied: True}),
-                )
-
-        joint = placement(**all_false)
-        joint["plan_layout_and_core_divisions"] = lambda self: []
-        for implied in ("tilings_from_menu", "ranks_auto_tilings_by_cost"):
-            with (
-                self.subTest(implied=implied),
-                self.assertRaisesRegex(
-                    TypeError, f"{implied}\\(\\) requires chooses_tilings"
-                ),
-            ):
-                type(
-                    "WithoutTilings",
-                    (CoreDivisionLayoutSolver,),
-                    {**joint, implied: classmethod(lambda cls: True)},
-                )
-        with self.assertRaisesRegex(TypeError, "chooses_core_divisions"):
-            type(
-                "JointThatDenies",
-                (CoreDivisionLayoutSolver,),
-                {**joint, "chooses_core_divisions": classmethod(lambda cls: False)},
-            )
 
 
 class TestCpsatFallbackWarning(unittest.TestCase):
@@ -1805,7 +1716,6 @@ class TestCpsatFallbackWarning(unittest.TestCase):
         from torch_spyre._inductor.optimizer.hardware import SPYRE_V1
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
         from torch_spyre._inductor.scratchpad import ilp_solver_ortools
-        from torch_spyre._inductor.scratchpad.allocator import FirstFitLayoutSolver
 
         logging_utils._warned_once.discard(
             (allocator_module.logger.name, "cpsat_unavailable")
@@ -1821,7 +1731,7 @@ class TestCpsatFallbackWarning(unittest.TestCase):
         ):
             solvers = [allocator_module.family_for("cpsat", SPYRE_V1) for _ in range(2)]
         for solver in solvers:
-            self.assertIs(solver, FirstFitLayoutSolver)
+            self.assertIsNone(solver)
         self.assertEqual(len(logs.records), 1, logs.output)
         self.assertIn("No module named 'pandas'", logs.output[0])
 
@@ -2810,9 +2720,6 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         """
         from torch_spyre._inductor.pass_utils import op_short_name
         from torch_spyre._inductor.scratchpad import allocator as alloc_mod
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-            FirstFitLayoutSolver,
-        )
 
         sencores = 32
         x = self.rand_device((64, 1024))
@@ -2845,17 +2752,15 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         # also fires the merge (that is the sibling test), so without this the
         # whole test would pass on the fallback path.
         firstfit_calls = {"count": 0}
-        original_firstfit = FirstFitLayoutSolver.plan_layout
+        original_firstfit = alloc_mod.first_fit
 
-        def counting_firstfit(solver_self, *args, **kwargs):
+        def counting_firstfit(graph):
             firstfit_calls["count"] += 1
-            return original_firstfit(solver_self, *args, **kwargs)
+            return original_firstfit(graph)
 
         with self.pre_scheduling_iterating_pass(visit):
             with patch.object(alloc_mod, "_lx_planning_size", lambda: lx_budget):
-                with patch.object(
-                    FirstFitLayoutSolver, "plan_layout", counting_firstfit
-                ):
+                with patch.object(alloc_mod, "first_fit", counting_firstfit):
                     with ts_inductor_config.patch(
                         lx_planning=True,
                         layout_solver="cpsat",

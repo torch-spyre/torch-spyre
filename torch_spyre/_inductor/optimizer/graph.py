@@ -480,3 +480,24 @@ class SpyreOptimizationGraph:
                 f"min footprint {box.min_footprint} B > LX capacity {self.capacity} B"
             )
         return None
+
+    def record_exclusions(self, *, lift_untiled_bar: bool) -> dict[str, str]:
+        """Write each box's :meth:`excluded` verdict to its ``spill_reason``
+        and return the ``name -> reason`` map of the boxes barred from LX."""
+        reasons: dict[str, str] = {}
+        for box in self.boxes:
+            box.spill_reason = self.excluded(box, lift_untiled_bar=lift_untiled_bar)
+            if box.spill_reason is not None:
+                reasons[box.name] = box.spill_reason
+        return reasons
+
+    @property
+    def under_constrained(self) -> bool:
+        """Whether a decision is still open, so a solve has work to do: a box
+        that has to choose among several divisions and has not, or a box that
+        nothing has placed or given a ``spill_reason`` yet."""
+        return any(
+            (b.chosen_division is None and len(b.core_divisions) > 1)
+            or (b.address is None and b.spill_reason is None)
+            for b in self.boxes
+        )

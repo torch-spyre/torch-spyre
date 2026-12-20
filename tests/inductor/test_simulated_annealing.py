@@ -30,7 +30,7 @@ from torch_spyre._inductor.scratchpad.cooling_schedules import (
 )
 from torch_spyre._inductor.scratchpad.simulated_annealing import (
     PackerRecord,
-    SimulatedAnnealingLayoutSolver,
+    PlacementAnnealer,
 )
 
 from tests.inductor.reference_perm_layout import buffer_quality
@@ -252,8 +252,8 @@ class CoolingScheduleTests(TestCase):
             cap = max(b.size for b in buffers) * rng.randint(2, 4)
             b1, b2 = copy.deepcopy(buffers), copy.deepcopy(buffers)
             # default schedule
-            SimulatedAnnealingLayoutSolver(graph_of(b1, cap)).plan_layout()
-            SimulatedAnnealingLayoutSolver(graph_of(b2, cap)).plan_layout()
+            PlacementAnnealer(graph_of(b1, cap)).plan_layout()
+            PlacementAnnealer(graph_of(b2, cap)).plan_layout()
             self.assertEqual(
                 [b.address for b in b1], [b.address for b in b2], f"seed={seed}"
             )
@@ -272,7 +272,7 @@ class CoolingScheduleTests(TestCase):
 
 class SimulatedAnnealingTests(TestCase):
     def _run(self, buffers, capacity, *, initial, seed, alignment=128):
-        solver = SimulatedAnnealingLayoutSolver(
+        solver = PlacementAnnealer(
             graph_of(buffers, capacity, alignment),
             initial=initial,
             schedule=_short_schedule(),
@@ -290,7 +290,7 @@ class SimulatedAnnealingTests(TestCase):
             box("c", 64, [0, 1]),
         ]
         cap = 10_000
-        solver = SimulatedAnnealingLayoutSolver(
+        solver = PlacementAnnealer(
             graph_of(buffers, cap),
             initial="first_fit",
             schedule=_short_schedule(),
@@ -321,7 +321,7 @@ class SimulatedAnnealingTests(TestCase):
         schedule = ExponentialCoolingSchedule(
             t_initial=8.0, t_final=1.0, steps_per_epoch=2, epochs=4
         )  # 8 cooling steps if never interrupted
-        solver = SimulatedAnnealingLayoutSolver(
+        solver = PlacementAnnealer(
             graph_of(buffers, cap, 1),
             initial=[0, 1, 2],
             schedule=schedule,
@@ -345,7 +345,7 @@ class SimulatedAnnealingTests(TestCase):
             box("b", 90, [0, 1]),  # [0, 2), stacks on a -> evicted
             box("c", 10, [5, 6]),  # [5, 7), disjoint
         ]
-        solver = SimulatedAnnealingLayoutSolver(
+        solver = PlacementAnnealer(
             graph_of(buffers, 100, 1),
             initial=[0, 1, 2],
             schedule=_short_schedule(),
@@ -411,7 +411,7 @@ class SimulatedAnnealingTests(TestCase):
             # Exercises the full streaming path: online move scale, snap off the
             # peak-load seed, and reheating cycles.
             schedule = SelfCalibratingReheatingSchedule(total_steps=200, cycles=3)
-            solver = SimulatedAnnealingLayoutSolver(
+            solver = PlacementAnnealer(
                 graph_of(buffers, cap),
                 initial=initial,
                 schedule=schedule,
@@ -445,7 +445,7 @@ class SimulatedAnnealingStressTests(TestCase):
             schedule = ExponentialCoolingSchedule(
                 t_initial=200.0, t_final=0.5, steps_per_epoch=8, epochs=6
             )
-            solver = SimulatedAnnealingLayoutSolver(
+            solver = PlacementAnnealer(
                 graph_of(buffers, cap),
                 initial=initial,
                 schedule=schedule,

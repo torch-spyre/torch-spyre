@@ -504,20 +504,18 @@ bundle_symbolic_args: bool = os.environ.get("BUNDLE_SYMBOLIC_ARGS", "1") == "1"
 # Set SPYRE_INDUCTOR_SDSC_CACHE=0 to disable.
 sdsc_cache: bool = os.environ.get("SPYRE_INDUCTOR_SDSC_CACHE", "1") == "1"
 
-# Layout solver class used by default in scratchpad.allocator.ScratchpadAllocator.
-# Options:
-#  "bestfit":      BestFitLayoutSolver,
-#  "firstfit":     FirstFitLayoutSolver,
-#  "simulated_annealing":  SimulatedAnnealingLayoutSolver, or -- when
-#              ``co_optimizing_lx_planning`` is set -- SAFamily, the
-#              joint work-division + LX-placement annealer. Two different
-#              solvers sharing one config value, not one solver in two modes.
+# How LX planning (scratchpad.allocator) decides placement. Options:
+#  "bestfit":      the best_fit placement routine,
+#  "firstfit":     the first_fit placement routine,
+#  "simulated_annealing":  SAFamily, the work-division + LX-placement annealer
+#              (placement-only, it anneals the order of the fixed-division
+#              boxes),
 #  "cpsat":    OrToolsFamily (OR-Tools CP-SAT joint core-division +
 #              LX placement, minimizing HBM transfer traffic) (default).
 #
 # For "cpsat" and "simulated_annealing" the value names a solver *family* whose
-# joint-ness is selected by ``co_optimizing_lx_planning``; the placement-only
-# solvers cannot co-optimize (see ``co_optimizing_lx_planning`` below). The
+# joint-ness is selected by ``co_optimizing_lx_planning``; the placement
+# routines cannot co-optimize (see ``co_optimizing_lx_planning`` below). The
 # joint "simulated_annealing" solver's search effort is set by
 # ``sa_coopt_restarts`` and ``sa_coopt_steps_per_buffer`` below.
 
